@@ -113,8 +113,29 @@ def test_fallback_prefills_every_conditioning_token(tiny_model, mocker, context,
 
 @torch.inference_mode()
 def test_paged_conditioning_reuses_ar_pages_and_matches_contiguous_solver(tiny_model, monkeypatch):
-    (chunk,), ((condition_k, condition_v),) = inputs([(5, 4)])
-    expected = yue2.CachedNAR(tiny_model, chunk).solve(2)
+    chunk = yue2.Chunk([0, 1, 2, 3, yue2.MUSIC_END], torch.randn(4, 64))
+    tiny_model.vocab_size = yue2.MUSIC_END + 1
+    layers = nn.ModuleList()
+    for _ in range(2):
+        layer = nn.Module()
+        layer.input_layernorm = nn.Identity()
+        layer.post_attention_layernorm = nn.Identity()
+        layer.self_attn = nn.Module()
+        layer.self_attn.o_proj = nn.Identity()
+        layer.mlp = nn.Identity()
+        layers.append(layer)
+    tiny_model.model.layers = layers
+    embedding = torch.randn(5, 32)
+    tiny_model.model.embed_tokens = lambda ids: embedding[torch.where(ids == yue2.MUSIC_END, 4, ids)]
+
+    def project(layer, x, cos, sin):
+        q = x.reshape(-1, 4, 8)
+        return q, q[:, :2], q[:, 2:]
+
+    tiny_model.ar_project = project
+    reference = yue2.CachedNAR(tiny_model, chunk)
+    expected = reference.solve(2)
+    condition_k, condition_v = reference.keys, reference.values
     page_size = 4
     table = torch.tensor([[2, 0, 3]], dtype=torch.int32)
     positions = torch.arange(11)
@@ -249,7 +270,7 @@ def test_batched_velocity_uses_each_requests_timestep(tiny_model):
     torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)
 
 
-@pytest.mark.parametrize("lengths", [[(5, 4), (5, 4)], [(3, 2), (7, 5)], [(7, 2), (3, 5), (4, 3), (6, 4)]])
+@pytest.mark.parametrize("lengths", [[(5, 4)], [(5, 4), (5, 4)], [(3, 2), (7, 5)], [(7, 2), (3, 5), (4, 3), (6, 4)]])
 @torch.inference_mode()
 def test_batched_solver_matches_independent_requests(tiny_model, lengths):
     chunks, _ = inputs(lengths)
@@ -617,13 +638,46 @@ def test_continuous_nar_backfills_without_resetting_running_midpoint(monkeypatch
 
 
 @torch.inference_mode()
+def test_continuous_tick_handles_paged_and_contiguous_requests(tiny_model, mocker):
+    from vllm_omni.model_executor.models.yue2.batched_synthesis import _DenoiseSlot
+
+    chunks, conditions = inputs([(3, 2), (6, 4)])
+    layers = [(torch.zeros(2, 8, 2, 8), torch.zeros(2, 8, 2, 8)) for _ in range(2)]
+    for depth, (keys, values) in enumerate(layers):
+        keys[1, :3] = conditions[0][0][depth, :3]
+        values[1, :3] = conditions[0][1][depth, :3]
+
+    def paged_attention(q, k, v, **_):
+        out = torch.zeros_like(q)
+        out[:4] = yue2._attention(q[:4], k[1, :7], v[1, :7], causal=False)
+        return out
+
+    view = yue2.PagedAcousticKV.bind(layers, [1], 3, 2, paged_attention, 2)
+    queue = ContinuousSynthesisQueue(tiny_model, 2, 1, 1024)
+    mocker.patch.object(queue.graph_pool, "handle", return_value=None)
+    mocker.patch.object(queue, "stream")
+    mocker.patch.object(torch.cuda, "stream", return_value=nullcontext())
+    mocker.patch.object(torch.cuda, "Event")
+    queue.slots[:] = [
+        _DenoiseSlot(yue2._RequestState("paged", mocker.Mock(), first_chunk_kv=view), [chunks[0]]),
+        _DenoiseSlot(yue2._RequestState("contiguous", mocker.Mock()), [chunks[1]]),
+    ]
+
+    assert queue.pump()
+    assert set(queue.packed) == {True, False}
+    for chunk, slot in zip(chunks, queue.slots, strict=True):
+        assert slot.evaluation == 1
+        reference = yue2.CachedNAR(tiny_model, chunk)
+        velocity = reference.velocity(chunk.noise, queue._times[0])
+        torch.testing.assert_close(slot.midpoint, chunk.noise - velocity * (0.5 / yue2.ODE_STEPS))
+
+
 def test_continuous_cancel_waits_for_retirement_while_survivor_advances(mocker):
     from vllm_omni.model_executor.models.yue2.batched_synthesis import _DenoiseSlot
 
     queue = ContinuousSynthesisQueue(None, 2, 1, 1024)
     victim, survivor = [
-        _DenoiseSlot(mocker.Mock(request_id=rid), [], index, engine=mocker.Mock())
-        for index, rid in enumerate(("victim", "survivor"))
+        _DenoiseSlot(mocker.Mock(request_id=rid), [], engine=mocker.Mock()) for rid in ("victim", "survivor")
     ]
     queue.slots[:] = [victim, survivor]
     fence = mocker.Mock()
@@ -798,44 +852,10 @@ def test_velocity_handles_padded_state_input(tiny_model, monkeypatch):
     assert velocity_out.shape[0] == len(chunk.noise)
 
 
-@torch.inference_mode()
-def test_batched_cached_nar_b1_matches_single_cached_nar(tiny_model):
-    """Test B=1 BatchedCachedNAR output matches single CachedNAR."""
-    (chunk,), _ = inputs([(5, 4)])
-
-    # Single CachedNAR
-    engine_single = yue2.CachedNAR(tiny_model, chunk)
-    expected = yue2._drain(engine_single.solve_iter(2))
-
-    # B=1 BatchedCachedNAR
-    engine_batched = batched_nar.BatchedCachedNAR(tiny_model, [chunk])
-    yue2._drain(engine_batched.prefill_iter())
-    actual = yue2._drain(engine_batched.solve_iter(2))
-
-    torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)
-
-
-@torch.inference_mode()
-def test_batched_velocity_b1_matches_single_velocity(tiny_model):
-    """Test B=1 batched velocity matches single velocity."""
-    (chunk,), _ = inputs([(5, 4)])
-
-    # Single velocity
-    engine_single = yue2.CachedNAR(tiny_model, chunk)
-    expected = engine_single.velocity(chunk.noise, 0.5)
-
-    # B=1 batched velocity
-    engine_batched = batched_nar.BatchedCachedNAR(tiny_model, [chunk])
-    yue2._drain(engine_batched.prefill_iter())
-    actual = engine_batched.velocity(chunk.noise, 0.5)
-
-    torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)
-
-
-@pytest.mark.parametrize("lengths", [[(5, 4), (5, 4)], [(3, 2), (7, 5)], [(7, 2), (3, 5)]])
+@pytest.mark.parametrize("lengths", [[(5, 4)], [(5, 4), (5, 4)], [(3, 2), (7, 5)], [(7, 2), (3, 5)]])
 @torch.inference_mode()
 def test_batched_packed_velocity_unpacking(tiny_model, lengths):
-    """Test B>1 packed velocity correctly unpacks results."""
+    """Packed velocity returns the per-request result at B1 and B>1."""
     chunks, _ = inputs(lengths)
 
     # Independent velocities

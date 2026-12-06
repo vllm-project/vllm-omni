@@ -444,9 +444,6 @@ async def test_yue2_preemption_and_synthesis_abort(chunked, enforce_eager, monke
         await asyncio.wait_for(asyncio.gather(*tasks), timeout=600)
         observations = await probe()
         assert observations["preemptions"] > 0, observations
-        # Rollback count is diagnostic: recompute can catch a discarded row up
-        # before the next accepted model row without truncating model history.
-        # Direct rollback behavior stays pinned in test_yue2_request_state.py.
         assert observations["checked_rows"] >= 4 * frames, observations
         assert observations["mixed_steps"] > 0, observations
         if enforce_eager:
@@ -458,8 +455,8 @@ async def test_yue2_preemption_and_synthesis_abort(chunked, enforce_eager, monke
         tasks.append(cancelled)
         deadline = asyncio.get_running_loop().time() + 120
         while not (await probe())["synthesis_started"]:
-            assert not cancelled.done(), "song finished before the active-job cancellation probe"
-            assert asyncio.get_running_loop().time() < deadline, "NAR job never started"
+            assert not cancelled.done(), "song finished before the active NAR cancellation probe"
+            assert asyncio.get_running_loop().time() < deadline, "NAR velocity never executed"
             await asyncio.sleep(0.05)
         cancelled.cancel()
         with pytest.raises(asyncio.CancelledError):

@@ -98,9 +98,6 @@ class Yue2ForCausalLM(Yue2Backbone):
 
         return Yue2ModelState(vllm_config, self, encoder_cache, device)
 
-    def _hold_allowed(self, state):
-        return False
-
     def on_requests_finished(self, finished_req_ids):
         views = [
             state.first_chunk_kv

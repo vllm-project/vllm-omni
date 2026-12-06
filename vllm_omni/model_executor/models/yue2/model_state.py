@@ -39,12 +39,15 @@ class _AcousticOutput:
 
 
 class _AsyncYue2Output(AsyncModelRunnerOutput):
-    def __init__(self, output: AsyncModelRunnerOutput, acoustic: _AcousticOutput):
+    def __init__(self, output: AsyncModelRunnerOutput, acoustic: _AcousticOutput, commit_draws):
         self.output = output
         self.acoustic = acoustic
+        self.commit_draws = commit_draws
 
     def get_output(self) -> Yue2ModelRunnerOutput:
-        return self.acoustic.attach(self.output.get_output())
+        output = self.output.get_output()
+        self.commit_draws(output)
+        return self.acoustic.attach(output)
 
     def get_kv_connector_output(self):
         return self.output.get_kv_connector_output()
@@ -144,8 +147,16 @@ class Yue2ModelState(OmniModelState):
             # This callback runs on the worker thread, outside the API event
             # loop. Retain the acoustic poll cadence without busy-spinning.
             time.sleep(0.001)
+        draws = {} if idle else self.model.take_legacy_draws()
+
+        def commit_draws(materialized):
+            if draws:
+                self.model.commit_legacy_draws(draws, materialized)
+                draws.clear()
+
         if isinstance(output, AsyncModelRunnerOutput):
-            return _AsyncYue2Output(output, acoustic)
+            return _AsyncYue2Output(output, acoustic, commit_draws)
+        commit_draws(output)
         return acoustic.attach(output)
 
     def prepare_inputs(self, input_batch: InputBatch, req_states: RequestState) -> dict[str, Any]:

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """YuE2's worker-side sampler follows retained engine outputs on recompute."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from vllm.sampling_params import SamplingParams
@@ -19,14 +21,12 @@ def model(mocker):
     model = object.__new__(y.Yue2Backbone)
     torch.nn.Module.__init__(model)
     model._states = {}
-    model._pending = None
+    model._legacy_draws = {}
     model._step_rows = []
     model._step_discard = None
     model._decode_t0 = {}
     model._last_mm = None
     model._audio_queue = []
-    model._max_model_len = 4096
-    model._pinned = torch.empty((2, 64), dtype=torch.long)
     model._synthesis = mocker.Mock(spec=y._SynthesisQueue)
     mocker.patch.object(model, "_finish_request_safely")
     mocker.patch.object(model, "_sampler_graph", return_value=None)
@@ -39,7 +39,7 @@ def model(mocker):
     return model
 
 
-def _sample_with_runner_history(model, logits):
+def _sample_with_runner_history(model, logits, *, consume=True):
     rows = model._step_rows
     tokens = [
         model._states[rid].prefix_ids
@@ -52,7 +52,13 @@ def _sample_with_runner_history(model, logits):
         len(rows), width
     )
     slots = torch.arange(len(rows))
-    return model.sample(logits, None, device_history=(history, slots, lengths, torch.zeros_like(slots)))
+    sampled = model.sample(logits, None, device_history=(history, slots, lengths, torch.zeros_like(slots)))
+    if consume:
+        model.commit_legacy_draws(
+            model.take_legacy_draws(),
+            SimpleNamespace(req_ids=[rid for rid, _, _ in rows], sampled_token_ids=sampled.sampled_token_ids.tolist()),
+        )
+    return sampled
 
 
 def test_mixed_discard_and_live_rows_scatter_only_live_token(model, mocker):
@@ -92,7 +98,7 @@ def test_runner_managed_sampler_returns_device_token_without_pending_copy(model,
     if window >= 0:
         expected[-1] = vocab.col(y.CODEC_OFFSET + 2)
     assert y.sample_rows.call_args.kwargs["window_cols"].tolist() == [expected]
-    assert not model._states["r"].history and model._pending is None
+    assert not model._states["r"].history and not model._legacy_draws
     y.torch.Event.assert_not_called()
 
 
@@ -106,7 +112,42 @@ def test_runner_managed_sampler_uses_device_eos_for_lookahead(model):
         device_history=(history, torch.tensor([0]), torch.tensor([4]), history[:, -1]),
     )
     assert result.sampled_token_ids.tolist() == [[y.MUSIC_END]]
-    assert model._pending is None
+    assert not model._legacy_draws
+
+
+@pytest.mark.parametrize("phase,end", [("abc", y.ABC_END), ("semantic", y.MUSIC_END)])
+def test_skip_synthesis_returns_terminal_token_without_host_history(model, phase, end):
+    state = model._states["r"]
+    state.constants.phase = phase
+    state.constants.skip_synthesis = True
+    model._step_rows = [("r", 0, 3)]
+    y.sample_rows.return_value = (torch.tensor([end]), torch.tensor([False]))
+    output = _sample_with_runner_history(model, torch.zeros(1, y.VOCAB_SIZE), consume=False)
+    assert output.sampled_token_ids.tolist() == [[end]]
+    assert not model.take_legacy_draws()
+    model._finish_request_safely.assert_not_called()
+    y.torch.Event.assert_not_called()
+
+
+def test_abc_lookahead_hands_off_music_start_to_semantic_sampler(model):
+    state = model._states["r"]
+    state.scheduler_managed = True
+    state.constants.phase = "abc"
+    model._step_rows = [("r", 4, 1)]
+    history = torch.tensor([[1, 2, 3, 42, y.ABC_END, 0]])
+    slots = torch.tensor([0])
+    logits = torch.zeros(1, y.VOCAB_SIZE)
+    bridge = model.sample(logits, None, device_history=(history, slots, torch.tensor([5]), history[:, 4]))
+    assert bridge.sampled_token_ids.tolist() == [[y.MUSIC_START]]
+    history[:, 5] = bridge.sampled_token_ids[:, 0]
+    state.constants.phase = "semantic"
+    state.prompt_len = 6
+    model._step_rows = [("r", 5, 1)]
+    semantic = model.sample(logits, None, device_history=(history, slots, torch.tensor([6]), history[:, 5]))
+    assert semantic.sampled_token_ids.tolist() == [[y.CODEC_OFFSET + 7]]
+    assert y.sample_rows.call_args.kwargs["window_cols"].tolist() == [[y.PHASE_VOCAB["semantic"].num_cols] * 2]
+    assert not model.take_legacy_draws()
+    y.torch.Event.assert_not_called()
 
 
 def test_pending_draw_is_discarded_after_chunked_recompute(model) -> None:
@@ -129,11 +170,11 @@ def test_pending_draw_is_discarded_after_chunked_recompute(model) -> None:
     model._step_rows = [("r", 2, 1)]
     model._step_discard = [False]
     _sample_with_runner_history(model, logits)
-    assert state.history == []
+    assert state.history == [y.CODEC_OFFSET + 7]
     # Only this new draw is retained in the next decode input.
     model._step_rows = [("r", 3, 1)]
     _sample_with_runner_history(model, logits)
-    assert state.history == [y.CODEC_OFFSET + 7]
+    assert state.history == [y.CODEC_OFFSET + 7] * 2
     assert not state.finish_ready and not state.truncated
 
 
@@ -150,7 +191,7 @@ def test_discarded_terminal_draw_does_not_start_synthesis(model, mocker, token: 
     _sample_with_runner_history(model, logits[:0])
     assert state.job is None
     model._step_rows = [("r", 0, 5)]
-    _sample_with_runner_history(model, logits)
+    _sample_with_runner_history(model, logits, consume=False)
     assert state.history == [y.CODEC_OFFSET + 2] * 2
     assert not state.finish_ready and not state.truncated and not state.end_drawn
     assert state.job is None and not state.finished
@@ -180,43 +221,6 @@ def test_recompute_clears_terminal_state_and_cancels_stale_job(model) -> None:
     assert state.end_len is None and state.delivered is None
 
 
-def test_dropped_end_step_redelivers_song_and_end(model, mocker) -> None:
-    """A preemption that drops the step emitting the end token also drops
-    that step's audio; the resumed request must deliver both again."""
-    state = model._states["r"]
-    state.history = [y.CODEC_OFFSET + 2] * 3  # at the 3-frame budget
-    state.truncated = True
-    state.hold_steps = 2
-    audio = torch.ones((2, 5))
-    job = mocker.Mock(t_start=1.0, t_done=2.0)
-    job.done.return_value = True
-    state.job = job
-    model._synthesis.complete.return_value = (audio, False, False)
-    logits = torch.zeros((1, y.VOCAB_SIZE))
-
-    # Engine holds 3 frames + 2 HOLDs; this step ships the song and its end.
-    model._step_rows = [("r", 7, 1)]
-    out = _sample_with_runner_history(model, logits)
-    assert out.sampled_token_ids.tolist() == [[y.MUSIC_END]]
-    assert state.finished and state.end_len == 6
-    assert [entry[:2] for entry in model._audio_queue] == [("r", audio)]
-
-    # An async lookahead row (end token in flight) delivers nothing again.
-    model._step_rows = [("r", 8, 1)]
-    _sample_with_runner_history(model, logits)
-    assert len(model._audio_queue) == 1
-
-    # Preempted with the end step in flight: the resumed row lacks it.
-    model._step_rows = [("r", 0, 8)]
-    model._step_discard = [False]
-    out = _sample_with_runner_history(model, logits)
-    assert out.sampled_token_ids.tolist() == [[y.MUSIC_END]]
-    assert [entry[:2] for entry in model._audio_queue] == [("r", audio), ("r", audio)]
-    assert model._audio_queue[1][2:] == (True, False)  # truncated, not failed
-    assert state.end_len == 6
-    model._synthesis.complete.assert_called_once()
-
-
 def test_accepted_draw_still_reaches_frame_limit(model) -> None:
     """Confirmed codec frames retain the existing delayed finish behavior."""
     logits = torch.zeros((1, y.VOCAB_SIZE))
@@ -224,8 +228,7 @@ def test_accepted_draw_still_reaches_frame_limit(model) -> None:
         model._step_rows = [("r", comp, span)]
         _sample_with_runner_history(model, logits)
     state = model._states["r"]
-    assert len(state.history) == 2
-    model._resolve_pending()
+    assert len(state.history) == 3
     model._reconcile_history(state, 3)
     assert len(state.history) == 3
     assert state.finish_ready and state.truncated

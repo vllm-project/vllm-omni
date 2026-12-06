@@ -2467,13 +2467,11 @@ class Yue2Backbone(nn.Module):
         self._last_mm: dict[str, Any] | None = None  # current step's make_omni_output payload
         # Tokens drawn by the last sample() call, still on their way to the
         # host: (copy-done event, pinned [2, rows] ids/flags, states).
-        self._pending: tuple[torch.Event, torch.Tensor, list[_RequestState]] | None = None
-        self._pinned: torch.Tensor | None = None
+        self._legacy_draws: dict[str, _RequestState] = {}
         self._logits: torch.Tensor | None = None  # semantic-only logits buffer
         self._sampler_graphs: dict[tuple, SamplerGraph] = {}
         self._sampler_graph_pool: tuple[int, int] | None = None
         self._sampler_capacity = int(vllm_config.scheduler_config.max_num_seqs)
-        self._max_model_len = int(vllm_config.model_config.max_model_len)
         self._synthesis = _SynthesisQueue()
 
     # ------------------------------------------------------------ sampling
@@ -2796,15 +2794,7 @@ class Yue2Backbone(nn.Module):
         *,
         device_history: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
     ) -> SamplerOutput | None:
-        """Draw one token per decoding row with the request's own arithmetic.
-
-        The draw stays on the device: its ids reach the host through an
-        async copy that the NEXT call resolves, so the host never waits for
-        the GPU inside a decode step and async scheduling can overlap the
-        next step's preparation with this step's kernels. Every draw still
-        sees the full history (the previous draw is resolved first); only
-        acting on an end token or a full frame budget moves one step later.
-        """
+        """Draw one token per row. The runner owns sampled-token readback."""
         del sampling_metadata
         history, request_slots, total_lengths, input_tokens = device_history
         rows = int(logits.shape[0])
@@ -2815,8 +2805,7 @@ class Yue2Backbone(nn.Module):
         # copy. The pinned allocator tracks this copy's lifetime, so the buffer
         # can be retired without waiting for it or rewriting an in-flight copy.
         host_token_ids = torch.zeros((rows, 1), dtype=torch.int32, pin_memory=logits.is_cuda)
-        if self._pending is not None:
-            self._resolve_pending()
+        self._legacy_draws = {}
         self._synthesis.pump()
         if not self._step_rows:
             return SamplerOutput(
@@ -2840,8 +2829,9 @@ class Yue2Backbone(nn.Module):
             if discarded:
                 continue
             accepted = max(0, comp + span - state.prompt_len)
-            self._reconcile_history(state, accepted)
             c = state.constants
+            if not state.scheduler_managed and not c.skip_synthesis:
+                self._reconcile_history(state, accepted)
             end = ABC_END if c.phase == "abc" else MUSIC_END
             if state.finished:
                 # Normally an async lookahead row the engine discards. If the
@@ -2857,23 +2847,10 @@ class Yue2Backbone(nn.Module):
                 continue
             if state.finish_ready:
                 state.finish_ready = False
-                if self._hold_allowed(state):
-                    self._queue_synthesis(state)
-                    host_token_ids[row, 0] = HOLD_TOKEN
-                    continue
                 state.finished = True
                 state.end_len = accepted + 1
                 self._finish_request_safely(state, hit_end=not state.truncated)
                 host_token_ids[row, 0] = end
-                continue
-            if state.job is not None:
-                if state.job.done() or not self._hold_allowed(state):
-                    self._complete_synthesis(state)
-                    state.end_len = accepted + 1
-                    host_token_ids[row, 0] = end
-                else:
-                    state.hold_steps += 1
-                    host_token_ids[row, 0] = HOLD_TOKEN
                 continue
             if state.request_id not in self._decode_t0:
                 self._decode_t0[state.request_id] = time.perf_counter()
@@ -2893,17 +2870,8 @@ class Yue2Backbone(nn.Module):
         flat: list[int] = []
         for (phase, temperature, top_p, top_k, penalty, window, managed), members in groups.items():
             vocab = PHASE_VOCAB[phase]
-            # A request that still needs its song must not stop on its end
-            # token when drawn: the host only sees the draw next step.
-            end = ABC_END if phase == "abc" else MUSIC_END
-            held = [
-                -1
-                if managed or state.constants.skip_synthesis or getattr(self, "emit_music_end_for_tail", False)
-                else end
-                for _, state in members
-            ]
             base = len(flat)
-            flat += [row for row, _ in members] + held
+            flat += [row for row, _ in members]
             flat += [state.prompt_len for _, state in members]
             flat += [state.constants.min_tokens for _, state in members]
             flat += [state.constants.max_audio_frames for _, state in members]
@@ -2915,11 +2883,8 @@ class Yue2Backbone(nn.Module):
         # Graphs share a pool and may replay in a different order from capture.
         # Preserve each group's outputs outside that pool before replaying the
         # next graph: its intermediates may alias the previous graph's outputs.
-        count = sum(len(plan[2]) for plan in plans if not plan[-1])
-        drawn = torch.empty((2, count), dtype=torch.long, device=logits.device)
         emitted: list[torch.Tensor] = []
         drawn_rows: list[int] = []
-        states: list[_RequestState] = []
         for vocab, (
             temperature,
             top_p,
@@ -2931,8 +2896,8 @@ class Yue2Backbone(nn.Module):
             rows_logits = logits if n == rows else logits.index_select(0, index)
             slots = request_slots.index_select(0, index).long()
             lengths = total_lengths.index_select(0, slots)
-            starts = staged[base + 2 * n : base + 3 * n]
-            minimum = staged[base + 3 * n : base + 4 * n]
+            starts = staged[base + n : base + 2 * n]
+            minimum = staged[base + 2 * n : base + 3 * n]
             block_end = lengths - starts < minimum
             full_history = penalty != 1.0 and window <= 0
             ragged = full_history and history.is_cuda
@@ -2980,19 +2945,18 @@ class Yue2Backbone(nn.Module):
                 inputs = input_tokens.index_select(0, index)
                 end_token = ABC_END if vocab.phase == "abc" else MUSIC_END
                 boundary = inputs == end_token
-                budget = staged[base + 4 * n : base + 5 * n]
+                budget = staged[base + 3 * n : base + 4 * n]
                 cap = lengths - starts >= budget
                 ids = torch.where(cap, end_token, ids)
                 ids = torch.where(boundary, MUSIC_START if vocab.phase == "abc" else MUSIC_END, ids)
                 boundary = boundary | cap
                 bad = bad & ~boundary
-                torch._assert_async(~bad.any(), "YuE2 sampling scores are all -inf")
             else:
-                offset = len(states)
-                drawn[0, offset : offset + n].copy_(ids)
-                drawn[1, offset : offset + n].copy_(bad)
-                states += [state for _, state in members]
-            emitted.append(torch.where(ids == staged[base + n : base + 2 * n], HOLD_TOKEN, ids))
+                self._legacy_draws.update(
+                    (state.request_id, state) for _, state in members if not state.constants.skip_synthesis
+                )
+            torch._assert_async(~bad.any(), "YuE2 sampling scores are all -inf")
+            emitted.append(ids)
             drawn_rows += [row for row, _ in members]
         out = torch.cat(emitted).to(torch.int32)
         if drawn_rows == list(range(rows)):
@@ -3001,17 +2965,11 @@ class Yue2Backbone(nn.Module):
             index = torch.cat([staged[plan[3] : plan[3] + len(plan[2])] for plan in plans])
             token_ids.view(-1).index_copy_(0, index, out)
 
-        if not count:
-            return SamplerOutput(sampled_token_ids=token_ids, logprobs_tensors=None)
-        if self._pinned is None or self._pinned.shape[1] < count:
-            self._pinned = torch.empty((2, max(count, 64)), dtype=torch.long, pin_memory=True)
-        host = self._pinned.view(-1)[: 2 * count].view(2, count)
-        # Async into pinned memory; the next sample() call resolves it.
-        host.copy_(drawn, non_blocking=True)
-        event = torch.Event()
-        event.record()
-        self._pending = (event, host, states)
         return SamplerOutput(sampled_token_ids=token_ids, logprobs_tensors=None)
+
+    def take_legacy_draws(self):
+        draws, self._legacy_draws = self._legacy_draws, {}
+        return draws
 
     def _sampler_graph(self, vocab, rows, logits, preset, width, *, history=None) -> SamplerGraph | None:
         """Use a power-of-two bucket; bound captures for custom sampling presets.
@@ -3067,18 +3025,6 @@ class Yue2Backbone(nn.Module):
             bucket *= 2
 
     # ------------------------------------------------------------ async synthesis
-
-    def _hold_allowed(self, state: _RequestState) -> bool:
-        """May this request emit one more HOLD_TOKEN step?
-
-        Needs the caller's hold budget (and its max_tokens headroom) and room
-        in the context for the HOLD and the final end token.
-        """
-        c = state.constants
-        if c.skip_synthesis or state.hold_steps >= c.max_hold_steps or not torch.cuda.is_available():
-            return False
-        # prompt + frames + the drawn-end HOLD + holds so far + this HOLD + end
-        return state.prompt_len + len(state.history) + state.hold_steps + 3 <= self._max_model_len
 
     def _song_iter(
         self,
@@ -3155,31 +3101,21 @@ class Yue2Backbone(nn.Module):
         state.truncated = state.constants.phase == "semantic" and len(state.history) >= state.constants.max_audio_frames
         state.finish_ready = state.truncated
 
-    def _resolve_pending(self) -> None:
-        """Apply the previous step's draws to the host-side request state."""
-        if self._pending is None:
-            return
-        event, host, states = self._pending
-        self._pending = None
-        event.synchronize()
-        ids, bad = host.tolist()
-        if any(bad):
-            raise RuntimeError("sampling scores are all -inf; check phase masking")
-        for state, token in zip(states, ids):
+    @staticmethod
+    def commit_legacy_draws(draws, output) -> None:
+        """Update synchronous synthesis state from the runner's materialized tokens."""
+        for request_id, tokens in zip(output.req_ids, output.sampled_token_ids, strict=True):
+            if not tokens or (state := draws.get(request_id)) is None:
+                continue
+            (token,) = tokens
             constants = state.constants
             if token == (ABC_END if constants.phase == "abc" else MUSIC_END):
-                state.end_drawn = True
+                state.end_drawn = state.finish_ready = True
                 state.truncated = False
-                if constants.skip_synthesis:
-                    # Emitted as drawn: the engine has already stopped it.
-                    state.finished = True
-                else:
-                    state.finish_ready = True
                 continue
             state.history.append(token)
             if constants.phase == "semantic" and len(state.history) >= constants.max_audio_frames:
-                state.truncated = True
-                state.finish_ready = True
+                state.truncated = state.finish_ready = True
 
     # ------------------------------------------------------------ audio
 
@@ -3305,7 +3241,7 @@ class Yue2Backbone(nn.Module):
                 # Aborted mid-synthesis.
                 self._synthesis.cancel(state.job)
                 state.job = None
-            if state is not None and not state.finished:
+            if state is not None and not state.finished and not state.constants.skip_synthesis:
                 logger.warning(
                     "YuE2 request %s ended without an end token or its frame "
                     "budget (aborted or preempted); no audio was produced.",

@@ -107,6 +107,39 @@ def test_acoustic_allocation_and_abort_before_ack(mocker, append_result):
     assert not scheduler._retiring_acoustic
 
 
+def test_kv_pressure_preempts_ar_while_borrowed_acoustic_pages_remain_live():
+    from tests.core.sched.test_omni_recompute_preemption import _output, _scheduler
+
+    scheduler = _scheduler(mode="allow", num_blocks=3, scheduler_cls=Yue2SchedulerBase)
+    acoustic = OmniRequest("acoustic", list(range(16)), SamplingParams(max_tokens=32), None)
+    scheduler.add_request(acoustic)
+    scheduler.update_from_output(scheduler.schedule(), _output(acoustic))
+    acoustic.yue2_retain_acoustic_kv = True
+    scheduler.update_from_output(
+        OmniSchedulerOutput.make_empty(),
+        Yue2ModelRunnerOutput(req_ids=[], sampled_token_ids=[], acoustic_started=["acoustic"]),
+    )
+    borrowed = scheduler.kv_cache_manager.get_block_ids("acoustic")
+    assert borrowed[0] and acoustic not in scheduler.running
+
+    ar = OmniRequest("ar", list(range(16)), SamplingParams(max_tokens=32), None)
+    scheduler.add_request(ar)
+    scheduler.update_from_output(scheduler.schedule(), _output(ar))
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 0
+
+    pressure = scheduler.schedule()
+    assert not pressure.num_scheduled_tokens
+    assert ar.status == RequestStatus.PREEMPTED
+    assert scheduler.requests["acoustic"] is acoustic and not acoustic.is_finished()
+    assert scheduler.kv_cache_manager.get_block_ids("acoustic") == borrowed
+
+    scheduler.update_from_output(
+        pressure, Yue2ModelRunnerOutput(req_ids=[], sampled_token_ids=[], acoustic_retired={"acoustic"})
+    )
+    assert not scheduler.kv_cache_manager.get_block_ids("acoustic")[0]
+    assert scheduler.schedule().num_scheduled_tokens["ar"] > 0
+
+
 @pytest.mark.parametrize("placeholders", [0, 2])
 def test_empty_semantic_eos_finishes_without_parking(placeholders):
     request = OmniRequest(
@@ -199,7 +232,7 @@ def test_v2_initializes_the_existing_acoustic_runtime(mocker):
     model = Yue2ForCausalLM(vllm_config=config)
     initialize.assert_called_once_with(model, vllm_config=config, prefix="")
     assert model.acoustic_started == []
-    assert model._synthesis.nar_batch_size == 1
+    assert len(model._synthesis.slots) == 1
 
 
 def test_speculative_decoding_is_rejected_before_backbone_initialization(mocker):
@@ -304,6 +337,20 @@ def test_detach_and_delayed_completion_with_coalesced_tokens(mocker, outcome, pa
         assert request.num_output_placeholders == 0
         assert list(request.output_token_ids).count(MUSIC_END) == 1
         scheduler._free_request_blocks.assert_not_called()
+
+        def next_schedule(_, throttle_prefills=False):
+            assert request not in scheduler.running
+            return OmniSchedulerOutput.make_empty()
+
+        mocker.patch.object(OmniARScheduler, "schedule", new=next_schedule)
+        if paged:
+            scheduler.block_size = 16
+            scheduler.kv_cache_manager.get_block_ids = lambda _: ([3],)
+            handoff = scheduler.schedule()
+            assert not handoff.num_scheduled_tokens
+            assert handoff.acoustic_tails == {"song": ([151853, 151854], False)}
+            assert handoff.acoustic_kv_bindings == {"song": ([3], 6, 2)}
+            assert not scheduler.schedule().acoustic_tails
         assert step(started=True) == []
     else:
         assert step(MUSIC_END, started=True) == []

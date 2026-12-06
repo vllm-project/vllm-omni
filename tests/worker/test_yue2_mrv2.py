@@ -245,6 +245,24 @@ def test_waiting_semantic_cfg_pair_releases_its_old_abc_slot(mocker, monkeypatch
     assert sorted(runner.req_states.free_indices) == [0, 1, 2, 3]
 
 
+def test_sync_sampler_history_commits_only_after_runner_output_is_materialized(state, mocker):
+    model = state.model
+    model.acoustic_started = []
+    draws = {"song": object()}
+    model.take_legacy_draws.return_value = draws
+    model.poll_audio.return_value = ({}, False)
+    output = OmniModelRunnerOutput(req_ids=["song"], sampled_token_ids=[[CODEC_OFFSET]])
+    carrier = mocker.Mock(spec=AsyncModelRunnerOutput)
+    carrier.get_output.return_value = output
+    wrapped = state.finalize_runner_output(carrier, idle=False)
+    carrier.get_output.assert_not_called()
+    model.commit_legacy_draws.assert_not_called()
+    wrapped.get_output()
+    carrier.get_output.assert_called_once_with()
+    model.commit_legacy_draws.assert_called_once()
+    assert model.commit_legacy_draws.call_args.args[1] is output
+
+
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_audio_completion_preserves_metadata_and_drains_started_once(state, mocker, asynchronous):
     audio = {"audio": torch.ones(2, 8), "sr": torch.tensor(48000), "meta.truncated": torch.tensor(1)}

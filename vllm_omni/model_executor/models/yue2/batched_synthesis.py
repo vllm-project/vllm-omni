@@ -73,7 +73,6 @@ def decode_tiles_iter(vae, latents, batch_size, core_frames=VAE_CORE_FRAMES, can
 class _DenoiseSlot:
     state: object
     chunks: list
-    page_slot: int
     index: int = 0
     evaluation: int = 0
     run_alone: bool = False
@@ -114,13 +113,12 @@ class ContinuousSynthesisQueue(_SynthesisQueue):
         self.batch_max_tokens = batch_max_tokens
         self.model = model
         self.context = min(getattr(model, "max_position_embeddings", CONTEXT), CONTEXT)
-        self.nar_batch_size = nar_batch_size
         self.vae_batch_size = vae_batch_size
         self.tile_frames = tile_frames
         self.members = []
         self.ready = {}
         self.retired: set[str] = set()
-        self.slots = [None] * self.nar_batch_size
+        self.slots = [None] * nar_batch_size
         self.token_reservation: str | None = None
         self.packed = {}
         self.inflight = deque()
@@ -210,7 +208,7 @@ class ContinuousSynthesisQueue(_SynthesisQueue):
                 except ValueError:
                     self.ready[candidate.request_id] = self._payload(torch.zeros((2, 0)), True, candidate.truncated)
                     break
-                self.slots[index] = _DenoiseSlot(candidate, chunks, index)
+                self.slots[index] = _DenoiseSlot(candidate, chunks)
                 if oldest_token_blocked is not None and self.token_reservation is None:
                     self.token_reservation = oldest_token_blocked
                 if candidate.first_chunk_kv is None:
