@@ -171,3 +171,18 @@ def test_accepts_hwc_uint8_and_chw_float():
     from_float = image_to_tensor(chw)
     assert from_float.shape == (1, 3, 5, 7)
     assert torch.equal(from_float, chw.clamp(0.0, 1.0).unsqueeze(0))
+
+
+@pytest.mark.parametrize(
+    "view",
+    [lambda pixels: pixels[:, ::-1], lambda pixels: pixels[::-1], lambda pixels: pixels[..., ::-1]],
+    ids=["flipped_horizontally", "flipped_vertically", "bgr_to_rgb"],
+)
+def test_negative_stride_array_matches_its_copy(view):
+    """A flipped view, such as OpenCV's ``bgr[..., ::-1]``, gives exactly what a copy of its pixels gives."""
+    array = view(_pixels())
+    assert min(array.strides) < 0
+    expected = image_to_tensor(array.copy())
+    result = image_to_tensor(array)
+    assert torch.equal(result, expected)
+    assert result.stride() == expected.stride()
