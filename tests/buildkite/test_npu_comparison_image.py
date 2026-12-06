@@ -111,6 +111,20 @@ def test_append_layer_installs_formal_client_packages():
 
 
 @pytest.mark.parametrize(
+    "pin",
+    [
+        "quay.io/ascend/sglang:v0.5.23-cann9.1.0-a3@" + DIGEST,
+        "lmsysorg/sglang:v0.5.23-cann9.1.0-a3",
+        "lmsysorg/sglang-extra:v0.5.23-cann9.1.0-a3@" + DIGEST,
+        BASE.replace("-a3@", "-950@"),
+    ],
+)
+def test_nju_rewrite_rejects_unofficial_pins(builder, pin):
+    with pytest.raises(ValueError, match="digest-pinned lmsysorg/sglang A3"):
+        builder.nju_sglang_pull(pin)
+
+
+@pytest.mark.parametrize(
     "replacement",
     ["lmsysorg/sglang:latest", BASE.replace("-a3", "-950"), BASE[:-1], BASE.replace("v0.5.23", "v0.5.22")],
 )
@@ -151,7 +165,10 @@ def test_image_build_freezes_main_in_process_and_writes_json(builder, upstream, 
             return original_run(*args)
         if args[0] == "buildctl":
             builds.append(args)
-            assert f"build-arg:SGLANG_IMAGE={BASE}" in args
+            mirror = builder.nju_sglang_pull(BASE)
+            assert mirror == "quay.nju.edu.cn/ascend/sglang:v0.5.23-cann9.1.0-a3@" + DIGEST
+            assert f"build-arg:SGLANG_IMAGE={mirror}" in args
+            assert f"build-arg:SGLANG_IMAGE={BASE}" not in args
             cache = f"type=registry,ref={builder.IMAGE}:{builder.CACHE_TAG}"
             assert "--import-cache" in args and cache in args
             assert "--export-cache" in args and f"{cache},mode=max,ignore-error=true" in args
@@ -171,7 +188,9 @@ def test_image_build_freezes_main_in_process_and_writes_json(builder, upstream, 
             assert "ARG SGLANG_IMAGE" in recipe_text and "FROM ${SGLANG_IMAGE}" in recipe_text
             assert "python -I /run/comparison/comparison_image.py --installed" in recipe_text
             evidence = Path(next(a.removeprefix("evidence=") for a in args if a.startswith("evidence=")))
-            assert json.loads((evidence / "source.json").read_text())["sglang_omni_revision"] == revision
+            recorded = json.loads((evidence / "source.json").read_text())
+            assert recorded["sglang_omni_revision"] == revision
+            assert recorded["sglang_base_image"] == BASE
             assert b"python -I /run/comparison/comparison_image.py --installed" in recipe.read_bytes()
             if len(builds) == 1:
                 raise subprocess.CalledProcessError(1, "buildctl")

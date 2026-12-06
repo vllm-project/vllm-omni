@@ -17,6 +17,8 @@ from pathlib import Path
 
 REPO = "https://github.com/sgl-project/sglang-omni.git"
 IMAGE = "swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/sglang-omni-comparison-npu"
+OFFICIAL_SGLANG_IMAGE = "lmsysorg/sglang"
+NJU_SGLANG_MIRROR = "quay.nju.edu.cn/ascend/sglang"
 # SWR cache on the comparison repository. Official NPU CI uses
 # vllm-omni-ci-npu:build-cache-a3 and must not be written here.
 CACHE_TAG = "comparison-build-cache-a3"
@@ -124,6 +126,21 @@ def installation(source: dict, checkout: Path) -> dict:
     }
 
 
+def nju_sglang_pull(pin: str) -> str:
+    """Pull the official A3 pin from the NJU quay mirror. The lock stays on Docker Hub."""
+    image, separator, digest = pin.partition("@sha256:")
+    name, colon, tag = image.rpartition(":")
+    if (
+        separator != "@sha256:"
+        or colon != ":"
+        or name != OFFICIAL_SGLANG_IMAGE
+        or not tag.endswith("-a3")
+    ):
+        raise ValueError("Refusing to rewrite a base image that is not a digest-pinned lmsysorg/sglang A3 pin")
+    check_hex(digest, 64)
+    return f"{NJU_SGLANG_MIRROR}:{tag}@sha256:{digest}"
+
+
 def strip_frontend_syntax(dockerfile: bytes) -> bytes:
     """Drop syntax directives so remote BuildKit keeps --frontend dockerfile.v0."""
     return b"".join(line for line in dockerfile.splitlines(keepends=True) if not _SYNTAX_DIRECTIVE.match(line))
@@ -165,7 +182,7 @@ def build_image(directory: Path, checkout: Path, source: dict) -> str:
         "--opt",
         "platform=linux/arm64",
         "--opt",
-        f"build-arg:SGLANG_IMAGE={source['sglang_base_image']}",
+        f"build-arg:SGLANG_IMAGE={nju_sglang_pull(source['sglang_base_image'])}",
         "--import-cache",
         f"type=registry,ref={IMAGE}:{CACHE_TAG}",
         "--export-cache",
