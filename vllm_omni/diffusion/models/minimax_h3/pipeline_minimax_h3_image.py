@@ -453,13 +453,14 @@ class MiniMaxH3ImagePipeline(
                     for block in self.transformer.token_refiner.blocks
                 )
             )
-            self._npu_step_invariant_text &= native_refiner
             if requested_reuse and not (
-                self._npu_step_invariant_text
+                (self._npu_step_invariant_text and native_refiner)
                 or (native_refiner and current_omni_platform.is_cuda() and get_tensor_model_parallel_world_size() == 2)
             ):
                 raise ValueError("Text reuse requires native unquantized Flash TP2 CUDA or eager TP4 NPU, USP1/DP1")
-            self._reuse_refined_text = self._npu_step_invariant_text if requested_reuse is None else requested_reuse
+            self._reuse_refined_text = (
+                (self._npu_step_invariant_text and native_refiner) if requested_reuse is None else requested_reuse
+            )
         self._native_text_modules = ()
         if self._npu_step_invariant_text and self._reuse_refined_text:
             from weakref import ref
@@ -779,10 +780,11 @@ class MiniMaxH3ImagePipeline(
             for layer in subtree.modules()
         ]
         eligible = (
-            not torch.is_grad_enabled()
+            self._reuse_refined_text
+            and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
             and type(self.transformer) is MiniMaxH3DiTModel
-            and getattr(self.transformer.forward, "__func__", None) is MiniMaxH3DiTModel.forward
+            and getattr(self.transformer.forward, "__func__", None) is _NATIVE_DIT_FORWARD
             and not ExactProjectionCache._has_forward_hooks(self)
             and not any(layer.training or hasattr(layer, "_diffusion_lora_active_slices") for layer in self.modules())
             and len(current) == len(self._native_text_modules)
@@ -843,14 +845,13 @@ class MiniMaxH3ImagePipeline(
                 for sigma in sigmas[:num_steps]
             )
         refined_text = None
-        if self._reuse_refined_text:
-            if getattr(self, "_npu_step_invariant_text", False):
-                if self._can_reuse_npu_text():
-                    refined_text = MiniMaxH3RefinedText()
-            elif not grids:
-                if self.training or torch.is_grad_enabled():
-                    raise ValueError("Refined text reuse requires eval and no_grad")
+        if getattr(self, "_npu_step_invariant_text", False):
+            if self._can_reuse_npu_text():
                 refined_text = MiniMaxH3RefinedText()
+        elif self._reuse_refined_text and not grids:
+            if self.training or torch.is_grad_enabled():
+                raise ValueError("Refined text reuse requires eval and no_grad")
+            refined_text = MiniMaxH3RefinedText()
         extra = {}
         if (
             getattr(self, "_use_request_projection_replicas", False)
