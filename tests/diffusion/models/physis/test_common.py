@@ -27,6 +27,7 @@ from vllm_omni.diffusion.models.physis.common import (
     validate_physis_request,
 )
 from vllm_omni.diffusion.postprocess.device_reduction import reduce_video_to_uint8_frames
+from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import clean_history_cells
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model, pytest.mark.diffusion]
@@ -113,6 +114,7 @@ def test_shared_plan_preserves_model_schedule_and_task_order(chunks, groups):
             step_replicas=4,
             layer_groups=groups,
             ordering=Ordering.SAME_STEP,
+            same_step_external_sink=True,
             kv_history_chunks=18,
             blocks=8,
             blocks_per_rank=8 // groups,
@@ -164,3 +166,88 @@ def test_video_output_preserves_legacy_values(dtype, output_type):
     floats = VideoProcessor(vae_scale_factor=8).postprocess_video(video, output_type="np")
     expected = np.rint(np.clip(floats, 0, 1) * 255).astype(np.uint8)
     np.testing.assert_array_equal(actual.numpy(), expected)
+
+
+@pytest.mark.parametrize("groups", [1, 2])
+def test_physis_plan_has_only_noisy_steps_and_matching_step_history(groups):
+    plan = build_physis_cell_plan(
+        chunks=24, step_replicas=4, layer_groups=groups, blocks=8, blocks_per_rank=8 // groups
+    )
+    cells = [
+        plan.task(slot, rank)
+        for slot in range(plan.num_slots)
+        for rank in range(plan.world)
+        if plan.task(slot, rank) is not None
+    ]
+    assert len(cells) == 23 * 4 * 8
+    assert {step for _, step, _ in cells} == {0, 1, 2, 3}
+    assert not plan.schedule.same_step_has_sink
+    assert clean_history_cells(plan.schedule, num_blocks=8) == {cell for cell in cells if cell[0] >= 23 - 18}
+    for slot in range(plan.num_slots):
+        assert not plan.transfers(slot)
+        for rank in range(plan.world):
+            task = plan.task(slot, rank)
+            if task is None:
+                continue
+            chunk, step, block = task
+            assert [source.version for source in plan.sources(task, rank)] == [
+                (previous, step, block) for previous in range(max(0, chunk - 18), chunk)
+            ]
+
+
+@pytest.mark.parametrize("fail_at", ["capture", "adapter"])
+def test_physis_wan_releases_external_sink_before_tail_on_failure(monkeypatch, fail_at):
+    from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_executor import (
+        ARDiffusionCellContext,
+        CellRunSpec,
+        CellTopology,
+    )
+    from vllm_omni.diffusion.models.physis.wan import pipeline_physis_wan as wan
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
+    from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import ARDiffusionNoisyKVSpec, NoisyKVCache, NoisyKVState
+
+    class Transformer(torch.nn.Linear):
+        num_layers = local_num_layers = 1
+
+        def prepare_cell(self, _prompt):
+            pass
+
+    pipeline = wan.PhysisWanPipeline.__new__(wan.PhysisWanPipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.transformer = Transformer(1, 1)
+    pipeline.profile = wan.WAN21_1_3B
+    pipeline.latent_shape = (1, 1, 1, 1, 1)
+    pipeline.block_size, pipeline.default_chunks = 1, 2
+    pipeline.step_replicas, pipeline.layer_groups = 4, 1
+    spec = ARDiffusionNoisyKVSpec(1, 1, 1, 1, 1, 18, max_external_sink_tokens=3)
+    cache = NoisyKVCache(
+        spec, dtype=torch.float32, device=torch.device("cpu"), layer_groups=1, max_batch_size=1, step_replicas=4
+    )
+    state = NoisyKVState(cache)
+    ctx = ARDiffusionCellContext(CellRunSpec(CellTopology(4, 1)), state)
+    pipeline._chunk_ctx = ctx
+    monkeypatch.setattr(pipeline, "_encode_prompt", lambda *_: torch.zeros(1, 1, 1))
+    monkeypatch.setattr(pipeline, "_sink_forward", lambda latent, *_, **__: torch.zeros_like(latent))
+    page = torch.zeros(3, 1, 1)
+
+    def capture(owner, _latent, *, pp, kv):
+        assert (owner, pp, kv) == ("session", None, state)
+        kv.store_external_sink(owner, 0, page, page)
+        if fail_at == "capture":
+            raise RuntimeError("injected sink capture failure")
+
+    def create_adapter(*args, **kwargs):
+        raise RuntimeError("injected sink adapter failure")
+
+    monkeypatch.setattr(pipeline, "_prepare_clean_sink", capture)
+    monkeypatch.setattr(wan, "PhysisWanCell", create_adapter)
+    request = OmniDiffusionRequest(
+        prompt="x",
+        request_id="request",
+        sampling_params=OmniDiffusionSamplingParams(num_frames=13, seed=0, extra_args={"session_id": "session"}),
+    )
+    with pytest.raises(RuntimeError, match=f"injected sink {fail_at} failure"):
+        pipeline.forward(request)
+
+    assert not ctx.pending
+    state.store_external_sink("next", 0, page, page)
