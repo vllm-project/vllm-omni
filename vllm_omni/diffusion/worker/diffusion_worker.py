@@ -893,6 +893,10 @@ class DiffusionWorker:
             "MixFusion capability discovery", lambda: inspect_mixfusion_capability(pipeline)
         )
 
+    def empty_cache(self) -> None:
+        """Return cached allocator blocks to the device."""
+        current_omni_platform.empty_cache()
+
     def run_helios_vae_warmup(self) -> None:
         """Run the optional, model-owned warmup once startup dummy work completes."""
         if self.model_runner is None:

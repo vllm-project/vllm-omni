@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
 
 from vllm_omni.diffusion import io_support
 from vllm_omni.diffusion.data import OmniDiffusionConfig
@@ -14,6 +15,7 @@ from vllm_omni.diffusion.diffusion_kv.request import DiffusionKVRequest
 from vllm_omni.diffusion.models.helios.pipeline_helios import HeliosPipeline
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
+from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
@@ -66,11 +68,25 @@ def test_dummy_run_uses_enough_steps_for_execution_mode(
         return type("Output", (), {"error": None})()
 
     engine.add_req_and_wait_for_response = run_request
+    engine.executor = Mock()
 
     engine._dummy_run()
 
     assert len(captured_requests) == 1
     assert captured_requests[0].sampling_params.num_inference_steps == 2
+    engine.executor.collective_rpc.assert_called_once_with("empty_cache")
+
+
+def test_worker_empty_cache_reaches_the_cuda_allocator(mocker) -> None:
+    """CudaOmniPlatform defines no empty_cache; vLLM's Platform.__getattr__ resolves it to torch.cuda."""
+    # vllm.platforms.cuda imports a CUDA-only extension, which non-CUDA vLLM builds lack.
+    cuda_platform = pytest.importorskip("vllm_omni.platforms.cuda.platform", exc_type=ImportError)
+    empty_cache = mocker.patch.object(torch.cuda, "empty_cache")
+    mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform", cuda_platform.CudaOmniPlatform())
+
+    object.__new__(DiffusionWorker).empty_cache()
+
+    empty_cache.assert_called_once_with()
 
 
 def test_startup_runs_vae_warmup_after_generic_dummy():
