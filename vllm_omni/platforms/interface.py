@@ -247,6 +247,16 @@ class OmniPlatform(Platform):
         raise NotImplementedError
 
     @classmethod
+    def get_diffusion_fused_ops(cls) -> dict:
+        """Fused ops the diffusion fusion passes may use on this platform.
+
+        Returns ``{FusionKey: FusedOpSpec}`` (see
+        ``vllm_omni.diffusion.compilation.fusion_registry``); empty disables
+        the fusions on this platform.
+        """
+        return {}
+
+    @classmethod
     def supports_talker_mtp_graph_capture(cls) -> bool:
         """Whether a model may capture its dedicated talker MTP graph."""
         return True

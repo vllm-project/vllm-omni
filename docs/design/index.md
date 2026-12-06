@@ -84,6 +84,7 @@ The design contracts separate selection mechanics from backend algorithms:
 - [Layerwise Offload](feature/offloader/layerwise_offload.md)
 - [Distributed Layerwise Offload](feature/offloader/distributed_layerwise_offload.md)
 
+- [Diffusion Graph Fusion Passes](feature/diffusion_fusion_passes.md)
 - [Cache-DiT](feature/cache_dit.md)
 - [TeaCache](feature/teacache.md)
 - [Diffusion Continuous Batching](feature/diffusion_continuous_batching.md)
