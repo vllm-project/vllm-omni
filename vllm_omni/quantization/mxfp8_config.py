@@ -441,8 +441,18 @@ class NPUMxfp8LinearMethod(MXFPLinearMethodBase):
             K_groups += 1
         s = s.reshape(N, K_groups // 2, 2).transpose(0, 1).contiguous()
 
-        replace_parameter(layer, "weight", w)
-        replace_parameter(layer, "weight_scale", s)
+        self._set_processed_weights(layer, w, s)
+
+    def _set_processed_weights(self, layer: Module, weight: torch.Tensor, scale: torch.Tensor) -> None:
+        replace_parameter(layer, "weight", weight)
+        if getattr(layer, "_prepare_nz_for_quantmm_swiglu", False):
+            from vllm_omni.diffusion.layers.npu_quantmm_swiglu import prepare_quantmm_swiglu_nz
+
+            nz_weight = prepare_quantmm_swiglu_nz(layer.weight.data)
+            if nz_weight is not None:
+                layer.weight.data = nz_weight
+                layer._quantmm_swiglu_nz_ready = True
+        replace_parameter(layer, "weight_scale", scale)
         layer._already_called_process_weights_after_loading = True
 
     # --- NPU MXFP8 ops — shared with online path via inheritance ---
@@ -519,9 +529,7 @@ class NPUMxfp8OnlineLinearMethod(_LazyWeightMixin, NPUMxfp8LinearMethod):
         weight_scale = weight_scale_raw.reshape(weight_scale_raw.shape[0], -1, 2).transpose(0, 1).contiguous()
         weight_fp8 = weight_fp8.transpose(0, 1).contiguous()
 
-        replace_parameter(layer, "weight", weight_fp8)
-        replace_parameter(layer, "weight_scale", weight_scale)
-        layer._already_called_process_weights_after_loading = True
+        self._set_processed_weights(layer, weight_fp8, weight_scale)
 
 
 # ---------------------------------------------------------------------------
