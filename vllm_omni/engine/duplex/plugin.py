@@ -681,9 +681,9 @@ class DuplexModelPlugin(ABC):
         While it holds, the session appends the model's own silence frame as
         soon as each frame is handled instead of waiting for the client's next
         unit, so a model that emits several tokens per spoken frame (a tool call
-        the user never hears) is not paced by the client's 80 ms clock. The
-        plugin owns the step budget; the runner does not count these appends
-        against the response continuation limit. Default is off.
+        or tool result the user never hears) is not paced by the client's 80 ms
+        clock. The plugin owns the step budget; the runner does not count these
+        appends against the response continuation limit. Default is off.
         """
         del request_id, output_metadata
         return False

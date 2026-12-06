@@ -378,15 +378,18 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         )
 
     def fast_path_active(self, request_id: str, output_metadata: Mapping[str, object]) -> bool:
-        """Decode back to back on silence frames while the function head is inside a tool call.
+        """Decode back to back on silence frames during a tool call or a tool-result injection.
 
-        The thinker publishes ``nvc_function_fast_path`` as the call state the
-        frame was decoded in, so the first frame inside the call opens the
-        stretch and the frame that decodes ``EOTC`` closes it. One call may
-        issue at most ``_FAST_PATH_MAX_STEPS`` such frames: a model that never
-        leaves the call degrades to one token per client frame again instead of
-        spinning unbounded. The count is per request and resets when the flag
-        drops, which is also the frame that ends the stretch.
+        The thinker publishes ``nvc_function_fast_path`` when the next frame
+        may follow at once: the first frame inside the call opens the stretch
+        and the frame that decodes ``EOTC`` closes it; a frame that consumes a
+        forced tool-result token keeps it open while more result tokens are
+        queued, so the frame that consumes the last one closes it. One stretch
+        may issue at most ``_FAST_PATH_MAX_STEPS`` such frames: a model that
+        never leaves the call, or a result longer than the cap, degrades to one
+        token per client frame again instead of spinning unbounded. The count
+        is per request and resets when the flag drops, which is also the frame
+        that ends the stretch.
         """
         flag = output_metadata.get("nvc_function_fast_path")
         if isinstance(flag, list | tuple):
@@ -523,7 +526,7 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         *,
         history_len: int | None = None,
     ) -> dict[str, object]:
-        """Queue a client tool result for frame-locked function-channel injection."""
+        """Queue a client tool result for function-channel injection, one forced token per frame."""
         del config, history_len
         call_id = item.get("call_id")
         output = item.get("output")

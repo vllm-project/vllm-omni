@@ -33,9 +33,10 @@ Timeline contract (verified against NeMo ``_init_inference``/``_step_zero``/
 * The function channel is load-bearing for numerical correctness (fusion
   weight 2.0), emits tool calls, and accepts client tool results while keeping
   the text channel padded during forced response injection.
-* Inside a tool call the thinker can be driven back to back: a fast-path append
-  carries a silence frame where client audio would go, and one token per append
-  still holds, so the call completes without waiting on the 80 ms client frame.
+* Inside a tool call, and while a tool result is being injected, the thinker
+  can be driven back to back: a fast-path append carries a silence frame where
+  client audio would go, and one token per append still holds, so the call and
+  the result complete without waiting on the 80 ms client frame.
 """
 
 from __future__ import annotations
@@ -557,6 +558,9 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                         active = True
                     elif decision == session.get("nvc_function_eotc_id"):
                         active = False
+                else:
+                    queue = session.get("forced_function_tokens")
+                    active = active or (isinstance(queue, list) and len(queue) > 1)
                 fast_path.append(torch.tensor([int(active)], dtype=torch.int64))
             if any(bool(flag.item()) for flag in fast_path):
                 multimodal_outputs["nvc_function_fast_path"] = fast_path

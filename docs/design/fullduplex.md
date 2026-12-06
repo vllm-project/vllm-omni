@@ -1858,6 +1858,20 @@ decodes `EOTC` clears the flag, after which client-paced continuation resumes.
 A finished or failed call request ends the fast path even when its last frame
 still carried the flag, so the session returns to appending client frames.
 
+Tool results use the same fast path. The first forced result token rides the
+frame that result admission continues with. The thinker then publishes
+`nvc_function_fast_path` on each frame that consumes a forced token while more
+remain queued after it, so the rest of the result is injected back to back.
+The frame that consumes the last queued token publishes no flag and returns the
+session to client pacing; a one-token result is injected at client pacing.
+Admitting another result mid-injection replaces the runtime config, which
+invalidates the stretch like a session update: the next client frame is
+appended, and the next flagged frame resumes the fast path with the second
+result already queued. The text channel stays padded throughout, as for any
+forced injection, and Stage-2 audio of every flagged injection frame is
+suppressed like call audio. The same `_FAST_PATH_MAX_STEPS` cap bounds one
+injection stretch, so a longer result finishes at the client frame rate.
+
 Turn plugins may bind their stage identities in `configure_pipeline` and select
 an append's entry with `input_stage_id(payload)` (default 0). The request context
 and orchestrator retain that entry stage. Session prompt preparation receives
