@@ -134,8 +134,14 @@ class ExactProjectionCache:
 
         world_size = get_tensor_model_parallel_world_size()
         if world_size > 1:
-            vote = torch.tensor([int(hit)], device=embedding.device, dtype=torch.int32)
-            hit = int(get_tp_group().all_reduce(vote).item()) == world_size
+            group = get_tp_group()
+            if embedding.device.type == "npu":
+                vote = torch.tensor([int(hit)], device="cpu", dtype=torch.int32)
+                torch.distributed.all_reduce(vote, group=group.cpu_group)
+            else:
+                vote = torch.tensor([int(hit)], device=embedding.device, dtype=torch.int32)
+                vote = group.all_reduce(vote)
+            hit = int(vote.item()) == world_size
         if hit:
             assert cached is not None
             self.hits += 1
