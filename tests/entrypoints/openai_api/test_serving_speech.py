@@ -1168,10 +1168,10 @@ class TestSpeechAPI:
         """A name colliding with a built-in or precomputed voice is rejected."""
         handler = client.app.state.openai_serving_speech
         handler._adapter.capabilities.supported_speakers = {"vivian"}
-        handler._adapter.capabilities.precomputed_speakers = {"ono_anna": {}}
+        handler._adapter.capabilities.precomputed_speakers = {"one_anna": {}}
 
         files = {"audio_sample": ("test.wav", b"fake audio content" * 1000, "audio/wav")}
-        for reserved in ("Vivian", "ono_anna"):
+        for reserved in ("Vivian", "one_anna"):
             response = client.post("/v1/audio/voices", files=files, data={"consent": "c1", "name": reserved})
             assert response.status_code == 400
             assert "reserved" in response.json()["detail"]
@@ -7060,7 +7060,7 @@ class TestTTSAsyncOffloading:
                 "additional_information": {"voice": ["test"]},
             }
         )
-        request = OpenAICreateSpeechRequest(input="hello", voice="test", seed=42)
+        request = OpenAICreateSpeechRequest(input="hello", voice="test", seed=42, seeded_isolation=True)
 
         asyncio.run(voxtral_server._prepare_speech_generation(request))
 
@@ -7068,6 +7068,39 @@ class TestTTSAsyncOffloading:
         assert stage0_params.seed == 42
         assert stage0_params.extra_args["tts_local_seed"] == 42
         assert stage0_params.extra_args["omni_user_seed"] is True
+        assert voxtral_server.engine_client.default_sampling_params_list[0].extra_args is None
+
+    def test_seeded_isolation_without_seed_is_rejected(self):
+        """The isolation flag without a seed is a 400, not a silent no-op (#11246)."""
+        from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
+
+        with pytest.raises(ValueError, match="seeded_isolation requires a seed"):
+            OpenAICreateSpeechRequest(input="hello", voice="test", seeded_isolation=True)
+        # The valid combinations still construct.
+        OpenAICreateSpeechRequest(input="hello", voice="test", seed=42, seeded_isolation=True)
+        OpenAICreateSpeechRequest(input="hello", voice="test", seed=42)
+        OpenAICreateSpeechRequest(input="hello", voice="test")
+
+    def test_prepare_speech_generation_seed_alone_keeps_normal_batching(self, voxtral_server, mocker: MockerFixture):
+        """#11226: a client seed controls randomness only - no isolation marker."""
+        default_params = voxtral_server.engine_client.default_sampling_params_list[0]
+        default_params.seed = None
+        default_params.extra_args = None
+        voxtral_server.engine_client.collective_rpc = mocker.AsyncMock(return_value=[False])
+        voxtral_server._adapter._build_prompt_async = mocker.AsyncMock(
+            return_value={
+                "prompt_token_ids": [1, 2, 3],
+                "additional_information": {"voice": ["test"]},
+            }
+        )
+        request = OpenAICreateSpeechRequest(input="hello", voice="test", seed=42)
+
+        asyncio.run(voxtral_server._prepare_speech_generation(request))
+
+        stage0_params = voxtral_server.engine_client.generate.call_args.kwargs["sampling_params_list"][0]
+        assert stage0_params.seed == 42
+        assert stage0_params.extra_args["tts_local_seed"] == 42
+        assert "omni_user_seed" not in stage0_params.extra_args
         assert voxtral_server.engine_client.default_sampling_params_list[0].extra_args is None
 
     def test_prepare_speech_generation_awaits_qwen3_tts_async(self, qwen3_tts_server, mocker: MockerFixture):
