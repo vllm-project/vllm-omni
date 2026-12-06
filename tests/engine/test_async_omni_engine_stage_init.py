@@ -20,7 +20,7 @@ from vllm.v1.engine.utils import EngineZmqAddresses
 from tests.helpers.mock import patch_hf_snapshot_download
 from tests.helpers.stage_metadata import make_stage_metadata
 from vllm_omni.config.omni_config import OmniStageRuntimeConfig, VllmOmniARStageConfig
-from vllm_omni.config.stage_config import StagePipelineConfig
+from vllm_omni.config.stage_config import StageConfig, StagePipelineConfig, StageType
 from vllm_omni.config.watermarking import WatermarkConfig
 from vllm_omni.diffusion.data import AttentionConfig
 from vllm_omni.engine import omni_engine_base as async_omni_engine_module
@@ -38,6 +38,7 @@ from vllm_omni.engine.stage_init_utils import (
 )
 from vllm_omni.engine.stage_pool import StagePool
 from vllm_omni.engine.stage_runtime import StageRuntime
+from vllm_omni.request_capabilities import ImageGeometry, RuntimeServingMetadata
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -486,7 +487,9 @@ def test_async_omni_engine_initialize_stages_passes_log_stats_and_client_config_
     engine._parallel_stage_init = False
 
     captured: dict[str, object] = {}
-    runtime = types.SimpleNamespace(stage_pools=[], stage_metadata=[make_stage_metadata()], initialize=lambda: None)
+    runtime = types.SimpleNamespace(
+        stage_pools=[StagePool(0, [])], stage_metadata=[make_stage_metadata()], initialize=lambda: None
+    )
 
     def _capture_create_stage_runtime(**kwargs):
         captured.update(kwargs)
@@ -552,6 +555,44 @@ def test_async_omni_engine_initialize_stages_retains_stage0_prompt_transform(mon
     engine._initialize_stages(stage_init_timeout=7)
 
     assert engine.prompt_transform_func is prompt_transform
+
+
+@pytest.mark.parametrize("active_stages", [(0, 1, 2), (1,), ()])
+def test_stage_serving_metadata_keeps_original_stage_positions(active_stages):
+    engine = object.__new__(AsyncOmniEngine)
+    engine.stage_configs = [
+        StageConfig(i, "diffusion", stage_type=StageType.DIFFUSION, final_output=True, final_output_type="image")
+        for i in range(3)
+    ]
+    metadata = [
+        make_stage_metadata(
+            stage_id=i,
+            stage_type="diffusion",
+            model_stage="diffusion",
+            final_output=True,
+            final_output_type="image",
+            mrv2_unsupported_sampling_params=(f"stage_{i}",),
+        )
+        for i in range(3)
+    ]
+    snapshots = [
+        RuntimeServingMetadata(image_geometry=ImageGeometry(state="known", multiple_of=8 * (i + 1))) for i in range(3)
+    ]
+    pools = [
+        StagePool(i, [types.SimpleNamespace(serving_metadata=snapshots[i])] if i in active_stages else [])
+        for i in range(3)
+    ]
+    engine._runtime = types.SimpleNamespace(stage_pools=pools, stage_metadata=metadata)
+
+    engine._assign_stage_runtime_fields()
+
+    assert len(engine.stage_metadata) == 3
+    assert len(engine.stage_clients) == len(active_stages)
+    for i, info in enumerate(engine.stage_metadata):
+        assert info.serving_metadata is (snapshots[i] if i in active_stages else None)
+        assert info.final_output_type == "image"
+        assert info.model_stage == "diffusion"
+        assert info.mrv2_unsupported_sampling_params == (f"stage_{i}",)
 
 
 def test_compute_replica_layout_splits_diffusion_devices_by_world_size():
