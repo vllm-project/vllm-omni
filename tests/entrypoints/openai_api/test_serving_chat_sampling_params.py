@@ -637,6 +637,28 @@ def test_request_sampling_overrides_preserve_deploy_defaults(mock_engine_client,
     assert defaults["stop_token_ids"] == original.stop_token_ids == [2, 32000]
 
 
+def test_request_sampling_overrides_preserves_parser_skip_special_tokens_false(mock_engine_client):
+    """Parser adjust_request() sets skip_special_tokens=False and must propagate to overrides."""
+    serving_chat = build_serving_chat(engine_client=mock_engine_client)
+    request = ChatCompletionRequest(model="test", messages=[])
+    assert "skip_special_tokens" not in request.model_fields_set
+    # Default True must not clobber deploy YAML defaults.
+    assert "skip_special_tokens" not in serving_chat._request_sampling_overrides(request)
+
+    # Parser-injected False must be preserved in overrides without mutating _OPENAI_SAMPLING_FIELDS.
+    request.skip_special_tokens = False
+    assert serving_chat._request_sampling_overrides(request)["skip_special_tokens"] is False
+    # Also verify when skip_special_tokens=False is set on a request whose model_fields_set lacks it.
+    request2 = ChatCompletionRequest.model_construct(
+        _fields_set={"model", "messages"},
+        model="test",
+        messages=[],
+        skip_special_tokens=False,
+    )
+    assert "skip_special_tokens" not in request2.model_fields_set
+    assert serving_chat._request_sampling_overrides(request2)["skip_special_tokens"] is False
+
+
 def test_build_sampling_params_list_empty_stop_preserves_yaml(mock_engine_client, mock_request):
     """Test that empty stop list in request preserves YAML defaults via
     _build_sampling_params_list_from_request."""

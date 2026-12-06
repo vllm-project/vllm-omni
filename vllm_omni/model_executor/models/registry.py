@@ -575,6 +575,12 @@ _OMNI_MODELS = {
         "acoustic",
         "MiniMaxMusic3AcousticForConditionalGeneration",
     ),
+    ## SOV-Omni-1-Mini (Whisper large-v3-turbo + SwiGLU projector + Gemma 4 31B)
+    "SovOmniForConditionalGeneration": (
+        "sov_omni",
+        "modeling_sov_omni",
+        "SovOmniForConditionalGeneration",
+    ),
     ## YuE2-3B (text-to-music; single-stage native-AR with terminal NAR/VAE)
     "Yue2ForCausalLM": (
         "yue2",
