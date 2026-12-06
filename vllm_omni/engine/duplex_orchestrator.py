@@ -314,6 +314,9 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         item_id = info.get("realtime_item_id") if isinstance(info, dict) else None
         duplex_bridge = req_state.streaming.bridge_states.get("duplex", {})
         model_turn_id = duplex_bridge.get("model_turn_id") if isinstance(duplex_bridge, dict) else None
+        segment_metadata = segment.output_metadata
+        if stage_id == 0 and finished and segment.output_token_count:
+            segment_metadata = {**segment_metadata, "segment_output_token_count": segment.output_token_count}
         context = DuplexOutputContext(
             identity=DuplexRequestIdentity(
                 session_id=req_state.session_id,
@@ -322,7 +325,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             final_stage_id=req_state.final_stage_id,
             segment_finished=finished,
             segment_token_ids=tuple(segment.token_ids),
-            segment_output_metadata=segment.output_metadata,
+            segment_output_metadata=segment_metadata,
             perf_chunks=self._take_perf_chunks(req_state, stage_id),
             model_turn_id=model_turn_id if stage_id == 0 and isinstance(model_turn_id, int) else None,
         )

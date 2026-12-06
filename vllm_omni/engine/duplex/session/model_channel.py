@@ -283,6 +283,8 @@ class ModelChannel:
             "epoch": epoch,
             "modalities": list(response_config.resolved_modalities),
         }
+        if session.capabilities.supports_input_processing_ack and session.active_response_turn_id is not None:
+            payload["model_turn_id"] = session.active_response_turn_id
         if request_id is not None:
             payload["request_id"] = request_id
         metadata = response_config.extra_body.get("realtime_response_metadata")

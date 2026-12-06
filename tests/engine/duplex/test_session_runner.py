@@ -3260,20 +3260,34 @@ async def test_silent_capped_three_stage_reply_rejects_late_playback_ack(ending:
 async def test_short_three_stage_unit_before_first_audio(reference_audio_uri: str, cancel_before_audio: bool) -> None:
     h = await open_harness(stage_count=3, modalities=("text", "audio"), extra_body={"ref_audio": reference_audio_uri})
     try:
-        await h.run(append_audio())
+        await h.run(append_audio(samples=16001))
+        committed = find(await h.run(commands.Commit()), "input_audio_buffer.committed")
         session = h.session
         request_id, turn_id, epoch = h.stage0_request_id(), session.turn_id, session.epoch
         output = listen_output(request_id)
         output.finished = False
         output.outputs[0].text = "hello"
-        output.outputs[0].token_ids = [8, 100, 9, LISTEN_TOKEN_ID]
+        output.outputs[0].token_ids = [LISTEN_TOKEN_ID]
+        output.outputs[0].cumulative_token_ids = [LISTEN_TOKEN_ID, 8, 100, 9, LISTEN_TOKEN_ID]
         output.multimodal_output["special_token_ids"] = {
             "speak_token_id": 8,
             "turn_eos_token_id": 9,
             "listen_token_id": LISTEN_TOKEN_ID,
         }
-        assert not h.deliver(output, stage_id=0, segment_finished=True)
-        await h.settle()
+        assert not h.deliver(
+            output,
+            stage_id=0,
+            model_turn_id=turn_id,
+            segment_finished=True,
+            segment_token_ids=[LISTEN_TOKEN_ID],
+            segment_output_metadata={
+                "segment_output_token_count": 4,
+                "meta.duplex_input_item_id_utf8": torch.tensor(list(committed.item_id.encode()), dtype=torch.uint8),
+            },
+        )
+        processed = find(await h.settle(), "duplex.input.processed").to_realtime()["event"]
+        assert processed["item_id"] == committed.item_id
+        assert processed["model_listen"] is False
         assert session.active_response_id is None
         assert not session._playback.by_response
 
@@ -3287,6 +3301,8 @@ async def test_short_three_stage_unit_before_first_audio(reference_audio_uri: st
             stage_id=2,
             epoch=epoch,
         )
+        created = find(events, "response.created").to_realtime()["response"]["metadata"]["duplex_event"]
+        assert created["model_turn_id"] == processed["model_turn_id"] == turn_id
         response_id = find(events, "response.output_audio.delta").response_id
         assert response_id is not None
         assert find(events, "response.done").response_id == response_id

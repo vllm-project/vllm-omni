@@ -76,3 +76,62 @@ def test_legacy_server_without_processing_contract_keeps_existing_behavior():
 def test_failed_response_is_terminal_even_without_processing_ack():
     events = [commit(), {"type": "response.done", "response": {"id": "failed", "status": "failed"}}]
     assert _residual_unit_decided(events, 0)
+
+
+@pytest.mark.parametrize("timeout_fallback", [False, True])
+@pytest.mark.parametrize("already_open", [False, True])
+def test_speaking_unit_waits_for_its_turn_despite_padding(timeout_fallback, already_open):
+    def created(response_id, turn):
+        return {
+            "type": "response.created",
+            "response": {"id": response_id, "metadata": {"duplex_event": {"epoch": 0, "model_turn_id": turn}}},
+        }
+
+    def done(response_id):
+        return {"type": "response.done", "response": {"id": response_id, "status": "completed"}}
+
+    ack = processed(model_listen=False)
+    ack["event"]["model_turn_id"] = 7
+    reply = created("clip", 7)
+    events = [reply] if already_open else []
+    start = len(events)
+    events.extend([commit(), ack, listen(), created("other", 6), done("other")])
+    assert not _residual_unit_decided(events, start, settled_silence_is_terminal=timeout_fallback)
+    if not already_open:
+        events.append(reply)
+    events.append(done("clip"))
+    assert _residual_unit_decided(events, start, settled_silence_is_terminal=timeout_fallback)
+
+
+def test_speaking_ack_without_turn_id_ignores_padding_and_timeout_fallback():
+    events = [
+        {"type": "response.created", "response_id": "old"},
+        commit(),
+        processed(model_listen=False),
+        {"type": "response.done", "response": {"id": "old", "status": "completed"}},
+        listen(),
+    ]
+    assert not _residual_unit_decided(events, 1, settled_silence_is_terminal=True)
+
+
+def test_malformed_processing_promise_reports_missing_item():
+    event = commit()
+    del event["item_id"]
+    with pytest.raises(ValueError, match="missing its item_id"):
+        _residual_unit_decided([event], 0)
+
+
+@pytest.mark.parametrize(
+    ("reason", "turn", "epoch"),
+    [
+        ("model_listen", 7, 0),
+        ("model_turn_completed_without_output", 6, 0),
+        ("model_turn_completed_without_output", 7, 1),
+    ],
+)
+def test_other_terminal_listen_cannot_close_speaking_turn(reason, turn, epoch):
+    ack = processed(model_listen=False)
+    ack["event"]["model_turn_id"] = 7
+    event = listen()
+    event["response"]["metadata"].update(reason=reason, epoch=epoch, vllm_omni={"model_turn_id": turn})
+    assert not _residual_unit_decided([commit(), ack, event], 0, settled_silence_is_terminal=True)
