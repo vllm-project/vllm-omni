@@ -514,12 +514,6 @@ def _duplex_info(request_id, *, epoch, turn_id, condition_seq, text, **meta):
 
 
 def test_model_binding_fuses_native_duplex_rows_with_step_metadata():
-    """Native duplex decode rows take the fused K-step and still report their duplex fence.
-
-    The fused commit returns one output per step, so the per-request duplex
-    metadata the eager frame loop reports (and merge_frame_outputs keeps from
-    the last frame) has to come from the commit itself.
-    """
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
         MiniCPMO45OmniTTSForConditionalGeneration,
     )
@@ -550,12 +544,6 @@ def test_model_binding_fuses_native_duplex_rows_with_step_metadata():
 
 
 def test_model_binding_rebinds_a_new_duplex_condition_for_the_same_request():
-    """A duplex request moves to its next condition between fused steps.
-
-    The condition setup installs a fresh state dict under the same request id;
-    the bank rebinds it from the host state (step 0, not finished, confirmed
-    codec history) and the next commit reports the new condition sequence.
-    """
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
         MiniCPMO45OmniTTSForConditionalGeneration,
     )
@@ -592,11 +580,6 @@ def test_model_binding_rebinds_a_new_duplex_condition_for_the_same_request():
 
 
 def test_model_binding_starts_a_later_duplex_turn_with_an_empty_penalty_window():
-    """A later duplex turn's first fused step sees none of the previous turn's codes.
-
-    The confirmed ledger keeps the previous turn's frames; the bank reads only
-    the frames after the turn start, like the frame loop's cleared window.
-    """
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
         MiniCPMO45OmniTTSForConditionalGeneration,
     )
@@ -641,13 +624,6 @@ def test_fused_ledger_trim_keeps_the_current_turn_window():
 
 
 def test_fused_duplex_steps_keep_every_frame_a_prompt_recompute_reads():
-    """Fused steps confirm a whole duplex chunk; the next condition's recompute reads all of it.
-
-    The sampling window is 16 frames, but streaming prompt recompute rebuilds
-    the prompt from every frame confirmed since the current prompt (25 on a
-    normal chunk), so the fused host bookkeeping must not trim the confirmed
-    history to the window.
-    """
     from torch import nn
 
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
@@ -706,7 +682,6 @@ def test_model_binding_turn_mode_commit_carries_no_duplex_metadata():
 
 
 def test_model_binding_keeps_duplex_turn_end_drain_on_the_frame_loop():
-    """A duplex turn-end condition drains with per-frame host checks, so it stays eager."""
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
         MiniCPMO45OmniTTSForConditionalGeneration,
     )
