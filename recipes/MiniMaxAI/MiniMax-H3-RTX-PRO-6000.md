@@ -1,5 +1,7 @@
 # MiniMax-H3 on RTX PRO 6000 Blackwell GPUs
 
+[Model guide](MiniMax-H3.md) · [Deployment choices](MiniMax-H3.md#choose-a-deployment) · [HTTP API](MiniMax-H3.md#http-api-examples)
+
 This recipe runs MiniMax-H3 in BF16 on 96 GiB RTX PRO 6000 Blackwell GPUs.
 The additional HBM over the RTX PRO 5000 profile removes the four-GPU
 minimum: two GPUs are enough to keep the model resident with TP2. Four and
@@ -8,6 +10,7 @@ CPU offload and distributed layerwise offload are not required in any of
 these configurations.
 
 Validated on:
+
 - Host: YLX Y762
 - GPUs: 8 × RTX PRO 6000 Blackwell (96 GiB)
 - Device order: default (`CUDA_VISIBLE_DEVICES` not set)
@@ -281,7 +284,7 @@ Peak memory falls by 11.05 GiB from two to four GPUs and by a further
 because all three configurations shard the DiT with TP2 and hold identical
 weights per GPU. Fitting the first two points gives:
 
-```
+```text
 peak HBM per GPU ≈ 55.4 GiB + 22.1 GiB / ulysses_degree
 ```
 

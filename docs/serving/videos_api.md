@@ -157,6 +157,13 @@ and content endpoints return 404. A record may remain visible between its
 `expires_at` timestamp and the next sweep. If file deletion fails, its metadata
 is retained and deletion is retried on a later sweep.
 
+`X-Inference-Time-S` measures server elapsed time around generation and result
+preparation. It excludes client upload and response download; measure client
+end-to-end latency separately. `X-Stage-Durations` contains the reported
+model-stage timings, which need not sum to the server elapsed time.
+`X-Peak-Memory-MB` carries the pipeline-reported memory metric; its sampling
+and rank coverage depend on the pipeline and must be stated with benchmark results.
+
 ## Examples
 
 ### Image-to-Video
