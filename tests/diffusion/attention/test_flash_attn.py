@@ -19,7 +19,7 @@ import pytest
 import torch
 
 from tests.helpers.mark import hardware_test
-from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, QueryRange
+from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, PackedPaddingMetadata, QueryRange
 from vllm_omni.diffusion.attention.backends.flash_attn import FA4SparseAdapter, FlashAttentionImpl
 from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
 from vllm_omni.diffusion.attention.backends.utils import fa  # noqa: E402
@@ -986,6 +986,158 @@ def test_packed_varlen_metadata_bypasses_mask_unpadding(monkeypatch):
     assert calls[0][0] == torch.Size([8, 2, 4])
     assert calls[0][3]["cu_seqlens_q"] is cu_seqlens
     assert calls[0][3]["max_seqlen_q"] == 6
+
+
+def _packed_padding_metadata(
+    real: int,
+    total: int,
+    device: torch.device,
+    *,
+    with_padding: bool,
+    kv_real: int | None = None,
+    kv_total: int | None = None,
+) -> AttentionMetadata:
+    kv_real = real if kv_real is None else kv_real
+    kv_total = total if kv_total is None else kv_total
+    cu_seqlens = torch.tensor([0, real, total], dtype=torch.int32, device=device)
+    kv_cu_seqlens = torch.tensor([0, kv_real, kv_total], dtype=torch.int32, device=device)
+    return AttentionMetadata(
+        attn_mask=torch.tensor([[True] * real + [False] * (total - real)], device=device),
+        packed_padding=(
+            PackedPaddingMetadata(
+                q_length=real,
+                kv_length=kv_real,
+                cu_seqlens_q=cu_seqlens[:2],
+                cu_seqlens_k=kv_cu_seqlens[:2],
+            )
+            if with_padding
+            else None
+        ),
+        extra={
+            "cu_seqlens_q": cu_seqlens,
+            "cu_seqlens_k": kv_cu_seqlens,
+            "max_seqlen_q": real,
+            "max_seqlen_k": kv_real,
+        },
+    )
+
+
+@pytest.mark.cpu
+def test_packed_padding_runs_all_queries_as_one_segment(monkeypatch):
+    calls = []
+
+    def fake_varlen_func(q, k, v, **kwargs):
+        calls.append(kwargs)
+        return q
+
+    monkeypatch.setattr(fa, "HAS_FLASH_ATTN", True)
+    monkeypatch.setattr(fa, "flash_attn_varlen_func", fake_varlen_func)
+
+    impl = FlashAttentionImpl(num_heads=2, head_size=4, softmax_scale=0.5, causal=False)
+    query = torch.randn(1, 8, 2, 4)
+    metadata = _packed_padding_metadata(6, 8, query.device, with_padding=True)
+
+    impl.forward_cuda(query, query, query, metadata)
+
+    assert len(calls) == 1
+    assert calls[0]["cu_seqlens_q"].tolist() == [0, 8]
+    assert calls[0]["cu_seqlens_q"].is_contiguous()
+    assert calls[0]["cu_seqlens_k"] is metadata.packed_padding.cu_seqlens_k
+    assert calls[0]["max_seqlen_q"] == 8
+    assert calls[0]["max_seqlen_k"] == 6
+
+
+@pytest.mark.cpu
+def test_packed_padding_without_padding_segment_keeps_query_segment(monkeypatch):
+    calls = []
+
+    def fake_varlen_func(q, k, v, **kwargs):
+        calls.append(kwargs)
+        return q
+
+    monkeypatch.setattr(fa, "HAS_FLASH_ATTN", True)
+    monkeypatch.setattr(fa, "flash_attn_varlen_func", fake_varlen_func)
+
+    impl = FlashAttentionImpl(num_heads=2, head_size=4, softmax_scale=0.5, causal=False)
+    query = torch.randn(1, 8, 2, 4)
+    cu_seqlens = torch.tensor([0, 8], dtype=torch.int32)
+    metadata = AttentionMetadata(
+        packed_padding=PackedPaddingMetadata(q_length=8, kv_length=8, cu_seqlens_q=cu_seqlens, cu_seqlens_k=cu_seqlens),
+        extra={"cu_seqlens_q": cu_seqlens, "cu_seqlens_k": cu_seqlens, "max_seqlen_q": 8, "max_seqlen_k": 8},
+    )
+
+    impl.forward_cuda(query, query, query, metadata)
+
+    assert len(calls) == 1
+    assert calls[0]["cu_seqlens_q"] is cu_seqlens
+    assert calls[0]["cu_seqlens_k"] is cu_seqlens
+    assert calls[0]["max_seqlen_q"] == 8
+    assert calls[0]["max_seqlen_k"] == 8
+
+
+@pytest.mark.cpu
+def test_packed_padding_keeps_segments_for_causal_attention(monkeypatch):
+    calls = []
+
+    def fake_varlen_func(q, k, v, **kwargs):
+        calls.append(kwargs)
+        return q
+
+    monkeypatch.setattr(fa, "HAS_FLASH_ATTN", True)
+    monkeypatch.setattr(fa, "flash_attn_varlen_func", fake_varlen_func)
+
+    impl = FlashAttentionImpl(num_heads=2, head_size=4, softmax_scale=0.5, causal=True)
+    query = torch.randn(1, 8, 2, 4)
+    metadata = _packed_padding_metadata(6, 8, query.device, with_padding=True)
+
+    impl.forward_cuda(query, query, query, metadata)
+
+    assert len(calls) == 1
+    assert calls[0]["cu_seqlens_q"] is metadata.extra["cu_seqlens_q"]
+    assert calls[0]["cu_seqlens_k"] is metadata.extra["cu_seqlens_k"]
+    assert calls[0]["max_seqlen_q"] == 6
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("cuda_alike", "npu", "expected"),
+    [(True, False, True), (False, True, True), (False, False, False)],
+    ids=["cuda_or_rocm", "npu", "other"],
+)
+def test_packed_mask_free_platforms(monkeypatch, cuda_alike, npu, expected):
+    from vllm_omni.diffusion.attention.backends import flash_attn as flash_attn_backend
+    from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
+
+    platform = Mock()
+    platform.is_cuda_alike.return_value = cuda_alike
+    platform.is_npu.return_value = npu
+    monkeypatch.setattr(flash_attn_backend, "current_omni_platform", platform)
+
+    assert FlashAttentionBackend.supports_packed_mask_free() is expected
+
+
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+@pytest.mark.skipif(not current_omni_platform.is_cuda_alike() or not HAS_FLASH_ATTN, reason="FlashAttention GPU")
+@torch.inference_mode()
+@pytest.mark.parametrize(("kv_real", "kv_total"), [(1000, 1024), (1200, 1224)], ids=["self", "reference_kv"])
+def test_packed_padding_real_rows_match_two_segments(kv_real, kv_total):
+    device = torch.device(current_omni_platform.device_type)
+    torch.manual_seed(0)
+    real, total = 1000, 1024
+    query = torch.randn(1, total, 8, 128, device=device, dtype=torch.bfloat16)
+    key, value = (torch.randn(1, kv_total, 8, 128, device=device, dtype=torch.bfloat16) for _ in range(2))
+    impl = FlashAttentionImpl(num_heads=8, head_size=128, softmax_scale=128**-0.5, causal=False)
+
+    def run(with_padding: bool) -> torch.Tensor:
+        metadata = _packed_padding_metadata(
+            real, total, device, with_padding=with_padding, kv_real=kv_real, kv_total=kv_total
+        )
+        return impl.forward_cuda(query, key, value, metadata)
+
+    one_segment = run(with_padding=True)
+    two_segments = run(with_padding=False)
+
+    torch.testing.assert_close(one_segment[:, :real], two_segments[:, :real])
 
 
 @pytest.mark.cpu
