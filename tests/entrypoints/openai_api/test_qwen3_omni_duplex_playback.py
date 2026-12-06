@@ -11,12 +11,15 @@ import json
 import os
 import wave
 from contextlib import asynccontextmanager, suppress
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, NamedTuple
 
+import httpx
 import pytest
 import websockets
 import yaml
+from prometheus_client.parser import text_string_to_metric_families
 
 from tests.e2e.online_serving.helpers.minicpmo_4_5_duplex import validated_input_wav, validated_soft_interrupt_wav
 from tests.entrypoints.openai_api.helpers import (
@@ -69,7 +72,10 @@ def qwen_duplex_server(
     assert run_level in {"advanced_model", "full_model"}, "Duplex playback acceptance requires real weights"
     artifacts = tmp_path_factory.mktemp("qwen_duplex_playback")
     deploy = artifacts / "deploy.yaml"
+    base_path = get_deploy_config_path("qwen3_omni_duplex.yaml")
+    base_session = load_deploy_config(base_path).duplex_session
     duplex_options: dict[str, object] = {
+        **asdict(base_session),
         "server_vad_model_path": cached_silero_vad_artifact,
         "semantic_vad_model_path": cached_smart_turn_artifact,
     }
@@ -77,20 +83,26 @@ def qwen_duplex_server(
     deploy.write_text(
         yaml.safe_dump(
             {
-                "base_config": get_deploy_config_path("qwen3_omni_duplex.yaml"),
+                "base_config": base_path,
                 **overrides,
                 "duplex_session": {**duplex_options, **overrides.get("duplex_session", {})},
             }
         )
     )
-    assert load_deploy_config(deploy).session_mode == "duplex"
+    resolved = load_deploy_config(deploy)
+    assert resolved.session_mode == "duplex"
+    assert resolved.duplex_session.max_sessions == base_session.max_sessions
     model = get_model_prefix() + MODEL
     processor = AutoProcessor.from_pretrained(model, trust_remote_code=True)
-    with OmniServer(
-        model,
-        ["--deploy-config", str(deploy), "--init-timeout", "900", "--stage-init-timeout", "600"],
-        env_dict={"VLLM_OMNI_QWEN_VISUAL_DEBUG_DIR": str(artifacts)},
-    ) as server:
+    with (
+        (artifacts / "server.log").open("w") as log_file,
+        OmniServer(
+            model,
+            ["--deploy-config", str(deploy), "--init-timeout", "900", "--stage-init-timeout", "600", "--log-stats"],
+            env_dict={"VLLM_OMNI_QWEN_VISUAL_DEBUG_DIR": str(artifacts), "VLLM_LOGGING_LEVEL": "DEBUG"},
+            log_file=log_file,
+        ) as server,
+    ):
         yield _DuplexTestRuntime(server=server, processor=processor, artifacts=artifacts)
 
 
@@ -229,6 +241,7 @@ def _duplex_assert_prompt(
     request_count: int,
     assistant_texts: list[str] | None = None,
     full_history: bool = False,
+    turn_delta: bool = False,
 ):
     captures = []
     for path in runtime.artifacts.glob("*/input.json"):
@@ -239,7 +252,7 @@ def _duplex_assert_prompt(
     capture = max(captures, key=lambda item: item[0])[1]
     assert capture["audio_count"] == audio_count
     # Only the recent policy drops the first turn's camera with its audio.
-    image_retained = full_history or request_count <= _DUPLEX_AUDIO_HISTORY_LIMIT
+    image_retained = (full_history or request_count <= _DUPLEX_AUDIO_HISTORY_LIMIT) and not turn_delta
     assert len(capture["images"]) == int(image_retained)
     messages: list[dict[str, Any]] = [{"role": "system", "content": instructions}]
     if assistant_texts is None:
@@ -252,6 +265,8 @@ def _duplex_assert_prompt(
         parts.append({"type": "audio"})
         messages.append({"role": "user", "content": parts})
     expected = runtime.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    if turn_delta:
+        expected = "<|im_end|>\n" + expected[expected.index("<|im_start|>user\n") :]
     assert capture["prompt"] == expected
     # Use the checkpoint tokenizer too: a repr(messages) processor stub cannot
     # establish that an empty assistant survives as a real turn separator.
@@ -420,9 +435,27 @@ async def _reject_fifth_audio_and_retry(ws, events, pcm):
     return failed["id"], retry
 
 
+async def _duplex_thinker_cache_stats(runtime) -> dict[str, float]:
+    server = runtime.server
+    async with httpx.AsyncClient() as client:
+        response = await client.get(f"http://{server.host}:{server.port}/metrics", timeout=10)
+    response.raise_for_status()
+    stats: dict[str, float] = {}
+    for family in text_string_to_metric_families(response.text):
+        for sample in family.samples:
+            if sample.labels.get("stage") != "0":
+                continue
+            for key in ("queries", "hits"):
+                if sample.name == f"vllm:prefix_cache_{key}_total":
+                    stats[key] = stats.get(key, 0) + sample.value
+    assert stats.keys() == {"queries", "hits"}, "Thinker prefix-cache metrics must be enabled"
+    return stats
+
+
 async def _run_duplex_history(
-    runtime, log_path: Path, *, full_history: bool = False, explicit_cap: bool = False
-) -> None:
+    runtime, log_path: Path, *, direct_append: bool = False, full_history: bool = False, explicit_cap: bool = False
+) -> list[dict[str, float]]:
+    cache_stats = [await _duplex_thinker_cache_stats(runtime)]
     async with _duplex_recorded_session(runtime, log_path, instructions=_DUPLEX_SHORT_INSTRUCTIONS, vad=False) as (
         ws,
         events,
@@ -449,11 +482,16 @@ async def _run_duplex_history(
             _duplex_assert_prompt(
                 runtime,
                 session_id,
-                audio_count=turn + 1 if full_history else min(turn + 1, _DUPLEX_AUDIO_HISTORY_LIMIT),
+                audio_count=1
+                if direct_append and 0 < turn < _DUPLEX_AUDIO_HISTORY_LIMIT
+                else (turn + 1 if full_history else min(turn + 1, _DUPLEX_AUDIO_HISTORY_LIMIT)),
                 instructions=_DUPLEX_SHORT_INSTRUCTIONS,
                 request_count=turn + 1,
-                assistant_texts=heard_texts if full_history else heard_texts[-(_DUPLEX_AUDIO_HISTORY_LIMIT - 1) :],
+                assistant_texts=[]
+                if direct_append and 0 < turn < _DUPLEX_AUDIO_HISTORY_LIMIT
+                else (heard_texts if full_history else heard_texts[-(_DUPLEX_AUDIO_HISTORY_LIMIT - 1) :]),
                 full_history=full_history,
+                turn_delta=direct_append and 0 < turn < _DUPLEX_AUDIO_HISTORY_LIMIT,
             )
             # Complete playback so pruning is checked against real assistant
             # answers paired with retained user audio. Repeated empty assistant
@@ -485,6 +523,7 @@ async def _run_duplex_history(
             assert ack["item_id"] == f"item_{response_id}"
             assert ack["committed_ms"] == ack["playback"]["sent_ms"] == played_ms
             assert ack["history_committed"] is True
+            cache_stats.append(await _duplex_thinker_cache_stats(runtime))
         if explicit_cap:
             rejected_id, retry_id = await _reject_fifth_audio_and_retry(ws, events, pcm)
             response_ids.append(retry_id)
@@ -493,6 +532,7 @@ async def _run_duplex_history(
         assert not _duplex_response_events(events, rejected_id, "response.output_audio.delta")
     for response_id in response_ids:
         _duplex_assert_completed_audio(events, response_id)
+    return cache_stats
 
 
 TURN_TIMEOUT_S = 180.0
@@ -849,6 +889,39 @@ class TestQwen3OmniDuplexPlayback:
         indirect=True,
         ids=["recent"],
     )
+    def test_resident_thinker_history_pruning(self, qwen_duplex_server, tmp_path: Path):
+        events_path = tmp_path / "events.json"
+        asyncio.run(_run_duplex_history(qwen_duplex_server, events_path, direct_append=True))
+        events = json.loads(events_path.read_text())
+        session_id = next(event["session"]["id"] for event in events if event["type"] == "session.updated")
+        captures = [json.loads(path.read_text()) for path in qwen_duplex_server.artifacts.glob("*/input.json")]
+        requests = [
+            capture["request_id"]
+            for capture in captures
+            if duplex_resource_request_belongs_to_session(capture["request_id"], session_id)
+        ]
+        assert len(requests) == 6
+        assert len(set(requests)) == 1, "All six turns must use the same resident Thinker request"
+        assert "Resident turn delta" in (qwen_duplex_server.artifacts / "server.log").read_text(), (
+            "The multi-turn test must exercise direct append, not only full-snapshot fallback"
+        )
+
+    @pytest.mark.advanced_model
+    @pytest.mark.parametrize(
+        "qwen_duplex_server",
+        [{"duplex_session": {"context_keep_media_turns": 4, "model_custom_options": {"history_policy": "recent"}}}],
+        indirect=True,
+        ids=["snapshot"],
+    )
     def test_mixed_image_audio_history_pruning(self, qwen_duplex_server, tmp_path: Path):
-        """Explicit recent history evicts old audio and its paired image/answer."""
-        asyncio.run(_run_duplex_history(qwen_duplex_server, tmp_path / "events.json"))
+        # A history view forces full snapshots while retaining the recent
+        # policy's four audio turns. APC stays enabled for the reuse check.
+        stats = asyncio.run(_run_duplex_history(qwen_duplex_server, tmp_path / "events.json"))
+        # Six turns preserve multimodal history, then prune its oldest turn.
+        # The helper checks audio, transcript and the exact submitted history;
+        # require substantial reuse of turn one's prompt on turn two, rather
+        # than accepting hits on only a short shared system instruction.
+        first_prompt_tokens = stats[1]["queries"] - stats[0]["queries"]
+        second_turn_hits = stats[2]["hits"] - stats[1]["hits"]
+        assert first_prompt_tokens > 0
+        assert second_turn_hits > first_prompt_tokens / 2, stats

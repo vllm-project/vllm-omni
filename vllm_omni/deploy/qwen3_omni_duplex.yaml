@@ -1,10 +1,10 @@
 # Qwen3-Omni duplex deployment.
-# Qwen duplex commits each utterance as a fresh request, so Thinker, Talker,
-# and Code2Wav use the same native data plane as turn mode.
+# CUDA retains the V2 Thinker request across eligible turns. The Talker and
+# Code2Wav use fresh requests for each turn.
 # Unconfigured history_policy preserves full history. Per-request media counts
 # use vLLM defaults; configure smaller counts explicitly when needed. Context
 # capacity and Session input-admission budgets still apply.
-# Codec tuning comes from the default; the Thinker prefix cache stays off.
+# Codec tuning comes from the default; only the CUDA Thinker enables prefix caching.
 base_config: qwen3_omni_moe.yaml
 
 session_mode: duplex
@@ -12,3 +12,9 @@ session_mode: duplex
 stages:
   - stage_id: 0
     enable_prefix_caching: false
+
+platforms:
+  cuda:
+    stages:
+      - stage_id: 0
+        enable_prefix_caching: true

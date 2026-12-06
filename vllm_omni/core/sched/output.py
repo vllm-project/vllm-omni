@@ -37,6 +37,7 @@ class OmniNewRequestData(NewRequestData):
     # (RL teacher rollouts); read by the MRv2 runner's add_requests.
     return_hidden_states: bool = False
     segment_generation: int | None = None
+    resume_from_full_prompt: bool = False
 
     @classmethod
     def from_base(
@@ -54,6 +55,7 @@ class OmniNewRequestData(NewRequestData):
             resumable=bool(getattr(request, "resumable", False)),
             return_hidden_states=bool(getattr(request, "return_hidden_states", False)),
             segment_generation=getattr(request, "_omni_segment_generation", None),
+            resume_from_full_prompt=bool(getattr(request, "resume_from_full_prompt", False)),
         )
 
     @classmethod
@@ -91,6 +93,7 @@ class OmniNewRequestData(NewRequestData):
             resumable=bool(getattr(request, "resumable", False)),
             return_hidden_states=bool(getattr(request, "return_hidden_states", False)),
             segment_generation=getattr(request, "_omni_segment_generation", None),
+            resume_from_full_prompt=bool(getattr(request, "resume_from_full_prompt", False)),
         )
 
 
