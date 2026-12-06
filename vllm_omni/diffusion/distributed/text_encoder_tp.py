@@ -23,6 +23,11 @@ whole.  With ``replicate_kv=True`` an encoder whose KV heads are fewer than the
 TP size (GQA, e.g. 4 KV heads at TP8) keeps one whole KV head per rank, shared
 by the ``tp_size / num_key_value_heads`` ranks that hold its query heads.
 
+T5/UMT5 encoders reshape projections with ``self.n_heads`` instead of ``-1``
+and index a per-head ``relative_attention_bias`` embedding, so their attention
+modules are shrunk to the rank-local head count as well (see
+:func:`_shard_t5_relative_attention_bias`).
+
 Requirements for the caller:
 
 - shard before moving the encoder to the device, so the full copy never
@@ -60,9 +65,25 @@ _QWEN_DECODER_TP_PLAN = {
     "layers.*.mlp.up_proj": "colwise",
     "layers.*.mlp.down_proj": "rowwise",
 }
+# T5/UMT5 encoder blocks stack a self-attention layer and a gated FFN under
+# ``block.<i>.layer.<0|1>``; T5 and UMT5 share the projection names.
+_T5_TP_PLAN = {
+    "block.*.layer.*.SelfAttention.q": "colwise",
+    "block.*.layer.*.SelfAttention.k": "colwise",
+    "block.*.layer.*.SelfAttention.v": "colwise",
+    "block.*.layer.*.SelfAttention.o": "rowwise",
+    "block.*.layer.*.DenseReluDense.wi_0": "colwise",
+    "block.*.layer.*.DenseReluDense.wi_1": "colwise",
+    "block.*.layer.*.DenseReluDense.wo": "rowwise",
+}
 _FALLBACK_TP_PLANS: dict[str, dict[str, str]] = {
     "qwen3_vl_text": _QWEN_DECODER_TP_PLAN,
+    "t5": _T5_TP_PLAN,
+    "umt5": _T5_TP_PLAN,
 }
+# T5-family encoders keep the relative-position bias in one ``nn.Embedding``
+# that is indexed by head, so head-sharded attention needs a head-sharded bias.
+_T5_RELATIVE_BIAS_MODEL_TYPES = ("t5", "umt5")
 
 _COLWISE = "colwise"
 _ROWWISE = "rowwise"
@@ -166,9 +187,30 @@ def _plan_regex(pattern: str) -> re.Pattern[str]:
     return re.compile(r"(?:^|\.)" + re.escape(pattern).replace(r"\*", r"\d+") + "$")
 
 
+def _text_head_count(cfg: Any) -> int | None:
+    """Attention head count of a text config; the T5 family calls it ``num_heads``."""
+    for name in ("num_attention_heads", "num_heads"):
+        value = getattr(cfg, name, None)
+        if value:
+            return int(value)
+    return None
+
+
+def _text_head_dim(cfg: Any, num_heads: int | None) -> int | None:
+    for name in ("head_dim", "d_kv"):
+        value = getattr(cfg, name, None)
+        if value:
+            return int(value)
+    hidden = getattr(cfg, "hidden_size", None) or getattr(cfg, "d_model", None)
+    if hidden is None or not num_heads:
+        return None
+    return hidden // num_heads
+
+
 def _validate_tp_size(cfg: Any, tp_size: int, replicate_kv: bool = False) -> None:
-    for attr in ("num_attention_heads", "num_key_value_heads"):
-        value = getattr(cfg, attr, None)
+    num_heads = _text_head_count(cfg)
+    kv_heads = getattr(cfg, "num_key_value_heads", None) or num_heads
+    for attr, value in (("num_attention_heads", num_heads), ("num_key_value_heads", kv_heads)):
         if value is None or value % tp_size == 0:
             continue
         # GQA with fewer KV heads than ranks: whole KV heads are replicated, which needs the
@@ -176,6 +218,47 @@ def _validate_tp_size(cfg: Any, tp_size: int, replicate_kv: bool = False) -> Non
         if attr == "num_key_value_heads" and replicate_kv and tp_size % value == 0:
             continue
         raise ValueError(f"text_encoder_tp_size ({tp_size}) must divide the text encoder's {attr} ({value})")
+
+
+def _shard_t5_relative_attention_bias(model: nn.Module, group: GroupCoordinator, num_heads: int) -> None:
+    """Shrink T5-style attention to this rank's heads, bias embedding included.
+
+    T5/UMT5 attention reshapes its projections with ``self.n_heads`` and adds a
+    ``relative_attention_bias`` embedding whose embedding dim is the head count,
+    so head-sharded q/k/v need both attributes reduced to the local head count.
+    """
+    tp_size, tp_rank = group.world_size, group.rank_in_group
+    local_heads = num_heads // tp_size
+    start = tp_rank * local_heads
+    sharded = 0
+    for name, module in model.named_modules():
+        attn_heads = getattr(module, "n_heads", None)
+        head_dim = getattr(module, "key_value_proj_dim", None)
+        if attn_heads is None or head_dim is None:
+            continue
+        if attn_heads != num_heads:
+            raise ValueError(
+                f"relative-attention-bias sharding expects {name!r} to hold {num_heads} heads, found {attn_heads}"
+            )
+        bias = getattr(module, "relative_attention_bias", None)
+        if isinstance(bias, nn.Embedding):
+            weight = bias.weight[:, start : start + local_heads].contiguous()
+            replacement = skip_init(
+                nn.Embedding,
+                bias.num_embeddings,
+                local_heads,
+                device=weight.device,
+                dtype=weight.dtype,
+            )
+            with torch.no_grad():
+                replacement.weight.copy_(weight)
+            replacement.requires_grad_(bias.weight.requires_grad)
+            module.relative_attention_bias = replacement
+        module.n_heads = local_heads
+        module.inner_dim = local_heads * head_dim
+        sharded += 1
+    if sharded == 0:
+        raise ValueError("T5-family TP plan matched no relative-attention modules; text encoder TP is unsupported")
 
 
 def shard_text_encoder(model: nn.Module, group: GroupCoordinator, *, replicate_kv: bool = False) -> nn.Module:
@@ -197,10 +280,16 @@ def shard_text_encoder(model: nn.Module, group: GroupCoordinator, *, replicate_k
             f"text encoder TP supports only {list(supported)}"
         )
     _validate_tp_size(plan_config, tp_size, replicate_kv)
-    num_heads = plan_config.num_attention_heads
+    num_heads = _text_head_count(plan_config)
+    if num_heads is None:
+        raise ValueError(
+            f"{type(model).__name__} does not expose an attention head count; text encoder TP is unsupported"
+        )
     num_kv_heads = getattr(plan_config, "num_key_value_heads", None) or num_heads
-    head_dim = getattr(plan_config, "head_dim", None) or plan_config.hidden_size // num_heads
+    head_dim = _text_head_dim(plan_config, num_heads)
     kv_replicated = num_kv_heads % tp_size != 0
+    if kv_replicated and head_dim is None:
+        raise ValueError(f"cannot replicate KV heads of {type(model).__name__}: head dim is unknown")
 
     rules = [(_plan_regex(pattern), style) for pattern, style in plan.items()]
     targets: list[tuple[str, str]] = []
@@ -232,6 +321,9 @@ def shard_text_encoder(model: nn.Module, group: GroupCoordinator, *, replicate_k
             parent.num_key_value_groups = num_heads // tp_size
         else:
             setattr(parent, child_name, _shard_linear(src, style, group))
+
+    if getattr(plan_config, "model_type", "") in _T5_RELATIVE_BIAS_MODEL_TYPES:
+        _shard_t5_relative_attention_bias(model, group, num_heads)
 
     logger.info(
         "Sharded %s across text-encoder TP group %s: %d linears",
