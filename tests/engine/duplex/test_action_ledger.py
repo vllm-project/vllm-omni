@@ -41,6 +41,7 @@ def _payload(
     seed: int | None = 42,
     response_index: int | None = None,
     model: dict | None = None,
+    model_actions: tuple[dict | None, ...] | None = None,
 ) -> bytes:
     return encode_unit_payload(
         build_unit_payload(
@@ -59,6 +60,7 @@ def _payload(
             effective_seed=seed,
             response_index=response_index,
             model=model if model is not None else {"rep_penalty": 1.05},
+            model_actions=model_actions,
         )
     )
 
@@ -111,6 +113,23 @@ def test_payload_rejects_invalid_action_kind_and_namespaced_pass_through() -> No
     good["model"] = {"minicpmo": {"stage1_prob": 0.2, "unknown_future_key": [1, 2]}}
     decoded = decode_unit_payload(good)
     assert decoded["model"]["minicpmo"]["unknown_future_key"] == [1, 2]
+
+
+def test_payload_model_actions_column_is_optional_and_strict() -> None:
+    """The per-action provenance column is absent by default and, when present, parallel to the tokens with object or null entries."""
+    assert "model_actions" not in decode_unit_payload(_payload(seq=1))
+    with pytest.raises(ActionPayloadError, match="model_actions length 1 != 2 tokens"):
+        _payload(
+            seq=1, token_ids=(11, 12), logprobs=(-0.25, -0.5), kinds=("sampled", "sampled"), model_actions=({"k": 1},)
+        )
+    base = dict(
+        decode_unit_payload(_payload(seq=1, token_ids=(11, 12), logprobs=(-0.25, None), kinds=("sampled", "reemit")))
+    )
+    base["model_actions"] = [{"k": 1}, None]
+    assert decode_unit_payload(base)["model_actions"] == [{"k": 1}, None]
+    for bad in ([{"k": 1}], [{"k": 1}, None, None], {"k": 1}, [[1]], ["x", None]):
+        with pytest.raises(ActionPayloadError, match="model_actions"):
+            decode_unit_payload({**base, "model_actions": bad})
 
 
 # ---- ledger semantics ----
@@ -326,6 +345,7 @@ def test_seed_contradiction_within_scope_is_invalid() -> None:
 def test_record_set_wire_roundtrip() -> None:
     ledger = SessionActionLedger(session_id="s1")
     ledger.bind_response("r1", epoch=0, turn_id=1)
+    provenance = {"minicpmo_duplex": {"sampled_token": 4}}
     ledger.ingest(
         _payload(
             seq=1,
@@ -334,6 +354,7 @@ def test_record_set_wire_roundtrip() -> None:
             kinds=("sampled", "reemit"),
             reasons=(None, ""),
             terminators=({"token_id": 12, "kind": "chunk_eos"},),
+            model_actions=(provenance, None),
         ),
         epoch=0,
         turn_id=1,
@@ -351,6 +372,15 @@ def test_record_set_wire_roundtrip() -> None:
     assert restored.terminators == (({"token_id": 12, "kind": "chunk_eos"},),)
     assert [record.actions[0].token_id for record in restored.records()] == [11]
     assert restored.unit_offsets == set_.unit_offsets
+    assert wire["model_actions"] == [[provenance, {}]]
+    assert restored.model_actions == set_.model_actions == ((provenance, {}),)
+    assert [action.model for record in restored.records() for action in record.actions] == [provenance, {}]
+    bare = DuplexActionRecordSet.from_wire({key: value for key, value in wire.items() if key != "model_actions"})
+    assert bare.model_actions == (({}, {}),)
+    columns: list[object] = [[[{}]], [[{}, {}, {}]], [[{}, "x"]], {"k": 1}, [{"k": 1}], 0]
+    for column in columns:
+        with pytest.raises(ActionPayloadError, match="model_actions"):
+            DuplexActionRecordSet.from_wire({**wire, "model_actions": column})
 
 
 def test_pop_oldest_sealed_spills_in_seal_order_until_the_window_has_room() -> None:
@@ -418,6 +448,39 @@ def test_in_flight_listening_unit_joins_the_sealed_scope() -> None:
     assert response.num_units() == 1
     assert response.effective_seed == response_seed
     assert response.token_ids == (14,)
+
+
+def test_late_listening_steps_keep_their_per_action_provenance() -> None:
+    """A straggler folds into the sealed set's last unit or opens a new one; either way its entry lands on its own action."""
+    ledger = SessionActionLedger(session_id="s1")
+    ledger.ingest(
+        _payload(seq=1, unit_index=3, seed=11, response_index=0, model_actions=({"draw": 1},)),
+        epoch=0,
+        turn_id=1,
+        response_id=None,
+        stage_id=0,
+        input_modality="",
+    )
+    ledger.bind_response("r1", epoch=0, turn_id=1)
+    for seq, unit_index, token_id, entry in ((2, 3, 12, {"draw": 2}), (3, 4, 13, {"draw": 3})):
+        ledger.ingest(
+            _payload(
+                seq=seq,
+                unit_index=unit_index,
+                token_ids=(token_id,),
+                logprobs=(-0.5,),
+                seed=11,
+                response_index=0,
+                model_actions=(entry,),
+            ),
+            epoch=0,
+            turn_id=1,
+            response_id="r1",
+            stage_id=0,
+            input_modality="",
+        )
+    [listening] = ledger.take_terminal_sets()
+    assert listening.model_actions == (({"draw": 1}, {"draw": 2}), ({"draw": 3},))
 
 
 def test_non_monotone_listening_straggler_does_not_enter_the_response_scope() -> None:
@@ -510,6 +573,48 @@ def test_empty_model_namespace_keeps_an_earlier_entry() -> None:
     [set_] = ledger.take_terminal_sets()
     assert set_.num_units() == 2
     assert set_.model == {"producer": {"raw_draw": 7}}
+
+
+def test_per_action_provenance_stays_with_its_action_across_the_scope() -> None:
+    """The scope-level ``model`` merges; ``model_actions`` never does: each action keeps its own step's entry.
+
+    Two decode steps of one unit with different draws, a unit whose payloads carry no column, and a later unit
+    that does: the folded unit's actions keep their own mappings, the unannotated unit's action an empty one.
+    """
+    first = {"minicpmo_duplex": {"sampled_token": 17}}
+    second = {"minicpmo_duplex": {"sampled_token": 23}}
+    third = {"minicpmo_duplex": {"sampled_token": 29}}
+    ledger = SessionActionLedger(session_id="s1")
+    ledger.bind_response("r1", epoch=0, turn_id=1)
+    assert (
+        _ingest_r1(
+            ledger,
+            _payload(
+                seq=1,
+                unit_index=1,
+                token_ids=(11, 12),
+                logprobs=(-0.25, None),
+                kinds=("sampled", "reemit"),
+                model_actions=(first, None),
+            ),
+        )
+        == 0
+    )
+    assert (
+        _ingest_r1(ledger, _payload(seq=2, unit_index=1, token_ids=(13,), logprobs=(-0.5,), model_actions=(second,)))
+        == 0
+    )
+    assert _ingest_r1(ledger, _payload(seq=3, unit_index=2, token_ids=(14,), logprobs=(-0.5,))) == 1
+    assert (
+        _ingest_r1(ledger, _payload(seq=4, unit_index=3, token_ids=(15,), logprobs=(-0.5,), model_actions=(third,)))
+        == 2
+    )
+    ledger.seal_active_response("r1")
+    [set_] = ledger.take_terminal_sets()
+    assert set_.unit_offsets == (0, 3, 4, 5)
+    assert set_.model_actions == ((first, {}, second), ({},), (third,))
+    assert [action.model for record in set_.records() for action in record.actions] == [first, {}, second, {}, third]
+    assert set_.model == {"rep_penalty": 1.05}
 
 
 def test_rejected_seed_mismatch_leaves_the_scope_unchanged() -> None:
