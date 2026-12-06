@@ -73,9 +73,9 @@ To this end, we allow setting `"strict": true` in the watermarking config to fai
 
 ## Monitoring
 
-With stats logging on (`--log-stats`, or `log_stats=True` offline), watermarking is reported with the same counter and statuses as vLLM. Text, which is watermarked at sampling time, uses vLLM's `vllm:watermark_requests_total` (see vLLM's [text watermarking docs](https://docs.vllm.ai/en/latest/features/watermarking/)). Other modalities use `vllm_omni:watermark_requests_total`, which is counted only on stages with a configured watermarker and has a `modality` label for the watermarked output.
+With stats logging on (the default when serving unless `--disable-log-stats` is passed, or `log_stats=True` offline), watermarking is reported with the same counter and statuses as vLLM. Text, which is watermarked at sampling time, uses vLLM's `vllm:watermark_requests_total` (see vLLM's [text watermarking docs](https://docs.vllm.ai/en/latest/features/watermarking/)). Other modalities use `vllm_omni:watermark_requests_total`, which is counted only on stages with a configured watermarker and has a `modality` label for the watermarked output.
 
-Note that a request is `skipped` if any of its outputs could not be watermarked, which including strict-mode failures for post-processing watermarks. Each finished request is counted once and client aborts are not counted.
+Note that a request is `skipped` if any of its outputs could not be watermarked, which including strict-mode failures for post-processing watermarks. Each finished request is counted once, and client aborts and engine errors are not counted.
 
 ## Detection
 
