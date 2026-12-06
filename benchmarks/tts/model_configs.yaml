@@ -238,3 +238,15 @@ models:
     trust_remote_code: true
     task_extra_body:
       default_voice: {}
+
+  # Step-Audio2 /v1/audio/speech has no request-level reference audio: the
+  # speaker comes from the server-side prompt wav (STEP_AUDIO2_DEFAULT_PROMPT_WAV),
+  # so default_voice is the only servable task. Output is 24 kHz.
+  stepfun-ai/Step-Audio-2-mini:
+    supported_tasks: [default_voice]
+    backend: openai-audio-speech
+    endpoint: /v1/audio/speech
+    trust_remote_code: true
+    task_extra_body:
+      default_voice:
+        voice: default
