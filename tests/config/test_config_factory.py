@@ -1675,8 +1675,58 @@ class TestDeployConfigLoading:
             "prompt_lookup_max": 1,
         }
         assert stages[1].yaml_engine_args["async_scheduling"] is False
-        expected_seqs = [8, 8, 8] if platform == "npu" else [16, 16, 8]
+        expected_seqs = [8, 8, 8] if platform == "npu" else [64, 64, 64]
         assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == expected_seqs
+
+    @pytest.mark.parametrize(
+        ("deploy_name", "replicas", "devices", "mode"),
+        [
+            (None, 2, "0,0", "duplex"),
+            ("minicpmo_4_5_turn.yaml", 4, "0,0,0,0", "turn"),
+            ("minicpmo_4_5_duplex_h200.yaml", 4, "0,0,0,0", "duplex"),
+        ],
+        ids=["auto", "turn", "h200"],
+    )
+    def test_minicpmo_cuda_defaults_need_no_tuning_overlay(self, monkeypatch, deploy_name, replicas, devices, mode):
+        monkeypatch.setattr("vllm_omni.platforms.current_omni_platform.device_name", "cuda")
+        hf_config = PretrainedConfig(model_type="minicpmo", architectures=["MiniCPMO"], version="4.5")
+        deploy_path = get_deploy_config_path(deploy_name) if deploy_name else None
+        with patch("vllm_omni.config.config_factory.get_config", return_value=hf_config):
+            config = StageConfigFactory.create_from_model(
+                "openbmb/MiniCPM-o-4_5",
+                trust_remote_code=True,
+                cli_overrides={},
+                deploy_config_path=deploy_path,
+            )
+            stages, _ = StageConfigFactory.create_legacy_stage_configs_from_model(
+                "openbmb/MiniCPM-o-4_5",
+                trust_remote_code=True,
+                cli_overrides={},
+                deploy_config_path=deploy_path,
+            )
+
+        assert config is not None and stages is not None
+        deploy = _apply_platform_overrides(
+            load_deploy_config(Path(deploy_path or get_deploy_config_path("minicpmo_4_5.yaml"))),
+            platform="cuda",
+        )
+        extra = deploy.connectors["connector_of_shared_memory"]["extra"]
+        assert extra["token2wav_float16"] is True
+        assert not extra.get("code2wav_bfloat16_attention_cache", False)
+        assert config.stage_by_id(2).runtime_config.num_replicas == replicas
+        assert [stage.session_mode for stage in stages] == [mode] * 3
+        assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [64, 64, 64]
+        assert stages[2].yaml_runtime["devices"] == devices
+        assert stages[0].yaml_engine_args["enable_prefix_caching"] is False
+        assert stages[0].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 7
+        assert stages[1].yaml_engine_args["additional_config"] == {
+            "ar_prefill_admission_min_batch": 4,
+            "ar_prefill_admission_max_wait_ms": 100,
+        }
+        assert stages[2].yaml_engine_args["additional_config"] == {
+            "generation_min_batch_size": 4,
+            "generation_max_wait_ms": 25,
+        }
 
     @pytest.mark.parametrize(
         ("filename", "stage0_devices", "stage1_devices", "stage2_devices", "stage1_replicas"),
