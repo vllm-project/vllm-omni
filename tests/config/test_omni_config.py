@@ -688,7 +688,9 @@ def test_from_pipeline_config_preserves_current_pipeline_config_object():
     ],
 )
 @pytest.mark.parametrize("cli_prefix", [None, "", "stage_0_"], ids=["defaults", "global-cli", "stage-cli"])
-def test_minicpmo_cuda_duplex_profile_isolated_from_turn_defaults(filename, cli_prefix, monkeypatch, tmp_path):
+def test_minicpmo_cuda_profiles_use_engine_defaults_and_allow_cli_overrides(
+    filename, cli_prefix, monkeypatch, tmp_path
+):
     from vllm.platforms import current_platform as host_platform
 
     from vllm_omni import platforms
@@ -734,13 +736,6 @@ def test_minicpmo_cuda_duplex_profile_isolated_from_turn_defaults(filename, cli_
             )
         assert args["compilation_config"].pass_config.enable_qk_norm_rope_fusion is True
         assert resolved.compilation_config.pass_config.enable_qk_norm_rope_fusion is True
-    elif filename == "minicpmo_4_5.yaml":
-        assert resolved.kernel_config.ir_op_priority.rms_norm == ["native"]
-        assert resolved.kernel_config.ir_op_priority.fused_add_rms_norm == ["native"]
-        assert resolved.compilation_config.custom_ops == ["none", "+silu_and_mul", "+rotary_embedding"]
-        assert resolved.compilation_config.pass_config.enable_qk_norm_rope_fusion is False
-        assert resolved.compilation_config.pass_config.fuse_norm_quant is False
-        assert resolved.compilation_config.pass_config.fuse_act_quant is False
     else:
         defaults = OmniEngineArgs(model=str(tmp_path))
         assert asdict(resolved.kernel_config) == asdict(defaults.kernel_config)
