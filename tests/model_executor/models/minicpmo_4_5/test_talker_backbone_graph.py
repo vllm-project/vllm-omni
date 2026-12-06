@@ -52,6 +52,24 @@ def test_decoder_graph_only_arms_on_declined_native_blocks(native, drain, eligib
     assert (owner.pending is hidden) is (not enforce_eager and fallback)
 
 
+def test_decoder_graph_snapshot_oom_disables_only_the_bound_view(monkeypatch, mocker):
+    owner = talker_backbone.NativeTalkerGraphs()
+    inputs, positions = torch.ones(1, 3), torch.zeros(1)
+    context = SimpleNamespace(attn_metadata={})
+    snapshot = mocker.Mock(side_effect=torch.OutOfMemoryError("KV snapshot"))
+    bucket = talker_backbone._BackboneBucket(inputs, context.attn_metadata, SimpleNamespace(snapshot=snapshot))
+    owner.current = bucket
+    monkeypatch.setattr(talker_backbone, "get_forward_context", lambda: context)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    model = mocker.Mock()
+
+    assert owner.forward(model, positions, inputs) is None
+    assert bucket.failed
+    assert owner.forward(model, positions, inputs) is None
+    snapshot.assert_called_once_with()
+    model.assert_not_called()
+
+
 def test_decoder_graph_replay_keeps_previous_frame_hidden_and_checks_bound_view(monkeypatch):
     owner = talker_backbone.NativeTalkerGraphs()
     inputs, positions, output = torch.ones(1, 3), torch.zeros(1), torch.zeros(1, 3)

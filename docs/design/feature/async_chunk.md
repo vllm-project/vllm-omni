@@ -339,6 +339,11 @@ coalescing is disabled.
 
 For both AR and generation schedulers, `generation_min_batch_size` must be in
 `[1, max_num_seqs]`, including when batch waiting is disabled.
+An AR deployment can supply `ar_default_generation_min_batch_size` as a
+fallback. The fixed coalescing policy uses this target at TP1/PP1 when it fits
+the resolved capacity and neither prefill admission batching nor Talker refill coalescing
+is active. Otherwise it runs ready work immediately. An explicit
+`generation_min_batch_size` takes precedence and follows the validation above.
 
 The AR gate counts distinct input-ready streams, runnable waiting requests,
 and running requests with outstanding token work. In-flight execution alone

@@ -62,7 +62,7 @@ def test_duplex_cuda_profile(monkeypatch) -> None:
     assert thinker["speculative_config"]["prompt_lookup_min"] == 2
     assert thinker["compilation_config"]["cudagraph_mode"] == "FULL"
     assert thinker["additional_config"] == {
-        "generation_min_batch_size": 4,
+        "ar_default_generation_min_batch_size": 4,
         "generation_max_wait_ms": 8,
         "generation_always_wait_target_batch": True,
     }

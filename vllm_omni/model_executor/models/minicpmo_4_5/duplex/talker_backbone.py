@@ -87,6 +87,10 @@ class NativeTalkerGraphs:
 
         try:
             saved = bucket.transaction.snapshot()
+        except torch.OutOfMemoryError:
+            bucket.failed = True
+            logger.warning("Insufficient memory for the Talker KV snapshot; using eager execution for this view")
+            return None
         except ValueError:
             bucket.failed = True
             return None
