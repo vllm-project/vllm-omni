@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -104,10 +103,7 @@ def main() -> int:
     passthrough = args.extra[1:] if args.extra[:1] == ["--"] else args.extra
     command += passthrough
 
-    env = os.environ.copy()
-    if args.per_eval:
-        env["SEED_TTS_EVAL_DEVICE"] = env.get("SEED_TTS_EVAL_DEVICE", "cpu")
-    return subprocess.run(command, env=env, check=False).returncode
+    return subprocess.run(command, check=False).returncode
 
 
 if __name__ == "__main__":

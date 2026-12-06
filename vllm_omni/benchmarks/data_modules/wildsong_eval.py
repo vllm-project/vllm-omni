@@ -6,10 +6,13 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
 import regex
+
+logger = logging.getLogger(__name__)
 
 SECTION_TAG = regex.compile(r"\[[^\]\n]+\]")
 
@@ -24,20 +27,54 @@ def phonemes(text: str, language: str, english_g2p: Any) -> list[str]:
     return [phone for phone in english_g2p(text) if phone.isalnum()]
 
 
-def score(results: list[dict[str, Any]], directory: Path, asr_repeats: int) -> None:
-    import jiwer
+def _scoring_error(exc: Exception, logged_hints: set[str]) -> str:
+    error = str(exc) or type(exc).__name__
+    if isinstance(exc, ImportError):
+        hint = "Install the evaluator dependencies with pip install 'vllm-omni[dev]'."
+    elif isinstance(exc, LookupError) and ("averaged_perceptron_tagger" in error or "cmudict" in error):
+        hint = (
+            "Install the NLTK data with python -m nltk.downloader "
+            "cmudict averaged_perceptron_tagger averaged_perceptron_tagger_eng."
+        )
+    else:
+        return error
+    if hint not in logged_hints:
+        logger.warning("WildSongBench PER failed: %s %s", error, hint)
+        logged_hints.add(hint)
+    return f"{error} {hint}"
 
-    from vllm_omni.benchmarks.data_modules import seed_tts_eval
+
+def score(results: list[dict[str, Any]], directory: Path, asr_repeats: int) -> None:
+    logged_hints: set[str] = set()
+    generated = [row for row in results if "audio" in row]
+    try:
+        import jiwer
+
+        from vllm_omni.benchmarks.data_modules import seed_tts_eval
+    except ImportError as exc:
+        error = _scoring_error(exc, logged_hints)
+        for row in generated:
+            row["scoring_error"] = error
+        return
 
     english_g2p = None
-    if any(row["language"] == "en" and "audio" in row for row in results):
-        from g2p_en import G2p
+    english_setup_error = None
+    if any(row["language"] == "en" for row in generated):
+        try:
+            from g2p_en import G2p
 
-        english_g2p = G2p()
-    for row in results:
-        if "audio" not in row:
+            english_g2p = G2p()
+        except (ImportError, RuntimeError, ValueError, LookupError, OSError) as exc:
+            english_setup_error = f"English G2P setup failed: {_scoring_error(exc, logged_hints)}"
+    for row in generated:
+        if row["language"] == "en" and english_setup_error is not None:
+            row["scoring_error"] = english_setup_error
             continue
-        reference = phonemes(row["input"], row["language"], english_g2p)
+        try:
+            reference = phonemes(row["input"], row["language"], english_g2p)
+        except (ImportError, RuntimeError, ValueError, LookupError, OSError) as exc:
+            row["scoring_error"] = _scoring_error(exc, logged_hints)
+            continue
         if not reference:
             row["scoring_error"] = "No scored units in reference lyrics"
             continue
@@ -55,8 +92,8 @@ def score(results: list[dict[str, Any]], directory: Path, asr_repeats: int) -> N
                     per_errors=alignment.substitutions + alignment.deletions + alignment.insertions,
                     reference_units=len(reference),
                 )
-            except (RuntimeError, ValueError, LookupError, OSError) as exc:
-                attempt["error"] = str(exc) or type(exc).__name__
+            except (ImportError, RuntimeError, ValueError, LookupError, OSError) as exc:
+                attempt["error"] = _scoring_error(exc, logged_hints)
         if any("error" in attempt for attempt in passes):
             row["scoring_error"] = "One or more ASR passes failed"
         else:
