@@ -43,12 +43,13 @@ def test_taomate_keeps_separate_scheduler_updates(monkeypatch):
         vllm_config=None,
         state_cache={state.request_id: state},
         _update_states=lambda _: (states, []),
-        _prepare_batch_inputs=lambda *_: (states, SimpleNamespace(states=states), []),
+        _prepare_batch_inputs=lambda *_, **__: (states, SimpleNamespace(states=states), []),
         _prepare_output_for_transport=lambda output, _: output,
         _attach_stepwise_metadata=lambda *_: None,
         _maybe_send_stage_payload=lambda *_: None,
         _update_states_after=lambda *_: None,
     )
+    runner.release_step_requests = lambda request_ids: [runner.state_cache.pop(rid, None) for rid in request_ids]
     # Exercise the real batch builder; the fake only stands in for I/O plumbing.
     runner._step_execution_batch = lambda states: runner_module.DiffusionModelRunner._step_execution_batch(
         runner, states
@@ -120,12 +121,13 @@ def test_runner_dispatch_advances_once_and_decodes(monkeypatch, sampler_owned):
         vllm_config=None,
         state_cache={s.request_id: s for s in states},
         _update_states=lambda _: (states, []),
-        _prepare_batch_inputs=lambda *_: (states, SimpleNamespace(states=states), []),
+        _prepare_batch_inputs=lambda *_, **__: (states, SimpleNamespace(states=states), []),
         _prepare_output_for_transport=lambda output, _: output,
         _attach_stepwise_metadata=lambda *_: None,
         _maybe_send_stage_payload=lambda *_: None,
         _update_states_after=lambda *_: None,
     )
+    runner.release_step_requests = lambda request_ids: [runner.state_cache.pop(rid, None) for rid in request_ids]
     # Exercise the real batch builder; the fake only stands in for I/O plumbing.
     runner._step_execution_batch = lambda states: runner_module.DiffusionModelRunner._step_execution_batch(
         runner, states
