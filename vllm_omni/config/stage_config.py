@@ -294,25 +294,56 @@ class StageExecutionType(str, Enum):
     DIFFUSION = "diffusion"
 
 
+class DiffusionStage(str, Enum):
+    """Atomic stages that can be composed into a diffusion stage role."""
+
+    ENCODE = "encode"
+    DENOISE = "denoise"
+    DECODE = "decode"
+
+
+class DiffusionStageOperator(str, Enum):
+    """A concrete operation requested from a diffusion pipeline."""
+
+    FORWARD = "forward"
+    ENCODE = "encode"
+    DIFFUSE = "diffuse"
+    DIFFUSE_DECODE = "diffuse_decode"
+    DECODE = "decode"
+
+    @property
+    def required_stages(self) -> frozenset[DiffusionStage]:
+        return _OPERATOR_REQUIRED_STAGES[self]
+
+
+_OPERATOR_REQUIRED_STAGES: dict[DiffusionStageOperator, frozenset[DiffusionStage]] = {
+    DiffusionStageOperator.FORWARD: frozenset(DiffusionStage),
+    DiffusionStageOperator.ENCODE: frozenset({DiffusionStage.ENCODE}),
+    DiffusionStageOperator.DIFFUSE: frozenset({DiffusionStage.DENOISE}),
+    DiffusionStageOperator.DIFFUSE_DECODE: frozenset({DiffusionStage.DENOISE, DiffusionStage.DECODE}),
+    DiffusionStageOperator.DECODE: frozenset({DiffusionStage.DECODE}),
+}
+
+
 class DiffusionStageRole(str, Enum):
     """Role of a diffusion stage within a (possibly disaggregated) pipeline.
 
     ``execution_type`` answers *which engine* runs a stage; ``stage_role`` is an
-    orthogonal axis that answers *which slice of a diffusion model* the stage
-    runs. Splitting a single diffusion model across stages by role lets many
-    DiT-style models become disaggregatable through configuration alone, with no
-    per-model source changes:
+    orthogonal axis that answers *which operations a diffusion model stage may
+    run*. An operator is allowed when all of its required stages belong to the
+    role. Compound roles also allow individual operations on their components;
+    a role does not require every call to run its whole pipeline slice:
 
-    - ``FULL``:    run the whole pipeline (encode + denoise + decode) in one
-                   stage. This is the default / single-stage behavior.
     - ``ENCODE``:  run only the (text/image) encoder(s) and emit conditioning
                    embeddings for a downstream stage.
     - ``DENOISE``: run only the DiT denoise loop consuming upstream embeddings
                    and emit latents for a downstream decode stage.
-    - ``DENOISE_DECODE``: run the DiT denoise loop and VAE decode together (the
-                          generation stage of E/G disaggregation).
     - ``DECODE``:  run only the VAE decode on upstream latents (the trailing
                    stage of a 3-way E/G/D split).
+    - ``FULL``:    allow encode, denoise, decode, and their compositions. The
+                  default request operation runs the whole pipeline.
+    - ``DENOISE_DECODE``: allow denoise and decode, individually or together.
+                         The default request operation runs both.
     """
 
     FULL = "full"
@@ -320,6 +351,23 @@ class DiffusionStageRole(str, Enum):
     DENOISE = "denoise"
     DENOISE_DECODE = "denoise_decode"
     DECODE = "decode"
+
+    @property
+    def default_request_operator(self) -> DiffusionStageOperator:
+        return _ROLE_DEFAULT_OPERATOR[self]
+
+    @property
+    def stages(self) -> frozenset[DiffusionStage]:
+        return self.default_request_operator.required_stages
+
+
+_ROLE_DEFAULT_OPERATOR = {
+    DiffusionStageRole.FULL: DiffusionStageOperator.FORWARD,
+    DiffusionStageRole.ENCODE: DiffusionStageOperator.ENCODE,
+    DiffusionStageRole.DENOISE: DiffusionStageOperator.DIFFUSE,
+    DiffusionStageRole.DENOISE_DECODE: DiffusionStageOperator.DIFFUSE_DECODE,
+    DiffusionStageRole.DECODE: DiffusionStageOperator.DECODE,
+}
 
 
 # Legacy ``model_stage`` strings -> ``DiffusionStageRole``. ``model_stage`` was
