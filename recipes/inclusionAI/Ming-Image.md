@@ -163,12 +163,15 @@ between the two deployments; report untiled differences separately because
 tile-boundary blending can change individual pixels. Compare spatial-shard and
 full decoding using the same latent when checking decode equivalence.
 `vae_patch_parallel_size` controls the VAE parallel size for both distributed
-tile and spatial-shard modes. The historical bf16 VAE benchmark at commit
-`28f0dc51` used two RTX PRO 6000 Blackwell Max-Q GPUs, one warmup and two
-timed iterations. For a single 1024×1024 output, full decode averaged 120.49 ms,
-height sharding 61.83 ms (1.95×), and width sharding 62.31 ms (1.93×).
-[PR #8397](https://github.com/vllm-project/vllm-omni/pull/8397) reports
-end-to-end serving latency separately.
+tile and spatial-shard modes. In the bf16 same-latent VAE decode benchmark at
+commit `6405dad6c` (two RTX PRO 6000 Blackwell Server Edition GPUs, two warmups,
+ten synchronized iterations, median of the slower rank), decoding seven
+1024×1024 RGBA outputs took 773.18 ms full, 418.82 ms height-sharded (1.85×),
+and 433.17 ms width-sharded (1.78×); a single 1024×1024 output took 107.27 ms
+full, 57.72 ms height-sharded (1.86×), and 58.69 ms width-sharded (1.83×).
+[PR #8397](https://github.com/vllm-project/vllm-omni/pull/8397) includes the raw
+timings, paired per-layer RGBA outputs, and separate end-to-end serving latency
+measurements (these VAE-only timings are not an end-to-end speedup guarantee).
 
 Spatial sharding is intentionally available to all pipelines using
 `DistributedAutoencoderKLQwenImage`, including Qwen-Image, Krea2, and Anima,
