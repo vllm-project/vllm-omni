@@ -235,6 +235,8 @@ def test_backend_comparison_client_matches_cuda_runtime_pin() -> None:
     assert "tools/prepare_ci_telemetry.py --check-runtime --repair-cusparselt" in comparison
     assert "check_vllm_runtime.py --benchmark-client" in comparison
     assert "--collect-only" in comparison
+    assert "tests/dfx/perf/tests/test_tts.json" in comparison
+    assert "test_qwen3_tts_sglang.json" not in comparison
     assert "ENV LD_PRELOAD" not in comparison
     assert "ENV LD_LIBRARY_PATH" not in comparison
 

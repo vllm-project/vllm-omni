@@ -36,18 +36,6 @@ def run(*args: str) -> None:
     subprocess.run(args, check=True)
 
 
-def get_record(key: str) -> dict | None:
-    status = subprocess.run(["buildkite-agent", "meta-data", "exists", key], check=False)
-    if status.returncode == 100:
-        return None
-    status.check_returncode()
-    return json.loads(output("buildkite-agent", "meta-data", "get", key))
-
-
-def set_record(key: str, value: dict) -> None:
-    run("buildkite-agent", "meta-data", "set", key, json.dumps(value, sort_keys=True))
-
-
 def upload(name: str, data: dict) -> None:
     RESULTS.mkdir(parents=True, exist_ok=True)
     path = RESULTS / name
@@ -188,42 +176,24 @@ def main() -> None:
     if output("git", "rev-parse", "HEAD") != runner:
         raise ValueError("Checkout differs from the frozen comparison runner")
     identity = {"build_id": os.environ["BUILDKITE_BUILD_ID"], "runner_commit": runner}
-    resolution = get_record("comparison-npu-upstream")
-    if resolution is None:
-        revision, ref = output("git", "ls-remote", REPO, "refs/heads/main").split()
-        if ref != "refs/heads/main":
-            raise ValueError("Expected upstream main")
-        resolution = {**identity, "sglang_omni_revision": check_hex(revision, 40)}
-        set_record("comparison-npu-upstream", resolution)
-    if any(resolution[key] != value for key, value in identity.items()):
-        raise ValueError("Stored NPU resolution belongs to another build or runner")
-    revision = check_hex(resolution["sglang_omni_revision"], 40)
-    image = get_record("comparison-npu-image")
-    if image is None:
-        with tempfile.TemporaryDirectory() as scratch:
-            directory = Path(scratch)
-            checkout = directory / "upstream"
-            run("git", "init", "--quiet", str(checkout))
-            run("git", "-C", str(checkout), "fetch", "--depth=1", REPO, revision)
-            run("git", "-C", str(checkout), "checkout", "--quiet", "--detach", revision)
-            source = source_lock(checkout, resolution)
-            upload("comparison-npu-source.json", source)
-            digest = build_image(directory, checkout, source)
-            image = {**source, "image_digest": digest, "image_reference": f"{IMAGE}@{digest}"}
-            set_record("comparison-npu-image", image)
-    else:
-        if any(image[key] != value for key, value in resolution.items()):
-            raise ValueError("Stored NPU image belongs to another source snapshot")
-        upload(
-            "comparison-npu-source.json",
-            {k: v for k, v in image.items() if k not in {"image_digest", "image_reference"}},
-        )
-    digest = image["image_digest"]
+    revision, ref = output("git", "ls-remote", REPO, "refs/heads/main").split()
+    if ref != "refs/heads/main":
+        raise ValueError("Expected upstream main")
+    resolution = {**identity, "sglang_omni_revision": check_hex(revision, 40)}
+    with tempfile.TemporaryDirectory() as scratch:
+        directory = Path(scratch)
+        checkout = directory / "upstream"
+        run("git", "init", "--quiet", str(checkout))
+        run("git", "-C", str(checkout), "fetch", "--depth=1", REPO, revision)
+        run("git", "-C", str(checkout), "checkout", "--quiet", "--detach", revision)
+        source = source_lock(checkout, resolution)
+        upload("comparison-npu-source.json", source)
+        digest = build_image(directory, checkout, source)
+    image = {**source, "image_digest": digest, "image_reference": f"{IMAGE}@{digest}"}
     check_hex(digest.removeprefix("sha256:"), 64)
     if not digest.startswith("sha256:") or image["image_reference"] != f"{IMAGE}@{digest}":
         raise ValueError("Stored image reference must match the immutable comparison image digest")
     upload("comparison-npu-image.json", image)
-    run("buildkite-agent", "meta-data", "set", "comparison-npu-image-reference", image["image_reference"])
 
 
 if __name__ == "__main__":

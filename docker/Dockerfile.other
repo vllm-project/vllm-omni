@@ -87,7 +87,7 @@ RUN CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 \
       "${VLLM_OMNI_VENV}/bin/python" .buildkite/cuda/scripts/check_vllm_runtime.py --benchmark-client && \
     CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 "${VLLM_OMNI_VENV}/bin/python" -m pytest \
       --collect-only -q tests/dfx/perf/scripts/run_benchmark.py \
-      --test-config-file tests/dfx/perf/tests/test_qwen3_tts_sglang.json --run-level full_model
+      --test-config-file tests/dfx/perf/tests/test_tts.json --run-level full_model
 
 # Every comparison job consumes these patches once, from the shared image.
 # Upstream fixes are accepted only when the same CPU semantic tests pass.

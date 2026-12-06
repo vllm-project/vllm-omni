@@ -106,7 +106,7 @@ def test_reject_base_with_wrong_identity(builder, upstream, replacement):
         builder.source_lock(upstream, {})
 
 
-def test_retry_frozen_source_native_recipe_and_digest_handoff(builder, upstream, tmp_path, monkeypatch):
+def test_image_build_freezes_main_in_process_and_writes_json(builder, upstream, tmp_path, monkeypatch):
     subprocess.run(["git", "init", "-qb", "main", str(upstream)], check=True)
     git = ["git", "-C", str(upstream)]
     subprocess.run([*git, "add", "."], check=True)
@@ -120,10 +120,7 @@ def test_retry_frozen_source_native_recipe_and_digest_handoff(builder, upstream,
     monkeypatch.setattr(builder, "RESULTS", tmp_path / "results")
     original_run = builder.run
     original_output = builder.output
-    stored: dict[str, dict] = {}
-    resolutions, builds, handoffs = [], [], []
-    monkeypatch.setattr(builder, "get_record", stored.get)
-    monkeypatch.setattr(builder, "set_record", stored.__setitem__)
+    resolutions, builds, metadata = [], [], []
 
     def output(*args):
         if args == ("git", "rev-parse", "HEAD"):
@@ -133,6 +130,8 @@ def test_retry_frozen_source_native_recipe_and_digest_handoff(builder, upstream,
         return original_output(*args)
 
     def run(*args):
+        if args[:3] == ("buildkite-agent", "meta-data", "set"):
+            metadata.append(args)
         if args[0] == "git":
             return original_run(*args)
         if args[0] == "buildctl":
@@ -150,33 +149,19 @@ def test_retry_frozen_source_native_recipe_and_digest_handoff(builder, upstream,
             if len(builds) == 1:
                 raise subprocess.CalledProcessError(1, "buildctl")
             Path(args[args.index("--metadata-file") + 1]).write_text(json.dumps({"containerimage.digest": DIGEST}))
-        elif args[:3] == ("buildkite-agent", "meta-data", "set"):
-            handoffs.append(args[-1])
+        elif args[0] == "buildkite-agent":
+            assert args[1] == "artifact"
 
     monkeypatch.setattr(builder, "output", output)
     monkeypatch.setattr(builder, "run", run)
     with pytest.raises(subprocess.CalledProcessError):
         builder.main()
-    subprocess.run(
-        [
-            *git,
-            "-c",
-            "user.name=CI",
-            "-c",
-            "user.email=ci@example.invalid",
-            "commit",
-            "--allow-empty",
-            "-qm",
-            "new main",
-        ],
-        check=True,
-    )
     builder.main()
-    builder.main()
-    assert len(resolutions) == 1 and len(builds) == 2
-    assert handoffs == [f"{builder.IMAGE}@{DIGEST}"] * 2
+    assert metadata == []
+    assert len(resolutions) == 2 and len(builds) == 2
     lock = json.loads((builder.RESULTS / "comparison-npu-image.json").read_text())
-    assert lock["image_reference"] == handoffs[-1] and lock["sglang_omni_revision"] == revision
-    stored["comparison-npu-image"]["image_reference"] = "registry/image:latest"
-    with pytest.raises(ValueError, match="immutable comparison image"):
-        builder.main()
+    assert lock["image_reference"] == f"{builder.IMAGE}@{DIGEST}"
+    assert lock["sglang_omni_revision"] == revision
+    script = (ROOT / ".buildkite/npu/scripts/build-comparison-image.sh").read_text()
+    assert "buildkite-agent meta-data" not in script
+    assert "comparison-npu-image.json" in script

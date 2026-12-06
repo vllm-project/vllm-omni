@@ -30,7 +30,9 @@ python3 .buildkite/npu/scripts/comparison_image.py
 if [[ "${image_only}" == 1 ]]; then
   # test-sglang-omni.yml names the image before the upstream SHA is known.
   # Copy the digest the A3 builder just pushed; do not change that recipe.
-  ref=$(buildkite-agent meta-data get comparison-npu-image-reference)
+  # The reference is the JSON artifact from this job, not Buildkite meta-data.
+  ref=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["image_reference"])' \
+    tests/dfx/perf/results/comparison-npu-image.json)
   image=$(
     python3 -c 'import sys; sys.path.insert(0, ".buildkite/npu/scripts"); from comparison_image import IMAGE; print(IMAGE)'
   )
