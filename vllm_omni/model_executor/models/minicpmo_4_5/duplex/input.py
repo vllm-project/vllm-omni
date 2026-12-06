@@ -156,6 +156,8 @@ def decode_native_ref_audio_from_config(session_config: dict[str, object]) -> ND
 class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
     """Accumulates short native-duplex PCM chunks into model-sized appends."""
 
+    supports_silent_tail_padding = True
+
     def __init__(self) -> None:
         self._buffer = bytearray()
         self._spans: list[_PcmSpan] = []
@@ -431,6 +433,29 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
             {"type": "audio", "audio": "", "format": "pcm_f32le", "sample_rate_hz": self._sample_rate_hz or 16000},
             operation_id=operation_id,
             chunk_period_ms=chunk_period_ms,
+        )
+
+    def can_pad_silent_tail(self, *, chunk_period_ms: int) -> bool:
+        return (
+            bool(self._buffer)
+            and self._sample_rate_hz == 16_000
+            and self._audio_window_started
+            and not self._reservations
+            and not self._vision_queue
+            and not self._frame_queue
+            and not self.has_ready_unit(chunk_period_ms=chunk_period_ms)
+            and all(not span.is_speech and not span.force_listen for span in self._spans)
+            and self._buffer.count(b"\x00") == len(self._buffer)
+        )
+
+    def prepare_silent_tail(self, *, operation_id: str, chunk_period_ms: int) -> MiniCPMO45PcmAppendReservation | None:
+        if not self.can_pad_silent_tail(chunk_period_ms=chunk_period_ms):
+            return None
+        return self.prepare_append(
+            {"type": "audio", "audio": "", "format": "pcm_f32le", "sample_rate_hz": self._sample_rate_hz},
+            operation_id=operation_id,
+            chunk_period_ms=chunk_period_ms,
+            flush=True,
         )
 
     def prepare_commit_prefix(
