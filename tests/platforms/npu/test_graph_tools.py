@@ -741,3 +741,70 @@ def test_vae_npu_graph_disable_switch_truthy(monkeypatch, raw, disabled):
         assert runner is False, f"env={raw!r} must disable the VAE NPUGraph"
     else:
         assert runner is not False, f"env={raw!r} must leave the VAE NPUGraph enabled"
+
+
+def test_explicit_attention_prefetch_schedules_exact_lengths(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    event = object()
+    steps = []
+    scheduled = []
+
+    class Stream:
+        def wait_event(self, recorded):
+            assert recorded is event
+
+        def synchronize(self):
+            pass
+
+    class Graph:
+        tasks = tuple(
+            SimpleNamespace(provider=SimpleNamespace(resolve=list), bind=lambda length, i=i: (i, length[0]))
+            for i in range(7)
+        )
+
+        def replay(self):
+            steps.append("replay")
+
+        def update(self, stream, tasks):
+            scheduled.extend(tasks)
+
+    monkeypatch.setattr(
+        torch, "npu", SimpleNamespace(current_stream=lambda: SimpleNamespace(record_event=lambda: event)), raising=False
+    )
+    runner = NPUExactGraphRunner(max_graphs=2, attention_update_workers=2, kv_capacity=127)
+    runner._attention_streams = (Stream(), Stream())
+    inputs = (torch.tensor([1]),)
+    a, b = (CapturedDeviceGraph(Graph(), inputs, inputs) for _ in range(2))
+    with ThreadPoolExecutor(max_workers=2) as runner._update_pool:
+        runner._replay_with_attention_updates(a, b, inputs, 125)
+        runner._join_attention()
+        assert sorted(scheduled) == sorted((i, length) for i in range(7) for length in [125, 126])
+        scheduled.clear()
+        runner._replay_with_attention_updates(b, a, inputs, 126)
+        runner.finish_request()
+        assert sorted(scheduled) == [(i, 127) for i in range(7)]
+        scheduled.clear()
+        runner._replay_with_attention_updates(a, b, inputs, 127)
+        runner.finish_request()
+        assert sorted(scheduled) == [(i, 127) for i in range(7)]
+        assert len(steps) == 3
+
+
+def test_failed_async_attention_submission_poisons_runner():
+    from concurrent.futures import Future
+
+    runner = NPUExactGraphRunner(attention_update_workers=1, kv_capacity=127)
+    failed: Future[None] = Future()
+    failed.set_exception(RuntimeError("failed to update attention"))
+    drained = []
+    runner._attention_streams = (
+        SimpleNamespace(synchronize=lambda: drained.append(0)),
+        SimpleNamespace(synchronize=lambda: drained.append(1)),
+    )
+    runner._pending_updates = (failed,)
+    with pytest.raises(RuntimeError, match="failed to update attention"):
+        runner.finish_request()
+    assert drained == [0, 1]
+    with pytest.raises(RuntimeError, match="restart the stage process"):
+        runner.run("decode", (torch.tensor([1]),), (), lambda token: (token,), kv_length=2)
