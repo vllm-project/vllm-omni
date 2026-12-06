@@ -5,6 +5,7 @@
 
 import gc
 import json
+import logging
 import weakref
 from dataclasses import replace
 from datetime import timedelta
@@ -3433,6 +3434,32 @@ class TestDistributedComponentSelection:
             "all_gather_into_tensor",
             lambda output, local, group: output.copy_(local.repeat(2)),
         )
+        backend.disable()
+
+    def test_enable_logs_setup_phases_and_ring_progress(self, patched_offload_runtime, caplog):
+        pipeline = _GenericDistributedEncoderPipeline()
+        backend = DistributedLayerwiseOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                pin_cpu_memory=False,
+                dp_size=2,
+                components=frozenset({"dit", "text_encoder"}),
+                dlo_transfers={"dit": "allgather", "text_encoder": "rank-local"},
+            ),
+            torch.device("cpu"),
+        )
+        backend.dp_group = object()
+
+        with caplog.at_level(logging.INFO, logger=dist_backend_module.logger.name):
+            backend.enable(pipeline)
+
+        messages = [record.getMessage() for record in caplog.records]
+        assert any(m.startswith("DLO setup phase start: preparing pipeline components") for m in messages)
+        assert any(m.startswith("DLO setup phase done: pipeline components prepared") for m in messages)
+        assert any(m.startswith("DLO ring setup:") and "component=dit" in m for m in messages)
+        assert any(m.startswith("DLO ring setup progress:") and "blocks=1/" in m for m in messages)
+        assert any(m.startswith("DLO ring setup complete:") and "component=dit" in m for m in messages)
+        assert any("rank_local=" in m and "MiB/s" in m for m in messages if m.startswith("DLO ring setup progress:"))
         backend.disable()
 
     def test_partial_dit_enable_failure_restores_weights_and_hooks(
