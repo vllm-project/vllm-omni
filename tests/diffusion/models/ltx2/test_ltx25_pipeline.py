@@ -432,10 +432,18 @@ def _tiny_ltx25_diffusion_decoder():
     )
 
 
-def test_ltx25_native_diffusion_decoder_falls_back_to_diffusers_weights(monkeypatch, tmp_path, caplog):
+@pytest.mark.parametrize("has_type_emb", [True, False], ids=["current", "rc4"])
+def test_ltx25_native_diffusion_decoder_falls_back_to_diffusers_weights(monkeypatch, tmp_path, caplog, has_type_emb):
     """Without the Native checkpoint, load the repo's diffusion_decoder/ weights."""
+    from safetensors.torch import load_file, save_file
+
     reference = _tiny_ltx25_diffusion_decoder()
     reference.save_pretrained(tmp_path / "diffusion_decoder")
+    if has_type_emb:
+        weights = tmp_path / "diffusion_decoder" / "diffusion_pytorch_model.safetensors"
+        state_dict = load_file(weights)
+        state_dict["decoder.type_emb"] = torch.zeros(2, 8)
+        save_file(state_dict, weights, metadata={"format": "pt"})
 
     def unresolvable(model, repo_id, filename, **kwargs):
         raise FileNotFoundError(f"Unable to resolve LTX artifact {filename!r}.")
@@ -473,6 +481,29 @@ def test_ltx25_native_diffusion_decoder_falls_back_to_diffusers_weights(monkeypa
         assert tensor.device.type == "cpu", name
         assert torch.equal(tensor, expected[name].to(torch.bfloat16)), name
     assert "diffusion_decoder/" in caplog.text
+    assert ("rc4" in caplog.text) is not has_type_emb
+
+
+@pytest.mark.parametrize(
+    ("in_model", "unexpected", "missing", "expected"),
+    [
+        (False, True, False, True),
+        (True, False, False, True),
+        (True, False, True, False),
+        (False, False, False, False),
+    ],
+    ids=["unused-key", "model-key-loaded", "model-key-missing", "absent"],
+)
+def test_ltx25_keyframe_type_embedding_detection(in_model, unexpected, missing, expected):
+    key = "decoder.type_emb"
+    decoder = torch.nn.Module()
+    decoder.state_dict = lambda: {key: torch.zeros(1)} if in_model else {}
+    loading_info = {
+        "unexpected_keys": [key] if unexpected else [],
+        "missing_keys": [key] if missing else [],
+    }
+
+    assert ltx2_components._has_keyframe_type_embedding(decoder, loading_info) is expected
 
 
 def test_ltx25_neighborhood_processor_uses_triton_on_rocm(monkeypatch):
