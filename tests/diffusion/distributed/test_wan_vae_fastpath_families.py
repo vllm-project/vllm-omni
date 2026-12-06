@@ -329,11 +329,12 @@ def test_most_specific_family_wins_and_lazy_families_keep_earlier_registrations(
     fam._role_types.cache_clear()
 
 
-def test_fp32_channel_norm_is_the_upcast_reduction_and_probes_once(monkeypatch) -> None:
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_fp32_channel_norm_is_the_upcast_reduction_and_probes_once(monkeypatch, dtype: torch.dtype) -> None:
     from vllm_omni.diffusion.layers import vae_rms_norm as vrn
 
     monkeypatch.setattr(vrn, "_FP32_NORM_VERDICTS", {})
-    x = torch.randn(1, 96, 2, 5, 7).to(torch.bfloat16)
+    x = torch.randn(1, 96, 2, 5, 7).to(dtype)
     expected = x.float().norm(2, 1, keepdim=True)
     probes = []
     probe = vrn._fp32_norm_probe
