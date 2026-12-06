@@ -146,6 +146,14 @@ _REF_AUDIO_MAX_DURATION = 30.0  # seconds
 _LOUDNESS_TARGET_RMS = 0.09
 _LOUDNESS_PEAK_CEIL = 0.95
 _LOUDNESS_MIN_GAIN = 1.01
+# Gain ceiling: covers the measured quiet-but-valid floor (RMS 0.006 needs
+# 15x to reach the target) while bounding any pathological amplification.
+_LOUDNESS_MAX_GAIN = 15.0
+# Low-level bypass, at the badcase guard's silence boundary: below this RMS
+# the input is silence or non-speech (measured runaway-silence floor ~0.001),
+# and scalar gain cannot improve the speech-to-noise ratio — amplifying a
+# noise-floor clip would only make hiss louder.
+_LOUDNESS_MIN_INPUT_RMS = 0.004
 # Models with no built-in speakers: an unknown voice name must be uploaded first.
 _NO_BUILTIN_SPEAKER_LABELS = {
     "cosyvoice3": "CosyVoice3",
@@ -173,18 +181,25 @@ def _check_ref_audio_duration(duration: float) -> None:
 
 
 def _loudness_norm_enabled_from_env() -> bool:
-    """Resolve ``VLLM_OMNI_SPEECH_LOUDNESS_NORM`` with the usual truthy spellings."""
-    return os.environ.get("VLLM_OMNI_SPEECH_LOUDNESS_NORM", "1").strip().lower() not in {"0", "false", "no", "off"}
+    """Resolve ``VLLM_OMNI_SPEECH_LOUDNESS_NORM`` (opt-in: default off).
+
+    Opt-in until quiet valid speech can be reliably distinguished from
+    non-speech (noise-floor) clips; the enabled path still carries a
+    low-level bypass and a gain ceiling as defense in depth.
+    """
+    return os.environ.get("VLLM_OMNI_SPEECH_LOUDNESS_NORM", "0").strip().lower() not in {"", "0", "false", "no", "off"}
 
 
 def _loudness_normalize_audio(audio: np.ndarray) -> tuple[np.ndarray, float]:
     """Boost-only RMS normalization for a quiet clip; returns ``(audio, gain)``.
 
-    ``gain = min(target_rms / rms, peak_ceil / peak)`` — the peak term caps the
-    boost so the normalized clip never clips on the downstream int16
-    conversion. Empty input, silence (``rms <= 0``), clips already at healthy
-    loudness (``rms >= target``), and boosts below the 1.01 threshold are
-    returned untouched with gain ``1.0``. Loud clips are never attenuated.
+    ``gain = min(target_rms / rms, peak_ceil / peak, max_gain)`` — the peak
+    term caps the boost so the normalized clip never clips on the downstream
+    int16 conversion, and the max-gain ceiling bounds amplification of
+    borderline clips. Empty input, silence, clips below the non-speech floor
+    (``rms < _LOUDNESS_MIN_INPUT_RMS``), clips already at healthy loudness
+    (``rms >= target``), and boosts below the 1.01 threshold are returned
+    untouched with gain ``1.0``. Loud clips are never attenuated.
     """
     audio = np.asarray(audio, dtype=np.float32)
     flat = audio.reshape(-1)
@@ -193,8 +208,13 @@ def _loudness_normalize_audio(audio: np.ndarray) -> tuple[np.ndarray, float]:
     rms = float(np.sqrt(np.mean(flat * flat)))
     if rms <= 0.0 or rms >= _LOUDNESS_TARGET_RMS:
         return audio, 1.0
+    if rms < _LOUDNESS_MIN_INPUT_RMS:
+        # Non-speech territory (silence / noise floor): scalar gain does not
+        # improve the speech-to-noise ratio, so leave the clip untouched
+        # instead of amplifying hiss toward the target.
+        return audio, 1.0
     peak = float(np.abs(flat).max()) or 1.0
-    gain = min(_LOUDNESS_TARGET_RMS / rms, _LOUDNESS_PEAK_CEIL / peak)
+    gain = min(_LOUDNESS_TARGET_RMS / rms, _LOUDNESS_PEAK_CEIL / peak, _LOUDNESS_MAX_GAIN)
     if gain <= _LOUDNESS_MIN_GAIN:
         return audio, 1.0
     return audio * gain, gain
