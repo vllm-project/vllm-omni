@@ -59,3 +59,51 @@ def sample_topk_gumbel(
         enable_fp_fusion=False,
     )
     return output
+
+
+@triton.jit
+def _select_nucleus(
+    scores, order, probs, cdf, noise, output, width: tl.constexpr, block: tl.constexpr, top_p: tl.constexpr
+):
+    row = tl.program_id(0)
+    idx = tl.arange(0, block)
+    active = idx < width
+    off = row * width + idx
+    token = tl.load(order + off, active, other=block).to(tl.int32)
+    logits = tl.load(scores + off, active, other=-float("inf")).to(tl.float32)
+    probability = tl.load(probs + off, active, other=0)
+    cumulative = tl.load(cdf + off, active, other=0)
+    keep = ~((cumulative - probability) >= top_p)
+    gumbel = tl.load(noise + row * width + token, active, other=0)
+    value = tl.where(active & keep, logits, -float("inf")) - gumbel
+    maximum = tl.max(value, 0)
+    first = tl.min(tl.where(active & (value == maximum), token, block), 0)
+    first_nan = tl.min(tl.where(active & (value != value), token, block), 0)
+    tl.store(output + row, tl.where(first_nan < block, first_nan, first))
+
+
+def sample_sorted_nucleus_gumbel(
+    sorted_logits: torch.Tensor,
+    original_indices: torch.Tensor,
+    probabilities: torch.Tensor,
+    cumulative_probabilities: torch.Tensor,
+    uniforms: torch.Tensor,
+    top_p: float,
+) -> torch.Tensor:
+    """Fuse nucleus masking, inverse permutation and seeded Gumbel argmax."""
+    batch, width = sorted_logits.shape
+    noise = torch.log(-torch.log(uniforms)).contiguous()
+    output = torch.empty((batch, 1), device=sorted_logits.device, dtype=torch.long)
+    _select_nucleus[(batch,)](
+        sorted_logits.contiguous(),
+        original_indices.contiguous(),
+        probabilities.contiguous(),
+        cumulative_probabilities.contiguous(),
+        noise,
+        output,
+        width,
+        triton.next_power_of_2(width),
+        top_p,
+        enable_fp_fusion=False,
+    )
+    return output

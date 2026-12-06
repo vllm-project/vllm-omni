@@ -67,6 +67,15 @@ releases each chunk slot. CUDA retains its asynchronous output path. This
 adaptation alone does not establish a performance or audio-quality gain.
 The duplex profile remains on MRv1.
 
+The opt-in `qwen3_omni_moe_npu_optimized.yaml` profile captures the full
+Talker residual-codebook loop with request-local sampling uniforms. Within
+each graph, the sampler fuses the nucleus mask, inverse permutation and
+Gumbel selection. Code2Wav keeps attention and convolution history in
+32 request-owned slots for the fixed initial and continuation chunk sizes.
+It replays exact row groups and copies outputs before a replay can reuse
+their storage. The generation runner releases slots when requests finish.
+Requests outside the slot or sequence contract use windowed decoding.
+
 Non-streaming NPU Code2Wav uses longer windows: 300 codec frames for the
 first chunk and 325 for subsequent chunks including left context. It caps
 each decoder batch at 8 rows and captures both windows for row counts 1–8

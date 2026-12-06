@@ -38,6 +38,17 @@ The NPU Thinker and Talker use an Ascend model state for attention metadata whil
 All AR and generation stages use Model Runner V2. `model_runner: v1` is rejected;
 backend and model-state support must be validated for the selected hardware.
 
+On Ascend A3, opt in to the streaming throughput profile with:
+
+```bash
+vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
+  --deploy-config vllm_omni/deploy/qwen3_omni_moe_npu_optimized.yaml
+```
+
+This profile uses the same three-chip placement as the default NPU deployment.
+It replays the Talker residual-codebook loop and reuses Code2Wav history
+across fixed-size audio chunks. See the [Ascend MRv2 design notes](../../../design/qwen3_omni_mrv2_performance.md#ascend-generation-stage).
+
 On B200/B300-class GPUs (SM100/SM103) with cuDNN 9.20.0, Qwen3-Omni
 automatically runs Code2Wav in FP32 when its configured precision resolves to
 BF16 or FP16. This avoids incorrect low-precision convolutions that can make
