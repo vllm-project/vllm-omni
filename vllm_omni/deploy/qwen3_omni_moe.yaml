@@ -1,5 +1,5 @@
-# Qwen3-Omni-MoE production deploy, verified on 2x H100 (stage 0 on cuda:0,
-# stages 1+2 on cuda:1).
+# Qwen3-Omni-MoE production deploy. On CUDA, the Thinker runs on GPU 0
+# and the Talker and Code2Wav share GPU 1 through MPS.
 #
 # Runner selection:
 #   Model Runner V2 is the default on CUDA, ROCm, NPU and XPU. V1 overrides
@@ -27,6 +27,8 @@ connectors:
     name: SharedMemoryConnector
     extra:
       initial_codec_chunk_frames: 4
+      codec_chunk_ramp: null
+      talker_first_audio: false
       codec_chunk_frames: 25
       codec_left_context_frames: 25
 
@@ -93,8 +95,24 @@ platforms:
   # Q/K RMSNorm reductions into the rotary operations and materially change
   # Qwen3-Omni audio output (#6090). Keep MRoPE on its CUDA path instead.
   cuda:
+    cuda_mps: true
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          code_predictor_kv_cache: true
+          code_predictor_short_kv: true
+          code_predictor_fused_sampling: true
+          code_predictor_fused_seeded_uniforms: true
+          codec_graph_batch_sizes: [2, 3, 4, 6, 8, 12, 16]
+          codec_fused_snake: true
+          codec_cudnn_benchmark: true
+          codec_state_slots: 32
+          talker_text_projection_cache: true
+          talker_text_projection_cache_max_mib: 300
+          talker_text_projection_verify_hits: 64
     stages:
       - stage_id: 0
+        block_size: 16
         compilation_config:
           custom_ops: ["+rotary_embedding"]
 

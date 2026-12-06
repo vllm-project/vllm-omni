@@ -17,6 +17,42 @@ sampling behavior; short KV is explicitly selected by the deployment profile.
 Use `vllm_omni/deploy/qwen3_omni_moe_mrv2_h200.yaml` for the experimental H200
 profile. Preserve a control with `code_predictor_fused_sampling=false` and
 `codec_cudnn_benchmark=false` when C64 P99 is the primary requirement.
+
+The experimental connector option `code_predictor_fused_seeded_uniforms: true`
+combines the request-local residual-codebook random draws into one CUDA kernel.
+It retains the native FP32 Philox values and generator offsets for independent
+seeded rows with vocabulary 2048, including reordered requests and graph padding.
+The runner stages seeds and counters outside graph replay. Unseeded, mixed,
+shared-generator and unsupported tensor layouts keep native draws. This is an
+opt-in CUDA path tied to ATen's 2048-element uniform draw mapping; changing that
+mapping requires rerunning the GPU value/state parity tests before enabling it.
+Model quality and end-to-end speed still require workload measurements.
+
+## Default CUDA turn serving
+
+`vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni` selects
+`qwen3_omni_moe.yaml`. On CUDA, the Thinker runs on GPU 0 with 16-token KV
+blocks for shared prompts. The Talker and Code2Wav share GPU 1 through MPS.
+The Talker caches static text projections and fuses seeded residual-codebook
+draws. Audio starts with four codec frames and continues in 25-frame chunks.
+The default Thinker retains its 0.90 GPU memory utilization target. The two-L20X
+benchmark set it to 0.78 on its dedicated Thinker GPU.
+
+Code2Wav retains transformer and convolution history in 32 request-owned slots.
+A request that misses slot admission uses the windowed decoder throughout
+its stream. A sequence gap also switches the request to that decoder, which
+reconstructs history from the transmitted left-context frames. Deployments
+that enable `codec_chunk_ramp` use the windowed decoder from the first chunk.
+Eager and synchronous deployments also bypass the stateful decoder. A recoverable
+CUDA graph capture failure uses windowed decoding, with eager execution if the
+windowed graphs could not be captured.
+The projection cache accepts only explicitly tagged static text embeddings and is disabled
+for LoRA and resumable requests. The retained projection storage is capped at
+300 MiB per Talker worker by default. Set
+`talker_text_projection_cache_max_mib` in the connector's `extra` to set a
+different budget. A miss beyond the budget projects the embedding directly.
+Weight reload clears the entries and resets the storage count.
+
 cuDNN search restores process settings on exit and has startup cost. Kernel
 arithmetic is not bitwise-equivalent; the first-frame decoder uses additional
 model memory. `vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml` runs these MRv2
