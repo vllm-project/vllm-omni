@@ -141,20 +141,22 @@ def test_cpu_budget_respects_v1_parent_quota(tmp_path):
     assert stage0._cgroup_cpu_budget("3:cpu,cpuacct:/service", mount) == 3
 
 
-def test_cpu_budget_skips_unrelated_cgroup_mount(tmp_path):
+@pytest.mark.parametrize("membership", ["/", "/actual/service"])
+def test_cpu_budget_prefers_direct_cgroup_mount(tmp_path, membership):
     actual = tmp_path / "main"
-    group = actual / "actual" / "service"
+    group = actual / membership.lstrip("/")
     group.mkdir(parents=True)
     (group / "cpu.max").write_text("800000 100000", encoding="utf-8")
     other = tmp_path / "other"
-    other.mkdir()
-    (other / "cpu.max").write_text("100000 100000", encoding="utf-8")
+    alias = other / membership.lstrip("/")
+    alias.mkdir(parents=True)
+    (alias / "cpu.max").write_text("100000 100000", encoding="utf-8")
     mounts = (
         f"31 18 0:29 / {actual.as_posix()} rw - cgroup2 cgroup rw\n"
         f"32 18 0:29 /other {other.as_posix()} rw - cgroup2 cgroup rw"
     )
 
-    assert stage0._cgroup_cpu_budget("0::/actual/service", mounts) == 8
+    assert stage0._cgroup_cpu_budget(f"0::{membership}", mounts) == 8
 
 
 def test_thread_start_failure_disables_prefetch_and_discards_queued_work(monkeypatch):

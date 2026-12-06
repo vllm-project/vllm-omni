@@ -73,7 +73,8 @@ def _cgroup_cpu_budget(groups: str, mounts: str) -> int | None:
         if not controllers or "cpu" in controllers.split(","):
             memberships["cgroup" if controllers else "cgroup2"] = PurePosixPath(membership)
 
-    limits = []
+    direct_mounts: dict[str, list[tuple[Path, Path]]] = {}
+    relative_mounts: dict[str, list[tuple[Path, Path]]] = {}
     for entry in mounts.splitlines():
         mount, _, fs = entry.partition(" - ")
         kind, _, options = fs.split(maxsplit=2)
@@ -84,26 +85,39 @@ def _cgroup_cpu_budget(groups: str, mounts: str) -> int | None:
         group_path = memberships[kind]
         if not group_path.is_absolute() or ".." in group_path.parts:
             continue
-        relative = group_path.relative_to(root if group_path.is_relative_to(root) else "/")
+        direct = group_path.is_relative_to(root)
+        relative = group_path.relative_to(root if direct else "/")
         directory = Path(mount_point)
         group = directory.joinpath(*relative.parts)
-        if not group.is_dir():
-            continue
-        for path in (group, *group.parents):
-            if not path.is_relative_to(directory):
-                break
-            with suppress(OSError, ValueError):
-                if kind == "cgroup2":
-                    quota, period = (path / "cpu.max").read_text(encoding="utf-8").split()
-                    if quota == "max":
-                        continue
-                else:
-                    quota = (path / "cpu.cfs_quota_us").read_text(encoding="utf-8")
-                    period = (path / "cpu.cfs_period_us").read_text(encoding="utf-8")
-                quota_us, period_us = int(quota), int(period)
-                if quota_us > 0 and period_us > 0:
-                    limits.append(max(1, quota_us // period_us))
+        if group.is_dir():
+            resolved = direct_mounts if direct else relative_mounts
+            resolved.setdefault(kind, []).append((directory, group))
+
+    limits = []
+    for kind in memberships:
+        resolved_mounts = direct_mounts.get(kind, [])
+        if not resolved_mounts and len(relative_mounts.get(kind, [])) == 1:
+            resolved_mounts = relative_mounts[kind]
+        for directory, group in resolved_mounts:
+            limits.extend(_cgroup_mount_cpu_limits(kind, directory, group))
     return min(limits, default=None)
+
+
+def _cgroup_mount_cpu_limits(kind: str, directory: Path, group: Path) -> Generator[int, None, None]:
+    for path in (group, *group.parents):
+        if not path.is_relative_to(directory):
+            break
+        with suppress(OSError, ValueError):
+            if kind == "cgroup2":
+                quota, period = (path / "cpu.max").read_text(encoding="utf-8").split()
+                if quota == "max":
+                    continue
+            else:
+                quota = (path / "cpu.cfs_quota_us").read_text(encoding="utf-8")
+                period = (path / "cpu.cfs_period_us").read_text(encoding="utf-8")
+            quota_us, period_us = int(quota), int(period)
+            if quota_us > 0 and period_us > 0:
+                yield max(1, quota_us // period_us)
 
 
 def _frame_preprocess_pool(max_workers: int | None, *, prefetch: bool = False) -> ThreadPoolExecutor | None:
