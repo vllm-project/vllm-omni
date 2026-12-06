@@ -417,7 +417,6 @@ class Wan22AnimatePipeline(nn.Module, SupportImageInput, SupportsComponentDiscov
         grid_sizes_gen = torch.tensor(
             [[latents.size(2) // pt, latents.size(3) // ph, latents.size(4) // pw]],
             dtype=torch.long,
-            device=device,
         )
         do_cfg = guidance_scale > 1.0 and context_uncond is not None
         kv_cache = WanAnimate2KVCache()

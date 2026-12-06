@@ -784,11 +784,9 @@ class WanAnimate2Transformer3DModel(nn.Module):
         """Populate driving-video KV cache once per request."""
         device = x_ref.device
         x_emb = self.patch_embedding(x_ref)
-        grid_sizes_ref = torch.tensor(
-            [list(x_emb.shape[2:]) for _ in range(x_emb.size(0))],
-            dtype=torch.long,
-            device=device,
-        )
+        # Shape metadata stays on CPU: blocks read it with .tolist() every layer,
+        # which would force a GPU sync per call if it lived on the device.
+        grid_sizes_ref = torch.tensor([list(x_emb.shape[2:]) for _ in range(x_emb.size(0))], dtype=torch.long)
         kv_cache.grid_sizes_ref = grid_sizes_ref
         tokens = x_emb.flatten(2).transpose(1, 2)
 
@@ -832,11 +830,9 @@ class WanAnimate2Transformer3DModel(nn.Module):
             raise RuntimeError("forward_ref must be called before forward_gen")
         device = x.device
         x_emb = self.patch_embedding(x)
-        grid_sizes = torch.tensor(
-            [list(x_emb.shape[2:]) for _ in range(x_emb.size(0))],
-            dtype=torch.long,
-            device=device,
-        )
+        # Shape metadata stays on CPU: blocks read it with .tolist() every layer,
+        # which would force a GPU sync per call if it lived on the device.
+        grid_sizes = torch.tensor([list(x_emb.shape[2:]) for _ in range(x_emb.size(0))], dtype=torch.long)
         tokens = x_emb.flatten(2).transpose(1, 2)
 
         freqs = self._get_freqs(device, 0, 0, 0)
