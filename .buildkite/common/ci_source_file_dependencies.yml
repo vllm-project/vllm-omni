@@ -877,6 +877,7 @@ source_file_dependencies:
     - vllm_omni/worker/talker_multiframe.py
     - docker/Dockerfile.npu.ci
     - requirements/npu.txt
+    - requirements/npu-test.txt
     - .buildkite/npu/scripts/build-npu-image.sh
 
   ci_rocm:
@@ -1989,6 +1990,7 @@ source_file_dependencies:
     - vllm_omni/platforms/
     - vllm_omni/config/
     - tests/diffusion/distributed/test_comm.py
+    - tests/diffusion/distributed/test_fused_qkv_pack.py
     - tests/diffusion/distributed/test_cfg_parallel.py
     - tests/helpers/distributed.py
     - tests/helpers/mark.py
@@ -2028,20 +2030,24 @@ source_file_dependencies:
     - tests/e2e/accuracy/test_hunyuan_image3_lora.py
     - vllm_omni/diffusion/lora/
 
-  diffusion_hunyuan_image3_perf:
+  diffusion_hunyuan_image3_perf_cuda: &hunyuan_image3_perf
     - *hunyuan_image3
+    - vllm_omni/benchmarks/patch/patch.py
+    - vllm_omni/worker_v2/omni_ar_model_runner.py
+    - vllm_omni/quantization/
     - tests/dfx/perf/scripts/run_benchmark.py
     - tests/dfx/conftest.py
     - tests/assets/hunyuan_image3/
-    - tests/dfx/perf/tests/test_hunyuan_image3_it2i.json
     - tests/dfx/perf/tests/test_hunyuan_image3_ar_tp2_dit_sp2.json
     - tests/dfx/perf/tests/test_hunyuan_image3_dit_sp4.json
-    - tests/dfx/perf/tests/test_hunyuan_image_tp2_cfgp2.json
-    - tests/dfx/perf/tests/test_hunyuan_image_tp2_sp2.json
-    - tests/dfx/perf/tests/test_hunyuan_image_tp4.json
-    - tests/dfx/perf/scripts/run_diffusion_benchmark.py
     - vllm_omni/deploy/hunyuan_image_3_moe.yaml
     - vllm_omni/deploy/hunyuan_image3_dit.yaml
+
+  diffusion_hunyuan_image3_perf_npu:
+    - *hunyuan_image3_perf
+    - vllm_omni/platforms/npu/worker/npu_omni_v2_model_runner.py
+    - vllm_omni/platforms/npu/layers/moe/
+    - vllm_omni/platforms/npu/platform.py
 
   diffusion_hunyuan_image3_reliability:
     - *hunyuan_image3
