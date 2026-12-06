@@ -224,6 +224,11 @@ def test_build_runner_stays_eager_when_unsafe(platform, overrides, refusal):
     assert build_denoise_graph_runner(_od_config(**overrides), _affine, "T", refusal=refusal) is None
 
 
+def test_allow_enforce_eager_keeps_the_runner(platform):
+    runner = build_denoise_graph_runner(_od_config(enforce_eager=True), _affine, "T", allow_enforce_eager=True)
+    assert runner is not None
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
