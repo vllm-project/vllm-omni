@@ -250,6 +250,11 @@ def test_stage1_sample_without_zero_star_passes_no_ctx():
     assert spy.calls[0]["kwargs"] is None
 
 
+def _stub_block_noise(batch_size, channel, num_frames, height, width, patch_size=(1, 2, 2), generator=None):
+    """Deterministic zero noise of the expected shape."""
+    return torch.zeros(batch_size, channel, num_frames, height, width)
+
+
 def test_stage2_sample_routes_zero_star_through_dispatcher():
     """Pyramid _stage2_sample must dispatch CFG (zero-star or not) instead of dual transformer calls."""
     torch.manual_seed(0)
@@ -260,11 +265,7 @@ def test_stage2_sample_routes_zero_star_through_dispatcher():
     # these tiny inputs; the routing under test starts after that step. Stub
     # it with deterministic noise of the expected shape so the test exercises
     # only the dispatch path.
-    pipeline.sample_block_noise = (
-        lambda batch_size, channel, num_frames, height, width, patch_size=(1, 2, 2), generator=None: torch.zeros(
-            batch_size, channel, num_frames, height, width
-        )
-    )
+    pipeline.sample_block_noise = _stub_block_noise
 
     pipeline._stage2_sample(
         latents=torch.randn(1, 4, 2, 8, 8),
