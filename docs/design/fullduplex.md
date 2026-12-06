@@ -1024,13 +1024,16 @@ for queue updates and the final validity check before delivery.
   the session publishes `input.processed` with the same item and epoch and its
   listen decision. The Thinker-only pipeline classifies the acknowledgement
   on the session mailbox using the text projector's current token position.
-  A previous unit's length stop therefore cannot change the next unit's
-  listen outcome. An old queued unit's listen cannot acknowledge the new input.
+  Multi-stage routing also bounds each decision to tokens produced since the
+  previous Stage0 segment ended, including length stops. An old queued unit's
+  listen cannot acknowledge the new input.
   Batched output can carry an empty identity before a row finishes
   prefill. The orchestrator retains the first nonempty identity through the
   segment's terminal decode and clears it at the boundary. Intermediate
-  snapshots carry only the identity. The benchmark waits for it before ending the clip, including
-  under cold compilation, and never forces a response to satisfy the barrier.
+  snapshots carry only the identity. For a speaking unit the benchmark waits
+  for the response belonging to its model turn to finish. A turn that ends
+  without output emits a terminal listen with the same epoch and turn ID. A later padding
+  unit's listen can arrive while that response is still in the Talker.
   Models opt in through `supports_input_processing_ack`; commits without a
   distinct submitted item do not advertise the barrier. This includes deferred
   commits that can still be coalesced behind an active response. Cancellation fences

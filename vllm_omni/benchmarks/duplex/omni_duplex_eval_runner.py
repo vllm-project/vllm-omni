@@ -369,10 +369,15 @@ def _session_capabilities(client: RealtimeDuplexClient) -> dict[str, object]:
     return {}
 
 
-def _is_model_listen_decision(event: dict[str, object]) -> bool:
+def _response_metadata(event: dict[str, object]) -> dict[str, object]:
     response = event.get("response")
     metadata = response.get("metadata") if isinstance(response, dict) else event.get("metadata")
-    return isinstance(metadata, dict) and metadata.get("buffering") is not True and metadata.get("model_listen") is True
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def _is_model_listen_decision(event: dict[str, object]) -> bool:
+    metadata = _response_metadata(event)
+    return metadata.get("buffering") is not True and metadata.get("model_listen") is True
 
 
 def _event_response_id(event: dict[str, object]) -> str | None:
@@ -454,7 +459,7 @@ def _completion_diagnostics(
         if event_type in {"input_audio_buffer.committed", "duplex.input.processed"}:
             details = event.get("event")
             if isinstance(details, dict):
-                for key in ("epoch", "item_id", "processing_required", "model_listen"):
+                for key in ("epoch", "item_id", "processing_required", "model_listen", "model_turn_id"):
                     if key in details:
                         row[key] = details[key]
             if "item_id" in event:
@@ -465,9 +470,8 @@ def _completion_diagnostics(
         if status is not None:
             row["response_status"] = status
         if event_type == "response.listen":
-            response = event.get("response")
-            metadata = response.get("metadata") if isinstance(response, dict) else event.get("metadata")
-            if isinstance(metadata, dict):
+            metadata = _response_metadata(event)
+            if metadata:
                 row["model_listen"] = metadata.get("model_listen")
                 row["buffering"] = metadata.get("buffering")
         state_events.append(row)
@@ -487,6 +491,61 @@ def _completion_diagnostics(
         "completion_event_type_counts": event_type_counts,
         "completion_state_events": state_events,
     }
+
+
+def _processed_commit_finished(
+    events: list[dict[str, object]], committed_at: int, item_id: object, epoch: object
+) -> bool:
+    """Wait for the committed unit and, if it spoke, its downstream response."""
+    if not isinstance(item_id, str) or not item_id:
+        raise ValueError("processing_required commit is missing its item_id")
+    created: dict[str, object] = {}
+    open_responses: set[str] = set()
+    created_after: set[str] = set()
+    processed = None
+    reply_finished = False
+    for index, event in enumerate(events):
+        kind = event.get("type")
+        if kind == "response.created":
+            response_id = _event_response_id(event)
+            if response_id is not None:
+                open_responses.add(response_id)
+                native = _response_metadata(event).get("duplex_event")
+                if isinstance(native, dict) and native.get("epoch") == epoch:
+                    created[response_id] = native.get("model_turn_id")
+                if index > committed_at:
+                    created_after.add(response_id)
+        elif kind == "duplex.input.processed" and index > committed_at and processed is None:
+            details = event.get("event")
+            if isinstance(details, dict) and details.get("item_id") == item_id and details.get("epoch") == epoch:
+                processed = details
+        elif kind == "response.listen" and processed is not None:
+            metadata = _response_metadata(event)
+            runtime = metadata.get("vllm_omni")
+            if (
+                metadata.get("reason") == "model_turn_completed_without_output"
+                and metadata.get("epoch") == epoch
+                and isinstance(runtime, dict)
+                and processed.get("model_turn_id") is not None
+                and runtime.get("model_turn_id") == processed["model_turn_id"]
+            ):
+                reply_finished = True
+        elif kind == "response.done":
+            response_id = _event_response_id(event)
+            status = _response_status(event)
+            if status == "failed" and index > committed_at:
+                return True  # The sample records the failure even if Stage0 could not acknowledge.
+            if response_id is None:
+                continue
+            open_responses.discard(response_id)
+            if processed is not None and status != "cancelled":
+                turn = processed.get("model_turn_id")
+                if turn is not None:
+                    reply_finished |= created.get(response_id) == turn
+                else:
+                    # Older processing acknowledgements do not identify a model turn.
+                    reply_finished |= response_id in created_after
+    return processed is not None and not open_responses and (processed.get("model_listen") is True or reply_finished)
 
 
 def _residual_unit_decided(
@@ -518,31 +577,8 @@ def _residual_unit_decided(
         return False
     committed = events[committed_at]
     commit_details = committed.get("event")
-    processed_at = committed_at
-    processed_listen = False
     if isinstance(commit_details, dict) and commit_details.get("processing_required") is True:
-        item_id = committed.get("item_id")
-        processed = next(
-            (
-                (index, details)
-                for index, event in enumerate(events[committed_at + 1 :], committed_at + 1)
-                if event.get("type") == "duplex.input.processed"
-                and isinstance(details := event.get("event"), dict)
-                and isinstance(item_id, str)
-                and details.get("item_id") == item_id
-                and details.get("epoch") == commit_details.get("epoch")
-            ),
-            None,
-        )
-        if processed is None:
-            # A listen delivered after the commit can still belong to an old
-            # queued unit, especially while cold compilation blocks Stage0.
-            return any(
-                event.get("type") == "response.done" and _response_status(event) == "failed"
-                for event in events[committed_at + 1 :]
-            )
-        processed_at, processed_details = processed
-        processed_listen = processed_details.get("model_listen") is True
+        return _processed_commit_finished(events, committed_at, committed.get("item_id"), commit_details.get("epoch"))
     created: set[str] = set()
     finished: set[str] = set()
     for event in events[:committed_at]:
@@ -561,7 +597,7 @@ def _residual_unit_decided(
     cancelled_after: set[str] = set()
     failed_open = False
     promotes_residual = False
-    for index, event in enumerate(events[committed_at + 1 :], committed_at + 1):
+    for event in events[committed_at + 1 :]:
         event_type = event.get("type")
         if event_type == "response.created":
             response_id = _event_response_id(event)
@@ -586,18 +622,11 @@ def _residual_unit_decided(
             if response_id in created_after:
                 if status == "cancelled":
                     cancelled_after.add(response_id)
-                elif index >= processed_at:
+                else:
                     return True
             continue
-        if (
-            index >= processed_at
-            and event_type == "response.listen"
-            and finished_open >= open_at_commit
-            and _is_model_listen_decision(event)
-        ):
+        if event_type == "response.listen" and finished_open >= open_at_commit and _is_model_listen_decision(event):
             return True
-    if processed_listen and finished_open >= open_at_commit:
-        return True
     if settled_silence_is_terminal:
         if created_after and cancelled_after >= created_after:
             return True

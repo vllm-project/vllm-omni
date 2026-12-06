@@ -524,6 +524,7 @@ class DuplexSessionRunner:
                             "epoch": self.session.epoch,
                             "item_id": item_id,
                             "model_listen": decision is not None and decision.metadata.get("model_listen") is True,
+                            "model_turn_id": context.model_turn_id,
                             "final_stage0_output": output if context.final_stage_id == 0 and decision is None else None,
                         },
                     )
@@ -1161,19 +1162,28 @@ class DuplexSessionRunner:
                 and self.session.state == DuplexSessionState.OPEN
             ):
                 output = item.payload.get("final_stage0_output")
-                self.emit(
-                    {
-                        "type": "input.processed",
-                        "session_id": self.session.session_id,
-                        "epoch": self.session.epoch,
-                        "item_id": item.payload["item_id"],
-                        "model_listen": (
-                            self.plugin.data_plane.final_stage0_is_listen(output)
-                            if output is not None
-                            else item.payload["model_listen"]
-                        ),
-                    }
+                model_listen = (
+                    self.plugin.data_plane.final_stage0_is_listen(output)
+                    if output is not None
+                    else item.payload["model_listen"]
                 )
+                processed = {
+                    "type": "input.processed",
+                    "session_id": self.session.session_id,
+                    "epoch": self.session.epoch,
+                    "item_id": item.payload["item_id"],
+                    "model_listen": model_listen,
+                }
+                if not model_listen:
+                    turn = item.payload.get("model_turn_id")
+                    if output is not None:
+                        # The final Thinker projects this snapshot next, on the same mailbox.
+                        turn = self.session.active_response_turn_id
+                        if turn is None:
+                            turn = self.session.turn_id
+                    if turn is not None:
+                        processed["model_turn_id"] = turn
+                self.emit(processed)
             return
         if item.kind == "stage_metrics":
             stage_metrics = item.payload.get("stage_metrics")

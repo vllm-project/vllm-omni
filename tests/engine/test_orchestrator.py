@@ -4693,7 +4693,9 @@ async def test_input_identity_survives_speaking_unit_decode_but_not_next_segment
     assert set(prefill) == {key}  # Do not retain the model's activation buffer.
     assert (await deliver({}))[key] is identity
     assert (await deliver({}, finished=True))[key] is identity
+    assert state.streaming.segment(0).output_token_count == 3
     assert key not in await deliver({}, finished=True)  # A later unit cannot reuse it.
+    assert state.streaming.segment(0).output_token_count == 1
 
     # A batched step republishes this decoding row's buffer payload, which
     # may be empty or describe a later append; the unit keeps its identity.
