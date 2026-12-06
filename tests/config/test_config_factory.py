@@ -256,6 +256,7 @@ class TestStageConfig:
                 "use_hsdp": True,
                 "hsdp_shard_size": 8,
                 "hsdp_replicate_size": 2,
+                "hsdp_shard_layers": 18,
             },
         )
 
@@ -274,6 +275,7 @@ class TestStageConfig:
         assert omega_config.engine_args.parallel_config.use_hsdp is True
         assert omega_config.engine_args.parallel_config.hsdp_shard_size == 8
         assert omega_config.engine_args.parallel_config.hsdp_replicate_size == 2
+        assert omega_config.engine_args.parallel_config.hsdp_shard_layers == 18
         assert "pipeline_parallel_size" not in omega_config.engine_args
         assert "data_parallel_size" not in omega_config.engine_args
         assert "tensor_parallel_size" not in omega_config.engine_args
@@ -307,6 +309,7 @@ class TestStageConfig:
                 "use_hsdp": True,
                 "hsdp_shard_size": 8,
                 "hsdp_replicate_size": 2,
+                "hsdp_shard_layers": 18,
             },
         )
 
@@ -325,6 +328,7 @@ class TestStageConfig:
         assert omega_config.engine_args.parallel_config.use_hsdp is True
         assert omega_config.engine_args.parallel_config.hsdp_shard_size == 8
         assert omega_config.engine_args.parallel_config.hsdp_replicate_size == 2
+        assert omega_config.engine_args.parallel_config.hsdp_shard_layers == 18
         assert "pipeline_parallel_size" not in omega_config.engine_args
         assert "data_parallel_size" not in omega_config.engine_args
         assert "tensor_parallel_size" not in omega_config.engine_args
@@ -4168,6 +4172,7 @@ stages:
                 "use_hsdp": True,
                 "hsdp_shard_size": 8,
                 "hsdp_replicate_size": 2,
+                "hsdp_shard_layers": 18,
                 "diffusion_attention_backend": "SAGE_ATTN",
                 "diffusion_kv_cache_dtype": "fp8",
                 "step_execution": True,
@@ -4200,6 +4205,7 @@ stages:
         assert omega_config.engine_args.parallel_config.use_hsdp is True
         assert omega_config.engine_args.parallel_config.hsdp_shard_size == 8
         assert omega_config.engine_args.parallel_config.hsdp_replicate_size == 2
+        assert omega_config.engine_args.parallel_config.hsdp_shard_layers == 18
 
     def test_llm_deploy_fields_can_be_overridden_by_cli(self, tmp_path):
         deploy_path = tmp_path / "llm_stage.yaml"

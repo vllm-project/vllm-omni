@@ -2222,6 +2222,7 @@ def test_sub_config_fields_match_structured_scopes():
         "mask_sp_padding",
         "hsdp_shard_size",
         "hsdp_replicate_size",
+        "hsdp_shard_layers",
     }
 
 
@@ -2418,6 +2419,18 @@ def test_diffusion_parallel_config_rejects_hsdp_with_tp_or_dp():
 
     with pytest.raises(ValueError, match="not compatible with DP"):
         OmniStageDiffusionParallelConfig(data_parallel_size=2, use_hsdp=True, hsdp_shard_size=2)
+
+
+@pytest.mark.parametrize("bad", [-2, 0])
+def test_diffusion_parallel_config_rejects_invalid_shard_layer_counts(bad):
+    """The stage config must not take a value DiffusionParallelConfig later rejects."""
+    with pytest.raises(ValueError, match="hsdp_shard_layers"):
+        OmniStageDiffusionParallelConfig(hsdp_shard_layers=bad)
+
+
+def test_diffusion_parallel_config_rejects_shard_layers_without_hsdp():
+    with pytest.raises(ValueError, match="requires use_hsdp"):
+        OmniStageDiffusionParallelConfig(hsdp_shard_layers=18)
 
 
 def test_from_pipeline_config_preserves_legacy_pp_dp_for_world_size():
