@@ -148,49 +148,74 @@ def test_build_records_packages_and_digest_and_checks_installed_commit(producer,
         "sglang_requirement": "sglang==0.5.23; sys_platform != 'darwin'",
     }
     packages = {"sglang": "0.5.23", "sglang-omni": "0.1", "torch": "2.14.1", "diffusers": "0.37.0"}
-    installed_sha = SHA
+    state = {"commit": SHA}
 
-    def output(*command):
+    def run(*command):
         commands.append(command)
-        if "inspect" in command:
-            return json.dumps([producer.IMAGE_REPOSITORY + "@sha256:" + "e" * 64])
-        if "cat" in command:
-            return '{"schema_version": 1, "patches": []}'
-        if "source_commit" in command[-1]:
-            return json.dumps({"direct_url": None, "source_commit": "f" * 40})
-        if "find_spec" in command[-1]:
-            return "[]"
-        if "direct_url.json" in command[-1]:
-            return json.dumps({"vcs_info": {"commit_id": installed_sha}})
-        return json.dumps(packages)
+        if command[:3] != ("docker", "buildx", "build"):
+            return
+        output_spec = command[command.index("--output") + 1]
+        if output_spec.startswith("type=local,dest="):
+            dest = Path(output_spec.removeprefix("type=local,dest="))
+            dest.mkdir(parents=True, exist_ok=True)
+            (dest / "evidence.json").write_text(
+                json.dumps(
+                    {
+                        "installed_packages": {"sglang": packages, "benchmark": packages},
+                        "sglang_omni_installation": {"vcs_info": {"commit_id": state["commit"]}},
+                        "sglang_installation": {"direct_url": None, "source_commit": "f" * 40},
+                        "runtime_source_files": [],
+                        "compatibility_patches": {"schema_version": 1, "patches": []},
+                    }
+                )
+            )
+        elif "push=true" in output_spec:
+            metadata = Path(command[command.index("--metadata-file") + 1])
+            metadata.write_text(json.dumps({"containerimage.digest": "sha256:" + "e" * 64}))
 
-    monkeypatch.setattr(producer, "output", output)
-    monkeypatch.setattr(producer, "run", lambda *args: commands.append(args))
+    monkeypatch.setattr(producer, "run", run)
     monkeypatch.setattr(
         producer.subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 0)
     )
     environment = producer.build_environment(source)
     assert environment["installed_packages"]["sglang"] == packages
+    assert environment["installed_packages"]["benchmark"] == packages
     assert environment["sglang_installation"] == {"direct_url": None, "source_commit": "f" * 40}
+    assert environment["runtime_source_files"] == []
+    assert environment["compatibility_patches"] == {"schema_version": 1, "patches": []}
+    assert environment["image_reference"] == producer.IMAGE_REPOSITORY + "@sha256:" + "e" * 64
     assert environment["image_digest"] == "sha256:" + "e" * 64
     assert environment["sglang_omni_installation"]["vcs_info"]["commit_id"] == SHA
-    build = next(command for command in commands if command[:3] == ("docker", "buildx", "build"))
-    assert f"SGLANG_OMNI_COMMIT={SHA}" in build
-    assert f"SGLANG_BASE_IMAGE={BASE}" in build
-    assert "--load" in build
+    builds = [command for command in commands if command[:3] == ("docker", "buildx", "build")]
+    evidence, pushed = builds
+    assert "--target" in evidence and evidence[evidence.index("--target") + 1] == "comparison-evidence"
+    assert evidence[evidence.index("--output") + 1].startswith("type=local,dest=")
+    assert "push=true" not in evidence[evidence.index("--output") + 1]
+    assert pushed[pushed.index("--target") + 1] == "runtime"
+    assert pushed[pushed.index("--output") + 1] == f"type=image,name={source['image_tag']},push=true"
+    for build in builds:
+        assert "--load" not in build
+        assert f"SGLANG_OMNI_COMMIT={SHA}" in build
+        assert f"SGLANG_BASE_IMAGE={BASE}" in build
+        assert "SGLANG_VERSION=0.5.23" in build
+        assert "docker/Dockerfile.other" in build
     cache = f"type=registry,ref={producer.IMAGE_REPOSITORY}:{producer.WEEKLY_CACHE_TAG}"
-    assert f"{cache}" in build
-    assert f"{cache},mode=max,compression=zstd,ignore-error=true" in build
+    assert cache in pushed
+    assert f"{cache},mode=max,compression=zstd,ignore-error=true" in pushed
+    assert f"{cache},mode=max,compression=zstd,ignore-error=true" not in evidence
     assert producer.WEEKLY_CACHE_TAG == "weekly-sglang-omni-build-cache"
-    assert "deps-cache" not in " ".join(build)
+    assert "deps-cache" not in " ".join(pushed)
     assert commands[0] == ("docker", "buildx", "use", producer.BUILDER_NAME)
-    assert ("docker", "push", source["image_tag"]) in commands
+    assert ("docker", "push", source["image_tag"]) not in commands
+    assert not any(command[:2] == ("docker", "run") for command in commands)
+    assert not any(command[:3] == ("docker", "image", "inspect") for command in commands)
     assert all("--gpus" not in command for command in commands)
-    installed_sha = "f" * 40
+    assert commands.index(evidence) < commands.index(pushed)
+    state["commit"] = "f" * 40
     commands.clear()
     with pytest.raises(ValueError, match="Installed SGLang-Omni commit"):
         producer.build_environment(source)
-    assert not any("push" in command for command in commands)
+    assert not any("push=true" in arg for command in commands for arg in command)
 
 
 def test_snapshot_download_failure_retries_the_original_resolved_main(producer, monkeypatch, tmp_path):

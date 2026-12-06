@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # Resolve these from the same weekly SGLang-Omni checkout before building.
 ARG SGLANG_BASE_IMAGE
-FROM ${SGLANG_BASE_IMAGE}
+FROM ${SGLANG_BASE_IMAGE} AS runtime
 
 ARG APP_DIR=/opt/vllm-omni
 ARG SGLANG_OMNI_COMMIT
@@ -99,6 +99,16 @@ RUN /opt/sglang/bin/python3 docker/patches/apply_comparison_patches.py && \
     CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 /opt/sglang/bin/python3 -c \
       "from sglang_omni.models.minicpm_o.components.token2wav.speech_tokenizer_weights import load_tokenizer_weights"
 
+# The weekly job reads this file from a scratch stage. It does not load or pull
+# the runtime image to collect package, commit, hash, and patch evidence.
+ARG SGLANG_VERSION
+RUN /opt/sglang/bin/python3 docker/scripts/emit_comparison_evidence.py
+
 # pytest and the common benchmark client use vLLM; only the server uses SGLang.
 ENV PATH=${VLLM_OMNI_VENV}/bin:${PATH}
 ENTRYPOINT []
+
+FROM scratch AS comparison-evidence
+COPY --from=runtime /opt/vllm-omni-comparison-evidence.json /evidence.json
+
+FROM runtime
