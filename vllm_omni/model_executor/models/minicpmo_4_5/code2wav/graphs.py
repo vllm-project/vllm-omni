@@ -1724,19 +1724,27 @@ class WholeEulerCFMGraphWrapper:
             # Streaming chunks run from the slot pool; the arena only holds
             # what reaches it (the prompt solve or fallback), not a steady batch.
             capacity, rows = max(capacity, offset + query_cap), max(rows, graph_batch)
+        reserve = capacity
         if self._cache and not arena.att_cache_fits(max(graph_batch, rows), offset + query_cap):
             # The captured graphs hold views of the current storage: retire
             # them, or they keep it alive beside the larger replacement.
+            if self.device.type == "cuda":
+                reserve = max(capacity, offset + 2 * query_cap)
             self._flush()
         try:
+            try:
+                att_cache = arena.att_cache_view(graph_batch, offset, start=query_cap, capacity=reserve, rows=rows)
+            except torch.OutOfMemoryError:
+                if reserve == capacity:
+                    raise
+                att_cache = arena.att_cache_view(graph_batch, offset, start=query_cap, capacity=capacity, rows=rows)
             statics = self._statics(
                 arena,
                 graph_batch=graph_batch,
                 channels=channels,
                 query_cap=query_cap,
                 spk_dim=spk_dim,
-                # Right behind the current chunk in the output view below.
-                att_cache=arena.att_cache_view(graph_batch, offset, start=query_cap, capacity=capacity, rows=rows),
+                att_cache=att_cache,
                 key_frames=offset + query_cap,
             )
             out_cnn_cache = arena.get_cnn_cache_out(graph_batch)

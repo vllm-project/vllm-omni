@@ -1843,7 +1843,10 @@ def test_whole_euler_graphs_share_one_attention_storage(monkeypatch: pytest.Monk
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
-def test_whole_euler_storage_growth_retires_the_graphs_on_the_old_storage(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("deny_headroom", [False, True], ids=["headroom", "memory_pressure"])
+def test_whole_euler_storage_growth_retires_the_graphs_on_the_old_storage(
+    monkeypatch: pytest.MonkeyPatch, deny_headroom: bool
+) -> None:
     """A capture that outgrows the attention storage must not leave the old one alive beside it."""
     pool = torch.cuda.graph_pool_handle()
     monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: pool)
@@ -1871,6 +1874,14 @@ def test_whole_euler_storage_growth_retires_the_graphs_on_the_old_storage(monkey
     assert wrapper._stats["flushes"] == 0
     assert len(wrapper._cache) == 2
 
+    cache_view = wrapper.arena.att_cache_view
+
+    def constrained_cache_view(*args, capacity=0, **kwargs):
+        if deny_headroom and capacity > 3 * w:
+            raise torch.OutOfMemoryError("simulated memory pressure")
+        return cache_view(*args, capacity=capacity, **kwargs)
+
+    monkeypatch.setattr(wrapper.arena, "att_cache_view", constrained_cache_view)
     wide = _whole_euler_chunk(1, 2 * w)
     graph_x, _, graph_att = wrapper.replay(**wide, cnn_cache=cnn, att_cache=att)
 
@@ -1894,6 +1905,13 @@ def test_whole_euler_storage_growth_retires_the_graphs_on_the_old_storage(monkey
     )
     torch.testing.assert_close(graph_x, eager_x, rtol=1e-4, atol=1e-5)
     torch.testing.assert_close(graph_att, eager_wide_att, rtol=1e-4, atol=1e-5)
+
+    assert wrapper.arena.att_cache_fits(1, 5 * w) == (not deny_headroom)
+    if not deny_headroom:
+        wider = _whole_euler_chunk(1, 4 * w)
+        assert wrapper.replay(**wider, cnn_cache=cnn, att_cache=att) is not None
+        assert wrapper.arena._att is storage
+        assert wrapper._stats["flushes"] == 1
     wrapper._flush()
 
 
