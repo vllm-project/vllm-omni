@@ -484,6 +484,48 @@ def test_ltx25_native_diffusion_decoder_falls_back_to_diffusers_weights(monkeypa
     assert ("rc4" in caplog.text) is not has_type_emb
 
 
+def test_ltx25_native_diffusion_decoder_prefers_native_checkpoint(monkeypatch, tmp_path):
+    """When the Native checkpoint resolves, the Diffusers fallback must not run."""
+    reference = _tiny_ltx25_diffusion_decoder()
+    reference.save_pretrained(tmp_path / "diffusion_decoder")
+    native = tmp_path / "ltx-2.5-video-vae-bf16.safetensors"
+    native.write_bytes(b"")
+
+    def resolve_native(model, repo_id, filename, **kwargs):
+        return str(native)
+
+    def native_load(cls, path, passed_config, dtype):
+        assert path == str(native)
+        return reference
+
+    def diffusers_load_must_not_run(*_args, **_kwargs):
+        raise AssertionError("the Diffusers fallback should not run when the Native checkpoint resolves")
+
+    monkeypatch.setattr(ltx2_components, "resolve_ltx_artifact", resolve_native)
+    monkeypatch.setattr(
+        ltx2_components.DistributedLTX2VideoDiffusionDecoderModel,
+        "from_ltx25_native_checkpoint",
+        classmethod(native_load),
+    )
+    monkeypatch.setattr(
+        ltx2_components.DistributedLTX2VideoDiffusionDecoderModel,
+        "from_pretrained",
+        classmethod(diffusers_load_must_not_run),
+    )
+    monkeypatch.setattr(
+        ltx2_components.DistributedLTX2VideoDiffusionDecoderModel,
+        "init_distributed",
+        lambda self: setattr(self, "distributed_initialized", True),
+    )
+
+    decoder = ltx2_components._load_ltx25_native_diffusion_decoder(
+        str(tmp_path), local_files_only=True, dtype=torch.bfloat16, revision=None
+    )
+
+    assert type(decoder) is ltx2_components.DistributedLTX2VideoDiffusionDecoderModel
+    assert decoder.distributed_initialized is True
+
+
 @pytest.mark.parametrize(
     ("in_model", "unexpected", "missing", "expected"),
     [

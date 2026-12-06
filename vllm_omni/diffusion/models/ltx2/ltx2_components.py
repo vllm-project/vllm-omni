@@ -719,9 +719,11 @@ def _load_ltx25_native_diffusion_decoder(
             _LTX2_DIFFUSION_DECODER_SUBFOLDER,
             model,
         )
-        decoder, loading_info = DistributedLTX2VideoDiffusionDecoderModel.from_pretrained(
+        decoder, loading_info = from_pretrained_with_prefetch(
+            DistributedLTX2VideoDiffusionDecoderModel.from_pretrained,
             model,
             subfolder=_LTX2_DIFFUSION_DECODER_SUBFOLDER,
+            prefetch_list=(_LTX2_DIFFUSION_DECODER_SUBFOLDER,),
             local_files_only=local_files_only,
             revision=revision,
             torch_dtype=dtype,
