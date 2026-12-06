@@ -234,6 +234,47 @@ def _load_mmap_transform_and_reconstruct(
             reconstructed = gathered[offset : offset + numel].view(tensor_metadata["shape"])
             torch.testing.assert_close(reconstructed, oracle_parameters[name])
 
+    # Also exercise the production dp_size > 1 path through initialize_hook()
+    # -> _pack_chunk_shards() -> chunked AllGather reconstruction.
+    from vllm_omni.diffusion.offloader import distributed_layerwise_backend as dist_backend
+
+    with (
+        patch.object(dist_backend.current_omni_platform, "Event", return_value=object()),
+        patch.object(dist_backend.current_omni_platform, "current_stream", return_value=object()),
+    ):
+        hook = DistributedLayerwiseOffloadHook(
+            next_block=target_block,
+            device=torch.device("cpu"),
+            dp_group=dp_group,
+            dp_size=dp_size,
+            rank=dp_rank,
+            copy_stream=object(),
+            comm_stream=object(),
+            pin_memory=False,
+            tensor_transforms=backend._mmap_transforms_by_tensor_id,
+            tensor_expected_metadata=backend._mmap_expected_metadata_by_tensor_id,
+            chunk_size_bytes=256,
+        )
+        hook.initialize_hook(nn.Module())
+    assert hook.manifest is not None
+    for dtype_manifest in hook.manifest.dtypes:
+        local_shard = hook.cpu_shards[dtype_manifest.dtype]
+        reconstructed_full = torch.empty(dtype_manifest.padded_numel, dtype=dtype_manifest.dtype, device="cpu")
+        for chunk in dtype_manifest.chunks:
+            local_chunk = local_shard[chunk.cpu_offset : chunk.cpu_offset + chunk.local_numel]
+            gathered_chunk = reconstructed_full[chunk.full_offset : chunk.full_offset + chunk.padded_numel]
+            dist.all_gather_into_tensor(gathered_chunk, local_chunk, group=dp_group)
+        for tensor_metadata in hook.metadata[dtype_manifest.dtype]:
+            name = tensor_metadata["name"]
+            offset = tensor_metadata["offset"]
+            numel = tensor_metadata["numel"]
+            reconstructed = torch.as_strided(
+                reconstructed_full[offset : offset + numel],
+                size=tensor_metadata["shape"],
+                stride=tensor_metadata["stride"],
+            )
+            torch.testing.assert_close(reconstructed, oracle_parameters[name])
+
 
 def _distributed_worker(rank: int, rendezvous: str, checkpoint_root: str) -> None:
     torch.set_num_threads(1)
