@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time as _time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
@@ -307,6 +308,17 @@ class StagePool:
         self._route_code2wav_by_load = (
             stage_id == 2 and options.get("minicpmo_vocoder_replica_route") == "adaptive_secondary"
         )
+        self._code2wav_primary_weight = 2.5
+        self._code2wav_secondary_limit = 16
+        if self._route_code2wav_by_load:
+            weight = options.get("minicpmo_vocoder_primary_weight", self._code2wav_primary_weight)
+            limit = options.get("minicpmo_vocoder_secondary_limit", self._code2wav_secondary_limit)
+            if not isinstance(weight, (int, float)) or not math.isfinite(weight) or weight <= 0:
+                raise ValueError("minicpmo_vocoder_primary_weight must be a finite positive number")
+            if type(limit) is not int or limit <= 0:
+                raise ValueError("minicpmo_vocoder_secondary_limit must be a positive integer")
+            self._code2wav_primary_weight = weight
+            self._code2wav_secondary_limit = limit
         self._talker_route_cursor = 0
         self._code2wav_route_cursor = 0
         self._request_bindings: dict[str, int] = {}
@@ -1113,10 +1125,10 @@ class StagePool:
         secondary = sum(replica == 1 for replica in bindings.values())
         # The secondary shares its device with Thinker and Talker. Include
         # prewarm reservations and keep headroom for their shared allocations.
-        if secondary >= 16:
+        if secondary >= self._code2wav_secondary_limit:
             return False
         if primary + secondary >= 8:
-            primary_wait = (primary + 1) / 2.5
+            primary_wait = (primary + 1) / self._code2wav_primary_weight
             secondary_wait = secondary + 1
             if abs(primary_wait - secondary_wait) >= 1:
                 return secondary_wait < primary_wait
