@@ -61,6 +61,8 @@ ACTIVATION_SCHEMES = ["dynamic"]
 # Ascend's npu_quant_matmul (QuantBatchMatmulV3) refuses a weight whose last
 # dimension exceeds this, and it fails at the first forward rather than at load
 # time. Layers still wider than the limit after TP sharding stay unquantized.
+# On Ascend 310P (npu_quant_matmul_dequant), this limit is kept conservatively
+# until an independent ceiling is verified for that kernel.
 NPU_QUANT_MATMUL_MAX_OUT_FEATURES = 65535
 
 logger = init_logger(__name__)
@@ -508,6 +510,13 @@ class Int8LinearMethod(BaseInt8LinearMethod):
         return output.reshape(*x.shape[:-1], output.shape[-1])
 
 
+def _is_npu_310p() -> bool:
+    """Return True when running on an Ascend 310P device."""
+    from vllm_omni.platforms.npu._310p import is_310p
+
+    return is_310p()
+
+
 class NPUInt8LinearMethod(BaseInt8LinearMethod):
     """
     NPU Linear method for Int8
@@ -519,6 +528,15 @@ class NPUInt8LinearMethod(BaseInt8LinearMethod):
 
     def __init__(self, quant_config: DiffusionInt8Config):
         super().__init__(quant_config)
+        self._is_310p: bool = _is_npu_310p()
+
+    @staticmethod
+    def _validate_310p_fp16(dtype: torch.dtype | None) -> None:
+        if dtype is not None and dtype != torch.float16:
+            raise NotImplementedError(
+                "Ascend 310P INT8 linear (npu_quant_matmul_dequant) only supports "
+                f"torch.float16 activations, got {dtype}."
+            )
 
     def create_weights(self, layer: torch.nn.Module, *args, **kwargs) -> None:
         if _fell_back_to_unquantized_npu(layer, *args, **kwargs):
@@ -526,8 +544,17 @@ class NPUInt8LinearMethod(BaseInt8LinearMethod):
         super().create_weights(layer, *args, **kwargs)
 
     def process_weights_after_loading(self, layer: Module) -> None:
-        layer.weight.data = layer.weight.data.t().contiguous()
-        layer.weight_scale.data = layer.weight_scale.data.squeeze()
+        if self._is_310p:
+            self._validate_310p_fp16(getattr(layer, "orig_dtype", None))
+            # Ascend 310P rejects transposed ND int8 weights in npu_quant_matmul
+            # (aclnnQuantMatmulV5 error 161002). Keep (N, K) contiguous ND
+            # weights for npu_quant_matmul_dequant, which also remains
+            # compatible with 310P's process-wide disable_internal_format().
+            layer.weight.data = layer.weight.data.contiguous()
+            layer.weight_scale.data = layer.weight_scale.data.flatten().to(torch.float32).contiguous()
+        else:
+            layer.weight.data = layer.weight.data.t().contiguous()
+            layer.weight_scale.data = layer.weight_scale.data.squeeze()
         layer.register_buffer("weight_scale_fp32", layer.weight_scale.data.float(), persistent=False)
 
     def apply(
@@ -540,6 +567,21 @@ class NPUInt8LinearMethod(BaseInt8LinearMethod):
         ori_dtype = x.dtype
 
         x = x.reshape(-1, ori_shape[-1])
+        if self._is_310p:
+            self._validate_310p_fp16(ori_dtype)
+            # npu_quant_matmul_dequant has no output_dtype argument; on 310P it
+            # preserves the float16 activation dtype.
+            output = torch_npu.npu_quant_matmul_dequant(
+                x.contiguous(),
+                layer.weight,
+                layer.weight_scale,
+                bias=None,
+                quant_mode="pertoken",
+            )
+            if bias is not None:
+                output = output + bias
+            return output.reshape(*ori_shape[:-1], -1)
+
         quantized_x, pertoken_scale = torch_npu.npu_dynamic_quant(x)
 
         output = torch_npu.npu_quant_matmul(
@@ -607,6 +649,9 @@ class NPUInt8OnlineLinearMethod(LazyWeightMixin, NPUInt8LinearMethod):
         if getattr(layer, "_already_called_process_weights_after_loading", False):
             return
 
+        if self._is_310p:
+            self._validate_310p_fp16(getattr(layer, "orig_dtype", None))
+
         if layer.weight.device == torch.device("meta"):
             weight = ModelWeightParameter(
                 data=torch.empty_like(layer.weight, device=layer._load_device),
@@ -621,7 +666,11 @@ class NPUInt8OnlineLinearMethod(LazyWeightMixin, NPUInt8LinearMethod):
         weight = layer.weight
         qweight, weight_scale = torch_npu.npu_dynamic_quant(weight)
 
-        qweight = qweight.t().contiguous()
+        if self._is_310p:
+            qweight = qweight.contiguous()
+            weight_scale = weight_scale.flatten().to(torch.float32).contiguous()
+        else:
+            qweight = qweight.t().contiguous()
 
         # Update layer with new values.
         replace_parameter(layer, "weight", qweight)
