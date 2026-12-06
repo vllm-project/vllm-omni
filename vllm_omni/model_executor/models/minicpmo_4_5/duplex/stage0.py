@@ -11,6 +11,7 @@ from collections.abc import Callable, Generator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field
+from pathlib import Path
 from threading import BoundedSemaphore, Event, Lock
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -39,6 +40,7 @@ _MINICPMO45_OPTIONAL_TOKEN_FIELDS = MiniCPMO45DuplexPolicy.OPTIONAL_TOKEN_FIELDS
 _MINICPMO45_FRAME_POOL_LOCK = Lock()
 _MINICPMO45_FRAME_POOLS: dict[tuple[int, bool], ThreadPoolExecutor] = {}
 _MAX_EARLY_FRAME_BATCHES = 32
+_MAX_VISION_CPU_WORKERS = 8
 
 
 def _optional_int(value: Any) -> int | None:
@@ -48,11 +50,40 @@ def _optional_int(value: Any) -> int | None:
         return None
 
 
+def _vision_cpu_budget() -> int:
+    """Bound the two pools by process affinity and the Linux cgroup v2 CPU quota."""
+    available = os.cpu_count() or 1
+    if hasattr(os, "sched_getaffinity"):
+        with suppress(OSError):
+            available = len(os.sched_getaffinity(0))
+    workers = min(_MAX_VISION_CPU_WORKERS, available)
+
+    # The visible cgroup mount can be rooted at the container's own group.
+    root = Path("/sys/fs/cgroup")
+    group = root
+    with suppress(OSError):
+        for line in Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines():
+            if line.startswith("0::"):
+                candidate = Path(line[3:].lstrip("/"))
+                if ".." not in candidate.parts:
+                    group = root / candidate
+                break
+    # A parent's quota also constrains its children. Check the mount root as
+    # well as the process group so container-relative and host-relative paths work.
+    for path in (group, *group.parents):
+        if not path.is_relative_to(root):
+            break
+        with suppress(OSError, ValueError):
+            quota, period = (path / "cpu.max").read_text(encoding="utf-8").split()
+            if quota != "max":
+                workers = min(workers, max(1, int(quota) // int(period)))
+
+    return workers
+
+
 def _frame_preprocess_pool(max_workers: int | None, *, prefetch: bool = False) -> ThreadPoolExecutor | None:
     """Keep incoming prefetch work separate from scheduled frame preparation."""
     available = os.cpu_count() or 1
-    if max_workers is not None and hasattr(os, "sched_getaffinity"):
-        available = len(os.sched_getaffinity(0))
     workers = min(4 if max_workers is None else max_workers, available)
     if workers <= 1:
         return None
@@ -272,12 +303,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         self._vision_cpu_workers = None
         self._vision_prefetch_workers = 0
         if colocated_npu_duplex:
-            configured_workers = getattr(getattr(stage_model, "config", None), "duplex_vision_cpu_workers", None)
-            workers = configured_workers if type(configured_workers) is int and configured_workers > 0 else 4
-            total_workers = min(
-                workers,
-                len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1),
-            )
+            total_workers = _vision_cpu_budget()
             self._vision_prefetch_workers = total_workers // 2 if total_workers >= 4 else 0
             self._vision_cpu_workers = total_workers - self._vision_prefetch_workers
         self._early_vision_slots = BoundedSemaphore(_MAX_EARLY_FRAME_BATCHES)

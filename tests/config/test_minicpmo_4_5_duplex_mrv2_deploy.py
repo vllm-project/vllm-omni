@@ -274,4 +274,4 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
     assert deploy.duplex_session.max_sessions == 16
     assert (engine_args.get("additional_config") or {}).get(COLOCATED_NPU_DUPLEX_KEY, False) is prepared
     if prepared:
-        assert engine_args["hf_overrides"] == {"duplex_vision_cpu_workers": 8}
+        assert not engine_args.get("hf_overrides")
