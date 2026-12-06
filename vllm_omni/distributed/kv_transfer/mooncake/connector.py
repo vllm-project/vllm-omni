@@ -4,8 +4,7 @@
 
 The native Mooncake connector owns KV copies and their GPU block references.
 This adapter adds a joint lookup on its worker, request-attempt identities,
-bounded CPU capture storage, and delayed receive completion. Native connector
-integration targets vLLM revision 4ba787ec9959e566d3b587a796dff07673324da5.
+bounded CPU capture storage, and delayed receive completion.
 
 The adapter reports its work through the native per-operation telemetry, next
 to the native ``lookup_exists``, ``load_get``, ``save_exists`` and ``save_put``:
@@ -37,7 +36,7 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import copy
 from dataclasses import dataclass, field, replace
@@ -54,8 +53,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.connector import MooncakeStoreConnector
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (
+    LoadSpec,
     MooncakeLookupResult,
     MooncakeStoreConnectorMetadata,
+    ReqMeta,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.metrics import MooncakeStoreConnectorStats
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.scheduler import MooncakeStoreScheduler
@@ -75,12 +76,16 @@ from .thinker_captures import CaptureTensors, HSBlockSpec, RequestHS, decode_hs,
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
+    from vllm_omni.config.model import OmniModelConfig
+
 logger = init_logger(__name__)
 _INIT_LOCK = threading.Lock()
 _HS_HEADER_ALLOWANCE = 16392
 # One Store round trip fetches the HS objects and completion records of up to
 # this many payload bytes, far below the client's default 4 GiB buffer.
 _READ_BATCH_BYTES = 16 * 1024 * 1024
+
+_KV_READ_BATCH_BYTES = 96 * 1024 * 1024
 _KV_POLL_SECONDS = 0.005
 # The load path and library version do not change cached values;
 # model_revision identifies the weights.
@@ -122,6 +127,74 @@ def _lookup_queue_drained() -> None:
     """Marker job: it runs only after every lookup queued before it has finished."""
 
 
+class JointStoreScheduler(MooncakeStoreScheduler):
+    """Skip native save jobs when the request computed no new whole block."""
+
+    def __init__(self, config: VllmConfig, kv_config: KVCacheConfig) -> None:
+        self.reused_tokens: dict[str, int] = {}
+        super().__init__(config, kv_config)
+
+    def _reference_save_blocks(self, requests: list[ReqMeta]) -> None:
+        for req in requests:
+            reused = self.reused_tokens.get(req.req_id, 0)
+            if req.can_save and reused:
+                start = max(req.token_ids_start, reused)
+                if req.token_ids is not None:
+                    req.token_ids = req.token_ids[start - req.token_ids_start :]
+                req.token_ids_start = start
+                if req.token_len_chunk <= reused:
+                    req.can_save = False
+        super()._reference_save_blocks(requests)
+
+
+class _KVReadStore:
+    """Keep whole KV objects within a byte target on a receiver-only handle.
+
+    The pinned Store waits for each batch before returning. The native receiver
+    retains the destination block references until this complete call returns.
+    Other Store operations retain the original handle and behavior.
+    """
+
+    def __init__(self, store: Any, max_bytes: int = _KV_READ_BATCH_BYTES) -> None:
+        if max_bytes <= 0:
+            raise ValueError("KV read batch target must be positive")
+        self._store = store
+        self._max_bytes = max_bytes
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._store, name)
+
+    def batch_get_into_multi_buffers(
+        self,
+        keys: list[str],
+        pointers: list[list[int]],
+        sizes: list[list[int]],
+        prefer_alloc_in_same_node: bool = False,
+    ) -> list[int]:
+        if not len(keys) == len(pointers) == len(sizes):
+            raise ValueError("KV read keys, pointers, and sizes must align")
+        result: list[int] = []
+        first, used = 0, 0
+
+        def read(end: int) -> None:
+            statuses = self._store.batch_get_into_multi_buffers(
+                keys[first:end], pointers[first:end], sizes[first:end], prefer_alloc_in_same_node
+            )
+            if len(statuses) != end - first:
+                raise ValueError("KV batch read returned an incomplete status list")
+            result.extend(statuses)
+
+        for index, parts in enumerate(sizes):
+            nbytes = sum(parts)
+            if index > first and used + nbytes > self._max_bytes:
+                read(index)
+                first, used = index, 0
+            used += nbytes
+        if first < len(keys):
+            read(len(keys))
+        return result
+
+
 class JointStoreWorker(MooncakeStoreWorker):
     """Use the existing lookup RPC to return joint, contiguous availability."""
 
@@ -131,6 +204,21 @@ class JointStoreWorker(MooncakeStoreWorker):
         super().__init__(config, kv_config)
         if self.block_size != self.hash_block_size:
             raise ValueError("Mooncake KV/HS currently requires equal KV and hash block sizes")
+
+    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
+        super().register_kv_caches(kv_caches)
+
+        for receiver in self.kv_recv_threads:
+            if not isinstance(receiver.store, _KVReadStore):
+                receiver.store = _KVReadStore(receiver.store)
+
+    def wait_for_save(self, metadata: MooncakeStoreConnectorMetadata) -> None:
+        if self.kv_send_thread is not None:
+            with self.kv_send_thread.done_task_lock:
+                for req in metadata.requests:
+                    if req.can_save:
+                        self.kv_send_thread._saved_offset.setdefault(req.req_id, req.token_ids_start)
+        super().wait_for_save(metadata)
 
     def _record_lookup(self, started: float, found: int, matched: int, status: str | None = None) -> None:
         """Report the blocks that have KV and how many of them lack usable HS."""
@@ -190,6 +278,10 @@ class Attempt:
     hashes: list[bytes] = field(default_factory=list)
     rows: RequestHS | None = None
     cancelled: bool = False
+    local_tokens: int = 0
+    external_tokens: int = 0
+    recomputed_tokens: int = 0
+    hits_reported: bool = False
 
 
 @dataclass
@@ -203,6 +295,7 @@ class PendingRead:
     failure_reported: bool = False
     completion_reported: bool = False
     block_ids: frozenset[int] = frozenset()
+    ordered_block_ids: tuple[int, ...] = ()
     started: float = field(default_factory=time.perf_counter)
     # Why the load failed, reported as the ``joint_load`` status.
     reason: str = ""
@@ -230,12 +323,14 @@ class JointMetadata(MooncakeStoreConnectorMetadata):
         attempts: dict[str, str],
         finished: set[str],
         cancelled: set[str],
+        local_tokens: dict[str, int] | None = None,
     ) -> None:
         super().__init__(native.unfinished_request_ids, native.preempted_req_ids)
         self.requests = native.requests
         self.omni_attempts = attempts
         self.omni_finished = finished
         self.omni_cancelled = cancelled
+        self.omni_local_tokens = local_tokens or {}
 
 
 class OmniMooncakeStoreConnector(MooncakeStoreConnector):
@@ -254,6 +349,9 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
         self._saves: dict[Future[bool], PendingSave] = {}
         self._reserved_bytes = 0
         self._scheduler_attempts: dict[str, str] = {}
+        self._local_tokens: dict[str, int] = {}
+        self.local_prefix_caching = bool(vllm_config.cache_config.enable_prefix_caching)
+        self._prefix_cache_promoter: Callable[[list[int], CaptureTensors], None] | None = None
         self._lookup_started: dict[str, float] = {}
         self._lookup_stats = MooncakeStoreConnectorStats()
         self._lookup_probe: Future[None] | None = None
@@ -261,7 +359,7 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
         self._retired: set[str] = set()
         self._cancelled: set[str] = set()
         self.connector_worker = None
-        self.connector_scheduler = None
+        self.connector_scheduler: JointStoreScheduler | None = None
         self.settings = MooncakeConfig.from_vllm_config(vllm_config)
         self._validate_supported(vllm_config, kv_cache_config)
         assert kv_cache_config is not None
@@ -287,7 +385,7 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
         self._kv_cache_config = kv_cache_config
         self._kv_cache_events = None
         if role == KVConnectorRole.SCHEDULER:
-            self.connector_scheduler = MooncakeStoreScheduler(vllm_config, kv_cache_config)
+            self.connector_scheduler = JointStoreScheduler(vllm_config, kv_cache_config)
             self._require_ordered_async_lookup(self.connector_scheduler)
         else:
             # The pinned upstream constructor reads a process environment
@@ -337,9 +435,9 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
 
     @staticmethod
     def _validate_supported(config: VllmConfig, kv_config: KVCacheConfig | None) -> None:
-        model = config.model_config
+        model = cast("OmniModelConfig", config.model_config)
         parallel = config.parallel_config
-        if not current_platform.is_cuda() or not config.use_v2_model_runner:
+        if not current_platform.is_cuda() or not model.use_v2_model_runner:
             raise ValueError("Mooncake KV/HS requires CUDA and Model Runner V2")
         if any(
             size != 1
@@ -356,10 +454,14 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
             raise ValueError("Mooncake KV/HS supports the Qwen3-Omni Thinker only")
         if model.quantization is not None or config.quant_config is not None:
             raise ValueError("Mooncake KV/HS does not yet support a quantized Thinker")
-        if config.cache_config.enable_prefix_caching or config.speculative_config or config.lora_config:
-            raise ValueError("Mooncake KV/HS does not support local prefix caching, speculation, or LoRA")
+        if config.speculative_config or config.lora_config:
+            raise ValueError("Mooncake KV/HS does not support speculation or LoRA")
         multimodal = getattr(model, "multimodal_config", None)
-        if multimodal is not None and multimodal.mm_processor_cache_gb == 0:
+        if (
+            multimodal is not None
+            and multimodal.mm_processor_cache_gb == 0
+            and not config.cache_config.enable_prefix_caching
+        ):
             # With this cache and local prefix caching both off, vLLM names
             # media by a per-process request counter, not by content. Those
             # names repeat after a restart, so a Store that outlives the
@@ -384,17 +486,49 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
     def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int) -> tuple[int | None, bool]:
         assert self.connector_scheduler is not None
         req_id = request.request_id
+        previous = self._local_tokens.get(req_id)
+        if previous is not None and previous != num_computed_tokens:
+            self._end_lookup(req_id)
+        self._local_tokens[req_id] = num_computed_tokens
+        if self.local_prefix_caching:
+            self.connector_scheduler.reused_tokens[req_id] = num_computed_tokens
+        local_limit = (request.num_prompt_tokens - 1) // self.block_size * self.block_size
+        if num_computed_tokens > 0 and num_computed_tokens >= local_limit:
+            self._end_lookup(req_id)
+            return 0, False
         if req_id in self._bypass or self._lookup_stalled():
             if req_id not in self._bypass:
                 self._lookup_stats.record_operation("lookup_wait", 0.0, 1, status="skipped", num_failed_keys=1)
             self._end_lookup(req_id)
             return 0, False
         started = self._lookup_started.setdefault(req_id, time.monotonic())
-        matched, load_async = super().get_num_new_matched_tokens(request, num_computed_tokens)
+        if num_computed_tokens:
+            result = self.connector_scheduler.client.lookup(
+                req_id,
+                request.num_tokens - num_computed_tokens,
+                request.block_hashes[num_computed_tokens // self.block_size :],
+                non_block=True,
+            )
+            matched, load_async = (None, False) if result is None else (result.hit_length, bool(result.hit_length))
+            if result is not None and result.hit_length:
+                self.connector_scheduler.load_specs[req_id] = LoadSpec(
+                    num_computed_tokens,
+                    num_computed_tokens + result.hit_length,
+                    False,
+                    tail_key_boundaries=tuple(
+                        replace(boundary, num_tokens=boundary.num_tokens + num_computed_tokens)
+                        for boundary in result.tail_key_boundaries
+                    ),
+                )
+        else:
+            matched, load_async = super().get_num_new_matched_tokens(request, num_computed_tokens)
         if matched is not None:
             self._lookup_started.pop(req_id, None)
             self._lookup_stats.record_operation("lookup_wait", time.monotonic() - started, 1)
-            return self._cap_at_prompt(request, num_computed_tokens, matched, load_async)
+            matched, load_async = self._cap_at_prompt(request, num_computed_tokens, matched, load_async)
+            if self.local_prefix_caching:
+                self.connector_scheduler.reused_tokens[req_id] = num_computed_tokens + matched
+            return matched, load_async
         if time.monotonic() - started < self.settings.load_timeout_seconds:
             return None, False
         self._lookup_stats.record_operation(
@@ -436,7 +570,8 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
         """
         assert self.connector_scheduler is not None
         spec = self.connector_scheduler.load_specs.get(request.request_id)
-        limit = request.num_prompt_tokens - request.num_prompt_tokens % self.block_size
+        limit = request.num_prompt_tokens - int(self.local_prefix_caching)
+        limit -= limit % self.block_size
         if spec is None or spec.kvpool_cached_tokens <= limit:
             return matched, load_async
         if limit <= num_computed_tokens:
@@ -496,9 +631,13 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
         return super().request_finished_all_groups(request, block_ids)
 
     def build_connector_meta(self, scheduler_output: SchedulerOutput) -> JointMetadata:
+        assert self.connector_scheduler is not None
         retired = set(scheduler_output.finished_req_ids) | set(scheduler_output.preempted_req_ids or ())
         for req_id in retired:
             self._scheduler_attempts.pop(req_id, None)
+            self._local_tokens.pop(req_id, None)
+            if self.local_prefix_caching:
+                self.connector_scheduler.reused_tokens.pop(req_id, None)
             self._lookup_started.pop(req_id, None)
             self._bypass.discard(req_id)
         native = cast(MooncakeStoreConnectorMetadata, super().build_connector_meta(scheduler_output))
@@ -511,6 +650,7 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
             dict(self._scheduler_attempts),
             set(scheduler_output.finished_req_ids),
             set(self._cancelled) | set(scheduler_output.preempted_req_ids or ()),
+            {req_id: self._local_tokens.get(req_id, 0) for req_id in req_ids},
         )
         self._cancelled.clear()
         return metadata
@@ -542,12 +682,16 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
                     self._retired.add(old.token)
                     cancelled_tokens.add(old.token)
                 if old is None or old.token != token:
-                    self._attempts[req_id] = Attempt(req_id, token, 0)
+                    self._attempts[req_id] = Attempt(
+                        req_id, token, 0, local_tokens=connector_metadata.omni_local_tokens.get(req_id, 0)
+                    )
             metadata.requests = []
             for req in connector_metadata.requests:
                 attempt = self._attempts[req.req_id]
                 attempt.prompt_len = req.num_prompt_tokens
                 attempt.hashes = list(req.block_hashes)
+                if req.load_spec is not None and req.load_spec.can_load:
+                    attempt.local_tokens = req.load_spec.vllm_cached_tokens
                 native = copy(req)
                 native.req_id = attempt.token
                 metadata.requests.append(native)
@@ -557,6 +701,20 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
             metadata.preempted_req_ids = cancelled_tokens
             metadata.unfinished_request_ids = {a.token for a in self._attempts.values()}
         super().bind_connector_metadata(metadata)
+
+    def set_prefix_cache_promoter(self, promote: Callable[[list[int], CaptureTensors], None]) -> None:
+        """Install matching pool rows before loaded KV becomes locally reusable."""
+        self._prefix_cache_promoter = promote
+
+    def request_cache_stats(self, req_id: str) -> dict[str, int]:
+        """Request-attempt counters; external counts reflect successful loads."""
+        with self._lock:
+            attempt = self._attempts[req_id]
+            return {
+                "local_tokens": attempt.local_tokens,
+                "external_tokens": attempt.external_tokens,
+                "recomputed_tokens": attempt.recomputed_tokens,
+            }
 
     def current_attempt(self, req_id: str) -> str | None:
         with self._lock:
@@ -577,7 +735,8 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
     def _read_hs(self, attempt: Attempt, tokens: int) -> dict[str, torch.Tensor]:
         """Read and validate one prefix, reported as a single ``hs_get``."""
         started = time.perf_counter()
-        keys = 2 * (tokens // self.block_size)
+        restored_tokens = tokens - attempt.local_tokens
+        keys = 2 * (restored_tokens // self.block_size)
         try:
             tensors = self._read_hs_blocks(attempt, tokens)
         except (ValueError, RuntimeError, OSError):
@@ -586,40 +745,91 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
             else:
                 self._record("hs_get", started, keys, status="error", failed=keys)
             raise
-        self._record("hs_get", started, keys, nbytes=tokens * self._row_bytes)
+        self._record("hs_get", started, keys, nbytes=restored_tokens * self._row_bytes)
         return tensors
 
-    def _read_hs_blocks(self, attempt: Attempt, tokens: int) -> dict[str, torch.Tensor]:
+    def _copy_hs_blocks(
+        self,
+        attempt: Attempt,
+        values: list[bytes],
+        hashes: list[bytes],
+        first_block: int,
+        outputs: CaptureTensors,
+        start_row: int,
+    ) -> None:
+        """Validate and copy one disjoint CPU row range; publish nothing."""
+        row = start_row
+        for index, block_hash in enumerate(hashes):
+            if attempt.cancelled:
+                raise ValueError("cancelled HS load")
+            payload, ready = values[2 * index : 2 * index + 2]
+            if not isinstance(payload, bytes) or not payload:
+                raise ValueError("missing HS object")
+            if ready != hashlib.sha256(payload).digest():
+                raise ValueError("HS object has no matching completion record")
+            tensors = decode_hs(payload, self._spec(block_hash, first_block + index))
+            end = row + self.block_size
+            for name in ("embedding", "hidden"):
+                outputs[name][row:end].copy_(tensors[name])
+            row = end
+
+    def _read_hs_blocks(self, attempt: Attempt, tokens: int) -> CaptureTensors:
         assert self.connector_worker is not None
         store = self.connector_worker.store
         if tokens > attempt.prompt_len:
-            # Restored rows must fit the prompt. Failing the read here makes
-            # the request recompute instead of failing its restore later.
             raise ValueError("HS prefix extends past the prompt")
-        hashes = attempt.hashes[: tokens // self.block_size]
-        if not hashes or len(hashes) * self.block_size != tokens:
+        first_block = attempt.local_tokens // self.block_size
+        hashes = attempt.hashes[first_block : tokens // self.block_size]
+        n = tokens - attempt.local_tokens
+        if not hashes or len(hashes) * self.block_size != n:
             raise ValueError("incomplete HS prefix")
-        blocks = []
+
+        outputs = {
+            name: torch.empty((n, self.hidden_size), dtype=self.hs_dtype, device="cpu")
+            for name in ("embedding", "hidden")
+        }
         per_batch = max(1, _READ_BATCH_BYTES // (self.block_size * self._row_bytes))
-        for first in range(0, len(hashes), per_batch):
+
+        def read_batch(first: int) -> list[bytes]:
             if attempt.cancelled:
                 raise ValueError("cancelled HS load")
             batch = hashes[first : first + per_batch]
             keys = [hs_key(self.namespace, block_hash) for block_hash in batch]
-            values = store.get_batch([name for key in keys for name in (key, key + ":ready")])
-            # A missing key yields empty bytes; a failed batch can return a
-            # single entry instead of one value per key.
-            if len(values) != 2 * len(keys):
-                raise ValueError("HS batch read failed")
-            for offset, block_hash in enumerate(batch):
-                payload, ready = values[2 * offset], values[2 * offset + 1]
-                if not isinstance(payload, bytes) or not payload:
-                    raise ValueError("missing HS object")
-                if ready != hashlib.sha256(payload).digest():
-                    raise ValueError("HS object has no matching completion record")
-                blocks.append(decode_hs(payload, self._spec(block_hash, first + offset)))
-            del values
-        return {name: torch.cat([block[name] for block in blocks]) for name in ("embedding", "hidden")}
+            return store.get_batch([name for key in keys for name in (key, key + ":ready")])
+
+        with (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="omni-mooncake-hs-prefetch") as reader,
+            ThreadPoolExecutor(max_workers=2, thread_name_prefix="omni-mooncake-hs-decode") as decoder,
+        ):
+            pending = reader.submit(read_batch, 0)
+            for first in range(0, len(hashes), per_batch):
+                if attempt.cancelled:
+                    raise ValueError("cancelled HS load")
+                batch = hashes[first : first + per_batch]
+                values = pending.result()
+                if len(values) != 2 * len(batch):
+                    raise ValueError("HS batch read failed")
+                next_first = first + per_batch
+                if next_first < len(hashes):
+                    pending = reader.submit(read_batch, next_first)
+                group_size = (len(batch) + 1) // 2
+                futures = []
+                for offset in range(0, len(batch), group_size):
+                    group = batch[offset : offset + group_size]
+                    futures.append(
+                        decoder.submit(
+                            self._copy_hs_blocks,
+                            attempt,
+                            values[2 * offset : 2 * (offset + len(group))],
+                            group,
+                            first_block + first + offset,
+                            outputs,
+                            (first + offset) * self.block_size,
+                        )
+                    )
+                for future in futures:
+                    future.result()
+        return outputs
 
     def start_load_kv(self, forward_context: ForwardContext, **kwargs: Any) -> None:
         metadata = cast(JointMetadata, self._get_connector_metadata())
@@ -631,9 +841,14 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
                     continue
                 attempt = by_token[req.req_id]
                 tokens = spec.kvpool_cached_tokens
-                reserve = 3 * tokens * self._row_bytes + _HS_HEADER_ALLOWANCE
+                attempt.local_tokens = spec.vllm_cached_tokens
+                external_tokens = tokens - attempt.local_tokens
+                reserve = 3 * external_tokens * self._row_bytes + _HS_HEADER_ALLOWANCE
                 pending = PendingRead(attempt, reserve, time.monotonic() + self.settings.load_timeout_seconds)
-                pending.block_ids = frozenset(req.block_ids[0][: tokens // self.block_size])
+                pending.ordered_block_ids = tuple(
+                    req.block_ids[0][attempt.local_tokens // self.block_size : tokens // self.block_size]
+                )
+                pending.block_ids = frozenset(pending.ordered_block_ids)
                 # Saves have separate slots and workers, so they cannot
                 # prevent a load from being admitted or started.
                 if (
@@ -661,6 +876,7 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
         native = super().get_transfer_results(retired)
         failed_blocks = super().get_block_ids_with_load_errors()
         finished, failed = set(), set()
+        ready: list[tuple[str, PendingRead, CaptureTensors | None]] = []
         with self._lock:
             for token in native.failed_recving:
                 if token in self._reads:
@@ -684,31 +900,49 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
                         pending.fail("hs_error")
                 if pending.failed and not pending.failure_reported and not attempt.cancelled:
                     failed.add(attempt.req_id)
+                    attempt.external_tokens = 0
                     pending.failure_reported = True
                     self._record_load(pending, pending.reason)
                 if (pending.failed or attempt.cancelled) and pending.kv_done and not pending.completion_reported:
-                    # Once the native copy drains, the scheduler may recycle
-                    # the destination GPU blocks. HS reads touch CPU buffers
-                    # only: a failed or cancelled read may still be running,
-                    # so its reservation stays until the future finishes.
                     current = self._attempts.get(attempt.req_id)
                     if current is None or current.token == token:
                         finished.add(attempt.req_id)
                     pending.completion_reported = True
-                if not pending.kv_done or not hs_done:
-                    continue
+                if pending.kv_done and hs_done:
+                    ready.append((token, pending, tensors))
+        for token, pending, tensors in ready:
+            attempt = pending.attempt
+            if not pending.failed and not attempt.cancelled and self.local_prefix_caching:
+                try:
+                    if self._prefix_cache_promoter is None or tensors is None:
+                        raise RuntimeError("Mooncake local prefix pool is not initialized")
+                    self._prefix_cache_promoter(list(pending.ordered_block_ids), tensors)
+                except ValueError as exc:
+                    logger.warning("Mooncake HS promotion failed for %s: %s", attempt.req_id, exc)
+                    pending.fail("promotion_error")
+            with self._lock:
+                current = self._attempts.get(attempt.req_id)
+                active = current is attempt and not attempt.cancelled
                 self._reserved_bytes -= pending.reserved_bytes
-                if not pending.failed and not attempt.cancelled:
+                if not pending.failed and active:
                     assert tensors is not None
-                    attempt.rows = RequestHS(attempt.prompt_len, self.block_size, self.settings.max_hs_bytes)
-                    attempt.rows.restore(tensors)
+                    if not self.local_prefix_caching:
+                        attempt.rows = RequestHS(attempt.prompt_len, self.block_size, self.settings.max_hs_bytes)
+                        attempt.rows.restore(tensors)
+                    attempt.external_tokens = tensors["embedding"].shape[0]
                     self._record_load(pending, "ok")
                 elif not pending.failure_reported:
-                    self._record_load(pending, "cancelled")
-                current = self._attempts.get(attempt.req_id)
+                    if pending.failed and active:
+                        failed.add(attempt.req_id)
+                        attempt.external_tokens = 0
+                        pending.failure_reported = True
+                        self._record_load(pending, pending.reason)
+                    else:
+                        self._record_load(pending, "cancelled")
                 if not pending.completion_reported and (current is None or current.token == token):
                     finished.add(attempt.req_id)
                 del self._reads[token]
+        with self._lock:
             for future, save in list(self._saves.items()):
                 if future.done():
                     try:
@@ -790,8 +1024,8 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
 
     def _write_hs_block(
         self, store: Any, attempt: Attempt, block: tuple[int, int, CaptureTensors]
-    ) -> tuple[str, str, bytes] | None:
-        """Write one HS object; return its KV key, completion key and digest."""
+    ) -> tuple[list[str], str, bytes] | None:
+        """Write one HS object; return its KV keys, completion key and digest."""
         assert self.connector_worker is not None
         start, _, tensors = block
         index = start // self.block_size
@@ -806,8 +1040,9 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
         if not isinstance(actual, bytes) or not actual:
             return None
         decode_hs(actual, spec)
-        kv_key = self.connector_worker.token_dbs[0].key_for(block_hash)
-        return kv_key, key + ":ready", hashlib.sha256(actual).digest()
+        layout = self.connector_worker.token_dbs[0].store_layout
+        kv_keys = [layout.key_for(shard, block_hash) for shard in layout.local_shard_ids]
+        return kv_keys, key + ":ready", hashlib.sha256(actual).digest()
 
     def _save_hs(self, save: PendingSave) -> bool:
         """Write HS objects, then publish each completion record after its KV.
@@ -821,7 +1056,7 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
         attempt = save.attempt
         store = self.connector_worker.store
         total = len(save.blocks)
-        commits: list[tuple[str, str, bytes]] = []
+        commits: list[tuple[list[str], str, bytes]] = []
         try:
             complete = True
             started = time.perf_counter()
@@ -852,10 +1087,14 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
             started, written_blocks, published = time.perf_counter(), len(commits), 0
             try:
                 while commits and not attempt.cancelled and time.monotonic() < deadline:
-                    exists = store.batch_is_exist([kv_key for kv_key, _, _ in commits])
-                    ready = 0
-                    while ready < min(len(commits), len(exists)) and exists[ready] == 1:
+                    exists = store.batch_is_exist([key for keys, _, _ in commits for key in keys])
+                    ready = offset = 0
+                    for keys, _, _ in commits:
+                        end = offset + len(keys)
+                        if len(exists) < end or any(value != 1 for value in exists[offset:end]):
+                            break
                         ready += 1
+                        offset = end
                     for _, ready_key, digest in commits[:ready]:
                         if attempt.cancelled:
                             return False
@@ -909,6 +1148,21 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
                 return None
             if attempt.rows is None:
                 attempt.rows = RequestHS(prompt_len, self.block_size, self.settings.max_hs_bytes)
+                if self.local_prefix_caching:
+                    attempt.rows.skip_prefix(start_token)
+            fresh_end = min(prompt_len, start_token + tensors["embedding"].shape[0])
+            computed = max(0, fresh_end - start_token)
+            attempt.recomputed_tokens += computed
+            if not attempt.hits_reported:
+                attempt.hits_reported = True
+                attempt.local_tokens = min(attempt.local_tokens, start_token, prompt_len)
+                attempt.external_tokens = min(
+                    attempt.external_tokens, max(0, min(start_token, prompt_len) - attempt.local_tokens)
+                )
+                for source, count in (("local", attempt.local_tokens), ("external", attempt.external_tokens)):
+                    self._record("prefix_tokens", time.perf_counter(), count, status=source)
+            if computed:
+                self._record("prefix_tokens", time.perf_counter(), computed, status="recomputed")
             # Saving is best effort; output assembly is mandatory. Budget the
             # block copies before RequestHS stages this step's captures.
             fresh_bytes = sum(t.numel() * t.element_size() for t in tensors.values())
@@ -937,6 +1191,8 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
                     # after a dropped one would be stored but never reused.
                     attempt.rows.save_enabled = False
                     self._record("hs_put", time.perf_counter(), len(blocks), status="skipped", failed=len(blocks))
+            if self.local_prefix_caching:
+                return merged
             # Preemption rebuilds KV/HS, but the downstream accumulator still
             # owns already published rows. Keep its watermark across attempts.
             end = start_token + tensors["embedding"].shape[0]
