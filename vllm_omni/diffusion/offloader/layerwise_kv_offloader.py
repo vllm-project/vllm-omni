@@ -15,7 +15,7 @@ Primary exports:
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Protocol
@@ -24,7 +24,6 @@ import torch
 from torch.profiler import record_function
 from vllm.logger import init_logger
 
-from vllm_omni.diffusion.kv_offload_config import ReferenceKVConfig
 from vllm_omni.platforms import current_omni_platform
 
 _log = init_logger(__name__)
@@ -50,9 +49,7 @@ class LayerwiseKVOffloadStats:
     device_staging_bytes: int = 0
     max_device_staging_bytes: int = 0
     captured_layers: int = 0
-    read_passes: int = 0
     read_layers: int = 0
-    skipped_layers: int = 0
     prefetched_layers: int = 0
     ready_wait_layers: int = 0
     h2d_bytes: int = 0
@@ -134,35 +131,7 @@ class LayerwiseKVOffloader:
 
         self._pass_active: bool = False
         self._cursor: int = 0
-        self._predeclared_skips: frozenset[int] = frozenset()
         self._active_borrow_layer: int | None = None
-
-    @classmethod
-    def from_config(
-        cls,
-        *,
-        config: ReferenceKVConfig | None,
-        num_layers: int,
-        device: torch.device,
-        head_axis: int = -2,
-        profile_prefix: str = "diffusion.layerwise_kv",
-        log_prefix: str = "LayerwiseKVOffloader",
-    ) -> LayerwiseKVOffloader | None:
-        """Build a :class:`LayerwiseKVOffloader` from a validated :class:`ReferenceKVConfig`."""
-        if config is None:
-            return None
-        if config.mode != "on":
-            raise ValueError(f"unsupported reference-KV mode: {config.mode!r}")
-        return cls(
-            num_layers=num_layers,
-            device=device,
-            ring_size=config.ring_size,
-            pin_memory=config.pin_memory,
-            host_quantization=config.kv_host_quantization,
-            head_axis=head_axis,
-            profile_prefix=profile_prefix,
-            log_prefix=log_prefix,
-        )
 
     @property
     def has_host_pool(self) -> bool:
@@ -262,7 +231,7 @@ class LayerwiseKVOffloader:
                     )
                     device_probe.copy_(host_probe, non_blocking=False)
                     device_probe.to(dtype=like.dtype)
-                except (RuntimeError, NotImplementedError, TypeError) as exc:
+                except Exception as exc:
                     self._fall_back_to_int8(exc)
 
         if self.effective_host_quantization != "int8":
@@ -288,7 +257,7 @@ class LayerwiseKVOffloader:
             device_probe.copy_(host_probe, non_blocking=False)
             device_scales = scales.to(device=self.device, dtype=like.dtype).reshape(self._int8_broadcast_shape)
             device_probe.to(dtype=like.dtype).mul_(device_scales)
-        except (RuntimeError, NotImplementedError, TypeError) as exc:
+        except Exception as exc:
             self._fall_back_to_none(exc)
 
     @staticmethod
@@ -433,7 +402,7 @@ class LayerwiseKVOffloader:
         if self.device.type != "cpu":
             try:
                 self._copy_stream = current_omni_platform.Stream()
-            except (RuntimeError, NotImplementedError, AttributeError) as exc:
+            except Exception as exc:
                 _log.warning(
                     "%s could not create an asynchronous copy stream; falling back to synchronous layerwise H2D: %s",
                     self._log_prefix,
@@ -503,7 +472,7 @@ class LayerwiseKVOffloader:
                         async_ready.record(self._copy_stream)
                     ready = async_ready
                     self._has_pending_async_reads = True
-                except (RuntimeError, NotImplementedError, AttributeError) as exc:
+                except Exception as exc:
                     _log.warning(
                         "%s asynchronous prefetch failed at layer %d; falling back to synchronous layerwise H2D: %s",
                         self._log_prefix,
@@ -533,41 +502,20 @@ class LayerwiseKVOffloader:
             copied += host_scales.numel() * host_scales.element_size()
         self.stats.h2d_bytes += copied
 
-    def _advance_past_predeclared_skips(self) -> None:
-        while self._cursor < self.num_layers and self._cursor in self._predeclared_skips:
-            self._cursor += 1
-            self.stats.skipped_layers += 1
-
-    def begin_pass(self, *, skip_layers: Collection[int] = ()) -> None:
-        """Start a sequential read pass over layers ``0..num_layers-1``.
-
-        ``skip_layers`` may pre-declare layers that will not be read in this
-        pass (for example, Wan-Animate-2 SLG skipped layers), avoiding
-        unnecessary H2D transfers for those layers.
-        """
+    def begin_pass(self) -> None:
+        """Start a sequential read pass over layers ``0..num_layers-1``."""
         if self._pass_active:
             raise RuntimeError("a layerwise KV read pass is already active")
         if self._host_pool is None:
             raise RuntimeError("layerwise KV read pass requested before populate")
 
-        validated_skips: set[int] = set()
-        for raw_idx in skip_layers:
-            if isinstance(raw_idx, bool) or not isinstance(raw_idx, int):
-                raise ValueError(f"skip_layers entries must be integers, got {raw_idx!r}")
-            if not 0 <= raw_idx < self.num_layers:
-                raise IndexError(f"skip layer index {raw_idx} outside [0, {self.num_layers})")
-            validated_skips.add(raw_idx)
-
         self._ensure_device_ring()
         self._pass_active = True
         self._cursor = 0
-        self._predeclared_skips = frozenset(validated_skips)
         self._slot_layers = [None] * self.ring_size
         self._ready_events = [None] * self.ring_size
         self._next_slot = 0
-        self.stats.read_passes += 1
 
-        self._advance_past_predeclared_skips()
         if self._cursor < self.num_layers:
             self._prefetch_layer(self._cursor)
 
@@ -575,7 +523,7 @@ class LayerwiseKVOffloader:
         """Dynamically skip a contiguous span starting at the current cursor.
 
         Used when skipping is decided mid-pass (e.g., Cache-DiT middle-block
-        reuse) and could not be pre-declared in :meth:`begin_pass`.
+        reuse).
         """
         if not self._pass_active:
             raise RuntimeError("skip_layers is only allowed during an active read pass")
@@ -600,8 +548,6 @@ class LayerwiseKVOffloader:
                 self._ready_events[staged_slot] = None
 
         self._cursor += len(indices)
-        self.stats.skipped_layers += len(indices)
-        self._advance_past_predeclared_skips()
         if self._cursor < self.num_layers:
             self._prefetch_layer(self._cursor)
 
@@ -618,8 +564,6 @@ class LayerwiseKVOffloader:
         if not 0 <= layer_index < self.num_layers:
             raise IndexError(f"layer_index {layer_index} outside [0, {self.num_layers})")
         if layer_index != self._cursor:
-            if layer_index in self._predeclared_skips:
-                raise RuntimeError(f"layer {layer_index} was declared skipped in begin_pass (expected {self._cursor})")
             raise RuntimeError(
                 f"layerwise prefetch requires sequential layer execution: expected {self._cursor}, got {layer_index}"
             )
@@ -689,18 +633,11 @@ class LayerwiseKVOffloader:
         else:
             self._consumed_events[slot] = None
 
-    def _next_active_layer(self, start: int) -> int | None:
-        idx = start
-        while idx < self.num_layers and idx in self._predeclared_skips:
-            idx += 1
-        return idx if idx < self.num_layers else None
-
     def _finish_layer(self, slot: int, compute_stream: _AsyncStream | None) -> None:
         self._record_consumed(slot, compute_stream)
         self._slot_layers[slot] = None
         self.stats.read_layers += 1
         self._cursor += 1
-        self._advance_past_predeclared_skips()
         if self._cursor < self.num_layers:
             self._prefetch_layer(self._cursor)
 
@@ -733,8 +670,8 @@ class LayerwiseKVOffloader:
         """Yield a scoped ``(k, v)`` view guarded until the context exits.
 
         When the staging ring already matches ``dtype``, this avoids an extra
-        GPU ``.clone()``. Because ``ring_size >= 2``, the next non-skipped
-        layer is prefetched into a distinct staging slot before yielding so its
+        GPU ``.clone()``. Because ``ring_size >= 2``, the next layer is
+        prefetched into a distinct staging slot before yielding so its
         H2D transfer overlaps both the current layer's attention and MLP work.
         The borrowed slot's ``consumed`` event is recorded on context exit so
         no future prefetch can overwrite it while caller kernels are in flight.
@@ -742,8 +679,8 @@ class LayerwiseKVOffloader:
         slot, target_dtype, compute_stream = self._prepare_layer_slot(layer_index, dtype=dtype)
         with record_function(f"{self._profile_prefix}.borrow_layer"):
             key, value = self._materialize_slot(slot, target_dtype=target_dtype, allow_zero_copy=True)
-        next_layer = self._next_active_layer(layer_index + 1)
-        if next_layer is not None and self._find_staged_slot(next_layer) is None:
+        next_layer = layer_index + 1
+        if next_layer < self.num_layers and self._find_staged_slot(next_layer) is None:
             if self._next_slot == slot:
                 raise RuntimeError(
                     f"layerwise prefetch slot collision between borrowed layer {layer_index} and layer {next_layer}"
@@ -771,7 +708,6 @@ class LayerwiseKVOffloader:
             raise RuntimeError(f"layerwise KV read pass saw {self._cursor}/{self.num_layers} layers")
         self._pass_active = False
         self._cursor = 0
-        self._predeclared_skips = frozenset()
 
     def abort_pass(self) -> None:
         """Synchronize the copy stream and release transient device staging state.
@@ -782,7 +718,7 @@ class LayerwiseKVOffloader:
         if self._copy_stream is not None:
             try:
                 self._copy_stream.synchronize()
-            except RuntimeError:
+            except Exception:
                 _log.debug("%s copy-stream cleanup failed", self._log_prefix, exc_info=True)
         self._device_ring = None
         self._device_scale_ring = None
@@ -794,7 +730,6 @@ class LayerwiseKVOffloader:
         self._has_pending_async_reads = False
         self._pass_active = False
         self._cursor = 0
-        self._predeclared_skips = frozenset()
         self._active_borrow_layer = None
         self.stats.device_staging_bytes = 0
 

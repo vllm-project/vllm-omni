@@ -149,33 +149,6 @@ def test_parse_reference_kv_config_rejects_invalid_ring_and_pin(raw, match):
         OmniDiffusionConfig(kv_offload_config=raw)
 
 
-def test_offloader_from_config_forwards_options():
-    assert (
-        LayerwiseKVOffloader.from_config(
-            config=None,
-            num_layers=4,
-            device=torch.device("cpu"),
-        )
-        is None
-    )
-    cfg = ReferenceKVConfig(
-        mode="on",
-        kv_refresh_interval=0,
-        kv_host_quantization="int8",
-        ring_size=3,
-        pin_memory=False,
-    )
-    offloader = LayerwiseKVOffloader.from_config(
-        config=cfg,
-        num_layers=4,
-        device=torch.device("cpu"),
-    )
-    assert offloader is not None
-    assert offloader.ring_size == 3
-    assert offloader.pin_memory is False
-    assert offloader.host_quantization == "int8"
-
-
 @pytest.mark.parametrize("ring_size", [2, 3])
 @pytest.mark.parametrize(
     "shape,head_axis",
@@ -232,7 +205,6 @@ def test_populate_once_multi_pass_read_and_borrow_exact(ring_size, shape, head_a
     offloader.end_pass()
 
     assert isinstance(offloader.stats, LayerwiseKVOffloadStats)
-    assert offloader.stats.read_passes == 2
     assert offloader.stats.read_layers == 2 * num_layers
     assert offloader.stats.prefetched_layers == 2 * num_layers
     assert offloader.stats.h2d_bytes == 2 * num_layers * expected_layer_bytes
@@ -391,20 +363,13 @@ def test_partial_population_fails_closed_on_unwritten_layer():
     offloader.write_layer(0, *pairs[0])
     offloader.write_layer(2, *pairs[2])
 
-    offloader.begin_pass(skip_layers=[1])
-    k0, v0 = offloader.read_layer(0)
-    k2, v2 = offloader.read_layer(2)
-    assert torch.equal(k0, pairs[0][0]) and torch.equal(v0, pairs[0][1])
-    assert torch.equal(k2, pairs[2][0]) and torch.equal(v2, pairs[2][1])
-    offloader.end_pass()
-
     offloader.begin_pass()
     with pytest.raises(RuntimeError, match="layer 1 was not populated"):
         offloader.read_layer(0)
     offloader.abort_pass()
 
 
-def test_predeclared_and_dynamic_skip_layers():
+def test_dynamic_skip_layers():
     num_layers = 6
     pairs = _make_layer_kvs(num_layers, (4, 2, 8), dtype=torch.float32)
     offloader = LayerwiseKVOffloader(
@@ -416,22 +381,6 @@ def test_predeclared_and_dynamic_skip_layers():
     for idx, (k, v) in enumerate(pairs):
         offloader.write_layer(idx, k, v)
 
-    offloader.begin_pass(skip_layers=[0, 2, 5])
-    for idx in (1, 3, 4):
-        with offloader.borrow_layer(idx) as (got_k, got_v):
-            assert torch.equal(got_k, pairs[idx][0])
-            assert torch.equal(got_v, pairs[idx][1])
-    offloader.end_pass()
-
-    assert offloader.stats.prefetched_layers == 3
-    assert offloader.stats.read_layers == 3
-    assert offloader.stats.skipped_layers == 3
-
-    offloader.begin_pass(skip_layers=list(range(num_layers)))
-    offloader.end_pass()
-    assert offloader.stats.prefetched_layers == 3
-    assert offloader.stats.skipped_layers == 3 + num_layers
-
     offloader.begin_pass()
     k0, v0 = offloader.read_layer(0)
     assert torch.equal(k0, pairs[0][0]) and torch.equal(v0, pairs[0][1])
@@ -441,11 +390,10 @@ def test_predeclared_and_dynamic_skip_layers():
         assert torch.equal(got_k, pairs[idx][0])
         assert torch.equal(got_v, pairs[idx][1])
     offloader.end_pass()
+    assert offloader.stats.read_layers == 3
 
-    offloader.begin_pass(skip_layers=[1])
+    offloader.begin_pass()
     offloader.read_layer(0)
-    with pytest.raises(RuntimeError, match="declared skipped"):
-        offloader.read_layer(1)
     with pytest.raises(RuntimeError, match="sequential"):
         offloader.skip_layers([3])
     offloader.abort_pass()
