@@ -41,3 +41,28 @@ def test_async_chunk_intermediate_stage_emits_only_control_outputs(
         )
         is expected
     )
+
+
+@pytest.mark.parametrize(
+    ("stage_id", "connector_extra", "expected"),
+    [
+        (0, None, True),  # orchestrator-fed stage-0 (e.g. ASR) keeps emitting tokens
+        (1, {"role": "none"}, True),  # explicit non-sender stage keeps emitting
+        (1, {"role": "sender"}, False),  # connector sender still suppresses
+        (2, None, False),  # legacy non-zero stage keeps IPC suppression
+    ],
+)
+def test_async_chunk_orchestrator_fed_stage_keeps_emitting_tokens(
+    stage_id: int,
+    connector_extra: dict | None,
+    expected: bool,
+) -> None:
+    model_config = SimpleNamespace(
+        async_chunk=True,
+        final_output=False,
+        use_v2_model_runner=True,
+        stage_id=stage_id,
+        stage_connector_config={"extra": connector_extra} if connector_extra else None,
+    )
+
+    assert _should_emit_engine_output(model_config, stopped=False, has_control=False) is expected
