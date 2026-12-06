@@ -220,19 +220,14 @@ class EncoderBatches:
     """Each encoder batch's size, and how many ran at once, from the S3 tokenizer's encoder.
 
     Every batch quantizes its conditioning tokens and then its prompt
-    tokens, one encoder call each. ``hold`` keeps a batch from finishing
-    until ``release``.
+    tokens, one encoder call each.
     """
 
-    def __init__(self, conditioner: VoiceConditioner, hold: bool = False) -> None:
+    def __init__(self, conditioner: VoiceConditioner) -> None:
         self.sizes: list[int] = []
         self.active = 0
         self.most_active = 0
         self.lock = threading.Lock()
-        self.started = threading.Event()
-        self.released = threading.Event()
-        if not hold:
-            self.released.set()
         module = conditioner.tokenizer.encoder
         self.hooks = [module.register_forward_pre_hook(self.enter), module.register_forward_hook(self.leave)]
 
@@ -241,8 +236,6 @@ class EncoderBatches:
             self.sizes.append(inputs[0].shape[0])
             self.active += 1
             self.most_active = max(self.most_active, self.active)
-        self.started.set()
-        self.released.wait(timeout=30)
 
     def leave(self, module: nn.Module, inputs: tuple, output: object) -> None:
         with self.lock:
@@ -253,9 +246,26 @@ class EncoderBatches:
         return self.sizes[::2]
 
     def remove(self) -> None:
-        self.released.set()
         for hook in self.hooks:
             hook.remove()
+
+
+class HeldEncoderBatch:
+    """Signal from the real encoder worker before it starts model computation."""
+
+    def __init__(self, adapter: ChatterboxAdapter, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.started = asyncio.Event()
+        self.released = threading.Event()
+        loop = asyncio.get_running_loop()
+        prepare = adapter.conditioner.prepare_batch
+
+        def prepare_when_released(references: list[tuple[np.ndarray, int]]) -> list[VoiceConditioning | ValueError]:
+            loop.call_soon_threadsafe(self.started.set)
+            if not self.released.wait(timeout=120):
+                raise TimeoutError("Test did not release the encoder worker")
+            return prepare(references)
+
+        monkeypatch.setattr(adapter.conditioner, "prepare_batch", prepare_when_released)
 
 
 async def wait_for_admission(adapter: ChatterboxAdapter, requests: list[asyncio.Task]) -> None:
@@ -381,17 +391,19 @@ async def test_a_whole_admission_of_references_is_encoded_together_and_cached(
     concurrent = speech._adapter
     assert isinstance(concurrent, adapter_cls)
     assert concurrent.conditioning_capacity == ADMISSION
-    batches = EncoderBatches(encoder(concurrent), hold=True)
+    gate = HeldEncoderBatch(concurrent, monkeypatch)
+    batches = EncoderBatches(encoder(concurrent))
     sources = [reference(seconds + 0.04 * index, seed=index) for index in range(ADMISSION)]
     try:
         requests = [asyncio.create_task(concurrent.resolve_voice(source)) for source in sources]
-        assert await asyncio.to_thread(batches.started.wait, 30)
+        await asyncio.wait_for(gate.started.wait(), 30)
         await wait_for_admission(concurrent, requests)
-        batches.released.set()
+        gate.released.set()
         voices = await asyncio.wait_for(asyncio.gather(*requests), 120)
         encoded = list(batches.batches)
         cached = await asyncio.gather(*(concurrent.resolve_voice(source) for source in sources))
     finally:
+        gate.released.set()
         batches.remove()
         speech.shutdown()
 
@@ -406,37 +418,39 @@ async def test_a_whole_admission_of_references_is_encoded_together_and_cached(
 
 
 @pytest.mark.asyncio
-async def test_a_prompt_build_does_not_wait_behind_an_encoder_batch(adapter):
+async def test_a_prompt_build_does_not_wait_behind_an_encoder_batch(adapter, monkeypatch):
     """A built-in-voice request is prepared while a reference is still in the encoders."""
-    batches = EncoderBatches(encoder(adapter), hold=True)
+    gate = HeldEncoderBatch(adapter, monkeypatch)
     try:
         reference_request = asyncio.create_task(adapter.resolve_voice(reference(6, seed=7)))
-        assert await asyncio.to_thread(batches.started.wait, 30)
+        await asyncio.wait_for(gate.started.wait(), 30)
         prepared = await asyncio.wait_for(adapter.build(OpenAICreateSpeechRequest(input="hello"), [], False), 30)
         assert not reference_request.done()
-        batches.released.set()
+        gate.released.set()
         await reference_request
     finally:
-        batches.remove()
+        gate.released.set()
 
     assert prepared.prompt["additional_information"]["ids"]["prompt"] == [42, 43]
 
 
 @pytest.mark.asyncio
-async def test_reference_singleflight_survives_waiter_cancellation(adapter):
+async def test_reference_singleflight_survives_waiter_cancellation(adapter, monkeypatch):
     """Two locators of one waveform share one encoding, which outlives the waiter that started it."""
-    batches = EncoderBatches(encoder(adapter), hold=True)
+    gate = HeldEncoderBatch(adapter, monkeypatch)
+    batches = EncoderBatches(encoder(adapter))
     try:
         first = asyncio.create_task(adapter.resolve_voice(reference(6, seed=1)))
-        assert await asyncio.to_thread(batches.started.wait, 30)
+        await asyncio.wait_for(gate.started.wait(), 30)
         second = asyncio.create_task(adapter.resolve_voice(reference(6, seed=1, mime="audio/x-wav")))
         await asyncio.sleep(0.1)
         first.cancel()
         with pytest.raises(asyncio.CancelledError):
             await first
-        batches.released.set()
+        gate.released.set()
         voice = await second
     finally:
+        gate.released.set()
         batches.remove()
 
     assert isinstance(voice, VoiceConditioning)
@@ -445,25 +459,27 @@ async def test_reference_singleflight_survives_waiter_cancellation(adapter):
 
 
 @pytest.mark.asyncio
-async def test_short_reference_is_repeated_and_encoded_with_its_batch(adapter):
+async def test_short_reference_is_repeated_and_encoded_with_its_batch(adapter, monkeypatch):
     """A two-second clip, which upstream Turbo refuses, is repeated past five seconds and encoded with the rest.
 
     A held first batch lets the short and the long clip queue together, so
     the second batch holds both.
     """
-    batches = EncoderBatches(encoder(adapter), hold=True)
+    gate = HeldEncoderBatch(adapter, monkeypatch)
+    batches = EncoderBatches(encoder(adapter))
     try:
         blocker = asyncio.create_task(adapter.resolve_voice(reference(6, seed=9)))
-        assert await asyncio.to_thread(batches.started.wait, 30)
+        await asyncio.wait_for(gate.started.wait(), 30)
         pair = [
             asyncio.create_task(adapter.resolve_voice(reference(2, seed=2))),
             asyncio.create_task(adapter.resolve_voice(reference(6, seed=3))),
         ]
         await asyncio.sleep(0.1)
-        batches.released.set()
+        gate.released.set()
         await blocker
         short, long = await asyncio.wait_for(asyncio.gather(*pair), 60)
     finally:
+        gate.released.set()
         batches.remove()
 
     assert isinstance(short, VoiceConditioning) and isinstance(long, VoiceConditioning)
@@ -541,11 +557,11 @@ async def test_cancelled_wave_cannot_overfill_encoder_queue(
 
 
 @pytest.mark.asyncio
-async def test_shutdown_cancels_encoder_waiters(adapter):
-    batches = EncoderBatches(encoder(adapter), hold=True)
+async def test_shutdown_cancels_encoder_waiters(adapter, monkeypatch):
+    gate = HeldEncoderBatch(adapter, monkeypatch)
     try:
         request = asyncio.create_task(adapter.resolve_voice(reference(6, seed=4)))
-        assert await asyncio.to_thread(batches.started.wait, 30)
+        await asyncio.wait_for(gate.started.wait(), 30)
         adapter.shutdown()
         adapter.shutdown()
         with pytest.raises(asyncio.CancelledError):
@@ -553,7 +569,7 @@ async def test_shutdown_cancels_encoder_waiters(adapter):
         with pytest.raises(RuntimeError, match="shut down"):
             await adapter.resolve_voice(reference(6, seed=5))
     finally:
-        batches.remove()
+        gate.released.set()
     assert not adapter.conditioning_pending
     assert adapter.conditioning_queue.empty()
 
