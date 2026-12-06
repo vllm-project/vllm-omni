@@ -18,7 +18,7 @@ def test_bound_kv_export_preserves_pairs_and_shared_layer_positions():
     from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
 
     from vllm_omni.distributed.omni_connectors.kv_transfer_manager import OmniKVTransferManager
-    from vllm_omni.platforms.npu.worker.npu_omni_v2_model_runner import _bound_kv_caches_for_transfer
+    from vllm_omni.platforms.npu.worker.npu_omni_model_runner import _bound_kv_caches_for_transfer
 
     names = [f"model.layers.{i}.self_attn.attn" for i in range(4)]
     first = torch.arange(3 * 2 * 2 * 4).reshape(3, 2, 2, 4).float()
