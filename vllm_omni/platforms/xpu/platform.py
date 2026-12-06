@@ -11,7 +11,7 @@ from vllm.platforms.xpu import XPUPlatform
 from vllm.utils.torch_utils import supports_xpu_graph
 
 from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
-from vllm_omni.platforms.interface import OmniPlatform, OmniPlatformEnum
+from vllm_omni.platforms.interface import OmniPlatform, OmniPlatformEnum, pause_gc_during_capture
 from vllm_omni.platforms.xpu.patch import apply_patches
 
 logger = init_logger(__name__)
@@ -110,7 +110,7 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
         graph = torch.xpu.XPUGraph()
         for generator in generators:
             graph.register_generator_state(generator)
-        with torch.xpu.graph(graph):
+        with pause_gc_during_capture(), torch.xpu.graph(graph):
             capture()
         return graph
 
