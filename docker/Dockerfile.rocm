@@ -1,6 +1,6 @@
-# No v0.35.0rc0 ROCm image digest has been verified. The published v0.34.0
+# No v0.35.0rc1 ROCm image digest has been verified. The published v0.34.0
 # image stays as the digest-pinned builder base and vLLM is rebuilt from the
-# rc0 source commit below. Omni ROCm qualification is separate.
+# rc1 source commit below. Omni ROCm qualification is separate.
 ARG BASE_IMAGE=vllm/vllm-openai-rocm:v0.34.0@sha256:3cb773d23f063afa86291ef75773cdd486154ddea94c213300f4ed7cc42b7af1
 
 # Keep the dependency-heavy portion independent from the source tree. The
@@ -9,13 +9,13 @@ ARG BASE_IMAGE=vllm/vllm-openai-rocm:v0.34.0@sha256:3cb773d23f063afa86291ef75773
 FROM ${BASE_IMAGE} AS deps
 
 # NOTE: REMINDER to vLLM-Omni rebase maintainer
-# USE_NIGHTLY_BUILD=1 rebuilds vLLM from the exact v0.35.0rc0 source commit,
+# USE_NIGHTLY_BUILD=1 rebuilds vLLM from the exact v0.35.0rc1 source commit,
 # because the base image contains vLLM 0.34.0. Set it back to 0 only together
 # with a BASE_IMAGE that already ships the target vLLM. CUDA CI and the source
 # commit are checked together in tests/buildkite/test_rocm_dockerfile.py.
 ARG USE_NIGHTLY_BUILD=1
-ARG VLLM_VERSION_OR_COMMIT_HASH=6b013f57739fd3d7d3d009921b5391b27825cc49
-ARG VLLM_VERSION=0.35.0rc0
+ARG VLLM_VERSION_OR_COMMIT_HASH=76491c69304a0da39d7a99d591000285745a0206
+ARG VLLM_VERSION=0.35.0rc1
 ARG ARG_PYTORCH_ROCM_ARCH
 ENV PYTORCH_ROCM_ARCH=${ARG_PYTORCH_ROCM_ARCH:-${PYTORCH_ROCM_ARCH}}
 

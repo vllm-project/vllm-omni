@@ -18,6 +18,8 @@ CUDA_RELEASE_DOCKERFILE = REPO_ROOT / "docker/Dockerfile.cuda"
 CUDA_CI_DOCKERFILE = REPO_ROOT / "docker/Dockerfile.ci"
 ROCM_DOCKERFILE = REPO_ROOT / "docker/Dockerfile.rocm"
 ROCM_DOCKERIGNORE = REPO_ROOT / "docker/Dockerfile.rocm.dockerignore"
+XPU_DOCKERFILE = REPO_ROOT / "docker/Dockerfile.xpu"
+INTEL_PIPELINE = REPO_ROOT / ".buildkite/intel/pipeline-intel.yml"
 
 
 def _docker_arg(path: Path, name: str) -> str:
@@ -337,10 +339,20 @@ def test_rocm_source_ref_tracks_cuda_vllm_release() -> None:
     rocm_source_ref = _docker_arg(ROCM_DOCKERFILE, "VLLM_VERSION_OR_COMMIT_HASH")
 
     assert cuda_version == _docker_arg(CUDA_CI_DOCKERFILE, "VLLM_VERSION")
+    assert cuda_version == _docker_arg(ROCM_DOCKERFILE, "VLLM_VERSION")
     assert rocm_source_ref == _docker_arg(CUDA_CI_DOCKERFILE, "VLLM_PRECOMPILED_WHEEL_COMMIT")
     assert _docker_arg(CUDA_RELEASE_DOCKERFILE, "VLLM_PRECOMPILED_WHEEL_COMMIT") == _docker_arg(
         CUDA_CI_DOCKERFILE, "VLLM_PRECOMPILED_WHEEL_COMMIT"
     )
+
+
+def test_xpu_pipeline_and_dockerfile_track_cuda_vllm_release() -> None:
+    intel_env = yaml.safe_load(INTEL_PIPELINE.read_text(encoding="utf-8"))["common_xpu_env"]
+    cuda_version = _docker_arg(CUDA_CI_DOCKERFILE, "VLLM_VERSION")
+    cuda_commit = _docker_arg(CUDA_CI_DOCKERFILE, "VLLM_PRECOMPILED_WHEEL_COMMIT")
+
+    assert intel_env["VLLM_VERSION"] == _docker_arg(XPU_DOCKERFILE, "VLLM_VERSION") == f"v{cuda_version}"
+    assert intel_env["VLLM_COMMIT"] == _docker_arg(XPU_DOCKERFILE, "VLLM_COMMIT") == cuda_commit
 
 
 def test_rocm_dockerfile_contains_vllm_api_canary() -> None:

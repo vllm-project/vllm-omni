@@ -1,10 +1,10 @@
-# Target vLLM v0.35.0rc0 (release branch and tag at the commit below).
-# Docker Hub has no vllm/vllm-openai image for v0.35.0rc0, so the digest-pinned
+# Target vLLM v0.35.0rc1 (release branch and tag at the commit below).
+# Docker Hub has no vllm/vllm-openai image for v0.35.0rc1, so the digest-pinned
 # v0.34.0 image stays as the builder/runtime base and its vLLM is replaced by
-# the exact rc0 wheel from the commit-scoped index. Package identity is
+# the exact rc1 wheel from the commit-scoped index. Package identity is
 # verified below. Replace the base once a matching image is published.
-ARG VLLM_PRECOMPILED_WHEEL_COMMIT=6b013f57739fd3d7d3d009921b5391b27825cc49
-ARG VLLM_VERSION=0.35.0rc0
+ARG VLLM_PRECOMPILED_WHEEL_COMMIT=76491c69304a0da39d7a99d591000285745a0206
+ARG VLLM_VERSION=0.35.0rc1
 # CUDA variant directory of https://wheels.vllm.ai/<commit>/. It selects which
 # build of vLLM's compiled extensions is installed; the commit publishes cu132
 # for x86_64 and aarch64 and no cu130 index.

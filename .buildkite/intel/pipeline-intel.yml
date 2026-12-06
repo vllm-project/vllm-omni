@@ -42,8 +42,8 @@ common_xpu_env: &common_xpu_env
   # vLLM release identity, the same tag and commit the CUDA and ROCm builds
   # target; installed as the official +xpu wheel from the commit-scoped index.
   # Keep both aligned with docker/Dockerfile.xpu on every rebase.
-  VLLM_VERSION: "v0.35.0rc0"
-  VLLM_COMMIT: "6b013f57739fd3d7d3d009921b5391b27825cc49"
+  VLLM_VERSION: "v0.35.0rc1"
+  VLLM_COMMIT: "76491c69304a0da39d7a99d591000285745a0206"
   # Published upstream XPU image that supplies the runtime under that wheel;
   # no vllm-openai-xpu image exists for the release candidate tag.
   VLLM_BASE_TAG: "v0.34.0"

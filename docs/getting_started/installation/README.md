@@ -1,7 +1,7 @@
 # Installation
 
 !!! important
-    The CUDA, ROCm and XPU source builds target [vLLM 0.35.0rc0](https://github.com/vllm-project/vllm/releases/tag/v0.35.0rc0) at commit `6b013f57739fd3d7d3d009921b5391b27825cc49`. CUDA uses the commit-scoped CUDA 13.2 wheel. The ROCm Dockerfile builds vLLM from the same source revision. The XPU Dockerfile installs the commit-scoped `0.35.0rc0+xpu` wheel over the published vLLM 0.34.0 XPU image, which has the same Torch and Triton builds, and verifies the installed version and commit; XPU runtime qualification is pending. Published 0.34.0 install recipes still pair with vLLM 0.34.0. See the platform guides for runtime requirements.
+    The CUDA, ROCm and XPU source builds target [vLLM 0.35.0rc1](https://github.com/vllm-project/vllm/releases/tag/v0.35.0rc1) at commit `76491c69304a0da39d7a99d591000285745a0206`. CUDA uses the commit-scoped CUDA 13.2 wheel. The ROCm Dockerfile builds vLLM from the same source revision. The XPU Dockerfile installs the commit-scoped `0.35.0rc1+xpu` wheel over the published vLLM 0.34.0 XPU image, which has the same Torch and Triton builds, and verifies the installed version and commit; XPU runtime qualification is pending. Published 0.34.0 install recipes still pair with vLLM 0.34.0. See the platform guides for runtime requirements.
 
 The CUDA Dockerfiles rebuild LMCache 0.5.6 against the selected Torch 2.14
 runtime to preserve the extension's native ABI. They retain its CUDA architecture
