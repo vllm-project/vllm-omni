@@ -43,18 +43,17 @@ def audio_watermarker() -> Generator[AudioSealWatermarker, None, None]:
     watermarker.close()
 
 
-def _watermark_count(base_url: str, status: str) -> int:
-    """Read the server's audio watermark request count for a status."""
+def _watermark_counts(base_url: str) -> dict[str, int]:
+    """Read the server's watermark request counts by status."""
     metrics = requests.get(f"{base_url}/metrics", timeout=30).text
+    counts = {}
     for family in text_string_to_metric_families(metrics):
         for sample in family.samples:
-            if (
-                sample.name == "vllm_omni:watermark_requests_total"
-                and sample.labels["modality"] == "audio"
-                and sample.labels["status"] == status
-            ):
-                return int(sample.value)
-    return 0
+            if sample.name == "vllm_omni:watermark_requests_total":
+                # Audio is the only modality with a watermarker on this server
+                assert sample.labels["modality"] == "audio"
+                counts[sample.labels["status"]] = int(sample.value)
+    return counts
 
 
 @pytest.mark.advanced_model
@@ -82,9 +81,12 @@ def test_tts_audio_watermarking(
     }
     if stream:
         payload["stream_format"] = "audio"
-    # The server is shared across cases, so check that this request adds one to its status
+    # Watermarking metrics should be reported at startup time, before counting
+    counts_before = _watermark_counts(online_client.base_url)
+    assert counts_before.keys() == {"watermarked", "skipped", "not_watermarked"}
+    # Ensure that the appropriate status is incremented
     status = "watermarked" if watermarking else "not_watermarked"
-    count_before = _watermark_count(online_client.base_url, status)
+    expected_counts = counts_before | {status: counts_before[status] + 1}
 
     with requests.post(
         f"{online_client.base_url}/v1/audio/speech",
@@ -99,4 +101,4 @@ def test_tts_audio_watermarking(
     samples = torch.from_numpy(audio.T.copy()).unsqueeze(0)
 
     assert audio_watermarker.is_watermarked(AudioTensor(samples, sample_rate)) is watermarking
-    assert _watermark_count(online_client.base_url, status) == count_before + 1
+    assert _watermark_counts(online_client.base_url) == expected_counts
