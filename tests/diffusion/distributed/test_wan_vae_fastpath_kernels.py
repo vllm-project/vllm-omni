@@ -269,7 +269,7 @@ def test_fused_silu_epilogue_matches_silu_of_reference(dtype: torch.dtype) -> No
 
 @torch.no_grad()
 @pytest.mark.parametrize("dtype", ALL_DTYPES)
-@pytest.mark.parametrize("shape", [(1, 1024, 2, 45, 80), (1, 256, 4, 90, 160), (2, 512, 45, 80)])
+@pytest.mark.parametrize("shape", [(1, 1024, 2, 45, 80), (1, 256, 4, 90, 160), (2, 512, 45, 80), (1, 1152, 1, 16, 16)])
 @pytest.mark.parametrize("silu", [False, True])
 def test_channels_last_rms_norm_is_close_and_keeps_layout(dtype: torch.dtype, shape, silu: bool) -> None:
     torch.manual_seed(0)
@@ -290,8 +290,8 @@ def test_channels_last_rms_norm_is_close_and_keeps_layout(dtype: torch.dtype, sh
         torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
     # Declines channels-first input and too many channels.
     assert cl.rms_norm_channels_last(x.contiguous(), norm.gamma, norm.scale) is None
-    wide = torch.randn(1, 2048, 1, 4, 4, device=DEVICE, dtype=dtype).contiguous(memory_format=torch.channels_last_3d)
-    assert cl.rms_norm_channels_last(wide, torch.ones(2048, device=DEVICE, dtype=dtype), 1.0) is None
+    wide = torch.randn(1, 4096, 1, 4, 4, device=DEVICE, dtype=dtype).contiguous(memory_format=torch.channels_last_3d)
+    assert cl.rms_norm_channels_last(wide, torch.ones(4096, device=DEVICE, dtype=dtype), 1.0) is None
 
 
 @torch.no_grad()
@@ -1455,3 +1455,79 @@ def test_qwen_image_cold_first_lossless_decode_fits_where_reference_fits(warm_al
     finally:
         device_module.set_per_process_memory_fraction(1.0)
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+def _tiny_qwen_image_21_vae(dtype: torch.dtype) -> nn.Module:
+    from vllm_omni.diffusion.models.qwen_image_21.autoencoder_kl_qwenimage21 import AutoencoderKLQwenImage21
+
+    torch.manual_seed(0)
+    vae = AutoencoderKLQwenImage21(
+        base_dim=16,
+        decoder_base_dim=16,
+        z_dim=4,
+        dim_mult=[1, 2, 2],
+        num_res_blocks=1,
+        temperal_downsample=[False, False],
+        is_residual=True,
+        in_channels=4,
+        out_channels=4,
+        latents_mean=[0.0] * 4,
+        latents_std=[1.0] * 4,
+        scale_factor_spatial=None,
+        scale_factor_temporal=None,
+    )
+    return vae.to(device=DEVICE, dtype=dtype).eval()
+
+
+@_XPU_CI
+@torch.no_grad()
+@pytest.mark.skipif(DEVICE != "xpu", reason="The conv + residual oneDNN fusion is XPU-only")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("channels_last", [False, True], ids=["tail", "channels_last"])
+@pytest.mark.parametrize("odd_batch_stride", [False, True])
+def test_xpu_conv_add_residual_matches_conv_plus_residual(dtype, channels_last, odd_batch_stride) -> None:
+    vae = _tiny_qwen_image_21_vae(dtype)
+    install_wan_vae_fastpath(vae, level="channels_last")
+    assert fp._onednn_conv_add_available(torch.device(DEVICE), dtype)
+    conv = next(
+        module.conv2
+        for module in vae.decoder.modules()
+        if type(module).__name__ == "QwenImage21ResidualBlock"
+        and getattr(module.conv2, fp.CFG_ATTR).channels_last_activations == channels_last
+    )
+    memory_format = torch.channels_last_3d if channels_last else torch.contiguous_format
+    x = torch.randn(1, conv.in_channels, 1, 24, 40, device=DEVICE, dtype=dtype).contiguous(memory_format=memory_format)
+    residual = torch.randn(1, conv.out_channels, 1, 24, 40, device=DEVICE, dtype=dtype)
+    residual = residual.contiguous(memory_format=memory_format)
+    if odd_batch_stride:
+        residual = residual.as_strided(residual.shape, (conv.out_channels, *residual.stride()[1:]))
+    fused = fp._conv_add_residual(conv, x, residual, None)
+    assert fused is not None
+    expected = conv(x).float() + residual.float()
+    torch.testing.assert_close(fused.float(), expected, atol=6e-2, rtol=2e-2)
+
+
+@_XPU_CI
+@torch.no_grad()
+@pytest.mark.skipif(DEVICE != "xpu", reason="The channels-first tail is XPU-only")
+def test_xpu_channels_last_decode_is_close_to_lossless(monkeypatch) -> None:
+    lossless = _tiny_qwen_image_21_vae(torch.bfloat16)
+    channels_last = _tiny_qwen_image_21_vae(torch.bfloat16)
+    install_wan_vae_fastpath(lossless, level="lossless")
+    install_wan_vae_fastpath(channels_last, level="channels_last")
+    assert getattr(channels_last.decoder, fp.CFG_ATTR).channels_first_tail
+    latents = torch.randn(1, 4, 1, 24, 40, device=DEVICE, dtype=torch.bfloat16)
+    expected = lossless.decode(latents, return_dict=False)[0].float()
+    fused = []
+    conv_add_residual = fp._conv_add_residual
+
+    def spy(*args):
+        out = conv_add_residual(*args)
+        fused.append(out is not None)
+        return out
+
+    monkeypatch.setattr(fp, "_conv_add_residual", spy)
+    actual = channels_last.decode(latents, return_dict=False)[0].float()
+    assert fused and all(fused), fused
+    psnr = 10 * torch.log10(expected.abs().max() ** 2 / (actual - expected).pow(2).mean())
+    assert psnr > 40, f"PSNR {psnr.item():.1f} dB"
