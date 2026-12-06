@@ -108,15 +108,10 @@ import importlib.metadata as metadata
 import torch
 from clip.model import VisionTransformer
 import pan2_guardrail
-from silero_vad import load_silero_vad
 
 maps = Path("/proc/self/maps").read_text()
 assert any(os.path.realpath(path) in maps for path in os.environ["LD_PRELOAD"].split() if "libcudnn.so.9" in path)
 assert torch.arange(4, device="cpu").sum().item() == 6
-silero_vad_model = load_silero_vad(onnx=False)
-with torch.inference_mode():
-    silero_vad_probability = silero_vad_model(torch.zeros(512, dtype=torch.float32), 16_000).item()
-assert 0.0 <= silero_vad_probability <= 1.0
 cuda_available = torch.cuda.is_available()
 assert not torch.cuda.is_initialized()
 assert VisionTransformer is not None
@@ -128,8 +123,6 @@ print(json.dumps({
     "torchvision": metadata.version("torchvision"),
     "transformers": metadata.version("transformers"),
     "pan2-guardrail": metadata.version("pan2-guardrail"),
-    "silero-vad": metadata.version("silero-vad"),
-    "silero_vad_cpu_smoke": "passed",
     "cuda_available": cuda_available,
     "cuda_initialized": torch.cuda.is_initialized(),
     "gpu_device_nodes": sorted(glob.glob("/dev/nvidia*")),
