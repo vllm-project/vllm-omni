@@ -53,6 +53,7 @@ from .abot_world_transformer import (
     ABotWorldCausalTransformer3DModel,
 )
 from .actions import CAMERA_ACTION_SCRIPT_KEY, PREPROCESSED_CAMERA_ACTION_SCRIPT_KEY
+from .fantasydecoder import FantasyStreamingDecoder
 from .interaction import ABotCameraSession
 from .taew2_2 import TAEW2Decoder
 
@@ -191,8 +192,8 @@ def _resolve_local_model_path(model: str) -> str:
 
 
 def _validate_local_model_files(model_path: str, *, vae_backend: str = "wan") -> None:
-    if vae_backend not in {"wan", "taew2_2"}:
-        raise ValueError("abot_vae must be 'wan' or 'taew2_2'.")
+    if vae_backend not in {"wan", "taew2_2", "fantasydecoder"}:
+        raise ValueError("abot_vae must be 'wan', 'taew2_2' or 'fantasydecoder'.")
     required_files = (
         "config.json",
         "diffusion_pytorch_model.safetensors",
@@ -201,6 +202,8 @@ def _validate_local_model_files(model_path: str, *, vae_backend: str = "wan") ->
     )
     if vae_backend == "taew2_2":
         required_files += ("taew2_2.pth",)
+    elif vae_backend == "fantasydecoder":
+        required_files += ("FantasyDecoder/model.pt",)
     missing = [name for name in required_files if not os.path.isfile(os.path.join(model_path, name))]
     if not os.path.isdir(os.path.join(model_path, "google", "umt5-xxl")):
         missing.append("google/umt5-xxl/")
@@ -448,11 +451,16 @@ class ABotWorldCausalPipeline(
         if not managed_offload:
             self.text_encoder = self.text_encoder.to(self.device)
 
-        # Both decoders use the original Wan image encoder and latent contract.
+        self._num_frame_per_block = 3
         self.vae_encoder = self._load_vae(model_path, dtype)
         if self._vae_backend == "taew2_2":
             self.vae = TAEW2Decoder(os.path.join(model_path, "taew2_2.pth"), dtype).to(self.device)
             self._streaming_decoder = self.vae
+        elif self._vae_backend == "fantasydecoder":
+            self.vae = FantasyStreamingDecoder(os.path.join(model_path, "FantasyDecoder", "model.pt"), dtype)
+            if self._num_frame_per_block % self.vae.group_size:
+                raise ValueError("FantasyDecoder latent_chunk_size must divide the ABot AR block size.")
+            self._streaming_decoder = self.vae.to(self.device)
         else:
             self.vae = self.vae_encoder.to(self.device)
             self._streaming_decoder = WanStreamingDecoder(self.vae)
@@ -469,7 +477,6 @@ class ABotWorldCausalPipeline(
 
         self.vae_scale_factor_temporal = int(getattr(self.vae.config, "scale_factor_temporal", 4))
         self.vae_scale_factor_spatial = int(getattr(self.vae.config, "scale_factor_spatial", 16))
-        self._num_frame_per_block = 3
 
         model_config = getattr(od_config, "model_config", None) or {}
         self._ar_height = int(model_config.get("ar_diffusion_height", _DEFAULT_HEIGHT))
@@ -574,7 +581,9 @@ class ABotWorldCausalPipeline(
             * latent_w
             * torch.empty((), dtype=self.transformer.dtype).element_size()
         )
-        if self._vae_backend == "taew2_2":
+        if self._vae_backend == "fantasydecoder":
+            vae_cache_bytes = self.vae.persistent_state_bytes(latent_h, latent_w, self.vae.dtype)
+        elif self._vae_backend == "taew2_2":
             vae_cache_bytes = TAEW2Decoder.persistent_state_bytes(latent_h, latent_w, self.vae.dtype)
         else:
             vae_cache_bytes = _wan_decode_cache_bytes(self.vae.decoder, latent_h, latent_w, self.vae.dtype)
@@ -819,7 +828,7 @@ class ABotWorldCausalPipeline(
                 sample_mode="argmax",
             )
         finally:
-            if self._vae_backend == "taew2_2":
+            if self._vae_backend != "wan":
                 self.vae_encoder.to("cpu")
                 torch.accelerator.empty_cache()
         _validate_latent_tensor(

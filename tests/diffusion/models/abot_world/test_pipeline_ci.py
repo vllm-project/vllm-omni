@@ -103,7 +103,8 @@ def test_official_generator_prefix_is_normalized() -> None:
     assert torch.equal(model.blocks[0].norm3.weight, weight)
 
 
-def test_realtime_vae_decode_keeps_state_across_chunks() -> None:
+@pytest.mark.parametrize("backend", ["taew2_2", "fantasydecoder"])
+def test_realtime_vae_decode_keeps_state_across_chunks(backend) -> None:
     class Decoder:
         dtype = torch.float32
 
@@ -111,6 +112,7 @@ def test_realtime_vae_decode_keeps_state_across_chunks() -> None:
             return StreamingDecodeState(session_id, [])
 
         def decode_chunk(self, latents, state):
+            torch.testing.assert_close(latents, chunk)
             history = state.frames_decoded
             frames = 9 if not state.started else 12
             output = latents.new_full((*latents.shape[:2], frames, *latents.shape[3:]), history / 10)
@@ -118,8 +120,8 @@ def test_realtime_vae_decode_keeps_state_across_chunks() -> None:
             return output
 
     vae = Decoder()
-    pipeline = SimpleNamespace(vae=vae, _streaming_decoder=vae, _vae_backend="taew2_2")
-    chunk = torch.zeros(1, 1, 3, 2, 2)
+    pipeline = SimpleNamespace(vae=vae, _streaming_decoder=vae, _vae_backend=backend)
+    chunk = torch.randn(1, 48, 3, 2, 2)
 
     first, cache = ABotWorldCausalPipeline._decode_realtime_chunk(pipeline, chunk, None)
     continued, _ = ABotWorldCausalPipeline._decode_realtime_chunk(pipeline, chunk, cache)
@@ -228,7 +230,8 @@ def test_streaming_decode_matches_whole_clip_and_isolates_sessions(backend, monk
     assert b.nbytes() > 0
 
 
-def test_decode_failure_releases_partial_session_cache() -> None:
+@pytest.mark.parametrize("backend", ["taew2_2", "fantasydecoder"])
+def test_decode_failure_releases_partial_session_cache(backend) -> None:
     state = StreamingDecodeState("failed", [torch.ones(2)], frames_decoded=3)
 
     class Decoder:
@@ -238,7 +241,7 @@ def test_decode_failure_releases_partial_session_cache() -> None:
 
     pipeline = SimpleNamespace(
         _streaming_decoder=Decoder(),
-        _vae_backend="taew2_2",
+        _vae_backend=backend,
         vae=SimpleNamespace(dtype=torch.float32),
     )
     with pytest.raises(RuntimeError, match="decode failed"):
