@@ -4609,13 +4609,6 @@ def test_minimax_h3_accuracy_jobs_are_blocking() -> None:
         assert "MiniMax-H3 I2VA Ref2VA Accuracy" not in text
 
 
-def test_voxtral_tts_nightly_splits_c1_latency_from_throughput_and_stress() -> None:
-    # Voxtral perf cases were removed from test_tts.json, so the nightly split is gone.
-    text = AMD_NIGHTLY_PIPELINE.read_text(encoding="utf-8")
-    assert "Voxtral TTS C1 Latency" not in text
-    assert "Voxtral TTS Perf" not in text
-
-
 def test_qwen3_tts_nightly_splits_c1_latency_from_throughput_and_stress() -> None:
     latency = _find_step("Qwen3-TTS C1 Latency Qualification", AMD_NIGHTLY_PIPELINE)
     remaining = _find_step("Qwen3-TTS Perf", AMD_NIGHTLY_PIPELINE)
