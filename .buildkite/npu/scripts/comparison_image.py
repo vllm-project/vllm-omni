@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,10 @@ from pathlib import Path
 
 REPO = "https://github.com/sgl-project/sglang-omni.git"
 IMAGE = "swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/sglang-omni-comparison-npu"
+# SWR cache on the comparison repository. Official NPU CI uses
+# vllm-omni-ci-npu:build-cache-a3 and must not be written here.
+CACHE_TAG = "comparison-build-cache-a3"
+_SYNTAX_DIRECTIVE = re.compile(br"^[ \t]*#[ \t]*syntax[ \t]*=", re.IGNORECASE)
 RESULTS = Path("tests/dfx/perf/results")
 INSTALLATION = Path("/opt/comparison-npu-installation.json")
 RECIPES = ("pyproject_npu.toml", "docker/npu.Dockerfile", "scripts/npu/config.py", "scripts/npu/install_npu.sh")
@@ -119,14 +124,21 @@ def installation(source: dict, checkout: Path) -> dict:
     }
 
 
+def strip_frontend_syntax(dockerfile: bytes) -> bytes:
+    """Drop syntax directives so remote BuildKit keeps --frontend dockerfile.v0."""
+    return b"".join(line for line in dockerfile.splitlines(keepends=True) if not _SYNTAX_DIRECTIVE.match(line))
+
+
+def assemble_dockerfile(upstream: bytes, extra: bytes | None = None) -> bytes:
+    if extra is None:
+        extra = Path("docker/Dockerfile.comparison-npu").read_bytes()
+    return strip_frontend_syntax(upstream).rstrip(b"\n") + b"\n" + extra.lstrip(b"\n")
+
+
 def build_image(directory: Path, checkout: Path, source: dict) -> str:
     recipe = directory / "recipe"
     recipe.mkdir()
-    (recipe / "Dockerfile").write_bytes(
-        (checkout / "docker/npu.Dockerfile").read_bytes()
-        + b"\n"
-        + Path("docker/Dockerfile.comparison-npu").read_bytes()
-    )
+    (recipe / "Dockerfile").write_bytes(assemble_dockerfile((checkout / "docker/npu.Dockerfile").read_bytes()))
     evidence = directory / "evidence"
     evidence.mkdir()
     shutil.copyfile(__file__, evidence / "comparison_image.py")
@@ -155,9 +167,9 @@ def build_image(directory: Path, checkout: Path, source: dict) -> str:
         "--opt",
         f"build-arg:SGLANG_IMAGE={source['sglang_base_image']}",
         "--import-cache",
-        f"type=registry,ref={IMAGE}:build-cache-a3",
+        f"type=registry,ref={IMAGE}:{CACHE_TAG}",
         "--export-cache",
-        f"type=registry,ref={IMAGE}:build-cache-a3,mode=max,ignore-error=true",
+        f"type=registry,ref={IMAGE}:{CACHE_TAG},mode=max,ignore-error=true",
         "--output",
         f"type=image,name={source['image_tag']},push=true",
         "--metadata-file",

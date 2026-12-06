@@ -38,7 +38,9 @@ def upstream(builder, tmp_path):
         path = checkout / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(name + "\n")
-    (checkout / "docker/npu.Dockerfile").write_text("ARG SGLANG_IMAGE\nFROM ${SGLANG_IMAGE}\n")
+    (checkout / "docker/npu.Dockerfile").write_text(
+        "# syntax=docker/dockerfile:1.7\nARG SGLANG_IMAGE\nFROM ${SGLANG_IMAGE}\n"
+    )
     (checkout / "pyproject_npu.toml").write_text(
         f'[tool.sglang-omni.npu]\nsglang-version = "0.5.23"\nbase-image-a3 = "{BASE}"\n'
     )
@@ -81,6 +83,19 @@ def test_native_manifest_and_installed_source(builder, upstream, tmp_path, monke
     versions["sglang"] = "0.5.24"
     with pytest.raises(ValueError, match="declared NPU release"):
         builder.installation(source, upstream)
+
+
+def test_frontend_syntax_directives_are_removed(builder):
+    upstream = (
+        b"# syntax=docker/dockerfile:1.7\n"
+        b"#syntax = docker/dockerfile:1\n"
+        b"# keep this comment\n"
+        b"ARG SGLANG_IMAGE\n"
+        b"FROM ${SGLANG_IMAGE}\n"
+    )
+    text = builder.assemble_dockerfile(upstream, b"RUN echo kept\n").decode()
+    assert "syntax" not in text
+    assert text.startswith("# keep this comment\nARG SGLANG_IMAGE\nFROM ${SGLANG_IMAGE}\nRUN echo kept\n")
 
 
 def test_append_layer_installs_formal_client_packages():
@@ -137,12 +152,24 @@ def test_image_build_freezes_main_in_process_and_writes_json(builder, upstream, 
         if args[0] == "buildctl":
             builds.append(args)
             assert f"build-arg:SGLANG_IMAGE={BASE}" in args
-            assert f"type=registry,ref={builder.IMAGE}:build-cache-a3" in args
+            cache = f"type=registry,ref={builder.IMAGE}:{builder.CACHE_TAG}"
+            assert "--import-cache" in args and cache in args
+            assert "--export-cache" in args and f"{cache},mode=max,ignore-error=true" in args
+            assert builder.CACHE_TAG == "comparison-build-cache-a3"
+            joined = " ".join(args)
+            assert "vllm-omni-ci-npu" not in joined
+            assert "public.ecr.aws" not in joined
+            assert "deps-cache" not in joined
+            assert "weekly-sglang-omni-build-cache" not in joined
+            assert "--frontend=dockerfile.v0" in args
             assert f"type=image,name={builder.IMAGE}:a3-build-id-{RUNNER[:12]}-{revision[:12]},push=true" in args
             recipe = (
                 Path(next(a.removeprefix("dockerfile=") for a in args if a.startswith("dockerfile="))) / "Dockerfile"
             )
-            assert recipe.read_bytes().startswith((upstream / "docker/npu.Dockerfile").read_bytes())
+            recipe_text = recipe.read_text()
+            assert "syntax=" not in recipe_text
+            assert "ARG SGLANG_IMAGE" in recipe_text and "FROM ${SGLANG_IMAGE}" in recipe_text
+            assert "python -I /run/comparison/comparison_image.py --installed" in recipe_text
             evidence = Path(next(a.removeprefix("evidence=") for a in args if a.startswith("evidence=")))
             assert json.loads((evidence / "source.json").read_text())["sglang_omni_revision"] == revision
             assert b"python -I /run/comparison/comparison_image.py --installed" in recipe.read_bytes()
