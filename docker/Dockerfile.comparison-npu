@@ -10,6 +10,7 @@ RUN --mount=from=comparison-evidence,target=/run/comparison \
 # so sgl-omni fails on np.long. The floor blocks that downgrade. whisper and
 # einops and onnx stay on the server because MiniCPM vocoder imports them there.
 # onnxruntime is already in the NPU manifest; the speech tokenizer imports onnx.
+# MiniCPM's sglang_omni video_frontend imports audioread in the server env.
 # aenum and the pytest client follow the GPU benchmark venv
 # (/opt/vllm-omni-benchmark) and are not installed into the sglang env.
 # sgl-omni keeps the base interpreter via its console-script shebang.
@@ -20,7 +21,9 @@ RUN printf '%s\n' 'numpy>=2' 'scipy>=1.18' > /tmp/comparison-npu-floor.txt \
         "openai-whisper==20250625" \
         "einops>=0.8.1" \
         "onnx>=1.16.0" \
+        "audioread>=3.1.0" \
     && python -c "import onnx" \
+    && python -c "import audioread" \
     && python -m venv --system-site-packages "${VLLM_OMNI_VENV}" \
     && "${VLLM_OMNI_VENV}/bin/python" -m pip install --upgrade-strategy only-if-needed \
         --constraint /tmp/comparison-npu-floor.txt \
