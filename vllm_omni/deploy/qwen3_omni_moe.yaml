@@ -2,7 +2,7 @@
 # Two-GPU placement: stage 0 on cuda:0, stages 1+2 on cuda:1.
 #
 #   The Thinker prefix cache is on for CUDA (stage 0). Other platforms, the
-#   duplex and H200 profiles, and the Talker and Code2Wav stages keep it off.
+#   H200 profile, and the Talker and Code2Wav stages keep it off.
 #   qwen3_omni_duplex.yaml selects duplex sessions.
 #   When colocating all stages on one CUDA GPU, run under NVIDIA MPS;
 #   qwen3_omni_moe_h200.yaml provides the single-H200 tuning.

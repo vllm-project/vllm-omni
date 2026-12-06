@@ -46,7 +46,8 @@ from 34.34 to 43.95 requests/s. Mean client text TTFT rose from 75.18 to
 
 The H200, duplex and non-CUDA deployments use the codec chunk ramp
 `[1, 2, 4, 8, 16, 25]`. Eligible CUDA Talkers can deliver the first frame
-directly. H200 and duplex keep the Thinker prefix cache off.
+directly. CUDA duplex enables the Thinker prefix cache for eligible sessions. The H200
+profile keeps the Thinker prefix cache off.
 
 This model adaptation builds on #8184's existing stage runtime and output
 contracts. It adds Talker CPU metadata parsing, sampled-token embedding
@@ -62,9 +63,11 @@ profile. Preserve a control with `code_predictor_fused_sampling=false` and
 cuDNN search restores process settings on exit and has startup cost. Kernel
 arithmetic is not bitwise-equivalent; the first-frame decoder uses additional
 model memory. `vllm_omni/deploy/qwen3_omni_duplex.yaml` runs these MRv2
-stages for duplex. Qwen duplex submits each committed utterance as a new
-request, so it uses the turn-mode data plane. Turn-mode measurements do not
-establish duplex latency or interruption behavior.
+stages for duplex. Eligible CUDA sessions retain the Thinker request across
+committed turns and run the Talker and Code2Wav per turn. See the
+[duplex cache contract](feature/prefix_caching.md#qwen3-omni-duplex-reuse)
+for fallback conditions. Turn-mode measurements do not establish duplex latency
+or interruption behavior.
 
 First-frame delivery requires `talker_first_audio: true` in connector extra,
 a one-frame initial codec chunk, CUDA and Talker prefix caching disabled.
