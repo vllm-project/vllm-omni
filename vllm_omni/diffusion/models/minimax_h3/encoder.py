@@ -1557,6 +1557,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         try:
             host_positions = (
                 keep_on_device
+                and getattr(self._encode, "__func__", None) is _NATIVE_QWEN_ENCODE
                 and self.device_target.type == "npu"
                 and input_ids.device.type == "cpu"
                 and all(grid is None or grid.device.type == "cpu" for grid in (image_grid_thw, video_grid_thw))
@@ -1596,6 +1597,10 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         if return_on_device:
             kwargs["return_on_device"] = True
         return self.encode_ids(input_ids, **kwargs)
+
+
+_NATIVE_QWEN_ENCODE = MiniMaxH3Qwen3VLEncoder._encode
+_NATIVE_QWEN_ENCODE_IDS = MiniMaxH3Qwen3VLEncoder.encode_ids
 
 
 __all__ = ["MiniMaxH3Qwen3VLEncoder"]

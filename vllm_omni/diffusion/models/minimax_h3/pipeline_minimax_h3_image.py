@@ -86,7 +86,7 @@ from .denoise_loop import (
     MiniMaxH3DenoiseBranch,
     minimax_h3_publish_denoise_progress,
 )
-from .encoder import MiniMaxH3Qwen3VLEncoder
+from .encoder import _NATIVE_QWEN_ENCODE_IDS, MiniMaxH3Qwen3VLEncoder
 from .image_resize import resize_lanczos_uint8
 from .image_vae import MiniMaxH3ImageVAE
 from .minimax_h3_blocks import MiniMaxH3Attention
@@ -882,7 +882,8 @@ class MiniMaxH3ImagePipeline(
 
         current = [
             layer
-            for subtree in (self.transformer.condition_proj, self.transformer.token_refiner)
+            for field in ("condition_proj", "token_refiner")
+            if isinstance(subtree := getattr(self.transformer, field, None), nn.Module)
             for layer in subtree.modules()
         ]
         eligible = (
