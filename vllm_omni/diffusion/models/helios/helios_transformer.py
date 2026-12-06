@@ -42,6 +42,19 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _uneven_shard_bounds(total: int, world_size: int, rank: int) -> tuple[int, int]:
+    """Half-open ``[start, end)`` of an uneven shard.
+
+    The first ``total % world_size`` ranks take one extra token, so every rank
+    gets ``total // world_size`` and the remainder is distributed without
+    duplicating or dropping any token.
+    """
+    base, remainder = divmod(total, world_size)
+    start = rank * base + min(rank, remainder)
+    end = start + base + (1 if rank < remainder else 0)
+    return start, end
+
+
 def pad_for_3d_conv(x, kernel_size):
     b, c, t, h, w = x.shape
     pt, ph, pw = kernel_size
@@ -697,18 +710,130 @@ class HeliosTransformer3DModel(nn.Module):
         "proj_out": SequenceParallelOutput(gather_dim=1, expected_dims=3),
     }
 
+    def _sp_split_sequence(
+        self,
+        current_hidden: torch.Tensor,
+        current_rotary: torch.Tensor,
+        history: list[tuple[torch.Tensor, torch.Tensor]],
+    ) -> tuple[torch.Tensor, torch.Tensor, int, int]:
+        """Build this rank's SP shard of ``[long, mid, short, current]``.
+
+        Returns ``(hidden_states, rotary_emb, original_context_length,
+        history_context_length)`` where ``original_context_length`` is the number
+        of current-chunk tokens this rank holds.
+
+        Two layouts are supported:
+
+        * **even shards (default)**: every component is padded to a multiple of
+          the SP size by replicating its last token and then split evenly. All
+          ranks keep the same local length, so strict Ulysses works, but the
+          replicated tokens stay unmasked and are counted twice as attention
+          keys.
+        * **uneven history shards**: the history components are concatenated into
+          one sequence and split unevenly (``L // ws`` tokens plus one extra on
+          the first ``L % ws`` ranks), while the current chunk keeps its even
+          split. Local lengths then differ across ranks, which only advanced
+          Ulysses (``ulysses_mode='advanced_uaa'``, a2av) can exchange; nothing is
+          duplicated, so no attention key is counted twice.
+        """
+        from vllm_omni.diffusion.distributed.parallel_state import (
+            get_sequence_parallel_rank,
+            get_sequence_parallel_world_size,
+        )
+        from vllm_omni.diffusion.forward_context import get_ulysses_mode
+
+        world_size = get_sequence_parallel_world_size()
+        history_seq_len = sum(h.shape[1] for h, _ in history)
+        if world_size == 1:
+            hidden_states = torch.cat([h for h, _ in history] + [current_hidden], dim=1)
+            rotary_emb = torch.cat([r for _, r in history] + [current_rotary], dim=1)
+            return hidden_states, rotary_emb, current_hidden.shape[1], history_seq_len
+
+        # Uneven sharding is only safe when the history sequence would otherwise
+        # be padded and the exchange supports variable local lengths.
+        if (
+            get_ulysses_mode(default="strict") != "strict"
+            and 0 < history_seq_len
+            and history_seq_len >= world_size
+            and history_seq_len % world_size != 0
+        ):
+            return self._sp_split_sequence_uneven(
+                current_hidden, current_rotary, history, history_seq_len, world_size, get_sequence_parallel_rank()
+            )
+
+        if history_seq_len % world_size != 0:
+            logger.info_once(
+                "Helios: history tokens (%d) are not divisible by sequence_parallel_size (%d); "
+                "replicating each component's last token to pad. Set ulysses_mode='advanced_uaa' "
+                "to split unevenly instead (exact, no duplicated attention keys).",
+                history_seq_len,
+                world_size,
+            )
+
+        # Legacy even split: pad and shard each component independently.
+        current_hidden = self._sp_split_seq(current_hidden)
+        current_rotary = self._sp_split_seq(current_rotary)
+        original_context_length = current_hidden.shape[1]
+        parts_hidden = [self._sp_split_seq(h) for h, _ in history]
+        parts_rotary = [self._sp_split_seq(r) for _, r in history]
+        if parts_hidden:
+            hidden_states = torch.cat(parts_hidden + [current_hidden], dim=1)
+            rotary_emb = torch.cat(parts_rotary + [current_rotary], dim=1)
+        else:
+            hidden_states, rotary_emb = current_hidden, current_rotary
+        return hidden_states, rotary_emb, original_context_length, hidden_states.shape[1] - original_context_length
+
+    def _sp_split_sequence_uneven(
+        self,
+        current_hidden: torch.Tensor,
+        current_rotary: torch.Tensor,
+        history: list[tuple[torch.Tensor, torch.Tensor]],
+        history_seq_len: int,
+        world_size: int,
+        rank: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, int, int]:
+        """Exact uneven split: no token is duplicated, local lengths may differ."""
+        current_len = current_hidden.shape[1]
+        if current_len % world_size != 0:
+            raise ValueError(
+                f"Helios uneven SP split requires the current chunk's post-patch token count ({current_len}) "
+                f"to be divisible by sequence_parallel_size ({world_size}): the current chunk is re-assembled "
+                "with an even gather. Use a resolution whose current token count is divisible, or keep "
+                "ulysses_mode='strict' (the default), which pads every component."
+            )
+
+        chunk = current_len // world_size
+        current_hidden = current_hidden[:, rank * chunk : (rank + 1) * chunk].contiguous()
+        current_rotary = current_rotary[:, rank * chunk : (rank + 1) * chunk].contiguous()
+
+        if history:
+            history_hidden = torch.cat([h for h, _ in history], dim=1)
+            history_rotary = torch.cat([r for _, r in history], dim=1)
+        else:
+            history_hidden = current_hidden[:, :0]
+            history_rotary = current_rotary[:, :0]
+
+        start, end = _uneven_shard_bounds(history_seq_len, world_size, rank)
+        history_hidden = history_hidden[:, start:end].contiguous()
+        history_rotary = history_rotary[:, start:end].contiguous()
+
+        if history_hidden.shape[1]:
+            hidden_states = torch.cat([history_hidden, current_hidden], dim=1)
+            rotary_emb = torch.cat([history_rotary, current_rotary], dim=1)
+        else:
+            hidden_states, rotary_emb = current_hidden, current_rotary
+        return hidden_states, rotary_emb, chunk, end - start
+
     def _sp_split_seq(self, x: torch.Tensor) -> torch.Tensor:
-        """Split tensor along sequence dim (dim=1) for Ulysses SP.
+        """Split ``x`` along dim=1 (sequence) with last-token replication padding.
 
-        If seq_len is not divisible by world_size, replicate the last
-        token(s) to pad to a divisible length.  This avoids crashing
-        on non-divisible history components (which use different patch
-        sizes and thus produce different token counts).
-
-        Residual caveat: the replicated padding tokens attend unmasked
-        in attn1 on the last rank (at most ws-1 replicas per component).
-        The impact is bounded, but this is the first place to look if
-        odd resolutions ever show quality drift.
+        Used by the legacy even-shard layout: if ``seq_len`` is not divisible by
+        the SP world size, the last token is replicated to pad. Ulysses gathers
+        K/V across ranks, so those replicated tokens take part in attention as
+        duplicate keys on **every** rank (not only the last one), which biases
+        the output towards each padded component's last token. Keep this path for
+        strict Ulysses; ``ulysses_mode='advanced_uaa'`` uses the exact uneven
+        split in :meth:`_sp_split_sequence` instead.
         """
         from vllm_omni.diffusion.distributed.parallel_state import (
             get_sequence_parallel_rank,
@@ -941,14 +1066,18 @@ class HeliosTransformer3DModel(nn.Module):
             device=hidden_states.device,
         )
         rotary_emb = rotary_emb.flatten(2).transpose(1, 2)
-        # USP: per-component split (each rank gets half of current frames)
-        hidden_states = self._sp_split_seq(hidden_states)
-        rotary_emb = self._sp_split_seq(rotary_emb)
-        original_context_length = hidden_states.shape[1]
+
+        # USP: keep the components whole here; ``_sp_split_sequence`` builds
+        # this rank's shard once the history components are known.
+        current_hidden = hidden_states
+        current_rotary = rotary_emb
+        # Final layout is [long, mid, short, current], so each history
+        # component is prepended as it is built.
+        history: list[tuple[torch.Tensor, torch.Tensor]] = []
 
         # 2. Process short history latents
         if latents_history_short is not None and indices_latents_history_short is not None:
-            latents_history_short = latents_history_short.to(hidden_states)
+            latents_history_short = latents_history_short.to(current_hidden)
             latents_history_short = self.patch_short(latents_history_short)
             _, _, _, H1, W1 = latents_history_short.shape
             latents_history_short = latents_history_short.flatten(2).transpose(1, 2)
@@ -960,16 +1089,11 @@ class HeliosTransformer3DModel(nn.Module):
                 device=latents_history_short.device,
             )
             rotary_emb_history_short = rotary_emb_history_short.flatten(2).transpose(1, 2)
-            # USP: per-component split
-            latents_history_short = self._sp_split_seq(latents_history_short)
-            rotary_emb_history_short = self._sp_split_seq(rotary_emb_history_short)
-
-            hidden_states = torch.cat([latents_history_short, hidden_states], dim=1)
-            rotary_emb = torch.cat([rotary_emb_history_short, rotary_emb], dim=1)
+            history.insert(0, (latents_history_short, rotary_emb_history_short))
 
         # 3. Process mid history latents
         if latents_history_mid is not None and indices_latents_history_mid is not None:
-            latents_history_mid = latents_history_mid.to(hidden_states)
+            latents_history_mid = latents_history_mid.to(current_hidden)
             latents_history_mid = pad_for_3d_conv(latents_history_mid, (2, 4, 4))
             latents_history_mid = self.patch_mid(latents_history_mid)
             latents_history_mid = latents_history_mid.flatten(2).transpose(1, 2)
@@ -983,16 +1107,11 @@ class HeliosTransformer3DModel(nn.Module):
             rotary_emb_history_mid = pad_for_3d_conv(rotary_emb_history_mid, (2, 2, 2))
             rotary_emb_history_mid = center_down_sample_3d(rotary_emb_history_mid, (2, 2, 2))
             rotary_emb_history_mid = rotary_emb_history_mid.flatten(2).transpose(1, 2)
-            # USP: per-component split
-            latents_history_mid = self._sp_split_seq(latents_history_mid)
-            rotary_emb_history_mid = self._sp_split_seq(rotary_emb_history_mid)
-
-            hidden_states = torch.cat([latents_history_mid, hidden_states], dim=1)
-            rotary_emb = torch.cat([rotary_emb_history_mid, rotary_emb], dim=1)
+            history.insert(0, (latents_history_mid, rotary_emb_history_mid))
 
         # 4. Process long history latents
         if latents_history_long is not None and indices_latents_history_long is not None:
-            latents_history_long = latents_history_long.to(hidden_states)
+            latents_history_long = latents_history_long.to(current_hidden)
             latents_history_long = pad_for_3d_conv(latents_history_long, (4, 8, 8))
             latents_history_long = self.patch_long(latents_history_long)
             latents_history_long = latents_history_long.flatten(2).transpose(1, 2)
@@ -1006,14 +1125,11 @@ class HeliosTransformer3DModel(nn.Module):
             rotary_emb_history_long = pad_for_3d_conv(rotary_emb_history_long, (4, 4, 4))
             rotary_emb_history_long = center_down_sample_3d(rotary_emb_history_long, (4, 4, 4))
             rotary_emb_history_long = rotary_emb_history_long.flatten(2).transpose(1, 2)
-            # USP: per-component split
-            latents_history_long = self._sp_split_seq(latents_history_long)
-            rotary_emb_history_long = self._sp_split_seq(rotary_emb_history_long)
+            history.insert(0, (latents_history_long, rotary_emb_history_long))
 
-            hidden_states = torch.cat([latents_history_long, hidden_states], dim=1)
-            rotary_emb = torch.cat([rotary_emb_history_long, rotary_emb], dim=1)
-
-        history_context_length = hidden_states.shape[1] - original_context_length
+        (hidden_states, rotary_emb, original_context_length, history_context_length) = self._sp_split_sequence(
+            current_hidden, current_rotary, history
+        )
 
         # 5. Compute timestep embeddings
         if indices_hidden_states is not None and self.zero_history_timestep:
