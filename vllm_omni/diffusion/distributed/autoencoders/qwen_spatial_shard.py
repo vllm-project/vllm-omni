@@ -29,14 +29,12 @@ def _patch_modules(module: nn.Module, group: dist.ProcessGroup, split_dim: str) 
         return
     for name, child in list(module.named_children()):
         if isinstance(child, QwenImageCausalConv3d):
-            replacement = WanDistCausalConv3d(child, group, split_dim)
+            replacement = WanDistCausalConv3d(child, group, split_dim, reuse_parameters=True)
         elif isinstance(child, nn.Conv2d):
-            replacement = WanDistConv2d(child, group, split_dim)
+            replacement = WanDistConv2d(child, group, split_dim, reuse_parameters=True)
         else:
             _patch_modules(child, group, split_dim)
             continue
-        replacement.weight = child.weight
-        replacement.bias = child.bias
         replacement.train(child.training)
         setattr(module, name, replacement)
 
