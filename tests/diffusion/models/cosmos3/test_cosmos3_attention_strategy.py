@@ -149,7 +149,7 @@ def test_cosmos3_pipeline_selects_layout_by_generation_tokens():
     assert layout_at_step(large) == "mixed"
 
 
-@hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=1)
+@hardware_test(res={"cuda": "H100"}, num_cards=1)
 @torch.inference_mode()
 def test_nano_mixed60_recipe():
     import json
