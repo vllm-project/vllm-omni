@@ -68,9 +68,57 @@ def _check_rank(rank, rendezvous):
             if rank == 0:
                 model.token_refiner[0] = nn.Identity()
             assert not pipe._can_reuse_npu_text()
+            if rank == 1:
+                pipe.transformer = nn.Identity()
+            assert not pipe._can_reuse_npu_text()
     finally:
         dist.destroy_process_group()
 
 
 def test_refiner_policy_agrees_across_tp_ranks(tmp_path):
     mp.spawn(_check_rank, args=(str(tmp_path / "rendezvous"),), nprocs=2)
+
+
+def test_npu_text_residency_preserves_replaced_encoder_api(monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_image as image
+    from vllm_omni.diffusion.models.minimax_h3.encoder import MiniMaxH3Qwen3VLEncoder
+
+    encoder = MiniMaxH3Qwen3VLEncoder.__new__(MiniMaxH3Qwen3VLEncoder)
+    nn.Module.__init__(encoder)
+    monkeypatch.setattr(MiniMaxH3Qwen3VLEncoder, "encode_ids", lambda self, ids: ids[:, None])
+    monkeypatch.setattr(encoder, "load_to_device", lambda: None)
+    ids = torch.tensor([3, 5, 0])
+    tags = torch.tensor([1, 1])
+    monkeypatch.setattr(image, "minimax_h3_image_presentation", lambda *args, **kwargs: (ids, tags, 2))
+    monkeypatch.setattr(image, "_broadcast_tensor", lambda hidden, **kwargs: hidden)
+    pipe = SimpleNamespace(
+        _dit_rank=0,
+        text_encoder_tp_size=4,
+        od_config=SimpleNamespace(enforce_eager=True),
+        tokenizer=None,
+        text_encoder=encoder,
+        device=SimpleNamespace(type="npu"),
+        _uses_manual_component_offload=lambda module: False,
+    )
+    hidden, actual_tags = MiniMaxH3ImagePipeline._encode_text(pipe, "input", [])
+    assert torch.equal(hidden, ids[:2, None])
+    assert actual_tags is tags
+
+
+def test_encode_ids_respects_replaced_encode_signature():
+    from vllm_omni.diffusion.models.minimax_h3.encoder import MiniMaxH3Qwen3VLEncoder
+
+    def encode(ids, *, pixel_values, image_grid_thw, pixel_values_videos, video_grid_thw):
+        return ids[:, None]
+
+    device = SimpleNamespace(type="npu")
+    encoder = SimpleNamespace(
+        device_target=device,
+        is_loaded=True,
+        parameters=lambda: iter([SimpleNamespace(device=device)]),
+        cudnn_sdp=torch.backends.cuda.cudnn_sdp_enabled(),
+        _encode=encode,
+    )
+    ids = torch.tensor([3, 5])
+    result = MiniMaxH3Qwen3VLEncoder.encode_ids(encoder, ids, keep_on_device=True)
+    assert torch.equal(result, ids[:, None])
