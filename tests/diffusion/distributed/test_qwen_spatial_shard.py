@@ -92,6 +92,17 @@ def test_registry_qwen_spatial_shard_requires_shared_request(monkeypatch, mode, 
         assert (executor.parallel_size, executor.parallel_mode) == (2, mode)
 
 
+def test_patch_modules_reuses_loaded_convolution_parameters():
+    decoder = _model().decoder
+    parameters = dict(decoder.named_parameters())
+    rng_state = torch.get_rng_state()
+    qwen_spatial_shard._patch_modules(decoder, None, "height")
+    assert torch.equal(torch.get_rng_state(), rng_state)
+    assert parameters.keys() == dict(decoder.named_parameters()).keys()
+    for name, param in decoder.named_parameters():
+        assert param is parameters[name]
+
+
 def _worker(rank, path, direction):
     torch.set_num_threads(1)
     dist.init_process_group(
@@ -253,7 +264,12 @@ def _spatial_failure_worker(rank, path, ready, start, failure_stage, injected, p
             proc.result_mq = object()
             proc._running = True
             proc._return_result = lambda *args, **kwargs: None
-            message = {"type": "rpc", "method": "execute_model", "output_rank": 0, "exec_all_ranks": True}
+            message: dict[str, object] | None = {
+                "type": "rpc",
+                "method": "execute_model",
+                "output_rank": 0,
+                "exec_all_ranks": True,
+            }
 
             def recv_message():
                 nonlocal message
@@ -293,7 +309,7 @@ def test_spatial_oom_closes_worker_group(tmp_path, failure_stage, monkeypatch):
     executor._failure_callbacks = []
     executor._pump_stop = threading.Event()
     executor._futures_lock = threading.RLock()
-    pending_request = Future()
+    pending_request: Future[object] = Future()
     executor._rpc_futures = {0: pending_request}
     executor._output_futures = {}
     executor._batch_split_map = {}

@@ -3,10 +3,8 @@
 
 """Multi-GPU numerical-correctness tests for the Ming-Image Qwen VAE decode paths.
 
-Every case is compared against the same VAE's single-rank full (non-tiled)
-decode. ``tile`` reports the lossy tile overlap/blend path as-is, while
-``spatial_shard_height`` / ``spatial_shard_width`` are expected to be fp-lossless
-within the tolerances below.
+Tile-parallel decode is checked against single-rank decode with identical tiling.
+Spatial shards are checked against full decode.
 """
 
 import math
@@ -98,14 +96,26 @@ def _worker(rank: int, split_dim: str, return_dict: dict, master_port: str) -> N
                 reference = vae.decode(latents, return_dict=False)[0].float()
 
                 vae.use_tiling = True
+                if rank == 0:
+                    tiled_reference = vae.decode(latents, return_dict=False)[0]
                 vae.set_parallel_size(_WORLD_SIZE, mode="tile")
                 tiled = vae.decode(latents, return_dict=False)[0].float()
 
-                vae.use_tiling = True
+                vae.use_tiling = False
                 vae.set_parallel_size(_WORLD_SIZE, mode=f"spatial_shard_{split_dim}")
                 sharded = vae.decode(latents, return_dict=False)[0].float()
 
             if rank == 0:
+                assert tiled.shape == tiled_reference.shape and tiled.shape[1] == 4
+                for channel, name in enumerate(("R", "G", "B", "A")):
+                    torch.testing.assert_close(
+                        tiled[:, channel],
+                        tiled_reference[:, channel],
+                        atol=1e-5,
+                        rtol=0,
+                        msg=lambda detail: f"Tile-parallel case {case_id}, channel {name}: {detail}",
+                    )
+                del tiled_reference
                 _record_case(return_dict, case_id, "tile", reference, tiled)
                 _record_case(return_dict, case_id, f"spatial_shard_{split_dim}", reference, sharded)
 
