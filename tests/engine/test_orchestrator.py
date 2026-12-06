@@ -1471,7 +1471,7 @@ def _watermark_counts(model_name: str) -> dict[str, float]:
 async def _start_failing_stream(
     model_name: str, prom_metrics: OmniPrometheusMetrics, strict: bool, req_id: str
 ) -> StagePool:
-    pool = await _llm_audio_pool_with_request(_FailingAudioWatermarker(ok_calls=1), strict=strict, req_id=req_id)
+    pool = await _llm_audio_pool_with_request(_FailingAudioWatermarker(n_until_fail=1), strict=strict, req_id=req_id)
 
     # The first chunk is watermarked, and nothing is counted before the request ends
     await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False), prom_metrics=prom_metrics)
@@ -1587,6 +1587,22 @@ async def test_finished_request_watermark_status_is_counted(
         assert _watermark_counts(model_name) == {inc_status: 1}
     finally:
         await _shutdown_orchestrator(orchestrator_fixture)
+
+
+@pytest.mark.asyncio
+async def test_diffusion_engine_error_is_not_counted(request: pytest.FixtureRequest) -> None:
+    """Ensure a diffusion engine error isn't counted, since it has no output to watermark."""
+    model_name = request.node.nodeid
+    req_id = "error-req"
+    pool = _audio_stage_pool(_audio_stage_client("diffusion"))
+    params = OmniDiffusionSamplingParams()
+    state = OrchestratorRequestState(request_id=req_id, sampling_params_list=[params], final_stage_id=0)
+    await pool.submit_initial(req_id, state, {"prompt": "a drum loop"})
+
+    error_output = OmniRequestOutput.from_error(req_id, "This request failed!")
+    await pool.process_diffusion_output(error_output, prom_metrics=OmniPrometheusMetrics(model_name=model_name))
+
+    assert _watermark_counts(model_name) == {}
 
 
 @pytest.mark.asyncio

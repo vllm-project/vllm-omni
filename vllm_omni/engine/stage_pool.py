@@ -2167,6 +2167,12 @@ class StagePool:
         self, output: OmniRequestOutput, *, prom_metrics: OmniPrometheusMetrics | None = None
     ) -> OmniRequestOutput:
         """Watermark one diffusion output without blocking the event loop."""
+        if output.error is not None:
+            # Engine error implies no output to watermark, so skip watermarking and metrics,
+            # and discard the watermarking state that is attached to this request
+            self._discard_watermark_state([output.request_id])
+            return output
+
         failed = await self._process_watermark_outputs([output])
         if failed:
             output = self._watermark_error_output(output.request_id)
