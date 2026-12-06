@@ -113,6 +113,7 @@ class MiniMaxH3Encoder(MiniMaxH3TextEncoderBackbone):
                 device=device,
                 encode_only=True,
                 trust_remote_code=vllm_config.model_config.trust_remote_code,
+                additional_config=vllm_config.additional_config,
             )
             if self.component_config.video_parallel_mode == "patch":
                 if tp_group is None:
@@ -121,6 +122,8 @@ class MiniMaxH3Encoder(MiniMaxH3TextEncoderBackbone):
                     tp_group.world_size,
                     process_group=tp_group.device_group,
                 )
+                if device.type == "npu":
+                    self.video_vae._encode_tile_cpu_group = tp_group.cpu_group
         if self._component_leader:
             self.audio_vae = MiniMaxH3AudioVAE(
                 str(root / "audio_vae"),

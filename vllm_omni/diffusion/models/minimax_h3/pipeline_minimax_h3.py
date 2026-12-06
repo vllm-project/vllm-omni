@@ -1552,6 +1552,7 @@ class MiniMaxH3Pipeline(
                     bool(od_config.enforce_eager),
                     current_omni_platform,
                 ),
+                additional_config=additional_config,
             )
             audio_vae_factory = partial(
                 MiniMaxH3AudioVAE,

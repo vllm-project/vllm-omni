@@ -35,6 +35,9 @@ distributed_executor_backend: mp
 
 stages:
   - stage_id: 0 # encoder: text TP8 + video VAE patch8 + audio VAE leader
+    engine_extras:
+      enable_prefix_caching: false
+      enable_chunked_prefill: false
     devices: "0,1,2,3,4,5,6,7"
     tensor_parallel_size: 8
     gpu_memory_utilization: 0.2

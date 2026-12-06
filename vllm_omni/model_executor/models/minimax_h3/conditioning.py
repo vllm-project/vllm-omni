@@ -364,7 +364,7 @@ def _decode_ref_blocks(value: torch.Tensor) -> tuple[dict[str, Any], ...]:
             ("latent_h", ref_h),
             ("latent_w", ref_w),
         ):
-            if item:
+            if item or (key == "ref_audio_t" and kind in {"video", "video_audio"}):
                 block[key] = int(item)
         blocks.append(block)
     return tuple(blocks)
