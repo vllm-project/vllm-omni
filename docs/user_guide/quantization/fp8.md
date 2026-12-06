@@ -165,7 +165,7 @@ FlashInfer.
 
 | Model | HF models | Online | Pre-calibrated | Recommendation | `ignored_layers` | Text-Encoder quantization |
 | ------- | ----------- | :-------: | :------: | ---------------- | ------------------ | ------------------ |
-| Qwen-Image | `Qwen/Qwen-Image`, `Qwen/Qwen-Image-2512` | Yes | Yes | Skip sensitive image-stream MLPs when quality regresses | `img_mlp` | |
+| Qwen-Image | `Qwen/Qwen-Image`, `Qwen/Qwen-Image-2512` | Yes | Yes | Skip sensitive image-stream MLPs when quality regresses | Full prefixes for `img_mlp` linears | |
 | Qwen-Image-2.1 | `Qwen/Qwen-Image-2.1` | Yes | Not validated | Skip image-stream MLPs for best fidelity; all-layer FP8 is loadable. On H200 (1024×1024, teapot prompt) DiT FP8-all is ~30.4 GB / 6.06 s vs BF16 ~36.9 GB / 7.34 s (~33 dB vs BF16). Text encoder FP8 covers the language model only — the vision tower and LM head stay BF16 | `img_mlp` | ✅︎ (language model only) |
 | Wan2.2 | Wan2.2 diffusion pipelines | Not validated | Not validated | Validate against BF16 before documenting as supported | TBD | |
 | LTX-2 | `Lightricks/LTX-2` | Yes | Not validated | Transformer only; use dynamic phase LoRA for ordinary two-stage | None | |
@@ -208,13 +208,11 @@ Python API:
 from vllm_omni import Omni
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
-omni = Omni(model="<your-model>", quantization="fp8")
-
-omni_with_skips = Omni(
-    model="<your-model>",
+omni = Omni(
+    model="Qwen/Qwen-Image",
     quantization_config={
         "method": "fp8",
-        "ignored_layers": ["img_mlp"],
+        "ignored_layers": ["transformer_blocks.0.img_mlp.net.0.proj"],
     },
 )
 
@@ -261,7 +259,7 @@ CLI:
 
 ```bash
 python text_to_image.py --model <your-model> --quantization fp8
-python text_to_image.py --model <your-model> --quantization fp8 --ignored-layers "img_mlp"
+python text_to_image.py --model Qwen/Qwen-Image --quantization fp8 --ignored-layers "transformer_blocks.0.img_mlp.net.0.proj"
 vllm serve <your-model> --omni --quantization fp8
 ```
 
@@ -292,7 +290,7 @@ weight and scale sharding contracts are qualified.
 | Parameter | Type | Default | Description |
 | ----------- | ------ | --------- | ------------- |
 | `method` | str | - | Quantization method (`"fp8"`) |
-| `ignored_layers` | list[str] | `[]` | Layer name patterns to keep in BF16 |
+| `ignored_layers` | list[str] | `[]` | Full runtime layer prefixes by default to keep in BF16 |
 | `activation_scheme` | str | `"dynamic"` | `"dynamic"` selects online activation scaling, or `"static"` when scales are available |
 | `weight_block_size` | list[int] \| None | `None` | Block size for block-wise weight quantization |
 | `online_block_size` | int \| None | `None` | ROCm-only online weight/activation group size (`32`, `64`, or `128`); see [Online FP8 Block Scaling](rocm_online_fp8.md) |
