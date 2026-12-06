@@ -222,6 +222,13 @@ class LoRAManager:
         self._closed = False
         self._fixed_adapter = getattr(pipeline, "diffusion_lora_fixed_adapter", False) is True
         self._fixed_adapter_request: LoRARequest | None = None
+        # Startup adapter (``lora_path``). Requests that don't name an adapter
+        # fall back to it, so it stays resident instead of being deactivated by
+        # the first plain request. ``_static_adapter_scale`` records the
+        # startup ``lora_scale`` so plain requests restore it rather than
+        # rebinding at the sampling-params default of 1.0.
+        self._static_adapter_request: LoRARequest | None = None
+        self._static_adapter_scale: float = 1.0
         self._scale_in_epilogue = getattr(pipeline, "diffusion_lora_scale_in_epilogue", False) is True
         if lora_application == "merged" and (self._fixed_adapter or self._scale_in_epilogue):
             raise ValueError("Generic merged LoRA does not support a pipeline's fixed-adapter specialization")
@@ -247,6 +254,8 @@ class LoRAManager:
                     lora_path=lora_path,
                 )
                 self._fixed_adapter_request = init_request if self._fixed_adapter else None
+                self._static_adapter_request = init_request
+                self._static_adapter_scale = lora_scale
                 self.set_active_adapter(init_request, 1.0 if self._fixed_adapter else lora_scale)
                 if self._fixed_adapter:
                     self.pin_adapter(init_request.lora_int_id)
@@ -263,14 +272,65 @@ class LoRAManager:
             self.close()
             raise
 
+    def resolve_request_adapter(
+        self, request: LoRARequest | None, scale: float = 1.0
+    ) -> tuple[LoRARequest | None, float]:
+        """Resolve the adapter a request actually runs with.
+
+        A request that names no adapter falls back to the startup ``lora_path``
+        adapter, restoring the startup ``lora_scale`` when the request carries
+        the sampling-params default of 1.0. A pipeline's fixed student always
+        wins, exactly as in ``set_request_adapter``.
+
+        Callers that must decide whether an activation failure is fatal should
+        use this instead of the raw request: a resolved adapter means one is
+        required, so continuing on the base model would silently serve a
+        different model than the request (or the server config) asked for.
+        """
+        if self.lora_application == "merged":
+            return request, scale
+        if self._fixed_adapter:
+            return self._fixed_adapter_request, 1.0
+        if request is not None or self._static_adapter_request is None:
+            return request, scale
+        if math.isclose(scale, 1.0):
+            # A plain request carries the sampling-params default scale, which
+            # is indistinguishable from an explicit scale=1.0. Restore the
+            # scale the startup adapter was started with.
+            scale = self._static_adapter_scale
+        return self._static_adapter_request, scale
+
+    def resolve_request_adapters(
+        self,
+        requests: LoRARequest | list[LoRARequest | None] | tuple[LoRARequest | None, ...] | None,
+        scales: float | list[float] | tuple[float, ...] = 1.0,
+    ) -> tuple[
+        LoRARequest | list[LoRARequest | None] | tuple[LoRARequest | None, ...] | None,
+        float | list[float] | tuple[float, ...],
+    ]:
+        """Multi-adapter counterpart of ``resolve_request_adapter``.
+
+        An adapter stack always names its adapters explicitly, so only the
+        fixed-student override applies to it; a single request (or ``None``)
+        resolves exactly like ``resolve_request_adapter``.
+        """
+        if requests is None or isinstance(requests, LoRARequest):
+            scale = scales[0] if isinstance(scales, (list, tuple)) else scales
+            request, scale = self.resolve_request_adapter(requests, scale)
+            return request, scale
+        if self.lora_application == "merged":
+            return requests, scales
+        if self._fixed_adapter:
+            return self._fixed_adapter_request, 1.0
+        return requests, scales
+
     def set_request_adapter(self, request: LoRARequest | None, scale: float = 1.0) -> None:
         """Apply request selection, preserving a pipeline's fixed student."""
         if self.lora_application == "merged":
             if request is not None:
                 raise ValueError("Merged LoRA uses a global policy; generate without a LoRARequest")
             return
-        if self._fixed_adapter:
-            request, scale = self._fixed_adapter_request, 1.0
+        request, scale = self.resolve_request_adapter(request, scale)
         self.set_active_adapter(request, scale)
 
     def set_request_adapters(
@@ -284,9 +344,7 @@ class LoRAManager:
             if requests is not None:
                 raise ValueError("Merged LoRA uses a global policy; generate without a LoRARequest")
             return
-        if self._fixed_adapter:
-            self.set_request_adapter(None)
-            return
+        requests, scales = self.resolve_request_adapters(requests, scales)
         self.set_active_adapters(requests, scales)
 
     @contextmanager
@@ -954,6 +1012,13 @@ class LoRAManager:
         be declared via ``_dit_modules`` or ``_lora_components``. If the
         denoiser is not scanned, adapters can load while applying to zero
         layers and produce base-identical output.
+
+        Pipelines may expose the same denoiser under several attributes (e.g.
+        ``transformer`` aliasing ``language_model.model``). Scanning an inner
+        alias registers LoRA layers under names that adapter checkpoint keys
+        (which follow the outer module path) cannot match, so the adapter
+        loads/activates but applies to zero layers. Keep only the outermost
+        component of each module subtree.
         """
         if self._merged_spec is not None:
             for component_name in self._merged_spec.components:
@@ -971,12 +1036,34 @@ class LoRAManager:
         )
         declared_components = tuple(getattr(self.pipeline, "_dit_modules", ()) or ())
         extra_components = tuple(getattr(self.pipeline, "_lora_components", ()) or ())
+        candidates: list[tuple[str, nn.Module]] = []
         for component_name in dict.fromkeys((*default_components, *declared_components, *extra_components)):
             if not hasattr(self.pipeline, component_name):
                 continue
             component = getattr(self.pipeline, component_name)
             if isinstance(component, nn.Module):
-                yield component_name, component
+                candidates.append((component_name, component))
+
+        for index, (component_name, component) in enumerate(candidates):
+            nested_in = None
+            for other_index, (other_name, other) in enumerate(candidates):
+                if index == other_index:
+                    continue
+                if component is other:
+                    # Same module under two names; the first occurrence wins.
+                    if index < other_index:
+                        continue
+                if any(component is module for module in other.modules()):
+                    nested_in = other_name
+                    break
+            if nested_in is not None:
+                logger.debug(
+                    "Skipping LoRA scan of component %s: it is a submodule of component %s",
+                    component_name,
+                    nested_in,
+                )
+                continue
+            yield component_name, component
 
     def _get_lora_name_aliases(self, full_module_name: str) -> list[str]:
         name_aliases = (
