@@ -32,6 +32,7 @@ def _check_rank(rank, rendezvous):
             for subtree in (model.condition_proj, model.token_refiner)
             for layer in subtree.modules()
         )
+        pipe._reuse_refined_text = True
         pipe.eval()
         group = SimpleNamespace(cpu_group=dist.group.WORLD)
         with patch("vllm.distributed.get_tp_group", return_value=group), torch.no_grad():
@@ -53,6 +54,17 @@ def _check_rank(rank, rendezvous):
             if rank == 1:
                 del model.condition_proj._diffusion_lora_active_slices
             assert pipe._can_reuse_npu_text()
+            pipe._reuse_refined_text = rank == 0
+            assert not pipe._can_reuse_npu_text()
+            pipe._reuse_refined_text = True
+            if rank == 1:
+                original = MiniMaxH3DiTModel.forward
+                MiniMaxH3DiTModel.forward = lambda *args, **kwargs: None
+            try:
+                assert not pipe._can_reuse_npu_text()
+            finally:
+                if rank == 1:
+                    MiniMaxH3DiTModel.forward = original
             if rank == 0:
                 model.token_refiner[0] = nn.Identity()
             assert not pipe._can_reuse_npu_text()
