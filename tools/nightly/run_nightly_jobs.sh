@@ -50,7 +50,7 @@
 #     -m comes from --pytest-mark / PYTEST_MARK when set (e.g. H800 or A3).
 #     Otherwise -m defaults to H800. PYTEST_MARK is rejected unless stability is enabled.
 #     model_type: omni → qwen3_omni + minicpmo_4_5; tts → qwen3_tts;
-#                 diffusion → qwen_image + wan22 + hunyuan_image + minimax_h3 + hunyuanvideo15 + cosmos3 + lingbot_video + lingbot_world
+#                 diffusion → qwen_image + wan22 + hunyuan_image + minimax_h3 + minimax_image_h3 + hunyuanvideo15 + cosmos3 + lingbot_video + lingbot_world
 #     stability_minimax_h3: download FastH3 LoRA only when VLLM_TEST_MINIMAX_H3_FASTH3_LORA is unset,
 #     then export before pytest (collection skipif needs the path).
 #     LABEL_SUBSTR: if set, config path / job key / filename must contain it
@@ -609,6 +609,7 @@ STABILITY_CASES: list[tuple[str, str, tuple[str, ...]]] = [
     ("stability_wan22", "tests/dfx/stability/tests/test_wan22.json", ("diffusion",)),
     ("stability_hunyuan_image", "tests/dfx/stability/tests/test_hunyuan_image.json", ("diffusion",)),
     ("stability_minimax_h3", "tests/dfx/stability/tests/test_minimax_h3.json", ("diffusion",)),
+    ("stability_minimax_image_h3", "tests/dfx/stability/tests/test_minimax_image_h3.json", ("diffusion",)),
     ("stability_hunyuanvideo15", "tests/dfx/stability/tests/test_hunyuanvideo15.json", ("diffusion",)),
     ("stability_cosmos3", "tests/dfx/stability/tests/test_cosmos3.json", ("diffusion",)),
     ("stability_lingbot_video", "tests/dfx/stability/tests/test_lingbot_video.json", ("diffusion",)),
