@@ -8,6 +8,8 @@ import importlib.util
 import json
 import shutil
 import subprocess
+import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -83,6 +85,38 @@ def test_native_manifest_and_installed_source(builder, upstream, tmp_path, monke
     versions["sglang"] = "0.5.24"
     with pytest.raises(ValueError, match="declared NPU release"):
         builder.installation(source, upstream)
+
+
+def test_checkout_root_is_resolved_only_for_the_host_build(builder):
+    assert builder.vllm_omni_root() == ROOT
+    assert "VLLM_OMNI_ROOT = Path(__file__).resolve().parents[3]" not in (
+        ROOT / ".buildkite/npu/scripts/comparison_image.py"
+    ).read_text()
+
+
+def test_installed_entrypoint_imports_from_a_short_mount_path():
+    """``/run/comparison/comparison_image.py`` has no parents[3]. Import must not walk it."""
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="npu-cmp-") as scratch:
+        script = Path(scratch) / "comparison_image.py"
+        script.write_bytes((ROOT / ".buildkite/npu/scripts/comparison_image.py").read_bytes())
+        with pytest.raises(IndexError):
+            script.resolve().parents[3]
+        spec = importlib.util.spec_from_file_location("mounted_comparison_image", script)
+        assert spec and spec.loader
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with pytest.raises(IndexError):
+            module.vllm_omni_root()
+        proc = subprocess.run(
+            [sys.executable, "-I", str(script), "--installed"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    assert "IndexError" not in proc.stderr
+    assert "parents[3]" not in proc.stderr
+    assert proc.returncode != 0
+    assert "source.json" in proc.stderr
 
 
 def test_frontend_syntax_directives_are_removed(builder):
@@ -226,7 +260,7 @@ def test_image_build_freezes_main_in_process_and_writes_json(builder, upstream, 
             assert "deps-cache" not in joined
             assert "weekly-sglang-omni-build-cache" not in joined
             assert "--frontend=dockerfile.v0" in args
-            assert f"vllm-omni={builder.VLLM_OMNI_ROOT}" in args
+            assert f"vllm-omni={builder.vllm_omni_root()}" in args
             assert "context:vllm-omni=local:vllm-omni" in args
             assert f"type=image,name={builder.IMAGE}:a3-build-id-{RUNNER[:12]}-{revision[:12]},push=true" in args
             recipe = (

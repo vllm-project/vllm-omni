@@ -16,9 +16,6 @@ from importlib import metadata
 from pathlib import Path
 
 REPO = "https://github.com/sgl-project/sglang-omni.git"
-# Runner checkout. The image build context is the SGLang-Omni snapshot, so the
-# benchmark client's editable vllm-omni install is a separate local context.
-VLLM_OMNI_ROOT = Path(__file__).resolve().parents[3]
 IMAGE = "swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/sglang-omni-comparison-npu"
 OFFICIAL_SGLANG_IMAGE = "lmsysorg/sglang"
 NJU_SGLANG_MIRROR = "quay.nju.edu.cn/ascend/sglang"
@@ -43,6 +40,17 @@ SOURCE_FILES = (
     "sglang_omni/models/minicpm_o/talker_model_runner.py",
     "sglang_omni/models/minicpm_o/talker_session.py",
 )
+
+
+def vllm_omni_root() -> Path:
+    """Checkout root for the host build.
+
+    The image runs this file from ``/run/comparison/comparison_image.py``.
+    That mount is only three levels deep, so this walk must not run at import.
+    ``--installed`` does not need the checkout; only the host ``buildctl``
+    context does.
+    """
+    return Path(__file__).resolve().parents[3]
 
 
 def output(*args: str) -> str:
@@ -198,7 +206,7 @@ def build_image(directory: Path, checkout: Path, source: dict) -> str:
         "--local",
         f"evidence={evidence}",
         "--local",
-        f"vllm-omni={VLLM_OMNI_ROOT}",
+        f"vllm-omni={vllm_omni_root()}",
         "--opt",
         "context:comparison-evidence=local:evidence",
         "--opt",
