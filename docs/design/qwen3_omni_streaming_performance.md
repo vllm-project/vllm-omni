@@ -8,8 +8,8 @@ The default also enables
 length-grouped codec graph buckets and CUDA fused Snake blocks. The Thinker
 prefix cache stays on for CUDA, as before; the Talker and Code2Wav keep prefix
 caching disabled. The duplex and H200 profiles inherit the codec settings
-directly from the default but keep the Thinker prefix cache off; a separate
-codec overlay is no longer needed.
+directly from the default. Duplex enables the Thinker prefix cache on CUDA.
+The single-H200 profile keeps it disabled.
 The ramp takes precedence over the four-frame initial chunk setting, which
 remains the fallback when `codec_chunk_ramp: null` is configured.
 
@@ -27,9 +27,11 @@ profile. Preserve a control with `code_predictor_fused_sampling=false` and
 cuDNN search restores process settings on exit and has startup cost. Kernel
 arithmetic is not bitwise-equivalent; the first-frame decoder uses additional
 model memory. `vllm_omni/deploy/qwen3_omni_duplex.yaml` runs these MRv2
-stages for duplex. Qwen duplex submits each committed utterance as a new
-request, so it uses the turn-mode data plane. Turn-mode measurements do not
-establish duplex latency or interruption behavior.
+stages for duplex. Eligible CUDA sessions retain the Thinker request across
+committed turns and run the Talker and Code2Wav per turn. See the
+[duplex cache contract](feature/prefix_caching.md#qwen3-omni-duplex-reuse)
+for fallback conditions. Turn-mode measurements do not establish duplex latency
+or interruption behavior.
 
 First-frame delivery requires `talker_first_audio: true` in connector extra,
 a one-frame initial codec chunk, CUDA and Talker prefix caching disabled.
