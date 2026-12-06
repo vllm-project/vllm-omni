@@ -11,6 +11,7 @@ steps:
             tests/platforms/npu/test_minicpmo_code2wav_npugraph.py
             tests/platforms/npu/test_minicpmo_cross_reference_npugraph.py
             tests/platforms/npu/test_contiguous_kv_cache.py
+            tests/platforms/npu/test_v2_kv_transfer.py
             tests/platforms/npu/test_minicpmo_shared_kv.py
             tests/platforms/npu/test_minicpmo_graph_qualification.py
             tests/platforms/npu/test_npu_device_copy.py
@@ -86,6 +87,7 @@ steps:
           - "docker/Dockerfile.npu"
           - "docker/Dockerfile.npu.ci"
           - "requirements/npu.txt"
+          - "requirements/npu-test.txt"
           - "vllm_omni/diffusion/attention/parallel/"
           - "vllm_omni/diffusion/distributed/"
           - "tests/diffusion/distributed/test_ulysses_symmetric_memory_npu.py"
@@ -121,6 +123,19 @@ steps:
             tests/diffusion/models/qwen_image_21/test_rope_device_qualification.py
             -m 'core_model and npu and A3'
             --run-level 'core_model'
+
+      - label: "Diffusion online MoE quantization - A5"
+        key: ready-diffusion-online-moe-a5
+        depends_on: image-build-a5
+        mirror_hardwares: a5_npu_2
+        commands:
+          - >-
+            bash -c 'source /usr/local/Ascend/ascend-toolkit/set_env.sh &&
+            python3 -c "import torch; import torch_npu" &&
+            exec pytest -s -v
+            tests/diffusion/quantization/test_ascend_online_moe.py
+            -m "core_model and npu and A5"
+            --run-level core_model'
 
       - label: "Diffusion NPU layer tests - 310P"
         key: ready-diffusion-npu-layer-tests-310p

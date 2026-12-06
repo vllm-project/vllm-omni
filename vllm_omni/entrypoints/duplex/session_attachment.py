@@ -6,7 +6,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
-import json
 import secrets
 import time
 from collections import deque
@@ -14,6 +13,8 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from types import MappingProxyType
+
+from vllm_omni.engine.duplex.json_utils import json_byte_len
 
 
 class InvalidResumeTokenError(RuntimeError):
@@ -116,13 +117,7 @@ class DuplexEventJournal:
         sequence = self._next_sequence
         sequenced_payload = dict(payload)
         sequenced_payload["server_event_seq"] = sequence
-        encoded_bytes = len(
-            json.dumps(
-                sequenced_payload,
-                separators=(",", ":"),
-                ensure_ascii=False,
-            ).encode("utf-8")
-        )
+        encoded_bytes = json_byte_len(sequenced_payload)
         if self._retained_bytes + encoded_bytes > self._max_bytes:
             self._overflowed = True
             raise DuplexJournalOverflowError(

@@ -59,16 +59,18 @@ steps:
           - pytest -s -v tests/diffusion/attention/ tests/diffusion/utils/test_chunked_transfer.py -m 'core_model and cuda and L4 and cards_1' --run-level "core_model"
         mirror_hardwares: l4_1
 
-      - label: "Diffusion · Sparse FA4 · Hopper"
+      - label: "Diffusion · Sparse FA4, FlashInfer and cuDNN · Hopper"
         timeout_in_minutes: 45
         source_file_dependencies: diffusion_sparse_fa4
         commands:
           - "python -c \"from importlib.metadata import version; print(chr(10).join(f'{p}=={version(p)}' for p in ('torch', 'triton', 'vllm')))\" > /tmp/sparse-ci-constraints.txt"
-          - "uv pip install --system --constraint /tmp/sparse-ci-constraints.txt -e '.[fa4]'"
+          - "uv pip install --system --constraint /tmp/sparse-ci-constraints.txt -e '.[fa4,cudnn-bsa]'"
           - "python -c \"from flash_attn.cute.interface import flash_attn_func; assert callable(flash_attn_func)\""
+          - python -c 'from cudnn.torch import block_sparse_attention_forward; assert callable(block_sparse_attention_forward)'
+          - "python -c \"from flashinfer.sparse import VariableBlockSparseAttentionWrapper; assert callable(VariableBlockSparseAttentionWrapper)\""
           - "python -c \"import torch; assert torch.cuda.get_device_capability() == (9, 0)\""
           - "python .buildkite/cuda/scripts/check_vllm_runtime.py"
-          - "timeout 30m pytest -sv tests/diffusion/attention/test_block_sparse.py tests/diffusion/attention/test_block_sparse_adapters.py tests/diffusion/attention/test_flash_attn_compile.py -m 'core_model and cuda and H100 and cards_1' --run-level=core_model"
+          - "timeout 30m pytest -sv tests/diffusion/attention/test_cudnn_sparse_adapter.py tests/diffusion/attention/test_block_sparse.py tests/diffusion/attention/test_block_sparse_adapters.py tests/diffusion/attention/test_flash_attn_compile.py tests/diffusion/attention/test_flashinfer_sparse_adapter.py -m 'core_model and cuda and H100 and cards_1' --run-level=core_model"
         mirror_hardwares: h100_1
 
       - label: "Diffusion · Sparse Models · 1-GPU"
