@@ -42,11 +42,63 @@ Common `StagePipelineConfig` fields include:
 | `custom_process_input_func` | Processor applied to this stage's incoming payload. |
 | `custom_process_next_stage_input_func` | Processor used for full-payload handoff to the next stage. |
 | `async_chunk_process_next_stage_input_func` | Processor used for async chunk handoff. |
-| `sampling_constraints` | Model-owned sampling constraints that deploy defaults cannot override. Scalar values replace deploy defaults; required `stop_token_ids` extend and deduplicate them. |
+| `sampling_constraints` | Model-owned sampling constraints that deploy defaults cannot override. Scalar values replace deploy defaults; required `stop_token_ids` extend and deduplicate them. Values may be `LazyCfgValue` markers filled from the HF config at selection (see [below](#sourcing-pipeline-values-from-the-hf-config)). |
 
 To add or change topology, define and register a new pipeline variant. Use
 deploy YAML only for runtime placement, resource sizing, connectors, and other
 deployment overrides.
+
+### Sourcing pipeline values from the HF config
+
+Pipeline definitions are static per model class, but some values vary per
+*checkpoint* of the same architecture. The canonical example is the stop
+token: Fish Speech S2 Pro stops on `151645` while Fish Omni (Drama 3) stops
+on `248046`, and both values are declared by the checkpoint's top-level
+`eos_token_id`. Wrap such a value in `LazyCfgValue` and it is filled in from
+the model's HF config when the pipeline is resolved for a concrete model:
+
+```python
+from vllm_omni.config.stage_config import LazyCfgValue
+
+sampling_constraints={
+    "detokenize": False,
+    "stop_token_ids": [LazyCfgValue("eos_token_id")],
+},
+```
+
+Markers may appear anywhere a stage-config value does — inside
+`sampling_constraints`, `extras`, or nested lists/tuples/dicts (values only,
+never keys). Resolution rules:
+
+- `path` is a dot-path evaluated against the root HF config: plain
+  `"eos_token_id"` reads the top level; nested sub-configs work as
+  `"text_config.eos_token_id"`.
+- A marker inside a list resolves to its value; if the config declares a
+  list (some checkpoints ship `eos_token_id: [a, b]`), it is spliced in one
+  level, so both shapes produce a flat list.
+- Resolution is loud by design: a missing attribute, a `null` value, or an
+  unloadable HF config raises an error naming the pipeline, stage, field,
+  and path — a checkpoint that changes or omits the field fails clearly
+  instead of silently using a wrong value.
+- `default=` opts a marker into an explicit fallback for genuinely optional
+  fields; it is never implied.
+
+The class-level pipeline definition is never mutated: each resolution
+produces a finalized copy, so one registered definition serves many
+checkpoints. Pipelines without markers are returned unchanged.
+
+Use the mechanism that matches what actually varies:
+
+| What varies | Mechanism |
+| ------- | ------------- |
+| A single value, per checkpoint (token IDs, sizes declared in config.json) | `LazyCfgValue` in the stage config |
+| The stage topology (e.g. thinker-only vs thinker-talker) | `pipeline_cfg_resolver` callable selecting between registered pipelines |
+| Which registered variant a checkpoint routes to (same `model_type` or architectures) | `hf_architectures` + `hf_config_predicate` |
+
+When adding a model, do not hard-code a value the checkpoint's config
+declares — read it with `LazyCfgValue`. If the value is not declared by the
+config (tokenizer-resolved or internal control tokens), keep the literal and
+say so in a comment, so the next reader knows it was a considered decision.
 
 ### Engine output types
 

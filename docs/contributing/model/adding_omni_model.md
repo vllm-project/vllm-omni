@@ -349,6 +349,15 @@ Create the matching runtime defaults in `vllm_omni/deploy/<model>.yaml` and set
 GPU placement, memory sizing, parallelism, connectors, and sampling defaults;
 it must not redefine topology fields.
 
+!!! note
+    Values that vary per checkpoint of the same architecture — stop tokens are
+    the common case — must not be hard-coded when the checkpoint's config
+    declares them. Wrap them in `LazyCfgValue` and they are filled in from the
+    HF config when the pipeline is resolved; see
+    [Sourcing pipeline values from the HF config](../../configuration/stage_configs.md#sourcing-pipeline-values-from-the-hf-config)
+    for the resolution rules and the table choosing between `LazyCfgValue`,
+    `pipeline_cfg_resolver`, and `hf_config_predicate`.
+
 ## Stage Input Processors
 
 Stage transitions are the mechanism by which outputs from one stage are converted into inputs for the next stage. This section explains where and how stage transitions occur.

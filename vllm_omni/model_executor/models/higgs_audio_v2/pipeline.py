@@ -3,6 +3,7 @@
 """higgs-audio v2 pipeline: Talker (text -> 8-codebook codec) -> Code2Wav (codec -> 24 kHz PCM)."""
 
 from vllm_omni.config.stage_config import (
+    LazyCfgValue,
     PipelineConfig,
     StageExecutionType,
     StagePipelineConfig,
@@ -28,11 +29,17 @@ HIGGS_AUDIO_V2_PIPELINE = PipelineConfig(
             sampling_constraints={
                 "detokenize": False,
                 # Two stop signals for Stage-0:
-                #   * 128009 = standard LM eos_token_id (sequence-level stop)
-                #   * 128012 = audio_eos_token_id (forced by the talker's
+                #   * eos_token_id = 128009: declared by the checkpoint config
+                #     (bosonai/higgs-audio-v2-generation-3B-base), resolved per
+                #     checkpoint via LazyCfgValue.
+                #   * 128012 = audio eos, forced by the talker's
                 #     _apply_audio_mode_bias at audio-ramp completion; matches
-                #     upstream HiggsAudioModel._sample_audio_tokens override).
-                "stop_token_ids": [128009, 128012],
+                #     upstream HiggsAudioModel._sample_audio_tokens override.
+                #     INFERENG-12000: kept literal — AutoConfig loads the
+                #     *native* transformers HiggsAudioV2Config for this
+                #     model_type, and that class declares no
+                #     audio_eos_token_id.
+                "stop_token_ids": [LazyCfgValue("eos_token_id"), 128012],
             },
             # Audio-code history is folded into decode embeddings and cannot
             # be reconstructed by replaying only the text-token prefix.

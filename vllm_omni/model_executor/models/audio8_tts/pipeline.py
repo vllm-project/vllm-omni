@@ -7,15 +7,13 @@ Stage 1: ``audio8_tts_codec_decoder`` -- codec codes -> 44.1 kHz waveform.
 """
 
 from vllm_omni.config.stage_config import (
+    LazyCfgValue,
     PipelineConfig,
     StageExecutionType,
     StagePipelineConfig,
 )
 
 _PROC = "vllm_omni.model_executor.stage_input_processors.audio8_tts"
-
-#: ``<|im_end|>``: the Slow AR ends the utterance with an end-of-turn token.
-AUDIO8_TTS_EOS_TOKEN_ID = 151645
 
 AUDIO8_TTS_PIPELINE = PipelineConfig(
     model_type="arktts",
@@ -33,7 +31,10 @@ AUDIO8_TTS_PIPELINE = PipelineConfig(
             async_chunk_process_next_stage_input_func=(f"{_PROC}.slow_ar_to_codec_decoder_async_chunk"),
             sampling_constraints={
                 "detokenize": False,
-                "stop_token_ids": [AUDIO8_TTS_EOS_TOKEN_ID],
+                # ``<|im_end|>`` (151645): the Slow AR ends the utterance with
+                # an end-of-turn token, declared by the checkpoint's
+                # ``eos_token_id`` (Audio8TTSConfig default).
+                "stop_token_ids": [LazyCfgValue("eos_token_id")],
             },
             # talker_mtp folds the sampled codebook embeddings into this
             # step's inputs_embeds; a replay rebuilds only the text part and

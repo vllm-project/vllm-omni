@@ -59,6 +59,8 @@ JOYAI_VL_INTERACTION_PIPELINE = PipelineConfig(
             async_chunk_process_next_stage_input_func=f"{_QWEN3_TTS_INPUT_PROCESSOR}.talker2code2wav_async_chunk",
             sampling_constraints={
                 "detokenize": False,
+                # INFERENG-12000: kept literal — 2150 is the Qwen audio-BPE
+                # end-of-speech id; no config field declares it.
                 "stop_token_ids": [2150],
             },
         ),
