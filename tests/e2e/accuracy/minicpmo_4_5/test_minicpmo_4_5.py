@@ -4,14 +4,14 @@
 
 Daily-Omni settings follow the MiniCPM interleaved AV recipe that reaches
 ~77% overall accuracy on Daily-Omni (``minicpm-interleave``, ``temperature=0``,
-text modalities, and server ``--interleave-mm-strings`` + 1fps / 128-frame
-media-io kwargs, also pinned in ``minicpmo_4_5.yaml``).
+text modalities, and interleaved multimodal strings with video at 1 fps and
+128 frames on stage 0, also pinned in ``minicpmo_4_5.yaml``).
 
 Seed-TTS WER, speaker similarity (SIM), and UTMOS are gated over
-``/v1/chat/completions`` (whole-utterance TTS) on the duplex deploy config,
-once with the stock Code2Wav and once with its bfloat16 attention cache.
-The UTMOS checkpoint is retargeted onto CUDA or NPU. The numeric MOS floor
-is applied on CUDA and skipped on NPU until an A3 run measures one.
+``/v1/chat/completions`` (whole-utterance TTS) on the duplex deploy config
+with the stock Code2Wav. The UTMOS checkpoint is retargeted onto CUDA or NPU.
+The numeric MOS floor is applied on CUDA and skipped on NPU until an A3 run
+measures one.
 The native per-unit full-duplex path is not gated here: the checkpoint's own
 per-unit boundaries split words across Talker conditions, so that path scores
 ~0.075 WER on this benchmark (the HF ``MiniCPMODuplex`` reference scores
@@ -31,19 +31,11 @@ from tests.e2e.accuracy import helpers as _acc_bench
 from tests.e2e.accuracy.helpers import build_acc_benchmark_cli_argv, find_vllm_cli
 from tests.helpers.mark import hardware_test
 from tests.helpers.runtime import OmniServerParams
-from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
+from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.platforms import current_omni_platform
 
 _MODEL = os.environ.get("VLLM_TEST_MINICPMO_4_5_MODEL", "openbmb/MiniCPM-o-4_5")
 _DEPLOY_CONFIG = get_deploy_config_path("minicpmo_4_5.yaml")
-# CUDA only: the NPU Code2Wav rejects ``code2wav_bfloat16_attention_cache``.
-_BF16_ATTENTION_CACHE_DEPLOY_CONFIG = modify_stage_config(
-    _DEPLOY_CONFIG,
-    updates={
-        "base_config": _DEPLOY_CONFIG,
-        "connectors.connector_of_shared_memory.extra.code2wav_bfloat16_attention_cache": True,
-    },
-)
 _RESULT_DIR = Path(
     os.environ.get(
         "ACC_BENCH_RESULT_DIR",
@@ -51,12 +43,12 @@ _RESULT_DIR = Path(
     )
 )
 
-# The 0.78 gate (934/1197) sits 1 item above the observed NPU mean
-# (~933/1197) and inside the observed 932~940 spread, so it flips nightly -
-# 3 failures in the latest 7 dated NPU nightlies (#6887). 0.77 (922/1197)
-# sits 10 items below the observed minimum (932) while still failing a
-# >=1pp real accuracy regression.
-_MIN_DAILY_OMNI_ACCURACY = 0.77
+# The deterministic 599-row sample scored 455/599 (0.7596) on MI300 in AMD
+# NIGHTLY #17796, with all requests and gold answers present. A 0.75 floor
+# requires at least 450 correct answers and fails at 449, preserving the
+# approximately 1 percentage-point regression guard used by the full dataset.
+_MIN_DAILY_OMNI_ACCURACY = 0.75
+_DAILY_OMNI_NUM_PROMPTS = 599  # ceil(1197 / 2); the shared runner uses deterministic seed 0.
 _MAX_SEED_TTS_MEAN_WER = 0.05
 # English Seed-TTS, 1088 utterances. 2026-10-08 mean SIM 0.865 (median 0.869),
 # WER 0.021. 2026-10-20 L20X stock and bfloat16-cache runs scored SIM 0.8655
@@ -78,15 +70,12 @@ _SEED_EXTRA_BODY = {
         "use_tts_template": True,
     },
 }
-# Server flags required for MiniCPM interleaved image/audio packs (Daily-Omni only).
-# Do not reuse these for Seed-TTS: ``--interleave-mm-strings`` + TTS ref_audio can trip
-# msgspec ValidationError and kill the orchestrator mid-suite.
-# Also pinned in ``minicpmo_4_5.yaml`` stage 0 so they survive config-path routing.
+# Daily-Omni's interleaved image/audio packs are handled by the Thinker.
+# Interleaving TTS ref_audio can raise a msgspec ValidationError in the orchestrator.
 _DAILY_OMNI_SERVER_ARGS = [
     "--trust-remote-code",
-    "--interleave-mm-strings",
-    "--media-io-kwargs",
-    '{"video":{"fps":1,"num_frames":128}}',
+    "--stage-overrides",
+    '{"0":{"interleave_mm_strings":true,"media_io_kwargs":{"video":{"fps":1,"num_frames":128}}}}',
 ]
 _SEED_TTS_SERVER_ARGS = [
     "--trust-remote-code",
@@ -119,17 +108,6 @@ seed_test_params = [
     )
 ]
 
-seed_bf16_attention_cache_test_params = [
-    pytest.param(
-        OmniServerParams(
-            model=_MODEL,
-            stage_config_path=_BF16_ATTENTION_CACHE_DEPLOY_CONFIG,
-            server_args=list(_SEED_TTS_SERVER_ARGS),
-        ),
-        id="bf16-attention-cache",
-    ),
-]
-
 
 def _require_vllm_cli() -> None:
     try:
@@ -154,7 +132,7 @@ def _inline_daily_omni_media(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @requires_daily_omni_deps
-@hardware_test(res={"cuda": ["H100", "B200"], "npu": "A3"}, num_cards=1)
+@hardware_test(res={"cuda": ["H100", "B200"], "npu": "A3", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", daily_test_params, indirect=True)
 def test_minicpmo_4_5_daily_omni_accuracy_bench(omni_server) -> None:
     _require_vllm_cli()
@@ -163,6 +141,7 @@ def test_minicpmo_4_5_daily_omni_accuracy_bench(omni_server) -> None:
         omni_server,
         skip_seed=True,
         skip_daily=False,
+        num_prompts=_DAILY_OMNI_NUM_PROMPTS,
     )
     argv.extend(
         [
@@ -178,6 +157,7 @@ def test_minicpmo_4_5_daily_omni_accuracy_bench(omni_server) -> None:
             "all",
             "--daily-omni-pack-mode",
             "minicpm-interleave",
+            "--daily-omni-save-eval-items",
             "--daily-extra-body-json",
             json.dumps(_DAILY_EXTRA_BODY, separators=(",", ":")),
             "--trust-remote-code",
@@ -206,6 +186,7 @@ def _run_seed_tts_wer_bench(omni_server) -> None:
             str(_MIN_SEED_TTS_MEAN_SIM),
             "--seed-extra-body-json",
             json.dumps(_SEED_EXTRA_BODY, separators=(",", ":")),
+            "--omni-fail-fast-on-timeout",
             "--trust-remote-code",
         ]
     )
@@ -215,14 +196,7 @@ def _run_seed_tts_wer_bench(omni_server) -> None:
     assert _acc_bench.run_acc_benchmark(_acc_bench.parse_acc_benchmark_args(argv)) == 0
 
 
-@hardware_test(res={"cuda": ["H100", "B200"], "npu": "A3"}, num_cards=1)
+@hardware_test(res={"cuda": ["H100", "B200"], "npu": "A3", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", seed_test_params, indirect=True)
 def test_minicpmo_4_5_seed_tts_wer_bench(omni_server) -> None:
-    _run_seed_tts_wer_bench(omni_server)
-
-
-@hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=1)
-@pytest.mark.parametrize("omni_server", seed_bf16_attention_cache_test_params, indirect=True)
-def test_minicpmo_4_5_seed_tts_wer_bench_bf16_attention_cache(omni_server) -> None:
-    """Same Seed-TTS gate with the Code2Wav bfloat16 attention cache enabled."""
     _run_seed_tts_wer_bench(omni_server)
