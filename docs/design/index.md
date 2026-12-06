@@ -50,6 +50,8 @@ implementation contract; it is not, by itself, a general support claim.
 
 - [Quantization](feature/quantization.md)
 
+- [Cosmos3 Action Inference and Readiness](feature/cosmos3_action_inference.md)
+
 ### Diffusion acceleration
 
 #### Parallelism
