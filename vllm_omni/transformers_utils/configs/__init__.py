@@ -106,6 +106,15 @@ def __dir__():
 
 # Eagerly import all config modules so their AutoConfig.register() side-effects
 # run as soon as `vllm_omni.transformers_utils.configs` is imported.
+# vLLM 0.34 added its own LFM3-Audio config class. In an Omni process the
+# Lfm3AudioForConditionalGeneration architecture resolves to the Omni model,
+# which builds its layers from the checkpoint's modeling code and needs the
+# checkpoint's config classes, so vLLM's entry is never the right one here.
+# This runs at import because the first `get_config` call (pipeline
+# resolution) comes before any model-load hook and registers the class with
+# AutoConfig for the rest of the process.
+from vllm.transformers_utils.config import _CONFIG_REGISTRY  # noqa: E402
+
 from vllm_omni.transformers_utils.configs import audio8_tts as _audio8_tts  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import auk as _auk  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import chatterbox as _chatterbox  # noqa: F401, E402
@@ -128,3 +137,5 @@ from vllm_omni.transformers_utils.configs import vibevoice as _vibevoice  # noqa
 from vllm_omni.transformers_utils.configs import voxcpm2 as _voxcpm2  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import voxtral_tts as _voxtral_tts  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import yue2 as _yue2  # noqa: F401, E402
+
+_CONFIG_REGISTRY.pop("lfm3_audio", None)
