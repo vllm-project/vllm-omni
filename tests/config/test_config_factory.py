@@ -24,6 +24,7 @@ from vllm_omni.config.pipeline_registry import OMNI_PIPELINES, register_pipeline
 from vllm_omni.config.stage_config import (
     _DEPLOY_DIR,
     DeployConfig,
+    PDRole,
     PipelineConfig,
     StageConfig,
     StageDeployConfig,
@@ -41,6 +42,7 @@ from vllm_omni.config.stage_config import (
 )
 from vllm_omni.diffusion.data import DiffusionParallelConfig
 from vllm_omni.engine.arg_utils import SHARED_FIELDS, OmniEngineArgs, internal_blacklist_keys
+from vllm_omni.entrypoints.pd_utils import PDDisaggregationMixin
 from vllm_omni.entrypoints.utils import filter_dataclass_kwargs
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -154,6 +156,15 @@ class TestStageConfig:
         omega_config = config.to_omegaconf()
 
         assert omega_config.session_mode == "duplex"
+
+    def test_to_omegaconf_preserves_pd_role(self):
+        config = StageConfig(
+            stage_id=0,
+            model_stage="AR",
+            pd_role=PDRole.PREFILL,
+        )
+
+        assert config.to_omegaconf().pd_role == "prefill"
 
     def test_to_omegaconf_with_runtime_overrides(self):
         """Test that runtime overrides are applied to OmegaConf output."""
@@ -641,6 +652,42 @@ class TestPipelineDiscovery:
         assert "qwen3_omni_moe" in OMNI_PIPELINES
         assert "qwen3_omni_moe_thinker_only" in OMNI_PIPELINES
         assert "qwen3_tts" in OMNI_PIPELINES
+        assert "hunyuan_image3_pd" in OMNI_PIPELINES
+
+    def test_hunyuan_image3_pd_deploy_wiring(self):
+        pipeline = resolve_pipeline_config("hunyuan_image3_pd")
+        assert isinstance(pipeline, PipelineConfig)
+
+        deploy = load_deploy_config(Path(get_deploy_config_path("pd_greedy_mc.yaml")))
+        assert deploy.connectors is not None
+        assert set(deploy.connectors) == {"rdma_connector", "shared_memory_connector"}
+        stages = merge_pipeline_deploy(pipeline, deploy)
+        omega_stages = [stage.to_omegaconf() for stage in stages]
+
+        assert [stage.pd_role for stage in stages] == [PDRole.PREFILL, PDRole.DECODE, None]
+        assert [stage.is_comprehension for stage in stages] == [True, False, False]
+        assert [stage.final_output for stage in stages] == [False, True, True]
+        assert [stage.final_output_type for stage in stages] == [None, "text", "image"]
+        assert PDDisaggregationMixin.detect_pd_separation_from_stage_configs(omega_stages) == (0, 1)
+        assert PDDisaggregationMixin.detect_pd_separation_from_stage_configs(list(pipeline.stages)) == (0, 1)
+        assert PDDisaggregationMixin.get_mooncake_bootstrap_addr(omega_stages[0]) == "http://127.0.0.1:8998"
+
+        # P -> D KV plane is carried by omni_kv_config (MooncakeStoreConnector).
+        assert stages[0].yaml_engine_args["omni_kv_config"]["omni_to_stage"] == 1
+        assert stages[0].yaml_engine_args["omni_kv_config"]["connector_config"]["type"] == "MooncakeStoreConnector"
+        assert stages[0].yaml_engine_args["omni_kv_config"]["need_send_cache"] is True
+        dsp = deploy.stages[0].default_sampling_params
+        assert dsp["extra_args"]["pd_resume_from_prefill"] is True
+        assert dsp["seed"] == 42
+
+        # D receives over Mooncake and forwards over shared memory to DiT.
+        d_kv = stages[1].yaml_engine_args["omni_kv_config"]
+        assert d_kv["need_recv_cache"] is True
+        assert d_kv["connector_config"]["type"] == "MooncakeStoreConnector"
+        assert d_kv["send_connector_config"]["type"] == "SharedMemoryConnector"
+        assert stages[1].yaml_extras["output_connectors"] == {"to_stage_2": "shared_memory_connector"}
+        assert stages[2].yaml_extras["input_connectors"] == {"from_stage_1": "shared_memory_connector"}
+        assert stages[2].yaml_engine_args["omni_kv_config"]["connector_config"]["type"] == "SharedMemoryConnector"
 
     @pytest.mark.parametrize(
         "cuda,major,memory_gib,mps,optimized",

@@ -62,7 +62,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.scheduler impor
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.worker import MooncakeStoreWorker
 from vllm.forward_context import ForwardContext
 from vllm.logger import init_logger
-from vllm.platforms import current_platform
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig
@@ -339,8 +338,8 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
     def _validate_supported(config: VllmConfig, kv_config: KVCacheConfig | None) -> None:
         model = config.model_config
         parallel = config.parallel_config
-        if not current_platform.is_cuda() or not config.use_v2_model_runner:
-            raise ValueError("Mooncake KV/HS requires CUDA and Model Runner V2")
+        if not config.use_v2_model_runner:
+            raise ValueError("Mooncake KV/HS requires Model Runner V2")
         if any(
             size != 1
             for size in (

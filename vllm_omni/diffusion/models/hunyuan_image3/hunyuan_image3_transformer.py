@@ -999,6 +999,12 @@ class ImageKVCacheManager(nn.Module):
             new_values = []
             for b in range(bs):
                 ar_k, ar_v = ar_kv_list[b]
+                if ar_k.numel() == ar_kv_len * head_dim and num_kv_heads > 1:
+                    # Ascend cache flatten: transferred AR KV carries a single
+                    # head-slice; duplicate it across DiT KV heads so injection
+                    # is geometrically valid.
+                    ar_k = ar_k.view(ar_kv_len, 1, head_dim).expand(ar_kv_len, num_kv_heads, head_dim).contiguous()
+                    ar_v = ar_v.view(ar_kv_len, 1, head_dim).expand(ar_kv_len, num_kv_heads, head_dim).contiguous()
                 ar_k = ar_k.reshape(1, ar_kv_len, num_kv_heads, head_dim)
                 ar_v = ar_v.reshape(1, ar_kv_len, num_kv_heads, head_dim)
                 k = torch.cat([ar_k, key[b : b + 1]], dim=1)
@@ -2561,7 +2567,6 @@ class HunyuanImage3Model(nn.Module):
         full_attn_spans: list[list[tuple[int, int]]] | None = None,
     ) -> tuple | BaseModelOutputWithPast:
         current_omni_platform.reset_diffusion_fused_moe_forward_context()
-
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
@@ -3334,7 +3339,6 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
             generator=generator,
             latents=latents,
         )
-
         # Prepare extra step kwargs.
         _scheduler_step_extra_kwargs = self.prepare_extra_func_kwargs(self.scheduler.step, {"generator": generator})
 
