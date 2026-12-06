@@ -130,7 +130,7 @@ def build_environment(source: dict) -> dict:
         "--cache-from",
         f"type=registry,ref={cache}",
         "--cache-to",
-        f"type=registry,ref={cache},mode=max,compression=zstd",
+        f"type=registry,ref={cache},mode=max,compression=zstd,ignore-error=true",
         "--file",
         "docker/Dockerfile.other",
         "--build-arg",

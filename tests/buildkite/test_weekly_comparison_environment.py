@@ -180,7 +180,7 @@ def test_build_records_packages_and_digest_and_checks_installed_commit(producer,
     assert "--load" in build
     cache = f"type=registry,ref={producer.IMAGE_REPOSITORY}:{producer.WEEKLY_CACHE_TAG}"
     assert f"{cache}" in build
-    assert f"{cache},mode=max,compression=zstd" in build
+    assert f"{cache},mode=max,compression=zstd,ignore-error=true" in build
     assert producer.WEEKLY_CACHE_TAG == "weekly-sglang-omni-build-cache"
     assert "deps-cache" not in " ".join(build)
     assert commands[0] == ("docker", "buildx", "use", producer.BUILDER_NAME)
