@@ -24,7 +24,7 @@ logged `MammothModa2 t2i row has no generated_len; leaving it unconstrained`,
 so it does not verify that AR grid constraints were applied. Current-main MRv2
 T2I can still skip these constraints, as tracked in
 [#10752](https://github.com/vllm-project/vllm-omni/issues/10752), pending the fix in
-[draft #10753](https://github.com/vllm-project/vllm-omni/pull/10753).
+[#10753](https://github.com/vllm-project/vllm-omni/pull/10753).
 
 ## References
 
@@ -40,9 +40,6 @@ T2I can still skip these constraints, as tracked in
 - Execution: eager, request mode, one request
 - AR/DiT `gpu_memory_utilization`: 0.5/0.3, as committed; these are configuration
   budgets, not measured peak-memory values
-- Successful-run vLLM version: `0.34.0`
-- Successful-run vLLM-Omni version: `0.34.0`
-
 
 ## Offline command
 
