@@ -354,6 +354,15 @@ class LazyWeightMixin:
         """
         return torch.get_default_device()
 
+    def _ready_to_finalize(self, layer: torch.nn.Module) -> bool:
+        """Whether the weight loader may finalize ``layer`` once its weight is loaded.
+
+        Methods whose processing also rewrites parameters loaded separately
+        (e.g. the bias) return False; the loader's post-load sweep then
+        finalizes the layer once the whole checkpoint has been read.
+        """
+        return True
+
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -403,7 +412,7 @@ class LazyWeightMixin:
             # if we have loaded all of the elements, call
             # process_weights_after_loading
             target_loaded_numel = layer.weight.numel()
-            if layer._loaded_numel == target_loaded_numel:
+            if layer._loaded_numel == target_loaded_numel and self._ready_to_finalize(layer):
                 self.process_weights_after_loading(layer)  # type: ignore[attr-defined]
 
                 # Prevent the usual `process_weights_after_loading` call from doing
