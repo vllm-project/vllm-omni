@@ -23,6 +23,7 @@ import torch.nn as nn
 from einops import rearrange
 from vllm.logger import init_logger
 
+from vllm_omni.diffusion.distributed.parallel_state import model_parallel_is_initialized
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.platforms import current_omni_platform
 
@@ -1803,6 +1804,99 @@ def extract_cosmos3_context(
 #
 # Note: Use the transformer class name as specified in pipelines as TeaCache hooks operate
 # on the transformer module and multiple pipelines can share the same transformer.
+def extract_helios_context(
+    module: nn.Module,
+    hidden_states: torch.Tensor,
+    timestep: torch.Tensor,
+    encoder_hidden_states: torch.Tensor,
+    indices_hidden_states: torch.Tensor | None = None,
+    indices_latents_history_short: torch.Tensor | None = None,
+    indices_latents_history_mid: torch.Tensor | None = None,
+    indices_latents_history_long: torch.Tensor | None = None,
+    latents_history_short: torch.Tensor | None = None,
+    latents_history_mid: torch.Tensor | None = None,
+    latents_history_long: torch.Tensor | None = None,
+    return_dict: bool = True,
+    attention_kwargs: dict[str, Any] | None = None,
+    conditioning_cache: Any | None = None,
+    conditioning_branch: str = "positive",
+    **kwargs: Any,
+) -> CacheContext:
+    """Extract cache context for HeliosTransformer3DModel.
+
+    Helios bundles several sequences into one forward: the long/mid/short
+    history components plus the current chunk, and under Ulysses the local
+    shard length depends on the split mode. The transformer therefore exposes
+    ``prepare_forward_inputs`` / ``run_blocks`` / ``finalize_output`` and this
+    extractor only wires them into the generic hook; no layout logic is
+    duplicated here.
+    """
+    prep = module.prepare_forward_inputs(
+        hidden_states=hidden_states,
+        timestep=timestep,
+        encoder_hidden_states=encoder_hidden_states,
+        indices_hidden_states=indices_hidden_states,
+        indices_latents_history_short=indices_latents_history_short,
+        indices_latents_history_mid=indices_latents_history_mid,
+        indices_latents_history_long=indices_latents_history_long,
+        latents_history_short=latents_history_short,
+        latents_history_mid=latents_history_mid,
+        latents_history_long=latents_history_long,
+        conditioning_cache=conditioning_cache,
+        conditioning_branch=conditioning_branch,
+    )
+
+    # TeaCache compares the input block 0 actually sees, i.e. after the adaLN
+    # modulation, not the raw latents.
+    modulated_input = module.teacache_modulated_input(prep)
+    device = modulated_input.device
+
+    # A cached residual is only valid for the exact token layout it was
+    # produced on. Helios changes that layout between chunks (history grows)
+    # and between pyramid stages (spatial size shrinks), so a layout change
+    # forces a full forward even when the L1 distance alone would skip.
+    signature = (tuple(prep.hidden_states.shape), prep.original_context_length)
+    previous_signature = getattr(module, "_teacache_layout_signature", None)
+    layout_changed = previous_signature is not None and previous_signature != signature
+    module._teacache_layout_signature = signature
+
+    def synchronize_cache_decision(local_should_compute: bool) -> bool:
+        force_compute = bool(local_should_compute) or layout_changed
+        if not model_parallel_is_initialized():
+            return force_compute
+        from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+
+        if get_sp_group().world_size <= 1:
+            return force_compute
+        # Any rank needing compute means every rank must run the blocks, or
+        # the Ulysses collectives inside them deadlock.
+        decision = torch.tensor(int(force_compute), dtype=torch.int32, device=device)
+        get_sp_group().all_reduce(decision, op=torch.distributed.ReduceOp.MAX)
+        return bool(decision.item())
+
+    def run_transformer_blocks() -> tuple[torch.Tensor, ...]:
+        return (module.run_blocks(prep),)
+
+    def postprocess(hidden: torch.Tensor) -> torch.Tensor:
+        return module.finalize_output(prep, hidden)
+
+    return CacheContext(
+        modulated_input=modulated_input,
+        hidden_states=prep.hidden_states,
+        encoder_hidden_states=None,
+        temb=prep.temb,
+        run_transformer_blocks=run_transformer_blocks,
+        postprocess=postprocess,
+        extra_states={
+            "synchronize_cache_decision": synchronize_cache_decision,
+            # Helios runs its unconditional pass outside CFGParallelMixin on the
+            # zero-star and pyramid-stage-2 paths, so the branch name cannot be
+            # read from ``module.cfg_branch`` there.
+            "teacache_branch": conditioning_branch,
+        },
+    )
+
+
 EXTRACTOR_REGISTRY: dict[str, Callable] = {
     "QwenImageTransformer2DModel": extract_qwen_context,
     "Bagel": extract_bagel_context,
@@ -1818,6 +1912,7 @@ EXTRACTOR_REGISTRY: dict[str, Callable] = {
     "FluxTransformer2DModel": extract_flux_context,
     "SenseNovaU1ForCausalLM": extract_sensenova_u1_context,
     "MiniMaxH3DiTModel": extract_minimax_h3_context,
+    "HeliosTransformer3DModel": extract_helios_context,
     # Future models:
     # "CogVideoXTransformer3DModel": extract_cogvideox_context,
 }
