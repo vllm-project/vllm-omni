@@ -65,18 +65,24 @@ def load_minimax_h3_images(value: Any) -> list[Image.Image]:
                 raise OmniClientError(f"MiniMax H3 expected one image, got {len(loaded)}")
             images.extend(loaded)
         return images
-    if isinstance(value, (str, os.PathLike)):
-        if os.path.getsize(value) > MINIMAX_H3_MAX_REFERENCE_IMAGE_BYTES:
-            raise OmniClientError("MiniMax H3 reference image exceeds the 30 MiB size limit")
-        with open_image(value) as image:
-            image_format = str(image.format or "").lower()
-            if image_format and image_format not in MINIMAX_H3_REFERENCE_IMAGE_FORMATS:
-                raise OmniClientError(
-                    f"MiniMax H3 reference image must use JPG, JPEG, PNG, or WEBP, got {image.format}"
-                )
-            return [image.convert("RGB")]
-    if isinstance(value, Image.Image):
-        return [value.convert("RGB")]
+    if isinstance(value, (str, os.PathLike, Image.Image)):
+        try:
+            if isinstance(value, Image.Image):
+                return [value.convert("RGB")]
+            if os.path.getsize(value) > MINIMAX_H3_MAX_REFERENCE_IMAGE_BYTES:
+                raise OmniClientError("MiniMax H3 reference image exceeds the 30 MiB size limit")
+            with open_image(value) as image:
+                image_format = str(image.format or "").lower()
+                if image_format and image_format not in MINIMAX_H3_REFERENCE_IMAGE_FORMATS:
+                    raise OmniClientError(
+                        f"MiniMax H3 reference image must use JPG, JPEG, PNG, or WEBP, got {image.format}"
+                    )
+                return [image.convert("RGB")]
+        except (OSError, Image.DecompressionBombError) as exc:
+            path_error = isinstance(exc, (FileNotFoundError, NotADirectoryError, IsADirectoryError))
+            if isinstance(exc, OSError) and exc.errno is not None and not path_error:
+                raise
+            raise OmniClientError("MiniMax H3 could not read the reference image") from exc
     if isinstance(value, torch.Tensor):
         tensor = value.detach().float().cpu()
         if tensor.ndim == 4 and tensor.shape[0] == 1:

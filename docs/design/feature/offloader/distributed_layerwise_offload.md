@@ -507,11 +507,34 @@ failure.
 
 ## Request and loading constraints
 
-AllGather DP multi-concurrency requires:
+Requests in an AllGather DP wave must have compatible scheduling parameters
+and follow the same collective execution path. The scheduler groups requests
+with the same explicit `num_inference_steps` value or with that field omitted
+for all requests. When requests omit it, the pipeline defaults must resolve
+to the same denoise schedule.
 
-- explicit `num_inference_steps`;
-- the same `num_inference_steps` for all requests in a wave; and
-- identical request arguments that affect the collective execution path.
+MiniMax H3 supplies its DiT selection through the model preprocessor.
+H3 configurations that share request conditioning across ranks use
+single-request waves. A combined H3 deployment with an external encoder can
+use the task from inline encoder conditioning. If the task is absent and the
+worker must fetch the conditioning through a connector, H3 schedules one
+request per wave. Windowed H3 requests also need matching continuation window
+boundaries. When only the connector knows the encoded frame count, each windowed
+request runs alone. With rank-local conditioning, H3 checks the packed plan
+and the result of local denoise state initialization before sampling starts.
+A client validation error completes the affected wave with request-level results.
+H3 uses the sampler's step context to synchronize before each model evaluation
+and after each step. A rank that fails local sampling validation can report its
+error to peers before they enter the next evaluation of the same step.
+
+For DLO stage payloads with CFG and pipeline parallel sizes of one, the worker
+identifies the DP rank that owns each request and the ranks that repeat it.
+The owner reads and publishes each connector payload once through its TP/SP
+leader. Repeated ranks receive the input from the owner and omit the declared
+stage payload from their replies. If a dictionary prompt is missing a required
+stage input, all ranks leave the wave before model execution and return request
+failures. Warmup-only waves bypass DP payload routing. Plain text prompts
+bypass stage-payload lookup.
 
 The no-AllGather path does not impose these DLO-specific synchronized-wave
 requirements.
