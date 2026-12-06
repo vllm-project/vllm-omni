@@ -3,6 +3,17 @@
 This example uses the custom WebSocket endpoint `WS /v1/realtime/video` to receive a video byte stream as chunks are produced.
 It covers text-to-video, and image-conditioned models through `--image-reference`.
 
+The Python client disables WebSocket compression because MP4 chunks are already
+compressed. Recompressing them can delay delivery and return of playback credit
+while saving little bandwidth. Browser clients negotiate compression separately;
+this Python client setting does not change the server or browser defaults.
+
+For browser video streaming, add `--disable-websocket-compression` to the server
+command, for example `vllm serve MODEL --omni --disable-websocket-compression`.
+This opts out of per-message deflate on **all WebSocket routes** served by that
+process, including every frontend with `--api-server-count`; it preserves the
+video codec compression. Without the flag, existing negotiation defaults apply.
+
 ## Start The Server
 
 Start a diffusion video model with streaming output enabled:
@@ -21,7 +32,7 @@ The `--diffusion-streaming-output` CLI flag is forwarded as `streaming_output=Tr
 | Direction | Message | Format | Description |
 | --- | --- | --- | --- |
 | Client to server | `session.start` | JSON text: `{"type":"session.start","model":"...","prompt":"...","format":"m4s"}` | Starts generation. `format` is optional and accepts `m4s` (default). Sampling fields such as `width`, `height`, `fps`, `num_frames`, and `extra_params` may be included. Image-conditioned models take a first frame as `image_reference`: `{"image_url":"https://..."}` or a `data:` URL. |
-| Client to server | `session.interaction` | JSON text: `{"type":"session.interaction","interaction":{"event_id":"xxx","event":{"prompt":"..."},"transition_chunks":3}}` | Updates the active prompt and/or camera midway through generation. Camera at `event.multi_modal_data.camera` is structural SE3 (`mode` + `translation`/`rotation`). `event_id` is optional and `transition_chunks` defaults to the model setting. |
+| Client to server | `session.interaction` | JSON text: `{"type":"session.interaction","interaction":{"event_id":"xxx","event":{"prompt":"..."},"transition_chunks":3}}` | Updates the active prompt and/or camera midway through generation. The schema at `event.multi_modal_data.camera` depends on the model. LingBot accepts structural SE3 (`mode` + `translation`/`rotation`), and Hy-Nomas accepts a named `camera_trajectory` or null. `event_id` is optional and `transition_chunks` defaults to the model setting. |
 | Server to client | `video.start` | JSON text: `{"type":"video.start","request_id":"...","format":"m4s","config":{...}}` | Confirms the session and mirrors the accepted `format`. |
 | Server to client | `video.chunk_metadata` | JSON text: `{"type":"video.chunk_metadata","request_id":"...","kind":"media","transport_chunk_index":0,"generation_chunk_index":0,"num_frames":9,"byte_length":1234,"started_event_ids":[],"active_event_ids":[],"completed_event_ids":[]}` | Precedes each binary frame and describes the immediately following payload. |
 | Server to client | Video chunk | Binary WebSocket frame | Fragmented MP4 (`m4s`) video bytes. |
@@ -66,7 +77,7 @@ pip install 'vllm-omni[demo]' websockets
 The command-line client needs only `av` and `websockets`, including when saving
 video; it does not require PyTorch or a local vLLM/vLLM-Omni installation.
 
-For the Gradio demo in this 0.33 source checkout, install `.[demo]` with the temporary Gradio wheel
+For the Gradio demo in this 0.34 source checkout, install `.[demo]` with the temporary Gradio wheel
 using the [source dependency instructions](https://docs.vllm.ai/projects/vllm-omni/en/latest/getting_started/installation/#source-development-and-demo-dependencies)
 from the repository root, while retaining the `av` and `websockets` client
 dependencies above. The published-package command above applies to released
@@ -170,6 +181,30 @@ python gradio_demo.py \
 ```
 
 The Gradio demo requests fMP4 (`m4s`) chunks and appends them directly in the browser with a Media Source Extensions player.
+
+### Hy-Nomas camera controls
+
+Run this command from the repository root to start the two-GPU streaming deployment.
+
+```bash
+vllm serve tencent/Hy-Nomas-Diffusers --omni --port 8000 \
+  --deploy-config vllm_omni/deploy/hy_nomas_ar.yaml
+```
+
+In the Gradio demo, select **Hy-Nomas** under **Model preset**. If the server
+uses a local path or a served model name, enter that name in **Model**. The
+preset starts at 640 × 384, 24 fps, 241 frames and eight sampling steps.
+Each preset has its own editable model, frame count, step count, FPS and prompt updates.
+Enter a prompt and start streaming. Focus the camera panel and hold an arrow
+key, or hold one of its directional buttons with a pointer or touch. Left and
+right pan the camera. Up and down tilt it. Releasing the last direction clears
+the camera trajectory. Scheduled prompt updates for this model use zero
+transition chunks.
+
+Camera updates apply at generation chunk boundaries. A second update can
+supersede an earlier command before either appears on screen. The queue
+acknowledgment confirms receipt. The chunk metadata identifies the event IDs
+that actually took effect and those that were coalesced.
 
 ## Model Choice
 
