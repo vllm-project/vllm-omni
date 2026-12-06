@@ -25,6 +25,8 @@ from ..native.mh_moe import (
 from .fused_moe_kernels import (
     global_sort_routes,
     invoke_fused_moe_bf16,
+    invoke_fused_moe_bf16_sorted,
+    invoke_reduce_bf16_routes,
     triton_mh_moe_forward,
 )
 
@@ -35,7 +37,7 @@ except ImportError:  # pragma: no cover - non-CUDA Triton builds
 
 _HAS_PRECISE_EXP = _tl_libdevice is not None and hasattr(_tl_libdevice, "exp")
 
-_BF16_MOE_CUDA_MIN_TOKENS = 4096
+_BF16_MOE_CUDA_MIN_TOKENS = 64
 
 _BF16_MOE_CONFIG = {
     "BLOCK_SIZE_M": 128,
@@ -45,6 +47,10 @@ _BF16_MOE_CONFIG = {
     "num_warps": 4,
     "num_stages": 3,
 }
+
+_V3_ROUTE_CHUNK = 1024
+_MAX_V3_FLAT_EXPERTS_PAD = 4096
+_MAX_V3_CHUNKS_PAD = 4096
 
 
 # Selection-score bounds: the finite fp32 range, so that -inf is reserved for
@@ -419,6 +425,355 @@ def _bf16_fused_moe_forward(
     return route_output.sum(dim=1).view(num_tokens, num_heads, hidden_size)
 
 
+@triton.jit
+def _histogram_v3_kernel(
+    indices_ptr,
+    hist_ptr,
+    num_tokens: tl.constexpr,
+    num_experts: tl.constexpr,
+    top_k: tl.constexpr,
+    num_chunks: tl.constexpr,
+    stride_h: tl.constexpr,
+    stride_s: tl.constexpr,
+    stride_k: tl.constexpr,
+    chunk_size: tl.constexpr,
+    experts_pad: tl.constexpr,
+):
+    head = tl.program_id(0)
+    chunk = tl.program_id(1)
+    r = chunk * chunk_size + tl.arange(0, chunk_size)
+    token = (r // top_k).to(tl.int64)
+    choice = (r % top_k).to(tl.int64)
+    expert = tl.load(
+        indices_ptr + head.to(tl.int64) * stride_h + token * stride_s + choice * stride_k,
+        mask=r < num_tokens * top_k,
+        other=num_experts,
+    ).to(tl.int32)
+    counts = tl.histogram(expert, experts_pad)
+    es = tl.arange(0, experts_pad)
+    tl.store(hist_ptr + (head * num_experts + es) * num_chunks + chunk, counts, mask=es < num_experts)
+
+
+@triton.jit
+def _chunk_prefix_v3_kernel(hist_ptr, prefix_ptr, counts_ptr, num_chunks: tl.constexpr, chunks_pad: tl.constexpr):
+    flat_expert = tl.program_id(0)
+    chunks = tl.arange(0, chunks_pad)
+    n = tl.load(hist_ptr + flat_expert * num_chunks + chunks, mask=chunks < num_chunks, other=0)
+    end = tl.cumsum(n)
+    tl.store(prefix_ptr + flat_expert * num_chunks + chunks, end - n, mask=chunks < num_chunks)
+    tl.store(counts_ptr + flat_expert, tl.sum(n))
+
+
+@triton.jit
+def _padded_schedule_v3_kernel(
+    counts_ptr,
+    bases_ptr,
+    total_ptr,
+    num_flat_experts: tl.constexpr,
+    flat_experts_pad: tl.constexpr,
+    block_m: tl.constexpr,
+    use_lpt: tl.constexpr,
+):
+    e = tl.arange(0, flat_experts_pad)
+    n = tl.load(counts_ptr + e, mask=e < num_flat_experts, other=-1)
+    if use_lpt:
+        key = n.to(tl.int64) * (flat_experts_pad + 1) + (flat_experts_pad - e)
+        key = tl.sort(key, descending=True)
+        n = ((key - 1) // (flat_experts_pad + 1)).to(tl.int32)
+        es = (flat_experts_pad - (key - n.to(tl.int64) * (flat_experts_pad + 1))).to(tl.int32)
+    else:
+        es = e
+    padded = tl.cdiv(tl.maximum(n, 0), block_m) * block_m
+    ends = tl.cumsum(padded)
+    tl.store(bases_ptr + es, ends - padded, mask=e < num_flat_experts)
+    tl.store(total_ptr, tl.sum(padded))
+
+
+@triton.jit
+def _block_metadata_v3_kernel(
+    counts_ptr,
+    bases_ptr,
+    routes_ptr,
+    experts_ptr,
+    num_routes: tl.constexpr,
+    block_m: tl.constexpr,
+):
+    flat_expert = tl.program_id(0)
+    n = tl.load(counts_ptr + flat_expert)
+    base = tl.load(bases_ptr + flat_expert)
+    tiles = tl.cdiv(n, block_m)
+    for t in range(0, tiles, 128):
+        j = t + tl.arange(0, 128)
+        tl.store(experts_ptr + base // block_m + j, flat_expert, mask=j < tiles)
+    j = tl.arange(0, block_m)
+    tl.store(routes_ptr + base + n + j, num_routes, mask=n + j < tiles * block_m)
+
+
+@triton.jit
+def _segment_start_combine(left, right):
+    return tl.where((left >> 16) == (right >> 16), left, right)
+
+
+@triton.jit
+def _scatter_routes_v3_kernel(
+    indices_ptr,
+    prefix_ptr,
+    bases_ptr,
+    routes_ptr,
+    num_tokens: tl.constexpr,
+    num_experts: tl.constexpr,
+    top_k: tl.constexpr,
+    num_chunks: tl.constexpr,
+    stride_h: tl.constexpr,
+    stride_s: tl.constexpr,
+    stride_k: tl.constexpr,
+    chunk_size: tl.constexpr,
+):
+    head = tl.program_id(0)
+    chunk = tl.program_id(1)
+    j = tl.arange(0, chunk_size)
+    r = chunk * chunk_size + j
+    token = (r // top_k).to(tl.int64)
+    choice = (r % top_k).to(tl.int64)
+    e = tl.load(
+        indices_ptr + head.to(tl.int64) * stride_h + token * stride_s + choice * stride_k,
+        mask=r < num_tokens * top_k,
+        other=num_experts,
+    ).to(tl.int32)
+    key = tl.sort(e * chunk_size + j, descending=False)
+    es, source = key // chunk_size, key % chunk_size
+    packed = (es.to(tl.int64) << 16) | j.to(tl.int64)
+    first_idx = (tl.associative_scan(packed, 0, _segment_start_combine) & 0xFFFF).to(tl.int32)
+    rank = j - first_idx
+    valid = es < num_experts
+    flat_expert = head * num_experts + es
+    base = tl.load(bases_ptr + flat_expert, mask=valid, other=0)
+    prefix = tl.load(prefix_ptr + flat_expert * num_chunks + chunk, mask=valid, other=0)
+    tl.store(routes_ptr + base + prefix + rank, head * num_tokens * top_k + chunk * chunk_size + source, mask=valid)
+
+
+def _bf16_v3_configuration(
+    num_tokens: int,
+    d_expert: int,
+) -> tuple[int, tuple[int, int, int, int, int], tuple[int, int, int, int, int]]:
+    """Select adaptive (bm, gate_cfg, down_cfg) for contiguous sorted BF16."""
+    if num_tokens <= 256:
+        return 16, (128, 32, 4, 3, 16), (128, 64, 4, 2, 16)
+    if num_tokens <= 1024:
+        return 32, (128, 64, 4, 2, 16), (128, 64, 4, 2, 8)
+    if num_tokens <= 4096:
+        return 64, (128, 32, 4, 3, 16), (256, 64, 8, 3, 8)
+    gate = (128, 32, 4, 4 if d_expert >= 2048 else 3, 16)
+    down = (256, 64, 8, 3, 8 if d_expert >= 2048 else 16)
+    return 128, gate, down
+
+
+def _bf16_v3_reduction_configuration(num_tokens: int) -> tuple[int, int]:
+    return (256 if num_tokens <= 1024 else 2048), 4
+
+
+def _bf16_twopass_v3_supported(
+    num_tokens: int,
+    num_heads: int,
+    num_experts: int,
+    top_k: int,
+) -> bool:
+    if not (HAS_TRITON and hasattr(tl, "histogram") and hasattr(tl, "sort")):
+        return False
+    if num_tokens <= 0 or num_heads <= 0 or num_experts <= 0 or top_k <= 0 or top_k > num_experts:
+        return False
+    flat_experts = num_heads * num_experts
+    if num_tokens * num_heads * top_k > torch.iinfo(torch.int32).max:
+        return False
+    if triton.next_power_of_2(flat_experts) > _MAX_V3_FLAT_EXPERTS_PAD:
+        return False
+    num_chunks = triton.cdiv(num_tokens * top_k, _V3_ROUTE_CHUNK)
+    if triton.next_power_of_2(num_chunks) > _MAX_V3_CHUNKS_PAD:
+        return False
+    return True
+
+
+def _allocate_bf16_v3_route_buffers(
+    num_tokens: int,
+    num_heads: int,
+    num_experts: int,
+    top_k: int,
+    block_m: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, ...]:
+    """Allocate small int32 metadata buffers for the 5-kernel GPU route builder."""
+    flat_experts = num_heads * num_experts
+    num_chunks = triton.cdiv(num_tokens * top_k, _V3_ROUTE_CHUNK)
+    capacity = triton.cdiv(num_tokens * num_heads * top_k + flat_experts * (block_m - 1), block_m) * block_m
+    hist = torch.empty((flat_experts, num_chunks), dtype=torch.int32, device=device)
+    prefix = torch.empty((flat_experts, num_chunks), dtype=torch.int32, device=device)
+    counts = torch.empty((flat_experts,), dtype=torch.int32, device=device)
+    bases = torch.empty((flat_experts,), dtype=torch.int32, device=device)
+    routes = torch.empty((capacity,), dtype=torch.int32, device=device)
+    experts = torch.empty((capacity // block_m,), dtype=torch.int32, device=device)
+    total = torch.empty((1,), dtype=torch.int32, device=device)
+    return hist, prefix, counts, bases, routes, experts, total
+
+
+def _align_bf16_routes_v3(
+    indices: torch.Tensor,
+    num_tokens: int,
+    num_heads: int,
+    num_experts: int,
+    top_k: int,
+    block_m: int,
+    *,
+    use_lpt: bool,
+    buffers: tuple[torch.Tensor, ...],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build padded-CSR route metadata entirely on GPU in 5 lightweight kernels."""
+    hist, prefix, counts, bases, routes, experts, total = buffers
+    flat_experts = num_heads * num_experts
+    num_chunks = triton.cdiv(num_tokens * top_k, _V3_ROUTE_CHUNK)
+    experts_pad = max(2, triton.next_power_of_2(num_experts))
+    chunks_pad = max(2, triton.next_power_of_2(num_chunks))
+    flat_experts_pad = max(2, triton.next_power_of_2(flat_experts))
+
+    _histogram_v3_kernel[(num_heads, num_chunks)](
+        indices,
+        hist,
+        num_tokens,
+        num_experts,
+        top_k,
+        num_chunks,
+        *indices.stride(),
+        _V3_ROUTE_CHUNK,
+        experts_pad,
+        num_warps=4,
+    )
+    _chunk_prefix_v3_kernel[(flat_experts,)](
+        hist,
+        prefix,
+        counts,
+        num_chunks,
+        chunks_pad,
+        num_warps=4,
+    )
+    _padded_schedule_v3_kernel[(1,)](
+        counts,
+        bases,
+        total,
+        flat_experts,
+        flat_experts_pad,
+        block_m,
+        use_lpt,
+        num_warps=4,
+    )
+    _block_metadata_v3_kernel[(flat_experts,)](
+        counts,
+        bases,
+        routes,
+        experts,
+        num_tokens * num_heads * top_k,
+        block_m,
+        num_warps=4,
+    )
+    _scatter_routes_v3_kernel[(num_heads, num_chunks)](
+        indices,
+        prefix,
+        bases,
+        routes,
+        num_tokens,
+        num_experts,
+        top_k,
+        num_chunks,
+        *indices.stride(),
+        _V3_ROUTE_CHUNK,
+        num_warps=4,
+    )
+    return routes, experts, total
+
+
+def _bf16_twopass_v3_forward(
+    x_heads: torch.Tensor,
+    probabilities: torch.Tensor,
+    indices: torch.Tensor,
+    packed_w13: torch.Tensor,
+    w_down: torch.Tensor,
+    route_buffers: tuple[torch.Tensor, ...] | None = None,
+) -> torch.Tensor:
+    """Two-pass BF16 grouped GEMM with contiguous sorted-padded intermediate."""
+    num_tokens, num_heads, d_head = x_heads.shape
+    top_k = probabilities.shape[-1]
+    flat_experts = packed_w13.shape[0]
+    if flat_experts % num_heads:
+        raise ValueError("expert bank must be divisible by local MoE heads")
+    num_experts = flat_experts // num_heads
+    if num_tokens == 0:
+        return torch.zeros_like(x_heads)
+    d_expert = packed_w13.shape[1] // 2
+    block_m, gate_cfg, down_cfg = _bf16_v3_configuration(num_tokens, d_expert)
+    if route_buffers is None:
+        route_buffers = _allocate_bf16_v3_route_buffers(
+            num_tokens, num_heads, num_experts, top_k, block_m, x_heads.device
+        )
+    routes, experts, total_padded = _align_bf16_routes_v3(
+        indices,
+        num_tokens,
+        num_heads,
+        num_experts,
+        top_k,
+        block_m,
+        use_lpt=num_tokens > 4096 and d_expert >= 2048,
+        buffers=route_buffers,
+    )
+    capacity = routes.numel()
+    # Keep intermediate activation and routed buffers ephemeral per forward so
+    # 36-layer DiT runs share them via PyTorch's caching allocator without OOM.
+    z = torch.empty((capacity, d_expert), device=x_heads.device, dtype=x_heads.dtype)
+    routed = torch.empty((num_tokens * num_heads * top_k, d_head), device=x_heads.device, dtype=x_heads.dtype)
+    w_down_t = w_down.transpose(1, 2)
+    for fuse_swiglu, w, (bn, bk, warps, stages, gm) in (
+        (True, packed_w13, gate_cfg),
+        (False, w_down_t, down_cfg),
+    ):
+        invoke_fused_moe_bf16_sorted(
+            x_heads,
+            w,
+            z,
+            probabilities,
+            routes,
+            experts,
+            total_padded,
+            routed,
+            num_tokens=num_tokens,
+            num_heads=num_heads,
+            num_experts=num_experts,
+            top_k=top_k,
+            d_head=d_head,
+            d_expert=d_expert,
+            capacity=capacity,
+            bm=block_m,
+            bn=bn,
+            bk=bk,
+            gm=gm,
+            num_warps=warps,
+            num_stages=stages,
+            fuse_swiglu=fuse_swiglu,
+        )
+    output = torch.empty((num_tokens, num_heads, d_head), device=x_heads.device, dtype=x_heads.dtype)
+    red_block, red_warps = _bf16_v3_reduction_configuration(num_tokens)
+    invoke_reduce_bf16_routes(
+        routed,
+        output,
+        num_tokens=num_tokens,
+        num_heads=num_heads,
+        top_k=top_k,
+        d_head=d_head,
+        block_size=red_block,
+        num_warps=red_warps,
+    )
+    return output
+
+
+_DEFAULT_BF16_FUSED_MOE_FORWARD = _bf16_fused_moe_forward
+
+
 class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
     """Shared fused-weight ownership; backend subclasses select execution."""
 
@@ -435,6 +790,9 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         self.register_buffer("_bf16_packed_w13", None, persistent=False)
         self._bf16_packed_w13_key: tuple | None = None
         self._bf16_route_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        self._bf16_v3_route_buffers: (
+            tuple[tuple[int, int, int, int, int, torch.device], tuple[torch.Tensor, ...]] | None
+        ) = None
         # Owned fused W13 bank.  It stays a plain attribute rather than a
         # buffer: gate/up are views into it, and a buffer would be migrated on
         # its own by ``.to()`` and pin a second full-size bank.
@@ -448,6 +806,7 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         self._bf16_packed_w13 = None
         self._bf16_packed_w13_key = None
         self._bf16_route_buffers = None
+        self._bf16_v3_route_buffers = None
         # Detach the bank while the parameters move, then re-attach it and let
         # ``_get_owned_w13`` decide: it survives a move that leaves the aliases
         # alone, and is rebuilt below for modules that own the layout.
@@ -576,6 +935,19 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
             self._bf16_route_buffers = buffers
         return buffers
 
+    def _get_bf16_v3_route_buffers(
+        self, num_tokens: int, block_m: int, device: torch.device
+    ) -> tuple[torch.Tensor, ...]:
+        key = (num_tokens, self.local_num_heads, self.num_experts, self.top_k, block_m, device)
+        cached = self._bf16_v3_route_buffers
+        if cached is None or cached[0] != key:
+            buffers = _allocate_bf16_v3_route_buffers(
+                num_tokens, self.local_num_heads, self.num_experts, self.top_k, block_m, device
+            )
+            self._bf16_v3_route_buffers = (key, buffers)
+            return buffers
+        return cached[1]
+
 
 class Magi2MultiHeadMoE(BF16Magi2MultiHeadMoE):
     """CUDA experts with the upstream fused BF16 and routing paths."""
@@ -583,7 +955,6 @@ class Magi2MultiHeadMoE(BF16Magi2MultiHeadMoE):
     _compute_topk_probs_and_indices = staticmethod(compute_topk_probs_and_indices)
 
     def _local_forward(self, x_heads: torch.Tensor) -> torch.Tensor:
-        probabilities, indices = self._route(x_heads)
         if (
             x_heads.device.type == "cuda"
             and x_heads.dtype == torch.bfloat16
@@ -591,6 +962,22 @@ class Magi2MultiHeadMoE(BF16Magi2MultiHeadMoE):
             and x_heads.shape[0] >= _BF16_MOE_CUDA_MIN_TOKENS
             and not torch.compiler.is_compiling()
         ):
+            probabilities, indices = self._route(x_heads)
+            if (
+                isinstance(x_heads, torch.Tensor)
+                and x_heads.is_cuda
+                and _bf16_fused_moe_forward is _DEFAULT_BF16_FUSED_MOE_FORWARD
+                and _bf16_twopass_v3_supported(x_heads.shape[0], self.local_num_heads, self.num_experts, self.top_k)
+            ):
+                block_m, _, _ = _bf16_v3_configuration(x_heads.shape[0], self.d_expert)
+                return _bf16_twopass_v3_forward(
+                    x_heads,
+                    probabilities,
+                    indices,
+                    self._get_bf16_packed_w13(),
+                    self.W_down,
+                    self._get_bf16_v3_route_buffers(x_heads.shape[0], block_m, x_heads.device),
+                )
             return _bf16_fused_moe_forward(
                 x_heads,
                 probabilities,
@@ -600,6 +987,7 @@ class Magi2MultiHeadMoE(BF16Magi2MultiHeadMoE):
                 self._get_bf16_route_buffers(x_heads.shape[0] * self.local_num_heads * self.top_k, x_heads.device),
                 config=_BF16_MOE_CONFIG,
             )
+        probabilities, indices = self._route(x_heads)
         gather_ids, sorted_probs, offsets = global_sort_routes(probabilities, indices, self.num_experts)
         if x_heads.device.type == "cuda":
             return triton_mh_moe_forward(
