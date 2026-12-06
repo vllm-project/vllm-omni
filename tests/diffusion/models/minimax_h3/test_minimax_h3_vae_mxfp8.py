@@ -23,6 +23,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
         ({"enable_distributed_layerwise_offload": True}, True, True),
         ({"enable_cpu_offload": True}, True, False),
         ({}, True, False),
+        ({"additional_config": {"_h3_staged_components": ["vae"]}}, False, True),
         ({"enable_layerwise_offload": True}, False, False),
     ],
 )
@@ -54,8 +55,14 @@ def test_standalone_decoder_stages_mxfp8_for_layerwise_offload(
     assert (video_args.get("load_device") or video_args["device"]) == (torch.device("cpu") if stage_on_cpu else device)
     assert video_args["quantization_config"] is config.quantization_config
     assert create_audio_vae.call_args.kwargs["device"] is device
+    inherited = bool(offload_flags.get("additional_config"))
+    assert create_audio_vae.call_args.kwargs["load_device"] == (torch.device("cpu") if inherited else device)
+    if inherited:
+        assert pipeline._uses_manual_component_offload(pipeline.audio_vae)
     plan = resolve_offload_plan(pipeline, OffloadConfig.from_od_config(config))
-    assert [component.path for component in plan.vaes if component.on_demand] == (["video_vae"] if stage_on_cpu else [])
+    assert [component.path for component in plan.vaes if component.on_demand] == (
+        ["video_vae"] if stage_on_cpu and quantized else []
+    )
 
 
 @pytest.mark.parametrize("device_type", ["cpu", "cuda", "npu"])

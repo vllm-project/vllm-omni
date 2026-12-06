@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -10,12 +11,15 @@ from typing import Any
 import torch
 from vllm.config import VllmConfig
 from vllm.distributed.parallel_state import get_tp_group
+from vllm.model_executor.models.interfaces import MultiModalEmbeddings
+from vllm.sequence import IntermediateTensors
 
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.models.minimax_h3.vae import (
     MiniMaxH3AudioVAE,
     MiniMaxH3VideoVAE,
 )
+from vllm_omni.diffusion.offloader.module_residency import PinnedModuleStager
 from vllm_omni.model_executor.models.minimax_h3.conditioning import (
     MINIMAX_H3_ENCODER_LAYOUT_KEY,
     MINIMAX_H3_ENCODER_REQUEST_KEY,
@@ -90,6 +94,9 @@ class MiniMaxH3Encoder(MiniMaxH3TextEncoderBackbone):
     enable_update_additional_information = True
     omni_payload_at_request_end = True
 
+    _text_stager: PinnedModuleStager | None = None
+    _offload_vae = False
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         try:
@@ -104,13 +111,18 @@ class MiniMaxH3Encoder(MiniMaxH3TextEncoderBackbone):
         missing = [name for name in ("text_encoder", "video_vae", "audio_vae") if not (root / name).is_dir()]
         if missing:
             raise RuntimeError(f"MiniMax H3 Encoder Stage requires all three encoders; missing {missing}")
+        components = vllm_config.additional_config.get("_h3_staged_components", ())
+        self._offload_text = "text_encoder" in components and vllm_config.model_config.enforce_eager
+        self._offload_vae = "vae" in components
         device = get_local_device()
+        load_device = torch.device("cpu") if self._offload_vae else device
         self.video_vae: MiniMaxH3VideoVAE | None = None
         self.audio_vae: MiniMaxH3AudioVAE | None = None
         if self._component_leader or self.component_config.video_parallel_mode == "patch":
             self.video_vae = MiniMaxH3VideoVAE(
                 str(root / "video_vae"),
                 device=device,
+                load_device=load_device,
                 encode_only=True,
                 trust_remote_code=vllm_config.model_config.trust_remote_code,
             )
@@ -125,9 +137,62 @@ class MiniMaxH3Encoder(MiniMaxH3TextEncoderBackbone):
             self.audio_vae = MiniMaxH3AudioVAE(
                 str(root / "audio_vae"),
                 device=device,
+                load_device=load_device,
                 encode_only=True,
                 trust_remote_code=vllm_config.model_config.trust_remote_code,
             )
+
+    @contextmanager
+    def _text_on_device(self) -> Iterator[None]:
+        if self._offload_text and self._text_stager is None:
+            self._text_stager = PinnedModuleStager((self.language_model, self.visual), get_local_device())
+        if self._text_stager is not None:
+            self._text_stager.load()
+        try:
+            yield
+        except BaseException:
+            self.release_idle_weights()
+            raise
+
+    def release_idle_weights(self) -> None:
+        if self._text_stager is not None:
+            self._text_stager.offload()
+
+    def embed_input_ids(
+        self,
+        input_ids: torch.Tensor,
+        multimodal_embeddings: MultiModalEmbeddings | None = None,
+        *,
+        is_multimodal: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        with self._text_on_device():
+            return super().embed_input_ids(input_ids, multimodal_embeddings, is_multimodal=is_multimodal)
+
+    def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings | None:
+        with self._text_on_device():
+            return super().embed_multimodal(**kwargs)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        **kwargs: object,
+    ) -> torch.Tensor | IntermediateTensors:
+        with self._text_on_device():
+            return super().forward(
+                input_ids, positions, intermediate_tensors=intermediate_tensors, inputs_embeds=inputs_embeds, **kwargs
+            )
+
+    @staticmethod
+    @contextmanager
+    def _stage_vae(component: MiniMaxH3VideoVAE | MiniMaxH3AudioVAE) -> Iterator[None]:
+        try:
+            component.load_to_device()
+            yield
+        finally:
+            component.offload_to_cpu()
 
     @staticmethod
     def _media_input(info: dict[str, Any]) -> MiniMaxH3EncoderMediaInput:
@@ -169,6 +234,7 @@ class MiniMaxH3Encoder(MiniMaxH3TextEncoderBackbone):
             video_vae=self.video_vae,
             audio_vae=self.audio_vae,
             emit_conditioning=self._component_leader,
+            component_scope=self._stage_vae if self._offload_vae else nullcontext,
         )
 
     @staticmethod
@@ -183,11 +249,13 @@ class MiniMaxH3Encoder(MiniMaxH3TextEncoderBackbone):
         model_outputs: torch.Tensor | OmniOutput,
         **kwargs: Any,
     ) -> OmniOutput:
+        sample_eligible = kwargs.get("request_sample_eligible")
+        if sample_eligible is None or any(sample_eligible):
+            self.release_idle_weights()
         output = super().make_omni_output(model_outputs, **kwargs)
         infos = kwargs.get("model_intermediate_buffer") or []
         if not isinstance(infos, Sequence) or not infos:
             return output
-        sample_eligible = kwargs.get("request_sample_eligible")
         if sample_eligible is None:
             sample_eligible = [True] * len(infos)
         if len(sample_eligible) != len(infos):

@@ -70,7 +70,10 @@ class MiniMaxH3DecoderPipeline(
     decode = MiniMaxH3Pipeline.decode
     decode_to_mp4 = MiniMaxH3Pipeline.decode_to_mp4
     _component_on_device = MiniMaxH3Pipeline._component_on_device
-    _uses_manual_component_offload = MiniMaxH3Pipeline._uses_manual_component_offload
+
+    def _uses_manual_component_offload(self, component: nn.Module) -> bool:
+        return self.component_offload or MiniMaxH3Pipeline._uses_manual_component_offload(self, component)
+
     _offload_model_cpu_stage_output = MiniMaxH3Pipeline._offload_model_cpu_stage_output
     _release_stage_cache = MiniMaxH3Pipeline._release_stage_cache
     _is_output_owner_rank = staticmethod(MiniMaxH3Pipeline._is_output_owner_rank)
@@ -85,7 +88,8 @@ class MiniMaxH3DecoderPipeline(
             resolve_minimax_h3_decoder_model_path(str(od_config.model), od_config.revision, od_config.task_type)
         )
         quantization_config = od_config.quantization_config
-        load_device = self.device
+        self.component_offload = "vae" in (od_config.additional_config or {}).get("_h3_staged_components", ())
+        load_device = torch.device("cpu") if self.component_offload else self.device
         if (
             quantization_config is not None
             and od_config.diffusion_offload_config is None
@@ -107,6 +111,7 @@ class MiniMaxH3DecoderPipeline(
         self.audio_vae = MiniMaxH3AudioVAE(
             str(model_path / "audio_vae"),
             device=self.device,
+            load_device=torch.device("cpu") if self.component_offload else self.device,
             decode_only=True,
             trust_remote_code=od_config.trust_remote_code,
         )
