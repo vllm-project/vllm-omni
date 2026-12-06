@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 """Lifecycle wrapper around :class:`OmniCoordinator`.
 
@@ -18,16 +18,19 @@ from __future__ import annotations
 import logging
 import multiprocessing
 import multiprocessing.connection
-import os
 import signal
 import weakref
 from typing import Any
 
 from vllm.utils.network_utils import get_open_ports_list
+from vllm.utils.system_utils import get_mp_context
 
 from vllm_omni.distributed.omni_coordinator.omni_coordinator import OmniCoordinator
 
 logger = logging.getLogger(__name__)
+
+_FORK_READY_TIMEOUT = 30.0
+_SPAWN_READY_TIMEOUT = 180.0
 
 
 def run_omni_coordinator_proc(
@@ -54,21 +57,11 @@ def run_omni_coordinator_proc(
 def _get_coordinator_mp_context() -> multiprocessing.context.BaseContext:
     """Return the multiprocessing context used for OmniCoordinator.
 
-    For the current vllm-omni startup path, ``spawn`` is too expensive: the
-    child re-imports a heavy CLI / model stack before it can acknowledge the
-    ready pipe, which can exceed the coordinator startup timeout. Prefer
-    ``fork`` on platforms that support it.
-
-    ``fork`` must happen before the parent initializes CUDA or owns long-lived
-    ZMQ sockets; otherwise the child inherits unsafe state. If coordinator
-    startup moves later, switch this to ``spawn``/``forkserver``.
-
-    TODO: make the coordinator child entry cheap and spawn-safe, then revisit
-    whether ``spawn`` is still needed here.
+    Delegates to vLLM's ``get_mp_context()`` so coordinator startup respects
+    ``VLLM_WORKER_MULTIPROC_METHOD`` and automatically switches to ``spawn``
+    when forking is unsafe (for example inside a Ray actor or after CUDA init).
     """
-    if os.name != "nt" and "fork" in multiprocessing.get_all_start_methods():
-        return multiprocessing.get_context("fork")
-    return multiprocessing.get_context("spawn")
+    return get_mp_context()
 
 
 def _shutdown_proc(proc: multiprocessing.Process) -> None:
@@ -124,16 +117,21 @@ class OmniCoordinatorRuntime:
         self._proc.start()
         child_conn.close()
 
-        ready = multiprocessing.connection.wait([parent_conn, self._proc.sentinel], timeout=30)
-        if not ready:
-            self._proc.terminate()
-            self._proc.join(timeout=5)
-            raise RuntimeError("OmniCoordinator process failed to start within 30s")
-
+        ready_timeout = _SPAWN_READY_TIMEOUT if ctx.get_start_method() == "spawn" else _FORK_READY_TIMEOUT
         try:
-            status = parent_conn.recv()
-        except EOFError:
-            raise RuntimeError("OmniCoordinator process died during startup") from None
+            ready = multiprocessing.connection.wait(
+                [parent_conn, self._proc.sentinel],
+                timeout=ready_timeout,
+            )
+            if not ready:
+                self._proc.terminate()
+                self._proc.join(timeout=5)
+                raise RuntimeError(f"OmniCoordinator process failed to start within {ready_timeout:g}s")
+
+            try:
+                status = parent_conn.recv()
+            except EOFError:
+                raise RuntimeError("OmniCoordinator process died during startup") from None
         finally:
             parent_conn.close()
 
