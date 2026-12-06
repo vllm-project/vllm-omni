@@ -418,3 +418,15 @@ def test_vae_spatial_temporal_chunk_size_roundtrip():
 def test_invalid_vae_spatial_temporal_chunk_size(value):
     with pytest.raises(ValueError, match="vae_spatial_temporal_chunk_size"):
         OmniDiffusionConfig(model="x", vae_spatial_temporal_chunk_size=value)
+
+
+def test_weights_prewarm_default_and_opt_in_survive_the_roundtrip():
+    """Off unless asked for, and an explicit request is not dropped.
+
+    The default is the safe one (prewarm slows hosts whose construction reads the
+    same disk); the risk this pins down is the plumbing silently discarding either
+    the default or an explicit ``True`` while projecting engine args into the
+    diffusion config.
+    """
+    assert _roundtrip_diffusion_config(model="test-model").enable_weights_prewarm is False
+    assert _roundtrip_diffusion_config(model="test-model", enable_weights_prewarm=True).enable_weights_prewarm is True
