@@ -1132,6 +1132,7 @@ def get_samples(args, tokenizer, **kwargs):
             dataset_revision=getattr(args, "wildsong_dataset_revision", None),
             candidates_per_prompt=getattr(args, "candidates_per_prompt", 1),
             asr_repeats=getattr(args, "asr_repeats", 1),
+            asr_url=getattr(args, "asr_url", None),
             per_eval=getattr(args, "per_eval", False),
             workload_metadata={
                 "model": args.model,
@@ -4172,7 +4173,7 @@ def _finalize_wildsong(
     if samples[0].per_eval:
         if output_dir is None:
             raise ValueError("--per-eval requires --result-dir")
-        score_wildsong(rows, output_dir, samples[0].asr_repeats)
+        score_wildsong(rows, output_dir, samples[0].asr_repeats, asr_url=samples[0].asr_url)
     summary = summarize_wildsong(rows)
     summary.update(
         **(samples[0].workload_metadata or {}),
@@ -4198,15 +4199,10 @@ def _finalize_wildsong(
         ).encode()
     ).hexdigest()
     if samples[0].per_eval:
-        from vllm_omni.benchmarks.data_modules.seed_tts_eval import (
-            OFFICIAL_WHISPER_HF_ID,
-            PARAFORMER_MODEL_ID,
-        )
+        from vllm_omni.benchmarks.data_modules.wildsong_eval import get_asr_model
 
-        summary["asr_models"] = {
-            "en": os.getenv("SEED_TTS_HF_WHISPER_MODEL", "").strip() or OFFICIAL_WHISPER_HF_ID,
-            "zh": PARAFORMER_MODEL_ID,
-        }
+        asr_model = get_asr_model()
+        summary["asr_models"] = {"en": asr_model, "zh": asr_model}
     if output_dir is not None:
         write_results(output_dir, rows, summary)
     generated = summary["generated"]

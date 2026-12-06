@@ -182,6 +182,14 @@ Specify to save benchmark results to a json file
 
 ### WildSongBench music generation
 
+With `--per-eval`, both Chinese and English are transcribed by a separate
+`Qwen/Qwen3-ASR-1.7B` service at `http://127.0.0.1:8092/v1/audio/transcriptions`
+by default. Pass `--asr-url` to override the transcription URL and set
+`WILDSONG_ASR_MODEL` to override the served model name.
+Each transcription request sets `temperature=0` and lets the ASR server detect the audio language.
+PER scoring chooses phoneme rules based on the reference lyrics.
+Other decoding parameters, including the output token limit, use the ASR server defaults.
+
 Use the shared serving benchmark directly for YuE2 or another model accepting the same music speech contract:
 
 ```sh
@@ -197,7 +205,7 @@ vllm bench serve --omni \
 
 WildSongBench requests use `input` for lyrics, `instructions` for the style caption, and the current music-generation non-streaming WAV response mode. Candidate expansion and YuE2's lowest-PER ASR selection are performed by the shared benchmark finalize step. RTF is end-to-end response latency divided by WAV duration. For YuE2, when `cot` is set to `melody` or `full`, ABC planning can add latency without increasing the WAV duration, and the same seed can produce different ABC token lengths. Keep ABC settings and workload fixed when comparing YuE2 RTF.
 
-PER uses the default `openai/whisper-large-v3` checkpoint for English and FunASR `paraformer-zh` with tone-marked pinyin for Chinese. Evaluator checkpoints and dependencies are part of the measurement configuration. See the [music benchmark README](../../../benchmarks/music/README.md) for the integration baseline and evaluator setup. `benchmarks/music/bench_music.py` is a convenience wrapper for the same configuration.
+PER uses English phonemes and tone-marked pinyin for Chinese. Evaluator checkpoints and dependencies are part of the measurement configuration. See the [music benchmark README](https://github.com/vllm-project/vllm-omni/blob/main/benchmarks/music/README.md) for the integration baseline and evaluator setup. `benchmarks/music/bench_music.py` is a convenience wrapper for the same configuration.
 
 ### Online Benchmark
 

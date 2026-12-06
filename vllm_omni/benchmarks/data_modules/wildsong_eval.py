@@ -7,14 +7,39 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
+import httpx
 import regex
 
 logger = logging.getLogger(__name__)
 
 SECTION_TAG = regex.compile(r"\[[^\]\n]+\]")
+DEFAULT_ASR_MODEL = "Qwen/Qwen3-ASR-1.7B"
+
+
+def get_asr_model() -> str:
+    return os.environ.get("WILDSONG_ASR_MODEL", DEFAULT_ASR_MODEL)
+
+
+def _transcribe_wav(path: Path, url: str, model: str) -> str:
+    try:
+        with path.open("rb") as audio:
+            response = httpx.post(
+                url,
+                files={"file": (path.name, audio, "audio/wav")},
+                data={"model": model, "temperature": "0"},
+                timeout=300.0,
+            )
+        response.raise_for_status()
+    except httpx.HTTPError as exc:
+        raise RuntimeError(f"Qwen3-ASR transcription failed: {exc}") from exc
+    payload = response.json()
+    if not isinstance(payload, dict) or not isinstance(payload.get("text"), str):
+        raise ValueError("Qwen3-ASR response lacks a string text field")
+    return payload["text"].strip()
 
 
 def phonemes(text: str, language: str, english_g2p: Any) -> list[str]:
@@ -44,13 +69,14 @@ def _scoring_error(exc: Exception, logged_hints: set[str]) -> str:
     return f"{error} {hint}"
 
 
-def score(results: list[dict[str, Any]], directory: Path, asr_repeats: int) -> None:
+def score(results: list[dict[str, Any]], directory: Path, asr_repeats: int, *, asr_url: str | None = None) -> None:
     logged_hints: set[str] = set()
     generated = [row for row in results if "audio" in row]
+    if asr_url is None:
+        asr_url = "http://127.0.0.1:8092/v1/audio/transcriptions"
+    asr_model = get_asr_model()
     try:
         import jiwer
-
-        from vllm_omni.benchmarks.data_modules import seed_tts_eval
     except ImportError as exc:
         error = _scoring_error(exc, logged_hints)
         for row in generated:
@@ -83,7 +109,7 @@ def score(results: list[dict[str, Any]], directory: Path, asr_repeats: int) -> N
             attempt: dict[str, Any] = {"pass_index": pass_index}
             passes.append(attempt)
             try:
-                transcript = seed_tts_eval.transcribe_wav(directory / row["audio"], row["language"])
+                transcript = _transcribe_wav(directory / row["audio"], asr_url, asr_model)
                 prediction = phonemes(transcript, row["language"], english_g2p)
                 alignment = jiwer.process_words(" ".join(reference), " ".join(prediction))
                 attempt.update(

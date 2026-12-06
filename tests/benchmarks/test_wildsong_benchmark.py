@@ -265,8 +265,8 @@ def test_wildsong_per_uses_lowest_asr_pass_and_candidate(tmp_path: Path, monkeyp
         ),
     )
     monkeypatch.setattr(
-        "vllm_omni.benchmarks.data_modules.seed_tts_eval.transcribe_wav",
-        lambda path, language: next(transcripts),
+        "vllm_omni.benchmarks.data_modules.wildsong_eval._transcribe_wav",
+        lambda path, url, model: next(transcripts),
     )
 
     score(results, tmp_path, asr_repeats=2)

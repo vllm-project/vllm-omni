@@ -25,6 +25,7 @@ def main() -> int:
     parser.add_argument("--max-concurrency", type=int, default=1)
     parser.add_argument("--candidates-per-prompt", type=int, default=1)
     parser.add_argument("--asr-repeats", type=int, default=1)
+    parser.add_argument("--asr-url", help="Full ASR transcription endpoint URL")
     parser.add_argument("--request-timeout", type=float, default=600)
     parser.add_argument("--request-seed", type=int)
     parser.add_argument("--extra-params", type=json.loads, default={})
@@ -100,6 +101,8 @@ def main() -> int:
     command += ["--extra-body", json.dumps(extra_body)]
     if args.per_eval:
         command.append("--per-eval")
+    if args.asr_url is not None:
+        command += ["--asr-url", args.asr_url]
     passthrough = args.extra[1:] if args.extra[:1] == ["--"] else args.extra
     command += passthrough
 
