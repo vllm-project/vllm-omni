@@ -86,6 +86,11 @@ if HAS_TRITON:
 def fc1_swiglu_supported(x: torch.Tensor, weight: torch.Tensor) -> bool:
     if not HAS_TRITON or not (x.is_cuda and weight.is_cuda):
         return False
+    # ROCm exposes tensors through the CUDA API and MI300/MI325 report capability
+    # (9, 4), so the capability test alone would route them into this Hopper-tuned
+    # kernel. Keep the path NVIDIA-only.
+    if torch.version.hip is not None:
+        return False
     if torch.cuda.get_device_capability(x.device)[0] not in (9, 10):
         return False
     if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:

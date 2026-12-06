@@ -52,6 +52,15 @@ def test_fc1_swiglu_rejects_unsupported_inputs() -> None:
     assert not fc1_swiglu_supported(x.cpu(), torch.randn(256, 512, dtype=torch.bfloat16))
 
 
+def test_fc1_swiglu_is_disabled_on_rocm(monkeypatch) -> None:
+    """ROCm reports is_cuda and capability (9, 4), so the HIP check must gate the kernel."""
+    x = torch.randn(8, 512, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(256, 512, device="cuda", dtype=torch.bfloat16)
+    assert fc1_swiglu_supported(x, weight)
+    monkeypatch.setattr(torch.version, "hip", "6.2.41133", raising=False)
+    assert not fc1_swiglu_supported(x, weight)
+
+
 class _Linear(torch.nn.Module):
     def __init__(self, weight: torch.Tensor) -> None:
         super().__init__()
