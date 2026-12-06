@@ -8,7 +8,8 @@ RUN --mount=from=comparison-evidence,target=/run/comparison \
 # docker/Dockerfile.other. The A3 base ships NumPy 2.x with SciPy 1.18. A
 # numpy<1.27 cap downgrades NumPy in that shared env and leaves SciPy 1.18,
 # so sgl-omni fails on np.long. The floor blocks that downgrade. whisper and
-# einops stay on the server because MiniCPM vocoder imports them there.
+# einops and onnx stay on the server because MiniCPM vocoder imports them there.
+# onnxruntime is already in the NPU manifest; the speech tokenizer imports onnx.
 # aenum and the pytest client follow the GPU benchmark venv
 # (/opt/vllm-omni-benchmark) and are not installed into the sglang env.
 # sgl-omni keeps the base interpreter via its console-script shebang.
@@ -18,6 +19,8 @@ RUN printf '%s\n' 'numpy>=2' 'scipy>=1.18' > /tmp/comparison-npu-floor.txt \
         --constraint /tmp/comparison-npu-floor.txt \
         "openai-whisper==20250625" \
         "einops>=0.8.1" \
+        "onnx>=1.16.0" \
+    && python -c "import onnx" \
     && python -m venv --system-site-packages "${VLLM_OMNI_VENV}" \
     && "${VLLM_OMNI_VENV}/bin/python" -m pip install --upgrade-strategy only-if-needed \
         --constraint /tmp/comparison-npu-floor.txt \

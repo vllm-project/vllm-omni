@@ -123,6 +123,10 @@ def test_append_layer_installs_formal_client_packages():
         "einops>=0.8.1",
     ):
         assert package in text
+    server_block = text[server_install:client_install]
+    assert "onnx>=1.16.0" in server_block
+    assert 'python -c "import onnx"' in server_block
+    assert "VLLM_OMNI_VENV" not in server_block.split('python -c "import onnx"', 1)[0][-80:]
     assert text.index("openai-whisper==20250625") < client_install
     assert text.index("aenum==3.1.16") > client_install
     assert "prometheus-fastapi-instrumentator" not in text
