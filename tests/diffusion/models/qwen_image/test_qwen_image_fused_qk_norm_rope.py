@@ -114,24 +114,13 @@ def _run(data: QwenImageQKInput, *, use_fused: bool = True) -> tuple[torch.Tenso
 MIN_TOKENS_ENV = "VLLM_OMNI_FUSED_QK_NORM_ROPE_MIN_TOKENS"
 
 
-def _nvidia_cuda_available() -> bool:
-    """True only where the fused QK-norm RoPE CUDA kernel can run."""
-    return bool(torch.cuda.is_available() and torch.version.hip is None and current_platform.is_cuda())
+def _fused_kernel_available() -> bool:
+    return bool(torch.cuda.is_available() and current_platform.is_cuda_alike())
 
 
-def _rocm_available() -> bool:
-    """True on a ROCm platform with an available HIP-backed GPU."""
-    return bool(torch.cuda.is_available() and torch.version.hip is not None and current_platform.is_rocm())
-
-
-_REQUIRES_NVIDIA_CUDA = pytest.mark.skipif(
-    not _nvidia_cuda_available(),
-    reason="NVIDIA CUDA fused QK-norm RoPE kernel",
-)
-
-_REQUIRES_ROCM = pytest.mark.skipif(
-    not _rocm_available(),
-    reason="ROCm GPU required",
+_REQUIRES_FUSED_KERNEL = pytest.mark.skipif(
+    not _fused_kernel_available(),
+    reason="CUDA or ROCm fused QK-norm RoPE kernel",
 )
 
 
@@ -176,8 +165,8 @@ def test_qwen_image_qk_norm_rope_cuda_fp16_fallback_matches_reference():
     torch.testing.assert_close(actual_k, expected_k, atol=1e-3, rtol=1e-3)
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
-@_REQUIRES_NVIDIA_CUDA
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+@_REQUIRES_FUSED_KERNEL
 @pytest.mark.parametrize("seq_len", [1, 7, 257, 1024])
 @pytest.mark.parametrize("packed_qkv_view", [False, True])
 def test_qwen_image_fused_qk_norm_rope_cuda_matches_fp32_rope_reference(
@@ -199,8 +188,8 @@ def test_qwen_image_fused_qk_norm_rope_cuda_matches_fp32_rope_reference(
     torch.testing.assert_close(actual_k, expected_k, atol=0.0625, rtol=0.02)
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
-@_REQUIRES_NVIDIA_CUDA
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+@_REQUIRES_FUSED_KERNEL
 def test_qwen_image_fused_qk_norm_rope_torch_compile_fullgraph_capture(force_always_fuse):
     data = _make_input(
         seq_len=257,
@@ -233,8 +222,8 @@ def test_qwen_image_fused_qk_norm_rope_torch_compile_fullgraph_capture(force_alw
     torch.testing.assert_close(actual_k, expected_k, atol=0.0625, rtol=0.02)
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
-@_REQUIRES_NVIDIA_CUDA
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+@_REQUIRES_FUSED_KERNEL
 def test_qwen_image_short_seq_default_gate_uses_eager_path(monkeypatch):
     """Below _FUSED_MIN_TOKENS the helper must stay on the eager chain (#7780)."""
     monkeypatch.delenv(MIN_TOKENS_ENV, raising=False)
@@ -254,8 +243,8 @@ def test_qwen_image_short_seq_default_gate_uses_eager_path(monkeypatch):
     torch.testing.assert_close(actual_k, expected_k, atol=0, rtol=0)
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
-@_REQUIRES_NVIDIA_CUDA
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+@_REQUIRES_FUSED_KERNEL
 def test_qwen_image_above_gate_uses_fused_path(monkeypatch):
     monkeypatch.delenv(MIN_TOKENS_ENV, raising=False)
     # BATCH*seq_len = 2*1024 = 2048 == _FUSED_MIN_TOKENS → fuse
@@ -290,7 +279,8 @@ def _joint_reference(txt: QwenImageQKInput, img: QwenImageQKInput, *, use_fused:
     return torch.cat([txt_q, img_q], dim=1), torch.cat([txt_k, img_k], dim=1)
 
 
-@_REQUIRES_NVIDIA_CUDA
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+@_REQUIRES_FUSED_KERNEL
 @pytest.mark.parametrize("txt_len,img_len", [(512, 4096), (77, 1024)])
 def test_joint_launch_matches_per_stream_then_cat(txt_len, img_len, force_always_fuse):
     """The joint op replaces two per-stream launches plus three cats; its Q/K
@@ -335,19 +325,17 @@ def test_packed_table_skipped_when_fused_path_unavailable(force_always_fuse):
     vid = torch.polar(torch.ones(64, HEAD_DIM // 2), torch.randn(64, HEAD_DIM // 2))
     txt = torch.polar(torch.ones(16, HEAD_DIM // 2), torch.randn(16, HEAD_DIM // 2))
     assert _packed_qk_norm_rope_table(vid, txt, 1, torch.bfloat16) is None  # CPU
-    if _nvidia_cuda_available():
+    if _fused_kernel_available():
         vid, txt = vid.to(DEVICE_TYPE), txt.to(DEVICE_TYPE)
         assert _packed_qk_norm_rope_table(vid, txt, 1, torch.float16) is None  # non-bf16 activations
         table = _packed_qk_norm_rope_table(vid, txt, 1, torch.bfloat16)
         assert table is not None and table.dtype == torch.float32  # same dtype as the per-stream table
         expected = torch.cat((torch.cat((txt, vid)).real, torch.cat((txt, vid)).imag), dim=-1)
         assert torch.equal(table, expected)  # text first, as the eager cat
-    elif _rocm_available():
-        vid, txt = vid.to(DEVICE_TYPE), txt.to(DEVICE_TYPE)
-        assert _packed_qk_norm_rope_table(vid, txt, 1, torch.bfloat16) is None
 
 
-@_REQUIRES_NVIDIA_CUDA
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+@_REQUIRES_FUSED_KERNEL
 def test_packed_table_respects_token_gate(monkeypatch):
     """The joint launch keeps the per-stream gate: below it main's eager chain runs."""
     from vllm_omni.diffusion.models.qwen_image.qwen_image_transformer import _packed_qk_norm_rope_table
@@ -365,7 +353,8 @@ def test_packed_table_respects_token_gate(monkeypatch):
 # --- VLLM_OMNI_FUSED_QK_NORM_ROPE_MIN_TOKENS override -----------------------
 
 
-@_REQUIRES_NVIDIA_CUDA
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+@_REQUIRES_FUSED_KERNEL
 def test_min_tokens_env_large_value_disables_both_paths(monkeypatch):
     """A value above every sequence keeps both the joint and the per-stream path on the eager chain."""
     from vllm_omni.diffusion.models.qwen_image.qwen_image_transformer import _packed_qk_norm_rope_table
@@ -387,7 +376,8 @@ def test_min_tokens_env_large_value_disables_both_paths(monkeypatch):
     assert _packed_qk_norm_rope_table(vid, txt, 1, torch.bfloat16).shape == (2048, HEAD_DIM)
 
 
-@_REQUIRES_NVIDIA_CUDA
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+@_REQUIRES_FUSED_KERNEL
 def test_min_tokens_env_zero_forces_both_paths(monkeypatch):
     """``0`` removes the threshold for the joint and the per-stream path alike."""
     from vllm_omni.diffusion.models.qwen_image.qwen_image_transformer import _packed_qk_norm_rope_table
@@ -405,18 +395,6 @@ def test_min_tokens_env_zero_forces_both_paths(monkeypatch):
     vid = torch.polar(torch.ones(64, HEAD_DIM // 2), torch.randn(64, HEAD_DIM // 2)).to(DEVICE_TYPE)
     txt = torch.polar(torch.ones(16, HEAD_DIM // 2), torch.randn(16, HEAD_DIM // 2)).to(DEVICE_TYPE)
     assert _packed_qk_norm_rope_table(vid, txt, 1, torch.bfloat16).shape == (80, HEAD_DIM)
-
-
-@hardware_test(res={"rocm": "MI325"}, num_cards=1)
-@_REQUIRES_ROCM
-def test_packed_table_is_none_on_rocm(force_always_fuse):
-    """The token gate is open, but ROCm has no fused CUDA kernel."""
-    from vllm_omni.diffusion.models.qwen_image.qwen_image_transformer import _packed_qk_norm_rope_table
-
-    assert torch.version.hip is not None
-    vid = torch.polar(torch.ones(64, HEAD_DIM // 2), torch.randn(64, HEAD_DIM // 2)).to(DEVICE_TYPE)
-    txt = torch.polar(torch.ones(16, HEAD_DIM // 2), torch.randn(16, HEAD_DIM // 2)).to(DEVICE_TYPE)
-    assert _packed_qk_norm_rope_table(vid, txt, 1, torch.bfloat16) is None
 
 
 @hardware_test(res={"rocm": "MI325", "xpu": "B60"}, num_cards=1)
