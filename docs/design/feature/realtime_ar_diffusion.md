@@ -152,6 +152,31 @@ retry that succeeds removes the session. Timeline WebSocket disconnect cancels
 an in-flight generation request through the engine abort path, then closes the
 worker session.
 
+## Suspending at a chunk boundary
+
+A stepwise pipeline may hold a request instead of crossing a chunk boundary. H3
+does this at a request boundary when a client has not yet chosen the next
+prompt; Invoker-Render does it while waiting for enough proxy frames. The
+decision is split so no model steps poll:
+
+- The scheduler owns the deadline and abort lifetime. After a clean chunk it
+  latches the pipeline's `StepWait` (`None` waits indefinitely, a value is a
+  bound), wakes the request when a control arrives, and otherwise expires the
+  deadline. `DiffusionSchedulerOutput.step_resumes` carries the reason it
+  chose. Aborting the request discards the wait, so a late callback cannot
+  wake or recreate a cancelled request.
+- The main worker owns the dispatch. `DiffusionModelRunner._dispatch_step_resumes`
+  calls the pipeline's `resume_step` once per scheduler call before batching
+  and inside whatever binding the runner wraps around the call (for
+  AR-Diffusion, the bound KV session), so a resumed request is batched from
+  the input the resume installed and grouped continuations inside
+  `execute_chunk` do not re-enter resume dispatch. `_apply_step_wait` lets a
+  chunk wait again only on the final output of a clean, non-terminal chunk.
+- The pipeline owns only the meaning of continuing. `SupportsStepWait` declares
+  `step_wait` and `resume_step`; the worker still accepts the older
+  `ar_diffusion_step_wait` / `ar_diffusion_resume_step` spellings for one
+  release.
+
 ## KV ownership and capacity
 
 The storage boundary `KVCacheLifecycle[OwnerT]` separates finishing a compute
