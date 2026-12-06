@@ -596,6 +596,14 @@ failure or abnormal frontend exit; this mode does not isolate failures or
 migrate sessions. See the [architecture](../design/fullduplex.md#multiple-frontends)
 for the shared-engine attachment model and its limits.
 
+### Try the Browser Demo
+
+Use the [shared Realtime Web example](https://github.com/vllm-project/vllm-omni/blob/main/examples/online_serving/realtime_web/README.md)
+with a supported model profile for an interactive call. The toolbar follows the
+profile's turn and media capabilities. On supported browsers, select the camera
+preview to expand it with the call controls in view, or use the camera switch
+button to select the front or rear camera.
+
 ### Run the Example Client
 
 `examples/online_serving/barge_in_client.py` asks a question, interrupts the
@@ -1797,7 +1805,7 @@ A stock client ignores the extra keys; the extensions are additive.
 | `response.speak` (inserted before the first delta) | not an OpenAI event, but rides the OpenAI response envelope (`response_id`, `item_id`, `output_index`, `content_index`) |
 | `input_audio_buffer.append` | `is_speech`, `video_frames` (+ `max_slice_nums`), `duration_ms`, `audio_end_ms`, per-event `format` / `sample_rate_hz` |
 | `input_audio_buffer.commit` | `final`, `response_create`, `is_speech:false` (silence declaration) |
-| `input_audio_buffer.committed` | the native `input.committed` event wrapped under `event` (`turn_id`, `epoch`, `history_len`, `message`, `response_create_deferred`) |
+| `input_audio_buffer.committed` | the native `input.committed` event wrapped under `event` (`turn_id`, `epoch`, `history_len`, `message`, `response_create_deferred`, and `realtime_event_id` when the commit supplied an `event_id`) |
 | `conversation.item.*` server events | echo of the originating event under `event` |
 | `error` | the error **codes** are vLLM-Omni's (OpenAI standardises only the class); handshake-stage errors use the flat native shape `{type:"error", error:"…", code}` |
 
