@@ -153,6 +153,7 @@ from .denoise_loop import (
     minimax_h3_prepare_denoise_rows,
 )
 from .encoder import MiniMaxH3Qwen3VLEncoder
+from .encoder_config import EncoderWeightTransfer, encoder_weight_transfer
 from .fasth3 import FastH3WeightFusion, resolve_fasth3_fusion
 from .fasth3_checkpoint import FastH3CheckpointSpec, FastH3OmniCheckpointSpec
 from .latent_cache import (
@@ -1132,6 +1133,7 @@ class MiniMaxH3Pipeline(
         # rejects; fail here instead of on every such request.
         service_schedule = od_config.diffusion_attention_schedule
         additional_config = od_config.additional_config or {}
+        self._encoder_weight_transfer = encoder_weight_transfer(additional_config)
         file_backed = additional_config.get("minimax_h3_file_backed_offload", False)
         if not isinstance(file_backed, bool):
             raise ValueError("minimax_h3_file_backed_offload must be a boolean")
@@ -1166,6 +1168,18 @@ class MiniMaxH3Pipeline(
             ):
                 raise ValueError("MiniMax H3 file-backed offload cannot be combined with other weight management modes")
         self.load_text_encoder = od_config.model_loaded.get("text_encoder", True)
+        if self._encoder_weight_transfer is not EncoderWeightTransfer.OFF and (
+            self.device.type != "npu"
+            or not self.load_text_encoder
+            or not offload_streams_blocks(od_config)
+            or (
+                od_config.diffusion_offload_config is not None
+                and not should_offload_component(od_config, TEXT_ENCODER_COMPONENT)
+            )
+        ):
+            raise ValueError(
+                "encoder_weight_transfer requires a local MiniMax-H3 NPU text encoder selected for layer offload"
+            )
         self.load_vae_encoder = od_config.model_loaded.get("vae_encoder", True)
         self.load_vae_decoder = od_config.model_loaded.get("vae_decoder", True)
         if not self.load_vae_decoder and self.load_vae_encoder:
@@ -1585,23 +1599,7 @@ class MiniMaxH3Pipeline(
             default_path=self._regenerate.upscaler_path if self._regenerate is not None else None,
         )
 
-        self._dlo_component_cache = None
-        offloads_text_encoder = should_offload_component(od_config, TEXT_ENCODER_COMPONENT)
-        needs_component_cache = legacy_manual_components or offloads_text_encoder
-        if (
-            resolve_offload_strategy(od_config) in (OffloadStrategy.DISTRIBUTED_LAYER_WISE, OffloadStrategy.SUBMODULE)
-            and needs_component_cache
-        ):
-            self._dlo_component_cache = BoundedAllocatorCache(self.device)
-            if legacy_manual_components:
-                _register_dlo_component_cache(
-                    self._dlo_component_cache,
-                    self.text_encoder,
-                    self.video_vae,
-                    self.audio_vae,
-                )
-            elif offloads_text_encoder:
-                _register_dlo_component_cache(self._dlo_component_cache, self.text_encoder)
+        self._init_component_cache(od_config, legacy_manual_components=legacy_manual_components)
 
         self._quality_policy = MiniMaxH3QualityPolicy(od_config)
         self._cache_dit_runtime = RequestScopedCacheDiTRuntime(self)
@@ -2074,18 +2072,26 @@ class MiniMaxH3Pipeline(
         input_ids: torch.Tensor,
         vision_kwargs: dict[str, torch.Tensor],
     ) -> torch.Tensor:
+        encode_kwargs = dict(vision_kwargs)
+        if self.device.type == "npu":
+            encode_kwargs["return_on_device"] = True
         if getattr(self, "_model_cpu_offload_modules", None):
             # Invoke nn.Module.__call__ so the generic model-level offloader
             # swaps the resident DiT and encoder.
-            return self.text_encoder(input_ids, **vision_kwargs)
+            return self.text_encoder(input_ids, **encode_kwargs)
 
         if self._uses_manual_component_offload(self.text_encoder):
+            encoder_weight_transfer = getattr(self, "_encoder_weight_transfer", EncoderWeightTransfer.OFF)
+            if encoder_weight_transfer is not EncoderWeightTransfer.OFF and isinstance(
+                self.text_encoder, MiniMaxH3Qwen3VLEncoder
+            ):
+                self.text_encoder.prepare_packed_offload()
             with self._component_on_device(self.text_encoder):
-                return self.text_encoder.encode_ids(input_ids, **vision_kwargs)
+                return self.text_encoder.encode_ids(input_ids, **encode_kwargs)
 
         # Keep Qwen resident when it is not selected for layerwise offload.
         self.text_encoder.load_to_device()
-        return self.text_encoder.encode_ids(input_ids, **vision_kwargs)
+        return self.text_encoder.encode_ids(input_ids, **encode_kwargs)
 
     def _uses_manual_component_offload(self, component: nn.Module) -> bool:
         if getattr(self, "_file_backed_offload", False):
@@ -2168,6 +2174,26 @@ class MiniMaxH3Pipeline(
             return
         remove_sequential_offload(modules)
         self._model_cpu_offload_modules = []
+
+    def _init_component_cache(self, od_config: OmniDiffusionConfig, *, legacy_manual_components: bool) -> None:
+        offloads_text_encoder = should_offload_component(od_config, TEXT_ENCODER_COMPONENT)
+        needs_component_cache = legacy_manual_components or offloads_text_encoder
+        packed_encoder = self._encoder_weight_transfer is EncoderWeightTransfer.PACKED
+        self._dlo_component_cache = None
+        if packed_encoder or (
+            resolve_offload_strategy(od_config) in (OffloadStrategy.DISTRIBUTED_LAYER_WISE, OffloadStrategy.SUBMODULE)
+            and needs_component_cache
+        ):
+            self._dlo_component_cache = BoundedAllocatorCache(self.device)
+            if legacy_manual_components:
+                _register_dlo_component_cache(
+                    self._dlo_component_cache,
+                    self.text_encoder,
+                    self.video_vae,
+                    self.audio_vae,
+                )
+            elif offloads_text_encoder:
+                _register_dlo_component_cache(self._dlo_component_cache, self.text_encoder)
 
     @contextmanager
     def _component_on_device(self, component: nn.Module):
@@ -3325,6 +3351,10 @@ class MiniMaxH3Pipeline(
         if rank < self.text_encoder_tp_size:
             ids = self._distribute_encode_inputs(ids, vision_kwargs)
             hidden = self._encode_text_hidden(ids, vision_kwargs)
+        # Only rank 0 supplies the broadcast. Drop other TP ranks' local
+        # outputs before allocating their receive buffers.
+        if self.device.type == "npu" and rank != 0:
+            hidden = None
         return (
             _broadcast_tensor(hidden, dtype=torch.bfloat16, device=self.device),
             _broadcast_tensor(tags, dtype=torch.long, device=self.device),
