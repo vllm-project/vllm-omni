@@ -163,14 +163,19 @@ between the two deployments; report untiled differences separately because
 tile-boundary blending can change individual pixels. Compare spatial-shard and
 full decoding using the same latent when checking decode equivalence.
 `vae_patch_parallel_size` controls the VAE parallel size for both distributed
-tile and spatial-shard modes. In the bf16 same-latent VAE decode benchmark at
-commit `6405dad6c` (two RTX PRO 6000 Blackwell Server Edition GPUs, two warmups,
-ten synchronized iterations, median of the slower rank), decoding seven
+tile and spatial-shard modes. In the standalone bf16 same-latent VAE decode benchmark at commit `6405dad6c`
+(two RTX PRO 6000 Blackwell Server Edition GPUs, without `vae_fast_path`, two
+warmups, ten synchronized iterations, median of the slower rank), decoding seven
 1024×1024 RGBA outputs took 773.18 ms full, 418.82 ms height-sharded (1.85×),
 and 433.17 ms width-sharded (1.78×); a single 1024×1024 output took 107.27 ms
 full, 57.72 ms height-sharded (1.86×), and 58.69 ms width-sharded (1.83×).
+In default online HTTP serving at commit `35cb3a960` on the same GPUs (where
+`vae_fast_path="lossless"` accelerates full decode and is skipped for spatial
+sharding), median seven-output VAE decode was 500.1 ms full vs. 405.9 ms
+height-sharded (1.23×) and 425.8 ms width-sharded (1.17×), while Stage 1 peak
+device memory dropped from 57.52 GiB to 52.63 GiB.
 [PR #8397](https://github.com/vllm-project/vllm-omni/pull/8397) includes the raw
-timings, paired per-layer RGBA outputs, and separate end-to-end serving latency
+timings, paired per-layer RGBA outputs, and full end-to-end serving latency
 measurements (these VAE-only timings are not an end-to-end speedup guarantee).
 
 Spatial sharding is intentionally available to all pipelines using

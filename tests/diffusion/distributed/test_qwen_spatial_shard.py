@@ -19,6 +19,11 @@ from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfi
 from vllm_omni.diffusion.distributed.autoencoders import qwen_spatial_shard, wan_spatial_shard
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_qwenimage import DistributedAutoencoderKLQwenImage
 from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import DistributedVaeExecutor
+from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import (
+    REPORT_ATTR,
+    WanVaeFastPathReport,
+    install_wan_vae_fastpath,
+)
 from vllm_omni.diffusion.executor import multiproc_executor
 from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor, _ExecutorShutdownCleaner
 from vllm_omni.diffusion.worker.diffusion_worker import WorkerProc
@@ -101,6 +106,20 @@ def test_patch_modules_reuses_loaded_convolution_parameters():
     assert parameters.keys() == dict(decoder.named_parameters()).keys()
     for name, param in decoder.named_parameters():
         assert param is parameters[name]
+
+
+def test_spatial_shard_and_decoder_fastpath_are_mutually_exclusive(monkeypatch):
+    monkeypatch.setattr(qwen_spatial_shard, "_rank_world", lambda group: (0, 2))
+    vae = _model()
+    setattr(vae, REPORT_ATTR, WanVaeFastPathReport(level="lossless", installed=True, family="qwen_image"))
+    with pytest.raises(ValueError, match="fast path"):
+        qwen_spatial_shard.install_qwen_spatial_shard_decode(vae, object(), "height")
+
+    sharded_vae = _model()
+    sharded_vae._qwen_spatial_shard_config = (object(), "height", 2)
+    report = install_wan_vae_fastpath(sharded_vae, level="lossless")
+    assert not report.installed
+    assert report.reason == "spatial-shard decode is already installed on this VAE"
 
 
 def _worker(rank, path, direction):
@@ -194,6 +213,10 @@ def _preparation_failure_worker(rank, path):
                 vae.decode(torch.randn(2, 2, 1, 3, 3))
         finally:
             preparation_hook.remove()
+        try:
+            with pytest.raises(RuntimeError, match="5D latent"):
+                vae.decode(torch.randn(2, 1, 3, 3))
+        finally:
             decoder_hook.remove()
         assert all(value is None for value in vae._feat_map)
         with torch.no_grad():
@@ -221,7 +244,7 @@ def _spatial_failure_worker(rank, path, ready, start, failure_stage, injected, p
 
     original_ensure_recv_buf = wan_spatial_shard._ensure_recv_buf
 
-    def fail_allocation(buf, reference):
+    def fail_allocation(buf, reference, **kwargs):
         if buf is None or buf.shape != reference.shape:
             if rank == 0:
                 peer_blocked.set()
@@ -230,7 +253,7 @@ def _spatial_failure_worker(rank, path, ready, start, failure_stage, injected, p
             assert peer_blocked.wait(10), "rank 0 did not enter halo allocation"
             injected.set()
             raise torch.OutOfMemoryError("injected halo allocation OOM")
-        return original_ensure_recv_buf(buf, reference)
+        return original_ensure_recv_buf(buf, reference, **kwargs)
 
     original_patch_modules = qwen_spatial_shard._patch_modules
 
@@ -290,6 +313,8 @@ def test_spatial_oom_closes_worker_group(tmp_path, failure_stage, monkeypatch):
     if failure_stage == "halo":
         monkeypatch.setattr(multiproc_executor, "_WORKER_SHUTDOWN_GRACE_S", 0.25)
         monkeypatch.setattr(multiproc_executor, "_NPU_WORKER_SHUTDOWN_GRACE_S", 0.25)
+        monkeypatch.setattr(multiproc_executor, "_WORKER_TERMINATE_GRACE_S", 1.0)
+        monkeypatch.setattr(multiproc_executor, "_WORKER_KILL_GRACE_S", 1.0)
     ctx = mp.get_context("spawn")
     ready = [ctx.Event(), ctx.Event()]
     start = ctx.Event()
@@ -325,7 +350,7 @@ def test_spatial_oom_closes_worker_group(tmp_path, failure_stage, monkeypatch):
         assert all(event.wait(60) for event in ready), "workers did not become ready"
         executor._start_worker_monitor()
         start.set()
-        assert failed.wait(10), "worker group survived a spatial decode failure"
+        assert failed.wait(15), "worker group survived a spatial decode failure"
         assert injected.is_set(), "failure did not reach the intended injection point"
         assert executor.is_dead
         assert all(not process.is_alive() for process in processes)

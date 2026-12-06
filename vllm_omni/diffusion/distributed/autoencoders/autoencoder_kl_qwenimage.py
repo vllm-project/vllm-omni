@@ -77,6 +77,8 @@ class DistributedAutoencoderKLQwenImage(AutoencoderKLQwenImage, DistributedVaeMi
                         "Qwen spatial decode installation failed; the worker group must be restarted."
                     ) from error
             with executor._sync_errors("spatial decode preparation") if size > 1 else nullcontext():
+                if z.ndim != 5:
+                    raise ValueError(f"Qwen spatial-shard decode requires a 5D latent tensor, got {z.ndim}D.")
                 if z.shape[2] == 0:
                     raise ValueError("Qwen spatial-shard decode requires at least one latent frame.")
                 self.clear_cache()
