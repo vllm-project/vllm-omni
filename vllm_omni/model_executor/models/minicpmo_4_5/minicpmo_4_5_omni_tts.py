@@ -2231,7 +2231,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             logger.info("MiniCPM-o Talker: MRv2 device-side codec output active (no host read of sampled ids)")
 
         meta_outputs: dict[str, Any] = {"codec_frame_valid": frame_valid}
-        duplex_meta = _native_duplex_meta_outputs(model_intermediate_buffer) if native_duplex_batch else None
+        duplex_meta = _native_duplex_meta_outputs(model_intermediate_buffer)
         if duplex_meta is not None:
             meta_outputs.update(duplex_meta)
             # Key matching Stage 2 and tts2code2wav_async_chunk expectations:
@@ -3002,6 +3002,8 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 terminal_flags.append(flag_false)
                 continue
             codes = state.get("codes")
+            if not isinstance(codes, torch.Tensor):
+                codes = self._duplex_turn_window(request_id, state)
             if not isinstance(codes, torch.Tensor):
                 codes = (info.get("audio_codes", {}) or {}).get("accumulated")
             history_device = torch.device("cpu") if host_sampling else hidden.device
@@ -3816,7 +3818,14 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 bins[sampled_id] = bins.get(sampled_id, 0) + 1
         return sampled_id, finished, emit
 
+    def _duplex_turn_window(self, request_id: str, state: dict) -> torch.Tensor | None:
+        """The current turn's last confirmed codecs for a native duplex condition, None outside native duplex."""
+        if "host_condition_seq" not in state:
+            return None
+        return torch.tensor(_turn_codec_history(self, request_id)[-HISTORY_WINDOW:], dtype=torch.long)
+
     def _mark_codec_turn_start(self, request_id: str) -> None:
+        """Start the fused penalty window of a new native duplex turn at the ledger's current end."""
         starts = getattr(self, "_request_turn_codec_starts", None)
         if starts is None:
             starts = self._request_turn_codec_starts = {}
@@ -4048,8 +4057,8 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 # here is what makes the penalty window grow at all: the old
                 # extend-only form skipped the update forever, so every frame was
                 # sampled with an empty window and some texts never stopped.
-                seed = None
-                if isinstance(info, dict):
+                seed = self._duplex_turn_window(request_id, state)
+                if seed is None and isinstance(info, dict):
                     accumulated = (info.get("audio_codes") or {}).get("accumulated")
                     if isinstance(accumulated, torch.Tensor):
                         seed = accumulated.to(dtype=torch.long).reshape(-1)
