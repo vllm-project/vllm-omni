@@ -9,9 +9,20 @@ from torch.library import Library
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from vllm_omni.platforms import current_omni_platform
+
 # Ascend CANN limits the launch coreDim to uint16.
 _MAX_1D_GRID_SIZE = 65535
 _GATE_BLOCK_N = 2048
+# MindIE-SD eagle_indexed_gate_norm_modulate currently registers A2 (910B) and A5 (950), not A3 (910_93).
+_EAGLE_INDEXED_GATE_SUPPORTED_SOC_PREFIXES = ("ascend910b", "ascend950")
+
+
+def _supports_eagle_indexed_gate_norm_modulate(device: torch.device) -> bool:
+    if not current_omni_platform.is_npu():
+        return False
+    device_name = current_omni_platform.get_device_name(device.index or 0).lower()
+    return device_name.startswith(_EAGLE_INDEXED_GATE_SUPPORTED_SOC_PREFIXES)
 
 
 def _iter_row_chunks(rows: int):
@@ -249,10 +260,20 @@ def _indexed_gate_impl(
     """Return ``x + gate[indices] * other`` without indexed temporaries."""
     if x.is_cpu:
         return (x + gate.index_select(0, indices) * other).to(x.dtype)
-    output = torch.empty_like(x)
+
     rows, hidden_size = x.shape
     if rows == 0:
-        return output
+        return torch.empty_like(x)
+
+    if current_omni_platform.is_npu():
+        try:
+            from mindiesd.layers.index_modulation import indexed_gate as mindiesd_indexed_gate
+        except ImportError:
+            pass
+        else:
+            return mindiesd_indexed_gate(x, gate, other, indices)
+
+    output = torch.empty_like(x)
     # Measured and checked bit-identical on NVIDIA only; ROCm keeps the row kernel.
     if x.device.type == "cuda" and torch.version.hip is None:
         _indexed_gate_column_tiled_kernel[(rows, triton.cdiv(hidden_size, _GATE_BLOCK_N))](
@@ -308,6 +329,13 @@ def _rms_norm_indexed_scale_shift_impl(
         normalized = normalized * torch.rsqrt(variance + eps)
         normalized = (weight.float() * normalized).to(input_dtype)
         return (normalized * (1.0 + scale.index_select(0, indices)) + shift.index_select(0, indices)).to(input_dtype)
+    if current_omni_platform.is_npu():
+        try:
+            from mindiesd.layers.index_modulation import rms_norm_indexed_scale_shift as mindiesd_rms_norm
+        except ImportError:
+            pass
+        else:
+            return mindiesd_rms_norm(x, weight, shift, scale, indices, eps)
     output = torch.empty_like(x)
     rows, hidden_size = x.shape
     if rows:
@@ -355,6 +383,23 @@ def _indexed_gate_rms_norm_scale_shift_impl(
             input_dtype
         )
         return residual_out, modulated_out
+    if _supports_eagle_indexed_gate_norm_modulate(residual.device):
+        try:
+            from mindiesd.fused_ops import eagle_indexed_gate_norm_modulate
+        except ImportError:
+            pass
+        else:
+            return eagle_indexed_gate_norm_modulate(
+                residual,
+                gate,
+                branch,
+                shift,
+                scale,
+                indices,
+                weight=weight,
+                norm_type=0,
+                epsilon=eps,
+            )
     residual_out = torch.empty_like(residual)
     modulated_out = torch.empty_like(residual)
     rows, hidden_size = residual.shape
