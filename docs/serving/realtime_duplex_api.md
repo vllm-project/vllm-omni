@@ -1815,7 +1815,11 @@ Semantic divergences hidden behind shared names:
   sessions refuse it with `unsupported_turn_detection`. On turn-based sessions
   the detector's commit honours `create_response`.
 - Re-sending the same normalized `turn_detection` settings preserves the active
-  speech and pause state. Changing settings (including switching modes or
+  speech and pause state. A policy-only update can set `listen_only` while
+  keeping the detector configured. A subsequent update may echo that exact
+  pair from `session.updated` while the detector is running. The snapshot
+  reports accepted settings. If the backend becomes unavailable, the engine
+  reports an error separately. Changing settings (including switching modes or
   disabling VAD) while input is pending rejects the entire `session.update`
   with `unsupported_turn_detection`; commit or clear input before retrying.
   This also applies to identical settings after a backend failure disabled the
