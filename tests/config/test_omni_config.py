@@ -2114,6 +2114,11 @@ def test_diffusion_parallel_config_rejects_invalid_shard_layer_counts(bad):
         OmniStageDiffusionParallelConfig(hsdp_shard_layers=bad)
 
 
+def test_diffusion_parallel_config_rejects_shard_layers_without_hsdp():
+    with pytest.raises(ValueError, match="requires use_hsdp"):
+        OmniStageDiffusionParallelConfig(hsdp_shard_layers=18)
+
+
 def test_from_pipeline_config_preserves_legacy_pp_dp_for_world_size():
     cfg = _from_pipeline_key("hunyuan_image3_dit").stage_by_id(0).parallel_config
 

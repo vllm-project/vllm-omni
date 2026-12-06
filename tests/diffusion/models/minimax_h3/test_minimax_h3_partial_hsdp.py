@@ -7,7 +7,11 @@ import torch
 
 from vllm_omni.config.omni_config import _DIFFUSION_PARALLEL_CONFIG_ENGINE_FIELDS
 from vllm_omni.diffusion.data import DiffusionParallelConfig
-from vllm_omni.diffusion.distributed.hsdp import HSDPInferenceConfig, apply_hsdp_to_model
+from vllm_omni.diffusion.distributed.hsdp import (
+    HSDPInferenceConfig,
+    apply_hsdp_to_model,
+    prepare_hsdp_shard_context,
+)
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTModel
 
 pytestmark = [
@@ -61,8 +65,20 @@ def test_predicate_selects_only_the_leading_blocks() -> None:
 
 def test_hsdp_apply_rejects_a_model_without_the_predicate() -> None:
     """A model that shards every block must not accept the flag and then ignore it."""
+    config = HSDPInferenceConfig(
+        enabled=True,
+        hsdp_replicate_size=1,
+        hsdp_shard_size=4,
+        hsdp_shard_layers=18,
+    )
     with pytest.raises(ValueError, match="_is_sharded_block"):
-        apply_hsdp_to_model(
+        apply_hsdp_to_model(torch.nn.Identity(), config)
+
+
+def test_pre_sharded_path_hits_the_same_guard() -> None:
+    """The pre_sharded loader branch calls the context helper directly, not apply_hsdp_to_model."""
+    with pytest.raises(ValueError, match="_is_sharded_block"):
+        prepare_hsdp_shard_context(
             torch.nn.Identity(),
             HSDPInferenceConfig(
                 enabled=True,
@@ -71,6 +87,12 @@ def test_hsdp_apply_rejects_a_model_without_the_predicate() -> None:
                 hsdp_shard_layers=18,
             ),
         )
+
+
+def test_layers_without_hsdp_are_rejected_by_the_config() -> None:
+    """Every diffusion model builds this config, so the coupling cannot live in one model."""
+    with pytest.raises(ValueError, match="requires use_hsdp"):
+        DiffusionParallelConfig(hsdp_shard_layers=18)
 
 
 def _model_with_blocks(count: int) -> MiniMaxH3DiTModel:
@@ -92,7 +114,5 @@ def test_partial_wiring_shards_the_leading_blocks_only() -> None:
 
 
 def test_out_of_range_layer_counts_are_rejected() -> None:
-    with pytest.raises(ValueError, match="requires use_hsdp"):
-        MiniMaxH3DiTModel._check_shard_layers(18, 50, use_hsdp=False)
     with pytest.raises(ValueError, match="exceeds the 50 DiT blocks"):
-        MiniMaxH3DiTModel._check_shard_layers(51, 50, use_hsdp=True)
+        MiniMaxH3DiTModel._check_shard_layers(51, 50)

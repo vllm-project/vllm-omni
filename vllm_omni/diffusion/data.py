@@ -437,6 +437,8 @@ class DiffusionParallelConfig:
                 "hsdp_shard_layers must be -1 (shard every block) or a positive layer count, "
                 f"got {self.hsdp_shard_layers}"
             )
+        if self.hsdp_shard_layers > 0 and not self.use_hsdp:
+            raise ValueError("hsdp_shard_layers requires use_hsdp")
         assert self.vae_patch_parallel_size > 0, "VAE patch parallel size must be > 0"
         if self.ulysses_a2a_backend not in ULYSSES_A2A_BACKENDS:
             raise ValueError(

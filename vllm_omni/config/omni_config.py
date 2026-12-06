@@ -956,6 +956,8 @@ class OmniStageDiffusionParallelConfig(OmniStageParallelConfig):
                 "hsdp_shard_layers must be -1 (shard every block) or a positive layer count, "
                 f"got {self.hsdp_shard_layers}"
             )
+        if self.hsdp_shard_layers > 0 and not self.use_hsdp:
+            raise ValueError("hsdp_shard_layers requires use_hsdp")
         world_size_dp_factor = 1 if self.use_hsdp and self.hsdp_data_parallel else self.data_parallel_size
         other_parallel_world_size = (
             self.pipeline_parallel_size

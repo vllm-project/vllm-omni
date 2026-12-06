@@ -772,10 +772,12 @@ class MiniMaxH3DiTModel(nn.Module):
         return int(name.split(".")[1]) < self._shard_layer_limit
 
     @staticmethod
-    def _check_shard_layers(shard_layers: int, num_blocks: int, use_hsdp: bool) -> None:
-        """Reject a layer count this checkpoint cannot honour."""
-        if shard_layers > 0 and not use_hsdp:
-            raise ValueError("hsdp_shard_layers requires use_hsdp")
+    def _check_shard_layers(shard_layers: int, num_blocks: int) -> None:
+        """Reject a layer count this checkpoint cannot honour.
+
+        The value range and the ``use_hsdp`` requirement are validated on the
+        parallel config, which every diffusion model builds.
+        """
         if shard_layers > num_blocks:
             raise ValueError(f"hsdp_shard_layers={shard_layers} exceeds the {num_blocks} DiT blocks in this checkpoint")
 
@@ -1047,7 +1049,7 @@ class MiniMaxH3DiTModel(nn.Module):
         self.vsa_gates_enabled = False
         parallel_config = od_config.parallel_config
         shard_layers = parallel_config.hsdp_shard_layers
-        self._check_shard_layers(shard_layers, len(self.blocks), parallel_config.use_hsdp)
+        self._check_shard_layers(shard_layers, len(self.blocks))
         if parallel_config.use_hsdp and 0 < shard_layers < len(self.blocks):
             self._apply_partial_hsdp(shard_layers)
             logger.info(
