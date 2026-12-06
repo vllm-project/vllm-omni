@@ -16,8 +16,13 @@ from vllm_omni.config.stage_config import (
     resolve_deploy_yaml,
 )
 from vllm_omni.distributed.omni_connectors.utils.initialization import load_omni_transfer_config
-from vllm_omni.engine.stage_init_utils import get_stage_connector_spec
-from vllm_omni.model_executor.models.minicpmo_4_5.config import npu_prefill_startup_environment
+from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
+from vllm_omni.engine.duplex_omni_engine import DuplexOmniEngine
+from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args, get_stage_connector_spec
+from vllm_omni.model_executor.models.minicpmo_4_5.config import (
+    COLOCATED_NPU_DUPLEX_KEY,
+    npu_prefill_startup_environment,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE
 from vllm_omni.platforms import current_omni_platform
 
@@ -238,28 +243,35 @@ def test_platform_connector_overlay_preserves_inherited_options(tmp_path, monkey
         assert stage_extra[key] == value
 
 
-def test_ascend_duplex_preparation_is_opt_in(monkeypatch) -> None:
-    flags = {
-        "duplex_audio_encoder_batching": True,
-        "duplex_bf16_vision_preprocess": True,
-        "duplex_pack_prompt_handoff": True,
-        "duplex_vision_cpu_workers": 8,
-        "duplex_vision_early_cpu": True,
-        "duplex_zero_fbank": True,
-    }
-    profile = "minicpmo_4_5_ascend_duplex_preparation.yaml"
-    baseline, baseline_stages = _resolve_stages(monkeypatch, "npu")
-    config, stages = _resolve_stages(monkeypatch, "npu", profile)
-    assert config.duplex_session.max_sessions == baseline.duplex_session.max_sessions == 16
-    args = dict(stages[0].yaml_engine_args)
-    assert args.pop("hf_overrides") == flags
-    assert args == baseline_stages[0].yaml_engine_args
-    for name in ("minicpmo_4_5_2gpu.yaml", "realtime_venus_omni.yaml", "sage_interaction.yaml"):
-        deploy = resolve_deploy_yaml(get_deploy_config_path(name))
-        stage_lists = (deploy.get("stages", []), deploy.get("platforms", {}).get("npu", {}).get("stages", []))
-        assert not any(
-            flags.keys() & stage.get("hf_overrides", {}).keys() for entries in stage_lists for stage in entries
-        ), name
-    _, gpu = _resolve_stages(monkeypatch, "cuda", profile)
-    _, gpu_baseline = _resolve_stages(monkeypatch, "cuda")
-    assert gpu[0].yaml_engine_args == gpu_baseline[0].yaml_engine_args
+@pytest.mark.parametrize(
+    ("platform", "deploy_name", "cli_overrides", "prepared"),
+    [
+        ("npu", _DEPLOY, {}, True),
+        ("npu", _DEPLOY, {"stage_2_devices": "1"}, False),
+        ("npu", "minicpmo_4_5_2gpu.yaml", {}, False),
+        ("cuda", _DEPLOY, {}, False),
+    ],
+)
+def test_duplex_preparation_defaults_follow_resolved_placement(
+    monkeypatch, platform, deploy_name, cli_overrides, prepared
+) -> None:
+    monkeypatch.setattr(current_omni_platform, "device_name", platform)
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: platform == "npu")
+    monkeypatch.setattr(AsyncOmniEngine, "_initialize_stages", lambda self, stage_init_timeout: None)
+    deploy = load_deploy_config(get_deploy_config_path(deploy_name))
+    config = VllmOmniConfig.from_pipeline_config(
+        MINICPMO_4_5_PIPELINE, user_deploy_config=deploy, cli_overrides=cli_overrides
+    )
+    engine = DuplexOmniEngine.__new__(DuplexOmniEngine)
+    engine.pipeline_config = config.pipeline_config
+    engine.stage_configs = list(config.stage_configs)
+    engine.single_stage_mode = False
+    engine._single_stage_id_filter = None
+    engine._initialize_stages(stage_init_timeout=1)
+
+    thinker = engine.stage_configs[0]
+    engine_args = _project_omni_stage_engine_args(thinker)
+    assert deploy.duplex_session.max_sessions == 16
+    assert (engine_args.get("additional_config") or {}).get(COLOCATED_NPU_DUPLEX_KEY, False) is prepared
+    if prepared:
+        assert engine_args["hf_overrides"] == {"duplex_vision_cpu_workers": 8}

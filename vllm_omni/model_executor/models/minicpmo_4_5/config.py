@@ -16,6 +16,9 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
+# Derived by the duplex engine from the resolved stage placement.
+COLOCATED_NPU_DUPLEX_KEY = "_minicpmo_colocated_npu_duplex"
+
 
 def stage_connector_extra(vllm_config: object) -> dict[str, Any]:
     """Read per-stage knobs from the selected connector's mapping or config.

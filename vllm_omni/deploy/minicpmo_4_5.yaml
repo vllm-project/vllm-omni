@@ -256,6 +256,8 @@ platforms:
         # into OOM on 910B1 once; re-verify the co-located tiers on both
         # before shrinking this again.
         gpu_memory_utilization: 0.55
+        hf_overrides:
+          duplex_vision_cpu_workers: 8
         # 32768 leaves no KV cache on 910B1 at the colocated budgets above.
         # Audio Conv1d stays eager; the transformer stack is what this graph replays.
         additional_config:

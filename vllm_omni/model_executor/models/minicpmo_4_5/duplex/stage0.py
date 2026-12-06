@@ -236,10 +236,18 @@ class MiniCPMO45Stage0DuplexRuntime:
     image_start_token_id: int = -1
     image_end_token_id: int = -1
 
-    def __init__(self, stage_model: nn.Module, *, model_path: str | None = None, device: str = "cuda") -> None:
+    def __init__(
+        self,
+        stage_model: nn.Module,
+        *,
+        model_path: str | None = None,
+        device: str = "cuda",
+        colocated_npu_duplex: bool = False,
+    ) -> None:
         self.stage_model = stage_model
         self.model_path = model_path
         self.device = device
+        self._colocated_npu_duplex = colocated_npu_duplex
         self.sessions: dict[tuple[str, int], _MiniCPMO45Stage0SessionState] = {}
         # (session_id, epoch, seq) -> (frame payload, per-frame embeddings) of this runner step.
         self._prefetched_vision: dict[tuple[str, int | None, int], tuple[tuple[object, ...], list[Any]]] = {}
@@ -261,14 +269,13 @@ class MiniCPMO45Stage0DuplexRuntime:
         self._incremental_fbank = (
             getattr(getattr(stage_model, "config", None), "duplex_incremental_fbank", False) is True
         )
-        configured_workers = getattr(getattr(stage_model, "config", None), "duplex_vision_cpu_workers", None)
-        self._vision_cpu_workers = (
-            configured_workers if type(configured_workers) is int and configured_workers > 0 else None
-        )
+        self._vision_cpu_workers = None
         self._vision_prefetch_workers = 0
-        if getattr(getattr(stage_model, "config", None), "duplex_vision_early_cpu", False) is True:
+        if colocated_npu_duplex:
+            configured_workers = getattr(getattr(stage_model, "config", None), "duplex_vision_cpu_workers", None)
+            workers = configured_workers if type(configured_workers) is int and configured_workers > 0 else 4
             total_workers = min(
-                self._vision_cpu_workers or 4,
+                workers,
                 len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1),
             )
             self._vision_prefetch_workers = total_workers // 2 if total_workers >= 4 else 0
@@ -526,13 +533,11 @@ class MiniCPMO45Stage0DuplexRuntime:
                     "MiniCPM-o duplex_incremental_fbank: %s is not supported; the streaming fbank recomputes in full",
                     type(mel_processor).__name__,
                 )
-        elif mel_processor is not None:
-            config = getattr(getattr(self, "stage_model", None), "config", None)
-            if getattr(config, "duplex_zero_fbank", False) is True:
-                from .duplex_zero_fbank import enable_zero_fbank
+        elif mel_processor is not None and getattr(self, "_colocated_npu_duplex", False):
+            from .duplex_zero_fbank import enable_zero_fbank
 
-                if not enable_zero_fbank(mel_processor):
-                    logger.warning_once("MiniCPM-o exact all-zero fbank guard selected the original processor")
+            if not enable_zero_fbank(mel_processor):
+                logger.warning_once("MiniCPM-o exact all-zero fbank guard selected the original processor")
         return processor
 
     @staticmethod

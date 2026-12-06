@@ -174,10 +174,13 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         self.config = config
         self.multimodal_config = multimodal_config
         from vllm_omni.model_executor.models.minicpmo_4_5.config import (
+            COLOCATED_NPU_DUPLEX_KEY,
             patch_minicpmo_remote_config,
         )
 
         patch_minicpmo_remote_config(config)
+        additional_config = getattr(vllm_config, "additional_config", None) or {}
+        self._colocated_npu_duplex = additional_config.get(COLOCATED_NPU_DUPLEX_KEY) is True
 
         self.model_stage = vllm_config.model_config.model_stage
         # Turn-mode Thinker outputs (latent, token ids and positions) are all
@@ -329,7 +332,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             # processor is CPU preprocessing, so keep its tensors on the CPU.
             with torch.device("cpu"):
                 helper = self._duplex_data_plane_helper()
-            if getattr(self.config, "duplex_vision_early_cpu", False) is True:
+            if self._colocated_npu_duplex:
                 self.early_input_prefetch = helper.prefetch_vision_cpu
 
     @property
@@ -879,7 +882,9 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
 
         model_path = getattr(getattr(self.vllm_config, "model_config", None), "model", None)
         device = str(self._module_device(self.thinker if self.thinker is not None else self))
-        helper = MiniCPMO45Stage0DuplexRuntime(self, model_path=model_path, device=device)
+        helper = MiniCPMO45Stage0DuplexRuntime(
+            self, model_path=model_path, device=device, colocated_npu_duplex=getattr(self, "_colocated_npu_duplex", False)
+        )
         self._minicpmo45_duplex_data_plane_helper = helper
         return helper
 
@@ -1069,7 +1074,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 >= input_batch.prefill_len_np[:num_reqs]
             )
             if completes_prefill.any():
-                packed = getattr(self.config, "duplex_pack_prompt_handoff", False) is True
+                packed = getattr(self, "_colocated_npu_duplex", False)
                 handoff = _duplex_row_outputs(
                     model_intermediate_buffer,
                     pack_prompt_ids=packed,
