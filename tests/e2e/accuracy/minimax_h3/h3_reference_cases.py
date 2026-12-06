@@ -93,9 +93,6 @@ REF2VA_SSIM_THRESHOLD = 0.97
 REF2VA_PSNR_THRESHOLD = 34.0
 # The worker RPC spans the full generation and shares the HTTP request budget.
 REQUEST_TIMEOUT_SECONDS = 60 * 60
-# A cold MI325 FL2VA load reached 11/13 shards before the previous 30-minute
-# deadline (AMD Buildkite #14272). Keep startup bounded while allowing the
-# retained four-GPU accuracy workload to finish loading.
 # By default Inductor benchmarks several reduction-kernel configs on first use
 # and keeps the fastest; those configs sum in different orders. The denoiser
 # amplifies that into per-process SSIM/PSNR modes on both sides of the gate, so

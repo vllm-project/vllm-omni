@@ -20,6 +20,9 @@ MODEL_REPO_ID = "MiniMaxAI/MiniMax-H3"
 # The previously pinned revision was removed from the Hugging Face repository.
 MODEL_REVISION = "main"
 MODEL_ENV_VAR = "VLLM_TEST_MINIMAX_H3_FL2VA_MODEL"
+# A cold MI325 FL2VA load reached 11/13 shards before the previous 30-minute
+# deadline (AMD Buildkite #14272). Keep startup bounded while allowing the
+# retained four-GPU accuracy workload to finish loading.
 ENGINE_INIT_TIMEOUT_SECONDS = 60 * 60
 SERVER_STARTUP_TIMEOUT_SECONDS = 65 * 60
 
