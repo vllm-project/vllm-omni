@@ -127,7 +127,13 @@ def _dit_any_rank_failed(local_failed: bool) -> bool:
     """
     if not torch.distributed.is_initialized() or torch.distributed.get_world_size() == 1:
         return local_failed
-    group = get_world_group()
+    try:
+        group = get_world_group()
+    except AssertionError:
+        # torch.distributed is up but this process never built the diffusion
+        # WORLD group (e.g. ranks spawned directly by a test harness): there is
+        # no group to vote on, so keep the local flag as before.
+        return local_failed
     # Control-plane vote on the Gloo group: a device tensor would wait for all
     # queued device work when the result is read back.
     signal = torch.tensor([int(local_failed)], dtype=torch.int32)
