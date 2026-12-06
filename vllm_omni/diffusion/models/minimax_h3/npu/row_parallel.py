@@ -51,16 +51,31 @@ class RowParallelResidual:
         self.orders = tuple(_peer_order(self.rank, band) for band in range(3))
 
     def verify(self, sample: torch.Tensor) -> bool:
-        matches = torch.ones((), dtype=torch.bool, device=sample.device)
         for witness in _ORDER_WITNESSES:
-            values = sample.new_tensor(witness)
-            full = sample.new_full((self.rows, self.width), witness[self.rank])
+            ready = True
+            try:
+                full = sample.new_full((self.rows, self.width), witness[self.rank])
+                values = sample.new_tensor(witness)
+            except torch.OutOfMemoryError:
+                ready = False
+            vote = torch.tensor(ready, dtype=torch.int32, device="cpu")
+            dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=self.group.cpu_group)
+            if not vote.item():
+                return False
+
             reference = self.shard(self.group.all_reduce(full)).flatten()
-            for band, order in zip(reference.split(self.bands), self.orders, strict=True):
-                matches &= (band.view(torch.int16) == _sum_order(values, order).view(torch.int16)).all()
-        agreement = matches.to(device="cpu", dtype=torch.int32)
-        dist.all_reduce(agreement, op=dist.ReduceOp.MIN, group=self.group.cpu_group)
-        return bool(agreement.item())
+            try:
+                matches = torch.ones((), dtype=torch.bool, device=sample.device)
+                for band, order in zip(reference.split(self.bands), self.orders, strict=True):
+                    matches &= (band.view(torch.int16) == _sum_order(values, order).view(torch.int16)).all()
+                vote = matches.to(device="cpu", dtype=torch.int32)
+            except torch.OutOfMemoryError:
+                vote.zero_()
+            dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=self.group.cpu_group)
+            if not vote.item():
+                return False
+            del full, reference
+        return True
 
     def _projection_witness(
         self, shape: tuple[int, int], sample: torch.Tensor, generator: torch.Generator
@@ -193,12 +208,19 @@ class RowParallelResidual:
         return torch.cat(results).view_as(partials[0])
 
 
-def native_residual(model, tensor: torch.Tensor) -> RowParallelResidual | None:
+def native_residual(model, tensor: torch.Tensor, *, eligible_step: bool) -> RowParallelResidual | None:
     import torch_npu
     from vllm.distributed import get_tp_group
-    from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear, UnquantizedLinearMethod
+    from vllm.model_executor.layers.linear import (
+        MergedColumnParallelLinear,
+        QKVParallelLinear,
+        RowParallelLinear,
+        UnquantizedLinearMethod,
+    )
 
     from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import (
+        _NATIVE_LINEAR_APPLY,
+        _NATIVE_ROW_FORWARDS,
         MiniMaxH3Attention,
         MiniMaxH3DiTBlock,
         MiniMaxH3MLP,
@@ -206,38 +228,42 @@ def native_residual(model, tensor: torch.Tensor) -> RowParallelResidual | None:
 
     tp = get_tp_group()
     rows, width = tensor.shape
-    if (
-        tensor.device.type != "npu"
-        or tp.world_size != 4
-        or rows % 4
-        or rows * width < 4 * 192
-        or (rows * width) % (4 * 64)
-        or tensor.dtype != torch.bfloat16
-    ):
+    if tp.world_size != 4:
         return None
-    key = (id(tp), rows, width, tensor.device)
+    autocast_dtype = torch.get_autocast_dtype("npu") if torch.is_autocast_enabled("npu") else None
+    key = (id(tp), rows, width, tensor.device, autocast_dtype)
     cache = getattr(model, "_native_residual_layouts", None)
     if cache is None:
         cache = model._native_residual_layouts = {}
-    if key in cache and cache[key] is None:
-        return None
     eligible = (
-        os.environ.get("HCCL_DETERMINISTIC", "").lower() == "true"
+        eligible_step
+        and tensor.device.type == "npu"
+        and rows % 4 == 0
+        and rows * width >= 4 * 192
+        and (rows * width) % (4 * 64) == 0
+        and tensor.dtype == torch.bfloat16
+        and autocast_dtype in (None, torch.bfloat16)
+        and os.environ.get("HCCL_DETERMINISTIC", "").lower() == "true"
         and torch.npu.get_device_name(tensor.device.index) == "Ascend910B1"
         and callable(getattr(torch_npu, "npu_all_gather_base_mm", None))
         and hasattr(tp.device_group._get_backend(tensor.device), "get_hccl_comm_name")
         and not torch.nn.modules.module._global_forward_hooks
         and not torch.nn.modules.module._global_forward_pre_hooks
-        and not any(layer._forward_hooks or layer._forward_pre_hooks for layer in model.blocks.modules())
+        and not any(
+            layer._forward_hooks or layer._forward_pre_hooks or hasattr(layer, "_diffusion_lora_active_slices")
+            for layer in model.modules()
+        )
         and all(
             type(block) is MiniMaxH3DiTBlock
             and type(block.attn) is MiniMaxH3Attention
             and type(block.mlp) is MiniMaxH3MLP
-            and getattr(block.forward, "__func__", None) is MiniMaxH3DiTBlock.forward
-            and getattr(block.attn.forward, "__func__", None) is MiniMaxH3Attention.forward
-            and getattr(block.mlp.forward, "__func__", None) is MiniMaxH3MLP.forward
+            and getattr(block.forward, "__func__", None) is _NATIVE_ROW_FORWARDS[MiniMaxH3DiTBlock]
+            and getattr(block.attn.forward, "__func__", None) is _NATIVE_ROW_FORWARDS[MiniMaxH3Attention]
+            and getattr(block.mlp.forward, "__func__", None) is _NATIVE_ROW_FORWARDS[MiniMaxH3MLP]
+            and type(block.attn.qkv_proj) is QKVParallelLinear
+            and type(block.mlp.fc1) is MergedColumnParallelLinear
             and all(
-                getattr(layer.forward, "__func__", None) is ColumnParallelLinear.forward
+                getattr(layer.forward, "__func__", None) is _NATIVE_ROW_FORWARDS[type(layer)]
                 and not layer.gather_output
                 and layer.tp_size == tp.world_size
                 and layer.weight.is_contiguous()
@@ -247,7 +273,8 @@ def native_residual(model, tensor: torch.Tensor) -> RowParallelResidual | None:
             and block.attn.vdn is None
             and block.attn.to_gate_compress is None
             and all(
-                getattr(layer.forward, "__func__", None) is RowParallelLinear.forward
+                type(layer) is RowParallelLinear
+                and getattr(layer.forward, "__func__", None) is _NATIVE_ROW_FORWARDS[RowParallelLinear]
                 and layer.input_is_parallel
                 and layer.reduce_results
                 and layer.tp_size == tp.world_size
@@ -255,6 +282,7 @@ def native_residual(model, tensor: torch.Tensor) -> RowParallelResidual | None:
             )
             and all(
                 type(layer.quant_method) is UnquantizedLinearMethod
+                and getattr(layer.quant_method.apply, "__func__", None) is _NATIVE_LINEAR_APPLY
                 and layer.weight.device == tensor.device
                 and layer.bias is None
                 and layer.weight.is_contiguous()
@@ -265,13 +293,26 @@ def native_residual(model, tensor: torch.Tensor) -> RowParallelResidual | None:
             for block in model.blocks
         )
     )
-    allowed = torch.tensor([eligible], dtype=torch.int32, device="cpu")
-    dist.all_reduce(allowed, op=dist.ReduceOp.MIN, group=tp.cpu_group)
-    if not allowed.item():
+    # A cached veto, an eviction and a local model override must produce
+    # the same collective sequence on every peer. Also agree on dimensions.
+    amp = int(autocast_dtype is not None)
+    votes = torch.tensor(
+        [eligible, key not in cache or cache[key] is not None, key in cache, rows, -rows, width, -width, amp, -amp],
+        dtype=torch.int64,
+        device="cpu",
+    )
+    dist.all_reduce(votes, op=dist.ReduceOp.MIN, group=tp.cpu_group)
+    allowed, usable, all_cached, min_rows, neg_max_rows, min_width, neg_max_width, min_amp, neg_max_amp = votes.tolist()
+    if not allowed or min_rows != -neg_max_rows or min_width != -neg_max_width or min_amp != -neg_max_amp:
+        # A hook can update live weights during a fallback step. A fresh layout
+        # makes the next native step revalidate any request-held snapshots.
+        cache.clear()
         return None
-    if key not in cache:
+    if not usable:
+        return None
+    if not all_cached:
         layout = RowParallelResidual(tp, rows=rows, width=width)
-        if len(cache) >= 8:
+        if key not in cache and len(cache) >= 8:
             cache.pop(next(iter(cache)))
         cache[key] = layout if layout.verify(tensor) else None
         if tp.rank_in_group == 0:
@@ -302,13 +343,17 @@ class RequestProjectionReplicas:
         self._layout: RowParallelResidual | None = None
 
     def prepare(self, model, layout: RowParallelResidual, tensor: torch.Tensor) -> None:
-        if self._layout is layout:
+        ready = torch.tensor(self._layout is layout, dtype=torch.int32, device="cpu")
+        dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=layout.group.cpu_group)
+        if ready.item():
             return
         self._layout = layout
         self.weights = {}
         import torch_npu
 
         from vllm_omni.diffusion.layers.activation import SiluAndMul
+
+        from ..minimax_h3_blocks import _NATIVE_ROW_FORWARDS
 
         group = layout.group
         saved = getattr(model, "_native_projection_replicas", None)
@@ -317,7 +362,7 @@ class RequestProjectionReplicas:
         del saved
         eligible = callable(getattr(torch_npu, "npu_grouped_matmul", None)) and all(
             type(block.mlp.act_fn) is SiluAndMul
-            and getattr(block.mlp.act_fn.forward, "__func__", None) is SiluAndMul.forward
+            and getattr(block.mlp.act_fn.forward, "__func__", None) is _NATIVE_ROW_FORWARDS[SiluAndMul]
             for block in model.blocks
         )
         capacity = 0
