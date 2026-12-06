@@ -14,6 +14,7 @@ from unittest.mock import patch
 import pytest
 from pydantic.fields import FieldInfo
 from transformers import Qwen3OmniMoeConfig
+from vllm.config import AuxOutputConfig
 from vllm.config import CacheConfig as VllmCacheConfig
 from vllm.config import CompilationConfig as VllmCompilationConfig
 from vllm.config import LoadConfig as VllmLoadConfig
@@ -22,6 +23,7 @@ from vllm.config import ProfilerConfig as VllmProfilerConfig
 from vllm.config import SchedulerConfig as VllmSchedulerConfig
 from vllm.engine.arg_utils import EngineArgs
 from vllm.model_executor.models.utils import extract_layer_index
+from vllm.platforms import current_platform
 
 from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
 from vllm_omni.config.omni_config import (
@@ -560,6 +562,66 @@ def test_typed_llm_engine_args_preserve_legacy_adapter_behavior(tmp_path, adapte
     assert talker_args["worker_cls"] == "test.generation.Worker"
     assert talker_args["disable_hybrid_kv_cache_manager"] is True
     assert talker_args["enable_prefix_caching"] is False
+
+
+@pytest.mark.parametrize(
+    ("overrides", "stage_extras", "enabled", "max_bytes"),
+    [
+        pytest.param({}, {}, False, None, id="default"),
+        pytest.param({"enable_return_routed_experts": False}, {}, False, None, id="explicit-off"),
+        pytest.param({"enable_return_routed_experts": True}, {}, True, None, id="global-flag"),
+        pytest.param({}, {"enable_return_routed_experts": True}, True, None, id="deploy-stage"),
+        pytest.param(
+            {"stage_0_aux_output_config": {"enable_return_routed_experts": True, "max_bytes": 4096}},
+            {},
+            True,
+            4096,
+            id="stage-mapping",
+        ),
+        pytest.param(
+            {"enable_return_routed_experts": True, "aux_output_config": AuxOutputConfig(max_bytes=8192)},
+            {},
+            True,
+            8192,
+            id="upstream-config-and-flag",
+        ),
+    ],
+)
+def test_thinker_routed_experts_reach_vllm_config(monkeypatch, tmp_path, overrides, stage_extras, enabled, max_bytes):
+    # Resolve GPU-runner settings even on machines with the standalone CPU runner.
+    monkeypatch.setattr(current_platform, "uses_standalone_cpu_model_runner", lambda: False)
+    deploy = load_deploy_config(get_deploy_config_path("qwen3_omni_moe_thinking.yaml"))
+    deploy.stages[0].engine_extras.update(stage_extras)
+    [stage] = VllmOmniConfig.from_pipeline_config(
+        OMNI_PIPELINES["qwen3_omni_moe_thinker_only"],
+        user_deploy_config=deploy,
+        cli_overrides={"stage_0_devices": "0", "stage_0_tensor_parallel_size": 1, **overrides},
+    ).stage_configs
+    # The production Thinker config is enough for upstream MoE validation.
+    Qwen3OmniMoeConfig(architectures=["Qwen3OmniMoeForConditionalGeneration"]).save_pretrained(tmp_path)
+    projected = build_engine_args_dict_from_omni_stage_config(stage, model=str(tmp_path))
+    kwargs = {name: value for name, value in projected.items() if name in _LLM_BACKEND_FIELDS}
+    kwargs["skip_tokenizer_init"] = True
+    vllm_config = OmniEngineArgs(**kwargs).create_engine_config()
+
+    assert vllm_config.aux_output_config.enable_return_routed_experts is enabled
+    assert vllm_config.aux_output_config.max_bytes == max_bytes
+
+
+def test_stage_scoped_routed_experts_only_enable_the_selected_thinker():
+    deploy = load_deploy_config(get_deploy_config_path("qwen3_omni_moe.yaml"))
+    pipeline = resolve_pipeline_config("qwen3_omni_moe", Qwen3OmniMoeConfig(enable_audio_output=True))
+    assert pipeline is not None
+    config = VllmOmniConfig.from_pipeline_config(
+        pipeline,
+        user_deploy_config=deploy,
+        cli_overrides={"stage_0_enable_return_routed_experts": True},
+    )
+    projected = [stage_init_utils._project_omni_stage_engine_args(stage) for stage in config.stage_configs]
+    assert projected[0]["enable_return_routed_experts"] is True
+    for other in projected[1:]:
+        assert "aux_output_config" not in other
+        assert "enable_return_routed_experts" not in other
 
 
 def test_stage_lora_reaches_projected_engine_args_only_on_owning_stage(tmp_path):

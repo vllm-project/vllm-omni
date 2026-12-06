@@ -1228,6 +1228,8 @@ def _project_omni_stage_engine_args(
     # from disappearing before engine startup. getattr(..., None) keeps
     # compatibility with stage config types that omit a field.
     for name in (
+        "aux_output_config",
+        "enable_return_routed_experts",
         "compilation_config",
         "kernel_config",
         "profiler_config",

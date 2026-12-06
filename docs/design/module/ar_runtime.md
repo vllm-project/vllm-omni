@@ -100,6 +100,15 @@ as the materialized frontier. Stale output and requests that were not running
 before the update do not publish blocks. Publication precedes stop cleanup so
 the last completed blocks remain reusable after a request finishes.
 
+With routed-expert capture enabled, the AR scheduler uses the upstream auxiliary
+output connector to attach accepted route rows to each token output. It reads
+those rows before stop handling can change the request's token history. The
+text output processor accumulates the rows for the terminal completion.
+Before releasing a finished or aborted request, the scheduler notifies the
+connector so its next worker update includes the terminal event and final block
+hashes. The [routed experts guide](../../user_guide/routed_experts.md) shows
+how to align the terminal array with the prompt and generated tokens.
+
 For Bagel image editing, the vLLM 0.34 prefix-range helper receives shallow
 `image` views of the custom `img2img` features so both VAE and ViT embedding
 spans retain bidirectional attention. The original features keep their modality,

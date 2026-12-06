@@ -319,7 +319,8 @@ def test_process_single_result_accepts_scalar_pooling_output(mocker):
 
 
 @pytest.mark.parametrize("typed", [False, True], ids=["legacy", "typed"])
-def test_resolve_sampling_params_list_preserves_stage_constraints(typed):
+@pytest.mark.parametrize("prompt_start", [0, 2])
+def test_resolve_sampling_params_list_preserves_stage_constraints(typed, prompt_start):
     from vllm_omni.config.omni_config import VllmOmniARStageConfig
     from vllm_omni.config.stage_config import StagePipelineConfig
 
@@ -347,11 +348,14 @@ def test_resolve_sampling_params_list_preserves_stage_constraints(typed):
     resolved_defaults = base.resolve_sampling_params_list(None)
     assert resolved_defaults[0].stop_token_ids == [42]
 
-    caller_params = SamplingParams(seed=1234, max_tokens=7, detokenize=True, stop_token_ids=[7])
+    caller_params = SamplingParams(
+        seed=1234, max_tokens=7, detokenize=True, stop_token_ids=[7], routed_experts_prompt_start=prompt_start
+    )
     resolved = base.resolve_sampling_params_list(caller_params)
 
     assert resolved[0] is not caller_params
     assert resolved[0].seed == 1234
+    assert resolved[0].routed_experts_prompt_start == prompt_start
     assert resolved[0].max_tokens == 7
     assert resolved[0].detokenize is False
     assert resolved[0].stop_token_ids == [7, 42]

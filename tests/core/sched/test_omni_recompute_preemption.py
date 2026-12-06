@@ -9,9 +9,11 @@ schedule, finish, allocation or terminal-output method is replaced.
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 from vllm.config import CacheConfig, SchedulerConfig, VllmConfig
+from vllm.distributed.aux_output_connector.connector import AuxRequestOutput
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
@@ -78,7 +80,7 @@ def _scheduler(mode="fail", requires_kv_delivery=False, auxiliary=False, block_s
     return scheduler
 
 
-def _output(request=None):
+def _output(request=None, *, aux_output=None):
     ids = [] if request is None else [request.request_id]
     return ModelRunnerOutput(
         req_ids=ids,
@@ -87,6 +89,7 @@ def _output(request=None):
         logprobs=None,
         prompt_logprobs_dict={},
         pooler_output=[],
+        aux_output_connector_output=aux_output,
     )
 
 
@@ -95,7 +98,12 @@ def _prefill(scheduler, prompt_len=16):
     scheduler.add_request(request)
     scheduled = scheduler.schedule()
     assert scheduled.num_scheduled_tokens == {request.request_id: prompt_len}
-    scheduler.update_from_output(scheduled, _output(request))
+    aux_output = None
+    if scheduler.aux_output_connector is not None:
+        aux_output = {
+            request.request_id: AuxRequestOutput(token_start=0, rows=np.zeros((prompt_len, 1, 1), dtype=np.uint8)),
+        }
+    scheduler.update_from_output(scheduled, _output(request, aux_output=aux_output))
     assert request.status == RequestStatus.RUNNING
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 0
     return request

@@ -641,6 +641,10 @@ ISO639_1_SUPPORTED_LANGS = {
 class Qwen3MoeLLMModel(_Qwen3MoeLLMModel):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         hf_numerics = bool(vllm_config.additional_config.get("hf_numerics", False))
+        if hf_numerics and vllm_config.aux_output_config.enable_return_routed_experts:
+            raise ValueError(
+                "hf_numerics is incompatible with enable_return_routed_experts because hf_moe bypasses vLLM's router"
+            )
         super().__init__(
             vllm_config=vllm_config,
             prefix=prefix,
