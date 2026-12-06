@@ -210,7 +210,7 @@ class Ming3ModelState(OmniModelState, MambaHybridModelState):
         self._pending: dict[int, tuple[int, int]] = {}
         self._partitioned = bool(getattr(vllm_config.model_config, "async_chunk", False))
         self._tokens: torch.Tensor | None = None
-        self._request_errors: tuple[torch.Tensor, str] | None = None
+        self._request_errors: tuple[torch.Tensor, list[str | None]] | None = None
         self._continue_token = int(cfg.audio_dummy_token_id)
         self._stop_token = int(cfg.text_eos_token_id)
         self._threshold = float(cfg.stop_head_threshold)
@@ -508,7 +508,9 @@ class Ming3ModelState(OmniModelState, MambaHybridModelState):
                 emitted_out.index_copy_(0, group_rows, live)
 
         self._tokens = tokens
-        self._request_errors = (failed_out, "Non-finite Ming3 flow-head output in decode step.")
+        # Every failing row shares this one reason, so repeat it per row.
+        reason = "Non-finite Ming3 flow-head output in decode step."
+        self._request_errors = (failed_out, [reason] * num_reqs)
         # The logits path (when sampler features need it) forces the same tokens.
         llm._mrv2_next_token_ids = tokens
         if self._step_vae is not None:
@@ -588,7 +590,7 @@ class Ming3ModelState(OmniModelState, MambaHybridModelState):
             audio_rows.append((row, chunks))
         self._step_audio = _StepAudioOutput(audio, start, end, flush, audio_rows, num_reqs, self._sample_rate, event)
 
-    def get_request_errors(self) -> tuple[torch.Tensor, str] | None:
+    def get_request_errors(self) -> tuple[torch.Tensor, list[str | None]] | None:
         return self._request_errors
 
     def prepare_streaming_audio_output(
