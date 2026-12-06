@@ -105,22 +105,32 @@ def test_frontend_syntax_directives_are_removed(builder):
 def test_append_layer_installs_formal_client_packages():
     text = (ROOT / "docker/Dockerfile.comparison-npu").read_text()
     installed = text.index("python -I /run/comparison/comparison_image.py --installed")
-    install = text.index("python -m pip install --upgrade-strategy only-if-needed")
-    assert installed < install
+    server_install = text.index("python -m pip install --upgrade-strategy only-if-needed")
+    client_install = text.index('"${VLLM_OMNI_VENV}/bin/python" -m pip install --upgrade-strategy only-if-needed')
+    assert installed < server_install < client_install
+    assert "VLLM_OMNI_VENV=/opt/vllm-omni-benchmark" in text
+    assert 'python -m venv --system-site-packages "${VLLM_OMNI_VENV}"' in text
+    assert 'ENV PATH="${VLLM_OMNI_VENV}/bin:${PATH}"' in text
     for package in (
         "watchfiles",
-        "pydantic-settings",
+        "pydantic-settings==2.14.2",
         "ijson",
-        "pytest-asyncio",
+        "pytest-asyncio==1.4.0",
         "pytest-timeout",
         "openai-whisper==20250625",
         "aenum==3.1.16",
+        "einops==0.8.1",
         "einops>=0.8.1",
     ):
         assert package in text
+    assert text.index("openai-whisper==20250625") < client_install
+    assert text.index("aenum==3.1.16") > client_install
     assert "prometheus-fastapi-instrumentator" not in text
-    assert "numpy>=1.26,<1.27" in text
-    assert "scipy>=1.13,<1.14" in text
+    assert "numpy>=1.26,<1.27" not in text
+    assert "scipy>=1.13,<1.14" not in text
+    assert "numpy>=2" in text
+    assert "scipy>=1.18" in text
+    assert "vllm==" not in text
 
 
 @pytest.mark.parametrize(

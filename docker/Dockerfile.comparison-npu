@@ -4,20 +4,30 @@ WORKDIR /
 RUN --mount=from=comparison-evidence,target=/run/comparison \
     python -I /run/comparison/comparison_image.py --installed
 
-# Formal A3 benchmark client and pytest collection. The pins keep an
-# already-installed numpy 1.26.x and scipy 1.13.x from being upgraded.
-# pyproject_npu.toml omits openai-whisper and einops; install_npu.sh does not
-# select the eval extra. The checkout's benchmark client imports aenum before
-# it can tolerate a missing vllm package.
-RUN printf '%s\n' 'numpy>=1.26,<1.27' 'scipy>=1.13,<1.14' > /tmp/comparison-npu-pins.txt \
+# Keep the sglang server interpreter and the benchmark client apart, matching
+# docker/Dockerfile.other. The A3 base ships NumPy 2.x with SciPy 1.18. A
+# numpy<1.27 cap downgrades NumPy in that shared env and leaves SciPy 1.18,
+# so sgl-omni fails on np.long. The floor blocks that downgrade. whisper and
+# einops stay on the server because MiniCPM vocoder imports them there.
+# aenum and the pytest client follow the GPU benchmark venv
+# (/opt/vllm-omni-benchmark) and are not installed into the sglang env.
+# sgl-omni keeps the base interpreter via its console-script shebang.
+ENV VLLM_OMNI_VENV=/opt/vllm-omni-benchmark
+RUN printf '%s\n' 'numpy>=2' 'scipy>=1.18' > /tmp/comparison-npu-floor.txt \
     && python -m pip install --upgrade-strategy only-if-needed \
-        --constraint /tmp/comparison-npu-pins.txt \
+        --constraint /tmp/comparison-npu-floor.txt \
+        "openai-whisper==20250625" \
+        "einops>=0.8.1" \
+    && python -m venv --system-site-packages "${VLLM_OMNI_VENV}" \
+    && "${VLLM_OMNI_VENV}/bin/python" -m pip install --upgrade-strategy only-if-needed \
+        --constraint /tmp/comparison-npu-floor.txt \
         watchfiles \
-        pydantic-settings \
+        "pydantic-settings==2.14.2" \
         ijson \
-        pytest-asyncio \
+        "pytest-asyncio==1.4.0" \
         pytest-timeout \
         "openai-whisper==20250625" \
         "aenum==3.1.16" \
-        "einops>=0.8.1" \
-    && rm -f /tmp/comparison-npu-pins.txt
+        "einops==0.8.1" \
+    && rm -f /tmp/comparison-npu-floor.txt
+ENV PATH="${VLLM_OMNI_VENV}/bin:${PATH}"
