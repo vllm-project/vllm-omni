@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Validated, opt-in MiniMax-H3 reference-KV serving configuration."""
+"""Validated, opt-in diffusion reference-KV offload configuration."""
 
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ class ReferenceKVConfig:
     mode: str
     kv_refresh_interval: int = 2
     kv_host_quantization: str = "none"
+    ring_size: int = 2
+    pin_memory: bool = True
 
 
 def parse_reference_kv_config(value: dict[str, Any] | None) -> ReferenceKVConfig | None:
@@ -20,7 +22,7 @@ def parse_reference_kv_config(value: dict[str, Any] | None) -> ReferenceKVConfig
         return None
     if not isinstance(value, dict):
         raise ValueError("kv_offload_config must be a JSON object")
-    allowed = {"mode", "kv_refresh_interval", "kv_host_quantization"}
+    allowed = {"mode", "kv_refresh_interval", "kv_host_quantization", "ring_size", "pin_memory"}
     unknown = set(value) - allowed
     if unknown:
         raise ValueError(f"unknown kv_offload_config keys: {sorted(unknown)}")
@@ -33,7 +35,13 @@ def parse_reference_kv_config(value: dict[str, Any] | None) -> ReferenceKVConfig
     quantization = value.get("kv_host_quantization", "none")
     if quantization not in ("none", "fp8", "int8"):
         raise ValueError("kv_host_quantization must be none, fp8, or int8")
-    return ReferenceKVConfig(mode, interval, quantization)
+    ring_size = value.get("ring_size", 2)
+    if type(ring_size) is not int or not 2 <= ring_size <= 3:
+        raise ValueError("ring_size must be an integer equal to 2 or 3")
+    pin_memory = value.get("pin_memory", True)
+    if type(pin_memory) is not bool:
+        raise ValueError("pin_memory must be a boolean")
+    return ReferenceKVConfig(mode, interval, quantization, ring_size, pin_memory)
 
 
 REFERENCE_ISOLATION = "minimax_h3_reference_isolation"
