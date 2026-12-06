@@ -255,6 +255,16 @@ def test_stage2_sample_routes_zero_star_through_dispatcher():
     torch.manual_seed(0)
     spy = _DispatcherSpy(torch.randn(1, 4, 2, 4, 8))
     pipeline = _make_pipeline_skeleton(spy)
+    # The stage-2 pyramid transition samples correlated block noise through an
+    # FP32 Cholesky factorization that is not guaranteed positive-definite for
+    # these tiny inputs; the routing under test starts after that step. Stub
+    # it with deterministic noise of the expected shape so the test exercises
+    # only the dispatch path.
+    pipeline.sample_block_noise = (
+        lambda batch_size, channel, num_frames, height, width, patch_size=(1, 2, 2), generator=None: torch.zeros(
+            batch_size, channel, num_frames, height, width
+        )
+    )
 
     pipeline._stage2_sample(
         latents=torch.randn(1, 4, 2, 8, 8),
