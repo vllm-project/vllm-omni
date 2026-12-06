@@ -1729,8 +1729,8 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             elapsed = time.monotonic() - started
             if copied_bytes:
                 logger.info(
-                    "DLO ring setup progress: component=%s rank=%d blocks=%d/%d copied=%.1fMiB "
-                    "elapsed=%.1fs rank_local=%.1fMiB/s",
+                    "DLO ring setup progress: component=%s rank=%d blocks=%d/%d copied=%.3fMiB "
+                    "elapsed=%.2fs rank_local=%.3fMiB/s",
                     component,
                     group_rank,
                     done,

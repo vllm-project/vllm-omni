@@ -3436,7 +3436,7 @@ class TestDistributedComponentSelection:
         )
         backend.disable()
 
-    def test_enable_logs_setup_phases_and_ring_progress(self, patched_offload_runtime, caplog):
+    def test_enable_logs_setup_phases_and_ring_progress(self, patched_offload_runtime, caplog, monkeypatch):
         pipeline = _GenericDistributedEncoderPipeline()
         backend = DistributedLayerwiseOffloadBackend(
             OffloadConfig(
@@ -3460,6 +3460,11 @@ class TestDistributedComponentSelection:
         assert any(m.startswith("DLO ring setup progress:") and "blocks=1/" in m for m in messages)
         assert any(m.startswith("DLO ring setup complete:") and "component=dit" in m for m in messages)
         assert any("rank_local=" in m and "MiB/s" in m for m in messages if m.startswith("DLO ring setup progress:"))
+        monkeypatch.setattr(
+            torch.distributed,
+            "all_gather_into_tensor",
+            lambda output, local, group: output.copy_(local.repeat(2)),
+        )
         backend.disable()
 
     def test_partial_dit_enable_failure_restores_weights_and_hooks(
