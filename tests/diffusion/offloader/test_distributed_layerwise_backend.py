@@ -30,6 +30,7 @@ from tests.diffusion.offloader.helpers import (
 )
 from vllm_omni.diffusion.data import validate_dlo_host_registration_options
 from vllm_omni.diffusion.model_loader.host_weight_plan import (
+    FusedTensorBinding,
     HostWeightPlan,
     TensorBinding,
     build_checkpoint_mmap_plan,
@@ -48,11 +49,13 @@ from vllm_omni.diffusion.offloader.host_registration import (
 )
 from vllm_omni.diffusion.offloader.module_residency import PinnedModuleStager
 from vllm_omni.diffusion.offloader.offload_plan import (
+    BackingKind,
     OffloadPlan,
     get_offload_plan,
 )
 from vllm_omni.diffusion.offloader.plan_resolver import ResolvedComponent, resolve_offload_plan
 from vllm_omni.diffusion.offloader.startup import OffloadStartupState, attach_offload_startup_state
+from vllm_omni.diffusion.offloader.submodule_offload_backend import SubmoduleOffloadBackend
 from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 from vllm_omni.host_weight_runtime import MappedHostRegion
 from vllm_omni.platforms import current_omni_platform
@@ -2090,6 +2093,97 @@ class TestMmapWeightLoading:
         assert all(hook.rank_local_mmap for group in backend._all_hook_groups for hook in group)
         backend.disable()
 
+    def test_multirank_allgather_keeps_checkpoint_qkv_reordering(self, tmp_path, patched_offload_runtime, monkeypatch):
+        """Regression test: a multi-rank AllGather still applies plan transforms.
+
+        The loader skips ordinary DiT loading once a checkpoint-mmap plan
+        exists, so every transport must apply the plan's layout conversion
+        while packing. Dropping it on AllGather preserves every shape and
+        silently consumes grouped QKV in the wrong runtime order.
+        """
+
+        class Block(nn.Module):
+            def __init__(self):
+                super().__init__()
+                # Two heads; the checkpoint groups rows per head as (q, k, v)
+                # while the runtime expects every q row, then k, then v.
+                self.qkv = nn.Linear(6, 2, bias=False)
+
+        class Transformer(nn.Module):
+            _layerwise_offload_blocks_attrs = ["blocks"]
+
+            def __init__(self):
+                super().__init__()
+                self.blocks = nn.ModuleList([Block(), Block()])
+
+        class Pipeline(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.transformer = Transformer()
+
+        def to_runtime_layout(tensor):
+            return tensor.view(2, 3, 2).transpose(0, 1).reshape(6, 2)
+
+        # Ordinary loading yields these runtime weights.
+        ordinary = {index: torch.arange(12, dtype=torch.float32).view(6, 2) + 12 * index for index in range(2)}
+        checkpoint = {
+            f"blocks.{index}.qkv.weight": weight.view(3, 2, 2).transpose(0, 1).reshape(6, 2)
+            for index, weight in ordinary.items()
+        }
+        checkpoint_file = tmp_path / "model.safetensors"
+        save_file(checkpoint, str(checkpoint_file))
+
+        def build_rank(rank):
+            pipeline = Pipeline()
+            bindings = {
+                f"transformer.blocks.{index}.qkv.weight": TensorBinding(
+                    checkpoint_key=f"blocks.{index}.qkv.weight",
+                    file_path=str(checkpoint_file),
+                    transform=to_runtime_layout,
+                )
+                for index in range(2)
+            }
+            backend = DistributedLayerwiseOffloadBackend(
+                OffloadConfig(
+                    strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                    pin_cpu_memory=False,
+                    dp_size=2,
+                    dlo_use_allgather=True,
+                ),
+                torch.device("cpu"),
+                host_weight_plan=HostWeightPlan(backing_kind="checkpoint_mmap", bindings=bindings),
+            )
+            backend.dp_group = object()
+            backend.rank = rank
+            backend.enable(pipeline)
+            assert not backend._using_rank_local_mmap
+            return pipeline, backend
+
+        ranks = [build_rank(rank) for rank in range(2)]
+
+        # Emulate the collective: the gathered output is rank 0's shard
+        # followed by rank 1's.  The test runs the ranks one hook at a time.
+        pending = {}
+
+        def fake_all_gather(output, local_shard, group=None):
+            if output.numel() not in pending:
+                pending[output.numel()] = (output, local_shard.clone())
+                return
+            first_output, first_shard = pending.pop(output.numel())
+            gathered = torch.cat([first_shard, local_shard])
+            first_output.copy_(gathered)
+            output.copy_(gathered)
+
+        monkeypatch.setattr(dist, "all_gather_into_tensor", fake_all_gather)
+
+        for index in range(2):
+            for rank in range(2):
+                ranks[rank][1]._all_hook_groups[0][index].prefetch_layer(slot=index, non_blocking=False)
+            # Both ranks now hold the gathered runtime weights.
+            for rank in range(2):
+                assert torch.equal(ranks[rank][0].transformer.blocks[index].qkv.weight, ordinary[index])
+        assert not pending
+
     def test_hwr_carrier_is_taken_and_released_after_bounded_staging(self, patched_offload_runtime):
         """A warm HWR plan uses the existing two-slot rank-local transport."""
         pipeline, backend, carrier, lease = _hwr_backend()
@@ -2700,7 +2794,7 @@ class TestMmapValidation:
         )
 
         assert result.plan is None
-        assert "1 required DiT tensors" in result.fallback_reason
+        assert "1 required component tensors" in result.fallback_reason
         assert pipeline.transformer.blocks[0].weight is original_weight
         assert not original_weight.is_meta
 
@@ -3435,6 +3529,155 @@ class TestDistributedComponentSelection:
         )
         backend.disable()
 
+    def test_fused_checkpoint_binding_is_rejected_on_a_collective_transport(self, patched_offload_runtime):
+        """A fused binding packed by AllGather would ship the empty placeholder.
+
+        Only rank-local staging assembles fused runtime tensors, so the
+        collective transport must fail closed instead of silently packing the
+        uninitialized placeholder the mmap loader leaves behind.
+        """
+        pipeline = _GenericDistributedEncoderPipeline()
+        backend = DistributedLayerwiseOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                pin_cpu_memory=False,
+                dp_size=2,
+                components=frozenset({"dit", "text_encoder"}),
+                dlo_transfers={"dit": "allgather", "text_encoder": "rank-local"},
+            ),
+            torch.device("cpu"),
+            host_weight_plan=HostWeightPlan(
+                backing_kind="checkpoint_mmap",
+                bindings={
+                    "transformer.blocks.0.weight": FusedTensorBinding(
+                        checkpoint_keys=("a", "b"),
+                        file_paths=("a.safetensors", "b.safetensors"),
+                        fuse=torch.cat,
+                    ),
+                },
+                planned_source_prefixes=frozenset({"transformer."}),
+            ),
+        )
+        backend.dp_group = object()
+
+        with pytest.raises(RuntimeError, match="rank-local transport"):
+            backend.enable(pipeline)
+
+    def test_rank_local_mmap_encoder_streams_beside_an_allgather_dit(self, tmp_path, patched_offload_runtime):
+        """A plan-backed encoder keeps streaming after the plan mappings are released.
+
+        With a multi-rank AllGather DiT the backend releases the checkpoint
+        mappings at the end of enable(). A rank-local mmap encoder planned
+        next to that DiT must still stage checkpoint values afterwards.
+        """
+
+        class Pipeline(_GenericDistributedEncoderPipeline):
+            # The H3 pipeline declares this; the resolver turns it into backing.
+            _offload_plan = replace(
+                _GenericDistributedEncoderPipeline._offload_plan,
+                component_backing={"text_encoder": BackingKind.CHECKPOINT_MMAP},
+            )
+
+        pipeline = Pipeline()
+        pipeline.transformer = _SingleBlockModel(num_blocks=2)
+        expected = {}
+        for name, parameter in pipeline.named_parameters():
+            parameter.data.copy_(torch.arange(parameter.numel(), dtype=torch.float32).view_as(parameter) + 1)
+            expected[name] = parameter.detach().clone()
+        checkpoint_file = tmp_path / "model.safetensors"
+        save_file(expected, str(checkpoint_file))
+
+        backend = DistributedLayerwiseOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                pin_cpu_memory=False,
+                dp_size=2,
+                components=frozenset({"dit", "text_encoder"}),
+                dlo_transfers={"dit": "allgather", "text_encoder": "rank-local"},
+            ),
+            torch.device("cpu"),
+            host_weight_plan=HostWeightPlan(
+                backing_kind="checkpoint_mmap",
+                bindings={
+                    name: TensorBinding(checkpoint_key=name, file_path=str(checkpoint_file)) for name in expected
+                },
+                planned_source_prefixes=frozenset({"transformer.", "text_encoder."}),
+            ),
+        )
+        backend.dp_group = object()
+
+        backend.enable(pipeline)
+
+        # The AllGather DiT is packed, so the checkpoint mappings are gone.
+        assert not hasattr(backend, "_mmap_file_cache")
+        encoder_groups = [group for group in backend._all_hook_groups if all(hook.rank_local_mmap for hook in group)]
+        assert len(encoder_groups) == 1
+        encoder_hooks = encoder_groups[0]
+        for slot, hook in enumerate(encoder_hooks):
+            hook.prefetch_layer(slot=slot, non_blocking=False)
+        for index in range(2):
+            name = f"text_encoder.encoder.block.{index}.weight"
+            assert torch.equal(pipeline.text_encoder.encoder.block[index].weight, expected[name]), name
+
+    def test_submodule_backend_streams_a_planned_encoder_including_vision_blocks(
+        self, tmp_path, patched_offload_runtime
+    ):
+        """SUBMODULE inherits the encoder mmap path; pin the vision blocks too.
+
+        The H3 encoder declares both ``vision.blocks`` and ``text_model.layers``.
+        The real-checkpoint e2e only executes the text stack, so this stages a
+        checkpoint through every declared block and checks the values.
+        """
+
+        class Pipeline(_DistributedComponentPipeline):
+            _offload_plan = replace(
+                _DistributedComponentPipeline._offload_plan,
+                component_backing={"text_encoder": BackingKind.CHECKPOINT_MMAP},
+            )
+
+        pipeline = Pipeline()
+        expected = {}
+        for name, parameter in pipeline.text_encoder.named_parameters():
+            parameter.data.copy_(torch.arange(parameter.numel(), dtype=torch.float32).view_as(parameter) + 1)
+            expected[f"text_encoder.{name}"] = parameter.detach().clone()
+        checkpoint_file = tmp_path / "encoder.safetensors"
+        save_file(expected, str(checkpoint_file))
+
+        backend = SubmoduleOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.SUBMODULE,
+                pin_cpu_memory=False,
+                dlo_use_allgather=False,
+                components=frozenset({"text_encoder"}),
+            ),
+            torch.device("cpu"),
+            host_weight_plan=HostWeightPlan(
+                backing_kind="checkpoint_mmap",
+                bindings={
+                    name: TensorBinding(checkpoint_key=name, file_path=str(checkpoint_file)) for name in expected
+                },
+                planned_source_prefixes=frozenset({"text_encoder."}),
+            ),
+        )
+
+        backend.enable(pipeline)
+
+        encoder_groups = [group for group in backend._all_hook_groups if all(hook.rank_local_mmap for hook in group)]
+        assert len(encoder_groups) == 2
+        encoder_hooks = [hook for group in encoder_groups for hook in group]
+        blocks = [*pipeline.text_encoder.vision.blocks, *pipeline.text_encoder.text_model.layers]
+        names = [f"text_encoder.vision.blocks.{index}.weight" for index in range(2)] + [
+            f"text_encoder.text_model.layers.{index}.weight" for index in range(2)
+        ]
+        name_by_block = {id(block): name for block, name in zip(blocks, names, strict=True)}
+        assert len(encoder_hooks) == len(blocks) == 4
+        # The hook groups share two staging slots, so check each block right
+        # after its prefetch instead of staging all four at once.
+        for index, hook in enumerate(encoder_hooks):
+            name = name_by_block[id(hook.next_block)]
+            hook.prefetch_layer(slot=index % 2, non_blocking=False)
+            assert torch.equal(hook.next_block.weight, expected[name]), name
+
     def test_partial_dit_enable_failure_restores_weights_and_hooks(
         self,
         patched_offload_runtime,
@@ -3602,7 +3845,7 @@ class TestDistributedComponentSelection:
         with pytest.raises(RuntimeError, match="recreate the backend and reload the pipeline"):
             backend.enable(nn.Module())
 
-    def test_worker_shutdown_skips_allgather_restore(self, patched_offload_runtime, mocker):
+    def test_worker_shutdown_skips_allgather_and_rank_local_restore(self, patched_offload_runtime, mocker):
         # Restoring AllGather blocks rebuilds the full DiT on every rank's host,
         # which outlived the executor's shutdown grace period (issue 8081).
         backend = DistributedLayerwiseOffloadBackend(
@@ -3626,7 +3869,7 @@ class TestDistributedComponentSelection:
         worker.shutdown()
 
         allgather_hook.restore_next_block_to_cpu.assert_not_called()
-        rank_local_hook.restore_next_block_to_cpu.assert_called_once_with()
+        rank_local_hook.restore_next_block_to_cpu.assert_not_called()
         assert not backend.enabled
         assert not backend._all_hook_groups
 
