@@ -135,7 +135,12 @@ class MultiviewVaeMixin:
         if lidar_request is not None:
             # The LiDAR encoder returns channels-last storage, which transport does
             # not keep; the transformer's projection GEMM rounds differently without it.
-            lidar_control = results["lidar/control"].contiguous(memory_format=torch.channels_last_3d)
+            # Ascend has no channels_last_3d contiguous op; NCDHW is the only layout.
+            lidar_control = results["lidar/control"]
+            if lidar_control.device.type == "npu":
+                lidar_control = lidar_control.contiguous()
+            else:
+                lidar_control = lidar_control.contiguous(memory_format=torch.channels_last_3d)
         return vision, control, lidar_control, results.get("lidar/condition")
 
     def _decode_outputs(
