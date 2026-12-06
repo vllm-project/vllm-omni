@@ -12,6 +12,7 @@ from tests.core.sched.test_generation_scheduler_atomic_chunk import FakeAdapter,
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
 from vllm_omni.core.sched.omni_generation_scheduler import OmniGenerationScheduler
 from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
+from vllm_omni.distributed.omni_connectors.utils.config import ConnectorSpec
 from vllm_omni.outputs import OmniConnectorOutput, SchedulingMetadataUpdate
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -54,6 +55,39 @@ def test_shared_config_resolution_preserves_connector_precedence(scheduler, conn
     }
     assert additional == {"generation_min_batch_size": 4, "generation_max_wait_ms": 12}
     assert extra == {"generation_min_batch_size": 8}
+
+
+@pytest.mark.parametrize("connector_form", ["flat", "nested", "object"])
+@pytest.mark.parametrize("role", ["sender", "SENDER", "receiver"])
+def test_connector_role_scopes_receiver_generation_knobs(scheduler, connector_form, role):
+    additional = {
+        "generation_min_batch_size": 4,
+        "generation_max_wait_ms": 12,
+        "generation_always_wait_target_batch": True,
+    }
+    shared = {"role": role, "codec_chunk_frames": 15, "ar_prefill_admission_min_batch": 6}
+    receiver_knobs = {
+        "generation_min_batch_size": 16,
+        "generation_max_wait_ms": 6,
+        "generation_always_wait_target_batch": False,
+        "generation_coalescing_policy": "idle_wait",
+        "generation_max_regular_batch": 16,
+        "generation_first_chunk_express": True,
+        "generation_first_chunk_express_min_slack_s": 0.3,
+    }
+    extra = {**shared, **receiver_knobs}
+    additional_snapshot, extra_snapshot = dict(additional), dict(extra)
+    scheduler.vllm_config.additional_config = additional
+    scheduler.vllm_config.model_config.stage_connector_config = {
+        "flat": extra,
+        "nested": {"extra": extra},
+        "object": ConnectorSpec(name="SharedMemoryConnector", extra=extra),
+    }[connector_form]
+
+    expected = {**additional, **shared} if role.lower() == "sender" else {**additional, **extra}
+    assert scheduler._get_scheduler_extra_config() == expected
+    assert additional == additional_snapshot
+    assert extra == extra_snapshot
 
 
 @pytest.mark.parametrize("source", ["none", "sender", "stage_zero", "full_payload"])

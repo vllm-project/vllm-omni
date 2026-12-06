@@ -12,7 +12,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
+from vllm.v1.core.sched.request_queue import RequestQueue, SchedulingPolicy, create_request_queue
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
@@ -38,6 +38,7 @@ class OmniCFGARScheduler(OmniARScheduler):
             raise ValueError("Atomic CFG requires max_num_batched_tokens >= 2 * max_model_len")
         self._pairs: dict[str, dict[str, str]] = {}
         self._request_pairs: dict[str, str] = {}
+        self._cfg_deferred_waiting: RequestQueue | None = None
         self._prefill_min_output_tokens = int(self.vllm_config.additional_config.get("cfg_prefill_delay_tokens", 0))
         if self._prefill_min_output_tokens < 0:
             raise ValueError("cfg_prefill_delay_tokens cannot be negative")
@@ -84,6 +85,37 @@ class OmniCFGARScheduler(OmniARScheduler):
             self._request_pairs[request.request_id] = pair_id
         super().add_request(request)
 
+    def _get_ar_coalescing_ready_request_ids(self) -> set[str]:
+        """Include runnable waiting work hidden by CFG atomic capacity gating."""
+        ready = super()._get_ar_coalescing_ready_request_ids()
+        deferred = getattr(self, "_cfg_deferred_waiting", None)
+        if not deferred:
+            return ready
+        input_ready = self._get_coalescing_ready_request_ids()
+        if input_ready is None:
+            return ready
+        adapter = getattr(self, "chunk_transfer_adapter", None)
+        coordinator = getattr(self, "input_coordinator", None)
+        receives_chunks = (adapter is not None and adapter.receives_chunks) or (
+            getattr(self, "_native_data_plane", False) and coordinator is not None and coordinator.receives_chunks
+        )
+        runnable_deferred = {
+            request.request_id
+            for request in deferred
+            if request.request_id in self.requests
+            and request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+            and (not receives_chunks or request.request_id in input_ready)
+        }
+        for req_id in runnable_deferred:
+            pair_id = self._request_pairs.get(req_id)
+            if pair_id is None:
+                ready.add(req_id)
+                continue
+            pair = self._pairs.get(pair_id)
+            if pair is not None and len(pair) == 2 and all(rid in runnable_deferred for rid in pair.values()):
+                ready.add(req_id)
+        return ready
+
     def _reserved_pages(self, request: Request) -> int:
         length = min(self.max_model_len, request.num_prompt_tokens + request.max_tokens)
         return -(-length // self.block_size)
@@ -128,9 +160,11 @@ class OmniCFGARScheduler(OmniARScheduler):
             slots -= len(group)
         original_waiting.remove_requests([pending[rid] for rid in chosen])
         self.waiting = admitted
+        self._cfg_deferred_waiting = original_waiting
         try:
             output = super().schedule(throttle_prefills)
         finally:
+            self._cfg_deferred_waiting = None
             original_waiting.prepend_requests(self.waiting)
             self.waiting = original_waiting
         for pair in self._pairs.values():
