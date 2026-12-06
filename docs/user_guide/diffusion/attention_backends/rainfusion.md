@@ -6,10 +6,10 @@ block, and attends to the highest-scoring blocks after arranging video tokens
 in `(t, h, w)` order.
 
 Only the video segment is sparse. Prefix rows such as text, visual conditions,
-and audio, plus first-frame blocks, remain dense. Unsupported calls—including
-warmup steps, skipped layers, missing video geometry, and video segments below
-32 blocks—delegate to `FLASH_ATTN`, so compatible models can select RainFusion
-globally.
+and audio, plus first-frame blocks, remain dense. RainFusion uses dense
+attention during warmup, on excluded layers, when video geometry is missing,
+and for video segments below 32 blocks. By default these calls use BF16
+`FLASH_ATTN`.
 
 ## Configuration
 
@@ -20,12 +20,30 @@ globally.
 | `end_step` | integer, `>= 0` | Number of final denoise steps kept dense (tail fallback) |
 | `precision` | `"bf16"`, `"fp8"`, `"mix"` | Kernel precision mode; default `"bf16"`. Requires MindIE-SD with `sparse_attention(precision=...)` |
 | `skip_layers` | selector such as `"0-3,38"` | DiT blocks kept dense |
+| `fallback_quant` | object | MindIE-SD quantization for dense fallback calls |
 
 ```bash
 vllm-omni serve MiniMaxAI/MiniMax-H3 \
-  --diffusion-attention-config '{"default":{"backend":"RAINFUSION_ATTN",\
-    "block_sparse":{"sparsity":0.8,"start_step":0}}}'
+  --diffusion-attention-config '{
+    "default": {"backend": "RAINFUSION_ATTN", "block_sparse": {
+      "sparsity": 0.8, "start_step": 10, "end_step": 5, "precision": "mix",
+      "fallback_quant": {"precision": "fp8", "fp8_fa_mode": "C8V16_TILING512"}
+    }}
+  }'
 ```
+
+Set `fallback_quant.precision` to `"fp8"`, `"mxfp8"`, or `"mxfp4"` to use
+MindIE-SD `quant_attention` for dense calls. Sparse calls use
+`block_sparse.precision`. FP8 accepts `fp8_fa_mode`. MXFP4 accepts
+`mxfp4_scale_alg` and `mxfp4_dst_type_max`. MindIE-SD validates these values.
+When a stage-level `diffusion_kv_cache_dtype` selects quantization, omit
+`fallback_quant.precision` and supply only the desired execution options.
+The stage's quantization skip steps and layers select floating-point execution.
+
+Quantized dense calls require noncausal, unmasked 4D Q/K/V with a
+power-of-two head dimension. Packed padding is supported for a single BSND row.
+Scheduler-managed paged KV layers reject a fallback precision. Step-dependent
+fallback quantization disables denoise graph replay.
 
 ```python
 from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec, BlockSparseSpec

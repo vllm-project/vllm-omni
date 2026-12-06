@@ -26,7 +26,6 @@ from vllm_omni.diffusion.attention.backends.abstract import (
     PackedPaddingMetadata,
     VideoTokenLayout,
 )
-from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
 from vllm_omni.diffusion.attention.layer import Attention, ScheduleCandidate
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
@@ -415,11 +414,6 @@ class MiniMaxH3Attention(nn.Module):
             mask_free_packed_padding = not use_ring and (
                 (reference_isolation is not None and reference_isolation.reference_rows > 0)
                 or backend.supports_packed_mask_free()
-                or (
-                    reference_kv_compact
-                    and backend.get_name() == "RAINFUSION_ATTN"
-                    and FlashAttentionBackend.supports_packed_mask_free()
-                )
             )
             no_mask = not use_ring and (backend.supports_prefix_kv_slicing or mask_free_packed_padding)
             # Hybrid Ulysses reshards Q to one ring partition before the ring
