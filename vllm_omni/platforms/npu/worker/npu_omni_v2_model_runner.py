@@ -39,6 +39,8 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 
+    from vllm_omni.core.prefix_cache.interface import PrefixCacheConfig
+    from vllm_omni.core.prefix_cache.manager import OmniPrefixCacheManager
     from vllm_omni.distributed.omni_connectors.utils.kv_utils import LayerKV
 
 logger = init_logger(__name__)
@@ -211,6 +213,11 @@ class NPUOmniV2RunnerMixin:
     input_buffers: AscendInputBuffers
     compilation_config: CompilationConfig
     kv_cache_config: KVCacheConfig
+
+    def _new_prefix_cache_manager(self, cfg: PrefixCacheConfig) -> OmniPrefixCacheManager:
+        from vllm_omni.core.prefix_cache.manager import OmniPrefixCacheManager
+
+        return OmniPrefixCacheManager(cfg, device_type="npu")
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         _default_ascend_decode_graph_flag()
