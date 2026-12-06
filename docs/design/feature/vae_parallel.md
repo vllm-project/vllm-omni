@@ -496,17 +496,18 @@ The tile-parallel executor above assigns independent spatial **tiles** to ranks.
 | -------- | -------------------------- | ----------------------------------------------- |
 | Unit of work | Independent overlapping tiles | A single global feature map sharded along H or W |
 | Cross-rank communication | Gather tiles to rank 0, stitch + blend | Per-conv **halo exchange** of boundary rows/cols (P2P) |
-| Output assembly | Blend overlapping tiles | All-gather shards on rank 0, trim padding (matches `broadcast_result=False`) |
+| Output assembly | Blend overlapping tiles | All-gather shards and trim padding (Wan keeps rank 0 only, matching `broadcast_result=False`; Qwen-Image keeps the full output on every rank via `dst=None`, matching `broadcast_result=True`) |
 | Scope | Decode + encode | Decode only |
 
 Spatial-shard decode swaps the decoder's spatial convolutions/padding for halo-exchanging variants (`WanDistConv2d`, `WanDistCausalConv3d`, `WanDistZeroPad2d`) so each rank only holds a shard of the activations but still sees the correct receptive field at shard boundaries. Implementation lives in `vllm_omni/diffusion/distributed/autoencoders/wan_spatial_shard.py`.
 
-With the fast path installed, eligible BF16 channels-last upsampling assembles
+On Wan, with the fast path installed, eligible BF16 channels-last upsampling assembles
 the padded convolution input directly, then uses the same halo exchange and
 output masking as ordinary spatial Conv2d. Eligible spatial 1x1 shortcuts defer
 bias to residual addition while preserving BF16 rounding and invalid-tail
 masking. These fusions need no additional flag; see the
-[Wan VAE fast-path guide](../../user_guide/diffusion/vae_fast_path.md).
+[Wan VAE fast-path guide](../../user_guide/diffusion/vae_fast_path.md). Qwen-Image
+spatial-shard decode does not currently bind the decoder fast path.
 
 ### Wiring
 
@@ -517,7 +518,7 @@ serve.py (--vae-parallel-mode) / OmniEngineArgs
   -> DiffusionParallelConfig.vae_parallel_mode
   -> registry.py: model.vae.set_parallel_size(vae_pp_size, mode=...)
   -> DistributedVaeExecutor.parallel_mode
-  -> DistributedAutoencoderKLWan.tiled_decode dispatch
+  -> DistributedAutoencoderKLWan / DistributedAutoencoderKLQwenImage decode dispatch
 ```
 
 `DistributedAutoencoderKLWan._spatial_shard_decode_enabled()` gates the path: it requires distributed decode to be enabled, a 5D latent, and `vae_patch_parallel_size == DiT group size`. Otherwise it logs a warning and falls back to tile-parallel decode.

@@ -21,6 +21,7 @@ from vllm_omni.diffusion.distributed.autoencoders.wan_spatial_shard import (
     gather_and_trim_extent,
     split_for_parallel_decode,
 )
+from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import is_installed as is_wan_vae_fastpath_installed
 
 
 def _patch_modules(module: nn.Module, group: dist.ProcessGroup, split_dim: str) -> None:
@@ -49,6 +50,11 @@ def install_qwen_spatial_shard_decode(vae: Any, group: dist.ProcessGroup, split_
         if installed != config:
             raise ValueError("Qwen spatial-shard configuration changed; create a fresh VAE instance.")
         return
+    if is_wan_vae_fastpath_installed(vae):
+        raise ValueError(
+            "Qwen spatial-shard decode cannot be installed after the Wan VAE decoder fast path; "
+            "create a fresh VAE instance."
+        )
     decoder = vae.decoder
     _patch_modules(decoder, group, split_dim)
     upsample_count = _decoder_upsample_count(decoder)
