@@ -143,6 +143,9 @@ def test_pdl_predictor_matches_cublas_path_and_replays_in_graphs(monkeypatch):
     pred = _predictor(dev)
     pdl = fcp.FusedCodePredictor(pred, 128)
     assert pdl._pdl_configs, "sm90+ must take the PDL chain"
+    if torch.cuda.get_device_capability()[0] == 9:
+        assert pdl._pdl_configs == fcp._PDL_CONFIGS, "the configs were tuned on sm90 and must all launch there"
+    pdl_limit = pdl._pdl_configs[-1][0]
     # Every config bucket at its limit and just above the previous one, read before the configs are cleared.
     limits = [limit for limit, _ in fcp._PDL_CONFIGS]
     batches = sorted({1, 2, 5, 65, 128, *limits, *(limit + 1 for limit in limits[:-1])})
@@ -151,7 +154,7 @@ def test_pdl_predictor_matches_cublas_path_and_replays_in_graphs(monkeypatch):
     assert ref._pdl_config(1) is None
 
     for B in batches:
-        assert (pdl._pdl_config(B) is not None) == (B <= 64)
+        assert (pdl._pdl_config(B) is not None) == (B <= pdl_limit)
         gen = torch.Generator(device=dev).manual_seed(B)
         code0 = torch.randint(0, VOCAB, (B, 1), device=dev, generator=gen)
         emb = torch.randn(B, 1, 2048, device=dev, generator=gen).to(torch.bfloat16)
@@ -173,3 +176,44 @@ def test_pdl_predictor_matches_cublas_path_and_replays_in_graphs(monkeypatch):
         graph.replay()
         torch.accelerator.synchronize()
         assert torch.equal(captured, eager)
+
+
+@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@torch.inference_mode()
+def test_pdl_buckets_that_do_not_fit_fall_back_to_cublas(monkeypatch):
+    from vllm.triton_utils import triton
+
+    from vllm_omni.model_executor.models.qwen3_tts import fused_code_predictor as fcp
+
+    # Stand in for a GPU with less shared memory per block than H200 (sm120: 101376 bytes), where
+    # the 128-wide register-panel tiles of the batch-16 and larger buckets cannot launch.
+    gemm = fcp.FusedCodePredictor._gemm
+
+    def small_smem_gemm(self, cfg, *args, **kwargs):
+        if cfg[0] == 128:
+            raise triton.runtime.errors.OutOfResources(139264, 101376, "shared memory")
+        return gemm(self, cfg, *args, **kwargs)
+
+    dev = "cuda"
+    pred = _predictor(dev)
+    with monkeypatch.context() as m:
+        m.setattr(fcp.FusedCodePredictor, "_gemm", small_smem_gemm)
+        fused = fcp.FusedCodePredictor(pred, 64)
+    assert fused._pdl_configs == fcp._PDL_CONFIGS[:1]
+    assert fused.warmup_batches() == [1, 2, 63, 64]
+    monkeypatch.setattr(fcp, "_PDL_CONFIGS", ())
+    ref = fcp.FusedCodePredictor(pred, 64)
+
+    for B in (1, 2, 16, 17, 64):
+        assert (fused._pdl_config(B) is not None) == (B == 1)
+        gen = torch.Generator(device=dev).manual_seed(B)
+        code0 = torch.randint(0, VOCAB, (B, 1), device=dev, generator=gen)
+        emb = torch.randn(B, 1, 2048, device=dev, generator=gen).to(torch.bfloat16)
+        hid = torch.randn(B, 1, 2048, device=dev, generator=gen).to(torch.bfloat16)
+        u = torch.rand(B, GROUPS - 1, VOCAB, device=dev, generator=gen).clamp_(1e-6, 1 - 1e-6)
+        got = fused(code0, emb, hid, 1 / 0.9, 50, u)
+        want = ref(code0, emb, hid, 1 / 0.9, 50, u)
+        if B > 1:
+            assert torch.equal(got, want), "batches without a launchable config must take the cuBLAS path"
+        else:
+            assert (got[:, 1] == want[:, 1]).all()
