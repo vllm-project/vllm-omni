@@ -582,6 +582,7 @@ def test_qwen3_record_only_accuracy_publication(tmp_path, monkeypatch, evaluate)
         "branch": "test-branch",
         "test_name": config["test_name"],
         "name": params["name"],
+        "gpu_telemetry": saved["gpu_telemetry"],
     }
     perf_paths = list(perf_dir.glob("result_*.json"))
     assert len(commands) == len(perf_paths) == 1
