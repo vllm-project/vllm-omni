@@ -25,7 +25,9 @@ import os
 import wave
 from typing import Any
 
+import numpy as np
 import pytest
+import torch
 import websockets
 from openai.types.realtime import (
     ConversationItemCreateEvent,
@@ -64,6 +66,7 @@ from tests.helpers.realtime import (
 )
 from tests.helpers.runtime import OmniServerParams
 from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
+from vllm_omni.watermarking import AudioSealWatermarker, AudioTensor
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
@@ -76,6 +79,8 @@ ISSUE_6474_SYNTH_PHRASE_TEXT = (
     "Can you tell me the current temperature and weather conditions in New York City? "
     "What about Los Angeles? Please compare them in detail using at least eight complete sentences."
 )
+# Ask for a response long enough that the AudioSeal detector sees several seconds.
+WATERMARKING_SYNTH_PHRASE_TEXT = "Please count slowly from one to twenty, pausing briefly after each number."
 # Simulate realtime upload pacing (``openai_realtime_client.py --send-delay-ms``).
 SEND_DELAY_MS = 200
 
@@ -98,6 +103,10 @@ realtime_sync_server_params = [
             model=MODEL,
             stage_config_path=default_stage_config,
             use_stage_cli=True,
+            server_args=[
+                "--watermark-config",
+                '{"modalities": {"audio": {"algorithm": "audioseal"}}}',
+            ],
         ),
         id="sync",
     ),
@@ -152,6 +161,7 @@ async def _run_realtime_audio_roundtrip(
     chunk_ms: int = 100,
     send_delay_ms: int = 0,
     completion_timeout_s: float = 600,
+    session_watermarking: bool | None = None,
 ) -> dict:
     uri = f"ws://{host}:{port}/v1/realtime"
     incremental: list[bytes] = []
@@ -165,7 +175,10 @@ async def _run_realtime_audio_roundtrip(
     chunk_bytes = max(bytes_per_ms * chunk_ms, 2)
 
     async with websockets.connect(uri, max_size=64 * 1024 * 1024) as ws:
-        await ws.send(json.dumps({"type": "session.update", "session": {"type": "realtime", "model": model}}))
+        session: dict[str, Any] = {"type": "realtime", "model": model}
+        if session_watermarking is not None:
+            session["watermarking"] = session_watermarking
+        await ws.send(json.dumps({"type": "session.update", "session": session}))
 
         for i in range(0, len(pcm16), chunk_bytes):
             chunk = pcm16[i : i + chunk_bytes]
@@ -445,6 +458,12 @@ async def _conformance_open_session(host, port, model):
     return ws, events
 
 
+def _pcm16_audio_tensor(pcm16: bytes, sample_rate: int) -> AudioTensor:
+    """Convert realtime PCM16 mono output to AudioSeal's float tensor layout."""
+    samples = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32) / 32768.0
+    return AudioTensor(torch.from_numpy(samples).reshape(1, 1, -1), sample_rate)
+
+
 class TestQwen3OmniRealtimeWebSocket:
     @pytest.fixture(scope="class")
     def omni_server(self, request, run_level):
@@ -456,6 +475,12 @@ class TestQwen3OmniRealtimeWebSocket:
         from tests.helpers.runtime import iter_omni_server
 
         yield from iter_omni_server(request, run_level, omni_fixture_lock)
+
+    @pytest.fixture(scope="class")
+    def audio_watermarker(self):
+        watermarker = AudioSealWatermarker()
+        yield watermarker
+        watermarker.close()
 
     @pytest.mark.advanced_model
     @pytest.mark.omni
@@ -706,3 +731,43 @@ class TestQwen3OmniRealtimeWebSocket:
 
         _assert_realtime_smoke(result)
         _assert_realtime_accuracy(result)
+
+    @pytest.mark.advanced_model
+    @pytest.mark.omni
+    @hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=2)
+    @pytest.mark.parametrize("omni_server", realtime_sync_server_params, indirect=True)
+    @pytest.mark.parametrize(
+        ("session_watermarking", "expected"),
+        [
+            pytest.param(None, True, id="default"),
+            pytest.param(True, True, id="enabled"),
+            pytest.param(False, False, id="opted-out"),
+        ],
+    )
+    def test_realtime_audio_watermarking(
+        self,
+        omni_server,
+        audio_watermarker: AudioSealWatermarker,
+        session_watermarking: bool | None,
+        expected: bool,
+    ) -> None:
+        """The shared sync realtime server watermarks audio unless the session opts out."""
+        pcm16 = _synthetic_pcm16_input(phrase_text=WATERMARKING_SYNTH_PHRASE_TEXT)
+        result = asyncio.run(
+            _run_realtime_audio_roundtrip(
+                omni_server.host,
+                omni_server.port,
+                omni_server.model,
+                pcm16,
+                send_delay_ms=0,
+                session_watermarking=session_watermarking,
+            )
+        )
+
+        _assert_realtime_smoke(result)
+        duration_s = len(result["output_pcm"]) / (2 * result["output_sample_rate"])
+        assert duration_s >= 2.0, f"Watermark detection needs enough audio, got {duration_s:.2f}s"
+        assert (
+            audio_watermarker.is_watermarked(_pcm16_audio_tensor(result["output_pcm"], result["output_sample_rate"]))
+            is expected
+        )
