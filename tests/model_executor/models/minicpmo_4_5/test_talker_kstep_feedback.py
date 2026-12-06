@@ -156,7 +156,14 @@ def test_native_duplex_frame_loop_starts_from_the_turn_window(turn_start):
     for _ in range(2):
         model.make_omni_output(
             hidden,
-            model_intermediate_buffer=[{"request_id": "r1", "native_duplex": True}],
+            model_intermediate_buffer=[
+                {
+                    "request_id": "r1",
+                    "native_duplex": True,
+                    "duplex": {"epoch": 0, "turn_id": 1},
+                    "meta": {"streaming_condition_seq": 4},
+                }
+            ],
             request_token_spans=[(0, 1)],
             request_sample_eligible=[True],
         )
