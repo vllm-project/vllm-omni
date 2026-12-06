@@ -1018,6 +1018,27 @@ for queue updates and the final validity check before delivery.
   resumable responses also defer video-only commits. If response creation is
   disabled on the commit, a later explicit `response.create` must drain the
   held prefixes before submitting the terminal payload.
+- **Input acceptance and consumption are distinct.** A native commit with
+  `processing_required: true` acknowledges queue acceptance. The model carries
+  the committed input item identity through Stage0; after that unit finishes,
+  the session publishes `input.processed` with the same item and epoch and its
+  listen decision. The Thinker-only pipeline classifies the acknowledgement
+  on the session mailbox using the text projector's current token position.
+  Multi-stage routing also bounds each decision to tokens produced since the
+  previous Stage0 segment ended, including length stops. An old queued unit's
+  listen cannot acknowledge the new input.
+  Batched output can carry an empty identity before a row finishes
+  prefill. The orchestrator retains the first nonempty identity through the
+  segment's terminal decode and clears it at the boundary. Intermediate
+  snapshots carry only the identity. For a speaking unit the benchmark waits
+  for the response belonging to its model turn to finish. A turn that ends
+  without output, including at the continuation limit, emits a terminal listen
+  with the same epoch and turn ID. A later padding
+  unit's listen can arrive while that response is still in the Talker.
+  Models opt in through `supports_input_processing_ack`; commits without a
+  distinct submitted item do not advertise the barrier. This includes deferred
+  commits that can still be coalesced behind an active response. Cancellation fences
+  consumption events by epoch like other session outputs.
 - **Coalesced camera commits.** Single-terminal models such as JoyAI combine
   frames from retained camera commits in capture order. The newest commit
   owns the response while earlier committed frames remain available to model

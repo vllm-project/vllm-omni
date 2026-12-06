@@ -73,24 +73,40 @@ def _session_stats_error_message(event: Mapping[str, object]) -> str:
 
 
 class RealtimeEventCollector(EventCollector):
-    """Probe event collector that remembers unavailable VAD backends."""
+    """Track backend availability and model errors received on the session socket."""
 
     def __init__(self) -> None:
         super().__init__()
         self._backend_error: dict[str, object] | None = None
+        self._response_count_at_model_failure: int | None = None
+
+    @property
+    def all_responses_done(self) -> bool:
+        return all(self.response_is_done(response_id) for response_id in self.response_ids)
+
+    @property
+    def model_failure_drained(self) -> bool:
+        """An unanswered model error can end the drain once all observed responses finish."""
+        return self._response_count_at_model_failure is not None and self.all_responses_done
+
+    @property
+    def model_failed_without_response(self) -> bool:
+        """Whether no response has opened since the last unanswered model error."""
+        return self._response_count_at_model_failure == len(self.response_ids)
 
     def add(self, event: dict[str, object] | DuplexEvent, *, received_at_s: float | None = None) -> None:
         super().add(event, received_at_s=received_at_s)
         event = self.events[-1]
         error = event.get("error")
-        if (
-            self._backend_error is None
-            and event.get("type") == "error"
-            and isinstance(error, dict)
-            and isinstance(error.get("code"), str)
-            and error.get("code") in _BACKEND_UNAVAILABLE_CODES
-        ):
-            self._backend_error = self.events[-1]
+        if event.get("type") != "error" or not isinstance(error, dict):
+            return
+        code = error.get("code")
+        if not isinstance(code, str):
+            return
+        if code.startswith("runtime_data_plane_") and self.all_responses_done:
+            self._response_count_at_model_failure = len(self.response_ids)
+        if self._backend_error is None and code in _BACKEND_UNAVAILABLE_CODES:
+            self._backend_error = event
 
 
 class RealtimeDuplexClient:

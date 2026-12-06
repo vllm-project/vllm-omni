@@ -92,6 +92,7 @@ _INPUT_SLACK_S = 120.0
 _COMPLETION_ACTIVITY = frozenset(
     {
         "input_audio_buffer.committed",
+        "duplex.input.processed",
         "response.created",
         "response.done",
         "response.listen",
@@ -101,12 +102,11 @@ _COMPLETION_ACTIVITY = frozenset(
         "response.text.delta",
     }
 )
-# After the commit the client sends nothing but silence padding (the padded
-# path is only taken when the server does not drive turns), so a
-# `response.listen` from then on is the server acknowledging that padding
-# rather than the reply moving forward. Counting it lets every padded step
-# reset the quiet window and leaves each drain to end at its timeout
-# (measured against the real MiniCPM-o server: one listen per padded unit).
+# Padding produces one listen per unit, so counting every listen would keep
+# resetting the quiet window. A delayed listen may also belong to pre-commit
+# input: it cannot identify consumption of the committed unit. Servers that
+# advertise processing_required provide an item-correlated input.processed
+# event instead; that event does reset the quiet window.
 # No runtime mode check is needed here: `responses_finished` is only reachable
 # through the padding path, which is selected when `server_turns` is false.
 _DRAIN_ACTIVITY = _COMPLETION_ACTIVITY - {"response.listen"}
@@ -369,10 +369,15 @@ def _session_capabilities(client: RealtimeDuplexClient) -> dict[str, object]:
     return {}
 
 
-def _is_model_listen_decision(event: dict[str, object]) -> bool:
+def _response_metadata(event: dict[str, object]) -> dict[str, object]:
     response = event.get("response")
     metadata = response.get("metadata") if isinstance(response, dict) else event.get("metadata")
-    return isinstance(metadata, dict) and metadata.get("buffering") is not True and metadata.get("model_listen") is True
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def _is_model_listen_decision(event: dict[str, object]) -> bool:
+    metadata = _response_metadata(event)
+    return metadata.get("buffering") is not True and metadata.get("model_listen") is True
 
 
 def _event_response_id(event: dict[str, object]) -> str | None:
@@ -444,21 +449,29 @@ def _completion_diagnostics(
             event_type_counts[event_type] = event_type_counts.get(event_type, 0) + 1
         if event_type not in {
             "input_audio_buffer.committed",
+            "duplex.input.processed",
             "response.created",
             "response.done",
             "response.listen",
         }:
             continue
         row: dict[str, object] = {"type": event_type}
+        if event_type in {"input_audio_buffer.committed", "duplex.input.processed"}:
+            details = event.get("event")
+            if isinstance(details, dict):
+                for key in ("epoch", "item_id", "processing_required", "model_listen", "model_turn_id"):
+                    if key in details:
+                        row[key] = details[key]
+            if "item_id" in event:
+                row["item_id"] = event["item_id"]
         if response_id is not None:
             row["response_id"] = response_id
         status = _response_status(event)
         if status is not None:
             row["response_status"] = status
         if event_type == "response.listen":
-            response = event.get("response")
-            metadata = response.get("metadata") if isinstance(response, dict) else event.get("metadata")
-            if isinstance(metadata, dict):
+            metadata = _response_metadata(event)
+            if metadata:
                 row["model_listen"] = metadata.get("model_listen")
                 row["buffering"] = metadata.get("buffering")
         state_events.append(row)
@@ -480,10 +493,71 @@ def _completion_diagnostics(
     }
 
 
+def _processed_commit_finished(
+    events: list[dict[str, object]], committed_at: int, item_id: object, epoch: object
+) -> bool:
+    """Wait for the committed unit and, if it spoke, its downstream response."""
+    if not isinstance(item_id, str) or not item_id:
+        raise ValueError("processing_required commit is missing its item_id")
+    created: dict[str, object] = {}
+    open_responses: set[str] = set()
+    created_after: set[str] = set()
+    processed = None
+    reply_finished = False
+    for index, event in enumerate(events):
+        kind = event.get("type")
+        if kind == "response.created":
+            response_id = _event_response_id(event)
+            if response_id is not None:
+                open_responses.add(response_id)
+                native = _response_metadata(event).get("duplex_event")
+                if isinstance(native, dict) and native.get("epoch") == epoch:
+                    created[response_id] = native.get("model_turn_id")
+                if index > committed_at:
+                    created_after.add(response_id)
+        elif kind == "duplex.input.processed" and index > committed_at and processed is None:
+            details = event.get("event")
+            if isinstance(details, dict) and details.get("item_id") == item_id and details.get("epoch") == epoch:
+                processed = details
+        elif kind == "response.listen" and processed is not None:
+            metadata = _response_metadata(event)
+            runtime = metadata.get("vllm_omni")
+            if (
+                metadata.get("reason") in ("model_turn_completed_without_output", "continuation_limit")
+                and _event_response_id(event) is None
+                and metadata.get("epoch") == epoch
+                and isinstance(runtime, dict)
+                and processed.get("model_turn_id") is not None
+                and runtime.get("model_turn_id") == processed["model_turn_id"]
+            ):
+                reply_finished = True
+        elif kind == "response.done":
+            response_id = _event_response_id(event)
+            status = _response_status(event)
+            if status == "failed" and index > committed_at:
+                return True  # The sample records the failure even if Stage0 could not acknowledge.
+            if response_id is None:
+                continue
+            open_responses.discard(response_id)
+            if processed is not None and status != "cancelled":
+                turn = processed.get("model_turn_id")
+                if turn is not None:
+                    reply_finished |= created.get(response_id) == turn
+                else:
+                    # Older processing acknowledgements do not identify a model turn.
+                    reply_finished |= response_id in created_after
+    return processed is not None and not open_responses and (processed.get("model_listen") is True or reply_finished)
+
+
 def _residual_unit_decided(
     events: list[dict[str, object]], start: int, *, settled_silence_is_terminal: bool = False
 ) -> bool:
     """Whether the unit flushed by the commit has decided.
+
+    A processing_required commit must receive an item- and epoch-matched
+    input.processed event. Earlier listens or replies can belong to queued
+    input, even when they reach the client after the commit acknowledgement.
+    Legacy servers retain the event-order fallback below.
 
     A response created before ``input_audio_buffer.committed`` is the in-flight
     reply. Ending it normally promotes the residual unit, so that ``response.done``
@@ -502,6 +576,10 @@ def _residual_unit_decided(
     )
     if committed_at is None:
         return False
+    committed = events[committed_at]
+    commit_details = committed.get("event")
+    if isinstance(commit_details, dict) and commit_details.get("processing_required") is True:
+        return _processed_commit_finished(events, committed_at, committed.get("item_id"), commit_details.get("epoch"))
     created: set[str] = set()
     finished: set[str] = set()
     for event in events[:committed_at]:
@@ -571,6 +649,8 @@ async def _wait_for_server_turns(client: RealtimeDuplexClient, *, timeout_s: flo
     activity = turn_activity_count(client.events.events)
     stable_since = time.monotonic()
     while time.monotonic() < deadline:
+        if client.events.model_failure_drained:
+            return
         client.raise_if_reader_stopped()
         current = turn_activity_count(client.events.events)
         if current != activity:
@@ -887,6 +967,8 @@ async def generate_sample(
                 # completes, and Stage1 can still open a response afterwards.
                 # Either ending waits until this activity has been quiet.
                 nonlocal seen_activity, stable_since
+                if client.events.model_failure_drained:
+                    return True
                 client.raise_if_reader_stopped()
                 events = client.events.events
                 # The drain wait runs after the commit, where 'none' mode only
@@ -895,7 +977,7 @@ async def generate_sample(
                 activity = _completion_activity(events, commit_from, activity_types=_DRAIN_ACTIVITY)
                 if activity != seen_activity:
                     seen_activity, stable_since = activity, time.monotonic()
-                if not all(client.events.response_is_done(response_id) for response_id in client.events.response_ids):
+                if not client.events.all_responses_done:
                     return False
                 if time.monotonic() - stable_since < _COMPLETION_SETTLE_S:
                     return False
@@ -927,7 +1009,9 @@ async def generate_sample(
                 # window has elapsed, accept settled terminal silence only when
                 # every created response is done and the usual quiet window
                 # still holds.
-                if not server_turns and responses_finished(settled_silence_is_terminal=True):
+                if client.events.model_failure_drained or (
+                    not server_turns and responses_finished(settled_silence_is_terminal=True)
+                ):
                     response_done = True
                 else:
                     drain_timeout = str(exc)
@@ -958,6 +1042,8 @@ async def generate_sample(
                         # padding path and must surface instead of silently
                         # looking like a drain timeout.
                         pass
+            if client.events.model_failed_without_response:
+                response_done = False
         finally:
             ack_task.cancel()
             await _bounded_ack_join(ack_task)
