@@ -413,6 +413,68 @@ def test_ltx25_native_diffusion_decoder_uses_diffusers_config_and_canonical_arti
     assert calls["init_distributed"] is True
 
 
+def _tiny_ltx25_diffusion_decoder():
+    from vllm_omni.diffusion.models.ltx2.vae.distributed import DistributedLTX2VideoDiffusionDecoderModel
+
+    return DistributedLTX2VideoDiffusionDecoderModel(
+        out_channels=1,
+        latent_channels=1,
+        patch_size=1,
+        decoder_head_dim=8,
+        decoder_stage_channels=(8, 8, 8, 8, 8),
+        decoder_stage_depths=(1, 1, 1, 1, 1),
+        decoder_stage_kernels=((1, 1, 1),) * 4,
+        decoder_upsample_strides=((1, 1, 1),) * 4,
+        decoder_upsample_channel_reductions=(1, 1, 1, 1),
+        decoder_stage5_kernel=(1, 1, 1),
+        spatial_compression_ratio=1,
+        temporal_compression_ratio=1,
+    )
+
+
+def test_ltx25_native_diffusion_decoder_falls_back_to_diffusers_weights(monkeypatch, tmp_path, caplog):
+    """Without the Native checkpoint, load the repo's diffusion_decoder/ weights."""
+    reference = _tiny_ltx25_diffusion_decoder()
+    reference.save_pretrained(tmp_path / "diffusion_decoder")
+
+    def unresolvable(model, repo_id, filename, **kwargs):
+        raise FileNotFoundError(f"Unable to resolve LTX artifact {filename!r}.")
+
+    def native_load_must_not_run(*_args, **_kwargs):
+        raise AssertionError("the Native checkpoint loader should not run")
+
+    monkeypatch.setattr(ltx2_components, "resolve_ltx_artifact", unresolvable)
+    monkeypatch.setattr(
+        ltx2_components.DistributedLTX2VideoDiffusionDecoderModel,
+        "from_ltx25_native_checkpoint",
+        classmethod(native_load_must_not_run),
+    )
+    monkeypatch.setattr(
+        ltx2_components.DistributedLTX2VideoDiffusionDecoderModel,
+        "init_distributed",
+        lambda self: setattr(self, "distributed_initialized", True),
+    )
+
+    with caplog.at_level("WARNING", logger=ltx2_components.logger.name):
+        decoder = ltx2_components._load_ltx25_native_diffusion_decoder(
+            str(tmp_path),
+            local_files_only=True,
+            dtype=torch.bfloat16,
+            revision=None,
+        )
+
+    assert type(decoder) is ltx2_components.DistributedLTX2VideoDiffusionDecoderModel
+    assert decoder.distributed_initialized is True
+    expected = reference.state_dict()
+    actual = decoder.state_dict()
+    assert actual.keys() == expected.keys()
+    for name, tensor in actual.items():
+        assert tensor.dtype == torch.bfloat16, name
+        assert tensor.device.type == "cpu", name
+        assert torch.equal(tensor, expected[name].to(torch.bfloat16)), name
+    assert "diffusion_decoder/" in caplog.text
+
+
 def test_ltx25_neighborhood_processor_uses_triton_on_rocm(monkeypatch):
     expected = object()
 

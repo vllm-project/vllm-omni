@@ -680,20 +680,40 @@ def _load_ltx25_native_diffusion_decoder(
     dtype: torch.dtype,
     revision: str | None,
 ) -> DistributedLTX2VideoDiffusionDecoderModel:
-    """Load canonical Native weights into the local Diffusers-compatible class."""
+    """Load canonical Native weights into the local Diffusers-compatible class.
+
+    If the Native checkpoint cannot be resolved (e.g. offline with only the
+    Diffusers repo), fall back to the ``diffusion_decoder/`` weights shipped in
+    the model repo. After the Native conversion they are bit-identical.
+    """
     config = DistributedLTX2VideoDiffusionDecoderModel.load_config(
         model,
         subfolder=_LTX2_DIFFUSION_DECODER_SUBFOLDER,
         local_files_only=local_files_only,
         revision=revision,
     )
-    checkpoint_path = resolve_ltx_artifact(
-        model,
-        LTX25_NATIVE_DIFFUSION_DECODER_REPO_ID,
-        LTX25_NATIVE_DIFFUSION_DECODER_FILENAME,
-        model_revision=revision,
-        artifact_revision=LTX25_NATIVE_ARTIFACT_REVISION,
-    )
+    try:
+        checkpoint_path = resolve_ltx_artifact(
+            model,
+            LTX25_NATIVE_DIFFUSION_DECODER_REPO_ID,
+            LTX25_NATIVE_DIFFUSION_DECODER_FILENAME,
+            model_revision=revision,
+            artifact_revision=LTX25_NATIVE_ARTIFACT_REVISION,
+        )
+    except FileNotFoundError as exc:
+        logger.warning(
+            "%s Loading the Diffusers-format weights from %s/ in %s instead.",
+            exc,
+            _LTX2_DIFFUSION_DECODER_SUBFOLDER,
+            model,
+        )
+        return DistributedLTX2VideoDiffusionDecoderModel.from_pretrained(
+            model,
+            subfolder=_LTX2_DIFFUSION_DECODER_SUBFOLDER,
+            local_files_only=local_files_only,
+            revision=revision,
+            torch_dtype=dtype,
+        )
     decoder = DistributedLTX2VideoDiffusionDecoderModel.from_ltx25_native_checkpoint(
         checkpoint_path,
         config,
