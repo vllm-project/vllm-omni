@@ -801,6 +801,21 @@ class IndexTTS2TalkerForConditionalGeneration(nn.Module):
             text_normalization=text_normalization,
             text_preprocessed=text_preprocessed,
         )
+        # Direct Omni callers bypass the serving adapter. Raising here would
+        # stop the stage, so fail only this request through the runner. Async
+        # scheduling can still run a decode step for the row before it is
+        # terminated, so leave the decode hook a valid mel offset.
+        text_token_count = int(text_tokens.shape[1]) - 2
+        if text_token_count > self.max_text_tokens:
+            return (
+                input_ids,
+                input_embeds,
+                {
+                    "request_error": f"IndexTTS input text is {text_token_count} tokens; "
+                    f"the model supports at most {self.max_text_tokens}",
+                    "meta": {"mel_start_offset": 0},
+                },
+            )
         text_emb = self.text_embedding(text_tokens) + self.text_pos_embedding(text_tokens)
         if lang_id is not None:
             text_emb = text_emb + self.lang_embedding(lang_id).unsqueeze(1)
