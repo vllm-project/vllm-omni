@@ -632,7 +632,8 @@ class StageDeployConfig:
     # Parallelism, scheduler, and memory-capacity controls.
     tensor_parallel_size: int | None = None
     enable_expert_parallel: bool | None = None
-    gpu_memory_utilization: float | None = None
+    # A deploy mapping selects a platform default before engine args are built.
+    gpu_memory_utilization: float | dict[str, float] | None = None
     max_num_seqs: int | None = None
     max_num_batched_tokens: int | None = None
     max_model_len: int | None = None
@@ -769,7 +770,24 @@ class StageDeployConfig:
     engine_extras: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        _validate_gpu_memory_utilization_mapping(self.gpu_memory_utilization, stage_id=self.stage_id)
         _normalize_stage_backend_fields(self)
+
+
+def _validate_gpu_memory_utilization_mapping(utilization: Any, *, stage_id: int) -> None:
+    """Validate all platform budgets before selecting one."""
+    if not isinstance(utilization, dict):
+        return
+    field_name = f"stage {stage_id}: gpu_memory_utilization"
+    if not utilization:
+        raise ValueError(f"{field_name} mapping must not be empty")
+    for platform, budget in utilization.items():
+        if not isinstance(platform, str) or not platform.strip() or platform != platform.strip():
+            raise ValueError(
+                f"{field_name} mapping keys must be non-empty strings without surrounding whitespace, got {platform!r}"
+            )
+        if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not 0 < budget <= 1:
+            raise ValueError(f"{field_name}[{platform!r}] must be a number in (0, 1], got {budget!r}")
 
 
 @dataclass(frozen=True)
@@ -1397,6 +1415,7 @@ def _apply_platform_overrides(
         if base is None:
             continue
         po = _extract_platform_overrides(ps)
+        _validate_gpu_memory_utilization_mapping(po.overrides.get("gpu_memory_utilization"), stage_id=base.stage_id)
         if po.devices is not None:
             base.devices = po.devices
         if po.env is not None:
@@ -1433,9 +1452,12 @@ def _apply_platform_overrides(
         # backend extras. Reapply normalization and first-class precedence.
         _normalize_stage_backend_fields(base)
 
-    # Validate the final values, including stage entries from the platform
-    # overlay. A global V2 default may still apply to omitted pipeline stages.
+    # Resolve per-platform memory defaults after explicit platform overrides.
+    # Validate runner values, including stage entries from the platform overlay.
     for stage in deploy.stages:
+        utilization = stage.gpu_memory_utilization
+        if isinstance(utilization, dict):
+            stage.gpu_memory_utilization = utilization.get(platform or "default", utilization.get("default"))
         if stage.model_runner is not None and stage.model_runner not in ("v1", "v2"):
             raise ValueError(f"stage {stage.stage_id}: model_runner must be 'v1' or 'v2', got {stage.model_runner!r}")
     uses_v2 = deploy.model_runner == "v2" or any(stage.model_runner == "v2" for stage in deploy.stages)

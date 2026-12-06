@@ -447,7 +447,7 @@ Each entry under `stages:` accepts any `StageDeployConfig` field directly (no ne
 | ------- | ------ | ---------- | --------- | ------------- |
 | `stage_id` | int | required | — | Stage identity; matched against `PipelineConfig.stages[*].stage_id`. |
 | `max_num_seqs` | int \| null | optional | `null` | Max concurrent sequences per stage. |
-| `gpu_memory_utilization` | float \| null | optional | `null` | Per-stage total memory target; used for automatic KV-cache sizing. |
+| `gpu_memory_utilization` | float \| mapping \| null | optional | `null` | Per-stage total memory target for automatic KV-cache sizing. A mapping selects a budget by platform, with a fallback under `default`. |
 | `kv_cache_memory_bytes` | int \| null | optional | `null` | Explicit per-rank KV-cache budget in bytes; overrides automatic sizing. |
 | `tensor_parallel_size` | int \| null | optional | `null` | TP degree for this stage. |
 | `enforce_eager` | bool \| null | optional | `null` | Disable CUDA graphs. |
@@ -628,7 +628,7 @@ Starting from the bundled `vllm_omni/deploy/qwen3_omni_moe.yaml`:
 async_chunk: true
 stages:
   - stage_id: 0
-    gpu_memory_utilization: 0.9
+    gpu_memory_utilization: {default: 0.9, cuda: 0.92}
     max_num_seqs: 32
   - stage_id: 1
     gpu_memory_utilization: 0.7
@@ -668,13 +668,23 @@ Effective config per stage after the merge:
 
 | Stage | Field | Final value | Source |
 | ------- | ------- | ------------- | -------- |
-| 0 | `gpu_memory_utilization` | `0.9` | base YAML (overlay didn't touch stage 0) |
+| 0 | `gpu_memory_utilization` | `0.92` | base YAML on CUDA (overlay didn't touch stage 0) |
 | 0 | `max_num_seqs` | `8` | per-stage CLI (`--stage-overrides`) — wins over base `32` |
 | 0 | `max_model_len` | `16384` | per-stage CLI |
 | 1 | `gpu_memory_utilization` | `0.5` | overlay YAML — wins over base `0.7` |
 | 1 | `max_num_seqs` | `16` | base YAML (overlay didn't touch this field) |
 | 1 | `max_model_len` | `16384` | per-stage CLI |
 | 2 | (all defaults) | — | base YAML (no overrides apply) |
+
+The CUDA Thinker default reserves room for the full 65,536-token KV cache
+after MoE warmup on a dedicated 80 GiB H100. A colocated deployment needs
+per-stage budgets for its shared device. The single-H200 profile explicitly
+sets its Thinker budget to `0.60`.
+
+A child stage can replace the inherited budget mapping with a scalar.
+An explicit `platforms.<platform>.stages` budget still takes precedence.
+If a mapping has neither a matching platform nor a `default` key, the engine
+chooses its normal default.
 
 Therefore, as a core part of vLLM-Omni, a model's pipeline and deployment configurations have several main functions:
 
