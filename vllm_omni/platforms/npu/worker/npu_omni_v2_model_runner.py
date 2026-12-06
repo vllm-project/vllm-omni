@@ -13,7 +13,7 @@ the same step.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -28,9 +28,35 @@ from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
 from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
 
 if TYPE_CHECKING:
+    from vllm.config import CompilationConfig
+    from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+    from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
 
+    from vllm_omni.distributed.omni_connectors.utils.kv_utils import LayerKV
+
 logger = init_logger(__name__)
+
+
+def _bound_kv_caches_for_transfer(
+    static_forward_context: Mapping[str, AttentionLayerBase],
+    kv_cache_config: KVCacheConfig,
+    shared_kv_cache_layers: Mapping[str, str],
+) -> list[LayerKV]:
+    """Export logical attention layers, preserving each bound Ascend K/V pair.
+
+    MRv2's flat ``kv_caches`` list is for page copying: Ascend contributes K
+    and V as separate entries. Attention bindings retain both the pairing and
+    the logical layer order, including layers that share another layer's KV.
+    """
+    names = {name for group in kv_cache_config.kv_cache_groups for name in group.layer_names}
+    names.update(shared_kv_cache_layers)
+    return [
+        tuple(layer.kv_cache) if isinstance(layer.kv_cache, list) else layer.kv_cache
+        for name, layer in static_forward_context.items()
+        if name in names
+    ]
+
 
 # GPUModelRunner initializes a speculator first. NPUModelRunner rebuilds
 # it with Ascend request state. Each constructor imports its own factory.
@@ -162,6 +188,8 @@ class NPUOmniV2RunnerMixin:
     """Ascend input buffers, batches and forward context for Omni V2 runners."""
 
     input_buffers: AscendInputBuffers
+    compilation_config: CompilationConfig
+    kv_cache_config: KVCacheConfig
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         _default_ascend_decode_graph_flag()
@@ -227,6 +255,11 @@ class NPUOmniV2RunnerMixin:
             NPUModelRunner.initialize_kv_cache(self, kv_cache_config, *args, **kwargs)
         finally:
             model_runner.maybe_create_adaptive_verification_manager = original
+        self._omni_kv_caches_for_transfer = _bound_kv_caches_for_transfer(
+            self.compilation_config.static_forward_context,
+            self.kv_cache_config,
+            getattr(self, "shared_kv_cache_layers", {}),
+        )
 
     def _close_omni_aux_output(self) -> None:
         """V1 aux-output streams are not used by this runner."""

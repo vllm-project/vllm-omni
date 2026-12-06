@@ -415,6 +415,19 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         """Release KV and notify the pipeline to drop model-owned state."""
         self._release_session(session_id, reset_model=False, reason="close")
 
+    def undo_last_segment(self, session_id: str, expected_chunk_index: int) -> int | None:
+        undo = getattr(self._ar_diffusion_capability, "undo_last_ar_diffusion_segment", None)
+        if not callable(undo):
+            return None
+        try:
+            result = undo(session_id, expected_chunk_index, self._sessions.get(session_id))
+            if result is not None:
+                current_omni_platform.synchronize()
+            return result
+        except Exception:
+            self._release_session(session_id, reset_model=False, reason="failed_undo", suppress_errors=True)
+            raise
+
     def _get_or_create_session(self, session_id: str) -> ARDiffusionKVState:
         state = self._sessions.get(session_id)
         if state is None:

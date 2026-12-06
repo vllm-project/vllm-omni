@@ -116,6 +116,28 @@ where those kernels exist, or choose a mask-capable backend.
 vllm-omni serve <model> --diffusion-attention-backend FLASHINFER_ATTN
 ```
 
+### FlashInfer selected-block attention
+
+FlashInfer can execute the [shared block selection](../../../design/feature/fa4_subblock_poc.md)
+for MHA with equal Q/K/V head dimensions. GQA and MQA are unsupported.
+The sparse adapter passes `implementation` to FlashInfer's
+`VariableBlockSparseAttentionWrapper` and allocates a 128 MiB workspace per call.
+
+For MiniMax H3, pass this JSON to `--diffusion-attention-config` to select
+FlashInfer for the DiT and keep token refinement dense:
+
+```json
+{
+  "default": {"backend": "FLASH_ATTN"},
+  "per_role": {
+    "minimax_h3.dit": {
+      "name": "block_sparse",
+      "config": {"backend": {"require": "FLASHINFER_ATTN", "implementation": "auto"}}
+    }
+  }
+}
+```
+
 ### FlashInfer quantized attention
 
 The backend accepts an `AttentionSpec.quant` block. For QK16/V8, keep Q and K
