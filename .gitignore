@@ -250,6 +250,7 @@ datasets/
 !benchmarks/duplex_mpe/seeds.json
 !benchmarks/duplex_mpe/configs/*.json
 !tests/dfx/perf/tests/*.json
+!tests/buildkite/fixtures/hunyuanvideo15_diffusers_audit.json
 !tests/e2e/accuracy/lingbot_world/*.lock.json
 !tests/e2e/accuracy/lingbot_world/configs/*.json
 !apps/ComfyUI-vLLM-Omni/example_workflows/*.json

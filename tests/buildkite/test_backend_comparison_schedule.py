@@ -511,6 +511,8 @@ def test_removed_workloads_are_not_uploaded(comparison_runner, cases):
     for leftover in (
         "test_qwen3_omni_sglang.json",
         "test_qwen3_tts_sglang.json",
+        "test_cosmos3_t2i_sglang.json",
+        "test_hunyuanvideo15_sglang.json",
         "test_qwen_image_21_sglang.json",
         "test_wan22_i2v_sglang.json",
         "test_minimax_h3_sglang.json",

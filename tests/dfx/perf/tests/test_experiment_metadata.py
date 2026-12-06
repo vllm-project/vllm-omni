@@ -57,7 +57,7 @@ def test_diffusers_provenance_records_applied_patches_and_audit(monkeypatch):
     monkeypatch.setenv("COMPARISON_DIFFUSERS_PATCHES", "1")
     monkeypatch.setattr(experiment_metadata.subprocess, "check_output", lambda *args, **kwargs: "a" * 40 + "\n")
     metadata = experiment_metadata.comparison_provenance(
-        test_config="tests/dfx/perf/tests/test_hunyuanvideo15_sglang.json",
+        test_config="tests/buildkite/fixtures/hunyuanvideo15_diffusers_audit.json",
         server_config=None,
         server_revision="0.5.22",
         server_type="sglang-diffusion",

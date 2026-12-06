@@ -189,6 +189,8 @@ def test_backend_comparison_pipeline_has_only_required_jobs() -> None:
         assert "resolved.json" in rendered
         assert "test_qwen3_omni_sglang.json" not in rendered
         assert "test_qwen3_tts_sglang.json" not in rendered
+        assert "test_cosmos3_t2i_sglang.json" not in rendered
+        assert "test_hunyuanvideo15_sglang.json" not in rendered
 
 
 def test_npu_comparison_cases_ride_sglang_omni_yaml() -> None:

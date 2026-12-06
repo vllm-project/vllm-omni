@@ -11,7 +11,7 @@ import pytest
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 ROOT = Path(__file__).resolve().parents[2]
-CONFIG = ROOT / "tests/dfx/perf/tests/test_hunyuanvideo15_sglang.json"
+CONFIG = ROOT / "tests/buildkite/fixtures/hunyuanvideo15_diffusers_audit.json"
 spec = importlib.util.spec_from_file_location(
     "snapshot_audit", ROOT / "tests/dfx/perf/scripts/audit_diffusers_snapshot.py"
 )
