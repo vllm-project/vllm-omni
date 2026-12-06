@@ -53,7 +53,7 @@ def test_explicit_exchange_setting_is_forwarded(monkeypatch, parallel_context, e
     assert strategy.call_args.kwargs["ulysses_a2a_permute"] is enabled
 
 
-@pytest.mark.parametrize("chunks", [0, 4])
+@pytest.mark.parametrize("chunks", [0, 4, "auto"])
 def test_ce_overlap_chunks_are_forwarded_to_pure_ulysses(monkeypatch, parallel_context, chunks):
     from vllm_omni.platforms import current_omni_platform
 
@@ -68,13 +68,30 @@ def test_ce_overlap_chunks_are_forwarded_to_pure_ulysses(monkeypatch, parallel_c
     assert strategy.call_args.kwargs["ce_overlap_chunks"] == chunks
 
 
-def test_ce_overlap_chunks_are_forwarded_on_npu_over_the_default_transport(monkeypatch, parallel_context):
-    """The NPU chunked HCCL overlap does not need the copy-engine transport to be selected."""
+def test_auto_head_overlap_follows_resolved_transport(monkeypatch, parallel_context):
+    from vllm_omni.platforms import current_omni_platform
+
+    # CUDA semantics: auto only rides the copy-engine transport.
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
+    parallel_context.ulysses_overlap_chunks = "auto"
+    strategy = factory.build_parallel_attention_strategy(scatter_idx=2, gather_idx=1, use_sync=False)
+    assert not strategy.auto_head_overlap
+    assert strategy.ce_overlap_chunks == 0
+
+
+@pytest.mark.parametrize(("backend", "chunks", "expected"), [("nccl", 4, 4), ("auto", 4, 4), ("auto", "auto", "auto")])
+def test_ce_overlap_chunks_are_forwarded_on_npu_over_the_default_transport(
+    monkeypatch, parallel_context, backend, chunks, expected
+):
+    """The NPU chunked HCCL overlap does not need the copy-engine transport to be selected.
+
+    ``auto`` is forwarded unchanged; the NPU runner resolves it to width/tail candidates.
+    """
     from vllm_omni.platforms import current_omni_platform
 
     monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
-    parallel_context.ulysses_overlap_chunks = 4
-    parallel_context.ulysses_a2a_backend = "nccl"
+    parallel_context.ulysses_overlap_chunks = chunks
+    parallel_context.ulysses_a2a_backend = backend
     strategy = Mock()
     monkeypatch.setattr(factory, "UlyssesParallelAttention", strategy)
 
@@ -82,4 +99,4 @@ def test_ce_overlap_chunks_are_forwarded_on_npu_over_the_default_transport(monke
 
     kwargs = strategy.call_args.kwargs
     assert kwargs["ulysses_a2a_permute"] is False
-    assert kwargs["ce_overlap_chunks"] == 4
+    assert kwargs["ce_overlap_chunks"] == expected

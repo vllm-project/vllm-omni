@@ -57,7 +57,7 @@ def build_parallel_attention_strategy(
     ulysses_degree = getattr(p, "ulysses_degree", 1)
     ring_degree = getattr(p, "ring_degree", 1)
     allgather_degree = getattr(p, "allgather_degree", 1)
-    ulysses_overlap_chunks = int(getattr(p, "ulysses_overlap_chunks", 0) or 0)
+    ulysses_overlap_chunks = getattr(p, "ulysses_overlap_chunks", 0) or 0
     ulysses_a2a_backend = getattr(p, "ulysses_a2a_backend", AUTO)
     ulysses_a2a_permute = ulysses_a2a_backend == COPY_ENGINE
     if ulysses_a2a_permute:
@@ -141,15 +141,18 @@ def build_parallel_attention_strategy(
         ulysses_a2a_permute = transport == COPY_ENGINE
         # On NPU the overlap is a chunked HCCL pipeline that does its own permute, so it does not
         # depend on the copy-engine (symmetric-memory) transport being selected.
-        npu_overlap = ulysses_overlap_chunks > 0 and current_omni_platform.is_npu()
+        if current_omni_platform.is_npu():
+            # The NPU runner resolves ``auto`` to width/tail candidates on its first call.
+            overlap_chunks = ulysses_overlap_chunks
+        else:
+            overlap_chunks = ulysses_overlap_chunks if ulysses_a2a_permute else 0
         return UlyssesParallelAttention(
             sp_group=sp_group,
             scatter_idx=scatter_idx,
             gather_idx=gather_idx,
             use_sync=use_sync,
             ulysses_a2a_permute=ulysses_a2a_permute,
-            # On CUDA the overlap runs on the copy-engine exchange only.
-            ce_overlap_chunks=ulysses_overlap_chunks if (ulysses_a2a_permute or npu_overlap) else 0,
+            ce_overlap_chunks=overlap_chunks,
         )
 
     # Pure Ring Attention

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -110,7 +111,7 @@ def test_eligible_layer_runs_local_attention_per_chunk(monkeypatch):
     attention._with_kv_cache_dtype = lambda m: m
     attention._run_local_attention = lambda q, k, v, m: calls.append(m) or q
 
-    def runner(pg, query, key, value, attn_fn, *, chunks):
+    def runner(pg, query, key, value, attn_fn, *, chunks, auto=False, joint_kv=None):
         assert pg == "pg" and chunks == 2
         return attn_fn(query, key, value)
 
@@ -120,6 +121,97 @@ def test_eligible_layer_runs_local_attention_per_chunk(monkeypatch):
     output = layer.Attention._forward_ulysses_ce_overlap(attention, strategy, query, query, query, metadata, 2)
     # The runner's output buffer is reused by the next call, so model code gets a copy.
     assert torch.equal(output, query) and output is not query and calls == [metadata]
+
+
+def _joint_metadata(prefix, spans, *, heads=8, strategy="front"):
+    return AttentionMetadata(
+        joint_query=torch.empty(1, prefix, heads, 16),
+        joint_key=torch.empty(1, prefix, heads, 16),
+        joint_value=torch.empty(1, prefix, heads, 16),
+        joint_strategy=strategy,
+        full_attn_spans=spans,
+    )
+
+
+def test_cuda_joint_single_image_span_keeps_the_standard_path(monkeypatch):
+    monkeypatch.setattr(layer, "get_ulysses_mode", lambda default: "strict")
+    attention, strategy, args = _case()
+    prefix = 2
+    image_local = int(args["query"].shape[1])
+    world = int(strategy._sp_group.ulysses_world_size)
+    args["attn_metadata"] = _joint_metadata(prefix, [[(prefix, prefix + image_local * world)]])
+    assert layer.Attention._ulysses_ce_overlap_chunks(attention, strategy, **args) == 0
+
+
+@pytest.mark.parametrize(
+    "spans",
+    [
+        [[(0, 18)]],
+        [[(2, 10)]],
+        [[(2, 18), (18, 20)]],
+        [[(2, 18)], [(2, 18)]],
+        None,
+    ],
+)
+def test_joint_prefix_needs_one_exact_image_span(monkeypatch, spans):
+    monkeypatch.setattr(layer, "get_ulysses_mode", lambda default: "strict")
+    attention, strategy, args = _case()
+    args["attn_metadata"] = _joint_metadata(2, spans)
+    assert layer.Attention._ulysses_ce_overlap_chunks(attention, strategy, **args) == 0
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        _joint_metadata(2, [[(2, 18)]], strategy="rear"),
+        _joint_metadata(2, [[(2, 18)]], heads=4),
+    ],
+)
+def test_joint_prefix_rear_or_head_mismatch_is_ineligible(monkeypatch, metadata):
+    monkeypatch.setattr(layer, "get_ulysses_mode", lambda default: "strict")
+    attention, strategy, args = _case()
+    args["attn_metadata"] = metadata
+    assert layer.Attention._ulysses_ce_overlap_chunks(attention, strategy, **args) == 0
+
+
+def test_forward_joint_prefix_concatenates_prefix_and_image(monkeypatch):
+    prefix, seq, heads, dim = 2, 8, 8, 16
+    joint_q = torch.randn(1, prefix, heads, dim)
+    joint_k = torch.randn(1, prefix, heads, dim)
+    joint_v = torch.randn(1, prefix, heads, dim)
+    image = torch.randn(1, seq, heads, dim)
+    metadata = AttentionMetadata(
+        joint_query=joint_q,
+        joint_key=joint_k,
+        joint_value=joint_v,
+        joint_strategy="front",
+    )
+    attention = SimpleNamespace()
+    strategy = SimpleNamespace(_ulysses_pg="pg")
+    seen = {}
+
+    attention._with_kv_cache_dtype = lambda m: m
+
+    def local_attention(q, k, v, m):
+        seen["prefix"] = (q, k, v, m)
+        return torch.ones_like(q)
+
+    attention._run_local_attention = local_attention
+
+    def runner(pg, query, key, value, attn_fn, *, chunks, auto=False, joint_kv=None, joint_front=True):
+        seen["runner"] = (pg, chunks, joint_kv, joint_front)
+        return image
+
+    from vllm_omni.diffusion.attention.parallel import ulysses_ce_overlap
+
+    monkeypatch.setattr(ulysses_ce_overlap, "run_ulysses_ce_overlap", runner)
+    output = layer.Attention._forward_ulysses_ce_overlap(attention, strategy, image, image, image, metadata, 2)
+
+    assert seen["runner"] == ("pg", 2, (joint_k, joint_v), True)
+    assert torch.equal(output, torch.cat([torch.ones_like(joint_q), image], dim=1))
+    mask = seen["prefix"][3].attn_mask
+    assert mask.dtype == torch.bool and mask.shape == (1, 1, prefix, prefix)
+    assert torch.equal(mask[0, 0], torch.ones(prefix, prefix, dtype=torch.bool).tril())
 
 
 def test_no_overlap_while_capturing_a_cuda_graph(monkeypatch):
@@ -199,3 +291,72 @@ def test_failed_verification_leaves_no_verdict(monkeypatch, fail):
     with pytest.raises(RuntimeError):
         call()
     assert verdicts == {}
+
+
+def test_auto_capture_uses_current_component_layout(monkeypatch):
+    from contextlib import nullcontext
+
+    from vllm_omni.diffusion.attention.parallel.head_overlap.head_policy import HeadPolicy, Trial, frozen_graph_policy
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    policy = HeadPolicy(None, 120)
+    policy.begin_request()
+    for length, split in ((512, False), (4096, True)):
+        policy.begin_component(None, (), {"length": length})
+        policy.component_layouts[policy.component_key] = (length,)
+        policy.layouts[length] = Trial((1, 7), selected=split)
+    with frozen_graph_policy(nullcontext):
+        for length, expected in ((4096, True), (512, False), (1024, False), (4096, True)):
+            policy.begin_component(None, (), {"length": length})
+            assert policy.enabled_for_call is expected
+            assert policy.discovery is None
+
+
+def test_auto_graph_resolves_real_samples_once_before_capture(monkeypatch):
+    from vllm_omni.diffusion.attention.parallel.head_overlap.graph import AdaptiveDenoiseGraph
+    from vllm_omni.diffusion.cuda_graph import GraphedForward
+
+    policy = SimpleNamespace(component_key="layout", generation=0)
+    policy.resolve_pending = Mock(side_effect=lambda key: setattr(policy, "generation", 1))
+
+    class Pipeline:
+        transformer = SimpleNamespace(_ulysses_head_policy=policy)
+
+        def step(self, x):
+            return x + 1
+
+    pipeline = Pipeline()
+    module = Mock(side_effect=pipeline.step)
+    module._fn = pipeline.step
+    runner = AdaptiveDenoiseGraph(module, device="cuda")
+    replay = Mock(return_value=3)
+    monkeypatch.setattr(layer.current_omni_platform, "is_graph_capturing", lambda: False)
+    monkeypatch.setattr(GraphedForward, "__call__", replay)
+    assert [runner(x=2) for _ in range(2)] == [3, 3]
+    policy.resolve_pending.assert_not_called()
+    assert [runner(x=2) for _ in range(3)] == [3, 3, 3]
+    assert module.call_count == runner.eager_calls == 2
+    policy.resolve_pending.assert_called_once_with("layout")
+    assert all(call.kwargs["variant"] == (None, 1) for call in replay.call_args_list)
+
+
+def test_request_scoped_trials_do_not_replay_an_old_decision(monkeypatch):
+    from vllm_omni.diffusion.attention.parallel.head_overlap.graph import AdaptiveDenoiseGraph
+    from vllm_omni.diffusion.cuda_graph import GraphedForward
+
+    class Pipeline:
+        transformer = SimpleNamespace(_ulysses_head_policy=SimpleNamespace(request_scoped=True))
+
+        def step(self, x):
+            return x + 1
+
+    pipeline = Pipeline()
+    module = Mock(side_effect=pipeline.step)
+    module._fn = pipeline.step
+    runner = AdaptiveDenoiseGraph(module, device="cuda")
+    replay = Mock(side_effect=AssertionError("Request-local trials must not replay an old choice"))
+    monkeypatch.setattr(layer.current_omni_platform, "is_graph_capturing", lambda: False)
+    monkeypatch.setattr(GraphedForward, "__call__", replay)
+    assert [runner(x=2) for _ in range(5)] == [3] * 5
+    assert module.call_count == runner.eager_calls == 5
+    replay.assert_not_called()
