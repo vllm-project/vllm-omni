@@ -9,6 +9,7 @@ MixFusion logic of their own.
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from operator import attrgetter
 from typing import TYPE_CHECKING, Any
 
@@ -16,9 +17,9 @@ from torch import nn
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.hooks.mixfusion import apply_mixfusion, plan_foreign_hooks
-from vllm_omni.diffusion.mixfusion.chunked import resolve_mixfusion_adapter
+from vllm_omni.diffusion.mixfusion.adapter import resolve_mixfusion_adapter
 from vllm_omni.diffusion.mixfusion.driver import MixFusionDriver
-from vllm_omni.diffusion.mixfusion.plan import MixFusionRoot
+from vllm_omni.diffusion.mixfusion.plan import MixFusionRoot, MixFusionSequenceRequest
 from vllm_omni.diffusion.mixfusion.request import prepare_image_request, resolve_image_request_config
 from vllm_omni.diffusion.mixfusion.scheduling import MixFusionCapability
 from vllm_omni.diffusion.utils.tf_utils import find_module_with_attr
@@ -141,8 +142,9 @@ def inspect_mixfusion_capability(pipeline: nn.Module) -> MixFusionCapability:
     root = transformer._mixfusion_plan.get("")
     if not isinstance(root, MixFusionRoot) or root.request is None:
         return MixFusionCapability(reason="MixFusion root declares no request layout")
-    config = resolve_image_request_config(root.request, pipeline)
-    return MixFusionCapability(request_config=config, reason="")
+    if isinstance(root.request, MixFusionSequenceRequest):
+        return MixFusionCapability(request_config=root.request, reason="")
+    return MixFusionCapability(request_config=resolve_image_request_config(root.request, pipeline), reason="")
 
 
 def initialize_mixfusion_admission(engine: DiffusionEngine) -> None:
@@ -170,7 +172,7 @@ def prepare_mixfusion_admission(engine: DiffusionEngine, request: OmniDiffusionR
         DEFAULT_MIN_CHUNK_TOKENS,
         mixfusion_requested,
     )
-    from vllm_omni.diffusion.mixfusion.scheduling import fits_chunk_budget
+    from vllm_omni.diffusion.mixfusion.scheduling import MixFusionSequenceInfo, fits_chunk_budget
 
     request.mixfusion_info = None
     capability = getattr(engine, "mixfusion_capability", None)
@@ -179,16 +181,35 @@ def prepare_mixfusion_admission(engine: DiffusionEngine, request: OmniDiffusionR
     if not mixfusion_requested(request.sampling_params, engine.od_config, supported=True):
         return
     extras = request.sampling_params.extra_args or {}
-    info = prepare_image_request(
-        request,
-        capability.request_config,
-        int(
-            extras.get(
-                "mixfusion_min_chunk_tokens",
-                getattr(engine.od_config, "mixfusion_min_chunk_tokens", DEFAULT_MIN_CHUNK_TOKENS),
-            )
-        ),
-        int(extras.get("mixfusion_max_chunks", getattr(engine.od_config, "mixfusion_max_chunks", DEFAULT_MAX_CHUNKS))),
+    min_chunk_tokens = int(
+        extras.get(
+            "mixfusion_min_chunk_tokens",
+            getattr(engine.od_config, "mixfusion_min_chunk_tokens", DEFAULT_MIN_CHUNK_TOKENS),
+        )
     )
+    max_chunks = int(
+        extras.get("mixfusion_max_chunks", getattr(engine.od_config, "mixfusion_max_chunks", DEFAULT_MAX_CHUNKS))
+    )
+    if isinstance(capability.request_config, MixFusionSequenceRequest):
+        from vllm_omni.diffusion.attention.schedule import (
+            resolve_request_attention_schedule,
+            resolve_request_attention_sigma_schedule,
+        )
+
+        schedule = getattr(engine.od_config, "diffusion_attention_schedule", None)
+        if resolve_request_attention_schedule(
+            request.sampling_params, schedule
+        ) or resolve_request_attention_sigma_schedule(request.sampling_params, schedule):
+            return
+        try:
+            info = attrgetter(capability.request_config.metadata_attr)(request)
+        except AttributeError:
+            return
+        if isinstance(info, MixFusionSequenceInfo) and info.has_valid_geometry():
+            info = replace(info, min_chunk_tokens=min_chunk_tokens, max_chunks=max_chunks)
+            if fits_chunk_budget([info]):
+                request.mixfusion_info = info
+        return
+    info = prepare_image_request(request, capability.request_config, min_chunk_tokens, max_chunks)
     if info is not None and fits_chunk_budget([info]):
         request.mixfusion_info = info

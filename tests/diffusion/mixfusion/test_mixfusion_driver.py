@@ -10,8 +10,7 @@ import torch
 from torch import nn
 
 from vllm_omni.diffusion.forward_context import ForwardContext, get_forward_context, override_forward_context
-from vllm_omni.diffusion.mixfusion.adapter import PackedInputs
-from vllm_omni.diffusion.mixfusion.chunked import ChunkedJointAdapter
+from vllm_omni.diffusion.mixfusion.adapter import ChunkedJointAdapter, PackedInputs
 from vllm_omni.diffusion.mixfusion.driver import MixFusionDriver
 from vllm_omni.diffusion.mixfusion.plan import MixFusionRoot
 from vllm_omni.diffusion.mixfusion.scheduling import MixFusionRequestInfo
@@ -57,6 +56,17 @@ def test_dense_execution_never_arms_packing():
         result = _driver().run(batch, states, lambda b, **kw: (b.latents, get_forward_context().mixfusion_step))
     assert result[0].shape == (2, 8, 4)
     assert result[1] is None
+
+
+def test_packed_pipeline_need_not_define_optional_interrupt():
+    driver = _driver()
+    pipeline = nn.Module()
+    pipeline.mixfusion_driver = driver
+    driver.pipeline = pipeline
+    states = _states()
+    batch = InputBatch.make_batch(states, use_mixfusion=True)
+    with override_forward_context(ForwardContext()):
+        assert driver.run(batch, states, lambda *a, **kw: 7) == 7
 
 
 def test_approved_batch_arms_empty_context_and_restores_it_on_error():
