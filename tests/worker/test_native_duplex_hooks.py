@@ -777,7 +777,7 @@ def test_minicpmo_stage0_data_plane_prefill_matches_official_unit_format():
     assert result["prompt_suffix_len"] == 0
 
 
-@pytest.mark.parametrize("mode", [None, "off", "basic", "context"])
+@pytest.mark.parametrize("mode", [None, "off", "basic", "context", "uniform"])
 def test_minicpmo_stage0_history_collection_starts_with_session_config(mode):
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
 
@@ -787,7 +787,7 @@ def test_minicpmo_stage0_history_collection_starts_with_session_config(mode):
     runtime._prepare_session_context(state, {}, runtime_config=config)
     for seq in range(1, 101):
         runtime._stage_prefill_embeddings_only(state, np.zeros(4, dtype=np.float32), seq=seq)
-    enabled = mode in {"basic", "context"}
+    enabled = mode in {"basic", "context", "uniform"}
     assert state.window_enabled is enabled
     assert len(state.window_units) == (99 if enabled else 0)
     assert (state.pending_window_unit is not None) is enabled

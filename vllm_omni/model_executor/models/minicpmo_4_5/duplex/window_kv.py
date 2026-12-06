@@ -988,16 +988,90 @@ class MiniCPMO45SchedulerWindowPolicy:
                 cap = min(cap, int(config.get("basic_window_low_tokens", high)))
         max_units = int(config.get("context_max_units", len(units))) if mode == "context" else len(units)
         skipped = 0
-        while mode != "off" and units and (length > cap or len(units) > max_units):
-            unit = units.pop(0)
-            skipped += 1
-            carried -= unit["length"]
-            if mode == "context":
-                limit = max(0, int(config.get("context_previous_max_tokens", 500)))
-                previous = (previous + unit["generated_token_ids"])[-limit:] if limit else []
-                previous_len = len(marker) + len(previous) if previous else 0
-            close_before_text = close_before_text and bool(units)
-            length = request.num_prompt_tokens + carried + previous_len + int(close_before_text or close_on_next_input)
+        dropped_positions: list[int] = []
+        if mode == "uniform":
+            # A barge-in / response.cancel successor is a fresh seq==1 request,
+            # so this admission trim is the only one that runs before its first
+            # prefill. Run the uniform retention plan over the carried units
+            # instead of prefix-dropping them: every stride-th eviction keeps
+            # its chronological slot within the retained budget, and the
+            # worker deletes exactly the named positions after prepending the
+            # full carried list. The cap stays max_prompt_len - the successor
+            # must fit; the basic low-watermark cap would still prefix-drop.
+            try:
+                stride = max(1, int(config.get("uniform_retain_stride", 4) or 4))
+                retain_max = int(config.get("uniform_retain_max_tokens", 1000) or 0)
+            except (TypeError, ValueError):
+                stride, retain_max = 4, 1000
+            retained_total = 0
+            evicted = 0
+            for index, unit in enumerate(units):
+                if length <= cap:
+                    break
+                if unit.get("retained") is True:
+                    # Already part of the retained set; it keeps its slot
+                    # and its budget, so it never re-competes here.
+                    retained_total += int(unit["length"])
+                    continue
+                evicted += 1
+                unit_len = int(unit["length"])
+                if evicted % stride == 0 and retain_max > 0 and unit_len <= retain_max:
+                    if retained_total + unit_len > retain_max:
+                        # Same displacement contract as the append-side plan:
+                        # only unmark older retained units when the admission
+                        # of this one is guaranteed after every planned
+                        # eviction, so the retained set is never dismantled
+                        # for a unit that is then dropped anyway.
+                        to_evict: list[int] = []
+                        freed = 0
+                        for older_idx, older in enumerate(units[:index]):
+                            if retained_total - freed + unit_len <= retain_max:
+                                break
+                            if older.get("retained") is True:
+                                to_evict.append(older_idx)
+                                freed += int(older["length"])
+                        if retained_total - freed + unit_len <= retain_max:
+                            for older_idx in to_evict:
+                                older = units[older_idx]
+                                older.pop("retained", None)
+                                retained_total -= int(older["length"])
+                                carried -= int(older["length"])
+                                length -= int(older["length"])
+                                dropped_positions.append(older_idx)
+                    if retained_total + unit_len <= retain_max:
+                        unit["retained"] = True
+                        retained_total += unit_len
+                        continue
+                carried -= unit_len
+                length -= unit_len
+                dropped_positions.append(index)
+            # Budget backstop: the retained slots occupy the landing budget,
+            # so the loop can finish still above the cap. Unmark retained
+            # units from the oldest until the successor prompt fits.
+            dropped_set = set(dropped_positions)
+            for index, unit in enumerate(units):
+                if length <= cap:
+                    break
+                if index in dropped_set or unit.get("retained") is not True:
+                    continue
+                unit.pop("retained", None)
+                carried -= int(unit["length"])
+                length -= int(unit["length"])
+                dropped_positions.append(index)
+                dropped_set.add(index)
+        else:
+            while mode != "off" and units and (length > cap or len(units) > max_units):
+                unit = units.pop(0)
+                skipped += 1
+                carried -= unit["length"]
+                if mode == "context":
+                    limit = max(0, int(config.get("context_previous_max_tokens", 500)))
+                    previous = (previous + unit["generated_token_ids"])[-limit:] if limit else []
+                    previous_len = len(marker) + len(previous) if previous else 0
+                close_before_text = close_before_text and bool(units)
+                length = (
+                    request.num_prompt_tokens + carried + previous_len + int(close_before_text or close_on_next_input)
+                )
         if length > max_prompt_len:
             return length
         prompt_ids = [cfg["duplex_scheduler_token_id"]] * length
@@ -1011,7 +1085,15 @@ class MiniCPMO45SchedulerWindowPolicy:
         if close_before_text:
             units[-1] = {**units[-1], "length": units[-1]["length"] + 1}
             carried += 1
-        request._minicpmo45_window_units = units.copy()
+        if dropped_positions:
+            # The uniform plan drops a non-contiguous set: the worker prepends
+            # the full carried list (carried_units below is the pre-drop count)
+            # and deletes exactly these positions, so the successor's own
+            # window state keeps only the survivors.
+            survivor_units = [unit for idx, unit in enumerate(units) if idx not in set(dropped_positions)]
+        else:
+            survivor_units = units
+        request._minicpmo45_window_units = survivor_units.copy()
         request._minicpmo45_window_previous_token_ids = list(previous)
         request._minicpmo45_window_previous_len = previous_len
         request._minicpmo45_window_open_start = cfg["duplex_first_append_context_tokens"] + carried + previous_len
@@ -1025,6 +1107,7 @@ class MiniCPMO45SchedulerWindowPolicy:
             "carried_units": len(units),
             "evicted_at_cut": skipped,
             "carried_unit_lengths": source_lengths,
+            "dropped_positions": list(dropped_positions),
             "replacement_prompt_len": length,
             "previous_token_ids": previous,
             "previous_marker_token_ids": marker,

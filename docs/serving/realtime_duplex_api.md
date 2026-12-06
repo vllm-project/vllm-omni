@@ -663,7 +663,12 @@ generated speech; these limits are token counts, not a fixed number of seconds.
 Pass `extra_body={"sliding_window_mode": "off"}` to retain the full history.
 The `"context"` mode instead retains `context_max_units` (24) recent units
 plus up to `context_previous_max_tokens` (500) tokens of earlier model text.
-The window configuration is fixed when the session is created.
+The `"uniform"` mode uses the same `basic_window_high_tokens` /
+`basic_window_low_tokens` watermarks as `"basic"`, but every
+`uniform_retain_stride` evicted unit (default 4) stays in its chronological
+slot, up to `uniform_retain_max_tokens` (default 1000; `0` disables
+retention entirely). The window configuration is fixed when the session is
+created.
 
 In automatic MiniCPM duplex sessions (`extra_body.auto_response=true`),
 `response.cancel`, `output_audio_buffer.clear`, and explicit or speech-overlap
