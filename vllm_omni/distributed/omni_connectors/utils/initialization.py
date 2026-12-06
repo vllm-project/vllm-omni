@@ -266,6 +266,55 @@ def get_connectors_config_for_stage(transfer_config: OmniTransferConfig | None, 
     return stage_connectors_config
 
 
+def _register_connector_spec(
+    connectors: dict[tuple[str, str], ConnectorSpec],
+    edge_sources: dict[tuple[str, str], str],
+    edge_key: tuple[str, str],
+    connector: ConnectorSpec,
+    source: str,
+) -> None:
+    """Register one connector spec per edge.
+
+    Both sides of an edge may declare the same connector; the declarations
+    must agree. Equal non-role extras are accepted (first registration wins).
+    Conflicting names or backend options raise with the edge, both sources
+    and the conflicting fields. ``role`` is exempt: it is a per-direction
+    marker injected by the parser, not user configuration.
+    """
+    existing = connectors.get(edge_key)
+    if existing is None:
+        connectors[edge_key] = connector
+        edge_sources[edge_key] = source
+        return
+
+    prev_source = edge_sources.get(edge_key, "an earlier declaration")
+    if existing.name != connector.name:
+        raise ValueError(
+            f"Connector type mismatch for edge {edge_key[0]}->{edge_key[1]}: "
+            f"{prev_source} specifies '{existing.name}', "
+            f"but {source} specifies '{connector.name}'"
+        )
+
+    def _user_options(spec: ConnectorSpec) -> dict[str, Any]:
+        return {k: v for k, v in (spec.extra or {}).items() if k != "role"}
+
+    prev_options = _user_options(existing)
+    new_options = _user_options(connector)
+    if prev_options == new_options:
+        return
+
+    conflicts = []
+    for field in sorted(set(prev_options) | set(new_options)):
+        prev_value = prev_options.get(field, "<absent>")
+        new_value = new_options.get(field, "<absent>")
+        if prev_value != new_value:
+            conflicts.append(f"{field}={prev_value!r} vs {field}={new_value!r}")
+    raise ValueError(
+        f"Conflicting connector options for edge {edge_key[0]}->{edge_key[1]}: "
+        f"{prev_source} vs {source}: " + "; ".join(conflicts)
+    )
+
+
 def load_omni_transfer_config(
     config_path: str | Path | None = None,
     config_dict: dict[str, Any] | None = None,
@@ -330,6 +379,7 @@ def load_omni_transfer_config(
     # Parse stage-level connectors
     stage_args = config_dict.get("stage_args", [])
     expected_edges: set[tuple[str, str]] = set()
+    edge_sources: dict[tuple[str, str], str] = {}
     for stage_config in stage_args:
         stage_id = str(stage_config["stage_id"])
 
@@ -354,18 +404,15 @@ def load_omni_transfer_config(
             # Parse from_stage from key (e.g., "from_stage_0" -> "0")
             from_stage = input_key.replace("from_stage_", "")
             edge_key = (from_stage, stage_id)
-            # Both sides of an edge may define the same connector reference;
-            # verify consistency if already registered.
-            if edge_key in connectors:
-                existing = connectors[edge_key]
-                if existing.name != connector.name:
-                    raise ValueError(
-                        f"Connector type mismatch for edge {edge_key[0]}->{edge_key[1]}: "
-                        f"previously registered as '{existing.name}', "
-                        f"but input_connectors of stage {stage_id} specifies '{connector.name}'"
-                    )
-            else:
-                connectors[edge_key] = connector
+            # Both sides of an edge may declare the same connector; the
+            # declarations must agree (equal non-role extras).
+            _register_connector_spec(
+                connectors,
+                edge_sources,
+                edge_key,
+                connector,
+                f"input_connectors of stage {stage_id}",
+            )
             expected_edges.add(edge_key)
 
         # Output connectors (this stage is the sender)
@@ -386,16 +433,13 @@ def load_omni_transfer_config(
             # Parse to_stage from key (e.g., "to_stage_1" -> "1")
             to_stage = output_key.replace("to_stage_", "")
             edge_key = (stage_id, to_stage)
-            if edge_key in connectors:
-                existing = connectors[edge_key]
-                if existing.name != connector.name:
-                    raise ValueError(
-                        f"Connector type mismatch for edge {edge_key[0]}->{edge_key[1]}: "
-                        f"previously registered as '{existing.name}', "
-                        f"but output_connectors of stage {stage_id} specifies '{connector.name}'"
-                    )
-            else:
-                connectors[edge_key] = connector
+            _register_connector_spec(
+                connectors,
+                edge_sources,
+                edge_key,
+                connector,
+                f"output_connectors of stage {stage_id}",
+            )
             expected_edges.add(edge_key)
 
     # Auto-configure SharedMemoryConnector for missing edges based on runtime edges / engine_input_source
