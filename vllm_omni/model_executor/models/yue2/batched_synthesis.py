@@ -21,8 +21,8 @@ from .yue2 import (
     VAE_CORE_FRAMES,
     VAE_HALO_FRAMES,
     CachedNAR,
+    _NARGraphPool,
     _SynthesisJob,
-    _SynthesisQueue,
     chunk_ranges,
     song_chunks,
 )
@@ -93,7 +93,7 @@ def _midpoint_times():
     )
 
 
-class FixedBatchSynthesisQueue(_SynthesisQueue):
+class FixedBatchSynthesisQueue:
     """Run fixed FCFS cohorts and admit the next cohort after NAR drains."""
 
     _times = _midpoint_times()
@@ -108,14 +108,18 @@ class FixedBatchSynthesisQueue(_SynthesisQueue):
             raise ValueError("YuE2 NAR batch wait must be finite nonnegative milliseconds")
         if isinstance(batch_max_tokens, bool) or not isinstance(batch_max_tokens, int) or batch_max_tokens < 0:
             raise ValueError("YuE2 NAR batch token budget must be a nonnegative integer")
-        super().__init__()
+        self._completion_events: list[torch.cuda.Event] = []
+        self._stream: torch.cuda.Stream | None = None
+        self.graph_pool = _NARGraphPool()
+        self.active: _SynthesisJob | None = None
+        self.waiting = []
         self.batch_wait_s = batch_wait_ms / 1000
         self.batch_max_tokens = batch_max_tokens
         self.model = model
         self.context = min(getattr(model, "max_position_embeddings", CONTEXT), CONTEXT)
         self.vae_batch_size = vae_batch_size
         self.tile_frames = tile_frames
-        self.members = []
+        self.vae_request = None
         self.ready = {}
         self.retired: set[str] = set()
         self.slots = [None] * nar_batch_size
@@ -126,6 +130,15 @@ class FixedBatchSynthesisQueue(_SynthesisQueue):
         self.nar_tail = {}
         self.completed_borrowers = set()
         self.nar_failures = []
+
+    def stream(self) -> torch.cuda.Stream:
+        if self._stream is None:
+            self._stream = torch.cuda.Stream(priority=torch.cuda.Stream.priority_range()[1])
+        return self._stream
+
+    def _start_job(self, job: _SynthesisJob) -> None:
+        job.completion_event_pool = self._completion_events
+        job.start(self.stream())
 
     def submit(self, state):
         codec = [token - CODEC_OFFSET for token in state.history]
@@ -286,13 +299,14 @@ class FixedBatchSynthesisQueue(_SynthesisQueue):
                     submitted = True
                 if not self.active.event.query():
                     return submitted
-            state = self.members.pop()
+            state, self.vae_request = self.vae_request, None
+            assert state is not None
             audio, failed = self.active.finish()
             self.ready[state.request_id] = self._payload(audio, failed, state.truncated)
             self.active = None
         if self.vae_waiting:
             state, pieces = self.vae_waiting.popleft()
-            self.members = [state]
+            self.vae_request = state
             self.active = _SynthesisJob(state.request_id, partial(self._decode_song, pieces))
             self._start_job(self.active)
             submitted |= self.active.submitted_work > 0
@@ -380,10 +394,10 @@ class FixedBatchSynthesisQueue(_SynthesisQueue):
                 return False
         self.waiting[:] = [state for state in self.waiting if state.request_id != request_id]
         self.ready.pop(request_id, None)
-        if self.active is not None and self.members[0].request_id == request_id:
+        if self.active is not None and self.active.request_id == request_id:
             self.active.cancel()
             self.active = None
-            self.members.clear()
+            self.vae_request = None
         event = self.nar_tail.pop(request_id, None)
         if event is not None and not event.query():
             self.releasing.append((event, (), request_id))

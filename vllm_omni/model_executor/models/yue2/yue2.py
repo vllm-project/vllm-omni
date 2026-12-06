@@ -1001,50 +1001,6 @@ class _NARGraphPool:
         return self.pool
 
 
-def synthesize_iter(
-    model,
-    prefix: Sequence[int],
-    codec: Sequence[int],
-    seed: int,
-    keep: list,
-    graph_pool: _NARGraphPool | None = None,
-    *,
-    first_chunk_kv: PagedAcousticKV | None = None,
-) -> Iterator[None]:
-    """``synthesize`` as a work generator (one unit per prefill or ODE
-    evaluation); returns the in-flight device latents, unchecked. The solver
-    engines go to ``keep``: their graphs and buffers must outlive the work."""
-    output = []
-    chunks = song_chunks(prefix, codec, seed)
-    single_chunk = len(chunks) == 1
-    for chunk in chunks:
-        # Graphs share allocator storage only on this serialized stream.
-        # Their state and K/V are retired after each chunk, with no engine cache.
-        pool = None if graph_pool is None else graph_pool.handle(next(model.vae2llm.parameters()).device)
-        paged_kv = None
-
-        if single_chunk and first_chunk_kv is not None:
-            # Single chunk: use first_chunk_kv directly
-            paged_kv = first_chunk_kv
-            paged_kv.wait_ready()
-        from .batched_nar import BatchedCachedNAR
-
-        engine = BatchedCachedNAR(
-            model,
-            [chunk],
-            pool,
-            paged_views=[paged_kv] if paged_kv is not None else None,
-        )
-        keep.append(engine)
-        yield from engine.prefill_iter()
-        if paged_kv is not None:
-            yield
-        output.append((yield from engine.solve_iter(ODE_STEPS)))
-        engine.last_use = torch.cuda.Event()
-        engine.last_use.record()
-    return torch.cat(output, dim=0)
-
-
 @torch.inference_mode()
 def synthesize(model, prefix: Sequence[int], codec: Sequence[int], seed: int, steps: int = 32) -> torch.Tensor:
     """CPU FP32 latents [frames,64] for the whole song, chunk by chunk."""
@@ -1968,14 +1924,9 @@ class _RequestState:
     # runs the finishing pass and emits the end token.
     finish_ready: bool = False
     end_drawn: bool = False  # the engine counts a drawn end (or its HOLD) too
-    job: _SynthesisJob | None = None  # async synthesis in flight
     acoustic_ready_at: float = 0.0  # monotonic time used by the optional batch window
-    hold_steps: int = 0  # HOLD_TOKEN steps emitted while it runs
-    # Engine output count once the emitted end token is accepted, and the
-    # shipped (audio, truncated, error). A preemption can drop the step that
-    # delivered both; the resumed request then delivers them again.
+    # Engine token count at the synchronous terminal step.
     end_len: int | None = None
-    delivered: tuple[torch.Tensor, bool, bool] | None = None
 
 
 SongWork = Callable[[list], Generator[torch.cuda.Event | None, None, torch.Tensor]]
@@ -1991,8 +1942,7 @@ class _SynthesisJob:
     launch blocks the host until the GPU drains, and the decode loop with it.
     The decode steps call ``advance`` every step, so the side stream stays
     busy while the other requests keep decoding; kernels of the two streams
-    run concurrently within the process. The finishing request emits
-    HOLD_TOKEN until ``done()``.
+    run concurrently within the process.
     """
 
     MAX_INFLIGHT = 2
@@ -2163,94 +2113,6 @@ class _SynthesisJob:
         return self.audio, False
 
 
-class _SynthesisQueue:
-    """Songs waiting for, or running on, the synthesis side stream.
-
-    One song runs at a time: the NAR pass is compute-bound, so a second one
-    would only double the memory. ``pump`` runs every decode step; it feeds
-    the running song and starts the next once it is done.
-    """
-
-    def __init__(self) -> None:
-        self._completion_events: list[torch.cuda.Event] = []
-        self._stream: torch.cuda.Stream | None = None
-        self.graph_pool = _NARGraphPool()
-        self.active: _SynthesisJob | None = None
-        self.waiting: list[_SynthesisJob] = []
-
-    def stream(self) -> torch.cuda.Stream:
-        """The side stream, at the highest priority the device offers.
-
-        Once several songs are in flight the synthesis pass, not the decode,
-        bounds throughput, and its kernels leave no room to co-schedule the
-        decode's anyway: they fill every SM. So synthesis goes first and the
-        decode fills the gaps.
-        """
-        if self._stream is None:
-            self._stream = torch.cuda.Stream(priority=torch.cuda.Stream.priority_range()[1])
-        return self._stream
-
-    def submit(self, job: _SynthesisJob) -> None:
-        self.waiting.append(job)
-        self.pump()
-
-    def _start_job(self, job: _SynthesisJob) -> None:
-        job.completion_event_pool = self._completion_events
-        job.start(self.stream())
-
-    def pump(self) -> bool:
-        """Feed the running song; start the next queued one once it is done."""
-        submitted = False
-        if self.active is not None:
-            before = self.active.submitted_work
-            done = self.active.done()  # done() also feeds it
-            submitted = self.active.submitted_work != before
-            if not done:
-                return submitted
-            self.active.release()  # frees its buffers; the audio stays
-            self.active = None
-        while self.waiting:
-            job = self.waiting.pop(0)
-            if job.error is not None:
-                continue  # fails at completion, without touching the GPU
-            self._start_job(job)
-            self.active = job
-            return submitted or job.submitted_work > 0
-        return submitted
-
-    def complete(self, job: _SynthesisJob) -> tuple[torch.Tensor, bool, bool]:
-        """Finish ``job`` now, ahead of the queue if it has not started.
-
-        Returns (audio [2, T] on the CPU, failed, whether it had to wait).
-        """
-        if job.cancelled:
-            return torch.zeros((2, 0)), True, False
-        if job in self.waiting:
-            self.waiting.remove(job)
-        if not job.started and job.error is None:
-            if self.active is not None:
-                # Finish the running song first (its own request ships it).
-                self.active.drain()
-                self.active.release()
-                self.active = None
-            self._start_job(job)
-            self.active = job
-        waited = not job.done()
-        audio, failed = job.finish()
-        if self.active is job:
-            self.active = None
-        self.pump()
-        return audio, failed, waited
-
-    def cancel(self, job: _SynthesisJob) -> None:
-        """Drop an aborted song and release its bounded in-flight work."""
-        if job in self.waiting:
-            self.waiting.remove(job)
-        job.cancel()
-        if self.active is job:
-            self.active = None
-
-
 class Yue2Backbone(nn.Module):
     """YuE2-3B: vLLM-native Qwen3 AR backbone + NAR flow-matching + VAE."""
 
@@ -2260,7 +2122,7 @@ class Yue2Backbone(nn.Module):
     # Request state is created in prepare_runner_inputs, which runs on every
     # step; forward() is skipped on a full CUDA graph replay.
     accepts_runner_sampling_extra_args = True
-    # The song is decoded in-model and shipped via make_omni_output; per-step
+    # The song is delivered through the acoustic output; per-step
     # hidden states must NOT ride the pooler payload, or the output pipeline
     # remaps the accumulated "hidden" rows to the audio modality key and the
     # driver receives hidden states instead of the decoded waveform
@@ -2270,10 +2132,6 @@ class Yue2Backbone(nn.Module):
     # opting out keeps the merged prefix-cache view from rebuilding "hidden"
     # payloads (KV-block prefix caching for cot=full stays on).
     requires_full_prefix_cached_hidden_states: bool = False
-    # _ship_audio appends the song in sample(), after the runner saved the
-    # step for the omni prefix cache; with prefix caching on, the payload is
-    # built from these live outputs rather than the step snapshot.
-    mm_outputs_written_in_sample: bool = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -2324,19 +2182,15 @@ class Yue2Backbone(nn.Module):
         self._vae_device: torch.device | None = None
 
         self._states: dict[str, _RequestState] = {}
-        self._audio_queue: list[tuple[str, torch.Tensor, bool, bool]] = []
         self._step_rows: list[tuple[str, int, int]] = []  # (req_id, computed, scheduled)
         self._step_discard: list[bool] | None = None
         self._decode_t0: dict[str, float] = {}  # first decode-step wall time, for AR tok/s
-        self._last_mm: dict[str, Any] | None = None  # current step's make_omni_output payload
-        # Tokens drawn by the last sample() call, still on their way to the
-        # host: (copy-done event, pinned [2, rows] ids/flags, states).
+        # Synchronous synthesis rows whose draws are committed by runner output.
         self._legacy_draws: dict[str, _RequestState] = {}
         self._logits: torch.Tensor | None = None  # semantic-only logits buffer
         self._sampler_graphs: dict[tuple, SamplerGraph] = {}
         self._sampler_graph_pool: tuple[int, int] | None = None
         self._sampler_capacity = int(vllm_config.scheduler_config.max_num_seqs)
-        self._synthesis = _SynthesisQueue()
 
     # ------------------------------------------------------------ sampling
 
@@ -2439,20 +2293,6 @@ class Yue2Backbone(nn.Module):
             self._vae_device = device
         return self._vae
 
-    def _decode_latents_iter(self, latents: torch.Tensor) -> Iterator[None]:
-        """Device latents -> device stereo [2, samples] as a work generator
-        (one unit per VAE tile); nothing is read back to the host."""
-        model = self._vae_model(latents.device)
-        audio = yield from model.decode_tiled_iter(
-            latents.T.unsqueeze(0),
-            core_frames=VAE_CORE_FRAMES,
-            halo_frames=VAE_HALO_FRAMES,
-            output_device=latents.device,
-            check_finite=False,
-        )
-        # _SynthesisJob checks finite values before clipping and transferring.
-        return audio[0].contiguous()
-
     def _decode_latents(self, latents: torch.Tensor) -> torch.Tensor:
         """[frames, 64] FP32 CPU latents -> channels-first stereo [2, samples]."""
         device = f"cuda:{torch.accelerator.current_device_index()}" if torch.cuda.is_available() else "cpu"
@@ -2528,10 +2368,6 @@ class Yue2Backbone(nn.Module):
         # prefill, including a recompute after preemption (prompt + output
         # tokens replayed), must not draw from the request's generator.
         self._step_discard = None if discard_mask is None else [bool(v) for v in discard_mask]
-        # make_omni_output runs every step; without this reset the first step's
-        # payload would stay live forever and the _audio_queue fallback in
-        # _ship_audio could never trigger.
-        self._last_mm = None
         self._capture_constants(sampling_extra_args, input_ids)
         return input_ids, positions
 
@@ -2698,14 +2534,8 @@ class Yue2Backbone(nn.Module):
                 self._reconcile_history(state, accepted)
             end = ABC_END if c.phase == "abc" else MUSIC_END
             if state.finished:
-                # Normally an async lookahead row the engine discards. If the
-                # scheduler dropped the step that emitted the end token (the
-                # request was preempted with it in flight), that step's audio
-                # was dropped too: deliver both again.
+                # Re-emit the end token if a preemption dropped the terminal step.
                 if state.end_len is not None and accepted < state.end_len:
-                    if state.delivered is not None:
-                        audio, truncated, error = state.delivered
-                        self._ship_audio(state.request_id, audio, truncated, error=error)
                     state.end_len = accepted + 1
                     host_token_ids[row, 0] = end
                 continue
@@ -2890,60 +2720,6 @@ class Yue2Backbone(nn.Module):
 
     # ------------------------------------------------------------ async synthesis
 
-    def _song_iter(
-        self,
-        prefix_ids: list[int],
-        codec: list[int],
-        seed: int,
-        keep: list,
-        *,
-        first_chunk_kv: PagedAcousticKV | None = None,
-    ) -> Generator[torch.cuda.Event | None, None, torch.Tensor]:
-        """NAR + VAE for one song as work units; returns the device audio."""
-        latents = yield from synthesize_iter(
-            self, prefix_ids, codec, seed, keep, self._synthesis.graph_pool, first_chunk_kv=first_chunk_kv
-        )
-        keep.append(latents)
-        # Retire completed NAR buffers before allocating VAE workspace.
-        yield torch.cuda.Event()
-        return (yield from self._decode_latents_iter(latents))
-
-    def _queue_synthesis(self, state: _RequestState) -> None:
-        codec = [t - CODEC_OFFSET for t in state.history]
-        prefix_ids, seed = state.prefix_ids, state.constants.seed
-        first_chunk_kv = state.first_chunk_kv
-        job = _SynthesisJob(
-            state.request_id,
-            lambda keep: self._song_iter(prefix_ids, codec, seed, keep, first_chunk_kv=first_chunk_kv),
-        )
-        if not codec or min(codec) < 0 or max(codec) >= CODEC_SIZE:
-            job.error = RuntimeError("semantic history is empty or contains non-codec tokens")
-        state.job = job
-        state.hold_steps = 1
-        self._synthesis.submit(job)
-
-    def _complete_synthesis(self, state: _RequestState) -> None:
-        """Ship the song on this step (waiting for it if the hold ran out)."""
-        job = state.job
-        assert job is not None
-        audio, failed, waited = self._synthesis.complete(job)
-        state.job = None
-        state.finished = True
-        t0 = self._decode_t0.pop(state.request_id, None)
-        t_ar = (job.t_start - t0) if t0 is not None and job.t_start is not None else float("nan")
-        logger.debug(
-            "YUE2_TIMING req=%s phase=%s ar_tokens=%d ar_s=%.2f ar_tps=%.1f synth_s=%.2f hold_steps=%d waited=%s",
-            state.request_id,
-            state.constants.phase,
-            len(state.history),
-            t_ar,
-            len(state.history) / t_ar if t_ar else float("nan"),
-            (job.t_done - job.t_start) if job.t_start is not None and job.t_done is not None else 0.0,
-            state.hold_steps,
-            waited,
-        )
-        self._ship_audio(state.request_id, audio, state.truncated, error=failed)
-
     def _reconcile_history(self, state: _RequestState, accepted: int) -> None:
         """Drop in-flight draws the scheduler discarded on preemption.
 
@@ -2953,15 +2729,10 @@ class Yue2Backbone(nn.Module):
         """
         if accepted >= len(state.history) + int(state.end_drawn):
             return
-        if state.job is not None:
-            self._synthesis.cancel(state.job)
-            state.job = None
         del state.history[accepted:]
         state.end_drawn = False
         state.finished = False
         state.end_len = None
-        state.delivered = None
-        state.hold_steps = 0
         state.truncated = state.constants.phase == "semantic" and len(state.history) >= state.constants.max_audio_frames
         state.finish_ready = state.truncated
 
@@ -2984,116 +2755,19 @@ class Yue2Backbone(nn.Module):
     # ------------------------------------------------------------ audio
 
     def _finish_request_safely(self, state: _RequestState, *, hit_end: bool) -> None:
-        """Keep an NAR/VAE failure from escaping ``sample``.
-
-        The runner calls ``model.sample()`` with no error handling, so an
-        exception here (OOM in the ODE solve, non-finite VAE output) would
-        kill Stage-0 and take every live request down with it. Fail only
-        this request: ship an empty error-flagged clip that serving turns
-        into a 500.
-        """
-        try:
-            self._finish_request(state, hit_end=hit_end)
-        except (RuntimeError, ValueError, FloatingPointError):
-            # CPU synthesis also reports non-finite latents as FloatingPointError.
-            # Programming errors propagate on both CUDA completion paths.
-            logger.exception("YuE2 synthesis failed for req=%s; failing only this request", state.request_id)
-            self._ship_audio(state.request_id, torch.zeros((2, 0)), state.truncated, error=True)
-
-    def _finish_request(self, state: _RequestState, *, hit_end: bool) -> None:
-        """Solve the ODE and decode the song; abc-phase requests skip this."""
-        constants = state.constants
-        if constants.skip_synthesis or not state.history:
-            return
-        if torch.cuda.is_available():
-            # No hold headroom means wait now, but still use the serialized
-            # synthesis stream and its bounded in-flight work. Independent sync
-            # graphs would overlap a running job and accumulate private pools.
-            self._queue_synthesis(state)
-            state.hold_steps = 0
-            self._complete_synthesis(state)
-            return
-        codec = [t - CODEC_OFFSET for t in state.history]
-        if min(codec) < 0 or max(codec) >= CODEC_SIZE:
-            raise RuntimeError("semantic history contains non-codec tokens")
-        t0 = self._decode_t0.pop(state.request_id, None)
-        t_nar0 = time.perf_counter()
-        audio, t_nar, t_vae = self.synthesize_song(state.prefix_ids, codec, constants.seed)
-        t_ar = (t_nar0 - t0) if t0 is not None else float("nan")
-        logger.debug(
-            "YUE2_TIMING req=%s phase=%s ar_tokens=%d ar_s=%.2f ar_tps=%.1f nar_s=%.2f vae_s=%.2f",
-            state.request_id,
-            constants.phase,
-            len(state.history),
-            t_ar,
-            len(state.history) / t_ar if t_ar else float("nan"),
-            t_nar,
-            t_vae,
-        )
-        self._ship_audio(state.request_id, audio, state.truncated)
-        del hit_end
-
-    def _ship_audio(self, req_id: str, audio: torch.Tensor, truncated: bool, *, error: bool = False) -> None:
-        """Append the finished song to the CURRENT step's mm payload in place.
-
-        make_omni_output already ran for this step (it ships the sparse marker
-        with empty lists), and the runner assembles per-request payloads only
-        after sample(), so mutating the same dict here is picked up by the
-        sparse routing on the request's last step in the output batch. Leaving
-        the payload for a later step would drop it: the request is gone by
-        then (gepard_talker flushes at its last step for the same reason).
-        The request keeps a reference until the engine finishes it, in case
-        the scheduler drops this step (see ``_RequestState.end_len``).
-        """
-        state = self._states.get(req_id)
-        if state is not None:
-            state.delivered = (audio, truncated, error)
-        mm = self._last_mm
-        if mm is None:
-            # No forward built a payload this step; fall back to the queue.
-            self._audio_queue.append((req_id, audio, truncated, error))
-            return
-        mm["model_outputs"].append(audio)
-        mm["sr"].append(torch.tensor(SAMPLE_RATE, dtype=torch.int32))
-        meta = mm["meta"]
-        meta["req_id"].append(req_id)
-        # Keep the flags ints, not strs: the wire payload is tensor-only
-        # (_ensure_tensor_values) and a string would be dropped before serving.
-        meta["truncated"].append(int(truncated))
-        meta["error"].append(int(error))
+        raise NotImplementedError("YuE2 serving must provide acoustic submission")
 
     def make_omni_output(self, model_outputs: torch.Tensor | OmniOutput, **kwargs: Any) -> OmniOutput:
         if isinstance(model_outputs, OmniOutput):
             return model_outputs
-        by_req: dict[str, torch.Tensor] = {}
-        truncated: dict[str, bool] = {}
-        failed: dict[str, bool] = {}
-        for req_id, audio, is_truncated, is_error in self._audio_queue:
-            by_req[req_id] = audio
-            truncated[req_id] = is_truncated
-            failed[req_id] = is_error
-        self._audio_queue.clear()
-        ready = list(by_req)
-        sr = torch.tensor(SAMPLE_RATE, dtype=torch.int32)
-        # The sparse marker rides EVERY step, even ones that decoded nothing
-        # (req_id=[] is the legal zero-audio shape): without it the runner
-        # falls back to the dense pooler payload, whose per-step hidden states
-        # land under this stage's "audio" key and the driver receives hidden
-        # states instead of the decoded waveform (gepard_talker precedent).
-        mm: dict[str, Any] = {
-            "model_outputs": [by_req[r] for r in ready],
-            "sr": [sr for _ in ready],
-            "meta": {
-                "req_id": ready,
-                "sparse_audio": ["1"],
-                "truncated": [int(truncated[r]) for r in ready],
-                "error": [int(failed[r]) for r in ready],
+        return OmniOutput(
+            text_hidden_states=model_outputs,
+            multimodal_outputs={
+                "model_outputs": [],
+                "sr": [],
+                "meta": {"req_id": [], "sparse_audio": ["1"], "truncated": [], "error": []},
             },
-        }
-        # sample() runs after this each step and appends finished songs into
-        # this very dict (see _ship_audio); keep the handle for it.
-        self._last_mm = mm
-        return OmniOutput(text_hidden_states=model_outputs, multimodal_outputs=mm)
+        )
 
     def on_requests_finished(self, finished_req_ids: Iterable[str]) -> None:
         # Runs at the start of execute_model, after the previous step's
@@ -3101,10 +2775,6 @@ class Yue2Backbone(nn.Module):
         finished = {_request_key(rid) for rid in finished_req_ids}
         for req_id in finished:
             state = self._states.pop(req_id, None)
-            if state is not None and state.job is not None:
-                # Aborted mid-synthesis.
-                self._synthesis.cancel(state.job)
-                state.job = None
             if state is not None and not state.finished and not state.constants.skip_synthesis:
                 logger.warning(
                     "YuE2 request %s ended without an end token or its frame "

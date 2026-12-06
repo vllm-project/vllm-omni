@@ -15,6 +15,7 @@ from vllm.v1.request import RequestStatus
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
 from vllm_omni.core.sched.output import OmniSchedulerOutput
 from vllm_omni.model_executor.models.yue2.runtime import (
+    AcousticPhase,
     Yue2ForCausalLM,
     Yue2ModelRunnerOutput,
     Yue2Scheduler,
@@ -54,7 +55,7 @@ def test_acoustic_allocation_and_abort_before_ack(mocker, append_result):
     frames = 3 if append_result == "multichunk" else 1
     request.append_output_token_ids([CODEC_OFFSET] * frames + [MUSIC_END])
     request.num_computed_tokens = request.num_tokens
-    request.yue2_eos_tail_pending = True
+    request.yue2_acoustic_phase = AcousticPhase.TAIL_PENDING
     scheduler = object.__new__(Yue2SchedulerBase)
     scheduler._retiring_acoustic = {}
     scheduler.requests = {"song": request}
@@ -91,7 +92,7 @@ def test_acoustic_allocation_and_abort_before_ack(mocker, append_result):
         assert not emitted.acoustic_kv_bindings and not getattr(request, "yue2_retain_acoustic_kv", False)
         return
     assert emitted.acoustic_kv_bindings == {"song": ([7, 1], 4, 1)}
-    assert not getattr(request, "yue2_acoustic", False)
+    assert request.yue2_acoustic_phase is AcousticPhase.TAIL_IN_FLIGHT
     assert not scheduler.schedule().num_scheduled_tokens
 
     free = mocker.patch.object(OmniARScheduler, "_free_request_blocks")
@@ -160,7 +161,7 @@ def test_empty_semantic_eos_finishes_without_parking(placeholders):
     assert scheduler._update_request_with_output(request, [MUSIC_END]) == ([], True)
     assert request.status == RequestStatus.FINISHED_ERROR
     assert request.num_output_placeholders == max(0, placeholders - 1)
-    assert not getattr(request, "yue2_eos_tail_pending", False)
+    assert getattr(request, "yue2_acoustic_phase", None) is None
 
 
 def test_semantic_budget_preserves_last_codec_before_scheduling_eos(mocker):
@@ -185,7 +186,7 @@ def test_semantic_budget_preserves_last_codec_before_scheduling_eos(mocker):
     scheduler._update_request_with_output(request, [CODEC_OFFSET + 1])
     assert request.yue2_force_music_end and not request.is_finished()
     assert scheduler._update_request_with_output(request, [MUSIC_END]) == ([], False)
-    assert request.yue2_eos_tail_pending and not request.yue2_force_music_end
+    assert request.yue2_acoustic_phase is AcousticPhase.TAIL_PENDING and not request.yue2_force_music_end
     assert list(request.output_token_ids) == [CODEC_OFFSET, CODEC_OFFSET + 1, MUSIC_END]
 
 
@@ -213,7 +214,7 @@ def test_skip_synthesis_eos_uses_normal_scheduler_finish(mocker):
 
     assert scheduler._update_request_with_output(request, [MUSIC_END]) == ([], True)
     update.assert_called_once_with(request, [MUSIC_END], is_stale=False)
-    assert not getattr(request, "yue2_eos_tail_pending", False)
+    assert getattr(request, "yue2_acoustic_phase", None) is None
 
 
 def test_v2_initializes_the_existing_acoustic_runtime(mocker):
@@ -333,7 +334,7 @@ def test_detach_and_delayed_completion_with_coalesced_tokens(mocker, outcome, pa
     if lookahead:
         request.num_output_placeholders = 1
         assert step(MUSIC_END, end=request.num_tokens) == []
-        assert request.yue2_eos_tail_completed
+        assert request.yue2_acoustic_phase is AcousticPhase.TAIL_READY
         assert request.num_output_placeholders == 0
         assert list(request.output_token_ids).count(MUSIC_END) == 1
         scheduler._free_request_blocks.assert_not_called()
@@ -350,6 +351,7 @@ def test_detach_and_delayed_completion_with_coalesced_tokens(mocker, outcome, pa
             assert not handoff.num_scheduled_tokens
             assert handoff.acoustic_tails == {"song": ([151853, 151854], False)}
             assert handoff.acoustic_kv_bindings == {"song": ([3], 6, 2)}
+            assert request.yue2_acoustic_phase is AcousticPhase.HANDOFF_SUBMITTED
             assert not scheduler.schedule().acoustic_tails
         assert step(started=True) == []
     else:

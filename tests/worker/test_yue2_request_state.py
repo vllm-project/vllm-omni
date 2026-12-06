@@ -25,9 +25,7 @@ def model(mocker):
     model._step_rows = []
     model._step_discard = None
     model._decode_t0 = {}
-    model._last_mm = None
-    model._audio_queue = []
-    model._synthesis = mocker.Mock(spec=y._SynthesisQueue)
+    model._synthesis = mocker.Mock()
     mocker.patch.object(model, "_finish_request_safely")
     mocker.patch.object(model, "_sampler_graph", return_value=None)
     # CPU copies complete synchronously; this replaces only CUDA completion.
@@ -160,12 +158,10 @@ def test_pending_draw_is_discarded_after_chunked_recompute(model) -> None:
     # may resolve a tentative token, but the resumed row must roll it back.
     model._step_rows = []
     _sample_with_runner_history(model, logits[:0])
-    assert state.job is None
     # A partial recompute must neither accept the pending draw nor draw again.
     model._step_rows = [("r", 0, 2)]
     model._step_discard = [True]
     _sample_with_runner_history(model, logits)
-    assert state.job is None
     # Completing recompute has retained zero outputs: discard the old draw.
     model._step_rows = [("r", 2, 1)]
     model._step_discard = [False]
@@ -189,36 +185,22 @@ def test_discarded_terminal_draw_does_not_start_synthesis(model, mocker, token: 
     _sample_with_runner_history(model, logits)
     model._step_rows = []
     _sample_with_runner_history(model, logits[:0])
-    assert state.job is None
     model._step_rows = [("r", 0, 5)]
     _sample_with_runner_history(model, logits, consume=False)
     assert state.history == [y.CODEC_OFFSET + 2] * 2
     assert not state.finish_ready and not state.truncated and not state.end_drawn
-    assert state.job is None and not state.finished
+    assert not state.finished
     model._finish_request_safely.assert_not_called()
 
 
-def test_recompute_clears_terminal_state_and_cancels_stale_job(model) -> None:
-    """Rolling back a drawn end also releases synthesis and revives the row."""
+def test_recompute_clears_terminal_state(model):
     state = model._states["r"]
     state.history = [y.CODEC_OFFSET + 2] * 2
-    state.end_drawn = True
-    state.finished = state.finish_ready = True
-    state.hold_steps = 3
+    state.end_drawn = state.finished = state.finish_ready = True
     state.end_len = 6
-    state.delivered = (torch.zeros((2, 0)), False, False)
-
-    def song(keep):
-        yield
-        return torch.zeros((2, 0))
-
-    job = y._SynthesisJob("r", song)
-    state.job = job
     model._reconcile_history(state, 2)
-    model._synthesis.cancel.assert_called_once_with(job)
-    assert state.job is None and state.hold_steps == 0
     assert not state.finished and not state.finish_ready and not state.truncated and not state.end_drawn
-    assert state.end_len is None and state.delivered is None
+    assert state.end_len is None
 
 
 def test_accepted_draw_still_reaches_frame_limit(model) -> None:

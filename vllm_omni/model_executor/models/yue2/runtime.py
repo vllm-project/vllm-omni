@@ -4,6 +4,7 @@
 
 import copy
 from dataclasses import dataclass, field
+from enum import Enum, auto
 
 import torch
 from vllm import SamplingParams
@@ -32,6 +33,21 @@ from .yue2 import (
     Yue2Backbone,
     chunk_ranges,
     uses_scheduler_acoustic,
+)
+
+
+class AcousticPhase(Enum):
+    TAIL_PENDING = auto()
+    TAIL_IN_FLIGHT = auto()
+    TAIL_READY = auto()
+    HANDOFF_SUBMITTED = auto()
+    SYNTHESIZING = auto()
+
+
+_DETACHED_ACOUSTIC = (
+    AcousticPhase.TAIL_READY,
+    AcousticPhase.HANDOFF_SUBMITTED,
+    AcousticPhase.SYNTHESIZING,
 )
 
 
@@ -191,6 +207,11 @@ class Yue2SchedulerBase(OmniARScheduler):
             return
         super()._free_request_blocks(request)
 
+    def _release_acoustic_kv(self, request: OmniRequest) -> None:
+        if getattr(request, "yue2_retain_acoustic_kv", False):
+            request.yue2_retain_acoustic_kv = False
+            self._free_request_blocks(request)
+
     def _update_request_with_output(self, request, new_token_ids, is_stale=False):
         args = request.sampling_params.extra_args or {}
         if not is_stale and args.get(AUTO_ABC):
@@ -230,7 +251,8 @@ class Yue2SchedulerBase(OmniARScheduler):
             return [], False
         if not is_stale and new_token_ids == [MUSIC_END] and args.get("yue2_skip_synthesis", False):
             return super()._update_request_with_output(request, new_token_ids, is_stale=is_stale)
-        if getattr(request, "yue2_acoustic", False) and not is_stale:
+        phase = getattr(request, "yue2_acoustic_phase", None)
+        if phase in _DETACHED_ACOUSTIC and not is_stale:
             assert new_token_ids == [MUSIC_END]
             # Keep the end token for the final audio output, not this AR handoff.
             self._settle_control_output(request, new_token_ids, append=False)
@@ -241,14 +263,14 @@ class Yue2SchedulerBase(OmniARScheduler):
                 request.status = RequestStatus.FINISHED_ERROR
                 request.stop_reason = "YuE2 generated an empty semantic sequence"
                 return [], True
-            if getattr(request, "yue2_eos_tail_pending", False):
+            if phase is not None:
                 self._settle_control_output(request, new_token_ids, append=False)
                 return [], False
             # The sampled EOS still needs its own forward to write its KV.
             # Keep the request running for the tail instead of applying the
             # generic scheduler's EOS stop and immediately releasing its pages.
             self._settle_control_output(request, new_token_ids, append=True)
-            request.yue2_eos_tail_pending = True
+            request.yue2_acoustic_phase = AcousticPhase.TAIL_PENDING
             request.yue2_semantic_truncated = getattr(request, "yue2_force_music_end", False)
             request.yue2_force_music_end = False
             if (
@@ -277,14 +299,14 @@ class Yue2SchedulerBase(OmniARScheduler):
     def _park_eos_tail(self, request) -> None:
         if request in self.running:
             self.running.remove(request)
-        request.yue2_eos_tail_parked = True
+        request.yue2_acoustic_phase = AcousticPhase.TAIL_IN_FLIGHT
 
     def get_num_unfinished_requests(self):
         return (
             super().get_num_unfinished_requests()
             + len(self._retiring_acoustic)
             + sum(
-                (getattr(r, "yue2_acoustic", False) or getattr(r, "yue2_eos_tail_parked", False))
+                getattr(r, "yue2_acoustic_phase", None) not in (None, AcousticPhase.TAIL_PENDING)
                 and not r.is_finished()
                 for r in self.requests.values()
             )
@@ -303,7 +325,8 @@ class Yue2SchedulerBase(OmniARScheduler):
         tails = {}
         ends = {}
         for rid, request in self.requests.items():
-            if getattr(request, "yue2_acoustic", False):
+            phase = getattr(request, "yue2_acoustic_phase", None)
+            if phase in _DETACHED_ACOUSTIC:
                 acoustic.add(rid)
             # A queued semantic pair no longer owns its old ABC slot. Release
             # it before the runner admits any new rows on this step.
@@ -324,9 +347,9 @@ class Yue2SchedulerBase(OmniARScheduler):
                     # Skipping sampling on this row also defers synthesis until
                     # the next forward writes the actual EOS KV.
                     forced[rid] = MUSIC_END
-            completed_tail = getattr(request, "yue2_eos_tail_completed", False)
+            completed_tail = phase is AcousticPhase.TAIL_READY
             if completed_tail or rid in ends:
-                if getattr(request, "yue2_eos_tail_pending", False):
+                if phase in (AcousticPhase.TAIL_PENDING, AcousticPhase.TAIL_IN_FLIGHT, AcousticPhase.TAIL_READY):
                     args = request.sampling_params.extra_args or {}
                     prefix = len(args.get("yue2_prefix_ids", ()))
                     length = request.num_tokens
@@ -341,7 +364,7 @@ class Yue2SchedulerBase(OmniARScheduler):
                         codec = list(request.output_token_ids[-frames - 1 : -1])
                         tails[rid] = (codec, getattr(request, "yue2_semantic_truncated", False))
                         if completed_tail:
-                            request.yue2_eos_tail_completed = False
+                            request.yue2_acoustic_phase = AcousticPhase.HANDOFF_SUBMITTED
                         else:
                             forced[rid] = MUSIC_END
                             self._park_eos_tail(request)
@@ -383,14 +406,12 @@ class Yue2SchedulerBase(OmniARScheduler):
             getattr(model_runner_output, "acoustic_ready", {})
         ):
             if retired := self._retiring_acoustic.pop(rid, None):
-                retired.yue2_retain_acoustic_kv = False
-                self._free_request_blocks(retired)
+                self._release_acoustic_kv(retired)
         started = getattr(model_runner_output, "acoustic_started", ())
         for rid in started:
             request = self.requests.get(rid)
             if request is not None and not request.is_finished():
-                request.yue2_acoustic = True
-                request.yue2_eos_tail_parked = False
+                request.yue2_acoustic_phase = AcousticPhase.SYNTHESIZING
                 request.yue2_retain_acoustic_kv = getattr(request, "yue2_retain_acoustic_kv", False) or rid in getattr(
                     scheduler_output, "acoustic_kv_bindings", {}
                 )
@@ -398,21 +419,20 @@ class Yue2SchedulerBase(OmniARScheduler):
         completed_rows = set(getattr(model_runner_output, "req_ids", ()))
         for rid, end in getattr(scheduler_output, "scheduled_end_positions", {}).items():
             request = self.requests.get(rid)
+            phase = getattr(request, "yue2_acoustic_phase", None)
             if (
                 request is not None
                 and rid in completed_rows
                 and not request.is_finished()
-                and (request in self.running or getattr(request, "yue2_eos_tail_parked", False))
+                and (request in self.running or phase is AcousticPhase.TAIL_IN_FLIGHT)
                 and request.num_computed_tokens >= end
-                and not getattr(request, "yue2_acoustic", False)
-                and getattr(request, "yue2_eos_tail_pending", False)
+                and phase in (AcousticPhase.TAIL_PENDING, AcousticPhase.TAIL_IN_FLIGHT)
                 and end == request.num_tokens
                 and uses_scheduler_acoustic(request.sampling_params.extra_args or {})
             ):
                 # This step was submitted before the preceding step's EOS
                 # reached the scheduler. Its forward already wrote the tail.
-                request.yue2_eos_tail_completed = True
-                request.yue2_acoustic = True
+                request.yue2_acoustic_phase = AcousticPhase.TAIL_READY
                 if request in self.running:
                     self.running.remove(request)
         for rid in scheduler_output.num_scheduled_tokens:
@@ -455,9 +475,8 @@ class Yue2SchedulerBase(OmniARScheduler):
             self.encoder_cache_manager.free(request)
         for rid in getattr(model_runner_output, "acoustic_retired", ()):
             request = self.requests.get(rid)
-            if request is not None and getattr(request, "yue2_retain_acoustic_kv", False):
-                request.yue2_retain_acoustic_kv = False
-                self._free_request_blocks(request)
+            if request is not None:
+                self._release_acoustic_kv(request)
         for rid, payload in getattr(model_runner_output, "acoustic_ready", {}).items():
             request = self.requests.get(rid)
             if request is None or request.is_finished():

@@ -496,98 +496,26 @@ def test_capture_oom_reclaims_once(monkeypatch, mocker, stream, failure, caplog)
         assert all(graph.replay.call_count == 0 for graph in graphs)
 
 
-@pytest.mark.parametrize("finish", ["advance", "drain", "cancel"])
-def test_nar_retires_before_vae_and_can_cancel_while_waiting(monkeypatch, mocker, finish):
-    from vllm_omni.model_executor.models.yue2 import batched_nar
-    from vllm_omni.model_executor.models.yue2 import batched_synthesis as module
+def test_paged_cohort_retires_only_after_nar_fence_while_vae_is_pending(mocker):
+    from vllm_omni.model_executor.models.yue2.batched_synthesis import _DenoiseSlot
 
-    ready, engines, decoded, recorded = [False], [], [], []
+    queue = FixedBatchSynthesisQueue(None, 1, 1, 1024)
+    state = yue2._RequestState("borrowed", mocker.Mock(), first_chunk_kv=mocker.Mock())
+    slot = _DenoiseSlot(state, [object()], value=torch.zeros(2, 64), evaluation=2 * yue2.ODE_STEPS - 1)
+    queue.slots[0] = slot
+    mocker.patch.object(queue, "stream")
+    mocker.patch.object(torch.cuda, "stream", return_value=nullcontext())
+    fence = mocker.patch.object(torch.cuda, "Event").return_value
+    fence.query.return_value = False
+    mocker.patch.object(queue, "_pump_vae", return_value=False)
+    mocker.patch.object(queue, "_velocity_step", side_effect=lambda _: setattr(slot, "evaluation", 2 * yue2.ODE_STEPS))
 
-    class Event:
-        def record(self, *args):
-            self.nar = not args
-            recorded.append(self)
-
-        def query(self):
-            return ready[0] or (not self.nar and self is not job.waiting)
-
-        def synchronize(self):
-            ready[0] = True
-
-    class NAR(yue2.CachedNAR):
-        def __init__(self, model, chunks, pool, **kwargs):
-            self.lengths = [2] * (len(chunks) if isinstance(chunks, list) else 1)
-            self.key_offsets = list(range(0, len(self.lengths) + 1))
-            self.keys = self.values = torch.ones(1, len(self.lengths), 1, 1)
-            self.last_use = None
-            self.closed = 0
-            engines.append(self)
-
-        def prefill_iter(self):
-            yield
-
-        def solve_iter(self, steps):
-            yield
-            return torch.ones(sum(self.lengths), 64)
-
-        def close(self):
-            assert ready[0]
-            self.keys = self.values = None
-            self.closed += 1
-
-    def decode(vae, latents, *args):
-        assert engines and all(e.closed == 1 and e.keys is None for e in engines)
-        for latent in latents:
-            torch.testing.assert_close(latent, torch.ones(4, 64))
-        decoded.append(True)
-        yield
-        return [torch.ones(2, 8) for _ in latents]
-
-    monkeypatch.setattr(torch.cuda, "Event", Event)
-    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
-    monkeypatch.setattr(module, "BatchedCachedNAR", NAR)
-    monkeypatch.setattr(batched_nar, "BatchedCachedNAR", NAR)
-
-    def chunks(*args):
-        return [object(), object()]
-
-    monkeypatch.setattr(yue2, "song_chunks", chunks)
-    monkeypatch.setattr(module, "song_chunks", chunks)
-    monkeypatch.setattr(module, "decode_tiles_iter", decode)
-    model = mocker.Mock()
-    model._synthesis.graph_pool.handle.return_value = None
-    model.vae2llm = nn.Linear(1, 1)
-
-    def decode_one(latent):
-        return (yield from decode(None, [latent]))[0]
-
-    model._decode_latents_iter = decode_one
-
-    def work(keep):
-        return yue2.Yue2Backbone._song_iter(model, [1], [0], 7, keep)
-
-    job = yue2._SynthesisJob("retire", work)
-    job.stream = object()
-    job.work = work(job.keep)
-    job.advance()
-    assert job.waiting is not None and len(engines) == 2
-    record_count = len(recorded)
-    job.advance()
-    assert len(recorded) == record_count
-    assert not decoded and engines and not any(e.closed for e in engines)
-    if finish == "cancel":
-        job.cancel()
-        assert not decoded and job.work is None and not job.keep
-    else:
-        if finish == "drain":
-            job.drain()
-        else:
-            ready[0] = True
-            job.advance()
-        assert decoded == [True] and job.event is not None and job.error is None
-        job.release()
-    assert job.waiting is None
-    assert all(e.closed == 1 and e.keys is None for e in engines)
+    assert queue.pump()
+    assert not queue.retired and queue.slots == [None] and len(queue.vae_waiting) == 1
+    assert not queue.pump() and not queue.retired
+    fence.query.return_value = True
+    assert not queue.pump()
+    assert queue.retired == {"borrowed"} and len(queue.vae_waiting) == 1
 
 
 def test_fixed_cohort_waits_for_all_members_then_admits_in_fcfs_order(mocker):
