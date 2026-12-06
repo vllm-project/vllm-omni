@@ -15,7 +15,7 @@ from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
 from vllm_omni.worker_v2.streaming_audio import AudioRequest, StreamingAudioBuffer
 
 from .incremental_vae import incremental_vae_decode
-from .voxcpm2_talker import _RequestState
+from .voxcpm2_talker import _RequestState, _soft_limit_audio
 
 
 def pack_patch_context(context: torch.Tensor, lengths: torch.Tensor, patch: torch.Tensor):
@@ -291,6 +291,18 @@ class VoxCPM2ModelState(OmniModelState):
         indices = self.indices_for(states, batch_context)
         return self.next_embed.index_select(0, indices)
 
+    def _limit_pcm(self, pcm: torch.Tensor) -> torch.Tensor:
+        """Soft-clip decoder output near full scale when the limiter switch is on.
+
+        MRv2 deliveries bypass the talker's own ``_collect_audio`` slicing, so
+        both decode entry points (``decode_patch`` and ``decode_ready_slots``)
+        apply the same ``VLLM_OMNI_SPEECH_SOFT_LIMIT`` switch here to keep the
+        per-step and batched waveforms limited identically.
+        """
+        if getattr(self.model, "_soft_limit_enabled", False):
+            return _soft_limit_audio(pcm)
+        return pcm
+
     def decode_patch(self, slots, rows_valid, patch):
         # Keep the decode input in the VAE's configured dtype: the VAE's
         # weights live in _vae_dtype after the deployment-dtype cast, so an
@@ -309,7 +321,7 @@ class VoxCPM2ModelState(OmniModelState):
                 len(self.slots) + 1,
                 sr_cond,
             )
-            return pcm.reshape(len(slots), -1).float(), valid
+            return self._limit_pcm(pcm.reshape(len(slots), -1).float()), valid
         lengths = self.latent_context_lengths.index_select(0, slots)
         context = self.latent_context.index_select(0, slots)
         # Pack against the fp32 context (pack_patch_context torch.where's the
@@ -324,7 +336,7 @@ class VoxCPM2ModelState(OmniModelState):
         valid = rows_valid & self.active_slots.index_select(0, slots)
         self.latent_context.index_copy_(0, slots, torch.where(valid[:, None, None], tail, context))
         self.latent_context_lengths.index_copy_(0, slots, torch.where(valid, next_lengths, lengths))
-        return pcm.float(), valid
+        return self._limit_pcm(pcm.float()), valid
 
     def commit_patch(self, slots, valid, next_embed, patch, stop_logits):
         embeds = self.next_embed.index_select(0, slots)
@@ -582,6 +594,7 @@ class VoxCPM2ModelState(OmniModelState):
                 )
                 inputs[row, :, pad_frames:].copy_(source[:n_new].T)
         decoded = self.model._run_vae_decode(inputs)
+        decoded = self._limit_pcm(decoded)
         dcs = int(self.model.tts.audio_vae.decode_chunk_size)
         tail = min(frames, self.decode_pad.shape[1])
         slots = [self._slot_for(state) for state in states]

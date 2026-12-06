@@ -1160,6 +1160,30 @@ def _resolve_cfg_value(config_value: float) -> float:
     return value
 
 
+def _soft_limit_audio(audio: torch.Tensor) -> torch.Tensor:
+    """Asymptotic soft clip for VAE decoder output near full scale.
+
+    The downstream int16 conversion hard-clips any sample beyond ±1.0, which
+    renders hot onsets as harsh distortion ("pops"). Normal speech peaks sit
+    at 0.5-0.85 and pass through untouched; above the 0.90 knee, tanh
+    compresses the signal toward a 0.97 ceiling, so the conversion can never
+    hard-clip. Disable with ``VLLM_OMNI_SPEECH_SOFT_LIMIT=0``.
+    """
+    knee = 0.90
+    ceiling = 0.97
+    abs_audio = audio.abs()
+    return torch.where(
+        abs_audio > knee,
+        torch.sign(audio) * (knee + (ceiling - knee) * torch.tanh((abs_audio - knee) / (ceiling - knee))),
+        audio,
+    )
+
+
+def _soft_limit_enabled_from_env() -> bool:
+    """Resolve ``VLLM_OMNI_SPEECH_SOFT_LIMIT`` with the usual truthy spellings."""
+    return os.environ.get("VLLM_OMNI_SPEECH_SOFT_LIMIT", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
 class VoxCPM2TalkerForConditionalGeneration(nn.Module):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -1233,6 +1257,10 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
 
         self._inference_timesteps = self._runtime_config.inference_timesteps
         self._cfg_value = _resolve_cfg_value(self._runtime_config.cfg_value)
+        # Soft-clip VAE decoder output near full scale before the downstream
+        # int16 conversion (see _soft_limit_audio). Escape hatch for operators
+        # who need bit-exact decoder output.
+        self._soft_limit_enabled = _soft_limit_enabled_from_env()
         self._cfg_cutoff_ratio = self._runtime_config.cfg_cutoff_ratio
         # Number of trailing latent frames to keep as VAE receptive-field context
         # for sliding-window streaming decode. 12 matches the nanovllm reference
@@ -3781,6 +3809,8 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         with _NvtxRange("voxcpm2.vae_slice"):
             dcs = int(getattr(self.tts.audio_vae, "decode_chunk_size", audio.numel() // vae_frames))
             new_audio = audio[pad_frames * dcs : (pad_frames + n_new) * dcs]
+            if self._soft_limit_enabled:
+                new_audio = _soft_limit_audio(new_audio)
 
         # Roll the pad buffer: keep last N latent frames as context for next step.
         with _NvtxRange("voxcpm2.vae_pad_update"):
@@ -3928,6 +3958,8 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
                 with _NvtxRange("voxcpm2.vae_slice"):
                     dcs = int(getattr(self.tts.audio_vae, "decode_chunk_size", audio.numel() // vae_frames))
                     new_audio = audio[pad_frames * dcs : (pad_frames + n_new) * dcs]
+                    if self._soft_limit_enabled:
+                        new_audio = _soft_limit_audio(new_audio)
 
                 with _NvtxRange("voxcpm2.vae_pad_update"):
                     state.decode_pad = vae_input[-self._n_decode_pad_frames :].detach()
