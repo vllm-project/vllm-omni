@@ -25,6 +25,14 @@ RUN --mount=from=comparison-evidence,target=/run/comparison \
 # requirements/npu.txt pins torchaudio==2.10.0, which cannot sit next to torch
 # 2.14, so the editable install uses the CPU requirement set. The dev extra is
 # omitted. sgl-omni keeps the base interpreter.
+# The case image is the Buildkite job image. Its trust store must verify the
+# artifact upload, and the NPU runtime expects libjemalloc.so.2 to preload.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates libjemalloc2 && \
+    update-ca-certificates && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
+ENV LD_PRELOAD=libjemalloc.so.2
 ENV VLLM_OMNI_VENV=/opt/vllm-omni-benchmark
 COPY --from=vllm-omni . /opt/vllm-omni
 RUN printf '%s\n' 'numpy>=2' 'scipy>=1.18' > /tmp/comparison-npu-floor.txt \

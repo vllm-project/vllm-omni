@@ -147,6 +147,11 @@ def test_append_layer_installs_formal_client_packages():
     assert "--system-site-packages" not in text
     assert "COPY --from=vllm-omni . /opt/vllm-omni" in text
     assert 'ENV PATH="${VLLM_OMNI_VENV}/bin:${PATH}"' in text
+    assert "ca-certificates" in text
+    assert "update-ca-certificates" in text
+    assert "libjemalloc2" in text
+    assert "ENV LD_PRELOAD=libjemalloc.so.2" in text
+    assert text.index("apt-get install") < text.index("update-ca-certificates")
     for package in (
         "watchfiles",
         "pydantic-settings==2.14.2",
