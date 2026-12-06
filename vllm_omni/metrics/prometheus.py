@@ -292,15 +292,24 @@ class OmniPrometheusMetrics:
             reason=reason or "unknown",
         ).inc()
 
-    def count_request_watermark_status(self, modality: str, status: str) -> None:
-        """Count one finished request's watermark status for an output modality."""
+    def get_request_watermark_status_counter(self, modality: str, status: str) -> Counter | None:
+        """If logging stats, get the watermarking counter for a modality + status.
+
+        We also use this to initialize the watermarking counters to 0 at startup time.
+        """
         if not self._log_stats:
-            return
-        _watermark_requests_family.labels(
+            return None
+        return _watermark_requests_family.labels(
             model_name=self._model_name,
             modality=modality,
             status=status,
-        ).inc()
+        )
+
+    def count_request_watermark_status(self, modality: str, status: str) -> None:
+        """Count one finished request's watermark status for an output modality."""
+        counter = self.get_request_watermark_status_counter(modality, status)
+        if counter is not None:
+            counter.inc()
 
     def observe_kv_wait(self, connector_type: str, kv_wait_s: float) -> None:
         if not self._log_stats or kv_wait_s < 0:

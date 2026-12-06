@@ -69,7 +69,7 @@ from vllm_omni.metrics.utils import (
 )
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.watermarking import WATERMARKER_REGISTRY, Watermarker
-from vllm_omni.watermarking.metrics import count_finished_requests_watermark_status
+from vllm_omni.watermarking.metrics import WatermarkStatus, count_finished_requests_watermark_status
 from vllm_omni.watermarking.utils import watermark_outputs
 
 if TYPE_CHECKING:
@@ -2123,6 +2123,12 @@ class StagePool:
             if isinstance(output, OmniEngineCoreOutput) and output.request_id not in request_states
         ]
         self._discard_watermark_state(request_ids)
+
+    def init_watermark_metrics(self, prom_metrics: OmniPrometheusMetrics) -> None:
+        """Initialize every watermark status for the modalities this stage watermarks."""
+        for modality in self._watermarkers:
+            for status in WatermarkStatus:
+                prom_metrics.get_request_watermark_status_counter(modality, status.value)
 
     def _should_watermark(self, request_id: str) -> bool:
         """Indicates whether a given request should watermark or not."""

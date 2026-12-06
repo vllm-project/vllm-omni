@@ -541,6 +541,8 @@ class OrchestratorBase:
         self.collect_stage_metrics = collect_stage_metrics
         for pool in self.stage_pools:
             pool.collect_stage_metrics = collect_stage_metrics
+            if prom_metrics is not None:
+                pool.init_watermark_metrics(prom_metrics)
         self._prom_metrics = prom_metrics
         self._stage_replica_waiting: dict[tuple[int, int], int] = {}
         self._orch_monitor = create_orch_monitor(
