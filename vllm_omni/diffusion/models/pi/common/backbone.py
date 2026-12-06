@@ -102,6 +102,16 @@ def embed_image(paligemma: nn.Module, pixel_values: torch.Tensor) -> torch.Tenso
         target_dtype = next((param.dtype for param in parameters() if param.is_floating_point()), None)
         if target_dtype is not None:
             pixel_values = pixel_values.to(dtype=target_dtype)
+    enc = getattr(vision_tower, "vision_model", vision_tower)
+    if hasattr(enc, "embeddings") and hasattr(enc, "encoder"):
+        hidden = enc.embeddings(pixel_values)
+        enc_dtype = next((p.dtype for p in enc.encoder.parameters() if p.is_floating_point()), hidden.dtype)
+        hidden = enc.encoder(inputs_embeds=hidden.to(dtype=enc_dtype)).last_hidden_state
+        if hasattr(enc, "post_layernorm") and enc.post_layernorm is not None:
+            hidden = enc.post_layernorm(hidden)
+        proj = paligemma.model.multi_modal_projector
+        proj_dtype = next((p.dtype for p in proj.parameters() if p.is_floating_point()), hidden.dtype)
+        return proj(hidden.to(dtype=proj_dtype))
     vision_outputs = vision_tower(pixel_values)
     return paligemma.model.multi_modal_projector(vision_outputs.last_hidden_state)
 
@@ -178,11 +188,15 @@ def embed_multimodal_prefix(
     embeddings: list[torch.Tensor] = []
     padding_masks: list[torch.Tensor] = []
 
-    for image, image_mask in zip(images, image_masks):
-        image_embedding = embed_image(paligemma, image)
-        batch_size, num_image_tokens = image_embedding.shape[:2]
-        embeddings.append(image_embedding)
-        padding_masks.append(image_mask[:, None].expand(batch_size, num_image_tokens))
+    active_indices = [i for i, m in enumerate(image_masks) if m.any()]
+    if active_indices:
+        cat_images = torch.cat([images[i] for i in active_indices], dim=0)
+        cat_embeddings = embed_image(paligemma, cat_images)
+        batch_size, num_image_tokens = images[0].shape[0], cat_embeddings.shape[1]
+        for idx_pos, view_idx in enumerate(active_indices):
+            image_embedding = cat_embeddings[idx_pos * batch_size : (idx_pos + 1) * batch_size]
+            embeddings.append(image_embedding)
+            padding_masks.append(image_masks[view_idx][:, None].expand(batch_size, num_image_tokens))
 
     language_embedding = embed_language_tokens(paligemma, lang_tokens)
     embeddings.append(language_embedding)

@@ -11,8 +11,8 @@ SUPPORTED_INFERENCE_DTYPES = (torch.float32, torch.bfloat16)
 # parameters in float32. All other PaliGemma/action-expert parameters use
 # bfloat16, while projections owned by the outer Pi model remain float32.
 FLOAT32_IN_BFLOAT16_SELECTORS = (
-    "vision_tower",
-    "multi_modal_projector",
+    "patch_embedding",
+    "position_embedding",
     "input_layernorm",
     "post_attention_layernorm",
     "model.norm",

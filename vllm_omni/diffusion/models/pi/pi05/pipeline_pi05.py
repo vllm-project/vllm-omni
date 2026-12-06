@@ -81,6 +81,10 @@ class Pi05Pipeline(nn.Module):
     Registered as ``"Pi05Pipeline"`` in the diffusion registry.
     """
 
+    supports_weight_reload = True
+    supports_inplace_weight_reload = True
+    supports_request_batch = True
+
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = ""):
         super().__init__()
         self.od_config = od_config
@@ -95,17 +99,22 @@ class Pi05Pipeline(nn.Module):
         self._torch_dtype = self._resolve_dtype(od_config)
         self._device = pipeline_helpers.resolve_device()
 
-        self.tokenizer = self._load_tokenizer()
+        try:
+            self.tokenizer = self._load_tokenizer()
+        except Exception as exc:
+            logger.warning("Pi05Pipeline: tokenizer load failed (%s); raw robot_obs disabled, preprocessed_inputs still enabled.", exc)
+            self.tokenizer = None
         self.model = self._initialize_model()
 
-        self.processor = Pi05Processor(self.config, self.tokenizer, self._device)
+        self.processor = Pi05Processor(self.config, self.tokenizer, self._device) if self.tokenizer is not None else None
 
     # ------------------------------------------------------------------
     # Construction helpers
     # ------------------------------------------------------------------
     def _build_config(self, od_config: OmniDiffusionConfig) -> Pi05Config:
         """Read the config from the checkpoint, then let the deploy yaml override it."""
-        checkpoint_config = Pi05Config.from_pretrained(self.model_dir) if self.model_dir else None
+        has_cfg = bool(self.model_dir and os.path.exists(os.path.join(self.model_dir, "config.json")))
+        checkpoint_config = Pi05Config.from_pretrained(self.model_dir) if has_cfg else None
         if checkpoint_config is None:
             return Pi05Config.from_model_config(od_config.model_config)
         if not od_config.model_config:
@@ -163,6 +172,14 @@ class Pi05Pipeline(nn.Module):
         model.to(device=self._device)
         self._load_checkpoint(model)
         model.eval()
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        if os.environ.get("VLLM_OMNI_PI05_COMPILE", "0") == "1":
+            logger.info("Pi05Pipeline: compiling denoise_step and vision_tower with torch.compile(mode='default')")
+            model.denoise_step = torch.compile(model.denoise_step, mode="default", dynamic=True)
+            model.paligemma_with_expert.paligemma.model.vision_tower = torch.compile(
+                model.paligemma_with_expert.paligemma.model.vision_tower, mode="default", dynamic=True
+            )
         return model
 
     def _load_checkpoint(self, model: Pi05ForActionPrediction) -> None:
@@ -180,10 +197,12 @@ class Pi05Pipeline(nn.Module):
     # Framework weight-loading hook
     # ------------------------------------------------------------------
     def load_weights(self, weights=()):  # noqa: D401
-        """No-op for the diffusion loader: π0.5 self-loads its checkpoint."""
-        for _ in weights:
-            pass
-        return None
+        """Apply streamed WTE weights into the π0.5 model (non-strict per chunk)."""
+        weight_list = list(weights)
+        if not weight_list:
+            return None
+        filled = self.model.load_weights(weight_list, strict=False)
+        return {f"model.{k}" for k in filled}
 
     # ------------------------------------------------------------------
     # Inference
@@ -192,7 +211,67 @@ class Pi05Pipeline(nn.Module):
     def forward(self, req: OmniDiffusionRequest, **kwargs) -> DiffusionOutput:
         num_steps = pipeline_helpers.resolve_num_inference_steps(req.sampling_params)
         extra_args = getattr(req.sampling_params, "extra_args", None) or {}
+        preprocessed = extra_args.get("preprocessed_inputs")
         robot_obs = extra_args.get("robot_obs")
+        return_trace = bool(extra_args.get("return_trajectory_latents", False))
+
+        if preprocessed is not None:
+            images = [
+                torch.as_tensor(img, device=self._device, dtype=torch.float32)
+                for img in preprocessed["images"]
+            ]
+            image_masks = [
+                torch.as_tensor(mask, device=self._device, dtype=torch.bool)
+                for mask in preprocessed["image_masks"]
+            ]
+            lang_tokens = torch.as_tensor(preprocessed["lang_tokens"], device=self._device, dtype=torch.long)
+            lang_masks = torch.as_tensor(preprocessed["lang_masks"], device=self._device, dtype=torch.bool)
+            sigmas = preprocessed.get("sigmas")
+            sigmas_t = torch.as_tensor(sigmas, device=self._device, dtype=torch.float32) if sigmas is not None else None
+            noise = preprocessed.get("noise")
+            noise_t = torch.as_tensor(noise, device=self._device, dtype=torch.float32) if noise is not None else None
+            step_noises = preprocessed.get("step_noises")
+            step_noises_t = (
+                torch.as_tensor(step_noises, device=self._device, dtype=torch.float32)
+                if step_noises is not None
+                else None
+            )
+            if return_trace or sigmas_t is not None:
+                actions, chains, transition_logprobs = self.model.sample_actions_with_trace(
+                    images=images,
+                    image_masks=image_masks,
+                    lang_tokens=lang_tokens,
+                    lang_masks=lang_masks,
+                    noise=noise_t,
+                    num_steps=num_steps,
+                    sigmas=sigmas_t,
+                    step_noises=step_noises_t,
+                    generator=req.sampling_params.generator,
+                )
+                actions_np = actions.float().cpu().numpy()
+                chains_np = chains.float().cpu().numpy()
+                logprobs_np = transition_logprobs.float().cpu().numpy()
+                return DiffusionOutput(
+                    output={
+                        "actions": actions_np,
+                        "model_actions": actions_np,
+                        "chains": chains_np,
+                        "transition_logprobs": logprobs_np,
+                    },
+                    trajectory_latents=chains.float().cpu(),
+                    trajectory_log_probs=transition_logprobs.float().cpu(),
+                )
+            actions = self.model.sample_actions(
+                images=images,
+                image_masks=image_masks,
+                lang_tokens=lang_tokens,
+                lang_masks=lang_masks,
+                noise=noise_t,
+                num_steps=num_steps,
+                generator=req.sampling_params.generator,
+            )
+            actions_np = actions.float().cpu().numpy()
+            return DiffusionOutput(output={"actions": actions_np, "model_actions": actions_np})
 
         if robot_obs is None:
             # Dummy warmup path (no obs): return zeros so engine warmup/capture
@@ -210,7 +289,37 @@ class Pi05Pipeline(nn.Module):
                     },
                 )
             return DiffusionOutput(
-                error="Pi05Pipeline.forward requires sampling_params.extra_args['robot_obs'].",
+                error="Pi05Pipeline.forward requires sampling_params.extra_args['robot_obs'] or ['preprocessed_inputs'].",
+            )
+
+        if isinstance(robot_obs, list):
+            # Batched raw OpenPI eval observations
+            per_item = [self.processor.build_model_inputs(obs) for obs in robot_obs]
+            num_views = len(per_item[0][0])
+            images = [torch.cat([it[0][v] for it in per_item], dim=0) for v in range(num_views)]
+            image_masks = [torch.cat([it[1][v] for it in per_item], dim=0) for v in range(num_views)]
+            lang_tokens = torch.cat([it[2] for it in per_item], dim=0)
+            lang_masks = torch.cat([it[3] for it in per_item], dim=0)
+            noise = extra_args.get("noise")
+            noise_t = torch.as_tensor(noise, device=self._device, dtype=torch.float32) if noise is not None else None
+            actions = self.model.sample_actions(
+                images=images,
+                image_masks=image_masks,
+                lang_tokens=lang_tokens,
+                lang_masks=lang_masks,
+                noise=noise_t,
+                num_steps=num_steps,
+                generator=req.sampling_params.generator,
+            )
+            out_actions = np.stack(
+                [self.processor.build_model_outputs(actions[i : i + 1], robot_obs[i]) for i in range(len(robot_obs))],
+                axis=0,
+            )
+            return DiffusionOutput(
+                output={
+                    "actions": out_actions,
+                    "model_actions": actions.float().cpu().numpy(),
+                }
             )
 
         images, image_masks, lang_tokens, lang_masks = self.processor.build_model_inputs(robot_obs)
@@ -224,4 +333,9 @@ class Pi05Pipeline(nn.Module):
             generator=req.sampling_params.generator,
         )
 
-        return DiffusionOutput(output={"actions": self.processor.build_model_outputs(actions, robot_obs)})
+        return DiffusionOutput(
+            output={
+                "actions": self.processor.build_model_outputs(actions, robot_obs),
+                "model_actions": actions.float().cpu().numpy(),
+            }
+        )

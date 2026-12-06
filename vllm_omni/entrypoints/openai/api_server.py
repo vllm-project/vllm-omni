@@ -248,7 +248,7 @@ from vllm_omni.entrypoints.openai.video.segmentation.helpers import (
     supports_video_segmentation,
 )
 from vllm_omni.entrypoints.openpi.serving import ServingRealtimeRobotOpenPI
-from vllm_omni.entrypoints.serve import weight_transfer_api
+from vllm_omni.entrypoints.serve import policy_batch_api, weight_transfer_api
 from vllm_omni.entrypoints.serve.omni_control.protocol import OmniSleepRequest, OmniWakeupRequest
 from vllm_omni.entrypoints.serve.profile.protocol import ProfileRequest
 from vllm_omni.entrypoints.serve.profile.utils import _should_enable_profiler_endpoints
@@ -481,6 +481,9 @@ async def omni_run_server_worker(
             from vllm_omni.diffusion.models.seedvr2.long_video import register_routes
 
             register_routes(app, args.port)
+
+        # OMNI: Mount batch HTTP policy rollout routes (RLinf / VLA integration).
+        app.include_router(policy_batch_api.router)
 
         # OMNI: Mount the weight-transfer admin routes only when the feature
         # is enabled via weight_transfer_config (mirrors upstream vLLM, which
