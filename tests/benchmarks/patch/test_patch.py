@@ -1684,8 +1684,15 @@ async def test_seed_tts_chat_audio_icl_uses_only_nonempty_audio_chunks(mocker: M
     stream.append(b"data: [DONE]\n\n")
     session = mocker.Mock()
     session.post.return_value = MockResponse(200, stream)
-    timestamps = iter([10.0, 10.2, 10.23, 10.25, 10.26, 10.41])
-    mocker.patch.object(patch, "time", SimpleNamespace(perf_counter=lambda: next(timestamps, 10.5)))
+    now = 10.0
+
+    async def timed_reads():
+        nonlocal now
+        for now, chunk in zip([10.2, 10.23, 10.25, 10.26, 10.41, 10.5], stream, strict=True):
+            yield chunk
+
+    mocker.patch.object(session.post.return_value, "iter_any", timed_reads)
+    mocker.patch.object(patch, "time", SimpleNamespace(perf_counter=lambda: now))
 
     output = await async_request_openai_chat_omni_completions(_seed_tts_request_func_input(), session)
 
