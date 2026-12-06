@@ -19,6 +19,13 @@ REPO = "https://github.com/sgl-project/sglang-omni.git"
 IMAGE = "swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/sglang-omni-comparison-npu"
 OFFICIAL_SGLANG_IMAGE = "lmsysorg/sglang"
 NJU_SGLANG_MIRROR = "quay.nju.edu.cn/ascend/sglang"
+# Same indexes as the NPU CI recipe: Huawei Cloud for PyPI, Ascend CANN for extras.
+PYPI_INDEX_URL = "https://mirrors.huaweicloud.com/repository/pypi/simple"
+PYPI_EXTRA_INDEX_URL = "https://ascend.devcloud.huaweicloud.com/cann/pypi/simple"
+PYPI_ENV = (
+    f"ENV PIP_EXTRA_INDEX_URL={PYPI_EXTRA_INDEX_URL} \\\n"
+    "    PIP_DEFAULT_TIMEOUT=60\n"
+).encode()
 # SWR cache on the comparison repository. Official NPU CI uses
 # vllm-omni-ci-npu:build-cache-a3 and must not be written here.
 CACHE_TAG = "comparison-build-cache-a3"
@@ -146,10 +153,20 @@ def strip_frontend_syntax(dockerfile: bytes) -> bytes:
     return b"".join(line for line in dockerfile.splitlines(keepends=True) if not _SYNTAX_DIRECTIVE.match(line))
 
 
+def with_comparison_pypi_env(dockerfile: bytes) -> bytes:
+    """Apply the NPU CI pip indexes to every later RUN, including install_npu.sh."""
+    lines = dockerfile.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        if line.lstrip().upper().startswith(b"FROM "):
+            return b"".join(lines[: index + 1]) + PYPI_ENV + b"".join(lines[index + 1 :])
+    raise ValueError("Comparison NPU Dockerfile has no FROM line for the PyPI mirror")
+
+
 def assemble_dockerfile(upstream: bytes, extra: bytes | None = None) -> bytes:
     if extra is None:
         extra = Path("docker/Dockerfile.comparison-npu").read_bytes()
-    return strip_frontend_syntax(upstream).rstrip(b"\n") + b"\n" + extra.lstrip(b"\n")
+    body = with_comparison_pypi_env(strip_frontend_syntax(upstream)).rstrip(b"\n")
+    return body + b"\n" + extra.lstrip(b"\n")
 
 
 def build_image(directory: Path, checkout: Path, source: dict) -> str:
@@ -183,6 +200,8 @@ def build_image(directory: Path, checkout: Path, source: dict) -> str:
         "platform=linux/arm64",
         "--opt",
         f"build-arg:SGLANG_IMAGE={nju_sglang_pull(source['sglang_base_image'])}",
+        "--opt",
+        f"build-arg:PIP_INDEX_URL={PYPI_INDEX_URL}",
         "--import-cache",
         f"type=registry,ref={IMAGE}:{CACHE_TAG}",
         "--export-cache",

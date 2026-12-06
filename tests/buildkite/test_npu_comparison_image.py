@@ -95,7 +95,11 @@ def test_frontend_syntax_directives_are_removed(builder):
     )
     text = builder.assemble_dockerfile(upstream, b"RUN echo kept\n").decode()
     assert "syntax" not in text
-    assert text.startswith("# keep this comment\nARG SGLANG_IMAGE\nFROM ${SGLANG_IMAGE}\nRUN echo kept\n")
+    assert "https://mirrors.huaweicloud.com/repository/pypi/simple" not in text
+    assert "https://ascend.devcloud.huaweicloud.com/cann/pypi/simple" in text
+    assert "PIP_DEFAULT_TIMEOUT=60" in text
+    assert text.index("FROM ${SGLANG_IMAGE}\n") < text.index("PIP_EXTRA_INDEX_URL=")
+    assert text.index("PIP_DEFAULT_TIMEOUT=60") < text.index("RUN echo kept\n")
 
 
 def test_append_layer_installs_formal_client_packages():
@@ -169,6 +173,9 @@ def test_image_build_freezes_main_in_process_and_writes_json(builder, upstream, 
             assert mirror == "quay.nju.edu.cn/ascend/sglang:v0.5.23-cann9.1.0-a3@" + DIGEST
             assert f"build-arg:SGLANG_IMAGE={mirror}" in args
             assert f"build-arg:SGLANG_IMAGE={BASE}" not in args
+            assert f"build-arg:PIP_INDEX_URL={builder.PYPI_INDEX_URL}" in args
+            assert builder.PYPI_INDEX_URL == "https://mirrors.huaweicloud.com/repository/pypi/simple"
+            assert "https://pypi.org/simple" not in " ".join(args)
             cache = f"type=registry,ref={builder.IMAGE}:{builder.CACHE_TAG}"
             assert "--import-cache" in args and cache in args
             assert "--export-cache" in args and f"{cache},mode=max,ignore-error=true" in args
@@ -186,6 +193,8 @@ def test_image_build_freezes_main_in_process_and_writes_json(builder, upstream, 
             recipe_text = recipe.read_text()
             assert "syntax=" not in recipe_text
             assert "ARG SGLANG_IMAGE" in recipe_text and "FROM ${SGLANG_IMAGE}" in recipe_text
+            assert builder.PYPI_EXTRA_INDEX_URL in recipe_text
+            assert "PIP_DEFAULT_TIMEOUT=60" in recipe_text
             assert "python -I /run/comparison/comparison_image.py --installed" in recipe_text
             evidence = Path(next(a.removeprefix("evidence=") for a in args if a.startswith("evidence=")))
             recorded = json.loads((evidence / "source.json").read_text())
