@@ -1,5 +1,7 @@
 # MiniMax H3 on Ascend NPU
 
+[Model guide](MiniMax-H3.md) · [Deployment choices](MiniMax-H3.md#choose-a-deployment) · [HTTP API](MiniMax-H3.md#http-api-examples)
+
 > Joint video and audio generation with text, first/last keyframes, and mixed
 > image/video/audio references — Ascend NPU deployment guide for Atlas 800I A2
 > and Atlas 800I A3
