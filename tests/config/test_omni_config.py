@@ -62,6 +62,7 @@ from vllm_omni.config.stage_config import (
     load_deploy_config,
     merge_pipeline_deploy,
     resolve_deploy_yaml,
+    resolve_stage_model_runner,
     update_deploy_config_async_chunk_enabled,
 )
 from vllm_omni.diffusion.data import OmniDiffusionConfig
@@ -1584,7 +1585,7 @@ def test_fish_omni_npu_profile_is_mrv2_tp_ep():
     assert stage0.enforce_eager is False
     assert stage0.gpu_memory_utilization == 0.72
     assert stage0.devices == "0,1"
-    assert stage1.model_runner == "v1"
+    assert resolve_stage_model_runner(deploy, stage1) == "v2"
     assert stage1.gpu_memory_utilization == 0.1
     assert stage1.devices == "1"
 
