@@ -1145,6 +1145,21 @@ async def test_the_fast_path_stops_at_the_step_budget(harness, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_tool_response_injection_is_not_capped_by_the_step_budget(harness, monkeypatch):
+    h = harness
+    monkeypatch.setattr(plugin_module, "_FAST_PATH_MAX_STEPS", 3)
+    await h.run(append_audio(samples=1280))
+
+    for _ in range(5):
+        await deliver(h, nvc_function_fast_path=2)
+        assert h.runner.run.fast_path_active is True
+    assert h.stage0_request_id() not in h.runner.plugin._fast_path_steps
+
+    await deliver_decoded_frame(h, fast_path=False)
+    assert h.runner.run.fast_path_active is False
+
+
+@pytest.mark.asyncio
 async def test_audio_decoded_alongside_a_fast_step_is_not_delivered(harness):
     h = harness
     await h.run(append_audio(samples=1280))
