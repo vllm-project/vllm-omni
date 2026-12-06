@@ -54,12 +54,14 @@ class BatchedCachedNAR(CachedNAR):
         for row, (chunk, start, end, view) in enumerate(
             zip(self.chunks, self.key_offsets, self.key_offsets[1:], views)
         ):
-            if prepared is not None:
+            if prepared is not None and prepared[row] is not None:
                 member = prepared[row]
                 if view is None:
                     stop = start + member.ar_length
                     self.keys[:, start:stop].copy_(member.keys[:, : member.ar_length])
                     self.values[:, start:stop].copy_(member.values[:, : member.ar_length])
+                    member.keys = self.keys[:, start:end]
+                    member.values = self.values[:, start:end]
             elif view is not None:
                 view.wait_ready()
                 member = CachedNAR(self.model, chunk, self.pool, paged_kv=view)
@@ -69,6 +71,7 @@ class BatchedCachedNAR(CachedNAR):
                 )
                 yield
             members.append(member)
+        self.members = members
         if self.paged_views is not None:
             first = views[0]
             width = max(view.block_table.shape[1] for view in views)

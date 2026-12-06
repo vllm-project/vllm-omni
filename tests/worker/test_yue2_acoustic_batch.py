@@ -104,9 +104,15 @@ def test_fallback_prefills_every_conditioning_token(tiny_model, mocker, context,
     queue.submit(yue2._RequestState("song", mocker.Mock(seed=17), prefix_ids=[1], history=history))
     queue._admit()
     slot = queue.slots[0]
+    mocker.patch.object(queue, "_retire")
+    mocker.patch.object(batched_nar.BatchedCachedNAR, "velocity", side_effect=lambda inputs, _: torch.cat(inputs))
     for slot.index, chunk in enumerate(slot.chunks):
-        engine, _ = queue._prepare(slot)
-        assert engine.paged_kv is None and seen[-1] == chunk.ar_tokens
+        slot.engine = slot.value = slot.midpoint = None
+        slot.evaluation = 0
+        queue._velocity_step([slot])
+        packed = queue.packed[False][1]
+        assert packed.paged_kv is None and seen[-1] == chunk.ar_tokens
+        assert slot.engine.keys.untyped_storage().data_ptr() == packed.keys.untyped_storage().data_ptr()
     assert [len(ids) for ids in seen] == expected
     assert [token for ids in seen for token in ids[1:-1]] == history
 

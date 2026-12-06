@@ -195,22 +195,6 @@ class FixedBatchSynthesisQueue(_SynthesisQueue):
             tokens += cost
             temporary_tokens += temporary_cost
 
-    def _prepare(self, slot):
-        chunk = slot.chunks[slot.index]
-        view = slot.view
-
-        weight = next(self.model.vae2llm.parameters())
-        if view is not None:
-            view.wait_ready()
-        device = weight.device
-        engine = CachedNAR(
-            self.model,
-            chunk,
-            self.graph_pool.handle(device),
-            paged_kv=view,
-        )
-        return engine, chunk.noise.to(device=device, dtype=engine.dtype, non_blocking=True)
-
     def _retire(self, *items, request_id=None):
         if not items and request_id is None:
             return
@@ -219,9 +203,6 @@ class FixedBatchSynthesisQueue(_SynthesisQueue):
         self.releasing.append((event, items, request_id))
 
     def _velocity_step(self, rows):
-        for slot in rows:
-            if slot.engine is None:
-                slot.engine, slot.value = self._prepare(slot)
         members = tuple((slot.state.request_id, slot.index) for slot in rows)
         paged = all(slot.view is not None for slot in rows)
         layout = paged
@@ -230,14 +211,19 @@ class FixedBatchSynthesisQueue(_SynthesisQueue):
             if engine is not None:
                 self._retire(engine)
             self.packed.pop(layout, None)
+            device = next(self.model.vae2llm.parameters()).device
             engine = BatchedCachedNAR(
                 self.model,
                 [slot.chunks[slot.index] for slot in rows],
-                self.graph_pool.handle(rows[0].value.device) if rows[0].value.is_cuda else None,
-                paged_views=[slot.engine.paged_kv for slot in rows] if paged else None,
+                self.graph_pool.handle(device) if device.type == "cuda" else None,
+                paged_views=[slot.view for slot in rows] if paged else None,
             )
             for _ in engine.prefill_iter(prepared=[slot.engine for slot in rows]):
                 pass
+            for slot, member in zip(rows, engine.members, strict=True):
+                slot.engine = member
+                if slot.value is None:
+                    slot.value = member.chunk.noise.to(device=device, dtype=engine.dtype, non_blocking=True)
             self.packed[layout] = (members, engine)
         inputs = [slot.value if slot.evaluation % 2 == 0 else slot.midpoint for slot in rows]
         times = [self._times[slot.evaluation] for slot in rows]
