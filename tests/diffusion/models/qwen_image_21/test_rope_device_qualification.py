@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from contextlib import contextmanager
 from unittest.mock import Mock
 
 import pytest
@@ -43,32 +44,38 @@ def test_npu_mixed_prompt_rotary_matches_single_requests():
 
 @pytest.mark.cpu
 @pytest.mark.parametrize(
-    "version,hip,device,expected",
+    "probe_result,hip,device,expected",
     [
-        ("2.13.0+cu130", None, "cuda:1", True),
-        ("2.12.0", None, "cuda:1", False),
-        ("2.13.0", "7.0", "cuda:1", False),
-        ("2.13.0", None, "cpu", False),
+        ((True, False), None, "cuda:1", True),
+        ((True, True), None, "cuda:1", True),
+        (None, None, "cuda:1", False),
+        ((True, False), "7.0", "cuda:1", False),
+        ((True, False), None, "cpu", False),
     ],
 )
-def test_exact_rope_stack_and_input_device(monkeypatch, version, hip, device, expected):
-    backend = Mock()
-    backend.get_device_capability.return_value = (10, 3)
-    monkeypatch.setattr(torch, "get_device_module", Mock(return_value=backend))
-    monkeypatch.setattr(torch, "__version__", version)
+def test_exact_rope_stack_and_input_device(monkeypatch, probe_result, hip, device, expected):
+    monkeypatch.setattr(pointwise, "_ROPE_FMA_MODE_CACHE", {})
+    monkeypatch.setattr(pointwise, "HAS_TRITON", True)
     monkeypatch.setattr(torch.version, "hip", hip)
-    assert pointwise.supports_exact_rope(torch.device(device)) is expected
-    if expected:
-        backend.get_device_capability.assert_called_once_with(torch.device(device))
+    probe = Mock(return_value=probe_result)
+    monkeypatch.setattr(pointwise, "_probe_exact_rope_mode", probe)
+    monkeypatch.setattr(pointwise, "_is_cuda_graph_capturing", lambda device: False)
+
+    target = torch.device(device)
+    assert pointwise.supports_exact_rope(target) is expected
+    if target.type == "cuda" and hip is None:
+        probe.assert_called_once_with(target)
+        # Cached on the second call for the same device index.
+        assert pointwise.supports_exact_rope(target) is expected
+        probe.assert_called_once_with(target)
     else:
-        backend.get_device_capability.assert_not_called()
+        probe.assert_not_called()
 
 
 @pytest.mark.cpu
-@pytest.mark.parametrize("capability", [(8, 0), (9, 0), (10, 0), (12, 0)])
 @pytest.mark.parametrize("path", ["rotary", "qk_rotary"])
 @torch.no_grad()
-def test_unqualified_device_declines_before_allocation(monkeypatch, capability, path):
+def test_unqualified_device_declines_before_allocation(monkeypatch, path):
     device = torch.device("cuda", 1)
 
     def tensor(shape, dtype=torch.bfloat16):
@@ -81,20 +88,92 @@ def test_unqualified_device_declines_before_allocation(monkeypatch, capability, 
     q = tensor((1, 2, 1, 128))
     weight = tensor((128,))
     freqs = tensor((2, 64), torch.complex64)
-    backend = Mock()
-    backend.get_device_capability.return_value = capability
-    monkeypatch.setattr(torch, "get_device_module", Mock(return_value=backend))
-    monkeypatch.setattr(torch, "__version__", "2.13.0")
+    monkeypatch.setattr(pointwise, "_ROPE_FMA_MODE_CACHE", {})
+    monkeypatch.setattr(fused_qk, "_QK_ROTARY_MODE_CACHE", {})
     monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setattr(pointwise, "HAS_TRITON", True)
     monkeypatch.setattr(fused_qk, "HAS_TRITON", True)
+    monkeypatch.setattr(pointwise, "_is_cuda_graph_capturing", lambda device: False)
+    probe = Mock(return_value=None)
+    monkeypatch.setattr(pointwise, "_probe_exact_rope_mode", probe)
     monkeypatch.setattr(torch, "empty", Mock(side_effect=AssertionError("unqualified kernel allocation")))
 
     if path == "rotary":
         assert pointwise.rotary(q, freqs) is None
     else:
         assert fused_qk.qk_rotary(q, q, weight, weight, freqs, 1e-6) is None
-    backend.get_device_capability.assert_called_once_with(device)
+    probe.assert_called_once_with(device)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("op", ["residual", "silu_mul", "rotary", "qk_rotary"])
+@torch.no_grad()
+def test_exact_bf16_launches_under_input_device_context(monkeypatch, op):
+    device = torch.device("cuda", 1)
+    entered_devices: list[torch.device] = []
+
+    @contextmanager
+    def record_device(dev):
+        entered_devices.append(dev)
+        yield
+
+    def fake_tensor(shape, dtype=torch.bfloat16):
+        value = Mock(device=device, dtype=dtype, shape=shape, ndim=len(shape))
+        if len(shape) == 4:
+            s2 = shape[3]
+            s1 = shape[2] * s2
+            s0 = shape[1] * s1
+            value.stride.side_effect = lambda dim=None: (s0, s1, s2, 1) if dim is None else (s0, s1, s2, 1)[dim]
+        elif len(shape) == 3:
+            s1 = shape[2]
+            s0 = shape[1] * s1
+            value.stride.side_effect = lambda dim=None: (s0, s1, 1) if dim is None else (s0, s1, 1)[dim]
+        else:
+            value.stride.return_value = 1
+        numel = 1
+        for d in shape:
+            numel *= d
+        value.numel.return_value = numel
+        value.is_contiguous.return_value = True
+        return value
+
+    launcher = Mock()
+    kernel = Mock()
+    kernel.__getitem__ = Mock(return_value=launcher)
+
+    monkeypatch.setattr(torch, "get_device_module", lambda dev: Mock(device=record_device))
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(pointwise, "HAS_TRITON", True)
+    monkeypatch.setattr(fused_qk, "HAS_TRITON", True)
+    monkeypatch.setattr(pointwise, "_ROPE_FMA_MODE_CACHE", {1: (True, False)})
+    monkeypatch.setattr(fused_qk, "_QK_ROTARY_MODE_CACHE", {1: (True, False)})
+    monkeypatch.setattr(pointwise, "_residual_kernel", kernel, raising=False)
+    monkeypatch.setattr(pointwise, "_silu_mul_kernel", kernel, raising=False)
+    monkeypatch.setattr(pointwise, "_rope_kernel", kernel, raising=False)
+    monkeypatch.setattr(fused_qk, "_full", kernel, raising=False)
+    monkeypatch.setattr(torch, "empty", lambda shape, **kw: fake_tensor(shape, kw.get("dtype", torch.bfloat16)))
+    monkeypatch.setattr(torch, "empty_like", lambda t, **kw: fake_tensor(t.shape, kw.get("dtype", t.dtype)))
+    monkeypatch.setattr(torch, "view_as_real", lambda t: fake_tensor((*t.shape, 2), torch.float32))
+
+    if op == "residual":
+        x, y, g = (fake_tensor((2, 16)) for _ in range(3))
+        pointwise.residual(x, y, g)
+    elif op == "silu_mul":
+        g, u = (fake_tensor((2, 16)) for _ in range(2))
+        pointwise.silu_mul(g, u)
+    elif op == "rotary":
+        x = fake_tensor((1, 4, 2, 128))
+        freqs = fake_tensor((4, 64), torch.complex64)
+        pointwise.rotary(x, freqs)
+    else:
+        q = fake_tensor((1, 4, 2, 128))
+        k = fake_tensor((1, 4, 2, 128))
+        w = fake_tensor((128,))
+        freqs = fake_tensor((4, 64), torch.complex64)
+        fused_qk.qk_rotary(q, k, w, w, freqs, 1e-6)
+
+    assert entered_devices == [device]
+    launcher.assert_called_once()
 
 
 @pytest.mark.cpu
@@ -164,8 +243,10 @@ def test_unqualified_attention_uses_reference_norm_and_rope(monkeypatch):
 
     attention.attn = check_attention
     attention.to_out = torch.nn.Identity()
-    # Exercise the real fallback chain on CUDA while simulating an SM90 input device.
-    monkeypatch.setattr(torch.get_device_module("cuda"), "get_device_capability", lambda device: (9, 0))
+    # Exercise the real fallback chain on CUDA while simulating an unqualified stack.
+    monkeypatch.setattr(pointwise, "_ROPE_FMA_MODE_CACHE", {})
+    monkeypatch.setattr(fused_qk, "_QK_ROTARY_MODE_CACHE", {})
+    monkeypatch.setattr(pointwise, "_probe_exact_rope_mode", lambda device: None)
     forbidden = Mock()
     forbidden.__getitem__ = Mock(side_effect=AssertionError("unqualified RoPE kernel launch"))
     monkeypatch.setattr(pointwise, "_rope_kernel", forbidden)
@@ -176,3 +257,47 @@ def test_unqualified_attention_uses_reference_norm_and_rope(monkeypatch):
     result = attention(torch.empty(2, sequence, 4096, device=DEVICE_TYPE, dtype=torch.bfloat16), freqs)
     assert observed == [True]
     torch.testing.assert_close(result, projection[:, :, 2].flatten(2), rtol=0, atol=0)
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@torch.no_grad()
+def test_exact_bf16_runtime_probe_bitexact_and_dynamic_shapes():
+    """Verify probed bit-exactness across packed views and dynamic sequence lengths."""
+    device = torch.device("cuda")
+    pointwise._ROPE_FMA_MODE_CACHE.clear()
+    fused_qk._QK_ROTARY_MODE_CACHE.clear()
+
+    assert pointwise.supports_exact_rope(device)
+    torch.manual_seed(42)
+
+    # Pointwise residual and silu_mul bit-exactness across dynamic sizes.
+    for size in (17, 1024, 65537):
+        x = torch.randn(size, device=device, dtype=torch.bfloat16)
+        y = torch.randn(size, device=device, dtype=torch.bfloat16)
+        g = torch.randn(size, device=device, dtype=torch.bfloat16)
+        assert torch.equal(pointwise.residual(x, y, g).view(torch.int16), (x + g * y).view(torch.int16))
+        assert torch.equal(
+            pointwise.silu_mul(g, y).view(torch.int16), (torch.nn.functional.silu(g) * y).view(torch.int16)
+        )
+
+    # rotary and qk_rotary across packed non-contiguous views, dynamic shapes, and varying exponents.
+    wq = torch.randn(128, device=device, dtype=torch.bfloat16)
+    wk = torch.randn(128, device=device, dtype=torch.bfloat16)
+    for batch, seq, heads in ((1, 17, 24), (2, 131, 32), (1, 513, 48)):
+        packed = torch.randn(batch, seq, 3, heads, 128, device=device, dtype=torch.bfloat16)
+        exponents = torch.randint(-8, 8, packed.shape, device=device).float()
+        packed.mul_(torch.exp2(exponents).to(torch.bfloat16))
+        q, k = packed[:, :, 0], packed[:, :, 1]
+        angles = torch.randn(seq, 64, device=device, dtype=torch.float32)
+        freqs = torch.complex(angles.cos(), angles.sin())
+
+        actual_rope = pointwise.rotary(q, freqs)
+        assert actual_rope is not None
+        expected_rope = pointwise._eager_complex64_rope(q, freqs)
+        assert torch.equal(actual_rope.view(torch.int16), expected_rope.view(torch.int16))
+
+        actual_qk = fused_qk.qk_rotary(q, k, wq, wk, freqs, 1e-6)
+        if actual_qk is not None:
+            expected_q, expected_k = fused_qk._eager_qk_rotary(q, k, wq, wk, freqs, 1e-6)
+            assert torch.equal(actual_qk[0].view(torch.int16), expected_q.view(torch.int16))
+            assert torch.equal(actual_qk[1].view(torch.int16), expected_k.view(torch.int16))
