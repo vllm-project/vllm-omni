@@ -1032,7 +1032,8 @@ for queue updates and the final validity check before delivery.
   segment's terminal decode and clears it at the boundary. Intermediate
   snapshots carry only the identity. For a speaking unit the benchmark waits
   for the response belonging to its model turn to finish. A turn that ends
-  without output emits a terminal listen with the same epoch and turn ID. A later padding
+  without output, including at the continuation limit, emits a terminal listen
+  with the same epoch and turn ID. A later padding
   unit's listen can arrive while that response is still in the Talker.
   Models opt in through `supports_input_processing_ack`; commits without a
   distinct submitted item do not advertise the barrier. This includes deferred

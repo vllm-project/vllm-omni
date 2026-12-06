@@ -442,8 +442,19 @@ async def test_reference_singleflight_survives_waiter_cancellation(adapter, monk
     try:
         first = asyncio.create_task(adapter.resolve_voice(reference(6, seed=1)))
         await asyncio.wait_for(gate.started.wait(), 30)
+        second_lookup = asyncio.Event()
+        cache = adapter.ctx.server._speaker_cache
+        lookup = cache.get
+
+        def observe_miss(key):
+            cached = lookup(key)
+            assert cached is None
+            second_lookup.set()
+            return cached
+
+        monkeypatch.setattr(cache, "get", observe_miss)
         second = asyncio.create_task(adapter.resolve_voice(reference(6, seed=1, mime="audio/x-wav")))
-        await asyncio.sleep(0.1)
+        await asyncio.wait_for(second_lookup.wait(), 30)
         first.cancel()
         with pytest.raises(asyncio.CancelledError):
             await first
@@ -474,7 +485,7 @@ async def test_short_reference_is_repeated_and_encoded_with_its_batch(adapter, m
             asyncio.create_task(adapter.resolve_voice(reference(2, seed=2))),
             asyncio.create_task(adapter.resolve_voice(reference(6, seed=3))),
         ]
-        await asyncio.sleep(0.1)
+        await wait_for_admission(adapter, [blocker, *pair])
         gate.released.set()
         await blocker
         short, long = await asyncio.wait_for(asyncio.gather(*pair), 60)

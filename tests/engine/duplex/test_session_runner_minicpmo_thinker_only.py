@@ -121,12 +121,18 @@ async def test_processed_input_reports_thinker_only_unit_outcome(token_ids: list
 
 
 @pytest.mark.asyncio
-async def test_processed_turn_without_text_finishes_on_its_terminal_listen() -> None:
+@pytest.mark.parametrize(
+    ("tokens", "reason"),
+    [([SPEAK, TURN_EOS, LISTEN], "model_turn_completed_without_output"), ([CHUNK_EOS], "continuation_limit")],
+)
+async def test_processed_turn_without_text_finishes_on_its_terminal_listen(tokens, reason, monkeypatch) -> None:
     h = await open_harness(plugin=_thinker_only_plugin(), stage_count=1)
     try:
         await h.run(append_audio(samples=16001))
         committed = find(await h.run(commands.Commit()), "input_audio_buffer.committed")
-        output = _stage0(h.stage0_request_id(), [SPEAK, TURN_EOS, LISTEN], "", stop=True)
+        if reason == "continuation_limit":
+            monkeypatch.setattr(h.runner.model, "_AUTO_RESPONSE_MAX_CONTINUATION_UNITS", 0)
+        output = _stage0(h.stage0_request_id(), tokens, "", stop=True)
         events = await h.deliver_and_settle(
             output,
             stage_id=0,
@@ -139,7 +145,10 @@ async def test_processed_turn_without_text_finishes_on_its_terminal_listen() -> 
         assert ack["event"]["model_listen"] is False
         assert "response.done" not in types(events)
         terminal = find(events, "response.listen").to_realtime()
-        assert terminal["response"]["metadata"]["reason"] == "model_turn_completed_without_output"
+        metadata = terminal["response"]["metadata"]
+        assert metadata["reason"] == reason
+        assert metadata["epoch"] == ack["event"]["epoch"]
+        assert metadata["vllm_omni"]["model_turn_id"] == ack["event"]["model_turn_id"]
         wire = [committed.to_realtime(), ack]
         assert not _residual_unit_decided(wire, 0, settled_silence_is_terminal=True)
         assert _residual_unit_decided([*wire, terminal], 0)

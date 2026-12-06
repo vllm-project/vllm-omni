@@ -2320,11 +2320,14 @@ decision and does not require a generated response. For a speaking unit, match
 its `model_turn_id` and epoch to `response.created.response.metadata.duplex_event`
 when available, then wait for that response ID to finish. If the model ends the
 turn without opening a response, it emits a `response.listen` with reason
-`model_turn_completed_without_output`, the same epoch, and a matching
+`model_turn_completed_without_output` or `continuation_limit`, the same epoch, and a matching
 `response.metadata.vllm_omni.model_turn_id`. A listen from a later
 silence-padding unit can arrive before the reply opens. Any open response must
 still finish before a client closes the session. A response failure terminates
-the request without promising a processing event.
+the request without promising a processing event. If the model fails before
+opening a response, there is no response ID to wait for. For example, MiniCPM-o
+reports `runtime_data_plane_unterminated_unit` if Stage0 reaches its token limit
+without a unit terminator.
 
 A commit deferred behind an active response can be combined with later input before
 Stage0 receives it. Its acceptance event omits `processing_required`, as shown below.

@@ -127,6 +127,8 @@ def test_malformed_processing_promise_reports_missing_item():
         ("model_listen", 7, 0),
         ("model_turn_completed_without_output", 6, 0),
         ("model_turn_completed_without_output", 7, 1),
+        ("continuation_limit", 6, 0),
+        ("continuation_limit", 7, 1),
     ],
 )
 def test_other_terminal_listen_cannot_close_speaking_turn(reason, turn, epoch):
