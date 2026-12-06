@@ -536,6 +536,7 @@ class Qwen3OmniMoeAudioEncoder(_Qwen3OmniMoeAudioEncoder):
             "chunk_lengths": chunk_lengths,
             "valid_index": valid_index_host,
             "cu_seqlens": cu_seqlens,
+            "cu_seqlens_host": cu_seqlens_host,
             # Attention reads this scalar on the host.
             "max_seqlen": self.compute_attn_mask_seqlen(cu_seqlens_host),
             "aftercnn_lens": aftercnn_lens,
@@ -1216,6 +1217,10 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
+        if vllm_config.compilation_config.cudagraph_mm_encoder and not getattr(
+            vllm_config.model_config, "use_v2_model_runner", False
+        ):
+            raise ValueError("Qwen3-Omni encoder graphs require Omni Model Runner V2 to enforce replay bounds.")
         self.vllm_config = vllm_config  # needed for torch compile forward context
         hf_config = vllm_config.model_config.hf_config
         thinker_config: Qwen3OmniMoeThinkerConfig = getattr(hf_config, "thinker_config", None) or hf_config
@@ -1301,6 +1306,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
                 self.deepstack_input_embeds_num_tokens = 0
 
         self._enable_image_encoder_cudagraph()
+        self._enable_audio_encoder_cudagraph(vllm_config)
 
         with self._mark_language_model(vllm_config):
             lm_vllm_config = vllm_config.with_hf_config(
