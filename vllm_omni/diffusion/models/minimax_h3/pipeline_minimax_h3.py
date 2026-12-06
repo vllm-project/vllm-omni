@@ -1380,14 +1380,11 @@ class MiniMaxH3Pipeline(
         if ref2va_model_path is not None:
             self.weights_sources.append(
                 DiffusersPipelineLoader.ComponentSource(
-                    model_or_path=str(checkpoint_path.parent if checkpoint_path is not None else ref2va_model_path),
-                    subfolder=None if single_file else "transformer",
-                    revision=None if single_file else od_config.revision,
+                    model_or_path=str(ref2va_model_path),
+                    subfolder="transformer",
+                    revision=od_config.revision,
                     prefix="transformers_ref.",
                     fall_back_to_pt=False,
-                    allow_patterns_overrides=[glob.escape(checkpoint_path.name)]
-                    if checkpoint_path is not None
-                    else None,
                 )
             )
             self._dit_modules.append("transformers_ref")
@@ -1454,7 +1451,6 @@ class MiniMaxH3Pipeline(
                 od_config,
                 quant_config=transformer_quant_config,
                 diffusers_weights=modular,
-                **single_file_kwargs,
             )
 
         self._vdn = VDNCheckpoint.from_od_config(od_config, self.transformer)
