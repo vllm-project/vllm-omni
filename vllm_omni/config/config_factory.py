@@ -314,13 +314,13 @@ class StageConfigFactory:
         # If the pipeline is explicitly set, it takes highest priority
         if user_deploy_config is None:
             user_deploy_config = cls._load_user_deploy_config(deploy_config_path)
-        deploy_config_pipe = cls._get_deploy_override_pipe_config(hf_config, user_deploy_config)
+        deploy_config_pipe = cls._get_deploy_override_pipe_config(hf_config, user_deploy_config, revision=revision)
         if deploy_config_pipe is not None:
             return deploy_config_pipe
 
         # Pipeline isn't set in the yaml spec, so we need infer it ourselves.
         if model_type and model_type in OMNI_PIPELINES:
-            pipeline_cfg = resolve_pipeline_config(model_type, hf_config)
+            pipeline_cfg = resolve_pipeline_config(model_type, hf_config, revision=revision)
             if pipeline_cfg is not None:
                 return pipeline_cfg
 
@@ -362,12 +362,14 @@ class StageConfigFactory:
         cls,
         hf_config: PretrainedConfig | None,
         deploy_config: DeployConfig | None,
+        *,
+        revision: str | None = None,
     ) -> PipelineConfig | None:
         """Resolve an explicit pipeline override from a loaded deploy config."""
         if deploy_config is None or deploy_config.pipeline is None:
             return None
 
-        pipeline_cfg = resolve_pipeline_config(deploy_config.pipeline, hf_config)
+        pipeline_cfg = resolve_pipeline_config(deploy_config.pipeline, hf_config, revision=revision)
         if pipeline_cfg is None:
             raise KeyError(
                 f"Pipeline {deploy_config.pipeline!r} from deploy config is not registered "
