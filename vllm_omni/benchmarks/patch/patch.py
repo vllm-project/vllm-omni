@@ -6,12 +6,14 @@ import asyncio
 import contextlib
 import copy
 import io
+import itertools
 import json
 import mimetypes
 import os
 import random
 import ssl
 import sys
+import threading
 import time
 import traceback
 import uuid
@@ -2924,6 +2926,149 @@ async def async_request_openai_image_edits_omni(
     return output
 
 
+_BENCH_AUDIO_SAVE_INDEX = itertools.count(1)
+# One bench run regenerates the whole bench_*.wav set (the per-process index
+# restarts at 0001), so the manifest must describe exactly the current run:
+# the first save of a process truncates it, saves within the run append.
+_BENCH_AUDIO_MANIFEST_OPENED: set[str] = set()
+_BENCH_AUDIO_MANIFEST_LOCK = threading.Lock()
+# Scheduled-but-not-yet-finished WAV dumps. The request function schedules
+# them fire-and-forget so disk I/O never holds a concurrency slot or extends
+# the timed window; the timed run flushes this set right after the gather.
+_BENCH_AUDIO_SAVE_TASKS: set[asyncio.Task[None]] = set()
+# base save dir -> this run's working subfolder. Each benchmark() invocation
+# clears the cache, so every run gets a fresh folder and no manifest ever
+# lists (or misses) a leftover bench_*.wav from an earlier run.
+_BENCH_AUDIO_RUN_DIRS: dict[str, str] = {}
+
+
+def _resolve_audio_save_run_dir(base_dir: str) -> str:
+    """Nest one subfolder per bench run inside the configured save directory.
+
+    A reused directory would otherwise keep stale bench_NNNN.wav files from a
+    longer earlier run: the per-process index restarts at 0001 and the manifest
+    is truncated, so those leftovers stay unlisted on disk. One folder per run
+    keeps each manifest describing exactly the wav set next to it.
+    """
+    run_dir = _BENCH_AUDIO_RUN_DIRS.get(base_dir)
+    if run_dir is None:
+        run_dir = os.path.join(base_dir, "run_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
+        _BENCH_AUDIO_RUN_DIRS[base_dir] = run_dir
+    return run_dir
+
+
+def _save_streamed_pcm_as_wav(
+    save_dir: str,
+    pcm: bytes,
+    *,
+    sample_rate: int,
+    channels: int,
+    sample_width: int,
+    request_tag: str | None,
+    prompt: str = "",
+    ttfp_ms: float = 0.0,
+    rtf: float = 0.0,
+    raw_wav: bool = False,
+    frames: int | None = None,
+) -> str:
+    """Dump one streamed raw-PCM response as a self-describing WAV for QA.
+
+    Called after the request's latency/RTF are already measured, and off the
+    event loop, so saving never perturbs the metrics it documents.
+
+    ``raw_wav`` marks a response the server already delivered as a complete
+    WAV (e.g. response_format=wav via --extra-body): the bytes are written
+    as-is instead of being re-wrapped or loudness-normalized, and ``frames``
+    carries the clip's real sample count read from the RIFF header.
+
+    QA copies are loudness-normalized to a uniform RMS (generated clip loudness
+    varies up to ~17x on VoxCPM2, which reads as "too quiet"/"noisy" when
+    auditioning a mixed set) and gain-clipped at 0.95 peak. Normalization only
+    ever GAINS up quiet clips; loud clips pass through untouched, so this never
+    masks a clipping defect.
+    """
+    os.makedirs(save_dir, exist_ok=True)
+    if not raw_wav and sample_width == 2 and channels >= 1 and pcm:
+        try:
+            samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+            rms = float(np.sqrt(np.mean(samples * samples))) if samples.size else 0.0
+            if 0.0 < rms < 0.09:
+                peak = float(np.abs(samples).max()) or 1.0
+                gain = min(0.09 / rms, 0.95 / peak)
+                if gain > 1.01:
+                    gained = np.clip(samples * gain, -0.99, 0.99)
+                    pcm = (gained * 32767.0).astype(np.int16).tobytes()
+        except Exception:
+            pass
+    index = next(_BENCH_AUDIO_SAVE_INDEX)
+    filename = f"bench_{index:04d}.wav"
+    path = os.path.join(save_dir, filename)
+    if raw_wav:
+        # Server WAV: write verbatim (its RIFF header already self-describes).
+        with open(path, "wb") as wav_file:
+            wav_file.write(pcm)
+    else:
+        with wave.open(path, "wb") as wav_file:
+            wav_file.setnchannels(channels)
+            wav_file.setsampwidth(sample_width)
+            wav_file.setframerate(sample_rate)
+            wav_file.writeframes(pcm)
+    if frames is None:
+        frames = len(pcm) // max(sample_width * channels, 1)
+    duration_s = frames / sample_rate if sample_rate > 0 else 0.0
+    with _BENCH_AUDIO_MANIFEST_LOCK:
+        mode = "a" if save_dir in _BENCH_AUDIO_MANIFEST_OPENED else "w"
+        _BENCH_AUDIO_MANIFEST_OPENED.add(save_dir)
+        with open(os.path.join(save_dir, "manifest.jsonl"), mode, encoding="utf-8") as manifest:
+            # ensure_ascii=False: prompts are typically non-ASCII and the manifest
+            # is read by humans first — keep it greppable, not \u-escaped.
+            manifest.write(
+                json.dumps(
+                    {
+                        "file": filename,
+                        "request_id": request_tag,
+                        "prompt": prompt,
+                        "sample_rate": sample_rate,
+                        "channels": channels,
+                        "frames": frames,
+                        "duration_s": round(duration_s, 4),
+                        "ttfp_ms": round(ttfp_ms, 2),
+                        "rtf": round(rtf, 4),
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+    return path
+
+
+def _schedule_streamed_pcm_save(save_dir: str, pcm: bytes, **kwargs) -> None:
+    """Queue one WAV dump as a background task instead of awaiting it inline.
+
+    The request's latency/RTF are already recorded when this is called, so
+    saving never perturbs the metrics it documents; scheduling (instead of
+    awaiting) also means disk I/O holds no benchmark concurrency slot and
+    does not extend the timed window. The timed run flushes the queue right
+    after the request gather, so dumps always complete before the run ends.
+    """
+    task = asyncio.get_running_loop().create_task(asyncio.to_thread(_save_streamed_pcm_as_wav, save_dir, pcm, **kwargs))
+    _BENCH_AUDIO_SAVE_TASKS.add(task)
+    task.add_done_callback(_bench_audio_save_done)
+
+
+def _bench_audio_save_done(task: asyncio.Task[None]) -> None:
+    _BENCH_AUDIO_SAVE_TASKS.discard(task)
+    exc = task.exception()
+    if exc is not None:
+        logger.warning("Streamed PCM dump failed: %s", exc)
+
+
+async def _await_pending_audio_saves() -> None:
+    """Wait for every scheduled WAV dump to land before the run is reported."""
+    if _BENCH_AUDIO_SAVE_TASKS:
+        await asyncio.gather(*list(_BENCH_AUDIO_SAVE_TASKS), return_exceptions=True)
+
+
 async def async_request_openai_audio_speech(
     request_func_input: RequestFuncInput, session: aiohttp.ClientSession, pbar: tqdm | None = None
 ) -> MixRequestFuncOutput:
@@ -2964,11 +3109,19 @@ async def async_request_openai_audio_speech(
     sample_rate, channels = defs.stream_pcm_format_from_env()
     sample_width = defs.DEFAULT_AUDIO_SAMPLE_WIDTH
 
+    env_save_dir = os.environ.get("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", "").strip()
+    audio_save_dir = _resolve_audio_save_run_dir(env_save_dir) if env_save_dir else ""
+
     st = time.perf_counter()
     output.start_time = st
     total_pcm_bytes = 0
     capture_wer_pcm = _seed_tts_capture_pcm_for_wer() and getattr(request_func_input, "seed_tts_row", False)
     pcm_capture = bytearray() if capture_wer_pcm else None
+    audio_dump = bytearray() if audio_save_dir else None
+    # A server WAV stream (e.g. response_format=wav via --extra-body) starts
+    # with a RIFF header; reading it as raw PCM would count the header as
+    # samples and misframe the clip.
+    server_wav_bytes: bytearray | None = None
     chunk_arrival_times_s: list[float] = []
     chunk_sizes: list[int] = []
     response_end_s: float | None = None
@@ -2988,8 +3141,14 @@ async def async_request_openai_audio_speech(
                     total_pcm_bytes += len(chunk)
                     chunk_arrival_times_s.append(timestamp - st)
                     chunk_sizes.append(len(chunk))
+                    if server_wav_bytes is None and chunk[:4] == b"RIFF" and chunk[8:12] == b"WAVE":
+                        server_wav_bytes = bytearray()
+                    if server_wav_bytes is not None:
+                        server_wav_bytes.extend(chunk)
                     if pcm_capture is not None:
                         pcm_capture.extend(chunk)
+                    if audio_dump is not None:
+                        audio_dump.extend(chunk)
 
                 end_time = time.perf_counter()
                 output.latency = end_time - st
@@ -2999,17 +3158,26 @@ async def async_request_openai_audio_speech(
                     raise ValueError(
                         f"Audio stream returned no PCM data (Content-Type={response.headers.get('Content-Type')!r})"
                     )
-                if total_pcm_bytes % (sample_width * channels):
-                    raise ValueError(
-                        "Audio stream ended with an incomplete PCM frame "
-                        f"(Content-Type={response.headers.get('Content-Type')!r})"
+                total_samples = 0
+                if server_wav_bytes is not None:
+                    # The server returned a self-describing WAV: read the real
+                    # format from its RIFF header instead of the PCM frame math.
+                    with wave.open(io.BytesIO(bytes(server_wav_bytes)), "rb") as wav_file:
+                        sample_rate = wav_file.getframerate()
+                        channels = wav_file.getnchannels()
+                        sample_width = wav_file.getsampwidth()
+                        total_samples = wav_file.getnframes()
+                else:
+                    if total_pcm_bytes % (sample_width * channels):
+                        raise ValueError(
+                            "Audio stream ended with an incomplete PCM frame "
+                            f"(Content-Type={response.headers.get('Content-Type')!r})"
+                        )
+                    total_samples = defs.compute_audio_frames(
+                        total_pcm_bytes,
+                        sample_width=sample_width,
+                        channels=channels,
                     )
-
-                total_samples = defs.compute_audio_frames(
-                    total_pcm_bytes,
-                    sample_width=sample_width,
-                    channels=channels,
-                )
                 output.audio_frames = total_samples
                 output.audio_duration = (
                     float(total_samples) / float(sample_rate) if total_samples > 0 and sample_rate > 0 else 0.0
@@ -3039,6 +3207,22 @@ async def async_request_openai_audio_speech(
                     except Exception as ex:
                         logger.warning("Seed-TTS WER PCM normalization failed: %s", ex)
                         output.tts_output_pcm_bytes = bytes(pcm_capture)
+                if audio_dump is not None:
+                    _schedule_streamed_pcm_save(
+                        audio_save_dir,
+                        bytes(audio_dump),
+                        sample_rate=sample_rate,
+                        channels=channels,
+                        sample_width=sample_width,
+                        request_tag=getattr(request_func_input, "request_id", None),
+                        # The manifest must name the text the server actually
+                        # received: --extra-body may override the dataset's input.
+                        prompt=str(payload.get("input", request_func_input.prompt) or ""),
+                        ttfp_ms=output.audio_ttfp * 1000.0,
+                        rtf=output.audio_rtf,
+                        raw_wav=server_wav_bytes is not None,
+                        frames=total_samples if server_wav_bytes is not None else None,
+                    )
                 output.success = True
             else:
                 output.error = response.reason or ""
@@ -4162,6 +4346,8 @@ async def benchmark(
         if _ISOLATE_PREFIX_CACHE and not all(output.success for output in warmup_outputs):
             await session.close()
             raise ValueError("Warmup requests failed; refusing to measure an unprepared workload")
+        # Warmup dumps must not bleed into the timed run that follows.
+        await _await_pending_audio_saves()
 
         if warmup_pbar is not None:
             warmup_pbar.close()
@@ -4255,6 +4441,12 @@ async def benchmark(
         probe_task = asyncio.create_task(probe_loop())
 
     _prepare_omniinteract_batch(input_requests)
+    # With --num-warmups 0 there is no warmup flush; a readiness-check WAV
+    # save may still be running. It must land before the timer starts so it
+    # never counts as benchmark time.
+    await _await_pending_audio_saves()
+    # Each run gets its own save subfolder (see _resolve_audio_save_run_dir).
+    _BENCH_AUDIO_RUN_DIRS.clear()
     benchmark_start_time = time.perf_counter()
     tasks: list[asyncio.Task] = []
     request_func_inputs: list[RequestFuncInput] = []
@@ -4330,6 +4522,16 @@ async def benchmark(
     else:
         outputs = await asyncio.gather(*tasks)
     fail_fast_triggered = any(getattr(output, "timed_out", False) for output in outputs)
+    if pbar is not None:
+        pbar.close()
+
+    # The timed window ends at the gather: record the duration before any
+    # teardown work, so neither the queued WAV dump flush nor the probe join
+    # extends benchmark_duration (linzeshi's request).
+    benchmark_duration = time.perf_counter() - benchmark_start_time
+    # Capture the measurement boundary before metrics and accuracy evaluation.
+    # Upstream's result "date" is populated only after this function returns.
+    benchmark_end_time = datetime.now().isoformat()
 
     if probe_task is not None:
         probe_stop.set()
@@ -4340,13 +4542,11 @@ async def benchmark(
         else:
             await probe_task
 
-    if pbar is not None:
-        pbar.close()
-
-    benchmark_duration = time.perf_counter() - benchmark_start_time
-    # Capture the measurement boundary before metrics and accuracy evaluation.
-    # Upstream's result "date" is populated only after this function returns.
-    benchmark_end_time = datetime.now().isoformat()
+    # Flush queued WAV dumps outside the timed window. The probe is fully
+    # stopped above, so its last responses' saves are already scheduled and
+    # land in this flush too (a save scheduled after this point would report
+    # a finished benchmark with a pending manifest row).
+    await _await_pending_audio_saves()
 
     if endpoint_type == "realtime-video":
         await session.close()
