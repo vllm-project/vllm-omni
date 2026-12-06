@@ -88,7 +88,7 @@ def make_decoder(*, gpu_stream_output=True, channels=2, device="cpu", model_type
 @pytest.mark.cpu
 @pytest.mark.parametrize("codec_version", [1, 2])
 @pytest.mark.parametrize("device_type", ["cpu", "cuda"])
-def test_loading_codec_releases_encoder_and_preserves_decode(monkeypatch, mocker, codec_version, device_type):
+def test_loading_codec_releases_encoder_and_preserves_decode(mocker, codec_version, device_type):
     from tests.model_executor.models.moss_tts.test_audio_tokenizer_v1_streaming import _make_codec
     from tests.model_executor.models.moss_tts.test_codec_ring_headroom import tiny_codec
     from vllm_omni.model_executor.models.moss_tts import modeling_moss_tts_codec as codec_module
@@ -102,10 +102,12 @@ def test_loading_codec_releases_encoder_and_preserves_decode(monkeypatch, mocker
     decoder.vllm_config.device_config = SimpleNamespace(device=mocker.Mock(spec=torch.device, type=device_type))
     decoder.vllm_config.load_config = object()
     decoder.vllm_config.model_config.enforce_eager = True
-    monkeypatch.setattr(codec_module, "load_codec", lambda *args, **kwargs: (codec.config, codec))
+    load_codec_mock = mocker.patch.object(codec_module, "load_codec", return_value=(codec.config, codec))
     empty_cache = mocker.patch.object(codec_module.current_omni_platform, "empty_cache", create=True)
 
     loaded = decoder.load_weights(iter(()))
+
+    assert load_codec_mock.call_args.kwargs["load_encoder"] is False
 
     if device_type == "cpu":
         empty_cache.assert_not_called()
@@ -116,6 +118,107 @@ def test_loading_codec_releases_encoder_and_preserves_decode(monkeypatch, mocker
     assert codec.encoder is None
     actual = decoder._codec.batch_decode([codes[:, 0]], num_quantizers=2).audio
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def _write_tiny_codec_checkpoint(tmp_path, codec_version):
+    import copy
+
+    from safetensors.torch import save_file
+
+    from tests.model_executor.models.moss_tts.test_codec_ring_headroom import tiny_codec
+    from vllm_omni.model_executor.models.moss_tts.audio_tokenizer import (
+        MossAudioTokenizerConfig as V1Config,
+    )
+    from vllm_omni.model_executor.models.moss_tts.audio_tokenizer import (
+        MossAudioTokenizerModel as V1Model,
+    )
+    from vllm_omni.model_executor.models.moss_tts.audio_tokenizer_v2 import (
+        MossAudioTokenizerModel as V2Model,
+    )
+
+    torch.manual_seed(0)
+    cfg = copy.deepcopy(tiny_codec().config)
+    if codec_version == 1:
+        cfg = V1Config(**{**cfg.to_dict(), "number_channels": 1})
+        model = V1Model(cfg).eval()
+    else:
+        cfg.number_channels = 2
+        model = V2Model(cfg).eval()
+    tensors = {k: torch.randn_like(v) * 0.25 for k, v in model.named_parameters()}
+    cfg.save_pretrained(tmp_path)
+    save_file(tensors, tmp_path / "model.safetensors")
+    return tensors
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("codec_version", [1, 2])
+def test_load_codec_without_encoder_preserves_decode_and_guards_encode(tmp_path, codec_version):
+    from vllm.config import LoadConfig
+
+    from vllm_omni.model_executor.models.moss_tts.modeling_moss_tts_codec import load_codec
+
+    _write_tiny_codec_checkpoint(tmp_path, codec_version)
+
+    _, full = load_codec(str(tmp_path), device=torch.device("cpu"), load_config=LoadConfig(), num_quantizers=2)
+    _, dec = load_codec(
+        str(tmp_path), device=torch.device("cpu"), load_config=LoadConfig(), num_quantizers=2, load_encoder=False
+    )
+
+    assert full.encoder is not None and dec.encoder is None
+    full_names = {n for n, _ in full.named_parameters()}
+    assert any(n.startswith("encoder.") for n in full_names)
+    assert {n for n, _ in dec.named_parameters()} == {n for n in full_names if not n.startswith("encoder.")}
+
+    with pytest.raises(RuntimeError, match="encoder is not loaded"):
+        dec.batch_encode([torch.zeros(1, 16)]) if codec_version == 1 else dec._encode_frame(torch.zeros(1, 2, 16))
+
+    codes = torch.tensor([[1, 3, 5, 7, 2, 4], [6, 4, 2, 0, 7, 1]], dtype=torch.long)
+    torch.testing.assert_close(
+        dec.batch_decode([codes], num_quantizers=2).audio,
+        full.batch_decode([codes], num_quantizers=2).audio,
+        rtol=0,
+        atol=0,
+    )
+    full.initialize_decoder_state_pool(1, 0)
+    dec.initialize_decoder_state_pool(1, 0)
+    slot, valid = torch.tensor([0]), torch.tensor([True])
+    for chunk in (codes[:, :3], codes[:, 3:]):
+        lengths = torch.tensor([chunk.shape[1]])
+        torch.testing.assert_close(
+            dec.decode_streaming_batch(chunk.unsqueeze(1), lengths, slot, valid).audio,
+            full.decode_streaming_batch(chunk.unsqueeze(1), lengths, slot, valid).audio,
+            rtol=0,
+            atol=0,
+        )
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("codec_version", [1, 2])
+@pytest.mark.parametrize("mode", ["missing", "unexpected", "shape"])
+def test_load_codec_without_encoder_keeps_strict_weight_validation(tmp_path, codec_version, mode):
+    from safetensors.torch import save_file
+    from vllm.config import LoadConfig
+
+    from vllm_omni.model_executor.models.moss_tts.modeling_moss_tts_codec import load_codec
+
+    tensors = _write_tiny_codec_checkpoint(tmp_path, codec_version)
+    bad_key = next(k for k in tensors if k.startswith("decoder."))
+    if mode == "missing":
+        mutated = {k: v for k, v in tensors.items() if k != bad_key}
+    elif mode == "unexpected":
+        mutated = {**tensors, "rogue.weight": torch.zeros(1)}
+    else:
+        mutated = {**tensors, bad_key: torch.zeros(1)}
+    save_file(mutated, tmp_path / "model.safetensors")
+
+    with pytest.raises(RuntimeError):
+        load_codec(
+            str(tmp_path),
+            device=torch.device("cpu"),
+            load_config=LoadConfig(),
+            num_quantizers=2,
+            load_encoder=False,
+        )
 
 
 @pytest.mark.cpu

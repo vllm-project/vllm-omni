@@ -715,7 +715,7 @@ class MossAudioTokenizerModel(PreTrainedModel):
     base_model_prefix = ""
     supports_gradient_checkpointing = False
 
-    def __init__(self, config: MossAudioTokenizerConfig) -> None:
+    def __init__(self, config: MossAudioTokenizerConfig, load_encoder: bool = True) -> None:
         super().__init__(config)
         self.sampling_rate = config.sampling_rate
         self.downsample_rate = config.downsample_rate
@@ -732,9 +732,17 @@ class MossAudioTokenizerModel(PreTrainedModel):
             self.number_channels if (self.enable_channel_interleave and self.number_channels > 1) else 1
         )
         frame_rate = float(config.sampling_rate) * channel_interleave_factor
-        self.encoder, bottleneck_rate = _build_modules(
-            config.encoder_kwargs, is_downsample=True, default_context_duration=ctx, frame_rate=frame_rate
-        )
+        self.encoder: nn.ModuleList | None
+        if load_encoder:
+            self.encoder, bottleneck_rate = _build_modules(
+                config.encoder_kwargs, is_downsample=True, default_context_duration=ctx, frame_rate=frame_rate
+            )
+        else:
+            self.encoder = None
+            bottleneck_rate = frame_rate
+            for spec in config.encoder_kwargs:
+                if spec["module_type"] == "PatchedPretransform":
+                    bottleneck_rate /= int(spec["patch_size"])
         self.decoder, _ = _build_modules(
             copy.deepcopy(config.decoder_kwargs),
             is_downsample=False,
@@ -915,6 +923,8 @@ class MossAudioTokenizerModel(PreTrainedModel):
         lengths: torch.Tensor,
         n_quantizers: int | None = None,
     ) -> MossAudioTokenizerEncoderOutput:
+        if self.encoder is None:
+            raise RuntimeError("MOSS Audio Tokenizer encoder is not loaded (load_encoder=False).")
         if x.dim() == 2:
             x = x.unsqueeze(1)
         x, lengths = self._flatten_channels_for_codec(x, lengths)
