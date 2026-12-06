@@ -74,9 +74,29 @@ flag alone does not establish support for every DiT model or backend.
 ## Lifecycle and ownership
 
 1. `init_weight_transfer_engine(init_info)` initializes the configured transport.
-2. `start_weight_update()` begins a reload session.
+2. `start_weight_update(update_id=None)` begins a reload session.
 3. `update_weights(update_info)` receives one chunk; this call may repeat.
-4. `finish_weight_update()` completes loading before generation resumes.
+4. `finish_weight_update(weight_version=None, *, update_id=None)` completes loading before generation resumes.
+
+An untagged session accepts the upstream client's version-only finish payload
+and returns the legacy message-only response. For a version receipt, the caller
+supplies both the version and the unique ID used at start. Setting
+`require_update_id_on_finish=true` at start prevents a delayed empty finish
+from closing that session. The default preserves the empty finish used by
+trainers that tag their updates for abort recovery.
+The frontend checks ownership under the start/finish lock before dispatch.
+Workers check their own session ID and acknowledge the trainer-supplied version after
+their local finish succeeds. The frontend checks replies against the replica
+counts and membership generations recorded at start. A replacement in the
+same slot invalidates the receipt. Required stages come from resolved deploy
+configuration. Protected start checks that every required stage has a live
+replica before dispatch and checks its acknowledgements before returning.
+After a lost start reply or a failed finish, the trainer can still abort the
+original ID on the surviving replicas. This receipt covers the finish call only.
+
+For an interrupted tagged session, `abort_weight_update(update_id)` forwards the
+original ID to each configured worker. An idle worker or one serving a different
+ID skips the abort. The call returns true if any worker aborted that session.
 
 AR workers inherit upstream worker methods. Diffusion workers expose the same
 methods and delegate to upstream WTE, with guards against invalid call ordering.
@@ -182,6 +202,7 @@ POST /init_weight_transfer_engine   {"init_info": <backend handshake>}
 POST /start_weight_update
 POST /update_weights                {"update_info": <backend payload>}
 POST /finish_weight_update
+POST /abort_weight_update           {"update_id": "<same ID as start>"}
 ```
 
 The HTTP layer passes payloads to the engine. Invalid JSON, non-object request

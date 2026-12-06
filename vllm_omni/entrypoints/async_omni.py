@@ -18,6 +18,7 @@ import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import anyio
@@ -138,6 +139,10 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         self.tts_max_instructions_length = tts_max_instructions_length
         self._pause_cond: asyncio.Condition = asyncio.Condition()
         self._paused: bool = False
+        self._weight_update_lock = asyncio.Lock()
+        self._weight_update_id: str | None = None
+        self._require_update_id_on_finish = False
+        self._weight_update_membership: dict[int, tuple[int, int]] | None = None
         # In-flight EngineCore submits (non-streaming add_request, or each
         # streaming ADD/update/final marker). sleep() waits for this to hit
         # zero so a pipelined request cannot race into EngineCore during
@@ -1946,36 +1951,13 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         )
 
     def _weight_transfer_stage_ids(self) -> list[int]:
-        """Positional stage indices that have weight transfer configured.
-
-        Mirrors the deploy semantics: pipeline-wide ``weight_transfer_config``
-        enables every stage; a stage-level override restricts it to that stage.
-        Stages without the feature must not receive lifecycle RPCs — their
-        workers would reject the methods.
-
-        Stage types expose the resolved config differently:
-        - AR/generation: ``pool.stage_vllm_config`` is an upstream
-          ``VllmConfig`` (its ``weight_transfer_config`` field).
-        - Diffusion (inline): ``pool.stage_client.od_config``.
-        - Diffusion (subprocess): ``pool.stage_client.proc_manager.od_config``.
-        """
-        enabled: list[int] = []
-        for index, pool in enumerate(getattr(self.engine, "stage_pools", [])):
-            cfg = getattr(pool, "stage_vllm_config", None)
-            if getattr(cfg, "weight_transfer_config", None) is not None:
-                enabled.append(index)
-                continue
-            diffusion_cfg = getattr(cfg, "diffusion_config", None)
-            if getattr(diffusion_cfg, "weight_transfer_config", None) is not None:
-                enabled.append(index)
-                continue
-            client = getattr(pool, "stage_client", None)
-            od_config = getattr(client, "od_config", None)
-            if od_config is None:
-                od_config = getattr(getattr(client, "proc_manager", None), "od_config", None)
-            if getattr(od_config, "weight_transfer_config", None) is not None:
-                enabled.append(index)
-        return enabled
+        """Select from resolved deploy configuration, including stages with no live replicas."""
+        return [
+            i
+            for i, cfg in enumerate(self.engine.stage_configs)
+            if getattr(cfg, "weight_transfer_config", None) is not None
+            or getattr(getattr(cfg, "diffusion_config", None), "weight_transfer_config", None) is not None
+        ]
 
     @property
     def weight_transfer_enabled(self) -> bool:
@@ -1992,11 +1974,8 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
 
         ``StagePool.collective_rpc`` reports per-stage failures as
         ``{"supported": False, "error": ...}`` result dicts instead of raising,
-        so a naive call could return 200 to the HTTP client while one stage
-        silently failed. Any error result therefore raises here; each worker's
-        lifecycle methods reset their own per-stage state on failure, so the
-        surviving stages are left in a consistent idle state and the trainer
-        can retry the full protocol.
+        so a naive call could return 200 while one stage failed. Raise on
+        errors; surviving workers can still need a scoped abort.
         """
         stage_ids = self._weight_transfer_stage_ids()
         if not stage_ids:
@@ -2016,20 +1995,45 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         await self._weight_transfer_rpc("init_weight_transfer_engine", (init_info,))
         logger.info("[%s] Weight transfer engine initialized", self._name)
 
-    async def start_weight_update(self, update_id: str | None = None) -> None:
+    def _weight_transfer_membership(self) -> dict[int, tuple[int, int]]:
+        """Record which stage memberships and replica counts must acknowledge finish."""
+        return {
+            i: (self.engine.stage_pools[i].membership_generation, self.engine.stage_pools[i].live_num_replicas)
+            for i in self._weight_transfer_stage_ids()
+        }
+
+    async def start_weight_update(
+        self, update_id: str | None = None, *, require_update_id_on_finish: bool = False
+    ) -> None:
         """Start a new weight update session across configured stages.
 
         Each worker delegates preparation to its configured WTE backend,
         which owns whether the update uses layerwise reload. When ``update_id``
         is supplied, workers tag the active session so an interrupted start can
-        be aborted only by the matching caller.
+        be aborted only by the matching caller. Set ``require_update_id_on_finish``
+        to require the same ID on finish as well.
         """
-        if update_id is None:
-            await self._weight_transfer_rpc("start_weight_update")
-        else:
-            if not isinstance(update_id, str) or not update_id.strip():
-                raise ValueError("update_id must be a non-empty string")
-            await self._weight_transfer_rpc("start_weight_update_with_id", (update_id,))
+        if update_id is not None and (not isinstance(update_id, str) or not update_id.strip()):
+            raise ValueError("update_id must be a non-empty string")
+        if not isinstance(require_update_id_on_finish, bool) or (require_update_id_on_finish and update_id is None):
+            raise ValueError("require_update_id_on_finish must be a boolean and requires an update_id when enabled")
+        async with self._weight_update_lock:
+            membership = self._weight_transfer_membership()
+            if require_update_id_on_finish and any(count == 0 for _, count in membership.values()):
+                raise RuntimeError("A configured weight transfer stage has no live replicas")
+            if update_id is None:
+                replies = await self._weight_transfer_rpc("start_weight_update")
+            else:
+                args = (update_id, True) if require_update_id_on_finish else (update_id,)
+                replies = await self._weight_transfer_rpc("start_weight_update_with_id", args)
+            expected = sum(count for _, count in membership.values())
+            if len(replies) != expected or any(isinstance(reply, list) and not reply for reply in replies):
+                raise RuntimeError("Missing weight update start acknowledgement")
+            if require_update_id_on_finish and membership != self._weight_transfer_membership():
+                raise RuntimeError("Weight update participants changed during start")
+            self._weight_update_id = update_id
+            self._require_update_id_on_finish = require_update_id_on_finish
+            self._weight_update_membership = membership
         logger.info("[%s] Weight update session started", self._name)
 
     async def update_weights(self, update_info: dict) -> None:
@@ -2041,19 +2045,55 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         await self._weight_transfer_rpc("update_weights", (update_info,))
         logger.debug("[%s] Weight chunk forwarded to stages", self._name)
 
-    async def finish_weight_update(self, weight_version: str | None = None) -> None:
-        """Finish the current weight update session across all stages.
-
-        Calls ``finish_weight_update()`` on every stage's worker, finalizing
-        the weight transfer and resetting the update target.
-
-        Args:
-            weight_version: Accepted for upstream ``EngineClient`` protocol
-                compatibility (RLHF weight-transfer routers pass it positionally).
-                Currently unused by omni stages.
-        """
-        await self._weight_transfer_rpc("finish_weight_update")
+    async def finish_weight_update(self, weight_version: str | None = None, *, update_id: str | None = None) -> None:
+        """Finish the update, collecting version acknowledgements for a tagged receipt."""
+        if weight_version is not None and (not isinstance(weight_version, str) or not weight_version.strip()):
+            raise ValueError("weight_version must be a non-empty string")
+        if update_id is not None and (not isinstance(update_id, str) or not update_id.strip()):
+            raise ValueError("update_id must be a non-empty string")
+        if weight_version is None and update_id is not None:
+            raise ValueError("Finishing by update_id requires weight_version")
+        async with self._weight_update_lock:
+            membership = self._weight_update_membership
+            if (
+                self._require_update_id_on_finish or weight_version is not None
+            ) and update_id != self._weight_update_id:
+                raise OmniClientError("No active update matches this update_id", status_code=HTTPStatus.CONFLICT)
+            if update_id is None:
+                await self._weight_transfer_rpc("finish_weight_update")
+            else:
+                if not membership or membership != self._weight_transfer_membership():
+                    raise RuntimeError("Weight update participants changed or no matching start was recorded")
+                counts = [count for _, count in membership.values()]
+                if not all(counts):
+                    raise RuntimeError("A weight transfer stage has no participating replicas")
+                results = await self._weight_transfer_rpc(
+                    "finish_weight_update_with_version", (weight_version, update_id)
+                )
+                if len(results) != sum(counts) or membership != self._weight_transfer_membership():
+                    raise RuntimeError("Missing weight update replica acknowledgement")
+                for result in results:
+                    replies = result if isinstance(result, list) else [result]
+                    if not replies or any(reply != weight_version for reply in replies):
+                        raise RuntimeError("Worker did not acknowledge the requested weight version")
+            self._weight_update_membership = None
+            self._weight_update_id = None
+            self._require_update_id_on_finish = False
         logger.info("[%s] Weight update session finished", self._name)
+
+    async def abort_weight_update(self, update_id: str) -> bool:
+        """Return whether any worker aborted the session tagged with this ID."""
+        if not isinstance(update_id, str) or not update_id.strip():
+            raise ValueError("update_id must be a non-empty string")
+        # The start reply may have been lost. Workers own the session ID even
+        # when the frontend has no record of it.
+        async with self._weight_update_lock:
+            results = await self._weight_transfer_rpc("abort_weight_update", (update_id,))
+            if self._weight_update_id == update_id:
+                self._weight_update_membership = None
+                self._weight_update_id = None
+                self._require_update_id_on_finish = False
+        return any(any(result) if isinstance(result, list) else result for result in results)
 
     async def do_log_stats(self) -> None:
         """Log statistics.

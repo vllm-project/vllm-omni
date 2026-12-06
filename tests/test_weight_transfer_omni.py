@@ -16,6 +16,7 @@ Also covers the config plumbing: ``weight_transfer_config`` must survive the
 deploy-config merge so it reaches every stage's engine args.
 """
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -360,11 +361,16 @@ def test_orchestrator_exposes_lifecycle():
 
 def _omni_with_stages(stage_configs):
     """A bare AsyncOmni whose engine exposes the given per-stage configs."""
+    from vllm_omni.engine.stage_pool import StagePool
     from vllm_omni.entrypoints.async_omni import AsyncOmni
 
     omni = object.__new__(AsyncOmni)
-    pools = [SimpleNamespace(stage_vllm_config=cfg) for cfg in stage_configs]
-    omni.engine = SimpleNamespace(stage_pools=pools)
+    pools = [StagePool(i, [MagicMock(spec=[])], stage_vllm_config=cfg) for i, cfg in enumerate(stage_configs)]
+    omni.engine = SimpleNamespace(stage_configs=stage_configs, stage_pools=pools)
+    omni._weight_update_lock = asyncio.Lock()
+    omni._weight_update_id = None
+    omni._require_update_id_on_finish = False
+    omni._weight_update_membership = None
     return omni
 
 
@@ -465,6 +471,187 @@ def test_weight_transfer_api_start_weight_update_optional_update_id():
     resp_bad = client.post("/start_weight_update", json={"update_id": "   "})
     assert resp_bad.status_code == 400
     engine.start_weight_update.assert_not_awaited()
+
+    for invalid in ({"require_update_id_on_finish": True}, {"update_id": "B", "require_update_id_on_finish": "true"}):
+        assert client.post("/start_weight_update", json=invalid).status_code == 400
+    engine.start_weight_update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [None, "missing", "empty", "wrong_version", "stage_error", "replace", "remove", "during_finish"],
+)
+async def test_versioned_finish_requires_every_replica(failure):
+    enabled = SimpleNamespace(weight_transfer_config={"backend": "ipc"})
+    omni = _omni_with_stages([enabled, enabled])
+    pool = omni.engine.stage_pools[1]
+    pool.add_client("second", MagicMock(), replica_id=1)
+    omni.collective_rpc = AsyncMock(return_value=[[None]] * 3)
+    await omni.start_weight_update(update_id="B", require_update_id_on_finish=True)
+    omni.collective_rpc.assert_awaited_once_with(
+        method="start_weight_update_with_id", args=("B", True), stage_ids=[0, 1]
+    )
+
+    replies: list[object] = [["v2"], ["v2"], ["v2"]]
+    if failure == "missing":
+        replies.pop()
+    elif failure == "empty":
+        replies[-1] = []
+    elif failure == "wrong_version":
+        replies[-1] = ["v1"]
+    elif failure == "stage_error":
+        replies[-1] = {"supported": False, "error": "worker failed"}
+    elif failure in ("replace", "remove"):
+        pool.remove_client("second")
+        if failure == "replace":
+            pool.add_client("second", MagicMock(), replica_id=1)
+    omni.collective_rpc.reset_mock()
+    omni.collective_rpc.return_value = replies
+    if failure == "during_finish":
+
+        def finish_and_detach(**kwargs):
+            pool.remove_client("second")
+            return replies
+
+        omni.collective_rpc.side_effect = finish_and_detach
+    if failure:
+        with pytest.raises(RuntimeError):
+            await omni.finish_weight_update("v2", update_id="B")
+        if failure in ("replace", "remove"):
+            omni.collective_rpc.assert_not_awaited()
+    else:
+        from vllm_omni.errors import OmniClientError
+
+        with pytest.raises(OmniClientError) as empty_finish:
+            await omni.finish_weight_update()
+        assert empty_finish.value.status_code == 409
+        with pytest.raises(OmniClientError) as exc:
+            await omni.finish_weight_update("v1", update_id="A")
+        assert exc.value.status_code == 409
+        omni.collective_rpc.assert_not_awaited()
+        await omni.finish_weight_update("v2", update_id="B")
+        omni.collective_rpc.assert_awaited_once_with(
+            method="finish_weight_update_with_version", args=("v2", "B"), stage_ids=[0, 1]
+        )
+
+
+@pytest.mark.parametrize("stage", ["ar", "diffusion"])
+def test_worker_rejects_finish_for_different_update_id(stage):
+    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
+    from vllm_omni.worker.base import OmniGPUWorkerBase
+
+    worker_cls = OmniGPUWorkerBase if stage == "ar" else DiffusionWorker
+    worker = object.__new__(worker_cls)
+    worker._weight_update_id = "B"
+    worker._required_finish_id = "B"
+    with pytest.raises(ValueError, match="requires its update_id"):
+        worker.finish_weight_update()
+    worker.finish_weight_update = MagicMock()
+    with pytest.raises(ValueError, match="No active update matches"):
+        worker.finish_weight_update_with_version("v1", "A")
+    worker.finish_weight_update.assert_not_called()
+    assert worker.finish_weight_update_with_version("v2", "B") == "v2"
+    worker.finish_weight_update.assert_called_once_with(update_id="B")
+
+
+@pytest.mark.parametrize(
+    ("results", "expected"),
+    [([[False, False], False], False), ([[False, True], False], True), ([[False], True], True)],
+)
+def test_abort_weight_update_reports_any_matching_worker(results, expected):
+    import asyncio
+
+    enabled = SimpleNamespace(weight_transfer_config={"backend": "ipc"})
+    omni = _omni_with_stages([enabled, None, enabled])
+    omni.collective_rpc = AsyncMock(return_value=results)
+
+    assert asyncio.run(omni.abort_weight_update(" A ")) is expected
+    omni.collective_rpc.assert_awaited_once_with(method="abort_weight_update", args=(" A ",), stage_ids=[0, 2])
+
+
+def test_weight_transfer_api_abort_surfaces_partial_failure():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from vllm_omni.entrypoints.serve.weight_transfer_api import router
+
+    enabled = SimpleNamespace(weight_transfer_config={"backend": "ipc"})
+    omni = _omni_with_stages([enabled, enabled])
+    omni.collective_rpc = AsyncMock(return_value=[[True], {"supported": False, "error": "worker unavailable"}])
+    app = FastAPI()
+    app.include_router(router)
+    app.state.engine_client = omni
+    with TestClient(app) as client:
+        response = client.post("/abort_weight_update", json={"update_id": "A"})
+    assert response.status_code == 500
+    assert response.json() == {"error": "Failed to abort weight update"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replies", [[[None]], [[None], []]])
+async def test_protected_start_requires_replica_acknowledgements(replies):
+    enabled = SimpleNamespace(weight_transfer_config={"backend": "ipc"})
+    omni = _omni_with_stages([enabled, enabled])
+    omni.collective_rpc = AsyncMock(return_value=replies)
+    with pytest.raises(RuntimeError, match="Missing weight update start acknowledgement"):
+        await omni.start_weight_update("A", require_update_id_on_finish=True)
+
+
+@pytest.mark.asyncio
+async def test_protected_start_rejects_configured_diffusion_stage_without_live_replicas():
+    from vllm_omni.engine.stage_pool import StagePool
+
+    ar = SimpleNamespace(weight_transfer_config={"backend": "ipc"})
+    diffusion = SimpleNamespace(diffusion_config=SimpleNamespace(weight_transfer_config={"backend": "ipc"}))
+    omni = _omni_with_stages([ar, diffusion])
+    pool = StagePool(1, [])
+    omni.engine.stage_pools[1] = pool
+    pool.add_client("diffusion", SimpleNamespace(od_config=diffusion.diffusion_config), replica_id=0)
+    pool.remove_client("diffusion")
+    omni.collective_rpc = AsyncMock()
+
+    with pytest.raises(RuntimeError, match="no live replicas"):
+        await omni.start_weight_update("A", require_update_id_on_finish=True)
+    omni.collective_rpc.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["lost_start_reply", "detached_before_finish"])
+async def test_scoped_abort_recovers_surviving_workers(failure):
+    enabled = SimpleNamespace(weight_transfer_config={"backend": "omni_lora_ipc"})
+    omni = _omni_with_stages([enabled])
+    pool = omni.engine.stage_pools[0]
+    for slot in range(2):
+        pool.add_client(str(slot), _bare_diffusion_worker(engine=MagicMock()), replica_id=slot)
+
+    async def dispatch(method, args, stage_ids):
+        assert stage_ids == [0]
+        replies = []
+        for slot in pool.live_replica_ids():
+            replies.append([getattr(pool.clients[slot], method)(*args)])
+            if failure == "lost_start_reply" and method == "start_weight_update_with_id" and args[0] == "A":
+                raise TimeoutError("start reply lost")
+        return replies
+
+    omni.collective_rpc = dispatch
+    if failure == "lost_start_reply":
+        with pytest.raises(TimeoutError):
+            await omni.start_weight_update("A", require_update_id_on_finish=True)
+    else:
+        await omni.start_weight_update("A", require_update_id_on_finish=True)
+        detached = pool.remove_client("1")
+        with pytest.raises(RuntimeError, match="participants changed"):
+            await omni.finish_weight_update("v1", update_id="A")
+
+    assert await omni.abort_weight_update("A")
+    assert not await omni.abort_weight_update("A")
+    if failure == "detached_before_finish":
+        pool.add_client("1", detached, replica_id=1)
+        assert await omni.abort_weight_update("A")
+    await omni.start_weight_update("B", require_update_id_on_finish=True)
+    assert not await omni.abort_weight_update("A")
+    await omni.finish_weight_update("v2", update_id="B")
 
 
 def _reload_config(**overrides):

@@ -1196,11 +1196,12 @@ class DiffusionWorker:
         self._weight_update_active = True
         self._weight_update_id: str | None = update_id
 
-    def start_weight_update_with_id(self, update_id: str) -> None:
+    def start_weight_update_with_id(self, update_id: str, require_update_id_on_finish: bool = False) -> None:
         """Start a weight update session tagged with a caller-supplied ``update_id``."""
         if not isinstance(update_id, str) or not update_id.strip():
             raise ValueError("update_id must be a non-empty string")
         self.start_weight_update(update_id=update_id)
+        self._required_finish_id = update_id if require_update_id_on_finish else None
 
     def update_weights(self, update_info: dict) -> None:
         """Receive one weight update chunk from the trainer.
@@ -1231,8 +1232,15 @@ class DiffusionWorker:
                 )
             raise
 
-    def finish_weight_update(self) -> None:
+    def finish_weight_update(self, *, update_id: str | None = None) -> None:
         """Finish the current weight update session."""
+        required_id = getattr(self, "_required_finish_id", None)
+        if (
+            required_id is not None
+            and required_id == getattr(self, "_weight_update_id", None)
+            and update_id != required_id
+        ):
+            raise ValueError("Finishing this update requires its update_id")
         engine = self._get_weight_transfer_engine()
         if not self._weight_update_active:
             raise RuntimeError("finish_weight_update called without a matching start_weight_update.")
@@ -1250,6 +1258,13 @@ class DiffusionWorker:
                     "Failed to reset weight update target while finishing a weight update session.",
                     exc_info=True,
                 )
+
+    def finish_weight_update_with_version(self, weight_version: str, update_id: str) -> str:
+        """Acknowledge the trainer's version only after the worker finishes."""
+        if update_id is None or getattr(self, "_weight_update_id", None) != update_id:
+            raise ValueError("No active update matches this update_id")
+        self.finish_weight_update(update_id=update_id)
+        return weight_version
 
     def abort_weight_update(self, update_id: str | None = None) -> bool:
         """Abort an active weight update session without committing staged tensors."""
