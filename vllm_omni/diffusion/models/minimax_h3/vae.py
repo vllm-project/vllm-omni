@@ -42,6 +42,8 @@ from .vae_temporal import install_temporal_stream_patches
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
+    from .vae_window import TiledVideoDecoder
+
 MINIMAX_H3_KEYFRAME_ENCODE_SEED = 42
 MINIMAX_H3_AUDIO_SAMPLE_RATE = 32000
 MINIMAX_H3_AUDIO_CHANNELS = 2
@@ -377,8 +379,13 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         quantization_config: QuantizationConfig | None = None,
         allow_decoder_compile: bool = False,
         stack_decode_tiles: bool = True,
+        enable_temporal_scheduling: bool = False,
     ) -> None:
         super().__init__()
+        if type(enable_temporal_scheduling) is not bool:
+            raise ValueError("enable_temporal_scheduling must be a boolean")
+        self.enable_temporal_scheduling = enable_temporal_scheduling
+        self._temporal_scheduling_available = False
         self._device_target = device
         self.stack_decode_tiles = bool(stack_decode_tiles)
         self._pin_memory = pin_memory
@@ -485,6 +492,32 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                 "[H3_VAE_FP16_WEIGHTS] %d decoder-block linears persisted as fp16 device=%s", len(_linears), device
             )
         self.model = self.remote.model
+        window_decode = None
+        window_plan = None
+        if enable_temporal_scheduling and device.type != "npu":
+            logger.info(
+                "H3 VAE scheduling requested=true selected=false executed=false reason=unsupported_backend:%s",
+                device.type,
+            )
+        if enable_temporal_scheduling and device.type == "npu" and not encode_only:
+            from .vae_window import temporal_scheduling_unavailable_reason
+
+            reason = temporal_scheduling_unavailable_reason(
+                self.model,
+                stack_tiles=self._native_stacked_decode_active(),
+            )
+            if reason is None:
+                self._temporal_scheduling_available = True
+                window_decode = self._decode_temporal_window
+                window_plan = self._plan_temporal_schedule
+            else:
+                logger.info("H3 VAE scheduling requested=true selected=false executed=false reason=%s", reason)
+        install_temporal_stream_patches(
+            self.model,
+            pixel_transform=self._pixel_transform,
+            window_decode=window_decode,
+            window_plan=window_plan,
+        )
         self._stager = None
         self._encoder_stager = None
         self._decoder_stager = None
@@ -1240,6 +1273,60 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         std = latent.new_tensor(self.config_dict["latents_std"]).view(1, channels, 1, 1, 1)
         return (latent - mean) / std
 
+    def _plan_temporal_schedule(
+        self,
+        model: TiledVideoDecoder,
+        z: torch.Tensor,
+        head: torch.Tensor | None,
+        tail: torch.Tensor | None,
+        num_chunks: int,
+    ) -> int:
+        from .vae_window import select_temporal_window
+
+        state = self._native_parallel_state()
+        return select_temporal_window(
+            model,
+            z,
+            head,
+            tail,
+            num_chunks,
+            rank=state["sp_rank"],
+            world_size=state["sp_size"],
+            process_group=state["sp_process_group"],
+            stack_tiles=self._native_stacked_decode_active(),
+        )
+
+    def _native_stacked_decode_active(self) -> bool:
+        """Whether native decode would batch this rank's tiles."""
+        return bool(self.stack_decode_tiles) and hasattr(self.model, "stack_tiling")
+
+    def _decode_temporal_window(
+        self,
+        clips: list[torch.Tensor],
+        *,
+        contexts: list[tuple[int, int, int, int]] | None = None,
+        native_fallback: bool = False,
+    ) -> list[torch.Tensor]:
+        if native_fallback and len(clips) == 1:
+            # The planner selected its native W1 fallback. Decode each clip under
+            # the same tiling/stacking context as ``decode_latent``'s native path,
+            # so scheduling-on W1 stays bit-identical to scheduling-off instead of
+            # silently decoding one tile at a time.
+            with self._decode_tiling_context(clips[0]):
+                return [self.model._adaptive_decode(clips[0])]
+
+        from .vae_window import decode_temporal_window
+
+        state = self._native_parallel_state()
+        return decode_temporal_window(
+            self.model,
+            clips,
+            rank=state["sp_rank"],
+            world_size=state["sp_size"],
+            process_group=state["sp_process_group"],
+            contexts=contexts,
+        )
+
     def _decode_tiling_context(self, latent: torch.Tensor) -> AbstractContextManager:
         """Pick the tiling mode a decode of ``latent`` can safely use.
 
@@ -1307,11 +1394,14 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
     def decode_latent(self, latent: torch.Tensor) -> torch.Tensor:
         if getattr(self, "encode_only", False):
             raise RuntimeError("MiniMax H3 encode-only video VAE cannot decode latents")
-        # Record the gather-protocol decision for this decode before any tile
-        # is dispatched. It comes from the grid geometry alone, so every rank
-        # records the same value and the gather never has to choose a
-        # collective from rank-local tile shapes.
-        with self._tile_gather_protocol(latent), self._decode_tiling_context(latent):
+        # The opt-in planner needs the real group even when S<P. Its singleton
+        # fallback avoids empty-rank gathers locally. Chunked output stays native.
+        context = (
+            nullcontext()
+            if getattr(self, "_temporal_scheduling_available", False) and self.enable_temporal_scheduling
+            else self._decode_tiling_context(latent)
+        )
+        with self._tile_gather_protocol(latent), context:
             decoded = self.model.decode_base(self._denormalize_latent(latent))
         if decoded.dtype == torch.uint8:
             # The streaming uint8 write-back already ran the revert and the
