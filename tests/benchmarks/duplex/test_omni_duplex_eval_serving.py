@@ -889,15 +889,18 @@ async def test_padding_listens_do_not_reset_the_drain_quiet_window(tmp_path, pre
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("turn_detection", ["none", "server_vad"])
-async def test_model_failure_before_a_response_ends_the_drain(tmp_path, prepared, monkeypatch, turn_detection):
+@pytest.mark.parametrize("queued_reply", ["none", "completed", "stalled"])
+async def test_model_failure_drains_queued_responses(tmp_path, prepared, monkeypatch, turn_detection, queued_reply):
     sample = _samples(tmp_path)[0]
     error = {"code": "runtime_data_plane_unterminated_unit", "message": "Stage0 stopped without a unit terminator"}
-    monkeypatch.setattr(runner, "_drain_timeout_s", lambda duration: 1.0)
+    monkeypatch.setattr(runner, "_drain_timeout_s", lambda duration: 0.3 if queued_reply == "stalled" else 5.0)
+    monkeypatch.setattr(runner, "SERVER_VAD_TAIL_S", 0.0)
     trigger = "input_audio_buffer.commit" if turn_detection == "none" else "input_audio_buffer.append"
     failed = False
 
     async def handler(socket):
         nonlocal failed
+        queued_acks = 0
         async for raw in socket:
             event = json.loads(raw)
             if event["type"] == "session.update":
@@ -914,7 +917,20 @@ async def test_model_failure_before_a_response_ends_the_drain(tmp_path, prepared
                             }
                         )
                     )
+                await socket.send(json.dumps({"type": "response.created", "response": {"id": "prior"}}))
+                await socket.send(json.dumps({"type": "response.done", "response": {"id": "prior"}}))
                 await socket.send(json.dumps({"type": "error", "error": error}))
+                if queued_reply != "none":
+                    await socket.send(json.dumps({"type": "response.created", "response": {"id": "queued"}}))
+            elif event["type"] == "playback.ack" and event.get("response_id") == "queued":
+                queued_acks += 1
+                if queued_reply == "completed" and queued_acks == 2:
+                    await socket.send(
+                        json.dumps({"type": "response.output_text.delta", "response_id": "queued", "delta": "Tail."})
+                    )
+                    await socket.send(
+                        json.dumps({"type": "response.done", "response": {"id": "queued", "status": "completed"}})
+                    )
             elif event["type"] == "session.close":
                 await socket.send(json.dumps({"type": "session.closed"}))
                 return
@@ -932,8 +948,12 @@ async def test_model_failure_before_a_response_ends_the_drain(tmp_path, prepared
         )
     assert failed
     assert error["code"] in result.error
-    assert result.metadata["server_errors"] and result.metadata["drain_timeout"] is None
-    assert result.metadata["response_done"] is False
+    assert result.metadata["server_errors"]
+    assert (result.metadata["drain_timeout"] is not None) is (queued_reply == "stalled")
+    assert result.metadata["unfinished_response_ids"] == (["queued"] if queued_reply == "stalled" else [])
+    assert result.metadata["response_done"] is (queued_reply == "completed")
+    if queued_reply == "completed":
+        assert [row["sentence"] for row in result.timed_sentences] == ["Tail."]
 
 
 @pytest.mark.asyncio
