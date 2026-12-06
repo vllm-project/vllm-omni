@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -73,14 +73,191 @@ def test_step_audio2_token2wav_sync_path_not_misdetected_by_empty_runtime_info(m
 def test_step_audio2_token2wav_async_chunk_batch_guard():
     model = _build_model()
 
-    with pytest.raises(RuntimeError, match="only supports batch=1"):
+    with pytest.raises(RuntimeError, match="requires request_ids"):
         model._forward_async_chunk(
-            input_ids=torch.tensor([1, 2, 3]),
+            input_ids=torch.tensor([1, 2, 3, 4]),
             runtime_additional_information=[
                 {"meta": {"left_context_size": 0}},
                 {"meta": {"left_context_size": 1}},
             ],
         )
+
+
+def test_step_audio2_token2wav_async_chunk_multi_request_batch(monkeypatch):
+    model = _build_model()
+    assert model.requires_request_ids is True
+
+    monkeypatch.setattr("os.path.exists", lambda _: True)
+    setup_ids = []
+    reset_states = []
+
+    def _setup_stream_for(prompt_wav, state):
+        setup_ids.append(id(state))
+        state.setup_done = True
+        state.stream_cache = {}
+        state.hift_cache_dict = {
+            "mel": torch.zeros(1, 1, 0),
+            "source": torch.zeros(1, 1, 0),
+            "speech": torch.zeros(1, 0),
+        }
+
+    batch_calls = []
+
+    def _stream_chunks_batch_for(batch_items, *, use_batched_cfm=True):
+        batch_calls.append((len(batch_items), use_batched_cfm, [tok.tolist() for tok, _, _, _ in batch_items]))
+        return [
+            torch.tensor([1.0, 2.0], dtype=torch.float32),
+            torch.tensor([3.0, 4.0], dtype=torch.float32),
+        ]
+
+    def _reset_stream_for(state):
+        reset_states.append(id(state))
+        state.setup_done = False
+        state.finished = True
+        state.stream_cache = None
+        state.hift_cache_dict = {}
+
+    monkeypatch.setattr(model.token2wav, "setup_stream_for", _setup_stream_for)
+    monkeypatch.setattr(model.token2wav, "stream_chunks_batch_for", _stream_chunks_batch_for)
+    monkeypatch.setattr(model.token2wav, "reset_stream_for", _reset_stream_for)
+
+    out = model.forward(
+        input_ids=torch.tensor([10, 11, 20, 21, 22]),
+        positions=torch.tensor([0, 1, 0, 1, 2]),
+        runtime_additional_information=[
+            {"meta": {"left_context_size": 0}},
+            {"meta": {"left_context_size": 1}},
+        ],
+        request_ids=["req-a", "req-b"],
+        seq_token_counts=[2, 3],
+    )
+
+    audio_list = out.multimodal_outputs["model_outputs"]
+    assert len(audio_list) == 2
+    assert torch.allclose(audio_list[0], torch.tensor([1.0, 2.0]))
+    assert torch.allclose(audio_list[1], torch.tensor([3.0, 4.0]))
+    assert batch_calls == [(2, True, [[10, 11], [20, 21, 22]])]
+    assert len(setup_ids) == 2
+    assert len(reset_states) == 1
+    assert model._stream_states_by_req["req-a"].finished is False
+    assert model._stream_states_by_req["req-b"].finished is True
+
+
+def test_trt_dit_estimator_adapter_dispatch_and_fallback():
+    from vllm_omni.model_executor.models.step_audio2.step_audio2_token2wav import _TrtDiTEstimatorAdapter
+
+    class _FakeTorchEstimator(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.out_channels = 80
+            self.chunk_calls = 0
+            self.fwd_calls = 0
+
+        def forward_chunk(self, x, mu, t, spks, cond, cnn_cache=None, att_cache=None):
+            self.chunk_calls += 1
+            return x + 1.0, torch.zeros(1, x.shape[0], 4, 2), torch.zeros(1, x.shape[0], 2, x.shape[2], 4)
+
+        def forward(self, x, mask, mu, t, spks=None, cond=None):
+            self.fwd_calls += 1
+            return x + 2.0
+
+    class _FakeStepper:
+        max_batch = 4
+        max_len = 64
+        max_cache_len = 32
+
+        def __init__(self):
+            self.calls = 0
+
+        def step(self, *, x, mu, t, spks, cond, cnn_cache, att_cache):
+            self.calls += 1
+            return (
+                (x + 10.0).to(torch.float16),
+                torch.ones(1, x.shape[0], 4, 2),
+                torch.ones(1, x.shape[0], 2, x.shape[2], 4),
+            )
+
+    torch_est = _FakeTorchEstimator()
+    stepper = _FakeStepper()
+    adapter = _TrtDiTEstimatorAdapter(torch_est, stepper)
+    assert adapter.out_channels == 80
+
+    x = torch.zeros(2, 80, 16, dtype=torch.float32)
+    mu = torch.zeros(2, 80, 16, dtype=torch.float32)
+    t = torch.zeros(2, dtype=torch.float32)
+    spks = torch.zeros(2, 80, dtype=torch.float32)
+    cond = torch.zeros(2, 80, 16, dtype=torch.float32)
+
+    # Within profile -> TRT path, cast back to mu.dtype
+    out, _, _ = adapter.forward_chunk(x, mu, t, spks, cond)
+    assert stepper.calls == 1
+    assert torch_est.chunk_calls == 0
+    assert out.dtype == torch.float32
+    assert torch.allclose(out, torch.full_like(x, 10.0))
+
+    # Exceeds max_batch -> fallback to torch
+    x_big = torch.zeros(6, 80, 16, dtype=torch.float32)
+    out_fb, _, _ = adapter.forward_chunk(x_big, x_big, torch.zeros(6), torch.zeros(6, 80), x_big)
+    assert torch_est.chunk_calls == 1
+    assert torch.allclose(out_fb, torch.ones_like(x_big))
+
+    # Non-streaming forward with all-ones mask -> TRT path
+    mask_ones = torch.ones(2, 1, 16)
+    out_ns = adapter.forward(x, mask_ones, mu, t, spks=spks, cond=cond)
+    assert stepper.calls == 2
+    assert torch.allclose(out_ns, torch.full_like(x, 10.0))
+
+    # Non-streaming forward with partial mask -> fallback to torch
+    mask_partial = torch.ones(2, 1, 16)
+    mask_partial[:, :, -1] = 0
+    out_ns_fb = adapter.forward(x, mask_partial, mu, t, spks=spks, cond=cond)
+    assert torch_est.fwd_calls == 1
+    assert torch.allclose(out_ns_fb, torch.full_like(x, 2.0))
+
+
+def test_p0_cuda_config_defaults_and_env_overrides(monkeypatch):
+    from vllm_omni.model_executor.models.step_audio2 import step_audio2_token2wav as mod
+
+    fake_platform = SimpleNamespace(is_cuda=lambda: True, is_npu=lambda: False)
+    monkeypatch.setattr("vllm_omni.platforms.current_omni_platform", fake_platform)
+
+    trt_dit_calls = 0
+    device_spk_calls: list[bool] = []
+
+    def _fake_enable_trt_dit(self, **kwargs):
+        nonlocal trt_dit_calls
+        trt_dit_calls += 1
+        self._trt_dit_config = kwargs
+
+    def _fake_enable_device_spk(self, *, use_trt: bool = True):
+        device_spk_calls.append(use_trt)
+
+    monkeypatch.setattr(mod.StepAudio2Token2WavCore, "enable_trt_dit", _fake_enable_trt_dit)
+    monkeypatch.setattr(mod.StepAudio2Token2WavCore, "enable_device_spk_embedding", _fake_enable_device_spk)
+
+    # Default on CUDA when token2wav_float16 omitted: float16=True, device_spk=True (torch), trt=False
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(token2wav_path="/tmp/fake-token2wav"),
+            model="/tmp/fake-model",
+        ),
+        device_config=SimpleNamespace(device="cuda:0"),
+    )
+    m1 = StepAudio2Token2WavForConditionalGeneration(vllm_config=cfg)
+    assert m1.token2wav.float16 is True
+    assert trt_dit_calls == 0
+    assert device_spk_calls == [False]
+
+    # Env overrides for ablation: enable TRT, disable FP16, disable device_spk
+    monkeypatch.setenv("STEP_AUDIO2_TOKEN2WAV_TRT", "1")
+    monkeypatch.setenv("STEP_AUDIO2_TOKEN2WAV_FLOAT16", "0")
+    monkeypatch.setenv("STEP_AUDIO2_TOKEN2WAV_DEVICE_SPK", "0")
+    monkeypatch.setenv("STEP_AUDIO2_TOKEN2WAV_BATCHED_CFM", "0")
+    m2 = StepAudio2Token2WavForConditionalGeneration(vllm_config=cfg)
+    assert m2.token2wav.float16 is False
+    assert m2._use_batched_cfm is False
+    assert trt_dit_calls == 1
+    assert device_spk_calls == [False]  # unchanged because DEVICE_SPK=0
 
 
 def test_step_audio2_token2wav_async_chunk_last_chunk_resets_state(monkeypatch):

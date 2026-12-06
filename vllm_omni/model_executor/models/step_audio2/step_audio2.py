@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 import torch
 import torch.nn as nn
 from vllm.config import VllmConfig
@@ -87,6 +90,7 @@ class StepAudio2ForConditionalGeneration(nn.Module, SupportsMultiModal, Supports
                 f"Invalid model_stage: {self.model_stage}. Must be 'thinker'/'step_audio2_thinker' or 'token2wav'"
             )
 
+        self.requires_request_ids = getattr(self.model, "requires_request_ids", False)
         self.make_empty_intermediate_tensors = (
             self.thinker.make_empty_intermediate_tensors if self.model_stage == "thinker" else lambda: None
         )
