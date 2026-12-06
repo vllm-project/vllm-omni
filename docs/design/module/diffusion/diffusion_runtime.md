@@ -257,9 +257,15 @@ worker rank then picks one envelope from the wave:
 computing different requests.
 
 **Step mode** keeps `StepRequestState` in the runner. New requests run
-`prepare_encode()` once; every tick runs `denoise_step()` and
-`step_scheduler()`; completed requests run `post_decode()`. The scheduler keeps
-only lifecycle and progress metadata—it does not hold model tensors.
+`prepare_encode()` once. By default each runner call advances one denoising step.
+Completed requests run `post_decode()`. The scheduler tracks lifecycle and
+progress metadata while the runner owns the model tensors.
+
+The AR runner opts into chunk-step grouping when a single streaming request
+is scheduled and its pipeline supports grouping. It advances the cached request
+through the penultimate step and returns control to the scheduler before the
+final step, so new input can take effect at the chunk boundary. A one-step
+chunk finishes in the first call.
 
 **Step mode is also the path for streaming diffusion output**. Enabling
 `streaming_output` turns on step execution if needed. Chunk-capable pipelines
