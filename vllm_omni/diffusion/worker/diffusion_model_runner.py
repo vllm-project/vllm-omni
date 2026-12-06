@@ -191,7 +191,6 @@ def _normalize_pipeline_outputs(
     return outputs
 
 
-
 def _attention_schedule_scope(
     schedule: AttentionSchedule, sigma_schedule: AttentionSigmaSchedule, *, from_request: bool = False
 ) -> AbstractContextManager[Any]:

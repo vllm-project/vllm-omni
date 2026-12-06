@@ -534,8 +534,14 @@ class TestThroughTheRunner:
         )
         runner.od_config = SimpleNamespace(
             cache_backend=None,
+            cfg_kv_collect_func=None,
             diffusion_kv_mode=DiffusionKVCacheMode.DENSE_LEGACY,
+            diffusion_attention_schedule=None,
+            kv_transfer_config=None,
+            model_class_name="SenseNovaU1Pipeline",
+            model_stage=None,
             parallel_config=SimpleNamespace(use_hsdp=False),
+            stage_role=None,
             streaming_output=False,
         )
         runner.device = _torch.device("cpu")

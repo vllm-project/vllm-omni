@@ -184,7 +184,15 @@ def _make_runner(pipeline):
     runner.od_config = SimpleNamespace(
         cache_backend=None,
         diffusion_kv_mode=DiffusionKVCacheMode.DENSE_LEGACY,
+        cfg_kv_collect_func=None,
+        diffusion_attention_schedule=None,
+        kv_transfer_config=None,
+        max_num_seqs=1,
+        model_class_name="SenseNovaU1Pipeline",
+        model_stage=None,
+        omni_kv_config={},
         parallel_config=SimpleNamespace(use_hsdp=False),
+        stage_role=None,
         streaming_output=False,
         step_execution=True,
     )
