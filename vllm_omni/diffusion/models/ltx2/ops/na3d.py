@@ -50,7 +50,9 @@ def _na3d_kernel(
 
     query_frame = frame_height_program // height
     query_height = frame_height_program % height
-    base = (batch_head_program // heads) * stride_batch + (batch_head_program % heads) * stride_heads
+    batch_index = (batch_head_program // heads).to(tl.int64)
+    head_index = (batch_head_program % heads).to(tl.int64)
+    base = batch_index * stride_batch + head_index * stride_heads
 
     query_width = width_program * query_block + tl.arange(0, query_block)
     valid_query = query_width < width
@@ -59,8 +61,8 @@ def _na3d_kernel(
 
     query_offsets = (
         base
-        + query_frame * stride_frames
-        + query_height * stride_height
+        + query_frame.to(tl.int64) * stride_frames
+        + query_height.to(tl.int64) * stride_height
         + query_width[:, None] * stride_width
         + head_offset[None, :]
     )
@@ -107,7 +109,7 @@ def _na3d_kernel(
 
     for key_frame in range(frame_start, frame_end):
         for key_height in range(height_start, height_end):
-            plane = base + key_frame * stride_frames + key_height * stride_height
+            plane = base + key_frame.to(tl.int64) * stride_frames + key_height.to(tl.int64) * stride_height
             for key_width_base in range(key_width_start, key_width_end, key_block):
                 key_width = key_width_base + tl.arange(0, key_block)
                 valid_key = key_width < key_width_end
@@ -145,8 +147,8 @@ def _na3d_kernel(
     output = accumulator / tl.maximum(running_sum, 1e-30)[:, None]
     output_offsets = (
         base
-        + query_frame * stride_frames
-        + query_height * stride_height
+        + query_frame.to(tl.int64) * stride_frames
+        + query_height.to(tl.int64) * stride_height
         + query_width[:, None] * stride_width
         + head_offset[None, :]
     )
