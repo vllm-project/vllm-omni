@@ -71,3 +71,28 @@ def test_hsdp_apply_rejects_a_model_without_the_predicate() -> None:
                 hsdp_shard_layers=18,
             ),
         )
+
+
+def _model_with_blocks(count: int) -> MiniMaxH3DiTModel:
+    model = object.__new__(MiniMaxH3DiTModel)
+    torch.nn.Module.__init__(model)
+    model.blocks = torch.nn.ModuleList([torch.nn.Identity() for _ in range(count)])
+    return model
+
+
+def test_partial_wiring_shards_the_leading_blocks_only() -> None:
+    """A typo here would shard every block and silently drop the resident tail."""
+    model = _model_with_blocks(50)
+    model._apply_partial_hsdp(18)
+
+    assert model._shard_layer_limit == 18
+    assert model._hsdp_shard_conditions == [model._is_sharded_block]
+    inherited = list(type(model)._hsdp_ignored_modules)
+    assert list(model._hsdp_ignored_modules) == [*inherited, *(f"blocks.{i}" for i in range(18, 50))]
+
+
+def test_out_of_range_layer_counts_are_rejected() -> None:
+    with pytest.raises(ValueError, match="requires use_hsdp"):
+        MiniMaxH3DiTModel._check_shard_layers(18, 50, use_hsdp=False)
+    with pytest.raises(ValueError, match="exceeds the 50 DiT blocks"):
+        MiniMaxH3DiTModel._check_shard_layers(51, 50, use_hsdp=True)
