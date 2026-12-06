@@ -43,6 +43,7 @@ from vllm_omni.engine.serialization import deserialize_additional_information, s
 from vllm_omni.engine.stage_engine_core_proc import StageEngineCoreProc
 from vllm_omni.engine.messages import TextInputUpdate
 from vllm_omni.config.model import OmniModelConfig
+from vllm_omni.outputs import OmniConnectorOutput
 from vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_talker import Qwen3TTSTalkerForConditionalGeneration as Talker
 from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import (
     PRECOMPUTED_TEXT_IDS_KEY,
@@ -178,6 +179,128 @@ def test_ordinary_native_talker_prefills_when_first_chunk_and_terminal_coalesce(
     assert list(sched.waiting) == [req]
     assert sched.input_coordinator.requests_with_ready_chunks == {req_id}
     assert sched.input_coordinator.finished_requests == {req_id}
+
+
+class _InMemoryConnector:
+    """Keyed store with the connector get/put contract used by the receive poll."""
+
+    def __init__(self, stage_id: int):
+        self.stage_id = stage_id
+        self.store: dict[str, object] = {}
+
+    def put(self, from_stage, to_stage, put_key, data):
+        self.store[f"{from_stage}_{to_stage}_{put_key}"] = data
+        return True, 0, None
+
+    def get(self, from_stage, to_stage, get_key, metadata=None):
+        data = self.store.pop(f"{from_stage}_{to_stage}_{get_key}", None)
+        return None if data is None else (data, 0)
+
+    def close(self):
+        pass
+
+
+def _receive_first_talker_chunk(payload: dict) -> OmniConnectorOutput:
+    """Deliver ``payload`` as chunk 0 to a non-resumable async-chunk Talker receiver."""
+    from vllm_omni.worker.omni_connector_model_runner_mixin import OmniConnectorModelRunnerMixin
+
+    host = type("_TalkerReceiver", (OmniConnectorModelRunnerMixin,), {})()
+    host.init_omni_connectors(
+        model_config=SimpleNamespace(
+            stage_connector_config=None,
+            async_chunk=True,
+            worker_type="ar",
+            custom_process_next_stage_input_func=None,
+            scheduling_metadata_adapter=None,
+        )
+    )
+    host._omni_connector = _InMemoryConnector(stage_id=1)
+    host._stage_id = 1
+    req = SimpleNamespace(
+        request_id="req-talker",
+        external_req_id="ext-turn",
+        payload_sender_info=None,
+        additional_information=None,
+        prompt_token_ids=[],
+        num_computed_tokens=0,
+    )
+    host._omni_connector.put("0", "1", "ext-turn_0_0", payload)
+    host.register_chunk_recv(req)
+    try:
+        assert host._poll_single_request(req.request_id)
+        return host.get_omni_connector_output()
+    finally:
+        host.shutdown_omni_connectors()
+
+
+def _make_prewarmed_talker_scheduler(output: OmniConnectorOutput):
+    from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
+
+    sched = _make_scheduler(stage_id=1)
+    # A prewarmed Talker request: placeholder prompt, never scheduled.
+    req = Request(
+        request_id="req-talker",
+        prompt_token_ids=[0] * 129,
+        sampling_params=SamplingParams(max_tokens=8),
+        pooling_params=None,
+        arrival_time=100.0,
+        block_hasher=None,
+    )
+    sched._native_data_plane = True
+    sched._native_resumable = False
+    sched.requests = {req.request_id: req}
+    sched.waiting = create_request_queue(SchedulingPolicy.FCFS)
+    sched.waiting.add_request(req)
+    sched.skipped_waiting = create_request_queue(SchedulingPolicy.FCFS)
+    sched.running = []
+    sched._pending_data_plane_terminal_req_ids = set()
+    sched.input_coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True)
+    sched.finish_requests = MagicMock()
+    sched._latest_omni_connector_output = output
+    return sched, req
+
+
+@pytest.mark.parametrize("max_model_len", [0, 129])
+def test_talker_finishes_turn_whose_first_chunk_is_only_the_finish_marker(max_model_len):
+    """A Thinker turn that ends before producing Talker conditioning (an empty
+    answer) publishes only the finish marker as chunk 0 (#11346). The prewarmed
+    Talker request must finish without a prefill, and its own terminal must still
+    be published downstream; admitting it ran talker_preprocess_prefill on a
+    payload without ``embed`` and killed the stage with ``KeyError: 'prefill'``.
+    With ``max_model_len=129`` the 129-token placeholder plus the sample room would
+    fail the prompt-length check; the empty turn must still finish as stopped."""
+    output = _receive_first_talker_chunk({"meta": {"finished": torch.tensor(True)}})
+    sched, req = _make_prewarmed_talker_scheduler(output)
+    sched.max_model_len = max_model_len
+    sched._finish_oversized_prompt = MagicMock()
+
+    sched._consume_pending_connector_output("ar")
+
+    sched._finish_oversized_prompt.assert_not_called()
+    sched.finish_requests.assert_called_once_with(req.request_id, RequestStatus.FINISHED_STOPPED)
+    assert sched._pending_data_plane_terminal_req_ids == {req.request_id}
+    assert req.request_id not in sched.input_coordinator.requests_with_ready_chunks
+    assert req.request_id not in sched.input_coordinator.finished_requests
+
+
+def test_talker_still_prefills_when_first_chunk_carries_conditioning_and_finish():
+    """The same terminal flag on a chunk 0 that carries the prefill (a one-chunk
+    answer) is real input: the request must stay admitted for its prefill."""
+    output = _receive_first_talker_chunk(
+        {
+            "meta": {"finished": torch.tensor(True)},
+            "embed": {"prefill": torch.zeros(4, 8)},
+            "hidden_states": {"output": torch.zeros(4, 8)},
+            "ids": {"all": [1, 2, 3, 4], "prompt": [1, 2, 3]},
+        }
+    )
+    sched, req = _make_prewarmed_talker_scheduler(output)
+
+    sched._consume_pending_connector_output("ar")
+
+    sched.finish_requests.assert_not_called()
+    assert list(sched.waiting) == [req]
+    assert sched.input_coordinator.finished_requests == {req.request_id}
 
 
 @pytest.mark.parametrize(
