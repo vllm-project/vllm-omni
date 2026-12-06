@@ -27,6 +27,7 @@ curl http://localhost:8091/v1/chat/completions \
 Use `stream: true` for Server-Sent Events. Input media syntax, supported output
 `modalities`, and response choices depend on the model; see the
 [model-specific online serving examples](../user_guide/examples/online_serving/qwen3_omni.md).
+For bilingual spoken dialogue disambiguation and multi-turn audio comprehension evaluation over `/v1/chat/completions`, see the [C3 spoken dialogue benchmark](gh-file:benchmarks/c3/README.md).
 
 !!! tip
     Each server hosts one model. Query `GET /v1/models` for its served model
