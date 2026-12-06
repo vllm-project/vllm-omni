@@ -1370,6 +1370,7 @@ Explanation:
   number of remaining output chunks. The TPOP abbreviation follows Qwen3.5-Omni Technical Report.
 
 - ICL (Inter-Chunk Latency): Time between two consecutive output chunks produced by the same stage. Keep the
-  name ITL in text stage for easier mapping.
+  name ITL in text stage for easier mapping. Selecting `icl` with `--save-result` writes the sample count,
+  mean, median, and configured percentiles by internal stream stage ID under `stage_icl_ms`.
 
 </details>
