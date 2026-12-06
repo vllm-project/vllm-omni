@@ -80,6 +80,9 @@ def _register_omni_hf_configs() -> None:
     try:
         from transformers import AutoConfig
 
+        from vllm_omni.model_executor.models.alpamayo2_edge.configuration_alpamayo2_edge import (
+            Alpamayo2EdgeConfig,
+        )
         from vllm_omni.model_executor.models.alpamayo2_super.configuration_alpamayo2_super import (
             Alpamayo2SuperConfig,
         )
@@ -135,6 +138,7 @@ def _register_omni_hf_configs() -> None:
         _CONFIG_REGISTRY = None
 
     for model_type, config_cls in [
+        ("alpamayo2_edge", Alpamayo2EdgeConfig),
         ("alpamayo2_super", Alpamayo2SuperConfig),
         ("breeze", BreezeConfig),
         ("confucius4", Confucius4Config),
