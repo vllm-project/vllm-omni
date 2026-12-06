@@ -57,10 +57,12 @@ from vllm_omni.model_executor.models.utils import add_prefix_to_loaded_weights
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.utils.device_copy import index_to_device, to_device_nonblocking
 
+from .duplex.duplex_prompt_snapshot import pack_duplex_prompt_ids
+
 logger = init_logger(__name__)
 
 
-def _duplex_row_outputs(request_infos: list[Any]) -> dict[str, Any]:
+def _duplex_row_outputs(request_infos: list[Any], *, pack_prompt_ids: bool = False) -> dict[str, Any]:
     """Build the per-row duplex handoff metadata for Thinker outputs."""
     duplex_rows = []
     for req_info in request_infos:
@@ -80,7 +82,11 @@ def _duplex_row_outputs(request_infos: list[Any]) -> dict[str, Any]:
         # tensor delta. Keep it as row-local metadata so output
         # accumulation replaces the previous value instead of
         # attempting to concatenate variable-length prompts.
-        prompt_rows.append(list(prompt_token_ids) if isinstance(prompt_token_ids, list) else None)
+        if isinstance(prompt_token_ids, list):
+            snapshot = pack_duplex_prompt_ids(prompt_token_ids) if pack_prompt_ids else list(prompt_token_ids)
+        else:
+            snapshot = None
+        prompt_rows.append(snapshot)
     if any(row is not None for row in prompt_rows):
         outputs["duplex_prompt_token_ids"] = prompt_rows
 
@@ -168,10 +174,13 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         self.config = config
         self.multimodal_config = multimodal_config
         from vllm_omni.model_executor.models.minicpmo_4_5.config import (
+            COLOCATED_NPU_DUPLEX_KEY,
             patch_minicpmo_remote_config,
         )
 
         patch_minicpmo_remote_config(config)
+        additional_config = getattr(vllm_config, "additional_config", None) or {}
+        self._colocated_npu_duplex = additional_config.get(COLOCATED_NPU_DUPLEX_KEY) is True
 
         self.model_stage = vllm_config.model_config.model_stage
         # Turn-mode Thinker outputs (latent, token ids and positions) are all
@@ -322,7 +331,9 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             # constructs the model under the target-device context; the
             # processor is CPU preprocessing, so keep its tensors on the CPU.
             with torch.device("cpu"):
-                self._duplex_data_plane_helper()
+                helper = self._duplex_data_plane_helper()
+            if self._colocated_npu_duplex:
+                self.early_input_prefetch = helper.prefetch_vision_cpu
 
     @property
     def tts_model(self) -> nn.Module | None:
@@ -871,7 +882,12 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
 
         model_path = getattr(getattr(self.vllm_config, "model_config", None), "model", None)
         device = str(self._module_device(self.thinker if self.thinker is not None else self))
-        helper = MiniCPMO45Stage0DuplexRuntime(self, model_path=model_path, device=device)
+        helper = MiniCPMO45Stage0DuplexRuntime(
+            self,
+            model_path=model_path,
+            device=device,
+            colocated_npu_duplex=getattr(self, "_colocated_npu_duplex", False),
+        )
         self._minicpmo45_duplex_data_plane_helper = helper
         return helper
 
@@ -1061,7 +1077,17 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 >= input_batch.prefill_len_np[:num_reqs]
             )
             if completes_prefill.any():
-                multimodal_outputs.update(_duplex_row_outputs(model_intermediate_buffer))
+                packed = getattr(self, "_colocated_npu_duplex", False)
+                handoff = _duplex_row_outputs(
+                    model_intermediate_buffer,
+                    pack_prompt_ids=packed,
+                )
+                if packed and not getattr(self, "_duplex_packed_prompt_logged", False):
+                    prompts = handoff.get("duplex_prompt_token_ids", ())
+                    if any(isinstance(prompt, bytes) for prompt in prompts):
+                        self._duplex_packed_prompt_logged = True
+                        logger.info("[duplex-packed-prompt] emitted native prompt metadata as bytes")
+                multimodal_outputs.update(handoff)
 
         return OmniOutput(
             text_hidden_states=model_outputs,
