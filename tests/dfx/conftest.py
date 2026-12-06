@@ -273,22 +273,6 @@ def resolve_pytest_marks(mark_field: Any) -> list[pytest.MarkDecorator]:
     raise ValueError(f"mark must be a list; got {type(mark_field).__name__}")
 
 
-def is_diffusion_perf_config(cfg: dict[str, Any]) -> bool:
-    """True for perf JSON cases intended for ``run_diffusion_benchmark.py``.
-
-    Schema split (not marks / endpoints):
-
-    - ``benchmark_params[].dataset`` → diffusion client (``run_diffusion_benchmark.py``)
-    - ``benchmark_params[].dataset_name`` → ``vllm bench serve --omni`` (``run_benchmark.py``)
-    """
-    for params in cfg.get("benchmark_params") or []:
-        if not isinstance(params, dict):
-            continue
-        if "dataset" in params and "dataset_name" not in params:
-            return True
-    return False
-
-
 def _marks_by_test_name(configs: list[dict[str, Any]]) -> dict[str, list[pytest.MarkDecorator]]:
     return {str(cfg["test_name"]): resolve_pytest_marks(cfg.get("mark")) for cfg in configs}
 
@@ -365,6 +349,33 @@ def load_configs(config_path: str) -> list[dict[str, Any]]:
         raise RuntimeError(f"Failed to load configuration file: {str(e)}")
 
 
+def _reject_retired_perf_schema(configs: list[Any], source: str) -> None:
+    """Fail before parametrization when a case still uses the retired perf schema.
+
+    ``benchmark_params[].dataset`` without ``dataset_name`` was the diffusion-client
+    shape previously routed to ``run_diffusion_benchmark.py``. That runner is gone.
+    Do not skip the case: an explicit file or a leftover JSON in a directory merge
+    must not reach ``run_benchmark.py``.
+    """
+    if not isinstance(configs, list):
+        return
+    for config in configs:
+        if not isinstance(config, dict):
+            continue
+        params_list = config.get("benchmark_params") or []
+        if not isinstance(params_list, list):
+            continue
+        for params in params_list:
+            if isinstance(params, dict) and "dataset" in params and "dataset_name" not in params:
+                test_name = config.get("test_name", "<unnamed>")
+                raise ValueError(
+                    f"{source}: case {test_name!r} uses the retired diffusion-client schema "
+                    "(benchmark_params has 'dataset' without 'dataset_name'). "
+                    "Migrate to the standard dataset_name schema used by run_benchmark.py; "
+                    "run_diffusion_benchmark.py is retired."
+                )
+
+
 def load_benchmark_configs(
     config_path: str | None = None,
     *,
@@ -375,14 +386,22 @@ def load_benchmark_configs(
     When *config_path* is omitted, every ``*.json`` in *config_dir* is loaded and
     concatenated. Pytest ``-m`` expressions then select cases via each entry's
     ``mark`` field (e.g. ``-m tts`` after bulk load).
+
+    Both the explicit file and the directory merge reject the retired perf schema
+    (``dataset`` without ``dataset_name``) before the caller parametrizes cases.
+    ``load_configs`` stays a raw JSON parse for callers that still use that shape.
     """
     if config_path is not None:
-        return load_configs(config_path)
+        configs = load_configs(config_path)
+        _reject_retired_perf_schema(configs, str(Path(config_path).resolve()))
+        return configs
     if config_dir is None:
         raise ValueError("load_benchmark_configs requires config_path or config_dir")
     configs: list[dict[str, Any]] = []
     for path in sorted(config_dir.glob("*.json")):
-        configs.extend(load_configs(str(path)))
+        loaded = load_configs(str(path))
+        _reject_retired_perf_schema(loaded, str(path.resolve()))
+        configs.extend(loaded)
     if not configs:
         raise ValueError(f"No benchmark JSON files found under {config_dir}")
     return configs
