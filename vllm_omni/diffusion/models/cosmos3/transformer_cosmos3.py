@@ -26,6 +26,7 @@ from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
+    MergedColumnParallelLinear,
     RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization.base_config import (
@@ -49,6 +50,7 @@ from vllm_omni.diffusion.distributed.parallel_state import (
 )
 from vllm_omni.diffusion.distributed.sp_plan import SequenceParallelInput, SequenceParallelOutput
 from vllm_omni.diffusion.distributed.utils import get_local_device
+from vllm_omni.diffusion.layers.activation import SiluAndMul
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.diffusion.models.cosmos3.rope import Cosmos3RotaryEmbedding
 from vllm_omni.diffusion.models.utils import release_module_parameters_to_meta
@@ -611,6 +613,31 @@ class Cosmos3GatedMLP(nn.Module):
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
+class Cosmos3NPUFusedGatedMLP(nn.Module):
+    def __init__(self, hidden_size: int, intermediate_size: int, prefix: str) -> None:
+        super().__init__()
+        self.gate_up_proj = MergedColumnParallelLinear(
+            hidden_size, [intermediate_size, intermediate_size], bias=False,
+            gather_output=False, return_bias=False, prefix=f"{prefix}.gate_up_proj",
+        )
+        self.act = SiluAndMul()
+        self.down_proj = RowParallelLinear(
+            intermediate_size, hidden_size, bias=False, input_is_parallel=True,
+            return_bias=False, prefix=f"{prefix}.down_proj",
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(self.act(self.gate_up_proj(x)))
+
+
+def _make_mlp(mlp_cls, *, hidden_size, intermediate_size, prefix, quant_config):
+    if (mlp_cls is Cosmos3GatedMLP and quant_config is None
+            and current_omni_platform.is_npu() and get_tensor_model_parallel_world_size() == 1):
+        return Cosmos3NPUFusedGatedMLP(hidden_size, intermediate_size, prefix)
+    return mlp_cls(hidden_size=hidden_size, intermediate_size=intermediate_size,
+                   prefix=prefix, quant_config=quant_config)
+
+
 # ---------------------------------------------------------------------------
 # Attention Modules
 # ---------------------------------------------------------------------------
@@ -1065,7 +1092,8 @@ class Cosmos3UndDecoderLayer(nn.Module):
         )
         self.input_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps)
-        self.mlp = Cosmos3GatedMLP(
+        self.mlp = _make_mlp(
+            Cosmos3GatedMLP,
             hidden_size=hidden_size,
             intermediate_size=intermediate_size,
             quant_config=quant_config,
@@ -1122,7 +1150,8 @@ class Cosmos3GenDecoderLayer(nn.Module):
         )
         self.input_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps)
-        self.mlp = mlp_cls(
+        self.mlp = _make_mlp(
+            mlp_cls,
             hidden_size=hidden_size,
             intermediate_size=intermediate_size,
             quant_config=quant_config,
