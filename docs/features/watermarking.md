@@ -71,6 +71,12 @@ In addition, production instances may have different requirements; in some cases
 
 To this end, we allow setting `"strict": true` in the watermarking config to fail requests where post-processing time watermarking did not succeed.
 
+## Monitoring
+
+With stats logging on (`--log-stats`, or `log_stats=True` offline), watermarking is reported with the same counter and statuses as vLLM. Text, which is watermarked at sampling time, uses vLLM's `vllm:watermark_requests_total` (see vLLM's [text watermarking docs](https://docs.vllm.ai/en/latest/features/watermarking/)). Other modalities use `vllm_omni:watermark_requests_total`, which is counted only on stages with a configured watermarker and has a `modality` label for the watermarked output.
+
+Note that a request is `skipped` if any of its outputs could not be watermarked, which including strict-mode failures for post-processing watermarks. Each finished request is counted once and client aborts are not counted.
+
 ## Detection
 
 vLLM Omni does not make guarantees regarding full support for a detection API since it's not necessary at inference time; in such cases, please refer to the documentation of the underlying library being used for how to check its applied watermark.
