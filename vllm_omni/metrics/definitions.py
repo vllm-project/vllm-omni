@@ -258,6 +258,7 @@ IMAGE_COUNT_METRIC = METRIC_PREFIX + IMAGE_COUNT
 IMAGE_PIXELS_METRIC = METRIC_PREFIX + IMAGE_PIXELS
 PEAK_MEMORY_MB_METRIC = METRIC_PREFIX + "peak_memory_mb"
 REQUESTS_FAILED = METRIC_PREFIX + "requests_failed"
+WATERMARK_REQUESTS = METRIC_PREFIX + "watermark_requests"
 KV_WAIT_S = METRIC_PREFIX + "kv_wait_s"
 DIFFUSION_FORWARD_S = METRIC_PREFIX + "diffusion_forward_s"
 DIFFUSION_EXEC_S = METRIC_PREFIX + "diffusion_exec_s"
@@ -292,6 +293,7 @@ STAGE_LABELS = ("model_name", "stage", "replica")
 STAGE_GEN_TIME_LABELS = ("model_name", "stage", "stage_type")
 DIFFUSION_LABELS = ("model_name", "stage")
 FAILED_LABELS = ("model_name", "reason")
+WATERMARK_LABELS = ("model_name", "modality", "status")
 KV_WAIT_LABELS = ("model_name", "connector_type")
 
 # Audio continuity Counter carries an extra ``threshold_ms`` label so multiple

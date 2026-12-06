@@ -150,7 +150,9 @@ def watermark_outputs(
     watermark_failed_request_ids: set[str] = set()
     for output in outputs:
         try:
-            # TODO: Ensure failure behavior is correct for when we are handling multiple modalities
+            # TODO (Alex): Watermark failure / state err handling should be moved
+            # into the modality loop to ensure we handle the case when multiple
+            # different modalities have independent watermarkers
             _watermark_output(output, watermarkers)
         except WatermarkFailureError:
             _handle_watermark_failure(output.request_id, watermarkers)
