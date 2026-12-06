@@ -2772,3 +2772,61 @@ async def test_a_late_non_final_reply_stops_at_the_overall_deadline() -> None:
     # Each query gets only the time left, never a fresh full timeout.
     assert client.timeouts[0] == pytest.approx(0.3, abs=0.02)
     assert all(later < client.timeouts[0] for later in client.timeouts[1:])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid_kind",
+    ["empty", "malformed_wav", "empty_wav", "invalid_base64", "inconsistent_wav", "partial_frame", "missing_frame"],
+)
+async def test_chat_audio_timing_ignores_unplayable_chunks(mocker: MockerFixture, invalid_kind: str):
+    def wav_content(frames: int, rate: int = 24000) -> str:
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as writer:
+            writer.setnchannels(1)
+            writer.setsampwidth(2)
+            writer.setframerate(rate)
+            writer.writeframes(b"\x00\x00" * frames)
+        return base64.b64encode(buffer.getvalue()).decode()
+
+    two_frames = base64.b64decode(wav_content(2))
+    invalid = {
+        "empty": "",
+        "malformed_wav": base64.b64encode(b"not a wav").decode(),
+        "empty_wav": wav_content(0),
+        "invalid_base64": "!!!!",
+        "inconsistent_wav": wav_content(24000, 48000),
+        "partial_frame": base64.b64encode(two_frames[:-1]).decode(),
+        "missing_frame": base64.b64encode(two_frames[:-2]).decode(),
+    }[invalid_kind]
+    # Empty/invalid leading packets must not start TTFA; dropped trailing
+    # packets must not extend the generation interval used by RTF.
+    leading = "" if invalid_kind == "inconsistent_wav" else invalid
+    events = [
+        ("audio", leading),
+        ("text", "hello"),
+        ("audio", wav_content(24000)),
+        ("audio", invalid),
+        ("audio", wav_content(24000)),
+        ("audio", invalid),
+    ]
+    chunks = [
+        create_sse_chunk({"modality": modality, "choices": [{"delta": {"content": content}}]})
+        for modality, content in events
+    ]
+    session = mocker.Mock()
+    session.post.return_value = MockResponse(200, chunks + [b"data: [DONE]\n\n"])
+    timestamps = iter([10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0])
+    mocker.patch.object(patch, "time", SimpleNamespace(perf_counter=timestamps.__next__))
+
+    output = await async_request_openai_chat_omni_completions(_seed_tts_request_func_input(), session)
+
+    assert output.success
+    assert output.audio_ttfp == pytest.approx(3.0)
+    assert output.audio_chunk_intervals_s == pytest.approx([2.0])
+    assert output.audio_latency == pytest.approx(5.0)
+    assert output.audio_duration == pytest.approx(2.0)
+    assert output.audio_rtf == pytest.approx(2.5)
+    assert output.audio_frames == 48000
+    assert output.generated_text == "hello"
+    assert output.ttft == pytest.approx(2.0)
