@@ -175,6 +175,9 @@ def start_warmup(checker: TurnChecker) -> None:
     threading.Thread(target=_warm, args=(checker,), daemon=True, name="sophon-warmup").start()
 
 
+WARMUP_CLIP = os.path.join(os.path.dirname(__file__), "warmup.wav")
+
+
 def _warm(checker: LoopbackTurnChecker) -> None:
     if not checker.wait_ready():
         return
@@ -185,6 +188,13 @@ def _warm(checker: LoopbackTurnChecker) -> None:
             logger.info("sophon duplex: turn check warm-up %d done in %.2fs", i, time.monotonic() - t)
         except Exception as exc:  # noqa: BLE001
             logger.warning("sophon duplex: turn check warm-up %d failed: %r", i, exc)
+    if not os.path.isfile(WARMUP_CLIP):
+        logger.warning(
+            "sophon duplex: realtime warm-up clip not found at %s (package data missing?); "
+            "skipping the realtime warm-up, so the first session pays the cold start",
+            WARMUP_CLIP,
+        )
+        return
     for i in range(2):
         try:
             t = time.monotonic()
@@ -220,8 +230,7 @@ def _ws_connect(url: str, headers: dict[str, str]):
 
 def _warm_realtime(base_url: str, headers: dict[str, str] | None = None) -> bool:
     """One short realtime session on this server (bundled clip, then silence) until a reply has finished."""
-    path = os.path.join(os.path.dirname(__file__), "warmup.wav")
-    with wave.open(path, "rb") as w:
+    with wave.open(WARMUP_CLIP, "rb") as w:
         pcm = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2").astype(np.float32) / 32768.0
     pcm = np.concatenate([np.zeros(SR // 2, np.float32), pcm, np.zeros(SR * 25, np.float32)]).astype("<f4")
     url = base_url.replace("http://", "ws://").replace("https://", "wss://") + "/v1/realtime"
