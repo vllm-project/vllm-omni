@@ -387,7 +387,11 @@ def test_adaln_offload_preserves_incompatible_modes(offload_model_config, monkey
     if setting in {"module", "layer"}:
         config.diffusion_offload_config = {"mode": setting, "components": ["dit"]}
     elif setting == "file_backed":
-        config.additional_config = {"minimax_h3_file_backed_offload": True}
+        from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+
+        # The switch now selects the shared offload chain; resolve that the way
+        # the constructor does instead of setting a mode of its own.
+        MiniMaxH3Pipeline._adopt_file_backed_offload(config)
     elif setting == "hsdp":
         config.parallel_config.use_hsdp = True
     elif setting == "non_cuda":
@@ -475,7 +479,11 @@ def test_npu_adaln_default_preserves_opt_out_and_incompatible_modes(offload_mode
     elif setting in {"module", "layer"}:
         config.diffusion_offload_config = {"mode": setting, "components": ["dit"]}
     elif setting == "file_backed":
-        config.additional_config = {"minimax_h3_file_backed_offload": True}
+        from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+
+        # The switch now selects the shared offload chain; resolve that the way
+        # the constructor does instead of setting a mode of its own.
+        MiniMaxH3Pipeline._adopt_file_backed_offload(config)
     elif setting == "hsdp":
         config.parallel_config.use_hsdp = True
     with torch.device("meta"):

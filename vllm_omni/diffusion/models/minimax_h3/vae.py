@@ -9,6 +9,7 @@ import json
 import os
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -151,13 +152,29 @@ def _load_selected_state_dict(
     model: nn.Module,
     weights_path: Path,
     prefixes: tuple[str, ...],
+    *,
+    assign: bool = False,
 ) -> None:
     with safe_open(str(weights_path), framework="pt", device="cpu") as checkpoint:
         selected = sorted(name for name in checkpoint.keys() if name.startswith(prefixes))
         if not selected:
             raise ValueError(f"{weights_path}: no VAE weights match prefixes {prefixes!r}")
         state_dict = {name: checkpoint.get_tensor(name) for name in selected}
-    model.load_state_dict(state_dict, strict=True)
+    model.load_state_dict(state_dict, strict=True, assign=assign)
+
+
+def _require_materialized(model: nn.Module, component_path: str) -> None:
+    """Fail at load when a pruned model still holds meta tensors.
+
+    The checkpoint supplies every parameter of the kept subtree; a leftover
+    meta tensor means a buffer that no checkpoint key fills, which would only
+    surface as a device transfer error on the first forward.
+    """
+    leftover = [name for name, tensor in chain(model.named_parameters(), model.named_buffers()) if tensor.is_meta]
+    if leftover:
+        raise ValueError(
+            f"{component_path}: VAE weights left meta tensor(s) after checkpoint assignment: {leftover[:5]}"
+        )
 
 
 def _remove_modules(model: nn.Module, names: tuple[str, ...]) -> None:
@@ -167,10 +184,11 @@ def _remove_modules(model: nn.Module, names: tuple[str, ...]) -> None:
         delattr(model, name)
 
 
-def _load_video_vae_encoder(
+def _video_vae_source(
     component_path: str,
     config: dict[str, Any],
-) -> nn.Module:
+) -> tuple[type[nn.Module], type[nn.Module], Any, Path, dict[str, Any]]:
+    """Resolve the bundled video VAE class and its checkpoint layout."""
     class_reference = (config.get("auto_map") or {}).get("AutoModel")
     if not isinstance(class_reference, str):
         raise ValueError(f"{component_path}/config.json must define auto_map.AutoModel")
@@ -202,6 +220,75 @@ def _load_video_vae_encoder(
     }
     source_cls = source_classes[source_class_name]
     source_config = source_cls.load_config(str(source_path))
+    return component_cls, source_cls, source_config, weights_path, load_kwargs
+
+
+def _rebuild_rope_buffers(model: nn.Module, config: dict[str, Any]) -> None:
+    """Recompute the non-persistent rotary table the checkpoint does not ship.
+
+    The bundled decoder derives ``inv_freq`` in its constructor, so it is not a
+    checkpoint key. Building the model on meta leaves it meta; recreate it from
+    the same constructor inputs the decoder reads. Pass the *source* config
+    (the one handed to ``from_config``), because ``vit_decoder_kwargs`` lives
+    there and the outer component config may leave it unset.
+    """
+    rope_theta = float((config.get("vit_decoder_kwargs") or {}).get("rope_theta", 100.0))
+    for module in model.modules():
+        if type(module).__name__ != "RotaryEmbeddingND":
+            continue
+        if getattr(module, "inv_freq", None) is None or not module.inv_freq.is_meta:
+            continue
+        module.inv_freq = 1 / rope_theta ** torch.arange(0, 1, 2 * module.n_dim / module.dim, dtype=torch.float32)
+
+
+def _install_lightvae_decoder(
+    remote: nn.Module,
+    lightvae_decoder_path: str,
+    native_config: dict[str, Any],
+    device: torch.device,
+) -> None:
+    """Install the requested LiteVAE decoder on either construction path."""
+    from .lightvae import install_h3_lite_decoder, read_h3_lite_decoder_checkpoint
+
+    checkpoint = read_h3_lite_decoder_checkpoint(lightvae_decoder_path)
+    install_h3_lite_decoder(remote.model, checkpoint, native_config=native_config)
+    logger.info(
+        "Loaded H3 Lite video decoder: path=%s layers=%d device=%s",
+        lightvae_decoder_path,
+        len(checkpoint.kept_layers),
+        device,
+    )
+    del checkpoint
+
+
+def _build_video_vae(
+    component_path: str,
+    config: dict[str, Any],
+    *,
+    prune: tuple[str, ...],
+    prefixes: tuple[str, ...],
+) -> nn.Module:
+    """Realize the checkpoint's video VAE from meta without an initializer pass."""
+    component_cls, source_cls, source_config, weights_path, load_kwargs = _video_vae_source(component_path, config)
+    # This release allocates the encoder and the decoder from one config, so a
+    # normal construction would materialize both with random initialization
+    # before pruning. Weights arrive from the checkpoint file instead.
+    with set_default_torch_dtype(torch.float32), torch.device("meta"):
+        model, _unused = source_cls.from_config(source_config, return_unused_kwargs=True, **load_kwargs)
+    if prune:
+        _remove_modules(model, prune)
+    _load_selected_state_dict(model, weights_path, prefixes, assign=True)
+    _rebuild_rope_buffers(model, source_config)
+    _require_materialized(model, component_path)
+    model.eval()
+    return component_cls(model)
+
+
+def _load_video_vae_encoder(
+    component_path: str,
+    config: dict[str, Any],
+) -> nn.Module:
+    component_cls, source_cls, source_config, weights_path, load_kwargs = _video_vae_source(component_path, config)
     with set_default_torch_dtype(torch.float32), torch.device("cpu"):
         model, _unused = source_cls.from_config(source_config, return_unused_kwargs=True, **load_kwargs)
     _remove_modules(model, ("decoder", "post_quant_conv"))
@@ -371,6 +458,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         encode_only: bool = False,
         decode_only: bool = False,
         pin_memory: bool = True,
+        meta_load: bool = False,
         trust_remote_code: bool = False,
         decoder_source: str | Mapping[str, str] | None = None,
         lightvae_decoder_path: str | None = None,
@@ -403,24 +491,40 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             raise ValueError("video_vae MXFP8 requires the native MiniMax H3 video decoder")
         self.config_dict = _load_component_config(component_path)
         _check_trust_remote_code(component_path, self.config_dict, trust_remote_code)
-        if self.encode_only:
+        if self.encode_only and meta_load:
+            self.remote = _build_video_vae(
+                component_path,
+                self.config_dict,
+                prune=("decoder", "post_quant_conv"),
+                prefixes=("encoder.", "quant_conv."),
+            )
+        elif self.encode_only:
             self.remote = _load_video_vae_encoder(component_path, self.config_dict)
+        elif meta_load:
+            # File-backed staging builds this VAE on demand; realize it from the
+            # checkpoint on meta so the per-stage load does not pay a second
+            # materialization of ~10GiB of decoder weights.
+            prune = ("encoder", "quant_conv") if self.decode_only else ()
+            prefixes = ("decoder.", "post_quant_conv.") if self.decode_only else ("",)
+            self.remote = _build_video_vae(component_path, self.config_dict, prune=prune, prefixes=prefixes)
+            if lightvae_decoder_path is not None:
+                _install_lightvae_decoder(
+                    self.remote,
+                    lightvae_decoder_path,
+                    self.config_dict,
+                    device,
+                )
         else:
             self.remote = _load_remote_component(component_path, self.config_dict, trust_remote_code=trust_remote_code)
             if self.decode_only:
                 _remove_modules(self.remote.model, ("encoder", "quant_conv"))
             if lightvae_decoder_path is not None:
-                from .lightvae import install_h3_lite_decoder, read_h3_lite_decoder_checkpoint
-
-                checkpoint = read_h3_lite_decoder_checkpoint(lightvae_decoder_path)
-                install_h3_lite_decoder(self.remote.model, checkpoint, native_config=self.config_dict)
-                logger.info(
-                    "Loaded H3 Lite video decoder: path=%s layers=%d device=%s",
+                _install_lightvae_decoder(
+                    self.remote,
                     lightvae_decoder_path,
-                    len(checkpoint.kept_layers),
+                    self.config_dict,
                     device,
                 )
-                del checkpoint
         # Match the reference loader contract before installing inference-only
         # decoder fast paths. Keyframe encoding remains FP32; decoder Linear
         # weights may be materialized in FP16 because reference decode casts

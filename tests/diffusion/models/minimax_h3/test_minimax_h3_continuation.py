@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -336,6 +337,7 @@ def test_request_encodes_only_window_prompts_and_prepares_references_once(monkey
 
     pipeline = object.__new__(module.MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
+    pipeline.transformer = object()
     pipeline.load_text_encoder = True
     pipeline.device = torch.device("cpu")
     pipeline.od_config = SimpleNamespace(step_execution=False)
@@ -472,6 +474,8 @@ def _local_pipeline(monkeypatch, task, *, load_text_encoder=True):
 
     pipeline = object.__new__(module.MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
+    # The request guard rejects a worker without a transformer before encoding.
+    pipeline.transformer = object()
     pipeline.load_text_encoder = load_text_encoder
     pipeline.load_vae_encoder = True
     pipeline.device = torch.device("cpu")
@@ -520,7 +524,7 @@ def _local_request(task, *, images=1, **extra):
     if not images:
         extra["aspect_ratio"] = "1:1"
     sampling = OmniDiffusionSamplingParams(width=64, height=64, fps=24, extra_args=extra)
-    request = {"prompt": "main prompt"}
+    request: dict[str, Any] = {"prompt": "main prompt"}
     if images:
         request["multi_modal_data"] = {"image": [Image.new("RGB", (256, 256)) for _ in range(images)]}
     return request, sampling

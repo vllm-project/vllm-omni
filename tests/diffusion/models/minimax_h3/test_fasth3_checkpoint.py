@@ -982,3 +982,18 @@ def test_v2_legacy_backend_only_config():
     FastH3CheckpointSpec.from_metadata(_fastvideo_metadata()).check_serving_contract(
         partition="fl2va", od_config=config
     )
+
+
+def test_base_component_fetch_skips_the_vaes_when_both_are_disabled(monkeypatch):
+    """A text-only worker must not fetch codec weights it never loads."""
+    from vllm_omni.diffusion.models.minimax_h3 import fasth3_checkpoint as module
+
+    calls = []
+    monkeypatch.setattr(
+        module,
+        "download_weights_from_hf_specific",
+        lambda **kwargs: calls.append(kwargs) or "/tmp/h3-cache",
+    )
+    spec = object.__new__(module.FastH3OmniCheckpointSpec)
+    spec.resolve_base_components(load_text_encoder=False, load_vaes=False)
+    assert calls == []
