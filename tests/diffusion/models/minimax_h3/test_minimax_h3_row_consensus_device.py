@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from contextlib import nullcontext
+from contextlib import ExitStack
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -73,11 +73,13 @@ def _check_consensus(rank, rendezvous):
         ):
             assert native_residual(model, sample, eligible_step=True) is not None
             assert native_residual(model, sample, eligible_step=rank != 0) is None
-            hook = model.register_forward_pre_hook(lambda *args: None) if rank == 1 else nullcontext()
-            with hook:
+            with ExitStack() as stack:
+                if rank == 1:
+                    stack.enter_context(model.register_forward_pre_hook(lambda *args: None))
                 assert native_residual(model, sample, eligible_step=True) is None
-            override = patch.object(ColumnParallelLinear, "forward", lambda *args: None) if rank == 2 else nullcontext()
-            with override:
+            with ExitStack() as stack:
+                if rank == 2:
+                    stack.enter_context(patch.object(ColumnParallelLinear, "forward", lambda *args: None))
                 assert native_residual(model, sample, eligible_step=True) is None
             with torch.autocast("npu", dtype=torch.float16, enabled=rank == 3):
                 assert native_residual(model, sample, eligible_step=True) is None
@@ -94,12 +96,11 @@ def _check_consensus(rank, rendezvous):
             assert native_residual(model, sample, eligible_step=True) is None
 
         layout = RowParallelResidual(group, rows=128, width=64)
-        allocation = (
-            patch.object(torch.Tensor, "new_full", side_effect=torch.OutOfMemoryError("injected on one peer"))
-            if rank == 1
-            else nullcontext()
-        )
-        with allocation:
+        with ExitStack() as stack:
+            if rank == 1:
+                stack.enter_context(
+                    patch.object(torch.Tensor, "new_full", side_effect=torch.OutOfMemoryError("injected"))
+                )
             assert not layout.verify(sample)
         dist.barrier()
     finally:
