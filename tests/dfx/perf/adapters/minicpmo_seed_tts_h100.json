@@ -46,9 +46,10 @@
     "benchmark_env": {
       "value": {
         "SEED_TTS_EVAL_DEVICE": "cuda:1",
-        "SEED_TTS_SIM_DEVICE": "cuda:1"
+        "SEED_TTS_SIM_DEVICE": "cuda:1",
+        "SEED_TTS_SIM_EVAL": "1"
       },
-      "reason": "The model occupies GPU 0. The second card is the Whisper and SIM scorer, matching the source description. WER and SIM stay enabled."
+      "reason": "The model occupies GPU 0. The second card is the Whisper and SIM scorer, matching the source description. WER stays on through seed_tts_wer_eval. SIM scoring stays off unless SEED_TTS_SIM_EVAL=1, so the 0.8 SIM gate can run."
     }
   },
   "result_metadata": {

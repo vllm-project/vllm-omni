@@ -51,6 +51,7 @@ def test_seed_tts_workload_and_cli_evidence(recipe, monkeypatch):
     assert params["benchmark_env"] == {
         "SEED_TTS_EVAL_DEVICE": "cuda:1",
         "SEED_TTS_SIM_DEVICE": "cuda:1",
+        "SEED_TTS_SIM_EVAL": "1",
     }
     assert result["mark"][0]["hardware_marks"] == {"res": {"cuda": "H100"}, "num_cards": 2}
     assert "baseline" not in params

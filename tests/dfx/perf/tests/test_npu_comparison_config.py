@@ -52,6 +52,8 @@ def test_adapter_keeps_source_workload(name):
             0,
         )
         assert params["extra_body"]["talker_max_new_tokens"] == 3968
+        assert params["min_seed_tts_mean_sim"] == 0.8
+        assert params["benchmark_env"] == {"SEED_TTS_SIM_EVAL": "1"}
         assert mark["num_cards"] == 2
     elif name == "minicpm-duplex":
         assert (params["name"], params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == (
