@@ -183,17 +183,45 @@ def test_fused_decode_checks_shadow_before_commit(monkeypatch, matches):
     assert graph.run.call_count == (2 if matches else 1)
 
 
+@pytest.mark.parametrize(("rows", "frame"), [(14, 0), (14, 5), (16, 15)])
+def test_compact_projection_uses_wide_frame_positions(rows, frame):
+    graph = object.__new__(talker_batched_decode.CompactGraph)
+    graph.rows = rows
+    graph.projection_lanes = torch.arange(rows) * 16 + frame
+    workspace = torch.zeros(rows * 16, 2)
+
+    class Projection(torch.nn.Module):
+        def forward(self, values):
+            assert values.shape == workspace.shape
+            return values * 2, None
+
+    projection = Projection()
+    graph.wide_projections = [(projection, workspace)]
+    inputs = torch.arange(rows * 2, dtype=workspace.dtype).reshape(rows, 2)
+
+    with graph._original_projection_shapes():
+        result, bias = projection(inputs)
+        assert torch.equal(result, inputs * 2)
+        assert bias is None
+    assert torch.equal(workspace[frame::16], inputs)
+    assert "forward" not in projection.__dict__
+
+
 @pytest.mark.parametrize(
-    ("rows", "wide_capacity", "mismatch"),
+    ("rows", "wide_capacity", "near_full_enabled", "mismatch"),
     [
-        (2, 512, None),
-        (12, 256, None),
-        (16, 512, None),
-        (12, 256, "hidden"),
-        (16, 256, "kv"),
+        (2, 512, False, None),
+        (8, 256, False, None),
+        (12, 256, True, None),
+        (13, 256, True, None),
+        (14, 256, False, None),
+        (14, 256, True, None),
+        (16, 512, False, None),
+        (8, 256, False, "hidden"),
+        (16, 256, False, "kv"),
     ],
 )
-def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity, mismatch):
+def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity, near_full_enabled, mismatch):
     monkeypatch.setattr(torch.npu, "Stream", lambda: None)
     monkeypatch.setattr(torch.npu, "graph_pool_handle", lambda: None)
     tokens = rows * 16
@@ -205,7 +233,10 @@ def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity,
     runner = Mock(spec=["model_config", "model_state", "vllm_config"])
     runner.vllm_config = Mock(
         cache_config=Mock(block_size=128),
-        additional_config={"minicpmo_talker_wide_graph_capacity": wide_capacity},
+        additional_config={
+            "minicpmo_talker_wide_graph_capacity": wide_capacity,
+            "minicpmo_talker_compact_near_full": near_full_enabled,
+        },
     )
     runner.model_config = Mock(max_model_len=512)
     runner.model_state = Mock(attn_metadata={"layer": metadata})
@@ -217,7 +248,10 @@ def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity,
         "positions": torch.arange(tokens),
     }
 
-    if rows == 12 and mismatch is None:
+    if rows == 12 or (13 <= rows <= 14 and not near_full_enabled):
+        assert talker_batched_decode.prepare(runner, None, inputs, batch, 16) is None
+        return
+    if rows > 8 and wide_capacity == 256:
         batch.seq_lens_np.fill(wide_capacity + 1)
         assert talker_batched_decode.prepare(runner, None, inputs, batch, 16) is None
         batch.seq_lens_np.fill(32)
@@ -225,10 +259,10 @@ def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity,
     class Graph:
         def __init__(self, *args, **kwargs):
             self.metadata = {"layer": metadata}
-            self.slots = torch.arange(16 if rows > 8 else rows)
+            self.slots = torch.arange(rows)
             self.kv = kv
             if rows > 8:
-                assert args[-3:] == (16, wide_capacity, 256)
+                assert args[-3:] == (rows, wide_capacity, tokens)
 
         def prepare_step(self, *args):
             pass
@@ -239,8 +273,6 @@ def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity,
 
         def replay(self):
             result = wide[self.frame : tokens : 16]
-            if rows == 12:
-                result = torch.cat((result, torch.zeros(4, 2, dtype=result.dtype)))
             if self.frame == 7 and mismatch == "kv":
                 self.kv[-1][rows - 1].fill_(1)
             if self.frame == 7 and mismatch == "hidden":
