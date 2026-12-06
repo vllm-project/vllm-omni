@@ -289,7 +289,9 @@ class GroupCoordinator:
 
     def broadcast_object(self, obj: Any | None = None, src: int = 0):
         """Broadcast the input object.
-        NOTE: `src` is the local rank of the source rank.
+
+        NOTE: `src` is the group-local rank of the source rank; the global rank
+        passed to PyTorch is `self.ranks[src]`.
         """
         assert src < self.world_size, f"Invalid src rank ({src})"
 
@@ -327,8 +329,11 @@ class GroupCoordinator:
         return obj_list
 
     def send_object(self, obj: Any, dst: int) -> None:
-        """Send the input object list to the destination rank."""
-        """NOTE: `dst` is the local rank of the destination rank."""
+        """Send the input object list to the destination rank.
+
+        NOTE: `dst` is the group-local rank of the destination rank; the global
+        rank passed to PyTorch is `self.ranks[dst]`.
+        """
 
         assert dst < self.world_size, f"Invalid dst rank ({dst})"
 
@@ -349,8 +354,11 @@ class GroupCoordinator:
         return None
 
     def recv_object(self, src: int) -> Any:
-        """Receive the input object list from the source rank."""
-        """NOTE: `src` is the local rank of the source rank."""
+        """Receive the input object list from the source rank.
+
+        NOTE: `src` is the group-local rank of the source rank; the global rank
+        passed to PyTorch is `self.ranks[src]`.
+        """
 
         assert src < self.world_size, f"Invalid src rank ({src})"
 

@@ -73,20 +73,21 @@ def test_broadcast_tensor_dict_honours_explicit_groups(monkeypatch):
 
     def fake_broadcast(tensor, src=0, group=None, async_op=False):
         seen_groups.append(group)
-        tensor.fill_(7)
+        if tensor.device.type != "meta":
+            tensor.fill_(7)
         return SimpleNamespace(wait=lambda: None)
 
     monkeypatch.setattr(torch.distributed, "broadcast", fake_broadcast)
 
     result = coordinator.broadcast_tensor_dict(
-        {"payload": torch.full((2,), 7.0)},
+        {"payload": torch.zeros((2,)), "hidden": torch.empty((2,), device="meta")},
         src=0,
         group=explicit_group,
         metadata_group=explicit_metadata_group,
     )
 
     assert torch.equal(result["payload"], torch.full((2,), 7.0))
-    assert seen_groups == [explicit_metadata_group]
+    assert seen_groups == [explicit_metadata_group, explicit_group]
 
 
 def test_broadcast_tensor_dict_metadata_only_uses_host_path(monkeypatch):
@@ -122,7 +123,10 @@ def test_broadcast_tensor_dict_uses_group_for_device_tensors(monkeypatch):
     coordinator = _make_coordinator(rank=3)
     explicit_group = object()
     explicit_metadata_group = object()
-    metadata = [("payload", TensorMetadata("meta", torch.float32, (2,)))]
+    metadata = [
+        ("payload", TensorMetadata("meta", torch.float32, (2,))),
+        ("cpu_payload", TensorMetadata("cpu", torch.float32, (2,))),
+    ]
     seen_groups = []
 
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
@@ -142,4 +146,4 @@ def test_broadcast_tensor_dict_uses_group_for_device_tensors(monkeypatch):
         metadata_group=explicit_metadata_group,
     )
 
-    assert seen_groups == [explicit_group]
+    assert seen_groups == [explicit_group, explicit_metadata_group]
