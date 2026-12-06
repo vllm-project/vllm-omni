@@ -22,6 +22,9 @@ from vllm.model_executor.models.utils import WeightsMapper
 
 from vllm_omni.lora.request import LoRARequest
 
+from .dmad import DmadSpec
+from .pika import PikaSpec, read_pika_spec, verify_pika_weights
+
 logger = init_logger(__name__)
 
 
@@ -243,7 +246,14 @@ def _read_turbo_alpha(checkpoint, name: str) -> float:
     return alpha
 
 
-def _validate_and_convert_tensors(checkpoint, *, require_adaln: bool) -> _TurboTensors:
+def _validate_and_convert_tensors(
+    checkpoint,
+    *,
+    require_adaln: bool = False,
+    allow_adaln: bool = True,
+    label: str = "MiniMax-H3 Turbo",
+    key_suffixes: tuple[tuple[str, str], ...] = ((_LORA_A_SUFFIX, "a"), (_LORA_B_SUFFIX, "b")),
+) -> _TurboTensors:
     """Validate a Diffusers-layout Turbo tensor set and pack it for the manager."""
 
     tensors: dict[str, torch.Tensor] = {}
@@ -253,32 +263,35 @@ def _validate_and_convert_tensors(checkpoint, *, require_adaln: bool) -> _TurboT
     adaln_ranks: dict[str, dict[str, int]] = {}
     adaln_raw_targets: dict[str, str] = {}
     for name in checkpoint.keys():
-        if name.endswith(_LORA_A_SUFFIX):
-            raw_target = name[: -len(_LORA_A_SUFFIX)]
-            side = "a"
-        elif name.endswith(_LORA_B_SUFFIX):
-            raw_target = name[: -len(_LORA_B_SUFFIX)]
-            side = "b"
-        elif name.endswith(_ALPHA_SUFFIX):
+        if name.endswith(_ALPHA_SUFFIX):
+            if not allow_adaln:
+                raise ValueError(f"Unconsumed {label} tensor: {name!r}")
             alphas[name[: -len(_ALPHA_SUFFIX)]] = _read_turbo_alpha(checkpoint, name)
             continue
+        for suffix, side in key_suffixes:
+            if name.endswith(suffix):
+                raw_target = name[: -len(suffix)]
+                break
         else:
-            raise ValueError(f"Unconsumed MiniMax-H3 Turbo tensor: {name!r}")
+            raise ValueError(f"Unconsumed {label} tensor: {name!r}")
         raw_targets.add(raw_target)
         is_adaln = raw_target in _TURBO_EXPECTED_ADALN_RAW_TARGETS
+        if is_adaln and not allow_adaln:
+            raise ValueError(f"Unsupported {label} target: {raw_target!r}")
 
-        mapped_name = _TURBO_WEIGHTS_MAPPER.apply_list([name])[0]
+        normalized_name = raw_target + (_LORA_A_SUFFIX if side == "a" else _LORA_B_SUFFIX)
+        mapped_name = _TURBO_WEIGHTS_MAPPER.apply_list([normalized_name])[0]
         mapped_target = mapped_name.rsplit(".lora_", 1)[0]
         if not is_adaln and mapped_target.rsplit(".", 1)[-1] not in _TURBO_TARGETS:
-            raise ValueError(f"Unsupported MiniMax-H3 Turbo target: {raw_target!r}")
+            raise ValueError(f"Unsupported {label} target: {raw_target!r}")
         target_sides = pairs.setdefault(mapped_target, set())
         if side in target_sides:
-            raise ValueError(f"Duplicate MiniMax-H3 Turbo tensor for {mapped_target}.{side}")
+            raise ValueError(f"Duplicate {label} tensor for {mapped_target}.{side}")
         target_sides.add(side)
 
         tensor = checkpoint.get_tensor(name)
         if tensor.ndim != 2:
-            raise ValueError(f"MiniMax-H3 Turbo LoRA tensors must be matrices, got {name}={tuple(tensor.shape)}")
+            raise ValueError(f"{label} LoRA tensors must be matrices, got {name}={tuple(tensor.shape)}")
         if is_adaln:
             suffix = "norm_out.linear" if raw_target == "norm_out.linear" else "adaln_proj.linear"
             input_dim, output_dim = _TURBO_ADALN_TARGET_DIMS[suffix]
@@ -291,14 +304,13 @@ def _validate_and_convert_tensors(checkpoint, *, require_adaln: bool) -> _TurboT
         else:
             suffix = next((suffix for suffix in _TURBO_RAW_TARGET_SUFFIXES if raw_target.endswith(suffix)), None)
             if suffix is None:
-                raise ValueError(f"MiniMax-H3 Turbo LoRA contains unsupported target: {raw_target}")
+                raise ValueError(f"{label} LoRA contains unsupported target: {raw_target}")
             input_dim, output_dim = _TURBO_TARGET_DIMS[suffix]
             rank = _TURBO_RANK
         expected_shape = (rank, input_dim) if side == "a" else (output_dim, rank)
         if tuple(tensor.shape) != expected_shape:
             raise ValueError(
-                f"MiniMax-H3 Turbo tensor has invalid global shape: {name}={tuple(tensor.shape)}, "
-                f"expected={expected_shape}"
+                f"{label} tensor has invalid global shape: {name}={tuple(tensor.shape)}, expected={expected_shape}"
             )
         if side == "b" and ".ff.net.0.proj." in name:
             value, gate = tensor.chunk(2, dim=0)
@@ -320,12 +332,12 @@ def _validate_and_convert_tensors(checkpoint, *, require_adaln: bool) -> _TurboT
     unexpected = sorted(raw_targets - expected)
     if missing or unexpected:
         raise ValueError(
-            "MiniMax-H3 Turbo target set does not match the published artifact layout: "
+            f"{label} target set does not match the published artifact layout: "
             f"missing={len(missing)} {missing[:5]}, unexpected={len(unexpected)} {unexpected[:5]}"
         )
     mismatched = sorted(target for target, ranks in adaln_ranks.items() if ranks["a"] != ranks["b"])
     if mismatched:
-        raise ValueError(f"MiniMax-H3 Turbo AdaLN pairs disagree on their rank: {mismatched[:5]}")
+        raise ValueError(f"{label} AdaLN pairs disagree on their rank: {mismatched[:5]}")
 
     # Per-target alphas are all-or-nothing too. Without them a rank-16 AdaLN
     # pair would be driven by the metadata alpha meant for the rank-128 pairs.
@@ -333,16 +345,16 @@ def _validate_and_convert_tensors(checkpoint, *, require_adaln: bool) -> _TurboT
         without = sorted(raw_targets - set(alphas))
         stray = sorted(set(alphas) - raw_targets)
         raise ValueError(
-            "MiniMax-H3 Turbo per-target alphas do not match the LoRA pairs: "
+            f"{label} per-target alphas do not match the LoRA pairs: "
             f"missing={len(without)} {without[:5]}, unexpected={len(stray)} {stray[:5]}"
         )
     if has_adaln and not alphas:
-        raise ValueError("MiniMax-H3 Turbo AdaLN pairs need per-target alpha tensors")
+        raise ValueError(f"{label} AdaLN pairs need per-target alpha tensors")
     alpha: float | None = None
     if alphas:
         shared = {alphas[target] for target in _TURBO_EXPECTED_RAW_TARGETS}
         if len(shared) != 1:
-            raise ValueError(f"MiniMax-H3 Turbo rank-{_TURBO_RANK} pairs must share one alpha, got {sorted(shared)}")
+            raise ValueError(f"{label} rank-{_TURBO_RANK} pairs must share one alpha, got {sorted(shared)}")
         (alpha,) = shared
     adaln = {target: (ranks["a"], alphas[adaln_raw_targets[target]]) for target, ranks in adaln_ranks.items()}
     return _TurboTensors(tensors=tensors, alpha=alpha, adaln=adaln)
@@ -574,3 +586,127 @@ def load_minimax_h3_native_adapter(
     rank = max(weights.rank for weights in loras.values())
     helper = PEFTHelper.from_dict({"r": rank, "lora_alpha": rank, "target_modules": list(loras)})
     return LoRAModel(lora_request.lora_int_id, rank, loras), helper
+
+
+def load_pika_h3_lora(
+    *,
+    partition: str,
+    lora_request: LoRARequest,
+    lora_path: str | Path,
+    dtype: torch.dtype,
+    unsupported_offload_mode: str | None = None,
+) -> tuple[LoRAModel, PEFTHelper, PikaSpec] | None:
+    """Load the manifest-selected FL2VA or Ref2VA Pika release as a BF16 LoRA.
+
+    The 624 FP32 factors use the same Diffusers module names and shapes as
+    Turbo. Reuse its complete coverage check, QKV mapping and gate/up packing;
+    the Pika manifest supplies alpha=rank=128 and its own sampling contract.
+    """
+    resolved = read_pika_spec(lora_path)
+    if resolved is None:
+        return None
+    weights, spec = resolved
+    if partition != spec.task:
+        raise ValueError(f"Pika {spec.task} requires a dedicated --task-type {spec.task} server")
+    if unsupported_offload_mode is not None:
+        raise ValueError(f"Pika dynamic LoRA does not support {unsupported_offload_mode}")
+    if dtype != torch.bfloat16:
+        raise ValueError("Pika H3 Flex requires BF16 resident LoRA weights")
+    verify_pika_weights(weights, spec)
+    with safe_open(weights, framework="pt", device="cpu") as checkpoint:
+        tensors = _validate_and_convert_tensors(checkpoint, label="Pika H3 Flex", allow_adaln=False)
+    peft_helper = PEFTHelper.from_dict({"r": 128, "lora_alpha": 128, "target_modules": _TURBO_TARGET_PATTERN})
+    lora_model = LoRAModel.from_lora_tensors(
+        lora_model_id=lora_request.lora_int_id,
+        tensors=tensors.tensors,
+        peft_helper=peft_helper,
+        device="cpu",
+        dtype=dtype,
+        weights_mapper=_TURBO_WEIGHTS_MAPPER,
+    )
+    _pack_h3_turbo_fc1(lora_model)
+    logger.info("Pika H3 Flex %s: 6 re-noising steps, rank=alpha=128, video/audio shifts=12/3", spec.task)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = True
+    return lora_model, peft_helper, spec
+
+
+def load_dmad_h3_lora(
+    *,
+    partition: str,
+    lora_request: LoRARequest,
+    lora_path: str | Path,
+    dtype: torch.dtype,
+    unsupported_offload_mode: str | None = None,
+) -> tuple[LoRAModel, PEFTHelper, DmadSpec] | None:
+    """Load the official four/eight-step Diffusers-layout DMAD H3 students."""
+    path = Path(lora_path)
+    if path.is_dir():
+        candidates = sorted(path.glob("dmad_minimax_h3_*.safetensors"))
+        if not candidates:
+            return None
+        if len(candidates) != 1:
+            raise ValueError("Select one DMAD adapter file, not a directory containing multiple variants")
+        path = candidates[0]
+    if not path.is_file() or path.suffix != ".safetensors":
+        return None
+    with safe_open(path, framework="pt", device="cpu") as checkpoint:
+        metadata = checkpoint.metadata() or {}
+        model = metadata.get("model", "")
+        if not model.startswith("DMAD "):
+            if path.name.startswith("dmad_minimax_h3_"):
+                raise ValueError("DMAD H3 adapter is missing its release metadata")
+            return None
+        supported = {
+            f"DMAD {steps}-step student of MiniMax-H3 (text-to-audio-video), LoRA on the T2VA transformer": steps
+            for steps in (4, 8)
+        }
+        if model not in supported:
+            raise ValueError(f"Unsupported DMAD H3 model metadata: {model!r}")
+        steps = supported[model]
+        expected = {
+            "lora_rank": "128",
+            "lora_alpha": "128",
+            "lora_scale": "1.0",
+            "sampling": (
+                f"{steps} steps, video shift 12, audio shift 2, re-noise step rule, "
+                "1344x768, 124 frames at 24 fps, no CFG"
+            ),
+        }
+        for key, value in expected.items():
+            if metadata.get(key) != value:
+                raise ValueError(f"Unsupported DMAD H3 {key}: expected {value!r}")
+        if metadata.get("steps", str(steps)) != str(steps):
+            raise ValueError("DMAD H3 step metadata disagrees with its model identity")
+        if partition != "fl2va":
+            raise ValueError("DMAD H3 requires the original FL2VA/T2VA partition; use --task-type fl2va")
+        if unsupported_offload_mode is not None:
+            raise ValueError(f"DMAD dynamic LoRA does not support {unsupported_offload_mode}")
+        if dtype != torch.bfloat16:
+            raise ValueError("DMAD H3 requires BF16 resident LoRA weights")
+        tensors = _validate_and_convert_tensors(
+            checkpoint,
+            label="DMAD H3",
+            allow_adaln=False,
+            key_suffixes=(
+                (".lora.down.weight", "a"),
+                (".lora.up.weight", "b"),
+                (".lora_A.weight", "a"),
+                (".lora_B.weight", "b"),
+                (_LORA_A_SUFFIX, "a"),
+                (_LORA_B_SUFFIX, "b"),
+            ),
+        )
+    spec = DmadSpec(steps)
+    peft_helper = PEFTHelper.from_dict({"r": 128, "lora_alpha": 128, "target_modules": _TURBO_TARGET_PATTERN})
+    lora_model = LoRAModel.from_lora_tensors(
+        lora_model_id=lora_request.lora_int_id,
+        tensors=tensors.tensors,
+        peft_helper=peft_helper,
+        device="cpu",
+        dtype=dtype,
+        weights_mapper=_TURBO_WEIGHTS_MAPPER,
+    )
+    _pack_h3_turbo_fc1(lora_model)
+    logger.info("DMAD H3: %d re-noising steps, rank=alpha=128, video/audio shifts=12/2", steps)
+    return lora_model, peft_helper, spec

@@ -299,6 +299,13 @@ passing factory tests alone does not establish production support.
 
 ## Design invariants
 
+The merged Pika NVFP4 QAD release reuses MiniMax-H3's existing packed DiT,
+text-encoder and decoder loaders. Its descriptor selects the trained trunk and
+validates the merged adapter identity. It does not introduce another quantizer
+or apply a runtime quantization override. The supported release retains BF16
+attention; FP4 attention requires separate qualification. Regenerate IC uses
+the native unquantized Ref2VA base and rejects quantization overrides.
+
 - `quantization_config` is the single runtime source of truth after config
   normalization.
 - A checkpoint method mismatch fails loudly instead of risking weight

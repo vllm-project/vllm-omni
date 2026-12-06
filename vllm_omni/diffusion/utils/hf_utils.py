@@ -98,7 +98,13 @@ def resolve_native_diffusion_model_class(model_name: str) -> str | None:
     from vllm_omni.diffusion.models.depth_anything_3.checkpoints import resolve_variant
     from vllm_omni.diffusion.models.sam3d_body.checkpoints import is_sam3d_body_checkpoint
     from vllm_omni.diffusion.models.video_depth_anything.checkpoints import resolve_checkpoint
+    from vllm_omni.model_extras.pika_h3 import is_pika_h3_model
+    from vllm_omni.model_extras.regenerate_h3 import is_regenerate_ic_model
 
+    if is_regenerate_ic_model(model_name):
+        return "RegenerateH3Pipeline"
+    if is_pika_h3_model(model_name):
+        return "PikaH3Pipeline"
     if _looks_like_magi2(model_name):
         return "Magi2Pipeline"
     if resolve_checkpoint(model_name) is not None:

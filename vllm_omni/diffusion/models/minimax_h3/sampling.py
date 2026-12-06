@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 import torch
@@ -12,9 +13,11 @@ from vllm.logger import init_logger
 
 from vllm_omni.diffusion.cancellation import check_request_cancellation
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
-from vllm_omni.diffusion.sampler import ModelEvaluation, SamplingState
+from vllm_omni.diffusion.sampler import DenoiseModel, ModelEvaluation, SampleCallback, SamplingState, StepContext
 
+from .dmad import DmadNoise
 from .latent_mask import MiniMaxH3LatentEdit
+from .pika import PikaNoise
 from .scheduling_minimax_h3_euler_ancestral import minimax_h3_rf_v_to_x0
 
 if TYPE_CHECKING:
@@ -49,8 +52,10 @@ class MiniMaxH3Model:
         model_rows: tuple[torch.Tensor, torch.Tensor] | None = None,
         attention_schedule=None,
         attention_sigma_schedule=(),
+        renoise: bool = False,
     ):
         self.transformer, self.branch, self.rows = transformer, branch, rows
+        self.renoise = renoise
         self.attention_schedule = attention_schedule
         self.attention_sigma_schedule = attention_sigma_schedule
         self.edits, self.cond_timesteps = edits, cond_timesteps
@@ -90,6 +95,8 @@ class MiniMaxH3Model:
     def prepare(self, evaluation: ModelEvaluation):
         rows = self.rows_for(evaluation.latents)
         times = tuple(1.0 - sigma for sigma in evaluation.sigmas)
+        if isinstance(getattr(self.transformer, "hyperflow_gate", None), float):
+            times = (times[0], 1.0)
         cond = tuple(max(t, anchor) for t, anchor in zip(times, self.cond_timesteps, strict=True))
         prepared = []
         for row, mask, edit, t, c, sigma in zip(
@@ -101,8 +108,15 @@ class MiniMaxH3Model:
             prepared.append((row, target_timesteps))
         return rows, prepared, times, cond
 
-    def to_denoised(self, prepared, velocities):
+    def to_denoised(self, prepared, velocities, sigmas=None):
         rows, model_rows, times, _ = prepared
+        if self.renoise:
+            if sigmas is None:
+                raise ValueError("H3 re-noising requires the original sigma values")
+            return tuple(
+                row.index_select(0, index) + sigma * velocity.float().index_select(0, index)
+                for row, index, velocity, sigma in zip(rows, self.indices, velocities, sigmas, strict=True)
+            )
         return tuple(
             minimax_h3_rf_v_to_x0(
                 row.index_select(0, index),
@@ -148,6 +162,8 @@ class MiniMaxH3ModelBatch:
         if pdd:
             # PDD heads take one request-local step index per forward.
             return logger.debug, "MiniMax H3 PDD heads execute requests separately with request-local step indices."
+        if any(isinstance(getattr(m.transformer, "hyperflow_gate", None), float) for m in models):
+            return logger.debug, "H3 HyperFlow executes each request with its own endpoint profile."
         if len({id(m.transformer) for m in models}) > 1:
             return logger.warning_once, "MiniMax H3 step batch contains requests for different task-specific DiTs."
         if any("reference_kv_state" in m.branch.static_kwargs for m in models):
@@ -249,6 +265,15 @@ class MiniMaxH3ModelBatch:
             reference_kv_state = kwargs.get("reference_kv_state")
             if reference_kv_state is not None:
                 reference_kv_state.begin_step(evaluations[0].state.step_index, sigma=float(evaluations[0].sigmas[0]))
+            if isinstance(getattr(transformer, "hyperflow_gate", None), float):
+                from .regenerate_ic import hyperflow_endpoints
+
+                evaluation = evaluations[0]
+                kwargs["endpoint_timesteps"] = hyperflow_endpoints(
+                    kwargs["unique_timesteps"],
+                    evaluation.sigmas[0],
+                    evaluation.state.sigmas[0][evaluation.state.step_index + 1],
+                )
             video, audio = models[0].transformer(**kwargs)
             if reference_kv_state is not None:
                 reference_kv_state.end_step()
@@ -256,7 +281,66 @@ class MiniMaxH3ModelBatch:
             video_parts = video.split([m.rows[0].shape[0] for m in models])
             audio_parts = audio.split([m.rows[1].shape[0] for m in models])
             return [
-                m.to_denoised(p, (v, a)) for m, p, v, a in zip(models, prepared, video_parts, audio_parts, strict=True)
+                m.to_denoised(p, (v, a), e.sigmas)
+                for m, p, v, a, e in zip(models, prepared, video_parts, audio_parts, evaluations, strict=True)
             ]
         finally:
             minimax_h3_publish_denoise_progress(None, None, None)
+
+
+def sample_h3_renoise(
+    model: DenoiseModel,
+    states: Sequence[SamplingState],
+    *,
+    noises: dict[SamplingState, PikaNoise | DmadNoise],
+    num_steps: int | None = None,
+    callback: SampleCallback | None = None,
+    step_context: StepContext | None = None,
+) -> None:
+    """Apply released Pika/DMAD updates with one request-owned noise stream."""
+    if num_steps is not None and num_steps < 1:
+        raise ValueError("num_steps must be positive")
+    if len({id(state) for state in states}) != len(states):
+        raise ValueError("Sampling states must be unique within a batch")
+    count = 0
+    while active := [state for state in states if not state.finished]:
+        if num_steps is not None and count >= num_steps:
+            break
+        with step_context(active) if step_context else nullcontext():
+            evaluations = [
+                ModelEvaluation(state, state.latents, tuple(s[state.step_index] for s in state.sigmas))
+                for state in active
+            ]
+            predictions = model(evaluations)
+            if len(predictions) != len(active):
+                raise ValueError("H3 re-noising requires one prediction per request")
+            generators = [
+                noises[s].renoise if isinstance(noises[s], PikaNoise) else noises[s].generator for s in active
+            ]
+            snapshots = [generator.get_state() for generator in generators]
+            try:
+                outputs = []
+                for state, prediction in zip(active, predictions, strict=True):
+                    if len(prediction) != 2 or len(state.latents) != 2:
+                        raise ValueError("H3 re-noising requires video and audio streams")
+                    output = tuple(
+                        noises[state].step(x0, schedule[state.step_index + 1], modality=modality)
+                        for x0, schedule, modality in zip(prediction, state.sigmas, ("video", "audio"), strict=True)
+                    )
+                    for old, value in zip(state.latents, output, strict=True):
+                        if old.shape != value.shape or old.dtype != value.dtype or old.device != value.device:
+                            raise ValueError("H3 re-noising must preserve latent shape, dtype and device")
+                        if not bool(torch.isfinite(value).all().item()):
+                            raise ValueError("H3 re-noising output must be finite")
+                    outputs.append(output)
+            except BaseException:
+                for generator, snapshot in zip(generators, snapshots, strict=True):
+                    generator.set_state(snapshot)
+                raise
+            for state, output in zip(active, outputs, strict=True):
+                state.latents = output
+                state.step_index += 1
+            if callback is not None:
+                for state in active:
+                    callback(state)
+        count += 1
