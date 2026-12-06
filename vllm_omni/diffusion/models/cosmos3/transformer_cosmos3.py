@@ -12,7 +12,7 @@ Ported from the TRT-LLM integration (tekit branch user/shreyasm/cosmos3).
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -26,6 +26,7 @@ from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
+    QKVParallelLinear,
     RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization.base_config import (
@@ -54,6 +55,7 @@ from vllm_omni.diffusion.models.cosmos3.rope import Cosmos3RotaryEmbedding
 from vllm_omni.diffusion.models.utils import release_module_parameters_to_meta
 from vllm_omni.diffusion.offloader.config import (
     OffloadStrategy,
+    offload_streams_blocks,
     resolve_offload_strategy,
 )
 from vllm_omni.diffusion.offloader.module_residency import PinnedModuleStager
@@ -69,6 +71,7 @@ from .mixed_precision import (
     resolve_mixed_precision_config,
 )
 from .norm import QKRMSNorm, RMSNorm
+from .qkv_fusion import Cosmos3QKVLayoutResolver, QKVLayout, parse_qkv_fusion_policy
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.offloader.sequential_backend import SequentialOffloadHook
@@ -614,24 +617,16 @@ class Cosmos3GatedMLP(nn.Module):
 # ---------------------------------------------------------------------------
 # Attention Modules
 # ---------------------------------------------------------------------------
-class Cosmos3CausalAttention(nn.Module):
-    """Understanding pathway: causal self-attention on text tokens.
-
-    Returns (output, K, V) where K/V are post-norm, post-RoPE for the
-    generation pathway's cross-attention.
-    """
-
+class _Cosmos3AttentionProjections(nn.Module):
     def __init__(
         self,
-        *,
         hidden_size: int,
         num_attention_heads: int,
         num_key_value_heads: int,
         head_dim: int,
-        rms_norm_eps: float,
-        use_und_k_norm_for_gen: bool = False,
-        quant_config: QuantizationConfig | None = None,
-        prefix: str = "",
+        quant_config: QuantizationConfig | None,
+        prefix: str,
+        qkv_layout: QKVLayout,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -643,6 +638,22 @@ class Cosmos3CausalAttention(nn.Module):
         tp_size = get_tensor_model_parallel_world_size()
         self.num_heads_local = self.num_heads // tp_size
         self.num_kv_heads_local = self.num_kv_heads // tp_size
+
+        self.qkv_layout = qkv_layout
+        if qkv_layout == "packed":
+            self.stacked_params_mapping = [(".to_qkv", f".to_{shard}", shard) for shard in ("q", "k", "v")]
+            self.to_qkv = QKVParallelLinear(
+                hidden_size,
+                head_dim,
+                num_attention_heads,
+                total_num_kv_heads=num_key_value_heads,
+                bias=False,
+                return_bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.to_qkv",
+            )
+            self.num_kv_heads_local = self.to_qkv.num_kv_heads
+            return
 
         self.to_q = ColumnParallelLinear(
             hidden_size,
@@ -670,6 +681,45 @@ class Cosmos3CausalAttention(nn.Module):
             return_bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.to_v",
+        )
+
+    def project_qkv(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.qkv_layout == "split":
+            q, k, v = self.to_q(hidden_states), self.to_k(hidden_states), self.to_v(hidden_states)
+        else:
+            kv_width = self.num_kv_heads_local * self.head_dim
+            q, k, v = self.to_qkv(hidden_states).split(
+                (self.num_heads_local * self.head_dim, kv_width, kv_width), dim=-1
+            )
+        return (
+            q.unflatten(-1, (self.num_heads_local, self.head_dim)),
+            k.unflatten(-1, (self.num_kv_heads_local, self.head_dim)),
+            v.unflatten(-1, (self.num_kv_heads_local, self.head_dim)),
+        )
+
+
+class Cosmos3CausalAttention(_Cosmos3AttentionProjections):
+    """Understanding pathway: causal self-attention on text tokens.
+
+    Returns (output, K, V) where K/V are post-norm, post-RoPE for the
+    generation pathway's cross-attention.
+    """
+
+    def __init__(
+        self,
+        *,
+        hidden_size: int,
+        num_attention_heads: int,
+        num_key_value_heads: int,
+        head_dim: int,
+        rms_norm_eps: float,
+        use_und_k_norm_for_gen: bool = False,
+        quant_config: QuantizationConfig | None = None,
+        qkv_layout: QKVLayout = "split",
+        prefix: str = "",
+    ) -> None:
+        super().__init__(
+            hidden_size, num_attention_heads, num_key_value_heads, head_dim, quant_config, prefix, qkv_layout
         )
         self.to_out = RowParallelLinear(
             self.num_heads * self.head_dim,
@@ -707,9 +757,10 @@ class Cosmos3CausalAttention(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         B, S, _ = hidden_states.shape
 
-        q = self.to_q(hidden_states).view(B, S, self.num_heads_local, self.head_dim)
-        k = self.to_k(hidden_states).view(B, S, self.num_kv_heads_local, self.head_dim)
-        v = self.to_v(hidden_states).view(B, S, self.num_kv_heads_local, self.head_dim)
+        q, k, v = self.project_qkv(hidden_states)
+        if self.qkv_layout == "packed":
+            # Cached UND values outlive this call. Release the wider packed QKV storage.
+            v = v.clone(memory_format=torch.contiguous_format)
 
         # Per-head QK norm
         q = self.norm_q(q)
@@ -729,7 +780,7 @@ class Cosmos3CausalAttention(nn.Module):
         return self.to_out(out), k, v
 
 
-class Cosmos3CrossAttention(nn.Module):
+class Cosmos3CrossAttention(_Cosmos3AttentionProjections):
     """Generation pathway: full attention where visual Q attends to all K/V.
 
     * **Non-SP path**: explicit ``cat([k_und, k_gen])``.  Text conditioning is
@@ -751,45 +802,11 @@ class Cosmos3CrossAttention(nn.Module):
         rms_norm_eps: float,
         quant_config: QuantizationConfig | None = None,
         qk_norm: bool = True,
+        qkv_layout: QKVLayout = "split",
         prefix: str = "",
     ) -> None:
-        super().__init__()
-        self.hidden_size = hidden_size
-        self.num_heads = num_attention_heads
-        self.num_kv_heads = num_key_value_heads
-        self.head_dim = head_dim
-        self.rotary_embedding = Cosmos3RotaryEmbedding()
-
-        tp_size = get_tensor_model_parallel_world_size()
-        self.num_heads_local = self.num_heads // tp_size
-        self.num_kv_heads_local = self.num_kv_heads // tp_size
-
-        self.to_q = ColumnParallelLinear(
-            hidden_size,
-            self.num_heads * self.head_dim,
-            bias=False,
-            gather_output=False,
-            return_bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.to_q",
-        )
-        self.to_k = ColumnParallelLinear(
-            hidden_size,
-            self.num_kv_heads * self.head_dim,
-            bias=False,
-            gather_output=False,
-            return_bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.to_k",
-        )
-        self.to_v = ColumnParallelLinear(
-            hidden_size,
-            self.num_kv_heads * self.head_dim,
-            bias=False,
-            gather_output=False,
-            return_bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.to_v",
+        super().__init__(
+            hidden_size, num_attention_heads, num_key_value_heads, head_dim, quant_config, prefix, qkv_layout
         )
         self.to_out = RowParallelLinear(
             self.num_heads * self.head_dim,
@@ -807,7 +824,7 @@ class Cosmos3CrossAttention(nn.Module):
             self.norm_k = QKRMSNorm(self.head_dim, eps=rms_norm_eps)
 
         # GEN already supplies BSND tensors; keep that layout in Ascend flash attention.
-        qkv_layout = "BSND" if current_omni_platform.is_npu() else None
+        attention_layout = "BSND" if current_omni_platform.is_npu() else None
         # Attention consumes the rank-local heads produced by the TP projections.
         self.attn = FrameworkAttention(
             num_heads=self.num_heads_local,
@@ -818,7 +835,7 @@ class Cosmos3CrossAttention(nn.Module):
             role_category="self",
             softmax_scale=1.0 / (self.head_dim**0.5),
             num_kv_heads=self.num_kv_heads_local,
-            qkv_layout=qkv_layout,
+            qkv_layout=attention_layout,
         )
         # Multi-control attention operates on one full [control_i, target]
         # sequence at a time. Keep those sequences replicated when Ulysses is
@@ -834,7 +851,7 @@ class Cosmos3CrossAttention(nn.Module):
             num_kv_heads=self.num_kv_heads_local,
             prefix=f"{prefix}.multi_control_attn",
             skip_sequence_parallel=True,
-            qkv_layout=qkv_layout,
+            qkv_layout=attention_layout,
         )
 
     # TODO(follow-up): collapse _forward_local and _forward_sp into a single
@@ -997,9 +1014,7 @@ class Cosmos3CrossAttention(nn.Module):
         """
         B, S_gen, _ = hidden_states.shape
 
-        q = self.to_q(hidden_states).view(B, S_gen, self.num_heads_local, self.head_dim)
-        k = self.to_k(hidden_states).view(B, S_gen, self.num_kv_heads_local, self.head_dim)
-        v = self.to_v(hidden_states).view(B, S_gen, self.num_kv_heads_local, self.head_dim)
+        q, k, v = self.project_qkv(hidden_states)
 
         # Per-head QK norm
         if self.qk_norm:
@@ -1050,6 +1065,7 @@ class Cosmos3UndDecoderLayer(nn.Module):
         rms_norm_eps: float,
         use_und_k_norm_for_gen: bool = False,
         quant_config: QuantizationConfig | None = None,
+        qkv_layout: QKVLayout = "split",
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -1061,6 +1077,7 @@ class Cosmos3UndDecoderLayer(nn.Module):
             rms_norm_eps=rms_norm_eps,
             use_und_k_norm_for_gen=use_und_k_norm_for_gen,
             quant_config=quant_config,
+            qkv_layout=qkv_layout,
             prefix=f"{prefix}.self_attn",
         )
         self.input_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps)
@@ -1106,6 +1123,7 @@ class Cosmos3GenDecoderLayer(nn.Module):
         mlp_cls: type[nn.Module] = Cosmos3GatedMLP,
         cross_attention_cls: type[nn.Module] = Cosmos3CrossAttention,
         qk_norm: bool = True,
+        qkv_layout: QKVLayout = "split",
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -1118,6 +1136,7 @@ class Cosmos3GenDecoderLayer(nn.Module):
             rms_norm_eps=rms_norm_eps,
             quant_config=quant_config,
             qk_norm=qk_norm,
+            qkv_layout=qkv_layout,
             prefix=f"{prefix}.cross_attention",
         )
         self.input_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps)
@@ -1231,6 +1250,7 @@ class Cosmos3LanguageModel(nn.Module):
         use_und_k_norm_for_gen: bool = False,
         quant_config: QuantizationConfig | None = None,
         release_completed_blocks_to_meta: bool = False,
+        resolve_qkv: Cosmos3QKVLayoutResolver | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -1251,6 +1271,7 @@ class Cosmos3LanguageModel(nn.Module):
                 rms_norm_eps=rms_norm_eps,
                 use_und_k_norm_for_gen=use_und_k_norm_for_gen,
                 quant_config=quant_config,
+                qkv_layout=resolve_qkv(f"{prefix}.layers.{i}.self_attn", quant_config) if resolve_qkv else "split",
                 prefix=f"{prefix}.layers.{i}",
             )
             if release_completed_blocks_to_meta:
@@ -1445,6 +1466,7 @@ class Cosmos3VFMTransformer(nn.Module):
         self,
         od_config: OmniDiffusionConfig,
         *,
+        read_qkv_scales: Callable[[], dict[str, float]] = dict,
         temporal_compression_factor: int | None = None,
         sound_gen: bool = False,
         sound_dim: int | None = None,
@@ -1528,6 +1550,16 @@ class Cosmos3VFMTransformer(nn.Module):
             )
         _validate_mixed_precision_runtime(mixed_precision_config, od_config)
 
+        # Subclasses and streaming loaders have their own checkpoint contracts.
+        policy = parse_qkv_fusion_policy(od_config)
+        resolve_qkv = None
+        if (
+            type(self) is Cosmos3VFMTransformer
+            and not release_completed_blocks_to_meta
+            and not offload_streams_blocks(od_config)
+        ):
+            resolve_qkv = Cosmos3QKVLayoutResolver(policy, dtype, read_qkv_scales)
+
         is_pp_first_rank, is_pp_last_rank = _pp_stage_flags()
 
         if is_pp_first_rank:
@@ -1545,6 +1577,7 @@ class Cosmos3VFMTransformer(nn.Module):
                 quant_config=language_model_quant_config,
                 release_completed_blocks_to_meta=release_completed_blocks_to_meta,
                 prefix="language_model",
+                **({"resolve_qkv": resolve_qkv} if resolve_qkv else {}),
                 **self._language_model_kwargs(),
             )
 
@@ -1599,6 +1632,9 @@ class Cosmos3VFMTransformer(nn.Module):
                 quant_config=gen_layers_quant_config,
                 mlp_cls=self._gen_mlp_cls,
                 cross_attention_cls=self._cross_attention_cls,
+                qkv_layout=resolve_qkv(f"{prefix}.cross_attention", gen_layers_quant_config)
+                if resolve_qkv
+                else "split",
                 qk_norm=self.qk_norm_for_diffusion,
                 prefix=prefix,
             )
@@ -1634,6 +1670,8 @@ class Cosmos3VFMTransformer(nn.Module):
                     for index, spec in self._sp_plan["gen_sp_prepare"].items()
                 },
             }
+        if resolve_qkv is not None:
+            resolve_qkv.report()
 
         self.mixed_precision_runtime: Cosmos3MixedPrecisionRuntime | None = None
         if mixed_precision_config is not None:

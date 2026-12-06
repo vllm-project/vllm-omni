@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import importlib
+import inspect
+from typing import TYPE_CHECKING
 
 import torch.nn as nn
 from vllm.logger import init_logger
@@ -18,6 +20,9 @@ from vllm_omni.diffusion.forward_context import get_forward_context
 from vllm_omni.diffusion.hooks.sequence_parallel import apply_sequence_parallel
 from vllm_omni.diffusion.utils.tf_utils import find_module_with_attr
 from vllm_omni.platforms import current_omni_platform
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 
 logger = init_logger(__name__)
 
@@ -625,6 +630,7 @@ def _prepare_diffusion_quant_config(
 def initialize_model(
     od_config: OmniDiffusionConfig,
     model_init_kwargs: dict | None = None,
+    loader: "DiffusersPipelineLoader | None" = None,
 ) -> nn.Module:
     """Initialize a diffusion model from the registry.
 
@@ -646,8 +652,11 @@ def initialize_model(
     model_class = DiffusionModelRegistry._try_load_model_cls(od_config.model_class_name)
     if model_class is not None:
         _prepare_diffusion_quant_config(od_config, model_class)
+        kwargs = dict(model_init_kwargs or {})
+        if loader is not None and "checkpoint_loader" in inspect.signature(model_class).parameters:
+            kwargs["checkpoint_loader"] = loader
         with set_current_diffusion_config(od_config):
-            model = model_class(od_config=od_config, **(model_init_kwargs or {}))
+            model = model_class(od_config=od_config, **kwargs)
 
         vae_pp_size = od_config.parallel_config.vae_patch_parallel_size
         vae_mode = od_config.parallel_config.vae_parallel_mode
