@@ -150,11 +150,16 @@ def test_native_duplex_frame_loop_starts_from_the_turn_window(turn_start):
     model._sample_audio_code_greedy = record
     model._request_codec_history["r1"] = [7, 8, 9]
     model._request_turn_codec_starts = {"r1": turn_start}
-    state: dict = {"step": 0, "host_condition_seq": 4}
+    state: dict = {"step": 0}
     model._request_audio_states["r1"] = state
     hidden = torch.randn(1, 8)
-    _frame_call(model, hidden)
-    _frame_call(model, hidden)
+    for _ in range(2):
+        model.make_omni_output(
+            hidden,
+            model_intermediate_buffer=[{"request_id": "r1", "native_duplex": True}],
+            request_token_spans=[(0, 1)],
+            request_sample_eligible=[True],
+        )
     turn_codes = [7, 8, 9][turn_start:]
     assert windows == [turn_codes, [*turn_codes, 42]]
     assert state["codes"].tolist() == [*turn_codes, 42, 43]

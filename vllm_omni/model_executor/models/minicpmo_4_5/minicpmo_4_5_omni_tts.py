@@ -3003,7 +3003,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 continue
             codes = state.get("codes")
             if not isinstance(codes, torch.Tensor):
-                codes = self._duplex_turn_window(request_id, state)
+                codes = self._duplex_turn_window(request_id, info)
             if not isinstance(codes, torch.Tensor):
                 codes = (info.get("audio_codes", {}) or {}).get("accumulated")
             history_device = torch.device("cpu") if host_sampling else hidden.device
@@ -3818,9 +3818,9 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 bins[sampled_id] = bins.get(sampled_id, 0) + 1
         return sampled_id, finished, emit
 
-    def _duplex_turn_window(self, request_id: str, state: dict) -> torch.Tensor | None:
-        """The current turn's last confirmed codecs for a native duplex condition, None outside native duplex."""
-        if "host_condition_seq" not in state:
+    def _duplex_turn_window(self, request_id: str, info: Any) -> torch.Tensor | None:
+        """The current turn's last confirmed codecs for a native duplex row, None for any other row."""
+        if not isinstance(info, dict) or info.get("native_duplex") is not True:
             return None
         return torch.tensor(_turn_codec_history(self, request_id)[-HISTORY_WINDOW:], dtype=torch.long)
 
@@ -4057,7 +4057,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 # here is what makes the penalty window grow at all: the old
                 # extend-only form skipped the update forever, so every frame was
                 # sampled with an empty window and some texts never stopped.
-                seed = self._duplex_turn_window(request_id, state)
+                seed = self._duplex_turn_window(request_id, info)
                 if seed is None and isinstance(info, dict):
                     accumulated = (info.get("audio_codes") or {}).get("accumulated")
                     if isinstance(accumulated, torch.Tensor):
