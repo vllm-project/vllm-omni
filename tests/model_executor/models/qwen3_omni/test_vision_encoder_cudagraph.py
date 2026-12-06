@@ -11,7 +11,7 @@ from torch import nn
 from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import Qwen3OmniMoeConfig
 from vllm.model_executor.models.interfaces import supports_encoder_cudagraph
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.worker.encoder_cudagraph import BudgetGraphMetadata, EncoderCudaGraphManager
+from vllm.v1.worker.encoder_cudagraph import BudgetGraphMetadata
 
 import vllm_omni.model_executor.models.qwen3_omni.qwen3_omni as outer_module
 import vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker as thinker_module
@@ -92,9 +92,7 @@ def _config(stage="thinker", *, embeds=False):
     )
     hf = Qwen3OmniMoeConfig(tts_bos_token_id=1, tts_eos_token_id=2, tts_pad_token_id=3)
     cfg = SimpleNamespace(
-        model_config=SimpleNamespace(
-            hf_config=hf, multimodal_config=mm, model_stage=stage, max_model_len=32, use_v2_model_runner=False
-        ),
+        model_config=SimpleNamespace(hf_config=hf, multimodal_config=mm, model_stage=stage, max_model_len=32),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
         compilation_config=SimpleNamespace(
             cudagraph_mm_encoder=True,
@@ -276,6 +274,21 @@ def test_manager_preserves_item_order_deepstack_and_previous_outputs():
         torch.testing.assert_close(output, reference)
     for output, reference in zip(outputs, saved):
         torch.testing.assert_close(output, reference)
+
+
+@pytest.mark.parametrize(
+    "grids",
+    [
+        [[1, 2, 10]],  # one image above the largest budget
+        [[1, 2, 4], [1, 2, 6]],  # 2 + 3 tokens exceed the largest budget
+        [[1, 2, 2]] * 3,  # more images than one replay holds
+    ],
+)
+def test_group_that_does_not_fit_one_replay_goes_back_to_the_runner(grids):
+    model = _thinker()
+    manager = _cpu_manager(model)
+    assert manager.execute(_images(grids)) is None
+    assert manager.graph_hits == 0 and manager.graph_misses == len(grids)
 
 
 def test_empty_shard_is_valid():
