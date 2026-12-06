@@ -188,7 +188,8 @@ Important settings for this profile:
 - `VLLM_ROCM_USE_SKINNY_GEMM=0` avoids an incompatible precompiled skinny
   GEMM selected by the small DiT conditioning projections. The same shape
   passed through the supported AITER/PyTorch dispatch with this setting.
-- VAE tile decode uses CUDA graphs. On ROCm the pipeline replays a single
+- The AMD recipe enables VAE tile graphs by default. Use an image with the
+  single-replica ROCm fix. On ROCm the pipeline replays a single
   graph replica: concurrent replay of several replicas could leave a request
   in VAE decode at 100% GPU utilization. With one replica, 4 × MI350X served
   84 of 84 requests (about 60 at 4K, including concurrent clients), with
