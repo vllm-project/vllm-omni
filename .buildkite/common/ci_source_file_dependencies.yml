@@ -159,6 +159,14 @@ x-minicpmo-4-5-functional-runtime: &minicpmo_4_5_functional_runtime
   - vllm_omni/platforms/npu/worker/
   - vllm_omni/model_executor/models/common/
 
+x-minicpmo-4-5-ascend: &minicpmo_4_5_ascend
+  - vllm_omni/platforms/npu/models/minicpmo_dspark_sampler.py
+  - vllm_omni/platforms/npu/models/minicpmo_worker.py
+  - vllm_omni/platforms/npu/models/minicpmo_runner.py
+  - vllm_omni/platforms/npu/models/minicpmo_talker_context.py
+  - vllm_omni/platforms/npu/models/minicpmo_talker_batched_decode.py
+  - vllm_omni/platforms/npu/models/minicpmo_talker_fused_decode.py
+
 # Shared duplex paths used by both MiniCPM-o and Qwen3-Omni jobs.
 x-duplex: &duplex
   - vllm_omni/engine/duplex/
@@ -1055,6 +1063,7 @@ source_file_dependencies:
 
   omni_minicpmo_4_5_a3_2card_perf:
     - *minicpmo_4_5
+    - *minicpmo_4_5_ascend
     - tests/dfx/conftest.py
     - tests/dfx/perf/scripts/run_benchmark.py
     - tests/dfx/perf/tests/test_minicpmo_4_5_a3_2card.json
@@ -1063,6 +1072,8 @@ source_file_dependencies:
     - vllm_omni/patch.py
     - vllm_omni/platforms/npu/worker/npu_omni_v2_model_runner.py
     - vllm_omni/worker_v2/ngram_adapter.py
+
+  omni_minicpmo_4_5_ascend: *minicpmo_4_5_ascend
 
   omni_minicpmo_4_5_doc:
     - *minicpmo_4_5

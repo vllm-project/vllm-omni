@@ -16,6 +16,15 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
+MINICPMO_NPU_AR_WORKER = "vllm_omni.platforms.npu.models.minicpmo_worker.MiniCPMONPUARWorker"
+MINICPMO_NATIVE_ROPE_CONTEXT = 10240
+DEFAULT_VISION_BATCH_SIZE = 16
+
+
+def resolve_vision_resampler_max_frames(extra: Mapping[str, Any], vision_batch_size: int, *, is_npu: bool) -> int:
+    default = vision_batch_size if is_npu and vision_batch_size == DEFAULT_VISION_BATCH_SIZE else 0
+    return int(extra.get("vision_resampler_max_frames", extra.get("minicpmo_resampler_max_frames", default)))
+
 
 def stage_connector_extra(vllm_config: object) -> dict[str, Any]:
     """Read per-stage knobs from the selected connector's mapping or config.
@@ -53,14 +62,16 @@ def parse_bool_flag(value: Any, key: str) -> bool:
     raise ValueError(f"{key} must be a boolean (true/false/1/0), got {value!r}")
 
 
-def read_bool_flag(extra: Mapping[str, Any], key: str, default: bool) -> bool:
+def read_bool_flag(extra: Mapping[str, Any], key: str, default: bool, *, legacy_key: str | None = None) -> bool:
     """Read ``extra[key]`` strictly, keeping ``default`` when the key is unset.
 
-    An explicit ``null`` (``key: ~`` in a YAML override) means "not set" and
-    falls back to ``default`` rather than flipping the feature off, so dropping
-    a key from a stage config never changes behaviour silently.
+    An absent or null value falls back to the legacy key, if provided,
+    and then to the default.
     """
-    value = extra.get(key, default)
+    value = extra.get(key)
+    if value is None and legacy_key is not None:
+        key = legacy_key
+        value = extra.get(key)
     if value is None:
         return default
     return parse_bool_flag(value, key)

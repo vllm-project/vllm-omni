@@ -15,7 +15,13 @@ pytest.importorskip("vllm_ascend")
 from vllm.config import CUDAGraphMode
 
 from tests.helpers.mark import hardware_marks
-from vllm_omni.platforms.npu.worker import prefill_graph, prefill_startup, talker_batched_decode, talker_fused_decode
+from vllm_omni.platforms.npu.models import (
+    minicpmo_talker_batched_decode as talker_batched_decode,
+)
+from vllm_omni.platforms.npu.models import (
+    minicpmo_talker_fused_decode as talker_fused_decode,
+)
+from vllm_omni.platforms.npu.worker import prefill_graph, prefill_startup
 
 pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"npu": "A3"}, num_cards=1)]
 
@@ -234,7 +240,7 @@ def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity,
     runner.vllm_config = Mock(
         cache_config=Mock(block_size=128),
         additional_config={
-            "minicpmo_talker_wide_graph_capacity": wide_capacity,
+            "wide_decode_graph_max_context": wide_capacity,
             "minicpmo_talker_compact_near_full": near_full_enabled,
         },
     )

@@ -62,9 +62,8 @@ Off when stage 1's deploy config carries no speculative_config.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import torch
 from vllm.logger import init_logger
@@ -77,6 +76,9 @@ from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import (
 from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import (
     STOP_TOKEN_ID as STOP_TOKEN_ID,
 )
+
+if TYPE_CHECKING:
+    from vllm_omni.model_executor.models.output_templates import OmniOutput
 
 
 class NarrowStep(Protocol):
@@ -225,6 +227,7 @@ def run(
     narrow: NarrowStep | None = None,
     keep_cuda_narrow_on_decline: bool = False,
     frame_forward: Callable[[int, Callable[[], Any]], torch.Tensor] | None = None,
+    skip_terminal_tail: bool = False,
 ) -> Any:
     """Run ``frames`` codec frames and return the merged step output.
 
@@ -255,16 +258,11 @@ def run(
             narrow.restore()
             narrow = None
 
-    frame_outputs = []
+    frame_outputs: list[OmniOutput] = []
     frame_stop_logits = []
     frame_hidden = []
     terminal_tail = None
-    if (
-        narrow is None
-        and inputs_embeds is not None
-        and inputs_embeds.device.type == "npu"
-        and os.getenv("MINICPMO_NPU_KSTEP_SKIP_TERMINAL_TAIL") == "1"
-    ):
+    if skip_terminal_tail and narrow is None and inputs_embeds is not None and inputs_embeds.device.type == "npu":
         terminal_tail = getattr(model, "terminal_kstep_tail", None)
     for frame in range(frames):
         if frame > 0 and terminal_tail is not None:

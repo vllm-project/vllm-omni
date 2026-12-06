@@ -13,7 +13,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 
 from vllm_omni.platforms.npu.attention import static_shape_decode
 from vllm_omni.platforms.npu.attention.static_shape_backend import OmniStaticShapeAttentionBackendImpl
-from vllm_omni.platforms.npu.worker.talker_context import (
+from vllm_omni.platforms.npu.models.minicpmo_talker_context import (
     SHORT_CONTEXT,
     hybrid_enabled,
     scheduled_length,
@@ -275,9 +275,11 @@ def prepare(runner, talker, model_inputs, input_batch, width):
     if rows > 8:
         short_capacity = full_capacity
         if isinstance(extra, dict):
-            short_capacity = extra.get("minicpmo_talker_wide_graph_capacity", full_capacity)
+            short_capacity = extra.get(
+                "wide_decode_graph_max_context", extra.get("minicpmo_talker_wide_graph_capacity", full_capacity)
+            )
         if not isinstance(short_capacity, int) or short_capacity not in (256, full_capacity):
-            raise ValueError("minicpmo_talker_wide_graph_capacity must be 256 or 512")
+            raise ValueError("wide_decode_graph_max_context must be 256 or 512")
         if short_capacity != full_capacity:
             if length is None or length > short_capacity:
                 return None

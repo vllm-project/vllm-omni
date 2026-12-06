@@ -18,8 +18,20 @@ from vllm_omni.config.stage_config import (
     StageExecutionType,
     StagePipelineConfig,
 )
+from vllm_omni.model_executor.models.minicpmo_4_5.config import MINICPMO_NPU_AR_WORKER
 
 _PROC = "vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni"
+_DEPLOY_CONFIG_KEY_ALIASES = {
+    "minicpmo_request_rope": "per_request_rope",
+    "minicpmo_resampler_max_frames": "vision_resampler_max_frames",
+    "minicpmo_talker_refill_coalesce": "coalesce_kstep_refill",
+    "minicpmo_talker_wide_graph_capacity": "wide_decode_graph_max_context",
+    "minicpmo_code2wav_sync_primary": "code2wav_primary_sync_scheduling",
+}
+_STAGE_DEPLOY_CONFIG_KEY_ALIASES = {
+    1: {"minicpmo_talker_replica_route": "replica_routing_policy"},
+    2: {"minicpmo_vocoder_replica_route": "replica_routing_policy"},
+}
 _SCHEDULER_WINDOW_POLICY = (
     "vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv.MiniCPMO45SchedulerWindowPolicy"
 )
@@ -48,6 +60,8 @@ MINICPMO_4_5_PIPELINE = PipelineConfig(
     model_type="minicpmo_4_5",
     default_deploy_config_name="minicpmo_4_5.yaml",
     model_arch="MiniCPMO45OmniForConditionalGeneration",
+    deploy_config_key_aliases=_DEPLOY_CONFIG_KEY_ALIASES,
+    stage_deploy_config_key_aliases=_STAGE_DEPLOY_CONFIG_KEY_ALIASES,
     duplex_plugin="vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin.MiniCPMO45DuplexPlugin",
     # MiniCPM-o 4.5's HF config.json reports `model_type="minicpmo"` and
     # `architectures=["MiniCPMO"]` — both shared verbatim with older MiniCPM-o
@@ -64,6 +78,7 @@ MINICPMO_4_5_PIPELINE = PipelineConfig(
         StagePipelineConfig(
             stage_id=0,
             model_stage="llm",
+            worker_cls_by_platform={"npu": MINICPMO_NPU_AR_WORKER},
             execution_type=StageExecutionType.LLM_AR,
             input_sources=(),
             final_output=True,
@@ -85,6 +100,7 @@ MINICPMO_4_5_PIPELINE = PipelineConfig(
         StagePipelineConfig(
             stage_id=1,
             model_stage="tts",
+            worker_cls_by_platform={"npu": MINICPMO_NPU_AR_WORKER},
             execution_type=StageExecutionType.LLM_AR,
             input_sources=(0,),
             hf_config_name="tts_config",
@@ -128,11 +144,13 @@ MINICPMO_4_5_THINKER_ONLY_PIPELINE = PipelineConfig(
     model_type="minicpmo_4_5_thinker_only",
     default_deploy_config_name="minicpmo_4_5_duplex_thinker_only.yaml",
     model_arch="MiniCPMO45OmniForConditionalGeneration",
+    deploy_config_key_aliases=_DEPLOY_CONFIG_KEY_ALIASES,
     duplex_plugin="vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin.MiniCPMO45DuplexPlugin",
     stages=(
         StagePipelineConfig(
             stage_id=0,
             model_stage="llm",
+            worker_cls_by_platform={"npu": MINICPMO_NPU_AR_WORKER},
             execution_type=StageExecutionType.LLM_AR,
             input_sources=(),
             final_output=True,
