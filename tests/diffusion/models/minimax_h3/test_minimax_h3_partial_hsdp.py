@@ -89,6 +89,24 @@ def test_pre_sharded_path_hits_the_same_guard() -> None:
         )
 
 
+def test_apply_rejects_a_layer_count_the_model_did_not_apply() -> None:
+    """A model built with the default layout shards everything, so the wrapper must not pretend."""
+
+    class _FullShard(torch.nn.Module):
+        _is_sharded_block = staticmethod(MiniMaxH3DiTModel._is_sharded_block)
+
+    with pytest.raises(ValueError, match="was requested but"):
+        prepare_hsdp_shard_context(
+            _FullShard(),
+            HSDPInferenceConfig(
+                enabled=True,
+                hsdp_replicate_size=1,
+                hsdp_shard_size=4,
+                hsdp_shard_layers=18,
+            ),
+        )
+
+
 def test_layers_without_hsdp_are_rejected_by_the_config() -> None:
     """Every diffusion model builds this config, so the coupling cannot live in one model."""
     with pytest.raises(ValueError, match="requires use_hsdp"):

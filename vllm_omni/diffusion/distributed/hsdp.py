@@ -41,11 +41,12 @@ class HSDPInferenceConfig:
     enabled: bool = False
     hsdp_replicate_size: int = 1
     hsdp_shard_size: int = -1  # -1 = auto (shard across entire world)
-    hsdp_shard_layers: int = -1
     param_dtype: torch.dtype = torch.bfloat16
     reduce_dtype: torch.dtype = torch.float32
     output_dtype: torch.dtype | None = None
     reshard_after_forward: bool = True
+    # Appended last so the existing positional order is unchanged.
+    hsdp_shard_layers: int = -1
 
 
 @dataclass
@@ -155,12 +156,21 @@ def prepare_hsdp_shard_context(
     """
     if not hsdp_config.enabled:
         raise ValueError("HSDP is not enabled in config")
-    if hsdp_config.hsdp_shard_layers > 0 and not hasattr(model, "_is_sharded_block"):
-        raise ValueError(
-            f"hsdp_shard_layers={hsdp_config.hsdp_shard_layers} is implemented only by models that define "
-            f"_is_sharded_block; {type(model).__name__} does not, so the blocks meant to stay resident "
-            "would be sharded anyway"
-        )
+    requested_layers = hsdp_config.hsdp_shard_layers
+    if requested_layers > 0:
+        if not hasattr(model, "_is_sharded_block"):
+            raise ValueError(
+                f"hsdp_shard_layers={requested_layers} is implemented only by models that define "
+                f"_is_sharded_block; {type(model).__name__} does not, so the blocks meant to stay resident "
+                "would be sharded anyway"
+            )
+        applied_layers = getattr(model, "_shard_layer_limit", None)
+        if applied_layers != requested_layers:
+            raise ValueError(
+                f"hsdp_shard_layers={requested_layers} was requested but {type(model).__name__} shards "
+                f"{applied_layers if applied_layers is not None else 'every'} block(s); build the model with "
+                "the same parallel config so the layout is applied before sharding"
+            )
 
     world_group = get_world_group()
     world_size = world_group.world_size
