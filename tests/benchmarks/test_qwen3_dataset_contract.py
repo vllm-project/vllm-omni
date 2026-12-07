@@ -60,8 +60,7 @@ def test_non_duplex_dataset_matrix(platform):
         assert p["dataset_source"]["count"] == full_count
         concurrency = p["max_concurrency"][0]
         if p["result_metadata"]["configuration"] == "async-prefix" and p["dataset_name"] == "seed-tts":
-            expected_icl = "audio_icl" if platform == "npu" else "icl"
-            assert set(p["percentile-metrics"].split(",")) & {"icl", "audio_icl"} == {expected_icl}
+            assert set(p["percentile-metrics"].split(",")) & {"icl", "audio_icl"} == {"audio_icl"}
         count = full_count if p["result_validation"]["accuracy"] else {1: 32, 16: 256, 32: 512, 64: 1088}[concurrency]
         assert p["num_prompts"] == [count]
 
