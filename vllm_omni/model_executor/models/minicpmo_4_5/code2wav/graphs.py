@@ -1731,25 +1731,33 @@ class WholeEulerCFMGraphWrapper:
             if self.device.type == "cuda":
                 reserve = max(capacity, offset + 2 * query_cap)
             self._flush()
-        try:
-            try:
-                att_cache = arena.att_cache_view(graph_batch, offset, start=query_cap, capacity=reserve, rows=rows)
-            except torch.OutOfMemoryError:
-                if reserve == capacity:
-                    raise
-                att_cache = arena.att_cache_view(graph_batch, offset, start=query_cap, capacity=capacity, rows=rows)
+
+        def allocate(frames: int) -> tuple[_WholeEulerStatics, torch.Tensor, torch.Tensor]:
             statics = self._statics(
                 arena,
                 graph_batch=graph_batch,
                 channels=channels,
                 query_cap=query_cap,
                 spk_dim=spk_dim,
-                att_cache=att_cache,
+                att_cache=arena.att_cache_view(graph_batch, offset, start=query_cap, capacity=frames, rows=rows),
                 key_frames=offset + query_cap,
             )
             out_cnn_cache = arena.get_cnn_cache_out(graph_batch)
             # The output view aliases the input view; see WholeEulerExecutionArena.
-            out_att_cache = arena.att_cache_view(graph_batch, offset + query_cap, capacity=capacity, rows=rows)
+            out_att_cache = arena.att_cache_view(graph_batch, offset + query_cap, capacity=frames, rows=rows)
+            return statics, out_cnn_cache, out_att_cache
+
+        try:
+            try:
+                buffers = allocate(reserve)
+            except torch.OutOfMemoryError:
+                if reserve == capacity:
+                    raise
+                buffers = None
+            if buffers is None:
+                arena.clear()
+                buffers = allocate(capacity)
+            statics, out_cnn_cache, out_att_cache = buffers
             fill(statics)
         except Exception:
             logger.warning("Failed to allocate static buffers for Whole-Euler graph key: %s", key, exc_info=True)

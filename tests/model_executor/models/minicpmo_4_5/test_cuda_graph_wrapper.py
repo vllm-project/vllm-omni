@@ -1843,9 +1843,9 @@ def test_whole_euler_graphs_share_one_attention_storage(monkeypatch: pytest.Monk
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
-@pytest.mark.parametrize("deny_headroom", [False, True], ids=["headroom", "memory_pressure"])
+@pytest.mark.parametrize("oom_at", [None, "arena", "mask"], ids=["headroom", "arena_oom", "mask_oom"])
 def test_whole_euler_storage_growth_retires_the_graphs_on_the_old_storage(
-    monkeypatch: pytest.MonkeyPatch, deny_headroom: bool
+    monkeypatch: pytest.MonkeyPatch, oom_at: str | None
 ) -> None:
     """A capture that outgrows the attention storage must not leave the old one alive beside it."""
     pool = torch.cuda.graph_pool_handle()
@@ -1874,16 +1874,32 @@ def test_whole_euler_storage_growth_retires_the_graphs_on_the_old_storage(
     assert wrapper._stats["flushes"] == 0
     assert len(wrapper._cache) == 2
 
-    cache_view = wrapper.arena.att_cache_view
+    arena = wrapper.arena
+    cache_view = arena.att_cache_view
+    mask_staging = arena.get_mask_staging
+    failures = []
 
     def constrained_cache_view(*args, capacity=0, **kwargs):
-        if deny_headroom and capacity > 3 * w:
-            raise torch.OutOfMemoryError("simulated memory pressure")
+        if oom_at == "arena" and capacity > 3 * w:
+            failures.append("arena")
+            raise torch.OutOfMemoryError("simulated attention arena OOM")
+        if failures == ["mask"] and arena._att is None:
+            assert not arena._buffers
         return cache_view(*args, capacity=capacity, **kwargs)
 
-    monkeypatch.setattr(wrapper.arena, "att_cache_view", constrained_cache_view)
+    def constrained_mask_staging(*args):
+        if oom_at == "mask" and arena.att_cache_fits(1, 5 * w):
+            failures.append("mask")
+            raise torch.OutOfMemoryError("simulated mask staging OOM")
+        return mask_staging(*args)
+
+    monkeypatch.setattr(arena, "att_cache_view", constrained_cache_view)
+    monkeypatch.setattr(arena, "get_mask_staging", constrained_mask_staging)
     wide = _whole_euler_chunk(1, 2 * w)
-    graph_x, _, graph_att = wrapper.replay(**wide, cnn_cache=cnn, att_cache=att)
+    output = wrapper.replay(**wide, cnn_cache=cnn, att_cache=att)
+    assert failures == ([oom_at] if oom_at is not None else [])
+    assert output is not None and not wrapper._unsupported
+    graph_x, _, graph_att = output
 
     assert wrapper._stats["flushes"] == 1
     assert len(wrapper._cache) == 1
@@ -1906,8 +1922,14 @@ def test_whole_euler_storage_growth_retires_the_graphs_on_the_old_storage(
     torch.testing.assert_close(graph_x, eager_x, rtol=1e-4, atol=1e-5)
     torch.testing.assert_close(graph_att, eager_wide_att, rtol=1e-4, atol=1e-5)
 
-    assert wrapper.arena.att_cache_fits(1, 5 * w) == (not deny_headroom)
-    if not deny_headroom:
+    captures = wrapper.stats_snapshot()["captures"]
+    replay = wrapper.replay(**wide, cnn_cache=cnn, att_cache=att)
+    assert replay is not None
+    torch.testing.assert_close(replay[0], eager_x, rtol=1e-4, atol=1e-5)
+    assert wrapper.stats_snapshot()["captures"] == captures
+
+    assert arena.att_cache_fits(1, 5 * w) == (oom_at is None)
+    if oom_at is None:
         wider = _whole_euler_chunk(1, 4 * w)
         assert wrapper.replay(**wider, cnn_cache=cnn, att_cache=att) is not None
         assert wrapper.arena._att is storage
