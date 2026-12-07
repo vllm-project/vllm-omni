@@ -20,6 +20,9 @@ on the device and returns streaming PCM directly. The default deployment is
 
 ### Environment
 
+The following versions describe the older measured vLLM 0.32.0 profile, not
+the requirements for installing this source checkout:
+
 - OS: Linux
 - Python: 3.12.3
 - CUDA: 13.0
@@ -27,14 +30,19 @@ on the device and returns streaming PCM directly. The default deployment is
 - vLLM version: 0.32.0
 - GPU: 1x H100 / H200
 
-For a source checkout, follow the [CUDA installation guide](../../docs/getting_started/installation/gpu.md)
-for its matching vLLM version, then install vLLM-Omni from the repository root
-in the activated environment:
+For this source checkout, follow **Build wheel from source** in the
+[CUDA installation guide](../../docs/getting_started/installation/gpu.md#build-wheel-from-source).
+Use vLLM **0.34.0** with PyTorch **2.14.0** and CUDA **13.0** (`cu130`), then
+install vLLM-Omni from the repository root in the activated environment:
 
 ```bash
+uv pip install vllm==0.34.0 --torch-backend=cu130
 uv pip install -e .
 uv pip check
 ```
+
+Use the source-checkout instructions rather than the guide's pre-built Omni
+wheel installation; the editable checkout must match its vLLM dependency.
 
 An editable installation supplies the `vllm.general_plugins` entry point that
 registers Omni models in vLLM worker processes. Setting `PYTHONPATH` alone does
@@ -111,12 +119,19 @@ at 12.5 latent steps per second, that caps generated audio at **20 seconds**.
 The adapter's `MAX_DECODE_STEPS = 800` is the maximum accepted request limit,
 not the default. These limits count audio latent steps, not text tokens.
 
-For longer passages, set `"max_new_tokens": 800` in the `/v1/audio/speech`
+For longer single-speaker passages, set `"max_new_tokens": 800` in the `/v1/audio/speech`
 JSON body, as in the voice-cloning example below. This allows up to **64
-seconds**; the model can finish earlier. The request limit must be at least
-the checkpoint's `minimum_decode_steps` (13 for Tiny) and no greater than 800.
+seconds**; the model can finish earlier. For single-speaker requests, the limit
+must be at least the checkpoint's `minimum_decode_steps` (13 for Tiny) and no
+greater than 800.
 For text that needs more audio than this budget, split it into shorter
 requests and reuse the same reference audio.
+
+Multi-speaker Podcast requests use a text-derived decode window capped at
+**600 latent steps (48 seconds)**. `max_new_tokens` can lower that window's
+maximum but cannot increase it, so setting it to 800 does not permit 64 seconds
+of Podcast audio. A request limit below the text-derived minimum is rejected;
+the single-speaker 13-step minimum does not apply to Podcast.
 
 Reaching the decode limit can cut off speech mid-sentence. An HTTP 200 response
 or a normal SSE `speech.audio.done` event does not guarantee that the entire
@@ -221,5 +236,5 @@ curl --fail-with-body --silent --show-error http://127.0.0.1:8000/v1/audio/speec
 - Reference clips must be 1–30 seconds. Upload clips through `/v1/audio/voices` and reuse their names in `voice`; built-in IP names use `instructions`.
 - Flow temperature defaults to 1.5; the examples explicitly use 0.0.
   `ming3_cfg=1` corresponds to native CFG scale 2. The legacy `lingv3_cfg` alias and checkpoint `lingv3_tts` metadata remain supported.
-- Podcast infers language from the dialogue and does not accept `instructions`. Decode bounds are derived from the turn text; an explicit `max_new_tokens` must not be below the derived minimum.
+- Podcast infers language from the dialogue and does not accept `instructions`. Decode bounds are derived from the turn text with a 600-step (48-second) ceiling; an explicit `max_new_tokens` can lower the maximum and must not be below the derived minimum.
 - The Podcast example has a second-speaker similarity warning. With the same references, temperature 1.5 / seed 1234 / `language: "Chinese"` matched both intended speakers in the sampling control. Voice quality still needs listening.
