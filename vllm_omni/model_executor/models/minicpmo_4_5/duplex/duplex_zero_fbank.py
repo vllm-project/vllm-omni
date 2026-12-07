@@ -10,6 +10,18 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 
+def _has_zero_fbank_layout(sample_rate: object, feature_extractor: object) -> bool:
+    return (
+        sample_rate == 16_000
+        and type(feature_extractor).__name__ == "MiniCPMAAudioProcessor"
+        and getattr(feature_extractor, "sampling_rate", None) == 16_000
+        and getattr(feature_extractor, "n_fft", None) == 400
+        and getattr(feature_extractor, "hop_length", None) == 160
+        and getattr(getattr(feature_extractor, "mel_filters", None), "shape", None) == (201, 80)
+        and getattr(feature_extractor, "dither", None) == 0.0
+    )
+
+
 class _ZeroFbankMixin:
     """Compute the original features analytically for an entirely zero PCM window."""
 
@@ -22,8 +34,8 @@ class _ZeroFbankMixin:
             not isinstance(pcm, np.ndarray)
             or pcm.ndim != 1
             or pcm.dtype != np.float32
+            or not _has_zero_fbank_layout(self.sample_rate, fe)
             or not fe.n_fft <= len(pcm) <= fe.n_samples
-            or fe.dither != 0.0
             or np.any(pcm)
         ):
             return super()._extract_full()
@@ -55,12 +67,7 @@ def enable_zero_fbank(processor):
 
 def _qualify_zero_fbank(processor, original):
     fe = getattr(processor, "feature_extractor", None)
-    if (
-        type(fe).__name__ != "MiniCPMAAudioProcessor"
-        or (processor.sample_rate, fe.sampling_rate, fe.n_fft, fe.hop_length) != (16_000, 16_000, 400, 160)
-        or fe.mel_filters.shape != (201, 80)
-        or fe.dither != 0.0
-    ):
+    if not _has_zero_fbank_layout(getattr(processor, "sample_rate", None), fe):
         return False
     key = original, type(fe)
     if key not in _GUARDED_TYPES:

@@ -2103,6 +2103,7 @@ class MiniCPMO45Stage0DuplexRuntime:
                 future = pool.submit(self._prepare_early_vision_payload, inputs, discarded)
             except (OSError, RuntimeError):
                 discarded.set()
+                self._early_vision_slots.release()
                 self._vision_prefetch_workers = 0
                 logger.warning_once("MiniCPM-o early frame prefetch disabled after worker startup failure")
                 return

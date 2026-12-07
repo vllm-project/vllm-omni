@@ -181,11 +181,14 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
 
         patch_minicpmo_remote_config(config)
         additional_config = getattr(vllm_config, "additional_config", None) or {}
-        self._colocated_npu_duplex = (
-            additional_config.get(COLOCATED_NPU_DUPLEX_KEY) is True and supports_colocated_npu_duplex_preparation()
-        )
-
         self.model_stage = vllm_config.model_config.model_stage
+        is_duplex = getattr(vllm_config.model_config, "session_mode", "turn") == "duplex"
+        self._colocated_npu_duplex = False
+        if self.model_stage == "llm" and is_duplex and current_omni_platform.is_npu():
+            if additional_config.get(COLOCATED_NPU_DUPLEX_KEY) is True:
+                self._colocated_npu_duplex = supports_colocated_npu_duplex_preparation()
+            else:
+                logger.info("MiniCPM-o Thinker duplex preparation disabled by the resolved deployment")
         # Turn-mode Thinker outputs (latent, token ids and positions) are all
         # token-aligned, so MRv2 can restore them together on prefix hits.
         # Duplex uses a mutable KV window; Talker owns sampled codec outputs.
@@ -309,7 +312,6 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         # preprocess for duplex audio, while the Talker converts the
         # tts_token_ids/tts_hidden_states handoff into its conditioning
         # embeddings and initializes request-local codec generation state.
-        is_duplex = getattr(vllm_config.model_config, "session_mode", "turn") == "duplex"
         self.has_preprocess = self.model_stage == "tts" or (self.model_stage == "llm" and is_duplex)
         # The duplex Thinker also serves media chat requests, whose image,
         # audio and video features come from the native MRv2 encoder.

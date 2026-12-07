@@ -22,7 +22,14 @@ COLOCATED_NPU_DUPLEX_KEY = "_minicpmo_colocated_npu_duplex"
 def supports_colocated_npu_duplex_preparation() -> bool:
     from vllm_omni.platforms.npu.ascend_warmup_patch import _probe_soc_name
 
-    return _probe_soc_name().strip().lower().removeprefix("ascend") == "910b1"
+    soc = _probe_soc_name().strip()
+    supported = soc.lower().removeprefix("ascend") == "910b1"
+    logger.info(
+        "MiniCPM-o Thinker duplex preparation %s on %s (requires 910B1)",
+        "enabled" if supported else "disabled",
+        soc or "unknown Ascend SoC",
+    )
+    return supported
 
 
 def stage_connector_extra(vllm_config: object) -> dict[str, Any]:

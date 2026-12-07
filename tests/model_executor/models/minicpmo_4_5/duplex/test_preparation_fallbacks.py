@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+import torch
 
 from vllm_omni.model_executor.models.minicpmo_4_5.config import supports_colocated_npu_duplex_preparation
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex import stage0
@@ -84,6 +85,49 @@ def test_zero_fbank_qualification_exception_keeps_original_processor():
     processor = StreamingMelProcessorExact()
     assert not enable_zero_fbank(processor)
     assert type(processor) is StreamingMelProcessorExact
+
+
+@pytest.mark.parametrize(
+    ("target", "field", "value"),
+    [
+        ("processor", "sample_rate", 8_000),
+        ("extractor", "sampling_rate", 8_000),
+        ("extractor", "hop_length", 80),
+        ("extractor", "mel_filters", np.empty((201, 40))),
+    ],
+)
+def test_zero_fbank_rechecks_layout_after_qualification(target, field, value):
+    class MiniCPMAAudioProcessor:
+        sampling_rate = 16_000
+        n_fft = 400
+        hop_length = 160
+        n_samples = 480_000
+        dither = 0.0
+        mel_filters = np.empty((201, 80))
+
+        def set_spac_log_norm(self, **kwargs):
+            pass
+
+    class StreamingMelProcessorExact:
+        sample_rate = 16_000
+        native_calls = 0
+
+        def __init__(self):
+            self.buffer = np.zeros(16_000, dtype=np.float32)
+            self.feature_extractor = MiniCPMAAudioProcessor()
+
+        def _extract_full(self):
+            self.native_calls += 1
+            fe = self.feature_extractor
+            return torch.full((1, fe.mel_filters.shape[1], len(self.buffer) // fe.hop_length), -1.5)
+
+    processor = StreamingMelProcessorExact()
+    assert enable_zero_fbank(processor)
+    processor._extract_full()
+    assert processor.native_calls == 0
+    setattr(processor if target == "processor" else processor.feature_extractor, field, value)
+    processor._extract_full()
+    assert processor.native_calls == 1
 
 
 def test_discarded_queue_entries_hold_prefetch_capacity(monkeypatch):
@@ -255,6 +299,7 @@ def test_thread_start_failure_disables_prefetch_and_discards_queued_work(monkeyp
 
     assert runtime._vision_prefetch_workers == 0
     assert len(queued) == 1
+    assert runtime._early_vision_slots.acquire(blocking=False)
     assert not runtime._early_vision_slots.acquire(blocking=False)
     function, args = queued[0]
     assert function(*args) is None

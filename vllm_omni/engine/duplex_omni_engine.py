@@ -45,7 +45,6 @@ from vllm_omni.engine.duplex.plugin import (
 )
 from vllm_omni.engine.messages import EngineQueueMessage
 from vllm_omni.engine.orchestrator import OrchestratorBase
-from vllm_omni.platforms import current_omni_platform
 from vllm_omni.protocol.duplex.action_records import DuplexActionRecordSet
 from vllm_omni.tracing import capture_trace_headers
 
@@ -110,30 +109,10 @@ class DuplexOmniEngine(AsyncOmniEngine):
         validate_duplex_replica_policy(self.plugin, self.duplex_session_config)
 
     def _initialize_stages(self, stage_init_timeout: int) -> None:
-        if (
-            getattr(self.pipeline_config, "model_type", None) == "minicpmo_4_5"
-            and current_omni_platform.is_npu()
-            and not self.single_stage_mode
-            and self._single_stage_id_filter is None
-            and len(self.stage_configs) == 3
-        ):
-            from vllm_omni.model_executor.models.minicpmo_4_5.config import COLOCATED_NPU_DUPLEX_KEY
-
-            thinker = self.stage_configs[0]
-            devices = (thinker.runtime_config.devices or "").strip()
-            if devices.isdecimal() and all(
-                stage.runtime_config.num_replicas == 1
-                and (stage.runtime_config.devices or "").strip() == devices
-                and stage.parallel_config.tensor_parallel_size == 1
-                and stage.parallel_config.pipeline_parallel_size == 1
-                and stage.parallel_config.data_parallel_size == 1
-                and stage.model_config.use_v2_model_runner
-                for stage in self.stage_configs
-            ):
-                thinker.runtime_config.additional_config = {
-                    **(thinker.runtime_config.additional_config or {}),
-                    COLOCATED_NPU_DUPLEX_KEY: True,
-                }
+        assert self.plugin is not None, "_validate_deployment() must run before the stages are initialized"
+        self.plugin.configure_resolved_stages(
+            self.stage_configs, local_full_pipeline=not self.single_stage_mode and self._single_stage_id_filter is None
+        )
         super()._initialize_stages(stage_init_timeout)
 
     # Any: signature of the ``OmniEngineBase._create_orchestrator`` seam it overrides.

@@ -23,6 +23,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.config import (
     COLOCATED_NPU_DUPLEX_KEY,
     npu_prefill_startup_environment,
 )
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import MiniCPMO45DuplexPlugin
 from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE
 from vllm_omni.platforms import current_omni_platform
 
@@ -218,16 +219,20 @@ def test_platform_connector_overlay_preserves_inherited_options(tmp_path, monkey
 
 
 @pytest.mark.parametrize(
-    ("platform", "deploy_name", "cli_overrides", "prepared"),
+    ("platform", "deploy_name", "cli_overrides", "deployment", "prepared"),
     [
-        ("npu", _DEPLOY, {}, True),
-        ("npu", _DEPLOY, {"stage_2_devices": "1"}, False),
-        ("npu", "minicpmo_4_5_2gpu.yaml", {}, False),
-        ("cuda", _DEPLOY, {}, False),
+        ("npu", _DEPLOY, {}, "default", True),
+        ("npu", _DEPLOY, {}, "filtered", False),
+        ("npu", _DEPLOY, {}, "replicated", False),
+        ("npu", _DEPLOY, {}, "mr1", False),
+        ("npu", _DEPLOY, {"stage_0_additional_config": {COLOCATED_NPU_DUPLEX_KEY: False}}, "default", False),
+        ("npu", _DEPLOY, {"stage_2_devices": "1"}, "default", False),
+        ("npu", "minicpmo_4_5_2gpu.yaml", {}, "default", False),
+        ("cuda", _DEPLOY, {}, "default", False),
     ],
 )
 def test_duplex_preparation_defaults_follow_resolved_placement(
-    monkeypatch, platform, deploy_name, cli_overrides, prepared
+    monkeypatch, platform, deploy_name, cli_overrides, deployment, prepared
 ) -> None:
     monkeypatch.setattr(current_omni_platform, "device_name", platform)
     monkeypatch.setattr(current_omni_platform, "is_npu", lambda: platform == "npu")
@@ -238,12 +243,20 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
     )
     engine = DuplexOmniEngine.__new__(DuplexOmniEngine)
     engine.pipeline_config = config.pipeline_config
-    engine.stage_configs = list(config.stage_configs)
+    engine.plugin = MiniCPMO45DuplexPlugin(lambda *_: None)
+    engine.plugin.configure_pipeline(config.pipeline_config)
+    engine.stage_configs = list(reversed(config.stage_configs))
     engine.single_stage_mode = False
-    engine._single_stage_id_filter = None
+    engine._single_stage_id_filter = 0 if deployment == "filtered" else None
+    thinker = next(stage for stage in engine.stage_configs if stage.model_stage == "llm")
+    code2wav = next(stage for stage in engine.stage_configs if stage.model_stage == "code2wav")
+    if deployment == "replicated":
+        code2wav.runtime_config.num_replicas = 2
+        thinker.runtime_config.additional_config = {COLOCATED_NPU_DUPLEX_KEY: True}
+    if deployment == "mr1":
+        code2wav.model_config.use_v2_model_runner = False
     engine._initialize_stages(stage_init_timeout=1)
 
-    thinker = engine.stage_configs[0]
     engine_args = _project_omni_stage_engine_args(thinker)
     assert deploy.duplex_session.max_sessions == 16
     assert (engine_args.get("additional_config") or {}).get(COLOCATED_NPU_DUPLEX_KEY, False) is prepared
