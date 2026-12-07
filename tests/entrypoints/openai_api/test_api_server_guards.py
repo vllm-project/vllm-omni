@@ -68,7 +68,7 @@ from vllm.entrypoints.serve.exception_handling.register import init_exception_ha
 from vllm.entrypoints.serve.instrumentator import metrics as metrics_api_router
 from vllm.entrypoints.serve.tokenize import api_router as tokenization_api_router
 from vllm.entrypoints.serve.tokenize.protocol import DetokenizeResponse, TokenizeResponse, TokenizerInfoResponse
-from vllm.exceptions import RetryableRequestError, VLLMValidationError
+from vllm.exceptions import RetryableRequestError
 from vllm.renderers.hf import HfRenderer
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
@@ -1628,45 +1628,14 @@ def test_chat_completion_raw_body_guards_allow_null_defaults(raw_body) -> None:
     api_server._validate_chat_completion_raw_body(raw_body)
 
 
-@pytest.mark.parametrize("stream", [False, True], ids=["http", "sse"])
-def test_chat_completion_preprocessing_validation_returns_bad_request(mocker, stream: bool) -> None:
-    handler = mocker.create_autospec(api_server.OmniOpenAIServingChat, instance=True)
-    handler.create_chat_completion.side_effect = VLLMValidationError(
-        "max_tokens exceeds the model context length",
-        parameter="max_tokens",
-        value=100_000,
-    )
-
-    app = FastAPI()
-    app.state.openai_serving_chat = handler
-    app.include_router(api_server.router)
-    with TestClient(app) as client:
-        response = client.post(
-            "/v1/chat/completions",
-            json={
-                "model": "demo-model",
-                "messages": [{"role": "user", "content": "hello"}],
-                "max_tokens": 100_000,
-                "stream": stream,
-            },
-        )
-
-    assert response.status_code == 400
-    assert response.json()["error"] == {
-        "message": "max_tokens exceeds the model context length (parameter=max_tokens, value=100000)",
-        "type": "BadRequestError",
-        "param": "max_tokens",
-        "code": 400,
-    }
-
-
+@pytest.mark.parametrize("mode", ["http", "sse", "batch"])
 @pytest.mark.parametrize(
     ("max_tokens", "input_tokens", "parameter"),
     [(9, 1, "max_tokens"), (1, 9, "input_tokens")],
     ids=["output-limit", "input-limit"],
 )
-async def test_batch_chat_completion_preprocessing_validation_returns_bad_request(
-    mocker, request: pytest.FixtureRequest, max_tokens: int, input_tokens: int, parameter: str
+async def test_chat_completion_preprocessing_validation_returns_bad_request(
+    mocker, request: pytest.FixtureRequest, mode: str, max_tokens: int, input_tokens: int, parameter: str
 ) -> None:
     engine_client = mocker.MagicMock(errored=False, stage_configs=[])
     engine_client.resolve_entry_stage_id.return_value = 0
@@ -1687,9 +1656,20 @@ async def test_batch_chat_completion_preprocessing_validation_returns_bad_reques
     online_renderer = mocker.Mock()
     online_renderer.validate_chat_template.return_value = None
 
+    path = "/v1/chat/completions"
+    messages = [{"role": "user", "content": "hello"}]
+    body = {"model": "demo-model", "messages": messages, "max_tokens": max_tokens, "stream": mode == "sse"}
+    serving_class = api_server.OmniOpenAIServingChat
+    state_key = "openai_serving_chat"
+    if mode == "batch":
+        path += "/batch"
+        body["messages"] = [messages]
+        serving_class = api_server.OmniOpenAIServingChatBatch
+        state_key = "openai_serving_chat_batch"
+
     app = FastAPI()
     app.state.args = Namespace(log_error_stack=False)
-    app.state.openai_serving_chat_batch = api_server.OmniOpenAIServingChatBatch(
+    handler = serving_class(
         engine_client,
         models,
         response_role="assistant",
@@ -1698,17 +1678,11 @@ async def test_batch_chat_completion_preprocessing_validation_returns_bad_reques
         chat_template=None,
         chat_template_content_format="auto",
     )
+    setattr(app.state, state_key, handler)
     init_exception_handler(app)
     app.include_router(api_server.router)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
-        response = await client.post(
-            "/v1/chat/completions/batch",
-            json={
-                "model": "demo-model",
-                "messages": [[{"role": "user", "content": "hello"}]],
-                "max_tokens": max_tokens,
-            },
-        )
+        response = await client.post(path, json=body)
 
     assert response.status_code == 400, response.text
     error = response.json()["error"]
