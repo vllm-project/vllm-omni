@@ -128,3 +128,4 @@ steps:
               - name: devshm
                 emptyDir:
                   medium: Memory
+# sync 2 (single-file change; campaign-owned transient)
