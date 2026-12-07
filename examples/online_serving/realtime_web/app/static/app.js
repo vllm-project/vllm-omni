@@ -113,7 +113,6 @@
   const cameraCanvas = document.createElement('canvas');
   let playbackRate = OUTPUT_RATE;
   let playbackPlaying = false;
-  let lastMeterPeak = 0;
   let pendingCapture = [];
   let currentResponseId = null;
   let responseHasAudio = false;
@@ -495,17 +494,12 @@
   function updateMeter(pcm) {
     let peak = 0;
     for (let index = 0; index < pcm.length; index += 8) peak = Math.max(peak, Math.abs(pcm[index]));
-    lastMeterPeak = peak;
     meterFill.style.width = `${Math.min(100, (peak / 32768) * 150).toFixed(0)}%`;
   }
 
   function microphoneUploadEnabled() {
     if (!running || !connectionReady || muted) return false;
     if (profile.pushToTalk) return pttHeld;
-    // Keep barge-in, but do not stream TTS loopback. Qwen3's appends are
-    // audio-only; AURA must send frames and would otherwise commit seconds of
-    // speaker echo as the next user turn.
-    if (playbackPlaying && lastMeterPeak < 6000) return false;
     return !profile.halfDuplex || !assistantActive;
   }
 
