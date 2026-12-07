@@ -46,7 +46,11 @@ def attachment_callbacks(websocket: WebSocket) -> tuple[SendJson, CloseFn]:
 
     async def attachment_send(payload: dict[str, object]) -> None:
         try:
-            if use_fast_text:
+            encoded_text = getattr(payload, "encoded_text", None)
+            if isinstance(encoded_text, str):
+                # Already encoded by the event journal with compact UTF-8 JSON.
+                await websocket.send_text(encoded_text)
+            elif use_fast_text:
                 await websocket.send_text(json_dumps_text(payload))
             else:
                 await websocket.send_json(payload)
