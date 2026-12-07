@@ -32,7 +32,7 @@ def model(mocker):
     event = mocker.Mock(spec=torch.Event)
     mocker.patch.object(y.torch, "Event", return_value=event)
     mocker.patch.object(y, "sample_rows", return_value=(torch.tensor([y.CODEC_OFFSET + 7]), torch.tensor([False])))
-    constants = y._RowConstants("r", "semantic", 1.0, 0.9, 100, 1.1, 2, 1, 3, 17, False, 8)
+    constants = y._RowConstants("r", "semantic", 1.0, 0.9, 100, 1.1, 2, 1, 3, 17, False)
     model._states["r"] = y._RequestState("r", constants, prompt_len=3, prefix_ids=[1, 2, 3])
     return model
 
@@ -229,5 +229,4 @@ def test_adapter_does_not_reserve_hold_tokens(frames: int) -> None:
     adapter = object.__new__(Yue2Adapter)
     request = OpenAICreateSpeechRequest(model="m-a-p/YuE2-3B", input="lyrics", max_new_tokens=frames)
     params = adapter.apply_sampling_overrides([SamplingParams()], request, prompt)[0]
-    assert params.extra_args[y.KEY_MAX_HOLD_STEPS] == 0
     assert params.max_tokens == frames + 2

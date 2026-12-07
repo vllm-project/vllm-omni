@@ -297,6 +297,9 @@ def test_idle_execution_polls_audio_without_a_sampling_step(state, mocker, dummy
     runner.model_state, runner.model = state, state.model
     runner.model.acoustic_started = []
     runner.execute_model_state = None
+    if not dummy:
+        runner.kv_caches_by_layer = {"layer": torch.empty(0)}
+    after_execute = mocker.spy(Yue2ModelState, "after_execute_model")
 
     def poll_audio(*, report_progress):
         assert torch.is_inference_mode_enabled() and report_progress
@@ -306,11 +309,14 @@ def test_idle_execution_polls_audio_without_a_sampling_step(state, mocker, dummy
     mocker.patch.object(runner, "_handle_kv_transfer_pre")
     output = OmniModelRunnerOutput(req_ids=[], sampled_token_ids=[])
     mocker.patch.object(OmniGPUModelRunner, "execute_model", return_value=output)
-    result = runner.execute_model(_schedule(), dummy_run=dummy)
+    schedule = _schedule()
+    result = runner.execute_model(schedule, dummy_run=dummy)
     if dummy:
         assert result is output
         runner.model.poll_audio.assert_not_called()
+        after_execute.assert_not_called()
     else:
+        after_execute.assert_called_once_with(state, schedule, runner.kv_caches_by_layer)
         assert result.acoustic_ready["song"]["audio"].shape == (2, 8)
 
 

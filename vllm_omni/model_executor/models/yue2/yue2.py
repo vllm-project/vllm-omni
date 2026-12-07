@@ -115,16 +115,6 @@ KEY_SKIP_SYNTHESIS = "yue2_skip_synthesis"  # abc phase: tokens only, no audio
 # whole prefix, but under a KV prefix-cache hit the engine schedules only the
 # uncached tail, so the scheduled input_ids slice cannot rebuild it.
 KEY_PREFIX_IDS = "yue2_prefix_ids"
-# How many steps a finishing song may emit HOLD_TOKEN while its NAR/VAE pass
-# runs on a side stream (0: synthesize synchronously in the finishing step).
-# The caller must leave that many tokens of max_tokens headroom.
-KEY_MAX_HOLD_STEPS = "yue2_max_hold_steps"
-# What the serving adapter and the offline example grant. A song holds while
-# it waits for, and runs on, the side stream; under load the wait behind
-# earlier songs dominates (about a thousand steps with 32-48 songs in flight
-# on one H200). A request out of budget waits for its song in that step.
-SYNTHESIS_HOLD_STEPS = 4096
-
 
 # -------------------- checkpoint weight routing --------------------
 
@@ -1902,7 +1892,6 @@ class _RowConstants:
     max_audio_frames: int
     seed: int
     skip_synthesis: bool
-    max_hold_steps: int = 0
 
 
 @dataclass
@@ -2444,7 +2433,6 @@ class Yue2Backbone(nn.Module):
                 max_audio_frames=int(args.get(KEY_MAX_AUDIO_FRAMES, preset["max_tokens"])),
                 seed=int(seed),
                 skip_synthesis=bool(args.get(KEY_SKIP_SYNTHESIS, phase == "abc")),
-                max_hold_steps=int(args.get(KEY_MAX_HOLD_STEPS, 0) or 0),
             )
             device = input_ids.device
             generator = torch.Generator(device=device if device.type != "mps" else "cpu")

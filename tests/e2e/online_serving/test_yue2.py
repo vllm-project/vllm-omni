@@ -333,7 +333,6 @@ async def test_yue2_preemption_and_synthesis_abort(chunked, enforce_eager, monke
         ABC_END,
         EOD,
         KEY_MAX_AUDIO_FRAMES,
-        KEY_MAX_HOLD_STEPS,
         KEY_MIN_TOKENS,
         KEY_PHASE,
         KEY_PREFIX_IDS,
@@ -396,7 +395,6 @@ async def test_yue2_preemption_and_synthesis_abort(chunked, enforce_eager, monke
                 KEY_SEED: seed,
                 KEY_MAX_AUDIO_FRAMES: frames,
                 KEY_MIN_TOKENS: frames,
-                KEY_MAX_HOLD_STEPS: 1000 - len(prefix) - frames - 1,
             },
         )
         audio = []

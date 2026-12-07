@@ -110,8 +110,8 @@ This implementation requires one GPU (`TP=PP=1`), Model Runner V2,
 FCFS scheduling, prefix caching disabled, and no external KV
 connector or speculative decoding. Chunked prefill remains available for
 ordinary requests; CFG requests require it disabled. The default config
-keeps the existing 24576 context, four AR slots and eager backbone, with
-chunked prefill disabled. Existing two-call ABC/semantic clients and external
+uses a 24576-token context, four AR slots, and AR CUDA graphs
+(`enforce_eager: false`), with chunked prefill disabled. Existing two-call ABC/semantic clients and external
 scores remain supported; pipeline, architecture and HTTP endpoint names stay
 `yue2`, `Yue2ForCausalLM` and `/v1/audio/speech`.
 
