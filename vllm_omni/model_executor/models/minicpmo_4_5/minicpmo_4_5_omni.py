@@ -892,7 +892,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         if self.model_stage != "llm":
             raise NotImplementedError(
                 "MiniCPM-o 4.5 drafters that read target hidden layers (EAGLE-3, DFlash, DSpark) "
-                "need the Thinker stage on model_runner: v2"
+                "need the native Thinker runner"
             )
         super().set_aux_hidden_state_layers(layers)
         language_model = self.get_language_model()
@@ -1077,7 +1077,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         if self.model_stage == "tts":
             return self.talker.mrv2_custom_sampler(sampler)
         if self.model_stage == "llm" and getattr(self.vllm_config.model_config, "session_mode", "turn") == "duplex":
-            from vllm_omni.model_executor.models.minicpmo_4_5.duplex.mrv2_sampling import (
+            from vllm_omni.model_executor.models.minicpmo_4_5.duplex.sampling import (
                 MiniCPMO45DuplexSampler,
             )
 

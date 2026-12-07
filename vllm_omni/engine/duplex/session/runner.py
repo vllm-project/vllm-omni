@@ -145,6 +145,7 @@ from vllm_omni.engine.duplex.turn_detection import (
 )
 from vllm_omni.metrics.stats import StageRequestStats
 from vllm_omni.protocol.duplex import CONVERTIBLE_INPUT_FORMATS, convert_input_audio_with_rate
+from vllm_omni.protocol.duplex.action_records import STATUS_TRUNCATED_CLOSE, STATUS_TRUNCATED_INTERRUPTION
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
@@ -448,6 +449,21 @@ class DuplexSessionRunner:
             return
         self._mailbox.put_nowait(_RefusedInput(clock.admit_input(command.wire_type, refused=code)))
 
+    def submit_capture_step(self, stage_id: int, request_id: str, context: DuplexOutputContext) -> None:
+        """Queue one step's action-capture payload for ledger ingest, nothing else."""
+        self._mailbox.put_nowait(
+            StageOutput(
+                stage_id=stage_id,
+                output=None,
+                metrics=None,
+                request_id=request_id,
+                context=context,
+                decision=None,
+                project_output=False,
+                capture_only=True,
+            )
+        )
+
     def on_stage_output(
         self,
         stage_id: int,
@@ -502,6 +518,9 @@ class DuplexSessionRunner:
             self._note_resident_stage0_end(request_id, context, forwarded=True)
         project_intermediate = self.plugin.projects_intermediate_outputs and stage_id == 0
         project_output = consume or project or project_intermediate
+        # Every capture-stage delivery must reach the mailbox: the ledger ingests
+        # there and a missing payload is only detectable there.
+        ingest_capture = self.session.config.action_capture and stage_id in self.plugin.action_capture_stage_ids()
         if not project_output:
             # Stage0 text without a direct decision feeds the TTS stage as before.
             # Its metrics still have to reach the client: before sessions moved
@@ -510,7 +529,7 @@ class DuplexSessionRunner:
             # take. Hand them to the session instead of dropping them, on the
             # mailbox so they stay ordered with this session's other work.
             self._stash_stage_metrics(stage_id, metrics, output)
-            if not input_transcript:
+            if not input_transcript and not ingest_capture:
                 if progress is not None and not self.run.closing and self.session.state != DuplexSessionState.CLOSED:
                     # Behind everything this output put on the mailbox.
                     self._mailbox.put_nowait(progress)
@@ -941,7 +960,7 @@ class DuplexSessionRunner:
         self.tasks.active_response_task = None
         if session.active_response_id is not None:
             closing_response_id = session.active_response_id
-            session.end_response(commit_text=False)
+            session.end_response(commit_text=False, seal_status=STATUS_TRUNCATED_CLOSE)
             settle_response_runtime(self.plugin, session, committed=False, response_id=closing_response_id)
         self._cleanup_duplex_session_state()
         session.close()
@@ -957,6 +976,8 @@ class DuplexSessionRunner:
             active_response_task.cancel()
             await asyncio.gather(active_response_task, return_exceptions=True)
         self.session.close()
+        # shutdown clears runners without the normal close path; stash first.
+        self.manager._stash_terminal_action_records(self.session)
         await self._stop_worker()
 
     # ------------------------------------------------------------------ #
@@ -1029,6 +1050,9 @@ class DuplexSessionRunner:
     async def _handle_item(self, item: DuplexCommand | StageOutput | StageProgress | _RefusedInput | _Internal) -> None:
         session = self.session
         if isinstance(item, StageOutput):
+            if item.capture_only:
+                await self.model.on_stage_output_item(item)
+                return
             if item.stage_id == 0 and (item.context.final_stage_id == 0 or item.decision is not None):
                 # The clear ahead of a direct/final result still sees pending input.
                 self._note_resident_stage0_end(item.request_id, item.context, forwarded=False)
@@ -1926,8 +1950,9 @@ class DuplexSessionRunner:
             for segment, _ in detected:
                 # Turn detection hands back base64 segments; audio it did not split
                 # (no detector) is still the decoded bytes, encoded here for the plugin.
-                if isinstance(segment.get("audio"), bytes):
-                    segment["audio"] = base64.b64encode(segment["audio"]).decode("ascii")
+                segment_audio = segment.get("audio")
+                if isinstance(segment_audio, bytes):
+                    segment["audio"] = base64.b64encode(segment_audio).decode("ascii")
         with ExitStack() as unprocessed:
             releases: list[Callable[[], None] | None] = [None] * len(detected)
             charges = [0] * len(detected)
@@ -2819,6 +2844,10 @@ class DuplexSessionRunner:
                     event_id=event.get("realtime_event_id"),
                 )
                 return
+        # A client cancel seals ``truncated_cancel``; other epoch advances interrupt.
+        # Set only once the cancel is accepted: a rejected cancel seals nothing.
+        if event_type == "response.cancel":
+            session.capture_epoch_cause = "truncated_cancel"
         if event_type != "input.cancel" and await self._interrupt_resident_response(reason=cancel_reason):
             return
         had_unbuffered_append = model_state.input_since_commit and not model_state.audio_buffer.has_pending()
@@ -3056,10 +3085,18 @@ class DuplexSessionRunner:
         self.run.fast_path_active = False
         self.run.fast_path_dropped_frames = 0
         should_commit = self.model.should_commit_response_to_history(session, old_response_id)
+        # The terminating funnel owns the scope's status; ``barge_in`` then finds
+        # no open scope to seal.
+        if self.run.closing:
+            seal_status = STATUS_TRUNCATED_CLOSE
+        else:
+            seal_status = session.capture_epoch_cause or STATUS_TRUNCATED_INTERRUPTION
+        session.capture_epoch_cause = None
         committed_message = session.end_response(
             commit_text=should_commit,
             playback_commit_policy=DuplexPlaybackCommitPolicy.ACK_ONLY.value,
             preserve_request=preserve_request,
+            seal_status=seal_status,
         )
         committed = committed_message is not None
         if old_response_id is not None:
