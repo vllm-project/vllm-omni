@@ -592,6 +592,53 @@ def test_payload_reaches_full_tp_sp_grid_once(monkeypatch, delivered):
         assert 1 < len(connector.calls) <= 41
 
 
+@pytest.mark.parametrize("tp_size", [1, 2])
+@pytest.mark.parametrize("delivered", [True, False])
+def test_payload_reaches_pp_and_tp_pp_grid_once(monkeypatch, tp_size, delivered):
+    from vllm_omni.diffusion.distributed import parallel_state
+
+    connector = _FakeConnector(_conditioning() if delivered else None)
+    packets = {}
+
+    class GridGroup:
+        def __init__(self, dimension, peer_rank, rank, world_size):
+            self.key = (dimension, peer_rank)
+            self.rank_in_group = rank
+            self.world_size = world_size
+
+        def broadcast_object(self, value, src=0):
+            if self.rank_in_group == src:
+                packets[self.key, "delivered"] = value
+            return packets[self.key, "delivered"]
+
+        def broadcast_tensor_dict(self, value, src=0):
+            if self.rank_in_group == src:
+                packets[self.key, "payload"] = value
+            return packets[self.key, "payload"]
+
+    for pp_rank in range(2):
+        for tp_rank in range(tp_size):
+            runner = _make_runner(connector)
+            runner._local_rank = pp_rank * tp_size + tp_rank
+            tp_group = GridGroup("tp", pp_rank, tp_rank, tp_size) if tp_size > 1 else None
+            pp_group = GridGroup("pp", tp_rank, pp_rank, 2)
+            monkeypatch.setattr(runner, "_get_local_tp_group", lambda tp_group=tp_group: tp_group)
+            monkeypatch.setattr(parallel_state, "get_pp_group", lambda pp_group=pp_group: pp_group)
+            request = _make_request({"prompt": "a cat"})
+
+            if delivered:
+                runner._maybe_recv_stage_payload(request)
+                output = request.prompt["additional_information"]["text_encoder_output"]
+                assert torch.equal(output["hidden_states"], connector._payload["text_encoder_output"]["hidden_states"])
+            else:
+                with pytest.raises(RuntimeError, match="Stage payload unavailable"):
+                    runner._maybe_recv_stage_payload(request)
+    if delivered:
+        assert len(connector.calls) == 1
+    else:
+        assert 1 < len(connector.calls) <= 41
+
+
 def test_native_kv_runner_keeps_synchronous_payload_transport(monkeypatch):
     from unittest.mock import Mock
 

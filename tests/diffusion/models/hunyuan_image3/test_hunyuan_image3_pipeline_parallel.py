@@ -461,3 +461,25 @@ def test_hunyuan_local_decoder_layers_and_step_kv_round_trip(start_layer, end_la
     state.extra[pipeline_module._STEP_AR_KV][start_layer] = None
     with pytest.raises(ValueError, match="AR-KV snapshot is incomplete"):
         pipeline._restore_injected_ar_kv([state], [0], [0])
+
+
+def test_hunyuan_merged_lora_spec_rejected_under_pipeline_parallelism():
+    from vllm.model_executor.models.utils import PPMissingLayer
+
+    from vllm_omni.lora.capability import MergedLoRACapabilityError
+
+    pipeline = object.__new__(pipeline_module.HunyuanImage3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.od_config = SimpleNamespace(parallel_config=SimpleNamespace(pipeline_parallel_size=2))
+    pipeline.model = torch.nn.Module()
+    pipeline.transformer = pipeline.model
+    with pytest.raises(MergedLoRACapabilityError, match="pipeline parallelism"):
+        pipeline.merged_lora_spec()
+
+    pipeline_sharded = object.__new__(pipeline_module.HunyuanImage3Pipeline)
+    torch.nn.Module.__init__(pipeline_sharded)
+    pipeline_sharded.od_config = SimpleNamespace(parallel_config=SimpleNamespace(pipeline_parallel_size=1))
+    pipeline_sharded.model = torch.nn.Sequential(PPMissingLayer())
+    pipeline_sharded.transformer = pipeline_sharded.model
+    with pytest.raises(MergedLoRACapabilityError, match="pipeline parallelism"):
+        pipeline_sharded.merged_lora_spec()

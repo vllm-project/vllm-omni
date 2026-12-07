@@ -86,7 +86,8 @@ def _array_to_shm(array: np.ndarray) -> dict[str, Any]:
     if array.dtype.hasobject:
         raise TypeError("NumPy object arrays cannot be transferred through raw shared memory")
 
-    array = np.ascontiguousarray(array)
+    orig_shape = array.shape
+    array = np.ascontiguousarray(array).reshape(orig_shape)
     shm, shm_array, handle = _new_shm_array(array.shape, array.dtype)
     try:
         try:
@@ -322,10 +323,13 @@ def _pack_tensor_if_large(
     the full batch tensor once per request. Size the decision on the storage
     to keep those views off the wire; packing copies just the view.
 
-    Tensors below the threshold are pickled inline. On platforms whose
-    ``supports_device_tensor_ipc()`` is False, device tensors are moved to CPU
-    first, so the receiver gets CPU tensors for every size, as it does for SHM
-    handles, and never unpickles onto the accelerator.
+    Tensors below the threshold are pickled inline when *d2h_stream* is not
+    provided. On platforms whose ``supports_device_tensor_ipc()`` is False,
+    sub-threshold device tensors are moved to CPU first, so the receiver gets
+    CPU tensors for every size, as it does for SHM handles, and never unpickles
+    onto the accelerator. When *d2h_stream* is provided, even sub-threshold
+    device tensors are packed via SHM on that side stream so MessageQueue
+    pickling never triggers a default-stream D2H copy.
     """
     view_bytes = val.nelement() * val.element_size()
     try:
@@ -571,9 +575,11 @@ def pack_diffusion_output_shm(
     ``RunnerOutput`` objects in ``.runner_outputs``, or a DP-tagged dict
     ``{"dp_rank": int, "output": DiffusionOutput}`` used by DP multi-concurrency.
 
-    If *d2h_stream* is provided, all device tensors (including those below
-    the size threshold) use that stream so queue serialization cannot copy
-    them on the default stream. The caller must synchronize it afterward.
+    If *d2h_stream* is provided, all device tensors in the walked diffusion
+    output fields (``output``, ``media``, and ``trajectory_*``), including
+    those below the size threshold, use that stream so queue serialization
+    cannot copy them on the default stream. The caller must synchronize it
+    afterward.
 
     ``enable_registered_shm`` opts explicitly identified video tensors into
     direct CUDA-to-SHM transfer and borrowed CPU views. Other payloads, and

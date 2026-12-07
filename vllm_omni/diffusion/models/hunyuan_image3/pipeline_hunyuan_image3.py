@@ -545,7 +545,22 @@ class HunyuanImage3Pipeline(
 
     def merged_lora_spec(self):
         """Return the validated merged-LoRA capability contract for HunyuanImage-3."""
-        from vllm_omni.lora.capability import MergedLoRASpec
+        from vllm.model_executor.models.utils import PPMissingLayer
+
+        from vllm_omni.lora.capability import MergedLoRACapabilityError, MergedLoRASpec
+
+        backbone = getattr(self, "transformer", None) or getattr(self, "model", None)
+        pp_size = getattr(
+            getattr(getattr(self, "od_config", None), "parallel_config", None),
+            "pipeline_parallel_size",
+            1,
+        )
+        if pp_size > 1 or (
+            isinstance(backbone, nn.Module) and any(isinstance(m, PPMissingLayer) for m in backbone.modules())
+        ):
+            raise MergedLoRACapabilityError(
+                f"{type(self).__name__} does not support merged LoRA with pipeline parallelism yet."
+            )
 
         return MergedLoRASpec(
             components=("transformer",),

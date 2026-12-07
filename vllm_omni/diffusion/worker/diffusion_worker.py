@@ -2111,17 +2111,23 @@ class WorkerProc:
         Uses a side stream so D2H transfers do not block the default stream
         where the next forward runs.
         """
-        device = getattr(self, "_async_output_device", None)
-        if device is None:
-            device = self._resolve_async_output_device()
-        if device.type != "cpu" and device.index is not None:
-            torch.accelerator.set_device_index(device.index)
-        d2h_stream = torch.Stream(device=device)
+        output_queue = self._async_output_queue
+        assert output_queue is not None, "Async output queue not initialized"
         transport_options = {}
         if self.od_config.video_output_transport.enable_registered_shm is True:
             transport_options["enable_registered_shm"] = True
-        output_queue = self._async_output_queue
-        assert output_queue is not None, "Async output queue not initialized"
+        d2h_stream: torch.Stream | None = None
+        init_error: Exception | None = None
+        try:
+            device = getattr(self, "_async_output_device", None)
+            if device is None:
+                device = self._resolve_async_output_device()
+            if device.type != "cpu" and device.index is not None:
+                torch.accelerator.set_device_index(device.index)
+            d2h_stream = torch.Stream(device=device)
+        except Exception as exc:
+            logger.exception("Async output thread initialization failed")
+            init_error = exc
         while True:
             item = output_queue.get()
             if item is None:
@@ -2129,11 +2135,14 @@ class WorkerProc:
             job = _coerce_async_output_job(item)
             dependency = job.gpu_event
             try:
+                if init_error is not None:
+                    raise init_error
                 if isinstance(dependency, _PendingStepEvent):
                     if dependency.event is not None:
                         dependency.event.synchronize()
                     self._enqueue_result(job.output)
                     continue
+                assert d2h_stream is not None
                 # Cross-stream ordering: wait for default stream to finish
                 # writing the output tensors before the side stream reads.
                 if dependency is not None:
@@ -2427,7 +2436,12 @@ class WorkerProc:
                     # output tensors cannot be reused by the next input batch.
                     # Streaming/mixed batches keep synchronous transport because
                     # their live states may still own mutable output storage.
-                    deferred_job = (reply, reply.rpc_id, current_omni_platform.record_device_event())
+                    gpu_event = current_omni_platform.record_device_event()
+                    if gpu_event is None and not current_omni_platform.is_cpu() and torch.accelerator.is_available():
+                        # Without a cross-stream event, fence producer writes
+                        # before the side stream starts D2H.
+                        current_omni_platform.synchronize()
+                    deferred_job = (reply, reply.rpc_id, gpu_event)
                 elif self._async_output_queue is not None and is_non_terminal_step:
                     # Non-terminal steps carry no output tensors to pack, but
                     # their GPU forward and latent send are asynchronous. Wait

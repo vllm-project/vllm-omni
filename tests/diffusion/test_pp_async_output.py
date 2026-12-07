@@ -34,7 +34,10 @@ def _worker(monkeypatch, outputs):
     proc._async_output_queue = queue.Queue()
     proc._async_output_done = threading.Condition()
     proc._async_output_pending = 0
-    proc.worker = SimpleNamespace(execute_method=lambda *args, **kwargs: next(outputs))
+    proc.worker = SimpleNamespace(
+        device=torch.device("cpu"),
+        execute_method=lambda *args, **kwargs: next(outputs),
+    )
     monkeypatch.setattr(proc, "_is_stage_leader", lambda: True)
     monkeypatch.setattr(parallel_state, "get_pipeline_parallel_rank", lambda: 1)
     monkeypatch.setattr(parallel_state, "get_pipeline_parallel_world_size", lambda: 2)
@@ -276,3 +279,196 @@ def test_empty_output_shm_round_trip_preserves_shape_and_dtype():
     restored = diffusion_ipc._array_from_shm(handle)
     assert restored.shape == array.shape
     assert restored.dtype == array.dtype
+
+
+@pytest.mark.parametrize("shape", [(), (0, 3)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_scalar_and_empty_tensor_shm_round_trip_preserves_shape_and_dtype(shape, dtype):
+    tensor = torch.tensor(3.5, dtype=dtype) if shape == () else torch.empty(shape, dtype=dtype)
+    handle = diffusion_ipc._tensor_to_shm(tensor)
+    restored = diffusion_ipc._tensor_from_shm(handle)
+    assert restored.shape == tensor.shape
+    assert restored.dtype == tensor.dtype
+    assert restored.device.type == "cpu"
+    assert torch.equal(restored, tensor)
+
+
+@pytest.mark.parametrize("with_stream", [True, False])
+@pytest.mark.parametrize("supports_device_ipc", [True, False])
+def test_small_device_tensor_packing_matrix(monkeypatch, with_stream, supports_device_ipc):
+    import sys
+
+    host = torch.tensor(2.25, dtype=torch.float32)
+    tensor = MagicMock(spec=torch.Tensor)
+    tensor.device = torch.device("cuda:1")
+    tensor.nelement.return_value = 1
+    tensor.element_size.return_value = 4
+    tensor.untyped_storage.return_value.nbytes.return_value = 4
+    tensor.detach.return_value.cpu.return_value.contiguous.return_value = host
+
+    platform = SimpleNamespace(supports_device_tensor_ipc=lambda: supports_device_ipc)
+    platforms_mod = sys.modules["vllm_omni.platforms"]
+    monkeypatch.setattr(platforms_mod, "_current_omni_platform", platform)
+    monkeypatch.setitem(vars(platforms_mod), "current_omni_platform", platform)
+
+    handle = {"__tensor_shm__": True, "name": "small-device"}
+    to_shm = MagicMock(return_value=handle)
+    monkeypatch.setattr(diffusion_ipc, "_tensor_to_shm", to_shm)
+
+    stream = object() if with_stream else None
+    result = diffusion_ipc._pack_tensor_if_large(tensor, d2h_stream=stream)
+    if with_stream:
+        assert result is handle
+        assert to_shm.call_args.kwargs["d2h_stream"] is stream
+    elif supports_device_ipc:
+        assert result is tensor
+        to_shm.assert_not_called()
+    else:
+        assert result is host
+        to_shm.assert_not_called()
+
+
+def test_pack_diffusion_output_shm_cleans_up_created_segments_on_later_field_failure(monkeypatch):
+    from multiprocessing import shared_memory
+
+    created_names: list[str] = []
+    real_tensor_to_shm = diffusion_ipc._tensor_to_shm
+
+    def tracking_tensor_to_shm(tensor, **kwargs):
+        handle = real_tensor_to_shm(tensor, **kwargs)
+        created_names.append(handle["name"])
+        return handle
+
+    monkeypatch.setattr(diffusion_ipc, "_SHM_TENSOR_THRESHOLD", 1)
+    monkeypatch.setattr(diffusion_ipc, "_tensor_to_shm", tracking_tensor_to_shm)
+
+    backing = torch.arange(1024, dtype=torch.float32)
+    small_view = backing[:2]
+    bad_field = MagicMock(spec=torch.Tensor)
+    bad_field.device = torch.device("cpu")
+    bad_field.nelement.return_value = 1024
+    bad_field.element_size.return_value = 4
+    bad_field.untyped_storage.return_value.nbytes.return_value = 4096
+    bad_field.detach.side_effect = RuntimeError("later field failed")
+
+    output = DiffusionOutput(output=small_view, trajectory_latents=bad_field)
+    with pytest.raises(RuntimeError, match="later field failed"):
+        pack_diffusion_output_shm(output)
+
+    assert len(created_names) == 1
+    assert output.output is small_view
+    with pytest.raises(FileNotFoundError):
+        shared_memory.SharedMemory(name=created_names[0])
+
+
+@pytest.mark.parametrize(
+    ("worker_device", "expected_device", "expect_bind", "expect_query"),
+    [
+        (torch.device("cuda", 2), torch.device("cuda", 2), 2, False),
+        (torch.device("cuda", 0), torch.device("cuda", 0), 0, False),
+        (torch.device("privateuseone"), torch.device("privateuseone", 2), 2, True),
+        (torch.device("cpu", 0), torch.device("cpu", 0), None, False),
+    ],
+)
+def test_async_output_thread_binds_resolved_worker_device_before_stream_and_event(
+    monkeypatch, worker_device, expected_device, expect_bind, expect_query
+):
+    thread_state = threading.local()
+    thread_state.device_index = 2  # Main worker thread selected logical device 2.
+    events: list[tuple[str, object]] = []
+    query_calls = 0
+
+    def current_device_index() -> int:
+        nonlocal query_calls
+        query_calls += 1
+        return getattr(thread_state, "device_index", 0)
+
+    def set_device_index(idx: int) -> None:
+        thread_state.device_index = idx
+        events.append(("bind", idx))
+
+    def make_stream(*, device):
+        events.append(("stream", (device, getattr(thread_state, "device_index", 0))))
+        return MagicMock()
+
+    proc, _ = _worker(monkeypatch, iter([_output("q0", finished=False)]))
+    proc.gpu_id = 7
+    proc.worker = SimpleNamespace(device=worker_device, execute_method=proc.worker.execute_method)
+    fake_torch = worker_module.torch
+    fake_torch.device = torch.device
+    fake_torch.accelerator.current_device_index.side_effect = current_device_index
+    fake_torch.accelerator.set_device_index.side_effect = set_device_index
+    fake_torch.Stream.side_effect = make_stream
+
+    step_event = MagicMock()
+    step_event.synchronize.side_effect = lambda: events.append(("sync", getattr(thread_state, "device_index", 0)))
+    fake_torch.Event.return_value = step_event
+
+    # Capture device on the main worker thread (as WorkerProc.__init__ does),
+    # then run _async_output_loop on a fresh child thread defaulting to index 0.
+    proc._async_output_device = proc._resolve_async_output_device()
+    _rpc(proc, "r0")
+    proc._async_output_queue.put(None)
+
+    bg = threading.Thread(target=proc._async_output_loop, daemon=True)
+    bg.start()
+    bg.join(2)
+    assert not bg.is_alive()
+
+    reply = proc.result_mq.get_nowait()
+    assert isinstance(reply, RpcReply) and reply.rpc_id == "r0" and reply.error is None
+    assert query_calls == (1 if expect_query else 0)
+    if expect_bind is None:
+        assert [tag for tag, _ in events] == ["stream", "sync"]
+        assert events[0] == ("stream", (expected_device, 0))
+    else:
+        assert events == [
+            ("bind", expect_bind),
+            ("stream", (expected_device, expect_bind)),
+            ("sync", expect_bind),
+        ]
+
+
+def test_async_output_thread_startup_failure_propagates_error_and_drains(monkeypatch):
+    proc, _ = _worker(monkeypatch, iter([_output("q0")]))
+    proc.worker = SimpleNamespace(device=torch.device("cuda", 1), execute_method=proc.worker.execute_method)
+    worker_module.torch.device = torch.device
+    worker_module.torch.Stream.side_effect = RuntimeError("stream init failed")
+    proc._async_output_device = proc._resolve_async_output_device()
+
+    _rpc(proc, "r0")
+    proc._async_output_queue.put(None)
+
+    bg = threading.Thread(target=proc._async_output_loop, daemon=True)
+    bg.start()
+    bg.join(2)
+    assert not bg.is_alive()
+
+    reply = proc.result_mq.get_nowait()
+    assert isinstance(reply, RpcReply) and reply.rpc_id == "r0" and reply.result is None
+    assert reply.error and "stream init failed" in reply.error
+    assert proc.drain_async_outputs(timeout=1)
+
+
+def test_terminal_handoff_fences_producer_when_device_event_is_none(monkeypatch):
+    order: list[str] = []
+    proc, _ = _worker(monkeypatch, iter([_output("q0")]))
+    monkeypatch.setattr(worker_module.current_omni_platform, "record_device_event", lambda: None)
+    monkeypatch.setattr(worker_module.current_omni_platform, "is_cpu", lambda: False)
+    monkeypatch.setattr(
+        worker_module.current_omni_platform,
+        "synchronize",
+        lambda: order.append("synchronize"),
+    )
+    worker_module.torch.accelerator.is_available.return_value = True
+
+    orig_put = proc._async_output_queue.put
+
+    def tracking_put(item):
+        order.append("enqueue")
+        return orig_put(item)
+
+    monkeypatch.setattr(proc._async_output_queue, "put", tracking_put)
+    _rpc(proc, "r0")
+
+    assert order == ["synchronize", "enqueue"]
