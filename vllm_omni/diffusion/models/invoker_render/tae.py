@@ -59,7 +59,6 @@ class _MemoryBlock(nn.Module):
             past = prev
         else:
             past = torch.cat((prev, values[:-1]), dim=0)
-        # Clone only the single tail frame so the full chunk activation can be freed.
         next_prev = values[-1:].detach().clone()
         return F.relu(self.conv(torch.cat((values, past), dim=1)) + values, inplace=True), next_prev
 
@@ -159,7 +158,6 @@ class TAEProxyEncoder(nn.Module):
             raise ValueError(f"Invoker-Render TAE expects {expected_frames} frames in TCHW RGB")
         if eos:
             pixels = torch.cat((pixels, pixels[-1:].expand(PACKET_FRAMES - TAIL_FRAMES, -1, -1, -1)))
-        # Each packet begins with three zero alignment frames and fresh temporal memory.
         pixels = F.pixel_unshuffle(F.pad(pixels, (0, 0, 0, 0, 0, 0, 3, 0)), 2)
         with torch.autocast(device_type=pixels.device.type, dtype=torch.bfloat16, enabled=pixels.device.type != "cpu"):
             latents = self.encoder(pixels)

@@ -67,7 +67,6 @@ function forwardDrivingKey(event) {
     }
     deferredKeyUps.delete(event.code);
   } else if (uncapturedKeys.has(event.code)) {
-    // Keep a tap through its first proxy frame when capture is backpressured.
     deferredKeyUps.add(event.code);
     return;
   }

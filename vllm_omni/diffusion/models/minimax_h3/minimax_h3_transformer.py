@@ -1425,7 +1425,6 @@ class MiniMaxH3DiTModel(nn.Module):
                 )
             audio_embed = audio_rows.new_empty((0, self.hidden_size))
         elif audio_pos.numel() == 0:
-            # Skip the projection and its TP all-gather when no rank packs audio rows.
             audio_embed = audio_rows.new_empty((0, self.hidden_size))
         else:
             audio_embed, _ = self.audio_patch_proj(audio_rows)

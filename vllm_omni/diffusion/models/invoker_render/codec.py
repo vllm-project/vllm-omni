@@ -180,7 +180,6 @@ def _apply_qk_norm(tensor: torch.Tensor, norm: nn.Module, dtype: torch.dtype) ->
 
 
 class CausalVideoDecoder(nn.Module):
-    # Reuse the window and checkpoint layout of CodeWorldModel's Apache-2.0 causal ViT decoder.
     def __init__(
         self,
         config_file: Path,
@@ -271,7 +270,6 @@ class CausalVideoDecoder(nn.Module):
             _get_compiled_decoder_ops() if device.type == "cuda" and self._packed_fa_options is not None else None
         )
         if device.type == "cuda":
-            # Decoder block linears always run under BF16 autocast on CUDA.
             for module in self.blocks.modules():
                 if isinstance(module, (nn.Linear, _RowParallelDecoderLinear)):
                     module.to(dtype=torch.bfloat16)
@@ -281,7 +279,6 @@ class CausalVideoDecoder(nn.Module):
             raise ValueError(f"Invoker-Render decoder cannot divide {self.heads} heads across {ranks} TP ranks")
         self.heads //= ranks
         for block in self.blocks:
-            # The QKV checkpoint is ordered by head. Gated FF stores two contiguous projections.
             block.attn.to_qkv = _column_shard(block.attn.to_qkv, rank, ranks)
             block.attn.to_out = _RowParallelDecoderLinear(block.attn.to_out, group, rank, ranks)
             block.ff.w1 = _column_shard(block.ff.w1, rank, ranks, parts=2 if block.ff.use_gated else 1)
@@ -308,7 +305,6 @@ class CausalVideoDecoder(nn.Module):
         with torch.autocast(device_type=values.device.type, dtype=torch.bfloat16, enabled=values.device.type != "cpu"):
             pixels = [self._decode_pair(values[:, index : index + 2], state) for index in range(0, stop, 2)]
             tail = values[:, stop:]
-            # Clone the unpaired carry latent so the full chunk tensor can be freed between calls.
             state.pending = tail.clone() if tail.shape[1] else None
             if eos and state.pending is not None:
                 count = 1 if state.position % 5 == 0 else 4
@@ -600,7 +596,6 @@ class CausalVideoDecoder(nn.Module):
                 if i + 1 < len(self.blocks):
                     norm1_out = self.blocks[i + 1].norm1(tokens.float()).to(dtype)
             keep = min(total_frames, 4) * hw
-            # Clone only the 4-frame tail window so concatenated KV buffers are released between chunks.
             state.keys[i] = k_all[:, total_spatial - keep : total_spatial].clone()
             state.values[i] = v_all[:, total_spatial - keep : total_spatial].clone()
         state.position += time

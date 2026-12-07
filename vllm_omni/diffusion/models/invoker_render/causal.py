@@ -81,14 +81,12 @@ class InvokerRenderAttention(TaoMateH3StreamingAttention):
         )
         if not context.read_history:
             keys, values = keys[-used:], values[-used:]
-        # Q/K/V are already sharded by head by the streaming attention path.
         metadata = self.attention._with_kv_cache_dtype(None)
         if proxy_tokens == 0 and used == q.shape[0]:
             output = self.attention._run_local_attention(q[None], keys[None], values[None], metadata)[0]
         else:
             output = torch.zeros_like(q)
             if proxy_tokens:
-                # Proxy queries attend to history and the current proxy rows.
                 proxy_key_end = keys.shape[0] - (used - proxy_tokens)
                 output[:proxy_tokens] = self.attention._run_local_attention(
                     q[None, :proxy_tokens], keys[None, :proxy_key_end], values[None, :proxy_key_end], metadata
@@ -109,7 +107,6 @@ def generator(device: torch.device | str, *parts: int | str) -> torch.Generator:
 def euler_step(
     state: torch.Tensor, velocity: torch.Tensor, sigma: torch.Tensor, next_sigma: torch.Tensor
 ) -> torch.Tensor:
-    # Compute x0 from the BF16-rounded input and keep the FP32 state for the residual.
     time = 1.0 - sigma.float()
     x0 = state.to(torch.bfloat16).float() + (1.0 - time) * velocity
     current = sigma.reshape((1,) * state.ndim)
@@ -254,7 +251,6 @@ class CausalSession:
             raise RuntimeError("Invoker-Render generated nonfinite latents")
         positions = tuple(range(window.start, window.stop))
         for i, index in enumerate(positions):
-            # Detach a contiguous single-latent copy so retained history does not pin the whole window tensor.
             self.frames[index].clean = latents[:, i : i + 1].detach().clone()
         if window.start and not window.eos:
             start = max(1, window.stop - 12)

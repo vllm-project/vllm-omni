@@ -22,7 +22,6 @@ export class ProxyCapture {
     this.config = config;
     this.frameBytes = config.width * config.height * 3;
     const continuation = config.continuation_packet_frames;
-    // Leave room for a frame the fMP4 muxer can hold until the next packet.
     this.pairedLead = continuation ? (pairedLead ?? Math.max(...continuation) + 1) : null;
     this.credit = config.credit_frames;
     this.acknowledged = 0;
@@ -56,7 +55,6 @@ export class ProxyCapture {
     const unacknowledged = this.sent - this.acknowledged + this.pending.length;
     const playbackLead = this.sequence >= 2 && this.pairedLead !== null
       ? this.pairedLead : this.config.credit_frames;
-    // EOS can unblock a renderer waiting for the last proxy packet.
     return !this.ended && (this.finishing || inFlight < playbackLead) &&
       unacknowledged < this.credit;
   }

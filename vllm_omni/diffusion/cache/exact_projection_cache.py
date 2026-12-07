@@ -109,8 +109,7 @@ class ExactProjectionCache:
             if not self._has_forward_hooks(module):
                 return self._signature(module)
         except RuntimeError:
-            # Inference tensors without version counters cannot establish a hit.
-            pass
+            return None
         return None
 
     def prepare_tp_projection_votes(

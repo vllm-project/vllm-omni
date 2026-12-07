@@ -311,7 +311,6 @@ class ARDiffusionSegmentedKVState:
         self._pending = None
         self._publish_retention(retained)
         if reuse_staging:
-            # The newly retained rows already follow the previous history in staging.
             staging.revision = self._revision
 
     def pending_layer_views(self) -> tuple[tuple[torch.Tensor, torch.Tensor], ...]:

@@ -11,12 +11,14 @@ Download the DiT configuration, index, and checkpoint shards from the root of th
 to gather the matching H3 encoders, causal decoder, artifact manifest, and silence asset, then run
 `invoker_render.py prepare`. Use `--deployment-profile reference`, `--no-fuse-first-denoise`, and
 `--dit-norm-quality exact`, and select `omni-h3-cwm-diffusers-execution.json` as the execution config for the
-released weights. Keep the asset paths referenced by the bundle accessible.
+released weights. The decoder adapter follows the CodeWorldModel causal ViT window and checkpoint layout.
+Keep the asset paths referenced by the bundle accessible.
 
 ## Offline Inference
 
 The reference image must be 1344×768. The bundle defines the proxy canvas size. The proxy video must use 24 FPS and
-contain `17*N+5` frames, with a minimum of 39. Save `encoders.recipe.system_prompt` from the artifact in `prompt.txt`.
+contain `17*N+5` frames, with a minimum of 39. File-backed proxy decoding accepts up to 1024 frames and 384 MiB of
+RGB pixels. Save `encoders.recipe.system_prompt` from the artifact in `prompt.txt`.
 
 ```python
 from pathlib import Path
@@ -62,7 +64,8 @@ curl --fail-with-body http://127.0.0.1:8091/v1/videos/sync \
 ```
 
 `POST /v1/videos` accepts the same fields. Retrieve the output through the existing video job API.
-The proxy video determines the output frame count.
+The proxy video determines the output frame count. For a video URL, the API probes one frame and the model
+reads the full source file within the proxy decode limits.
 
 ## Stream Live Proxy Frames
 

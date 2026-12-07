@@ -15,7 +15,6 @@ class Window:
 
     @property
     def recent_start(self) -> int:
-        # The bootstrap continuation uses the released history before the limit applies.
         recent_latents = DEFAULT_RECENT_LATENTS if self.start <= 9 else self.recent_latents
         return max(1, self.start - recent_latents)
 
@@ -51,7 +50,6 @@ class WindowPlanner:
             windows.append(Window(self.position, stop, eos and stop == self.available, self.recent_latents))
             self.position = stop
             if self.paired_windows:
-                # Finish the decoder pair left by the nine-latent bootstrap.
                 self.next_stop = stop + (1 if stop == 9 else 2)
             elif stop == self.next_stop or stop == 45:
                 self.next_stop = stop + 5

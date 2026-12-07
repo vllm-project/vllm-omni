@@ -52,6 +52,9 @@ from .proxy import BOOTSTRAP_KEY, PAIRED_PACKETS_KEY, PROXY_MODALITY
 from .schedule import DEFAULT_RECENT_LATENTS, Window
 from .tae import TAEProxyEncoder, TAEStreamState
 
+MAX_FILE_PROXY_FRAMES = 1024
+MAX_FILE_PROXY_RGB_BYTES = 384 * 1024 * 1024
+
 
 def validate_proxy(rgb: np.ndarray, size: tuple[int, int]) -> np.ndarray:
     if not isinstance(rgb, np.ndarray) or rgb.dtype != np.uint8 or rgb.ndim != 4 or rgb.shape[1:] != (*size[::-1], 3):
@@ -60,6 +63,8 @@ def validate_proxy(rgb: np.ndarray, size: tuple[int, int]) -> np.ndarray:
 
 
 def read_proxy_video(path: str | Path, size: tuple[int, int]) -> np.ndarray:
+    width, height = size
+    frame_limit = min(MAX_FILE_PROXY_FRAMES, MAX_FILE_PROXY_RGB_BYTES // (width * height * 3))
     try:
         with av.open(str(path)) as container:
             if len(container.streams.video) != 1:
@@ -70,6 +75,10 @@ def read_proxy_video(path: str | Path, size: tuple[int, int]) -> np.ndarray:
             frames = []
             start = None
             for frame in container.decode(stream):
+                if len(frames) >= frame_limit:
+                    raise OmniClientError(f"Invoker-Render proxy video exceeds the {frame_limit}-frame decode limit")
+                if (frame.width, frame.height) != size:
+                    raise OmniClientError(f"Invoker-Render proxy frame must use the {width}x{height} canvas")
                 if frame.pts is None or frame.time_base is None:
                     raise OmniClientError("Invoker-Render source frames must have timestamps")
                 pts = frame.pts * frame.time_base
@@ -184,7 +193,7 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
 
     @staticmethod
     def reference_video_decode_spec(*, num_frames: int | None, extra_args: dict) -> ReferenceVideoDecodeSpec:
-        return ReferenceVideoDecodeSpec()
+        return ReferenceVideoDecodeSpec(max_frames=1)
 
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = "") -> None:
         super().__init__()
@@ -305,13 +314,13 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
     def ar_diffusion_kv_cache_spec(self) -> ARDiffusionKVCacheSpec:
         width, height = VIDEO_SIZE
         rows = width // 32 * (height // 32)
-        # The prefix holds text, the reference image, and the first proxy/target pair. History holds up to 12 pairs.
         prefix = 3 * rows + self.text_rows
         history = 24 * rows
         retained = prefix + history + 5 * rows
         pending = 19 * rows + self.text_rows
-        # Denoising uses up to five current target frames. RoPE refresh holds both prefixes at once.
-        staging = max(retained + 5 * rows, 2 * prefix + history)
+        denoise_staging = retained + 5 * rows
+        rope_refresh_staging = 2 * prefix + history
+        staging = max(denoise_staging, rope_refresh_staging)
         latent_pixels = width // 16 * (height // 16)
         decoder_bytes = (
             2 * len(self.decoder.blocks) * 4 * latent_pixels * self.decoder.heads * self.decoder.head_dim * 2
@@ -406,7 +415,6 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
             session.causal.commit(cache, window, latents)
             video = self.decoder.decode(session.decoder, latents, eos=window.eos)
         else:
-            # The decoder replaces its KV entries, so its tentative state can share the previous tensors.
             state = replace(session.decoder, keys=session.decoder.keys.copy(), values=session.decoder.values.copy())
             decoder_stream.wait_stream(current_omni_platform.current_stream())
             try:
@@ -468,7 +476,6 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
     def ar_diffusion_step_wait(self, state: StepRequestState) -> StepWait | None:
         session: _Session = state.extra["invoker_session"]
         if session.pending_history_commit is not None:
-            # Give the scheduler a chance to deliver the decoded media before committing its history.
             return StepWait(timeout_seconds=0.001)
         return StepWait() if session.active is None else None
 

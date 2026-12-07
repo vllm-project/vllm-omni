@@ -460,7 +460,6 @@ def test_static_timesteps_avoid_torch_unique(monkeypatch):
     cache.begin_commit.side_effect = lambda lengths: tuple(SegmentHandle(n) for n in lengths)
     monkeypatch.setattr(torch, "unique", Mock(side_effect=AssertionError("torch.unique must not be called")))
 
-    # Bootstrap (static text + image + proxies + noisy targets): two sorted unique timesteps.
     boot_window = Window(0, 9, False)
     latents = session.prepare(cache, boot_window)
     session.predict(cache, boot_window, latents, 1)
@@ -471,7 +470,6 @@ def test_static_timesteps_avoid_torch_unique(monkeypatch):
     assert int((boot_kwargs["inverse_indices"] == 0).sum()) == 9
     session.commit(cache, boot_window, latents)
 
-    # Steady-state denoise only (no static, no proxy): single unique timestep.
     session.handles = [(None, SegmentHandle(3))]
     cont_window = Window(9, 14, False)
     cont_latents = session.prepare(cache, cont_window)
@@ -485,7 +483,6 @@ def test_static_timesteps_avoid_torch_unique(monkeypatch):
     torch.testing.assert_close(denoise_kwargs["unique_timesteps"], (1.0 - session.sigmas[2].float()).reshape(1))
     assert denoise_kwargs["inverse_indices"].tolist() == [0] * 5
 
-    # History commit (context only): single 0.999 timestep.
     session.commit(cache, cont_window, cont_latents)
     commit_kwargs = model.call_args.kwargs
     torch.testing.assert_close(commit_kwargs["unique_timesteps"], torch.tensor([0.999]))
@@ -761,14 +758,29 @@ def test_ulysses_padding_is_zero_when_tokens_divide_degree():
     assert seen == [((0, 8), 1)]
 
 
-def test_read_proxy_video_rejects_dropped_frame_at_exact_fps_timebase(monkeypatch):
+@pytest.mark.parametrize(
+    ("timestamps", "max_frames", "max_rgb_bytes", "error", "converted"),
+    [
+        ((0, 2, 3), 3, 32 * 32 * 3 * 3, "24 FPS timeline", [0]),
+        ((0, 1, 2), 2, 32 * 32 * 3 * 3, "2-frame decode limit", [0, 1]),
+        ((0, 1, 2), 3, 32 * 32 * 3 * 2, "2-frame decode limit", [0, 1]),
+    ],
+)
+def test_read_proxy_video_validates_before_rgb_conversion(
+    monkeypatch, timestamps, max_frames, max_rgb_bytes, error, converted
+):
+    converted_frames = []
+
     class _FakeFrame:
+        width = height = 32
+
         def __init__(self, pts: int):
             self.pts = pts
             self.time_base = Fraction(1, 24)
 
         def to_ndarray(self, format: str) -> np.ndarray:
             assert format == "rgb24"
+            converted_frames.append(self.pts)
             return np.zeros((32, 32, 3), dtype=np.uint8)
 
     class _FakeContainer:
@@ -781,11 +793,14 @@ def test_read_proxy_video_rejects_dropped_frame_at_exact_fps_timebase(monkeypatc
             return False
 
         def decode(self, stream):
-            return [_FakeFrame(pts) for pts in (0, 2, 3)]
+            return [_FakeFrame(pts) for pts in timestamps]
 
     monkeypatch.setattr(av, "open", lambda path: _FakeContainer())
-    with pytest.raises(OmniClientError, match="24 FPS timeline"):
-        read_proxy_video("dropped.mp4", (32, 32))
+    monkeypatch.setattr(invoker_pipeline, "MAX_FILE_PROXY_FRAMES", max_frames)
+    monkeypatch.setattr(invoker_pipeline, "MAX_FILE_PROXY_RGB_BYTES", max_rgb_bytes)
+    with pytest.raises(OmniClientError, match=error):
+        read_proxy_video("proxy.mp4", (32, 32))
+    assert converted_frames == converted
 
 
 def test_cache_only_forward_skips_final_layer_and_last_block_tail(monkeypatch):
@@ -942,7 +957,6 @@ def test_decoder_pixel_output_false_skips_pixel_head_and_preserves_frame_counts(
 
     state = decoder.start()
     counts = []
-    # Positions 0..2 (1+4), 2..4 (4+4), 4..6 (4+1), then EOS tail at position 6 (4 frames).
     for frames, eos in ((2, False), (2, False), (2, False), (1, True)):
         out = decoder.decode(state, torch.zeros(24, frames, 1, 1), eos=eos)
         assert out.device.type == "cpu" and out.dtype == torch.uint8 and out.shape[1:] == (0, 0, 3)
