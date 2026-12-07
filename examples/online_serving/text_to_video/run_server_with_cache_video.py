@@ -162,13 +162,12 @@ class VideoCacheHandler(BaseHTTPRequestHandler):
         logger.info("=" * 60)
 
         videos = []
-        for out in outputs:
-            inner = out.request_output
-            if inner and inner.images:
-                # Video output: inner.images may contain a single 5D numpy array
+        for output in outputs:
+            if output.images:
+                # Video output: output.images may contain a single 5D numpy array
                 # [batch, frames, H, W, C] or a list of per-frame arrays.
                 frames = []
-                for img in inner.images:
+                for img in output.images:
                     if hasattr(img, "convert"):
                         # PIL Image
                         frames.append(np.array(img.convert("RGB")))
@@ -188,6 +187,10 @@ class VideoCacheHandler(BaseHTTPRequestHandler):
                     b64 = _frames_to_mp4_base64(frames, fps=fps)
                     videos.append({"b64_json": b64})
 
+        if not videos or any(not video["b64_json"] for video in videos):
+            self._send_json(500, {"error": "No video could be encoded from the generation result."})
+            return
+
         self._send_json(
             200,
             {
@@ -202,11 +205,11 @@ def main():
     global omni, SAMPLING_PARAMS_CLS
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", default="/mnt/sdb/models/Wan2.2-T2V-A14B-Diffusers")
+    parser.add_argument("--model", default="Wan-AI/Wan2.2-T2V-A14B-Diffusers")
     parser.add_argument("--port", type=int, default=8091)
-    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--cache-backend", default="inter_request")
-    parser.add_argument("--persistent-cache-dir", default="./persistent_cache_video")
+    parser.add_argument("--persistent-cache-dir", default=None)
     parser.add_argument(
         "--lmcache-disk-dir",
         default=None,
@@ -217,8 +220,8 @@ def main():
     parser.add_argument("--lmcache-max-disk-gb", type=float, default=100.0)
     parser.add_argument("--max-stored-steps", type=int, default=0, help="Max step latents to store per entry (0=all)")
     parser.add_argument("--tensor-parallel-size", type=int, default=4)
-    parser.add_argument("--max-entries", type=int, default=1000)
-    parser.add_argument("--max-memory-gb", type=float, default=200.0)
+    parser.add_argument("--max-entries", type=int, default=100)
+    parser.add_argument("--max-memory-gb", type=float, default=4.0)
     parser.add_argument("--clip-model-path", default=None, help="Path to CLIP model for semantic matching")
     parser.add_argument("--clip-threshold", type=float, default=0.75, help="CLIP similarity threshold")
     parser.add_argument(
@@ -246,12 +249,12 @@ def main():
         "inter_request_max_entries": args.max_entries,
         "inter_request_max_memory_gb": args.max_memory_gb,
         "inter_request_persistent_cache_dir": args.persistent_cache_dir,
+        "inter_request_max_stored_steps": args.max_stored_steps,
     }
     if args.lmcache_disk_dir:
         cache_config["inter_request_lmcache_disk_dir"] = args.lmcache_disk_dir
         cache_config["inter_request_lmcache_max_cpu_gb"] = args.lmcache_max_cpu_gb
         cache_config["inter_request_lmcache_max_disk_gb"] = args.lmcache_max_disk_gb
-        cache_config["inter_request_max_stored_steps"] = args.max_stored_steps
     if args.clip_model_path:
         cache_config["inter_request_clip_model_path"] = args.clip_model_path
         cache_config["inter_request_clip_threshold"] = args.clip_threshold
@@ -275,7 +278,6 @@ def main():
         cache_backend=args.cache_backend,
         cache_config=cache_config,
         tensor_parallel_size=args.tensor_parallel_size,
-        mode="text-to-video",
         init_timeout=3600,
         enable_cache_dit_summary=True,
     )

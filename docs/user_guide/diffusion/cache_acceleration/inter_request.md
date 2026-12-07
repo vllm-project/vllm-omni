@@ -70,7 +70,6 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 omni = Omni(
     model="Qwen/Qwen-Image",
-    mode="text-to-image",
     cache_backend="inter_request",
     cache_config={
         "inter_request_max_entries": 1000,
@@ -97,7 +96,6 @@ outputs = omni.generate(
 ```python
 omni = Omni(
     model="Qwen/Qwen-Image",
-    mode="text-to-image",
     cache_backend="inter_request",
     cache_config={
         "inter_request_max_entries": 1000,
@@ -131,14 +129,9 @@ python3 examples/offline_inference/text_to_image/text_to_image.py \
 ### Online Serving
 
 ```bash
-python3 examples/online_serving/text_to_image/run_server_with_cache.py \
-    --model /path/to/Qwen-Image \
+vllm serve Qwen/Qwen-Image --omni \
     --cache-backend inter_request \
-    --persistent-cache-dir ./persistent_cache \
-    --max-entries 8000 \
-    --max-memory-gb 800.0 \
-    --clip-model-path /path/to/clip-vit-large-patch14 \
-    --clip-threshold 0.65
+    --cache-config '{"inter_request_clip_model_path": "/path/to/clip-vit-large-patch14", "inter_request_clip_threshold": 0.65}'
 ```
 
 ---
@@ -149,8 +142,8 @@ All parameters use the `inter_request_` prefix in the `cache_config` dictionary:
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `inter_request_max_entries` | int | 100 | *(example scripts default to 8000)* | Maximum number of cached entries (LRU eviction) |
-| `inter_request_max_memory_gb` | float | 4.0 | *(example scripts default to 800.0)* | Maximum total memory for cached latents (GB). Without LMCache, entries beyond the budget are LRU-evicted entirely; `0` is only meaningful in LMCache mode (embedding shells only, heavy tensors tiered to disk) |
+| `inter_request_max_entries` | int | 100 | Maximum number of cached entries (LRU eviction) |
+| `inter_request_max_memory_gb` | float | 4.0 | Maximum total memory for cached latents (GB). Without LMCache, entries beyond the budget are LRU-evicted entirely; `0` is only meaningful in LMCache mode (embedding shells only, heavy tensors tiered to disk) |
 | `inter_request_persistent_cache_dir` | str \| None | None | Directory for disk persistence; if set, cache survives restarts. Keys embed a model-checkpoint + TP-topology digest, so a dir written by a different model/topology will not match |
 | `inter_request_clip_model_path` | str \| None | None | Path to CLIP model for semantic matching; if None, only exact matching is used |
 | `inter_request_clip_threshold` | float | 0.75 | CLIP text similarity threshold (τ) for semantic hit |

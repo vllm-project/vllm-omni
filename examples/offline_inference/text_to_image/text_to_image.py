@@ -190,7 +190,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--persistent-cache-dir",
         type=str,
-        default="./persistent_cache",
+        default=None,
         help="Directory for persistent cross-request cache storage.",
     )
     parser.add_argument(
@@ -205,13 +205,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-entries",
         type=int,
-        default=8000,
+        default=100,
         help="Maximum number of cached entries in the inter-request cache.",
     )
     parser.add_argument(
         "--max-memory-gb",
         type=float,
-        default=800.0,
+        default=4.0,
         help="Maximum GPU/CPU memory (GB) for the inter-request cache.",
     )
     parser.add_argument(
@@ -635,12 +635,12 @@ def main():
             "inter_request_max_entries": args.max_entries,
             "inter_request_max_memory_gb": args.max_memory_gb,
             "inter_request_persistent_cache_dir": args.persistent_cache_dir,
+            "inter_request_max_stored_steps": args.max_stored_steps,
         }
         if args.lmcache_disk_dir:
             cache_config["inter_request_lmcache_disk_dir"] = args.lmcache_disk_dir
             cache_config["inter_request_lmcache_max_cpu_gb"] = args.lmcache_max_cpu_gb
             cache_config["inter_request_lmcache_max_disk_gb"] = args.lmcache_max_disk_gb
-            cache_config["inter_request_max_stored_steps"] = args.max_stored_steps
         if args.clip_model_path:
             cache_config["inter_request_clip_model_path"] = args.clip_model_path
             cache_config["inter_request_clip_threshold"] = args.clip_threshold

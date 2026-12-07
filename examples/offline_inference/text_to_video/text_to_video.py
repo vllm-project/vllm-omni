@@ -325,7 +325,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--persistent-cache-dir",
         type=str,
-        default="./persistent_cache_video",
+        default=None,
         help="Directory for persistent cross-request cache storage.",
     )
     parser.add_argument(
@@ -338,7 +338,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lmcache-max-disk-gb", type=float, default=100.0)
     parser.add_argument("--max-stored-steps", type=int, default=0, help="Max step latents to store per entry (0=all)")
     parser.add_argument("--max-entries", type=int, default=100, help="Max cached entries.")
-    parser.add_argument("--max-memory-gb", type=float, default=16.0, help="Max cache memory (GB).")
+    parser.add_argument("--max-memory-gb", type=float, default=4.0, help="Max cache memory (GB).")
     parser.add_argument("--clip-model-path", type=str, default=None, help="CLIP model path for semantic matching.")
     parser.add_argument("--clip-threshold", type=float, default=0.75, help="CLIP similarity threshold.")
     parser.add_argument("--no-t2i-penalty", action="store_true", help="Disable t2i sigmoid penalty.")
@@ -590,12 +590,12 @@ def main():
             "inter_request_max_entries": args.max_entries,
             "inter_request_max_memory_gb": args.max_memory_gb,
             "inter_request_persistent_cache_dir": args.persistent_cache_dir,
+            "inter_request_max_stored_steps": args.max_stored_steps,
         }
         if args.lmcache_disk_dir:
             cache_config["inter_request_lmcache_disk_dir"] = args.lmcache_disk_dir
             cache_config["inter_request_lmcache_max_cpu_gb"] = args.lmcache_max_cpu_gb
             cache_config["inter_request_lmcache_max_disk_gb"] = args.lmcache_max_disk_gb
-            cache_config["inter_request_max_stored_steps"] = args.max_stored_steps
         if args.clip_model_path:
             cache_config["inter_request_clip_model_path"] = args.clip_model_path
             cache_config["inter_request_clip_threshold"] = args.clip_threshold

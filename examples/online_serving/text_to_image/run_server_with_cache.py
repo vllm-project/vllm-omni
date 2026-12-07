@@ -145,10 +145,9 @@ class CacheAwareHandler(BaseHTTPRequestHandler):
         logger.info("=" * 60)
 
         images = []
-        for out in outputs:
-            inner = out.request_output
-            if inner and inner.images:
-                for img in inner.images:
+        for output in outputs:
+            if output.images:
+                for img in output.images:
                     buf = io.BytesIO()
                     img.save(buf, format="PNG")
                     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
@@ -168,11 +167,11 @@ def main():
     global omni, SAMPLING_PARAMS_CLS
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", default="/mnt/shared/models/Qwen-Image")
+    parser.add_argument("--model", default="Qwen/Qwen-Image")
     parser.add_argument("--port", type=int, default=8091)
-    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--cache-backend", default="inter_request")
-    parser.add_argument("--persistent-cache-dir", default="./persistent_cache")
+    parser.add_argument("--persistent-cache-dir", default=None)
     parser.add_argument(
         "--lmcache-disk-dir",
         default=None,
@@ -182,8 +181,8 @@ def main():
     parser.add_argument("--lmcache-max-disk-gb", type=float, default=100.0)
     parser.add_argument("--max-stored-steps", type=int, default=0, help="Max step latents to store per entry (0=all)")
     parser.add_argument("--tensor-parallel-size", type=int, default=2)
-    parser.add_argument("--max-entries", type=int, default=8000)
-    parser.add_argument("--max-memory-gb", type=float, default=800.0)
+    parser.add_argument("--max-entries", type=int, default=100)
+    parser.add_argument("--max-memory-gb", type=float, default=4.0)
     parser.add_argument("--clip-model-path", default=None, help="Path to CLIP model for semantic matching")
     parser.add_argument("--clip-threshold", type=float, default=0.75, help="CLIP similarity threshold (tau)")
     parser.add_argument(
@@ -215,12 +214,12 @@ def main():
         "inter_request_max_entries": args.max_entries,
         "inter_request_max_memory_gb": args.max_memory_gb,
         "inter_request_persistent_cache_dir": args.persistent_cache_dir,
+        "inter_request_max_stored_steps": args.max_stored_steps,
     }
     if args.lmcache_disk_dir:
         cache_config["inter_request_lmcache_disk_dir"] = args.lmcache_disk_dir
         cache_config["inter_request_lmcache_max_cpu_gb"] = args.lmcache_max_cpu_gb
         cache_config["inter_request_lmcache_max_disk_gb"] = args.lmcache_max_disk_gb
-        cache_config["inter_request_max_stored_steps"] = args.max_stored_steps
     if args.clip_model_path:
         cache_config["inter_request_clip_model_path"] = args.clip_model_path
         cache_config["inter_request_clip_threshold"] = args.clip_threshold
@@ -245,7 +244,6 @@ def main():
         cache_backend=args.cache_backend,
         cache_config=cache_config,
         tensor_parallel_size=args.tensor_parallel_size,
-        mode="text-to-image",
         init_timeout=3600,
         enable_cache_dit_summary=True,
     )
