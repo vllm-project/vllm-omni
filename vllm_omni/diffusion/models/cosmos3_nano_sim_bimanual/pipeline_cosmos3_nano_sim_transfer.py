@@ -67,6 +67,7 @@ from vllm_omni.diffusion.models.cosmos3_nano_sim_bimanual.transformer_cosmos3_na
     Cosmos3NanoSimTransferTransformer,
 )
 from vllm_omni.diffusion.models.cosmos3_nano_sim_bimanual.utils import iter_clean_commit_frames, prompt_token_hash
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 _TRANSFER_RESOLUTION = "480"
 
@@ -202,12 +203,15 @@ def resolve_cosmos3_nano_sim_transfer_geometry(
 ) -> Cosmos3NanoSimBimanualGeometry:
     """Snap the prioritized Transfer source to a policy-valid 480p bucket."""
 
-    resolution = _request_value(
-        sampling_params,
-        prompt_data,
-        "resolution",
-        _request_value(sampling_params, prompt_data, "image_size", _TRANSFER_RESOLUTION),
-    )
+    extra = getattr(sampling_params, "extra_args", None)
+    resolution = extra.get("resolution") if isinstance(extra, Mapping) else None
+    if resolution is None:
+        resolution = getattr(sampling_params, "resolution", None)
+        # The shared sampling params default is for layered image generation.
+        if resolution is None or resolution == OmniDiffusionSamplingParams.resolution:
+            resolution = _prompt_value(prompt_data, "resolution")
+    if resolution is None:
+        resolution = _request_value(sampling_params, prompt_data, "image_size", _TRANSFER_RESOLUTION)
     if str(resolution) != _TRANSFER_RESOLUTION:
         raise ValueError(f"Cosmos3-Nano-Sim-Transfer supports only resolution '480', got {resolution!r}.")
 

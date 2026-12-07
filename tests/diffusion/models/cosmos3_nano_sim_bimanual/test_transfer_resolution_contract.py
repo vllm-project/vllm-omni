@@ -98,10 +98,13 @@ def test_transfer_preprocessor_rejects_720p_output(transfer_preprocess, sp, mess
 
 
 @pytest.mark.parametrize("key", ["resolution", "image_size"])
-@pytest.mark.parametrize("resolution", ["256", "704", "720"])
+@pytest.mark.parametrize("resolution", ["256", "640", "704", "720"])
 def test_transfer_rejects_other_output_families(key, resolution):
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+    sp = OmniDiffusionSamplingParams(extra_args={key: resolution})
     with pytest.raises(ValueError, match="supports only resolution '480'"):
-        pipeline()._resolve_request_geometry(_sampling_params(**{key: resolution}), {})
+        pipeline()._resolve_request_geometry(sp, {})
 
 
 @pytest.mark.parametrize(
@@ -540,7 +543,9 @@ def test_transfer_source_file_fps(transfer_preprocess, tmp_path, monkeypatch, fo
 
     processed = transfer_preprocess(request)
 
-    assert pipeline()._resolve_request_fps(processed.sampling_params, processed.prompt) == expected_fps
+    p = pipeline()
+    p.default_fps = 15.0
+    assert p._resolve_request_fps(processed.sampling_params, processed.prompt) == expected_fps
 
 
 @pytest.mark.parametrize("value", ["thirty", 0, -1.0, float("nan"), float("inf")])
