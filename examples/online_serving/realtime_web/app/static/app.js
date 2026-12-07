@@ -627,12 +627,8 @@
       pcm = padded;
     }
     if (!pcm.length) return;
-    // While TTS plays, send audio-only so Silero can barge-in. A sticky JPEG
-    // on those chunks was treated as vision-follow and buffered speaker echo.
-    const frame = playbackPlaying
-      ? null
-      : (cameraPendingFrame || (profile.stickyCamera ? cameraLastFrame : null));
-    if (!playbackPlaying) cameraPendingFrame = null;
+    const frame = cameraPendingFrame || (profile.stickyCamera ? cameraLastFrame : null);
+    cameraPendingFrame = null;
     const appendEvent = profile.pushToTalk
       ? profile.append(int16ToBase64(pcm), frame, { isSpeech: true })
       : profile.append(int16ToBase64(pcm), frame);
