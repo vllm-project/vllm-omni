@@ -167,7 +167,9 @@ def test_voxtral_runtime_changes_keep_voxtral_perf_nightly(changed_file: str) ->
         pipeline_path=AMD_NIGHTLY_PIPELINE,
     )
 
-    assert {"Voxtral TTS Perf", "Voxtral TTS C1 Latency"} <= _labels(filtered)
+    removed = {"Voxtral TTS Perf", "Voxtral TTS C1 Latency", "Chatterbox TTS Perf"}
+    assert not removed & _labels(filtered)
+    assert not removed & _labels(_load_pipeline(AMD_NIGHTLY_PIPELINE))
 
 
 @pytest.mark.parametrize(

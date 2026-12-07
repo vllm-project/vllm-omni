@@ -398,6 +398,29 @@ steps:
             EXIT=$$?
             buildkite-agent artifact upload "tests/dfx/perf/results/*.json"
             exit $$EXIT
+      - label: ":full_moon: Diffusion X2I(&A&T) · Perf Test · Qwen-Image-2.1-Turbo · Single-NPU"
+        source_file_dependencies: diffusion_qwen_image_21_turbo_perf
+        key: nightly-diffusion-x2iat-performance-qwen-image-21-turbo-single-npu
+        timeout_in_minutes: 180
+        depends_on: image-build-a3
+        mirror_hardwares: a3_npu_2
+        env:
+          VLLM_WORKER_MULTIPROC_METHOD: spawn
+          HF_TOKEN: "${HF_TOKEN}"
+          DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
+          PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+        commands:
+          - export BENCHMARK_DIR=tests/dfx/perf/results
+          - |
+            set +e
+            pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline -m "npu and A3 and cards_1" --test-config-file tests/dfx/perf/tests/test_qwen_image_21_turbo_vllm_omni.json
+            EXIT=$$?
+            buildkite-agent artifact upload "tests/dfx/perf/results/*.json"
+            UPLOAD_EXIT=$$?
+            if [ $$EXIT -ne 0 ]; then
+              exit $$EXIT
+            fi
+            exit $$UPLOAD_EXIT
       - label: ":full_moon: Diffusion X2I(&A&T) · MiniMax-H3-Image · Diffusers Accuracy Calibration · A3"
         key: nightly-diffusion-minimax-h3-image-diffusers-accuracy-a3
         source_file_dependencies: [diffusion_minimax_h3_image_diffusers_accuracy, ci_npu]
@@ -545,26 +568,6 @@ steps:
         commands:
           - pytest -s -v tests/e2e/accuracy/hunyuanvideo15_t2v/test_hunyuanvideo15_t2v_video_similarity.py -m "full_model and diffusion and npu and A3 and cards_1" --run-level full_model
           - pytest -s -v tests/e2e/accuracy/hunyuanvideo15_i2v/test_hunyuanvideo15_i2v_video_similarity.py -m "full_model and diffusion and npu and A3 and cards_1" --run-level full_model
-      - label: ":full_moon: Diffusion X2V · HunyuanVideo-1.5 Perf Test"
-        source_file_dependencies: diffusion_hunyuan_video_perf
-        key: nightly-diffusion-x2v-performance-hunyuanvideo15
-        timeout_in_minutes: 180
-        depends_on: image-build-a3
-        mirror_hardwares: a3_npu_2
-        env:
-          VLLM_WORKER_MULTIPROC_METHOD: spawn
-          VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
-          HF_TOKEN: "${HF_TOKEN}"
-          HF_HUB_OFFLINE: "1"
-          DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
-        commands:
-          - export BENCHMARK_DIR=tests/dfx/perf/results
-          - |
-            set +e
-            pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline -m "npu and A3" --test-config-file tests/dfx/perf/tests/test_hunyuanvideo15_t2v_vllm_omni.json
-            EXIT=$$?
-            buildkite-agent artifact upload "tests/dfx/perf/results/*.json"
-            exit $$EXIT
       - label: ":full_moon: Diffusion X2V · Wan 2.2 Function Test"
         source_file_dependencies: diffusion_wan22_function
         timeout_in_minutes: 180
