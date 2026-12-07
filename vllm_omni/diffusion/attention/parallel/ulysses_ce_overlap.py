@@ -198,7 +198,9 @@ class CEOverlapUlysses:
                 raise ValueError(
                     f"expected {expected} {self.dtype} with dense heads, got {tuple(x.shape)} {x.stride()}"
                 )
-        if query.dtype == torch.bfloat16 and s and hc and d:
+        sources = [(x.data_ptr(), x.stride(1) * es) for x in (query, key, value)]
+        fused_staging = query.dtype == torch.bfloat16 and s and hc and d and all(ptr % 16 == 0 for ptr, _ in sources)
+        if fused_staging:
             pitches = (query.stride(1), key.stride(1), value.stride(1))
             if pitches != self.staging_pitches:
                 from vllm_omni.diffusion.distributed.ce_qkv_staging import prepare_ce_qkv_staging
@@ -215,7 +217,6 @@ class CEOverlapUlysses:
         self.ev_inputs.record(compute)
 
         # Peer inputs: each peer's stream pushes this rank's rows of every chunk, then raises IN for that chunk.
-        sources = [(x.data_ptr(), x.stride(1) * es) for x in (query, key, value)]
         for p in self.peers:
             stream = self.t_in[p]
             stream.wait_event(self.ev_inputs)
@@ -229,7 +230,7 @@ class CEOverlapUlysses:
                 self._signal(stream, p, "in", c)
             self.ev_in_done[p].record(stream)
 
-        if self.stage_qkv is not None:
+        if fused_staging and self.stage_qkv is not None:
             self.stage_qkv(query, key, value)
         else:
             for dst, x in zip(self.self_inputs, (query, key, value)):

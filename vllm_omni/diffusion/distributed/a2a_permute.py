@@ -363,7 +363,13 @@ class _CEPlan:
                     result = runtime.lib.cudaMemcpy3DAsync(ctypes.byref(args), stream)
                 runtime.CUDART_CHECK(result)
 
-        if self.local_qkv is not None and self.stage_qkv is None and not torch.cuda.is_current_stream_capturing():
+        aligned = self.local_qkv is not None and all(ptr % 16 == 0 for ptr in pointers)
+        if (
+            self.local_qkv is not None
+            and aligned
+            and self.stage_qkv is None
+            and not torch.cuda.is_current_stream_capturing()
+        ):
             from vllm_omni.diffusion.distributed.ce_qkv_staging import prepare_ce_qkv_staging
 
             query, key, value = inputs
@@ -377,7 +383,7 @@ class _CEPlan:
         self.transfer.wait_event(self.ready)
         for peer in self.remote:
             emit(peer, self.transfer.cuda_stream)
-        if self.stage_qkv is None:
+        if not aligned or self.stage_qkv is None:
             emit(self.handle.rank, self.current.cuda_stream)
         else:
             self.stage_qkv(*inputs)
