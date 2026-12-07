@@ -6,19 +6,24 @@ for HunyuanVideo-1.5-T2V (480p).
 
 Coverage:
 - Default single-card deployment (H100, B200, MI325, or Ascend A2) — ``full_model``
-- CPU offloading (1 H100 or Ascend A2) — ``core_model`` + ``advanced_model``
+- CPU offloading (1 H100 or Ascend A2) — ``slow``
 - CacheDiT + Layerwise CPU offloading (1 H100, B200, MI325, or Ascend A2) — ``full_model``
 - CacheDiT + TP=2 + VAE patch parallel=2 (2 H100s, B200s, MI325s, or Ascend A2s) — ``full_model``
 
-HunyuanVideo-1.5 is a high-priority model. The CPU-offload row runs in the existing
-CUDA PR (L2) and merge (L3) lanes. The shared default and CacheDiT / parallel rows
-carry ``full_model`` (L4) marks, together with the video similarity suites in
+The CPU-offload row runs in one CUDA weekly E2E job at
+``--run-level=full_model``. That level loads real weights: it strips
+``load_format: dummy`` and does not swap in a tiny model, the same weight
+path as ``advanced_model``. The pytest grade on that row stays ``slow``;
+``--run-level`` does not select tests, so the weekly ``-m`` filter does not
+collect the nightly ``full_model`` rows. NPU nightly still collects the
+CPU-offload row: its filter is ``-m "npu and A2"``. The shared default and
+CacheDiT / parallel rows stay ``full_model`` on CUDA, AMD, and NPU nightly,
+together with the video similarity suites in
 ``tests/e2e/accuracy/hunyuanvideo15_{t2v,i2v}/``.
 
 From ``tests/``::
 
-    pytest -s -v e2e/online_serving/test_hunyuan_video_15_expansion.py -m "core_model and diffusion" --run-level=core_model
-    pytest -s -v e2e/online_serving/test_hunyuan_video_15_expansion.py -m "advanced_model and diffusion" --run-level=advanced_model
+    pytest -s -v e2e/online_serving/test_hunyuan_video_15_expansion.py -m "slow and cuda and diffusion" --run-level=full_model
     pytest -s -v e2e/online_serving/test_hunyuan_video_15_expansion.py -m "full_model and diffusion" --run-level=full_model
 """
 
@@ -48,8 +53,8 @@ def _get_diffusion_feature_cases(model: str):
     """Return diffusion feature cases for HunyuanVideo-1.5.
 
     Designed for up to two accelerators per issue #1832.
-    Only the CPU-offload row is cheap enough for PR (L2) / merge (L3);
-    CacheDiT / parallel combinations run nightly (L4).
+    Only the CPU-offload row is ``slow`` (CUDA weekly E2E).
+    CacheDiT / parallel combinations stay ``full_model`` (nightly).
     """
     return [
         # (1 accelerator) CPU offload
@@ -63,8 +68,7 @@ def _get_diffusion_feature_cases(model: str):
             id="single_card_cpu_offload",
             marks=[
                 *hardware_marks(res={"cuda": "H100", "npu": "A2"}),
-                pytest.mark.core_model,
-                pytest.mark.advanced_model,
+                pytest.mark.slow,
             ],
         ),
         # (1 accelerator) CacheDiT + Layerwise CPU offloading

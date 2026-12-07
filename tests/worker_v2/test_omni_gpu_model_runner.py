@@ -293,7 +293,8 @@ def test_shutdown_closes_model_owned_first_audio_and_other_resources(moss, sende
     sender = MagicMock()
     if sender_fails:
         sender.close.side_effect = RuntimeError("sender failed")
-    state._mtp_state = SimpleNamespace(first_audio_sender=None if moss else sender)
+    stream = None if moss else MagicMock()
+    state._mtp_state = SimpleNamespace(first_audio_stream=stream, first_audio_sender=None if moss else sender)
     if moss:
         state._early_first_audio = object()
         state._first_audio_sender = sender
@@ -307,6 +308,9 @@ def test_shutdown_closes_model_owned_first_audio_and_other_resources(moss, sende
         else:
             runner.shutdown()
         parent.assert_called_once()
+    if stream is not None:
+        stream.synchronize.assert_called_once_with()
+        assert state._mtp_state.first_audio_stream is None
     sender.close.assert_called_once()
     materializer.close.assert_called_once()
     plane.close.assert_called_once()
