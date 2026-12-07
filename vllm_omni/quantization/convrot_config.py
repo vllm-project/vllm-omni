@@ -392,7 +392,12 @@ class DiffusionConvRotMxfp4Config(DiffusionConvRotConfig):
 
 
 class DiffusionConvRotMxfp8Config(DiffusionConvRotConfig):
-    """ConvRot rotated W8A8 with native block-32 MXFP8 tensor-core GEMM."""
+    """ConvRot rotated MXFP8: block-32 E4M3 weights with E8M0 scales.
+
+    The GEMM is vLLM's selected MXFP8 kernel: native kernels (Blackwell,
+    Intel XPU) also quantize activations to MXFP8 (W8A8); weight-only kernels
+    such as Marlin keep BF16 activations.
+    """
 
     weight_bits = 8
 
