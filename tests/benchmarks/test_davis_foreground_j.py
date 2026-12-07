@@ -198,6 +198,7 @@ def test_main_reports_failed_sequence_and_keeps_going(tmp_path, monkeypatch, cap
     captured = capsys.readouterr()
     assert "| blackswan (swan) | failed | |" in captured.out
     assert "| camel (camel) | 1 | 0.667 |" in captured.out
+    assert "| **Mean of 1, 1 failed** | | **0.667** |" in captured.out
     assert "failed sequences: blackswan" in captured.err
 
 
@@ -238,27 +239,23 @@ def _mutated(tmp_path, mutate):
 @pytest.mark.parametrize(
     ("mutate", "expected_error"),
     [
-        (lambda result: result.pop("frames"), "KeyError"),
-        (lambda result: result["frames"][0]["instances"][0].update(mask=None), "TypeError"),
-        (lambda result: result.update(frames=5), "TypeError"),
-        (lambda result: result["frames"].append(dict(result["frames"][0])), "indices not matching the 1 frames sent"),
-        (lambda result: result.update(frames=[]), "indices not matching the 1 frames sent"),
-        (lambda result: result["frames"][0].update(frame_index=3), "indices not matching the 1 frames sent"),
+        (lambda result: result.pop("frames"), KeyError),
+        (lambda result: result["frames"][0]["instances"][0].update(mask=None), TypeError),
+        (lambda result: result.update(frames=5), TypeError),
+        (lambda result: result["frames"].append(dict(result["frames"][0])), ValueError),
+        (lambda result: result.update(frames=[]), ValueError),
+        (lambda result: result["frames"][0].update(frame_index=3), ValueError),
     ],
     ids=["no-frames", "null-mask", "frames-not-list", "extra-frame", "fewer-frames", "wrong-frame-index"],
 )
-def test_main_marks_bad_response_as_failed_and_keeps_going(tmp_path, monkeypatch, capsys, mutate, expected_error):
-    code, captured = _run_with_responses(
-        tmp_path,
-        monkeypatch,
-        capsys,
-        {"blackswan": _mutated(tmp_path, mutate), "cows": _good(tmp_path)},
-    )
-    assert code == 1
-    assert "| blackswan (swan) | failed | |" in captured.out
-    assert "| cows (cow) | 1 | 0.667 |" in captured.out
-    assert expected_error in captured.err
-    assert "failed sequences: blackswan" in captured.err
+def test_main_lets_structural_response_errors_propagate(tmp_path, monkeypatch, capsys, mutate, expected_error):
+    with pytest.raises(expected_error):
+        _run_with_responses(
+            tmp_path,
+            monkeypatch,
+            capsys,
+            {"blackswan": _mutated(tmp_path, mutate), "cows": _good(tmp_path)},
+        )
 
 
 def test_main_marks_unwritable_overlay_directory_as_failed(tmp_path, monkeypatch, capsys):

@@ -172,15 +172,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-FAILURES = (
-    subprocess.CalledProcessError,
-    requests.RequestException,
-    KeyError,
-    TypeError,
-    AttributeError,
-    ValueError,
-    OSError,
-)
+FAILURES = (subprocess.CalledProcessError, requests.RequestException, OSError)
 
 
 def evaluate_sequence(args: argparse.Namespace, name: str) -> tuple[str, float, float | None, list[str]]:
@@ -246,7 +238,8 @@ def main(argv: list[str] | None = None) -> int:
         saved.extend(paths)
         print(row, flush=True)
     if means:
-        summary = f"| **Mean of {len(means)}** | | "
+        label = f"Mean of {len(means)}" + (f", {len(failed)} failed" if failed else "")
+        summary = f"| **{label}** | | "
         if args.match_gt_count:
             summary += f"| | **{np.mean(means):.3f}** | **{np.mean(oracle_means):.3f}** |"
         else:
