@@ -430,13 +430,17 @@ def test_async_output_thread_binds_resolved_worker_device_before_stream_and_even
 
 
 def test_async_output_thread_startup_failure_propagates_error_and_drains(monkeypatch):
-    proc, _ = _worker(monkeypatch, iter([_output("q0")]))
+    proc, _ = _worker(monkeypatch, iter([_output("q0"), _output("q1"), _output("q2")]))
     proc.worker = SimpleNamespace(device=torch.device("cuda", 1), execute_method=proc.worker.execute_method)
     worker_module.torch.device = torch.device
     worker_module.torch.Stream.side_effect = RuntimeError("stream init failed")
+    log_exc = MagicMock()
+    monkeypatch.setattr(worker_module.logger, "exception", log_exc)
     proc._async_output_device = proc._resolve_async_output_device()
 
     _rpc(proc, "r0")
+    _rpc(proc, "r1")
+    _rpc(proc, "r2")
     proc._async_output_queue.put(None)
 
     bg = threading.Thread(target=proc._async_output_loop, daemon=True)
@@ -444,9 +448,12 @@ def test_async_output_thread_startup_failure_propagates_error_and_drains(monkeyp
     bg.join(2)
     assert not bg.is_alive()
 
-    reply = proc.result_mq.get_nowait()
-    assert isinstance(reply, RpcReply) and reply.rpc_id == "r0" and reply.result is None
-    assert reply.error and "stream init failed" in reply.error
+    replies = [proc.result_mq.get_nowait() for _ in range(3)]
+    assert [reply.rpc_id for reply in replies] == ["r0", "r1", "r2"]
+    for reply in replies:
+        assert isinstance(reply, RpcReply) and reply.result is None
+        assert reply.error and "stream init failed" in reply.error
+    assert log_exc.call_count == 1
     assert proc.drain_async_outputs(timeout=1)
 
 

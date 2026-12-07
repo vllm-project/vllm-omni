@@ -669,3 +669,54 @@ def test_qwen_merged_lora_spec_rejected_under_pipeline_parallelism():
     pipeline_sharded.transformer = nn.Sequential(PPMissingLayer())
     with pytest.raises(MergedLoRACapabilityError, match="pipeline parallelism"):
         pipeline_sharded.merged_lora_spec()
+
+
+@pytest.mark.parametrize("is_first_stage", [True, False])
+def test_request_mode_pp_decode_latents_handles_non_first_rank_none(monkeypatch, is_first_stage):
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
+    from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch, split_diffusion_output_by_request
+
+    class _FakeVAE:
+        dtype = torch.float32
+        config = SimpleNamespace(z_dim=4, latents_mean=[0.0] * 4, latents_std=[1.0] * 4)
+
+        def __init__(self) -> None:
+            self.decode_calls = 0
+
+        def is_distributed_enabled(self) -> bool:
+            return False
+
+        def decode(self, z, return_dict=False):
+            self.decode_calls += 1
+            return (torch.ones(z.shape[0], 3, 1, 8, 8),)
+
+    monkeypatch.setattr(pp_module, "is_pipeline_first_stage", lambda: is_first_stage)
+    monkeypatch.setattr(pp_module, "is_pipeline_last_stage", lambda: not is_first_stage)
+
+    pipeline = object.__new__(pipeline_module.QwenImagePipeline)
+    nn.Module.__init__(pipeline)
+    pipeline.od_config = SimpleNamespace(step_execution=False)
+    pipeline.vae_scale_factor = 8
+    pipeline.vae = _FakeVAE()
+    pipeline._wrapped_vae_decode()
+
+    latents = torch.zeros(1, 4, 16)
+    result = pipeline._decode_latents(latents, height=32, width=32, output_type="pil")
+    batch = DiffusionRequestBatch(
+        requests=[
+            OmniDiffusionRequest(
+                prompt="test",
+                sampling_params=OmniDiffusionSamplingParams(),
+                request_id="req-1",
+            )
+        ]
+    )
+    outputs = split_diffusion_output_by_request(result, batch, num_outputs_per_prompt=1)
+    assert len(outputs) == 1
+    if is_first_stage:
+        assert pipeline.vae.decode_calls == 1
+        assert isinstance(outputs[0].output, torch.Tensor)
+        assert tuple(outputs[0].output.shape) == (1, 3, 8, 8)
+    else:
+        assert pipeline.vae.decode_calls == 0
+        assert outputs[0].output is None

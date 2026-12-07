@@ -483,3 +483,137 @@ def test_hunyuan_merged_lora_spec_rejected_under_pipeline_parallelism():
     pipeline_sharded.transformer = pipeline_sharded.model
     with pytest.raises(MergedLoRACapabilityError, match="pipeline parallelism"):
         pipeline_sharded.merged_lora_spec()
+
+
+def test_negative_cfg_prefill_routes_activations_across_pp_stages(monkeypatch):
+    from vllm.model_executor.models.utils import PPMissingLayer
+    from vllm.sequence import IntermediateTensors
+
+    import vllm_omni.diffusion.models.hunyuan_image3.hunyuan_image3_transformer as transformer_module
+
+    wire: dict[str, torch.Tensor] = {}
+
+    class _DoneHandle:
+        def __init__(self) -> None:
+            self.waited = False
+
+        def is_completed(self) -> bool:
+            return False
+
+        def wait(self) -> None:
+            self.waited = True
+
+    class _FakePPGroup:
+        world_size = 2
+
+        def __init__(self, rank: int) -> None:
+            self.is_first_rank = rank == 0
+            self.is_last_rank = rank == 1
+
+        def isend_tensor_dict(self, tensor_dict, nonblocking_metadata=False):
+            wire.clear()
+            wire.update({k: v.detach().clone() for k, v in tensor_dict.items()})
+            return [_DoneHandle()]
+
+        def recv_tensor_dict(self):
+            return {k: v.detach().clone() for k, v in wire.items()}
+
+    class _StageBackbone(torch.nn.Module):
+        def __init__(self, stage_rank: int) -> None:
+            super().__init__()
+            self.stage_rank = stage_rank
+            self.seen_inputs: list[tuple[object, object, bool]] = []
+            self.embed_tokens = torch.nn.Embedding(16, 4) if stage_rank == 0 else PPMissingLayer()
+
+        def forward(
+            self,
+            input_ids=None,
+            inputs_embeds=None,
+            uncond_cfg_prefill=False,
+            intermediate_tensors=None,
+            **kwargs,
+        ):
+            self.seen_inputs.append((input_ids, intermediate_tensors, uncond_cfg_prefill))
+            if intermediate_tensors is not None:
+                hidden = intermediate_tensors["hidden_states"] + 2.0
+            else:
+                hidden = inputs_embeds + 1.0
+            if self.stage_rank == 0:
+                return IntermediateTensors({"hidden_states": hidden})
+            return SimpleNamespace(
+                __getitem__=lambda _self, idx: hidden,
+                past_key_values=None,
+                hidden_states=(hidden,),
+                attentions=None,
+            )
+
+    def _build_stage_pipeline(stage_rank: int):
+        host = object.__new__(pipeline_module.HunyuanImage3Pipeline)
+        torch.nn.Module.__init__(host)
+        host.config = SimpleNamespace(use_return_dict=True, hidden_size=4)
+        host.hf_config = SimpleNamespace(patch_size=2)
+        host.od_config = SimpleNamespace(step_execution=True)
+        host.vllm_config = SimpleNamespace()
+        host.model = _StageBackbone(stage_rank)
+        host._check_inputs = lambda *a, **k: None
+        host.get_pos_emb = lambda custom_pos_emb, position_ids: custom_pos_emb
+        host.ragged_final_layer = lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("ragged_final_layer must not run during uncond_cfg_prefill")
+        )
+        t2i = object.__new__(transformer_module.HunyuanImage3Text2ImagePipeline)
+        t2i.model = host
+        return host, t2i
+
+    stage0_host, stage0_t2i = _build_stage_pipeline(0)
+    stage1_host, stage1_t2i = _build_stage_pipeline(1)
+    with torch.no_grad():
+        stage0_host.model.embed_tokens.weight.fill_(3.0)
+
+    monkeypatch.setattr(transformer_module, "is_pp_group_initialized", lambda: True)
+    monkeypatch.setattr("vllm.forward_context.set_forward_context", lambda *a, **k: _null_context())
+
+    input_ids = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]])
+    model_kwargs = {
+        "attention_mask": torch.ones(2, 1, 4, 4),
+        "position_ids": torch.arange(4).unsqueeze(0).expand(2, 4),
+        "custom_pos_emb": (torch.ones(2, 4, 2), torch.ones(2, 4, 2)),
+    }
+
+    monkeypatch.setattr(transformer_module, "get_pp_group", lambda: _FakePPGroup(0))
+    stage0_t2i._maybe_run_negative_cfg_prefill(
+        input_ids=input_ids,
+        model_kwargs=model_kwargs,
+        batch_size=1,
+        negative_reuse_len=1,
+        positive_reuse_len=3,
+        cfg_parallel_ready=False,
+        cfg_rank=None,
+        device=torch.device("cpu"),
+    )
+    assert "hidden_states" in wire
+    assert len(stage0_host._pp_send_work) == 1
+    torch.testing.assert_close(wire["hidden_states"], torch.full((1, 2, 4), 4.0))
+
+    monkeypatch.setattr(transformer_module, "get_pp_group", lambda: _FakePPGroup(1))
+    stage1_t2i._maybe_run_negative_cfg_prefill(
+        input_ids=input_ids,
+        model_kwargs=model_kwargs,
+        batch_size=1,
+        negative_reuse_len=1,
+        positive_reuse_len=3,
+        cfg_parallel_ready=False,
+        cfg_rank=None,
+        device=torch.device("cpu"),
+    )
+    assert len(stage1_host.model.seen_inputs) == 1
+    seen_ids, seen_it, seen_uncond = stage1_host.model.seen_inputs[0]
+    assert seen_ids is None
+    assert seen_uncond is True
+    assert isinstance(seen_it, IntermediateTensors)
+    torch.testing.assert_close(seen_it["hidden_states"], torch.full((1, 2, 4), 4.0))
+
+
+def _null_context():
+    from contextlib import nullcontext
+
+    return nullcontext()

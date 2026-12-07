@@ -71,6 +71,7 @@ from vllm_omni.diffusion.distributed.parallel_state import (
     get_pp_group,
     get_sequence_parallel_rank,
     get_sequence_parallel_world_size,
+    is_pp_group_initialized,
 )
 from vllm_omni.diffusion.distributed.sp_plan import (
     SequenceParallelInput,
@@ -3063,7 +3064,31 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
 
             t0 = time.perf_counter()
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=True):
-            self.model.forward_call(**prefill_inputs)
+            if is_pp_group_initialized() and get_pp_group().world_size > 1:
+                pp_group = get_pp_group()
+                it: IntermediateTensors | None = None
+                if not pp_group.is_first_rank:
+                    received = pp_group.recv_tensor_dict()
+                    if received is None:
+                        raise RuntimeError("HunyuanImage3 PP negative CFG prefill received no intermediate tensors")
+                    it = IntermediateTensors(received)
+                out = self.model.forward_call(**prefill_inputs, intermediate_tensors=it)
+                if not pp_group.is_last_rank:
+                    if not isinstance(out, IntermediateTensors):
+                        raise RuntimeError(
+                            "HunyuanImage3 PP negative CFG prefill expected IntermediateTensors on non-last stage"
+                        )
+                    step_pp_async = bool(getattr(self.model, "_step_pp_async", False))
+                    if step_pp_async:
+                        self.model._prune_pp_send_work()
+                    send_work = pp_group.isend_tensor_dict(out.tensors, nonblocking_metadata=step_pp_async)
+                    if step_pp_async:
+                        self.model._pp_send_work.extend(send_work)
+                    else:
+                        for handle in send_work:
+                            handle.wait()
+            else:
+                self.model.forward_call(**prefill_inputs)
         if logger.isEnabledFor(logging.DEBUG):
             torch.accelerator.synchronize()
             logger.debug("[CFG] Uncond prefill took %.3fs", time.perf_counter() - t0)
