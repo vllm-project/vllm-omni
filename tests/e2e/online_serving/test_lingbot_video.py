@@ -18,12 +18,10 @@ server flags. LingBot World stays ``full_model`` in
 ``test_lingbot_world_v2.py``. AMD nightly still selects the expansion nodes
 here with ``-m slow``; the baseline cases have no ROCm mark.
 
-The server args are only ``--model-class-name LingBotVideoPipeline``.
-``--default-sampling-params`` is not part of engine init: the CLI JSON is
-merged into stage request defaults, dummy warmup builds its own request, and
-``build_diffusion_config`` copies only height and width into the paged-KV
-profile. LingBot's omitted-field defaults are already 81 frames, 40 steps,
-and guidance 6.0, and every case below sets all three on the request.
+The shared dense server keeps ``--model-class-name LingBotVideoPipeline``
+and ``--default-sampling-params``
+(``num_frames=81`` / ``num_inference_steps=40`` / ``guidance_scale=6.0``).
+Every case below still sets all three fields on the request.
 
 From ``tests/``::
 
@@ -46,11 +44,17 @@ os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 MODEL = "robbyant/lingbot-video-dense-1.3b"
 PROMPT = "a robotic arm picks up a red block"
 NEGATIVE_PROMPT = "low quality, blurry, watermark, text"
+DEFAULT_SAMPLING_PARAMS = '{"0":{"num_frames":81,"num_inference_steps":40,"guidance_scale":6.0}}'
 
 # One object so every case's indirect param compares equal.
 _DENSE_SERVER = OmniServerParams(
     model=MODEL,
-    server_args=["--model-class-name", "LingBotVideoPipeline"],
+    server_args=[
+        "--model-class-name",
+        "LingBotVideoPipeline",
+        "--default-sampling-params",
+        DEFAULT_SAMPLING_PARAMS,
+    ],
 )
 
 CUDA_SINGLE_CARD_MARKS = hardware_marks(res={"cuda": ["H100", "B200"]})
@@ -75,7 +79,7 @@ def test_text_to_image_001(omni_server: OmniServer, openai_client: OpenAIClientH
                 "size": "320x192",
                 "n": 1,
                 "response_format": "b64_json",
-                # Text-to-image requires one frame. The pipeline's omitted-field video default is 81.
+                # Override server DEFAULT_SAMPLING_PARAMS num_frames=81; T2I requires 1.
                 "num_frames": 1,
                 "num_inference_steps": 2,
                 "guidance_scale": 3.0,
