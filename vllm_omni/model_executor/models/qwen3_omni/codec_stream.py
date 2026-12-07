@@ -137,12 +137,14 @@ class CodecStream:
             x = x + layer.mlp_layer_scale(layer.mlp(layer.post_attention_layernorm(x)))
         return self._waveform(model, transformer.norm(x).transpose(1, 2), slots, cold)
 
-    @torch.inference_mode()
-    def warmup(self, model, batch_sizes):
-        device = model.code_offset.device
+    def reset(self) -> None:
         self.graphs.clear()
         self.tables.clear()
         self.release_requests(tuple(self.owners))
+
+    @torch.inference_mode()
+    def warmup(self, model, batch_sizes):
+        device = model.code_offset.device
         # Only capture common shapes. Other row counts are partitioned into
         # exact captured batches, without padding live slots with duplicate IDs.
         self.batches = sorted({1, *(int(n) for n in batch_sizes if 0 < int(n) <= min(8, self.capacity))}, reverse=True)

@@ -3944,6 +3944,7 @@ from vllm_omni.benchmarks.metrics.metrics import (
     MultiModalsBenchmarkMetrics,
     calculate_metrics,
     has_metric_samples,
+    measured_audio_ttfp,
     metric_result_fields,
     validate_goodput_config,
 )
@@ -4523,7 +4524,7 @@ async def benchmark(
     result["benchmark_end_time"] = benchmark_end_time
     result["request_cached_tokens"] = [getattr(output, "cached_tokens", None) for output in outputs]
     result["request_latencies_s"] = [output.latency for output in outputs]
-    result["request_audio_ttfp_s"] = [getattr(output, "audio_ttfp", None) for output in outputs]
+    result["request_audio_ttfp_s"] = [measured_audio_ttfp(output) for output in outputs]
     result["timed_out_requests"] = sum(bool(getattr(output, "timed_out", False)) for output in outputs)
     result["cancelled_after_timeout_requests"] = sum(
         bool(getattr(output, "cancelled_after_timeout", False)) for output in outputs

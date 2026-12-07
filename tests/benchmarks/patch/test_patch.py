@@ -2588,6 +2588,7 @@ async def test_benchmark_preserves_stage_metrics_request_order_and_missing_snaps
         completion_order.append(index)
         return MixRequestFuncOutput(
             success=index != 1,
+            audio_ttfp=(0.0, 0.1, 0.4)[index],
             stage_metrics=snapshots[index],
             prompt_len=1,
             output_tokens=900,
@@ -2626,6 +2627,7 @@ async def test_benchmark_preserves_stage_metrics_request_order_and_missing_snaps
         ready_check_timeout_sec=0,
     )
     assert completion_order.index(1) < completion_order.index(0)
+    assert result["request_audio_ttfp_s"] == [None, None, 0.4]
     assert result["request_stage_metrics"] == expected
     assert result["stage_icl_ms"] == {"1": {"count": 3, "mean": 20.0, "median": 20.0, "p95": 29.0}}
 

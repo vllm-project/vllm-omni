@@ -30,6 +30,7 @@ class _Manager:
         self.put_req_chunk: defaultdict[str, int] = defaultdict(int)
         self.request_payload: dict[str, dict] = {}
         self._pending_streaming_prefills: dict[str, dict] = {}
+        self.vllm_config = SimpleNamespace(weight_transfer_config=None, lora_config=None)
         self.config = SimpleNamespace(
             hf_config=SimpleNamespace(
                 im_start_token_id=151644,
@@ -144,6 +145,34 @@ def test_plain_sample_cache_id_agrees_with_published_row(ids, expected):
     chunk = manager.process(_output([11], sampled=_embed(12)), request)
     assert torch.equal(chunk.embed.decode, _embed(12))
     assert chunk.embed.decode_text_ids == expected
+
+
+@torch.inference_mode()
+def test_stage_zero_weight_update_changes_projection_for_same_token():
+    from tests.model_executor.models.qwen3_omni.test_qwen3_omni_talker_frames import _talker
+
+    manager = _Manager()
+    manager.connector = SimpleNamespace(config={"extra": {"talker_text_projection_cache": True}})
+    manager.vllm_config.weight_transfer_config = {"backend": "nccl"}
+    thinker = torch.nn.Embedding(16, HIDDEN)
+    talker = _talker()
+    talker.talker.text_projection = torch.nn.Linear(HIDDEN, 1, bias=False)
+    talker.talker.text_projection.weight.fill_(1)
+    talker._projected_text = {}
+    talker._text_cache_hits = talker._text_cache_misses = talker._text_cache_bytes = 0
+    talker._text_cache_max_bytes = 1024
+    manager.process(_output(PROMPT, sampled=_embed(11)), _request([11]))
+
+    for weight in (1.0, 3.0):
+        thinker.weight[12].fill_(weight)
+        request = _request([11, 12], history=False)
+        request.sampled_token_ids = [12]
+        embedding = thinker(torch.tensor([12]))
+        chunk = manager.process(_output([11], sampled=embedding), request)
+        payload = {"embed": {"decode": chunk.embed.decode, "decode_text_ids": chunk.embed.decode_text_ids}}
+        actual = talker._thinker_decode_to_talker_decode(payload, embedding.device, {})
+        torch.testing.assert_close(actual, talker.talker.text_projection(embedding))
+    assert not talker._projected_text
 
 
 def test_terminal_first_token_keeps_captured_stream():
