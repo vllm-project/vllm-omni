@@ -256,14 +256,16 @@ class QwenImage21RMS_norm(nn.Module):
         self.bias = nn.Parameter(torch.zeros(shape)) if bias else 0.0
 
     def forward(self, x):
-        if kernels_allowed(x):
+        if x.device.type == "musa":
+            # Ordered before the generic path: MUSA's linalg.vector_norm reduces in another
+            # order, so only this one is bitwise equal to the reference forward there.
+            output = rms_norm_fastpath_musa(self, x)
+            if output is not None:
+                return output
+        elif kernels_allowed(x):
             # This VAE uses the same F.normalize + rounded scale/gamma/bias
             # contract as Wan. Reuse its exact reduction and fused epilogue.
             output = rms_norm_fastpath(self, x)
-            if output is not None:
-                return output
-        elif x.device.type == "musa":
-            output = rms_norm_fastpath_musa(self, x)
             if output is not None:
                 return output
         needs_fp32_normalize = x.dtype in (torch.float16, torch.bfloat16) or any(

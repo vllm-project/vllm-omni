@@ -188,6 +188,7 @@ def install_wan_vae_fastpath(vae: nn.Module, *, level: str = "lossless") -> WanV
         not spatial
         and isinstance(parallel_mode, str)
         and parallel_mode.startswith("spatial_shard")
+        and executor is not None
         and getattr(executor, "parallel_size", 1) > 1
         and (distributed_enabled is None or distributed_enabled())
         and torch.distributed.is_initialized()
@@ -273,7 +274,10 @@ def _install_bindings(
         exact_bf16_norm=encoder,
         verify_spatial_padding=encoder or level != "channels_last",
         up_blocks_take_first_chunk=family.up_blocks_take_first_chunk,
-        probe_norm_reduction=family.rms_norm_upcasts,
+        # ``rms_norm_upcasts`` describes the reference this family's norm forward runs. On
+        # MUSA that forward is ``rms_norm_fastpath_musa``, which normalizes an fp32 copy, so
+        # the bound forward upcasts there whatever the family says for other devices.
+        probe_norm_reduction=family.rms_norm_upcasts or device.type == "musa",
         keep_channels_last=not encoder,
     )
     # Preserve the output projection's validated formulation. Internal decoder
