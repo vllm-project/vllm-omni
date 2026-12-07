@@ -99,7 +99,7 @@ class NemotronVoiceChatClientRuntimeConfigError(DuplexRuntimeConfigError):
 
 #: Bound batches awaiting worker ownership so per-append runtime snapshots
 #: stay bounded. Once acknowledged, their tokens remain in the model-owned
-#: queue and drain at one forced token per 80 ms frame.
+#: queue and drain back to back on the fast path.
 _MAX_PENDING_FUNCTION_RESPONSE_BATCHES = 8
 
 #: Back-to-back silence frames one tool call may decode, like NVIDIA's

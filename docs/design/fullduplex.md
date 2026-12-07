@@ -1850,6 +1850,9 @@ Disabling
 `silence_continuation`, using the input clock, or failing to schedule the next
 synthetic unit preserves client-paced decoding instead. Session updates invalidate
 queued fast appends, including an off/on update before that append runs.
+The model's acknowledgement of a consumed tool-response batch also replaces
+the runtime config, so it is applied before the frame's fast-path state is
+recorded and does not invalidate the next fast append.
 Stage-2 suppression follows each originating Stage-0 acoustic frame, not the
 current scheduling flag: delayed call audio remains silent after `EOTC`, while
 earlier speech still plays during a call. Suppressed frames still count toward
@@ -1859,7 +1862,9 @@ count against the response continuation limit: the plugin caps them
 (`_FAST_PATH_MAX_STEPS`, like NVIDIA's `MAX_TOOL_TOKENS`) and the frame that
 decodes `EOTC` clears the flag, after which client-paced continuation resumes.
 Injection frames do not count toward that cap, since the queued response bounds
-them; the first frame after the response clears their flag.
+them; the first frame after the response clears their flag. Client audio is
+therefore dropped for the whole injection of a long tool response, bounded by
+the `_MAX_PENDING_FUNCTION_RESPONSE_BATCHES` (8) pending batches.
 A finished or failed call request ends the fast path even when its last frame
 still carried the flag, so the session returns to appending client frames.
 

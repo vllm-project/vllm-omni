@@ -1160,6 +1160,29 @@ async def test_tool_response_injection_is_not_capped_by_the_step_budget(harness,
 
 
 @pytest.mark.asyncio
+async def test_the_frame_that_takes_a_tool_response_schedules_the_next_fast_step(harness):
+    h = harness
+    await h.run(append_audio(samples=1280))
+    await open_speaking_response(h)
+    h.session.replace_runtime_config(
+        {
+            **h.session.runtime_config,
+            "nvc_function_response_generation": 1,
+            "nvc_function_response_batches": [{"generation": 1, "token_ids": [42]}],
+        }
+    )
+    submissions = len(h.port.submissions)
+
+    events = await deliver(h, nvc_function_fast_path=2, nvc_function_response_consumed_generation=1)
+
+    assert error_codes(events) == []
+    assert h.session.runtime_config["nvc_function_response_batches"] == []
+    assert h.runner.run.fast_path_active is True
+    assert len(h.port.submissions) == submissions + 1
+    assert submitted_payloads(h)[-1]["fast_path"] is True
+
+
+@pytest.mark.asyncio
 async def test_audio_decoded_alongside_a_fast_step_is_not_delivered(harness):
     h = harness
     await h.run(append_audio(samples=1280))
