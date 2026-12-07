@@ -653,7 +653,9 @@ def test_non_member_init_skips_external_encoder_and_supports_explicit_offload(tm
     monkeypatch.setattr(
         h3i.MiniMaxH3ImagePipeline,
         "_resolve_text_encoder_root",
-        staticmethod(lambda *args, **kwargs: pytest.fail("non-member rank must not resolve external text encoder repo")),
+        staticmethod(
+            lambda *args, **kwargs: pytest.fail("non-member rank must not resolve external text encoder repo")
+        ),
     )
     monkeypatch.setattr(h3i.MiniMaxH3ImageVAE, "from_pretrained", staticmethod(lambda _path: torch.nn.Module()))
     monkeypatch.setattr(h3i.MiniMaxH3ImagePipeline, "setup_diffusion_pipeline_profiler", lambda self, **kw: None)
