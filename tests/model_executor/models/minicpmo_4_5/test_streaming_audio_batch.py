@@ -95,16 +95,48 @@ def test_graph_build_honors_eager_without_engine_config() -> None:
     assert thinker._duplex_audio_cuda_graph_encoder is None
 
 
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("session_cap", "explicit_batches", "expected_batches"),
+    [
+        (None, [1, 2], [1, 2]),
+        (2, None, [1, 2]),
+        (3, None, [1, 2, 3]),
+        (64, None, [1, 2, 4, 8, 16, 32]),
+        (3, [1, 2], [1, 2]),
+    ],
+)
+def test_graph_batch_selection_honors_session_capacity_and_explicit_override(
+    mocker, session_cap, explicit_batches, expected_batches
+) -> None:
+    module = "vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm"
+    wrapper = mocker.patch(f"{module}.streaming_audio.StreamingAudioGraphEncoder")
+    mocker.patch("torch.accelerator.memory_allocated", return_value=0)
+    thinker = SimpleNamespace(
+        _enforce_eager=False,
+        _duplex_max_sessions=session_cap,
+        config=SimpleNamespace(audio_pool_step=POOL, duplex_audio_encoder_cuda_graph_batch_sizes=explicit_batches),
+        apm=SimpleNamespace(conv1=SimpleNamespace(weight=SimpleNamespace(device=torch.device("cuda")))),
+        audio_projection_layer=None,
+        audio_avg_pooler=None,
+        supports_streaming_audio_batch=lambda: True,
+        _duplex_audio_kv_page_positions=lambda: 16,
+    )
+    assert MiniCPMO45OmniLLMForConditionalGeneration.build_streaming_audio_graph_encoder(thinker, unit_frames=24)
+    assert list(wrapper.call_args.kwargs["batch_sizes"]) == expected_batches
+    wrapper.return_value.capture.assert_called_once_with()
+
+
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_graph_build_captures_on_cuda(mocker) -> None:
     thinker = _thinker().cuda()
     reference = _thinker().cuda()
     thinker._enforce_eager = False
-    thinker.config.duplex_audio_encoder_cuda_graph_batch_sizes = [1, 2]
+    thinker._duplex_max_sessions = 3
     thinker.config.duplex_audio_encoder_cuda_graph_cache_buckets = [8, 24]
     assert thinker.build_streaming_audio_graph_encoder(unit_frames=24) is True
-    assert thinker._duplex_audio_cuda_graph_encoder is not None
+    assert thinker._duplex_audio_cuda_graph_encoder.max_batch == 3
     replay = mocker.spy(thinker._duplex_audio_cuda_graph_encoder, "_replay")
 
     graph_caches, eager_caches = [None] * 4, [None] * 4
