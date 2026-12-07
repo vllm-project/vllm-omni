@@ -87,21 +87,38 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
         module: nn.Module,
         embeddings: Mapping[str, torch.Tensor],
         compute: Callable[[Sequence[torch.Tensor]], Sequence[torch.Tensor]],
+        *,
+        output_bytes_per_row: int,
     ) -> None:
         """Fill the exact TP1 cache while the projection is materialized once."""
-        if not self.max_bytes or torch.is_grad_enabled() or self._has_forward_hooks(module):
+        from vllm.distributed import get_tensor_model_parallel_world_size
+
+        if (
+            not self.max_bytes
+            or torch.is_grad_enabled()
+            or torch.compiler.is_compiling()
+            or get_tensor_model_parallel_world_size() != 1
+            or self._has_forward_hooks(module)
+        ):
             return
         try:
             signature = self._signature(module)
         except RuntimeError:
             return
 
+        remaining_bytes = self.max_bytes - self._bytes
         missing = {}
         for digest, embedding in embeddings.items():
             key = digest, name, self._numerical_settings(embedding.device.type)
             entry = self._entries.get(key)
-            if entry is None or entry[0] != signature:
+            if entry is not None and entry[0] == signature:
+                continue
+            required_bytes = embedding.shape[0] * output_bytes_per_row
+            if entry is not None:
+                required_bytes -= entry[2]
+            if required_bytes <= remaining_bytes:
                 missing[key] = embedding
+                remaining_bytes -= required_bytes
         if not missing:
             return
 

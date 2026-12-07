@@ -76,6 +76,7 @@ from .minimax_h3_transformer import MiniMaxH3DiTModel, MiniMaxH3RefinedText
 from .packed_sequence import minimax_h3_packed_sequence_ref2va_blocks
 from .packed_tokens import minimax_h3_patchify_video_latent, minimax_h3_unpatchify_video_tokens
 from .pipeline_minimax_h3 import MiniMaxH3Pipeline, _broadcast_tensor, _dit_rank_world
+from .reference_isolation import reference_isolation_enabled
 
 logger = init_logger(__name__)
 
@@ -760,7 +761,7 @@ class MiniMaxH3ImagePipeline(
         sigmas = minimax_h3_image_run_sigmas(self.pdd_sigmas)
         sigma_values = torch.tensor(sigmas, dtype=torch.float32, device=self.device)
         deltas = sigma_values[:-1] - sigma_values[1:]
-        if self._prefill_adaln:
+        if self._prefill_adaln and not reference_isolation_enabled(self.od_config):
             self.transformer.prefill_adaln_projections(
                 branch.unique_step_timesteps(
                     t_video=1.0 - sigma,

@@ -152,8 +152,8 @@ DLO transfers and retains the other block weights. Registered checkpoint
 names and the native BF16 projection on cache misses are preserved.
 
 At TP1, the image pipeline prepares missing AdaLN projections before denoising.
-Each needed projection is staged once for all missing timestep groups. The
-projection runs on each group with its original shape and precision. Text-to-image
+Each needed projection is staged once for missing timestep groups that fit
+in the cache, using each group's original shape and precision. Text-to-image
 and editing use their actual timestep groups, including reference conditioning.
 Exact warm hits avoid projection weight transfers. A first request, changed
 weights, or an uncovered timestep embedding can execute additional staging and

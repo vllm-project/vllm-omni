@@ -307,7 +307,7 @@ def test_image_adaln_prefill_stages_only_missing_projections_once(mocker):
         def forward(self, x):
             return super().forward(x), None
 
-    cache = MiniMaxH3RuntimeAdalnCache(offload_weights=True)
+    cache = MiniMaxH3RuntimeAdalnCache(max_bytes=4 * 144 * torch.bfloat16.itemsize, offload_weights=True)
     arch = h3.MiniMaxH3DiTArchConfig(hidden_size=8, time_embed_dim=4)
     mocker.patch.object(blocks, "ColumnParallelLinear", return_value=Linear(4, 144, dtype=torch.bfloat16))
     projection = h3.MiniMaxH3AdalnProj(
@@ -347,9 +347,43 @@ def test_image_adaln_prefill_stages_only_missing_projections_once(mocker):
         assert calls.call_count == 2
 
         new_embedding = embeddings[0] + 1
-        projection.prefill_projections(inputs | {tensor_digest(new_embedding): new_embedding})
+        oversized = embeddings[1] + 1
+        projection.prefill_projections(
+            inputs | {tensor_digest(oversized): oversized, tensor_digest(new_embedding): new_embedding}
+        )
         assert stager.load.call_count == stager.offload.call_count == 2
         assert calls.call_count == 3
+        assert torch.equal(calls.call_args.args[0], torch.nn.functional.silu(new_embedding).to(torch.bfloat16))
+
+        projection.prefill_projections({tensor_digest(oversized): oversized})
+        assert stager.load.call_count == stager.offload.call_count == 2
+        assert calls.call_count == 3
+
+        projection.linear.weight.add_(1)
+        projection.prefill_projections(inputs | {tensor_digest(new_embedding): new_embedding})
+        assert stager.load.call_count == stager.offload.call_count == 3
+        assert calls.call_count == 6
+        assert cache._bytes == cache.max_bytes
+
+
+@pytest.mark.parametrize(("tp_size", "compiling"), [(1, True), (2, False)], ids=["compiling", "tp2"])
+def test_image_adaln_prefill_skips_unsupported_execution(mocker, tp_size, compiling):
+    mocker.patch("vllm.distributed.get_tensor_model_parallel_world_size", return_value=tp_size)
+    mocker.patch("torch.compiler.is_compiling", return_value=compiling)
+    cache = MiniMaxH3RuntimeAdalnCache()
+    linear = torch.nn.Linear(4, 8, dtype=torch.bfloat16)
+    embedding = torch.zeros(1, 4)
+    compute = mocker.Mock()
+
+    with torch.no_grad():
+        cache.prefill_projection(
+            "test.linear",
+            linear,
+            {tensor_digest(embedding): embedding},
+            compute,
+            output_bytes_per_row=8 * torch.bfloat16.itemsize,
+        )
+    compute.assert_not_called()
 
 
 def test_compiled_h3_projection_keeps_cache_and_tensor_graphs(monkeypatch, mocker):

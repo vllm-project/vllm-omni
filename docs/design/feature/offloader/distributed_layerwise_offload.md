@@ -224,7 +224,8 @@ Weight Runtime. The loader uses ordinary CPU weights for independent roots.
 
 At TP1, the image pipeline derives all timestep groups from its denoise
 schedule and prefills the bounded exact cache. A projection stages its weights
-once for all missing groups and restores CPU bindings before storing results.
+once for the missing groups that fit in the cache and restores CPU bindings
+before storing results.
 The prefill preserves each group's projection shape and uses the existing cache
 checks for effective weights and numerical settings. Uncached outputs can still
 use the original projection path. The TP2 path stages on demand.
