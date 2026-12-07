@@ -190,7 +190,6 @@ def test_binary_frame_requirement(server):
 
 def test_accepts_the_reference_client_default_query(server):
     client, _ = server
-    # praxis-1-oss clients send this query by default since the reference added real-time chunking.
     with client.websocket_connect(
         "/api/v1/session?schedule=chunked&declare_stop_on_fault=false&record_denoised=false"
     ) as ws:
@@ -255,3 +254,19 @@ def test_h264_is_refused_without_decoding():
 def test_malformed_wire_is_rejected(payload):
     with pytest.raises((ValueError, TypeError)):
         codec.unpack(msgspec.msgpack.encode(payload))
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        {b"__jpeg__": True},
+        {b"__jpeg__": True, b"ndim": 3},
+        {b"__jpeg__": True, b"frames": [b"invalid"]},
+        {b"__jpeg__": True, b"ndim": 3, b"frames": b"invalid"},
+        {b"__jpeg__": True, b"ndim": 3, b"frames": [123]},
+    ],
+)
+def test_malformed_jpeg_marker_is_a_validation_error(marker):
+    """Malformed markers must be classifiable as client errors by the handler."""
+    with pytest.raises(ValueError, match="Invalid JPEG stack"):
+        codec.unpack(codec.pack({"image.exterior": marker}))

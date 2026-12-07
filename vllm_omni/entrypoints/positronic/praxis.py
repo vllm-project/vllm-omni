@@ -50,9 +50,6 @@ def parse_session(
         "max_chunks_per_episode",
         "declare_stop_on_fault",
     }
-    # Settings the native pipeline fixes: accepted only at the value it runs.
-    # ``schedule=chunked`` is the reference clients' default; real-time chunking
-    # (``schedule=rtc`` and its ``rtc_*`` settings) is not implemented.
     fixed = {
         "schedule": "chunked",
         "carry_mode": "clean",

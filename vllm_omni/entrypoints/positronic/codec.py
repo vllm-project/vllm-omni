@@ -42,9 +42,15 @@ def unpack(
             if b"__jpeg__" in value and not image:
                 raise ValueError("Compressed images require a configured camera key")
             if b"__jpeg__" in value:
-                ndim = value[b"ndim"]
-                buffers = value[b"frames"]
-                if type(ndim) is not int or ndim not in (3, 4) or not 1 <= len(buffers) <= MAX_IMAGE_FRAMES:
+                ndim = value.get(b"ndim")
+                buffers = value.get(b"frames")
+                if (
+                    type(ndim) is not int
+                    or ndim not in (3, 4)
+                    or not isinstance(buffers, list)
+                    or not 1 <= len(buffers) <= MAX_IMAGE_FRAMES
+                    or any(not isinstance(buf, bytes) for buf in buffers)
+                ):
                     raise ValueError("Invalid JPEG stack")
                 if ndim == 3 and len(buffers) != 1:
                     raise ValueError("A single JPEG image must contain exactly one frame")
