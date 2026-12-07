@@ -196,6 +196,9 @@ Important settings for this profile:
   0.87 s at 2048², 3.09 s vs 3.36 s at 4736 × 3552).
 - `text_encoder_cudnn_sdp=false` records the selected encoder reproducibility
   policy. This is separate from the kernel compatibility fixes.
+- `minimax_h3_image_text_prep_overlap` (default `true`) prepares the
+  text-encoder inputs while the references are encoded; `false` prepares
+  them serially, before the reference encode.
 - Precision is BF16, without quantization or offload. The image pipeline
   keeps its DiT eager and uses the released six-step PDD schedule.
 

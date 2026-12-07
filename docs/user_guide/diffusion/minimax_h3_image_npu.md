@@ -3,7 +3,10 @@
 MiniMax-H3-Image enables Ascend VAE graphs and scoped deterministic execution
 by default when the graph runtime is compatible. The default VAE retains
 single-tile decoding and the native FP32 encoder; approximate batching and
-reduced-precision encoding require explicit configuration. Host-master AdaLN
+reduced-precision encoding require explicit configuration. The native FP32
+encoder itself encodes the reference tiles in batches of 16 through
+single-frame 2-D convolutions, which is bitwise equal to one tile per
+forward. Host-master AdaLN
 offload also defaults on for the unquantized image pipeline when the AdaLN
 cache is enabled and DiT offload/HSDP is not selected. These defaults apply
 only to the NPU image pipeline; other platforms and pipelines are unchanged.

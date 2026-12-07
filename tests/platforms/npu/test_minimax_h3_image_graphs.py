@@ -266,7 +266,10 @@ def test_explicit_single_tile_batches_disable_default_batching(graph_runtime):
         model, _config(npu_vae_tile_batch=1, npu_vae_encoder_precision="fp16", npu_vae_encoder_batch=1)
     )
     assert not hasattr(model.vae._decode_tile, "map")
-    assert not hasattr(model.vae._encode_moments, "map")
+    tiles = [torch.ones(1, 2, 2) for _ in range(3)]
+    results = model.vae._encode_moments.map(tiles)
+    assert model.vae.encode_batches == [1, 1, 1]
+    assert all(torch.equal(result, tile * 3) for result, tile in zip(results, tiles))
 
 
 @pytest.mark.parametrize(

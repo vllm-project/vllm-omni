@@ -164,8 +164,7 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
                 outputs.extend(encode_moments(vae, packed).split(1, dim=0))
             return outputs
 
-        if encoder_batch > 1:
-            setattr(encode_moments, "map", map_encode_tiles)
+        setattr(encode_moments, "map", map_encode_tiles)
         vae._encode_moments = MethodType(encode_moments, vae)
     original_tile = vae._decode_tile
     original_prepare = vae.prepare_decoder_weights

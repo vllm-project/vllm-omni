@@ -12,13 +12,18 @@ single frame, so this module keeps only the image paths of the released VAE:
   Gaussian posterior is *sampled* from the caller's generator;
 - decode: latents are decoded in the same tiling with BF16 weights under BF16
   autocast (the released image recipe), blended, and mapped back to [0, 1].
+
+On Ascend NPU and NVIDIA CUDA the convolutions of the single frame run as 2-D
+(see ``_uses_single_frame_conv2d``). The reference tiles are encoded in batches
+on Ascend NPU by default and on NVIDIA CUDA only when the pipeline sets
+``MiniMaxH3ImageVAE.encoder_tile_batch``.
 """
 
 from __future__ import annotations
 
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -41,11 +46,21 @@ _ENCODER_CH_MULT = (1, 2, 2, 4, 4, 8)
 _ENCODER_SPACE_DOWN = (2, 2, 2, 2, 1, 1)
 _ENCODER_TIME_DOWN = (1, 2, 2, 1, 1, 1)
 _ENCODER_RES_BLOCKS = 2
+_ENCODER_TILE_BATCH = 16
 
 
 # ---------------------------------------------------------------------------
 # Encoder: causal 3D CNN run on one frame
 # ---------------------------------------------------------------------------
+
+
+def _uses_single_frame_conv2d() -> bool:
+    """Whether a causal convolution of one frame runs as the equivalent 2-D convolution.
+
+    Measured on Ascend 910C and NVIDIA H200 (see ``_CausalConv3d._forward_single_frame``);
+    the other platforms keep the 3-D convolution.
+    """
+    return current_omni_platform.is_npu() or current_omni_platform.is_cuda()
 
 
 class _CausalConv3d(nn.Conv3d):
@@ -63,6 +78,8 @@ class _CausalConv3d(nn.Conv3d):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.shape[2] == 1 and _uses_single_frame_conv2d():
+            return self._forward_single_frame(x)
         if sum(self.padding) == 0:
             return super().forward(x)
         x = F.pad(x, (self.padding[2], self.padding[2], self.padding[1], self.padding[1], 0, 0), mode="reflect")
@@ -71,6 +88,36 @@ class _CausalConv3d(nn.Conv3d):
         else:
             x = F.pad(x, (0, 0, 0, 0, self.kernel_size[0] - 1, 0), mode="constant")
         return F.conv3d(x, self.weight, self.bias, stride=self.stride, padding=0, dilation=self.dilation)
+
+    def _forward_single_frame(self, x: torch.Tensor) -> torch.Tensor:
+        """``forward`` for a ``[N, C, 1, H, W]`` input as a 2-D convolution.
+
+        With one frame the causal zero padding leaves only the last temporal tap
+        of the kernel contributing, so the 3-D convolution equals a 2-D one over
+        that tap. The released path pads one frame to the kernel's temporal size
+        and runs the 3-D convolution over it, which costs about three times the
+        2-D convolution's arithmetic. The outputs are bitwise equal on Ascend
+        NPU and on NVIDIA H200 with TF32 disabled. With TF32 enabled, the PyTorch
+        default for cuDNN convolutions, the 2-D kernel takes about two thirds of
+        the ``conv3d`` time for a tile on H200, and the two forms round
+        differently: the moments of a 1760x2048 image then differ by 2.3e-4
+        relative in RMS.
+        """
+        _pad_t, pad_h, pad_w = self.padding
+        _stride_t, stride_h, stride_w = self.stride
+        x = x.squeeze(2)
+        if pad_h or pad_w:
+            x = F.pad(x, (pad_w, pad_w, pad_h, pad_h), mode="reflect")
+        y = F.conv2d(
+            x,
+            self.weight[:, :, -1],
+            self.bias,
+            stride=(stride_h, stride_w),
+            padding=0,
+            dilation=(self.dilation[1], self.dilation[2]),
+            groups=self.groups,
+        )
+        return y.unsqueeze(2)
 
 
 def _group_norm(channels: int) -> nn.GroupNorm:
@@ -391,6 +438,7 @@ class MiniMaxH3ImageVAE(nn.Module):
         self.decoder_tiling = bool(config.get("vae_decoder_tiling", 1))
         self.tile_size = int(config.get("vae_tile_size", 256))
         self.tile_overlap_min = int(config.get("vae_tile_overlap_min", 64))
+        self.encoder_tile_batch: bool | None = None
         self.encoder = _EncoderFCN3d(channels)
         self.quant_conv = nn.Conv3d(2 * channels, 2 * channels, 1)
         self.post_quant_conv = nn.Conv2d(channels, channels, 1)
@@ -453,6 +501,26 @@ class MiniMaxH3ImageVAE(nn.Module):
     def _encode_moments(self, x: torch.Tensor) -> torch.Tensor:
         return self.quant_conv(self.encoder(x))
 
+    def _tile_encoder(self) -> Callable[[torch.Tensor], torch.Tensor]:
+        """The encoder that ``_tiled`` runs over the reference tiles.
+
+        One forward per tile, or one per batch of ``_ENCODER_TILE_BATCH`` tiles when
+        ``encoder_tile_batch`` asks for it. Unset, the tiles are batched on Ascend NPU,
+        where a tile's result does not depend on its batch, and encoded one by one
+        elsewhere. With the TF32 convolutions of NVIDIA CUDA a batched tile depends on
+        the size of its batch and on its position in it (see ``_BatchedEncoder``), so
+        batching there is left to the pipeline's option. A wrapper with its own ``map``
+        is returned as is: the Ascend NPU graph adapter batches the tiles itself when
+        ``npu_vae_encoder_batch`` is set.
+        """
+        encode = self._encode_moments
+        if hasattr(encode, "map"):
+            return encode
+        batched = self.encoder_tile_batch
+        if batched is None:
+            batched = current_omni_platform.is_npu()
+        return _BatchedEncoder(encode) if batched else encode
+
     @torch.inference_mode()
     def encode_image_latent(self, image: Any, *, generator: torch.Generator, group: Any = None) -> torch.Tensor:
         """Sample the raw latent ``[1, C, 1, h, w]`` (FP16-rounded, FP32) of an RGB image.
@@ -472,7 +540,7 @@ class MiniMaxH3ImageVAE(nn.Module):
             raise ValueError("image must be at least 16 pixels on each axis")
         pixels = pixels[:, :, :height, :width].unsqueeze(2)
         if self.encoder_tiling:
-            moments = self._tiled(pixels, self._encode_moments, latent_in=False, group=group)
+            moments = self._tiled(pixels, self._tile_encoder(), latent_in=False, group=group)
         else:
             moments = self._encode_moments(pixels)
         moments = moments.to(torch.float32)
@@ -565,6 +633,39 @@ def _run_tiles(tiles: list[torch.Tensor], fn, group: Any) -> list[torch.Tensor]:
     gathered = stacked.new_empty((world * per_rank, *shape))
     dist.all_gather_into_tensor(gathered, stacked, group=group)
     return [gathered[(index % world) * per_rank + index // world] for index in range(len(tiles))]
+
+
+class _BatchedEncoder:
+    """``[encode(tile) for tile in tiles]`` as chunked batched forwards.
+
+    Serves the ``fn.map`` protocol of ``_run_tiles`` and returns one ``[1, C, 1, h, w]``
+    tensor per tile, the layout of the per-tile path that ``_run_tiles`` and
+    ``_assemble_tiles`` rely on. The encoder only has
+    per-sample layers. On Ascend NPU every tile of a batch is computed as it would
+    be alone, bitwise. On NVIDIA CUDA with TF32 enabled a tile's result depends
+    on the size of its batch and on its position in it: a batch differs from
+    single tiles by 1.4e-4 relative in RMS on H200. With TF32 disabled the batch
+    is bitwise equal to single tiles. The reference tiles are spread over the
+    ranks in a tile-parallel deployment, so with TF32 enabled batched tiles
+    differ between GPU layouts; the pipeline batches on CUDA only on request. A
+    batch of 16 needs about 3.6 GiB of transient memory on H200, against 0.4 GiB
+    for one tile at a time.
+    """
+
+    def __init__(self, encode: Callable[[torch.Tensor], torch.Tensor], batch_size: int = _ENCODER_TILE_BATCH) -> None:
+        self._encode = encode
+        self._batch_size = batch_size
+
+    def __call__(self, tile: torch.Tensor) -> torch.Tensor:
+        return self._encode(tile)
+
+    def map(self, tiles: list[torch.Tensor]) -> list[torch.Tensor]:
+        outputs: list[torch.Tensor] = []
+        for start in range(0, len(tiles), self._batch_size):
+            chunk = tiles[start : start + self._batch_size]
+            moments = self._encode(chunk[0] if len(chunk) == 1 else torch.cat(chunk))
+            outputs.extend(tile[None] for tile in moments.unbind(0))
+        return outputs
 
 
 class _TileGraphs:

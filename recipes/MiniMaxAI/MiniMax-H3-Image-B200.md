@@ -188,8 +188,13 @@ headroom on your host.
   every block.
 - `--additional-config` accepts `min_generation_area` (an integer, or `null`
   to generate at the requested size, which must then be a multiple of 32),
-  `vae_tile_parallel` (default `true`) and `text_encoder_cudnn_sdp` (default
-  `true`; `false` trades some speed for run-to-run determinism).
+  `vae_tile_parallel` (default `true`), `text_encoder_cudnn_sdp` (default
+  `true`; `false` trades some speed for run-to-run determinism),
+  `minimax_h3_image_text_prep_overlap` (default `true`; `false` prepares the
+  text-encoder inputs serially, before the reference encode) and
+  `minimax_h3_image_vae_encoder_batch` (default off on NVIDIA CUDA; `true`
+  encodes the reference tiles of the VAE encoder in batches, which is faster
+  but makes the edit output depend on the GPU layout).
 - Edits: give references at the canvas size of the requested aspect ratio and
   request that same size; combine several changes into one edit instead of
   chaining edits.

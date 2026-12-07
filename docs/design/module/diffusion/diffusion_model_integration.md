@@ -138,6 +138,34 @@ the PDD configuration and fused heads, tokenizer, processor, and VAE. Finding
 `model_index.json` in a cold or partially populated cache does not establish
 that these other required assets are available.
 
+## MiniMax-H3-Image encoder stage
+
+Before the denoising of an edit request, the pipeline encodes the reference
+images with the VAE encoder and prepares the host-side inputs of the Qwen3-VL
+text encoder (reference resize, image processor, token ids).
+
+- `MiniMaxH3ImageVAE` runs the causal convolutions of a single frame as the
+  equivalent 2-D convolutions on Ascend NPU and NVIDIA CUDA; other platforms
+  keep the 3-D convolution. The reference tiles are encoded in batches of 16
+  on Ascend NPU by default, where a batch is bitwise equal to single tiles.
+- On NVIDIA CUDA the tiles are encoded one per forward by default. With TF32
+  enabled, the cuDNN default, a batched tile depends on the size of its batch
+  and on its position in it, and a tile-parallel deployment spreads the
+  reference tiles over its ranks, so batching would make the edit output differ
+  between GPU layouts. `minimax_h3_image_vae_encoder_batch` in
+  `additional_config` opts into batching.
+- The text-encoder inputs do not depend on the reference encode, so a helper
+  thread prepares them while the device encodes the references;
+  `minimax_h3_image_text_prep_overlap` (default on) turns that off. The overlap
+  does not change the output.
+
+On NVIDIA CUDA with TF32 the 2-D convolution rounds differently from the 3-D
+one, so the edit output of a given seed changes with this encoder; with one
+tile per forward the output does not depend on how the reference tiles are
+spread over GPUs. Coverage lives in
+`tests/diffusion/models/minimax_h3/test_minimax_h3_image.py` and
+`test_minimax_h3_image_vae_cuda.py`.
+
 ## HunyuanImage3 AR KV token identity
 
 The HunyuanImage3 AR-to-DiT bridge carries the original prompt and generated
