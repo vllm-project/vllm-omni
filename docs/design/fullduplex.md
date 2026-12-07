@@ -1719,7 +1719,8 @@ opt in to model-driven yielding with
 `extra_body={"allow_speech_interruption": true}` (default `false`): a sampled
 `<|listen|>` on a unit that carries the user's speech (`is_speech`) is then kept,
 ends the turn and, in automatic-response sessions, closes the active response
-instead of scheduling another continuation; an engine-forced listen never
+instead of scheduling another continuation, after any speech the unit still
+carries has drained; an engine-forced listen never
 does. Silent units, including the engine's silence continuations, keep the
 rewrite. This is the yield path for
 `overlap_policy: "listen_only"` sessions and RL rollouts where user speech streams
@@ -1733,7 +1734,9 @@ a chunk terminator, and the Talker receives all forwarded tokens and their
 hidden states before that boundary, including any text after an intermediate
 EOS. Such text or a later speak decision reopens the turn. The bridge and
 Talker therefore report `turn_end` only when the final condition token is
-`<|turn_eos|>`, not merely when EOS occurs somewhere in the unit. For example,
+`<|turn_eos|>`, or when the unit ends in a kept `<|listen|>` flagged
+`duplex_speech_yield` by an opted-in session, not merely when EOS occurs
+somewhere in the unit. For example,
 `<|speak|><|turn_eos|><|speak|>green<|chunk_eos|>` delivers `green` and keeps the
 response open. Async lookahead after the actual chunk terminator is excluded.
 

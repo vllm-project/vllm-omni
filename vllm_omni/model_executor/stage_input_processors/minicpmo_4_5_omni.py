@@ -1255,7 +1255,15 @@ def llm2tts(
                         thinker_text = ""
         handoff_ids = _coerce_token_id_list(tts_token_ids_slice) if tts_token_ids_slice is not None else None
         native_turn_end_handoff = bool(
-            is_native_duplex_handoff and handoff_ids and handoff_ids[-1] == special_token_ids.get("turn_eos_token_id")
+            is_native_duplex_handoff
+            and handoff_ids
+            and (
+                handoff_ids[-1] == special_token_ids.get("turn_eos_token_id")
+                or (
+                    llm_output_ids[-1] == special_token_ids.get("listen_token_id")
+                    and _coerce_int(mm_output.get("duplex_speech_yield")) == 1
+                )
+            )
         )
         speech_flush = speech_restart = skip_speech = False
         spoken_text = None

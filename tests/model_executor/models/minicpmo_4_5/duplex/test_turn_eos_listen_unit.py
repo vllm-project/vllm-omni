@@ -73,6 +73,22 @@ def test_plugin_forwards_speech_closed_by_listen_to_the_talker() -> None:
     assert _decide([TEXT, TEXT, TURN_EOS, LISTEN]) is None
 
 
+def test_plugin_forwards_a_flagged_speech_yield_unit_to_the_talker() -> None:
+    output = _stage0_output([TEXT, TEXT, TURN_EOS, LISTEN])
+    output.multimodal_output["duplex_speech_yield"] = True
+    assert (
+        MiniCPMO45DuplexPlugin(lambda *args: None).decide_output(
+            stage_id=0,
+            final_stage_id=2,
+            segment_finished=True,
+            segment_token_ids=(TEXT, TEXT, TURN_EOS, LISTEN),
+            segment_output_metadata={},
+            output=output,
+        )
+        is None
+    )
+
+
 @pytest.mark.parametrize("final_stage", [0, 2])
 @pytest.mark.parametrize("token_ids", [[TEXT, TURN_EOS, LISTEN], [LISTEN, CHUNK_EOS]])
 def test_only_a_confirmed_interruption_listen_advances_the_bridge(final_stage: int, token_ids: list[int]) -> None:
