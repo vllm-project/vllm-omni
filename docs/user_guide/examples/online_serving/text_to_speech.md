@@ -153,6 +153,8 @@ For compatibility with clients that can only send `input`, AuK treats an input-o
 
 `extra_params` accepts `num_inference_steps`, `guidance_scale`, `sway`, `t_grid`, and `vae_sample`; `seed` is a top-level field.
 
+Invalid or non-finite numeric controls are rejected with HTTP 400 before engine submission. `num_inference_steps` must resolve to at least one step; an explicit `t_grid` must contain at least two finite, strictly increasing values.
+
 ```bash
 python examples/online_serving/text_to_speech/auk/speech_client.py \
     --model ckpts/auk-omni \

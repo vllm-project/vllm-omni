@@ -96,6 +96,18 @@ class AuKAdapter(ARTTSAdapter):
         for key in extra:
             if key not in {"num_inference_steps", "guidance_scale", "sway", "t_grid", "vae_sample"}:
                 return f"AuK does not support extra_params.{key}"
+        for key, convert in (("num_inference_steps", int), ("guidance_scale", float), ("sway", float)):
+            if key not in extra:
+                continue
+            error = f"AuK extra_params.{key} must be a finite number"
+            if key == "num_inference_steps":
+                error = "AuK extra_params.num_inference_steps must resolve to a positive integer"
+            try:
+                value = convert(extra[key])
+                if not math.isfinite(value) or (key == "num_inference_steps" and value < 1):
+                    return error
+            except (TypeError, ValueError, OverflowError):
+                return error
         t_grid = extra.get("t_grid")
         if t_grid is not None:
             t_grid_error = "AuK extra_params.t_grid must contain at least two finite, strictly increasing values"
@@ -103,7 +115,7 @@ class AuKAdapter(ARTTSAdapter):
                 return t_grid_error
             try:
                 values = [float(value) for value in t_grid]
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return t_grid_error
             if not all(math.isfinite(value) for value in values) or any(
                 right <= left for left, right in zip(values, values[1:])

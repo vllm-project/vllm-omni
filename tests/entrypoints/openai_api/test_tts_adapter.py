@@ -196,6 +196,7 @@ def test_auk_source_length_default_and_complete_instruction(auk_adapter):
         [0.5, 0.25],
         [0.0, float("nan")],
         [0.0, float("inf")],
+        [0.0, 10**400],
         [0.0, "invalid"],
         "0,1",
     ],
@@ -211,6 +212,42 @@ def test_auk_rejects_invalid_t_grid_before_dispatch(auk_adapter, t_grid):
 
     assert error == "AuK extra_params.t_grid must contain at least two finite, strictly increasing values"
     auk_adapter.ctx.server._resolve_ref_audio.assert_not_awaited()
+
+
+@pytest.mark.parametrize("name", ["num_inference_steps", "guidance_scale", "sway"])
+@pytest.mark.parametrize("value", [None, [], {}, float("nan"), float("inf"), "NaN", "Infinity"])
+def test_auk_rejects_invalid_numeric_knobs_before_dispatch(auk_adapter, name, value):
+    request = OpenAICreateSpeechRequest(input="Say hello.", duration_seconds=1, extra_params={name: value})
+
+    error = auk_adapter.validate(request)
+
+    assert error is not None and f"extra_params.{name}" in error
+    auk_adapter.ctx.server._resolve_ref_audio.assert_not_awaited()
+
+
+@pytest.mark.parametrize("steps", [0, -1])
+def test_auk_rejects_nonpositive_step_count(auk_adapter, steps):
+    request = OpenAICreateSpeechRequest(
+        input="Say hello.", duration_seconds=1, extra_params={"num_inference_steps": steps}
+    )
+
+    assert auk_adapter.validate(request) == "AuK extra_params.num_inference_steps must resolve to a positive integer"
+
+
+@pytest.mark.parametrize("extra", [{}, {"num_inference_steps": "4", "guidance_scale": "1.5", "sway": "-0.5"}])
+def test_auk_numeric_knob_defaults_and_coercions(auk_adapter, extra):
+    request = OpenAICreateSpeechRequest(input="Say hello.", duration_seconds=1, extra_params=extra)
+    defaults = [SamplingParams(max_tokens=1), OmniDiffusionSamplingParams(num_inference_steps=32, guidance_scale=2.0)]
+
+    assert auk_adapter.validate(request) is None
+    prepared = asyncio.run(auk_adapter.build(request, defaults, False))
+    updated = auk_adapter.apply_sampling_overrides(defaults, request)
+
+    assert updated[1].num_inference_steps == int(extra.get("num_inference_steps", 32))
+    assert updated[1].guidance_scale == float(extra.get("guidance_scale", 2.0))
+    assert prepared.prompt["additional_information"]["auk"]["sway"] == float(extra.get("sway", -1.0))
+    assert defaults[1].num_inference_steps == 32
+    assert defaults[1].guidance_scale == 2.0
 
 
 @pytest.mark.parametrize(
