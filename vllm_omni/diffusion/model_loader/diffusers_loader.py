@@ -229,7 +229,7 @@ def _dit_modules_for_mmap_plan(
 
 
 def _meta_components_outside_plan(
-    plan: object,
+    plan: HostWeightPlan,
     component_modules: Sequence[tuple[str, nn.Module]],
 ) -> list[str]:
     """Components left on meta although the plan does not own their source."""
@@ -979,6 +979,22 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                         ),
                         uses_allgather=encoder_uses_allgather,
                     )
+                    # The mmap path bypasses quantization finalization, so an
+                    # online-quantized encoder must keep the ordinary loader.
+                    # Exclude it here rather than passing the flag globally:
+                    # the DiT plan is still valid and must survive.
+                    quantized_encoders = [
+                        name for name, module in encoder_mmap_modules if self._has_online_quant(module)
+                    ]
+                    if quantized_encoders:
+                        logger.info(
+                            "Keeping online-quantized encoder(s) %s on the ordinary loader; "
+                            "the checkpoint-mmap path skips quantization finalization",
+                            quantized_encoders,
+                        )
+                        encoder_mmap_modules = tuple(
+                            (name, module) for name, module in encoder_mmap_modules if name not in quantized_encoders
+                        )
                     # Scope the online-quantization preflight to the DiTs
                     # actually being planned: an unselected DiT cannot
                     # disqualify an otherwise eligible encoder.

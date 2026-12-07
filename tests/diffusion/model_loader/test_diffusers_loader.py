@@ -3203,3 +3203,71 @@ def test_meta_component_outside_a_partial_plan_is_rejected():
     assert _meta_components_outside_plan(plan, (("transformer", transformer), ("encoder", encoder))) == ["encoder"]
     encoder.weight = nn.Parameter(torch.zeros(2, 2), requires_grad=False)
     assert _meta_components_outside_plan(plan, (("transformer", transformer), ("encoder", encoder))) == []
+
+
+def test_online_quantized_encoder_keeps_the_dit_mmap_plan(monkeypatch, tmp_path: Path):
+    """An online FP8 encoder must not take the plan, or the DiT, down with it."""
+    import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
+
+    class Pipeline(nn.Module):
+        _dit_modules: ClassVar[list[str]] = ["transformer"]
+        _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
+        _vae_modules: ClassVar[list[str]] = []
+        _resident_modules: ClassVar[list[str]] = []
+        _offload_plan = _encoder_mmap_plan(BackingKind.CHECKPOINT_MMAP)
+
+        def __init__(self):
+            super().__init__()
+            self.transformer = nn.Linear(2, 2, bias=False)
+            self.text_encoder = _SplitQKVEncoder()
+            self.text_encoder.q.quant_method = SimpleNamespace(uses_meta_device=True)
+            self.weights_sources = (
+                DiffusersPipelineLoader.ComponentSource(
+                    str(tmp_path / "transformer"), None, None, prefix="transformer."
+                ),
+                DiffusersPipelineLoader.ComponentSource(
+                    str(tmp_path / "text_encoder"), None, None, prefix="text_encoder."
+                ),
+            )
+
+    od_config = _loader_config(
+        dtype=torch.float32,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1, sequence_parallel_size=1, use_hsdp=False, tensor_parallel_size=1
+        ),
+        quantization_config="fp8",
+        diffusion_attention_schedule=None,
+        diffusion_offload_config={
+            "mode": "layer",
+            "components": ["dit", "text_encoder"],
+            "layer_options": {"dit": {"weight_transfer": "allgather"}},
+        },
+        model="unused",
+    )
+    loader = DiffusersPipelineLoader(LoadConfig(), od_config)
+    model = Pipeline()
+    planned_encoders: list[tuple[str, nn.Module]] = []
+    loaded_sources: list[str] = []
+
+    def fake_plan(_model, *, encoder_modules, **_kwargs):
+        planned_encoders.extend(encoder_modules)
+        return HostWeightPlanResult(
+            HostWeightPlan(
+                backing_kind="checkpoint_mmap",
+                bindings={},
+                planned_source_prefixes=frozenset({"transformer."}),
+            )
+        )
+
+    loader._init_from_load_format = lambda *_args, **_kwargs: model  # type: ignore[method-assign]
+    loader.load_weights = lambda _model, sources=(), **_: loaded_sources.extend(  # type: ignore[method-assign]
+        source.prefix for source in sources
+    )
+    loader._apply_skip_softmax_calibration = lambda _model: None  # type: ignore[method-assign]
+    monkeypatch.setattr(loader_mod, "build_checkpoint_mmap_plan", fake_plan)
+
+    assert loader.load_model(load_device="cpu") is model
+    assert planned_encoders == []
+    assert loaded_sources == ["text_encoder."]
+    plan = loader.take_host_weight_plan()
+    assert plan is not None and plan.planned_source_prefixes == frozenset({"transformer."})
