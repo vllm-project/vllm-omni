@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import inspect
 import threading
+from collections.abc import Iterable
 from contextlib import nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
@@ -332,10 +333,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         self._hidden_state_req_ids = set()
         self._omni_data_plane = (
             OmniRunnerDataPlane(self.vllm_config, self.model_config)
-            if uses_native_mrv2_data_plane(
-                self.model_config,
-                use_v2_model_runner=True,
-            )
+            if uses_native_mrv2_data_plane(self.model_config)
             else None
         )
 
@@ -580,14 +578,23 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
 
         ensure_moe_specialty_runner_compatible(self)
 
-    def reload_weights(self, *args: Any, **kwargs: Any) -> None:
+    def reload_weights(
+        self,
+        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
         """Preserve upstream reload arguments, but reject updates to shared weights."""
         if getattr(self, "_weight_share_backend", None) is not None:
             raise RuntimeError(
                 "A weight-sharing load was already attempted; "
                 "weight updates require full sharing-group teardown and worker recreation."
             )
-        super().reload_weights(*args, **kwargs)
+        if weights_iterator is not None and not is_checkpoint_format:
+            retired = getattr(self.model, "retired_weight_names", None)
+            if retired:
+                weights_iterator = ((name, tensor) for name, tensor in weights_iterator if name not in retired)
+        super().reload_weights(weights_iterator, weights_path=weights_path, is_checkpoint_format=is_checkpoint_format)
 
     def _publish_shared_backbone_if_configured(self) -> None:
         """Publish finalized AR backbone weights when this rank is a provider.
@@ -825,7 +832,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         if batch_req_state is None:
             return num_toks, max_query_len
         num_toks = batch_req_state.num_tokens
-        if batch_req_state.has_prefill:
+        if batch_req_state.has_prefill and not getattr(batch_req_state, "decode_graph_eligible", False):
             # Varlen decode graphs replay decodes only. Their query bound
             # alone would admit a short prefill.
             max_query_len = None

@@ -251,9 +251,16 @@ class OmniModelState(DefaultModelState):
         self._mtp_state.set_first_audio_sink(sink)
 
     def close_first_audio_sender(self) -> None:
+        # An aborted request may still be decoding on the side stream.
+        stream = self._mtp_state.first_audio_stream
+        if stream is not None:
+            stream.synchronize()
+            self._mtp_state.first_audio_stream = None
         sender = self._mtp_state.first_audio_sender
         if sender is not None:
             sender.close()
+            self._mtp_state.first_audio_sender = None
+        self._mtp_state._first_audio_valid = None
 
     def post_sample(
         self,

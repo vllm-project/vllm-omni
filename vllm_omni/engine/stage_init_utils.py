@@ -687,11 +687,7 @@ def extract_legacy_stage_metadata(stage_config: Any) -> StageMetadata:
         async_chunk_prewarm_payload_func = getattr(importlib.import_module(_mod), _fn)
 
     model_stage = engine_args.get("model_stage")
-    mrv2_unsupported_sampling_params = (
-        tuple(_get_attr_or_item(stage_config, "mrv2_unsupported_sampling_params", ()))
-        if _get_attr_or_item(engine_args, "use_v2_model_runner", False)
-        else ()
-    )
+    mrv2_unsupported_sampling_params = tuple(_get_attr_or_item(stage_config, "mrv2_unsupported_sampling_params", ()))
 
     if stage_type == "diffusion":
         return StageMetadata(
@@ -779,11 +775,7 @@ def extract_stage_metadata_from_omni_stage_config(
             runtime_cfg=stage_config.runtime_config,
             prompt_transform_func=_resolve_omni_metadata_hook(stage_config.prompt_transform_func),
             cfg_kv_collect_func=_resolve_omni_metadata_hook(stage_config.cfg_kv_collect_func),
-            mrv2_unsupported_sampling_params=(
-                tuple(stage_config.stage_pipeline_config.mrv2_unsupported_sampling_params)
-                if stage_config.model_config.use_v2_model_runner
-                else ()
-            ),
+            mrv2_unsupported_sampling_params=tuple(stage_config.stage_pipeline_config.mrv2_unsupported_sampling_params),
         )
 
     return StageMetadata(
@@ -802,11 +794,7 @@ def extract_stage_metadata_from_omni_stage_config(
         prompt_transform_func=_resolve_omni_metadata_hook(stage_config.prompt_transform_func),
         prompt_expand_func=_resolve_omni_metadata_hook(stage_config.prompt_expand_func),
         async_chunk_prewarm_payload_func=_resolve_omni_metadata_hook(stage_config.async_chunk_prewarm_payload_func),
-        mrv2_unsupported_sampling_params=(
-            tuple(stage_config.stage_pipeline_config.mrv2_unsupported_sampling_params)
-            if stage_config.model_config.use_v2_model_runner
-            else ()
-        ),
+        mrv2_unsupported_sampling_params=tuple(stage_config.stage_pipeline_config.mrv2_unsupported_sampling_params),
     )
 
 
@@ -1647,7 +1635,6 @@ def build_vllm_config(
     vllm_wm_config = to_vllm_watermark_config(
         watermark_config,
         stage_config.final_output_type,
-        omni_engine_args.use_v2_model_runner,
     )
     if vllm_wm_config is not None:
         omni_engine_args.watermark_config = vllm_wm_config
@@ -2078,8 +2065,26 @@ def get_stage_connector_spec(
     omni_transfer_config: Any,
     stage_id: int,
     async_chunk: bool,
+    *,
+    stage_config: Any = None,
+    local_stages: Sequence[Any] = (),
 ) -> dict[str, Any]:
     """Return the first connector spec for a stage data-plane edge."""
+    spec = _get_stage_edge_spec(omni_transfer_config, stage_id)
+    hook = _resolve_omni_metadata_hook(stage_pipeline_hook(stage_config, "first_frame_connector_spec_func"))
+    if hook is None:
+        return spec
+    return hook(stage_config, spec, local_stages, lambda sid: _get_stage_edge_spec(omni_transfer_config, sid))
+
+
+def stage_pipeline_hook(stage_config: Any, name: str) -> str | None:
+    """Return a pipeline-declared hook path for a structured or legacy stage config."""
+    if isinstance(stage_config, BaseVllmOmniStageConfig):
+        return getattr(stage_config.stage_pipeline_config, name, None)
+    return _get_attr_or_item(stage_config, name) if stage_config is not None else None
+
+
+def _get_stage_edge_spec(omni_transfer_config: Any, stage_id: int) -> dict[str, Any]:
     from vllm_omni.distributed.omni_connectors import get_stage_connector_config
 
     stage_connectors_cfg = get_stage_connector_config(omni_transfer_config, stage_id)
