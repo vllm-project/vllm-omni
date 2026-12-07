@@ -440,6 +440,7 @@ class MiniMaxH3ImagePipeline(
                     "Text reuse requires native unquantized CUDA Flash TP2/USP1/DP1",
                 )
         independent = self.transformer.independently_managed_offload_paths()
+        self._prefill_adaln = bool(independent) and get_tensor_model_parallel_world_size() == 1
         if retain:
             from vllm_omni.diffusion.offloader.config import resolve_offload
 
@@ -759,6 +760,16 @@ class MiniMaxH3ImagePipeline(
         sigmas = minimax_h3_image_run_sigmas(self.pdd_sigmas)
         sigma_values = torch.tensor(sigmas, dtype=torch.float32, device=self.device)
         deltas = sigma_values[:-1] - sigma_values[1:]
+        if self._prefill_adaln:
+            self.transformer.prefill_adaln_projections(
+                branch.unique_step_timesteps(
+                    t_video=1.0 - sigma,
+                    t_audio=1.0 - sigma,
+                    imgvid_cond_timestep=MINIMAX_H3_IMGVID_COND_TIMESTEP,
+                    audio_ref_cond_timestep=1.0,
+                )[0]
+                for sigma in sigmas[:num_steps]
+            )
         refined_text = None
         if self._reuse_refined_text and not grids:
             if self.training or torch.is_grad_enabled():

@@ -302,6 +302,56 @@ def test_image_dlo_cpu_adaln_rejects_unqualified_compositions(
         h3.MiniMaxH3DiTModel(config)
 
 
+def test_image_adaln_prefill_stages_only_missing_projections_once(mocker):
+    class Linear(torch.nn.Linear):
+        def forward(self, x):
+            return super().forward(x), None
+
+    cache = MiniMaxH3RuntimeAdalnCache(offload_weights=True)
+    arch = h3.MiniMaxH3DiTArchConfig(hidden_size=8, time_embed_dim=4)
+    mocker.patch.object(blocks, "ColumnParallelLinear", return_value=Linear(4, 144, dtype=torch.bfloat16))
+    projection = h3.MiniMaxH3AdalnProj(
+        arch, 144, None, expand_ratio=6, modality_num=3, prefix="blocks.0.adaln_proj", adaln_cache=cache
+    )
+    weight = projection.linear.weight.data
+
+    def load():
+        projection.linear.weight.data = weight.clone()
+
+    def offload():
+        projection.linear.weight.data = weight
+
+    stager = mocker.Mock()
+    stager.load.side_effect = load
+    stager.offload.side_effect = offload
+    projection._weight_stager = stager
+    mocker.patch.object(projection, "_prepare_weight_stager")
+    calls = mocker.spy(projection.linear, "forward")
+    embeddings = (torch.arange(4.0).reshape(1, 4), torch.arange(8.0).reshape(2, 4))
+    inputs = {tensor_digest(embedding): embedding for embedding in embeddings}
+
+    with torch.no_grad():
+        expected = [projection.linear(torch.nn.functional.silu(x).to(torch.bfloat16))[0] for x in embeddings]
+        calls.reset_mock()
+        projection.prefill_projections(inputs)
+        stager.load.assert_called_once()
+        stager.offload.assert_called_once()
+        assert [tuple(call.args[0].shape) for call in calls.call_args_list] == [(1, 4), (2, 4)]
+        assert projection.linear.weight.data_ptr() == weight.data_ptr()
+
+        for embedding, result in zip(embeddings, expected, strict=True):
+            cache.prepare(embedding)
+            assert torch.equal(projection._project(embedding), result)
+        projection.prefill_projections(inputs)
+        stager.load.assert_called_once()
+        assert calls.call_count == 2
+
+        new_embedding = embeddings[0] + 1
+        projection.prefill_projections(inputs | {tensor_digest(new_embedding): new_embedding})
+        assert stager.load.call_count == stager.offload.call_count == 2
+        assert calls.call_count == 3
+
+
 def test_compiled_h3_projection_keeps_cache_and_tensor_graphs(monkeypatch, mocker):
     class Linear(torch.nn.Linear):
         def __init__(self, in_features, out_features, *, params_dtype, bias=True, **kwargs):

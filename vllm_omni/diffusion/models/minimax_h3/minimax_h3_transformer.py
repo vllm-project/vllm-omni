@@ -33,6 +33,8 @@ from vllm_omni.diffusion.attention.backends.abstract import (
 )
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
 from vllm_omni.diffusion.cache.cachedit import CacheDiTAdapterConfig
+from vllm_omni.diffusion.cache.exact_projection_cache import tensor_digest
+from vllm_omni.diffusion.cancellation import check_request_cancellation
 from vllm_omni.diffusion.distributed.sp_plan import (
     SequenceParallelInput,
     SequenceParallelOutput,
@@ -1057,6 +1059,16 @@ class MiniMaxH3DiTModel(nn.Module):
                 for parameter in block.attn.to_gate_compress.parameters():
                     parameter.missing_param_init = "error"
         self.vsa_gates_enabled = True
+
+    def prefill_adaln_projections(self, timestep_groups: Iterable[torch.Tensor]) -> None:
+        """Prepare all missing AdaLN outputs with one upload per projection."""
+        embeddings = {}
+        for timesteps in timestep_groups:
+            embedding = self.time_embedder(timesteps)
+            embeddings[tensor_digest(embedding)] = embedding
+        for layer in (*self.blocks, self.final_layer):
+            check_request_cancellation()
+            layer.adaln_proj.prefill_projections(embeddings)
 
     def independently_managed_offload_paths(self) -> frozenset[str]:
         """Declare CPU projections that retain their own staging under DLO."""

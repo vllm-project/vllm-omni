@@ -146,8 +146,18 @@ class ExactProjectionCache:
         )
         if value is None:
             value = compute()
-        if cached is not None:
-            self._bytes -= self._entries.pop(key)[2]
+        self._store(key, signature, value)
+        return value
+
+    def _store(
+        self,
+        key: tuple[str, str, tuple[Any, ...]],
+        signature: tuple[Any, ...] | None,
+        value: torch.Tensor,
+    ) -> None:
+        previous = self._entries.pop(key, None)
+        if previous is not None:
+            self._bytes -= previous[2]
         size = value.numel() * value.element_size()
         if signature is not None and self._bytes + size <= self.max_bytes:
             # Retain a reusable subset when a long denoising schedule exceeds
@@ -156,7 +166,6 @@ class ExactProjectionCache:
             # Own the cached storage even if a provider returns workspace views.
             self._entries[key] = (signature, value.detach().clone(), size)
             self._bytes += size
-        return value
 
     def _lookup_precomputed(self, name: str, embedding: torch.Tensor, signature: Any) -> torch.Tensor | None:
         """Return a validated TP1 projection, or None to execute the original.

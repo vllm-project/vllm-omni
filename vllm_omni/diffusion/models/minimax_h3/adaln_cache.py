@@ -13,7 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -80,6 +80,35 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
             self.sidecar = None
             return
         self._sidecar_plan = self.sidecar._embedding_plans.get(self._key)
+
+    def prefill_projection(
+        self,
+        name: str,
+        module: nn.Module,
+        embeddings: Mapping[str, torch.Tensor],
+        compute: Callable[[Sequence[torch.Tensor]], Sequence[torch.Tensor]],
+    ) -> None:
+        """Fill the exact TP1 cache while the projection is materialized once."""
+        if not self.max_bytes or torch.is_grad_enabled() or self._has_forward_hooks(module):
+            return
+        try:
+            signature = self._signature(module)
+        except RuntimeError:
+            return
+
+        missing = {}
+        for digest, embedding in embeddings.items():
+            key = digest, name, self._numerical_settings(embedding.device.type)
+            entry = self._entries.get(key)
+            if entry is None or entry[0] != signature:
+                missing[key] = embedding
+        if not missing:
+            return
+
+        values = compute(tuple(missing.values()))
+        if self._signature(module) == signature:
+            for key, value in zip(missing, values, strict=True):
+                self._store(key, signature, value)
 
     def _lookup_precomputed(self, name: str, embedding: torch.Tensor, signature: Any) -> torch.Tensor | None:
         if (

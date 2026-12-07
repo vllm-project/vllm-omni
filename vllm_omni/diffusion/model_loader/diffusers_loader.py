@@ -810,7 +810,6 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 dit_uses_allgather = dit_distributed_offload and resolved_offload.uses_allgather(DIT_COMPONENT)
                 tensor_parallel_size = int(self.parallel_config.tensor_parallel_size)
                 use_hsdp = bool(self.parallel_config.use_hsdp)
-                # Runtime topology has already resolved the optional dimensions.
                 data_parallel_size = cast(int, self.parallel_config.data_parallel_size)
                 sequence_parallel_size = cast(int, self.parallel_config.sequence_parallel_size)
                 dlo_group_size = data_parallel_size if data_parallel_size > 1 else sequence_parallel_size
@@ -882,8 +881,6 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 hwr_active = hwr_state is not None
                 if hwr_active and hwr_state is not None:
                     self.host_weight_plan = cast(HostWeightPlan | None, hwr_state.get("plan"))
-                # The mmap plan owns the whole DiT. Independently staged projections
-                # need their ordinary CPU weights before DLO takes the remaining tensors.
                 if (
                     dit_distributed_offload
                     and not hwr_active
