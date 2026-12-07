@@ -2162,6 +2162,13 @@ class MiniMaxH3Pipeline(
         od_config = getattr(self, "od_config", None)
         if od_config is None:
             return False
+        if getattr(self, "_file_backed_vae_factories", None) is not None and isinstance(
+            component, (MiniMaxH3VideoVAE, MiniMaxH3AudioVAE, _VideoVAEPartProxy)
+        ):
+            # Per-stage VAEs are built on the host and staged by their own
+            # residency stagers around each codec phase, so the shared offload
+            # policy does not describe them.
+            return True
         if od_config.diffusion_offload_config is None:
             # The compatibility topology stages every component it can.
             return offload_streams_blocks(od_config)
