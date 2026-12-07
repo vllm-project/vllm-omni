@@ -84,7 +84,7 @@ def _enable_moe_routing_cudagraph_specialize(vllm_config: VllmConfig) -> None:
     ``object.__setattr__(..., False)`` before model load is still honored as
     an opt-out for tests / tooling; ``CompilationConfig`` forbids this key in
     deploy YAML / ``--compilation-config`` JSON, so user-facing remediation is
-    V1 ``MammothGPUARModelRunner`` or a cudagraph mode without FULL.
+    a cudagraph mode without FULL.
     """
     compilation_config = getattr(vllm_config, "compilation_config", None)
     if compilation_config is None:
@@ -277,8 +277,8 @@ def moe_forward(
             raise RuntimeError(
                 "MammothModa2 MoE CUDA-graph capture requires gen_token_mask; "
                 "keep input_ids on the mm graph path via requires_raw_input_tokens. "
-                "If capture still fails (for example under model_runner: v2 or a "
-                "PP path that drops the mask), set enforce_eager: true. "
+                "If capture still fails (for example on a PP path that drops the mask), "
+                "set enforce_eager: true. "
                 "PIECEWISE is not a workaround: MoE still hits this path whenever "
                 "the current stream is capturing."
             )
