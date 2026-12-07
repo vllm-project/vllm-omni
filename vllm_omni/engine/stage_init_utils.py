@@ -2051,7 +2051,7 @@ def load_omni_transfer_config_for_model(
 
     try:
         if config_path is None:
-            return None
+            return load_omni_transfer_config(config_dict={}, deployment_scope=deployment_scope)
         from vllm_omni.config.stage_config import resolve_deploy_yaml
 
         resolved_dict = resolve_deploy_yaml(config_path)
@@ -2125,6 +2125,9 @@ def _get_stage_edge_spec(omni_transfer_config: Any, stage_id: int) -> dict[str, 
         # Other stages in this pipeline use explicit connectors, so this stage
         # is orchestrator-only and must neither wait for nor send connector chunks.
         return {"extra": {"role": "none"}}
+    default_connector = getattr(omni_transfer_config, "default_connector", None)
+    if default_connector is not None:
+        return {"name": default_connector.name, "extra": dict(default_connector.extra)}
     return {}
 
 
