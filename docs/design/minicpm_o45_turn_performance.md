@@ -290,7 +290,11 @@ If setup or warmup runs out of memory, even on a later batch, the wrapper
 checks whether dropping the reserve saves space after frame alignment. If so,
 it retires graphs using that arena, releases the buffers and retries once at
 the capacity needed by the current shape. This retry ends when capture begins.
-On NPU, a failed input clone before warmup still allows lazy capture.
+If the input clone still runs out of memory, or no smaller allocation is
+available, CUDA disables Whole-Euler graphs and continues the same decode
+through the step or eager path. This also applies to slot graphs. Active
+requests retain their resident history until the fallback reads it. On NPU,
+the same pre-warmup failure leaves the wrapper eligible for lazy capture.
 
 The MiniCPM Code2Wav stage runs CAM++ speaker embedding on CUDA and NPU using
 the in-tree torch model with FP32 weights and inputs, loaded from the

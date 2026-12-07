@@ -91,13 +91,13 @@ def test_npu_clone_oom_allows_lazy_whole_euler_capture():
         precapture_hift=lambda: 0,
         prepare_prompt=lambda *args: object(),
         precapture_whole_euler=capture,
-        precapture_flow_encoder=lambda features: 0,
-        precapture_chunk_encoder=Mock(return_value=0),
+        precapture_flow_encoder=Mock(return_value=0),
+        precapture_chunk_encoder=lambda features: 0,
     )
     model = SimpleNamespace(backend=backend, _normalized_default_prompt=lambda: (None, "prompt"))
     MiniCPMO45Code2Wav._precapture_default_prompt(model)
     x.clone.assert_called_once()
-    backend.precapture_chunk_encoder.assert_called_once()
+    backend.precapture_flow_encoder.assert_called_once()
     assert graph.enabled and not getattr(graph, "_failed", False)
 
 

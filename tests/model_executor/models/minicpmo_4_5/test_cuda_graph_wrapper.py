@@ -1843,9 +1843,27 @@ def test_whole_euler_graphs_share_one_attention_storage(monkeypatch: pytest.Monk
     assert wrapper.arena._att is None
 
 
+def _fail_first_staging_clone(monkeypatch, arena, failures):
+    get_x = arena.get_x_staging
+
+    def fail():
+        failures.append("clone")
+        raise torch.OutOfMemoryError("simulated input clone OOM")
+
+    def stage(*args):
+        x = get_x(*args)
+        if not failures:
+            x.clone = fail
+        return x
+
+    monkeypatch.setattr(arena, "get_x_staging", stage)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
 @pytest.mark.parametrize(
-    "oom_at", [None, "arena", "mask", "warmup"], ids=["headroom", "arena_oom", "mask_oom", "warmup_oom"]
+    "oom_at",
+    [None, "arena", "mask", "clone", "warmup"],
+    ids=["headroom", "arena_oom", "mask_oom", "clone_oom", "warmup_oom"],
 )
 def test_whole_euler_storage_growth_retires_the_graphs_on_the_old_storage(
     monkeypatch: pytest.MonkeyPatch, oom_at: str | None
@@ -1907,6 +1925,8 @@ def test_whole_euler_storage_growth_retires_the_graphs_on_the_old_storage(
                 raise torch.OutOfMemoryError("simulated Euler warmup OOM")
         return run_euler_loop(*args, **kwargs)
 
+    if oom_at == "clone":
+        _fail_first_staging_clone(monkeypatch, arena, failures)
     monkeypatch.setattr(arena, "att_cache_view", constrained_cache_view)
     monkeypatch.setattr(arena, "get_mask_staging", constrained_mask_staging)
     monkeypatch.setattr(wrapper, "_run_euler_loop", constrained_euler_loop)
@@ -2470,6 +2490,43 @@ def _tiny_upstream_dit() -> nn.Module:
         for parameter in estimator.parameters():
             parameter.normal_(0.0, 0.1)
     return estimator.eval().cuda()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("slots", [False, True], ids=["arena", "slots"])
+@torch.no_grad()
+def test_whole_euler_clone_oom_finishes_decode(monkeypatch: pytest.MonkeyPatch, slots: bool) -> None:
+    model = _whole_euler_token2wav()
+    estimator = model.flow.decoder.estimator = _tiny_upstream_dit()
+    adapter = BatchedToken2Wav(model, cfm_graph_config={"enabled": False})
+    inputs = (
+        torch.randn(1, 4, 16, device="cuda"),
+        torch.randn(1, 4, device="cuda"),
+        torch.randn(1, 4, 16, device="cuda"),
+    )
+    keep = (0, 4)
+    _, cnn, att = adapter._decode_cfm(*inputs, cnn_cache=None, att_cache=None)
+    expected = adapter._decode_cfm(*inputs, cnn_cache=cnn, att_cache=[att], att_keep=keep)
+    wrapper = WholeEulerCFMGraphWrapper(
+        estimator=estimator,
+        n_timesteps=adapter.n_timesteps,
+        max_graphs=8,
+        query_bucket_frames=16,
+        att_slots=int(slots),
+        ragged_body=BatchedToken2Wav._blocks_forward_chunk_ragged,
+        modulation_fn=lambda t: t,
+    )
+    adapter._whole_euler_graph_wrapper = wrapper
+    history = wrapper._ensure_slot_pool(keep).adopt(att) if slots else att
+    if slots:
+        monkeypatch.setattr(wrapper, "_ensure_graph", Mock(side_effect=AssertionError("disabled arena capture")))
+    failures: list[str] = []
+    _fail_first_staging_clone(monkeypatch, wrapper._slot_arena if slots else wrapper.arena, failures)
+    actual = adapter._decode_cfm(*inputs, cnn_cache=cnn, att_cache=[history], att_keep=keep)
+    assert failures == ["clone"]
+    assert not wrapper.enabled and not wrapper._cache and not wrapper._slot_graphs
+    assert wrapper.slot_pool is None and not wrapper._slot_arena._buffers
+    torch.testing.assert_close(actual, expected)
 
 
 def _ragged_mask(lengths: list[int], width: int, offset: int) -> torch.Tensor:

@@ -1495,6 +1495,9 @@ class WholeEulerCFMGraphWrapper:
         self.enabled = False
         self._flush()
         self._retire(self._slot_graphs)
+        self._slot_arena.clear()
+        self.slot_pool = None
+        self._capture_key_masks.clear()
 
     def _run_euler_loop(
         self,
@@ -1785,12 +1788,21 @@ class WholeEulerCFMGraphWrapper:
         where: str,
         retry_pre_capture_oom: bool = False,
     ) -> tuple | None:
-        """Warm up and capture one graph over filled ``statics``; ``None`` (and disabled) on failure."""
+        """Return a captured graph or decline replay so the caller can fall back."""
         static_x = statics.x
         loop_args = (statics, out_cnn_cache, out_att_cache)
         memory_before = _memory_snapshot(self.device)
         warmup_started = time.perf_counter()
-        initial_x = static_x.clone()
+        try:
+            initial_x = static_x.clone()
+        except torch.OutOfMemoryError:
+            if retry_pre_capture_oom:
+                raise
+            if self.device.type == "cuda":
+                self._disable("input clone ran out of memory", key)
+            else:
+                logger.warning("Skipping Whole-Euler graph %s after input clone OOM", key)
+            return None
         capture_entered = False
         try:
             current_stream = _graph_api(self.device).current_stream(self.device)
@@ -2334,6 +2346,8 @@ class WholeEulerCFMGraphWrapper:
                     for cache, length in zip(slotted[2], prompt_lengths, strict=True):
                         cache.layout = cache.layout[:length]
                 return slotted
+            if not self.enabled:
+                return None
         # NPU mixed-offset arena replay is controlled by the NPU batching configuration.
         if mixed_offsets and x.device.type != "cuda" and not (x.device.type == "npu" and self.npu_mixed_history):
             return None
