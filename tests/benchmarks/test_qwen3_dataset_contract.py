@@ -46,7 +46,6 @@ def test_non_duplex_dataset_matrix(platform):
         }
         if platform == "cuda"
         else {
-            ("default", "seed-tts", 32, True),
             *{("async-prefix", "seed-tts", c, c == 32) for c in (1, 16, 32, 64)},
         }
     )
@@ -83,7 +82,6 @@ def test_dataset_server_groups_do_not_share_a_failed_media_engine():
 @pytest.mark.parametrize(
     "config_file,test_name,prefix",
     [
-        ("test_qwen3_omni_non_full_duplex.json", "test_qwen3_omni_datasets_npu_default", False),
         ("test_qwen3_omni_non_full_duplex.json", "test_qwen3_omni_datasets_npu_async_prefix", True),
         ("test_qwen3_omni_duplex_omni_duplex_eval.json", "test_qwen3_omni_duplex_omni_duplex_eval_npu", True),
     ],

@@ -18,12 +18,11 @@ report generation. The `function` filter excludes these benchmark jobs.
 | CUDA | default | English Seed-TTS | 64 | 1088 | yes |
 | CUDA | async-prefix | Daily-Omni | 8 | 1197 | yes |
 | CUDA | async-prefix | English Seed-TTS | 1 / 16 / 32 / 64 | 32 / 256 / 512 / 1088 | at 64 |
-| NPU | default | English Seed-TTS | 32 | 1088 | yes |
 | NPU | async-prefix | English Seed-TTS | 1 / 16 / 32 / 64 | 32 / 256 / 1088 / 1088 | at 32 |
 
 The CUDA matrix has six runs. A3 nightly runs the four async-prefix Seed-TTS
-cases and uploads their performance JSON. The default NPU case is available
-for local runs. Seed-TTS accuracy cases use all 1088 utterances.
+cases and uploads their performance JSON. Seed-TTS accuracy cases use all
+1088 utterances.
 Performance-only tiers use fixed prefixes of the pinned manifest:
 32 utterances at c1, 256 at c16 and 512 at CUDA c32. Every tier requires
 complete request/audio/metric coverage for its configured sample count.
@@ -42,8 +41,9 @@ thresholds; `result_metadata` declares deployment labels and device counts.
 The model, backend, input packing and Seed-TTS system prompt are explicit JSON
 parameters, so another model can reuse the same path with its own settings.
 
-Both deployments use MRv2. Default disables async chunk and all stage prefix
-caches. Async-prefix enables async chunk and Thinker prefix caching only.
+Both profiles use MRv2. The CUDA default case disables async chunk and all
+stage prefix caches. Async-prefix enables async chunk and Thinker prefix
+caching only.
 CUDA uses two inference devices: Thinker TP1 on device 0, Talker and Code2Wav
 share device 1. CUDA Seed-TTS evaluators reuse device 1 after measurement.
 NPU inherits the production topology and memory limits: Thinker TP2 on devices
