@@ -71,7 +71,9 @@ DLO_CUDA_SERVER = OmniServerParams(model=MODEL, server_args=DLO_ARGS, startup_ti
 DLO_NPU_SERVER = OmniServerParams(
     model=MODEL,
     server_args=[*DLO_ARGS, "--enforce-eager"],
-    startup_timeout=1200,
+    # A3 READY build #13301 spent 858 s loading weights before offload setup.
+    init_timeout=1200,
+    startup_timeout=1500,
 )
 DLO_CASES = [
     pytest.param(
