@@ -64,7 +64,12 @@ def test_shared_workload_updates_propagate_without_editing_adapter(recipe):
     workload = result["benchmark_params"][0]
     for field in ("num_prompts", "max_concurrency", "num_warmups", "seed_tts_system_prompt", "seed", "dataset_source"):
         assert workload[field] == params[field]
-    assert workload["result_validation"] == params["result_validation"]
+    assert workload["result_validation"]["accuracy"] is False
+    assert workload["result_validation"]["require_audio"] is True
+    assert "accuracy_baseline" not in workload["result_validation"]
+    assert workload["seed_tts_wer_eval"] is False
+    assert workload["benchmark_env"]["SEED_TTS_WER_EVAL"] == "0"
+    assert "SEED_TTS_SIM_EVAL" not in workload["benchmark_env"]
     assert "baseline" not in workload and "baseline_confirmation" not in workload
     assert workload["result_metadata"]["comparison_status"] == "candidate"
     assert "model_runner" not in workload["result_metadata"]
@@ -268,6 +273,7 @@ def test_benchmark_addition_records_provenance_and_rejects_source_collision(reci
     root, adapter = recipe
     path, configs, _, source = source_case(root, adapter)
     source.pop("benchmark_env", None)
+    adapter["benchmark_overrides"].pop("benchmark_env", None)
     path.write_text(json.dumps(configs))
     adapter["benchmark_additions"] = {
         "benchmark_env": {"value": {"SEED_TTS_EVAL_DEVICE": "cuda:1"}, "reason": "Use the existing scorer allocation."}

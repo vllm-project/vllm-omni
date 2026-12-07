@@ -46,6 +46,46 @@
       "expected": true,
       "value": false,
       "reason": "The audited SGLang-Omni chat path does not propagate cache_salt; this candidate disables radix cache."
+    },
+    "benchmark_env": {
+      "expected": {
+        "SEED_TTS_WER_EVAL": "1",
+        "SEED_TTS_SIM_EVAL": "1",
+        "SEED_TTS_UTMOS_EVAL": "0"
+      },
+      "value": {
+        "SEED_TTS_WER_EVAL": "0",
+        "SEED_TTS_UTMOS_EVAL": "0"
+      },
+      "reason": "Official comparison does not score Seed-TTS. SEED_TTS_SIM_EVAL is not set. UTMOS stays off."
+    },
+    "seed_tts_wer_eval": {
+      "expected": true,
+      "value": false,
+      "reason": "The source C64 point requests WER. This comparison does not run that gate."
+    },
+    "result_validation": {
+      "expected": {
+        "accuracy": true,
+        "require_audio": true,
+        "metrics": {
+          "mean_audio_rtf": "num_audio_rtf_samples",
+          "mean_audio_ttfp_ms": "num_audio_ttfp_samples"
+        },
+        "accuracy_baseline": {
+          "max_seed_tts_mean_wer": 0.05,
+          "min_seed_tts_mean_sim": 0.75
+        }
+      },
+      "value": {
+        "accuracy": false,
+        "require_audio": true,
+        "metrics": {
+          "mean_audio_rtf": "num_audio_rtf_samples",
+          "mean_audio_ttfp_ms": "num_audio_ttfp_samples"
+        }
+      },
+      "reason": "Accuracy checks require WER and SIM scores. Audio coverage stays; those gates do not."
     }
   },
   "extra_body_additions": {
@@ -94,7 +134,7 @@
       "This recipe follows main vllm_omni/deploy/qwen3_omni_moe.yaml platforms.npu: Thinker TP2 on devices 0,1 at memory 0.6, Talker on device 2 at 0.6, one Code2Wav on device 2 at 0.3. It is an intentional divergence from the issue 192 two-card split.",
       "SGLang has no cudagraph_mode, so main's PIECEWISE setting is not copied. Talker prefill is unchunked, so its max_num_batched_tokens 8192 is not set. Thinker chunked_prefill_size is 8192.",
       "sgl_qwen3_omni_seed_tts_npu_replica2.yaml still uses two Code2Wav processes and is not selected.",
-      "SGLang chat does not propagate cache_salt, so radix cache is disabled. Main platforms.npu also turns Thinker prefix caching off.",
+      "SGLang chat does not propagate cache_salt, so radix cache is disabled. Main platforms.npu also turns Thinker prefix caching off. WER and SIM are off. SEED_TTS_SIM_EVAL is not set.",
       "Inter-chunk latency is not measured by this benchmark. Device execution is not validated."
     ],
     "thinker_prefix_caching": false,

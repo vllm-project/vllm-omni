@@ -78,6 +78,11 @@ def test_adapter_keeps_source_workload(name):
     elif name == "qwen3-omni":
         assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == ("seed-tts", [64], [1088])
         assert params["omni_isolate_prefix_cache"] is False
+        assert params["seed_tts_wer_eval"] is False
+        assert params["benchmark_env"]["SEED_TTS_WER_EVAL"] == "0"
+        assert "SEED_TTS_SIM_EVAL" not in params["benchmark_env"]
+        assert params["result_validation"]["accuracy"] is False
+        assert "accuracy_baseline" not in params["result_validation"]
         assert mark["num_cards"] == 3
         deploy = yaml.safe_load(
             (resolver.ROOT / "tests/dfx/perf/deploy/sgl_qwen3_omni_seed_tts_npu.yaml").read_text(encoding="utf-8")

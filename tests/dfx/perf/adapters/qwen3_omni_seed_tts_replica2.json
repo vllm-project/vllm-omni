@@ -29,6 +29,46 @@
       "expected": true,
       "value": false,
       "reason": "The audited SGLang-Omni chat path does not propagate cache_salt; this candidate disables radix cache."
+    },
+    "benchmark_env": {
+      "expected": {
+        "SEED_TTS_WER_EVAL": "1",
+        "SEED_TTS_SIM_EVAL": "1",
+        "SEED_TTS_UTMOS_EVAL": "0"
+      },
+      "value": {
+        "SEED_TTS_WER_EVAL": "0",
+        "SEED_TTS_UTMOS_EVAL": "0"
+      },
+      "reason": "Official comparison does not score Seed-TTS. SEED_TTS_SIM_EVAL is not set. UTMOS stays off."
+    },
+    "seed_tts_wer_eval": {
+      "expected": true,
+      "value": false,
+      "reason": "The source C64 point requests WER. This comparison does not run that gate."
+    },
+    "result_validation": {
+      "expected": {
+        "accuracy": true,
+        "require_audio": true,
+        "metrics": {
+          "mean_audio_rtf": "num_audio_rtf_samples",
+          "mean_audio_ttfp_ms": "num_audio_ttfp_samples"
+        },
+        "accuracy_baseline": {
+          "max_seed_tts_mean_wer": 0.05,
+          "min_seed_tts_mean_sim": 0.75
+        }
+      },
+      "value": {
+        "accuracy": false,
+        "require_audio": true,
+        "metrics": {
+          "mean_audio_rtf": "num_audio_rtf_samples",
+          "mean_audio_ttfp_ms": "num_audio_ttfp_samples"
+        }
+      },
+      "reason": "Accuracy checks require WER and SIM scores. Audio coverage stays; those gates do not."
     }
   },
   "extra_body_additions": {"audio": {"format": "wav"}},
@@ -52,7 +92,7 @@
     "comparison_gaps": [
       "SGLang-Omni chat does not propagate cache_salt; radix cache is disabled, unlike the vLLM async-prefix baseline.",
       "The existing vLLM C64 baseline has one code2wav replica; this candidate has two.",
-      "Inter-chunk latency is not measured by this benchmark."
+      "Inter-chunk latency is not measured by this benchmark. WER and SIM are off. SEED_TTS_SIM_EVAL is not set."
     ],
     "thinker_prefix_caching": false,
     "prefix_cache_isolation": false,

@@ -188,6 +188,10 @@ def test_seed_tts_replica2_candidate_preserves_source_and_reports_alignment_gaps
         assert params[field] == baseline[field]
     assert "baseline" not in params
     assert params["omni_isolate_prefix_cache"] is False
+    assert params["seed_tts_wer_eval"] is False
+    assert params["benchmark_env"]["SEED_TTS_WER_EVAL"] == "0"
+    assert "SEED_TTS_SIM_EVAL" not in params["benchmark_env"]
+    assert params["result_validation"]["accuracy"] is False
     workload = experiment_metadata.resolved_workload(
         params, num_prompts=1088, num_warmups=64, request_rate="inf", max_concurrency=64
     )
