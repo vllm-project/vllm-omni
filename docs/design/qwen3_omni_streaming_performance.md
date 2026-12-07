@@ -180,8 +180,8 @@ The turn profile enables Thinker prefix caching on NPU; the duplex profile
 keeps its explicit opt-out. The platform section does not override this
 profile-level choice. Talker and Code2Wav keep prefix caching disabled.
 
-The NPU Thinker uses `FULL_AND_PIECEWISE` with decode capture sizes through
-64 requests and prefill capture sizes through 4608 tokens. Capture grids
+The NPU Thinker uses `FULL_AND_PIECEWISE` with 11 decode capture sizes through
+64 requests and 17 prefill capture sizes through 4608 tokens. Capture grids
 trade replay padding against startup time and persistent graph memory.
 They can be overridden in the NPU stage-0 compilation configuration.
 
