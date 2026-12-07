@@ -48,6 +48,7 @@ from runtime_shard import (  # noqa: E402
     _file_shard_command,
     _inject_plugin,
     apply_automatic_shard,
+    discover_test_files,
     fallback_file_bins,
     fallback_shard_count,
     pack_files,
@@ -982,8 +983,9 @@ def test_cpu():
     assert "parallelism" not in single
 
 
+@pytest.mark.parametrize("ignore_option", ["--ignore", "--ignore-glob"], ids=["path", "glob"])
 @pytest.mark.parametrize("with_timings", [False, True], ids=["fallback", "weighted"])
-def test_shard_planning_respects_pytest_ignore(tmp_path: Path, with_timings: bool) -> None:
+def test_shard_planning_respects_pytest_ignore(tmp_path: Path, with_timings: bool, ignore_option: str) -> None:
     label = "Diffusion · Model Test"
     kept = "tests/test_kept.py"
     ignored_file = "tests/test_ignored.py"
@@ -997,7 +999,12 @@ def test_shard_planning_respects_pytest_ignore(tmp_path: Path, with_timings: boo
             encoding="utf-8",
         )
 
-    command = f"pytest tests --ignore={ignored_file} --ignore {ignored_dir} -m 'core_model and cuda'"
+    file_pattern = "tests/test_ignor*.py" if ignore_option == "--ignore-glob" else ignored_file
+    dir_pattern = "tests/ignor[ea]d" if ignore_option == "--ignore-glob" else ignored_dir
+    command = f"pytest tests {ignore_option}={shlex.quote(file_pattern)} {ignore_option} {shlex.quote(dir_pattern)}"
+    command += " -m 'core_model and cuda'"
+    assert discover_test_files(command, tmp_path) == [kept]
+
     step = apply_automatic_shard(
         {
             "label": label,
@@ -1012,6 +1019,16 @@ def test_shard_planning_respects_pytest_ignore(tmp_path: Path, with_timings: boo
 
     assert "parallelism" not in step
     assert not (tmp_path / "timings" / "file-shards").exists()
+
+
+def test_discover_test_files_preserves_explicit_ignore_glob_targets(tmp_path: Path) -> None:
+    test_dir = tmp_path / "tests" / "ignored"
+    test_dir.mkdir(parents=True)
+    (test_dir / "test_kept.py").write_text("def test_example(): pass\n", encoding="utf-8")
+
+    command = "pytest tests/ignored/test_kept.py --ignore-glob='tests/*'"
+
+    assert discover_test_files(command, tmp_path) == ["tests/ignored/test_kept.py"]
 
 
 def test_marker_match_follows_each_item(tmp_path: Path) -> None:
