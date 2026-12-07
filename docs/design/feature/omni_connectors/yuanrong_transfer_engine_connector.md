@@ -116,12 +116,12 @@ edges:
 Important fields:
 
 | Parameter | Recommended Value | Notes |
-|---|---|---|
+| --- | --- | --- |
 | `host` | `"auto"` | Advertises a routable local host IP for ZMQ metadata exchange. |
 | `zmq_port` | `50051` | Base ZMQ port. The runtime applies stage/rank offsets. |
 | `rpc_port` | `"auto"` | Lets TransferEngine choose an available RPC port. |
 | `protocol` | `"ascend"` | Uses the Ascend TransferEngine backend. |
-| `device_name` | `"auto"` | Each TP worker resolves to its local logical NPU, for example `npu:0`, `npu:1`, etc. |
+| `device_name` | `"auto"` | Each TP worker resolves to its local logical NPU, for example `npu:0`, `npu:1`, etc. An explicit name has to be `npu` or `npu:<id>`, with `<id>` a non-negative integer the worker can address. |
 | `memory_pool_device` | `"npu"` | Required for the Ascend fast path. This registers NPU memory with TransferEngine. |
 | `memory_pool_size` | `1073741824` | 1 GiB per worker is a practical starting point for KV-cache transfer validation. Increase if the transfer pool is exhausted. |
 
@@ -131,6 +131,29 @@ can lead to Ascend P2P failures such as HCCL RA init errors, QP timeouts, or
 FFTS/SDMA runtime errors. `memory_pool_device: "cpu"` is common for
 `MooncakeTransferEngineConnector`, but Yuanrong TE on Ascend only supports
 `"npu"`.
+
+`device_name` is resolved before the transfer engine is initialized, and the
+resolved name reaches the engine verbatim. The resolver therefore rejects, with
+an error that names the field and its accepted values:
+
+- a device of another platform (`"cpu"`, `"cuda:0"`, ...);
+- an `npu:<id>` whose id is not a non-negative integer (`"npu:"`, `"npu:abc"`,
+  `"npu:-1"`, ...);
+- an `npu:<id>` whose id is outside the range of the NPUs the process can
+  address (`"npu:4"` on a 4-card host, `"npu:8"` on a 4-card host);
+- a `${VAR}` that the environment does not define.
+
+Without those checks a wrong recipe fails later, inside the Yuanrong
+TransferEngine, at pool registration time, with an error that does not name the
+field. The device count is read from `torch.npu.device_count()`, which honours
+`ASCEND_RT_VISIBLE_DEVICES`; a host that cannot report a count skips the range
+check and only rejects a malformed id.
+
+## Tests
+
+`tests/platforms/npu/test_yuanrong_transfer_engine_connector.py` pins the
+configuration contract above on a CPU host: the device name rules, the NPU-only
+memory pool, and the port resolution.
 
 ## 4-Card AR-to-DiT TP Example
 
@@ -196,7 +219,7 @@ and metadata. The actual P2P data transfer happens on the receiver side during
 ## Troubleshooting
 
 | Symptom | Likely Cause | Action |
-|---|---|---|
+| --- | --- | --- |
 | `IPv4 device IP not found` | NPU HCCN IPv4 is missing. | Run `hccn_tool -i <id> -ip -g` and configure IPv4 for every participating NPU. |
 | `P2PCommInitRootInfo failed`, `ra init failed`, `RA_QP_STATUS_TIMEOUT` | Ascend P2P/RDMA/QP setup failed. | First verify device IPv4, link health, and device-to-device ping. Then test a minimal Yuanrong TE pair outside vLLM. |
 | `fftsplus sdma error`, `context is abort` | Runtime SDMA/FFTS failure, often after an invalid or failed P2P transfer. | Use `memory_pool_device: "npu"` for Ascend TE, reduce `memory_pool_size` if OOM occurs, and isolate the failing NPU pair with a Yuanrong TE demo. |
