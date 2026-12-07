@@ -80,7 +80,22 @@ def _int_option(extra: dict[str, Any], key: str, default: int) -> int:
 
 
 def parse_options(extra: dict[str, Any]) -> tuple[int, int]:
-    """``(input_size, max_res)``; ``max_res`` -1 keeps the source resolution."""
+    """Validate the options of a request.
+
+    Args:
+        extra: The request's ``extra_args``. ``input_size`` and ``max_res`` are
+            read; keys of the serving stack and of other depth models are
+            ignored, except ``frame_stride``.
+
+    Returns:
+        ``(input_size, max_res)``; ``max_res`` -1 keeps the source resolution.
+
+    Raises:
+        ValueError: An option is not an integer or out of range, or
+            ``frame_stride`` is set: this model estimates every frame.
+    """
+    if extra.get("frame_stride") is not None:
+        raise ValueError("Video Depth Anything estimates depth for every frame and does not support frame_stride")
     input_size = _int_option(extra, "input_size", DEFAULT_INPUT_SIZE)
     if input_size % PATCH_SIZE or not PATCH_SIZE <= input_size <= MAX_INPUT_SIZE:
         raise ValueError(
@@ -293,6 +308,24 @@ class VideoDepthAnythingPipeline(nn.Module):
 
     @torch.inference_mode()
     def estimate(self, video: Any, input_size: int = DEFAULT_INPUT_SIZE, max_res: int = DEFAULT_MAX_RES) -> dict:
+        """Estimate depth for every frame of a video.
+
+        Args:
+            video: A file path, a ``[T, H, W, 3]`` uint8 array or PIL frames.
+            input_size: Short edge of the network input.
+            max_res: Frames with a longer edge are scaled down to it first; -1
+                keeps the source resolution.
+
+        Returns:
+            The ``video_depth`` payload: ``depth`` (FP16 [T, H, W]), ``fps``,
+            ``width``, ``height``, ``num_frames``, ``frame_indices`` (every
+            frame, in order), ``metric`` and ``inverse`` (relative checkpoints
+            predict inverse depth).
+
+        Raises:
+            ValueError: The video has no frames or exceeds the frame or
+                output-size limits.
+        """
         frames, fps, expected_frames = _video_frames(video)
         frames = _bounded(frames, max_res)
         first = next(frames, None)
@@ -341,7 +374,9 @@ class VideoDepthAnythingPipeline(nn.Module):
             "width": width,
             "height": height,
             "num_frames": num_frames,
+            "frame_indices": list(range(num_frames)),
             "metric": self.config.metric,
+            "inverse": not self.config.metric,
         }
 
     @torch.inference_mode()

@@ -28,8 +28,10 @@ waveforms during visual encoding. Cropping, resampling and channel order are
 preserved, with no waveform or resampling-filter cache across requests.
 Audio-only, native-rate and CPU-autocast requests keep the synchronous path.
 
-For the four-card Ascend 950PR / 950DT route, see
-[MiniMax-H3-NPU-950PR.md](MiniMax-H3-NPU-950PR.md).
+For four-card Ascend 950PR / 950DT and eight-card Ascend 950PR on a
+split-domain Atlas 150 host, see
+[MiniMax-H3-NPU-950PR.md](MiniMax-H3-NPU-950PR.md). This page remains the
+Atlas 800I A2 / A3 route.
 
 ## Prerequisites
 
@@ -687,8 +689,8 @@ logs. A successful HTTP response alone does not prove the cache was used.
 ## Additional resources
 
 - [MiniMax-H3.md](MiniMax-H3.md) — full GPU guide
-- [MiniMax-H3-NPU-950PR.md](MiniMax-H3-NPU-950PR.md) — four-card
-  Ascend 950PR / 950DT guide
+- [MiniMax-H3-NPU-950PR.md](MiniMax-H3-NPU-950PR.md) — four-card Ascend
+  950PR / 950DT and eight-card Ascend 950PR split-domain guide
 - [NPU installation](../../docs/getting_started/installation/npu.md)
 - [RainFusion attention](../../docs/user_guide/diffusion/attention_backends/rainfusion.md)
   — block-sparse knobs and tuning
