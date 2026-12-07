@@ -48,6 +48,7 @@ DUPLEX_RESPONSE_LATENCY_FIELDS = (
     ("ttfp_ms", "duplex_response_ttfp_ms", "server TTFP", 3, "ms"),
     ("client_ttft_ms", "duplex_client_ttft_ms", "client TTFT", 3, "ms"),
     ("client_ttfp_ms", "duplex_client_ttfp_ms", "client append TTFP", 3, "ms"),
+    ("stats_ttfp_ms", "duplex_stats_ttfp_ms", "stats speak-open TTFP", 3, "ms"),
     ("client_rtf", "duplex_client_rtf", "client append RTF", 6, ""),
     ("busy_rtf", "duplex_busy_rtf", "busy RTF", 6, ""),
     ("stall_ratio", "duplex_stall_ratio", "stall ratio", 6, ""),
@@ -165,6 +166,45 @@ def session_stats_turn_metrics(
     }
 
 
+def session_stats_speak_open_ttfp_ms(
+    turn: Mapping[str, object],
+    response_id: str,
+    *,
+    audio_stage_id: int | None,
+) -> float | None:
+    """Milliseconds from a final turn's speak-open chunk to ``response_id``'s first audio piece, or None."""
+    chunks = turn.get("chunks")
+    audio = turn.get("audio")
+    response_ids = turn.get("response_ids")
+    if (
+        audio_stage_id is None
+        or not turn_is_final(turn)
+        or not isinstance(chunks, list)
+        or not isinstance(audio, list)
+        or response_ids != [response_id]
+    ):
+        return None
+    emitted = [
+        int(piece["emitted_ns"])
+        for piece in audio
+        if isinstance(piece, Mapping)
+        and piece.get("response_id") == response_id
+        and isinstance(piece.get("emitted_ns"), int)
+    ]
+    opened = [
+        int(chunk["submitted_ns"])
+        for chunk in chunks
+        if isinstance(chunk.get("submitted_ns"), int)
+        and any(
+            isinstance(work, Mapping) and work.get("stage_id") == audio_stage_id and work.get("spans")
+            for work in chunk.get("stage_work") or ()
+        )
+    ]
+    if not emitted or not opened or min(emitted) < min(opened):
+        return None
+    return round((min(emitted) - min(opened)) / 1e6, 3)
+
+
 def apply_session_stats_to_request_metrics(
     request_metrics: Sequence[dict[str, object]],
     session_stats: Mapping[str, object] | None,
@@ -217,6 +257,11 @@ def apply_session_stats_to_request_metrics(
                 "server_stats_final": bool(derived.get("final")),
                 "server_missing_stage_ids": derived.get("missing_stage_ids", []),
                 "server_stage_ids": reported_stage_ids,
+                "stats_ttfp_ms": (
+                    session_stats_speak_open_ttfp_ms(turn, response_id, audio_stage_id=max(stage_ids, default=None))
+                    if turn is not None and stage_ids is not None
+                    else None
+                ),
             }
         )
 
@@ -329,7 +374,7 @@ def collect_duplex_session_metrics(
     )
     from vllm_omni.clients.duplex import distribution_summary
 
-    for field in ("client_ttft_ms", "client_ttfp_ms"):
+    for field in ("client_ttft_ms", "client_ttfp_ms", "stats_ttfp_ms"):
         if (summary := distribution_summary(_finite_nonnegative(request_metrics, field))) is not None:
             session_metrics[field] = summary
     stream_metrics = collector.global_timing_summary(
