@@ -99,6 +99,7 @@ platforms:
   cuda:
     stages:
       - stage_id: 0
+        max_model_len: 32768
         compilation_config:
           custom_ops: ["+rotary_embedding"]
           cudagraph_mm_encoder: true
@@ -106,6 +107,13 @@ platforms:
           encoder_cudagraph_max_vision_items_per_batch: 16
           encoder_cudagraph_max_frames_per_batch: 128
 ```
+
+This example caps the thinker context at 32,768 tokens. On two A800 80 GB
+cards, the five vision budgets and audio graph left 5.62 GiB for stage-0 KV.
+The 65,536-token profile needed 6.0 GiB and failed startup. The 32,768-token
+overlay started and returned the same greedy image, video and audio replies
+as the graphs-off control in that run. Check the reported KV capacity before
+raising the context limit on a different deployment.
 
 The thinker captures one graph per token budget. Images and video frames share
 the vision graphs. A video longer than one captured budget replays that graph
