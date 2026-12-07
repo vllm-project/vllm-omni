@@ -158,7 +158,7 @@ def weekly_npu_steps(rendered: dict) -> list[dict]:
 
 
 def weekly_diffusion_steps(rendered: dict) -> list[dict]:
-    """SGLang 1.0.0 diffusion image and the HunyuanImage cases that depend on it."""
+    """SGLang 1.0.0 diffusion image and the diffusion cases that depend on it."""
     image = copy.deepcopy(next(step for step in rendered["steps"] if step["key"] == DIFFUSION_IMAGE_KEY))
     image.pop("if", None)
     cases = []

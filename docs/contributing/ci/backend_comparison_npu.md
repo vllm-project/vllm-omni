@@ -72,6 +72,10 @@ HunyuanImage AR+DiT and DiT SP4 adapters remain, but their NPU jobs are not
 uploaded. sglang 0.5.23 cannot match the vLLM stage split or the DiT-only
 load, and A3 INT8 has no `--quantization` mapping.
 
+Qwen-Image-2.1-Turbo has official single-A3 vLLM rows, but no NPU comparison
+job. Issue 192 leaves the SGLang column empty, and the public Ascend recipe
+serves that model with vLLM rather than SGLang Diffusion.
+
 CUDA steps in the same file are the issue 192 H100 rows that have a source
 JSON. They use `mirror_hardwares` and `resolve_comparison_config --adapter`,
 and stay skipped while the platform is `npu`. Rows without a matching source

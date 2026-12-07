@@ -179,6 +179,20 @@ def test_backend_comparison_pipeline_has_only_required_jobs() -> None:
             "tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_h100.json",
             "h100_4",
         ),
+        "perf-sglang-qwen-image-21-turbo-t2i": (
+            "tests/dfx/perf/adapters/qwen_image_21_turbo_t2i_h100.json",
+            "h100_1",
+        ),
+        "perf-sglang-qwen-image-21-turbo-edit": (
+            "tests/dfx/perf/adapters/qwen_image_21_turbo_edit_h100.json",
+            "h100_1",
+        ),
+    }
+    diffusion_keys = {
+        "perf-sglang-hunyuan-image3-ar-dit",
+        "perf-sglang-hunyuan-image3-dit-sp4",
+        "perf-sglang-qwen-image-21-turbo-t2i",
+        "perf-sglang-qwen-image-21-turbo-edit",
     }
     diffusion = by_key["image-build-sglang-diffusion"]
     assert diffusion["if"] == cuda_if
@@ -196,7 +210,7 @@ def test_backend_comparison_pipeline_has_only_required_jobs() -> None:
         step = by_key[key]
         assert step["if"] == cuda_if
         assert step["depends_on"] == (
-            "image-build-sglang-diffusion" if preset == "h100_4" else "image-build-sglang-omni"
+            "image-build-sglang-diffusion" if key in diffusion_keys else "image-build-sglang-omni"
         )
         assert step["mirror_hardwares"] == preset
         assert "agents" not in step and "plugins" not in step and "image" not in step

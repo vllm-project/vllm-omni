@@ -273,6 +273,8 @@ def test_schedule_first_uploads_cuda_image_and_npu_cases(comparison_runner, tmp_
     assert [step["key"] for step in diffusion_cases] == [
         "perf-sglang-hunyuan-image3-ar-dit",
         "perf-sglang-hunyuan-image3-dit-sp4",
+        "perf-sglang-qwen-image-21-turbo-t2i",
+        "perf-sglang-qwen-image-21-turbo-edit",
     ]
     assert all("-sglang-diffusion" in str(step) for step in diffusion_cases)
     assert all("-sglang-omni" not in str(step) for step in diffusion_cases)

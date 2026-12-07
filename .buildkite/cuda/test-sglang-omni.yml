@@ -81,10 +81,11 @@ steps:
       - export BENCHMARK_DIR=tests/dfx/perf/results
       - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minicpm-o-seed-tts-c64/resolved.json --run-level full_model
 
-  # Existing HunyuanImage adapters. They need official SGLang Diffusion, not
-  # sglang-omni. Qwen-Image 2.1-turbo, MiniMax-H3 T2VA/fl2va, Wan2.2 TI2V-5B,
-  # H3-image, and lingbot world have no comparison adapter here, so they stay
-  # off this schedule. No NPU jobs are added for those models.
+  # HunyuanImage and Qwen-Image-2.1-Turbo need official SGLang Diffusion, not
+  # sglang-omni. MiniMax-H3 T2VA/fl2va, Wan2.2 TI2V-5B, H3-image, and lingbot
+  # world still have no comparison adapter, so they stay off this schedule.
+  # Qwen-Image-2.1-Turbo has no public SGLang NPU recipe (issue 192 leaves that
+  # column empty), so no NPU job is added.
   - &diffusion_case
     label: ":frame_with_picture: SGLang Diffusion · HunyuanImage AR+DiT · 4 H100"
     key: perf-sglang-hunyuan-image3-ar-dit
@@ -108,6 +109,26 @@ steps:
       - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_h100.json --output-dir tests/dfx/perf/results/generated/hunyuan-image3-dit-sp4
       - export BENCHMARK_DIR=tests/dfx/perf/results
       - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/hunyuan-image3-dit-sp4/resolved.json --run-level full_model
+
+  - <<: *diffusion_case
+    label: ":frame_with_picture: SGLang Diffusion · Qwen-Image 2.1 Turbo T2I · 1 H100"
+    key: perf-sglang-qwen-image-21-turbo-t2i
+    mirror_hardwares: h100_1
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/qwen_image_21_turbo_t2i_h100.json --output-dir tests/dfx/perf/results/generated/qwen-image-21-turbo-t2i
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/qwen-image-21-turbo-t2i/resolved.json --run-level full_model
+
+  - <<: *diffusion_case
+    label: ":frame_with_picture: SGLang Diffusion · Qwen-Image 2.1 Turbo edit · 1 H100"
+    key: perf-sglang-qwen-image-21-turbo-edit
+    mirror_hardwares: h100_1
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/qwen_image_21_turbo_edit_h100.json --output-dir tests/dfx/perf/results/generated/qwen-image-21-turbo-edit
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/qwen-image-21-turbo-edit/resolved.json --run-level full_model
 
   - <<: *cuda_case
     label: ":speaker: SGLang-Omni · MiniCPM Seed-TTS DSpark · 1 H100 · C64"

@@ -571,6 +571,7 @@ DIFFUSION_PROFILES = {
     "hunyuan-image-dit-npu",
     "hunyuan-image-ar-dit",
     "hunyuan-image-dit",
+    "qwen-image-21-turbo",
 }
 
 
@@ -710,10 +711,12 @@ def resolve_comparison_config(adapter_path: str | Path, *, repo_root: Path = ROO
         if profile.endswith("-npu"):
             if overlay:
                 raise ValueError("A3 diffusion adapters must not overlay quantization onto the shared YAML")
-        elif overlay != {"quantization": "fp8"}:
-            raise ValueError("H100 Hunyuan comparison must pass --quantization fp8")
-        else:
+        elif profile.startswith("hunyuan-"):
+            if overlay != {"quantization": "fp8"}:
+                raise ValueError("H100 Hunyuan comparison must pass --quantization fp8")
             server["serve_args"] = {**server["serve_args"], **overlay}
+        elif overlay:
+            raise ValueError("This diffusion adapter must not overlay quantization")
     else:
         raise ValueError("Unsupported deployment adapter profile")
     if workload.get("endpoint") == "/v1/realtime":

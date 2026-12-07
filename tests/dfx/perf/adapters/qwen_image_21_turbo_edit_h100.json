@@ -1,0 +1,42 @@
+{
+  "source": {
+    "file": "tests/dfx/perf/tests/test_qwen_image_21_turbo_vllm_omni.json",
+    "test_name": "test_qwen_image_21_turbo_single_device",
+    "benchmark_name": "1024x1024_edit_1img",
+    "model": "Qwen/Qwen-Image-2.1-Turbo",
+    "hardware": {"resource": "H100", "num_cards": 1},
+    "backend": null,
+    "endpoint": "/v1/images/edits"
+  },
+  "test_name": "test_sglang_qwen_image_21_turbo_h100_edit",
+  "server_type": "sglang-diffusion",
+  "server_params": {
+    "serve_args": {"config": "tests/dfx/perf/deploy/sgl_qwen_image_21_turbo.yaml"}
+  },
+  "source_deploy": {
+    "profile": "qwen-image-21-turbo",
+    "expected": {
+      "serve_args": {
+        "step-execution": true,
+        "max-num-seqs": 8,
+        "vae-use-tiling": true,
+        "enable-diffusion-pipeline-profiler": true
+      }
+    },
+    "target_serve_args": {
+      "backend": "sglang",
+      "num-gpus": 1,
+      "performance-mode": "speed",
+      "attention-backend": "fa",
+      "enable-torch-compile": false
+    }
+  },
+  "result_metadata": {
+    "comparison_status": "candidate",
+    "comparison_gaps": [
+      "Issue 192 H100 rows: one card, default Qwen-Image-2.1-Turbo weights, 1024x1024, native 8-step schedule, one-image random-mm edits at concurrency 1 and 8. Source workload is 1024x1024_edit_1img.",
+      "SGLang serve uses one GPU, performance-mode speed, FlashAttention, and torch.compile off. Cache-DiT is left at the server default, which is off. The Turbo checkpoint supplies the 8 steps; this adapter does not set num-inference-steps.",
+      "Issue 192 NPU rows are not scheduled. The SGLang column is empty, and the public Ascend recipe serves this model with vLLM, not SGLang Diffusion."
+    ]
+  }
+}

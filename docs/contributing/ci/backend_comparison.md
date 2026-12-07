@@ -3,7 +3,8 @@
 PR #1994 is a long-lived experimental branch, periodically synchronized with
 main and kept open for CI. The CUDA comparison jobs are the issue 192 H100
 rows that already have a matching source JSON: Qwen3-Omni Seed-TTS C64,
-Qwen3-TTS Base C64, and the two HunyuanImage cases. Each weekly build resolves
+Qwen3-TTS Base C64, the two HunyuanImage cases, and Qwen-Image-2.1-Turbo
+text-to-image plus one-image edit. Each weekly build resolves
 SGLang-Omni main once, uses its declared compatible SGLang dependency, and
 builds one immutable image for those jobs. Reuse the existing daily vLLM-Omni
 H100 artifacts for the other side of the comparison.
@@ -67,6 +68,8 @@ rows that already have a matching source JSON. Each job calls
 | MiniCPM Seed-TTS C64 | `perf-sglang-minicpm-o-seed-tts-c64` | `h100_2` | `tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json` |
 | HunyuanImage AR+DiT | `perf-sglang-hunyuan-image3-ar-dit` | `h100_4` | `tests/dfx/perf/adapters/hunyuan_image3_ar_dit_h100.json` |
 | HunyuanImage DiT SP4 | `perf-sglang-hunyuan-image3-dit-sp4` | `h100_4` | `tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_h100.json` |
+| Qwen-Image 2.1 Turbo T2I | `perf-sglang-qwen-image-21-turbo-t2i` | `h100_1` | `tests/dfx/perf/adapters/qwen_image_21_turbo_t2i_h100.json` |
+| Qwen-Image 2.1 Turbo edit | `perf-sglang-qwen-image-21-turbo-edit` | `h100_1` | `tests/dfx/perf/adapters/qwen_image_21_turbo_edit_h100.json` |
 
 MiniCPM Seed-TTS selects only `seed-tts-c64` from
 `test_minicpmo_4_5_cuda_async_seed_tts` (1088 prompts, concurrency 64).
@@ -89,8 +92,20 @@ Their existing adapters and shared deploy YAML are unchanged: that YAML still
 does not split AR and DiT devices. H100 serve args still add `--quantization fp8`.
 NPU Hunyuan jobs stay unscheduled because A3 INT8 is not mapped.
 
+Qwen-Image-2.1-Turbo T2I and one-image edit use the same diffusion image and
+`h100_1`. Both jobs resolve `test_qwen_image_21_turbo_single_device` from
+`tests/dfx/perf/tests/test_qwen_image_21_turbo_vllm_omni.json`: `1024x1024_t2i`
+(`random`) and `1024x1024_edit_1img` (`random-mm`), each sweeping concurrency
+1 and 8 at 1024×1024 with the checkpoint's native 8-step schedule. The deploy
+file sets one GPU, `--performance-mode speed`, FlashAttention, and
+`--enable-torch-compile false`. Cache-DiT stays at the SGLang default, which
+is off. WER and SIM are not enabled. The official A3 rows in that JSON are
+vLLM cases. Issue 192 leaves the SGLang NPU column empty, and the public
+Ascend recipe serves this model with vLLM, so no NPU comparison job is
+scheduled.
+
 Rows without a matching source stay off this schedule: Qwen3-TTS 1-card C1,
-Qwen-Image, MiniMax H3, Wan2.2, H3-image, and lingbot
+the older Qwen-Image rows, MiniMax H3, Wan2.2, H3-image, and lingbot
 4-card USP4. `qwen3_omni_seed_tts_replica2.json` is not a job. The old weekly
 SGLang JSON files for Qwen3-Omni QPS, Qwen3-TTS
 20-prompt C1, Qwen-Image, MiniCPM, MiniMax, and Wan are deleted.
