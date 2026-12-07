@@ -4,7 +4,6 @@
 
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 import torch
@@ -55,7 +54,11 @@ def test_npu_leftover_constant_uses_pinned_copy_and_records_completion(monkeypat
 
 def test_cpu_leftover_snapshot_owns_values_without_device_queries(monkeypatch):
     tensor = torch.arange(8).reshape(1, 1, 8)
-    monkeypatch.setattr(torch, "get_device_module", Mock(side_effect=AssertionError("CPU needs no backend")))
+
+    def unexpected_backend(_device):
+        raise AssertionError("CPU needs no backend")
+
+    monkeypatch.setattr(torch, "get_device_module", unexpected_backend)
     output, event = _snapshot_leftover_mm_cpu({"embed.tts_bos": [tensor]}, set(), 32)
     tensor.fill_(99)
     assert event is None
