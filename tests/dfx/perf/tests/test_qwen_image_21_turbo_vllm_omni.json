@@ -1,0 +1,201 @@
+[
+  {
+    "test_name": "test_qwen_image_21_turbo_single_device",
+    "mark": [
+      {
+        "hardware_marks": {
+          "res": {
+            "cuda": "H100"
+          },
+          "num_cards": 1
+        }
+      },
+      "full_model",
+      "diffusion"
+    ],
+    "description": "Single-H100 text-to-image and single-image editing at concurrency 1 and 8 with the native Turbo schedule.",
+    "server_params": {
+      "model": "Qwen/Qwen-Image-2.1-Turbo",
+      "serve_args": {
+        "step-execution": true,
+        "max-num-seqs": 8,
+        "vae-use-tiling": true,
+        "enable-diffusion-pipeline-profiler": true
+      }
+    },
+    "benchmark_params": [
+      {
+        "name": "1024x1024_t2i",
+        "dataset_name": "random",
+        "tokenizer": "gpt2",
+        "endpoint": "/v1/images/generations",
+        "num_prompts": [20, 160],
+        "max_concurrency": [1, 8],
+        "num_warmups": 8,
+        "random_input_len": 8,
+        "random_output_len": 1,
+        "random_range_ratio": 0,
+        "percentile_metrics": "e2el",
+        "extra_body": {
+          "width": 1024,
+          "height": 1024,
+          "true_cfg_scale": 1.0
+        },
+        "baseline": {
+          "H100": {
+            "request_throughput": [0.5715, 0.5718],
+            "mean_e2el_ms": [1740.8585, 13875.4312],
+            "mean_peak_memory_mb": [33273.8, 36247.1375]
+          }
+        }
+      },
+      {
+        "name": "1024x1024_edit_1img",
+        "dataset_name": "random-mm",
+        "tokenizer": "gpt2",
+        "endpoint": "/v1/images/edits",
+        "num_prompts": [20, 160],
+        "max_concurrency": [1, 8],
+        "num_warmups": 8,
+        "random_input_len": 8,
+        "random_output_len": 1,
+        "random_range_ratio": 0,
+        "percentile_metrics": "e2el",
+        "random_mm_base_items_per_request": 1,
+        "random_mm_num_mm_items_range_ratio": 0,
+        "random_mm_limit_mm_per_prompt": {
+          "image": 1
+        },
+        "random_mm_bucket_config": {
+          "(1024, 1024, 1)": 1.0
+        },
+        "extra_body": {
+          "width": 1024,
+          "height": 1024,
+          "true_cfg_scale": 1.0
+        },
+        "baseline": {
+          "H100": {
+            "request_throughput": [0.3446, 0.3691],
+            "mean_e2el_ms": [2893.014, 21510.9472],
+            "mean_peak_memory_mb": [39198.0, 67338.525]
+          }
+        }
+      }
+    ]
+  },
+  {
+    "test_name": "test_qwen_image_21_turbo_t2i_single_device_a3",
+    "mark": [
+      {
+        "hardware_marks": {
+          "res": {
+            "npu": "A3"
+          },
+          "num_cards": 1
+        }
+      },
+      "full_model",
+      "diffusion"
+    ],
+    "description": "Single-A3 NPU text-to-image at concurrency 1 and 8 with the native Turbo schedule (8 scheduler slots).",
+    "server_params": {
+      "model": "Qwen/Qwen-Image-2.1-Turbo",
+      "serve_args": {
+        "step-execution": true,
+        "max-num-seqs": 8,
+        "enforce-eager": true,
+        "vae-use-tiling": true,
+        "enable-diffusion-pipeline-profiler": true
+      }
+    },
+    "benchmark_params": [
+      {
+        "name": "1024x1024_t2i",
+        "dataset_name": "random",
+        "tokenizer": "gpt2",
+        "endpoint": "/v1/images/generations",
+        "num_prompts": [20, 160],
+        "max_concurrency": [1, 8],
+        "num_warmups": 8,
+        "random_input_len": 8,
+        "random_output_len": 1,
+        "random_range_ratio": 0,
+        "percentile_metrics": "e2el",
+        "extra_body": {
+          "width": 1024,
+          "height": 1024,
+          "true_cfg_scale": 1.0
+        },
+        "baseline": {
+          "A3": {
+            "request_throughput": [0.235, 0.2317],
+            "mean_e2el_ms": [4248.2069, 34300.5077],
+            "mean_peak_memory_mb": [31978.8, 36784.3125]
+          }
+        }
+      }
+    ]
+  },
+  {
+    "test_name": "test_qwen_image_21_turbo_edit_single_device_a3",
+    "mark": [
+      {
+        "hardware_marks": {
+          "res": {
+            "npu": "A3"
+          },
+          "num_cards": 1
+        }
+      },
+      "full_model",
+      "diffusion"
+    ],
+    "description": "Single-A3 NPU single-image editing at concurrency 1 and 8 with the native Turbo schedule. On the locally available 910B1 (64 GB), an eight-slot server OOMed during warmup, so the A3 edit server uses at most four scheduler slots at client concurrency 1 and 8.",
+    "server_params": {
+      "model": "Qwen/Qwen-Image-2.1-Turbo",
+      "serve_args": {
+        "step-execution": true,
+        "max-num-seqs": 4,
+        "enforce-eager": true,
+        "vae-use-tiling": true,
+        "enable-diffusion-pipeline-profiler": true
+      }
+    },
+    "benchmark_params": [
+      {
+        "name": "1024x1024_edit_1img",
+        "dataset_name": "random-mm",
+        "tokenizer": "gpt2",
+        "endpoint": "/v1/images/edits",
+        "num_prompts": [20, 160],
+        "max_concurrency": [1, 8],
+        "num_warmups": 8,
+        "random_input_len": 8,
+        "random_output_len": 1,
+        "random_range_ratio": 0,
+        "percentile_metrics": "e2el",
+        "random_mm_base_items_per_request": 1,
+        "random_mm_num_mm_items_range_ratio": 0,
+        "random_mm_limit_mm_per_prompt": {
+          "image": 1
+        },
+        "random_mm_bucket_config": {
+          "(1024, 1024, 1)": 1.0
+        },
+        "extra_body": {
+          "width": 1024,
+          "height": 1024,
+          "true_cfg_scale": 1.0
+        },
+        "baseline": {
+          "A3": {
+            "request_throughput": [0.1609, 0.1607],
+            "mean_e2el_ms": [6208.4061, 49028.9348],
+            "mean_peak_memory_mb": [35242.0, 51744.875]
+          }
+        }
+      }
+    ]
+  }
+]
