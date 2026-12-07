@@ -229,10 +229,16 @@ def test_fused_batch_restores_kv_before_qualification(monkeypatch):
         )
 
     replay = Mock(side_effect=forward_step)
+    current = Mock()
+    capture_calls = Mock()
+    capture_calls.restore_kv.side_effect = graph.restore_kv
+    capture_calls.attach_mock(runner._talker_fused_batch_capture_stream.wait_stream, "wait_stream")
+    capture_calls.record_graph.return_value = nullcontext()
     monkeypatch.setattr(torch.npu, "NPUGraph", lambda: Mock(replay=replay))
-    monkeypatch.setattr(torch.npu, "graph", lambda *args, **kwargs: nullcontext())
-    monkeypatch.setattr(torch.npu, "current_stream", Mock)
+    monkeypatch.setattr(torch.npu, "graph", capture_calls.record_graph)
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: current)
     monkeypatch.setattr(torch.npu, "stream", lambda _: nullcontext())
+    monkeypatch.setattr(graph, "restore_kv", capture_calls.restore_kv)
     monkeypatch.setattr(graph, "forward_step", forward_step)
     monkeypatch.setattr(graph, "bind_step", Mock())
     monkeypatch.setattr(talker_fused_batch, "prepare_request", Mock(return_value=object()))
@@ -246,6 +252,8 @@ def test_fused_batch_restores_kv_before_qualification(monkeypatch):
     }
     talker_fused_batch.run_fused_batch_step(runner, Mock(num_reqs=rows, num_tokens=size), inputs, batch, None)
 
+    assert [name for name, _, _ in capture_calls.mock_calls[:3]] == ["restore_kv", "wait_stream", "record_graph"]
+    capture_calls.wait_stream.assert_called_once_with(current)
     replay.assert_called_once_with()
     assert graph.qualified
     assert torch.equal(cache, slots + 1)

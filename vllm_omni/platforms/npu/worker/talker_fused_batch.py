@@ -98,6 +98,7 @@ class BatchedTalkerGraph(CompactGraph):
         self.restore_kv(saved)
         graph = torch.npu.NPUGraph()
         capture_stream = runner._talker_fused_batch_capture_stream
+        capture_stream.wait_stream(current)
         try:
             with torch.npu.graph(graph, pool=runner._talker_fused_batch_pool, stream=capture_stream):
                 self.forward_step()
