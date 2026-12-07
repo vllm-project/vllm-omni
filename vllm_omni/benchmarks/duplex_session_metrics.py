@@ -167,45 +167,48 @@ def session_stats_turn_metrics(
 
 
 def session_stats_speak_open_ttfp_ms(
-    turn: Mapping[str, object],
+    turns: Sequence[object],
     response_id: str,
     *,
     audio_stage_id: int | None,
 ) -> float | None:
-    """Milliseconds from the turn's first chunk with work on ``audio_stage_id`` to ``response_id``'s first audio piece.
+    """Milliseconds from ``response_id``'s speak-open chunk to its first audio piece.
 
-    None unless the turn is final and bound to ``response_id`` alone.
+    The speak-open chunk is the epoch's earliest chunk whose work on ``audio_stage_id`` starts after
+    the previous response's audio and before this response's first audio piece. None unless the
+    response's turn is final and bound to it alone.
     """
-    chunks = turn.get("chunks")
-    audio = turn.get("audio")
-    response_ids = turn.get("response_ids")
-    if (
-        audio_stage_id is None
-        or not turn_is_final(turn)
-        or not isinstance(chunks, list)
-        or not isinstance(audio, list)
-        or response_ids != [response_id]
-    ):
+    turn = next(
+        (t for t in turns if isinstance(t, Mapping) and response_id in (t.get("response_ids") or ())),
+        None,
+    )
+    if audio_stage_id is None or turn is None or not turn_is_final(turn) or turn.get("response_ids") != [response_id]:
         return None
-    emitted = [
-        int(piece["emitted_ns"])
-        for piece in audio
-        if isinstance(piece, Mapping)
-        and piece.get("response_id") == response_id
-        and isinstance(piece.get("emitted_ns"), int)
+    epoch_turns = [t for t in turns if isinstance(t, Mapping) and t.get("epoch") == turn.get("epoch")]
+    pieces = [
+        (piece.get("response_id"), int(piece["emitted_ns"]))
+        for t in epoch_turns
+        for piece in t.get("audio") or ()
+        if isinstance(piece, Mapping) and isinstance(piece.get("emitted_ns"), int)
     ]
+    first = min((ns for rid, ns in pieces if rid == response_id), default=None)
+    if first is None:
+        return None
+    previous = max((ns for rid, ns in pieces if rid != response_id and ns < first), default=None)
     opened = [
         int(chunk["submitted_ns"])
-        for chunk in chunks
-        if isinstance(chunk.get("submitted_ns"), int)
+        for t in epoch_turns
+        for chunk in t.get("chunks") or ()
+        if isinstance(chunk, Mapping)
+        and isinstance(chunk.get("submitted_ns"), int)
         and any(
-            isinstance(work, Mapping) and work.get("stage_id") == audio_stage_id and work.get("spans")
+            (previous is None or int(span[0]) > previous) and int(span[0]) < first
             for work in chunk.get("stage_work") or ()
+            if isinstance(work, Mapping) and work.get("stage_id") == audio_stage_id
+            for span in work.get("spans") or ()
         )
     ]
-    if not emitted or not opened or min(emitted) < min(opened):
-        return None
-    return round((min(emitted) - min(opened)) / 1e6, 3)
+    return round((first - min(opened)) / 1e6, 3) if opened else None
 
 
 def apply_session_stats_to_request_metrics(
@@ -261,8 +264,8 @@ def apply_session_stats_to_request_metrics(
                 "server_missing_stage_ids": derived.get("missing_stage_ids", []),
                 "server_stage_ids": reported_stage_ids,
                 "stats_ttfp_ms": (
-                    session_stats_speak_open_ttfp_ms(turn, response_id, audio_stage_id=max(stage_ids, default=None))
-                    if turn is not None and stage_ids is not None
+                    session_stats_speak_open_ttfp_ms(turns, response_id, audio_stage_id=max(stage_ids, default=None))
+                    if stage_ids is not None
                     else None
                 ),
             }

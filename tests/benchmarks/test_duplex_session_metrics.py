@@ -377,10 +377,10 @@ def test_stats_ttfp_starts_at_the_speak_open_chunk_where_the_append_origin_wraps
 
 
 def test_stats_ttfp_follows_the_last_stage_of_the_snapshot() -> None:
-    turn = _speaking_turn()
-    assert session_stats_speak_open_ttfp_ms(turn, "r1", audio_stage_id=2) == 2300.0
-    assert session_stats_speak_open_ttfp_ms(turn, "r1", audio_stage_id=0) == 4300.0
-    assert session_stats_speak_open_ttfp_ms(turn, "r1", audio_stage_id=None) is None
+    turns = [_speaking_turn()]
+    assert session_stats_speak_open_ttfp_ms(turns, "r1", audio_stage_id=2) == 2300.0
+    assert session_stats_speak_open_ttfp_ms(turns, "r1", audio_stage_id=0) == 4300.0
+    assert session_stats_speak_open_ttfp_ms(turns, "r1", audio_stage_id=None) is None
 
 
 @pytest.mark.parametrize(
@@ -396,7 +396,45 @@ def test_stats_ttfp_follows_the_last_stage_of_the_snapshot() -> None:
     ],
 )
 def test_stats_ttfp_is_withheld_without_one_final_speaking_response(overrides) -> None:
-    assert session_stats_speak_open_ttfp_ms(_speaking_turn(**overrides), "r1", audio_stage_id=2) is None
+    assert session_stats_speak_open_ttfp_ms([_speaking_turn(**overrides)], "r1", audio_stage_id=2) is None
+
+
+def test_stats_ttfp_finds_a_speak_open_chunk_that_the_ledger_put_in_the_previous_turn() -> None:
+    first = {
+        "epoch": 0,
+        "turn_id": 0,
+        "status": "done",
+        "final": True,
+        "response_ids": ["r0"],
+        "chunks": [
+            _stats_chunk(1, 0, 150, {0: [(10, 140)]}),
+            _stats_chunk(2, 1000, 1550, {0: [(1010, 200)], 1: [(1220, 200)], 2: [(1500, 50)]}),
+            _stats_chunk(12, 11000, 18020, {0: [(17050, 700)], 1: [(17760, 180)], 2: [(17960, 60)]}),
+        ],
+        "audio": [{"response_id": "r0", "emitted_ns": 1600 * _MS, "duration_ms": 1000.0}],
+    }
+    second = {
+        "epoch": 0,
+        "turn_id": 1,
+        "status": "done",
+        "final": True,
+        "response_ids": ["r1"],
+        "chunks": [
+            _stats_chunk(13, 12000, 18520, {0: [(17710, 500)], 1: [(18130, 160)], 2: [(18490, 30)]}),
+            _stats_chunk(18, 17000, 19200, {0: [(19050, 150)]}),
+        ],
+        "audio": [
+            {"response_id": "r1", "emitted_ns": 18030 * _MS, "duration_ms": 360.0},
+            {"response_id": "r1", "emitted_ns": 18520 * _MS, "duration_ms": 1000.0},
+        ],
+    }
+    rows: list[dict[str, object]] = [{"response_id": "r0"}, {"response_id": "r1"}]
+
+    apply_session_stats_to_request_metrics(
+        rows, {"stages": [{"stage_id": 0}, {"stage_id": 1}, {"stage_id": 2}], "turns": [first, second]}
+    )
+
+    assert [row["stats_ttfp_ms"] for row in rows] == [600.0, 7030.0]
 
 
 def test_stats_ttfp_is_absent_without_the_snapshot_stages() -> None:
