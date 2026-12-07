@@ -3074,6 +3074,65 @@ class TestTTSMethods:
         assert salt_a != salt_b
         assert salt_a != salt_locator_only
 
+    @pytest.fixture
+    def higgs_v3_server(self, speech_server):
+        speech_server._tts_model_type = "higgs_audio_v3"
+        speech_server.engine_client.model_config = SimpleNamespace(
+            model="higgs-test", allowed_local_media_path="", allowed_media_domains=None, async_chunk=True
+        )
+        speech_server.engine_client.default_sampling_params_list = [SamplingParams(max_tokens=32)]
+        speech_server._adapter = speech_server._get_tts_adapter()
+        return speech_server
+
+    @pytest.mark.parametrize(
+        "ref_audio",
+        [
+            ["https://example.com/ref.wav"],
+            ["https://example.com/ref.wav", "https://example.com/other.wav"],
+        ],
+    )
+    def test_higgs_v3_reference_lists_return_bad_request(self, higgs_v3_server, mocker, ref_audio):
+        server = higgs_v3_server
+        mocker.patch.object(server, "_check_model", new=mocker.AsyncMock(return_value=None))
+        # Avoid loading tokenizer assets, but keep the real reference resolver
+        # and production HTTP exception handlers for this regression.
+        tokenizer = mocker.patch.object(
+            server._adapter, "_resolve_higgs_audio_v3_adapter", new=mocker.AsyncMock(return_value=SimpleNamespace())
+        )
+        resolve_ref_audio = mocker.spy(server, "_resolve_ref_audio")
+        args = api_server_module.make_arg_parser(FlexibleArgumentParser()).parse_args([])
+        upstream_app = api_server_module.build_openai_app(args, ("generate",))
+        app = FastAPI(exception_handlers=upstream_app.exception_handlers)
+        app.include_router(api_server_module.router)
+        app.state.api_server_count = 1
+        app.state.args = args
+        app.state.openai_serving_speech = server
+
+        with TestClient(app) as client:
+            response = client.post("/v1/audio/speech", json={"input": "Hello", "ref_audio": ref_audio})
+
+        assert response.status_code == HTTPStatus.BAD_REQUEST, response.text
+        assert response.json()["error"]["type"] == "BadRequestError"
+        assert "ref_audio must be" in response.json()["error"]["message"]
+        tokenizer.assert_not_awaited()
+        resolve_ref_audio.assert_not_called()
+        server.engine_client.generate.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "ref_audio",
+        [
+            None,
+            "http://example.com/ref.wav",
+            "https://example.com/ref.wav",
+            "data:audio/wav;base64,AA==",
+            "file:///ref.wav",
+        ],
+    )
+    def test_higgs_v3_supported_reference_formats_validate(self, higgs_v3_server, ref_audio):
+        request = OpenAICreateSpeechRequest(input="Hello", ref_audio=ref_audio)
+
+        assert higgs_v3_server._adapter.validate(request) is None
+
     @pytest.mark.asyncio
     async def test_higgs_v3_cache_salt_changes_with_ref_audio_cache_key(self, speech_server, mocker):
         """Higgs v3 voice clone uses position-marked prompt ids + prefix caching.
