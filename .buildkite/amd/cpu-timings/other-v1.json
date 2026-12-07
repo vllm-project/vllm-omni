@@ -3870,7 +3870,6 @@
     "tests/dfx/perf/tests/test_runner_metadata.py::test_fixed_stage_workload_rejects_request_failures": 0.0016109140124171972,
     "tests/dfx/perf/tests/test_runner_metadata.py::test_get_runtime_resource_label": 0.0016239019460044801,
     "tests/dfx/perf/tests/test_runner_metadata.py::test_hardware_json_value": 0.0015536760329268873,
-    "tests/dfx/perf/tests/test_runner_metadata.py::test_is_diffusion_perf_config": 0.0015594959841109812,
     "tests/dfx/perf/tests/test_runner_metadata.py::test_is_hardware_nested_baseline": 0.0016075370367616415,
     "tests/dfx/perf/tests/test_runner_metadata.py::test_judge_uses_allocated_second_device[ASCEND_RT_VISIBLE_DEVICES]": 0.0017436710186302662,
     "tests/dfx/perf/tests/test_runner_metadata.py::test_judge_uses_allocated_second_device[CUDA_VISIBLE_DEVICES]": 0.0018444230081513524,
