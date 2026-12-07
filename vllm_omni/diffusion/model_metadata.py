@@ -44,6 +44,7 @@ class DiffusionModelMetadata:
     # Whether ``/v1/videos/depth`` may serve this model: it takes one video path
     # and returns a ``video_depth`` payload of per-frame depth maps.
     supports_video_depth: bool = False
+    supports_video_bodies: bool = False
     # Frame rate at which the worker muxes a pre-encoded MP4. When set, the video
     # API's complete-MP4 requests pre-encode on the worker unless they opt out,
     # ask for another frame rate, or enable frame interpolation.
@@ -51,6 +52,8 @@ class DiffusionModelMetadata:
 
     def default_attention_backend(self, capability_major: int | None) -> str | None:
         """This model's default attention backend on a CUDA device of ``capability_major``, if it has one."""
+        if capability_major is None:
+            return None
         return dict(self.default_attention_backends).get(capability_major)
 
 
@@ -87,6 +90,8 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         supports_video_segmentation=True,
     ),
     "VideoDepthAnythingPipeline": DiffusionModelMetadata(supports_video_depth=True),
+    "DepthAnything3Pipeline": DiffusionModelMetadata(supports_video_depth=True),
+    "Sam3DBodyPipeline": DiffusionModelMetadata(supports_video_bodies=True),
     "Flux2KleinPipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,
         max_multimodal_image_inputs=FLUX2_KLEIN_MAX_INPUT_IMAGES,

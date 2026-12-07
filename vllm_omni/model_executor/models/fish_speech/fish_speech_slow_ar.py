@@ -323,6 +323,10 @@ class FishSpeechSlowARForConditionalGeneration(nn.Module):
         logger.info("Fixed RoPE style to interleaved (GPT-J) for %d layers", len(self.model.layers))
 
     def create_mrv2_model_state(self, vllm_config, encoder_cache, device):
+        if device.type == "npu":
+            from vllm_omni.platforms.npu.models.omni_model_state import NPUOmniModelState
+
+            return NPUOmniModelState(vllm_config, self, encoder_cache, device)
         from .model_state import FishSpeechModelState
 
         return FishSpeechModelState(vllm_config, self, encoder_cache, device)

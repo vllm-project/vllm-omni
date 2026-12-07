@@ -1,5 +1,5 @@
 # Fish Audio Drama 3 deploy: async-chunk streaming fish_omni → dac_decoder.
-# Stage 0 (Qwen3.5 MoE backbone + codebook tower, Model Runner V2) streams
+# Stage 0 (Qwen3.5 MoE backbone + codebook tower) streams
 # frames to Stage 1 (the S2 Pro DAC codec). Tuned on 1× H200.
 # On CUDA both stages share the GPU through a private MPS daemon, so codec
 # kernels overlap the AR step instead of time-slicing against it.
@@ -38,7 +38,6 @@ connectors:
 
 stages:
   - stage_id: 0
-    model_runner: v2
     max_num_seqs: 128
     gpu_memory_utilization: 0.78
     enforce_eager: false
@@ -99,7 +98,7 @@ stages:
 platforms:
   cuda:
     cuda_mps: true
-  # Stage 0 stays on Model Runner V2. The NPU AR worker builds Ascend input
+  # The NPU AR worker builds Ascend input
   # state and attention metadata. Tensor parallel shards the backbone; expert
   # parallel puts 128 of the 256 routed experts on each card. vLLM-Ascend
   # expands those block-FP8 experts to bf16: 256 x 40 x (2 x 512 x 2048 +
