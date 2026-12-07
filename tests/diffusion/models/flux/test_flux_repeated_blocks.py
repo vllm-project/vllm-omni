@@ -37,3 +37,10 @@ def test_regionally_compile_matches_both_block_types_by_class(monkeypatch):
     monkeypatch.setattr(torch, "compile", fake_compile)
     regionally_compile(model, dynamic=False)
     assert compiled == ["FluxTransformerBlock", "FluxSingleTransformerBlock", "FluxSingleTransformerBlock"]
+
+
+def test_repeated_blocks_names_resolve_to_real_classes():
+    import vllm_omni.diffusion.models.flux.flux_transformer as ft
+
+    for name in FluxTransformer2DModel._repeated_blocks:
+        assert hasattr(ft, name), f"_repeated_blocks entry {name!r} does not match a class in flux_transformer"
