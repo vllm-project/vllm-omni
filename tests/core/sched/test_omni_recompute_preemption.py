@@ -255,3 +255,25 @@ def test_epd_coalesces_across_phases_before_selecting_decode():
     assert decode.num_scheduled_tokens == {"decode-1": 1, "decode-2": 1}
     scheduler.update_from_output(decode, _output(first, second))
     assert scheduler.schedule().num_scheduled_tokens == {"prefill-1": 3, "prefill-2": 3}
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_epd_defers_running_prefill_chunk_during_decode(async_scheduling):
+    scheduler = _scheduler(mode="allow", num_blocks=16, duplex_epd=True, async_scheduling=async_scheduling)
+    decode = Request("decode", list(range(16)), SamplingParams(max_tokens=8), None)
+    prefill = Request("prefill", list(range(56)), SamplingParams(max_tokens=8), None)
+    scheduler.add_request(decode)
+    scheduler.add_request(prefill)
+
+    initial = scheduler.schedule()
+    assert initial.num_scheduled_tokens == {"decode": 16, "prefill": 48}
+    output = _output(decode, prefill)
+    output.sampled_token_ids[1] = []
+    scheduler.update_from_output(initial, output)
+    assert prefill.status == RequestStatus.RUNNING and prefill.is_prefill_chunk
+
+    decode_step = scheduler.schedule()
+    assert decode_step.num_scheduled_tokens == {"decode": 1}
+    assert prefill.num_computed_tokens == 48
+    scheduler.update_from_output(decode_step, _output(decode))
+    assert scheduler.schedule().num_scheduled_tokens == {"prefill": 8}
