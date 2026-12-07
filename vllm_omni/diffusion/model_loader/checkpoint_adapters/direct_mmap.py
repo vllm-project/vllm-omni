@@ -61,7 +61,7 @@ class _MiniMaxH3DirectMmapAdapter:
         target: torch.Tensor,
     ) -> DirectMmapTensorPolicy:
         if self._ENCODER_QKV.match(runtime_name):
-            expected = None
+            qkv_expected: tuple[tuple[int, ...], ...] | None = None
             try:
                 attention = self.pipeline.get_submodule(runtime_name[: -len(".qkv_proj.weight")])
             except (AttributeError, KeyError):
@@ -71,7 +71,7 @@ class _MiniMaxH3DirectMmapAdapter:
             head_dim = getattr(attention, "head_dim", None)
             if heads is not None and kv_heads is not None and head_dim is not None and target.dim() >= 2:
                 hidden = int(target.shape[1])
-                expected = (
+                qkv_expected = (
                     (int(heads) * int(head_dim), hidden),
                     (int(kv_heads) * int(head_dim), hidden),
                     (int(kv_heads) * int(head_dim), hidden),
@@ -80,20 +80,20 @@ class _MiniMaxH3DirectMmapAdapter:
                 allow_custom_loader=True,
                 fused_sources=("q_proj", "k_proj", "v_proj"),
                 fuse=_fuse_rows,
-                expected_shapes=expected,
+                expected_shapes=qkv_expected,
             )
         if self._ENCODER_GATE_UP.match(runtime_name):
             rows = int(target.shape[0]) if target.dim() >= 1 else 0
-            expected = None
+            gate_expected: tuple[tuple[int, ...], ...] | None = None
             if rows % 2 == 0 and rows and target.dim() >= 2:
                 half = rows // 2
                 hidden = int(target.shape[1])
-                expected = ((half, hidden), (half, hidden))
+                gate_expected = ((half, hidden), (half, hidden))
             return DirectMmapTensorPolicy(
                 allow_custom_loader=True,
                 fused_sources=("gate_proj", "up_proj"),
                 fuse=_fuse_rows,
-                expected_shapes=expected,
+                expected_shapes=gate_expected,
             )
         transform = None
         suffix = ".qkv_proj.weight"
@@ -166,17 +166,11 @@ def get_direct_mmap_adapter(pipeline: nn.Module) -> DirectMmapAdapter | None:
     if any(isinstance(module, Magi2PreviewTransformer) for module in pipeline.modules()):
         return _Magi2DirectMmapAdapter()
 
-    # A pipeline may host only the text encoder (component-isolated encoding).
-    # The adapter owns both the DiT and encoder runtime layouts, so select it
-    # from either component instead of requiring a DiT.
-    from vllm_omni.diffusion.models.minimax_h3.encoder import (
-        MiniMaxH3Qwen3VLEncoder,
-    )
     from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import (
         MiniMaxH3DiTModel,
     )
 
-    if any(isinstance(module, (MiniMaxH3DiTModel, MiniMaxH3Qwen3VLEncoder)) for module in pipeline.modules()):
+    if any(isinstance(module, MiniMaxH3DiTModel) for module in pipeline.modules()):
         return _MiniMaxH3DirectMmapAdapter(pipeline)
 
     from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 import (

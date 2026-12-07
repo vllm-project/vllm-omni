@@ -144,6 +144,19 @@ class FastH3CheckpointSpec:
             "base_schedule": list(FASTH3_V2_BASE_SCHEDULE.base_schedule),
         }
 
+    def _native_vae_revision(self, model_root: Path) -> str:
+        """Honor an explicit provenance pin, else the adapter's compatibility pin."""
+        revision = FASTH3_V2_NATIVE_VAE_REVISION
+        provenance_path = model_root / "provenance.json"
+        if provenance_path.exists():
+            provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+            base = provenance.get("base_model", "")
+            prefix = f"hf://{FASTH3_BASE_MODEL}@"
+            if not isinstance(base, str) or not base.startswith(prefix) or not base[len(prefix) :]:
+                raise ValueError(f"{self.name} provenance must pin a MiniMaxAI/MiniMax-H3 base revision")
+            revision = base[len(prefix) :]
+        return revision
+
     def resolve_native_vaes(self, model_root: Path, *, load_vaes: bool = True) -> Path:
         """Reuse the frozen base VAEs with Omni's native tiled/parallel runtime.
 
@@ -154,15 +167,7 @@ class FastH3CheckpointSpec:
         """
         if not load_vaes:
             return model_root
-        revision = FASTH3_V2_NATIVE_VAE_REVISION
-        provenance_path = model_root / "provenance.json"
-        if provenance_path.exists():
-            provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
-            base = provenance.get("base_model", "")
-            prefix = f"hf://{FASTH3_BASE_MODEL}@"
-            if not isinstance(base, str) or not base.startswith(prefix) or not base[len(prefix) :]:
-                raise ValueError(f"{self.name} provenance must pin a MiniMaxAI/MiniMax-H3 base revision")
-            revision = base[len(prefix) :]
+        revision = self._native_vae_revision(model_root)
         return (
             Path(
                 download_weights_from_hf_specific(
@@ -174,6 +179,28 @@ class FastH3CheckpointSpec:
                 )
             )
             / "FL2VA"
+        )
+
+    def resolve_native_vae_config(self, model_root: Path) -> Path:
+        """Fetch only the native video VAE config needed by the upscaler stats.
+
+        An external-decode worker never downloads the VAE weights, but a
+        configured latent upscaler still normalizes with the VAE's per-channel
+        statistics. Keep that dependency to the single config file so FastH3
+        releases that do not ship the VAE locally still start.
+        """
+        return (
+            Path(
+                download_weights_from_hf_specific(
+                    model_name_or_path=FASTH3_BASE_MODEL,
+                    cache_dir=None,
+                    allow_patterns=["FL2VA/video_vae/config.json"],
+                    revision=self._native_vae_revision(model_root),
+                    require_all=True,
+                )
+            )
+            / "FL2VA"
+            / "video_vae"
         )
 
     def check_serving_contract(self, *, partition: str, od_config: OmniDiffusionConfig) -> None:
@@ -309,6 +336,22 @@ class FastH3OmniCheckpointSpec(FastH3CheckpointSpec):
 
     def resolve_native_vaes(self, model_root: Path, *, load_vaes: bool = True) -> Path:
         return self.resolve_base_components(load_text_encoder=False, load_vaes=load_vaes)
+
+    def resolve_native_vae_config(self, model_root: Path) -> Path:
+        """Fetch only the native video VAE config for the upscaler's statistics."""
+        return (
+            Path(
+                download_weights_from_hf_specific(
+                    model_name_or_path=FASTH3_BASE_MODEL,
+                    cache_dir=None,
+                    allow_patterns=["Ref2VA/video_vae/config.json"],
+                    revision=self.base_revision,
+                    require_all=True,
+                )
+            )
+            / "Ref2VA"
+            / "video_vae"
+        )
 
     def check_request(self, sampling: OmniDiffusionSamplingParams, *, step_execution: bool = False) -> None:
         super().check_request(sampling, step_execution=step_execution)

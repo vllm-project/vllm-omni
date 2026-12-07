@@ -3014,7 +3014,24 @@ def test_dlo_plan_failure_on_a_meta_model_fails_loudly(monkeypatch):
         loader.load_model(load_device="cpu", device=torch.device("cpu"))
 
 
-def test_fused_source_shapes_must_match_each_projection(tmp_path):
+@pytest.mark.parametrize(
+    ("keys", "source_shapes", "target_rows", "expected_shapes"),
+    [
+        (
+            ("q_proj.weight", "k_proj.weight", "v_proj.weight"),
+            ((3, 2), (3, 2), (2, 2)),
+            8,
+            ((4, 2), (2, 2), (2, 2)),
+        ),
+        (
+            ("gate_proj.weight", "up_proj.weight"),
+            ((3, 2), (1, 2)),
+            4,
+            ((2, 2), (2, 2)),
+        ),
+    ],
+)
+def test_fused_source_shapes_must_match_each_projection(tmp_path, keys, source_shapes, target_rows, expected_shapes):
     """A fusion that concatenates to the right total can still misalign rows."""
     from safetensors.torch import save_file
 
@@ -3025,25 +3042,31 @@ def test_fused_source_shapes_must_match_each_projection(tmp_path):
 
     path = tmp_path / "fused.safetensors"
     save_file(
-        {
-            "q_proj.weight": torch.zeros(3, 2),
-            "k_proj.weight": torch.zeros(3, 2),
-            "v_proj.weight": torch.zeros(2, 2),
-        },
+        {key: torch.zeros(shape) for key, shape in zip(keys, source_shapes, strict=True)},
         str(path),
     )
-    target = torch.empty(8, 2, device="meta")
+    target = torch.empty(target_rows, 2, device="meta")
     binding = FusedTensorBinding(
-        checkpoint_keys=("q_proj.weight", "k_proj.weight", "v_proj.weight"),
-        file_paths=(str(path), str(path), str(path)),
+        checkpoint_keys=keys,
+        file_paths=(str(path),) * len(keys),
         fuse=torch.cat,
-        expected_shapes=((4, 2), (2, 2), (2, 2)),
+        expected_shapes=expected_shapes,
     )
     with pytest.raises(RuntimeError, match="shape mismatch for fused source"):
-        _validate_source_metadata(
-            {"text_encoder.qkv_proj.weight": target},
-            {"text_encoder.qkv_proj.weight": binding},
-        )
+        _validate_source_metadata({"encoder.proj.weight": target}, {"encoder.proj.weight": binding})
+
+    corrected = tmp_path / "corrected.safetensors"
+    save_file(
+        {key: torch.zeros(shape) for key, shape in zip(keys, expected_shapes, strict=True)},
+        str(corrected),
+    )
+    aligned = FusedTensorBinding(
+        checkpoint_keys=keys,
+        file_paths=(str(corrected),) * len(keys),
+        fuse=torch.cat,
+        expected_shapes=expected_shapes,
+    )
+    _validate_source_metadata({"encoder.proj.weight": target}, {"encoder.proj.weight": aligned})
 
 
 def test_meta_component_outside_a_partial_plan_is_rejected():
@@ -3060,3 +3083,71 @@ def test_meta_component_outside_a_partial_plan_is_rejected():
     assert _meta_components_outside_plan(plan, (("transformer", transformer), ("encoder", encoder))) == ["encoder"]
     encoder.weight = nn.Parameter(torch.zeros(2, 2), requires_grad=False)
     assert _meta_components_outside_plan(plan, (("transformer", transformer), ("encoder", encoder))) == []
+
+
+def test_online_quantized_encoder_keeps_the_dit_mmap_plan(monkeypatch, tmp_path: Path):
+    """An online FP8 encoder must not take the plan, or the DiT, down with it."""
+    import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
+
+    class Pipeline(nn.Module):
+        _dit_modules: ClassVar[list[str]] = ["transformer"]
+        _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
+        _vae_modules: ClassVar[list[str]] = []
+        _resident_modules: ClassVar[list[str]] = []
+        _offload_plan = _encoder_mmap_plan(BackingKind.CHECKPOINT_MMAP)
+
+        def __init__(self):
+            super().__init__()
+            self.transformer = nn.Linear(2, 2, bias=False)
+            self.text_encoder = _SplitQKVEncoder()
+            self.text_encoder.q.quant_method = SimpleNamespace(uses_meta_device=True)
+            self.weights_sources = (
+                DiffusersPipelineLoader.ComponentSource(
+                    str(tmp_path / "transformer"), None, None, prefix="transformer."
+                ),
+                DiffusersPipelineLoader.ComponentSource(
+                    str(tmp_path / "text_encoder"), None, None, prefix="text_encoder."
+                ),
+            )
+
+    od_config = _loader_config(
+        dtype=torch.float32,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1, sequence_parallel_size=1, use_hsdp=False, tensor_parallel_size=1
+        ),
+        quantization_config="fp8",
+        diffusion_attention_schedule=None,
+        diffusion_offload_config={
+            "mode": "layer",
+            "components": ["dit", "text_encoder"],
+            "layer_options": {"dit": {"weight_transfer": "allgather"}},
+        },
+        model="unused",
+    )
+    loader = DiffusersPipelineLoader(LoadConfig(), od_config)
+    model = Pipeline()
+    planned_encoders: list[tuple[str, nn.Module]] = []
+    loaded_sources: list[str] = []
+
+    def fake_plan(_model, *, encoder_modules, **_kwargs):
+        planned_encoders.extend(encoder_modules)
+        return HostWeightPlanResult(
+            HostWeightPlan(
+                backing_kind="checkpoint_mmap",
+                bindings={},
+                planned_source_prefixes=frozenset({"transformer."}),
+            )
+        )
+
+    loader._init_from_load_format = lambda *_args, **_kwargs: model  # type: ignore[method-assign]
+    loader.load_weights = lambda _model, sources=(), **_: loaded_sources.extend(  # type: ignore[method-assign]
+        source.prefix for source in sources
+    )
+    loader._apply_skip_softmax_calibration = lambda _model: None  # type: ignore[method-assign]
+    monkeypatch.setattr(loader_mod, "build_checkpoint_mmap_plan", fake_plan)
+
+    assert loader.load_model(load_device="cpu") is model
+    assert planned_encoders == []
+    assert loaded_sources == ["text_encoder."]
+    plan = loader.take_host_weight_plan()
+    assert plan is not None and plan.planned_source_prefixes == frozenset({"transformer."})

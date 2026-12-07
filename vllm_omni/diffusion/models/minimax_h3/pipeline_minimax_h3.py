@@ -1719,8 +1719,7 @@ class MiniMaxH3Pipeline(
         # The upscaler works one normalization below the pipeline latent, so it
         # needs the same per-channel statistics the VAE denormalizes with.
         def _upscaler_latent_stats() -> tuple[list[float], list[float]]:
-            config = _load_component_config(os.path.join(vae_model_path, "video_vae"))
-            return config["latents_mean"], config["latents_std"]
+            return self._resolve_upscaler_latent_stats(Path(vae_model_path) / "video_vae", model_root)
 
         self.latent_upscaler = resolve_minimax_h3_latent_upscaler(
             od_config,
@@ -2244,6 +2243,31 @@ class MiniMaxH3Pipeline(
         # Keep Qwen resident when it is not selected for layerwise offload.
         self.text_encoder.load_to_device()
         return self.text_encoder.encode_ids(input_ids, **vision_kwargs)
+
+    def _needs_local_media_vae(self, media_input: Any) -> bool:
+        """Whether this request's media needs a locally constructed VAE encoder."""
+        file_backed_vaes = getattr(self, "_file_backed_vae_factories", None) is not None
+        return bool(
+            media_input is not None
+            and media_input.requires_vae_encoder
+            and (self.load_vae_encoder or not file_backed_vaes)
+        )
+
+    def _resolve_upscaler_latent_stats(
+        self, video_vae_config: Path, model_root: Path
+    ) -> tuple[list[float], list[float]]:
+        """Load the latent statistics the upscaler normalizes with.
+
+        An external-decode worker never fetches the native VAE, but a
+        configured latent upscaler still needs the VAE's per-channel
+        statistics. Keep that dependency to the single config file.
+        """
+        if not (video_vae_config / "config.json").is_file() and not self.load_vae_decoder:
+            checkpoint = getattr(self, "_fasth3_checkpoint", None)
+            if checkpoint is not None:
+                video_vae_config = checkpoint.resolve_native_vae_config(model_root)
+        config = _load_component_config(str(video_vae_config))
+        return config["latents_mean"], config["latents_std"]
 
     def _uses_manual_component_offload(self, component: nn.Module) -> bool:
         od_config = getattr(self, "od_config", None)
@@ -3943,12 +3967,19 @@ class MiniMaxH3Pipeline(
                 window_text = [(hidden, tags), *([later_text] * text_only_windows)]
             media_input = prepared.media if prepared is not None else None
             # Only file-backed offload loads VAEs per stage; the resident path
-            # keeps both VAEs and needs no audio inspection.
+            # keeps both VAEs and needs no audio inspection. A text-only request
+            # never touches a VAE, so do not build the encode-only context when
+            # the lifecycle disabled the VAE encoder.
             file_backed_vaes = getattr(self, "_file_backed_vae_factories", None) is not None
-            with self._file_backed_vaes(
-                encode_only=True,
-                encode_audio=file_backed_vaes and self._media_requires_audio_encoder(media_input),
-            ):
+            vae_context = (
+                self._file_backed_vaes(
+                    encode_only=True,
+                    encode_audio=file_backed_vaes and self._media_requires_audio_encoder(media_input),
+                )
+                if self._needs_local_media_vae(media_input)
+                else nullcontext()
+            )
+            with vae_context:
                 media = self._encode_local_media(media_input)
             if initial_noise is not None:
                 assert request_context is not None
