@@ -157,19 +157,20 @@ graph padding. The backbone executes decoder blocks 0 through 49 and merges
 the residual without applying the final RMSNorm. It emits one EOS token to
 finish the AR request; useful output is the prompt feature sequence.
 
-Only `MiniMaxH3StandaloneEncoder` declares the client whitelist. The ordinary
-`MiniMaxH3Encoder` and official multi-stage topologies keep their existing
-behavior. The shared backbone already sets `omni_pooler_payload_include_hidden`
-to false, so the same feature matrix is not emitted under a second `hidden` key.
+The stage payload contains exactly the five entries above. The text backbone
+emits the hidden states and token roles, and the unified encoder adds the
+packed media conditioning and layout. The backbone sets
+`omni_pooler_payload_include_hidden` to false, so the same feature matrix is
+not emitted under a second `hidden` key.
 
-For this non-async-chunk encoder, `omni_client_multimodal_output_keys`
-declares a tuple of unique, non-empty flattened keys such as
-`hidden_states.output`. The runner filters on these dotted names before the
-payload is unflattened for the client. The shared GPU/NPU
-MRv2 runner reads it through `get_model()` and filters the client payload,
-preserving the full inter-stage/pooling payload and their shared list identity.
-An absent or empty declaration keeps the existing behavior. This whitelist
-does not change async-chunk or model-owned output materialization.
+For a non-async-chunk `latent` stage, the shared MRv2 runner publishes the full
+stage payload on the client channel without filtering. The standalone
+encoder therefore needs no runner changes. `MiniMaxH3StandaloneEncoder`
+declares these entries in `omni_client_multimodal_output_keys` using their
+flattened names, such as `hidden_states.output`. The runner only applies
+that declaration to text stages and async-chunk splits, so it does not change
+this deployment. The ordinary `MiniMaxH3Encoder` and official multi-stage
+topologies keep their existing behavior.
 
 ## Migration notes
 
@@ -182,8 +183,8 @@ key in the response, with no duplicate compatibility alias.
 
 The old `platforms/npu/worker/npu_ar_model_runner.py` was removed with Model
 Runner V1. Its replacement `NPUOmniARModelRunner` inherits the shared
-`worker_v2/omni_ar_model_runner.py`; whitelist routing belongs in that shared
-runner and `OmniAsyncOutput`, not in a restored V1 file.
+`worker_v2/omni_ar_model_runner.py`, which needs no changes for this encoder.
+Do not restore the V1 file.
 
 The deploy configuration is named `minimax_h3_s0_only.yaml` (digit zero),
 replacing the earlier `minimax_h3_so_only.yaml` spelling. Update explicit
