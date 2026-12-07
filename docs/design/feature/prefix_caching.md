@@ -522,5 +522,5 @@ Threads, locks, and what each may block on:
 - `vllm_omni/core/prefix_cache/`
 - `vllm_omni/core/prefix_cache/runner_mixin.py` (shared cache lifecycle)
 - `vllm_omni/worker_v2/prefix_cache.py` (`MRv2PrefixCacheMixin`, `PrefixCacheRewrite`)
-- `tests/core/test_prefix_cache.py`, `tests/core/test_prefix_cache_mrv2.py`
+- `tests/core/test_prefix_cache.py`, `tests/core/test_prefix_cache_block_ledger.py`
 - [Async Omni Output Materialization](omni_async_output_materialization.md)
