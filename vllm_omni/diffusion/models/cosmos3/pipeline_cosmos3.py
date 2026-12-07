@@ -452,6 +452,7 @@ def get_cosmos3_pre_process_func(
     crop_action_image: bool = False,
     transfer_target_size: tuple[int, int] | Callable[[OmniDiffusionRequest], tuple[int, int]] | None = None,
     transfer_direct_resize: bool = False,
+    transfer_read_file_fps: bool = False,
 ):
     """Build the request preprocessor for Cosmos3 image/video inputs.
 
@@ -471,7 +472,9 @@ def get_cosmos3_pre_process_func(
     video conditioning. By default Transfer selects an aspect bucket from the
     source media; ``transfer_target_size`` instead fixes the output geometry
     while retaining aspect-preserving resize and center crop unless
-    ``transfer_direct_resize`` is enabled. Cosmos3 sound
+    ``transfer_direct_resize`` is enabled. ``transfer_read_file_fps`` lets
+    Transfer use a single source video's container FPS when the payload has
+    no FPS metadata. Cosmos3 sound
     generation is not driven by ``multi_modal_data["audio"]``; it is enabled
     later from sampling params.
     """
@@ -767,6 +770,21 @@ def get_cosmos3_pre_process_func(
             )
             if not raw_video_frames:
                 raise TypeError("Cosmos3 video input must be a non-empty list of PIL images or image paths.")
+            if transfer_requested and transfer_read_file_fps and transfer_input_fps is None:
+                source = _unwrap_video_payload(raw_video)
+                if isinstance(source, list) and len(source) == 1:
+                    source = source[0]
+                if is_video_file_path(source):
+                    import imageio.v3 as iio
+
+                    try:
+                        file_metadata = iio.immeta(source)
+                    except (OSError, TypeError, ValueError, NotImplementedError):
+                        # A decoder can provide frames without exposing container metadata.
+                        file_metadata = {}
+                    file_fps = positive_float(file_metadata.get("fps"))
+                    if file_fps is not None and math.isfinite(file_fps):
+                        transfer_input_fps = file_fps
 
         if raw_image is None:
             assert raw_video_frames is not None  # raw_image and raw_video can't both be None here

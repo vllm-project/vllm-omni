@@ -352,6 +352,7 @@ def get_cosmos3_nano_sim_transfer_pre_process_func(od_config: OmniDiffusionConfi
         od_config,
         transfer_target_size=transfer_target_size,
         transfer_direct_resize=True,
+        transfer_read_file_fps=True,
     )
 
     def pre_process_func(request):

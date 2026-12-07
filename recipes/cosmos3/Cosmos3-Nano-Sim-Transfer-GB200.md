@@ -45,7 +45,7 @@ seed images, or `initial_latent` are rejected. The control weight,
 | Output | Contract |
 | --- | --- |
 | Video | One clip with exactly `num_frames` frames. Generation pads to the VAE's `4k+1` grid and trims the result. |
-| Frame rate | The decoded source video's FPS when it carries one; otherwise the request `frame_rate` or `fps`, then the deployment `default_fps` (15). |
+| Generation FPS | Source-video payload FPS, then the source video file's container FPS when available, then the request `frame_rate` or `fps`, then the deployment `default_fps` (15). |
 | Geometry | Generation supports only the Cosmos3 480p bucket family. Omit `resolution` or set it to `"480"`. Without `aspect_ratio`, the source video or, if absent, the hint's control clip selects the nearest aspect. Inputs are resized directly to the bucket without center cropping. |
 | Latent | Set `output_type="latent"` to return the pre-VAE latent tensor. |
 

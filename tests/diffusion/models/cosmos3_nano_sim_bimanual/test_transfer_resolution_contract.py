@@ -4,6 +4,7 @@
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -515,6 +516,31 @@ def test_transfer_input_fps_overrides_request_fps() -> None:
     sp = SimpleNamespace(extra_args={"fps": 24})
     assert p._resolve_request_fps(sp, {"additional_information": {"transfer_input_fps": 30.0}}) == 30.0
     assert p._resolve_request_fps(sp, {"additional_information": {}}) == 24.0
+
+
+@pytest.mark.parametrize("form,expected_fps", [("path", 30.0), ("upload", 30.0), ("metadata", 25.0), ("no_fps", 24.0)])
+def test_transfer_source_file_fps(transfer_preprocess, tmp_path, monkeypatch, form, expected_fps) -> None:
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+    imageio = pytest.importorskip("imageio.v3")
+    pytest.importorskip("imageio_ffmpeg")
+    path = tmp_path / "source.mp4"
+    imageio.imwrite(path, [np.zeros((16, 16, 3), dtype=np.uint8)], fps=30, codec="libx264")
+    video: str | list[str] | dict[str, str | float] = str(path)
+    if form == "upload":
+        video = [str(path)]
+    elif form == "metadata":
+        video = {"video": str(path), "fps": 25.0}
+    elif form == "no_fps":
+        monkeypatch.setattr(imageio, "immeta", lambda _: {})
+    prompt = {"prompt": "test", "multi_modal_data": {"video": video}}
+    sp = OmniDiffusionSamplingParams(num_frames=1, frame_rate=24, extra_args={"edge": True})
+    request = OmniDiffusionRequest(request_id="file-fps", prompt=prompt, sampling_params=sp)
+
+    processed = transfer_preprocess(request)
+
+    assert pipeline()._resolve_request_fps(processed.sampling_params, processed.prompt) == expected_fps
 
 
 @pytest.mark.parametrize("value", ["thirty", 0, -1.0, float("nan"), float("inf")])
