@@ -732,7 +732,7 @@ length because input is paced in real time.
 | `duplex_client_ttft_ms` | client: `response.created` received | first non-empty text delta |
 | `duplex_client_ttfp_ms` | client: last `input_audio_buffer.append` send before this `response.created` (after the previous `response.created` or stream start), when that send was recorded | first audio delta |
 | `duplex_client_rtf` | same append-send start as `duplex_client_ttfp_ms` | last audio delta, divided by emitted audio duration |
-| `duplex_stats_ttfp_ms` | server (`session.stats`): the speak-open chunk, the turn's first chunk with work on the last stage, accepted by the engine | the response's first audio piece |
+| `duplex_stats_ttfp_ms` | server (`session.stats`): the speak-open chunk, the turn's first chunk with work on the last stage, when the server took up its append (before prompt preparation) | the response's first audio piece |
 | `duplex_busy_rtf` | server: union of the turn's stage work spans (RFC #8325) | that union divided by the turn's emitted audio |
 | `duplex_stall_ratio` | server: the turn span minus that union | the stall time divided by the turn's emitted audio |
 
@@ -758,10 +758,14 @@ comparable within one adapter / chunk size.
 The keys appear only when serve has `duplex_session.collect_stats: true` and the turn is final; otherwise the
 flatten keys are omitted. Compare them only on a single-host deployment that collected stats.
 `duplex_response_ttfp_ms` and `duplex_client_ttfp_ms` start at the last append before the first output or
-`response.created`. When the server falls more than one input period behind, the appends that arrive after the
-speak-open chunk move that start forward, so both keys read short by whole periods (a 2.3 s reply on 1 s units
-reads 0.3 s). `duplex_stats_ttfp_ms` starts at the speak-open chunk instead (RFC #8283, origin 2). It follows the
-same `session.stats` rules as `duplex_busy_rtf`, and it is omitted for a turn bound to more than one response.
+`response.created`, and so do the standard `audio TTFP` rows and an `audio_ttfp` goodput objective, which use the
+per-session mean of the server key. When the server falls more than one input period behind, the appends that
+arrive after the speak-open chunk move that start forward, so all of these read short by whole periods (a 2.3 s
+reply on 1 s units reads 0.3 s). `duplex_stats_ttfp_ms` starts at the speak-open chunk instead (RFC #8283,
+origin 2), when the server took up that chunk's append, so unlike the server key it also counts the plugin's
+prompt preparation for that chunk. Like `duplex_busy_rtf` it needs `collect_stats` and a final turn, and it is
+omitted for a turn bound to more than one response. OmniInteract and Omni-DuplexEval report it; the Seed-TTS
+per-turn stats do not.
 Qwen3-Omni duplex reports no per-token timing, so TPOT and ITL are unavailable. A turn-based model acknowledges a proactive request right away but does not speak again when the
 event later happens, so proactive and 1QnA scenarios score low by construction.
 
