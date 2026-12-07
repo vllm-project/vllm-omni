@@ -493,7 +493,8 @@ async def test_generate_exercises_realtime_socket_and_media_clock(
             event = json.loads(raw)
             received.append(event)
             if event["type"] == "session.update":
-                await websocket.send(json.dumps({"type": "session.created"}))
+                session = {"capabilities": {"supports_playback_ack": True}}
+                await websocket.send(json.dumps({"type": "session.created", "session": session}))
             elif event["type"] == "input_audio_buffer.append" and not response_started:
                 response_started = True
                 await websocket.send(json.dumps({"type": "response.created", "response": {"id": "r1"}}))
