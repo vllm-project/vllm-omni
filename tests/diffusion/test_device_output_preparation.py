@@ -500,3 +500,23 @@ def test_wait_device_ready_skips_record_stream_without_device_event() -> None:
     assert tensor.recorded_streams == []
     assert output._ready_event is None
     assert output._ready_tensors == ()
+
+
+def test_record_device_ready_synchronizes_without_device_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The record_stream skip in _wait_device_ready relies on this producer-side sync.
+    import vllm_omni.platforms as omni_platforms
+
+    platform = Mock()
+    platform.record_device_event.return_value = None
+    monkeypatch.setattr(omni_platforms, "current_omni_platform", platform, raising=False)
+    tensor = Mock(spec=torch.Tensor)
+    tensor.device.type = "fake_accelerator"
+    output = DiffusionOutput()
+    output.output = tensor
+
+    output._record_device_ready()
+
+    assert output._ready_tensors == (tensor,)
+    assert output._ready_event is None
+    platform.record_device_event.assert_called_once_with()
+    platform.synchronize.assert_called_once_with()

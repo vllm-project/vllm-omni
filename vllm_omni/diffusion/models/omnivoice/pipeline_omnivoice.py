@@ -82,7 +82,6 @@ class _OmniVoiceChunks:
     index: int = 0
     audio: list[torch.Tensor] = field(default_factory=list)
     copy_stream: torch.Stream | None = None
-    pending_device_audio: list[torch.Tensor] = field(default_factory=list)
 
 
 def _parse_asr_config(additional_config: Mapping[str, object] | None) -> tuple[bool, str, str | None]:
@@ -225,7 +224,6 @@ def _parse_chunking_seconds(
 def _copy_audio_to_cpu(
     audio: torch.Tensor,
     copy_stream: torch.Stream | None,
-    pending: list[torch.Tensor] | None = None,
 ) -> torch.Tensor:
     if audio.device.type == "cpu":
         return audio
@@ -238,12 +236,9 @@ def _copy_audio_to_cpu(
     torch.accelerator.set_stream(copy_stream)
     try:
         host_audio.copy_(audio, non_blocking=True)
+        audio.record_stream(copy_stream)
     finally:
         torch.accelerator.set_stream(compute_stream)
-    if pending is not None:
-        pending.append(audio)
-    else:
-        copy_stream.synchronize()
     return host_audio
 
 
@@ -908,7 +903,7 @@ class OmniVoicePipeline(nn.Module, SupportAudioOutput):
             return DiffusionOutput(output=audio), None
         if audio.device.type != "cpu" and is_pin_memory_available() and chunks.copy_stream is None:
             chunks.copy_stream = torch.Stream(device=audio.device)
-        chunks.audio.append(_copy_audio_to_cpu(audio, chunks.copy_stream, chunks.pending_device_audio))
+        chunks.audio.append(_copy_audio_to_cpu(audio, chunks.copy_stream))
         if chunks.index == 0 and chunks.ref_audio_tokens is None:
             chunks.ref_text = chunks.texts[0]
             # Clone to avoid retaining the other requests' tokens from a packed batch.
@@ -917,7 +912,6 @@ class OmniVoicePipeline(nn.Module, SupportAudioOutput):
         if chunks.index == len(chunks.texts):
             if chunks.copy_stream is not None:
                 chunks.copy_stream.synchronize()
-            chunks.pending_device_audio.clear()
             audio = join_audio_chunks(chunks.audio, self.sample_rate)
             if prepared.reference_rms is not None:
                 audio = self._postprocess_audio(audio, prepared.reference_rms)
