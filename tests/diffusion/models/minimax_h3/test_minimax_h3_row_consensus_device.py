@@ -71,8 +71,18 @@ def _check_consensus(rank, rendezvous):
             patch.dict("os.environ", HCCL_DETERMINISTIC="true"),
             patch.object(RowParallelResidual, "verify", return_value=True) as verify,
         ):
+            if torch.npu.get_device_name(rank) != "Ascend910B1":
+                model._native_projection_replicas = (group, device, {rank: sample})
+                assert native_residual(model, sample, eligible_step=True) is None
+                assert model._native_projection_replicas is None
+                verify.assert_not_called()
+                return
             assert native_residual(model, sample, eligible_step=True) is not None
+            request_weights = {rank: sample}
+            model._native_projection_replicas = (group, device, request_weights)
             assert native_residual(model, sample, eligible_step=rank != 0) is None
+            assert model._native_projection_replicas is None
+            assert request_weights[rank] is sample
             with ExitStack() as stack:
                 if rank == 1:
                     stack.enter_context(model.register_forward_pre_hook(lambda *args: None))
@@ -111,6 +121,6 @@ def _check_consensus(rank, rendezvous):
 def test_native_image_row_policy_agrees_on_local_changes_and_witness_oom(tmp_path):
     from vllm_omni.platforms import current_omni_platform
 
-    if not current_omni_platform.is_npu() or torch.npu.get_device_name() != "Ascend910B1":
-        pytest.skip("Requires four Ascend 910B1 devices")
+    if not current_omni_platform.is_npu():
+        pytest.skip("Requires four Ascend NPU devices")
     mp.spawn(_check_consensus, args=(str(tmp_path / "rendezvous"),), nprocs=4)

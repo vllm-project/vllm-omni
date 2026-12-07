@@ -118,6 +118,10 @@ class RowParallelResidual:
         agreement = torch.tensor(results, dtype=torch.int32, device="cpu")
         dist.all_reduce(agreement, op=dist.ReduceOp.MIN, group=self.group.cpu_group)
         self._verified_grouped_shapes = {shape for shape, ok in zip(ordered, agreement.tolist(), strict=True) if ok}
+        if self.rank == 0:
+            for shape in ordered:
+                if shape not in self._verified_grouped_shapes:
+                    logger.info_once("MiniMax H3 grouped projection witness rejected weight shape %s", shape)
         return self._verified_grouped_shapes
 
     def shard(self, tensor: torch.Tensor) -> torch.Tensor:
@@ -163,6 +167,8 @@ class RowParallelResidual:
         shape = tuple(layer.weight.shape)
         if shape not in self._verified_column_shapes:
             self._verified_column_shapes[shape] = self._column_matches(shape, tensor)
+            if not self._verified_column_shapes[shape] and self.rank == 0:
+                logger.info_once("MiniMax H3 gather-matmul witness rejected weight shape %s", shape)
         if self._verified_column_shapes[shape]:
             # The native collective accepts a transposed view. Rebuilding a
             # contiguous copy here would move the full weight on every step.
@@ -235,6 +241,9 @@ def native_residual(model, tensor: torch.Tensor, *, eligible_step: bool) -> RowP
     cache = getattr(model, "_native_residual_layouts", None)
     if cache is None:
         cache = model._native_residual_layouts = {}
+    deterministic = os.environ.get("HCCL_DETERMINISTIC", "").lower() == "true"
+    if not deterministic:
+        logger.info_once("MiniMax H3 native row reduction requires HCCL_DETERMINISTIC=true")
     eligible = (
         eligible_step
         and tensor.device.type == "npu"
@@ -243,7 +252,7 @@ def native_residual(model, tensor: torch.Tensor, *, eligible_step: bool) -> RowP
         and (rows * width) % (4 * 64) == 0
         and tensor.dtype == torch.bfloat16
         and autocast_dtype in (None, torch.bfloat16)
-        and os.environ.get("HCCL_DETERMINISTIC", "").lower() == "true"
+        and deterministic
         and torch.npu.get_device_name(tensor.device.index) == "Ascend910B1"
         and callable(getattr(torch_npu, "npu_all_gather_base_mm", None))
         and hasattr(tp.device_group._get_backend(tensor.device), "get_hccl_comm_name")
@@ -307,6 +316,7 @@ def native_residual(model, tensor: torch.Tensor, *, eligible_step: bool) -> RowP
         # A hook can update live weights during a fallback step. A fresh layout
         # makes the next native step revalidate any request-held snapshots.
         cache.clear()
+        model._native_projection_replicas = None
         return None
     if not usable:
         return None

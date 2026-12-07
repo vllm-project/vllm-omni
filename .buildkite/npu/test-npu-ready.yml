@@ -109,6 +109,28 @@ steps:
             -k production -m 'core_model and npu and A2'
             --run-level 'core_model'
 
+      - label: "MiniMax H3 eager image qualification - A2"
+        key: ready-minimax-h3-eager-a2
+        depends_on: image-build-a2
+        mirror_hardwares: a2b3_npu_4
+        timeout_in_minutes: 20
+        source_file_dependencies:
+          - "vllm_omni/diffusion/models/minimax_h3/"
+          - "vllm_omni/diffusion/cache/exact_projection_cache.py"
+          - "tests/diffusion/models/minimax_h3/"
+          - ".buildkite/npu/test-npu-ready.yml"
+        commands:
+          # Each collective test starts its own workers on the allocated devices.
+          - >-
+            pytest -s -v
+            tests/diffusion/models/minimax_h3/test_adaln_cache_device.py
+            tests/diffusion/models/minimax_h3/test_minimax_h3_host_positions.py
+            tests/diffusion/models/minimax_h3/test_minimax_h3_eager_encoder_npu.py
+            tests/diffusion/models/minimax_h3/test_minimax_h3_eager_resize_npu.py
+            tests/diffusion/models/minimax_h3/test_minimax_h3_row_consensus_device.py
+            -m 'core_model and npu and A2'
+            --run-level 'core_model'
+
       - label: "Diffusion NPU layer tests - A3"
         key: ready-diffusion-npu-layer-tests
         depends_on: image-build-a3

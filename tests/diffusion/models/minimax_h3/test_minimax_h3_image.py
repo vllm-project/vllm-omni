@@ -806,3 +806,42 @@ def test_independent_decoder_projection_witness_preserves_rng_and_detects_roundi
         assert torch.equal(state, torch.get_rng_state())
     finally:
         vae._matches_tile_linear.cache_clear()
+
+
+@pytest.mark.parametrize("case", ["native", "pre_hook", "replaced", "class_replaced", "odd", "noncontiguous", "veto"])
+def test_grouped_decoder_linear_uses_only_qualified_native_weights(case, mocker):
+    import sys
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.minimax_h3.npu import vae
+
+    features = 17 if case == "odd" else 16
+    linear = torch.nn.Linear(features, features, dtype=torch.bfloat16)
+    tiles = torch.randn(2, 16, features, dtype=torch.bfloat16)
+    if case == "pre_hook":
+        linear.register_forward_pre_hook(lambda module, args: args)
+    elif case == "replaced":
+        mocker.patch.object(linear, "forward")
+    elif case == "class_replaced":
+        mocker.patch.object(torch.nn.Linear, "forward", lambda self, x: x)
+    elif case == "noncontiguous":
+        linear.weight = torch.nn.Parameter(linear.weight.T)
+    mocker.patch.object(torch, "npu", SimpleNamespace(get_device_name=lambda index: "Ascend910B1"), create=True)
+    mocker.patch.object(torch, "is_autocast_enabled", return_value=True)
+    mocker.patch.object(torch, "get_autocast_dtype", return_value=torch.bfloat16)
+    backend = SimpleNamespace(npu_grouped_matmul=lambda *args: None, get_npu_format=lambda weight: 2)
+    mocker.patch.dict(sys.modules, {"torch_npu": backend})
+    qualify = mocker.patch.object(vae, "_matches_tile_linear", return_value=case != "veto")
+    grouped = mocker.patch.object(vae, "_grouped_linear", return_value=tiles)
+    with torch.no_grad():
+        result = vae.grouped_decoder_linear(linear, tiles)
+    if case in ("native", "veto"):
+        qualify.assert_called_once_with(tiles.device, 2, 16, features, features)
+    else:
+        qualify.assert_not_called()
+    if case == "native":
+        assert result is tiles
+        grouped.assert_called_once_with(tiles, linear.weight, linear.bias)
+    else:
+        assert result is None
+        grouped.assert_not_called()

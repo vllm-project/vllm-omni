@@ -7,6 +7,10 @@ from functools import lru_cache
 import torch
 from torch import nn
 from torch.nn import functional as F
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+_NATIVE_LINEAR_FORWARD = nn.Linear.forward
 
 
 def _grouped_linear(tiles: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
@@ -31,12 +35,16 @@ def _matches_tile_linear(device: torch.device, count: int, rows: int, columns: i
         bias = torch.randn(columns, **options)
         tiles = torch.randn(count, rows, inner, **options)
         actual = _grouped_linear(tiles, weight, bias)
-        return all(
+        matches = all(
             torch.equal(x.view(torch.int16), F.linear(tile, weight, bias).view(torch.int16))
             for x, tile in zip(actual.split(1), tiles.split(1), strict=True)
         )
     except torch.OutOfMemoryError:
+        logger.info_once("MiniMax H3 decoder linear witness ran out of memory for %s", (count, rows, columns, inner))
         return False
+    if not matches:
+        logger.info_once("MiniMax H3 decoder linear witness rejected shape %s", (count, rows, columns, inner))
+    return matches
 
 
 def grouped_decoder_linear(linear: nn.Linear, tiles: torch.Tensor) -> torch.Tensor | None:
@@ -54,7 +62,7 @@ def grouped_decoder_linear(linear: nn.Linear, tiles: torch.Tensor) -> torch.Tens
         or tiles.dtype != torch.bfloat16
         or not tiles.is_contiguous()
         or type(linear) is not nn.Linear
-        or getattr(linear.forward, "__func__", None) is not nn.Linear.forward
+        or getattr(linear.forward, "__func__", None) is not _NATIVE_LINEAR_FORWARD
         or linear._forward_hooks
         or linear._forward_pre_hooks
         or torch.nn.modules.module._global_forward_hooks
