@@ -247,7 +247,7 @@ def test_tp_output_consumption_recycles_staging_slots(monkeypatch, caplog, tp_ra
     from vllm.v1.executor.multiproc_executor import MultiprocExecutor, WorkerProc
     from vllm.v1.executor.uniproc_executor import ExecutorWithExternalLauncher
 
-    from tests.core.test_prefix_cache_mrv2 import input_batch, sched_output
+    from tests.core.test_prefix_cache_block_ledger import input_batch, sched_output
     from vllm_omni.core.prefix_cache.adapter import PrefixCacheSchedulerAdapter
     from vllm_omni.core.prefix_cache.manager import OmniPrefixCacheManager
 

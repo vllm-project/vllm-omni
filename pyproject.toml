@@ -50,6 +50,7 @@ watermarking = [
 ]
 
 dev = [
+    "silero-vad==6.2.3",
     "opentelemetry-sdk==1.45.2",
     "opentelemetry-instrumentation-fastapi>=0.49b0",
     "pytest==9.1.0",
