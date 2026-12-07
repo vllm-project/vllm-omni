@@ -988,11 +988,11 @@ def _render_comment_job(selector: str, bootstrap_path: Path) -> str:
     for tier in tiers:
         path = bootstrap_path.with_name(f"{test_prefix}-{tier}.yml")
         doc = yaml.safe_load(path.read_text(encoding="utf-8"))
-        upload_key = f"upload-{tier}-pipeline"
+        group_dependency = None if platform == "npu" else f"upload-{tier}-pipeline"
         for group in doc["steps"]:
             # Only groups admitted on PRs are eligible. Scheduled-only groups and
             # standalone maintenance steps (such as the nightly report) stay out.
-            if not isinstance(group, dict) or group.get("depends_on") != upload_key:
+            if not isinstance(group, dict) or "group" not in group or group.get("depends_on") != group_dependency:
                 continue
             condition = group.get("if")
             if condition and condition.rsplit(" || ", 1)[-1] != f'build.pull_request.labels includes "{tier}-test"':
@@ -1009,9 +1009,14 @@ def _render_comment_job(selector: str, bootstrap_path: Path) -> str:
             "use a unique step key or prefix the label with its tier/"
         )
     doc, path, step = matches[0]
+    dependency = step.get("depends_on")
     if (
         not (step.get("command") or step.get("commands"))
-        or {"if", "skip", "depends_on"}.intersection(step)
+        or {"if", "skip"}.intersection(step)
+        or (
+            dependency is not None
+            and (platform != "npu" or not isinstance(dependency, str) or dependency not in BOOTSTRAP_IMAGE_BUILD_KEYS)
+        )
         or step.get("parallelism", 1) != 1
     ):
         raise ValueError(f"step {selector!r} cannot run as an independent job")
@@ -1035,6 +1040,8 @@ def _render_comment_job(selector: str, bootstrap_path: Path) -> str:
     if len(image_steps) != 1:
         raise ValueError(f"could not identify a unique CI image build for step {selector!r}")
     (image,) = image_steps
+    if dependency is not None and dependency != image["key"]:
+        raise ValueError(f"step {selector!r} declares a dependency that does not match its CI image")
     job["depends_on"] = image["key"]
     selected["steps"].insert(0, image)
     return yaml.safe_dump(selected, sort_keys=False, width=4096)

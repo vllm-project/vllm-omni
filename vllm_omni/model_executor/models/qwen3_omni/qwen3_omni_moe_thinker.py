@@ -1195,6 +1195,12 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         ],
     }
 
+    def merged_lora_spec(self):
+        """Expose merged-LoRA capability derived from upstream SupportsLoRA declarations."""
+        from vllm_omni.lora.capability import merged_lora_spec_from_ar_model
+
+        return merged_lora_spec_from_ar_model(self)
+
     supported_languages = ISO639_1_SUPPORTED_LANGS
 
     @classmethod
@@ -1295,7 +1301,6 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
                 self.deepstack_input_embeds_num_tokens = 0
 
         self._enable_image_encoder_cudagraph()
-        self._enable_audio_encoder_cudagraph(vllm_config)
 
         with self._mark_language_model(vllm_config):
             lm_vllm_config = vllm_config.with_hf_config(
