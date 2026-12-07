@@ -3032,6 +3032,55 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
     # ==========================================================
     # Negative CFG Prefill
     # ==========================================================
+    def _forward_negative_cfg_prefill(self, prefill_inputs: dict[str, Any]) -> None:
+        if is_pp_group_initialized() and get_pp_group().world_size > 1:
+            pp_group = get_pp_group()
+            it: IntermediateTensors | None = None
+            if not pp_group.is_first_rank:
+                received = pp_group.recv_tensor_dict()
+                if received is None:
+                    raise RuntimeError("HunyuanImage3 PP negative CFG prefill received no intermediate tensors")
+                it = IntermediateTensors(received)
+            out = self.model.forward_call(**prefill_inputs, intermediate_tensors=it)
+            if not pp_group.is_last_rank:
+                if not isinstance(out, IntermediateTensors):
+                    raise RuntimeError(
+                        "HunyuanImage3 PP negative CFG prefill expected IntermediateTensors on non-last stage"
+                    )
+                step_pp_async = bool(getattr(self.model, "_step_pp_async", False))
+                if step_pp_async:
+                    self.model._prune_pp_send_work()
+                send_work = pp_group.isend_tensor_dict(out.tensors, nonblocking_metadata=step_pp_async)
+                if step_pp_async:
+                    self.model._pp_send_work.extend(send_work)
+                else:
+                    for handle in send_work:
+                        handle.wait()
+        else:
+            self.model.forward_call(**prefill_inputs)
+
+    @staticmethod
+    def _sync_ar_kv_validation_across_pp(
+        positive_reuse_len: int,
+        local_error: Exception | None,
+    ) -> int:
+        if not (is_pp_group_initialized() and get_pp_group().world_size > 1):
+            if local_error is not None:
+                raise local_error
+            return positive_reuse_len
+
+        pp_group = get_pp_group()
+        local_error_msg = None if local_error is None else (str(local_error) or type(local_error).__name__)
+        local_status = (local_error_msg, int(positive_reuse_len))
+        gathered: list[tuple[str | None, int] | None] = [None] * pp_group.world_size
+        torch.distributed.all_gather_object(gathered, local_status, group=pp_group.cpu_group)
+        if local_error is not None:
+            raise local_error
+        peer_errors = [entry[0] for entry in gathered if entry is not None and entry[0] is not None]
+        if peer_errors:
+            raise ValueError(f"AR KV cache validation failed on another pipeline parallel stage: {peer_errors[0]}")
+        return min(entry[1] for entry in gathered if entry is not None)
+
     def _maybe_run_negative_cfg_prefill(
         self,
         input_ids,
@@ -3064,31 +3113,7 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
 
             t0 = time.perf_counter()
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=True):
-            if is_pp_group_initialized() and get_pp_group().world_size > 1:
-                pp_group = get_pp_group()
-                it: IntermediateTensors | None = None
-                if not pp_group.is_first_rank:
-                    received = pp_group.recv_tensor_dict()
-                    if received is None:
-                        raise RuntimeError("HunyuanImage3 PP negative CFG prefill received no intermediate tensors")
-                    it = IntermediateTensors(received)
-                out = self.model.forward_call(**prefill_inputs, intermediate_tensors=it)
-                if not pp_group.is_last_rank:
-                    if not isinstance(out, IntermediateTensors):
-                        raise RuntimeError(
-                            "HunyuanImage3 PP negative CFG prefill expected IntermediateTensors on non-last stage"
-                        )
-                    step_pp_async = bool(getattr(self.model, "_step_pp_async", False))
-                    if step_pp_async:
-                        self.model._prune_pp_send_work()
-                    send_work = pp_group.isend_tensor_dict(out.tensors, nonblocking_metadata=step_pp_async)
-                    if step_pp_async:
-                        self.model._pp_send_work.extend(send_work)
-                    else:
-                        for handle in send_work:
-                            handle.wait()
-            else:
-                self.model.forward_call(**prefill_inputs)
+            self._forward_negative_cfg_prefill(prefill_inputs)
         if logger.isEnabledFor(logging.DEBUG):
             torch.accelerator.synchronize()
             logger.debug("[CFG] Uncond prefill took %.3fs", time.perf_counter() - t0)
@@ -3218,7 +3243,7 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
                     paged_kv_prefill(1, positive_reuse_len),
                     torch.autocast(device_type=device.type, dtype=torch.bfloat16),
                 ):
-                    self.model.forward_call(**prefill_inputs)
+                    self._forward_negative_cfg_prefill(prefill_inputs)
             return self._truncate_reused_prefix(input_ids, model_kwargs, positive_reuse_len), positive_reuse_len
         if ar_kv_data is None:
             logger.debug(
@@ -3234,11 +3259,16 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
 
         # Sampled tokens can extend beyond the prefix actually computed by
         # AR. Every local decoder layer must have KV for the prefix we remove.
-        for _, layer in self.model.model.iter_local_decoder_layers():
-            layer_kv = ar_kv_data.get(layer.layer_idx)
-            if layer_kv is None or layer_kv.get("key") is None or layer_kv.get("value") is None:
-                raise ValueError(f"AR KV cache is missing key/value tensors for layer {layer.layer_idx}")
-            positive_reuse_len = min(positive_reuse_len, layer_kv["key"].shape[0], layer_kv["value"].shape[0])
+        local_error: Exception | None = None
+        try:
+            for _, layer in self.model.model.iter_local_decoder_layers():
+                layer_kv = ar_kv_data.get(layer.layer_idx)
+                if layer_kv is None or layer_kv.get("key") is None or layer_kv.get("value") is None:
+                    raise ValueError(f"AR KV cache is missing key/value tensors for layer {layer.layer_idx}")
+                positive_reuse_len = min(positive_reuse_len, layer_kv["key"].shape[0], layer_kv["value"].shape[0])
+        except Exception as exc:
+            local_error = exc
+        positive_reuse_len = self._sync_ar_kv_validation_across_pp(positive_reuse_len, local_error)
         if positive_reuse_len <= 0:
             raise ValueError("AR KV cache does not contain a computed prefix")
         if any(
