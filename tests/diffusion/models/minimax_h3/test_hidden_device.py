@@ -271,6 +271,7 @@ def test_encode_prompt_preserves_backend_hidden_lifetime(mocker, mode, rank, tp_
         video_timestamps=[],
     )
     check_error = mocker.patch.object(pipeline_minimax_h3, "_broadcast_rank0_exception")
+    publish_error = mocker.patch.object(pipeline_minimax_h3, "_publish_any_rank_exception")
     mocker.patch.object(pipeline_minimax_h3, "_dit_rank_world", return_value=(None, rank, world_size))
     mocker.patch.object(pipeline_minimax_h3, "_broadcast_tensor", side_effect=broadcast)
     mocker.patch.object(
@@ -279,6 +280,11 @@ def test_encode_prompt_preserves_backend_hidden_lifetime(mocker, mode, rank, tp_
     hidden, tags = MiniMaxH3Pipeline.encode_prompt(pipeline, prepared if rank == 0 else None)
     assert torch.equal(hidden.view(torch.uint8), expected_hidden.view(torch.uint8))
     assert torch.equal(tags, expected_tags)
-    check_error.assert_called_once_with(None)
+    if tp_size > 1:
+        check_error.assert_called_once_with(None)
+        publish_error.assert_called_once_with(None)
+    else:
+        assert check_error.call_args_list == [mocker.call(None), mocker.call(None)]
+        publish_error.assert_not_called()
     assert events == (["encode", "receive"] if rank < tp_size else ["receive"])
     assert distribute.call_count == encoder.call_count == int(rank < tp_size)

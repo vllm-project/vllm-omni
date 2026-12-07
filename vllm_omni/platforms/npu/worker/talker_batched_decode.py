@@ -69,33 +69,46 @@ class CompactGraph:
         self.capacity = capacity
         self.desc = BatchDescriptor(num_tokens=rows)
         self.graph = None
-        self.down_projections: tuple[torch.nn.Module, ...] = ()
+        self.wide_projections: list[tuple[torch.nn.Module, torch.Tensor]] = []
         if rows > 4:
             if runner.vllm_config.parallel_config.tensor_parallel_size != 1:
                 raise ValueError("Talker hybrid replay needs TP=1")
-            down = tuple(layer.mlp.down_proj for layer in model.tts_model.layers)
-            widths = {layer.input_size_per_partition for layer in down}
-            if len(widths) != 1 or any(layer.bias is not None for layer in down):
+            layers = tuple(model.tts_model.layers)
+            down = tuple(layer.mlp.down_proj for layer in layers)
+            widths = {projection.input_size_per_partition for projection in down}
+            if len(widths) != 1 or any(projection.bias is not None for projection in down):
                 raise ValueError("Talker hybrid replay needs a uniform, bias-free MLP")
-            self.down_projections = down
-            self.down_input = embeds.new_zeros((wide_rows, widths.pop()))
+            down_input = embeds.new_zeros((wide_rows, widths.pop()))
+            self.wide_projections.extend((projection, down_input) for projection in down)
+            if rows > 8:
+                output = tuple(layer.self_attn.o_proj for layer in layers)
+                widths = {projection.input_size_per_partition for projection in output}
+                if len(widths) != 1 or any(projection.bias is not None for projection in output):
+                    raise ValueError("Talker hybrid replay needs uniform, bias-free attention output projections")
+                output_input = embeds.new_zeros((wide_rows, widths.pop()))
+                self.wide_projections.extend((projection, output_input) for projection in output)
+                self.projection_lane_bases = torch.arange(rows, device=embeds.device, dtype=torch.long) * 16
+                self.projection_lanes = torch.empty_like(self.projection_lane_bases)
 
     @contextmanager
-    def _original_down_shapes(self):
-        # The Ascend BF16 down-projection changes numerical results at some
-        # M shapes. Keep its original row count and locations while compiling
-        # this graph; attention and the other MLP/GEMM operators stay narrow.
+    def _original_projection_shapes(self):
+        # Ascend BF16 projections can round differently at different M shapes.
+        # Match the wide graph's projection geometry without widening attention.
         replaced = []
         try:
-            for projection in self.down_projections:
+            for projection, workspace in self.wide_projections:
                 old = projection.forward
                 had_local = "forward" in projection.__dict__
                 replaced.append((projection, old, had_local))
 
-                def project(x, call=old):
+                def project(x, call=old, buffer=workspace):
+                    if self.rows > 8:
+                        buffer.index_copy_(0, self.projection_lanes, x)
+                        result, bias = call(buffer)
+                        return result.index_select(0, self.projection_lanes), bias
                     live = slice(0, self.rows * 16, 16)
-                    self.down_input[live].copy_(x)
-                    result, bias = call(self.down_input)
+                    buffer[live].copy_(x)
+                    result, bias = call(buffer)
                     return result[live].contiguous(), bias
 
                 projection.forward = project
@@ -115,6 +128,8 @@ class CompactGraph:
             self.blocks[active_rows:].copy_(self.blocks[:1])
 
     def bind(self, first, embeds, positions, width, frame, active_rows):
+        if self.rows > 8:
+            torch.add(self.projection_lane_bases, frame, out=self.projection_lanes)
         end = active_rows * width
         self.embed[:active_rows].copy_(embeds[frame:end:width])
         self.positions[:active_rows].copy_(positions[frame:end:width])
@@ -129,7 +144,7 @@ class CompactGraph:
     def forward(self):
         static_shape_decode.emit_mask_refresh(self.bias, self.lengths, self.bias.shape[1], self.capacity)
         with (
-            self._original_down_shapes(),
+            self._original_projection_shapes(),
             self.runner._forward_context(
                 self.metadata,
                 self.runner.vllm_config,
@@ -171,7 +186,7 @@ class CompactGraph:
         return self.output
 
 
-def _compare_padded_frame(actual, reference, kv, expected_kv, slots):
+def _compare_frame(actual, reference, kv, expected_kv, slots):
     hidden_ok = (
         actual.eq(reference).all() if actual.shape == reference.shape else reference.new_zeros((), dtype=torch.bool)
     )
@@ -190,9 +205,13 @@ def prepare(runner, talker, model_inputs, input_batch, width):
     rows = input_batch.num_reqs
     if width != 16 or input_batch.has_prefill or not 2 <= rows <= 16:
         return None
+    extra = getattr(runner.vllm_config, "additional_config", None)
+    # Each enabled near-full batch needs a separate capture with its own projection geometry.
+    near_full_enabled = isinstance(extra, dict) and extra.get("minicpmo_talker_compact_near_full") is True
+    if 8 < rows < 16 and not (near_full_enabled and rows in (13, 14)):
+        return None
     if model_inputs.get("intermediate_tensors") is not None:
         return None
-    padded = 8 < rows < 16
     spans = runner.model_state._request_token_spans(input_batch)
     if spans != [(i * width, (i + 1) * width) for i in range(rows)]:
         return None
@@ -240,10 +259,6 @@ def prepare(runner, talker, model_inputs, input_batch, width):
     wide_rows = embeds.shape[0]
     if rows == 16 and wide_rows != rows * width:
         return None
-    graph_rows = 16 if padded else rows
-    graph_wide_rows = graph_rows * width if padded else wide_rows
-    if wide_rows > graph_wide_rows:
-        return None
     if not hasattr(runner, "_talker_compact_graphs"):
         runner._talker_compact_graphs = {}
         runner._talker_compact_ready = set()
@@ -256,9 +271,8 @@ def prepare(runner, talker, model_inputs, input_batch, width):
     rejected = runner._talker_compact_rejected
     # The host length includes all slots reserved by this K-step.
     preferred = full_capacity
-    # Keep one 16-row capture. A longer sequence takes the existing full-context path.
-    if graph_rows == 16:
-        extra = getattr(runner.vllm_config, "additional_config", None)
+    # Keep one capture per enabled large batch and let longer contexts use the reference path.
+    if rows > 8:
         short_capacity = full_capacity
         if isinstance(extra, dict):
             short_capacity = extra.get("minicpmo_talker_wide_graph_capacity", full_capacity)
@@ -272,8 +286,9 @@ def prepare(runner, talker, model_inputs, input_batch, width):
         preferred = static_shape_decode.select_bucket(length, (128, 256, full_capacity))
     candidate_capacities = (preferred, full_capacity) if preferred != full_capacity else (full_capacity,)
     for capacity in candidate_capacities:
-        graph_key = (graph_rows, graph_wide_rows, capacity)
-        qualification = (*graph_key, rows, wide_rows) if padded else graph_key
+        # The captured projections must use the same M as the reference.
+        graph_key = (rows, wide_rows, capacity)
+        qualification = graph_key
         if qualification not in rejected:
             break
     else:
@@ -288,9 +303,9 @@ def prepare(runner, talker, model_inputs, input_batch, width):
                 metadata,
                 embeds,
                 positions,
-                graph_rows,
+                rows,
                 capacity,
-                graph_wide_rows,
+                wide_rows,
             )
         except ValueError:
             rejected.add(qualification)
@@ -326,8 +341,8 @@ def prepare(runner, talker, model_inputs, input_batch, width):
         expected_kv = [cache.index_select(0, slots) for cache in compact.kv]
         try:
             actual = compact.replay()[:rows]
-            if padded:
-                hidden_ok, kv_ok = _compare_padded_frame(actual, reference, compact.kv, expected_kv, slots)
+            if rows > 8:
+                hidden_ok, kv_ok = _compare_frame(actual, reference, compact.kv, expected_kv, slots)
             else:
                 hidden_ok = torch.equal(actual, reference)
                 kv_ok = all(
