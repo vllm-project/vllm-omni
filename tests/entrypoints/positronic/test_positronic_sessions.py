@@ -146,7 +146,7 @@ def test_budget_and_disabled_timing(server, timing):
         ws.send_bytes(codec.pack({"task": "move"}))
         assert "max_chunks_per_episode" in codec.unpack(ws.receive_bytes())["error"]
     assert not engine.sessions
-    assert len(engine.calls) == 2  # one inference and one worker cleanup
+    assert len(engine.calls) == 2
 
 
 @pytest.mark.parametrize("query", [{"context_mode": "stateless"}, {"max_context_chunks": "0"}, {"exec_horizon": "12"}])
@@ -327,7 +327,15 @@ def test_binary_prompt_limit_precedes_inference(server, key):
     assert all(p.extra_args.get("close_session") for p in engine.calls) and not engine.sessions
 
 
-@pytest.mark.parametrize("payload", [b"\xc1", codec.pack({"image.exterior": {b"__h264__": True}})])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"\xc1",
+        codec.pack({"image.exterior": {b"__h264__": True}}),
+        codec.pack({"image.exterior": {b"__jpeg__": True}}),
+        codec.pack({"image.exterior": {b"__jpeg__": True, b"ndim": 3, b"frames": [123]}}),
+    ],
+)
 def test_invalid_observations_are_refused_not_failed(server, payload, caplog):
     """Client errors close with 1008 and an error payload; engine failures keep 1011."""
     client, engine = server
