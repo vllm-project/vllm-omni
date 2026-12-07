@@ -45,6 +45,7 @@ from vllm_omni.diffusion.models.invoker_render.schedule import Window, WindowPla
 from vllm_omni.diffusion.models.invoker_render.tae import TAEProxyEncoder, _make_encoder
 from vllm_omni.diffusion.models.taomate_h3.attention import StreamMode
 from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.diffusion.utils import hf_utils
 from vllm_omni.entrypoints.openai.video.generation.helpers import (
     VideoRequestResources,
     _persist_uploaded_media_references,
@@ -110,16 +111,29 @@ def bundle(tmp_path):
     return tmp_path
 
 
-def test_bundle_discovery_and_missing_shard(bundle):
+@pytest.mark.parametrize("model_class_name", [None, INVOKER_RENDER_PIPELINE_CLASS_NAME])
+def test_bundle_discovery_and_missing_shard(bundle, mocker, model_class_name):
     assert resolve_model_class_name(str(bundle)) == "InvokerRenderPipeline"
-    config = OmniDiffusionConfig.from_kwargs(model=str(bundle))
+    config = OmniDiffusionConfig.from_kwargs(model=str(bundle), model_class_name=model_class_name)
+    resolve_native_model = mocker.spy(hf_utils, "resolve_native_diffusion_model_class")
     config.enrich_config()
+    resolve_native_model.assert_called_once_with(str(bundle))
     assert config.model_class_name == "InvokerRenderPipeline"
+    assert config.tf_model_config.num_layers == 1
     assert InvokerRenderAssets.read(str(bundle)).proxy_size == (448, 256)
     assert InvokerRenderAssets.read(str(bundle)).tae_weights is None
     (bundle / "transformer" / "shard.safetensors").unlink()
     with pytest.raises(ValueError, match="shard.safetensors"):
         InvokerRenderAssets.read(str(bundle))
+
+
+def test_bundle_requires_transformer_config(bundle):
+    (bundle / "transformer" / "config.json").unlink()
+    (bundle / "unet").mkdir()
+    (bundle / "unet" / "config.json").write_text("{}")
+    config = OmniDiffusionConfig.from_kwargs(model=str(bundle))
+    with pytest.raises(ValueError, match=r"InvokerRenderPipeline requires transformer/config\.json"):
+        config.enrich_config()
 
 
 def test_tae_bundle_requires_a_local_weight_file(bundle):

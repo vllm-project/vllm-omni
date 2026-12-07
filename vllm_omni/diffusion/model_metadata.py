@@ -50,6 +50,7 @@ class DiffusionModelMetadata:
     # API's complete-MP4 requests pre-encode on the worker unless they opt out,
     # ask for another frame rate, or enable frame interpolation.
     preencode_mp4_default_fps: float | None = None
+    native_transformer_config_path: str | None = None
 
     def default_attention_backend(self, capability_major: int | None) -> str | None:
         """This model's default attention backend on a CUDA device of ``capability_major``, if it has one."""
@@ -173,6 +174,7 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         supports_proxy_video_input=True,
         final_output_type="video",
         attention_mask_free=True,
+        native_transformer_config_path="transformer/config.json",
     ),
     "Magi2Pipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,

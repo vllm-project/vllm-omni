@@ -1891,16 +1891,15 @@ class OmniDiffusionConfig:
     def enrich_config(self) -> None:
         """Load model metadata from HuggingFace and populate config fields.
 
-        Diffusers-style models expose a pipeline index with ``_class_name``.
-        Non-diffusers models (e.g. Bagel, NextStep) only have ``config.json``,
-        so we fall back to reading that and mapping model_type manually.
+        Diffusers models expose a pipeline index with ``_class_name``. Native
+        checkpoints can resolve their pipeline from their layout. Other models
+        fall back to their root ``config.json``.
         """
         from vllm.transformers_utils.config import get_hf_file_to_dict
 
         from vllm_omni.diffusion.registry import resolve_native_single_file
         from vllm_omni.diffusion.utils.hf_utils import (
             _looks_like_flux3,
-            _looks_like_invoker_render,
             get_diffusion_model_index,
             resolve_native_diffusion_model_class,
         )
@@ -1974,19 +1973,21 @@ class OmniDiffusionConfig:
                     "that require additional inputs."
                 )
             else:
-                if self.model_class_name in (None, "InvokerRenderPipeline") and _looks_like_invoker_render(self.model):
-                    self.model_class_name = "InvokerRenderPipeline"
-                    if not self._load_component_transformer_config():
-                        raise ValueError("Invoker-Render bundle requires transformer/config.json")
-                    self.update_multimodal_support()
-                    return
-                cfg = get_hf_file_to_dict("config.json", self.model, revision=self.revision)
                 native_model_class = resolve_native_diffusion_model_class(self.model)
                 if native_model_class is not None:
+                    config_path = get_diffusion_model_metadata(native_model_class).native_transformer_config_path
+                    if config_path is not None and self.model_class_name in (None, native_model_class):
+                        transformer_config = get_hf_file_to_dict(config_path, self.model, revision=self.revision)
+                        if transformer_config is None:
+                            raise ValueError(f"{native_model_class} requires {config_path}")
+                    else:
+                        transformer_config = {}
                     self.model_class_name = native_model_class
-                    self.set_tf_model_config(TransformerConfig())
+                    self.set_tf_model_config(TransformerConfig.from_dict(transformer_config))
                     self.update_multimodal_support()
                     return
+
+                cfg = get_hf_file_to_dict("config.json", self.model, revision=self.revision)
                 if cfg is None:
                     # Lance ships its top-level config.json one directory above
                     # the per-checkpoint subfolders (``Lance_3B/`` or
