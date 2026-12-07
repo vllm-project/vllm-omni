@@ -1150,6 +1150,25 @@ _serve_mod = sys.modules.get("vllm.benchmarks.serve")
 if _serve_mod is not None:
     setattr(_serve_mod, "get_samples", get_samples)
 
+    # Upstream re-aligns ``random``/``prefix_repetition`` prompts against the
+    # server's tokenizer after sampling.  The omni diffusion loader emits
+    # final text prompts with ``prompt_len == 0``; upstream would read the
+    # mismatch as a tokenizer discrepancy and truncate every prompt to the
+    # empty string.  Skip alignment for loader-produced prompts.
+    _align_prompts_to_server_tokenizer_orig = getattr(_serve_mod, "_align_prompts_to_server_tokenizer", None)
+
+    if _align_prompts_to_server_tokenizer_orig is not None:
+
+        async def _align_prompts_to_server_tokenizer(base_url, model_id, input_requests, ssl_context=None):
+            if input_requests and all(
+                isinstance(getattr(request, "prompt", None), str) and getattr(request, "prompt_len", None) == 0
+                for request in input_requests
+            ):
+                return input_requests
+            return await _align_prompts_to_server_tokenizer_orig(base_url, model_id, input_requests, ssl_context)
+
+        setattr(_serve_mod, "_align_prompts_to_server_tokenizer", _align_prompts_to_server_tokenizer)
+
 
 class AudioStreamDetails(TypedDict):
     sample_rate: int

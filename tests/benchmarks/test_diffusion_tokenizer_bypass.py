@@ -3,6 +3,7 @@
 
 """Tests for diffusion benchmark tokenizer bypass (Issue #6873)."""
 
+import dataclasses
 from argparse import Namespace
 from unittest.mock import MagicMock, patch
 
@@ -65,16 +66,10 @@ def test_non_diffusion_not_detected(endpoint, backend):
     assert not is_diffusion_benchmark(Namespace(endpoint=endpoint, backend=backend))
 
 
-def test_prepare_diffusion_args_sets_skip_tokenizer():
-    """The omni diffusion loader handles every diffusion dataset without a
-    tokenizer, so the bypass is not restricted by ``--dataset-name``."""
-    args = Namespace(dataset_name="custom")
-    _prepare_diffusion_args(args)
-    assert args.skip_tokenizer_init is True
-
-
 @pytest.mark.parametrize("dataset", ["random", "sharegpt", None, "custom"])
 def test_prepare_diffusion_args_sets_skip_tokenizer_for_any_dataset(dataset):
+    """The omni diffusion loader handles every diffusion dataset without a
+    tokenizer, so the bypass is not restricted by ``--dataset-name``."""
     args = Namespace(dataset_name=dataset)
     _prepare_diffusion_args(args)
     assert args.skip_tokenizer_init is True
@@ -108,7 +103,10 @@ def _make_bench_args(**overrides):
         seed=0,
         plot_timeline=False,
         ramp_up_strategy=None,
-        base_url="http://localhost:8000",
+        # A guaranteed-closed port: the main-level tests rely on the
+        # alignment probe failing to connect, which must not depend on
+        # whatever a developer happens to run on a well-known port.
+        base_url="http://127.0.0.1:1",
         model="test-model",
         served_model_name="test-model",
         skip_tokenizer_init=False,
@@ -295,14 +293,29 @@ def test_main_random_dataset_uses_diffusion_loader_without_tokenizer():
         captured.update(kwargs)
         raise _ReachedBenchmarkError
 
+    async def _blanking_align(base_url, model_id, input_requests, ssl_context=None):
+        """Stand-in for upstream's alignment against a tokenizer-serving
+        server: a token-count mismatch truncates every prompt to ""."""
+        return [dataclasses.replace(request, prompt="") for request in input_requests]
+
+    import vllm_omni.benchmarks.patch.patch as patch_mod
+
     with patch("vllm.benchmarks.serve.get_tokenizer") as mock_tokenizer:
         mock_tokenizer.side_effect = AssertionError("get_tokenizer should not be called")
         with patch("vllm.benchmarks.serve.benchmark", side_effect=_fake_benchmark):
-            with pytest.raises(_ReachedBenchmarkError):
-                main(args)
+            with patch.object(
+                patch_mod,
+                "_align_prompts_to_server_tokenizer_orig",
+                _blanking_align,
+            ):
+                with pytest.raises(_ReachedBenchmarkError):
+                    main(args)
 
     mock_tokenizer.assert_not_called()
     assert args.skip_tokenizer_init is True
     assert captured["tokenizer"] is None
     assert len(captured["input_requests"]) == 2
+    # The prompts survive a hostile align step: upstream's alignment would
+    # blank them (prompt_len 0 vs the server's token count), so the wrapper
+    # must skip loader-produced prompts.
     assert captured["input_requests"][0].prompt.startswith("Random prompt")
