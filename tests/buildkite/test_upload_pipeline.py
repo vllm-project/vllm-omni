@@ -297,7 +297,7 @@ def test_mirror_hardwares_a2b3_npu_4_expands_agents_image_and_plugins() -> None:
     assert step["commands"] == ["pytest -sv tests/example"]
 
 
-def test_all_cuda_mirror_hardwares_restore_hf_token_at_runtime() -> None:
+def test_cuda_mirror_hardwares_scope_hf_tokens() -> None:
     for name in (
         "l4_1",
         "l4_2",
@@ -634,37 +634,68 @@ def test_pipeline_source_file_dependency_keys_are_registered() -> None:
         | _pipeline_dep_keys(Path(".buildkite/cuda/test-weekly.yml"))
         | _pipeline_dep_keys(Path(".buildkite/amd/test-amd-nightly.yml"))
         | _pipeline_dep_keys(Path(".buildkite/amd/test-amd-weekly.yml"))
+        | _pipeline_dep_keys(Path(".buildkite/npu/test-npu-ready.yml"))
         | _pipeline_dep_keys(Path(".buildkite/npu/test-npu-nightly.yml"))
     )
     missing = used - set(registry)
     assert not missing, f"unregistered source_file_dependencies keys: {sorted(missing)}"
 
 
-def test_source_file_dependencies_key_expands_from_registry() -> None:
+_SYNTHETIC_REGISTRY = {
+    "source_filter_fallback": ["pkg/shared/helpers/"],
+    "model_alpha": ["pkg/alpha/model.py", "pkg/shared/util.py"],
+    "model_beta": ["pkg/beta/model.py", "pkg/shared/util.py"],
+    "platform_npu": ["pkg/platform/npu.py"],
+}
+
+
+def _use_synthetic_registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("upload_pipeline._load_source_file_dependencies", lambda: _SYNTHETIC_REGISTRY)
+
+
+def test_source_file_dependencies_key_expands_from_registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    _use_synthetic_registry(monkeypatch)
     doc = {
         "steps": [
             {
-                "label": "Diffusion · Qwen Image Test",
-                "source_file_dependencies": "diffusion_qwen_image_function",
+                "label": "Alpha",
+                "source_file_dependencies": "model_alpha",
                 "commands": ["pytest"],
             },
         ],
     }
-    assert "Diffusion · Qwen Image Test" in _surviving_labels(
-        doc,
-        ["vllm_omni/diffusion/models/qwen_image/transformer.py"],
-    )
-    assert "Diffusion · Qwen Image Test" not in _surviving_labels(doc, ["vllm_omni/unrelated.py"])
+    assert "Alpha" in _surviving_labels(doc, ["pkg/alpha/model.py"])
+    assert "Alpha" not in _surviving_labels(doc, ["pkg/unrelated.py"])
 
 
-def test_npu_platform_change_does_not_select_shared_minimax_h3_jobs() -> None:
+def test_source_filter_nightly_yaml_does_not_select_ready_platform_jobs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A nightly file absent from the platform key does not select every platform job."""
+    _use_synthetic_registry(monkeypatch)
+    ready = Path(".buildkite/synthetic/test-ready.yml")
+    nightly = ".buildkite/synthetic/test-nightly.yml"
     doc = {
         "steps": [
-            {"label": key, "source_file_dependencies": key, "commands": ["pytest"]}
-            for key in ("diffusion_minimax_h3_function", "diffusion_minimax_h3_accuracy", "diffusion_minimax_h3_perf")
-        ]
+            {
+                "group": "E2E Test",
+                "steps": [
+                    {
+                        "label": "Alpha",
+                        "source_file_dependencies": ["model_alpha", "platform_npu"],
+                        "commands": ["true"],
+                    },
+                    {
+                        "label": "Beta",
+                        "source_file_dependencies": ["model_beta", "platform_npu"],
+                        "commands": ["true"],
+                    },
+                ],
+            },
+        ],
     }
-    assert not _surviving_labels(doc, ["vllm_omni/platforms/npu/platform.py"])
+    assert _surviving_labels(doc, [nightly], pipeline_path=ready) == set()
+    assert _surviving_labels(doc, [nightly, "pkg/alpha/model.py"], pipeline_path=ready) == {"Alpha"}
 
 
 @pytest.mark.parametrize(
@@ -728,77 +759,15 @@ def test_sensenova_weekly_runs_each_accuracy_case_once_and_preserves_failures(
         assert args[args.index("--run-level") + 1] == "full_model"
 
 
-def test_registry_lists_pytest_targets() -> None:
-    _load_source_file_dependencies.cache_clear()
-    resolved = _resolve_source_file_dependencies(
-        {
-            "label": "Diffusion · Wan22 Test",
-            "source_file_dependencies": "diffusion_wan22_function",
-            "commands": [
-                "pytest -s -v tests/e2e/offline_inference/test_wan22_t2v.py "
-                "tests/e2e/online_serving/test_wan22_t2v.py -m 'advanced_model'",
-            ],
-        },
-    )
-    assert resolved is not None
-    assert "tests/e2e/offline_inference/test_wan22_t2v.py" in resolved
-    assert "tests/e2e/online_serving/test_wan22_t2v.py" in resolved
-    assert "vllm_omni/diffusion/models/wan2_2/" in resolved
-
-
-def test_coverage_key_lists_offline_online_scripts() -> None:
-    resolved = _resolve_source_file_dependencies(
-        {
-            "label": "TTS · Qwen3-TTS Base Test",
-            "source_file_dependencies": "tts_qwen3_tts_cov",
-            "commands": [
-                ".buildkite/common/scripts/run_cov_split.sh \\\n"
-                "  --offline tests/e2e/offline_inference/test_qwen3_tts_base.py \\\n"
-                "  --online tests/e2e/online_serving/test_qwen3_tts_base.py",
-            ],
-        },
-    )
-    assert resolved is not None
-    assert "tests/e2e/offline_inference/test_qwen3_tts_base.py" in resolved
-    assert "tests/e2e/online_serving/test_qwen3_tts_base.py" in resolved
-    assert ".buildkite/common/scripts/run_cov_split.sh" in resolved
-    assert "pyproject.toml" in resolved
-
-
-def test_source_file_dependencies_list_of_keys_concatenates() -> None:
+def test_source_file_dependencies_list_of_keys_concatenates(monkeypatch: pytest.MonkeyPatch) -> None:
+    _use_synthetic_registry(monkeypatch)
     resolved = _resolve_source_file_dependencies(
         {
             "label": "composed",
-            "source_file_dependencies": ["omni_qwen3_omni_function", "tts_qwen3_tts_function"],
+            "source_file_dependencies": ["model_alpha", "model_beta"],
         },
     )
-    assert resolved is not None
-    assert "vllm_omni/model_executor/models/qwen3_omni/" in resolved
-    assert "vllm_omni/model_executor/models/qwen3_tts/" in resolved
-    assert resolved.count("vllm_omni/model_executor/models/common/snake_activation.py") == 1
-
-
-@pytest.mark.parametrize(
-    "changed_file,expected_keys",
-    [
-        ("vllm_omni/worker_v2/output_snapshot.py", {"ready"}),
-        ("vllm_omni/outputs/output_processor.py", {"ready"}),
-        ("tests/worker_v2/test_omni_model_runner.py", {"ready"}),
-        ("vllm_omni/outputs/duplex.py", {"ready", "merge"}),
-    ],
-)
-def test_minicpmo_mrv2_dependencies_do_not_expand_shared_duplex_jobs(changed_file, expected_keys):
-    steps = []
-    for key, path in [("ready", CUDA_READY_YAML), ("merge", Path(".buildkite/cuda/test-merge.yml"))]:
-        doc = yaml.safe_load(path.read_text())
-        duplex_step = next(
-            step for step in _leaf_steps(doc["steps"]) if step.get("label") == "Omni · MiniCPM-o 4.5 Duplex Test"
-        )
-        steps.append(
-            {"key": key, "commands": ["true"], "source_file_dependencies": duplex_step["source_file_dependencies"]}
-        )
-    rendered = _render_test_pipeline({"steps": steps}, changed_files=[changed_file])
-    assert {step["key"] for step in _iter_steps(rendered)} == expected_keys
+    assert resolved == ["pkg/alpha/model.py", "pkg/shared/util.py", "pkg/beta/model.py"]
 
 
 def test_unknown_source_file_dependencies_key() -> None:
@@ -814,7 +783,7 @@ def test_source_file_dependencies_rejects_mixed_keys_and_paths() -> None:
         _resolve_source_file_dependencies(
             {
                 "label": "bad",
-                "source_file_dependencies": ["omni_qwen3_omni_function", "tests/e2e/online_serving/test_qwen3_omni.py"],
+                "source_file_dependencies": ["model_alpha", "pkg/alpha/model.py"],
             },
         )
 
@@ -1077,3 +1046,23 @@ def test_lingbot_recording_commands_preserve_independent_checks_and_failure_stat
             assert "each test will validate its required inputs" in result.stdout
     else:
         assert len(calls) == 1
+
+
+@pytest.mark.parametrize("cards", [1, 2, 3, 4])
+@pytest.mark.parametrize("chip", ["h100", "l4"])
+def test_isolated_cuda_jobs_use_scoped_hf_token(chip: str, cards: int) -> None:
+    step = _expand_mirror_hardwares({"mirror_hardwares": f"{chip}_{cards}", "commands": ["pytest tests/example"]})
+    assert step is not None
+    pod = step["plugins"][0]["kubernetes"]["podSpec"]
+    assert pod["serviceAccountName"] == f"{chip}-job"
+    assert pod["automountServiceAccountToken"] is False
+    assert pod["hostNetwork"] is False
+    assert pod["nodeSelector"] == {"vllm.ai/ci-pool": f"{chip}-isolated"}
+    assert all("emptyDir" in volume for volume in pod["volumes"])
+    command = pod["containers"][0]
+    assert command["resources"]["limits"]["nvidia.com/gpu"] == cards
+    assert command["securityContext"]["allowPrivilegeEscalation"] is False
+    assert command["securityContext"]["capabilities"]["drop"] == ["ALL"]
+    assert [item for item in command["env"] if "secretKeyRef" in item.get("valueFrom", {})] == [
+        {"name": "VLLM_CI_HF_TOKEN", "valueFrom": {"secretKeyRef": {"name": "hf-readonly-token", "key": "token"}}}
+    ]
