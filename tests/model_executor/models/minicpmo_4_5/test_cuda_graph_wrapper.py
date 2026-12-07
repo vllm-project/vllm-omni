@@ -3,6 +3,7 @@
 
 import logging
 import sys
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -1197,23 +1198,23 @@ def test_whole_euler_slot_entry_enforces_budget_boundary(monkeypatch: pytest.Mon
 
     fill = wrapper._precapture_fill
     # Capture 1 slot graph
-    entry1 = wrapper._slot_entry(graph_batch=1, query_cap=10, channels=4, spk_dim=4, fill=fill)
+    entry1 = wrapper._ensure_slot_graph(graph_batch=1, query_cap=10, channels=4, spk_dim=4, fill=fill)
     assert entry1 is not None
     assert len(wrapper._slot_graphs) == 1
     assert wrapper.stats_snapshot()["cache_size"] == 1
 
     # Capture 1 arena graph
     x = torch.empty((1, 4, 1), device="cuda", dtype=torch.float32)
-    entry2 = wrapper._entry(graph_batch=1, query_cap=12, offset=0, x=x, spk_dim=4, fill=fill)
+    entry2 = wrapper._ensure_graph(graph_batch=1, query_cap=12, offset=0, x=x, spk_dim=4, fill=fill)
     assert entry2 is not None
     assert len(wrapper._cache) == 1
     assert wrapper.stats_snapshot()["cache_size"] == 2
 
     # A 3rd graph (slot or arena) exceeds max_graphs=2: falls back to eager (returns None)
-    entry3_slot = wrapper._slot_entry(graph_batch=1, query_cap=14, channels=4, spk_dim=4, fill=fill)
+    entry3_slot = wrapper._ensure_slot_graph(graph_batch=1, query_cap=14, channels=4, spk_dim=4, fill=fill)
     assert entry3_slot is None
 
-    entry3_arena = wrapper._entry(graph_batch=1, query_cap=16, offset=0, x=x, spk_dim=4, fill=fill)
+    entry3_arena = wrapper._ensure_graph(graph_batch=1, query_cap=16, offset=0, x=x, spk_dim=4, fill=fill)
     assert entry3_arena is None
 
     assert wrapper.stats_snapshot()["cache_size"] == 2
@@ -1884,7 +1885,7 @@ def test_whole_euler_storage_growth_retires_the_graphs_on_the_old_storage(
     expanded_warmups = 0
 
     def constrained_cache_view(*args, capacity=0, **kwargs):
-        if oom_at == "arena" and capacity > 3 * w:
+        if oom_at == "arena" and capacity > 4 * w:
             failures.append("arena")
             raise torch.OutOfMemoryError("simulated attention arena OOM")
         if failures and arena._att is None:
@@ -2813,23 +2814,42 @@ def test_whole_euler_request_caches_grow_and_update_in_place(monkeypatch: pytest
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_whole_euler_groups_are_acquired_again_after_a_flush() -> None:
-    """Capturing a later group can retire an earlier one; no group replays until all are held at once."""
-    wrapper = WholeEulerCFMGraphWrapper(estimator=_tiny_upstream_dit(), n_timesteps=10, max_graphs=8)
-    calls: list[int] = []
+def test_whole_euler_reclaims_reserve_between_groups(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A later group's staging OOM must release the first graph before retrying."""
+    pool = torch.cuda.graph_pool_handle()
+    monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: pool)
+    wrapper = WholeEulerCFMGraphWrapper(
+        estimator=_WholeEulerDiT().eval().cuda(), n_timesteps=10, max_graphs=8, micro_batch_size=2
+    )
 
-    def entry(*, graph_batch: int, fill, **_: object) -> tuple:
-        calls.append(graph_batch)
-        if len(calls) == 2 or flush_always:
-            wrapper._stats["flushes"] += 1
-        return ("entry", graph_batch, len(calls))
+    def replay(chunk):
+        return wrapper.replay(**chunk, cnn_cache=None, att_cache=None)
 
-    flush_always = False
-    groups, fills = [(16, 16), (1, 1)], [None, None]
-    assert wrapper._group_entries(entry, groups, fills) == [("entry", 16, 3), ("entry", 1, 4)]
-    assert calls == [16, 1, 16, 1]
-    flush_always = True
-    assert wrapper._group_entries(entry, groups, fills) is None
+    assert replay(_whole_euler_chunk(1, 8)) is not None
+    assert replay(_whole_euler_chunk(2, 24)) is not None
+    arena = wrapper.arena
+    assert arena.att_cache_fits(2, 48)
+    old_view = weakref.ref(next(iter(wrapper._cache.values()))[3])
+    get_mask = arena.get_mask_staging
+    attempts = []
+
+    def constrained_mask(batch, *args):
+        attempts.append(batch)
+        if arena.att_cache_fits(2, 48):
+            raise torch.OutOfMemoryError("no room for another mask")
+        assert old_view() is None
+        return get_mask(batch, *args)
+
+    monkeypatch.setattr(arena, "get_mask_staging", constrained_mask)
+    chunk = _whole_euler_chunk(3, 24)
+    output = replay(chunk)
+    assert output is not None and wrapper.enabled and not wrapper._unsupported
+    assert attempts == [1, 1, 2]
+    assert arena.att_cache_fits(2, 32) and not arena.att_cache_fits(2, 48)
+    captures = wrapper.stats_snapshot()["captures"]
+    torch.testing.assert_close(replay(chunk)[0], output[0])
+    assert wrapper.stats_snapshot()["captures"] == captures
+    wrapper._flush()
 
 
 @pytest.mark.parametrize("fail", [False, True])
