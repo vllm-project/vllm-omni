@@ -66,7 +66,7 @@ def test_last_audio_survives_benchmark_export(monkeypatch, tmp_path, backend, in
 
     response = MockResponse(200, [])
     response.headers = {"X-Audio-Sample-Rate": "24000", "X-Audio-Channels": "1"}
-    response.content.iter_any = stream
+    monkeypatch.setattr(response.content, "iter_any", stream)
     session = Mock()
     session.post.return_value = response
 
@@ -74,7 +74,12 @@ def test_last_audio_survives_benchmark_export(monkeypatch, tmp_path, backend, in
         if request_func_input.prompt == "fail":
             # A partial audio response that failed must not enter the ledger.
             return patch.MixRequestFuncOutput(
-                success=False, error="stream failed", audio_duration=2.0, audio_latency=1.0, audio_rtf=0.5
+                success=False,
+                error="stream failed",
+                audio_duration=2.0,
+                audio_latency=1.0,
+                audio_rtf=0.5,
+                audio_chunk_intervals_s=[0.1],
             )
         return await request(request_func_input, session)
 
@@ -99,7 +104,7 @@ def test_last_audio_survives_benchmark_export(monkeypatch, tmp_path, backend, in
             disable_tqdm=True,
             num_warmups=0,
             profile=False,
-            selected_percentile_metrics=["e2el", "audio_rtf", "audio_duration"],
+            selected_percentile_metrics=["e2el", "audio_rtf", "audio_duration", "audio_icl"],
             selected_percentiles=[50.0],
             ignore_eos=False,
             goodput_config_dict={},
@@ -114,6 +119,13 @@ def test_last_audio_survives_benchmark_export(monkeypatch, tmp_path, backend, in
     assert saved["completed"] == 1
     assert saved["mean_e2el_ms"] == 3000
     assert saved["mean_audio_rtf"] == 0.5
+    if backend == "chat":
+        assert saved["num_audio_icl_samples"] == 1
+        assert saved["mean_audio_icl_ms"] == 500.0
+        assert saved["p50_audio_icl_ms"] == 500.0
+    else:
+        assert saved["num_audio_icl_samples"] == 0
+        assert "mean_audio_icl_ms" not in saved
     expected_audio: list[dict[str, float] | None] = [{"audio_duration_s": 2.0, "audio_latency_s": 1.0}]
     if include_failed:
         expected_audio.append(None)
@@ -198,9 +210,9 @@ def test_benchmark_end_time_precedes_postprocessing(monkeypatch):
     assert Clock.current > measured_end
 
 
-@pytest.mark.parametrize("selected_metrics", [["ttft", "tpot", "itl"], []])
+@pytest.mark.parametrize("selected_metrics", [["ttft", "tpot", "itl", "audio_icl"], []])
 @pytest.mark.parametrize("measured", [True, False])
-def test_benchmark_result_preserves_tpot_sample_count(monkeypatch, measured, selected_metrics):
+def test_benchmark_result_preserves_latency_sample_counts(monkeypatch, measured, selected_metrics):
     async def request_func(**kwargs):
         return patch.MixRequestFuncOutput(
             success=True,
@@ -212,6 +224,7 @@ def test_benchmark_result_preserves_tpot_sample_count(monkeypatch, measured, sel
             latency=0.03,
             text_latency=0.03,
             itl=[0.01, 0.01] if measured else [0.0, 0.0],
+            audio_chunk_intervals_s=[0.06, 0.15] if measured else None,
         )
 
     monkeypatch.setitem(patch.ASYNC_REQUEST_FUNCS, "test-result", request_func)
@@ -252,6 +265,16 @@ def test_benchmark_result_preserves_tpot_sample_count(monkeypatch, measured, sel
     assert saved_result["num_itl_samples"] == 2
     assert "num_audio_ttfp_samples" in saved_result
     assert "num_audio_rtf_samples" in saved_result
+    if "audio_icl" in selected_metrics:
+        assert saved_result["num_audio_icl_samples"] == (2 if measured else 0)
+    else:
+        assert "num_audio_icl_samples" not in saved_result
+    if measured and "audio_icl" in selected_metrics:
+        assert saved_result["mean_audio_icl_ms"] == pytest.approx(105.0)
+        assert saved_result["median_audio_icl_ms"] == pytest.approx(105.0)
+        assert saved_result["p50_audio_icl_ms"] == pytest.approx(105.0)
+    else:
+        assert "mean_audio_icl_ms" not in saved_result
     if measured and "tpot" in selected_metrics:
         assert saved_result["mean_tpot_ms"] == pytest.approx(10.0)
     else:
