@@ -236,9 +236,12 @@ Correctness guard:
   `true`; `false` trades some speed for run-to-run determinism),
   `minimax_h3_image_text_prep_overlap` (default `true`; `false` prepares the
   text-encoder inputs serially, before the reference encode) and
-  `minimax_h3_image_vae_encoder_batch` (default off on NVIDIA CUDA; `true`
-  encodes the reference tiles of the VAE encoder in batches, which is faster
-  but makes the edit output depend on the GPU layout). Per request,
+  `minimax_h3_image_vae_encoder` (`conv2d` by default, which changes under
+  TF32, the cuDNN default, the image of a given seed for edit requests with
+  references from earlier releases;
+  `conv2d_batched` encodes the reference tiles in batches, which is faster but
+  makes the edit output depend on the GPU layout; `conv3d` is the released
+  path and keeps the images of earlier releases). Per request,
   pass `min_generation_area` inside `extra_params`; a top-level field is
   ignored.
 - Edits: give references at the canvas size of the requested aspect ratio and

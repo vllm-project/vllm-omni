@@ -114,8 +114,9 @@ User configuration and precision limits are documented in the
 Outside those graph wrappers, the native image VAE encoder follows
 [Diffusion Model Integration](diffusion/diffusion_model_integration.md#minimax-h3-image-encoder-stage):
 it runs single-frame 2-D convolutions and encodes the reference tiles in batches
-of 16 on Ascend NPU by default, bitwise equal to single tiles. A wrapper that
-already batches the tiles, such as the one installed above for
+of 16 on Ascend NPU by default, bitwise equal to single tiles, unless
+`additional_config.minimax_h3_image_vae_encoder` selects another path. A wrapper
+that already batches the tiles, such as the one installed above for
 `npu_vae_encoder_batch`, stays in charge.
 
 H3 deterministic execution defaults on and restores the caller's enabled and

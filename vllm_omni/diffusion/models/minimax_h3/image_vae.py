@@ -13,10 +13,10 @@ single frame, so this module keeps only the image paths of the released VAE:
 - decode: latents are decoded in the same tiling with BF16 weights under BF16
   autocast (the released image recipe), blended, and mapped back to [0, 1].
 
-On Ascend NPU and NVIDIA CUDA the convolutions of the single frame run as 2-D
-(see ``_uses_single_frame_conv2d``). The reference tiles are encoded in batches
-on Ascend NPU by default and on NVIDIA CUDA only when the pipeline sets
-``MiniMaxH3ImageVAE.encoder_tile_batch``.
+``MiniMaxH3ImageVAE.encoder_mode`` selects the path of the reference encode:
+the released 3-D convolutions (``conv3d``), the equivalent single-frame 2-D
+convolutions (``conv2d``), or the 2-D convolutions with the tiles of a batch
+encoded together (``conv2d_batched``).
 """
 
 from __future__ import annotations
@@ -47,6 +47,7 @@ _ENCODER_SPACE_DOWN = (2, 2, 2, 2, 1, 1)
 _ENCODER_TIME_DOWN = (1, 2, 2, 1, 1, 1)
 _ENCODER_RES_BLOCKS = 2
 _ENCODER_TILE_BATCH = 16
+_ENCODER_MODES = ("conv3d", "conv2d", "conv2d_batched")
 
 
 # ---------------------------------------------------------------------------
@@ -54,17 +55,15 @@ _ENCODER_TILE_BATCH = 16
 # ---------------------------------------------------------------------------
 
 
-def _uses_single_frame_conv2d() -> bool:
-    """Whether a causal convolution of one frame runs as the equivalent 2-D convolution.
-
-    Measured on Ascend 910C and NVIDIA H200 (see ``_CausalConv3d._forward_single_frame``);
-    the other platforms keep the 3-D convolution.
-    """
-    return current_omni_platform.is_npu() or current_omni_platform.is_cuda()
-
-
 class _CausalConv3d(nn.Conv3d):
-    """H3 VAE convolution: reflect spatial padding, causal zero temporal padding."""
+    """H3 VAE convolution: reflect spatial padding, causal zero temporal padding.
+
+    ``single_frame_2d`` makes an input of one frame take the 2-D form;
+    ``MiniMaxH3ImageVAE`` sets it on the convolutions of its encoder from
+    ``encoder_mode``.
+    """
+
+    single_frame_2d: bool = False
 
     def __init__(self, in_channels: int, out_channels: int, kernel_size: int, *, stride=1, padding=0) -> None:
         super().__init__(
@@ -78,7 +77,7 @@ class _CausalConv3d(nn.Conv3d):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if x.shape[2] == 1 and _uses_single_frame_conv2d():
+        if x.shape[2] == 1 and self.single_frame_2d:
             return self._forward_single_frame(x)
         if sum(self.padding) == 0:
             return super().forward(x)
@@ -438,8 +437,8 @@ class MiniMaxH3ImageVAE(nn.Module):
         self.decoder_tiling = bool(config.get("vae_decoder_tiling", 1))
         self.tile_size = int(config.get("vae_tile_size", 256))
         self.tile_overlap_min = int(config.get("vae_tile_overlap_min", 64))
-        self.encoder_tile_batch: bool | None = None
         self.encoder = _EncoderFCN3d(channels)
+        self.encoder_mode = None
         self.quant_conv = nn.Conv3d(2 * channels, 2 * channels, 1)
         self.post_quant_conv = nn.Conv2d(channels, channels, 1)
         self._decode_graphs: _TileGraphs | None = None
@@ -501,25 +500,49 @@ class MiniMaxH3ImageVAE(nn.Module):
     def _encode_moments(self, x: torch.Tensor) -> torch.Tensor:
         return self.quant_conv(self.encoder(x))
 
-    def _tile_encoder(self) -> Callable[[torch.Tensor], torch.Tensor]:
-        """The encoder that ``_tiled`` runs over the reference tiles.
+    @property
+    def encoder_mode(self) -> str:
+        """The path of the reference encode: ``conv3d``, ``conv2d`` or ``conv2d_batched``.
 
-        One forward per tile, or one per batch of ``_ENCODER_TILE_BATCH`` tiles when
-        ``encoder_tile_batch`` asks for it. Unset, the tiles are batched on Ascend NPU,
-        where a tile's result does not depend on its batch, and encoded one by one
-        elsewhere. With the TF32 convolutions of NVIDIA CUDA a batched tile depends on
-        the size of its batch and on its position in it (see ``_BatchedEncoder``), so
-        batching there is left to the pipeline's option. A wrapper with its own ``map``
-        is returned as is: the Ascend NPU graph adapter batches the tiles itself when
-        ``npu_vae_encoder_batch`` is set.
+        ``conv3d`` is the released path: the 3-D convolutions, one tile per forward.
+        ``conv2d`` runs the equivalent single-frame 2-D convolutions, one tile per
+        forward, and ``conv2d_batched`` encodes the tiles of a batch together. The
+        pipeline sets it from ``minimax_h3_image_vae_encoder`` in ``additional_config``;
+        unset, it is ``conv2d_batched`` on Ascend NPU, ``conv2d`` on NVIDIA CUDA and
+        ``conv3d`` on every other platform. With TF32 enabled on NVIDIA CUDA the 2-D
+        convolution rounds differently from the 3-D one (see
+        ``_CausalConv3d._forward_single_frame``), so ``conv3d`` keeps the released images.
+        """
+        return self._encoder_mode
+
+    @encoder_mode.setter
+    def encoder_mode(self, mode: str | None) -> None:
+        if mode is None:
+            if current_omni_platform.is_npu():
+                mode = "conv2d_batched"
+            elif current_omni_platform.is_cuda():
+                mode = "conv2d"
+            else:
+                mode = "conv3d"
+        if mode not in _ENCODER_MODES:
+            raise ValueError(
+                f"MiniMax H3 image VAE encoder mode must be one of {', '.join(_ENCODER_MODES)}, got {mode!r}"
+            )
+        self._encoder_mode = mode
+        for module in self.encoder.modules():
+            if isinstance(module, _CausalConv3d):
+                module.single_frame_2d = mode != "conv3d"
+
+    def _tile_encoder(self) -> Callable[[torch.Tensor], torch.Tensor]:
+        """The encoder that ``_tiled`` runs over the reference tiles, per ``encoder_mode``.
+
+        A wrapper with its own ``map``, such as the one the Ascend NPU graph adapter
+        installs for ``npu_vae_encoder_batch``, decides the batching itself.
         """
         encode = self._encode_moments
-        if hasattr(encode, "map"):
+        if self._encoder_mode != "conv2d_batched" or hasattr(encode, "map"):
             return encode
-        batched = self.encoder_tile_batch
-        if batched is None:
-            batched = current_omni_platform.is_npu()
-        return _BatchedEncoder(encode) if batched else encode
+        return _BatchedEncoder(encode)
 
     @torch.inference_mode()
     def encode_image_latent(self, image: Any, *, generator: torch.Generator, group: Any = None) -> torch.Tensor:

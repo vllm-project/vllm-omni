@@ -106,24 +106,6 @@ _TextInputs = tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor, int]
 
 
 # ---------------------------------------------------------------------------
-# Pipeline options
-# ---------------------------------------------------------------------------
-
-
-def minimax_h3_image_vae_encoder_batch(value: object) -> bool | None:
-    """``minimax_h3_image_vae_encoder_batch`` from ``additional_config``.
-
-    ``True`` encodes the reference tiles of the VAE encoder in batches, ``False`` one per
-    forward, and unset (``None``) keeps the platform default: batched on Ascend NPU and
-    one per forward on NVIDIA CUDA, where a batched tile depends on its batch and the edit
-    output would differ between tile-parallel GPU layouts.
-    """
-    if value is not None and type(value) is not bool:
-        raise ValueError(f"minimax_h3_image_vae_encoder_batch must be a bool, got {value!r}")
-    return value
-
-
-# ---------------------------------------------------------------------------
 # Request geometry
 # ---------------------------------------------------------------------------
 
@@ -542,9 +524,7 @@ class MiniMaxH3ImagePipeline(
             raise ValueError(f"minimax_h3_image_text_prep_overlap must be a bool, got {text_prep_overlap!r}")
         self._text_prep_overlap = text_prep_overlap
         self.vae = MiniMaxH3ImageVAE.from_pretrained(root / "vae").to(self.device)
-        self.vae.encoder_tile_batch = minimax_h3_image_vae_encoder_batch(
-            additional.get("minimax_h3_image_vae_encoder_batch")
-        )
+        self.vae.encoder_mode = additional.get("minimax_h3_image_vae_encoder")
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=od_config.enable_diffusion_pipeline_profiler
         )

@@ -731,7 +731,7 @@ def test_batched_encoder_matches_tile_by_tile():
             torch.testing.assert_close(got, want, rtol=1e-3, atol=1e-5)
 
 
-def test_encode_image_latent_matches_the_released_path_with_and_without_batched_tiles(monkeypatch):
+def test_encode_image_latent_matches_the_released_path_with_and_without_batched_tiles():
     with torch.device("cpu"):
         vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config()).eval()
     image = Image.fromarray((torch.rand(70, 50, 3) * 255).to(torch.uint8).numpy())
@@ -739,44 +739,49 @@ def test_encode_image_latent_matches_the_released_path_with_and_without_batched_
     def encode():
         return vae.encode_image_latent(image, generator=torch.Generator().manual_seed(0))
 
-    monkeypatch.setattr(image_vae, "_uses_single_frame_conv2d", lambda: False)
-    vae.encoder_tile_batch = False
+    vae.encoder_mode = "conv3d"
     released = encode()
 
-    monkeypatch.setattr(image_vae, "_uses_single_frame_conv2d", lambda: True)
-    for batched in (False, True):
-        vae.encoder_tile_batch = batched
+    for mode in ("conv2d", "conv2d_batched"):
+        vae.encoder_mode = mode
         torch.testing.assert_close(encode(), released, rtol=1e-3, atol=1e-5)
+
+
+def _convolutions_are_2d(vae):
+    flags = {module.single_frame_2d for module in vae.encoder.modules() if isinstance(module, image_vae._CausalConv3d)}
+    assert flags
+    return flags
 
 
 @pytest.mark.parametrize(
     ("is_npu", "is_cuda", "expected"),
     [
-        (True, False, True),
-        (False, True, True),
-        pytest.param(False, False, False, id="other-platforms"),
+        (True, False, "conv2d_batched"),
+        (False, True, "conv2d"),
+        pytest.param(False, False, "conv3d", id="other-platforms"),
     ],
 )
-def test_single_frame_conv2d_is_taken_on_npu_and_cuda(monkeypatch, is_npu, is_cuda, expected):
+def test_encoder_mode_defaults_per_platform(monkeypatch, is_npu, is_cuda, expected):
     _report_platform(monkeypatch, is_npu=is_npu, is_cuda=is_cuda)
-
-    assert image_vae._uses_single_frame_conv2d() is expected
-
-
-@pytest.mark.parametrize(("is_npu", "default_batched"), [(True, True), (False, False)])
-def test_reference_tiles_are_batched_by_default_only_on_npu(monkeypatch, is_npu, default_batched):
-    _report_platform(monkeypatch, is_npu=is_npu, is_cuda=False)
     with torch.device("cpu"):
         vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config()).eval()
 
-    def batched():
-        return isinstance(vae._tile_encoder(), image_vae._BatchedEncoder)
+    assert vae.encoder_mode == expected
+    assert _convolutions_are_2d(vae) == {expected != "conv3d"}
+    assert isinstance(vae._tile_encoder(), image_vae._BatchedEncoder) is (expected == "conv2d_batched")
 
-    assert batched() is default_batched
-    vae.encoder_tile_batch = True
-    assert batched()
-    vae.encoder_tile_batch = False
-    assert not batched()
+
+@pytest.mark.parametrize("is_npu", [True, False])
+@pytest.mark.parametrize(("mode", "batched"), [("conv3d", False), ("conv2d", False), ("conv2d_batched", True)])
+def test_encoder_mode_selects_the_convolutions_and_the_tile_encoder(monkeypatch, is_npu, mode, batched):
+    _report_platform(monkeypatch, is_npu=is_npu, is_cuda=not is_npu)
+    with torch.device("cpu"):
+        vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config()).eval()
+
+    vae.encoder_mode = mode
+
+    assert _convolutions_are_2d(vae) == {mode != "conv3d"}
+    assert isinstance(vae._tile_encoder(), image_vae._BatchedEncoder) is batched
 
 
 def test_tile_encoder_leaves_a_batching_wrapper_to_the_npu_graph_adapter(monkeypatch):
@@ -797,13 +802,15 @@ def test_tile_encoder_leaves_a_batching_wrapper_to_the_npu_graph_adapter(monkeyp
     adapter = Adapter()
     monkeypatch.setattr(vae, "_encode_moments", adapter)
 
-    assert vae._tile_encoder() is adapter
-    vae.encoder_tile_batch = True
+    assert vae.encoder_mode == "conv2d_batched" and vae._tile_encoder() is adapter
+    vae.encoder_mode = "conv3d"
     assert vae._tile_encoder() is adapter
 
 
 @pytest.mark.parametrize(("frames", "enabled", "expected_calls"), [(1, True, 1), (1, False, 0), (3, True, 0)])
-def test_single_frame_convolution_follows_the_2d_switch(monkeypatch, frames, enabled, expected_calls):
+def test_single_frame_convolution_takes_the_2d_form_for_one_frame_when_enabled(
+    monkeypatch, frames, enabled, expected_calls
+):
     conv = image_vae._CausalConv3d(4, 6, (3, 3, 3), padding=(1, 1, 1))
     calls = []
     original = conv._forward_single_frame
@@ -813,19 +820,17 @@ def test_single_frame_convolution_follows_the_2d_switch(monkeypatch, frames, ena
         return original(value)
 
     monkeypatch.setattr(conv, "_forward_single_frame", recording)
-    monkeypatch.setattr(image_vae, "_uses_single_frame_conv2d", lambda: enabled)
+    conv.single_frame_2d = enabled
 
     conv(torch.randn(2, 4, frames, 12, 10))
 
     assert len(calls) == expected_calls
 
 
-@pytest.mark.parametrize("value", [None, True, False])
-def test_vae_encoder_batch_option_accepts_a_bool_or_unset(value):
-    assert h3i.minimax_h3_image_vae_encoder_batch(value) is value
+@pytest.mark.parametrize("value", [True, 1, "true", "Conv2d", "batched"])
+def test_encoder_mode_rejects_unknown_values(value):
+    with torch.device("cpu"):
+        vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config()).eval()
 
-
-@pytest.mark.parametrize("value", [1, 0, "true", 16])
-def test_vae_encoder_batch_option_rejects_other_values(value):
-    with pytest.raises(ValueError, match="minimax_h3_image_vae_encoder_batch"):
-        h3i.minimax_h3_image_vae_encoder_batch(value)
+    with pytest.raises(ValueError, match="MiniMax H3 image VAE encoder mode"):
+        vae.encoder_mode = value

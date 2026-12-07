@@ -3,10 +3,10 @@
 """CUDA paths of the MiniMax-H3-Image VAE: the encoder and the CUDA-graph tile decode.
 
 The encoder tests run the paths of a CUDA host: by default every reference tile
-is encoded alone through 2-D single-frame convolutions, and with the pipeline's
-``minimax_h3_image_vae_encoder_batch`` option the tiles are encoded in batches.
-The CPU tests in ``test_minimax_h3_image.py`` exercise the same paths with the
-platform switch forced.
+is encoded alone through 2-D single-frame convolutions; ``conv2d_batched`` encodes
+the tiles in batches and ``conv3d`` is the released path, both through
+``minimax_h3_image_vae_encoder``. The CPU tests in ``test_minimax_h3_image.py``
+exercise the same paths for every platform default.
 """
 
 import pytest
@@ -38,8 +38,18 @@ def _tile_count(vae, height, width):
     return rows * columns
 
 
-def _record_forwards(monkeypatch, vae):
-    """Collect the input shape of every encoder forward and whether the convolutions run 2-D."""
+def _convolutions(vae):
+    return sum(isinstance(module, image_vae._CausalConv3d) for module in vae.encoder.modules())
+
+
+def _encode(vae, image):
+    return vae.encode_image_latent(image, generator=torch.Generator().manual_seed(0))
+
+
+def test_cuda_encodes_one_2d_tile_per_forward_by_default(monkeypatch):
+    vae, image = _vae_and_image()
+    tiles = _tile_count(vae, *image.size)
+    assert vae.encoder_mode == "conv2d" and vae._tile_encoder() == vae._encode_moments
     forwards = []
     handle = vae.encoder.register_forward_pre_hook(lambda module, args: forwards.append(tuple(args[0].shape)))
     calls = []
@@ -50,28 +60,12 @@ def _record_forwards(monkeypatch, vae):
         return original(self, value)
 
     monkeypatch.setattr(image_vae._CausalConv3d, "_forward_single_frame", recording)
-    return forwards, calls, handle
 
-
-def _released_path(monkeypatch, vae):
-    """The path of the earlier CUDA code: the 3-D convolution of one frame, one tile per forward."""
-    monkeypatch.setattr(image_vae, "_uses_single_frame_conv2d", lambda: False)
-    vae.encoder_tile_batch = False
-
-
-def test_cuda_encodes_one_2d_tile_per_forward_by_default(monkeypatch):
-    vae, image = _vae_and_image()
-    tiles = _tile_count(vae, *image.size)
-    assert image_vae._uses_single_frame_conv2d()
-    assert vae.encoder_tile_batch is None and vae._tile_encoder() == vae._encode_moments
-    forwards, calls, handle = _record_forwards(monkeypatch, vae)
-
-    vae.encode_image_latent(image, generator=torch.Generator().manual_seed(0))
+    _encode(vae, image)
 
     handle.remove()
-    convolutions = sum(isinstance(module, image_vae._CausalConv3d) for module in vae.encoder.modules())
     assert forwards == [(1, 3, 1, vae.tile_size, vae.tile_size)] * tiles
-    assert len(calls) == tiles * convolutions
+    assert len(calls) == tiles * _convolutions(vae)
 
 
 def test_cuda_batches_the_tiles_in_2d_forwards_on_request(monkeypatch):
@@ -79,44 +73,66 @@ def test_cuda_batches_the_tiles_in_2d_forwards_on_request(monkeypatch):
     tiles = _tile_count(vae, *image.size)
     batch = image_vae._ENCODER_TILE_BATCH
     assert tiles == 35 and tiles > 2 * batch
-    vae.encoder_tile_batch = True
+    vae.encoder_mode = "conv2d_batched"
     assert isinstance(vae._tile_encoder(), image_vae._BatchedEncoder)
-    forwards, calls, handle = _record_forwards(monkeypatch, vae)
+    forwards = []
+    handle = vae.encoder.register_forward_pre_hook(lambda module, args: forwards.append(tuple(args[0].shape)))
+    calls = []
+    original = image_vae._CausalConv3d._forward_single_frame
 
-    vae.encode_image_latent(image, generator=torch.Generator().manual_seed(0))
+    def recording(self, value):
+        calls.append(1)
+        return original(self, value)
+
+    monkeypatch.setattr(image_vae._CausalConv3d, "_forward_single_frame", recording)
+
+    _encode(vae, image)
 
     handle.remove()
     tile_shape = (vae.tile_size, vae.tile_size)
     assert forwards == [(batch, 3, 1, *tile_shape), (batch, 3, 1, *tile_shape), (tiles % batch, 3, 1, *tile_shape)]
-    convolutions = sum(isinstance(module, image_vae._CausalConv3d) for module in vae.encoder.modules())
-    assert len(calls) == -(-tiles // batch) * convolutions
+    assert len(calls) == -(-tiles // batch) * _convolutions(vae)
+
+
+def test_cuda_conv3d_mode_runs_the_released_path(monkeypatch):
+    vae, image = _vae_and_image()
+    tiles = _tile_count(vae, *image.size)
+    vae.encoder_mode = "conv3d"
+    assert vae._tile_encoder() == vae._encode_moments
+    forwards = []
+    handle = vae.encoder.register_forward_pre_hook(lambda module, args: forwards.append(tuple(args[0].shape)))
+    calls = []
+    original = image_vae._CausalConv3d._forward_single_frame
+
+    def recording(self, value):
+        calls.append(1)
+        return original(self, value)
+
+    monkeypatch.setattr(image_vae._CausalConv3d, "_forward_single_frame", recording)
+
+    _encode(vae, image)
+
+    handle.remove()
+    assert forwards == [(1, 3, 1, vae.tile_size, vae.tile_size)] * tiles
+    assert calls == []
 
 
 def test_cuda_encoder_matches_the_released_path_without_tf32(monkeypatch):
     vae, image = _vae_and_image()
-
-    def encode():
-        return vae.encode_image_latent(image, generator=torch.Generator().manual_seed(0))
-
     monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
-    _released_path(monkeypatch, vae)
-    released = encode()
+    vae.encoder_mode = "conv3d"
+    released = _encode(vae, image)
 
-    for batched in (False, True):
-        monkeypatch.setattr(image_vae, "_uses_single_frame_conv2d", lambda: True)
-        vae.encoder_tile_batch = batched
-        torch.testing.assert_close(encode(), released, rtol=1e-3, atol=1e-5)
+    for mode in ("conv2d", "conv2d_batched"):
+        vae.encoder_mode = mode
+        torch.testing.assert_close(_encode(vae, image), released, rtol=1e-3, atol=1e-5)
 
 
-def test_cuda_default_encoder_keeps_the_released_latents_within_convolution_rounding(monkeypatch):
+def test_cuda_default_encoder_keeps_the_released_latents_within_convolution_rounding():
     vae, image = _vae_and_image()
-
-    def encode():
-        return vae.encode_image_latent(image, generator=torch.Generator().manual_seed(0))
-
-    default = encode()
-    _released_path(monkeypatch, vae)
-    released = encode()
+    default = _encode(vae, image)
+    vae.encoder_mode = "conv3d"
+    released = _encode(vae, image)
 
     difference = (default - released).pow(2).mean().sqrt()
     assert float(difference / released.pow(2).mean().sqrt()) < 1e-2
