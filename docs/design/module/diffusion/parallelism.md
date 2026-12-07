@@ -51,6 +51,14 @@ logical order.
 **Rule:** Distributed implementations SHOULD preserve a supported single-rank
 path without distributed initialization.
 
+## CUDA copy-engine workspace
+
+The grouped Q/K/V exchange and fixed-chunk executor stage the local head shard
+with one kernel for equal-shaped batch-one BF16 inputs. Peer transfers use
+the same copy-engine operations. A single chunk uses the full rank-local head
+shard. Growing a symmetric workspace reserves up to 6.25% extra, capped at
+16 MiB per workspace and rank, so nearby sequence lengths can reuse a rendezvous.
+
 ## Safe-change guide
 
 Test topology validation, single-rank execution, affected parallel modes,
