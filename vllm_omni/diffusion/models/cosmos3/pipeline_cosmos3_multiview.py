@@ -398,6 +398,8 @@ def get_cosmos3_multiview_post_process_func(od_config: OmniDiffusionConfig):
 class Cosmos3MultiviewPipeline(MultiviewVaeMixin, Cosmos3OmniDiffusersPipeline):
     """Joint camera/LiDAR and camera-only generation with checkpoint-owned view layouts."""
 
+    attention_strategy_components = ()
+
     # The generic engine warmup has no per-camera WSM inputs and uses image
     # geometry that is invalid for this multiview pipeline. Compile the
     # model on its first real request instead of weakening request validation.
