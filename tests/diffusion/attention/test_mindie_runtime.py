@@ -11,7 +11,7 @@ import torch
 
 from vllm_omni.diffusion.attention import layer as layer_mod
 from vllm_omni.diffusion.attention.backends import flash_attn, rainfusion_attn
-from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, VideoTokenLayout
+from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, PackedPaddingMetadata, VideoTokenLayout
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 _DEFAULT_SKIP_STEPS = frozenset({0, 1, 38, 39})
@@ -46,12 +46,13 @@ def flash(layout="BSND"):
     )
 
 
-def sparse(**kwargs):
+def sparse(*, layout="BSND", causal=False, **kwargs):
     return rainfusion_attn.RainFusionAttentionImpl(
         num_heads=2,
         head_size=64,
         softmax_scale=0.37,
-        qkv_layout="BSND",
+        qkv_layout=layout,
+        causal=causal,
         backend_kwargs={"sparsity": 0.8, **kwargs},
     )
 
@@ -185,6 +186,115 @@ def test_sparse_tail_steps_and_dense_quant_dispatch(runtime, monkeypatch):
     q = torch.randn(1, 4096, 2, 64, dtype=torch.bfloat16)
     impl.forward_npu(q, q, q, metadata)
     assert runtime.quant_attention.call_args.kwargs["precision"] == "fp8"
+
+
+def test_rainfusion_window_selects_sparse_and_fallback_precisions(runtime, monkeypatch):
+    ctx = SimpleNamespace(denoise_step_idx=0, total_denoise_steps=3)
+    monkeypatch.setattr(rainfusion_attn, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(rainfusion_attn, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(rainfusion_attn, "_mindiesd_supports_precision", lambda: True)
+    ops = Mock()
+    runtime.quant_attention, runtime.sparse_attention = ops.dense, ops.sparse
+    fallback = {"precision": "fp8", "fp8_fa_mode": "C8V16_TILING512"}
+    impl = sparse(start_step=1, end_step=1, precision="mix", fallback_quant=fallback)
+    metadata = video_metadata()
+    q = torch.empty(1, 4096, 2, 64, dtype=torch.bfloat16)
+    for step in range(3):
+        ctx.denoise_step_idx = step
+        impl.forward_npu(q, q, q, metadata)
+    assert [(name, kwargs["precision"], kwargs.get("fp8_fa_mode")) for name, _, kwargs in ops.mock_calls] == [
+        ("dense", "fp8", "C8V16_TILING512"),
+        ("sparse", "mix", None),
+        ("dense", "fp8", "C8V16_TILING512"),
+    ]
+
+
+def packed_metadata(q_length, kv_length, **extra):
+    cu_q = torch.tensor([0, q_length], dtype=torch.int32)
+    cu_k = torch.tensor([0, kv_length], dtype=torch.int32)
+    return AttentionMetadata(
+        packed_padding=PackedPaddingMetadata(q_length, kv_length, cu_q, cu_k),
+        extra={"cu_seqlens_q": cu_q, "cu_seqlens_k": cu_k, **extra},
+    )
+
+
+@pytest.mark.parametrize(
+    "configured,override,reference_rows,expected",
+    [
+        ("fp8", None, 0, {"precision": "fp8", "fp8_fa_mode": "C8V16_TILING512"}),
+        ("mxfp8", "auto", 0, {"precision": "mxfp8"}),
+        (None, "mxfp4", 3, {"precision": "mxfp4", "mxfp4_scale_alg": 0, "mxfp4_dst_type_max": 6.0}),
+    ],
+)
+def test_rainfusion_packed_dense_fallback(runtime, configured, override, reference_rows, expected):
+    from vllm_omni.platforms.npu.quant.kv_quant_npu import get_quant_attention_rotation
+
+    options = {"fp8_fa_mode": "C8V16_TILING512", "mxfp4_scale_alg": 0, "mxfp4_dst_type_max": 6.0}
+    impl = sparse(fallback_quant={"precision": configured, **options})
+    q = torch.randn(1, 4, 2, 64)
+    k, v = torch.randn(2, 1, 4 + reference_rows, 2, 64).unbind()
+    metadata = packed_metadata(2, 2 + reference_rows, minimax_h3_compact_reference_rows=reference_rows)
+    if override is not None:
+        metadata.extra["kv_cache_dtype"] = override
+    original = metadata.extra.copy()
+    runtime.quant_attention.side_effect = lambda q, k, v, **kwargs: q + 1
+    out = impl.forward_npu(q, k, v, metadata)
+    args, kwargs = runtime.quant_attention.call_args
+    for actual, prefix in zip(args, (q[:, :2], k[:, : 2 + reference_rows], v[:, : 2 + reference_rows])):
+        torch.testing.assert_close(actual, prefix)
+    rotation = get_quant_attention_rotation(q.device, q.dtype, 64)
+    assert kwargs == dict(layout="BSND", scale=0.37, q_rot=rotation, k_rot=rotation, **expected)
+    torch.testing.assert_close(out, torch.cat((q[:, :2] + 1, q[:, 2:]), dim=1))
+    assert metadata.extra == original
+
+
+@pytest.mark.parametrize("configured,override", [(None, None), ("fp8", "float")])
+def test_rainfusion_float_dense_fallback(runtime, configured, override):
+    impl = sparse(fallback_quant={"precision": configured})
+    impl.dense_fallback.forward_npu = Mock()
+    q = torch.empty(1, 4, 2, 64)
+    metadata = AttentionMetadata(extra={"kv_cache_dtype": override})
+    assert impl.forward_npu(q, q, q, metadata) is impl.dense_fallback.forward_npu.return_value
+    impl.dense_fallback.forward_npu.assert_called_once_with(q, q, q, metadata)
+    runtime.quant_attention.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "impl_kwargs,shape,metadata,error",
+    [
+        ({"causal": True}, (1, 4, 2, 64), None, "noncausal"),
+        ({}, (1, 4, 2, 64), AttentionMetadata(attn_mask=torch.ones(1, 4)), "masks"),
+        ({}, (1, 4, 2, 64), AttentionMetadata(full_attn_spans=[]), "spans"),
+        ({}, (1, 4, 2, 64), AttentionMetadata(extra={"cu_seqlens_k": torch.tensor([0, 4])}), "varlen"),
+        ({}, (1, 4, 2, 64), AttentionMetadata(extra={"npu_attn_varlen": True}), "varlen"),
+        ({}, (4, 2, 64), None, "four-dimensional"),
+        ({}, (1, 4, 2, 96), None, "power-of-two"),
+        ({}, (2, 4, 2, 64), packed_metadata(4, 4), "batch size 1"),
+        ({"layout": "BNSD"}, (1, 2, 4, 64), packed_metadata(4, 4), "BSND"),
+    ],
+)
+def test_rainfusion_unsupported_dense_fallback(runtime, impl_kwargs, shape, metadata, error):
+    impl = sparse(sparsity=0, fallback_quant={"precision": "fp8"}, **impl_kwargs)
+    q = torch.empty(shape)
+    with pytest.raises(ValueError, match=error):
+        impl.forward_npu(q, q, q, metadata)
+    runtime.quant_attention.assert_not_called()
+
+
+@pytest.mark.parametrize("sparsity", [0, 0.8])
+def test_rainfusion_quantized_fallback_rejects_ring(runtime, monkeypatch, sparsity):
+    config = SimpleNamespace(parallel_config=SimpleNamespace(ring_degree=2))
+    monkeypatch.setattr(rainfusion_attn, "get_current_diffusion_config_or_none", lambda: config)
+    with pytest.raises(ValueError, match="ring_degree=2"):
+        sparse(sparsity=sparsity, fallback_quant={"precision": "fp8"})
+
+
+def test_quantized_dense_fallback_disables_hybrid(runtime, monkeypatch):
+    monkeypatch.setitem(sys.modules, "mindiesd.utils.get_platform", SimpleNamespace(is_a5_device=lambda: False))
+    q = SimpleNamespace(device=SimpleNamespace(type="npu"), ndim=4, shape=(1, 4, 2, 64))
+    metadata = AttentionMetadata(extra={"minimax_h3_compact_reference_rows": 2, "npu_attn_varlen": True})
+    assert sparse()._can_use_hybrid(q, metadata)
+    assert not sparse(fallback_quant={"precision": "fp8"})._can_use_hybrid(q, metadata)
 
 
 @pytest.mark.parametrize("method", ["fp8", "mxfp4"])

@@ -6,7 +6,7 @@ from __future__ import annotations
 import functools
 import inspect
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import torch
@@ -23,6 +23,7 @@ from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBack
 from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION_METRICS
+from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
 
@@ -37,6 +38,11 @@ _MIN_VIDEO_BLOCKS = 32
 # slices the sequence on dim 1. vLLM-Omni diffusion attention hands the impl
 # [B, S, N, D], so that is the only layout this backend accepts.
 _INPUT_LAYOUT = "BSND"
+
+_DENSE_QUANT_OPTIONS = {
+    "fp8": ("fp8_fa_mode",),
+    "mxfp4": ("mxfp4_scale_alg", "mxfp4_dst_type_max"),
+}
 
 # rf_v2 precision mode: 0 = high precision, 1 = high performance. Kept at the
 # precise setting because the sparsity knob is the intended perf lever, and on
@@ -107,16 +113,21 @@ class RainFusionConfig:
     end_step: int = 0
     precision: str = "bf16"
     skip_layers: frozenset[int] = frozenset()
+    fallback_quant_precision: str | None = None
+    fallback_quant_options: dict[str, str | int | float] = field(default_factory=dict)
 
     @classmethod
     def from_backend_kwargs(cls, backend_kwargs: dict | None) -> RainFusionConfig:
         bk = backend_kwargs or {}
+        fallback_quant = dict(bk.get("fallback_quant") or {})
         return cls(
             sparsity=float(bk.get("sparsity", 0.0)),
             start_step=int(bk.get("start_step", 0)),
             end_step=int(bk.get("end_step", 0)),
             precision=str(bk.get("precision", "bf16")),
             skip_layers=frozenset(bk.get("skip_layers") or ()),
+            fallback_quant_precision=fallback_quant.pop("precision", None),
+            fallback_quant_options=fallback_quant,
         )
 
     @property
@@ -142,6 +153,10 @@ class RainFusionAttentionBackend(AttentionBackend):
     # materializing a padding mask (a forward that carries one anyway falls
     # back dense in _resolve_plan).
     supports_prefix_kv_slicing: bool = True
+
+    @classmethod
+    def supports_packed_mask_free(cls) -> bool:
+        return current_omni_platform.is_npu()
 
     @classmethod
     def validate_available(cls) -> None:
@@ -178,8 +193,8 @@ class RainFusionAttentionImpl(AttentionImpl):
     whose extent the model publishes as ``AttentionMetadata.video_layout``. Every
     other case — warmup denoise steps, exempt layers, a layer that does not declare
     ``qkv_layout="BSND"``, sequences without a published video segment, video
-    segments too short to pay for block selection — delegates to FlashAttention,
-    so a model can select this backend unconditionally. MindIE-SD handles an
+    segments too short to pay for block selection — uses dense attention with
+    the configured fallback precision. MindIE-SD handles an
     irregular video tail internally, retaining it outside the sparse blocks.
     """
 
@@ -204,8 +219,9 @@ class RainFusionAttentionImpl(AttentionImpl):
         self.rainfusion = RainFusionConfig.from_backend_kwargs(backend_kwargs)
         self.layer_idx = _try_extract_layer_index(prefix)
 
-        if self.rainfusion.enabled:
+        if self.rainfusion.enabled or self.rainfusion.fallback_quant_precision is not None:
             self._validate_parallel_config()
+        if self.rainfusion.enabled:
             if causal:
                 raise ValueError(
                     "RAINFUSION_ATTN does not support causal attention: rf_v2 selects key "
@@ -232,17 +248,14 @@ class RainFusionAttentionImpl(AttentionImpl):
     def _validate_parallel_config(self) -> None:
         config = get_current_diffusion_config_or_none()
         parallel_config = getattr(config, "parallel_config", None)
-        if getattr(parallel_config, "allgather_degree", 1) > 1:
+        if self.rainfusion.enabled and getattr(parallel_config, "allgather_degree", 1) > 1:
             raise ValueError("RAINFUSION_ATTN requires full Q/K/V sequences; AllGather-KV SP is unsupported.")
         ring_degree = getattr(parallel_config, "ring_degree", 1)
         if ring_degree > 1:
-            # Ring gives each rank a slice of the sequence, so block selection
-            # would score only local keys and the layer bypasses the backend
-            # entirely (see Attention._run_ring_attention).
             raise ValueError(
                 "RAINFUSION_ATTN is not compatible with ring sequence parallelism "
-                f"(ring_degree={ring_degree}): rf_v2 needs the whole key sequence to rank "
-                "blocks. Use Ulysses SP (ring_degree=1) instead."
+                f"(ring_degree={ring_degree}): ring attention bypasses the configured backend. "
+                "Use Ulysses SP (ring_degree=1) instead."
             )
 
     def forward_cuda(
@@ -277,6 +290,8 @@ class RainFusionAttentionImpl(AttentionImpl):
         if reference_rows:
             if self.qkv_layout != _INPUT_LAYOUT:
                 raise ValueError("RainFusion reference-KV reuse requires BSND layout")
+            if query.ndim != 4 or key.ndim != 4:
+                raise ValueError("RainFusion reference-KV reuse requires four-dimensional Q/K/V.")
             if key.shape != value.shape or key.shape[1] != query.shape[1] + reference_rows:
                 raise ValueError("RainFusion cached KV must be a reference prefix followed by target KV")
             layout = attn_metadata.video_layout
@@ -328,14 +343,69 @@ class RainFusionAttentionImpl(AttentionImpl):
                 logger.warning_once(
                     "RAINFUSION_ATTN reference-KV reuse staying dense: no compatible compact video geometry."
                 )
-            return self.dense_fallback.forward_npu(query, key, value, attn_metadata)
+            return self._forward_dense_fallback_npu(query, key, value, attn_metadata)
 
         plan = self._resolve_plan(attn_metadata)
         if plan is None:
-            return self.dense_fallback.forward_npu(query, key, value, attn_metadata)
+            return self._forward_dense_fallback_npu(query, key, value, attn_metadata)
         if query.ndim != 4 or key.shape != query.shape or value.shape != query.shape or plan.used_len > query.shape[1]:
             raise ValueError("RainFusion video geometry must fit identical full-sequence BSND Q/K/V tensors.")
         return self._forward_sparse_npu(query, key, value, plan, attn_metadata)
+
+    def _forward_dense_fallback_npu(
+        self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, attn_metadata: AttentionMetadata | None
+    ) -> torch.Tensor:
+        extra = attn_metadata.extra if attn_metadata else {}
+        method = extra.get("kv_cache_dtype")
+        if method in (None, "auto"):
+            method = self.rainfusion.fallback_quant_precision
+        if method in (None, "float"):
+            return self.dense_fallback.forward_npu(query, key, value, attn_metadata)
+
+        if self.causal or (
+            attn_metadata and (attn_metadata.full_attn_spans is not None or attn_metadata.attn_mask is not None)
+        ):
+            raise ValueError("RainFusion quantized dense fallback requires noncausal attention without masks or spans.")
+        packed = attn_metadata.packed_padding if attn_metadata else None
+        if packed is None and ("cu_seqlens_q" in extra or "cu_seqlens_k" in extra or extra.get("npu_attn_varlen")):
+            raise ValueError("RainFusion quantized dense fallback requires packed_padding for varlen attention.")
+        if any(x.ndim != 4 for x in (query, key, value)):
+            raise ValueError("RainFusion quantized dense fallback requires four-dimensional Q/K/V.")
+        head_dim = query.shape[-1]
+        if head_dim <= 0 or head_dim & (head_dim - 1) or head_dim != key.shape[-1] or head_dim != value.shape[-1]:
+            raise ValueError("RainFusion quantized dense fallback requires a common power-of-two head dimension.")
+
+        layout = self.qkv_layout or _INPUT_LAYOUT
+        q, k, v = query, key, value
+        q_pad = None
+        if packed is not None:
+            if layout != _INPUT_LAYOUT or any(x.shape[0] != 1 for x in (query, key, value)):
+                raise ValueError("RainFusion packed quantized dense fallback requires BSND layout and batch size 1.")
+            q, k, v = query[:, : packed.q_length], key[:, : packed.kv_length], value[:, : packed.kv_length]
+            if packed.q_length < query.shape[1]:
+                q_pad = query[:, packed.q_length :]
+
+        from mindiesd import quant_attention
+
+        from vllm_omni.platforms.npu.quant.kv_quant_npu import get_quant_attention_rotation
+
+        rotation = get_quant_attention_rotation(q.device, q.dtype, head_dim)
+        options = self.rainfusion.fallback_quant_options
+        exec_options = {
+            name: options[name] for name in _DENSE_QUANT_OPTIONS.get(method, ()) if options.get(name) is not None
+        }
+        out = quant_attention(
+            q,
+            k,
+            v,
+            precision=method,
+            layout=layout,
+            scale=self.softmax_scale,
+            q_rot=rotation,
+            k_rot=rotation,
+            **exec_options,
+        )
+        return torch.cat((out, q_pad), dim=1) if q_pad is not None else out
 
     def _can_use_hybrid(self, query: torch.Tensor, metadata: AttentionMetadata | None) -> bool:
         if (
@@ -346,6 +416,7 @@ class RainFusionAttentionImpl(AttentionImpl):
             or query.shape[0] != 1
             or self.qkv_layout != _INPUT_LAYOUT
             or self.rainfusion.precision != "bf16"
+            or self.rainfusion.fallback_quant_precision is not None
             or metadata.attn_mask is not None
             or metadata.extra.get("kv_cache_dtype", "bf16") not in ("float", "bf16")
             or not metadata.extra.get("npu_attn_varlen", False)
