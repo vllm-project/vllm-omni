@@ -368,9 +368,9 @@ async def test_a_whole_admission_of_references_is_encoded_together_and_cached(
     """Everything queued while the encoders are busy goes through them as one batch, with no cap of its own.
 
     Stage 0 admits ``ADMISSION`` requests (Original's twice as many sequences
-    are that many guided pairs), so that many references arriving together
-    are one admission. The first batch is held so that the other references queue
-    behind it; the batch after it is all of them. Each clip is 40 ms (one
+    are that many guided pairs). Start one reference and hold the encoder before
+    submitting the rest, which fill the remaining admission slots and should
+    drain together in the next batch. Each clip is 40 ms (one
     prompt token) longer than the one before, so the prompt lengths show
     every voice is its own reference's. A second wave of the same references
     is served from the cache.
@@ -384,8 +384,9 @@ async def test_a_whole_admission_of_references_is_encoded_together_and_cached(
     batches = EncoderBatches(encoder(concurrent), hold=True)
     sources = [reference(seconds + 0.04 * index, seed=index) for index in range(ADMISSION)]
     try:
-        requests = [asyncio.create_task(concurrent.resolve_voice(source)) for source in sources]
+        requests = [asyncio.create_task(concurrent.resolve_voice(sources[0]))]
         assert await asyncio.to_thread(batches.started.wait, 30)
+        requests.extend(asyncio.create_task(concurrent.resolve_voice(source)) for source in sources[1:])
         await wait_for_admission(concurrent, requests)
         batches.released.set()
         voices = await asyncio.wait_for(asyncio.gather(*requests), 120)
@@ -397,7 +398,7 @@ async def test_a_whole_admission_of_references_is_encoded_together_and_cached(
 
     lengths = [voice.prompt_token.shape[1] for voice in voices]
     assert lengths == list(range(lengths[0], lengths[0] + ADMISSION))
-    assert encoded == [encoded[0], ADMISSION - encoded[0]]
+    assert encoded == [1, ADMISSION - 1]
     assert batches.most_active == 1
     # Served from the speaker cache: the same tensors, and no further encoder batch.
     assert all(left.prompt_feat is right.prompt_feat for left, right in zip(voices, cached, strict=True))
