@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import copy
+import gc
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Hashable
-from dataclasses import dataclass, field
-from typing import Any
+from collections.abc import Callable, Hashable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from typing import Any, TypeVar
 
 import torch
 from vllm.config import CUDAGraphMode
@@ -16,6 +18,21 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 NARROW_STATS: dict[str, int] = {}
+_Result = TypeVar("_Result")
+
+
+@contextmanager
+def _capture_gc_guard() -> Iterator[None]:
+    """Prevent cyclic finalizers during capture without scanning the model heap."""
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
+        else:
+            gc.disable()
 
 
 def _key_fingerprint(state_key: Any) -> str:
@@ -33,14 +50,7 @@ _SEQ_BOUND_CEIL = 4096
 
 
 def _graph_seq_bound(value: int) -> int:
-    """Upper bound used for the captured attention geometry.
-
-    FlashAttention only needs an upper bound, so per-token power-of-two buckets
-    bought nothing but captures: one capture per (rows, bucket) pair, each
-    150-700 ms while requests are already queued. One bound (the Talker's 4096
-    context) leaves rows x 1 graphs, so a 64-request c4 run stops paying for
-    the sweep.
-    """
+    """Reuse the full Talker context bound instead of capturing per token."""
     return max(1 << max(0, int(value) - 1).bit_length(), _SEQ_BOUND_CEIL)
 
 
@@ -115,15 +125,20 @@ class CUDANarrowStep:
     eager_calls: int = 0
     captures: int = 0
     replays: int = 0
+    _fused_initial_embeds: torch.Tensor | None = field(default=None, init=False, repr=False)
 
     def select(self, frame: int) -> None:
         if not 0 <= frame < self.frames:
             raise IndexError(f"frame {frame} outside [0, {self.frames})")
         self.positions.copy_(self.step_positions[:, frame])
+        copied = set()
         for name, metadata in self.metadata.items():
             slots, seq_lens = self.layer_steps.get(name, (self.step_slots, self.step_seq_lens))
-            metadata.slot_mapping.copy_(slots[:, frame])
-            metadata.seq_lens.copy_(seq_lens[:, frame])
+            buffers = (id(metadata.slot_mapping), id(metadata.seq_lens), id(slots), id(seq_lens))
+            if buffers not in copied:
+                metadata.slot_mapping.copy_(slots[:, frame])
+                metadata.seq_lens.copy_(seq_lens[:, frame])
+                copied.add(buffers)
 
     bind_frame = select
 
@@ -184,6 +199,13 @@ class CUDANarrowStep:
             )
         return captured.output
 
+    def _run_eager(self, forward_frames: Callable[[], _Result], repeats: int) -> _Result:
+        self.eager_calls += repeats
+        output = forward_frames()
+        for _ in range(1, repeats):
+            output = forward_frames()
+        return output
+
     def run_fused(
         self,
         forward_frames: Callable[[], Any],
@@ -192,6 +214,7 @@ class CUDANarrowStep:
         snapshot: Callable[[], Any],
         restore: Callable[[Any], None],
         generators: tuple = (),
+        framewise: bool = False,
     ) -> Any:
         """Replay all K frames with device-only sampling and feedback.
 
@@ -199,31 +222,34 @@ class CUDANarrowStep:
         sampling branch. ``snapshot`` and ``restore`` must cover ALL mutable
         device state advanced by the callback (including RNG and EOS/history).
         They run outside capture; restore must copy into, not replace, storage.
-        The callback must bind each frame, update embeddings, forward, sample,
-        and store frame outputs without host reads or request-dictionary writes.
+        The callback binds metadata, updates embeddings and stores outputs
+        without host reads or request-dictionary writes. With ``framewise``,
+        capture one frame and replay it K times after one cache lookup.
         """
+        if self.frames < 1:
+            raise ValueError("CUDA K-step frame count must be positive")
+        repeats = self.frames if framewise else 1
+        replay_frames = 1 if framewise else self.frames
+        log_interval = 50 * repeats
         if self.inputs_embeds.device.type != "cuda":
-            self.eager_calls += 1
-            return forward_frames()
+            return self._run_eager(forward_frames, repeats)
         key = ("fused", state_key)
         captured = self.graphs.get(key)
         if captured is None and key in self.capture_failures:
-            # Failed captures are not retried (retrying re-runs the failing
-            # work every step); the eager fallback is permanent, so log it.
             self.capture_failure_eager += 1
             if self.capture_failure_eager == 1 or self.capture_failure_eager % 200 == 0:
                 logger.info(
-                    "[kstep-cuda-graph] capture-failure fallback rows=%d frames=%d "
+                    "[kstep-cuda-graph] capture-failure fallback rows=%d frames=%d step_frames=%d "
                     "failed_keys=%d eager_from_failure=%d eager=%d reason=%s",
                     self.rows,
+                    replay_frames,
                     self.frames,
                     len(self.capture_failures),
                     self.capture_failure_eager,
                     self.eager_calls,
                     self.capture_failure_reasons.get(key, "unknown"),
                 )
-            self.eager_calls += 1
-            return forward_frames()
+            return self._run_eager(forward_frames, repeats)
         if captured is None:
             capture_started = time.perf_counter()
             initial = snapshot()
@@ -243,13 +269,13 @@ class CUDANarrowStep:
                 restore(initial)
             if capture_error is None:
                 try:
-                    graph = torch.cuda.CUDAGraph()
-                    # Register generators before entering the capture window.
-                    for generator in generators:
-                        if generator is not None:
-                            graph.register_generator_state(generator)
-                    with torch.cuda.graph(graph):
-                        output = forward_frames()
+                    with _capture_gc_guard():
+                        graph = torch.cuda.CUDAGraph()
+                        for generator in generators:
+                            if generator is not None:
+                                graph.register_generator_state(generator)
+                        with torch.cuda.graph(graph):
+                            output = forward_frames()
                 except Exception as exc:
                     capture_error = exc
                 finally:
@@ -258,20 +284,22 @@ class CUDANarrowStep:
                 self.capture_failures.add(key)
                 self.capture_failure_reasons[key] = f"{type(capture_error).__name__}: {capture_error}"
                 logger.warning(
-                    "[kstep-cuda-graph] capture failed rows=%d frames=%d (%s: %s); running eager frames for this shape",
+                    "[kstep-cuda-graph] capture failed rows=%d frames=%d step_frames=%d "
+                    "(%s: %s); running eager frames for this shape",
                     self.rows,
+                    replay_frames,
                     self.frames,
                     type(capture_error).__name__,
                     capture_error,
                 )
-                self.eager_calls += 1
-                return forward_frames()
+                return self._run_eager(forward_frames, repeats)
             captured = self.graphs[key] = _CapturedCall(graph, output, keepalive=(forward_frames, snapshot, restore))
             self.captures += 1
             logger.info(
-                "[kstep-cuda-graph] capture#%d rows=%d frames=%d cost_ms=%.1f cached=%d key=%s",
+                "[kstep-cuda-graph] capture#%d rows=%d frames=%d step_frames=%d cost_ms=%.1f cached=%d key=%s",
                 self.captures,
                 self.rows,
+                replay_frames,
                 self.frames,
                 (time.perf_counter() - capture_started) * 1e3,
                 len(self.graphs),
@@ -280,21 +308,22 @@ class CUDANarrowStep:
         self.graphs.move_to_end(key)
         if len(self.graphs) > 4:
             _, dropped = self.graphs.popitem(last=False)
-            # Silent eviction turns into an invisible re-capture mid-run, which
-            # looks like a slow step rather than a hit-rate collapse.
             logger.info(
                 "[kstep-cuda-graph] evicted graph graph_replays=%d total_replays=%d cached=%d",
                 dropped.replays,
                 self.replays,
                 len(self.graphs),
             )
-        captured.graph.replay()
-        captured.replays += 1
-        self.replays += 1
-        if captured.replays == 1 or captured.replays % 50 == 0:
+        previous_replays = captured.replays
+        for _ in range(repeats):
+            captured.graph.replay()
+        captured.replays += repeats
+        self.replays += repeats
+        if previous_replays == 0 or previous_replays // log_interval != captured.replays // log_interval:
             logger.info(
-                "[kstep-cuda-graph] rows=%d frames=%d captures=%d replays=%d eager=%d",
+                "[kstep-cuda-graph] rows=%d frames=%d step_frames=%d captures=%d replays=%d eager=%d",
                 self.rows,
+                replay_frames,
                 self.frames,
                 self.captures,
                 self.replays,
@@ -333,6 +362,75 @@ def _sampling_owner(prepare: Any, model: Any) -> Any:
     """
     owner = getattr(prepare, "__self__", None)
     return owner if owner is not None else model
+
+
+def _run_cuda_framewise_step(
+    narrow: CUDANarrowStep,
+    *,
+    model: Any,
+    owner: Any,
+    workspace: Any,
+    state_key: Hashable,
+    snapshot: Callable[[], Any],
+    restore: Callable[[Any], None],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Replay one frame K times with device-side frame selection and output IO."""
+    from vllm_omni.model_executor.models.minicpmo_4_5.ops.talker_frame_io import collect_frame, upload_frame
+
+    mini = getattr(workspace, "_cuda_frame_view", None)
+    if mini is None:
+        mini = replace(
+            workspace,
+            uniforms=workspace.uniforms[:1].clone(),
+            tokens=workspace.tokens[:1].clone(),
+            emits=workspace.emits[:1].clone(),
+            stops=workspace.stops[:1].clone(),
+            exponential_noise=workspace.exponential_noise[:1].clone(),
+        )
+        mini._native_prelude_eos = workspace._native_prelude_eos
+        mini._replay_cursor = torch.zeros((), dtype=torch.long, device=narrow.inputs_embeds.device)
+        mini._hidden_frames = narrow.inputs_embeds.new_empty(
+            (narrow.rows, narrow.frames, narrow.inputs_embeds.shape[-1])
+        )
+        mini._stop_frames = narrow.inputs_embeds.new_empty((narrow.rows, narrow.frames, 2))
+        workspace._cuda_frame_view = mini
+    cursor = mini._replay_cursor
+    cursor.zero_()
+
+    def save_frame_state():
+        return snapshot(), cursor.clone()
+
+    def restore_frame_state(saved):
+        restore(saved[0])
+        cursor.copy_(saved[1])
+
+    def forward_frame():
+        binding = owner._cuda_kstep_binding
+        owner._cuda_kstep_binding = (mini, *binding[1:])
+        try:
+            upload_frame(cursor, narrow, workspace, mini)
+            hidden = model.tts_model(
+                input_ids=None,
+                positions=narrow.positions,
+                intermediate_tensors=None,
+                inputs_embeds=narrow.inputs_embeds,
+            )
+            feedback, stop = model.cuda_kstep_frame(hidden, 0)
+            narrow.inputs_embeds.copy_(feedback)
+            collect_frame(cursor, hidden, stop, mini, workspace, mini._hidden_frames, mini._stop_frames)
+            cursor.add_(1)
+        finally:
+            owner._cuda_kstep_binding = binding
+
+    frame_key = ("device-frame", state_key, mini.storage_key())
+    narrow.run_fused(
+        forward_frame,
+        state_key=frame_key,
+        snapshot=save_frame_state,
+        restore=restore_frame_state,
+        framewise=True,
+    )
+    return mini._hidden_frames.reshape(-1, mini._hidden_frames.shape[-1]), mini._stop_frames
 
 
 def run_cuda_fused_step(
@@ -408,16 +506,7 @@ def run_cuda_fused_step(
     if workspace is None:
         _decline("fused:kstep-workspace")
         return None
-    # The sampling state is bound on the object that actually owns the method
-    # (the Talker); the wrapper only delegates the callable. Reading it off the
-    # wrapper would silently yield an empty generator tuple, so the RNG op
-    # inside the capture would fail as unregistered.
     owner = _sampling_owner(prepare, model)
-    initial = getattr(narrow, "_fused_initial_embeds", None)
-    if initial is None:
-        initial = narrow.inputs_embeds.clone()
-        narrow._fused_initial_embeds = initial
-    initial.copy_(narrow.inputs_embeds)
     transaction = FlashAttentionKVTransaction(caches, {name: slots for name, (slots, _) in narrow.layer_steps.items()})
 
     generators = tuple(g for g in getattr(owner, "_cuda_kstep_generators", ()) if g is not None)
@@ -437,38 +526,65 @@ def run_cuda_fused_step(
         for generator, state in zip(generators, saved[3]):
             generator.set_state(state)
 
-    def forward_frames():
-        narrow.inputs_embeds.copy_(initial)
-        stops = []
-        hidden_frames = []
-        for frame in range(narrow.frames):
-            narrow.select(frame)
-            hidden = model.tts_model(
-                input_ids=None,
-                positions=narrow.positions,
-                intermediate_tensors=None,
-                inputs_embeds=narrow.inputs_embeds,
-            )
-            hidden_frames.append(hidden.clone())
-            feedback, stop = model.cuda_kstep_frame(hidden, frame)
-            narrow.inputs_embeds.copy_(feedback)
-            stops.append(stop)
-        return (
-            torch.stack(hidden_frames, dim=1).reshape(-1, hidden.shape[-1]),
-            torch.stack(stops, dim=1),
-        )
-
     state_key = (
         id(model),
         workspace.storage_key(),
-        initial.data_ptr(),
         tuple(id(g) for g in generators),
         getattr(owner, "_cuda_kstep_sampling", ()),
         cache_fingerprint,
     )
-    hidden, stops = narrow.run_fused(
-        forward_frames, state_key=state_key, snapshot=snapshot, restore=restore, generators=generators
-    )
+    if (
+        getattr(owner, "_cuda_kstep_rng_increment", 0)
+        and workspace.exponential_noise is not None
+        and not generators
+        and torch.version.hip is None
+    ):
+        logger.info_once("[kstep-cuda-framewise] Replaying one frame graph with device-selected metadata/noise/output")
+        hidden, stops = _run_cuda_framewise_step(
+            narrow,
+            model=model,
+            owner=owner,
+            workspace=workspace,
+            state_key=state_key,
+            snapshot=snapshot,
+            restore=restore,
+        )
+    else:
+        initial = narrow._fused_initial_embeds
+        if initial is None:
+            initial = narrow.inputs_embeds.clone()
+            narrow._fused_initial_embeds = initial
+        else:
+            initial.copy_(narrow.inputs_embeds)
+
+        def forward_frames():
+            narrow.inputs_embeds.copy_(initial)
+            stops = []
+            hidden_frames = []
+            for frame in range(narrow.frames):
+                narrow.select(frame)
+                hidden = model.tts_model(
+                    input_ids=None,
+                    positions=narrow.positions,
+                    intermediate_tensors=None,
+                    inputs_embeds=narrow.inputs_embeds,
+                )
+                hidden_frames.append(hidden.clone())
+                feedback, stop = model.cuda_kstep_frame(hidden, frame)
+                narrow.inputs_embeds.copy_(feedback)
+                stops.append(stop)
+            return (
+                torch.stack(hidden_frames, dim=1).reshape(-1, hidden.shape[-1]),
+                torch.stack(stops, dim=1),
+            )
+
+        hidden, stops = narrow.run_fused(
+            forward_frames,
+            state_key=(state_key, initial.data_ptr()),
+            snapshot=snapshot,
+            restore=restore,
+            generators=generators,
+        )
     output = model.commit_cuda_kstep(hidden.clone())
     return output, stops.clone()
 
@@ -485,36 +601,48 @@ def begin_cuda_narrow_step(
     rows = len(spans)
     metadata = forward_context.attn_metadata
     if not rows or frames < 1 or not isinstance(metadata, dict) or positions.ndim != 1:
-        return _decline("layout")
+        _decline("layout")
+        return None
     if spans != [(i * frames, (i + 1) * frames) for i in range(rows)]:
-        return _decline("nonuniform-spans")
+        _decline("nonuniform-spans")
+        return None
     if inputs_embeds is None or positions.numel() < rows * frames or inputs_embeds.shape[0] < rows * frames:
-        return _decline("short-input")
+        _decline("short-input")
+        return None
     from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
 
     if not metadata or any(not isinstance(m, FlashAttentionMetadata) for m in metadata.values()):
-        return _decline("attention-backend")
+        _decline("attention-backend")
+        return None
     for group, m in metadata.items():
         if m.max_dcp_context_kv_len:
-            return _decline(f"attention-layout:dcp:{group}")
+            _decline(f"attention-layout:dcp:{group}")
+            return None
         if getattr(m, "mm_prefix_query_range_tensor", getattr(m, "mm_prefix_range_tensor", None)) is not None:
-            return _decline(f"attention-layout:mm-prefix:{group}")
+            _decline(f"attention-layout:mm-prefix:{group}")
+            return None
         if m.rswa_prefix_lens is not None:
-            return _decline(f"attention-layout:rswa:{group}")
+            _decline(f"attention-layout:rswa:{group}")
+            return None
         if getattr(m, "use_cascade", False):
-            return _decline(f"attention-layout:cascade:{group}")
+            _decline(f"attention-layout:cascade:{group}")
+            return None
         if getattr(m, "local_attn_metadata", None) is not None:
-            return _decline(f"attention-layout:local:{group}")
+            _decline(f"attention-layout:local:{group}")
+            return None
         if not isinstance(m.causal, bool) or not m.causal:
-            return _decline(f"attention-layout:causal:{group}")
+            _decline(f"attention-layout:causal:{group}")
+            return None
         if m.seq_lens.numel() < rows:
-            return _decline(f"attention-layout:seq-len:{group}")
+            _decline(f"attention-layout:seq-len:{group}")
+            return None
         if m.slot_mapping.numel() < rows * frames:
-            return _decline(f"attention-layout:slots:{group}")
+            _decline(f"attention-layout:slots:{group}")
+            return None
     source = next(iter(metadata.values()))
-    # FlashAttention accepts an upper bound; a power-of-two bucket avoids one
-    # graph per generated token while keeping launch geometry valid.
     max_seq_len = _graph_seq_bound(source.max_seq_len)
+    groups: dict[int, int] = {}
+    aliases = {name: groups.setdefault(id(m), len(groups)) for name, m in metadata.items()}
     key = (
         rows,
         frames,
@@ -526,6 +654,7 @@ def begin_cuda_narrow_step(
         tuple(
             (
                 name,
+                aliases[name],
                 tuple(m.block_table.shape),
                 m.block_table.dtype,
                 m.seq_lens.dtype,
@@ -547,8 +676,13 @@ def begin_cuda_narrow_step(
     narrow = cache.get(key)
     if narrow is None:
         narrow_metadata = {}
+        group_metadata: dict[int, FlashAttentionMetadata] = {}
         query_start = torch.arange(rows + 1, dtype=torch.int32, device=positions.device)
         for name, original in metadata.items():
+            group = aliases[name]
+            if group in group_metadata:
+                narrow_metadata[name] = group_metadata[group]
+                continue
             item = copy.copy(original)
             item.num_actual_tokens = rows
             item.max_query_len = 1
@@ -561,7 +695,7 @@ def begin_cuda_narrow_step(
             item.num_decode_tokens = rows
             item.num_prefill_reqs = item.num_prefill_tokens = 0
             item.scheduler_metadata = None
-            narrow_metadata[name] = item
+            narrow_metadata[name] = group_metadata[group] = item
         narrow = CUDANarrowStep(
             rows=rows,
             frames=frames,
@@ -573,21 +707,16 @@ def begin_cuda_narrow_step(
             metadata=narrow_metadata,
             spans=[(i, i + 1) for i in range(rows)],
         )
-        first_name = next(iter(metadata))
+        group_steps = {0: (narrow.step_slots, narrow.step_seq_lens)}
         for name, original in metadata.items():
-            narrow.layer_steps[name] = (
-                narrow.step_slots
-                if name == first_name
-                else torch.empty_like(original.slot_mapping[: rows * frames].reshape(rows, frames)),
-                narrow.step_seq_lens
-                if name == first_name
-                else torch.empty((rows, frames), dtype=original.seq_lens.dtype, device=original.seq_lens.device),
-            )
+            group = aliases[name]
+            if group not in group_steps:
+                group_steps[group] = (
+                    torch.empty_like(original.slot_mapping[: rows * frames].reshape(rows, frames)),
+                    torch.empty((rows, frames), dtype=original.seq_lens.dtype, device=original.seq_lens.device),
+                )
+            narrow.layer_steps[name] = group_steps[group]
         cache[key] = narrow
-        # The key space is rows x seq-bound (up to ~8 x 3 here). A 16-entry cap
-        # thrashed: an evicted narrow takes its captured graphs with it, so the
-        # next step of that shape paid a 150-700 ms re-capture. 227 captures in
-        # one c4/c8 run came from exactly that.
         if len(cache) > 64:
             # Drop a bucket that captured nothing first: evicting one that owns
             # graphs makes the next step of that shape re-capture silently.
@@ -611,19 +740,12 @@ def begin_cuda_narrow_step(
     narrow.saved_descriptor = getattr(forward_context, "batch_descriptor", None)
     narrow.saved_runtime_mode = narrow.saved_mode
     try:
-        narrow.step_slots.copy_(source.slot_mapping[: rows * frames].reshape(rows, frames))
         narrow.step_positions.copy_(positions[: rows * frames].reshape(rows, frames))
-        narrow.step_seq_lens.copy_(
-            source.seq_lens[:rows, None]
-            - frames
-            + torch.arange(
-                1,
-                frames + 1,
-                dtype=source.seq_lens.dtype,
-                device=positions.device,
-            )
-        )
+        refreshed = set()
         for name, item in narrow.metadata.items():
+            if id(item) in refreshed:
+                continue
+            refreshed.add(id(item))
             original = metadata[name]
             slots, seq_lens = narrow.layer_steps[name]
             slots.copy_(original.slot_mapping[: rows * frames].reshape(rows, frames))
