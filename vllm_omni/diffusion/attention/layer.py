@@ -1548,7 +1548,7 @@ class Attention(nn.Module):
                 group=get_sp_group(),
                 config=extra["mindiesd_dense_attention"],
                 used_len=extra["valid_kv_length"],
-                scale=self.effective_attention()[0].softmax_scale,
+                scale=self.softmax_scale,
                 laser_input_scale=extra["laser_input_scale"],
             )
         chunks = self._ulysses_ce_overlap_chunks(strategy, query, key, value, attn_metadata, use_paged_attention)

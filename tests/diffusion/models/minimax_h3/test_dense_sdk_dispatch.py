@@ -87,6 +87,7 @@ def test_packed_h3_dispatches_global_length_before_ulysses(monkeypatch, strategy
     monkeypatch.setattr(dense_sdk_dispatch, "distributed_dense_attention", distributed)
 
     class Target(torch.nn.Module):
+        softmax_scale = 0.25
         _explicit_cross_contract = False
         _scheduler_paged_kv = False
         attention_execution = SimpleNamespace(strategy_enabled=False)
@@ -100,7 +101,7 @@ def test_packed_h3_dispatches_global_length_before_ulysses(monkeypatch, strategy
             return None
 
         def effective_attention(self):
-            return SimpleNamespace(softmax_scale=0.25), FlashAttentionBackend, None
+            return self, FlashAttentionBackend, None
 
         def _get_active_parallel_strategy(self):
             return SimpleNamespace(name=strategy_name, enabled=True)
