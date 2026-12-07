@@ -2648,7 +2648,6 @@ def test_async_chunk_reserves_parked_slots_during_ar_admission(monkeypatch, nati
     sched.waiting = []
     sched.running = []
     sched._native_data_plane = native
-    sched.use_v2_model_runner = native
     sched.max_num_active_reqs = 8
     sched.max_num_running_reqs = 8
     sched.input_coordinator = (
@@ -2683,7 +2682,7 @@ def test_async_chunk_reserves_parked_slots_during_ar_admission(monkeypatch, nati
 
     sched.schedule()
 
-    assert observed_limits == [7 if native else 8]
+    assert observed_limits == [7]
     assert sched.max_num_active_reqs == 8
 
 
