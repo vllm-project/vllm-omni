@@ -75,10 +75,7 @@ def test_a5_device_guard_and_mode_selection(tmp_path, monkeypatch):
     finally:
         om._require_a5_index.cache_clear()
     assert resolve({"path": str(path), "execution_mode": "dequantize"})["transformer"].schemes == {"W8A8_MXFP8"}
-    for cfg, err in (
-        ({"path": str(path), "execution_mode": "native"}, "offline execution_mode"),
-        ({"components": {"video_vae": str(path)}, "execution_mode": "native_mx"}, "unsupported offline components"),
-    ):
+    for cfg, err in (({"path": str(path), "execution_mode": "native"}, "offline execution_mode"),):
         with pytest.raises(ValueError, match=err):
             resolve(cfg)
 
@@ -197,12 +194,131 @@ def test_offline_pipeline_rejects_startup_and_runtime_lora(tmp_path, monkeypatch
         monkeypatch.setattr(f"{mod}.get_tensor_model_parallel_world_size", lambda: 1, raising=False)
         monkeypatch.setattr(f"{mod}.get_tensor_model_parallel_rank", lambda: 0, raising=False)
     (tmp_path / "lora").mkdir()
-    req, pipe = LoRARequest("demo", 1, str(tmp_path / "lora")), object.__new__(MiniMaxH3Pipeline)
-    torch.nn.Module.__init__(pipe)
-    pipe._offline_checkpoints, pipe._turbo_lora_specs, pipe._native_lora_specs = {"transformer": object()}, {}, {}
-    pipe.transformer = torch.nn.ModuleDict({"proj": ReplicatedLinear(4, 4, bias=False)})
-    mgr = DiffusionLoRAManager(pipeline=pipe, device=torch.device("cpu"), dtype=torch.bfloat16, max_cached_adapters=1)
-    for fn in (lambda: mgr.add_adapter(req), lambda: mgr.set_request_adapters(req, 1.0)):
-        with pytest.raises(ValueError, match="do not support LoRA"):
-            fn()
-    assert mgr._registered_adapters == {}
+    req = LoRARequest("demo", 1, str(tmp_path / "lora"))
+    for comp in ("transformer", "video_vae"):
+        pipe = object.__new__(MiniMaxH3Pipeline)
+        torch.nn.Module.__init__(pipe)
+        pipe._offline_checkpoints, pipe._turbo_lora_specs, pipe._native_lora_specs = {comp: object()}, {}, {}
+        pipe.transformer = torch.nn.ModuleDict({"proj": ReplicatedLinear(4, 4, bias=False)})
+        mgr = DiffusionLoRAManager(
+            pipeline=pipe, device=torch.device("cpu"), dtype=torch.bfloat16, max_cached_adapters=1
+        )
+        for fn in (lambda: mgr.add_adapter(req), lambda: mgr.set_request_adapters(req, 1.0)):
+            with pytest.raises(ValueError, match="do not support LoRA"):
+                fn()
+        assert mgr._registered_adapters == {}
+    bad_dec = {
+        "offline_quantization": {"components": {"video_vae": str(tmp_path / "mx")}, "execution_mode": "dequantize"},
+        "lightvae_decoder_path": "unused",
+    }
+    with pytest.raises(ValueError, match="replacement decoders"):
+        MiniMaxH3Pipeline(od_config=OmniDiffusionConfig(model=str(tmp_path), additional_config=bad_dec))
+
+
+def test_vae_overlay_strict_partial_weight_norm_and_bias_alias(tmp_path):
+    t = {
+        "proj.weight": torch.ones(2, 24, dtype=torch.float8_e4m3fn),
+        "proj.weight_scale": torch.tensor([[126], [128]], dtype=torch.uint8),
+        "proj.bias": torch.tensor([1.0, 2.0]),
+        "proj.weight_quantizer.bias": torch.tensor([1.0, 2.0]),
+        "conv.weight_g": torch.full((2, 1, 1), 2.0),
+        "conv.weight_v": torch.arange(12, dtype=torch.float32).reshape(2, 2, 3),
+        "conv.bias": torch.zeros(2),
+    }
+    d = {k: "W8A8_MXFP8" if k in {"proj.weight", "proj.weight_scale"} else "FLOAT" for k in t}
+    for sharded in (False, True):
+        cp = om.OfflineComponentCheckpoint(_cp(tmp_path / f"vae_{sharded}", t, d, sharded=sharded))
+        m = torch.nn.Module()
+        m.proj = torch.nn.Linear(24, 2)
+        m.conv = torch.nn.utils.parametrizations.weight_norm(torch.nn.Conv1d(2, 2, 3))
+        om.load_offline_vae_weights(m, cp)
+        torch.testing.assert_close(m.proj.weight, torch.tensor([[0.5], [2.0]]).expand(2, 24))
+        torch.testing.assert_close(m.proj.bias, t["proj.bias"], rtol=0, atol=0)
+        torch.testing.assert_close(m.conv.parametrizations.weight.original0, t["conv.weight_g"])
+        torch.testing.assert_close(m.conv.parametrizations.weight.original1, t["conv.weight_v"])
+    m.register_buffer("req", torch.ones(1))
+    with pytest.raises(ValueError, match="incomplete"):
+        om.load_offline_vae_weights(m, cp)
+
+    for bad in ("value", "dtype", "shape", "missing_canonical", "unknown"):
+        bt = {
+            "proj.weight": torch.ones(2, 32, dtype=torch.float8_e4m3fn),
+            "proj.weight_scale": torch.full((2, 1), 127, dtype=torch.uint8),
+            "proj.bias": torch.tensor([1.0, 2.0]),
+            "proj.weight_quantizer.bias": torch.tensor([1.0, 2.0]),
+        }
+        if bad == "value":
+            bt["proj.weight_quantizer.bias"][0] += 1
+        elif bad == "dtype":
+            bt["proj.weight_quantizer.bias"] = bt["proj.weight_quantizer.bias"].bfloat16()
+        elif bad == "shape":
+            bt["proj.weight_quantizer.bias"] = bt["proj.weight_quantizer.bias"].reshape(1, 2)
+        elif bad == "missing_canonical":
+            bt.pop("proj.bias")
+        else:
+            bt["u.bias"], bt["u.weight_quantizer.bias"] = bt["proj.bias"].clone(), bt.pop("proj.weight_quantizer.bias")
+        bd = {k: "W8A8_MXFP8" if k in {"proj.weight", "proj.weight_scale"} else "FLOAT" for k in bt}
+        bm = torch.nn.Module()
+        bm.proj = torch.nn.Linear(32, 2)
+        with pytest.raises(ValueError, match="bias alias|does not match original architecture"):
+            om.load_offline_vae_weights(bm, om.OfflineComponentCheckpoint(_cp(tmp_path / f"b_{bad}", bt, bd)))
+
+
+@pytest.mark.parametrize("component", ["video", "audio"])
+def test_native_mx_vae_resident_transfer_follows_layer_replacement(monkeypatch, component):
+    from vllm_omni.diffusion.models.minimax_h3 import native_mx, vae_nvfp4
+    from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
+
+    events = []
+
+    class FakeRemote(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.decoder = torch.nn.Identity()
+
+        def to(self, *, device, dtype=None):
+            del dtype
+            events.append(f"{component}.to:{device.type}")
+            return self
+
+    cfg = {"latents_mean": [0.0], "latents_std": [1.0], "latent_channels": 1, "sample_rate": 44100}
+    monkeypatch.setattr(vae_module, "_load_component_config", lambda _p: cfg)
+    monkeypatch.setattr(vae_module, "_check_trust_remote_code", lambda *_a: None)
+    monkeypatch.setattr(vae_module, "_load_offline_video_vae", lambda *_a: FakeRemote())
+    monkeypatch.setattr(vae_module, "_load_offline_audio_vae", lambda *_a: FakeRemote())
+    monkeypatch.setattr(vae_nvfp4, "resolve_video_decoder_checkpoint", lambda *_a: None)
+    monkeypatch.setattr(vae_module, "install_h3_vae_optimizations", lambda *_a, **_kw: False)
+    monkeypatch.setattr(vae_module, "install_temporal_stream_patches", lambda *_a, **_kw: None)
+    monkeypatch.setattr(native_mx, "install_native_mx_vae", lambda *_a: events.append(f"{component}.installed") or 1)
+    cls = vae_module.MiniMaxH3VideoVAE if component == "video" else vae_module.MiniMaxH3AudioVAE
+    cls("unused", device=SimpleNamespace(type="npu"), offline_checkpoint=SimpleNamespace(execution_mode="native_mx"))
+    assert events == [f"{component}.to:cpu", f"{component}.installed", f"{component}.to:npu"]
+
+
+def test_load_offline_vae_weights_closes_shards_and_validates_dtypes(tmp_path, monkeypatch):
+    cp = om.OfflineComponentCheckpoint(_mx8(tmp_path / "vae_close"))
+    closed = [False]
+
+    def fake_iter():
+        try:
+            yield "unexpected.weight", torch.ones(1)
+        finally:
+            closed[0] = True
+
+    monkeypatch.setattr(cp, "iter_weights", fake_iter)
+    with pytest.raises(ValueError, match=r"unexpected\.weight"):
+        om.load_offline_vae_weights(torch.nn.Linear(2, 2), cp)
+    assert closed[0]
+    for dt, val in ((torch.bfloat16, float(torch.finfo(torch.float32).max)), (torch.float32, float("nan"))):
+        m = torch.nn.Module()
+        m.proj = torch.nn.Linear(32, 2, bias=False).to(dt)
+        monkeypatch.setattr(cp, "iter_weights", lambda v=val: iter([("proj.weight", torch.full((2, 32), v))]))
+        with pytest.raises(ValueError, match=r"proj\.weight: offline VAE weight is non-finite"):
+            om.load_offline_vae_weights(m, cp)
+    im = torch.nn.Module()
+    im.register_buffer("step", torch.zeros(1, dtype=torch.int64))
+    monkeypatch.setattr(cp, "iter_weights", lambda: iter([("step", torch.tensor([1.5]))]))
+    with pytest.raises(ValueError, match=r"step: offline VAE tensor dtype torch\.float32 != torch\.int64"):
+        om.load_offline_vae_weights(im, cp)
+    assert torch.equal(im.step, torch.zeros(1, dtype=torch.int64))

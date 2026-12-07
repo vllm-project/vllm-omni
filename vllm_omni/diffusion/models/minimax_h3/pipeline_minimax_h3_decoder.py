@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import ClassVar
 
@@ -78,6 +78,11 @@ class MiniMaxH3DecoderPipeline(
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = "") -> None:
         del prefix
         super().__init__()
+        additional_config = od_config.additional_config or {}
+        offline_cfg = additional_config.get("offline_quantization")
+        components = offline_cfg.get("components") if isinstance(offline_cfg, Mapping) else None
+        if isinstance(components, Mapping) and ({"video_vae", "audio_vae"} & components.keys()):
+            raise ValueError("offline H3 VAE overrides require the complete MiniMaxH3Pipeline")
         self.od_config = od_config
         self.parallel_config = od_config.parallel_config
         self.device = get_local_device()
@@ -100,7 +105,7 @@ class MiniMaxH3DecoderPipeline(
             load_device=load_device,
             decode_only=True,
             trust_remote_code=od_config.trust_remote_code,
-            lightvae_decoder_path=resolve_h3_lightvae_decoder_path(od_config.additional_config),
+            lightvae_decoder_path=resolve_h3_lightvae_decoder_path(additional_config),
             stack_decode_tiles=od_config.vae_stack_tiles,
             quantization_config=quantization_config,
         )

@@ -1228,6 +1228,10 @@ class MiniMaxH3Pipeline(
                 raise ValueError("offline H3 component overrides do not support LoRA or fused adapters")
             if getattr(od_config, "host_weight_runtime_mode", "disabled") != "disabled":
                 raise ValueError("offline H3 component loading requires host_weight_runtime_mode='disabled'")
+            if "video_vae" in self._offline_checkpoints and (
+                additional_config.get("video_vae_decoder") or additional_config.get("lightvae_decoder_path")
+            ):
+                raise ValueError("offline video_vae weights cannot be combined with replacement decoders")
         if (
             service_schedule is not None
             and service_schedule.default
@@ -1260,6 +1264,10 @@ class MiniMaxH3Pipeline(
         self.load_text_encoder = od_config.model_loaded.get("text_encoder", True)
         self.load_vae_encoder = od_config.model_loaded.get("vae_encoder", True)
         self.load_vae_decoder = od_config.model_loaded.get("vae_decoder", True)
+        if {"video_vae", "audio_vae"} & self._offline_checkpoints.keys() and not (
+            self.load_vae_encoder and self.load_vae_decoder
+        ):
+            raise ValueError("offline VAE overrides require both vae_encoder and vae_decoder enabled")
         if not self.load_vae_decoder and self.load_vae_encoder:
             raise ValueError(
                 "MiniMax H3 external decoding requires vae_encoder=false and external encoder conditioning"
@@ -1452,9 +1460,9 @@ class MiniMaxH3Pipeline(
         )
         offline_transformer = self._offline_checkpoints.get("transformer")
         native_mx_config = None
+        if self._offline_checkpoints and (modular or ref2va_model_path is not None or control_path):
+            raise ValueError("offline component overrides currently require a standalone native H3 partition")
         if offline_transformer is not None:
-            if modular or ref2va_model_path is not None or control_path:
-                raise ValueError("offline component overrides currently require a standalone native H3 partition")
             if transformer_quant_config is not None:
                 raise ValueError("offline transformer loading requires transformer quantization_config=None")
             if offline_transformer.execution_mode == "native_mx":
@@ -1661,6 +1669,7 @@ class MiniMaxH3Pipeline(
                     "video_vae_decoder",
                     str(model_path / "vae_decoder_nvfp4/decoder-nvfp4.safetensors")
                     if lightvae_decoder_path is None
+                    and "video_vae" not in self._offline_checkpoints
                     and (model_path / "vae_decoder_nvfp4/decoder-nvfp4.safetensors").is_file()
                     else None,
                 ),
@@ -1671,6 +1680,7 @@ class MiniMaxH3Pipeline(
                     bool(od_config.enforce_eager),
                     current_omni_platform,
                 ),
+                offline_checkpoint=self._offline_checkpoints.get("video_vae"),
             )
             audio_vae_factory = partial(
                 MiniMaxH3AudioVAE,
@@ -1679,6 +1689,7 @@ class MiniMaxH3Pipeline(
                 load_device=component_load_device,
                 decode_only=not self.load_vae_encoder,
                 trust_remote_code=od_config.trust_remote_code,
+                offline_checkpoint=self._offline_checkpoints.get("audio_vae"),
             )
             if file_backed:
                 self._file_backed_vae_factories = (video_vae_factory, audio_vae_factory)

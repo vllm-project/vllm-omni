@@ -216,8 +216,51 @@ def resolve_offline_components(config: Mapping[str, object] | None) -> dict[str,
     paths = {"transformer": config["path"]} if "path" in config else config.get("components")
     if not isinstance(paths, Mapping) or not paths:
         raise ValueError("offline_quantization requires path or nonempty components")
-    if unknown_components := set(paths) - {"transformer"}:
+    if unknown_components := set(paths) - {"transformer", "video_vae", "audio_vae"}:
         raise ValueError(f"unsupported offline components: {sorted(unknown_components)}")
     if not all(isinstance(p, (str, Path)) and str(p).strip() for p in paths.values()):
         raise ValueError("offline component paths must be non-empty")
     return {k: OfflineComponentCheckpoint(p, str(mode)) for k, p in paths.items() if isinstance(p, (str, Path))}
+
+
+def load_offline_vae_weights(model: torch.nn.Module, checkpoint: OfflineComponentCheckpoint) -> None:
+    """Replace VAE state before inference patches (supports bias aliases & legacy weight_norm)."""
+    state = model.state_dict(keep_vars=True)
+    loaded: set[str] = set()
+    stream = checkpoint.iter_weights()
+    try:
+        with torch.no_grad():
+            for name, weight in stream:
+                source_name = name
+                if name.endswith(".weight_quantizer.bias"):
+                    canonical = name.removesuffix("weight_quantizer.bias") + "bias"
+                    spec = checkpoint.tensors.get(canonical)
+                    if spec is None or canonical not in state:
+                        raise ValueError(f"offline VAE bias alias lacks canonical target: {name}")
+                    with safe_open(str(spec.file), framework="pt", device="cpu") as reader:
+                        bias = reader.get_tensor(canonical)
+                    if weight.dtype != bias.dtype or weight.shape != bias.shape or not torch.equal(weight, bias):
+                        raise ValueError(f"offline VAE bias alias conflicts with canonical tensor: {name}")
+                    continue
+                if name not in state and name.endswith((".weight_g", ".weight_v")):
+                    module, _, kind = name.rpartition(".")
+                    name = f"{module}.parametrizations.weight.original{0 if kind == 'weight_g' else 1}"
+                target = state.get(name)
+                if target is None or target.shape != weight.shape:
+                    raise ValueError(f"offline VAE tensor does not match original architecture: {name}")
+                if name in loaded:
+                    raise ValueError(f"duplicate offline VAE target: {name}")
+                if (not target.is_floating_point() or not weight.is_floating_point()) and weight.dtype != target.dtype:
+                    raise ValueError(f"{source_name}: offline VAE tensor dtype {weight.dtype} != {target.dtype}")
+                if weight.is_floating_point() and target.is_floating_point():
+                    checked = weight if weight.dtype == target.dtype else weight.to(dtype=target.dtype)
+                    if not torch.isfinite(checked).all():
+                        raise ValueError(f"{source_name}: offline VAE weight is non-finite in {target.dtype}")
+                    weight = checked
+                target.copy_(weight)
+                loaded.add(name)
+    finally:
+        if callable(close := getattr(stream, "close", None)):
+            close()
+    if missing := state.keys() - loaded:
+        raise ValueError(f"offline VAE checkpoint is incomplete: {sorted(missing)[:8]}")

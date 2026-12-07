@@ -276,17 +276,19 @@ omni = Omni(model="<autoround-mxfp8-model>")
 
 ## MiniMax H3 offline MX checkpoints
 
-On Ascend A5 (`Ascend950*`), MiniMax H3 can override transformer weights with ModelSlim `W8A8_MXFP8` and `W4A4_MXFP4` / `W4A4_MXFP4_DUALSCALE` deliveries while keeping `model` at the original partition:
+On Ascend A5 (`Ascend950*`), MiniMax H3 can override `transformer`, `video_vae`, and `audio_vae` weights with ModelSlim `W8A8_MXFP8` and `W4A4_MXFP4` / `W4A4_MXFP4_DUALSCALE` deliveries while keeping `model` at the original partition:
 
 ```python
 omni = Omni(
     model="/path/to/original/FL2VA", trust_remote_code=True, quantization_config=None,
-    additional_config={"offline_quantization": {"components": {"transformer": "/path/to/mx/transformer"}, "execution_mode": "native_mx"}},
+    additional_config={"offline_quantization": {"components": {"transformer": "/path/to/mx/transformer", "video_vae": "/path/to/mx/video_vae", "audio_vae": "/path/to/mx/audio_vae"}, "execution_mode": "native_mx"}},
 )
 ```
 
-- Pass `path` or `components={"transformer": ...}` with transformer `quantization_config=None` (other component configs allowed); `execution_mode` defaults to `native_auto` (`native_mx` on A5); set `execution_mode="dequantize"` explicitly on CPU without `torch_npu`.
+- Pass `path` (transformer only) or `components` for any subset of `transformer`, `video_vae`, `audio_vae`. Overriding `transformer` requires transformer `quantization_config=None`; offline `video_vae` excludes online `video_vae` MXFP8 and replacement decoders. `execution_mode` defaults to `native_auto` (`native_mx` on A5); set `execution_mode="dequantize"` explicitly on CPU without `torch_npu`.
 - Per-layer precision follows `quant_model_description.json`; fused QKV projections must share one scheme in `native_mx`. Identical `*.safetensors.index.json` aliases coexist; conflicting maps fail.
-- Dual-scale FP4 reconstructs with both scales (omitted `weight_dual_scale` warns and falls back to single-scale; `W4A4_MXFP4_DUALSCALE` is covered by unit tests while A5 E2E runs validate mixed `W4A4_MXFP4` + `W8A8_MXFP8` deliveries), stages in BF16, and encodes once into MX groups of 32.
+- Dual-scale FP4 reconstructs with both scales (omitted `weight_dual_scale` warns and falls back to single-scale), stages in BF16, and encodes once into MX groups of 32.
+- Offline VAEs build from original modeling code on CPU before native replacement and resident transfer/staging, require both encoder and decoder enabled, and are rejected by split `vae_decode`.
+- Validation scope on Ascend A5: E2E runs cover mixed `W4A4_MXFP4` + `W8A8_MXFP8` `transformer` and `video_vae` deliveries plus `W4A4_MXFP4` `audio_vae` deliveries; `audio_vae` `W8A8_MXFP8` and `W4A4_MXFP4_DUALSCALE` are covered by unit/kernel tests and not yet E2E validated on an A5 delivery.
 - Requires a standalone H3 partition without HSDP, HWR, file-backed offload, ControlNet, LoRA/fused adapters, or combined FL2VA/Ref2VA.
 - Manual A5 test: `pytest -s -v tests/platforms/npu/quant/test_h3_native_mx.py -m 'advanced_model and npu and A5' --run-level advanced_model`.
