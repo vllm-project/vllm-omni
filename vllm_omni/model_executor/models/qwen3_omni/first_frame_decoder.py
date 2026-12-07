@@ -45,6 +45,8 @@ class Qwen3OmniFirstFrameDecoder(nn.Module):
         loaded = self.code2wav.load_weights(weights)
         if hasattr(self.code2wav, "precompute_snake_caches"):
             self.code2wav.precompute_snake_caches()
+        if hasattr(self.code2wav, "enable_time_major_conv"):
+            self.code2wav.enable_time_major_conv()
         return loaded
 
     @torch.inference_mode()

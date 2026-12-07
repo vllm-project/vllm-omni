@@ -2180,6 +2180,7 @@ class Qwen3OmniMoeForConditionalGeneration(
         self._code2wav_capture_pending = False
         try:
             self.code2wav.precompute_snake_caches()
+            self.code2wav.enable_time_major_conv()
         except Exception:
             if self._code2wav_warmup_done or current_omni_platform.is_npu():
                 raise

@@ -134,6 +134,16 @@ Snake kernels, set `codec_graph_batch_sizes: []` or `codec_fused_snake: false`,
 respectively, in the same connector settings. The Thinker prefix cache is
 configured on stage 0.
 
+`codec_time_major_conv` (requires `codec_fused_snake`, CUDA only, default off)
+runs Code2Wav's upsample and decoder convolutions through Qwen3-TTS's
+time-major conv stack (`tokenizer_12hz/time_major_stack.py`): one tensor-core
+GEMM per convolution on `[batch, time, channels]` activations. Decoding
+semantics are unchanged; the stack applies Code2Wav's two-sided transposed-conv
+trim, and arithmetic is not bitwise-equivalent to the NCT path. It keeps
+GEMM-layout weight copies built after weight loading. Like the other codec
+kernel options, the Talker's first-frame decoder must use the same setting as
+Code2Wav, so set it in the shared connector extra.
+
 ## Measured effect of the codec defaults
 
 One run per configuration on two NVIDIA L20X GPUs with the default stage
