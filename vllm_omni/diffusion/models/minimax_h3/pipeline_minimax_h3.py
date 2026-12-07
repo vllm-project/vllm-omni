@@ -1836,7 +1836,10 @@ class MiniMaxH3Pipeline(
             else:
                 # The decode stage never runs the video encoder, so load the
                 # decoder-only branch and keep the unused encoder tensors out of
-                # the VAE and its host stager.
+                # the VAE and its host stager. This selective checkpoint load
+                # applies to the video VAE only: the audio VAE still calls
+                # from_pretrained() with the full checkpoint and drops its
+                # encoder afterwards.
                 self.video_vae = video_factory(decode_only=True, pin_memory=False, meta_load=True)
                 self.audio_vae = audio_factory(decode_only=True, pin_memory=False)
             self.vae = self.video_vae
