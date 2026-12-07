@@ -36,11 +36,10 @@ directly.
    remaining gap. More prompts or steps alone do not add a coverage row.
 
 2. **Confirm the schema and runner before writing JSON.** Read
-   [config-schema.md](references/config-schema.md). Confirm whether the model's
-   cases belong to `run_benchmark.py` (omni-bench schema: `dataset_name`) or the
-   legacy `run_diffusion_benchmark.py` (`dataset`); do not mix them in one file.
-   A new image/video generation case uses `run_benchmark.py`. Resolve the
-   runner/schema decision before editing CI so
+   [config-schema.md](references/config-schema.md). Image, video, omni, and TTS
+   cases all use `run_benchmark.py`, with `dataset_name` on each
+   `benchmark_params` row. Do not use `dataset` without `dataset_name`.
+   Resolve that schema before editing CI so
    [the matching-runner check](references/ci-wiring.md#validate-collection-routing-and-execution)
    passes.
 
@@ -68,11 +67,9 @@ directly.
    temporary config (for example the 512x512 row with `num_prompts: 1`) to
    confirm the server starts, the model and tokenizer resolve, the attention
    backend is selected, and a real (non-template) result is written; then run
-   the full set. The runner's config-load line is conditional: with a
-   unified-only `--test-config-file` it prints nothing, and the
-   `--test-config-file: loaded N ...; skipped M ...` line appears only when
-   `M > 0` legacy-schema cases were filtered out — `skipped` there is not a
-   pytest skip count. Each sweep step must produce a **real** benchmark result,
+   the full set. With `--test-config-file`, the runner prints no config-load
+   line. Without it, the load line reports how many cases were read from
+   `tests/dfx/perf/tests/*.json`. Each sweep step must produce a **real** benchmark result,
    not the `result_omni_template.json` fallback the runner writes when no result
    file was generated. On failure, distinguish a config mistake (empty sweep,
    missing `tokenizer`, wrong runner) from a real regression before re-running.
@@ -90,9 +87,8 @@ directly.
 
 Read [vllm-omni-test](../vllm-omni-test/SKILL.md) and its
 [test routing reference](../vllm-omni-test/references/test-routing.md) when
-fixture, marker, or generic CI mechanics need more detail. Where those describe
-the legacy diffusion runner for an endpoint that now uses `run_benchmark.py`,
-prefer the concrete runner/schema described in this skill's references.
+fixture, marker, or generic CI mechanics need more detail. Prefer the
+`run_benchmark.py` schema described in this skill's references.
 
 ## Deliver when invoked for a model
 

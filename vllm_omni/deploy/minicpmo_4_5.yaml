@@ -1,15 +1,8 @@
-# MiniCPM-o 4.5 three-stage deploy on one large-memory GPU.
 pipeline: minicpmo_4_5
-# Keep MRv1 as the global default for deferred platforms; CUDA, ROCm, NPU and
-# XPU select MRv2 below.
-model_runner: v1
 async_chunk: true
 # Use minicpmo_4_5_turn.yaml to select the ordinary turn-based serving engine.
 session_mode: duplex
-# Keep the active window aligned with the session and stage capacities below.
-# A smaller window serializes first-packet generation for concurrent chat turns.
 duplex_session:
-  # Matches Stage 0/1 max_num_seqs below.
   max_sessions: 16
 
 trust_remote_code: true
@@ -177,7 +170,6 @@ stages:
 
 platforms:
   cuda:
-    model_runner: v2
     connectors:
       connector_of_shared_memory:
         extra:
@@ -189,6 +181,7 @@ platforms:
           token2wav_s3_cuda_graph: true
           ref_setup_batch_size: 4
           token2wav_float16: true
+          token2wav_runtime_prompt_cache_size: 16
           # BatchedToken2Wav owns its caches; omit unused upstream chunk buffers
           # before device placement, saving about 1.04 GiB per FP16 replica.
           cfm_drop_upstream_att_buffer: true
@@ -199,6 +192,7 @@ platforms:
     cuda_mps: true
     stages:
       - stage_id: 0
+        max_num_seqs: 64
         kv_cache_memory_bytes: 8589934592
         enable_prefix_caching: false
         speculative_config:
@@ -206,28 +200,18 @@ platforms:
           num_speculative_tokens: 7
           prompt_lookup_min: 1
           prompt_lookup_max: 4
-        # Use native normalization for the CUDA duplex accuracy profile.
-        # Keep Q/K normalization on this path by disabling its RoPE fusion.
-        kernel_config:
-          ir_op_priority:
-            rms_norm: [native]
-            fused_add_rms_norm: [native]
-        compilation_config:
-          custom_ops: [none, +silu_and_mul, +rotary_embedding]
-          pass_config:
-            fuse_norm_quant: false
-            fuse_act_quant: false
-            enable_qk_norm_rope_fusion: false
+        kernel_config: {}
+        compilation_config: {}
         # Match the CUDA Thinker backend used for Transformers accuracy validation.
         # Keep this scoped to stage 0; Talker retains its own backend selection.
         attention_backend: TRITON_ATTN
       - stage_id: 1
+        max_num_seqs: 64
         # K-step advances one codec frame per FlashAttention query.
         attention_backend: FLASH_ATTN
         # K-step exposes two control logits, not codec prompt logprobs.
         # Automatic KV sizing must not request generic prompt logprobs.
         max_logprobs: 0
-        # Cover 16 full 4096-token requests while leaving room for Code2Wav.
         kv_cache_memory_bytes: 4294967296  # 4 GiB
         # Fifteen continuation drafts reserve sixteen codec positions per step.
         # K-step requires synchronous scheduling and the control stop ID.
@@ -239,19 +223,19 @@ platforms:
         async_scheduling: false
         default_sampling_params:
           stop_token_ids: [1]
+        additional_config:
+          ar_prefill_admission_min_batch: 4
+          ar_prefill_admission_max_wait_ms: 100
       - stage_id: 2
         num_replicas: 2
         devices: "0,0"
         gpu_memory_utilization: 0.15
-        max_num_seqs: 8
-
-  rocm:
-    # vLLM 0.34 removed Model Runner V1; preserve the shared duplex topology
-    # and connector options while selecting the supported runner on ROCm.
-    model_runner: v2
+        max_num_seqs: 64
+        additional_config:
+          generation_min_batch_size: auto
+          generation_max_wait_ms: 25
 
   npu:
-    model_runner: v2
     stages:
       - stage_id: 0
         # Keep the three stages' concurrency caps aligned so the top tier is
@@ -375,7 +359,3 @@ platforms:
           # Fit singleton, batch and tail captures in the 32-entry pool.
           cfm_graph_capture_frames: [64, 80]
           token2wav_ref_prefetch_setup: true
-
-  xpu:
-    # Intel XPU builds the omni V2 runners; all three stages run on MRv2.
-    model_runner: v2

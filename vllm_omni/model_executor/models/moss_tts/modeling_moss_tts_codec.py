@@ -670,7 +670,6 @@ class MossTTSCodecDecoder(nn.Module):
         self._async_chunk = bool(getattr(self.vllm_config.model_config, "async_chunk", False))
         self._gpu_stream_output = (
             self._async_chunk
-            and bool(getattr(vllm_config.model_config, "use_v2_model_runner", False))
             and getattr(cfg, "model_type", None) == "moss_tts_local"
             # Diagnostic switch: 0 copies each decode group's batch to the host synchronously.
             and bool(self._connector_int("codec_gpu_stream_output", default=1))
