@@ -90,16 +90,16 @@ def validate_subgroup_ranks(ranks: list[int]) -> list[int]:
 def create_process_groups(
     ranks: list[int],
     torch_distributed_backend: str | Backend,
-) -> tuple[ProcessGroup, ProcessGroup]:
+) -> tuple[ProcessGroup | Any, ProcessGroup | Any]:
     """Create the paired device and CPU (gloo) process groups for ``ranks``.
 
     All callers that participate in collective ``new_group`` creation for a
     ``GroupCoordinator`` (both member and non-member ranks) must call this
     helper so the backend sequence and order remain a single source of truth.
+    Returns ``(device_group, cpu_group)``; on non-member ranks PyTorch returns
+    ``GroupMember.NON_GROUP_MEMBER`` for each entry.
     """
     device_group = torch.distributed.new_group(ranks, backend=torch_distributed_backend)
-    # a group with `gloo` backend, to allow direct coordination between
-    # processes through the CPU.
     cpu_group = torch.distributed.new_group(ranks, backend="gloo")
     return device_group, cpu_group
 
@@ -128,7 +128,7 @@ class GroupCoordinator:
     #   3     |   1  |  3   |     1      |       3
     local_rank: int  # local rank used to assign devices
     rank_in_group: int  # rank inside the group
-    is_member: bool = True  # whether this global rank belongs to the group
+    is_member: bool = True
     cpu_group: ProcessGroup  # group for CPU communication
     device_group: ProcessGroup  # group for device communication
 

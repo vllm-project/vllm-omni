@@ -479,10 +479,7 @@ class MiniMaxH3ImagePipeline(
             )
         self.text_encoder_tp_size = tp_size
         self.text_encoder_group = self._build_text_encoder_group(tp_size)
-        is_encoder_rank = rank < tp_size
-        # Non-member ranks instantiate an unloaded stub (is_loaded=False), so
-        # avoid resolving/downloading an external text-encoder repo there while
-        # keeping the stub discoverable for explicit text_encoder offload plans.
+        is_encoder_rank = self.text_encoder_group.is_member
         encoder_root = self._resolve_text_encoder_root(model_index, root) if is_encoder_rank else str(root)
         self.text_encoder = MiniMaxH3Qwen3VLEncoder(
             os.path.join(encoder_root, "text_encoder"),

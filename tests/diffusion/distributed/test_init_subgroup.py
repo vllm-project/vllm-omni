@@ -61,7 +61,6 @@ def test_init_subgroup_contract(monkeypatch):
         monkeypatch.setattr(dist, "new_group", _record_new_group(calls))
 
         group = init_subgroup(ranks=[0, 1], local_rank=rank, backend="hccl")
-        # Every rank must invoke the exact same new_group sequence to avoid deadlocks.
         assert calls == expected_calls
 
         if rank in (0, 1):
@@ -93,7 +92,6 @@ def test_init_subgroup_contract(monkeypatch):
                 _ = group.does_not_exist
             group.destroy()
 
-    # Subclasses skipping GroupCoordinator.__init__ must still expose is_member.
     pp_calls: list[tuple[list[int], str]] = []
     monkeypatch.setattr(dist, "get_rank", lambda: 0)
     monkeypatch.setattr(dist, "new_group", _record_new_group(pp_calls))
@@ -101,19 +99,19 @@ def test_init_subgroup_contract(monkeypatch):
     assert pp.is_member is True
 
 
-def test_minimax_h3_build_text_encoder_group_delegates_to_init_subgroup(monkeypatch):
+def test_minimax_h3_build_text_encoder_group_non_member_regression(monkeypatch):
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3
 
-    seen: list[tuple[list[int], int, str]] = []
-    sentinel = object()
-
-    def _fake_init_subgroup(ranks: list[int], local_rank: int, backend: str):
-        seen.append((list(ranks), local_rank, backend))
-        return sentinel
-
-    monkeypatch.setattr(pipeline_minimax_h3, "init_subgroup", _fake_init_subgroup)
+    calls: list[tuple[list[int], str]] = []
+    monkeypatch.setattr(dist, "get_rank", lambda: 2)
+    monkeypatch.setattr(dist, "new_group", _record_new_group(calls))
+    monkeypatch.setattr(
+        omni_parallel_state.current_omni_platform,
+        "get_torch_device",
+        lambda _local_rank: torch.device("cpu"),
+    )
     monkeypatch.setattr(pipeline_minimax_h3.envs, "LOCAL_RANK", 0)
-    monkeypatch.setattr(pipeline_minimax_h3.current_omni_platform, "dist_backend", "gloo")
+    monkeypatch.setattr(pipeline_minimax_h3.current_omni_platform, "dist_backend", "hccl")
 
     dummy = SimpleNamespace(_dit_rank=2)
 
@@ -121,11 +119,15 @@ def test_minimax_h3_build_text_encoder_group_delegates_to_init_subgroup(monkeypa
     assert isinstance(single, pipeline_minimax_h3._SingleRankEncoderGroup)
     assert single.rank_in_group == -1
     assert single.is_member is False
-    assert seen == []
+    assert calls == []
 
     partial = pipeline_minimax_h3.MiniMaxH3Pipeline._build_text_encoder_group(dummy, 2)
-    assert partial is sentinel
-    assert seen == [([0, 1], 0, "gloo")]
+    assert isinstance(partial, NonMemberGroupCoordinator)
+    assert partial.is_member is False
+    assert partial.ranks == [0, 1]
+    assert partial.rank_in_group == -1
+    assert partial.local_rank == 0
+    assert calls == [([0, 1], "hccl"), ([0, 1], "gloo")]
 
 
 def _gloo_subgroup_worker(rank: int, world_size: int, rendezvous: str) -> None:
