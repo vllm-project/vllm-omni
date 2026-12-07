@@ -7,8 +7,9 @@
 from __future__ import annotations
 
 import torch
-import triton
-import triton.language as tl
+from vllm.triton_utils import tl, triton
+
+from vllm_omni.platforms import current_omni_platform
 
 
 @triton.jit(do_not_specialize=["rows", "weight_stride0", "weight_stride1"])
@@ -74,7 +75,7 @@ def shuffle_weighted_sum(
     rows = inputs.shape[0]
     block = max(16, triton.next_power_of_2(hidden) if hidden <= 1024 else 128)
     n_col_blocks = triton.cdiv(hidden, block)
-    with torch.cuda.device(inputs.device):
+    with current_omni_platform.device(inputs.device):
         _shuffle_weighted_sum_kernel[(tokens, n_col_blocks)](
             inputs,
             output,

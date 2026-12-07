@@ -5,10 +5,11 @@
 """Groupwise INT8 and W4A8 linear projections (Triton kernels)."""
 
 import torch
-import triton
-import triton.language as tl
 from torch import Tensor
-from triton.language.extra.cuda import libdevice
+from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tldevice as libdevice
+
+from vllm_omni.platforms import current_omni_platform
 
 
 @triton.jit
@@ -162,7 +163,7 @@ def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
     m = flat.shape[0]
     output = torch.empty((m, n), device=x.device, dtype=x.dtype)
     if m:
-        with torch.cuda.device(x.device):
+        with current_omni_platform.device(x.device):
             quantized, scales = _quantize_rows(flat, k // groups)
             _int8_matmul(quantized, scales, weight, weight_scale, output)
     return output.reshape(*x.shape[:-1], n)
@@ -327,7 +328,7 @@ def w4a8_linear(
     m = flat.shape[0]
     output = torch.empty((m, n), device=x.device, dtype=x.dtype)
     if m:
-        with torch.cuda.device(x.device):
+        with current_omni_platform.device(x.device):
             quantized, row_scale = _w4a8_quantize_rows(flat, inv_smooth)
             _packed_matmul_into(quantized, row_scale, weight, group_scale, channel_scale, output)
     return output.reshape(*x.shape[:-1], n)

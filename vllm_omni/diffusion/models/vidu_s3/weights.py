@@ -10,6 +10,7 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 
+import regex as re
 import torch
 from safetensors import safe_open
 from torch import nn
@@ -17,8 +18,6 @@ from torch import nn
 
 def compile_parameter_name_mapping(rules: dict[str, str]):
     """Compile regex rename rules into a single ``re.sub`` chain."""
-
-    import re
 
     compiled = [(re.compile(pattern), replacement) for pattern, replacement in rules.items()]
 

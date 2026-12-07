@@ -11,10 +11,11 @@ from collections.abc import Sequence
 from typing import NamedTuple
 
 import torch
-import triton
-import triton.language as tl
 from torch import Tensor
-from triton.language.extra.cuda import libdevice
+from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tldevice as libdevice
+
+from vllm_omni.platforms import current_omni_platform
 
 
 class RotaryPhases(NamedTuple):
@@ -185,7 +186,7 @@ def video_rotary(
     cosine = torch.empty((tokens, head_dim // 2), device=device, dtype=torch.float32)
     sine = torch.empty_like(cosine)
     if tokens:
-        with torch.cuda.device(device):
+        with current_omni_platform.device(device):
             _build_phases[(triton.cdiv(cosine.numel(), 256),)](
                 cosine,
                 sine,
@@ -222,7 +223,7 @@ def temporal_rotary(
     cosine = torch.empty((length, dim // 2), device=device, dtype=dtype)
     sine = torch.empty_like(cosine)
     if length:
-        with torch.cuda.device(device):
+        with current_omni_platform.device(device):
             _build_phases[(triton.cdiv(cosine.numel(), 256),)](
                 cosine,
                 sine,
@@ -266,7 +267,7 @@ def apply_rotary(
         raise ValueError("RoPE tables and input must share a device")
     output = torch.empty(x.shape, device=x.device, dtype=output_dtype or x.dtype)
     if x.numel():
-        with torch.cuda.device(x.device):
+        with current_omni_platform.device(x.device):
             _rotate[(triton.cdiv(x.numel(), 256),)](
                 x,
                 cosine,

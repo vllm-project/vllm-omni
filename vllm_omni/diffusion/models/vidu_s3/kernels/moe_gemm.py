@@ -20,10 +20,11 @@ from __future__ import annotations
 from typing import NamedTuple
 
 import torch
-import triton
-import triton.language as tl
 from torch import Tensor
-from triton.language.extra.cuda import libdevice
+from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tldevice as libdevice
+
+from vllm_omni.platforms import current_omni_platform
 
 
 def _safe_block_k(device: torch.device) -> int:
@@ -122,7 +123,7 @@ def dispatch(indices: Tensor, num_experts: int) -> ExpertRouting:
     token_indices = torch.empty(routes, device=indices.device, dtype=torch.int32)
     expert_indices = torch.empty_like(token_indices)
     reverse_indices = torch.empty((tokens, top_k), device=indices.device, dtype=torch.int32)
-    with torch.cuda.device(indices.device):
+    with current_omni_platform.device(indices.device):
         if routes:
             _count_routes[(triton.cdiv(routes, 256),)](indices, counts, routes, num_experts, 256)
         _prefix_routes[(1,)](
@@ -314,7 +315,7 @@ def grouped_w4a8_linear(
         row_tiles = min(rows, triton.cdiv(rows, block_m) + experts - 1)
         col_tiles = triton.cdiv(n, 64)
         grid = (col_tiles, row_tiles) if block_m == 64 else (row_tiles, col_tiles)
-        with torch.cuda.device(x.device):
+        with current_omni_platform.device(x.device):
             quantized, row_scale = _quantize_grouped_rows(x, inv_smooth, routing, padded_k, gather)
             block_k = _safe_block_k(x.device)
             _grouped_matmul[grid](
