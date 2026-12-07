@@ -52,7 +52,12 @@ def _safe_str(value: object) -> str:
     return str(value)
 
 
-def extract_sovbench_choice_letter(prediction: object, *, allow_any_letter_fallback: bool = True) -> str:
+def extract_sovbench_choice_letter(
+    prediction: object,
+    *,
+    allow_any_letter_fallback: bool = True,
+    explicit_markers_only: bool = False,
+) -> str:
     """Extract the option letter (A-E) from a model prediction.
 
     Faithful port of the reference ``_extract_choice_letter``: ``<answer>``
@@ -64,6 +69,12 @@ def extract_sovbench_choice_letter(prediction: object, *, allow_any_letter_fallb
     ``USER``); pass ``allow_any_letter_fallback=False`` to accept only the
     explicit forms above, e.g. the replay-history filter for length-limited
     turns must not mistake a truncated question echo for an answer.
+    ``explicit_markers_only=True`` goes one notch stricter: only the answer
+    tag, the JSON field, and the boxed/bold forms authorize a match — the
+    phrase-stripped standalone-letter patterns do not count on their own,
+    because a truncated question echo ending mid-choice-list
+    (``...Choices:\nA. Cup``) still matches them. An ``<answer>`` tag
+    authorizes its content, so a letter inside the tag still extracts.
     """
     s = _safe_str(prediction).strip()
     if not s or SOVBENCH_O_FAIL_MSG in s:
@@ -86,12 +97,16 @@ def extract_sovbench_choice_letter(prediction: object, *, allow_any_letter_fallb
     for prefix in _ANSWER_PHRASES:
         s_up = s_up.replace(prefix, " ")
 
-    for pattern in _LETTER_PATTERNS:
-        m = pattern.search(s_up)
-        if m:
-            return m.group(1)
+    # The phrase-stripped patterns run when a marker authorized the text as
+    # an answer (an <answer> tag was found, so its content is the answer even
+    # under explicit_markers_only) or when no strictness is requested.
+    if answers or not explicit_markers_only:
+        for pattern in _LETTER_PATTERNS:
+            m = pattern.search(s_up)
+            if m:
+                return m.group(1)
 
-    if not allow_any_letter_fallback:
+    if not allow_any_letter_fallback or explicit_markers_only:
         return ""
     m = _ANY_LETTER_RE.search(s_up)
     return m.group(0) if m else ""

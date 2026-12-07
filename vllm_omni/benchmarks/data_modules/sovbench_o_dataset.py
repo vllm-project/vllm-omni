@@ -309,6 +309,24 @@ def _history_turn_indices(turn: SOVBenchOTurn, reference_mode: str) -> list[int]
     return list(range(start_turn, turn.session_turn_id))
 
 
+_ANSWER_LINE_RE = re.compile(r"^\s*(?:final\s+)?answer\s*[:\-]?\s*([ABCDE])\s*[.):]?\s*$", re.IGNORECASE)
+_STANDALONE_LETTER_RE = re.compile(r"^\s*\(?([ABCDE])\)?\s*[.):]?\s*$")
+
+
+def _final_line_is_standalone_answer(prediction: str) -> bool:
+    """The prediction's last non-empty line is the answer on its own.
+
+    Accepts a bare letter (``A`` / ``B.`` / ``(C)``) or an ``Answer: D`` form;
+    rejects a choice-list line like ``B. Bowl``, whose text continues past the
+    letter.
+    """
+    lines = [line.strip() for line in _safe_str(prediction).strip().splitlines() if line.strip()]
+    if not lines:
+        return False
+    last = lines[-1]
+    return bool(_ANSWER_LINE_RE.match(last) or _STANDALONE_LETTER_RE.match(last))
+
+
 def sovbench_o_history_text(
     session: SOVBenchOSessionData,
     turn: SOVBenchOTurn,
@@ -318,10 +336,11 @@ def sovbench_o_history_text(
 ) -> str:
     """Render the dialogue-history block, using the model's own previous predictions.
 
-    A length-limited response is omitted from the history unless it names an
-    option explicitly (answer tag, JSON, boxed/bold, or a phrase-stripped
-    letter); the any-letter fallback does not count, so a truncated question
-    echo cannot masquerade as an answer (its raw text stays in
+    A length-limited response is omitted from the history unless it carries a
+    complete answer form (an explicit answer tag, JSON field, or boxed/bold
+    marker, or a final line standing alone as the answer letter); the
+    phrase-stripped and any-letter fallbacks do not count, so a truncated
+    question echo cannot masquerade as an answer (its raw text stays in
     ``turn_predictions`` for scoring, where the loose fallback is fine):
     replaying a truncated non-answer as an ``Assistant answer`` teaches the
     next turns to repeat the truncation.
@@ -335,7 +354,19 @@ def sovbench_o_history_text(
         block = f"Turn {turn_idx + 1}\nUser question: {question}\nChoices:\n" + "\n".join(choices)
         pred = _safe_str(prior_predictions[turn_idx]).strip() if turn_idx < len(prior_predictions) else ""
         finish = prior_finish_reasons[turn_idx] if turn_idx < len(prior_finish_reasons) else ""
-        explicit = extract_sovbench_choice_letter(pred, allow_any_letter_fallback=False) if finish == "length" else True
+        if finish == "length":
+            # A truncated turn only replays when it carries a complete answer:
+            # an explicit marker (answer tag, JSON field, boxed/bold) or a
+            # final line standing alone as the answer letter. The
+            # standalone-letter patterns alone are not enough — a question
+            # echo ending mid-choice-list ("...Choices:\nA. Cup\nB. Bowl")
+            # matches them but is not an answer.
+            explicit = bool(
+                extract_sovbench_choice_letter(pred, allow_any_letter_fallback=False, explicit_markers_only=True)
+                or _final_line_is_standalone_answer(pred)
+            )
+        else:
+            explicit = True
         if pred and explicit:
             block += f"\nAssistant answer: {pred}"
         history_lines.append(block)
@@ -506,7 +537,15 @@ def sovbench_o_prefix_frame_plan(probe_results: Sequence[tuple[int, float]], fps
             if starts[j] <= t:
                 clip_idx = j
         num_frames, avg_fps = probe_results[clip_idx]
-        local = min(int((t - starts[clip_idx]) * avg_fps), max(num_frames - 1, 0))
+        local_raw = (t - starts[clip_idx]) * avg_fps
+        # Guard against float error straddling an integer boundary: with two
+        # constant 10-FPS clips (1.6 s + 2.4 s), (2.0 - 1.6) * 10 lands at
+        # 3.9999999999999996 and a plain floor picks one frame early. Nudge to
+        # the nearest integer when within a tiny relative tolerance first.
+        nearest = round(local_raw)
+        if abs(local_raw - nearest) <= 1e-9 * max(1.0, abs(local_raw)):
+            local_raw = float(nearest)
+        local = min(int(local_raw), max(num_frames - 1, 0))
         plan.append((clip_idx, local))
     return plan
 

@@ -573,3 +573,50 @@ def test_length_limited_question_echo_stays_out_of_replay_history() -> None:
         session, 1, [boxed], reference_mode="sample_level_multi_turn", prior_finish_reasons=["length"]
     )
     assert f"Assistant answer: {boxed}" in _text_parts(messages)
+
+
+def test_history_omits_length_limited_question_echo_but_keeps_a_final_letter(session: Any) -> None:
+    """A truncated question echo ending mid-choice-list is not an answer.
+
+    The phrase-stripped standalone-letter patterns still match the echoed
+    ``A. Cup`` line, so the history gate for length-limited turns requires a
+    complete answer form: an explicit marker, or a final line standing alone
+    as the answer letter. A genuine truncated answer ending in a standalone
+    letter still replays.
+    """
+    echo = "User question: Which object?\nChoices:\nA. Cup\nB. Bowl"
+    final_letter = "Let me consider both objects in the scene.\nThe answer is the cup\nA"
+
+    messages = build_sovbench_o_turn_messages(
+        session,
+        1,
+        [echo],
+        reference_mode="sample_level_multi_turn",
+        prior_finish_reasons=["length"],
+    )
+    history = _text_parts(messages)
+    # The echo does not replay as an Assistant answer; the question block still does.
+    assert "Assistant answer:" not in history
+    assert "User question:" in history
+
+    messages = build_sovbench_o_turn_messages(
+        session,
+        1,
+        [final_letter],
+        reference_mode="sample_level_multi_turn",
+        prior_finish_reasons=["length"],
+    )
+    history = _text_parts(messages)
+    assert "Assistant answer:" in history
+
+
+def test_prefix_frame_plan_constant_fps_boundary_rounds_to_merged_grid() -> None:
+    """Two constant 10-FPS clips (16 + 24 frames): the reference's merged
+    frame at 2 s is global index 20, i.e. local index 4 in clip 2 — the float
+    product (2.0 - 1.6) * 10 must not floor one frame early to 3."""
+    assert sovbench_o_prefix_frame_plan([(16, 10.0), (24, 10.0)], 1.0) == [
+        (0, 0),
+        (0, 10),
+        (1, 4),
+        (1, 14),
+    ]
