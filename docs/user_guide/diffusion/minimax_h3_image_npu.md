@@ -10,6 +10,13 @@ only to the NPU image pipeline; other platforms and pipelines are unchanged.
 Keep the native six denoising steps, canvas, prompts and output transport when
 comparing latency. Graph capture and the first request are warmup costs.
 
+On the eager, unquantized TP4 image pipeline with native Flash Attention,
+USP1 and DP1, request-local refined text reuse is enabled by default. This
+includes reference editing. Set
+`--additional-config '{"minimax_h3_reuse_refined_text":false}'` to disable it.
+The separate native row-parallel projection path on Ascend 910B1 requires
+`HCCL_DETERMINISTIC=true`. See the [eligibility conditions](offloader/distributed_layerwise_offload.md).
+
 ## Four-device serving
 
 Select four exclusively allocated devices in your deployment environment and

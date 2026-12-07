@@ -324,3 +324,25 @@ def test_active_request_requalifies_replicas_after_token_layout_changes(mocker):
         request.prepare(model, small, torch.empty(64, 32, dtype=torch.bfloat16))
         assert torch.all(request.weights[attn][0] == 71)
         assert held[attn][0] is not request.weights[attn][0]
+
+
+def test_replicated_mlp_preserves_activation_and_rank_order(mocker):
+    group = SimpleNamespace(rank_in_group=0)
+    layout = RowParallelResidual(group, rows=4, width=192)
+    x = torch.tensor([[1, -1]], dtype=torch.bfloat16)
+    up = torch.stack([torch.eye(2, dtype=x.dtype) * scale for scale in (1, 2, 4, 8)])
+    witness = torch.tensor(_ORDER_WITNESSES, dtype=x.dtype).repeat(96, 1).T
+    down = torch.ones(4, 192, 2, dtype=x.dtype)
+    for rank in range(4):
+        down[rank, :, 0] = witness[rank] / (2**rank)
+
+    def grouped(inputs, weights, *, split_item, group_type):
+        assert (split_item, group_type, len(inputs), len(weights)) == (0, -1, 4, 4)
+        return [a @ b for a, b in zip(inputs, weights, strict=True)]
+
+    mocker.patch.dict(sys.modules, {"torch_npu": SimpleNamespace(npu_grouped_matmul=grouped)})
+    actual = layout.replicated_mlp(SimpleNamespace(act_fn=torch.relu), x, (up, down))
+    expected = []
+    for band, (a, b, c, d) in zip(witness.split(64, dim=1), [(0, 1, 2, 3), (0, 2, 3, 1), (0, 3, 1, 2)], strict=True):
+        expected.append(((band[a] + band[b]) + band[c]) + band[d])
+    assert torch.equal(actual, torch.cat(expected).unsqueeze(0))
