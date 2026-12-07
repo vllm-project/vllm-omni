@@ -16,7 +16,7 @@ import torch.distributed as dist
 
 from tests.helpers.mark import hardware_marks
 
-pytestmark = [pytest.mark.diffusion, pytest.mark.parallel, pytest.mark.core_model]
+pytestmark = [pytest.mark.diffusion, pytest.mark.parallel]
 
 
 def _cpu_group(rank, monkeypatch):
@@ -285,10 +285,12 @@ def _worker(rank, device_type, offload_mode, init_method):
 @pytest.mark.parametrize(
     ("device_type", "offload_mode"),
     [
-        pytest.param("cpu", "none", marks=pytest.mark.cpu),
-        pytest.param("cuda", "none", marks=hardware_marks(res={"cuda": "H100"}, num_cards=2)),
-        pytest.param("cuda", "model", marks=hardware_marks(res={"cuda": "H100"}, num_cards=2)),
-        pytest.param("cuda", "layerwise", marks=hardware_marks(res={"cuda": "H100"}, num_cards=2)),
+        # CPU stays core_model for Ready/nightly `core_model and cpu` sweeps.
+        # CUDA params are slow so Ready `core_model` no longer selects them.
+        pytest.param("cpu", "none", marks=[pytest.mark.cpu, pytest.mark.core_model]),
+        pytest.param("cuda", "none", marks=[pytest.mark.slow, *hardware_marks(res={"cuda": "H100"}, num_cards=2)]),
+        pytest.param("cuda", "model", marks=[pytest.mark.slow, *hardware_marks(res={"cuda": "H100"}, num_cards=2)]),
+        pytest.param("cuda", "layerwise", marks=[pytest.mark.slow, *hardware_marks(res={"cuda": "H100"}, num_cards=2)]),
     ],
 )
 def test_strategy_ulysses_two_rank_parity(tmp_path, device_type, offload_mode):
