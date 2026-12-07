@@ -13,7 +13,12 @@ managers and does not consult `encoder_cuda_graph_max_graphs` or
 stage 0 HF overrides to disable packed capture.
 
 The default MiniCPM-o deployment admits eight live sessions. On CUDA it uses
-one Code2Wav replica. Start it with:
+one Code2Wav replica. Realtime-Venus and Sage-Interaction retain 16 sessions
+and two CUDA Code2Wav replicas. The native MiniCPM-o Talker keeps up to the
+stage scheduler's maximum number of sequences in decoder graph views, capped
+at 16. Each captured view retains its CUDA graph and buffers; different
+metadata or backing storage can use distinct entries at the same row count.
+Start the MiniCPM-o deployment with:
 
 ```bash
 vllm-omni serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \

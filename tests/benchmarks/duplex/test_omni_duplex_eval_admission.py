@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
@@ -29,9 +30,15 @@ async def test_rejected_open_retries_before_streaming(monkeypatch):
     factory = Mock(side_effect=[refused, admitted])
     monkeypatch.setattr("vllm_omni.clients.realtime.RealtimeDuplexClient", factory)
     monkeypatch.setattr(runner.asyncio, "sleep", AsyncMock())
-    async with runner._admitted_session("ws://example", "model", None, ref_audio="voice") as client:
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=Mock(side_effect=[10.0, 11.25])))
+    metrics = runner.AdmissionMetrics()
+    async with runner._admitted_session("ws://example", "model", None, admission=metrics, ref_audio="voice") as client:
+        assert metrics.retry_count == 1
+        wait_ms = metrics.wait_ms
+        assert wait_ms == 1250.0
         refused.__aexit__.assert_awaited_once()
         assert client is admitted
+    assert metrics.wait_ms == wait_ms
     assert factory.call_count == 2
     for client in (refused, admitted):
         client.configure.assert_awaited_once_with("model", ref_audio="voice")

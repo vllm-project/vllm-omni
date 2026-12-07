@@ -4,6 +4,7 @@
 
 import hashlib
 import json
+from dataclasses import replace
 
 import pytest
 import yaml
@@ -155,6 +156,11 @@ def test_venus_deploy_inherits_minicpm_settings(mode, suffix, platform):
     )
     assert config.session_mode == mode
     expected.pipeline = "realtime_venus_omni"
+    if mode == "duplex":
+        expected.duplex_session = replace(expected.duplex_session, max_sessions=16)
+        if platform == "cuda":
+            expected.stages[2].devices = "0,0"
+            expected.stages[2].num_replicas = 2
     # Compare the applied settings; inheritance can add empty platform stage lists.
     config.platforms = expected.platforms = None
     assert config == expected

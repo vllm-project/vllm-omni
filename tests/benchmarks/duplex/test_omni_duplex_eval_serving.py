@@ -441,6 +441,16 @@ def test_finalization_reports_published_samples_with_unfinished_responses(
         assert summary["accuracy"]["pr"]["mean_all_success"] == 1
 
 
+def test_admission_diagnostics_survive_without_a_sample_result(tmp_path):
+    sample = _samples(tmp_path)[0]
+    output = patch.MixRequestFuncOutput(duplex_admission_retries=3, duplex_admission_wait_ms=125.0)
+    summary = adapter.finalize_duplex_eval([sample], [output])
+    assert summary["published"] == 0
+    assert summary["admission_without_result"] == [
+        {"split": sample.sample.split, "id": sample.sample.id, "admission_retry_count": 3, "admission_wait_ms": 125.0}
+    ]
+
+
 def test_evaluation_summary_write_failure_preserves_service_results(tmp_path, prepared, monkeypatch):
     sample = replace(_samples(tmp_path)[0], evaluation=adapter.DuplexEvalEvaluation("http://judge", "judge"))
     output = patch.MixRequestFuncOutput(success=True)

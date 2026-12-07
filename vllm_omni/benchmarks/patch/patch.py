@@ -349,7 +349,7 @@ def _duplex_retryable_stall(result: object) -> str | None:
     return reason
 
 
-def _duplex_retry_tally(outputs: list[RequestFuncOutput]) -> dict[str, int]:
+def _duplex_retry_tally(outputs: list[RequestFuncOutput]) -> dict[str, int | float]:
     """Aggregate the Omni-DuplexEval retries a run needed.
 
     A retry hides the stall it recovered from: the second attempt lands after
@@ -362,6 +362,8 @@ def _duplex_retry_tally(outputs: list[RequestFuncOutput]) -> dict[str, int]:
     return {
         "duplex_retried_samples": sum(1 for count in retries if count),
         "duplex_retry_count": sum(retries),
+        "duplex_admission_retry_count": sum(getattr(output, "duplex_admission_retries", 0) for output in outputs),
+        "duplex_admission_wait_ms_total": sum(getattr(output, "duplex_admission_wait_ms", 0.0) for output in outputs),
     }
 
 
@@ -1200,6 +1202,8 @@ class MixRequestFuncOutput(RequestFuncOutput):
     #: Retries before the reported attempt. Diagnostic only: excluded from the
     #: measured latency, but a run that needed them is not silently clean.
     duplex_retries: int = 0
+    duplex_admission_retries: int = 0
+    duplex_admission_wait_ms: float = 0.0
     #: A rejected duplex backend configuration cannot recover by sending more prompts.
     duplex_fatal_error_code: str | None = None
 
@@ -3300,9 +3304,10 @@ async def _async_request_omniinteract(
 
 
 async def _async_request_duplex_eval(request: RequestFuncInput, *, pbar: tqdm | None) -> MixRequestFuncOutput:
-    from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import generate_sample
+    from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import AdmissionMetrics, generate_sample
     from vllm_omni.clients.duplex import DuplexProtocolError, metric_mean
 
+    admission = AdmissionMetrics()
     output = MixRequestFuncOutput()
     output.prompt_len = request.prompt_len
     output.start_time = time.perf_counter()
@@ -3334,6 +3339,7 @@ async def _async_request_duplex_eval(request: RequestFuncInput, *, pbar: tqdm | 
                         fps=sample.fps,
                         mix=sample.mix,
                         prepared=prepared,
+                        admission=admission,
                         defer_artifacts=True,
                         turn_detection=sample.turn_detection,
                         instructions=sample.instructions,
@@ -3419,6 +3425,8 @@ async def _async_request_duplex_eval(request: RequestFuncInput, *, pbar: tqdm | 
     except Exception:
         output.error = traceback.format_exc()
         logger.error("Omni-DuplexEval Realtime request failed: %s", output.error)
+    output.duplex_admission_retries = admission.retry_count
+    output.duplex_admission_wait_ms = admission.wait_ms
     output.latency = time.perf_counter() - output.start_time
     if pbar:
         pbar.update(1)

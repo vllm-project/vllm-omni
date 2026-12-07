@@ -28,7 +28,8 @@ class _BackboneBucket:
 
 
 class NativeTalkerGraphs:
-    def __init__(self) -> None:
+    def __init__(self, max_num_seqs: int = 8) -> None:
+        self.max_buckets = min(max_num_seqs, 16)
         self.buckets: OrderedDict[tuple, _BackboneBucket] = OrderedDict()
         self.current: _BackboneBucket | None = None
         self.pending: torch.Tensor | None = None
@@ -60,7 +61,7 @@ class NativeTalkerGraphs:
                 caches, {name: item.slot_mapping for name, item in metadata.items()}
             )
             bucket = self.buckets[key] = _BackboneBucket(embeddings, metadata, transaction)
-            if len(self.buckets) > 8:
+            if len(self.buckets) > self.max_buckets:
                 self.buckets.popitem(last=False)
         self.buckets.move_to_end(key)
         self.current = bucket

@@ -72,6 +72,8 @@ def test_sage_interaction_deploy_yaml_resolves_cuda(monkeypatch: pytest.MonkeyPa
 
     stages = merge_pipeline_deploy(SAGE_INTERACTION_PIPELINE, deploy_cfg)
     assert len(stages) == 3
+    assert stages[2].yaml_runtime["num_replicas"] == 2
+    assert stages[2].yaml_runtime["devices"] == "0,0"
     assert [s.yaml_engine_args["use_v2_model_runner"] for s in stages] == [True, True, True]
     assert [s.yaml_engine_args["async_chunk"] for s in stages] == [True, True, True]
     assert SAGE_INTERACTION_PIPELINE.duplex_plugin == (

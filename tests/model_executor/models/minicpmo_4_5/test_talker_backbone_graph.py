@@ -19,7 +19,10 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 @pytest.mark.parametrize("enforce_eager", [True, False])
 def test_decoder_graph_owner_respects_stage_eager_mode(monkeypatch, enforce_eager):
     hf_config = SimpleNamespace(duplex_talker_backbone_graph=True)
-    config = SimpleNamespace(model_config=SimpleNamespace(hf_config=hf_config, enforce_eager=enforce_eager))
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=hf_config, enforce_eager=enforce_eager),
+        scheduler_config=SimpleNamespace(max_num_seqs=16),
+    )
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(MiniCPMO45OmniTTSForConditionalGeneration, "_init_native_talker", lambda self, prefix: None)
     model = MiniCPMO45OmniTTSForConditionalGeneration(vllm_config=config)
@@ -108,3 +111,28 @@ def test_decoder_graph_replay_keeps_previous_frame_hidden_and_checks_bound_view(
     assert owner.forward(None, positions.clone(), inputs) is None
     context.attn_metadata = {}
     assert owner.forward(None, positions, inputs) is None
+
+
+@pytest.mark.parametrize(("max_num_seqs", "limit"), [(4, 4), (16, 16), (256, 16)])
+def test_decoder_graph_cache_reuses_resident_views_and_bounds_new_entries(monkeypatch, max_num_seqs, limit):
+    owner = talker_backbone.NativeTalkerGraphs(max_num_seqs)
+    cache = torch.zeros(16, 1, 1, 4)
+    layer = SimpleNamespace(attn_backend=talker_backbone.FlashAttentionBackend, kv_cache=cache)
+    context = SimpleNamespace(no_compile_layers={"attn": layer}, attn_metadata=None)
+    monkeypatch.setattr(talker_backbone, "get_forward_context", lambda: context)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    views = []
+    for rows in range(1, limit + 1):
+        item = SimpleNamespace(max_query_len=1, slot_mapping=torch.arange(rows), seq_lens=torch.ones(rows))
+        embeddings = torch.zeros(rows, 4)
+        context.attn_metadata = {"attn": item}
+        owner.bind(embeddings)
+        views.append((embeddings, context.attn_metadata, owner.current))
+    for embeddings, metadata, bucket in views:
+        context.attn_metadata = metadata
+        owner.bind(embeddings)
+        assert owner.current is bucket
+    context.attn_metadata = dict(views[-1][1])
+    owner.bind(views[-1][0])
+    assert len(owner.buckets) == limit
+    assert all(bucket is not views[0][2] for bucket in owner.buckets.values())

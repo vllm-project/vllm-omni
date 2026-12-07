@@ -856,11 +856,19 @@ async def _commit_clip_then_pad(client, period_ms: int, stop: asyncio.Event) -> 
     return asyncio.create_task(_pad_silence_until_stopped(client, period_ms, stop)), commit_timeout
 
 
+@dataclass
+class AdmissionMetrics:
+    retry_count: int = 0
+    wait_ms: float = 0.0
+
+
 @asynccontextmanager
 async def _admitted_session(
     url: str,
     model: str,
     additional_headers: dict[str, str] | None,
+    *,
+    admission: AdmissionMetrics | None = None,
     **session_options: Any,
 ) -> AsyncIterator[RealtimeDuplexClient]:
     """Wait for a released slot when the server explicitly rejects the open."""
@@ -870,29 +878,36 @@ async def _admitted_session(
     async with AsyncExitStack() as session:
         # Bound connect, configure and retry backoff together. Once admitted,
         # streaming the clip has its own deadlines.
-        with anyio.fail_after(_ADMISSION_RETRY_WINDOW_S):
-            while True:
-                client = await session.enter_async_context(
-                    RealtimeDuplexClient(url, additional_headers=additional_headers)
-                )
-                try:
-                    await client.configure(model, **session_options)
-                except (ConnectionError, DuplexProtocolError, TimeoutError):
-                    events = client.events.events
-                    capacity_rejected = any(
-                        event.get("type") == "error"
-                        and isinstance(error := event.get("error"), dict)
-                        and error.get("code") == "resource_exhausted"
-                        and error.get("retryable") is True
-                        for event in events
+        started = time.monotonic()
+        try:
+            with anyio.fail_after(_ADMISSION_RETRY_WINDOW_S):
+                while True:
+                    client = await session.enter_async_context(
+                        RealtimeDuplexClient(url, additional_headers=additional_headers)
                     )
-                    if not capacity_rejected or any(e.get("type") == "session.created" for e in events):
-                        raise
-                else:
-                    break
-                await session.aclose()
-                logger.warning("DuplexEval session admission is at capacity; retrying before sending input")
-                await asyncio.sleep(1.0)
+                    try:
+                        await client.configure(model, **session_options)
+                    except (ConnectionError, DuplexProtocolError, TimeoutError):
+                        events = client.events.events
+                        capacity_rejected = any(
+                            event.get("type") == "error"
+                            and isinstance(error := event.get("error"), dict)
+                            and error.get("code") == "resource_exhausted"
+                            and error.get("retryable") is True
+                            for event in events
+                        )
+                        if not capacity_rejected or any(e.get("type") == "session.created" for e in events):
+                            raise
+                    else:
+                        break
+                    if admission is not None:
+                        admission.retry_count += 1
+                    await session.aclose()
+                    logger.warning("DuplexEval session admission is at capacity; retrying before sending input")
+                    await asyncio.sleep(1.0)
+        finally:
+            if admission is not None:
+                admission.wait_ms += (time.monotonic() - started) * 1000
         yield client
 
 
@@ -916,6 +931,7 @@ async def generate_sample(
     extra_body: dict[str, object] | None = None,
     instructions: str | None = DEFAULT_INSTRUCTIONS,
     turn_detection: str = TURN_DETECTION_NONE,
+    admission: AdmissionMetrics | None = None,
 ) -> GenerateSampleResult:
     """Generate one sample's timed sentences and collect duplex session metrics.
 
@@ -992,10 +1008,13 @@ async def generate_sample(
     stream_start: float | None = None
     if collect_stage_metrics:
         extra_body = {**(extra_body or {}), "return_stage_metrics": True}
+    if admission is None:
+        admission = AdmissionMetrics()
     async with _admitted_session(
         build_realtime_url(url, model, autostart=False),
         model,
         additional_headers,
+        admission=admission,
         ref_audio=prepared.ref_audio,
         instructions=instructions,
         extra_body=extra_body,
@@ -1194,6 +1213,8 @@ async def generate_sample(
         "model": model,
         "turn_detection": turn_detection,
         "frame_transport": frame_transport,
+        "admission_retry_count": admission.retry_count,
+        "admission_wait_ms": admission.wait_ms,
         "instructions": instructions,
         "response_done": response_done,
         "input_committed": input_committed,

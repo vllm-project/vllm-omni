@@ -6,3 +6,10 @@ pipeline: sage_interaction
 session_mode: duplex
 duplex_session:
   max_sessions: 16
+
+platforms:
+  cuda:
+    stages:
+      - stage_id: 2
+        num_replicas: 2
+        devices: "0,0"
