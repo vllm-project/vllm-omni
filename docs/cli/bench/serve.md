@@ -1293,7 +1293,7 @@ vllm bench serve --omni \
 
 - `--diffusion-task` auto-maps to the endpoint: `t2i` -> `/v1/images/generations`, `i2i` -> `/v1/images/edits`, `t2v`/`i2v` -> `/v1/videos`. An explicit `--endpoint` wins over the mapping. Note that `i2i` keeps the image-edits path, where these generation flags do not apply (edit requests carry their own parameters).
 - `--width`, `--height`, `--num-inference-steps`, `--num-frames`, and `--fps` (video) are merged into each request body. They take precedence over the same keys passed via `--extra-body`; keys only present in `--extra-body` are kept.
-- `--diffusion-dataset` selects the prompt source: `random` (synthetic prompts, default), `vbench` (downloads VBench t2v prompts), or `custom` (reads `--dataset-path` JSONL, one `{"prompt": ...}` object per line).
+- `--diffusion-dataset` selects the prompt source: `random` (synthetic prompts, default), `vbench` (downloads VBench t2v prompts), or `custom` (reads `--dataset-path` JSONL, one `{"prompt": ...}` object per line; per-request generation parameters belong in an `"overrides"` object on the row, since top-level `width`/`height`/`num_inference_steps` keys are shadowed by the flag defaults).
 - `--random-request-config` accepts a JSON array of weighted profiles; each request samples one profile and its keys become per-request overrides. Example:
 
 ```bash
