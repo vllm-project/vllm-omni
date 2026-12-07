@@ -104,12 +104,6 @@ class OmniGPUWorkerBase(GPUWorker):
     use_v2_model_runner = True
     _weight_update_id: str | None
 
-    def reset_weights(self) -> None:
-        invalidate = getattr(self.model_runner.get_model(), "invalidate_weight_caches", None)
-        if invalidate is not None:
-            invalidate()
-        super().reset_weights()
-
     def _capture_auxiliary_graphs(self) -> None:
         """Let opt-in models warm valid inputs before the worker becomes ready."""
         capture = getattr(self.model_runner.model, "capture_auxiliary_graphs", None)

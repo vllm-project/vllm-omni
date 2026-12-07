@@ -97,6 +97,7 @@ Graph memory estimation and warmup both cap the Talker's first-frame graph
 batch sizes at its scheduler's `max_num_seqs`.
 The extensible KV cache measures available memory with the serving graphs resident.
 Other deployments retain the regular Code2Wav path.
+
 ### Override or roll back the default CUDA codec settings
 
 To keep the four-frame first packet and 25-frame continuations but use the
@@ -104,7 +105,8 @@ windowed decoder for every request, set `codec_state_slots: 0` under
 `platforms.cuda.connectors.connector_of_shared_memory.extra`.
 
 To restore the upstream ramp and direct first-frame delivery on eligible CUDA
-Talkers, use this deployment overlay. The CUDA connector settings take
+Talkers, place this overlay alongside `qwen3_omni_moe.yaml` or set
+`base_config` to its absolute path. The CUDA connector settings take
 precedence over the top-level connector settings. The optional 16 MiB budget
 below overrides the Talker's 300 MiB default independently of the codec.
 
@@ -127,7 +129,10 @@ platforms:
 For a two-step ramp, use `codec_chunk_ramp: [1, 25]` at the same CUDA path.
 Set `talker_first_audio: false` there, or set
 `VLLM_OMNI_TALKER_FIRST_AUDIO=0` in the server environment, to send the first
-frame through Code2Wav. The Thinker prefix cache is configured on stage 0.
+frame through Code2Wav. To also disable grouped window graphs or fused
+Snake kernels, set `codec_graph_batch_sizes: []` or `codec_fused_snake: false`,
+respectively, in the same connector settings. The Thinker prefix cache is
+configured on stage 0.
 
 ## Measured effect of the codec defaults
 

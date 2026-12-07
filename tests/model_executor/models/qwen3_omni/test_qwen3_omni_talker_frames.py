@@ -185,11 +185,11 @@ def test_one_row_scheduler_only_captures_replayable_codec_graphs(monkeypatch, mo
     mocker.patch.object(torch.cuda, "graph", return_value=nullcontext())
 
     model._maybe_enable_code2wav_cudagraph()
-    assert model.code2wav.enable_cudagraph.call_args.kwargs["streaming_batch_sizes"] == [1]
     assert {key: tuple(replay.codes.shape) for key, replay in model.codec_stream.graphs.items()} == {
         (True, 1): (1, 2, 4),
         (False, 1): (1, 2, 25),
     }
+    assert model.code2wav.enable_cudagraph.call_args.kwargs["streaming_batch_sizes"] == [1]
 
 
 @torch.no_grad()
