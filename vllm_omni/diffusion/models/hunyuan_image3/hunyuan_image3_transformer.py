@@ -3,6 +3,7 @@
 
 import inspect
 import logging
+import math
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
@@ -3060,6 +3061,42 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
             self.model.forward_call(**prefill_inputs)
 
     @staticmethod
+    def _validate_local_ar_kv_layer(
+        layer: Any,
+        layer_kv: dict[str, Any] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if layer_kv is None or layer_kv.get("key") is None or layer_kv.get("value") is None:
+            raise ValueError(f"AR KV cache is missing key/value tensors for layer {layer.layer_idx}")
+        key = layer_kv["key"]
+        value = layer_kv["value"]
+        if not isinstance(key, torch.Tensor) or not isinstance(value, torch.Tensor) or key.ndim < 2 or value.ndim < 2:
+            raise ValueError(
+                f"AR KV cache for layer {layer.layer_idx} must contain at least 2D key/value tensors, "
+                f"got key={type(key).__name__}({getattr(key, 'shape', None)}), "
+                f"value={type(value).__name__}({getattr(value, 'shape', None)})"
+            )
+        key_width = math.prod(key.shape[1:])
+        value_width = math.prod(value.shape[1:])
+        self_attn = getattr(layer, "self_attn", None)
+        image_attn = getattr(self_attn, "image_attn", None)
+        num_kv_heads = getattr(image_attn, "num_kv_heads", getattr(self_attn, "num_kv_heads", None))
+        head_dim = getattr(image_attn, "head_dim", getattr(self_attn, "head_dim", None))
+        if isinstance(num_kv_heads, int) and isinstance(head_dim, int):
+            expected_width = num_kv_heads * head_dim
+            if key_width != expected_width or value_width != expected_width:
+                raise ValueError(
+                    f"AR KV cache for layer {layer.layer_idx} has incompatible per-token width: "
+                    f"key={tuple(key.shape)}, value={tuple(value.shape)}, "
+                    f"expected width={expected_width} ({num_kv_heads}x{head_dim})"
+                )
+        elif key_width != value_width:
+            raise ValueError(
+                f"AR KV cache for layer {layer.layer_idx} has mismatched key/value widths: "
+                f"key={tuple(key.shape)}, value={tuple(value.shape)}"
+            )
+        return key, value
+
+    @staticmethod
     def _sync_ar_kv_validation_across_pp(
         positive_reuse_len: int,
         local_error: Exception | None,
@@ -3263,9 +3300,8 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
         try:
             for _, layer in self.model.model.iter_local_decoder_layers():
                 layer_kv = ar_kv_data.get(layer.layer_idx)
-                if layer_kv is None or layer_kv.get("key") is None or layer_kv.get("value") is None:
-                    raise ValueError(f"AR KV cache is missing key/value tensors for layer {layer.layer_idx}")
-                positive_reuse_len = min(positive_reuse_len, layer_kv["key"].shape[0], layer_kv["value"].shape[0])
+                key, value = self._validate_local_ar_kv_layer(layer, layer_kv)
+                positive_reuse_len = min(positive_reuse_len, key.shape[0], value.shape[0])
         except Exception as exc:
             local_error = exc
         positive_reuse_len = self._sync_ar_kv_validation_across_pp(positive_reuse_len, local_error)
@@ -3394,6 +3430,12 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
         """
         callback_steps = kwargs.pop("callback_steps", None)
         pbar_steps = kwargs.pop("pbar_steps", None)
+
+        if is_pp_group_initialized() and get_pp_group().world_size > 1:
+            raise ValueError(
+                "HunyuanImage3 pipeline parallelism currently requires step execution (step_execution=True); "
+                "request-level generation is not supported when pipeline_parallel_size > 1."
+            )
 
         if isinstance(callback_on_step_end, (PipelineCallback, MultiPipelineCallbacks)):
             callback_on_step_end_tensor_inputs = callback_on_step_end.tensor_inputs

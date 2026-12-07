@@ -32,6 +32,7 @@ from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
 from vllm_omni.diffusion.distributed.parallel_state import (
     get_pipeline_parallel_world_size,
     is_pipeline_last_stage,
+    is_pp_group_initialized,
 )
 from vllm_omni.diffusion.distributed.pipeline_parallel import PipelineParallelMixin
 from vllm_omni.diffusion.distributed.utils import get_local_device
@@ -429,6 +430,12 @@ class HunyuanImage3Pipeline(
     ]
 
     def __init__(self, od_config: OmniDiffusionConfig, backbone_meta: bool = False) -> None:
+        if od_config.parallel_config.pipeline_parallel_size > 1 and not (
+            od_config.step_execution or od_config.streaming_output
+        ):
+            raise ValueError(
+                "HunyuanImage3Pipeline pipeline parallelism currently requires step execution (step_execution=True)."
+            )
         vae_cudnn_benchmark = od_config.additional_config.get("vae_cudnn_benchmark", False)
         if not isinstance(vae_cudnn_benchmark, bool):
             raise ValueError("vae_cudnn_benchmark must be a boolean")
@@ -2747,6 +2754,16 @@ class HunyuanImage3Pipeline(
         generator: torch.Generator | list[torch.Generator] | None = None,
         **kwargs,
     ) -> DiffusionOutput:
+        pp_size = getattr(
+            getattr(getattr(self, "od_config", None), "parallel_config", None),
+            "pipeline_parallel_size",
+            1,
+        )
+        if pp_size > 1 or (is_pp_group_initialized() and get_pipeline_parallel_world_size() > 1):
+            raise ValueError(
+                "HunyuanImage3Pipeline pipeline parallelism currently requires step execution (step_execution=True); "
+                "request-level forward is not supported when pipeline_parallel_size > 1."
+            )
         extra_args = getattr(getattr(req, "sampling_params", None), "extra_args", {}) or {}
         (
             prompt_from_req,
