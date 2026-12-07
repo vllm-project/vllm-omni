@@ -74,6 +74,28 @@ Do not increase the decoder tile size: 384/480 px tiles previously produced a vi
 16 px lattice. Keep `taomate_h3_lora_merge: false`: merging into FP8 student weights
 previously erased much of the small adapter delta and blurred the video.
 
+### Ascend 950PR (four NPUs, BF16)
+
+Use the A5 vLLM-Omni image and the checkpoint layout described in the
+[MiniMax-H3 Ascend recipe](../MiniMaxAI/MiniMax-H3-NPU-950PR.md).
+
+```bash
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export HCCL_NPU_SOCKET_PORT_RANGE=auto
+
+vllm serve /path/to/MiniMax-H3/FL2VA --omni --trust-remote-code \
+  --deploy-config vllm_omni/deploy/taomate_h3_usp4_realtime.yaml \
+  --lora-path /path/to/TaoMate-H3 --port 8000 \
+  --stage-init-timeout 1800 --init-timeout 2100
+```
+
+Connect through the WebSocket endpoint at `/v1/realtime/video`. Streaming
+attention uses the Ascend fusion operator for BF16 and FP16, with SDPA
+available for other dtypes or when the operator is unavailable. Leave
+`MINDIE_SD_FA_TYPE` unset to use the default attention for the shared
+MiniMax-H3 components on A5.
+
 The engine performs a throwaway rollout before serving, including in eager mode when
 `ar_diffusion_kv_config.warmup_cudagraph: true`. Four windows cover the teacher's initial
 audio length and the later 198/198/199-latent cycle. Capturing teacher and encoder graphs
@@ -226,7 +248,7 @@ the supplied YAML files enable additional optimizations.
 | `taomate_h3_vae_stack_tiling` | false | Decode each rank's tiles as a batch to reduce peak memory. |
 | `taomate_h3_fp8_quant_cuda_op` | true | Use vLLM's CUDA activation-quantization kernel for FP8 linears. |
 | `taomate_h3_log_timings` | false | Log phase/stage durations; adds device synchronizations. |
-| `taomate_h3_profile_chunk` / `taomate_h3_profile_dir` | unset / `/tmp/taomate_h3_profile` | Profile the selected chunk and write per-rank kernel tables and Chrome traces. |
+| `taomate_h3_profile_chunk` / `taomate_h3_profile_dir` | unset / `/tmp/taomate_h3_profile` | Profile the selected chunk and write per-rank tables and Chrome traces. This captures CPU activity and adds device activity on CUDA. On Ascend it captures CPU activity only. |
 
 `ar_diffusion_kv_config` controls the engine pool and warmup. Its memory fraction now
 budgets real persistent K/V; it is not a bookkeeping-only allocation. Include graph

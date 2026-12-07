@@ -20,8 +20,8 @@ Sequence parallelism is pure Ulysses: the layer performs the sequence-to-head
 all-to-all itself (as LingBot-World does) so that the persistent cache holds
 full-sequence rows for this rank's head shard, and gathers back before the
 output projection. Attention runs as dense FlashAttention-3 (``fa3_fwd_interface``
-or ``flash_attn_interface``), the same kernel family as the release; SDPA is the
-CPU / no-FA fallback.
+or ``flash_attn_interface``) on CUDA and ``npu_fusion_attention`` on Ascend.
+SDPA covers devices and dtypes without a supported fused operator.
 """
 
 from __future__ import annotations
@@ -101,6 +101,33 @@ def _resolve_flash_attention():
         return None
 
 
+def _npu_fusion_attention(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *, scale: float
+) -> torch.Tensor | None:
+    try:
+        import torch_npu
+    except ImportError:
+        return None
+
+    fusion_attention = getattr(torch_npu, "npu_fusion_attention", None)
+    if fusion_attention is None:
+        return None
+
+    # TND is [tokens, heads, head_dim]. Unlike BSND, it has no batch
+    # dimension. This call represents one document with independent Q/KV lengths.
+    return fusion_attention(
+        query.contiguous(),
+        key.contiguous(),
+        value.contiguous(),
+        head_num=query.shape[1],
+        input_layout="TND",
+        actual_seq_qlen=[query.shape[0]],
+        actual_seq_kvlen=[key.shape[0]],
+        scale=scale,
+        keep_prob=1.0,
+    )[0]
+
+
 def _dense_attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -110,6 +137,10 @@ def _dense_attention(
     flash_attn_func,
 ) -> torch.Tensor:
     """Non-causal dense attention over ``[rows, heads, head_dim]`` tensors."""
+    if query.device.type == "npu" and query.dtype in (torch.bfloat16, torch.float16):
+        output = _npu_fusion_attention(query, key, value, scale=scale)
+        if output is not None:
+            return output
     if flash_attn_func is not None and query.is_cuda and query.dtype in (torch.bfloat16, torch.float16):
         output = flash_attn_func(
             query.unsqueeze(0),

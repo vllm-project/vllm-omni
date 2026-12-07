@@ -351,6 +351,38 @@ def test_attention_preserves_upstream_vdn_argument_on_base_path(monkeypatch, vdn
     assert base_forward.call_args.kwargs["vdn_window"] is window
 
 
+def test_npu_fusion_attention_passes_contiguous_tnd_and_separate_lengths(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.models.taomate_h3.attention import _npu_fusion_attention
+
+    query = torch.zeros(2, 5, 4).transpose(0, 1)
+    key = torch.zeros(11, 2, 4)
+    value = torch.ones_like(key)
+    result = torch.ones_like(query)
+    operator = Mock(return_value=(result,))
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_fusion_attention=operator))
+
+    assert _npu_fusion_attention(query, key, value, scale=0.5) is result
+    args, kwargs = operator.call_args
+    for actual, expected in zip(args, (query, key, value), strict=True):
+        assert actual.is_contiguous()
+        torch.testing.assert_close(actual, expected)
+    assert kwargs == {
+        "head_num": 2,
+        "input_layout": "TND",
+        "actual_seq_qlen": [5],
+        "actual_seq_kvlen": [11],
+        "scale": 0.5,
+        "keep_prob": 1.0,
+    }
+
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
+    assert _npu_fusion_attention(query, key, value, scale=0.5) is None
+
+
 def test_streaming_attention_rejects_vdn_before_running_kernels(vdn_window):
     from unittest.mock import Mock
 
