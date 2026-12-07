@@ -120,6 +120,7 @@ def test_forward_reuses_tables_without_geometry_readbacks(model, monkeypatch):
         ctx = runtime.context(runtime.layout_for_layer(i), torch.device("cpu"))
         assert len(set(ctx.window_shapes_cpu)) > 1
         assert ctx._rope_tables is None
+        assert not ctx._sdpa_rows
         assert all(a is b for a, b in zip(observed[i], observed[i + 2], strict=True))
     assert observed[0][0] is not observed[1][0]
 
@@ -148,6 +149,7 @@ def _packed_clip_parity(device, method):
         window_shapes=window_shapes,
     )
     ctx = nadit.build_local_window_context(plan, text_len=3, global_windows=len(shapes), device=device)
+    assert ctx.max_joint_len == int(ctx.joint_cu_seqlens.to(torch.int64).diff().max())
     rope = nadit.NaMMRotaryEmbedding3d(12).to(device)
     gen = torch.Generator().manual_seed(37)
 
