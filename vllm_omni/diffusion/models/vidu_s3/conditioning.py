@@ -134,11 +134,11 @@ def load_image(
     dimensions; callers that need the model canvas pass it explicitly.
     """
     with Image.open(path) as source:
-        image = ImageOps.exif_transpose(source)
-        rgb = np.asarray(
-            image.convert("RGB").resize(size or image.size, resample),
-            dtype=np.float32,
-        )
+        return pil_to_tensor(ImageOps.exif_transpose(source), size, resample=resample)
+
+
+def pil_to_tensor(image: Image.Image, size: tuple[int, int] | None, *, resample: Image.Resampling) -> torch.Tensor:
+    rgb = np.asarray(image.convert("RGB").resize(size or image.size, resample), dtype=np.float32)
     return torch.from_numpy(rgb / 127.5 - 1).permute(2, 0, 1)[None, :, None]
 
 

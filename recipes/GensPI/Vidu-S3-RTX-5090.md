@@ -7,8 +7,7 @@
 - Vendor: Shengshu Technology (Vidu)
 - Model: [`GensPI/Vidu-S3`](https://huggingface.co/GensPI/Vidu-S3)
 - Runtime: Native vLLM-Omni pipeline; no Vidu runtime import
-- Modes: Offline inference through `Omni`; one request at a time
-- Online serving: Not supported. The pipeline expects local media paths in request `extra_args`.
+- Modes: Offline inference through `Omni` and WebSocket streaming through `/v1/realtime/video`; one request at a time
 - Hardware: NVIDIA GeForce RTX 5090 32 GiB
 - Recommended deployment: Mini on one GPU with the text encoder on a second GPU or the host; Pro on four GPUs with `tensor_parallel_size=4`
 - Maintainer: Community
@@ -250,6 +249,47 @@ omni = Omni(
 )
 ```
 
+## Realtime WebSocket
+
+Start the Mini server with the streaming deploy config. The Pro config uses
+four devices with tensor parallelism. Copy the deploy config and set
+`model_config.model_variant` to `editing-mini` or `editing-pro` to serve Editing.
+
+```bash
+vllm serve /path/to/Vidu-S3 --omni \
+  --deploy-config vllm_omni/deploy/vidu_s3_mini_realtime.yaml
+```
+
+Send a `session.start` message with `prompt`, `fps: 24` and `num_frames`. Put
+`backbone_resolution` and any local media paths from the request fields below
+in `extra_params`. This example uses media on the server.
+
+```json
+{
+  "type": "session.start",
+  "prompt": "The person smiles while speaking.",
+  "fps": 24,
+  "num_frames": 25,
+  "extra_params": {"image_path": "/media/portrait.png", "audio_path": "/media/speech.wav"}
+}
+```
+
+Avatar also accepts a portrait through the standard WebSocket `image_reference`
+field and a base64-encoded audio file in `extra_params.audio_base64`. It sends
+48 kHz audio alongside video and applies `session.interaction` prompt updates
+at the next window boundary. Editing takes `video_path` and ordered
+`reference_image_paths` and uses one prompt for the session.
+
+The AR-Diffusion runner keeps paged attention history for one active session.
+Requests may use up to 1441 frames and each input canvas must fit the deployed
+`model_config.ar_diffusion_max_grid_tokens` at one token per 16 × 16 pixels.
+The default of 1152 tokens covers the 512 preset at common aspect ratios.
+Increasing the limit increases the GPU reservation before serving.
+`model_config.stage_residency` selects `resident` or `cpu_offload` for the
+backbone and refiner. `auto` keeps both resident on GPUs with at least 64 GiB
+and otherwise alternates them between CPU and GPU. The AR KV and active stage
+must fit together.
+
 ## Request fields
 
 Startup configuration uses `model_config`:
@@ -300,7 +340,8 @@ the Vidu S3-specific status and topology.
 | Text-encoder placement | One copy on rank 0 without TP (CUDA or host); sharded over the TP ranks with TP | — |
 | VAE parallelism | Not wired to `vae_patch_parallel_size`; Pro's codec shards encode and decode spatially over the TP ranks | [VAE parallelism](../../docs/user_guide/diffusion/parallelism/vae_parallelism.md) |
 | CFG parallel, pipeline parallel, HSDP | Not supported; rejected at construction | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
-| Batching, step execution, streaming, CUDA graphs | Not supported; one request at a time and eager execution only | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
-| Online serving | Not supported; uploaded HTTP media is not converted into local request paths | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
-| Cache acceleration, LoRA, offload | Not supported | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
+| Batching and CUDA graphs | One request at a time, eager execution only | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
+| Online serving | AR-Diffusion streaming with the realtime deploy configs | [Realtime WebSocket](#realtime-websocket) |
+| Stage residency | Optional whole-stage CPU offload of the backbone and refiner for realtime profiles | [Realtime WebSocket](#realtime-websocket) |
+| Cache acceleration and LoRA | Not supported | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
 | Quantization | Shipped pre-quantized (Mini INT8, Pro W4A8); online quantization knobs do not apply | [Quantization](../../docs/user_guide/diffusion_features.md#quantization-methods) |

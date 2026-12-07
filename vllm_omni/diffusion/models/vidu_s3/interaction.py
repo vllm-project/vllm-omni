@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+import torch
+from typing_extensions import override
+
+from vllm_omni.diffusion.interaction.modality_handlers.prompt import PromptInteractionHandler
+from vllm_omni.diffusion.interaction.types import InteractionPayload
+from vllm_omni.diffusion.worker.utils import StepRequestState
+
+
+class ViduS3PromptInteractionHandler(PromptInteractionHandler):
+    @classmethod
+    @override
+    def from_pipeline(cls, pipeline):
+        handler = cls(encode_prompt=pipeline.encode_prompt, device=pipeline.device, dtype=torch.bfloat16)
+        handler.task = pipeline.task
+        return handler
+
+    @override
+    def validate_payload(
+        self, state: StepRequestState, *, event_id: str, payload: InteractionPayload, transition_chunks: int | None
+    ) -> None:
+        if self.task != "avatar":
+            raise ValueError("Vidu S3 Editing does not support mid-stream prompt updates")
+        prompt = payload.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("prompt must be non-empty")
+        super().validate_payload(state, event_id=event_id, payload=payload, transition_chunks=transition_chunks)
+
+    @override
+    def enqueue(
+        self,
+        state: StepRequestState,
+        *,
+        event_id: str,
+        received_at: float,
+        payload: InteractionPayload,
+        transition_chunks: int | None,
+    ) -> None:
+        # Denoising conditions use the entire new caption at the next window.
+        super().enqueue(state, event_id=event_id, received_at=received_at, payload=payload, transition_chunks=0)

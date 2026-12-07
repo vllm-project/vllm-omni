@@ -15,9 +15,12 @@ import torch.distributed as dist
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
+
 from .kernels.moe_gemm import ExpertRouting, dispatch
 from .kernels.rope import RotaryPhases, apply_rotary, temporal_rotary, video_rotary
 from .kernels.shuffle_weighted_sum import shuffle_weighted_sum
+from .kv_history import BODY_FRAMES, CACHE_FRAME_LIMITS, ViduS3PagedHistory
 from .layers import (
     AdaLN,
     CaptionEmbedding,
@@ -79,9 +82,10 @@ class ViduS3MoEBackbone(nn.Module):
             or not all(s < t for s, t in zip(self.timesteps, self.timesteps[1:]))
         ):
             raise ValueError("Euler timesteps must strictly increase from 0 to 1")
-        self.sink_frames = (4 if avatar else 1) if sink_frame_num is None else sink_frame_num
-        self.cache_frames = (19 if avatar else 7) if kv_cache_max_frames is None else kv_cache_max_frames
-        chunk_frames = 3 if avatar else 1
+        default_sink, default_limit = CACHE_FRAME_LIMITS[task]
+        self.sink_frames = default_sink if sink_frame_num is None else sink_frame_num
+        self.cache_frames = default_limit if kv_cache_max_frames is None else kv_cache_max_frames
+        chunk_frames = BODY_FRAMES if avatar else 1
         if (
             not 1 <= self.sink_frames < self.cache_frames
             or (self.sink_frames - 1) % chunk_frames
@@ -181,7 +185,12 @@ class ViduS3MoEBackbone(nn.Module):
         self.static_conditions = ()
 
     @torch.inference_mode()
-    def infer(self, request: ViduS3AvatarBackboneRequest | ViduS3EditingBackboneRequest) -> Tensor:
+    def infer(
+        self,
+        request: ViduS3AvatarBackboneRequest | ViduS3EditingBackboneRequest,
+        *,
+        ar_kv: ARDiffusionSegmentedKVState | None = None,
+    ) -> Tensor:
         avatar = self.task == "avatar"
         prefill = request.mode == "prefill"
         if not prefill and self.generator is None:
@@ -229,6 +238,13 @@ class ViduS3MoEBackbone(nn.Module):
             self.grid = grid
             if not avatar:
                 self.references = refs
+        frames = BODY_FRAMES if avatar and not prefill else 1
+        height, width = grid
+        paged = (
+            ViduS3PagedHistory(ar_kv, frames * height * width, audio.size(-1) if audio is not None else 0)
+            if ar_kv is not None
+            else None
+        )
         if head is not None:
             self.forward_with_context(
                 head,
@@ -239,12 +255,11 @@ class ViduS3MoEBackbone(nn.Module):
                 references=refs,
                 commit=True,
                 caption_cache=caption_cache,
+                paged=paged,
             )
             video = head
         else:
-            frames = 3 if avatar else 1
             clean_sink = avatar and self.chunk_index <= (self.sink_frames - 1) // frames
-            height, width = grid
             noise = torch.randn(
                 (frames * height * width, channels),
                 generator=self.generator,
@@ -254,14 +269,14 @@ class ViduS3MoEBackbone(nn.Module):
             video = noise.to(self.device).reshape(1, frames, height, width, channels).permute(0, 4, 1, 2, 3)
             window = None
             if not avatar and len(self.timesteps) > 2:
-                history = self.history
+                history = self.history if paged is None else tuple(paged.layers)
                 window = EditingWindow(
                     self.editing_positions(frames, height, width, len(history[0])),
                     history,
                     tuple({} for _ in history),
                 )
             for evaluation, (t, next_t) in enumerate(zip(self.timesteps[:0:-1], self.timesteps[-2::-1])):
-                if window is None and caption_cache is None:
+                if window is None and caption_cache is None and paged is None:
                     velocity = self(
                         video,
                         prompt,
@@ -284,6 +299,7 @@ class ViduS3MoEBackbone(nn.Module):
                         editing_window=window,
                         caption_cache=caption_cache,
                         reference_cache=reference_cache,
+                        paged=paged,
                     )
                 video = video + (next_t - t) * velocity
             if clean_sink:
@@ -297,6 +313,7 @@ class ViduS3MoEBackbone(nn.Module):
                     commit=True,
                     caption_cache=caption_cache,
                     reference_cache=reference_cache,
+                    paged=paged,
                 )
         result = video.contiguous()
         self.prompt = prompt
@@ -345,6 +362,7 @@ class ViduS3MoEBackbone(nn.Module):
         editing_window: EditingWindow | None = None,
         caption_cache: list[AvatarCaptionKV] | None = None,
         reference_cache: list[AvatarReferenceKV] | None = None,
+        paged: ViduS3PagedHistory | None = None,
     ) -> Tensor:
         time_key = torch.as_tensor(timestep, dtype=torch.float32, device="cpu").item()
         try:
@@ -364,9 +382,18 @@ class ViduS3MoEBackbone(nn.Module):
             caption_pending=caption_cache if not caption_cache else None,
             reference_kv=reference_cache or None,
             reference_pending=reference_cache if not reference_cache else None,
+            paged=paged,
         )
         if commit:
-            if self.task == "editing":
+            if paged is not None:
+                frames = BODY_FRAMES if self.task == "avatar" else 1
+                paged.append(
+                    pending,
+                    sink_chunks=1 + (self.sink_frames - 1) // frames,
+                    window_chunks=(self.cache_frames - self.sink_frames) // frames,
+                )
+                self.chunk_index += 1
+            elif self.task == "editing":
                 self.commit_editing(pending)
             else:
                 self.history = pending
@@ -388,6 +415,7 @@ class ViduS3MoEBackbone(nn.Module):
         caption_pending: list[AvatarCaptionKV] | None = None,
         reference_kv: list[AvatarReferenceKV] | None = None,
         reference_pending: list[AvatarReferenceKV] | None = None,
+        paged: ViduS3PagedHistory | None = None,
     ):
         frames, height, width = video.shape[2:]
         head_dim = self.patch_embed[0].out_features // self.num_heads
@@ -406,7 +434,8 @@ class ViduS3MoEBackbone(nn.Module):
                     if caption_kv is None
                     else None
                 )
-                cached = self.history[0]
+                histories = self.history if paged is None else paged.layers
+                cached = histories[0]
                 cached_frames = [len(key) // (height * width) for key, _, _, _ in cached]
                 past_frames = sum(cached_frames)
                 past_audio = sum(len(key) for _, _, key, _ in cached)
@@ -461,7 +490,7 @@ class ViduS3MoEBackbone(nn.Module):
                     tuple(math.prod(shape) for shape in reference_grids),
                     len(prompt),
                 )
-                for i, (block, history) in enumerate(zip(self.vidu_blocks, self.history)):
+                for i, (block, history) in enumerate(zip(self.vidu_blocks, histories)):
                     x, audio, refs, caption, current = block(
                         block.avatar,
                         x,
@@ -477,8 +506,8 @@ class ViduS3MoEBackbone(nn.Module):
                         reference_pending=reference_pending,
                     )
                     if save_kv:
-                        pending.append((*history, current))
-                if save_kv:
+                        pending.append((*history, current) if paged is None else current)
+                if save_kv and paged is None:
                     total, start, keep = past_frames + frames, 0, []
                     for i, count in enumerate((*cached_frames, frames)):
                         if total > self.cache_frames and start >= self.sink_frames:
@@ -513,7 +542,7 @@ class ViduS3MoEBackbone(nn.Module):
                     tokens = source[0].permute(1, 2, 3, 0).flatten(0, 2).to(self.device, self.dtype)
                     source = self.patch_embed(split_sequence(tokens, self.tp_group))
                 if editing_window is None:
-                    histories = self.history
+                    histories = self.history if paged is None else paged.layers
                     pos = self.editing_positions(frames, height, width, len(histories[0]))
                 else:
                     histories, pos = editing_window.history, editing_window.positions

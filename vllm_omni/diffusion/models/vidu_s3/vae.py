@@ -325,6 +325,11 @@ class ViduS3VideoCodec(nn.Module):
     # ── decode ───────────────────────────────────────────────────────────────
 
     @torch.inference_mode()
+    def reset_causal_state(self) -> None:
+        self.vae.clear_cache()
+        self.causal_decode_started = False
+
+    @torch.inference_mode()
     def decode_chunk(self, z: torch.Tensor) -> torch.Tensor:
         """Causally decode one latent window; preserves decoder ``_feat_map``.
 
