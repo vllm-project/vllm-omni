@@ -13,6 +13,22 @@ _EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 
 
 @pytest.mark.parametrize(
+    ("request_body", "expected"),
+    [
+        ({}, (832, 480)),
+        ({"size": "320x192"}, (320, 192)),
+        ({"size": "320x192", "width": 512}, (512, 192)),
+        ({"size": "320x192", "height": 256}, (320, 256)),
+        ({"size": "320x192", "width": 512, "height": 256}, (512, 256)),
+        ({"width": 512}, (512, 480)),
+    ],
+)
+def test_video_http_request_dimensions(request_body, expected):
+    example = runpy.run_path(str(_EXAMPLES / "online_serving/text_to_video/run_server_with_cache_video.py"))
+    assert example["_video_dimensions"](request_body) == expected
+
+
+@pytest.mark.parametrize(
     "script",
     [
         "offline_inference/text_to_image/text_to_image.py",

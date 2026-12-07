@@ -31,6 +31,19 @@ omni = None
 SAMPLING_PARAMS_CLS = None
 
 
+def _video_dimensions(req: dict) -> tuple[int, int]:
+    default_width, default_height = 832, 480
+    size = req.get("size")
+    if isinstance(size, str):
+        width_hint, _, height_hint = size.partition("x")
+        if width_hint.isdecimal() and height_hint.isdecimal():
+            default_width, default_height = int(width_hint), int(height_hint)
+
+    width = req.get("width")
+    height = req.get("height")
+    return (default_width if width is None else width, default_height if height is None else height)
+
+
 def _frames_to_mp4_base64(frames: np.ndarray, fps: int = 24) -> str:
     """Convert a list of frames (HWC uint8 numpy arrays) to base64-encoded MP4."""
     try:
@@ -99,15 +112,7 @@ class VideoCacheHandler(BaseHTTPRequestHandler):
         prompt = req.get("prompt", "")
         negative_prompt = req.get("negative_prompt")
         seed = req.get("seed")
-        width = req.get("width", 832)
-        height = req.get("height", 480)
-        size_str = req.get("size")
-        if size_str and "x" in str(size_str):
-            parts = str(size_str).split("x")
-            if width is None:
-                width = int(parts[0])
-            if height is None:
-                height = int(parts[1])
+        width, height = _video_dimensions(req)
         steps = req.get("num_inference_steps", 40)
         num_frames = req.get("num_frames", 81)
         fps = req.get("fps", 24)
