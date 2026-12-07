@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-# Seed-TTS turn speech candidate. Code2Wav returns one waveform per request.
+# Issue 192 H100 MiniCPM Seed-TTS: MiniCPMOSpeechPipelineConfig on one GPU.
+# Stage 2 has two Code2Wav replicas. Prefix cache stays on. Speculation is the
+# cookbook Thinker DSpark draft, without a pinned revision. Talker has no
+# official draft pin. async_chunk is not a field of this config.
 config_cls: MiniCPMOSpeechPipelineConfig
 model_path: openbmb/MiniCPM-o-4_5
 processes:
@@ -17,17 +20,19 @@ stages:
     gpu: 0
     gpu_memory_fraction: 0.50
     engine:
-      disable_speculative_decoding: true
+      speculative_algorithm: DSPARK
+      speculative_draft_model_path: Qun1023/MiniCPM-o-4_5-thinker-DSpark-mm
+      speculative_dspark_block_size: 7
+      enable_mixed_chunk: false
       disable_radix_cache: false
       max_running_requests: 64
   talker:
     gpu: 0
     gpu_memory_fraction: 0.16
     engine:
-      disable_speculative_decoding: true
+      disable_radix_cache: false
       max_running_requests: 64
   code2wav:
     process: code2wav
     gpu: 0
-    # Per-replica budget. Device capacity and graph capture require validation.
     gpu_memory_fraction: 0.12

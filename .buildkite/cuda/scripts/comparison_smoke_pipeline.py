@@ -26,12 +26,12 @@ DIFFUSION_IMAGE_KEY = "image-build-sglang-diffusion"
 WEEKLY_MODEL_KEYS = {
     "qwen3-omni-seed-tts": "perf-sglang-qwen3-omni-seed-tts",
     "qwen3-tts-base-c64": "perf-sglang-qwen3-tts-base-c64",
-    "minicpm-o-seed-tts-c64": "perf-sglang-minicpm-o-seed-tts-c64",
+    "minicpm-o-seed-tts": "perf-sglang-minicpm-o-seed-tts",
 }
 
 
 # Variants under validation are reachable only through an explicit CUDA refresh.
-OPT_IN_MODEL_KEYS = {"minicpm-o-seed-tts-spec-c64": "perf-sglang-minicpm-o-seed-tts-spec-c64"}
+OPT_IN_MODEL_KEYS: dict[str, str] = {}
 
 
 def _expander():

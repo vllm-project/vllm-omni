@@ -2,13 +2,19 @@
   "source": {
     "file": "tests/dfx/perf/tests/test_minicpmo_4_5.json",
     "test_name": "test_minicpmo_4_5_cuda_async_seed_tts",
-    "benchmark_name": "seed-tts-c64",
+    "benchmark_names": ["seed-tts-c1", "seed-tts-c64"],
     "model": "openbmb/MiniCPM-o-4_5",
     "hardware": {"resource": "H100", "num_cards": 2},
     "backend": "openai-chat-omni",
     "endpoint": "/v1/chat/completions"
   },
-  "test_name": "test_sglang_minicpmo_seed_tts_h100_c64",
+  "hardware_override": {
+    "expected": {"platform": "cuda", "resource": "H100", "num_cards": 2},
+    "value": {"platform": "cuda", "resource": "H100", "num_cards": 1},
+    "reason": "Issue 192 runs this model on one H100. The source marks a second card for WER and SIM scoring.",
+    "card_count_reason": "WER and SIM are off, so the scorer card is not allocated."
+  },
+  "test_name": "test_sglang_minicpmo_seed_tts_h100",
   "server_type": "sglang-omni",
   "server_params": {
     "serve_args": {"config": "tests/dfx/perf/deploy/sgl_minicpmo_seed_tts_h100.yaml"},
@@ -44,16 +50,19 @@
   },
   "benchmark_overrides": {
     "seed_tts_wer_eval": {
+      "benchmarks": ["seed-tts-c64"],
       "expected": true,
       "value": false,
       "reason": "Official GPU comparison does not score Seed-TTS WER or SIM."
     },
     "max_seed_tts_mean_wer": {
+      "benchmarks": ["seed-tts-c64"],
       "expected": 0.05,
       "value": null,
       "reason": "The WER gate stays in the source workload only. This comparison does not apply it."
     },
     "min_seed_tts_mean_sim": {
+      "benchmarks": ["seed-tts-c64"],
       "expected": 0.8,
       "value": null,
       "reason": "SIM stays off. SEED_TTS_SIM_EVAL is not set."
@@ -64,10 +73,10 @@
     "configuration": "sglang-h100-one-gpu-code2wav-replica2",
     "comparison_status": "candidate",
     "comparison_gaps": [
-      "Issue 192 H100 row: one GPU, three stages, stage 2 has two replicas. Source case is test_minicpmo_4_5_cuda_async_seed_tts. This job selects only seed-tts-c64 (1088 prompts, concurrency 64). The C1 and C16/C32 points are not jobs.",
-      "pytest num_cards 2 matches the source case. WER and SIM are off, so GPU 1 is not a scorer.",
-      "sgl_minicpmo_seed_tts_h100.yaml places Thinker, Talker, and two Code2Wav replicas on GPU 0. SGLang speculative decoding is disabled; the vLLM source keeps ngram on stages 0 and 1.",
-      "The vLLM deploy keeps prefix caching off. This SGLang deploy leaves thinker radix enabled.",
+      "Issue 192 H100 row: one GPU, three stages, stage 2 has two replicas, prefix on, speculation on, async_chunk off. This job runs seed-tts-c1 (32 prompts, concurrency 1) and seed-tts-c64 (1088 prompts, concurrency 64) on one server. C16/C32 is not a 192 row.",
+      "The resolved mark is one H100. WER and SIM are off, so the source scorer card is not allocated.",
+      "Thinker speculation is the cookbook DSpark draft Qun1023/MiniCPM-o-4_5-thinker-DSpark-mm with block size 7 and no revision pin. Talker has no official draft pin.",
+      "The vLLM source enables async_chunk and keeps prefix caching off. This SGLang config leaves async_chunk unset and keeps thinker radix enabled.",
       "Talker max new tokens is 3968, not the source sampling default of 4096, because that default does not fit the 4096-token Talker context.",
       "WER and SIM are off. SEED_TTS_SIM_EVAL is not set."
     ],

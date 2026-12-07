@@ -97,7 +97,8 @@ def comparison_runner(tmp_path: Path):
     [
         ("api", "qwen3-tts-base-c64", True),
         ("api", "qwen3-omni-seed-tts", True),
-        ("api", "minicpm-o-seed-tts-spec-c64", True),
+        ("api", "minicpm-o-seed-tts", True),
+        ("api", "minicpm-o-seed-tts-spec-c64", False),
         ("api", "hunyuan-image3-dit-sp4", False),
         ("schedule", "qwen3-omni-seed-tts", False),
         ("api", "wan22-i2v", False),
@@ -133,7 +134,7 @@ def test_targeted_refresh_builds_image_only_for_explicit_valid_selection(
     ("case", "adapter", "cards"),
     [
         ("qwen3-tts-base-c64", "qwen3_tts_base_h100_c64.json", 2),
-        ("minicpm-o-seed-tts-spec-c64", "minicpmo_seed_tts_h100_spec.json", 1),
+        ("minicpm-o-seed-tts", "minicpmo_seed_tts_h100.json", 1),
     ],
 )
 def test_targeted_refresh_uploads_only_the_selected_model(comparison_runner, tmp_path, case, adapter, cards):
@@ -258,11 +259,11 @@ def test_schedule_first_uploads_cuda_image_and_npu_cases(comparison_runner, tmp_
     assert "vault.hashicorp.com/role" in str(npu_image["plugins"])
     npu_cases = [step for step in steps if step.get("depends_on") == "image-build-sglang-omni-npu"]
     assert [step["key"] for step in npu_cases] == [
-        "perf-sglang-npu-minicpm-o-seed-tts-c64",
+        "perf-sglang-npu-minicpm-o-seed-tts",
         "perf-sglang-npu-qwen3-tts-base-c64",
     ]
     assert all("if" not in step for step in npu_cases)
-    minicpm = by_key["perf-sglang-npu-minicpm-o-seed-tts-c64"]
+    minicpm = by_key["perf-sglang-npu-minicpm-o-seed-tts"]
     assert minicpm["agents"] == {"queue": "ascend-a3", "resource_class": "npu-2"}
     assert minicpm["image"].endswith("sglang-omni-comparison-npu:${BUILDKITE_COMMIT}-a3")
     diffusion = by_key["image-build-sglang-diffusion"]
@@ -342,12 +343,12 @@ def test_built_weekly_image_uploads_only_validated_sglang_workloads(comparison_r
     assert set(jobs) == {
         "perf-sglang-qwen3-omni-seed-tts",
         "perf-sglang-qwen3-tts-base-c64",
-        "perf-sglang-minicpm-o-seed-tts-c64",
+        "perf-sglang-minicpm-o-seed-tts",
     }
     for key, cards in (
         ("perf-sglang-qwen3-omni-seed-tts", 2),
         ("perf-sglang-qwen3-tts-base-c64", 2),
-        ("perf-sglang-minicpm-o-seed-tts-c64", 2),
+        ("perf-sglang-minicpm-o-seed-tts", 1),
     ):
         job = jobs[key]
         assert job["agents"] == {"queue": "mithril-h100-pool"}
@@ -451,7 +452,7 @@ def test_npu_platform_uploads_sglang_omni_yaml(comparison_runner, tmp_path):
     keys = {step["key"] for step in uploaded["steps"]}
     assert "image-build-sglang-omni-npu" in keys
     assert "perf-sglang-npu-qwen3-omni-seed-tts-c64" not in keys
-    npu = next(step for step in uploaded["steps"] if step["key"] == "perf-sglang-npu-minicpm-o-seed-tts-c64")
+    npu = next(step for step in uploaded["steps"] if step["key"] == "perf-sglang-npu-minicpm-o-seed-tts")
     assert npu["agents"]["resource_class"] == "npu-2"
     assert npu["image"].endswith("${BUILDKITE_COMMIT}-a3")
     assert "mirror_hardwares" not in npu

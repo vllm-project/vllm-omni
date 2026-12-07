@@ -45,18 +45,21 @@ def test_adapter_keeps_source_workload(name):
     assert case["server_type"] in {"sglang-omni", "sglang-diffusion"}
     assert "quantization" not in case["server_params"].get("serve_args", {})
     if name == "minicpm":
-        assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"], params["num_warmups"]) == (
-            "seed-tts",
-            [64],
-            [1088],
-            0,
+        by_name = {item["name"]: item for item in case["benchmark_params"]}
+        assert list(by_name) == ["seed-tts-c1", "seed-tts-c64"]
+        assert (by_name["seed-tts-c64"]["max_concurrency"], by_name["seed-tts-c64"]["num_prompts"]) == ([64], [1088])
+        assert (by_name["seed-tts-c1"]["max_concurrency"], by_name["seed-tts-c1"]["num_prompts"]) == ([1], [32])
+        assert by_name["seed-tts-c64"]["extra_body"]["talker_max_new_tokens"] == 3968
+        assert by_name["seed-tts-c64"]["seed_tts_wer_eval"] is False
+        assert by_name["seed-tts-c64"]["max_seed_tts_mean_wer"] is None
+        assert by_name["seed-tts-c64"]["min_seed_tts_mean_sim"] is None
+        assert "SEED_TTS_SIM_EVAL" not in by_name["seed-tts-c64"].get("benchmark_env", {})
+        deploy = yaml.safe_load(
+            (resolver.ROOT / case["server_params"]["serve_args"]["config"]).read_text(encoding="utf-8")
         )
-        assert params["extra_body"]["talker_max_new_tokens"] == 3968
-        assert params["seed_tts_wer_eval"] is False
-        assert params["max_seed_tts_mean_wer"] is None
-        assert params["min_seed_tts_mean_sim"] is None
-        assert "SEED_TTS_SIM_EVAL" not in params.get("benchmark_env", {})
-        assert "SEED_TTS_WER_EVAL" not in params.get("benchmark_env", {})
+        assert deploy["processes"]["talker"]["num_replicas"] == 2
+        assert deploy["processes"]["code2wav"]["num_replicas"] == 2
+        assert "speculative_algorithm" not in deploy["stages"]["thinker"]["engine"]
         assert mark["num_cards"] == 2
     elif name == "minicpm-duplex":
         assert (params["name"], params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == (
@@ -253,7 +256,7 @@ def test_formal_minicpm_stays_distinct_from_the_smoke():
     assert f'ADAPTER = Path("{SMOKE_ADAPTER}")' in smoke
     assert SMOKE_DEPLOY in smoke
     formal = resolve(ADAPTERS["minicpm"])
-    params = formal["benchmark_params"][0]
+    params = next(item for item in formal["benchmark_params"] if item["name"] == "seed-tts-c64")
     assert formal["server_params"]["model"] == "openbmb/MiniCPM-o-4_5"
     target = params["result_metadata"]["comparison_config"]["target_deploy"]["path"]
     assert target.endswith("sgl_minicpmo_seed_tts_npu_c64.yaml")

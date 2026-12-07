@@ -65,17 +65,20 @@ rows that already have a matching source JSON. Each job calls
 | --- | --- | --- | --- |
 | Qwen3-Omni Seed-TTS C1/C64 | `perf-sglang-qwen3-omni-seed-tts` | `h100_2` | `tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json` |
 | Qwen3-TTS Base C64 | `perf-sglang-qwen3-tts-base-c64` | `h100_2` | `tests/dfx/perf/adapters/qwen3_tts_base_h100_c64.json` |
-| MiniCPM Seed-TTS C64 | `perf-sglang-minicpm-o-seed-tts-c64` | `h100_2` | `tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json` |
+| MiniCPM Seed-TTS C1/C64 | `perf-sglang-minicpm-o-seed-tts` | `h100_1` | `tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json` |
 | Qwen-Image 2.1 Turbo T2I | `perf-sglang-qwen-image-21-turbo-t2i` | `h100_1` | `tests/dfx/perf/adapters/qwen_image_21_turbo_t2i_h100.json` |
 | Qwen-Image 2.1 Turbo edit | `perf-sglang-qwen-image-21-turbo-edit` | `h100_1` | `tests/dfx/perf/adapters/qwen_image_21_turbo_edit_h100.json` |
 | MiniMax-H3-Image 1 H100 | `perf-sglang-minimax-h3-image-h100-1` | `h100_1` | `tests/dfx/perf/adapters/minimax_h3_image_h100_1.json` |
 | MiniMax-H3-Image 4 H100 | `perf-sglang-minimax-h3-image-h100-4` | `h100_4` | `tests/dfx/perf/adapters/minimax_h3_image_h100_4.json` |
 
-MiniCPM Seed-TTS selects only `seed-tts-c64` from
-`test_minicpmo_4_5_cuda_async_seed_tts` (1088 prompts, concurrency 64).
-It uses `h100_2` because the source case is marked for two cards. WER and SIM
-are off. The model topology is one GPU with two stage-2 replicas. Seed-TTS
-C1/C16/C32 are not jobs.
+MiniCPM Seed-TTS runs `seed-tts-c1` (32 prompts, concurrency 1) and
+`seed-tts-c64` (1088 prompts, concurrency 64) from
+`test_minicpmo_4_5_cuda_async_seed_tts` on one server. The machine is `h100_1`:
+one GPU, three stages, two Code2Wav replicas. Thinker uses the cookbook DSpark
+draft. Prefix cache stays on and async_chunk is unset. WER and SIM are off.
+C16/C32 is not a job. The NPU job `perf-sglang-npu-minicpm-o-seed-tts` uses the
+same two benches. Its flags follow `examples/configs/minicpm_o_npu.yaml`
+(no speculative draft) and its placement follows `minicpmo_4_5_2gpu.yaml`.
 
 MiniCPM and Qwen3-Omni duplexEval C1 adapters stay in the tree, but their CUDA
 and NPU jobs are not scheduled. SGLang-Omni does not implement the vLLM-Omni
@@ -393,13 +396,13 @@ use a separate result directory, and set `SEED_TTS_EVAL_DEVICE=cuda:1` and
 
 ## Manual MiniCPM-o Seed-TTS candidates
 
-`adapters/minicpmo_seed_tts_h100.json` selects only `seed-tts-c64` from
-`test_minicpmo_4_5_cuda_async_seed_tts`: 1088 requests, concurrency 64, and zero
-warmups. The adapter turns WER and SIM off; the source workload still has those
-gates. `SEED_TTS_SIM_EVAL` is not set. The duplexEval adapter
-`adapters/minicpmo_duplex_eval_c1_h100.json` still selects `c1_perf`, but that
-job is not scheduled. The Seed-TTS model topology is one GPU with two stage-2
-replicas. `num_cards: 2` matches the source case and is not a scorer.
+`adapters/minicpmo_seed_tts_h100.json` selects `seed-tts-c1` and `seed-tts-c64`
+from `test_minicpmo_4_5_cuda_async_seed_tts`. C64 is 1088 requests at
+concurrency 64 with zero warmups. The adapter turns C64 WER and SIM off; the
+source C64 workload still has those gates. `SEED_TTS_SIM_EVAL` is not set.
+The duplexEval adapter `adapters/minicpmo_duplex_eval_c1_h100.json` still
+selects `c1_perf`, but that job is not scheduled. The Seed-TTS model topology
+is one GPU with two stage-2 replicas. The resolved mark is one H100.
 
 The H100 Seed-TTS deploy keeps inference on GPU 0 with two Code2Wav processes.
 The source YAML is fingerprinted and archived.

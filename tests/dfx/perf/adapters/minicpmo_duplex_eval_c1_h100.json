@@ -41,7 +41,7 @@
       "Issue 192 H100 row: one GPU, three stages, stage 2 has two replicas, chunk, concurrency 1, busy RTF. This job selects only c1_perf (15 prompts). The C8 / 120-prompt point is not a job.",
       "pytest num_cards 2 is the VL-7B judge on the second card, not a second model GPU.",
       "The source deploy is minicpmo_4_5.yaml. SGLang --variant session cannot be combined with this --config, so the speech layout stays and --enable-realtime mounts /v1/realtime. Without that flag the WebSocket handshake is HTTP 403.",
-      "SGLang speculative decoding is disabled; the vLLM source keeps ngram. Thinker radix stays enabled while the vLLM deploy keeps prefix caching off."
+      "Thinker speculation is the cookbook DSpark draft. Talker has no draft pin. Thinker radix stays enabled while the vLLM deploy keeps prefix caching off. This job stays unscheduled because SGLang-Omni does not implement playback.ack."
     ],
     "inference_devices": 1,
     "stage2_replicas": 2

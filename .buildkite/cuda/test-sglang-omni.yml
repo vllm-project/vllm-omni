@@ -72,14 +72,14 @@ steps:
       - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/qwen3-tts-base-c64/resolved.json --run-level full_model
 
   - <<: *cuda_case
-    label: ":speaker: SGLang-Omni · MiniCPM Seed-TTS · 2 H100 · C64"
-    key: perf-sglang-minicpm-o-seed-tts-c64
-    mirror_hardwares: h100_2
+    label: ":speaker: SGLang-Omni · MiniCPM Seed-TTS · 1 H100 · C1/C64"
+    key: perf-sglang-minicpm-o-seed-tts
+    mirror_hardwares: h100_1
     commands:
       - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
-      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json --output-dir tests/dfx/perf/results/generated/minicpm-o-seed-tts-c64
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json --output-dir tests/dfx/perf/results/generated/minicpm-o-seed-tts
       - export BENCHMARK_DIR=tests/dfx/perf/results
-      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minicpm-o-seed-tts-c64/resolved.json --run-level full_model
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minicpm-o-seed-tts/resolved.json --run-level full_model
 
   # Qwen-Image-2.1-Turbo needs official SGLang Diffusion, not sglang-omni.
   # HunyuanImage AR+DiT and DiT SP4 adapters stay in the tree, but their CUDA
@@ -135,15 +135,9 @@ steps:
       - export BENCHMARK_DIR=tests/dfx/perf/results
       - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minimax-h3-image-h100-4/resolved.json --run-level full_model
 
-  - <<: *cuda_case
-    label: ":speaker: SGLang-Omni · MiniCPM Seed-TTS DSpark · 1 H100 · C64"
-    key: perf-sglang-minicpm-o-seed-tts-spec-c64
-    mirror_hardwares: h100_1
-    commands:
-      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
-      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/minicpmo_seed_tts_h100_spec.json --output-dir tests/dfx/perf/results/generated/minicpm-o-seed-tts-spec-c64
-      - export BENCHMARK_DIR=tests/dfx/perf/results
-      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minicpm-o-seed-tts-spec-c64/resolved.json --run-level full_model
+  # The separate DSpark-only C64 job is not scheduled. Thinker DSpark now lives
+  # on perf-sglang-minicpm-o-seed-tts. minicpmo_seed_tts_h100_spec.json stays in
+  # the tree and is not a weekly or refresh target.
 
   # MiniCPM and Qwen3-Omni duplexEval C1 adapters stay in the tree. Their CUDA
   # and NPU jobs are not scheduled: SGLang-Omni does not implement playback.ack
@@ -201,8 +195,8 @@ steps:
                         path: token
 
   - &npu_case
-    label: ":speaker: SGLang-Omni · MiniCPM Seed-TTS · 2 A3 · C64"
-    key: perf-sglang-npu-minicpm-o-seed-tts-c64
+    label: ":speaker: SGLang-Omni · MiniCPM Seed-TTS · 2 A3 · C1/C64"
+    key: perf-sglang-npu-minicpm-o-seed-tts
     if: build.env("BACKEND_COMPARISON_PLATFORM") == "npu"
     mirror_hardwares: a3_npu_2
     depends_on: image-build-sglang-omni-npu
