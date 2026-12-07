@@ -8,6 +8,7 @@ import math
 import os
 import threading
 from collections.abc import Callable, Iterable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -387,8 +388,13 @@ class StepAudio2Token2WavCore(nn.Module):
             # Before ``.to(self.device)``: the buffers never reach the device.
             released = drop_upstream_chunk_att_buffers(self._flow)
             logger.info("Dropped the upstream flow chunk attention buffers (%.1f MiB)", released / 2**20)
-        if self.float16:
+        if self.float16 and self.device.type == "cuda":
             self._flow.half()
+        elif self.float16:
+            logger.warning(
+                "Token2Wav float16 is only supported on CUDA; keeping Flow in float32 on device %s",
+                self.device,
+            )
         self._flow.load_state_dict(
             torch.load(f"{self.model_path}/flow.pt", map_location="cpu", weights_only=True), strict=True
         )
@@ -805,6 +811,19 @@ class StepAudio2Token2WavCore(nn.Module):
 
         return prompt_speech_tokens, prompt_speech_tokens_lens, spk_emb, prompt_mels, prompt_mels_lens
 
+    def _flow_autocast(self):
+        """Return the autocast context for Flow/DiT execution.
+
+        Only CUDA enables FP16 autocast; FP32 mode explicitly disables autocast
+        so an outer caller's autocast block cannot leak into Flow, while
+        non-CUDA devices use a no-op context.
+        """
+        if self.device.type != "cuda":
+            return nullcontext()
+        if not self.float16:
+            return torch.amp.autocast("cuda", enabled=False)
+        return torch.amp.autocast("cuda", dtype=torch.float16)
+
     def forward(
         self, generated_speech_tokens: list, prompt_wav: str, return_bytes: bool = True
     ) -> torch.Tensor | bytes:
@@ -828,7 +847,7 @@ class StepAudio2Token2WavCore(nn.Module):
             [generated_speech_tokens.shape[1]], dtype=torch.int32, device=self.device
         )
 
-        with torch.amp.autocast(str(self.device.type), dtype=torch.float16 if self.float16 else torch.float32):
+        with self._flow_autocast():
             mel = self.flow.inference(
                 generated_speech_tokens,
                 generated_speech_tokens_lens,
@@ -840,7 +859,7 @@ class StepAudio2Token2WavCore(nn.Module):
                 self.n_timesteps,
             )
 
-        wav, _ = self.hift.inference(speech_feat=mel)
+        wav, _ = self.hift.inference(speech_feat=mel.float())
 
         if return_bytes:
             output = io.BytesIO()
@@ -865,15 +884,16 @@ class StepAudio2Token2WavCore(nn.Module):
             )
 
         pre_lookahead = DEFAULT_STREAM_CONFIG.pre_lookahead_len
-        state.stream_cache = self.flow.setup_cache(
-            torch.cat(
-                [prompt_speech_tokens, prompt_speech_tokens[:, :pre_lookahead]],
-                dim=1,
-            ),
-            prompt_mels,
-            spk_emb,
-            n_timesteps=self.n_timesteps,
-        )
+        with self._flow_autocast():
+            state.stream_cache = self.flow.setup_cache(
+                torch.cat(
+                    [prompt_speech_tokens, prompt_speech_tokens[:, :pre_lookahead]],
+                    dim=1,
+                ),
+                prompt_mels,
+                spk_emb,
+                n_timesteps=self.n_timesteps,
+            )
         state.hift_cache_dict = {
             "mel": torch.zeros(1, prompt_mels.shape[2], 0, device=self.device),
             "source": torch.zeros(1, 1, 0, device=self.device),
@@ -905,10 +925,7 @@ class StepAudio2Token2WavCore(nn.Module):
         else:
             token_tensor = torch.tensor([audio_tokens], dtype=torch.int32, device=self.device)
 
-        with torch.amp.autocast(
-            str(self.device.type),
-            dtype=torch.float16 if self.float16 else torch.float32,
-        ):
+        with self._flow_autocast():
             chunk_mel, state.stream_cache = self.flow.inference_chunk(
                 token=token_tensor,
                 spk=spk_emb,
@@ -930,26 +947,7 @@ class StepAudio2Token2WavCore(nn.Module):
             )
 
         # ---- HiFT vocoder with overlap-add ----
-        hift_cache_mel = state.hift_cache_dict["mel"]
-        hift_cache_source = state.hift_cache_dict["source"]
-        hift_cache_speech = state.hift_cache_dict["speech"]
-
-        mel = torch.cat([hift_cache_mel, chunk_mel], dim=2)
-        speech, source = self.hift.inference(mel, hift_cache_source)
-
-        if hift_cache_speech.shape[-1] > 0:
-            speech = fade_in_out(speech, hift_cache_speech, self.speech_window)
-
-        state.hift_cache_dict = {
-            "mel": mel[..., -self.mel_cache_len :].clone().detach(),
-            "source": source[:, :, -self.source_cache_len :].clone().detach(),
-            "speech": speech[:, -self.source_cache_len :].clone().detach(),
-        }
-
-        if not last_chunk:
-            speech = speech[:, : -self.source_cache_len]
-
-        return speech.squeeze(0)
+        return self._run_hift_chunk(chunk_mel, last_chunk, state)
 
     def _run_hift_chunk(
         self,
@@ -962,7 +960,7 @@ class StepAudio2Token2WavCore(nn.Module):
         hift_cache_source = state.hift_cache_dict["source"]
         hift_cache_speech = state.hift_cache_dict["speech"]
 
-        mel = torch.cat([hift_cache_mel, chunk_mel], dim=2)
+        mel = torch.cat([hift_cache_mel, chunk_mel.float()], dim=2)
         speech, source = self.hift.inference(mel, hift_cache_source)
 
         if hift_cache_speech.shape[-1] > 0:
@@ -1095,10 +1093,7 @@ class StepAudio2Token2WavCore(nn.Module):
         prepared: list[dict[str, Any]] = []
         buckets: dict[tuple[int, int], list[dict[str, Any]]] = {}
 
-        with torch.amp.autocast(
-            str(self.device.type),
-            dtype=torch.float16 if self.float16 else torch.float32,
-        ):
+        with self._flow_autocast():
             for idx, (audio_tokens, prompt_wav, last_chunk, state) in enumerate(batch_items):
                 if state.stream_cache is None:
                     raise ValueError("stream_cache not initialised – call setup_stream_for() first")
@@ -1208,22 +1203,25 @@ class StepAudio2Token2WavForConditionalGeneration(nn.Module, SupportsPP):
         if hasattr(vllm_config, "device_config") and vllm_config.device_config:
             device = str(vllm_config.device_config.device)
 
-        # P0-3: Configurable Token2Wav FP16 (defaults to True on CUDA when
-        # unspecified, while respecting explicit config or env overrides).
+        from vllm_omni.platforms import current_omni_platform
+
+        is_cuda = device.startswith("cuda") and current_omni_platform.is_cuda()
+        is_npu = current_omni_platform.is_npu()
+
+        # P0-3: Token2Wav Flow FP16 (HiFT always remains FP32).
+        # Priority: explicit env override > explicit hf_config.token2wav_float16
+        # > Stage 1 model_config.dtype == torch.float16 on CUDA (matching Qwen3-TTS's
+        # deploy-config-driven stage dtype pattern).
         env_fp16 = _parse_bool_env("STEP_AUDIO2_TOKEN2WAV_FLOAT16")
         if env_fp16 is not None:
             float16 = env_fp16
         elif hasattr(self.config, "token2wav_float16") and self.config.token2wav_float16 is not None:
             float16 = bool(self.config.token2wav_float16)
         else:
-            float16 = device.startswith("cuda")
+            stage_dtype = getattr(vllm_config.model_config, "dtype", None)
+            float16 = stage_dtype == torch.float16 and is_cuda
 
         self.token2wav = StepAudio2Token2WavCore(model_path=model_path, float16=float16, device=device)
-
-        from vllm_omni.platforms import current_omni_platform
-
-        is_cuda = device.startswith("cuda") and current_omni_platform.is_cuda()
-        is_npu = current_omni_platform.is_npu()
 
         # P0-1: Optional TensorRT DiT acceleration (CUDA only).
         env_trt = _parse_bool_env("STEP_AUDIO2_TOKEN2WAV_TRT")

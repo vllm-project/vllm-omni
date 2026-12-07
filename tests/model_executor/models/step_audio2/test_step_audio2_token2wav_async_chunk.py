@@ -235,29 +235,90 @@ def test_p0_cuda_config_defaults_and_env_overrides(monkeypatch):
     monkeypatch.setattr(mod.StepAudio2Token2WavCore, "enable_trt_dit", _fake_enable_trt_dit)
     monkeypatch.setattr(mod.StepAudio2Token2WavCore, "enable_device_spk_embedding", _fake_enable_device_spk)
 
-    # Default on CUDA when token2wav_float16 omitted: float16=True, device_spk=True (torch), trt=False
-    cfg = SimpleNamespace(
+    # Default on CUDA when token2wav_float16 omitted:
+    # - model_config.dtype == torch.float16 -> float16=True
+    # - model_config.dtype == torch.bfloat16 or omitted -> float16=False
+    cfg_fp16 = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(token2wav_path="/tmp/fake-token2wav"),
+            model="/tmp/fake-model",
+            dtype=torch.float16,
+        ),
+        device_config=SimpleNamespace(device="cuda:0"),
+    )
+    m_fp16 = StepAudio2Token2WavForConditionalGeneration(vllm_config=cfg_fp16)
+    assert m_fp16.token2wav.float16 is True
+    assert trt_dit_calls == 0
+    assert device_spk_calls == [False]
+
+    cfg_bf16 = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(token2wav_path="/tmp/fake-token2wav"),
+            model="/tmp/fake-model",
+            dtype=torch.bfloat16,
+        ),
+        device_config=SimpleNamespace(device="cuda:0"),
+    )
+    assert StepAudio2Token2WavForConditionalGeneration(vllm_config=cfg_bf16).token2wav.float16 is False
+
+    cfg_no_dtype = SimpleNamespace(
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(token2wav_path="/tmp/fake-token2wav"),
             model="/tmp/fake-model",
         ),
         device_config=SimpleNamespace(device="cuda:0"),
     )
-    m1 = StepAudio2Token2WavForConditionalGeneration(vllm_config=cfg)
-    assert m1.token2wav.float16 is True
-    assert trt_dit_calls == 0
-    assert device_spk_calls == [False]
+    assert StepAudio2Token2WavForConditionalGeneration(vllm_config=cfg_no_dtype).token2wav.float16 is False
+
+    # Non-CUDA ignores stage dtype=float16 unless explicitly forced
+    monkeypatch.setattr(
+        "vllm_omni.platforms.current_omni_platform", SimpleNamespace(is_cuda=lambda: False, is_npu=lambda: False)
+    )
+    cfg_cpu = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(token2wav_path="/tmp/fake-token2wav"),
+            model="/tmp/fake-model",
+            dtype=torch.float16,
+        ),
+        device_config=SimpleNamespace(device="cpu"),
+    )
+    assert StepAudio2Token2WavForConditionalGeneration(vllm_config=cfg_cpu).token2wav.float16 is False
+    monkeypatch.setattr("vllm_omni.platforms.current_omni_platform", fake_platform)
+
+    # Explicit hf_config.token2wav_float16 overrides model_config.dtype
+    cfg_hf_override = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(token2wav_path="/tmp/fake-token2wav", token2wav_float16=True),
+            model="/tmp/fake-model",
+            dtype=torch.float32,
+        ),
+        device_config=SimpleNamespace(device="cuda:0"),
+    )
+    assert StepAudio2Token2WavForConditionalGeneration(vllm_config=cfg_hf_override).token2wav.float16 is True
 
     # Env overrides for ablation: enable TRT, disable FP16, disable device_spk
     monkeypatch.setenv("STEP_AUDIO2_TOKEN2WAV_TRT", "1")
     monkeypatch.setenv("STEP_AUDIO2_TOKEN2WAV_FLOAT16", "0")
     monkeypatch.setenv("STEP_AUDIO2_TOKEN2WAV_DEVICE_SPK", "0")
     monkeypatch.setenv("STEP_AUDIO2_TOKEN2WAV_BATCHED_CFM", "0")
-    m2 = StepAudio2Token2WavForConditionalGeneration(vllm_config=cfg)
+    m2 = StepAudio2Token2WavForConditionalGeneration(vllm_config=cfg_fp16)
     assert m2.token2wav.float16 is False
     assert m2._use_batched_cfm is False
     assert trt_dit_calls == 1
-    assert device_spk_calls == [False]  # unchanged because DEVICE_SPK=0
+    assert device_spk_calls[-1] is False  # unchanged because DEVICE_SPK=0
+
+    monkeypatch.setenv("STEP_AUDIO2_TOKEN2WAV_FLOAT16", "1")
+    m3 = StepAudio2Token2WavForConditionalGeneration(vllm_config=cfg_hf_override)
+    assert m3.token2wav.float16 is True
+    cfg_fp32_env = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(token2wav_path="/tmp/fake-token2wav"),
+            model="/tmp/fake-model",
+            dtype=torch.float32,
+        ),
+        device_config=SimpleNamespace(device="cuda:0"),
+    )
+    assert StepAudio2Token2WavForConditionalGeneration(vllm_config=cfg_fp32_env).token2wav.float16 is True
 
 
 def test_step_audio2_token2wav_async_chunk_last_chunk_resets_state(monkeypatch):
@@ -330,3 +391,161 @@ def test_step_audio2_token2wav_async_chunk_empty_eof_returns_zero_chunk():
     assert torch.equal(audio_list[0], torch.zeros(1, dtype=torch.float32))
     assert model._stream_states
     assert model._stream_states[0].finished is True
+
+
+def test_flow_autocast_policy(monkeypatch):
+    from contextlib import nullcontext
+
+    from vllm_omni.model_executor.models.step_audio2.step_audio2_token2wav import StepAudio2Token2WavCore
+
+    recorded: list[tuple[str, dict]] = []
+
+    def _fake_autocast(device_type, **kwargs):
+        recorded.append((device_type, kwargs))
+        return ("AUTOCAST", device_type, kwargs)
+
+    monkeypatch.setattr("torch.amp.autocast", _fake_autocast)
+
+    for fp16 in (False, True):
+        core_cpu = StepAudio2Token2WavCore("/tmp/fake-token2wav", float16=fp16, device="cpu")
+        assert isinstance(core_cpu._flow_autocast(), type(nullcontext()))
+    assert recorded == []
+
+    core_cuda_fp32 = StepAudio2Token2WavCore("/tmp/fake-token2wav", float16=False, device="cuda")
+    assert core_cuda_fp32._flow_autocast() == ("AUTOCAST", "cuda", {"enabled": False})
+
+    core_cuda_fp16 = StepAudio2Token2WavCore("/tmp/fake-token2wav", float16=True, device="cuda")
+    assert core_cuda_fp16._flow_autocast() == ("AUTOCAST", "cuda", {"dtype": torch.float16})
+
+
+def test_token2wav_core_fp16_flow_to_fp32_hift_contract(monkeypatch):
+    from contextlib import contextmanager
+
+    from vllm_omni.model_executor.models.step_audio2.step_audio2_token2wav import (
+        StepAudio2Token2WavCore,
+        _StreamState,
+    )
+
+    core = StepAudio2Token2WavCore("/tmp/fake-token2wav", float16=True, device="cpu")
+
+    autocast_entries = 0
+
+    @contextmanager
+    def _spy_autocast():
+        nonlocal autocast_entries
+        autocast_entries += 1
+        yield
+
+    monkeypatch.setattr(core, "_flow_autocast", _spy_autocast)
+
+    hift_input_dtypes: list[torch.dtype] = []
+
+    class _FakeEstimator:
+        out_channels = 80
+
+        def forward_chunk(self, x, mu, t, spks, cond, cnn_cache=None, att_cache=None):
+            b = x.shape[0]
+            t_len = x.shape[2]
+            return (
+                torch.zeros(b, 80, t_len, dtype=torch.float16),
+                torch.zeros(1, b, 4, 2, dtype=torch.float16),
+                torch.zeros(1, b, 2, t_len, 4, dtype=torch.float16),
+            )
+
+    class _FakeDecoder:
+        inference_cfg_rate = 0.7
+        t_scheduler = "cosine"
+        rand_noise = torch.zeros(1, 80, 64, dtype=torch.float16)
+        estimator = _FakeEstimator()
+
+    class _FakeEncoder:
+        def forward_chunk(self, xs, last_chunk=False, cnn_cache=None, att_cache=None):
+            t_len = xs.shape[1] * 2
+            return (
+                torch.zeros(1, t_len, 80, dtype=torch.float16),
+                torch.zeros(1, 1, 4, 2, dtype=torch.float16),
+                torch.zeros(1, 1, 2, t_len, 4, dtype=torch.float16),
+            )
+
+    class _FakeFlow:
+        def __init__(self):
+            self.decoder = _FakeDecoder()
+            self.encoder = _FakeEncoder()
+            self.spk_embed_affine_layer = lambda s: s.to(torch.float16)
+            self.input_embedding = lambda tok: torch.zeros(tok.shape[0], tok.shape[1], 80, dtype=torch.float16)
+            self.encoder_proj = lambda h: h
+
+        def inference(self, *args, **kwargs):
+            return torch.zeros(1, 80, 6, dtype=torch.float16)
+
+        def setup_cache(self, prompt_tokens, prompt_mels, spk_emb, n_timesteps=10):
+            return {
+                "conformer_cnn_cache": torch.zeros(1, 1, 4, 2, dtype=torch.float16),
+                "conformer_att_cache": torch.zeros(1, 1, 2, 4, 4, dtype=torch.float16),
+                "estimator_cnn_cache": torch.zeros(n_timesteps, 1, 2, 4, 2, dtype=torch.float16),
+                "estimator_att_cache": torch.zeros(n_timesteps, 1, 2, 2, 4, 4, dtype=torch.float16),
+            }
+
+        def inference_chunk(self, token, spk, cache, last_chunk=False, n_timesteps=10):
+            t_len = token.shape[1] * 2
+            return torch.zeros(1, 80, t_len, dtype=torch.float16), cache
+
+    class _FakeHiFT:
+        def inference(self, speech_feat, cache_source=None):
+            hift_input_dtypes.append(speech_feat.dtype)
+            assert speech_feat.dtype == torch.float32
+            samples = speech_feat.shape[2] * 480
+            return torch.zeros(1, samples, dtype=torch.float32), torch.zeros(1, 1, samples, dtype=torch.float32)
+
+    core._flow = _FakeFlow()
+    core._hift = _FakeHiFT()
+    core._models_loaded = True
+    prompt_wav = "fake_prompt.wav"
+    core.cache[prompt_wav] = (
+        torch.zeros(1, 4, dtype=torch.int32),
+        torch.tensor([4], dtype=torch.int32),
+        torch.zeros(1, 192, dtype=torch.float32),
+        torch.zeros(1, 8, 80, dtype=torch.float32),
+        torch.tensor([8], dtype=torch.int32),
+    )
+
+    # 1. Non-streaming forward
+    wav = core.forward([1, 2, 3], prompt_wav, return_bytes=False)
+    assert wav.dtype == torch.float32
+    assert autocast_entries == 1
+
+    # 2. setup_stream_for
+    state = _StreamState()
+    core.setup_stream_for(prompt_wav, state)
+    assert state.setup_done is True
+    assert autocast_entries == 2
+
+    # 3. stream_chunk_for (even if hift cache mel is half, _run_hift_chunk casts chunk_mel;
+    # here test normal FP32 cache + FP16 chunk_mel and also explicit FP16 chunk_mel with float cast).
+    # Use >=5 tokens per chunk so HiFT output (t_len*480 >= 4800) exceeds source_cache_len (3840).
+    chunk_wav = core.stream_chunk_for([4, 5, 6, 7, 8], prompt_wav, last_chunk=False, state=state)
+    assert chunk_wav.dtype == torch.float32
+    assert autocast_entries == 3
+
+    # Verify _run_hift_chunk casts chunk_mel to float even with FP16 cache edge
+    state.hift_cache_dict["mel"] = state.hift_cache_dict["mel"].to(torch.float16)
+    chunk_wav2 = core.stream_chunk_for([7, 8, 9, 10, 11], prompt_wav, last_chunk=True, state=state)
+    assert chunk_wav2.dtype == torch.float32
+    assert autocast_entries == 4
+
+    # 4. stream_chunks_batch_for (2 requests -> exercises batched CFM)
+    s1, s2 = _StreamState(), _StreamState()
+    core.setup_stream_for(prompt_wav, s1)
+    core.setup_stream_for(prompt_wav, s2)
+    assert autocast_entries == 6
+    batch_wavs = core.stream_chunks_batch_for(
+        [
+            ([10, 11, 12, 13, 14], prompt_wav, False, s1),
+            ([20, 21, 22, 23, 24], prompt_wav, True, s2),
+        ],
+        use_batched_cfm=True,
+    )
+    assert len(batch_wavs) == 2
+    assert all(w.dtype == torch.float32 for w in batch_wavs)
+    assert autocast_entries == 7
+    assert hift_input_dtypes == [torch.float32] * 5
