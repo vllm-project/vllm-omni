@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from vllm_omni.engine.duplex.session.action_ledger import (
@@ -615,6 +617,40 @@ def test_per_action_provenance_stays_with_its_action_across_the_scope() -> None:
     assert set_.model_actions == ((first, {}, second), ({},), (third,))
     assert [action.model for record in set_.records() for action in record.actions] == [first, {}, second, {}, third]
     assert set_.model == {"rep_penalty": 1.05}
+
+
+@pytest.mark.parametrize(
+    ("model_actions", "expected"),
+    [
+        pytest.param(None, [{}, {}, {}], id="absent-column"),
+        pytest.param((({"k": 1}, {"k": 2}),), [{"k": 1}, {"k": 2}, {}], id="short-column"),
+        pytest.param((({"k": 1},), ({"k": 3},)), [{"k": 1}, {}, {"k": 3}], id="short-unit"),
+    ],
+)
+def test_records_tolerate_a_missing_or_partial_model_actions_column(model_actions, expected) -> None:
+    """Direct construction skips ``from_wire``'s fill-in: an absent column, a unit it does not reach, or an action a unit's tuple does not reach reads as an empty ``model``."""
+    set_ = DuplexActionRecordSet(
+        session_id="s1",
+        response_id="r1",
+        epoch=0,
+        turn_id=1,
+        status="completed",
+        token_ids=(11, 12, 13),
+        logprobs=(-0.25, None, -0.5),
+        action_kinds=("sampled", "reemit", "sampled"),
+        reason_codes=("", "terminator_reemit", ""),
+        stream_names=("content", "boundary", "content"),
+        unit_offsets=(0, 2, 3),
+        stage_ids=(0, 0),
+        input_modalities=("audio", "audio"),
+        input_origins=("client", "client"),
+        input_commit_ns=(101, None),
+        emission_ns=(1000, 1001),
+        sampling_params=({"temperature": 0.7}, {"temperature": 0.7}),
+    )
+    if model_actions is not None:
+        set_ = replace(set_, model_actions=model_actions)
+    assert [action.model for record in set_.records() for action in record.actions] == expected
 
 
 def test_rejected_seed_mismatch_leaves_the_scope_unchanged() -> None:

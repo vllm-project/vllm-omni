@@ -2007,8 +2007,6 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         for name in ("listen_prob_scale", "listen_top_k"):
             if isinstance(payload, dict) and name in payload:
                 extension[name] = payload[name]
-        if early:
-            extension["listen_top_k_early"] = True
         if reason is not None:
             kind, action_reason = ACTION_FORCED, reason
         elif raw_sampled is None:
@@ -2019,7 +2017,10 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             logprob = stage2_logprob if boundary_prob is None else capture_log1m(boundary_prob) + stage2_logprob
             if rewritten or early:
                 kind, action_reason = ACTION_FORCED, "mid_turn_listen_rewrite" if rewritten else "listen_top_k_early"
-                model_actions = [{"minicpmo_duplex": {"sampled_token": int(raw_sampled)}}]
+                action_model: dict[str, Any] = {"sampled_token": int(raw_sampled)}
+                if early:
+                    action_model["listen_top_k_early"] = True
+                model_actions = [{"minicpmo_duplex": action_model}]
         terminators: list[dict[str, Any]] = []
         if token in self._minicpmo45_chunk_terminator_token_ids(token_ids):
             terminators.append({"token_id": int(token), "kind": self._minicpmo45_terminator_kind(token, token_ids)})

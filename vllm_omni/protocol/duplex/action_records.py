@@ -157,6 +157,7 @@ class DuplexActionRecordSet:
         """Derive the per-unit records view."""
         for unit_index in range(self.num_units()):
             start, end = self.unit_offsets[unit_index], self.unit_offsets[unit_index + 1]
+            unit_models = self.model_actions[unit_index] if unit_index < len(self.model_actions) else ()
             actions = tuple(
                 DuplexAction(
                     token_id=self.token_ids[offset],
@@ -164,7 +165,7 @@ class DuplexActionRecordSet:
                     action_kind=self.action_kinds[offset],
                     reason=self.reason_codes[offset] or None,
                     stream=self.stream_names[offset],
-                    model=self.model_actions[unit_index][offset - start],
+                    model=unit_models[offset - start] if offset - start < len(unit_models) else {},
                 )
                 for offset in range(start, end)
             )

@@ -263,7 +263,8 @@ the truncation set `{temperature, top_k, top_p}`; every other distribution
 input rides the namespaced `model` extension (MiniCPM-o: `repetition_penalty`,
 and `listen_prob_scale` / `listen_top_k` when set). Scope constants ride `model`;
 per-action provenance rides `model_actions` (MiniCPM-o: the draw a forced
-emission replaced, as `sampled_token`).
+emission replaced, as `sampled_token`, and `listen_top_k_early` on an early
+return).
 
 MiniCPM-o 4.5 records these classes on stage 0 (stream `boundary` when the
 token is a chunk terminator, else `content`; greedy rows consume no RNG):
@@ -280,12 +281,13 @@ token is a chunk terminator, else `content`; greedy rows consume no RNG):
 | Terminator lookahead | `reemit` | `terminator_reemit` | none | none |
 
 A forced emission carries the replaced draw as `sampled_token` in its action's
-`minicpmo_duplex` entry of `model_actions`; the early return also marks the
-scope's `minicpmo_duplex` extension with `listen_top_k_early`, and when the
-mid-turn rewrite stacks on it the rewrite owns the reason. The recorded
-boundary probability `p0` is an fp32 softmax of the raw logits; the draw
-compares against the probability in the logits' dtype, so a BF16 row whose
-gap rounds `p0` to 1.0 still records `log p0 < 0`. A unit
+`minicpmo_duplex` entry of `model_actions`, and an early return adds
+`listen_top_k_early` to that same entry: the marker rides the action because a
+mid-turn rewrite stacked on an early return takes the rewrite's reason,
+`mid_turn_listen_rewrite`, so the reason alone cannot say which action rewound
+its stage-2 draw. The recorded boundary probability `p0` is an fp32 softmax of
+the raw logits; the draw compares against the probability in the logits' dtype,
+so a BF16 row whose gap rounds `p0` to 1.0 still records `log p0 < 0`. A unit
 marked `is_speech` keeps a sampled listen (the policy yields) and ends the turn;
 silence during the model's own turn still rewrites listen to `tts_bos`.
 
@@ -315,7 +317,7 @@ generator map is the sampling metadata's own.
 - The producer module: `tests/model_executor/test_duplex_action_capture.py`.
 - The MiniCPM-o producer against an independent fp32 recompute (BF16 logits
   included), its forcing taxonomy, two forced draws kept apart in one scope,
-  and the capture-off path:
+  the early-return marker kept on its own action, and the capture-off path:
   `tests/model_executor/models/minicpmo_4_5/test_duplex_action_capture.py`;
   the publish on the dedicated field in
-  `tests/model_executor/models/minicpmo_4_5/test_duplex_mrv2_sampling.py`.
+  `tests/model_executor/models/minicpmo_4_5/test_minicpmo_duplex_sampling.py`.

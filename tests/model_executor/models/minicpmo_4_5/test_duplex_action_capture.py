@@ -10,7 +10,8 @@ truncation and the repetition penalty steer the draw but not the record.
 Taxonomy, seeded replay, cap-without-draw, the two mask-pinned classes, the
 listen early return, same-step publication, the generator device, the per-unit
 capture seq and the unit counter stamp are pinned beside it; two forced
-draws in one scope keep their own provenance, and a BF16 boundary hit records
+draws in one scope keep their own provenance, the early-return marker stays on
+its own action beside both listen rewrites, and a BF16 boundary hit records
 the fp32 probability without touching the draw.
 """
 
@@ -511,9 +512,9 @@ def test_capture_records_listen_top_k_early_as_forced_with_the_raw_draw() -> Non
     """The listen early return replaces the policy's draw with listen and rewinds its uniform.
 
     The record is ``forced``/``listen_top_k_early``: the action's ``model_actions`` entry carries
-    the replaced draw as ``sampled_token`` and ``logprob`` is its two-stage joint (never the forced
-    listen's), with the listen knobs in the scope's model extension. The greedy row's draw is its
-    argmax, so its replaced token is known.
+    the replaced draw as ``sampled_token`` with the rewind marker ``listen_top_k_early``, and
+    ``logprob`` is its two-stage joint (never the forced listen's), with the listen knobs in the
+    scope's model extension. The greedy row's draw is its argmax, so its replaced token is known.
     """
     knobs: dict[int, dict[str, Any]] = {0: {"listen_prob_scale": 1.5, "listen_top_k": 2}, 4: {"listen_top_k": 2}}
     model, _, md, steps = _setup(0, max_chars=10**6, turns_open=False, payloads=knobs)
@@ -532,8 +533,8 @@ def test_capture_records_listen_top_k_early_as_forced_with_the_raw_draw() -> Non
         raw = record["model_actions"][0]["minicpmo_duplex"]["sampled_token"]
         assert tokens[row] == LISTEN and record["token_ids"] == [LISTEN]
         assert record["action_kinds"] == ["forced"] and record["reason_codes"] == ["listen_top_k_early"]
-        assert record["model_actions"] == [{"minicpmo_duplex": {"sampled_token": raw}}]
-        assert extension == {"repetition_penalty": 1.05, "listen_top_k_early": True, **knobs[row]}
+        assert record["model_actions"] == [{"minicpmo_duplex": {"sampled_token": raw, "listen_top_k_early": True}}]
+        assert extension == {"repetition_penalty": 1.05, **knobs[row]}
         assert record["terminators"] == [{"token_id": LISTEN, "kind": "listen"}]
         assert math.isclose(
             record["logprobs"][0], _joint(logits[row], row_params[row][0], raw), rel_tol=1e-3, abs_tol=1e-4
@@ -543,12 +544,11 @@ def test_capture_records_listen_top_k_early_as_forced_with_the_raw_draw() -> Non
     for row in (1, 2, 3, 5):
         record = entries[f"req-{row}"]
         assert record["model"]["minicpmo_duplex"] == {"repetition_penalty": 1.05}
-        assert "listen_top_k_early" not in record["model"]["minicpmo_duplex"]
         assert "model_actions" not in record
 
 
 def test_capture_early_listen_rewritten_to_tts_bos_records_the_rewrite() -> None:
-    """Stacked overrides: the mid-turn rewrite owns the reason; the scope extension keeps the early return, the action's entry the draw."""
+    """Stacked overrides: the mid-turn rewrite owns the reason; the action's entry keeps the draw and the early return."""
     knobs = {"listen_top_k": 1}
     model, states, md, steps = _setup(0, max_chars=10**6, payloads={1: knobs})  # row 1's turn is open
     _enable_capture(model, payloads={1: knobs})
@@ -559,8 +559,9 @@ def test_capture_early_listen_rewritten_to_tts_bos_records_the_rewrite() -> None
     extension = record["model"]["minicpmo_duplex"]
     assert record["token_ids"] == [TTS_BOS]
     assert record["action_kinds"] == ["forced"] and record["reason_codes"] == ["mid_turn_listen_rewrite"]
-    assert extension["listen_top_k_early"] is True and extension["listen_top_k"] == 1
+    assert extension == {"repetition_penalty": 1.05, "listen_top_k": 1}
     raw = record["model_actions"][0]["minicpmo_duplex"]["sampled_token"]
+    assert record["model_actions"] == [{"minicpmo_duplex": {"sampled_token": raw, "listen_top_k_early": True}}]
     assert math.isclose(record["logprobs"][0], _joint(logits[1], temperature, raw), rel_tol=1e-3, abs_tol=1e-4)
     assert record["terminators"] == [] and record["stream_names"] == ["content"]
 
@@ -588,17 +589,58 @@ def test_two_early_listens_in_one_scope_keep_their_own_sampled_token() -> None:
     ledger.seal_for_close()
     [record_set] = ledger.take_terminal_sets()
     assert record_set.response_id is None and record_set.num_units() == 2
-    scope_extension = {"minicpmo_duplex": {"repetition_penalty": 1.05, "listen_top_k": 2, "listen_top_k_early": True}}
+    scope_extension = {"minicpmo_duplex": {"repetition_penalty": 1.05, "listen_top_k": 2}}
     assert record_set.model == scope_extension
     assert record_set.model_actions == (
-        ({"minicpmo_duplex": {"sampled_token": 18}},),
-        ({"minicpmo_duplex": {"sampled_token": 17}},),
+        ({"minicpmo_duplex": {"sampled_token": 18, "listen_top_k_early": True}},),
+        ({"minicpmo_duplex": {"sampled_token": 17, "listen_top_k_early": True}},),
     )
     first, second = (record.actions[0] for record in record_set.records())
     assert [record.model for record in record_set.records()] == [scope_extension] * 2
     for action, raw in ((first, 18), (second, 17)):
         assert action.action_kind == "forced" and action.reason == "listen_top_k_early" and action.token_id == LISTEN
-        assert action.model == {"minicpmo_duplex": {"sampled_token": raw}}
+        assert action.model == {"minicpmo_duplex": {"sampled_token": raw, "listen_top_k_early": True}}
+
+
+def test_early_return_marker_stays_on_its_action_beside_every_listen_rewrite() -> None:
+    """Both listen rewrites share the reason ``mid_turn_listen_rewrite``; the rewind marker rides the action, not the scope.
+
+    One unit of one scope holds the three listen classes: row 1 draws listen in its open turn and is rewritten with no
+    early return; row 0's early return (listen ranks second, within its ``listen_top_k`` of 2) is then rewritten too,
+    so the rewrite owns the reason and both read ``mid_turn_listen_rewrite``; greedy row 4's early return stands in a
+    closed turn as ``listen_top_k_early``. The scope extension carries the knobs and no marker; only the early rows'
+    entries carry ``listen_top_k_early``.
+    """
+    knobs = {0: {"listen_top_k": 2}, 4: {"listen_top_k": 2}}
+    model, states, md, steps = _setup(0, max_chars=10**6, payloads=knobs)
+    states[0].current_turn_ended = False
+    _enable_capture(model, payloads=knobs)
+    logits = steps[0].clone()
+    logits[0, 18], logits[0, LISTEN], logits[0, 17] = 60.0, 11.0, 10.0
+    logits[4, 17], logits[4, LISTEN] = 10.0, 8.0
+    out = model._sample_minicpmo45_native_duplex_stage0(logits, md, duplex_rows=list(range(6)))
+    tokens = out.sampled_token_ids.squeeze(-1).tolist()
+    assert [tokens[row] for row in (0, 1, 4)] == [TTS_BOS, TTS_BOS, LISTEN]
+    entries = {k: decode_unit_payload(v) for k, v in _published(model).items()}
+    ledger = SessionActionLedger(session_id="sess-capture")
+    for row in (0, 1, 4):
+        ledger.ingest(entries[f"req-{row}"], epoch=0, turn_id=1, response_id=None, stage_id=0)
+    ledger.seal_for_close()
+    [record_set] = ledger.take_terminal_sets()
+    assert record_set.model == {"minicpmo_duplex": {"repetition_penalty": 1.05, "listen_top_k": 2}}
+    assert record_set.unit_offsets == (0, 3)
+    [record] = record_set.records()
+    assert [action.reason for action in record.actions] == [
+        "mid_turn_listen_rewrite",
+        "mid_turn_listen_rewrite",
+        "listen_top_k_early",
+    ]
+    assert [action.token_id for action in record.actions] == [TTS_BOS, TTS_BOS, LISTEN]
+    assert [action.model for action in record.actions] == [
+        {"minicpmo_duplex": {"sampled_token": 18, "listen_top_k_early": True}},
+        {"minicpmo_duplex": {"sampled_token": LISTEN}},
+        {"minicpmo_duplex": {"sampled_token": 17, "listen_top_k_early": True}},
+    ]
 
 
 def test_capture_boundary_logprob_is_fp32_on_bf16_logits_and_the_draw_is_unchanged() -> None:

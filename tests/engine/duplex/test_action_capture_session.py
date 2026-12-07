@@ -316,7 +316,7 @@ async def test_each_forced_action_drains_with_its_own_sampled_token() -> None:
     try:
         await h.run(append_audio())
         request_id = h.stage0_request_id()
-        scope_extension = {"minicpmo_duplex": {"repetition_penalty": 1.05, "listen_top_k_early": True}}
+        scope_extension = {"minicpmo_duplex": {"repetition_penalty": 1.05}}
         for seq, unit_index, raw in ((1, 1, 17), (2, 2, 23)):
             unit = SimpleNamespace(
                 request_id=request_id,
@@ -336,7 +336,7 @@ async def test_each_forced_action_drains_with_its_own_sampled_token() -> None:
                     kinds=("forced",),
                     reasons=("listen_top_k_early",),
                     model=scope_extension,
-                    model_actions=({"minicpmo_duplex": {"sampled_token": raw}},),
+                    model_actions=({"minicpmo_duplex": {"sampled_token": raw, "listen_top_k_early": True}},),
                 ),
             )
             assert "error" not in types(events), events
