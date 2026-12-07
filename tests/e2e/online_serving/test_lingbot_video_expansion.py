@@ -2,11 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 """
-L4 expansion coverage for ``robbyant/lingbot-video-dense-1.3b``.
+Expansion coverage for ``robbyant/lingbot-video-dense-1.3b``.
 
-This file remains dense-only. Baseline T2I/T2V/TI2V for the dense checkpoint
-lives in ``test_lingbot_video.py`` (L2/L3). MoE smoke stays in
-``test_lingbot_video_moe.py`` (L4). Distributed feature rows belong in follow-up
+This file remains dense-only and is marked ``slow`` (CUDA weekly E2E, with
+the same nodes still selected by AMD nightly). Baseline T2I/T2V/TI2V for the
+dense checkpoint lives in ``test_lingbot_video.py``. MoE smoke stays in
+``test_lingbot_video_moe.py``. Distributed feature rows belong in follow-up
 PRs.
 """
 
@@ -20,7 +21,7 @@ from tests.helpers.runtime import OmniServer, OmniServerParams, OpenAIClientHand
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
-pytestmark = [pytest.mark.diffusion, pytest.mark.full_model]
+pytestmark = [pytest.mark.diffusion, pytest.mark.slow]
 
 MODEL = "robbyant/lingbot-video-dense-1.3b"
 PROMPT = "a robotic arm picks up a red block"

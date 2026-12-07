@@ -7,9 +7,9 @@ Online serving smoke for ``robbyant/lingbot-video-dense-1.3b``.
 ``test_text_to_image_001`` and ``test_video_generation_modes_001`` are the
 baseline T2I / T2V+TI2V cases (``slow``) on one CUDA weekly E2E job.
 ``--run-level=full_model`` loads real weights (same path as
-``advanced_model``) and does not change collection. Heavier MoE and World
-coverage stays on the ``full_model`` grade in ``test_lingbot_video_moe.py``
-/ ``test_lingbot_world_v2.py``.
+``advanced_model``) and does not change collection. Dense expansion, MoE,
+and MoE offload cases are also ``slow`` and run from separate CUDA weekly
+jobs. LingBot World stays ``full_model`` in ``test_lingbot_world_v2.py``.
 
 From ``tests/``::
 
