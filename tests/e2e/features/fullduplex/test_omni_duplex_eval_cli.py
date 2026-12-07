@@ -29,6 +29,7 @@ from vllm_omni.benchmarks.duplex_session_metrics import (
 )
 from vllm_omni.clients import duplex as duplex_client
 from vllm_omni.clients.duplex import EventCollector
+from vllm_omni.clients.realtime import RealtimeEventCollector
 from vllm_omni.entrypoints.cli.benchmark import omni_duplex_eval as cli
 from vllm_omni.entrypoints.cli.benchmark.omni_duplex_eval import OmniDuplexEvalSubcommand
 
@@ -919,11 +920,11 @@ def test_residual_unit_decision_follows_the_committed_event():
     # A failed reply is terminal: nothing is promoted after it.
     assert runner._residual_unit_decided([created, committed, failed], 0) is True
     assert runner._residual_unit_decided([committed, late_created, late_failed], 0) is True
+    collector = RealtimeEventCollector()
+    for event in (created, committed, cancelled):
+        collector.add(event)
     state = runner._completion_diagnostics(
-        [created, committed, cancelled],
-        0,
-        response_ids=["r1"],
-        stable_since=time.monotonic() - runner._COMPLETION_SETTLE_S - 1,
+        collector, 0, stable_since=time.monotonic() - runner._COMPLETION_SETTLE_S - 1
     )
     assert state["committed_observed"] is True
     assert state["open_response_ids_at_commit"] == ["r1"]

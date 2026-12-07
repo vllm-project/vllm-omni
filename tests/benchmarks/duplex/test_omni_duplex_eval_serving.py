@@ -888,6 +888,53 @@ async def test_padding_listens_do_not_reset_the_drain_quiet_window(tmp_path, pre
 
 
 @pytest.mark.asyncio
+async def test_drain_timeout_reports_the_error_used_by_the_deadline_decision(tmp_path, prepared, monkeypatch):
+    sample = _samples(tmp_path)[0]
+    code = "runtime_data_plane_unterminated_unit"
+    monkeypatch.setattr(runner, "_COMPLETION_SETTLE_S", 60.0)
+    monkeypatch.setattr(runner, "_drain_timeout_s", lambda duration: 1.0)
+
+    async def handler(socket):
+        async for raw in socket:
+            kind = json.loads(raw)["type"]
+            if kind == "session.update":
+                await socket.send(json.dumps({"type": "session.created"}))
+            elif kind == "input_audio_buffer.commit":
+                await socket.send(
+                    json.dumps(
+                        {
+                            "type": "input_audio_buffer.committed",
+                            "item_id": "clip",
+                            "event": {"epoch": 0, "processing_required": True},
+                        }
+                    )
+                )
+                await socket.send(json.dumps({"type": "error", "error": {"code": code}}))
+            elif kind == "session.close":
+                await socket.send(json.dumps({"type": "error", "error": {"code": "close_error"}}))
+                await socket.send(json.dumps({"type": "session.closed"}))
+                return
+
+    async with websockets.serve(handler, "127.0.0.1", 0) as server:
+        result = await runner.generate_sample(
+            sample.sample,
+            url=f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1/realtime",
+            model="mock",
+            ref_audio=None,
+            output_root=tmp_path,
+            prepared=prepared,
+            turn_detection="none",
+            defer_artifacts=True,
+        )
+    state = result.diagnostics["drain_timeout_state"]
+    assert state["quiet_window_satisfied"] is False
+    assert state["normal_terminal_decision"] is False
+    assert state["settled_silence_terminal_decision"] is True
+    assert state["completion_state_events"][-1] == {"type": "error", "error_code": code}
+    assert state["completion_state_events_after_timeout"] == [{"type": "error", "error_code": "close_error"}]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("turn_detection", ["none", "server_vad"])
 @pytest.mark.parametrize(
     ("queued_reply", "after_drain_check"),

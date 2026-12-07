@@ -41,7 +41,7 @@ from vllm_omni.benchmarks.duplex_session_inputs import (
 )
 
 if TYPE_CHECKING:
-    from vllm_omni.clients.realtime import RealtimeDuplexClient
+    from vllm_omni.clients.realtime import RealtimeDuplexClient, RealtimeEventCollector
 
 from .omni_duplex_eval_clock import extract_timed_chunks, extract_timed_sentences, has_response_chunks
 from .omni_duplex_eval_media import (
@@ -409,13 +409,13 @@ def _completion_activity(
 
 
 def _completion_diagnostics(
-    events: list[dict[str, object]],
+    collector: RealtimeEventCollector,
     start: int,
     *,
-    response_ids: list[str],
     stable_since: float,
 ) -> dict[str, object]:
     """Return a compact state trace for a drain timeout."""
+    events = collector.events
     committed_at = next(
         (index for index in range(start, len(events)) if events[index].get("type") == "input_audio_buffer.committed"),
         None,
@@ -448,6 +448,7 @@ def _completion_diagnostics(
         if event_type in _COMPLETION_ACTIVITY:
             event_type_counts[event_type] = event_type_counts.get(event_type, 0) + 1
         if event_type not in {
+            "error",
             "input_audio_buffer.committed",
             "duplex.input.processed",
             "response.created",
@@ -456,6 +457,9 @@ def _completion_diagnostics(
         }:
             continue
         row: dict[str, object] = {"type": event_type}
+        if event_type == "error":
+            error = event.get("error")
+            row["error_code"] = error.get("code") if isinstance(error, dict) else event.get("code")
         if event_type in {"input_audio_buffer.committed", "duplex.input.processed"}:
             details = event.get("event")
             if isinstance(details, dict):
@@ -475,8 +479,9 @@ def _completion_diagnostics(
                 row["model_listen"] = metadata.get("model_listen")
                 row["buffering"] = metadata.get("buffering")
         state_events.append(row)
-    known_response_ids = sorted(set(response_ids))
+    known_response_ids = sorted(set(collector.response_ids))
     quiet_for_s = max(0.0, time.monotonic() - stable_since)
+    last_error = collector.last_unanswered_model_error
     return {
         "committed_observed": committed_at is not None,
         "open_response_ids_at_commit": sorted(created_before - finished_before),
@@ -486,8 +491,10 @@ def _completion_diagnostics(
         "quiet_for_s": quiet_for_s,
         "settle_required_s": _COMPLETION_SETTLE_S,
         "quiet_window_satisfied": quiet_for_s >= _COMPLETION_SETTLE_S,
-        "normal_terminal_decision": _residual_unit_decided(events, start),
-        "settled_silence_terminal_decision": _residual_unit_decided(events, start, settled_silence_is_terminal=True),
+        "normal_terminal_decision": _residual_unit_decided(events, start, last_unanswered_error=last_error),
+        "settled_silence_terminal_decision": _residual_unit_decided(
+            events, start, last_unanswered_error=last_error, settled_silence_is_terminal=True
+        ),
         "completion_event_type_counts": event_type_counts,
         "completion_state_events": state_events,
     }
@@ -1044,9 +1051,8 @@ async def generate_sample(
                 else:
                     drain_timeout = str(exc)
                     drain_timeout_state = _completion_diagnostics(
-                        client.events.events,
+                        client.events,
                         commit_from,
-                        response_ids=client.events.response_ids,
                         stable_since=stable_since,
                     )
                     drain_timeout_event_count = len(client.events.events)
@@ -1111,9 +1117,8 @@ async def generate_sample(
         collector = client.events
     if drain_timeout_state is not None:
         drain_timeout_state["completion_state_events_after_timeout"] = _completion_diagnostics(
-            events,
+            collector,
             drain_timeout_event_count,
-            response_ids=client.events.response_ids,
             stable_since=time.monotonic(),
         )["completion_state_events"]
     timed = [sentence.as_dict() for sentence in extract_timed_sentences(events, clock=clock)]

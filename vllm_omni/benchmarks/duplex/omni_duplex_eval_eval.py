@@ -263,37 +263,33 @@ def evaluate_sample(
         chunks = normalize_response_chunks(raw)
         # Chunks keep their own boundary whitespace; legacy sentence items are stripped.
         separator = "" if has_response_chunks(raw) else " "
-        event_rows: list[dict[str, Any]] = []
-        if task == "correction" or not times:
-            response = separator.join(chunk["text"] for chunk in chunks).strip()
-            if not response:
-                # As with an empty reminder window, silence cannot satisfy the
-                # task. A judge may otherwise award credit for the reference.
-                event_rows.append({"response_segment": "", "success_score": 0})
-            else:
-                parsed = judge_result(
+
+        def score_segment(text: str, start: float | None = None) -> dict[str, Any]:
+            response = text.strip()
+            if response:
+                row = judge_result(
                     lambda **kw: judge.chat(
                         build_reminder_prompt(sample.question_text, response, task, sample.answer1), **kw
                     ),
                     ("success_score",),
                 )
-                event_rows.append({"response_segment": response, **parsed})
+            else:
+                row = {"success_score": 0}
+            row["response_segment"] = response
+            if start is None:
+                row.pop("start_time", None)
+            else:
+                row["start_time"] = start
+            return row
+
+        if task == "correction" or not times:
+            event_rows = [score_segment(separator.join(chunk["text"] for chunk in chunks))]
         else:
+            event_rows = []
             for start in times:
                 lo, hi = reminder_window(start, window_size)
-                response = separator.join(
-                    chunk["text"] for chunk in chunks if lo <= chunk["current_time"] <= hi
-                ).strip()
-                if not response:
-                    event_rows.append({"start_time": start, "response_segment": "", "success_score": 0})
-                else:
-                    parsed = judge_result(
-                        lambda **kw: judge.chat(
-                            build_reminder_prompt(sample.question_text, response, task, sample.answer1), **kw
-                        ),
-                        ("success_score",),
-                    )
-                    event_rows.append({"start_time": start, "response_segment": response, **parsed})
+                response = separator.join(chunk["text"] for chunk in chunks if lo <= chunk["current_time"] <= hi)
+                event_rows.append(score_segment(response, start))
         scores = [int(row.get("success_score", 0)) for row in event_rows]
         result["pr"] = {
             "events": event_rows,
