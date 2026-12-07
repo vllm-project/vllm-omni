@@ -23,7 +23,7 @@ import torch
 from torch.profiler import record_function
 from vllm.config import LoadConfig, VllmConfig
 from vllm.logger import init_logger
-from vllm.utils.mem_utils import DeviceMemoryProfiler, GiB_bytes, format_gib
+from vllm.utils.mem_utils import DeviceMemoryProfiler, GiB_bytes
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
 from vllm_omni.config.stage_config import resolve_diffusion_stage_role
@@ -791,10 +791,10 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         peak_memory_mb = peak_reserved_bytes / (1024**2)
 
         logger.debug(
-            "Peak GPU memory (this request): %s GiB reserved, %s GiB allocated, %s GiB pool overhead (%.1f%%)",
-            format_gib(peak_reserved_bytes),
-            format_gib(peak_allocated_bytes),
-            format_gib(pool_overhead_bytes),
+            "Peak GPU memory (this request): %.2f GiB reserved, %.2f GiB allocated, %.2f GiB pool overhead (%.1f%%)",
+            peak_reserved_bytes / GiB_bytes,
+            peak_allocated_bytes / GiB_bytes,
+            pool_overhead_bytes / GiB_bytes,
             pool_overhead_bytes / peak_reserved_bytes * 100 if peak_reserved_bytes > 0 else 0.0,
         )
         return peak_memory_mb, peak_allocated_bytes / (1024**2)

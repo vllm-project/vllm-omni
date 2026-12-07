@@ -409,9 +409,14 @@ engine queues or change scheduler state.
 
 Diffusion outputs report peak reserved device memory in `peak_memory_mb` and
 peak allocated device memory in `peak_memory_allocated_mb`, both in MiB. They
-use the same allocator reset window on the primary worker. Requests that share
-an execution window can report the same peaks. Step execution carries both
-maxima through to the finished request.
+use the same allocator reset window on the primary worker. Requests executed
+in the same request-mode batch can report the same peaks.
+
+In step mode, the worker resets the counters when admitting new requests with
+no cached active request state. The window can span multiple scheduling
+batches. If request B joins while request A is still active, B can report peaks
+reached before it was admitted. Step execution carries both maxima through to
+the finished request.
 
 ## Lifecycle and cleanup
 
