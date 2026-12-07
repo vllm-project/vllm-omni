@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Resolve the MiniCPM-o default duplex deployment's CUDA and non-CUDA runners."""
 
-import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,7 +21,7 @@ from vllm_omni.engine.stage_init_utils import get_stage_connector_spec
 from vllm_omni.model_executor.models.minicpmo_4_5.config import (
     MINICPMO_NATIVE_ROPE_CONTEXT,
     MINICPMO_NPU_AR_WORKER,
-    npu_prefill_startup_environment,
+    npu_prefill_startup_config,
     resolve_vision_resampler_max_frames,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE
@@ -90,7 +89,6 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
     assert thinker.yaml_engine_args["max_model_len"] == 40960
     assert thinker.yaml_engine_args["kv_cache_memory_bytes"] == 14 * 2**30
     thinker_options = thinker.yaml_engine_args["additional_config"]
-    assert thinker_options["encoder_enable_npu_graph"] is True
     assert thinker_options["encoder_max_npu_graphs"] == 4
     assert thinker.yaml_engine_args["hf_overrides"]["rope_parameters"]["rope_type"] == "yarn"
     assert "per_request_rope" not in thinker_options
@@ -228,7 +226,7 @@ def test_legacy_options_override_inherited_new_names(monkeypatch, tmp_path) -> N
     thinker, _, vocoder = merge_pipeline_deploy(MINICPMO_4_5_PIPELINE, config)
     options = thinker.yaml_engine_args["additional_config"]
     assert options["per_request_rope"] is False
-    assert options["encoder_enable_npu_graph"] is True
+    assert options["encoder_max_npu_graphs"] == 4
     assert vocoder.yaml_engine_args["additional_config"]["replica_routing_policy"] == "default"
     extra = config.connectors["connector_of_shared_memory"]["extra"]
     assert extra["code2wav_primary_sync_scheduling"] is False
@@ -251,20 +249,31 @@ def test_legacy_global_routing_options_keep_stage_ownership() -> None:
 
 
 def test_two_card_prefill_startup_uses_private_markers(monkeypatch) -> None:
-    keys = ("MINICPMO_NPU_THINKER_PREFILL_STARTUP", "MINICPMO_NPU_TALKER_PREFILL_STARTUP")
-    for key in keys:
-        monkeypatch.delenv(key, raising=False)
-    with npu_prefill_startup_environment(get_deploy_config_path(_DEPLOY)):
-        assert all(key not in os.environ for key in keys)
+    with npu_prefill_startup_config(get_deploy_config_path(_DEPLOY), {}) as startup:
+        assert startup is None
 
-    with npu_prefill_startup_environment(get_deploy_config_path("minicpmo_4_5_2gpu.yaml")):
-        thinker, talker = (Path(os.environ[key]) for key in keys)
+    dual_deploy = "minicpmo_4_5_2gpu.yaml"
+    with npu_prefill_startup_config(get_deploy_config_path(dual_deploy), {}) as startup:
+        assert startup is not None
+        thinker, talker = (Path(startup.markers[stage_id]) for stage_id in (0, 1))
         assert thinker.parent == talker.parent and thinker != talker
         assert not thinker.exists() and not talker.exists()
+        _, stages = _resolve_stages(monkeypatch, "npu", dual_deploy)
+        for stage, marker in zip(stages[:2], (thinker, talker), strict=True):
+            stage.runtime_overrides.update(startup.stage_overrides[str(stage.stage_id)])
+            options = stage.to_omegaconf().engine_args.additional_config
+            assert options["_prefill_startup"]["marker"] == str(marker)
+            assert options["minicpmo_prefill_precapture"] is True
+        assert stages[0].to_omegaconf().engine_args.additional_config["vision_resampler_max_frames"] == 16
         talker.touch()
 
-    assert all(key not in os.environ for key in keys)
     assert not talker.parent.exists()
+
+    overrides = {"0": {"additional_config": {"minicpmo_prefill_precapture": False, "keep": 2}}}
+    with npu_prefill_startup_config(get_deploy_config_path(dual_deploy), {"stage_overrides": overrides}) as startup:
+        assert startup is not None
+        assert set(startup.markers) == {1}
+        assert startup.stage_overrides["0"] == overrides["0"]
 
 
 @pytest.mark.parametrize(("cards", "code2wav_device"), [(2, "1"), (3, "2")])

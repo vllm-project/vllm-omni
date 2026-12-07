@@ -96,11 +96,8 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             and (self.vllm_config.additional_config or {}).get("minicpmo_visual_a16_prefill") is True
         )
         self._visual_a16_reqs: set[str] = set()
-        self._thinker_prefill_startup_path = (
-            os.getenv("MINICPMO_NPU_THINKER_PREFILL_STARTUP")
-            if self.model_config.model_stage == "llm" and "MiniCPMO45" in str(self.model_config.architectures)
-            else None
-        )
+        startup = self.model_config.prefill_startup
+        self._prefill_startup_path = startup["marker"] if startup else None
 
     def _minicpmo_rope_model(self):
         thinker = getattr(self.model, "thinker", None)
@@ -210,7 +207,7 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             finally:
                 minicpmo_visual_precision.visual_prefill_active = False
                 context.skip_compiled = previous
-        startup_path = self._thinker_prefill_startup_path
+        startup_path = self._prefill_startup_path if self.model_config.model_stage == "llm" else None
         qualify_on_request = not startup_path and not self.model_config.enforce_eager
         if (
             (startup_path or qualify_on_request)
@@ -279,7 +276,7 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             previous = context.skip_compiled
             context.skip_compiled = True
         try:
-            startup_path = os.getenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP")
+            startup_path = self._prefill_startup_path
             qualify_on_request = not startup_path and use_eager and not self.model_config.enforce_eager
             if startup_path or qualify_on_request:
                 from vllm_omni.platforms.npu.worker.prefill_graph import run_prefill

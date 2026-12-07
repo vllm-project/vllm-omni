@@ -61,11 +61,7 @@ def test_kstep_talker_prefill_skips_compile_for_graph_reference_and_fallback(
         model_stage="tts", architectures=["MiniCPMO45OmniForConditionalGeneration"], enforce_eager=enforce_eager
     )
     runner.vllm_config = SimpleNamespace(model_config=runner.model_config)
-    marker = "MINICPMO_NPU_TALKER_PREFILL_STARTUP"
-    if startup_marker:
-        monkeypatch.setenv(marker, "startup-marker")
-    else:
-        monkeypatch.delenv(marker, raising=False)
+    runner._prefill_startup_path = "startup-marker" if startup_marker else None
     runner._kstep_ran_last = True
     context = SimpleNamespace(skip_compiled=False)
     monkeypatch.setattr(minicpmo_runner, "get_forward_context", lambda: context)

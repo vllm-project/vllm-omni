@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import asyncio
-import os
 import random
 from contextlib import aclosing
 from pathlib import Path
@@ -23,25 +22,25 @@ from vllm_omni.platforms.npu.worker.prefill_graph import (
 logger = init_logger(__name__)
 
 
-async def precapture_prefill(engine, *, shared_dir: str | None = None):
+async def precapture_prefill(engine, markers: dict[int, str], *, shared_dir: str | None = None):
     if shared_dir is None:
-        await _run_prefill_precapture(engine)
+        await _run_prefill_precapture(engine, markers)
         return
 
     directory = Path(shared_dir)
     done = directory / "minicpmo-prefill.done"
     async with AsyncFileLock(directory / "minicpmo-prefill.lock"):
         if not done.exists():
-            await _run_prefill_precapture(engine)
+            await _run_prefill_precapture(engine, markers)
             done.touch()
 
 
-async def _run_prefill_precapture(engine):
+async def _run_prefill_precapture(engine, markers):
     if "MiniCPMO45" not in str(engine.model_config.architectures):
         raise ValueError("Prefill precapture requires MiniCPM-o 4.5")
-    if marker := os.getenv("MINICPMO_NPU_THINKER_PREFILL_STARTUP"):
+    if marker := markers.get(0):
         await _precapture_thinker_prefill(engine, Path(marker))
-    if marker := os.getenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP"):
+    if marker := markers.get(1):
         await _precapture_talker_prefill(engine, Path(marker))
 
 

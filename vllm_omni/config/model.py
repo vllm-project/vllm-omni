@@ -172,6 +172,8 @@ class OmniModelConfig(ModelConfig):
     scheduling_metadata_adapter: str | None = None
     #: Dotted class path for this stage's optional scheduler window policy.
     scheduler_window_policy: str | None = None
+    # Server-local startup metadata carried to worker processes.
+    prefill_startup: dict[str, str] | None = field(default=None, repr=False)
 
     def compile_factors(self) -> CompileFactors:
         """Compile factors for the Omni Model config, used for the compile cache.
@@ -198,6 +200,7 @@ class OmniModelConfig(ModelConfig):
         factors = super(OmniModelConfig, hashed).compile_factors()
         # Window policies run in the scheduler and do not change the model graph.
         factors.pop("scheduler_window_policy", None)
+        factors.pop("prefill_startup", None)
         return factors
 
     @property

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,6 +19,8 @@ logger = init_logger(__name__)
 MINICPMO_NPU_AR_WORKER = "vllm_omni.platforms.npu.models.minicpmo_worker.MiniCPMONPUARWorker"
 MINICPMO_NATIVE_ROPE_CONTEXT = 10240
 DEFAULT_VISION_BATCH_SIZE = 16
+THINKER_STARTUP_PREFIX = "minicpmo-thinker-startup-"
+TALKER_STARTUP_PREFIX = "minicpmo-talker-startup-"
 
 
 def resolve_vision_resampler_max_frames(extra: Mapping[str, Any], vision_batch_size: int, *, is_npu: bool) -> int:
@@ -76,41 +78,61 @@ def read_bool_flag(extra: Mapping[str, Any], key: str, default: bool) -> bool:
     return parse_bool_flag(value, key)
 
 
+@dataclass(frozen=True)
+class NPUPrefillStartup:
+    markers: dict[int, str]
+    stage_overrides: dict[str, dict[str, Any]]
+
+
 @contextmanager
-def npu_prefill_startup_environment(deploy_config: str | Path) -> Iterator[None]:
-    """Share private startup markers with this service's local stage workers."""
+def npu_prefill_startup_config(
+    deploy_config: str | Path, engine_kwargs: Mapping[str, Any], *, shared_dir: str | None = None
+) -> Iterator[NPUPrefillStartup | None]:
+    """Pass server-local marker paths to the frontend and stage workers."""
     from vllm_omni.config.stage_config import _DEPLOY_DIR, resolve_deploy_yaml
+    from vllm_omni.entrypoints.utils import parse_stage_overrides
 
     path = Path(deploy_config)
     if path.parent == Path(".") and not path.exists():
         path = _DEPLOY_DIR / path
     deploy = resolve_deploy_yaml(path)
     if deploy.get("pipeline") != "minicpmo_4_5":
-        yield
+        yield None
         return
 
-    stage_names = {0: "THINKER", 1: "TALKER"}
-    markers = []
-    for stage in deploy.get("platforms", {}).get("npu", {}).get("stages", ()):
-        role = stage_names.get(stage["stage_id"])
-        if role is not None and read_bool_flag(
-            stage.get("additional_config") or {}, "minicpmo_prefill_precapture", False
-        ):
-            key = f"MINICPMO_NPU_{role}_PREFILL_STARTUP"
-            if key not in os.environ:
-                markers.append((key, role.lower()))
-    if not markers:
-        yield
+    flag = "minicpmo_prefill_precapture"
+    roles = {0: ("thinker", THINKER_STARTUP_PREFIX), 1: ("talker", TALKER_STARTUP_PREFIX)}
+    enabled = [
+        stage["stage_id"]
+        for stage in deploy.get("platforms", {}).get("npu", {}).get("stages", ())
+        if stage["stage_id"] in roles and read_bool_flag(stage.get("additional_config") or {}, flag, False)
+    ]
+    if not enabled:
+        yield None
         return
 
-    with TemporaryDirectory(prefix="minicpmo-prefill-") as directory:
-        for key, role in markers:
-            os.environ[key] = str(Path(directory) / role)
-        try:
-            yield
-        finally:
-            for key, _ in markers:
-                os.environ.pop(key, None)
+    overrides = parse_stage_overrides(engine_kwargs.get("stage_overrides"), filter_deploy_fields=False) or {}
+    global_options = engine_kwargs.get("additional_config") or {}
+    markers = {}
+    with ExitStack() as stack:
+        directory = Path(shared_dir or stack.enter_context(TemporaryDirectory(prefix="minicpmo-prefill-")))
+        for stage_id in enabled:
+            stage_overrides = overrides.get(str(stage_id), {})
+            options = stage_overrides.get("additional_config")
+            if options is None:
+                options = engine_kwargs.get(f"stage_{stage_id}_additional_config") or global_options
+            if not read_bool_flag(options, flag, True):
+                continue
+            role, request_prefix = roles[stage_id]
+            marker = markers[stage_id] = str(directory / f"minicpmo-prefill-{role}")
+            overrides[str(stage_id)] = {
+                **stage_overrides,
+                "additional_config": {
+                    **options,
+                    "_prefill_startup": {"marker": marker, "request_prefix": request_prefix},
+                },
+            }
+        yield NPUPrefillStartup(markers, overrides) if markers else None
 
 
 # Legacy environment switches for the Token2Wav TensorRT path (#6232). Each one

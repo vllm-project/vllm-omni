@@ -1441,6 +1441,8 @@ def _build_multi_api_stage_runtime(args: TrackingNamespace, num_api_servers: int
     from vllm_omni.engine.stage_runtime import StageRuntime
 
     kwargs = args.get_explicit_kwargs_dict()
+    if startup := getattr(args, "_omni_prefill_startup", None):
+        kwargs["stage_overrides"] = startup.stage_overrides
     model = kwargs.pop("model", None) or args.model
 
     trust_remote_code = kwargs.get("trust_remote_code")
@@ -1606,16 +1608,18 @@ def run_multi_api_server_omni(args: TrackingNamespace) -> None:
     stage_runtime = None
     api_server_manager = None
     engine_launch = None
-    startup_environment = ExitStack()
+    startup_config = ExitStack()
     try:
         deploy_config = getattr(args, "deploy_config", None)
         if deploy_config:
             from vllm_omni.platforms import current_omni_platform
 
             if current_omni_platform.is_npu():
-                from vllm_omni.model_executor.models.minicpmo_4_5.config import npu_prefill_startup_environment
+                from vllm_omni.model_executor.models.minicpmo_4_5.config import npu_prefill_startup_config
 
-                startup_environment.enter_context(npu_prefill_startup_environment(deploy_config))
+                args._omni_prefill_startup = startup_config.enter_context(
+                    npu_prefill_startup_config(deploy_config, args.get_explicit_kwargs_dict(), shared_dir=shared_dir)
+                )
         stage_runtime = _build_multi_api_stage_runtime(args, num_api_servers)
         with stage_runtime.launch_stage_engines(num_api_servers) as engine_launch:
             args._omni_stage_client_configs = engine_launch.client_configs
@@ -1645,7 +1649,8 @@ def run_multi_api_server_omni(args: TrackingNamespace) -> None:
             if stage_runtime is not None:
                 stage_runtime.shutdown()
         finally:
-            startup_environment.close()
+            startup_config.close()
+            args._omni_prefill_startup = None
             sock.close()
             remove_api_server_shared_dir(shared_dir)
         if shutdown_requested:

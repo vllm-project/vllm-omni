@@ -250,7 +250,6 @@ platforms:
         # Audio Conv1d stays eager; the transformer stack is what this graph replays.
         engine_extras:
           additional_config:
-            encoder_enable_npu_graph: true
             encoder_max_npu_graphs: 4  # Per encoder (vision/audio).
             vision_resampler_max_frames: 16
         max_num_batched_tokens: 8192

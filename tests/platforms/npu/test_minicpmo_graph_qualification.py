@@ -145,15 +145,17 @@ async def test_shared_prefill_startup_runs_once_and_waits_for_completion(tmp_pat
     finish = asyncio.Event()
     calls = []
 
-    async def warmup(engine):
+    async def warmup(engine, markers):
+        assert markers == {0: "thinker", 1: "talker"}
         calls.append(engine)
         entered.set()
         await finish.wait()
 
     monkeypatch.setattr(prefill_startup, "_run_prefill_precapture", warmup)
-    first = asyncio.create_task(prefill_startup.precapture_prefill("first", shared_dir=str(tmp_path)))
+    markers = {0: "thinker", 1: "talker"}
+    first = asyncio.create_task(prefill_startup.precapture_prefill("first", markers, shared_dir=str(tmp_path)))
     await asyncio.wait_for(entered.wait(), timeout=5)
-    second = asyncio.create_task(prefill_startup.precapture_prefill("second", shared_dir=str(tmp_path)))
+    second = asyncio.create_task(prefill_startup.precapture_prefill("second", markers, shared_dir=str(tmp_path)))
     await asyncio.sleep(0)
     assert not second.done()
     finish.set()
