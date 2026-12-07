@@ -50,7 +50,8 @@ def test_h200_cuda_keeps_stage_hf_overrides(monkeypatch):
 def test_duplex_cuda_profile(monkeypatch) -> None:
     config, stages = _resolve_stages(monkeypatch, "cuda")
     assert config.session_mode == "duplex"
-    assert config.duplex_session.max_sessions == 8
+    assert config.duplex_session.max_sessions == 16
+    assert all(s.yaml_engine_args["duplex_max_sessions"] == 16 for s in stages)
     thinker = stages[0].yaml_engine_args
     assert thinker["hf_overrides"] == {
         "vision_config": {"_attn_implementation": "sdpa"},

@@ -1,8 +1,6 @@
 # MiniCPM-o 4.5 using the turn-based engine and ordinary HTTP serving.
 base_config: minicpmo_4_5.yaml
 session_mode: turn
-duplex_session:
-  max_sessions: 16
 
 stages:
   - stage_id: 0

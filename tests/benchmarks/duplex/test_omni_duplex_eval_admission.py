@@ -2,10 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
+import websockets
 
 from vllm_omni.benchmarks.duplex import omni_duplex_eval_runner as runner
 from vllm_omni.clients.realtime import RealtimeEventCollector
@@ -43,6 +45,30 @@ async def test_rejected_open_retries_before_streaming(monkeypatch):
     for client in (refused, admitted):
         client.configure.assert_awaited_once_with("model", ref_audio="voice")
         client.__aexit__.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_capacity_rejection_retries_while_socket_is_still_open(monkeypatch):
+    connections = 0
+
+    async def serve(socket):
+        nonlocal connections
+        assert json.loads(await socket.recv())["type"] == "session.update"
+        connections += 1
+        if connections == 1:
+            await socket.send(json.dumps({"type": "error", "error": {"code": "resource_exhausted", "retryable": True}}))
+        else:
+            await socket.send(json.dumps({"type": "session.created"}))
+        await socket.wait_closed()
+
+    # Shorter than configure's 20 s timeout, longer than the retry backoff.
+    monkeypatch.setattr(runner, "_ADMISSION_RETRY_WINDOW_S", 3.0)
+    metrics = runner.AdmissionMetrics()
+    async with websockets.serve(serve, "127.0.0.1", 0) as server:
+        url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        async with runner._admitted_session(url, "model", None, admission=metrics):
+            assert connections == 2
+            assert metrics.retry_count == 1
 
 
 @pytest.mark.asyncio

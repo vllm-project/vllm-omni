@@ -2,9 +2,6 @@
 base_config: minicpmo_4_5.yaml
 pipeline: realtime_venus_omni
 
-duplex_session:
-  max_sessions: 16
-
 platforms:
   cuda:
     stages:

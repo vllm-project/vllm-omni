@@ -1504,6 +1504,73 @@ async def test_benchmark_bounds_decoded_media_and_shares_reference(tmp_path, pre
 
 
 @pytest.mark.asyncio
+async def test_cancel_during_dispatch_joins_requests_and_probe_before_profile_stop(tmp_path, monkeypatch):
+    samples = _samples(tmp_path)
+    tasks = {}
+    both_running = asyncio.Event()
+    stopped_with = []
+
+    async def dispatch(*args):
+        yield samples[0], float("inf")
+        await asyncio.Event().wait()
+
+    async def request(request_func_input, session, pbar=None):
+        kind = "probe" if request_func_input.prompt == "Hi" else "measured"
+        task = asyncio.current_task()
+        assert task is not None
+        tasks[kind] = task
+        if len(tasks) == 2:
+            both_running.set()
+        await asyncio.Event().wait()
+
+    async def profile(url, session, extra_headers):
+        if url.endswith("/stop_profile"):
+            stopped_with.append({kind: task.done() for kind, task in tasks.items()})
+
+    monkeypatch.setattr(patch, "get_request", dispatch)
+    monkeypatch.setitem(patch.ASYNC_REQUEST_FUNCS, "openai-realtime-duplex", request)
+    monkeypatch.setattr(patch, "_request_profile", profile)
+    benchmark = asyncio.create_task(
+        patch.benchmark(
+            task_type=patch.TaskType.GENERATION,
+            endpoint_type="openai-realtime-duplex",
+            api_url="http://localhost/v1/realtime",
+            base_url="http://localhost",
+            model_id="mock",
+            model_name="mock",
+            tokenizer=None,
+            input_requests=samples,
+            logprobs=None,
+            request_rate=1.0,
+            burstiness=1.0,
+            disable_tqdm=True,
+            num_warmups=0,
+            profile=True,
+            selected_percentile_metrics=["ttft"],
+            selected_percentiles=[50],
+            ignore_eos=False,
+            goodput_config_dict={},
+            max_concurrency=1,
+            lora_modules=None,
+            extra_headers=None,
+            extra_body=None,
+            ready_check_timeout_sec=0,
+            probe_request_rate=1.0,
+        )
+    )
+    try:
+        await asyncio.wait_for(both_running.wait(), 5)
+        benchmark.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await benchmark
+        assert stopped_with == [{"probe": True, "measured": True}]
+    finally:
+        for task in [benchmark, *tasks.values()]:
+            task.cancel()
+        await asyncio.gather(benchmark, *tasks.values(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stop_success", [True, False])
 async def test_cancelled_replay_stops_server_profiler(monkeypatch, stop_success):
     errors = []
