@@ -21,7 +21,7 @@ def _preserve_compiled_rope_output(original: FunctionType) -> Callable[..., torc
 
     ``original`` must expose the checkpoint's compile selector and cache in its
     globals. The returned callable accepts the same tensor and cosine/sine pair.
-    Raise ``KeyError`` if the required compile selector is missing.
+    The installer verifies that the compile selector exists before wrapping.
     """
     namespace = original.__globals__
     get_impl = namespace["_get_apply_rotary_pos_emb_impl"]

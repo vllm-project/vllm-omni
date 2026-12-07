@@ -12,7 +12,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 
 def _checkpoint_decoder(compiled):
-    # The checkpoint imports one helper backed by a module-level compile cache.
+    """Model the checkpoint's shared helper and module-level compile cache."""
     namespace = {"nn": nn, "_COMPILED_APPLY_ROTARY_POS_EMB": compiled, "disabled": False}
     exec(
         "def _get_apply_rotary_pos_emb_impl():\n"
@@ -101,6 +101,29 @@ def _rope(value, rope):
     return torch.cat((rotated, passed), dim=-1)
 
 
+def _assert_unguarded_rope_overwrites(compiled, query, key, rope):
+    """Require the real overwrite hazard after allowing CUDA Graph warmup.
+
+    PyTorch may report invalidated storage or expose overwritten values.
+    Unrelated runtime errors propagate; a compiler that skips CUDA Graphs
+    must not turn this regression into a vacuous pass.
+    """
+    decoder, _ = _checkpoint_decoder(compiled)
+    attention = decoder.transformer_blocks[0].attn
+    expected_q = _rope(query, rope)
+    for _ in range(4):
+        try:
+            actual_q, _ = attention(query, key, rope)
+            torch.testing.assert_close(actual_q, expected_q, atol=4e-3, rtol=2e-3)
+        except RuntimeError as error:
+            if "overwritten by a subsequent run" not in str(error):
+                raise
+            return
+        except AssertionError:
+            return
+    pytest.fail("Unguarded RoPE did not overwrite Q; this run does not exercise the CUDA Graph regression")
+
+
 @hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA Graph regression requires CUDA")
 def test_reduce_overhead_rope_outputs_survive_qk_and_later_calls():
@@ -115,6 +138,7 @@ def test_reduce_overhead_rope_outputs_survive_qk_and_later_calls():
     rope = cos, torch.randn_like(cos)
     retained = []
     with torch.inference_mode():
+        _assert_unguarded_rope_overwrites(compiled, query, key, rope)
         for scale in (1.0, 0.99, 1.01, 0.98):
             current_q, current_k = query * scale, key * scale
             actual_q, actual_k = attention(current_q, current_k, rope)
