@@ -20,33 +20,14 @@ the Talker's own graphs may still run.
 
 from __future__ import annotations
 
-import os
-from collections.abc import Iterable, Sequence
-from typing import Any
+from collections.abc import Iterable
 
 import torch
 import torch.nn as nn
 from torch.cuda import CUDAGraph
 from vllm.logger import init_logger
 
-from vllm_omni.model_executor.models.common.qwen3_code_predictor import CodePredictorWrapper
-from vllm_omni.model_executor.models.common.talker_first_audio import supports_talker_first_audio
-from vllm_omni.model_executor.stage_input_processors.chunk_size_utils import parse_chunk_ramp
-
 logger = init_logger(__name__)
-
-
-def talker_first_audio_enabled(vllm_config: Any) -> bool:
-    """Opt in only when chunk 0 carries the first frame in the same step."""
-    extra = CodePredictorWrapper._stage_connector_extra_config(vllm_config)
-    ramp = parse_chunk_ramp(extra)
-    initial_frames = ramp[0] if ramp is not None else int(extra.get("initial_codec_chunk_frames") or 0)
-    return (
-        CodePredictorWrapper._parse_bool_config(extra.get("talker_first_audio"))
-        and initial_frames == 1
-        and os.environ.get("VLLM_OMNI_TALKER_FIRST_AUDIO", "1") == "1"
-        and supports_talker_first_audio(vllm_config)
-    )
 
 
 class Qwen3OmniFirstFrameDecoder(nn.Module):
@@ -59,17 +40,21 @@ class Qwen3OmniFirstFrameDecoder(nn.Module):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load the checkpoint's ``code2wav.*`` weights as the Code2Wav stage does."""
+        # Captured kernels reference the old Snake buffers by address.
+        self.release()
         loaded = self.code2wav.load_weights(weights)
         if hasattr(self.code2wav, "precompute_snake_caches"):
             self.code2wav.precompute_snake_caches()
         return loaded
 
     @torch.inference_mode()
-    def capture(self, batch_sizes: Sequence[int] = (1, 2, 4, 8)) -> None:
+    def capture(self, max_batch_size: int) -> None:
         device = next(self.code2wav.parameters()).device
         if device.type != "cuda":
             return
-        for batch_size in sorted(set(batch_sizes)):
+        for batch_size in sorted({min(size, max_batch_size) for size in (1, 2, 4, 8)}):
+            if batch_size in self._graphs:
+                continue
             static_input = torch.zeros(batch_size, self.num_quantizers, 1, dtype=torch.long, device=device)
             self.code2wav(static_input)
             torch.accelerator.synchronize(device)
@@ -78,6 +63,10 @@ class Qwen3OmniFirstFrameDecoder(nn.Module):
                 static_output = self.code2wav(static_input)
             self._graphs[batch_size] = (graph, static_input, static_output)
         logger.info("Captured Qwen3-Omni Talker first-frame decoder graphs for batch sizes %s", sorted(self._graphs))
+
+    def release(self) -> None:
+        """Drop graph pools and fall back to eager decode until the next capture."""
+        self._graphs.clear()
 
     @torch.inference_mode()
     def decode(self, codes: torch.Tensor) -> torch.Tensor:

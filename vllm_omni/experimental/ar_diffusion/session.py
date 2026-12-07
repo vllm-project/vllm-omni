@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Internal realtime session control plane for AR-Diffusion.
 
 This module owns transport-level identity, event ordering, backpressure, and
@@ -179,6 +180,18 @@ def _collect_rpc_support_results(value: Any, *, errors: list[str], supported: li
             _collect_rpc_support_results(value["result"], errors=errors, supported=supported)
 
 
+def _collect_undo_results(value: Any) -> list[int | None]:
+    if isinstance(value, (list, tuple)):
+        return [frame for part in value for frame in _collect_undo_results(part)]
+    if isinstance(value, Mapping) and "frame_start" in value:
+        frame = value["frame_start"]
+        if frame is None or (type(frame) is int and frame >= 0):
+            return [frame]
+    if isinstance(value, Mapping) and "result" in value and value.get("supported") is not False:
+        return _collect_undo_results(value["result"])
+    raise ARDiffusionSessionError("The selected diffusion worker did not return an undo result.")
+
+
 class ARDiffusionWorkerLifecycle:
     """Routes reset/close through the existing orchestrator collective RPC."""
 
@@ -219,6 +232,19 @@ class ARDiffusionWorkerLifecycle:
     async def close_session(self, session_id: str) -> None:
         await self._invoke("close_ar_diffusion_session", session_id)
 
+    async def undo_last_segment(self, session_id: str, expected_chunk_index: int) -> int | None:
+        results = _collect_undo_results(
+            await self._rpc_client.collective_rpc(
+                method="undo_last_ar_diffusion_segment",
+                timeout=self._timeout,
+                args=(session_id, expected_chunk_index),
+                stage_ids=list(self._stage_ids),
+            )
+        )
+        if not results or any(frame != results[0] for frame in results):
+            raise ARDiffusionSessionError("AR-Diffusion workers did not agree on the undo frame boundary.")
+        return results[0]
+
 
 def _default_request_id(session_id: str, chunk_index: int) -> str:
     return f"ar-{session_id}-{chunk_index}-{uuid.uuid4().hex}"
@@ -256,6 +282,7 @@ class ARDiffusionSession(Generic[TickOutputT]):
         self._chunk_index = 0
         self._prompt: str | None = None
         self._controls: dict[str, ARDiffusionControlInput] = {}
+        self._undo_conditioning: tuple[str | None, dict[str, ARDiffusionControlInput]] | None = None
 
         self._state_lock = asyncio.Lock()
         self._tick_lock = asyncio.Lock()
@@ -401,6 +428,8 @@ class ARDiffusionSession(Generic[TickOutputT]):
                 self._pending_events.pop(event_id, None)
             if tick.applied_event_ids:
                 self._event_floor = tick.applied_event_ids[-1]
+            if self._control_reducer is None and callable(getattr(self._lifecycle, "undo_last_segment", None)):
+                self._undo_conditioning = self._prompt, self._controls
             self._prompt = prompt
             self._controls = controls
             self._chunk_index += 1
@@ -465,6 +494,31 @@ class ARDiffusionSession(Generic[TickOutputT]):
                 raise
             return output
 
+    async def undo_last_segment(self) -> int | None:
+        """Rewind one committed tick without rewinding event IDs."""
+        undo = getattr(self._lifecycle, "undo_last_segment", None)
+        async with self._tick_lock:
+            started = False
+            try:
+                async with self._state_lock:
+                    self._require_active()
+                    if not callable(undo) or self._undo_conditioning is None or self._pending_events:
+                        return None
+                    started = True
+                    frame_start = await undo(self.session_id, self._chunk_index - 1)
+                    if frame_start is None:
+                        return None
+                    if type(frame_start) is not int or frame_start < 0:
+                        raise ARDiffusionSessionError("AR-Diffusion undo returned an invalid frame boundary.")
+                    self._prompt, self._controls = self._undo_conditioning
+                    self._undo_conditioning = None
+                    self._chunk_index -= 1
+                    return frame_start
+            except BaseException as failure:
+                if started:
+                    await self._fail_tick(failure)
+                raise
+
     async def reset(self) -> None:
         """Reset worker state and discard queued/current transport state."""
         async with self._tick_lock:
@@ -483,6 +537,7 @@ class ARDiffusionSession(Generic[TickOutputT]):
                 self._pending_events.clear()
                 self._prompt = None
                 self._controls.clear()
+                self._undo_conditioning = None
                 if self._control_reducer is not None:
                     self._control_reducer.reset()
                 self._inflight_event_floor = None
@@ -507,6 +562,7 @@ class ARDiffusionSession(Generic[TickOutputT]):
                     self._pending_events.clear()
                     self._prompt = None
                     self._controls.clear()
+                    self._undo_conditioning = None
                     self._inflight_event_floor = None
                     self._status = ARDiffusionSessionStatus.CLOSED
 
