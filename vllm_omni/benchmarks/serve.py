@@ -117,10 +117,24 @@ def _is_image_edit_benchmark(args) -> bool:
     return endpoint == "/v1/images/edits" or backend in _IMAGE_EDIT_BACKENDS
 
 
+# Datasets whose samplers tolerate a ``None`` tokenizer (upstream's
+# ``CustomDataset`` and its image/audio variants fall back to unit prompt
+# lengths).  Every other sampler — ``random`` (the CLI default) included —
+# dereferences the tokenizer unconditionally, so for those the tokenizer
+# is auto-derived from the model instead of being skipped.
+_TOKENIZER_TOLERANT_DATASETS = frozenset({"custom", "custom_image", "custom_audio"})
+
+
 def _prepare_diffusion_args(args: argparse.Namespace) -> None:
-    """Set ``skip_tokenizer_init`` when no explicit tokenizer was requested."""
+    """Set ``skip_tokenizer_init`` when no explicit tokenizer was requested.
+
+    The bypass applies only to tokenizer-tolerant datasets; with any other
+    dataset a missing ``--tokenizer`` keeps the upstream behavior of
+    deriving the tokenizer from the model.
+    """
     tokenizer = getattr(args, "tokenizer", None)
-    if tokenizer is None:
+    dataset_name = getattr(args, "dataset_name", None)
+    if tokenizer is None and dataset_name in _TOKENIZER_TOLERANT_DATASETS:
         args.skip_tokenizer_init = True
 
 
