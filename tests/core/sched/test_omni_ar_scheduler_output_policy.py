@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from vllm.config import CacheConfig, SchedulerConfig, VllmConfig
+from vllm.config import CacheConfig, DeviceConfig, SchedulerConfig, VllmConfig
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
 from vllm.v1.engine import FinishReason
@@ -85,7 +85,9 @@ def _build_mrv2_scheduler(stage_id: int, connector_extra: dict | None) -> OmniAR
     scheduling and output assembly are the production code paths. Mirrors
     tests/core/sched/test_omni_recompute_preemption.py.
     """
-    config = VllmConfig()
+    # Explicit CPU device: platform inference fails on accelerator-less CI
+    # runners (the session-wide default_vllm_config fixture does the same).
+    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
     # Avoid downloading model weights/config; all scheduler/cache objects are real.
     config.model_config = SimpleNamespace(
         multimodal_config=None,
