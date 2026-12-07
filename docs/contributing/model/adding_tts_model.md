@@ -776,8 +776,9 @@ parameter-heavy models, `moss_tts.py` for a family sharing one base class.
 
 Older models predated the adapter framework and had per-model branches in
 `serving_speech.py`; RFC #4327 and #4855 moved them into adapters. Do not add new
-ones. `tools/pre_commit/check_tts_adapter.py` counts
-`self._tts_model_type == ...` comparisons and fails the commit if there are any.
+ones. `tools/pre_commit/check_tts_adapter.py` fails the commit on any comparison
+or `match` on `self._tts_model_type` with any operator (`==`, `in`, `is`, ...),
+including through `getattr` or a local alias.
 
 If your model genuinely needs behaviour that no adapter hook can express, that is a
 missing hook — propose it on the RFC rather than adding a branch.

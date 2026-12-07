@@ -61,7 +61,7 @@ def test_audex_adapters_reject_empty_audio_in_both_modes(model_type):
             validate(has_audio=False)
 
 
-def test_other_adapters_accept_empty_audio_in_both_modes():
+def test_default_audio_hooks_accept_empty_audio():
     adapter = _serving("qwen3_tts")._adapter
     adapter.validate_stream_audio(has_audio=False)
     adapter.validate_nonstreaming_audio(has_audio=False)
