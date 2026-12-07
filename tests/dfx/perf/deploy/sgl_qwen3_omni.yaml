@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+# Ordinary Qwen3-Omni speech pipeline. Serves /v1/chat/completions.
+# The H100 Seed-TTS comparison selects this file. Session
+# sgl_qwen3_omni_session_h100.yaml cannot serve that chat client.
 config_cls: Qwen3OmniSpeechPipelineConfig
 model_path: Qwen/Qwen3-Omni-30B-A3B-Instruct
 # Match the two-GPU vLLM-Omni stage placement; keep TP at its default of 1.

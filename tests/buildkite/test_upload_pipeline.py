@@ -302,13 +302,14 @@ def test_qwen3_omni_comparison_matches_seed_tts_source() -> None:
     hardware = next(mark["hardware_marks"] for mark in config["mark"] if isinstance(mark, dict))
     assert hardware == {"res": {"cuda": "H100"}, "num_cards": 2}
     deploy = yaml.safe_load(Path(config["server_params"]["serve_args"]["config"]).read_text())
-    assert deploy["config_cls"] == "Qwen3OmniSessionPipelineConfig"
+    assert config["server_params"]["serve_args"]["config"].endswith("sgl_qwen3_omni.yaml")
+    assert deploy["config_cls"] == "Qwen3OmniSpeechPipelineConfig"
     assert deploy["model_path"] == config["server_params"]["model"] == "Qwen/Qwen3-Omni-30B-A3B-Instruct"
-    assert deploy["max_sessions"] == 4
+    assert "max_sessions" not in deploy
     assert "processes" not in deploy
     assert {name: stage["gpu"] for name, stage in deploy["stages"].items()} == {
         "image_encoder": 0,
-        "audio_encoder": 1,
+        "audio_encoder": 0,
         "thinker": 0,
         "talker_ar": 1,
         "code2wav": 1,
@@ -336,6 +337,8 @@ def test_qwen3_omni_comparison_matches_seed_tts_source() -> None:
             baseline["max_concurrency"],
             baseline["num_prompts"],
         )
+        assert workload["backend"] == "openai-chat-omni"
+        assert workload["endpoint"] == "/v1/chat/completions"
         assert workload["omni_isolate_prefix_cache"] is True
         assert workload["benchmark_env"]["SEED_TTS_WER_EVAL"] == "0"
         assert workload["benchmark_env"]["SEED_TTS_UTMOS_EVAL"] == "0"
@@ -343,9 +346,12 @@ def test_qwen3_omni_comparison_matches_seed_tts_source() -> None:
         assert workload["seed_tts_wer_eval"] is False
         assert workload["result_validation"]["accuracy"] is False
         assert "min_seed_tts_mean_sim" not in workload["result_validation"].get("accuracy_baseline", {})
-    assert "disable_radix_cache" not in deploy["stages"]["thinker"].get("engine", {})
-    assert "engine" not in deploy["stages"]["talker_ar"]
+    assert deploy["stages"]["thinker"]["engine"]["disable_radix_cache"] is True
+    assert deploy["stages"]["talker_ar"]["engine"]["disable_radix_cache"] is True
     assert "async_chunk" not in deploy
+    gaps = by_name["async-prefix-seed-tts-c64"]["result_metadata"]["comparison_gaps"]
+    assert any("chat client was kept by request" in gap for gap in gaps)
+    assert any("sgl_qwen3_omni_session_h100.yaml" in gap for gap in gaps)
 
 
 def test_backend_comparison_labels_skip_npu_entry_only_for_prs() -> None:

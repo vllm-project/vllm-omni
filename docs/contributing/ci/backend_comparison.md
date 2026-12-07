@@ -88,11 +88,14 @@ The NPU Qwen3-Omni Seed-TTS adapter stays in the tree, but
 `perf-sglang-npu-qwen3-omni-seed-tts-c64` is not scheduled. talker decode
 NPUGraph capture fails in sglang-omni / torch_npu (`aclnnNonzeroV2`). The H100
 job `perf-sglang-qwen3-omni-seed-tts` remains. It resolves one test with both
-official benches, so the server starts once. It uses the official sglang-omni
+official benches, so the server starts once. The client stays
+`openai-chat-omni` on `/v1/chat/completions`. The server is the ordinary speech
+deploy `tests/dfx/perf/deploy/sgl_qwen3_omni.yaml`
+(`Qwen3OmniSpeechPipelineConfig`): image encoder, audio encoder, and Thinker
+on GPU 0, Talker and Code2Wav on GPU 1, with radix cache disabled. Official
 `examples/qwen3_omni/session_h100.yaml`
-(`tests/dfx/perf/deploy/sgl_qwen3_omni_session_h100.yaml`): Thinker on GPU 0,
-Talker and Code2Wav on GPU 1, with the audio encoder on GPU 1 as that file
-places it. Historical KV cache and async chunk stay at the file's defaults.
+(`tests/dfx/perf/deploy/sgl_qwen3_omni_session_h100.yaml`) stays in the tree
+and is not this job. Session stages have no `compute_fn` for ordinary chat.
 The workloads are the official `async-prefix-seed-tts-c1` (32 prompts,
 concurrency 1) and `async-prefix-seed-tts-c64` (1088 prompts, concurrency 64)
 points. WER and SIM stay off. DuplexEval stays unscheduled.
@@ -241,9 +244,10 @@ python -m pytest --noconftest -o addopts='' \
 `qwen3_omni_seed_tts_h100.json` resolves
 `test_qwen3_omni_datasets_cuda_async_seed` with `async-prefix-seed-tts-c1` and
 `async-prefix-seed-tts-c64` from `test_qwen3_omni_non_full_duplex.json`. One
-pytest invocation starts the official `session_h100.yaml` server once and runs
-both concurrencies. C16 and C32 are not selected. Read the adapter for the
-recorded gaps.
+pytest invocation starts `tests/dfx/perf/deploy/sgl_qwen3_omni.yaml` once and
+runs both concurrencies. The client stays `openai-chat-omni` on
+`/v1/chat/completions`, so the official Session deploy is not used. C16 and
+C32 are not selected. Read the adapter for the recorded gaps.
 
 The weekly image step runs `build_weekly_comparison.py`. It resolves
 SGLang-Omni main to a full SHA, stores it in build-scoped metadata, then reads

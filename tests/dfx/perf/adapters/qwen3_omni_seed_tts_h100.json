@@ -16,7 +16,7 @@
       "SGLANG_OMNI_WARMUP_TIMEOUT": "1800"
     },
     "serve_args": {
-      "config": "tests/dfx/perf/deploy/sgl_qwen3_omni_session_h100.yaml"
+      "config": "tests/dfx/perf/deploy/sgl_qwen3_omni.yaml"
     }
   },
   "benchmark_overrides": {
@@ -67,7 +67,7 @@
   "extra_body_additions": {"audio": {"format": "wav"}},
   "source_deploy": {
     "file": "vllm_omni/deploy/qwen3_omni_moe.yaml",
-    "profile": "qwen3-omni-session-h100",
+    "profile": "qwen3-omni-speech-h100",
     "expected": {
       "model_runner": "v2",
       "async_chunk": true,
@@ -80,15 +80,16 @@
   },
   "result_metadata": {
     "benchmark_suite": "qwen3-omni-datasets",
-    "configuration": "sglang-h100-official-session",
+    "configuration": "sglang-h100-speech-chat",
     "comparison_status": "candidate",
     "comparison_gaps": [
-      "Issue 192 H100 seed-tts row: one service, 3 stages, stage 0 on one card and stages 1 and 2 on one card, chunk + prefix, concurrency 1 and 64. Source benches are async-prefix-seed-tts-c1 and async-prefix-seed-tts-c64. C16 and C32 stay out.",
-      "The server config is the official sglang-omni examples/qwen3_omni/session_h100.yaml (Qwen3OmniSessionPipelineConfig, max_sessions 4). Thinker and the image encoder use GPU 0. The audio encoder, Talker, and Code2Wav use GPU 1. Historical KV cache and async chunk stay at that file's defaults; this adapter adds neither disable_radix_cache nor an async-chunk switch.",
-      "The source client still sets omni_isolate_prefix_cache. WER and SIM are off. SEED_TTS_SIM_EVAL is not set."
+      "Issue 192 H100 seed-tts row asks for the session_h100 shape: one service, 3 stages, stage 0 on one card and stages 1 and 2 on one card, chunk plus prefix, concurrency 1 and 64. Source benches stay async-prefix-seed-tts-c1 and async-prefix-seed-tts-c64. C16 and C32 stay out.",
+      "The chat client was kept by request (openai-chat-omni, /v1/chat/completions). Official examples/qwen3_omni/session_h100.yaml is Qwen3OmniSessionPipelineConfig and cannot serve that client: session stages have no compute_fn for ordinary requests. This job does not start sgl_qwen3_omni_session_h100.yaml.",
+      "The server is tests/dfx/perf/deploy/sgl_qwen3_omni.yaml (Qwen3OmniSpeechPipelineConfig), the in-tree ordinary speech deploy. It follows the public default speech split: image encoder, audio encoder, and Thinker on GPU 0; Talker and Code2Wav on GPU 1. It does not move the audio encoder onto GPU 1 to imitate session_h100.",
+      "That speech file sets disable_radix_cache on Thinker and Talker. It does not turn on the session file's historical KV cache or an async-chunk switch, and it has no max_sessions. The source client still sets omni_isolate_prefix_cache. WER and SIM are off. SEED_TTS_SIM_EVAL is not set."
     ],
-    "thinker_prefix_caching": true,
-    "prefix_cache_isolation": true,
+    "thinker_prefix_caching": false,
+    "prefix_cache_isolation": false,
     "stage2_replicas": 1,
     "inference_devices": 2,
     "speaker_source": "model_default"

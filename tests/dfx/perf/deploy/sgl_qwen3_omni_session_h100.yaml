@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 #
+# Not selected by the H100 Seed-TTS comparison. That job keeps the
+# openai-chat-omni client, and this Session pipeline has no compute_fn for
+# ordinary /v1/chat/completions requests.
+#
 # Qwen3-Omni as a realtime voice assistant over the Session API, on two H100s.
 # The Python pipeline config owns the stage topology; this file sets what
 # depends on the device: per-stage GPUs and memory budgets and the number of
