@@ -61,6 +61,23 @@ def test_model_sampler_hook_returning_none_keeps_runner_samplers():
     assert state.custom_sampler(object()) is None
 
 
+def test_platform_sampler_replacement_inherits_the_request_state(monkeypatch):
+    """Ascend 310P replaces the stock Sampler with a Triton-free one that does
+    not take a request state; models read it off the sampler they are handed."""
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+    state = object.__new__(OmniModelState)
+    stock = SimpleNamespace(req_states=object())
+    platform = SimpleNamespace()
+    monkeypatch.setattr(DefaultModelState, "custom_sampler", lambda self, original: (platform, None))
+    seen = []
+    state.model = SimpleNamespace(mrv2_custom_sampler=lambda sampler: seen.append(sampler))
+    assert state.custom_sampler(stock) == (platform, None)
+    assert platform.req_states is stock.req_states
+    # The hook wraps the sampler the runner will actually call.
+    assert seen == [platform]
+
+
 def test_logits_vocab_is_adopted_before_parent_sampler_initialization(monkeypatch):
     import vllm.v1.worker.gpu.model_runner as upstream
     from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry

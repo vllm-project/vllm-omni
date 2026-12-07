@@ -7,10 +7,14 @@ from types import SimpleNamespace
 from typing import Any
 
 import torch
-from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
 from vllm_omni.model_executor.duplex_sampling import DuplexSamplingHelper
+from vllm_omni.model_executor.models.minicpmo_4_5.mrv2_sampling_counts import (
+    # vLLM's name is a Triton kernel; this module keeps it on Triton builds
+    # and supplies a tensor-op fallback on 310P, which has no Triton backend.
+    num_sampled_and_rejected as get_num_sampled_and_rejected,
+)
 from vllm_omni.utils.device_copy import index_to_device
 from vllm_omni.worker_v2.omni_sampler import OmniSampler
 

@@ -158,6 +158,9 @@ def test_talker_sampler_uses_upstream_logprobs_contract(mocker, num_logprobs, st
 
     # Spec rejects removed upstream methods rather than silently creating them.
     base = mocker.Mock(spec=object.__new__(Mrv2Sampler))
+    # ``logits_processors`` exists only on an initialized stock sampler; its
+    # presence is what selects the wrapper's upstream-pipeline path.
+    base.logits_processors = []
     base.trace_replay_state = object() if stock_feature == "trace_replay_state" else None
     base.return_sampling_mask = stock_feature == "return_sampling_mask"
     base.use_fp64_gumbel = False
@@ -204,6 +207,8 @@ def test_partial_prefill_preserves_seeded_streams_with_upstream_sampling_states(
     from vllm_omni.model_executor.models.minicpmo_4_5 import minicpmo_4_5_omni_tts as tts
 
     base = Mrv2Sampler.__new__(Mrv2Sampler)
+    # An initialized stock sampler owns a (possibly empty) processor pipeline.
+    base.logits_processors = []
     base.sampling_states = _sampling_states([1.0, 1.0], top_k, top_p)
     base.trace_replay_state = None
     base.return_sampling_mask = False
@@ -371,3 +376,129 @@ def test_runner_finish_path_drops_finished_generators_and_keeps_preempted(mocker
 
     assert sampler._seeded_generators == {"paused": paused}
     assert talker._deferred_cleanup_ids == {"done"}
+
+
+def _triton_free_base(temperature: float = 0.8, top_k: int = 8, top_p: float = 0.85):
+    """Ascend 310P's platform sampler, on CPU, with two seeded requests."""
+    from vllm.sampling_params import SamplingParams
+    from vllm_ascend._310p.worker.v2.sampler import Ascend310PSampler
+
+    base = Ascend310PSampler(max_num_reqs=2, device="cpu", vocab_size=_VOCAB)
+    for slot in range(2):
+        base.add_request(
+            slot,
+            SamplingParams(temperature=temperature, top_k=top_k, top_p=top_p, seed=42 + slot),
+        )
+    base.apply_staged_writes()
+    base.req_states = SimpleNamespace(
+        index_to_req_id={0: "r0", 1: "r1"},
+        prefill_len=SimpleNamespace(gpu=torch.zeros(2, dtype=torch.int32)),
+    )
+    return base
+
+
+def test_triton_free_platform_sampler_installs_a_direct_codec_penalty():
+    """310P's sampler has no logits-processor pipeline and rejects the
+    whole-sequence repetition penalty, so the wrapper owns the codec window."""
+    pytest.importorskip("vllm_ascend._310p.worker.v2.sampler")
+    from vllm.sampling_params import SamplingParams
+    from vllm_ascend._310p.worker.v2.sampler import Ascend310PSampler
+
+    from vllm_omni.model_executor.models.minicpmo_4_5 import minicpmo_4_5_omni_tts as tts
+
+    talker = SimpleNamespace(_codec_classes=lambda device: None)
+    base = Ascend310PSampler(max_num_reqs=8, device="cpu", vocab_size=_VOCAB)
+    base.req_states = SimpleNamespace(
+        device=torch.device("cpu"),
+        max_num_reqs=8,
+        index_to_req_id={0: "r0"},
+    )
+    sampler = tts._install_mrv2_talker_sampler(base, talker)
+    assert isinstance(sampler, tts.MiniCPMO45TalkerSampler)
+    assert isinstance(talker._mrv2_penalty_state, tts._CodecWindowPenalty310P)
+    assert talker._mrv2_empty_speech.shape == (8,)
+    assert talker._mrv2_code_runs.shape == (8, 2)
+
+    params = SamplingParams(repetition_penalty=1.05, max_tokens=32, seed=7)
+    sampler.add_request(0, params)
+    assert talker._mrv2_penalty_state.repetition_penalty[0].item() == pytest.approx(1.05)
+    assert bool(talker._mrv2_penalty_state.use_window[0])
+    # The platform sampler only sees the sanitized copy, never the window penalty.
+    assert base._temperature_np[0] == pytest.approx(1.0)
+    assert params.repetition_penalty == pytest.approx(1.05)
+    assert sampler._triton_free
+
+
+def test_triton_free_platform_sampler_matches_v1_seeded_draw(monkeypatch):
+    """310P owns the whole draw; it must reproduce V1's seeded codec stream."""
+    pytest.importorskip("vllm_ascend._310p.worker.v2.sampler")
+    from vllm_omni.model_executor.models.minicpmo_4_5 import minicpmo_4_5_omni_tts as tts
+    from vllm_omni.model_executor.models.minicpmo_4_5 import mrv2_sampling_counts
+
+    # Row counts come from a Triton kernel on CUDA; use the 310P fallback.
+    monkeypatch.setattr(mrv2_sampling_counts, "HAS_TRITON", False)
+    base = _triton_free_base()
+    sampler = tts.MiniCPMO45TalkerSampler(base, SimpleNamespace(_mrv2_penalty_state=None))
+    # Each path draws from its own identically seeded stream; sharing generator
+    # objects would compare one path against an already advanced stream.
+    v1_generators = _generators(2, 42)
+    platform_generators = _generators(2, 42)
+    sampler._seeded_generators = {"r0": platform_generators[0], "r1": platform_generators[1]}
+    batch = SimpleNamespace(
+        expanded_idx_mapping=torch.tensor([0, 1]),
+        idx_mapping_np=np.array([0, 1], dtype=np.int32),
+        idx_mapping=torch.tensor([0, 1]),
+        num_reqs=2,
+        has_prefill=False,
+        seq_lens=torch.full((2,), _VOCAB, dtype=torch.int32),
+        cu_num_logits=torch.tensor([0, 1, 2], dtype=torch.int32),
+    )
+    temperature = torch.tensor([0.8, 0.8])
+    top_k = torch.tensor([8, 8])
+    top_p = torch.tensor([0.85, 0.85])
+    for step in range(4):
+        logits = torch.arange(_VOCAB, dtype=torch.float32).repeat(2, 1)
+        logits = logits + torch.randn(2, _VOCAB).mul_(step + 1)
+        output = sampler._sample_seeded_triton_free(logits.clone(), batch)
+        v1_ids = _reference_sample(
+            logits.clone(),
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            generators=v1_generators,
+        )
+        assert torch.equal(output.sampled_token_ids.view(-1), v1_ids), step
+        assert output.num_sampled.tolist() == [1, 1]
+        assert output.num_rejected.tolist() == [0, 0]
+
+
+def test_310p_codec_window_penalty_matches_the_device_formula():
+    from vllm.sampling_params import SamplingParams
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import _CodecWindowPenalty310P
+
+    req_states = SimpleNamespace(device=torch.device("cpu"), max_num_reqs=1, index_to_req_id={0: "r"})
+    penalty = _CodecWindowPenalty310P(req_states, window_size=2)
+    penalty.add_request(0, SamplingParams(repetition_penalty=1.05, max_tokens=16))
+    assert penalty.use_window.tolist() == [True]
+    # V1 penalizes the last two codes sampled, never prompt tokens: the same
+    # frequency arithmetic as the device formula over that window.
+    penalty.set_history_prefix([0], [[3, 4, 5]])
+    assert penalty.history[0] == [4, 5]
+    logits = torch.zeros((1, _VOCAB))
+    logits[0, 3] = logits[0, 4] = logits[0, 5] = logits[0, 6] = 2.0
+    out = penalty.apply(logits, torch.tensor([0]), np.array([0]))
+    assert out[0, 4] == pytest.approx(2.0 / 1.05)
+    assert out[0, 5] == pytest.approx(2.0 / 1.05)
+    assert out[0, 3] == 2.0 and out[0, 6] == 2.0
+
+    # Forwarded codes slide the window, exactly like V1's ``recent_codes``.
+    penalty.record([0], [6])
+    assert penalty.history[0] == [5, 6]
+
+    # A request without a repetition penalty must leave the rows untouched.
+    penalty.add_request(0, SamplingParams(max_tokens=16))
+    assert penalty.use_window.tolist() == [False]
+    logits.fill_(2.0)
+    assert torch.equal(penalty.apply(logits, torch.tensor([0]), np.array([0])), logits)
+    assert torch.all(logits == 2.0)

@@ -25,9 +25,11 @@ from vllm_omni.config.model import OmniModelConfig
 
 def _omni_state_for(vllm_config, model, encoder_cache, device):
     if device.type == "npu":
-        from vllm_omni.platforms.npu.models.omni_model_state import NPUOmniModelState
+        from vllm_omni.platforms.npu.models.omni_model_state import (
+            create_npu_omni_model_state,
+        )
 
-        return NPUOmniModelState(vllm_config, model, encoder_cache, device)
+        return create_npu_omni_model_state(vllm_config, model, encoder_cache, device)
     from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
 
     return OmniModelState(vllm_config, model, encoder_cache, device)

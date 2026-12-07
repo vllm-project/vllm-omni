@@ -4,9 +4,8 @@
 
 from typing import Any
 
-from vllm_ascend.worker.v2.model_runner import NPUModelRunner
-
 from vllm_omni.platforms.npu.worker.npu_omni_model_runner import (
+    NPUModelRunner,  # the 310P V2 runner on that SoC, the 910B one otherwise
     NPUOmniV2RunnerMixin,
     _apply_310p_model_patches,
 )
