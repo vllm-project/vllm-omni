@@ -16,6 +16,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from .vision_exact import positions
 from .vision_parallel import VisionAllToAll, build_vision_plan, gather_vision_outputs
 
 if TYPE_CHECKING:
@@ -44,11 +45,8 @@ def forward_vision_sp(
     select = torch.tensor(ids, dtype=torch.long, device=pixels.device)
     # A patch is a complete convolution window, so each rank can embed its own.
     hidden = model.patch_embed(pixels.index_select(0, select))
-    position = model.fast_pos_embed_interpolate(grid, token_indices=ids)
+    position, cos, sin = positions(model, grid, ids)
     hidden = hidden + position
-    rope = model.rot_pos_emb(grid, token_indices=ids)
-    emb = torch.cat((rope, rope), dim=-1)
-    cos, sin = emb.cos(), emb.sin()
     deepstack = []
     # Invoke each original block so DLO pre/post hooks still stage its weights.
     for number, block in enumerate(model.blocks):

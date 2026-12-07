@@ -250,6 +250,14 @@ The Ascend BF16 path uses the same single-group GEMM for patch embedding and
 vision projections in SP1 and SP. Switching from native Conv3d and Linear can
 change the reference rounding. Validate bitwise agreement on your CANN
 version and input shapes.
+
+BF16 vision inference also reuses the FP32 fused bias and static position
+values, and runs the rotary multiplication through the FP32 fused RoPE path.
+The cached values are keyed by tensor storage/version and input geometry;
+visual activations are never cached. Set
+`MINIMAX_H3_VISION_EXACT_OPT=0` before startup to keep the unoptimized GMM
+path for comparison. These optimizations require the same input/backend
+precision qualification as vision SP.
 SP2 is supported, but showed no net speedup in the tested standalone shape;
 it is not a performance recommendation.
 

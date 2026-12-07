@@ -503,27 +503,43 @@ class MiniMaxH3Qwen3VLTextRotaryEmbedding(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-def _vision_bf16_gmm(value: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+def _vision_bf16_gmm(
+    value: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None, *, cache_owner: nn.Module | None = None
+) -> torch.Tensor:
     """Run a single BF16 GEMM with FP32 fused bias on Ascend."""
     import torch_npu
+
+    from .vision_exact import fused_bias
 
     return torch_npu.npu_grouped_matmul(
         [value],
         [weight.t()],
-        bias=[bias.float()] if bias is not None else None,
+        bias=fused_bias(cache_owner, bias),
         split_item=0,
         group_type=-1,
     )[0]
 
 
 class MiniMaxH3Qwen3VLVisionLinear(nn.Linear):
+    def _apply(self, fn, recurse: bool = True):
+        from .vision_exact import clear_bias
+
+        clear_bias(self)
+        return super()._apply(fn, recurse=recurse)
+
     def forward(self, value: torch.Tensor) -> torch.Tensor:
         if value.numel() and value.device.type == "npu" and value.dtype == self.weight.dtype == torch.bfloat16:
-            return _vision_bf16_gmm(value, self.weight, self.bias)
+            return _vision_bf16_gmm(value, self.weight, self.bias, cache_owner=self)
         return super().forward(value)
 
 
 class MiniMaxH3Qwen3VLVisionPatchEmbed(nn.Module):
+    def _apply(self, fn, recurse: bool = True):
+        from .vision_exact import clear_bias
+
+        clear_bias(self)
+        return super()._apply(fn, recurse=recurse)
+
     def __init__(self, config: Any) -> None:
         super().__init__()
         self.patch_size = config.patch_size
@@ -539,7 +555,9 @@ class MiniMaxH3Qwen3VLVisionPatchEmbed(nn.Module):
             if hidden_states.shape[0] == 0:
                 return hidden_states.new_empty((0, self.embed_dim), dtype=target_dtype)
             # Each row contains one complete Conv3d window in weight order.
-            return _vision_bf16_gmm(hidden_states.to(dtype=target_dtype), self.proj.weight.flatten(1), self.proj.bias)
+            return _vision_bf16_gmm(
+                hidden_states.to(dtype=target_dtype), self.proj.weight.flatten(1), self.proj.bias, cache_owner=self
+            )
         hidden_states = hidden_states.view(
             -1, self.in_channels, self.temporal_patch_size, self.patch_size, self.patch_size
         )
@@ -598,6 +616,11 @@ class MiniMaxH3Qwen3VLVisionMLP(nn.Module):
 def _apply_rotary_pos_emb_vision(
     q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    from .vision_exact import rotary_fp32
+
+    result = rotary_fp32(q, k, cos, sin)
+    if result is not None:
+        return result
     orig_q_dtype = q.dtype
     orig_k_dtype = k.dtype
     q, k = q.float(), k.float()
@@ -682,6 +705,12 @@ class MiniMaxH3Qwen3VLVisionBlock(nn.Module):
 
 class MiniMaxH3Qwen3VLVisionModel(nn.Module):
     """Qwen3-VL vision tower (patch embed + blocks + merger + DeepStack)."""
+
+    def _apply(self, fn, recurse: bool = True):
+        from .vision_exact import clear_positions
+
+        clear_positions(self)
+        return super()._apply(fn, recurse=recurse)
 
     def __init__(self, config: Any) -> None:
         super().__init__()
