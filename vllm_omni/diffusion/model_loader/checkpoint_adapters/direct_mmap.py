@@ -28,6 +28,11 @@ class DirectMmapTensorPolicy:
     transform: Callable[[torch.Tensor], torch.Tensor] | None = None
     fused_sources: tuple[str, ...] | None = None
     fuse: Callable[[Sequence[torch.Tensor]], torch.Tensor] | None = None
+    # Per-source shapes, ordered like ``fused_sources``. When present, the plan
+    # rejects a checkpoint whose slices individually have the wrong shape even
+    # if their concatenation matches the runtime tensor (for example 3/3/2 rows
+    # for a Q/K/V that expects 4/2/2).
+    expected_shapes: tuple[tuple[int, ...], ...] | None = None
 
 
 class DirectMmapAdapter(Protocol):
@@ -55,18 +60,40 @@ class _MiniMaxH3DirectMmapAdapter:
         runtime_name: str,
         target: torch.Tensor,
     ) -> DirectMmapTensorPolicy:
-        del target
         if self._ENCODER_QKV.match(runtime_name):
+            qkv_expected: tuple[tuple[int, ...], ...] | None = None
+            try:
+                attention = self.pipeline.get_submodule(runtime_name[: -len(".qkv_proj.weight")])
+            except (AttributeError, KeyError):
+                attention = None
+            heads = getattr(attention, "num_heads", None)
+            kv_heads = getattr(attention, "num_kv_heads", None)
+            head_dim = getattr(attention, "head_dim", None)
+            if heads is not None and kv_heads is not None and head_dim is not None and target.dim() >= 2:
+                hidden = int(target.shape[1])
+                qkv_expected = (
+                    (int(heads) * int(head_dim), hidden),
+                    (int(kv_heads) * int(head_dim), hidden),
+                    (int(kv_heads) * int(head_dim), hidden),
+                )
             return DirectMmapTensorPolicy(
                 allow_custom_loader=True,
                 fused_sources=("q_proj", "k_proj", "v_proj"),
                 fuse=_fuse_rows,
+                expected_shapes=qkv_expected,
             )
         if self._ENCODER_GATE_UP.match(runtime_name):
+            rows = int(target.shape[0]) if target.dim() >= 1 else 0
+            gate_expected: tuple[tuple[int, ...], ...] | None = None
+            if rows % 2 == 0 and rows and target.dim() >= 2:
+                half = rows // 2
+                hidden = int(target.shape[1])
+                gate_expected = ((half, hidden), (half, hidden))
             return DirectMmapTensorPolicy(
                 allow_custom_loader=True,
                 fused_sources=("gate_proj", "up_proj"),
                 fuse=_fuse_rows,
+                expected_shapes=gate_expected,
             )
         transform = None
         suffix = ".qkv_proj.weight"

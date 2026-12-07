@@ -2704,19 +2704,31 @@ class _SplitQKVEncoder(nn.Module):
 
 
 @pytest.mark.parametrize(
-    ("backing", "planned", "requested", "loaded"),
+    ("backing", "sequence_parallel_size", "planned", "requested", "loaded"),
     [
         (
             BackingKind.DISK,
+            1,
             frozenset({"transformer."}),
             ["text_encoder."],
             ["text_encoder.k.weight", "text_encoder.q.weight", "text_encoder.v.weight"],
         ),
-        (BackingKind.CHECKPOINT_MMAP, frozenset({"transformer.", "text_encoder."}), [], []),
+        (BackingKind.CHECKPOINT_MMAP, 1, frozenset({"transformer.", "text_encoder."}), [], []),
+        # With DP=1 and SP>1 the DiT AllGathers over the sequence-parallel
+        # group, so the backend releases the mmap handles after loading. An
+        # encoder planned in that topology would never be realized; it must
+        # keep the ordinary loader even though its own transfer is rank-local.
+        (
+            BackingKind.CHECKPOINT_MMAP,
+            2,
+            frozenset({"transformer."}),
+            ["text_encoder."],
+            ["text_encoder.k.weight", "text_encoder.q.weight", "text_encoder.v.weight"],
+        ),
     ],
 )
 def test_one_shot_encoder_joins_the_mmap_plan_only_with_a_served_backing(
-    monkeypatch, tmp_path: Path, backing, planned, requested, loaded
+    monkeypatch, tmp_path: Path, backing, sequence_parallel_size, planned, requested, loaded
 ):
     """A one-shot DISK encoder with split Q/K/V keeps its ordinary weight source.
 
@@ -2767,7 +2779,10 @@ def test_one_shot_encoder_joins_the_mmap_plan_only_with_a_served_backing(
     od_config = _loader_config(
         dtype=torch.float32,
         parallel_config=SimpleNamespace(
-            data_parallel_size=1, sequence_parallel_size=1, use_hsdp=False, tensor_parallel_size=1
+            data_parallel_size=1,
+            sequence_parallel_size=sequence_parallel_size,
+            use_hsdp=False,
+            tensor_parallel_size=1,
         ),
         quantization_config=None,
         diffusion_attention_schedule=None,
@@ -2913,3 +2928,58 @@ def test_encoder_incompatible_with_the_plan_keeps_the_dit_mmap_plan(tmp_path: Pa
     )
     assert failed.plan is None
     assert failed.fallback_reason is not None
+
+
+@pytest.mark.parametrize(
+    ("keys", "source_shapes", "target_rows", "expected_shapes"),
+    [
+        (
+            ("q_proj.weight", "k_proj.weight", "v_proj.weight"),
+            ((3, 2), (3, 2), (2, 2)),
+            8,
+            ((4, 2), (2, 2), (2, 2)),
+        ),
+        (
+            ("gate_proj.weight", "up_proj.weight"),
+            ((3, 2), (1, 2)),
+            4,
+            ((2, 2), (2, 2)),
+        ),
+    ],
+)
+def test_fused_source_shapes_must_match_each_projection(tmp_path, keys, source_shapes, target_rows, expected_shapes):
+    """A fusion that concatenates to the right total can still misalign rows."""
+    from safetensors.torch import save_file
+
+    from vllm_omni.diffusion.model_loader.host_weight_plan import (
+        FusedTensorBinding,
+        _validate_source_metadata,
+    )
+
+    path = tmp_path / "fused.safetensors"
+    save_file(
+        {key: torch.zeros(shape) for key, shape in zip(keys, source_shapes, strict=True)},
+        str(path),
+    )
+    target = torch.empty(target_rows, 2, device="meta")
+    binding = FusedTensorBinding(
+        checkpoint_keys=keys,
+        file_paths=(str(path),) * len(keys),
+        fuse=torch.cat,
+        expected_shapes=expected_shapes,
+    )
+    with pytest.raises(RuntimeError, match="shape mismatch for fused source"):
+        _validate_source_metadata({"encoder.proj.weight": target}, {"encoder.proj.weight": binding})
+
+    corrected = tmp_path / "corrected.safetensors"
+    save_file(
+        {key: torch.zeros(shape) for key, shape in zip(keys, expected_shapes, strict=True)},
+        str(corrected),
+    )
+    aligned = FusedTensorBinding(
+        checkpoint_keys=keys,
+        file_paths=(str(corrected),) * len(keys),
+        fuse=torch.cat,
+        expected_shapes=expected_shapes,
+    )
+    _validate_source_metadata({"encoder.proj.weight": target}, {"encoder.proj.weight": aligned})

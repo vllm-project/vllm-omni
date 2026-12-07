@@ -188,7 +188,7 @@ class _PreShardedHSDPLoadPlan:
     binding_names: frozenset[str]
 
 
-def _dit_modules_for_mmap_plan(modules: object, plan: object) -> tuple[tuple[str, nn.Module], ...]:
+def _dit_modules_for_mmap_plan(modules: PipelineModules, plan: OffloadPlan | None) -> tuple[tuple[str, nn.Module], ...]:
     """DiTs whose resolved backing keeps the checkpoint-mmap plan.
 
     A DiT declaring ``PINNED`` (or a reserved ``DISK`` declaration the resolver
@@ -924,17 +924,18 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                             selected=resolved_offload.offloads(TEXT_ENCODER_COMPONENT),
                             use_hsdp=use_hsdp,
                             # The backend transports an AllGather component over
-                            # the data-parallel group, so this gate must use the
-                            # same group size the resolver and the backend see.
-                            # ``dlo_group_size`` falls back to sequence parallel
-                            # when DP is single, which would withhold a
-                            # rank-local encoder the backend can stream.
-                            dp_size=data_parallel_size,
+                            # the effective group, which is the data-parallel
+                            # group when present and the sequence-parallel group
+                            # otherwise. Using only ``data_parallel_size`` would
+                            # plan a rank-local encoder beside a DiT that still
+                            # AllGathers over SP, and the backend would then
+                            # release the mmap handles without realizing it.
+                            dp_size=dlo_group_size,
                             uses_allgather=(
                                 resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
                                 and resolved_offload.uses_allgather(TEXT_ENCODER_COMPONENT)
                             ),
-                            dit_mmap_ready=not dit_uses_allgather or data_parallel_size <= 1,
+                            dit_mmap_ready=not dit_uses_allgather or dlo_group_size <= 1,
                         ),
                     )
                     self.host_weight_plan = plan_result.plan
