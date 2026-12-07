@@ -151,7 +151,7 @@ def test_invalid_step_rows_keep_kv_length_and_resume(graphs):
 @pytest.mark.parametrize("graphs", [False, True])
 @torch.inference_mode()
 def test_side_stream_matches_serial_decode_with_slot_reuse(graphs):
-    from tests.model_executor.models.ming3_tts.test_ming3_mrv2_state import _batch
+    from tests.model_executor.models.ming3_tts.test_ming3_model_state import _batch
     from vllm_omni.model_executor.models.ming3_tts.model_state import Ming3ModelState
     from vllm_omni.model_executor.models.ming3_tts.step_vae_decoder import StepVAEDecoder
     from vllm_omni.worker_v2.omni_ar_model_runner import _async_copy_tensor
@@ -239,7 +239,7 @@ def test_side_stream_matches_serial_decode_with_slot_reuse(graphs):
 @cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 def test_side_stream_exception_restores_caller_stream(monkeypatch):
-    from tests.model_executor.models.ming3_tts.test_ming3_mrv2_state import _batch
+    from tests.model_executor.models.ming3_tts.test_ming3_model_state import _batch
     from vllm_omni.model_executor.models.ming3_tts.model_state import Ming3ModelState
     from vllm_omni.model_executor.models.ming3_tts.step_vae_decoder import StepVAEDecoder
 
