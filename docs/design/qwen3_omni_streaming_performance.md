@@ -22,7 +22,15 @@ for LoRA, resumable requests and Thinkers configured for weight transfer. The re
 300 MiB per Talker worker by default. Set
 `talker_text_projection_cache_max_mib` in the connector's `extra` to set a
 different budget. A miss beyond the budget projects the embedding directly.
-Weight reload clears the entries and resets the storage count.
+Reloading Talker weights clears its entries. Reloading Code2Wav weights releases
+the windowed and incremental graphs and clears slot history before rebuilding
+the Snake activation buffers.
+
+The fused RNG kernel preserves native FP32 Philox values and generator offsets
+for independent seeded rows with vocabulary 2048, including reordered requests
+and graph padding. Unsupported layouts and shared or unseeded generators use
+the native draws. Changes to ATen’s uniform draw mapping require checking the
+CUDA value and generator-state parity again.
 
 One English SeedTTS C64 run per setting on the same two L20X GPUs at
 `3502835e5f` isolated `code_predictor_fused_seeded_uniforms`. With fusion

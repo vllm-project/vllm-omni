@@ -1629,9 +1629,13 @@ def test_qwen3_omni_default_keeps_throughput_settings_cuda_only(platform):
 @pytest.mark.parametrize("profile", ["qwen3_omni_moe_h200.yaml", "qwen3_omni_duplex.yaml"])
 def test_qwen3_omni_derived_cuda_profiles_keep_codec_ramp(profile):
     deploy = _apply_platform_overrides(load_deploy_config(_DEPLOY_DIR / profile), "cuda")
+    if profile == "qwen3_omni_moe_h200.yaml":
+        assert [s.gpu_memory_utilization for s in deploy.stages] == [0.60, 0.22, 0.10]
     extra = deploy.connectors["connector_of_shared_memory"]["extra"]
     assert extra["codec_chunk_ramp"] == [1, 2, 4, 8, 16, 25]
     assert extra["talker_first_audio"] is True
+    assert extra["code_predictor_fused_seeded_uniforms"] is False
+    assert extra["talker_text_projection_cache"] is False
 
 
 def test_qwen3_omni_downstream_mrv2_accepts_duplex_sessions():
