@@ -2889,14 +2889,28 @@ async def test_chat_audio_timing_ignores_unplayable_chunks(mocker: MockerFixture
         create_sse_chunk({"modality": modality, "choices": [{"delta": {"content": content}}]})
         for modality, content in events
     ]
+    clock = 10.0
+
+    async def receive_chunks():
+        nonlocal clock
+        for chunk in [*chunks, b"data: [DONE]\n\n"]:
+            clock += 1.0
+            yield chunk
+
+    response = MockResponse(200, [])
+    mocker.patch.object(response, "iter_any", new=receive_chunks)
     session = mocker.Mock()
-    session.post.return_value = MockResponse(200, chunks + [b"data: [DONE]\n\n"])
-    timestamps = iter([10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0])
-    mocker.patch.object(patch, "time", SimpleNamespace(perf_counter=timestamps.__next__))
+    session.post.return_value = response
+    mocker.patch.object(patch, "time", SimpleNamespace(perf_counter=lambda: clock))
+    token = patch.CAPTURE_AUDIO_STREAM_DETAILS.set(True)
+    try:
+        output = await async_request_openai_chat_omni_completions(_seed_tts_request_func_input(), session)
+    finally:
+        patch.CAPTURE_AUDIO_STREAM_DETAILS.reset(token)
 
-    output = await async_request_openai_chat_omni_completions(_seed_tts_request_func_input(), session)
-
-    assert output.success
+    assert output.success, output.error
+    assert output.audio_stream_details["chunk_arrival_times_s"] == [3.0, 5.0]
+    assert output.audio_stream_details["chunk_sizes_bytes"] == [48000, 48000]
     assert output.audio_ttfp == pytest.approx(3.0)
     assert output.audio_chunk_intervals_s == pytest.approx([2.0])
     assert output.audio_latency == pytest.approx(5.0)
