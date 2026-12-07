@@ -17,6 +17,7 @@ from diffusers.utils.torch_utils import randn_tensor
 from PIL import Image
 from torch import nn
 from transformers import Qwen3VLForConditionalGeneration, Qwen3VLProcessor
+from vllm.logger import init_logger
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.utils import get_local_device
@@ -370,6 +371,9 @@ def _lingbot_omitted_shift(scheduler) -> float:
     return 3.0
 
 
+logger = init_logger(__name__)
+
+
 class LingBotVideoPipeline(
     nn.Module,
     SupportImageInput,
@@ -466,6 +470,17 @@ class LingBotVideoPipeline(
             scheduler_subfolder=scheduler_subfolder,
             local_files_only=local_files_only,
         )
+        if isinstance(self.scheduler, DMDStudentScheduler) and getattr(self.od_config, "flow_shift", None):
+            # od_config.flow_shift is the generic FlowUniPC knob this pipeline
+            # honored unconditionally before the DMD student existed; with the
+            # student selected it is inert (the student runs its own distilled
+            # warp), so surface the ignored knob at deploy time instead of
+            # letting it show up only as quality drift.
+            logger.warning(
+                "LingBot-Video: od_config flow_shift=%s is ignored by the DMD student scheduler; "
+                "set model_config dmd_flow_shift (or a per-request shift) to change the grid.",
+                self.od_config.flow_shift,
+            )
         self.set_progress_bar_config(disable=bool(model_config.get("quiet_progress", True)))
         self.default_negative_prompt = DEFAULT_NEGATIVE_PROMPT
         self.default_image_negative_prompt = DEFAULT_NEGATIVE_PROMPT_IMAGE
@@ -912,18 +927,29 @@ class LingBotVideoPipeline(
         sampling = request.sampling_params
         extra_args = dict(sampling.extra_args or {})
 
-        if isinstance(self.scheduler, DMDStudentScheduler):
+        # Bare-pipeline unit tests construct the object without a scheduler;
+        # the DMD-specific branches below must not require one.
+        scheduler = getattr(self, "scheduler", None)
+        if isinstance(scheduler, DMDStudentScheduler):
+            # The refiner custom-sigma schedule rides a custom sigmas grid the
+            # student rejects by contract; fail fast with a 4xx instead of the
+            # raw ValueError set_timesteps would raise deep inside _generate.
+            if extra_args.get("t_thresh") is not None:
+                raise OmniClientError(
+                    "t_thresh is not supported with model_config scheduler='dmd_student': "
+                    "the student runs its own distilled sigma grid."
+                )
             # #11260 review: the configured dmd_flow_shift is the one source of
             # truth for an omitted request shift; od_config.flow_shift is the
             # generic FlowUniPC knob and must not silently re-warp the
             # distilled grid. An explicit request-level shift still overrides.
-            default_shift = _lingbot_omitted_shift(self.scheduler)
+            default_shift = _lingbot_omitted_shift(scheduler)
         else:
             default_shift = getattr(self.od_config, "flow_shift", None) or 3.0
         default_output_type = getattr(self.od_config, "output_type", None) or "pt"
         if default_output_type not in {"pt", "np", "latent"}:
             default_output_type = "pt"
-        default_num_inference_steps, default_guidance_scale = _lingbot_recipe_defaults(self.scheduler)
+        default_num_inference_steps, default_guidance_scale = _lingbot_recipe_defaults(scheduler)
         try:
             if sampling.num_outputs_per_prompt != 1:
                 raise ValueError(

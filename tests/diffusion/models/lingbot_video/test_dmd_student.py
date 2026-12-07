@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Tests for the LingBot-Video DMD student scheduler (#11260)."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
@@ -55,27 +57,34 @@ def test_low_noise_step_is_deterministic_euler() -> None:
 
 
 def test_high_noise_step_is_ddim_eta_ancestral() -> None:
-    """Above the threshold the step adds exactly the DDIM ancestral std of noise."""
+    """Above the threshold the step adds the DDIM ancestral std of noise.
+
+    The expected std is pinned, not derived from the implementation: at step 6
+    (sigma 0.50099897 -> 0.30167764, both straight from the trained grid above)
+    the ancestral kernel's interior formula is live — the raw std sits below
+    sigma_next, so the clamp does not bind — and a wrong ratio, eta factor, or
+    clamp inside _ddim_ancestral_std moves the output off the pin.
+    """
     sched = DMDStudentScheduler()
     sched.set_timesteps(8)
-    sched._step_index = 0
+    # Jump to step 6: just above the 0.5 threshold.
+    sched._step_index = 6
     gen = torch.Generator().manual_seed(42)
     v = torch.randn(2, 3, 4, generator=gen)
     z = torch.randn(2, 3, 4, generator=gen)
     noise = torch.randn(2, 3, 4, generator=gen)
-    sigma, sigma_next = float(sched.sigmas[0]), float(sched.sigmas[1])
+    sigma, sigma_next = 0.50099897, 0.30167764
+    # Hard-coded ancestral std of this step (float32 arithmetic).
+    std = 0.27232298
     x0 = z - sigma * v
     x1 = z + v * (1 - sigma)
-    from vllm_omni.diffusion.models.schedulers.scheduling_dmd_student import _ddim_ancestral_std
-
-    std = float(_ddim_ancestral_std(torch.tensor(sigma), torch.tensor(sigma_next), eta=1.0))
     expected = x0 * (1 - sigma_next) + x1 * (sigma_next**2 - std**2) ** 0.5 + std * noise
     # A second, identically-seeded generator replays the same noise stream the
     # step's randn_tensor call consumes.
     replay = torch.Generator().manual_seed(42)
     _ = torch.randn(2, 3, 4, generator=replay)
     _ = torch.randn(2, 3, 4, generator=replay)
-    out = sched.step(v, sched.timesteps[0], z, generator=replay)[0]
+    out = sched.step(v, sched.timesteps[6], z, generator=replay)[0]
     assert torch.allclose(out, expected, atol=1e-5)
 
 
@@ -137,28 +146,81 @@ def test_recipe_defaults_follow_the_scheduler() -> None:
     assert _lingbot_recipe_defaults(object()) == (40, 6.0)
 
 
-def _warped_grid(shift: float, steps: int = 8) -> list[float]:
-    grid = np.linspace(1, 1 / 1000, steps + 1)[:-1]
-    grid = shift * grid / (1 + (shift - 1) * grid)
-    if np.fabs(grid[0] - 1) < 1e-6:
-        grid[0] -= 1e-6
-    # The scheduler stores the grid as float32; match its rounding.
-    grid = grid.astype(np.float32)
-    grid = np.concatenate([grid, [0.0]])
-    return [round(float(s), 8) for s in grid]
+def test_request_path_resolves_the_dmd_recipe_defaults() -> None:
+    """The serving path forwards the scheduler-aware defaults into
+    normalize_lingbot_request, so an omitted steps/guidance on a DMD student
+    pipeline resolves to the distilled recipe, not the generic (40, 6.0)."""
+    from vllm_omni.diffusion.models.lingbot_video.request_utils import normalize_lingbot_request
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+    request = SimpleNamespace(prompt="v", sampling_params=OmniDiffusionSamplingParams())
+    got = normalize_lingbot_request(
+        request,
+        default_negative_prompt="",
+        default_image_negative_prompt="",
+        default_shift=2.0,
+        default_num_inference_steps=8,
+        default_guidance_scale=1.0,
+    )
+    assert (got.num_inference_steps, got.guidance_scale) == (8, 1.0)
+
+
+def _dmd_pipeline():
+    """A bare pipeline with the DMD student selected, enough for forward's
+    contract checks to run before any model work."""
+    from torch import nn
+
+    from vllm_omni.diffusion.models.lingbot_video.pipeline_lingbot_video import LingBotVideoPipeline
+
+    pipeline = object.__new__(LingBotVideoPipeline)
+    nn.Module.__init__(pipeline)
+    pipeline.device = torch.device("cpu")
+    pipeline.default_negative_prompt = "default negative"
+    pipeline.default_image_negative_prompt = "default image negative"
+    pipeline.od_config = SimpleNamespace(flow_shift=None)
+    pipeline.scheduler = DMDStudentScheduler()
+    return pipeline
+
+
+def test_t_thresh_with_dmd_student_is_a_client_error() -> None:
+    """The refiner schedule cannot ride the distilled grid: refuse it up front
+    as a 4xx OmniClientError instead of the raw ValueError set_timesteps
+    would raise deep inside _generate."""
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
+    from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+    from vllm_omni.errors import OmniClientError
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+    sampling = OmniDiffusionSamplingParams(extra_args={"t_thresh": 0.8})
+    request = OmniDiffusionRequest(prompt="v", sampling_params=sampling, request_id="dmd-t-thresh")
+    batch = DiffusionRequestBatch([request])
+
+    with pytest.raises(OmniClientError, match="t_thresh is not supported"):
+        _dmd_pipeline().forward(batch)
 
 
 def test_configured_flow_shift_is_the_omitted_default() -> None:
     """#11260 review: the configured dmd_flow_shift is the one source of truth
     for an omitted request shift — the distilled grid is built from it, not
-    re-warped by the generic 3.0 default."""
+    re-warped by the generic 3.0 default. The shift-2.0 grid is pinned
+    verbatim, like the trained shift-3.0 grid above."""
     from vllm_omni.diffusion.models.lingbot_video.pipeline_lingbot_video import (
         _lingbot_omitted_shift,
     )
 
     configured = DMDStudentScheduler(flow_shift=2.0)
     configured.set_timesteps(8)
-    assert [round(float(s), 8) for s in configured.sigmas] == _warped_grid(2.0)
+    assert [round(float(s), 8) for s in configured.sigmas] == [
+        0.99999899,
+        0.93340445,
+        0.85730612,
+        0.76951474,
+        0.66711098,
+        0.5461154,
+        0.40095943,
+        0.22360386,
+        0.0,
+    ]
     assert _lingbot_omitted_shift(configured) == 2.0
 
     default = DMDStudentScheduler()
@@ -167,7 +229,18 @@ def test_configured_flow_shift_is_the_omitted_default() -> None:
 
 
 def test_explicit_shift_overrides_the_configured_grid() -> None:
-    """An explicit request-level shift still overrides the configured warp."""
+    """An explicit request-level shift still overrides the configured warp
+    (grid pinned verbatim for shift 5.0)."""
     sched = DMDStudentScheduler(flow_shift=2.0)
     sched.set_timesteps(8, shift=5.0)
-    assert [round(float(s), 8) for s in sched.sigmas] == _warped_grid(5.0)
+    assert [round(float(s), 8) for s in sched.sigmas] == [
+        0.99999899,
+        0.97225308,
+        0.93757808,
+        0.89301014,
+        0.83361095,
+        0.75049949,
+        0.62593609,
+        0.41860658,
+        0.0,
+    ]
