@@ -419,6 +419,10 @@ class DuplexUnitOutputs:
 class DuplexDataPlane(ABC):
     """Projects raw stage outputs of one model into internal duplex events."""
 
+    def final_stage0_is_listen(self, output: object) -> bool:
+        """Read a final Stage0 unit's listen outcome before projecting it on the session mailbox."""
+        return False
+
     @abstractmethod
     def begin_request(self, request_id: str) -> None: ...
 
@@ -700,6 +704,22 @@ class DuplexModelPlugin(ABC):
         model. None leaves the shared probe unchanged.
         """
         return None
+
+    def action_capture_stage_ids(self) -> frozenset[int]:
+        """Stages whose per-step segment deliveries carry action-capture payloads.
+
+        With per-session ``action_capture`` on, every unit-bearing (not
+        finished) segment delivery of these stages must carry a capture
+        payload; one without it is the session-fatal ``action_capture_invalid``.
+        A finished delivery closes its segment and carries a payload only when
+        its final step sampled a token. Models that never set
+        ``supports_action_capture`` keep the empty default. The guarantee is
+        per delivery: a model emits one payload per decode step, keyed by the
+        model-side ``seq`` and stamped with the unit's counter, and the ledger
+        folds a unit's steps into one record; a mid-segment poll without a
+        payload surfaces as a missing-payload failure.
+        """
+        return frozenset()
 
     # ---- engine policy (was DuplexRuntimeExtension) ----
 

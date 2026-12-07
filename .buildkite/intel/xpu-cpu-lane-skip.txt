@@ -51,7 +51,7 @@ tests/engine/test_single_stage_mode.py
 tests/engine/test_stage_device_layout.py
 tests/model_executor/models/ming_flash_omni/test_talker_llm_graph.py
 tests/model_executor/models/ming_image/test_config_and_pipeline.py
-tests/model_executor/models/minicpmo_4_5/test_duplex_mrv2_sampling.py
+tests/model_executor/models/minicpmo_4_5/test_minicpmo_duplex_sampling.py
 tests/model_executor/models/minicpmo_4_5/test_flow_encoder_graph.py
 tests/model_executor/models/omnivoice/test_nonverbal_tags_tokenize.py
 tests/model_executor/models/personaplex/test_mimi_cudagraph.py
