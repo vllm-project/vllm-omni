@@ -63,8 +63,7 @@ rows that already have a matching source JSON. Each job calls
 
 | Model | Step key | Preset | Adapter |
 | --- | --- | --- | --- |
-| Qwen3-Omni Seed-TTS C1 | `perf-sglang-qwen3-omni-seed-tts-c1` | `h100_2` | `tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100_c1.json` |
-| Qwen3-Omni Seed-TTS C64 | `perf-sglang-qwen3-omni-seed-tts-c64` | `h100_2` | `tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json` |
+| Qwen3-Omni Seed-TTS C1/C64 | `perf-sglang-qwen3-omni-seed-tts` | `h100_2` | `tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json` |
 | Qwen3-TTS Base C64 | `perf-sglang-qwen3-tts-base-c64` | `h100_2` | `tests/dfx/perf/adapters/qwen3_tts_base_h100_c64.json` |
 | MiniCPM Seed-TTS C64 | `perf-sglang-minicpm-o-seed-tts-c64` | `h100_2` | `tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json` |
 | Qwen-Image 2.1 Turbo T2I | `perf-sglang-qwen-image-21-turbo-t2i` | `h100_1` | `tests/dfx/perf/adapters/qwen_image_21_turbo_t2i_h100.json` |
@@ -83,8 +82,9 @@ and NPU jobs are not scheduled. SGLang-Omni does not implement the vLLM-Omni
 The NPU Qwen3-Omni Seed-TTS adapter stays in the tree, but
 `perf-sglang-npu-qwen3-omni-seed-tts-c64` is not scheduled. talker decode
 NPUGraph capture fails in sglang-omni / torch_npu (`aclnnNonzeroV2`). The H100
-jobs `perf-sglang-qwen3-omni-seed-tts-c1` and `perf-sglang-qwen3-omni-seed-tts-c64` remain.
-Both resolve the official sglang-omni `examples/qwen3_omni/session_h100.yaml`
+job `perf-sglang-qwen3-omni-seed-tts` remains. It resolves one test with both
+official benches, so the server starts once. It uses the official sglang-omni
+`examples/qwen3_omni/session_h100.yaml`
 (`tests/dfx/perf/deploy/sgl_qwen3_omni_session_h100.yaml`): Thinker on GPU 0,
 Talker and Code2Wav on GPU 1, with the audio encoder on GPU 1 as that file
 places it. Historical KV cache and async chunk stay at the file's defaults.
@@ -222,10 +222,10 @@ python -m pytest --noconftest -o addopts='' \
 ## Workload and version pins
 
 `qwen3_omni_seed_tts_h100.json` resolves
-`test_qwen3_omni_datasets_cuda_async_seed` / `async-prefix-seed-tts-c64` from
-`test_qwen3_omni_non_full_duplex.json`. `sgl_qwen3_omni.yaml` places one Thinker
-on GPU 0 and one Talker plus one Code2Wav on GPU 1. Radix cache stays off
-because SGLang chat does not propagate `cache_salt`. Read the adapter for the
+`test_qwen3_omni_datasets_cuda_async_seed` with `async-prefix-seed-tts-c1` and
+`async-prefix-seed-tts-c64` from `test_qwen3_omni_non_full_duplex.json`. One
+pytest invocation starts the official `session_h100.yaml` server once and runs
+both concurrencies. C16 and C32 are not selected. Read the adapter for the
 recorded gaps.
 
 The weekly image step runs `build_weekly_comparison.py`. It resolves

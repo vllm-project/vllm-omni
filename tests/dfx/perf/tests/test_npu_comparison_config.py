@@ -178,8 +178,20 @@ def test_h100_adapter_keeps_cuda_mark(name):
     else:
         assert "quantization" not in serve_args
     if name == "qwen3-omni":
-        assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == ("seed-tts", [64], [1088])
-        assert params["omni_isolate_prefix_cache"] is True
+        by_name = {item["name"]: item for item in case["benchmark_params"]}
+        assert list(by_name) == ["async-prefix-seed-tts-c1", "async-prefix-seed-tts-c64"]
+        assert (by_name["async-prefix-seed-tts-c1"]["num_prompts"], by_name["async-prefix-seed-tts-c1"]["max_concurrency"]) == (
+            [32],
+            [1],
+        )
+        assert (by_name["async-prefix-seed-tts-c64"]["num_prompts"], by_name["async-prefix-seed-tts-c64"]["max_concurrency"]) == (
+            [1088],
+            [64],
+        )
+        assert all(item["dataset_name"] == "seed-tts" for item in by_name.values())
+        assert all(item["omni_isolate_prefix_cache"] is True for item in by_name.values())
+        assert all(item["benchmark_env"]["SEED_TTS_WER_EVAL"] == "0" for item in by_name.values())
+        assert all(item["benchmark_env"].get("SEED_TTS_SIM_EVAL", "0") == "0" for item in by_name.values())
         assert mark["num_cards"] == 2
         deploy_path = resolver.ROOT / case["server_params"]["serve_args"]["config"]
         deploy = yaml.safe_load(deploy_path.read_text(encoding="utf-8"))

@@ -96,10 +96,10 @@ def comparison_runner(tmp_path: Path):
     ("source", "models", "success"),
     [
         ("api", "qwen3-tts-base-c64", True),
-        ("api", "qwen3-omni-seed-tts-c64", True),
+        ("api", "qwen3-omni-seed-tts", True),
         ("api", "minicpm-o-seed-tts-spec-c64", True),
         ("api", "hunyuan-image3-dit-sp4", False),
-        ("schedule", "qwen3-omni-seed-tts-c64", False),
+        ("schedule", "qwen3-omni-seed-tts", False),
         ("api", "wan22-i2v", False),
         ("api", "qwen3-tts", False),
         ("schedule", "wan22-i2v", False),
@@ -190,11 +190,11 @@ def test_issue_192_omni_job_resolves_one_replica_adapter(comparison_runner, tmp_
         "sglang_omni_revision": "b" * 40,
         "installed_packages": {"sglang": {"sglang": "0.5.23"}},
     }
-    result, calls = comparison_runner({}, environment, only_models="qwen3-omni-seed-tts-c64")
+    result, calls = comparison_runner({}, environment, only_models="qwen3-omni-seed-tts")
     assert result.returncode == 0, result.stderr
     assert calls == ["buildkite-agent pipeline upload"]
     (job,) = json.loads((tmp_path / "calls.json").read_text())["steps"]
-    assert job["key"] == "perf-sglang-qwen3-omni-seed-tts-c64"
+    assert job["key"] == "perf-sglang-qwen3-omni-seed-tts"
     assert "commands" not in job
     assert job["agents"]["queue"] == "mithril-h100-pool"
     container = next(iter(job["plugins"][0].values()))["podSpec"]["containers"][0]
@@ -220,8 +220,11 @@ def test_issue_192_omni_job_resolves_one_replica_adapter(comparison_runner, tmp_
     assert case_spec["server_params"]["serve_args"]["config"].endswith("target-deploy.yaml")
     deploy = yaml.safe_load((output / "target-deploy.yaml").read_text())
     assert "processes" not in deploy
-    assert case_spec["benchmark_params"][0]["max_concurrency"] == [64]
-    assert case_spec["benchmark_params"][0]["omni_isolate_prefix_cache"] is True
+    by_name = {item["name"]: item for item in case_spec["benchmark_params"]}
+    assert set(by_name) == {"async-prefix-seed-tts-c1", "async-prefix-seed-tts-c64"}
+    assert by_name["async-prefix-seed-tts-c1"]["max_concurrency"] == [1]
+    assert by_name["async-prefix-seed-tts-c64"]["max_concurrency"] == [64]
+    assert all(item["omni_isolate_prefix_cache"] is True for item in by_name.values())
 
 
 def test_removed_weekly_cases_are_not_selectable(comparison_runner):
@@ -335,14 +338,12 @@ def test_built_weekly_image_uploads_only_validated_sglang_workloads(comparison_r
     assert pipeline["env"] == {"BACKEND_COMPARISON_COMMIT": "${BUILDKITE_COMMIT}"}
     jobs = {step["key"]: step for step in pipeline["steps"]}
     assert set(jobs) == {
-        "perf-sglang-qwen3-omni-seed-tts-c1",
-        "perf-sglang-qwen3-omni-seed-tts-c64",
+        "perf-sglang-qwen3-omni-seed-tts",
         "perf-sglang-qwen3-tts-base-c64",
         "perf-sglang-minicpm-o-seed-tts-c64",
     }
     for key, cards in (
-        ("perf-sglang-qwen3-omni-seed-tts-c1", 2),
-        ("perf-sglang-qwen3-omni-seed-tts-c64", 2),
+        ("perf-sglang-qwen3-omni-seed-tts", 2),
         ("perf-sglang-qwen3-tts-base-c64", 2),
         ("perf-sglang-minicpm-o-seed-tts-c64", 2),
     ):
@@ -370,7 +371,7 @@ def test_built_weekly_image_uploads_only_validated_sglang_workloads(comparison_r
         assert "artifact download" in job["command"]
         assert job["env"]["COMPARISON_SGLANG_OMNI_REVISION"] == "b" * 40
         assert job["env"]["COMPARISON_SGLANG_REVISION"] == "0.5.23"
-    assert "qwen3_omni_seed_tts_h100.json" in jobs["perf-sglang-qwen3-omni-seed-tts-c64"]["command"]
+    assert "qwen3_omni_seed_tts_h100.json" in jobs["perf-sglang-qwen3-omni-seed-tts"]["command"]
     # Rendering the private pull URI does not rewrite the published source lock.
     assert json.loads((tmp_path / "environment.json").read_text()) == environment
 
@@ -411,7 +412,7 @@ def test_invalid_comparison_stops_without_uploading_any_pipeline(comparison_runn
         ("smoke", "webhook", "qwen-image", False),
         ("smoke", "schedule", "qwen-image", False),
         ("smoke", "api", "npu", False),
-        ("smoke", "api", "qwen3-omni-seed-tts-c64", False),
+        ("smoke", "api", "qwen3-omni-seed-tts", False),
         ("smoke", "api", "", False),
     ],
 )
@@ -462,7 +463,7 @@ def test_existing_label_selected_comparison_still_uploads(comparison_runner, tmp
     assert result.returncode == 0, result.stderr
     assert calls == ["buildkite-agent pipeline upload"]
     uploaded = json.loads((tmp_path / "calls.json").read_text())
-    omni = next(step for step in uploaded["steps"] if step["key"] == "perf-sglang-qwen3-omni-seed-tts-c64")
+    omni = next(step for step in uploaded["steps"] if step["key"] == "perf-sglang-qwen3-omni-seed-tts")
     cuda_if = (
         'build.env("BACKEND_COMPARISON_PLATFORM") == null || '
         'build.env("BACKEND_COMPARISON_PLATFORM") == "" || '

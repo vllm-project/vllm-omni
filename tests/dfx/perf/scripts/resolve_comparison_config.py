@@ -28,18 +28,43 @@ def _fingerprint(path: Path, root: Path, raw: bytes) -> dict[str, str]:
     return {"sha256": hashlib.sha256(raw).hexdigest(), "path": str(path.relative_to(root))}
 
 
-def _workload(source: dict, selection: dict) -> dict:
-    if ("benchmark_name" in selection) == ("benchmark_match" in selection):
-        raise ValueError("Select a workload with either benchmark_name or benchmark_match")
+def _workloads(source: dict, selection: dict) -> list[dict]:
+    """One source case can contribute several official benches that share its server."""
+    keys = [key for key in ("benchmark_name", "benchmark_names", "benchmark_match") if key in selection]
+    if len(keys) != 1:
+        raise ValueError("Select workloads with exactly one of benchmark_name, benchmark_names, or benchmark_match")
     if "benchmark_name" in selection:
-        return _one(source["benchmark_params"], "name", selection["benchmark_name"])
+        return [_one(source["benchmark_params"], "name", selection["benchmark_name"])]
+    if "benchmark_names" in selection:
+        names = selection["benchmark_names"]
+        if not isinstance(names, list) or len(names) < 2 or len(set(names)) != len(names):
+            raise ValueError("benchmark_names must list distinct workloads")
+        return [_one(source["benchmark_params"], "name", name) for name in names]
     match = selection["benchmark_match"]
     if not match:
         raise ValueError("benchmark_match must identify one workload")
     candidates = [params for params in source["benchmark_params"] if all(params.get(k) == v for k, v in match.items())]
     if len(candidates) != 1:
         raise ValueError(f"Expected one benchmark_match={match!r}, found {len(candidates)}")
-    return candidates[0]
+    return candidates
+
+
+def _apply_benchmark_overrides(params: dict, overrides: dict, selected_names: list[str]) -> None:
+    """Apply a reviewed override. A benchmarks list limits it and still rejects source drift."""
+    name = params.get("name")
+    for field, change in overrides.items():
+        targets = change.get("benchmarks")
+        if targets is not None:
+            if not isinstance(targets, list) or not targets or len(set(targets)) != len(targets):
+                raise ValueError(f"Override {field} must name distinct workloads")
+            unknown = set(targets) - set(selected_names)
+            if unknown:
+                raise ValueError(f"Override {field} names workloads this adapter does not select: {sorted(unknown)}")
+            if name not in targets:
+                continue
+        if not change.get("reason") or field not in params or params[field] != change["expected"]:
+            raise ValueError(f"Source {field} no longer matches the reviewed override")
+        params[field] = change["value"]
 
 
 def _deploy_chain(path: Path, root: Path) -> tuple[list[dict], list[dict[str, str]]]:
@@ -671,36 +696,38 @@ def resolve_comparison_config(adapter_path: str | Path, *, repo_root: Path = ROO
     source_path = root / selection["file"]
     source_bytes = source_path.read_bytes()
     source = _one(json.loads(source_bytes), "test_name", selection["test_name"])
-    workload = _workload(source, selection)
-    if not source.get("enabled", True) or not workload.get("enabled", True):
+    workloads = _workloads(source, selection)
+    if not source.get("enabled", True) or any(not workload.get("enabled", True) for workload in workloads):
         raise ValueError("Selected source case/workload is disabled")
     if source.get("server_type", "vllm-omni") != "vllm-omni":
         raise ValueError("Comparison source must be a vLLM-Omni case")
     if source["server_params"]["model"] != selection["model"]:
         raise ValueError("Source model changed; review the adapter")
-    for field in ("backend", "endpoint"):
-        if workload.get(field) != selection[field]:
-            raise ValueError(f"Source {field} changed; review the adapter")
+    for workload in workloads:
+        for field in ("backend", "endpoint"):
+            if workload.get(field) != selection[field]:
+                raise ValueError(f"Source {field} changed; review the adapter")
     marks = copy.deepcopy(source["mark"])
     hardware = [mark["hardware_marks"] for mark in marks if isinstance(mark, dict) and "hardware_marks" in mark]
     if len(hardware) != 1:
         raise ValueError("Expected one source hardware declaration")
     _apply_hardware(hardware[0], selection, adapter)
-    params = copy.deepcopy(workload)
-    for field in ("baseline", "baseline_confirmation"):
-        params.pop(field, None)
-    for field, change in adapter.get("benchmark_overrides", {}).items():
-        if not change["reason"] or field not in params or params[field] != change["expected"]:
-            raise ValueError(f"Source {field} no longer matches the reviewed override")
-        params[field] = change["value"]
-    for field, addition in adapter.get("benchmark_additions", {}).items():
-        if (
-            not addition["reason"]
-            or field in params
-            or field in {"baseline", "baseline_confirmation", "result_metadata"}
-        ):
-            raise ValueError(f"Source already supplies or owns added benchmark field {field}")
-        params[field] = copy.deepcopy(addition["value"])
+    selected_names = [workload.get("name") for workload in workloads]
+    prepared: list[dict] = []
+    for workload in workloads:
+        params = copy.deepcopy(workload)
+        for field in ("baseline", "baseline_confirmation"):
+            params.pop(field, None)
+        _apply_benchmark_overrides(params, adapter.get("benchmark_overrides", {}), selected_names)
+        for field, addition in adapter.get("benchmark_additions", {}).items():
+            if (
+                not addition["reason"]
+                or field in params
+                or field in {"baseline", "baseline_confirmation", "result_metadata"}
+            ):
+                raise ValueError(f"Source already supplies or owns added benchmark field {field}")
+            params[field] = copy.deepcopy(addition["value"])
+        prepared.append(params)
     server = copy.deepcopy(adapter["server_params"])
     if "model" in server:
         raise ValueError("Adapter model must be inherited from the CUDA source")
@@ -747,40 +774,16 @@ def resolve_comparison_config(adapter_path: str | Path, *, repo_root: Path = ROO
             raise ValueError("This diffusion adapter must not overlay quantization")
     else:
         raise ValueError("Unsupported deployment adapter profile")
-    if workload.get("endpoint") == "/v1/realtime":
-        sampling = {}
-    for field, change in adapter.get("extra_body_overrides", {}).items():
-        if (
-            not isinstance(change, dict)
-            or not change.get("reason")
-            or "value" not in change
-            or sampling.get(field) != change.get("expected")
-        ):
-            raise ValueError(f"Projected request field {field} no longer matches the reviewed override")
-        sampling[field] = change["value"]
-    if set(adapter.get("extra_body_additions", {})) & set(sampling):
-        raise ValueError("Adapter request additions collide with projected stage 1 sampling")
-    additions = {**adapter.get("extra_body_additions", {}), **sampling}
-    extra = params.get("extra_body", {})
-    if not isinstance(extra, dict):
-        raise ValueError("Source extra_body changed; review the adapter")
-    aliases = {"voice", "speaker", "stage_sampling_params", "tts_local_seed", "ref_audio", "ref_text"}
-    if (set(extra) | set(params)) & aliases:
-        raise ValueError("Source supplies speaker/reference/stage sampling controls; review the adapter")
-    if set(extra) & set(additions):
-        raise ValueError(f"Source now supplies adapted request fields: {sorted(set(extra) & set(additions))}")
-    if additions:
-        extra = params.setdefault("extra_body", {})
-        extra.update(additions)
-    params["result_metadata"] = copy.deepcopy(adapter["result_metadata"])
-    if "modalities" in extra:
-        params["result_metadata"]["modalities"] = copy.deepcopy(extra["modalities"])
     comparison = {
         "schema_version": 1,
         "source": {
             **_fingerprint(source_path, root, source_bytes),
             "test_name": selection["test_name"],
-            **{key: selection[key] for key in ("benchmark_name", "benchmark_match") if key in selection},
+            **{
+                key: selection[key]
+                for key in ("benchmark_name", "benchmark_names", "benchmark_match")
+                if key in selection
+            },
         },
         "adapter": _fingerprint(path, root, adapter_bytes),
         "resolver": file_fingerprint(__file__),
@@ -789,19 +792,49 @@ def resolve_comparison_config(adapter_path: str | Path, *, repo_root: Path = ROO
         "target_deploy": _fingerprint(target_path, root, target_bytes),
         "overrides": adapter.get("benchmark_overrides", {}),
         "benchmark_additions": adapter.get("benchmark_additions", {}),
-        "request_additions": additions,
         "extra_body_overrides": adapter.get("extra_body_overrides", {}),
     }
     if adapter.get("hardware_override"):
         comparison["hardware_override"] = copy.deepcopy(adapter["hardware_override"])
-    params["result_metadata"]["comparison_config"] = comparison
+    aliases = {"voice", "speaker", "stage_sampling_params", "tts_local_seed", "ref_audio", "ref_text"}
+    for params in prepared:
+        request_sampling = {} if params.get("endpoint") == "/v1/realtime" else dict(sampling)
+        for field, change in adapter.get("extra_body_overrides", {}).items():
+            if (
+                not isinstance(change, dict)
+                or not change.get("reason")
+                or "value" not in change
+                or request_sampling.get(field) != change.get("expected")
+            ):
+                raise ValueError(f"Projected request field {field} no longer matches the reviewed override")
+            request_sampling[field] = change["value"]
+        if set(adapter.get("extra_body_additions", {})) & set(request_sampling):
+            raise ValueError("Adapter request additions collide with projected stage 1 sampling")
+        additions = {**adapter.get("extra_body_additions", {}), **request_sampling}
+        extra = params.get("extra_body", {})
+        if not isinstance(extra, dict):
+            raise ValueError("Source extra_body changed; review the adapter")
+        if (set(extra) | set(params)) & aliases:
+            raise ValueError("Source supplies speaker/reference/stage sampling controls; review the adapter")
+        if set(extra) & set(additions):
+            raise ValueError(f"Source now supplies adapted request fields: {sorted(set(extra) & set(additions))}")
+        if additions:
+            extra = params.setdefault("extra_body", {})
+            extra.update(additions)
+        params["result_metadata"] = copy.deepcopy(adapter["result_metadata"])
+        if "modalities" in extra:
+            params["result_metadata"]["modalities"] = copy.deepcopy(extra["modalities"])
+        recorded = copy.deepcopy(comparison)
+        recorded["source"]["benchmark_name"] = params.get("name")
+        recorded["request_additions"] = additions
+        params["result_metadata"]["comparison_config"] = recorded
     return [
         {
             "test_name": adapter["test_name"],
             "server_type": adapter["server_type"],
             "mark": marks,
             "server_params": server,
-            "benchmark_params": [params],
+            "benchmark_params": prepared,
         }
     ]
 

@@ -154,14 +154,17 @@ def test_revision_comes_from_server_python(monkeypatch, direct_url):
 
 def test_comparison_config_has_explicit_reproducible_workload():
     config = resolve_comparison_config("tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json")[0]
-    params = config["benchmark_params"][0]
+    by_name = {item["name"]: item for item in config["benchmark_params"]}
     assert experiment_metadata.configured_num_gpus(config) == 2
+    params = by_name["async-prefix-seed-tts-c64"]
     workload = experiment_metadata.resolved_workload(
         params, num_prompts=1088, num_warmups=0, request_rate="inf", max_concurrency=64
     )
     assert workload["num_prompts"] == 1088
     assert workload["max_concurrency"] == 64
     assert workload["omni_isolate_prefix_cache"] is True
+    assert by_name["async-prefix-seed-tts-c1"]["num_prompts"] == [32]
+    assert by_name["async-prefix-seed-tts-c1"]["max_concurrency"] == [1]
     assert params["num_prompts"] == [1088]
     assert params["max_concurrency"] == [64]
 

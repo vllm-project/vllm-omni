@@ -47,8 +47,8 @@ steps:
       queue: medium_cpu_queue_premerge
 
   - &cuda_case
-    label: ":speaker: SGLang-Omni · Qwen3-Omni Seed-TTS · 2 H100 · C64"
-    key: perf-sglang-qwen3-omni-seed-tts-c64
+    label: ":speaker: SGLang-Omni · Qwen3-Omni Seed-TTS · 2 H100 · C1/C64"
+    key: perf-sglang-qwen3-omni-seed-tts
     if: &cuda_if 'build.env("BACKEND_COMPARISON_PLATFORM") == null || build.env("BACKEND_COMPARISON_PLATFORM") == "" || build.env("BACKEND_COMPARISON_PLATFORM") == "cuda"'
     mirror_hardwares: h100_2
     depends_on: image-build-sglang-omni
@@ -57,19 +57,9 @@ steps:
       - tests/dfx/perf/results/**/*
     commands:
       - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
-      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json --output-dir tests/dfx/perf/results/generated/qwen3-omni-seed-tts-c64
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json --output-dir tests/dfx/perf/results/generated/qwen3-omni-seed-tts
       - export BENCHMARK_DIR=tests/dfx/perf/results
-      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/qwen3-omni-seed-tts-c64/resolved.json --run-level full_model
-
-  - <<: *cuda_case
-    label: ":speaker: SGLang-Omni · Qwen3-Omni Seed-TTS · 2 H100 · C1"
-    key: perf-sglang-qwen3-omni-seed-tts-c1
-    mirror_hardwares: h100_2
-    commands:
-      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
-      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100_c1.json --output-dir tests/dfx/perf/results/generated/qwen3-omni-seed-tts-c1
-      - export BENCHMARK_DIR=tests/dfx/perf/results
-      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/qwen3-omni-seed-tts-c1/resolved.json --run-level full_model
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/qwen3-omni-seed-tts/resolved.json --run-level full_model
 
   - <<: *cuda_case
     label: ":speaker: SGLang-Omni · Qwen3-TTS Base · 2 H100 · C64"
@@ -211,8 +201,8 @@ steps:
 
   # NPU Qwen3-Omni Seed-TTS stays unscheduled until sglang-omni / torch_npu can
   # capture talker decode NPUGraph (aclnnNonzeroV2). The adapter remains.
-  # The H100 jobs perf-sglang-qwen3-omni-seed-tts-c1 and
-  # perf-sglang-qwen3-omni-seed-tts-c64 stay on the sglang-omni image.
+  # The H100 job perf-sglang-qwen3-omni-seed-tts stays on the sglang-omni image.
+  # It starts one server and runs official Seed-TTS C1 and C64.
 
   - <<: *npu_case
     label: ":speaker: SGLang-Omni · Qwen3-TTS Base · 2 A3 · C64"

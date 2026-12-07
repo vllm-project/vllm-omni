@@ -24,8 +24,7 @@ DIFFUSION_IMAGE_KEY = "image-build-sglang-diffusion"
 # CUDA jobs the comparison schedule and the label upload actually run.
 # Each key is an issue 192 row that already has a matching source JSON.
 WEEKLY_MODEL_KEYS = {
-    "qwen3-omni-seed-tts-c1": "perf-sglang-qwen3-omni-seed-tts-c1",
-    "qwen3-omni-seed-tts-c64": "perf-sglang-qwen3-omni-seed-tts-c64",
+    "qwen3-omni-seed-tts": "perf-sglang-qwen3-omni-seed-tts",
     "qwen3-tts-base-c64": "perf-sglang-qwen3-tts-base-c64",
     "minicpm-o-seed-tts-c64": "perf-sglang-minicpm-o-seed-tts-c64",
 }

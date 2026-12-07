@@ -198,7 +198,8 @@ def test_explicit_sglang_config_uses_shared_marks(monkeypatch, tmp_path, config_
     monkeypatch.setattr(sys, "argv", ["pytest", "--test-config-file", str(config)])
     module = runpy.run_path(str(runner))
     assert module["SERVER_TYPE"] == "sglang-omni"
-    assert len(module["paired_benchmark_params"]) == 1
+    expected_pairs = 2 if config_name.endswith("qwen3_omni_seed_tts_h100.json") else 1
+    assert len(module["paired_benchmark_params"]) == expected_pairs
     names = {mark.name for mark in module["paired_benchmark_params"][0].marks}
     assert {"gpu", "cuda", "H100", "cards_2", "full_model", model_type} <= names
 
