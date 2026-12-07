@@ -78,6 +78,29 @@ boundaries, and paged-context finalization remain the same.
 LingBot paged attention on NPU uses the valid query and KV lengths already
 available to the forward, avoiding per-layer device reads.
 
+## Optional Ascend Q/K RMSNorm fusion
+
+Set this boolean in the streaming stage's `model_config` to select fused
+normalization for the self-attention and cross-attention Q/K projections:
+
+```yaml
+model_config:
+  lingbot_npu_fused_rmsnorm: true
+```
+
+The default is `false`. The pipeline validates the value and enables the
+option when the instance is constructed; it is not a per-request option.
+The fused operator requires TP1 and NPU tensors. FP16 and BF16 inputs accept
+weights of the same dtype or FP32; FP32 inputs require FP32 weights. Other
+devices, tensor-parallel sizes and dtype combinations use the original
+normalization implementation.
+
+The NPU adapter calls `torch_npu.npu_rms_norm` over the full projected feature
+dimension before splitting attention heads. Fused arithmetic can change
+generated outputs, so bitwise equivalence is not guaranteed. Validate output
+quality and measure off/on performance on the target deployment before
+enabling this option.
+
 ## Experimental Ascend SP8 output paths
 
 Two independent, default-disabled options are available for the eight-rank

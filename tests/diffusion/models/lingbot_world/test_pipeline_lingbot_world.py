@@ -1512,6 +1512,31 @@ def test_first_frame_condition_and_camera_fold_match_transformer_contract() -> N
     assert expected_camera.shape == (1, 384, 3, 2, 2)
 
 
+@pytest.mark.parametrize(
+    "config_value", [{}, {"lingbot_npu_fused_rmsnorm": False}, {"lingbot_npu_fused_rmsnorm": True}]
+)
+def test_pipeline_configures_npu_qk_rmsnorm(monkeypatch: pytest.MonkeyPatch, config_value: dict) -> None:
+    enabled_transformers = []
+
+    def enable(model):
+        enabled_transformers.append(model)
+
+    monkeypatch.setattr(_RecordingTransformer, "enable_npu_qk_rmsnorm", enable, raising=False)
+    config = _od_config()
+    config.model_config.update(config_value)
+    pipeline = _pipeline(_load_pipeline_module(), od_config=config)
+
+    assert enabled_transformers == ([pipeline.transformer] if config_value.get("lingbot_npu_fused_rmsnorm") else [])
+
+
+@pytest.mark.parametrize("value", ["true", 1, 0, None])
+def test_pipeline_rejects_non_boolean_npu_qk_rmsnorm_config(value: object) -> None:
+    config = _od_config()
+    config.model_config["lingbot_npu_fused_rmsnorm"] = value
+    with pytest.raises(ValueError, match="lingbot_npu_fused_rmsnorm must be a bool"):
+        _pipeline(_load_pipeline_module(), od_config=config)
+
+
 @pytest.mark.parametrize("value", ["true", "false", 1, 0, None])
 def test_reuse_last_step_kv_rejects_non_boolean_config(value: object) -> None:
     config = _od_config()
