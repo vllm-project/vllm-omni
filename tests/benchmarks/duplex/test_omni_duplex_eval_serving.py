@@ -983,6 +983,101 @@ async def test_model_failure_drains_queued_responses(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "delayed",
+    [
+        "processing_ack",
+        "speaking_reply",
+        "vad_speech_stop",
+        "error_before_ack",
+        "error_after_ack",
+        "failed_response_before_ack",
+    ],
+)
+async def test_prior_model_error_cannot_finish_new_input(tmp_path, prepared, monkeypatch, delayed):
+    sample = _samples(tmp_path)[0]
+    error = {"code": "runtime_data_plane_unterminated_unit", "message": "Earlier unit failed"}
+    server_vad = delayed == "vad_speech_stop"
+    monkeypatch.setattr(runner, "_COMPLETION_SETTLE_S", 0.05)
+    monkeypatch.setattr(runner, "_SERVER_TURN_SETTLE_S", 0.05)
+    monkeypatch.setattr(runner, "_drain_timeout_s", lambda duration: 0.4 if server_vad else 3.0)
+    monkeypatch.setattr(runner, "SERVER_VAD_TAIL_S", 0.0)
+
+    async def handler(socket):
+        async def emit(kind, **fields):
+            await socket.send(json.dumps({"type": kind, **fields}))
+
+        async def finish_clip():
+            if delayed == "failed_response_before_ack":
+                await emit("response.created", response={"id": "old-failure"})
+                await emit("error", error=error)
+                await emit("response.done", response={"id": "old-failure", "status": "failed"})
+            elif delayed == "error_before_ack":
+                await emit("error", error=error)
+            if delayed in ("processing_ack", "error_before_ack", "failed_response_before_ack"):
+                await asyncio.sleep(0.4)
+            await emit(
+                "duplex.input.processed",
+                event={"item_id": "clip", "epoch": 0, "model_turn_id": 2, "model_listen": False},
+            )
+            if delayed == "error_after_ack":
+                await emit("error", error=error)
+            if delayed in ("speaking_reply", "error_after_ack"):
+                await asyncio.sleep(0.4)
+            await emit(
+                "response.created",
+                response={"id": "clip-reply", "metadata": {"duplex_event": {"epoch": 0, "model_turn_id": 2}}},
+            )
+            await emit("response.output_text.delta", response_id="clip-reply", delta="Final reply.")
+            await emit("response.done", response={"id": "clip-reply", "status": "completed"})
+
+        final_reply = None
+        try:
+            async for raw in socket:
+                kind = json.loads(raw)["type"]
+                if kind == "session.update":
+                    if delayed in ("processing_ack", "speaking_reply", "vad_speech_stop"):
+                        await emit("error", error=error)
+                    await emit("response.created", response={"id": "earlier"})
+                    await emit("response.done", response={"id": "earlier", "status": "completed"})
+                    await emit("session.created")
+                elif kind == "input_audio_buffer.append" and server_vad:
+                    await emit("input_audio_buffer.speech_started", item_id="later-speech")
+                elif kind == "input_audio_buffer.commit":
+                    await emit(
+                        "input_audio_buffer.committed", item_id="clip", event={"epoch": 0, "processing_required": True}
+                    )
+                    final_reply = asyncio.create_task(finish_clip())
+                elif kind == "session.close":
+                    await emit("session.closed")
+                    return
+        finally:
+            if final_reply is not None:
+                final_reply.cancel()
+                await asyncio.gather(final_reply, return_exceptions=True)
+
+    async with websockets.serve(handler, "127.0.0.1", 0) as server:
+        result = await runner.generate_sample(
+            sample.sample,
+            url=f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1/realtime",
+            model="mock",
+            ref_audio=None,
+            output_root=tmp_path,
+            prepared=prepared,
+            turn_detection="server_vad" if server_vad else "none",
+            defer_artifacts=True,
+        )
+    assert error["code"] in result.error
+    if server_vad:
+        assert result.metadata["drain_timeout"]
+        assert not result.metadata["response_done"]
+    else:
+        assert result.metadata["drain_timeout"] is None
+        assert result.metadata["response_done"]
+        assert [row["sentence"] for row in result.timed_sentences] == ["Final reply."]
+
+
+@pytest.mark.asyncio
 async def test_drain_settles_when_the_committed_clip_gets_only_a_listen(tmp_path, prepared, monkeypatch):
     """A model that answers the committed clip by listening still settles.
 

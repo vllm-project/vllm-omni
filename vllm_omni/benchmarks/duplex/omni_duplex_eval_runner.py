@@ -494,7 +494,13 @@ def _completion_diagnostics(
 
 
 def _processed_commit_finished(
-    events: list[dict[str, object]], committed_at: int, item_id: object, epoch: object
+    events: list[dict[str, object]],
+    committed_at: int,
+    item_id: object,
+    epoch: object,
+    *,
+    last_unanswered_error: int,
+    settled_silence_is_terminal: bool,
 ) -> bool:
     """Wait for the committed unit and, if it spoke, its downstream response."""
     if not isinstance(item_id, str) or not item_id:
@@ -503,6 +509,8 @@ def _processed_commit_finished(
     open_responses: set[str] = set()
     created_after: set[str] = set()
     processed = None
+    decision_from = committed_at
+    failed_response = False
     reply_finished = False
     for index, event in enumerate(events):
         kind = event.get("type")
@@ -519,6 +527,7 @@ def _processed_commit_finished(
             details = event.get("event")
             if isinstance(details, dict) and details.get("item_id") == item_id and details.get("epoch") == epoch:
                 processed = details
+                decision_from = index
         elif kind == "response.listen" and processed is not None:
             metadata = _response_metadata(event)
             runtime = metadata.get("vllm_omni")
@@ -535,7 +544,7 @@ def _processed_commit_finished(
             response_id = _event_response_id(event)
             status = _response_status(event)
             if status == "failed" and index > committed_at:
-                return True  # The sample records the failure even if Stage0 could not acknowledge.
+                failed_response = True
             if response_id is None:
                 continue
             open_responses.discard(response_id)
@@ -546,11 +555,21 @@ def _processed_commit_finished(
                 else:
                     # Older processing acknowledgements do not identify a model turn.
                     reply_finished |= response_id in created_after
-    return processed is not None and not open_responses and (processed.get("model_listen") is True or reply_finished)
+    if open_responses:
+        return False
+    if settled_silence_is_terminal and last_unanswered_error > decision_from:
+        return True
+    if processed is None:
+        return settled_silence_is_terminal and failed_response
+    return processed.get("model_listen") is True or reply_finished
 
 
 def _residual_unit_decided(
-    events: list[dict[str, object]], start: int, *, settled_silence_is_terminal: bool = False
+    events: list[dict[str, object]],
+    start: int,
+    *,
+    settled_silence_is_terminal: bool = False,
+    last_unanswered_error: int = -1,
 ) -> bool:
     """Whether the unit flushed by the commit has decided.
 
@@ -579,7 +598,16 @@ def _residual_unit_decided(
     committed = events[committed_at]
     commit_details = committed.get("event")
     if isinstance(commit_details, dict) and commit_details.get("processing_required") is True:
-        return _processed_commit_finished(events, committed_at, committed.get("item_id"), commit_details.get("epoch"))
+        return _processed_commit_finished(
+            events,
+            committed_at,
+            committed.get("item_id"),
+            commit_details.get("epoch"),
+            last_unanswered_error=last_unanswered_error,
+            settled_silence_is_terminal=settled_silence_is_terminal,
+        )
+    if last_unanswered_error > committed_at:
+        return True
     created: set[str] = set()
     finished: set[str] = set()
     for event in events[:committed_at]:
@@ -646,11 +674,11 @@ def _residual_unit_decided(
 async def _wait_for_server_turns(client: RealtimeDuplexClient, *, timeout_s: float) -> None:
     """Wait until no server-detected speech or response is open and turns are quiet."""
     deadline = time.monotonic() + timeout_s
-    activity = 0
+    activity = (0, -1)
     stable_since = time.monotonic()
     while time.monotonic() < deadline:
         client.raise_if_reader_stopped()
-        current = turn_activity_count(client.events.events) + client.events.unanswered_model_errors
+        current = (turn_activity_count(client.events.events), client.events.last_unanswered_model_error)
         if current != activity:
             activity, stable_since = current, time.monotonic()
         if not server_turns_pending(client.events.events) and time.monotonic() - stable_since >= _SERVER_TURN_SETTLE_S:
@@ -956,7 +984,7 @@ async def generate_sample(
                 logger.warning("DuplexEval: input stalled for sample %s: %s", sample.id, exc)
 
             commit_from = len(client.events.events)
-            seen_activity = 0
+            seen_activity = (0, -1)
             stable_since = time.monotonic()
 
             def responses_finished(*, settled_silence_is_terminal: bool = False) -> bool:
@@ -970,17 +998,20 @@ async def generate_sample(
                 # The drain wait runs after the commit, where 'none' mode only
                 # streams silence padding; the server's per-unit listens must
                 # not reset the quiet window (see _DRAIN_ACTIVITY).
-                activity = _completion_activity(events, commit_from, activity_types=_DRAIN_ACTIVITY)
-                activity += client.events.unanswered_model_errors
+                activity = (
+                    _completion_activity(events, commit_from, activity_types=_DRAIN_ACTIVITY),
+                    client.events.last_unanswered_model_error,
+                )
                 if activity != seen_activity:
                     seen_activity, stable_since = activity, time.monotonic()
                 if not client.events.all_responses_done:
                     return False
                 if time.monotonic() - stable_since < _COMPLETION_SETTLE_S:
                     return False
-                return bool(client.events.unanswered_model_errors) or _residual_unit_decided(
+                return _residual_unit_decided(
                     events,
                     commit_from,
+                    last_unanswered_error=client.events.last_unanswered_model_error,
                     settled_silence_is_terminal=settled_silence_is_terminal,
                 )
 
@@ -1006,9 +1037,7 @@ async def generate_sample(
                 # window has elapsed, accept settled terminal silence only when
                 # every created response is done and the usual quiet window
                 # still holds.
-                if client.events.model_failure_drained or (
-                    not server_turns and responses_finished(settled_silence_is_terminal=True)
-                ):
+                if not server_turns and responses_finished(settled_silence_is_terminal=True):
                     response_done = True
                 else:
                     drain_timeout = str(exc)
@@ -1039,7 +1068,10 @@ async def generate_sample(
                         # padding path and must surface instead of silently
                         # looking like a drain timeout.
                         pass
-            if client.events.model_failed_without_response:
+            if client.events.model_failed_without_response and (
+                server_turns
+                or not _residual_unit_decided(client.events.events, commit_from, settled_silence_is_terminal=True)
+            ):
                 response_done = False
         finally:
             ack_task.cancel()

@@ -1025,8 +1025,10 @@ for queue updates and the final validity check before delivery.
   listen decision. The Thinker-only pipeline classifies the acknowledgement
   on the session mailbox using the text projector's current token position.
   Multi-stage routing also bounds each decision to tokens produced since the
-  previous Stage0 segment ended, including length stops. An old queued unit's
-  listen cannot acknowledge the new input.
+  previous Stage0 segment ended, including length stops. The terminal scheduler
+  output supplies the generation token count before the request is reset.
+  An earlier unit's listen cannot acknowledge the new input. Unattributed errors
+  after commit can settle a failed sample at the full drain deadline.
   Batched output can carry an empty identity before a row finishes
   prefill. The orchestrator retains the first nonempty identity through the
   segment's terminal decode and clears it at the boundary. Intermediate

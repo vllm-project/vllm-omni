@@ -4674,7 +4674,7 @@ async def test_input_identity_survives_speaking_unit_decode_but_not_next_segment
     key = "meta.duplex_input_item_id_utf8"
     identity = torch.tensor(list(b"committed-input"), dtype=torch.uint8)
 
-    async def deliver(metadata, *, finished=False, pooling=None):
+    async def deliver(metadata, *, finished=False, pooling=None, generation_tokens=None):
         raw = EngineCoreOutputs(
             outputs=[
                 OmniEngineCoreOutput(
@@ -4683,6 +4683,7 @@ async def test_input_identity_survives_speaking_unit_decode_but_not_next_segment
                     multimodal_output=metadata,
                     pooling_output=pooling,
                     is_segment_finished=finished,
+                    num_generation_tokens=generation_tokens,
                 )
             ]
         )
@@ -4692,10 +4693,10 @@ async def test_input_identity_survives_speaking_unit_decode_but_not_next_segment
     prefill = await deliver({key: identity, "latent": torch.ones(16, 8)})
     assert set(prefill) == {key}  # Do not retain the model's activation buffer.
     assert (await deliver({}))[key] is identity
-    assert (await deliver({}, finished=True))[key] is identity
-    assert state.streaming.segment(0).output_token_count == 3
-    assert key not in await deliver({}, finished=True)  # A later unit cannot reuse it.
-    assert state.streaming.segment(0).output_token_count == 1
+    finished = await deliver({}, finished=True, generation_tokens=7)
+    assert finished[key] is identity
+    assert finished["segment_output_token_count"] == 7
+    assert await deliver({}, finished=True, generation_tokens=1) == {"segment_output_token_count": 1}
 
     # A batched step republishes this decoding row's buffer payload, which
     # may be empty or describe a later append; the unit keeps its identity.

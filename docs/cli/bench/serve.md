@@ -544,8 +544,10 @@ after all required judge calls succeed.
 Empty or whitespace-only PR responses receive `success_score=0` without a judge
 call, including correction tasks and reminders without event timestamps. This
 matches the handling of empty reminder windows: a reference answer cannot earn
-credit for a model that did not respond. Re-evaluate existing scores to apply
-this rule; summarizing old score files does not correct earlier false positives.
+credit for a model that did not respond. Run `evaluate` again on existing scores.
+It recomputes cached PR scores that explicitly credited an empty response without
+requiring `--overwrite`. If `summarize` encounters one of these scores, it
+reports the affected file so you can re-evaluate the sample.
 
 The saved `omni_duplex_eval.published_with_unfinished_responses` counts published
 samples with non-empty `unfinished_response_ids` in their metadata. A nonzero count

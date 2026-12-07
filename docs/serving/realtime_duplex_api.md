@@ -2328,7 +2328,13 @@ the request without promising a processing event. If the model fails before
 opening a response, that failure has no response ID. Omni-DuplexEval restarts
 its quiet window on the error so a queued unit has time to open a response.
 If one opens, the evaluator waits for its `response.done` or the drain deadline.
-It retains the original error in either case. For example, MiniCPM-o
+For an explicit commit promising a processing acknowledgement, only the matching
+input decision and its turn's terminal event can finish the normal wait. An
+unattributed model error can end the wait at the full drain deadline if it
+arrived after the commit and any matching acknowledgement, all observed
+responses have finished, and the quiet window has elapsed. In server VAD mode, an unmatched
+`input_audio_buffer.speech_started` keeps the turn open until the drain deadline.
+The evaluator retains the original error in either case. For example, MiniCPM-o
 reports `runtime_data_plane_unterminated_unit` if Stage0 reaches its token limit
 without a unit terminator.
 

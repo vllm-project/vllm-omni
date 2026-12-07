@@ -371,11 +371,22 @@ def _reminder_times(sample: DuplexSample) -> list[float]:
     return values
 
 
+def has_credited_empty_pr_response(score: dict[str, Any]) -> bool:
+    return any(
+        isinstance(segment := event.get("response_segment"), str)
+        and not segment.strip()
+        and event.get("success_score") == 1
+        for event in score.get("pr", {}).get("events", [])
+    )
+
+
 def summarize_scores(score_root: str | Path) -> dict[str, Any]:
     rows = []
     for path in sorted(Path(score_root).rglob("*.json")):
         if not path.name.endswith("_summary.json"):
             row = _read(path)
+            if has_credited_empty_pr_response(row):
+                raise ValueError(f"{path} awards credit for an empty PR response. Rerun evaluate for this sample.")
             row.setdefault("split", path.parent.name)
             rows.append(row)
     rtd_rows = [row for row in rows if "temporal" in row]

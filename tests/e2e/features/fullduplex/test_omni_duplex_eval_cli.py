@@ -356,6 +356,34 @@ def test_cli_evaluate_rejects_mismatched_cached_rtd_cap(tmp_path, monkeypatch, s
     assert seen == sample_ids
 
 
+def test_cli_evaluate_repairs_only_credited_empty_pr_responses(tmp_path):
+    split = "PR_correction"
+    sample_ids = ["empty", "answered"]
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps([{"id": sample_id, "split": split} for sample_id in sample_ids]))
+    scores = tmp_path / "scores" / split
+    responses = tmp_path / "responses" / split
+    scores.mkdir(parents=True)
+    responses.mkdir(parents=True)
+    for sample_id, segment in zip(sample_ids, [" \t", "A correction."], strict=True):
+        event = {"response_segment": segment, "success_score": 1}
+        (scores / f"{sample_id}.json").write_text(
+            json.dumps({"task_type": "correction", "pr": {"events": [event], "all_success": True, "total_score": 1}})
+        )
+    (responses / "empty.json").write_text(json.dumps({"chunks": []}))
+    answered = (scores / "answered.json").read_bytes()
+    parser = argparse.ArgumentParser()
+    OmniDuplexEvalSubcommand.add_cli_args(parser)
+    with pytest.raises(ValueError, match=r"empty\.json.*Rerun evaluate"):
+        cli.run(parser.parse_args(["summarize", "--score-root", str(scores.parent)]))
+    args = ["evaluate", "--dataset", str(manifest), "--response-root", str(responses.parent)]
+    args += ["--score-root", str(scores.parent), "--judge-model", "mock"]
+    assert cli.run(parser.parse_args(args)) == 0
+    assert json.loads((scores / "empty.json").read_text())["pr"]["total_score"] == 0
+    assert (scores / "answered.json").read_bytes() == answered
+    assert cli.summarize_scores(scores.parent)["pr"]["mean_all_success"] == 0.5
+
+
 def test_cli_evaluate_reuses_matching_rtd_and_legacy_pr_scores(tmp_path, monkeypatch):
     samples = [{"id": "rtd", "split": "RTD_OCR"}, {"id": "pr", "split": "PR_correction"}]
     manifest = tmp_path / "manifest.json"

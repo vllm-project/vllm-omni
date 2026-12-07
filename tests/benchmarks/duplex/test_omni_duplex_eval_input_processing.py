@@ -73,9 +73,10 @@ def test_legacy_server_without_processing_contract_keeps_existing_behavior():
     assert _residual_unit_decided([{"type": "input_audio_buffer.committed"}, listen()], 0)
 
 
-def test_failed_response_is_terminal_even_without_processing_ack():
+def test_uncorrelated_failed_response_settles_only_at_deadline_without_processing_ack():
     events = [commit(), {"type": "response.done", "response": {"id": "failed", "status": "failed"}}]
-    assert _residual_unit_decided(events, 0)
+    assert not _residual_unit_decided(events, 0)
+    assert _residual_unit_decided(events, 0, settled_silence_is_terminal=True)
 
 
 @pytest.mark.parametrize("timeout_fallback", [False, True])
@@ -137,3 +138,12 @@ def test_other_terminal_listen_cannot_close_speaking_turn(reason, turn, epoch):
     event = listen()
     event["response"]["metadata"].update(reason=reason, epoch=epoch, vllm_omni={"model_turn_id": turn})
     assert not _residual_unit_decided([commit(), ack, event], 0, settled_silence_is_terminal=True)
+
+
+def test_speaking_ack_supersedes_an_unanswered_error_after_commit():
+    error = {"type": "error", "error": {"code": "runtime_data_plane_unterminated_unit"}}
+    events = [commit(), error, processed(model_listen=False)]
+    assert not _residual_unit_decided(events, 0, last_unanswered_error=1, settled_silence_is_terminal=True)
+    events.append(error)
+    assert not _residual_unit_decided(events, 0, last_unanswered_error=3)
+    assert _residual_unit_decided(events, 0, last_unanswered_error=3, settled_silence_is_terminal=True)

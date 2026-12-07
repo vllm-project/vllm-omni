@@ -79,16 +79,11 @@ class RealtimeEventCollector(EventCollector):
         super().__init__()
         self._backend_error: dict[str, object] | None = None
         self._response_count_at_model_failure: int | None = None
-        self.unanswered_model_errors = 0
+        self.last_unanswered_model_error = -1
 
     @property
     def all_responses_done(self) -> bool:
         return all(self.response_is_done(response_id) for response_id in self.response_ids)
-
-    @property
-    def model_failure_drained(self) -> bool:
-        """Whether an unanswered model error occurred and all observed responses are done."""
-        return self._response_count_at_model_failure is not None and self.all_responses_done
 
     @property
     def model_failed_without_response(self) -> bool:
@@ -106,7 +101,7 @@ class RealtimeEventCollector(EventCollector):
             return
         if code.startswith("runtime_data_plane_") and self.all_responses_done:
             self._response_count_at_model_failure = len(self.response_ids)
-            self.unanswered_model_errors += 1
+            self.last_unanswered_model_error = len(self.events) - 1
         if self._backend_error is None and code in _BACKEND_UNAVAILABLE_CODES:
             self._backend_error = event
 

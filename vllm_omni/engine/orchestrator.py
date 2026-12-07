@@ -434,8 +434,6 @@ class StreamingSegmentState:
     # processed RequestOutput used by the routing layer.
     token_ids: list[int] = field(default_factory=list)
     output_metadata: dict[str, Any] = field(default_factory=dict)
-    # Includes earlier decode steps of this segment, even when it ends at the length cap.
-    output_token_count: int = 0
 
 
 @dataclass
@@ -1300,11 +1298,17 @@ class OrchestratorBase:
                 if input_item_id is not None:
                     output_metadata[input_key] = input_item_id
                 new_token_ids = getattr(eco, "new_token_ids", None)
-                token_count = 0 if previous_segment.finished else previous_segment.output_token_count
+                if (
+                    stage_id == 0
+                    and req_state.session_owned
+                    and (segment_finished or getattr(eco, "finish_reason", None) is not None)
+                ):
+                    generation_tokens = getattr(eco, "num_generation_tokens", None)
+                    if generation_tokens is not None:
+                        output_metadata["segment_output_token_count"] = generation_tokens
                 req_state.streaming.segments[stage_id] = StreamingSegmentState(
                     finished=segment_finished,
                     token_ids=self._coerce_int_list(new_token_ids) if segment_finished else [],
-                    output_token_count=token_count + (len(new_token_ids) if new_token_ids is not None else 0),
                     output_metadata=output_metadata,
                 )
                 req_state.streaming.new_prompt_len_snapshot = getattr(

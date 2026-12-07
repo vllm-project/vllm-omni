@@ -22,6 +22,7 @@ from vllm_omni.benchmarks.duplex.omni_duplex_eval_dataset import DEFAULT_DATASET
 from vllm_omni.benchmarks.duplex.omni_duplex_eval_eval import (
     DEFAULT_JUDGE_FRAME_MAX_SIDE,
     evaluate_sample,
+    has_credited_empty_pr_response,
     summarize_scores,
 )
 from vllm_omni.benchmarks.duplex.omni_duplex_eval_judge import DuplexJudge
@@ -256,8 +257,11 @@ def run(args: argparse.Namespace) -> int:
     def needs_evaluation(sample: DuplexSample, score_path: Path) -> bool:
         if args.overwrite or not score_path.exists():
             return True
+        cached = json.loads(score_path.read_text(encoding="utf-8"))
+        if sample.family == "pr":
+            return has_credited_empty_pr_response(cached)
         if sample.family == "rtd":
-            cached_cap = json.loads(score_path.read_text(encoding="utf-8")).get("judge_frame_max_side")
+            cached_cap = cached.get("judge_frame_max_side")
             if cached_cap != frame_max_side:
                 raise ValueError(
                     f"Cached RTD score {score_path} has judge_frame_max_side={cached_cap!r}, "
