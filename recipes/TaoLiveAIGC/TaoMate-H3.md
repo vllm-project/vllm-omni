@@ -74,7 +74,7 @@ Do not increase the decoder tile size: 384/480 px tiles previously produced a vi
 16 px lattice. Keep `taomate_h3_lora_merge: false`: merging into FP8 student weights
 previously erased much of the small adapter delta and blurred the video.
 
-### Ascend 950PR (four NPUs, BF16)
+### Ascend 950PR validation setup (four NPUs, BF16)
 
 Use the A5 vLLM-Omni image and the checkpoint layout described in the
 [MiniMax-H3 Ascend recipe](../MiniMaxAI/MiniMax-H3-NPU-950PR.md).
@@ -91,8 +91,10 @@ vllm serve /path/to/MiniMax-H3/FL2VA --omni --trust-remote-code \
 ```
 
 Connect through the WebSocket endpoint at `/v1/realtime/video`. Streaming
-attention uses the Ascend fusion operator for BF16 and FP16, with SDPA
-available for other dtypes or when the operator is unavailable. Leave
+attention uses the Ascend fusion operator for BF16 and FP16. Its TND layout
+uses token, head and head-dimension axes and supplies query and KV lengths
+separately for one document. The BSND layout also has a batch axis. SDPA
+covers other dtypes or an unavailable fusion operator. Leave
 `MINDIE_SD_FA_TYPE` unset to use the default attention for the shared
 MiniMax-H3 components on A5.
 

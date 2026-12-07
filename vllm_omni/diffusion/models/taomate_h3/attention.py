@@ -113,8 +113,6 @@ def _npu_fusion_attention(
     if fusion_attention is None:
         return None
 
-    # TND is [tokens, heads, head_dim]. Unlike BSND, it has no batch
-    # dimension. This call represents one document with independent Q/KV lengths.
     return fusion_attention(
         query.contiguous(),
         key.contiguous(),
