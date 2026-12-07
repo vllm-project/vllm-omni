@@ -88,27 +88,33 @@ def test_minicpmo_duplex_command_runs_from_sh_and_preserves_pytest_status(tmp_pa
     assert "pytest-stderr" in result.stderr
 
 
-def test_minicpmo_ascend_changes_select_npu_nightly_jobs() -> None:
-    pipeline_path = Path(".buildkite/npu/test-npu-nightly.yml")
-    doc = yaml.safe_load(pipeline_path.read_text(encoding="utf-8"))
-    expected_labels = {
-        ":full_moon: Omni · MiniCPM-o 4.5 Test",
-        ":full_moon: Omni · MiniCPM-o 4.5 · Duplex Test",
-        ":full_moon: Omni · MiniCPM-o 4.5 · Perf Test (A3, 2 cards)",
+def test_minicpmo_ascend_runtime_selects_ready_and_nightly_jobs() -> None:
+    sources = (
+        "vllm_omni/platforms/npu/models/minicpmo_dspark_sampler.py",
+        "vllm_omni/platforms/npu/models/minicpmo_worker.py",
+        "vllm_omni/platforms/npu/models/minicpmo_runner.py",
+        "vllm_omni/platforms/npu/models/minicpmo_talker_context.py",
+        "vllm_omni/platforms/npu/models/minicpmo_talker_batched_decode.py",
+        "vllm_omni/platforms/npu/models/minicpmo_talker_fused_decode.py",
+        "vllm_omni/platforms/npu/minicpmo_shared_kv.py",
+        "vllm_omni/platforms/npu/models/minicpmo_visual_precision.py",
+    )
+    jobs = {
+        "ready": {"Omni · MiniCPM-o 4.5 Test", "Omni · MiniCPM-o 4.5 Duplex Test"},
+        "nightly": {
+            ":full_moon: Omni · MiniCPM-o 4.5 Test",
+            ":full_moon: Omni · MiniCPM-o 4.5 · Duplex Test",
+            ":full_moon: Omni · MiniCPM-o 4.5 · Perf Test (A3, 2 cards)",
+        },
     }
-    for module in (
-        "minicpmo_dspark_sampler",
-        "minicpmo_worker",
-        "minicpmo_runner",
-        "minicpmo_talker_context",
-        "minicpmo_talker_batched_decode",
-        "minicpmo_talker_fused_decode",
-    ):
-        changed_file = f"vllm_omni/platforms/npu/models/{module}.py"
-        filtered = filter_pipeline_by_source_dependencies(doc, [changed_file], pipeline_path=pipeline_path)
-        selected_labels = {step.get("label") for step in _leaf_steps(filtered["steps"])}
-        missing = expected_labels - selected_labels
-        assert not missing, f"{changed_file} did not select {sorted(missing)}"
+    for lane, expected in jobs.items():
+        pipeline = Path(f".buildkite/npu/test-npu-{lane}.yml")
+        doc = yaml.safe_load(pipeline.read_text(encoding="utf-8"))
+        for source in sources:
+            filtered = filter_pipeline_by_source_dependencies(doc, [source], pipeline_path=pipeline)
+            selected = {step.get("label") for step in _leaf_steps(filtered["steps"])}
+            missing = expected - selected
+            assert not missing, f"{source} did not select {sorted(missing)} in {lane}"
 
 
 def test_bootstrap_if_injected_by_step_key() -> None:

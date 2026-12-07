@@ -23,7 +23,10 @@ DEFAULT_VISION_BATCH_SIZE = 16
 
 def resolve_vision_resampler_max_frames(extra: Mapping[str, Any], vision_batch_size: int, *, is_npu: bool) -> int:
     default = vision_batch_size if is_npu and vision_batch_size == DEFAULT_VISION_BATCH_SIZE else 0
-    return int(extra.get("vision_resampler_max_frames", extra.get("minicpmo_resampler_max_frames", default)))
+    value = extra.get("vision_resampler_max_frames")
+    if value is None:
+        value = extra.get("minicpmo_resampler_max_frames")
+    return default if value is None else int(value)
 
 
 def stage_connector_extra(vllm_config: object) -> dict[str, Any]:
@@ -62,16 +65,12 @@ def parse_bool_flag(value: Any, key: str) -> bool:
     raise ValueError(f"{key} must be a boolean (true/false/1/0), got {value!r}")
 
 
-def read_bool_flag(extra: Mapping[str, Any], key: str, default: bool, *, legacy_key: str | None = None) -> bool:
+def read_bool_flag(extra: Mapping[str, Any], key: str, default: bool) -> bool:
     """Read ``extra[key]`` strictly, keeping ``default`` when the key is unset.
 
-    An absent or null value falls back to the legacy key, if provided,
-    and then to the default.
+    An absent or null value falls back to the default.
     """
     value = extra.get(key)
-    if value is None and legacy_key is not None:
-        key = legacy_key
-        value = extra.get(key)
     if value is None:
         return default
     return parse_bool_flag(value, key)

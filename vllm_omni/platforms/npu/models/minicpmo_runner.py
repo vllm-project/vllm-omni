@@ -19,13 +19,21 @@ from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import (
 )
 from vllm_omni.platforms.npu.minicpmo_shared_kv import install_minicpmo_shared_kv
 from vllm_omni.platforms.npu.models.minicpmo_talker_context import is_minicpmo_talker
-from vllm_omni.platforms.npu.worker.npu_omni_v2_model_runner import NPUOmniARModelRunner
+from vllm_omni.platforms.npu.worker.npu_omni_model_runner import NPUOmniARModelRunner
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
 logger = init_logger(__name__)
+
+_RETIRED_PREFILL_DECODE_OPTIONS = {
+    "minicpmo_long_prefill_eager",
+    "minicpmo_talker_short_prefill_eager",
+    "minicpmo_talker_hybrid_context",
+    "minicpmo_talker_compact_decode",
+    "minicpmo_talker_fused_decode",
+}
 
 
 def _minicpmo_mixed_long_prefill(config: VllmConfig, batch: AscendInputBatch) -> bool:
@@ -75,6 +83,12 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             except Exception:
                 logger.exception("[minicpmo] v2 static-shape install failed; stock backend kept")
         super().__init__(*args, **kwargs)
+        retired = _RETIRED_PREFILL_DECODE_OPTIONS.intersection(self.vllm_config.additional_config or {})
+        if retired:
+            logger.warning_once(
+                "Ignoring retired MiniCPM-o Ascend options %s; the runner selects these paths at runtime.",
+                ", ".join(sorted(retired)),
+            )
         self._minicpmo_native_rope_reqs: set[str] = set()
         self._minicpmo_rope_offsets_dirty = False
         self._visual_a16_prefill = (
