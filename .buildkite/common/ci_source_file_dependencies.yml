@@ -811,10 +811,6 @@ source_file_dependencies:
     - tests/dfx/perf/tests/test_qwen3_omni_no_async_chunk.json
     - tests/dfx/perf/tests/test_qwen3_omni_non_full_duplex.json
 
-  omni_qwen3_omni_seed_tts_perf:
-    - vllm_omni/benchmarks/data_modules/seed_tts_dataset.py
-    - vllm_omni/benchmarks/data_modules/seed_tts_eval.py
-
   omni_qwen3_omni_duplex_perf:
     - *qwen3_omni_evaluation
     - *duplex
