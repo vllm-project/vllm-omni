@@ -222,8 +222,7 @@ class MiniMaxH3Attention(nn.Module):
         super().__init__()
         self.total_num_heads = arch.num_attention_heads
         diffusion_config = get_current_diffusion_config_or_none()
-        if diffusion_config is not None:
-            self.dense_head_config = dense_head_config(diffusion_config.additional_config)
+        self.dense_head_config = dense_head_config(getattr(diffusion_config, "additional_config", None) or {})
         self.head_dim = arch.attention_head_dim
         inner_dim = self.total_num_heads * self.head_dim
         self.softmax_scale = self.head_dim**-0.5
