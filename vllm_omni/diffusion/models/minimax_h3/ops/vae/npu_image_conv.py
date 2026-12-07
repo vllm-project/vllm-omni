@@ -76,8 +76,6 @@ def _weight(module: nn.Conv3d) -> torch.Tensor:
     cached = cache.get(module_id)
     if cached is not None and cached[0] == stream:
         return cached[1]
-    # The checkpoint keeps its parameters fixed throughout encode_images.
-    # Repack on stream changes so the copy and convolution share a stream.
     packed = source[:, :, -1].contiguous().unsqueeze(2)
     cache[module_id] = (stream, packed)
     return packed
@@ -86,9 +84,6 @@ def _weight(module: nn.Conv3d) -> torch.Tensor:
 def _forward(self: nn.Conv3d, x: torch.Tensor) -> torch.Tensor:
     if not _eligible(self, x):
         return self._omni_image_conv_forward(x)
-    # Keep the Conv3D backend and its current HF32 policy. For causal T=1,
-    # preceding temporal slices multiply padded zeros. The derived cache
-    # reuses only this exact contiguous slice within one image encode.
     ph, pw = self.padding[1:]
     if ph or pw:
         x = F.pad(x.squeeze(2), (pw, pw, ph, ph), mode=self.pad_mode).unsqueeze(2)
@@ -104,9 +99,6 @@ def install_npu_image_conv(model: nn.Module, *, device: torch.device) -> int:
     if not isinstance(encoder, nn.Module):
         return 0
     namespace = vars(sys.modules[type(encoder).__module__])
-    # Bind the loaded H3 CNN's concrete convolution class, not an arbitrary
-    # subclass with the same name. This adapter follows the checkpoint ABI:
-    # causal constant temporal padding and ordinary non-parallel Conv3D.
     if namespace.get("EncoderFCN3D") is not type(encoder):
         return 0
     conv_type = namespace.get("SpatialParallelConv3d")

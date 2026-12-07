@@ -107,24 +107,17 @@ def test_installer_is_scoped_and_preserves_overrides(monkeypatch):
     assert "forward" not in model.quant_conv.__dict__
     assert "forward" not in model.decoder.__dict__
     x = torch.randn(1, 4, 2, 3, 5)
-    # CPU and multi-frame inputs retain the original forward even in scope.
     with torch.inference_mode(), ops.image_encode_context():
         assert torch.equal(model.encoder.conv(x), original(x))
 
 
 def _checkpoint_causal_conv(conv: nn.Conv3d, x: torch.Tensor) -> torch.Tensor:
-    # Mirrors BaseConv3d.forward for T=1 in the public checkpoint source
-    # (MiniMaxAI/MiniMax-H3@42ed227, Ref2VA/video_vae/conv.py): spatial
-    # padding first, then K_t - 1 zero frames before the single frame.
     ph, pw = conv.padding[1:]
     x = F.pad(x, (pw, pw, ph, ph, 0, 0), mode=conv.pad_mode)
     x = torch.cat([x.new_zeros(*x.shape[:2], conv.kernel_size[0] - 1, *x.shape[3:]), x], dim=2)
     return F.conv3d(x, conv.weight, conv.bias, conv.stride)
 
 
-# padding/stride pairs used by the checkpoint encoder (vae_cnn.py): ResNet and
-# conv_in/conv_out use padding=1; the downsample conv uses padding=(1, 0, 0)
-# with a spatial stride.
 @pytest.mark.parametrize(("padding", "stride"), [(1, 1), ((1, 0, 0), (1, 2, 2))])
 @pytest.mark.parametrize("pad_mode", ["constant", "reflect", "replicate"])
 @pytest.mark.parametrize("spatial", [(3, 5), (8, 9)])
@@ -132,9 +125,6 @@ def test_reduction_matches_checkpoint_causal_conv(padding, stride, pad_mode, spa
     conv = nn.Conv3d(4, 8, 3, padding=padding, stride=stride).eval()
     conv.pad_mode = pad_mode
     with torch.no_grad():
-        # Small integers keep every sum exact in FP32. Each temporal slice
-        # gets a different scale, so selecting the wrong slice changes the
-        # result instead of matching by construction.
         base = (torch.arange(conv.weight[:, :, 0].numel()) % 7 - 3).view_as(conv.weight[:, :, 0]).float()
         for t, scale in enumerate((1.0, 16.0, 256.0)):
             conv.weight[:, :, t] = base * scale
@@ -170,7 +160,6 @@ def test_packed_weight_is_reused_and_released_with_image_scope(fail_encode):
 
 
 def test_packed_weight_is_not_shared_across_npu_streams(monkeypatch):
-    # A meta tensor exercises device stream lookup without NPU hardware.
     conv = nn.Conv3d(2, 3, 3, device="meta")
     stream = SimpleNamespace(npu_stream=1)
     backend = SimpleNamespace(current_stream=lambda _: stream)
