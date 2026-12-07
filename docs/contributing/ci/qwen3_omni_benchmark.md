@@ -6,21 +6,20 @@ cases reuse their inference requests for performance and scoring. Accuracy
 is independent of concurrency. Daily-Omni takes video and audio as input and
 requests a text answer. Seed-TTS requests both text and audio output.
 
-The two combined CUDA jobs have 120-minute timeouts. Their labels include both
+The combined CUDA job has a 120-minute timeout. Its label includes both
 `Accuracy Test` and `Perf Test`, so `tools/nightly/run_nightly_jobs.sh` selects
-them with either the `acc` or `perf` filter and schedules them before performance
-report generation. The `function` filter excludes these benchmark jobs.
+it with either the `acc` or `perf` filter and schedules it before performance
+report generation. The `function` filter excludes this benchmark job.
 
 ## Scenario matrix
 
 | Platform | Deployment | Dataset | Concurrency | Measured requests | Accuracy |
 | --- | --- | --- | --- | --- | --- |
-| CUDA | default | English Seed-TTS | 64 | 1088 | yes |
 | CUDA | async-prefix | Daily-Omni | 8 | 1197 | yes |
 | CUDA | async-prefix | English Seed-TTS | 1 / 16 / 32 / 64 | 32 / 256 / 512 / 1088 | at 64 |
 | NPU | async-prefix | English Seed-TTS | 1 / 16 / 32 / 64 | 32 / 256 / 1088 / 1088 | at 32 |
 
-The CUDA matrix has six runs. A3 nightly runs the four async-prefix Seed-TTS
+The CUDA matrix has five runs. A3 nightly runs the four async-prefix Seed-TTS
 cases and uploads their performance JSON. Seed-TTS accuracy cases use all
 1088 utterances.
 Performance-only tiers use fixed prefixes of the pinned manifest:
@@ -41,9 +40,8 @@ thresholds; `result_metadata` declares deployment labels and device counts.
 The model, backend, input packing and Seed-TTS system prompt are explicit JSON
 parameters, so another model can reuse the same path with its own settings.
 
-Both profiles use MRv2. The CUDA default case disables async chunk and all
-stage prefix caches. Async-prefix enables async chunk and Thinker prefix
-caching only.
+The async-prefix benchmark profile uses MRv2 and enables async chunk and
+Thinker prefix caching only.
 CUDA uses two inference devices: Thinker TP1 on device 0, Talker and Code2Wav
 share device 1. CUDA Seed-TTS evaluators reuse device 1 after measurement.
 NPU inherits the production topology and memory limits: Thinker TP2 on devices
@@ -102,8 +100,8 @@ the expected number of samples. The H100 references in
 `benchmark_params[].baseline` use the arithmetic mean for each scenario in
 [build 20463](https://buildkite.com/vllm/vllm-omni/builds/20463), running
 [commit `9d86d17f12`](https://github.com/vllm-project/vllm-omni/commit/9d86d17f1223f77c713b04dd398c24257b6c53e5).
-Default Seed-TTS uses three runs, and each async-prefix scenario uses two.
-Both CUDA nightly jobs pass `--assert-baseline` and fail if a calibrated
+Each async-prefix scenario uses two runs.
+The CUDA nightly job passes `--assert-baseline` and fails if a calibrated
 H100 metric exceeds its reference by more than 10%. B200 has no calibrated
 reference and continues to collect measurements. The A3 Seed-TTS nightly
 collects performance measurements for calibration. The c32 accuracy checks

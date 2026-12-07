@@ -20,7 +20,6 @@ from _pytest.mark.expression import Expression
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.benchmark]
 ROOT = Path(__file__).resolve().parents[2]
 CUDA_COMBINED_JOB_KEYS = (
-    "nightly-omni-performance-no-async-chunk",
     "nightly-omni-performance-async-chunk",
 )
 
@@ -40,7 +39,6 @@ def test_non_duplex_dataset_matrix(platform):
     params = [p for c in configs for p in c["benchmark_params"] if platform in c["mark"][0]["hardware_marks"]["res"]]
     expected = (
         {
-            ("default", "seed-tts", 64, True),
             ("async-prefix", "daily-omni", 8, True),
             *{("async-prefix", "seed-tts", c, c == 64) for c in (1, 16, 32, 64)},
         }
@@ -126,10 +124,12 @@ def test_npu_matrix_preserves_platform_runtime_guards(config_file, test_name, pr
 
 
 def test_cuda_pipeline_uses_json_runner_and_function_regression():
-    pipeline = yaml.safe_load((ROOT / ".buildkite/cuda/test-nightly.yml").read_text())
+    pipeline_text = (ROOT / ".buildkite/cuda/test-nightly.yml").read_text()
+    assert "nightly-omni-performance-no-async-chunk" not in pipeline_text
+    pipeline = yaml.safe_load(pipeline_text)
     steps = [s for group in pipeline["steps"] if "steps" in group for s in group["steps"]]
     combined = [s for s in steps if s.get("key") in CUDA_COMBINED_JOB_KEYS]
-    assert len(combined) == 2
+    assert len(combined) == len(CUDA_COMBINED_JOB_KEYS)
     for step in combined:
         assert 0 < step["timeout_in_minutes"] <= 120
         commands = "\n".join(step["commands"])
@@ -231,7 +231,6 @@ def test_cuda_pipeline_selects_each_matrix_case_once():
                     ):
                         selected[(config["test_name"], params["name"])] += 1
     expected = {
-        ("test_qwen3_omni_datasets_cuda_default", "default-seed-tts-c64"),
         ("test_qwen3_omni_datasets_cuda_async_daily", "async-prefix-daily-omni-c8"),
         *{("test_qwen3_omni_datasets_cuda_async_seed", f"async-prefix-seed-tts-c{c}") for c in (1, 16, 32, 64)},
         ("test_qwen3_omni_duplex_omni_duplex_eval", "c8_accuracy_response_stats"),
