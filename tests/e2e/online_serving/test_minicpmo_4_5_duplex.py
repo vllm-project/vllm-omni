@@ -10,14 +10,13 @@ import base64
 import json
 import wave
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict
 
 import pytest
 import regex as re
 import soundfile
 import torch
 import websockets
-from vllm.platforms import current_platform
 
 from tests.e2e.online_serving.helpers.minicpmo_4_5_duplex import (
     DEPLOY_CONFIG,
@@ -43,6 +42,7 @@ from tests.helpers.mark import hardware_test
 from tests.helpers.runtime import OmniServerParams
 from vllm_omni.clients.duplex import build_realtime_url, metric_mean
 from vllm_omni.clients.video_stacking import concat_frames_b64
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.watermarking import AudioSealWatermarker, AudioTensor
 
 pytestmark = pytest.mark.omni
@@ -51,7 +51,9 @@ pytestmark = pytest.mark.omni
 # to avoid multiple server starts. Note that every session opts out
 # of watermarking except the watermarking test.
 WATERMARK_SERVER_ARGS = (
-    ["--watermark-config", '{"modalities":{"audio":{"algorithm":"audioseal"}}}'] if current_platform.is_cuda() else []
+    ["--watermark-config", '{"modalities":{"audio":{"algorithm":"audioseal"}}}']
+    if current_omni_platform.is_cuda()
+    else []
 )
 SERVER_PARAMS = [
     pytest.param(
@@ -66,7 +68,7 @@ SERVER_PARAMS = [
 ]
 
 
-def _session_update(session: dict[str, object]) -> dict[str, object]:
+def _session_update(session: dict[str, Any]) -> dict[str, Any]:
     """Build a session.update event, which opts out of watermarking unless the session sets it."""
     return {"type": "session.update", "session": {"watermarking": False, **session}}
 
