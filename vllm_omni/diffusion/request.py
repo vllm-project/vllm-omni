@@ -90,6 +90,9 @@ class OmniDiffusionRequest:
     # Only the engine creates/unlinks it; workers attach readers until return.
     cancellation_signal: str | None = field(default=None, repr=False)
 
+    # Capture seed provenance before defaults or worker-created generators obscure it.
+    uses_request_seed: bool = field(init=False, repr=False)
+
     def __post_init__(self):
         """Initialize dependent fields after dataclass initialization."""
         if not isinstance(self.request_id, str) or not self.request_id:
@@ -97,6 +100,7 @@ class OmniDiffusionRequest:
 
         # When neither a generator nor a seed is provided, assign a random seed
         # so that all ranks derive the same generator state.
+        self.uses_request_seed = self.sampling_params.seed is not None and self.sampling_params.generator is None
         if self.sampling_params.generator is None and self.sampling_params.seed is None:
             self.sampling_params.seed = random.randint(0, 2**31 - 1)
 

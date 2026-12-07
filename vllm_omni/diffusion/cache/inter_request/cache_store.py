@@ -44,7 +44,7 @@ class CacheKey:
     sigmas: tuple[float, ...] | None
     max_sequence_length: int | None
     num_images_per_prompt: int
-    num_frames: int = 1
+    num_frames: int | None = 1
     # Fingerprint of model checkpoint + TP world size; namespaces persisted
     # caches so a dir written by a different model/topology never matches.
     model_digest: str = ""
@@ -59,6 +59,7 @@ class CacheKey:
     guidance_scale_2: float | None = None
     boundary_ratio: float | None = None
     fps: float | None = None
+    generator_device: str | None = None
     # Canonical JSON for model-specific options, including Wan flow_shift and sample_solver.
     extra_args_json: str = "{}"
 
@@ -1028,9 +1029,8 @@ def build_cache_key_from_request(
     - image-conditioned requests (``multi_modal_data`` in the prompt dict,
       e.g. Qwen-Image-Edit / Wan2.2-i2v) are not keyed on the conditioning
       image, so reuse could return an edit of the wrong source image;
-    - requests without an explicit seed (and without a generator whose seed
-      can be resolved) are random by definition — caching would silently make
-      them deterministic.
+    - unseeded requests and requests with caller-supplied generators do not
+      have a seed that uniquely identifies their starting RNG state.
 
     Args:
         model_digest: fingerprint of model checkpoint + TP world size,
@@ -1094,21 +1094,16 @@ def build_cache_key_from_request(
         if boundary_ratio is None:
             boundary_ratio = getattr(sampling, "boundary_ratio", None)
         seed = sampling.seed
-        if seed is None and sampling.generator is not None:
-            try:
-                if isinstance(sampling.generator, torch.Generator):
-                    seed = sampling.generator.initial_seed()
-            except Exception:
-                seed = None
-        if seed is None:
-            # Unseeded requests are random samples; caching them would make
-            # every identical prompt return the first request's output.
+        if seed is None or not getattr(req, "uses_request_seed", sampling.generator is None):
+            # initial_seed() cannot identify a stateful generator. A caller can
+            # advance it, supply a list, or override the seed with another RNG.
             return None
 
         sigmas = tuple(sampling.sigmas) if sampling.sigmas is not None else None
         max_sequence_length = sampling.max_sequence_length
         num_images_per_prompt = sampling.num_outputs_per_prompt if sampling.num_outputs_per_prompt > 0 else 1
-        num_frames = getattr(sampling, "num_frames", 1) or 1
+        num_frames = getattr(sampling, "num_frames", 1)
+        generator_device = getattr(sampling, "generator_device", None)
 
         # Active LoRA adapter identity + scale (requests differing only in the
         # adapter run different adapted weights and must not share entries).
@@ -1132,6 +1127,7 @@ def build_cache_key_from_request(
             guidance_scale_2=guidance_scale_2,
             boundary_ratio=boundary_ratio,
             fps=getattr(sampling, "fps", None),
+            generator_device=str(generator_device) if generator_device is not None else None,
             extra_args_json=json.dumps(extra_args, sort_keys=True, allow_nan=False),
             seed=seed,
             sigmas=sigmas,

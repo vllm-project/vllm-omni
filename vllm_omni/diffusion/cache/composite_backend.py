@@ -24,9 +24,11 @@ Usage:
 from __future__ import annotations
 
 import logging
+from dataclasses import asdict
 from typing import Any
 
 from vllm_omni.diffusion.cache.cachedit.backend import CacheDiTBackend
+from vllm_omni.diffusion.cache.cachedit.config import CacheDiTConfig
 from vllm_omni.diffusion.cache.inter_request.backend import InterRequestCacheBackend
 
 logger = logging.getLogger(__name__)
@@ -61,6 +63,9 @@ class CompositeCacheBackend(InterRequestCacheBackend):
             config.Bn_compute_blocks,
             config.max_warmup_steps,
         )
+
+    def _denoiser_cache_config(self) -> dict[str, Any]:
+        return asdict(CacheDiTConfig.from_diffusion_config(self._cache_dit_backend.config))
 
     def enable(self, pipeline: Any) -> None:
         # Enable cache_dit first (modifies transformer forward behavior)

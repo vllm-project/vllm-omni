@@ -30,8 +30,8 @@ redundant computation and providing significant end-to-end speedup.
 | **Semantic hit** | Compatible sampling settings and sufficient CLIP similarity | Resume from a cached step | Output can change |
 | **Miss** | No match | No speedup (compute & cache) | Normal |
 
-Only **text-prompt** requests with an **explicit seed** (or a resolvable
-generator seed) are cached. Image-conditioned requests (edit / i2v), embedding
+Only **text-prompt** requests with an **explicit seed** and worker-created RNG are cached.
+Caller-supplied generators, image-conditioned requests (edit / i2v), embedding
 or token prompts, and seedless requests bypass the cache — see *Cache Safety*
 below.
 
@@ -152,7 +152,7 @@ All parameters use the `inter_request_` prefix in the `cache_config` dictionary:
 |-----------|------|---------|-------------|
 | `inter_request_max_entries` | int | 100 | Maximum number of cached entries (LRU eviction) |
 | `inter_request_max_memory_gb` | float | 4.0 | Maximum total memory for cached latents (GB). Without LMCache, entries beyond the budget are LRU-evicted entirely; `0` is only meaningful in LMCache mode (embedding shells only, heavy tensors tiered to disk) |
-| `inter_request_persistent_cache_dir` | str \| None | None | Directory for disk persistence; if set, cache survives restarts. Keys embed a model-checkpoint + TP-topology digest, so a dir written by a different model/topology will not match |
+| `inter_request_persistent_cache_dir` | str \| None | None | Directory for snapshots that can be reused across restarts with matching inference settings |
 | `inter_request_clip_model_path` | str \| None | None | Path to CLIP model for semantic matching; if None, only exact matching is used |
 | `inter_request_clip_threshold` | float | 0.75 | CLIP text similarity threshold (τ) for semantic hit |
 | `inter_request_clip_min_skip` | int | 5 | Minimum denoising steps to skip on a semantic hit |
@@ -202,14 +202,16 @@ cache-dit acceleration (DBCache + TaylorSeer + SCM) for the remaining denoising 
 At clean shutdown, `inter_request_persistent_cache_dir` saves resident entries
 as atomic snapshots containing the final output, available step latents,
 embeddings and cache key. Startup loads complete snapshots under
-`<dir>/<model-and-topology-digest>/rank-<rank>/`. Older unscoped cache files
-lack the identity required for this layout and are skipped on startup.
+`<dir>/<model-config-digest>/rank-<rank>/`. The digest covers the pipeline,
+checkpoint, revision, dtype, quantization, parallel topology, and Cache-DiT
+settings when using the composite backend. If a quantization plugin has
+settings that cannot be fingerprinted, the backend uses memory only.
 
 ## LMCache CPU→Disk Tiering (optional)
 
 Set `inter_request_lmcache_disk_dir` to enable a process-local spill tier
 (`pip install 'vllm-omni[inter_request]'`). Each rank owns a separate engine
-and directory under `<dir>/<model-and-topology-digest>/rank-<rank>/`.
+and directory under `<dir>/<model-config-digest>/rank-<rank>/`.
 
 - Final latents are written to a temporary file in `final_direct/` and
   atomically published once the tensor has been serialized.
@@ -262,7 +264,8 @@ huggingface-cli download openai/clip-vit-large-patch14 --local-dir /path/to/clip
 ### Semantic hits never trigger
 
 - Verify the CLIP model loaded successfully (check logs for "CLIP model loaded successfully").
-- Lower the `clip_threshold` value.
+- Check that the model and solver support step resume. A Wan request using UniPC runs the full schedule for similar prompts.
+- For a supported loop, compare the measured similarity with `clip_threshold`.
 - Ensure cached entries have `clip_embedding` (entries cached before CLIP was configured will
   not be semantically searchable; clear the cache and re-populate).
 

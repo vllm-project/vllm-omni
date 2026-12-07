@@ -20,7 +20,6 @@ import base64
 import io
 import json
 import logging
-import random
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -99,7 +98,7 @@ class VideoCacheHandler(BaseHTTPRequestHandler):
 
         prompt = req.get("prompt", "")
         negative_prompt = req.get("negative_prompt")
-        seed = req.get("seed", random.randint(0, 2**32 - 1))
+        seed = req.get("seed")
         width = req.get("width", 832)
         height = req.get("height", 480)
         size_str = req.get("size")
@@ -136,7 +135,7 @@ class VideoCacheHandler(BaseHTTPRequestHandler):
         start = time.perf_counter()
         logger.info("=" * 60)
         logger.info(
-            "REQUEST: prompt=%r seed=%d steps=%d frames=%d %dx%d",
+            "REQUEST: prompt=%r seed=%s steps=%d frames=%d %dx%d",
             prompt[:80],
             seed,
             steps,

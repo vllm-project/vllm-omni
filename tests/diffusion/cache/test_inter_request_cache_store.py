@@ -97,11 +97,10 @@ class TestBuildCacheKey:
         # hit the first request's output and become deterministic.
         assert build_cache_key_from_request(make_req(seed=None), FakePipeline()) is None
 
-    def test_seedless_with_generator_resolves_seed(self):
+    def test_seedless_with_generator_returns_none(self):
         gen = torch.Generator().manual_seed(1234)
         key = build_cache_key_from_request(make_req(seed=None, generator=gen), FakePipeline())
-        assert key is not None
-        assert key.seed == 1234
+        assert key is None
 
     def test_image_conditioned_prompt_returns_none(self):
         # edit / i2v requests carry multi_modal_data; the conditioning image is
@@ -133,7 +132,7 @@ def _request(prompt=None, **options):
     from vllm_omni.diffusion.request import OmniDiffusionRequest
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
-    params = OmniDiffusionSamplingParams(seed=42, **options)
+    params = OmniDiffusionSamplingParams(**({"seed": 42} | options))
     return OmniDiffusionRequest(
         prompt={"prompt": "a cat", "negative_prompt": "blurry"} if prompt is None else prompt,
         sampling_params=params,
@@ -173,6 +172,50 @@ class TestRequestTrajectoryIdentity:
         finally:
             store.close()
 
+    def test_wan_default_frame_count_cannot_replay_a_single_frame(self):
+        pipeline = FakePipeline()
+        single = build_cache_key_from_request(_request(num_frames=1), pipeline)
+        for frames in (None, 0):
+            # effective_wan_dimensions uses 81 frames for both values.
+            key = build_cache_key_from_request(_request(num_frames=frames), pipeline)
+            assert key.to_hash() != single.to_hash()
+
+    @pytest.mark.parametrize("seed", [None, 42])
+    def test_user_generators_are_never_reused(self, seed):
+        pipeline = FakePipeline()
+        generator = torch.Generator().manual_seed(142)
+        for rng in (generator, [generator]):
+            req = _request(seed=seed, generator=rng)
+            assert build_cache_key_from_request(req, pipeline) is None
+            torch.randn(1, generator=generator)
+            assert build_cache_key_from_request(req, pipeline) is None
+
+    def test_worker_created_rng_preserves_the_seed_identity(self):
+        from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
+
+        runner = object.__new__(DiffusionModelRunner)
+        runner.device = torch.device("cpu")
+        runner.kv_transfer_manager = None
+        runner._maybe_recv_stage_payload = lambda req: None
+        pipeline = FakePipeline()
+        req = _request(generator_device="cpu")
+        before = build_cache_key_from_request(req, pipeline)
+        runner._prepare_request_for_forward(req, od_config=None)
+        assert req.sampling_params.generator.initial_seed() == req.sampling_params.seed
+        torch.randn(1, generator=req.sampling_params.generator)
+        assert build_cache_key_from_request(req, pipeline) == before
+        assert before.to_hash() != build_cache_key_from_request(_request(generator_device="npu"), pipeline).to_hash()
+
+        unseeded = _request(seed=None)
+        assert unseeded.sampling_params.seed is not None
+        runner._prepare_request_for_forward(unseeded, od_config=None)
+        assert build_cache_key_from_request(unseeded, pipeline) is None
+
+        late = _request()
+        late.sampling_params.generator = torch.Generator().manual_seed(987)
+        runner._prepare_request_for_forward(late, od_config=None)
+        assert build_cache_key_from_request(late, pipeline) is None
+
     def test_backend_semantic_lookup_respects_conditioning(self, monkeypatch):
         from tests.diffusion.cache.test_inter_request_backend import FakePipeline as HookPipeline
         from vllm_omni.diffusion.cache.inter_request.backend import InterRequestCacheBackend
@@ -210,7 +253,7 @@ class TestRequestTrajectoryIdentity:
     def test_legacy_snapshot_cannot_resurface_as_semantic_hit(self, tmp_path):
         key = make_key()
         old = asdict(key)
-        for name in ("guidance_scale_2", "boundary_ratio", "fps", "extra_args_json"):
+        for name in ("guidance_scale_2", "boundary_ratio", "fps", "generator_device", "extra_args_json"):
             del old[name]
         old_hash = hashlib.sha256(json.dumps(old, sort_keys=True).encode()).hexdigest()
         embedding = torch.tensor([1.0, 0.0])
@@ -233,6 +276,75 @@ class TestRequestTrajectoryIdentity:
             assert store.semantic_search(embedding, required_key=key)[3] is None
         finally:
             store.close()
+
+
+class TestModelStorageIdentity:
+    def _open(self, directory, monkeypatch, *, composite=False, threshold=0.24, **model_config):
+        from tests.diffusion.cache.test_inter_request_backend import FakePipeline
+        from vllm_omni.diffusion.cache.composite_backend import CompositeCacheBackend
+        from vllm_omni.diffusion.cache.inter_request.backend import InterRequestCacheBackend
+        from vllm_omni.diffusion.data import DiffusionCacheConfig, OmniDiffusionConfig
+
+        checkpoint = directory / "checkpoint"
+        checkpoint.mkdir(exist_ok=True)
+        config = DiffusionCacheConfig(
+            inter_request_persistent_cache_dir=str(directory / "cache"), residual_diff_threshold=threshold
+        )
+        pipeline = FakePipeline()
+        pipeline.od_config = OmniDiffusionConfig(model=str(checkpoint), **model_config)
+        if composite:
+            backend = CompositeCacheBackend(config)
+            monkeypatch.setattr(backend.cache_dit_backend, "enable", lambda pipeline: None)
+        else:
+            backend = InterRequestCacheBackend(config)
+        backend.enable(pipeline)
+        return backend
+
+    @pytest.mark.parametrize(
+        ("original", "other"),
+        [
+            ({"dtype": torch.bfloat16}, {"dtype": torch.float32}),
+            ({"revision": "a"}, {"revision": "b"}),
+            ({}, {"quantization_config": {"method": "int8"}}),
+            (
+                {"quantization_config": {"method": "int8", "ignored_layers": ["linear1"]}},
+                {"quantization_config": {"method": "int8", "ignored_layers": ["linear2"]}},
+            ),
+            ({}, {"composite": True}),
+            ({"composite": True, "threshold": 0.1}, {"composite": True, "threshold": 0.5}),
+        ],
+        ids=["dtype", "revision", "quantization", "quantization-options", "backend", "cache-dit-options"],
+    )
+    def test_reopen_same_directory(self, tmp_path, monkeypatch, original, other):
+        request, result = _request(), torch.tensor([4.0])
+        writer = self._open(tmp_path, monkeypatch, **original)
+        writer.store(request, result)
+        writer.shutdown()
+
+        other_reader = self._open(tmp_path, monkeypatch, **other)
+        try:
+            assert other_reader.lookup(request) is None
+        finally:
+            other_reader.shutdown()
+        same_reader = self._open(tmp_path, monkeypatch, **original)
+        try:
+            assert torch.equal(same_reader.lookup(request), result)
+        finally:
+            same_reader.shutdown()
+
+    def test_opaque_quantization_state_stays_in_memory(self, tmp_path, monkeypatch):
+        from vllm_omni.quantization.int8_config import DiffusionInt8Config
+
+        quantization = DiffusionInt8Config()
+        quantization.custom_runtime_state = object()
+        writer = self._open(tmp_path, monkeypatch, quantization_config=quantization)
+        req, result = _request(), torch.tensor([3.0])
+        try:
+            writer.store(req, result)
+            assert torch.equal(writer.lookup(req), result)
+        finally:
+            writer.shutdown()
+        assert not (tmp_path / "cache").exists()
 
 
 class TestEvictionAndAccounting:

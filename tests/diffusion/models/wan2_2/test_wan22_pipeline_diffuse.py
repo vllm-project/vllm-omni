@@ -511,7 +511,11 @@ def test_forward_emits_request_local_typed_media_after_vae_decode() -> None:
         latent_condition,
         first_frame_mask,
         generator,
+        resume_from_step,
+        resume_latents,
     ):
+        assert resume_from_step == 0
+        assert resume_latents is None
         del (
             timesteps,
             prompt_embeds,

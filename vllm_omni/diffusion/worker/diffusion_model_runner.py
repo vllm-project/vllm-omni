@@ -806,6 +806,9 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         # Fetch upstream conditioning before anything else: the pipeline reads
         # it out of the prompt during the forward below.
         self._maybe_recv_stage_payload(req)
+        if req.sampling_params.generator is not None:
+            # The caller may attach or advance a generator after request creation.
+            req.uses_request_seed = False
 
         if self.kv_transfer_manager is None:
             self._initialize_generator(req.sampling_params)

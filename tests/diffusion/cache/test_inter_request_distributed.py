@@ -63,7 +63,7 @@ def _exercise_decisions(rank, device):
         backend.store(make_req("both ranks"), final)
         run_wave([make_req("one rank"), make_req("both ranks"), make_req("cold")], [1], [0, 0])
         run_wave([make_req("both ranks")], [0], [])
-        fault = patch.object(backend.cache_store, "get", side_effect=OSError("lost cache file"))
+        fault = patch.object(backend.cache_store, "get_with_metadata", side_effect=OSError("lost cache file"))
         with fault if rank == 1 else nullcontext():
             run_wave([make_req("both ranks")], [], [0])
         dummy = make_req("both ranks")

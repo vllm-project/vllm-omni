@@ -4,7 +4,6 @@
 import runpy
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -27,14 +26,14 @@ def test_cache_cli_config(script, explicit, tmp_path, monkeypatch):
     import vllm_omni
     from vllm_omni.diffusion.data import DiffusionCacheConfig
 
-    class EngineConfigured(Exception):
+    class EngineConfiguredError(Exception):
         pass
 
     captured = {}
 
     def capture_engine(**kwargs):
         captured.update(kwargs)
-        raise EngineConfigured
+        raise EngineConfiguredError
 
     script_path = _EXAMPLES / script
     argv = [str(script_path), "--model", str(tmp_path), "--cache-backend", "inter_request"]
@@ -47,12 +46,12 @@ def test_cache_cli_config(script, explicit, tmp_path, monkeypatch):
     monkeypatch.setattr(vllm_omni, "Omni", capture_engine)
     if "offline_inference" in script:
         monkeypatch.setitem(main.__globals__, "Omni", capture_engine)
-        monkeypatch.setitem(main.__globals__, "current_omni_platform", SimpleNamespace(device_type="cpu"))
+        monkeypatch.setattr(main.__globals__["current_omni_platform"], "device_type", "cpu")
         if "text_to_image" in script:
             monkeypatch.setitem(main.__globals__, "is_nextstep_model", lambda name: False)
         else:
             argv += ["--model-class-name", "Wan22Pipeline"]
-    with pytest.raises(EngineConfigured):
+    with pytest.raises(EngineConfiguredError):
         main()
     config = DiffusionCacheConfig.from_dict(captured["cache_config"])
     defaults = DiffusionCacheConfig()

@@ -20,7 +20,6 @@ import base64
 import io
 import json
 import logging
-import random
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -92,7 +91,7 @@ class CacheAwareHandler(BaseHTTPRequestHandler):
 
         prompt = req.get("prompt", "")
         negative_prompt = req.get("negative_prompt")
-        seed = req.get("seed", random.randint(0, 2**32 - 1))
+        seed = req.get("seed")
         width = req.get("width")
         height = req.get("height")
         size_str = req.get("size")
@@ -122,7 +121,7 @@ class CacheAwareHandler(BaseHTTPRequestHandler):
 
         start = time.perf_counter()
         logger.info("=" * 60)
-        logger.info("REQUEST: prompt=%r seed=%d steps=%d", prompt[:80], seed, steps)
+        logger.info("REQUEST: prompt=%r seed=%s steps=%d", prompt[:80], seed, steps)
         try:
             outputs = omni.generate(prompt_dict, sampling_params)
         except Exception as e:

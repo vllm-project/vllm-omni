@@ -3,14 +3,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from copy import deepcopy
-from dataclasses import asdict, is_dataclass
+from dataclasses import fields, is_dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
 
 import torch
+from pydantic import BaseModel
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 from vllm_omni.diffusion.cache.base import CacheBackend
 from vllm_omni.diffusion.cache.inter_request.cache_store import (
@@ -23,6 +26,21 @@ from vllm_omni.diffusion.data import DiffusionCacheConfig, DiffusionOutput
 from vllm_omni.diffusion.media import DiffusionMediaOutput, VideoMediaOutput
 
 logger = logging.getLogger(__name__)
+
+
+def _fingerprint_config_value(value: Any) -> Any:
+    """Serialize resolved quantization settings without arbitrary object reprs."""
+    if isinstance(value, torch.dtype):
+        return str(value)
+    if isinstance(value, QuantizationConfig):
+        state = vars(value)
+    elif isinstance(value, BaseModel):
+        state = value.model_dump(mode="python")
+    elif is_dataclass(value) and not isinstance(value, type):
+        state = {field.name: getattr(value, field.name) for field in fields(value)}
+    else:
+        raise TypeError("Unsupported inference configuration value")
+    return {"class": f"{type(value).__module__}.{type(value).__qualname__}", "state": state}
 
 
 class _CacheHit(NamedTuple):
@@ -116,8 +134,7 @@ class InterRequestCacheBackend(CacheBackend):
             max_memory_gb=max_memory_gb,
             max_stored_steps=getattr(config, "inter_request_max_stored_steps", 0),
         )
-        # Fingerprint of model checkpoint + TP world size; included in every
-        # cache key so persisted caches are namespaced per model/topology.
+        # Shared by rank-local storage paths and request keys.
         self._model_digest = ""
         self._pipeline = None
         self._recorder: StepLatentsRecorder | None = None
@@ -215,7 +232,11 @@ class InterRequestCacheBackend(CacheBackend):
 
         self._pipeline = pipeline
         self._model_digest = self._compute_model_digest(pipeline)
-        self._configure_disk_storage()
+        if self._model_digest:
+            self._configure_disk_storage()
+        else:
+            self._persistent_cache_dir = None
+            logger.warning("Inter-request cache uses memory only: model configuration has no stable disk identity")
         # The registration API is shared by pipelines whose loops never call
         # the hooks. Only an opted-in denoiser can consume intermediate latents.
         if callable(getattr(pipeline, "supports_cached_step_resume", None)):
@@ -246,34 +267,33 @@ class InterRequestCacheBackend(CacheBackend):
             self._model_digest[:8] or "n/a",
         )
 
-    @staticmethod
-    def _compute_model_digest(pipeline: Any) -> str:
-        """Fingerprint the model checkpoint + TP topology for cache namespacing.
+    def _denoiser_cache_config(self) -> dict[str, Any] | None:
+        return None
 
-        Persisted caches written by a different model or world size must never
-        be served: identical prompts across checkpoints would collide on hash
-        keys otherwise.
-        """
-        import hashlib
-
-        parts = [type(pipeline).__name__]
-        for attr in ("name_or_path", "model_name", "_name_or_path"):
-            val = getattr(pipeline, attr, None)
-            if isinstance(val, str) and val:
-                parts.append(val)
-                break
-        # QwenImagePipeline / Wan22Pipeline keep the checkpoint identity in
-        # od_config.model and populate none of the attributes above.
-        od_model = getattr(getattr(pipeline, "od_config", None), "model", None)
-        if isinstance(od_model, str) and od_model:
-            parts.append(od_model)
-        parallel = getattr(getattr(pipeline, "od_config", None), "parallel_config", None)
-        if parallel is not None:
-            topology = asdict(parallel) if is_dataclass(parallel) else vars(parallel)
-            parts.append(json.dumps(topology, sort_keys=True, default=str))
-        if torch.distributed.is_initialized():
-            parts.append(f"world{torch.distributed.get_world_size()}")
-        return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
+    def _compute_model_digest(self, pipeline: Any) -> str:
+        """Namespace distributed votes and both disk tiers by inference configuration."""
+        od_config = getattr(pipeline, "od_config", None)
+        names = (getattr(pipeline, attr, None) for attr in ("name_or_path", "model_name", "_name_or_path"))
+        parallel = getattr(od_config, "parallel_config", None)
+        identity = {
+            "pipeline": f"{type(pipeline).__module__}.{type(pipeline).__qualname__}",
+            "name": next((name for name in names if isinstance(name, str) and name), None),
+            "model": getattr(od_config, "model", None),
+            "revision": getattr(od_config, "revision", None),
+            "dtype": getattr(od_config, "dtype", None),
+            "quantization": getattr(od_config, "quantization_config", None),
+            "auto_quantization": getattr(od_config, "quantization_config_is_auto_detected", False),
+            "topology": vars(parallel) if parallel is not None and not is_dataclass(parallel) else parallel,
+            "world_size": torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1,
+            "cache_dit": self._denoiser_cache_config(),
+        }
+        try:
+            payload = json.dumps(identity, sort_keys=True, allow_nan=False, default=_fingerprint_config_value)
+        except (TypeError, ValueError, RecursionError):
+            # A plugin may keep device state inside its quantization config.
+            # Its cache remains usable within this pipeline instance.
+            return ""
+        return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
     def _init_clip_encoder(self) -> None:
         try:
