@@ -427,6 +427,13 @@ class OmniPlatform(Platform):
         return True
 
     @classmethod
+    def supports_device_scheduler_timesteps(cls) -> bool:
+        """Whether diffusion pipelines may place scheduler timesteps and sigmas on
+        the accelerator device. True keeps the default device-resident schedule;
+        False keeps them on the host (CPU)."""
+        return True
+
+    @classmethod
     def set_device_control_env_var(cls, devices: str | int | None) -> None:
         import os
 

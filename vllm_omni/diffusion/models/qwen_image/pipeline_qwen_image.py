@@ -57,6 +57,7 @@ if TYPE_CHECKING:
 from vllm_omni.model_executor.model_loader.weight_utils import (
     download_weights_from_hf_specific,
 )
+from vllm_omni.platforms import current_omni_platform
 
 logger = logging.getLogger(__name__)
 
@@ -665,7 +666,7 @@ class QwenImagePipeline(
         timesteps, num_inference_steps = retrieve_timesteps(
             self.scheduler,
             num_inference_steps,
-            device=self.device,
+            device=self.device if current_omni_platform.supports_device_scheduler_timesteps() else None,
             sigmas=sigmas,
             mu=mu,
         )
