@@ -20,6 +20,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime
+from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 from urllib.parse import urlparse
@@ -3015,6 +3016,9 @@ async def async_request_openai_audio_speech(
                     float(total_samples) / float(sample_rate) if total_samples > 0 and sample_rate > 0 else 0.0
                 )
                 output.audio_rtf = defs.compute_audio_rtf(output.audio_latency or 0.0, output.audio_duration)
+                output.audio_chunk_intervals_s = [
+                    current - previous for previous, current in pairwise(chunk_arrival_times_s)
+                ]
                 if output.audio_duration <= 0:
                     logger.warning("Audio duration is zero")
 

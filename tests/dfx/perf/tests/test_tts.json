@@ -296,6 +296,48 @@
     ]
   },
   {
+    "test_name": "test_qwen3_tts_base_single_card_c1",
+    "mark": [
+      {
+        "hardware_marks": {
+          "res": {
+            "cuda": "H100",
+            "npu": "A3"
+          },
+          "num_cards": 1
+        }
+      },
+      "full_model",
+      "tts"
+    ],
+    "server_params": {
+      "model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+      "stage_overrides": {
+        "0": {
+          "devices": "0"
+        },
+        "1": {
+          "devices": "0"
+        }
+      }
+    },
+    "benchmark_params": [
+      {
+        "task": "voice_clone",
+        "eval_phase": "latency",
+        "dataset_name": "seed-tts",
+        "backend": "openai-audio-speech",
+        "endpoint": "/v1/audio/speech",
+        "dataset_path": "linyueqian/seed-tts-eval-subset",
+        "num_prompts": [20],
+        "num_warmups": 2,
+        "max_concurrency": [1],
+        "seed_tts_locale": "en",
+        "percentile-metrics": "e2el,audio_rtf,audio_ttfp,audio_icl,audio_duration"
+      }
+    ]
+  },
+  {
     "test_name": "test_qwen3_tts_customvoice",
     "mark": [
       {
