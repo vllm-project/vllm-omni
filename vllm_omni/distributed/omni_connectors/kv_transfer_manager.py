@@ -1648,11 +1648,10 @@ class OmniKVTransferManager:
     ) -> bool:
         """Receive primary KV cache and optional CFG companion KV caches.
 
-        First receives the primary KV cache (existing logic). Then, if the
-        request carries cfg_kv_request_ids, requires a model-specific
-        cfg_kv_collect_func to fetch and attach the companion KV caches to
-        sampling_params. Collection errors propagate to the distributed
-        wrapper so every participating rank receives the terminal verdict.
+        After the primary receive, a model-specific collector can fetch
+        companion KV caches and attach them to sampling_params. A KV receiver
+        requires this collector when the request carries companion IDs.
+        Collection errors propagate to the distributed wrapper.
 
         Args:
             req: Request object with request_id and sampling_params.
@@ -1666,7 +1665,7 @@ class OmniKVTransferManager:
             True if primary KV cache was received successfully.
 
         Raises:
-            ValueError: CFG request IDs were supplied without a collector.
+            ValueError: A KV receiver got CFG request IDs without a collector.
             Exception: Companion collection or application failed.
         """
         # An n > 1 source request sends one primary KV per sample; CFG companions stay shared.
@@ -1677,9 +1676,9 @@ class OmniKVTransferManager:
             primary_ok = self.receive_kv_cache(req, target_device)
 
         cfg_ids = getattr(getattr(req, "sampling_params", None), "cfg_kv_request_ids", None)
-        if cfg_ids:
-            if cfg_kv_collect_func is None:
-                raise ValueError("CFG KV request IDs require a collector")
+        if cfg_ids and self.config.need_recv_cache and cfg_kv_collect_func is None:
+            raise ValueError("CFG KV request IDs require a collector")
+        if cfg_ids and cfg_kv_collect_func is not None:
             request_id = self._resolve_request_id(req)
             cfg_kvs = cfg_kv_collect_func(
                 request_id,

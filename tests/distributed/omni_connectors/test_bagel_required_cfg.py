@@ -126,6 +126,29 @@ def test_no_cfg_ids_do_not_require_a_collector(primary_ok):
     manager.distribute_kv_cache.assert_called_once()
 
 
+def test_conditioning_ids_without_kv_receive_do_not_require_a_collector():
+    manager = OmniKVTransferManager(OmniKVCacheConfig(need_recv_cache=False))
+    manager._topo_config = _TransferTopoConfig(ReceiveRole.LOCAL, False, 1, 0, None, 1, 0, None, None)
+    params = OmniDiffusionSamplingParams(seed=0, cfg_kv_request_ids={"cfg_text": "R__cfg_text"})
+    request = OmniDiffusionRequest(prompt="test", request_id="R", sampling_params=params)
+
+    assert manager.receive_multi_kv_cache_distributed(request) is False
+    assert params.cfg_kv_request_ids == {"cfg_text": "R__cfg_text"}
+
+
+def test_explicit_collector_error_without_kv_receive_is_propagated():
+    manager = OmniKVTransferManager(OmniKVCacheConfig(need_recv_cache=False))
+    manager._topo_config = _TransferTopoConfig(ReceiveRole.LOCAL, False, 1, 0, None, 1, 0, None, None)
+    cfg_ids = {"cfg_text": "R__cfg_text"}
+    params = OmniDiffusionSamplingParams(seed=0, cfg_kv_request_ids=cfg_ids)
+    request = OmniDiffusionRequest(prompt="test", request_id="R", sampling_params=params)
+    collector = Mock(side_effect=OSError("injected collector failure"))
+
+    with pytest.raises(KVCacheReceiveError, match="OSError: injected collector failure"):
+        manager.receive_multi_kv_cache_distributed(request, collector)
+    collector.assert_called_once_with("R", cfg_ids, manager, None)
+
+
 @pytest.mark.parametrize("roles", [(), ("cfg_text",), ("cfg_text", "cfg_img")])
 def test_unrequested_or_received_empty_cfg_is_valid(monkeypatch, roles):
     received, params = _receive(monkeypatch, roles, roles)

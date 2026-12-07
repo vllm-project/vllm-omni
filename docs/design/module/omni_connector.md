@@ -58,12 +58,13 @@ receiving rank's full payload before CFG scatter reduces it to rank-local roles.
 
 Companion collector exceptions (including errors inside the Bagel collector)
 propagate to the same verdict even if primary reception returned false or CFG
-slots were already populated. A request declaring companion IDs requires a
-collector; omitting it is a terminal configuration error, not permission to
-reuse existing slots. Requests without companion IDs still allow no collector
-and retain the primary-miss fallback. Collector exceptions abort collection;
-request cleanup owns outstanding companions, rather than retrying a partially
-consumed receive here.
+slots were already populated. When `need_recv_cache=True`, a request declaring
+companion IDs requires a collector. Stages with `need_recv_cache=False` can
+use those IDs for conditioning without a collector. An explicitly supplied
+collector still runs when companion IDs are present. Requests without companion
+IDs retain the primary-miss fallback and do not require a collector.
+Collector exceptions abort collection. Request cleanup handles outstanding
+companions after a partially consumed receive.
 
 Synchronous reception and prefetch consumption share a terminal receive verdict.
 TP-active participants exchange errors in TP, CFG, then SP order; pure TP
