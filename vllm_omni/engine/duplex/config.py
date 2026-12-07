@@ -133,7 +133,7 @@ class DuplexCapabilities:
     supports_external_turn_signal: bool = True
     supports_client_commit: bool = True
     #: Native input units carry their committed item id back when consumed.
-    supports_input_processing_ack: bool = False
+    supports_input_processing_ack: bool = field(default=False, kw_only=True)
     supports_barge_in: bool = True
     supports_playback_ack: bool = True
     supports_input_append: bool = False

@@ -9,7 +9,6 @@ import base64
 import json
 import math
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -923,15 +922,10 @@ def test_residual_unit_decision_follows_the_committed_event():
     collector = RealtimeEventCollector()
     for event in (created, committed, cancelled):
         collector.add(event)
-    state = runner._completion_diagnostics(
-        collector, 0, stable_since=time.monotonic() - runner._COMPLETION_SETTLE_S - 1
-    )
+    state = runner._completion_trace(collector, 0, server_turns=False)
     assert state["committed_observed"] is True
     assert state["open_response_ids_at_commit"] == ["r1"]
     assert state["unfinished_response_ids"] == []
-    assert state["quiet_window_satisfied"] is True
-    assert state["normal_terminal_decision"] is False
-    assert state["settled_silence_terminal_decision"] is True
     assert state["completion_state_events"][-1] == {
         "type": "response.done",
         "response_id": "r1",

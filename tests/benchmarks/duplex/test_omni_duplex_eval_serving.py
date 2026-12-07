@@ -935,6 +935,64 @@ async def test_drain_timeout_reports_the_error_used_by_the_deadline_decision(tmp
 
 
 @pytest.mark.asyncio
+async def test_vad_timeout_uses_the_last_turn_activity(tmp_path, prepared, monkeypatch):
+    sample = _samples(tmp_path)[0]
+    monkeypatch.setattr(runner, "SERVER_VAD_TAIL_S", 0.0)
+    monkeypatch.setattr(runner, "_SERVER_TURN_SETTLE_S", 0.3)
+    monkeypatch.setattr(runner, "_drain_timeout_s", lambda duration: 0.6)
+
+    async def handler(socket):
+        async def stream_reply():
+            while True:
+                await socket.send(json.dumps({"type": "response.output_text.delta", "response_id": "r", "delta": "."}))
+                await asyncio.sleep(0.02)
+
+        reply = None
+        try:
+            async for raw in socket:
+                kind = json.loads(raw)["type"]
+                if kind == "session.update":
+                    await socket.send(json.dumps({"type": "session.created"}))
+                elif kind == "input_audio_buffer.append" and reply is None:
+                    await socket.send(json.dumps({"type": "input_audio_buffer.speech_started", "item_id": "clip"}))
+                    await socket.send(json.dumps({"type": "input_audio_buffer.speech_stopped", "item_id": "clip"}))
+                    await socket.send(json.dumps({"type": "response.created", "response": {"id": "r"}}))
+                    reply = asyncio.create_task(stream_reply())
+                elif kind == "session.close":
+                    await socket.send(json.dumps({"type": "response.done", "response": {"id": "r"}}))
+                    await socket.send(json.dumps({"type": "session.closed"}))
+                    return
+        finally:
+            if reply is not None:
+                reply.cancel()
+                await asyncio.gather(reply, return_exceptions=True)
+
+    async with websockets.serve(handler, "127.0.0.1", 0) as server:
+        result = await runner.generate_sample(
+            sample.sample,
+            url=f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1/realtime",
+            model="mock",
+            ref_audio=None,
+            prepared=prepared,
+            output_root=tmp_path,
+            turn_detection="server_vad",
+            defer_artifacts=True,
+        )
+    state = result.diagnostics["drain_timeout_state"]
+    assert state["quiet_for_s"] < state["settle_required_s"] == 0.3
+    assert state["quiet_window_satisfied"] is False
+    assert state["normal_terminal_decision"] is False
+    assert state["settled_silence_terminal_decision"] is None
+    assert state["unfinished_response_ids"] == ["r"]
+    assert state["completion_event_type_counts"]["input_audio_buffer.speech_stopped"] == 1
+    assert state["completion_state_events"][:2] == [
+        {"type": "input_audio_buffer.speech_started", "item_id": "clip"},
+        {"type": "input_audio_buffer.speech_stopped", "item_id": "clip"},
+    ]
+    assert state["completion_state_events_after_timeout"] == [{"type": "response.done", "response_id": "r"}]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("turn_detection", ["none", "server_vad"])
 @pytest.mark.parametrize(
     ("queued_reply", "after_drain_check"),
@@ -1118,6 +1176,13 @@ async def test_prior_model_error_cannot_finish_new_input(tmp_path, prepared, mon
     if server_vad:
         assert result.metadata["drain_timeout"]
         assert not result.metadata["response_done"]
+        state = result.diagnostics["drain_timeout_state"]
+        assert state["unfinished_response_ids"] == []
+        assert state["normal_terminal_decision"] is False
+        assert state["completion_state_events"][-1] == {
+            "type": "input_audio_buffer.speech_started",
+            "item_id": "later-speech",
+        }
     else:
         assert result.metadata["drain_timeout"] is None
         assert result.metadata["response_done"]

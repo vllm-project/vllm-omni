@@ -107,8 +107,6 @@ _COMPLETION_ACTIVITY = frozenset(
 # input: it cannot identify consumption of the committed unit. Servers that
 # advertise processing_required provide an item-correlated input.processed
 # event instead; that event does reset the quiet window.
-# No runtime mode check is needed here: `responses_finished` is only reachable
-# through the padding path, which is selected when `server_turns` is false.
 _DRAIN_ACTIVITY = _COMPLETION_ACTIVITY - {"response.listen"}
 
 
@@ -408,11 +406,11 @@ def _completion_activity(
     return sum(event.get("type") in activity_types for event in events[start:])
 
 
-def _completion_diagnostics(
+def _completion_trace(
     collector: RealtimeEventCollector,
     start: int,
     *,
-    stable_since: float,
+    server_turns: bool,
 ) -> dict[str, object]:
     """Return a compact state trace for a drain timeout."""
     events = collector.events
@@ -445,10 +443,16 @@ def _completion_diagnostics(
             created_after.add(response_id)
         if index < start or not isinstance(event_type, str):
             continue
-        if event_type in _COMPLETION_ACTIVITY:
+        if (
+            event_type == "error"
+            or event_type in _COMPLETION_ACTIVITY
+            or (server_turns and event_type.startswith(("input_audio_buffer.", "response.")))
+        ):
             event_type_counts[event_type] = event_type_counts.get(event_type, 0) + 1
         if event_type not in {
             "error",
+            "input_audio_buffer.speech_started",
+            "input_audio_buffer.speech_stopped",
             "input_audio_buffer.committed",
             "duplex.input.processed",
             "response.created",
@@ -466,8 +470,10 @@ def _completion_diagnostics(
                 for key in ("epoch", "item_id", "processing_required", "model_listen", "model_turn_id"):
                     if key in details:
                         row[key] = details[key]
-            if "item_id" in event:
-                row["item_id"] = event["item_id"]
+        if (
+            event_type.startswith("input_audio_buffer.") or event_type == "duplex.input.processed"
+        ) and "item_id" in event:
+            row["item_id"] = event["item_id"]
         if response_id is not None:
             row["response_id"] = response_id
         status = _response_status(event)
@@ -480,21 +486,12 @@ def _completion_diagnostics(
                 row["buffering"] = metadata.get("buffering")
         state_events.append(row)
     known_response_ids = sorted(set(collector.response_ids))
-    quiet_for_s = max(0.0, time.monotonic() - stable_since)
-    last_error = collector.last_unanswered_model_error
     return {
         "committed_observed": committed_at is not None,
         "open_response_ids_at_commit": sorted(created_before - finished_before),
         "created_response_ids_after_commit": sorted(created_after),
         "response_ids": known_response_ids,
         "unfinished_response_ids": sorted(set(known_response_ids) - finished),
-        "quiet_for_s": quiet_for_s,
-        "settle_required_s": _COMPLETION_SETTLE_S,
-        "quiet_window_satisfied": quiet_for_s >= _COMPLETION_SETTLE_S,
-        "normal_terminal_decision": _residual_unit_decided(events, start, last_unanswered_error=last_error),
-        "settled_silence_terminal_decision": _residual_unit_decided(
-            events, start, last_unanswered_error=last_error, settled_silence_is_terminal=True
-        ),
         "completion_event_type_counts": event_type_counts,
         "completion_state_events": state_events,
     }
@@ -678,22 +675,6 @@ def _residual_unit_decided(
         and not promotes_residual
         and not created_after
     )
-
-
-async def _wait_for_server_turns(client: RealtimeDuplexClient, *, timeout_s: float) -> None:
-    """Wait until no server-detected speech or response is open and turns are quiet."""
-    deadline = time.monotonic() + timeout_s
-    activity = (0, -1)
-    stable_since = time.monotonic()
-    while time.monotonic() < deadline:
-        client.raise_if_reader_stopped()
-        current = (turn_activity_count(client.events.events), client.events.last_unanswered_model_error)
-        if current != activity:
-            activity, stable_since = current, time.monotonic()
-        if not server_turns_pending(client.events.events) and time.monotonic() - stable_since >= _SERVER_TURN_SETTLE_S:
-            return
-        await asyncio.sleep(0.05)
-    raise TimeoutError("Timed out waiting for server-detected turns to finish")
 
 
 def _consume_task_exception(task: asyncio.Task) -> None:
@@ -995,66 +976,73 @@ async def generate_sample(
             commit_from = len(client.events.events)
             seen_activity = (0, -1)
             stable_since = time.monotonic()
+            settle_s = _SERVER_TURN_SETTLE_S if server_turns else _COMPLETION_SETTLE_S
 
-            def responses_finished(*, settled_silence_is_terminal: bool = False) -> bool:
-                # The residual unit decides after input_audio_buffer.committed.
-                # A reply that was already open only promotes that unit when it
-                # completes, and Stage1 can still open a response afterwards.
-                # Either ending waits until this activity has been quiet.
-                nonlocal seen_activity, stable_since
-                client.raise_if_reader_stopped()
-                events = client.events.events
-                # The drain wait runs after the commit, where 'none' mode only
-                # streams silence padding; the server's per-unit listens must
-                # not reset the quiet window (see _DRAIN_ACTIVITY).
-                activity = (
-                    _completion_activity(events, commit_from, activity_types=_DRAIN_ACTIVITY),
-                    client.events.last_unanswered_model_error,
-                )
-                if activity != seen_activity:
-                    seen_activity, stable_since = activity, time.monotonic()
-                if not client.events.all_responses_done:
-                    return False
-                if time.monotonic() - stable_since < _COMPLETION_SETTLE_S:
-                    return False
+            def terminal_decision(*, settled_silence_is_terminal: bool = False) -> bool:
+                if server_turns:
+                    return not server_turns_pending(client.events.events)
                 return _residual_unit_decided(
-                    events,
+                    client.events.events,
                     commit_from,
                     last_unanswered_error=client.events.last_unanswered_model_error,
                     settled_silence_is_terminal=settled_silence_is_terminal,
                 )
 
+            def responses_finished(*, settled_silence_is_terminal: bool = False) -> bool:
+                nonlocal seen_activity, stable_since
+                client.raise_if_reader_stopped()
+                events = client.events.events
+                activity = (
+                    turn_activity_count(events)
+                    if server_turns
+                    else _completion_activity(events, commit_from, activity_types=_DRAIN_ACTIVITY),
+                    client.events.last_unanswered_model_error,
+                )
+                if activity != seen_activity:
+                    seen_activity, stable_since = activity, time.monotonic()
+                if not server_turns and not client.events.all_responses_done:
+                    return False
+                if time.monotonic() - stable_since < settle_s:
+                    return False
+                return terminal_decision(settled_silence_is_terminal=settled_silence_is_terminal)
+
             silence_stop = asyncio.Event()
             silence_task: asyncio.Task[None] | None = None
 
             try:
-                if server_turns:
-                    await _wait_for_server_turns(client, timeout_s=_drain_timeout_s(prepared.duration))
-                    response_done = client.events.count("response.done") > 0
-                else:
+                if not server_turns:
                     silence_task, commit_timeout = await _commit_clip_then_pad(client, period_ms, silence_stop)
                     input_committed = commit_timeout is None
-                    await wait_for_condition(
-                        responses_finished,
-                        timeout_s=_drain_timeout_s(prepared.duration),
-                        label="response.done",
-                    )
-                    response_done = True
+                await wait_for_condition(
+                    responses_finished,
+                    timeout_s=_drain_timeout_s(prepared.duration),
+                    label="server-detected turns to finish" if server_turns else "response.done",
+                )
+                response_done = not server_turns or client.events.count("response.done") > 0
             except TimeoutError as exc:
                 # Finishing the in-flight reply can promote another response,
                 # so it cannot end the normal wait. Once the entire drain
                 # window has elapsed, accept settled terminal silence only when
                 # every created response is done and the usual quiet window
                 # still holds.
-                if not server_turns and responses_finished(settled_silence_is_terminal=True):
+                drain_finished = responses_finished(settled_silence_is_terminal=True)
+                if drain_finished and not server_turns:
                     response_done = True
                 else:
                     drain_timeout = str(exc)
-                    drain_timeout_state = _completion_diagnostics(
-                        client.events,
-                        commit_from,
-                        stable_since=stable_since,
-                    )
+                    quiet_for_s = max(0.0, time.monotonic() - stable_since)
+                    drain_timeout_state = {
+                        **_completion_trace(
+                            client.events, 0 if server_turns else commit_from, server_turns=server_turns
+                        ),
+                        "quiet_for_s": quiet_for_s,
+                        "settle_required_s": settle_s,
+                        "quiet_window_satisfied": quiet_for_s >= settle_s,
+                        "normal_terminal_decision": terminal_decision(),
+                        "settled_silence_terminal_decision": None
+                        if server_turns
+                        else terminal_decision(settled_silence_is_terminal=True),
+                    }
                     drain_timeout_event_count = len(client.events.events)
                     # No artifacts survive a drain timeout, so the trace has to reach the log.
                     logger.warning(
@@ -1116,10 +1104,10 @@ async def generate_sample(
         events = list(client.events.events)
         collector = client.events
     if drain_timeout_state is not None:
-        drain_timeout_state["completion_state_events_after_timeout"] = _completion_diagnostics(
+        drain_timeout_state["completion_state_events_after_timeout"] = _completion_trace(
             collector,
             drain_timeout_event_count,
-            stable_since=time.monotonic(),
+            server_turns=server_turns,
         )["completion_state_events"]
     timed = [sentence.as_dict() for sentence in extract_timed_sentences(events, clock=clock)]
     chunks = [chunk.as_dict() for chunk in extract_timed_chunks(events, clock=clock)]

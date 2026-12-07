@@ -595,8 +595,9 @@ instead of `--limit`. Failed sessions have no judge input; do not silently drop
 them when reporting coverage or accuracy.
 
 The adapter and the standalone runner use the same completion policy. Without
-`server_vad`, the runner withholds the last PCM sample when the clip ends on a
-model-unit boundary so the final commit flushes the end of the clip.
+`server_vad`, the final commit flushes a residual input unit. When the clip ends
+on a model-unit boundary, the runner withholds one PCM sample. If that would
+drop the last video frame, it appends one sample of silence instead.
 
 - When the commit advertises `processing_required: true`, the runner waits for
   `duplex.input.processed` with the committed item ID and epoch. A listen
@@ -613,6 +614,10 @@ failed sample at the full drain deadline. A listening decision can complete a
 session successfully even when it produces no text. An empty proactive reply
 scores zero. For cancellation, failures, and deadline fallbacks, see the
 [Realtime duplex input protocol](../../serving/realtime_duplex_api.md#input).
+
+In `server_vad` mode, the runner waits for detected speech and open responses
+to finish, then for turn activity to stay quiet for two seconds. Timeout traces
+include speech boundaries and use the VAD quiet timer.
 
 #### Per-stage metrics
 
