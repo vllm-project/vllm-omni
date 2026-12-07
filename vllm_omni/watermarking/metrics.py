@@ -13,7 +13,9 @@ logger = init_logger(__name__)
 
 
 class WatermarkStatus(Enum):
-    """Same statuses as vLLM's vllm:watermark_requests.
+    """Statuses of for post processing watermarkers; this is all of the statuses in
+    vllm:watermark_requests, plus NO_MEDIA, which indicates that no output media
+    was available to watermark.
 
     See: https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/metrics/loggers.py#L652
     """
@@ -21,6 +23,7 @@ class WatermarkStatus(Enum):
     WATERMARKED = "watermarked"
     SKIPPED = "skipped"
     NOT_WATERMARKED = "not_watermarked"
+    NO_MEDIA = "no_media"
 
 
 def count_finished_requests_watermark_status(
@@ -28,6 +31,7 @@ def count_finished_requests_watermark_status(
     modalities: Collection[str],
     request_watermarking: Mapping[str, bool],
     finished_request_ids: Iterable[str],
+    watermarked_request_ids: Collection[str],
     failed_request_ids: Collection[str],
 ) -> None:
     """Count the watermark status of each request in a batch that finished, once per modality."""
@@ -44,8 +48,11 @@ def count_finished_requests_watermark_status(
                 status = WatermarkStatus.NOT_WATERMARKED
             elif request_id in failed_request_ids:
                 status = WatermarkStatus.SKIPPED
-            else:
+            elif request_id in watermarked_request_ids:
                 status = WatermarkStatus.WATERMARKED
+            else:
+                # The watermarker didn't run because no media was provided
+                status = WatermarkStatus.NO_MEDIA
             # Update the applicable modalities
             for modality in modalities:
                 prom_metrics.count_request_watermark_status(modality, status.value)

@@ -1607,6 +1607,27 @@ async def test_diffusion_engine_error_is_not_counted(request: pytest.FixtureRequ
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("audio", [None, []], ids=["no audio", "empty audio"])
+async def test_diffusion_output_without_audio_is_counted_as_no_media(
+    request: pytest.FixtureRequest, audio: list | None
+) -> None:
+    """Ensure a finished request without audio to watermark is labeled as no_media."""
+    model_name = request.node.nodeid
+    req_id = "no-media-req"
+    pool = _audio_stage_pool(_audio_stage_client("diffusion"))
+    params = OmniDiffusionSamplingParams()
+    state = OrchestratorRequestState(request_id=req_id, sampling_params_list=[params], final_stage_id=0)
+    await pool.submit_initial(req_id, state, {"prompt": "a drum loop"})
+
+    # Get a valid audio output, and patch the parametrized bad value over it
+    output = _diffusion_audio_output(req_id, sample_rate=16_000)
+    output.multimodal_output["audio"] = audio
+    await pool.process_diffusion_output(output, prom_metrics=OmniPrometheusMetrics(model_name=model_name))
+
+    assert _watermark_counts(model_name) == {"no_media": 1}
+
+
+@pytest.mark.asyncio
 async def test_stream_failure_with_strict_watermark_increments_skipped(
     request: pytest.FixtureRequest,
 ) -> None:
@@ -1632,6 +1653,33 @@ async def test_stream_failure_with_non_strict_watermark_increments_skipped(
     assert _watermark_counts(model_name) == {}
     await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=True), prom_metrics=prom_metrics)
     assert _watermark_counts(model_name) == {"skipped": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("audio_chunks", "counts"),
+    [
+        pytest.param(1, {"watermarked": 1}, id="audio then empty chunk"),
+        pytest.param(0, {"no_media": 1}, id="only empty chunk"),
+    ],
+)
+async def test_stream_ending_with_empty_chunk_is_counted_by_its_audio(
+    request: pytest.FixtureRequest, audio_chunks: int, counts: dict[str, float]
+) -> None:
+    """Ensure a stream ending with an empty chunk is counted by whether any of its chunks had audio."""
+    model_name = request.node.nodeid
+    prom_metrics = OmniPrometheusMetrics(model_name=model_name)
+    req_id = "stream-req"
+    pool = await _llm_audio_pool_with_request(_OffsetAudioWatermarker(), req_id=req_id)
+    for _ in range(audio_chunks):
+        await pool.process_llm_raw_outputs(
+            0, _llm_audio_chunk(req_id=req_id, finished=False), prom_metrics=prom_metrics
+        )
+
+    final_chunk = _llm_audio_chunk(req_id=req_id, finished=True)
+    final_chunk.outputs[0].multimodal_output["model_outputs"] = []
+    await pool.process_llm_raw_outputs(0, final_chunk, prom_metrics=prom_metrics)
+    assert _watermark_counts(model_name) == counts
 
 
 @pytest.mark.asyncio
@@ -1701,6 +1749,10 @@ async def test_watermark_period_is_counted_by_its_own_chunks(
     await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False), prom_metrics=prom_metrics)
     pool.end_watermark_period([req_id], prom_metrics, count=True)
     assert _watermark_counts(model_name) == failed_period_counts | {"watermarked": 1}
+
+    # A period without output (e.g., a response without audio) doesn't carry forward the previous success either
+    pool.end_watermark_period([req_id], prom_metrics, count=True)
+    assert _watermark_counts(model_name) == failed_period_counts | {"watermarked": 1, "no_media": 1}
 
 
 @pytest.mark.asyncio
