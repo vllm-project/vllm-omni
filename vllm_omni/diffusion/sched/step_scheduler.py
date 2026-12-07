@@ -226,7 +226,16 @@ class StepScheduler(BaseScheduler):
             return self._sequence_length(sampling.timesteps)
         if sampling.sigmas is not None:
             return len(sampling.sigmas)
-        assert sampling.num_inference_steps is not None
+        if sampling.num_inference_steps is None:
+            # A text-output request runs no denoising steps; the runner's finished flag ends it.
+            # The placeholder only satisfies admission.
+            prompt = request.prompt
+            modalities = prompt.get("modalities") if isinstance(prompt, dict) else None
+            if isinstance(modalities, (list, tuple)) and "text" in modalities:
+                return 1
+            raise ValueError(
+                f"Diffusion request {request.request_id} requires num_inference_steps under step execution"
+            )
         return int(sampling.num_inference_steps)
 
     @staticmethod
