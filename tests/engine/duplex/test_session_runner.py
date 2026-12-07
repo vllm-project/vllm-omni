@@ -26,6 +26,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+import torch
 from vllm.sampling_params import SamplingParams
 
 from tests.engine.duplex.test_playback_finalization import _assert_released
@@ -2413,6 +2414,80 @@ async def test_listen_decision_is_consumed_and_never_forwarded_to_tts() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("create_response", [True, False], ids=["submit", "retain"])
+async def test_idle_manual_commit_promises_processing_only_on_submission(create_response: bool) -> None:
+    h = await open_harness(auto_response=False)
+    try:
+        await h.run(append_audio())
+        events = await h.run(commands.Commit(create_response=create_response))
+        committed = find(events, "input_audio_buffer.committed")
+        assert "duplex.input.processed" not in types(events)
+        if create_response:
+            assert committed.details["processing_required"] is True
+            [submission] = h.port.submissions
+            payload = submission.prompt["model_intermediate_buffer"]["duplex"]["payload"]
+            assert payload["realtime_item_id"] == committed.item_id
+        else:
+            assert "processing_required" not in committed.details
+            assert not h.port.submissions
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_committed_input_ack_waits_for_its_actual_model_unit() -> None:
+    h = await open_harness()
+    try:
+        await h.run(append_audio(samples=16001))
+        events = await h.run(commands.Commit())
+        committed = find(events, "input_audio_buffer.committed")
+        assert committed.details["processing_required"] is True
+        assert "duplex.input.processed" not in types(events)
+        payload = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+        assert payload["realtime_item_id"] == committed.item_id
+        request_id = h.stage0_request_id()
+
+        # Delayed output of a pre-commit unit cannot acknowledge the commit.
+        old_events = await h.deliver_and_settle(
+            listen_output(request_id),
+            stage_id=0,
+            segment_finished=True,
+            segment_output_metadata={"meta.listen_token_id": LISTEN_TOKEN_ID},
+        )
+        assert types(old_events) == ["response.listen"]
+        metadata = {
+            "meta.listen_token_id": LISTEN_TOKEN_ID,
+            "meta.duplex_input_item_id_utf8": torch.tensor(list(committed.item_id.encode("utf-8")), dtype=torch.uint8),
+        }
+        events = await h.deliver_and_settle(
+            listen_output(request_id),
+            stage_id=0,
+            segment_finished=True,
+            segment_output_metadata=metadata,
+        )
+        assert types(events) == ["duplex.input.processed", "response.listen"]
+        assert events[0].to_realtime()["event"] == {
+            "type": "input.processed",
+            "session_id": SESSION_ID,
+            "epoch": 0,
+            "item_id": committed.item_id,
+            "model_listen": True,
+        }
+        assert h.session.active_response_id is None
+
+        stale = await h.deliver_and_settle(
+            listen_output(request_id),
+            stage_id=0,
+            epoch=1,
+            segment_finished=True,
+            segment_output_metadata=metadata,
+        )
+        assert "duplex.input.processed" not in types(stale)
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stage_count", [2, 3], ids=["two-stage-text", "three-stage-audio"])
 async def test_listen_decision_on_a_resumable_request_closes_the_bounded_response(
     stage_count: int, reference_audio_uri: str
@@ -3185,20 +3260,34 @@ async def test_silent_capped_three_stage_reply_rejects_late_playback_ack(ending:
 async def test_short_three_stage_unit_before_first_audio(reference_audio_uri: str, cancel_before_audio: bool) -> None:
     h = await open_harness(stage_count=3, modalities=("text", "audio"), extra_body={"ref_audio": reference_audio_uri})
     try:
-        await h.run(append_audio())
+        await h.run(append_audio(samples=16001))
+        committed = find(await h.run(commands.Commit()), "input_audio_buffer.committed")
         session = h.session
         request_id, turn_id, epoch = h.stage0_request_id(), session.turn_id, session.epoch
         output = listen_output(request_id)
         output.finished = False
         output.outputs[0].text = "hello"
-        output.outputs[0].token_ids = [8, 100, 9, LISTEN_TOKEN_ID]
+        output.outputs[0].token_ids = [LISTEN_TOKEN_ID]
+        output.outputs[0].cumulative_token_ids = [LISTEN_TOKEN_ID, 8, 100, 9, LISTEN_TOKEN_ID]
         output.multimodal_output["special_token_ids"] = {
             "speak_token_id": 8,
             "turn_eos_token_id": 9,
             "listen_token_id": LISTEN_TOKEN_ID,
         }
-        assert not h.deliver(output, stage_id=0, segment_finished=True)
-        await h.settle()
+        assert not h.deliver(
+            output,
+            stage_id=0,
+            model_turn_id=turn_id,
+            segment_finished=True,
+            segment_token_ids=[LISTEN_TOKEN_ID],
+            segment_output_metadata={
+                "segment_output_token_count": 4,
+                "meta.duplex_input_item_id_utf8": torch.tensor(list(committed.item_id.encode()), dtype=torch.uint8),
+            },
+        )
+        processed = find(await h.settle(), "duplex.input.processed").to_realtime()["event"]
+        assert processed["item_id"] == committed.item_id
+        assert processed["model_listen"] is False
         assert session.active_response_id is None
         assert not session._playback.by_response
 
@@ -3212,6 +3301,8 @@ async def test_short_three_stage_unit_before_first_audio(reference_audio_uri: st
             stage_id=2,
             epoch=epoch,
         )
+        created = find(events, "response.created").to_realtime()["response"]["metadata"]["duplex_event"]
+        assert created["model_turn_id"] == processed["model_turn_id"] == turn_id
         response_id = find(events, "response.output_audio.delta").response_id
         assert response_id is not None
         assert find(events, "response.done").response_id == response_id
@@ -4698,6 +4789,37 @@ async def test_cancelling_output_keeps_the_pending_semantic_turn(command) -> Non
         events += await h.run(append_audio(samples=9600, value=0.0, is_speech=None))
         assert "input_audio_buffer.speech_started" not in types(events)
         assert types(events).count("input_audio_buffer.committed") == 1
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_coalesced_deferred_commits_do_not_promise_individual_processing_acks() -> None:
+    h = await open_harness(auto_response=False)
+    try:
+        await h.run(append_audio())
+        await h.run(commands.Commit(create_response=True))
+        request_id = h.stage0_request_id()
+        await h.deliver_and_settle(tts_output(request_id, samples=24000, text="hello"))
+        await h.run(commands.AckPlayback(response_id=h.session.active_response_id, played_ms=1000))
+
+        item_ids = []
+        for _ in range(2):
+            await h.run(append_audio(samples=3200))
+            events = await h.run(commands.Commit(create_response=True))
+            committed = find(events, "input_audio_buffer.committed")
+            assert committed.details["overlap_deferred"] is True
+            assert "processing_required" not in committed.details
+            item_ids.append(committed.item_id)
+
+        assert len(h.port.submissions) == 1
+        await h.deliver_and_settle(
+            tts_output(request_id, samples=24000, text="hello", tts_is_last_chunk=True, finished=True),
+            segment_finished=True,
+        )
+        assert len(h.port.submissions) == 2
+        payload = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+        assert [segment["item_id"] for segment in payload["committed_audio_segments"]] == item_ids
     finally:
         await close_harness(h)
 
