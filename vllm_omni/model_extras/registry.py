@@ -115,6 +115,7 @@ from vllm_omni.model_extras.sensenova_u1 import (
     SENSENOVA_U1_EXTRA_BODY_PARAMS,
     SENSENOVA_U1_EXTRA_OUTPUT_PARAMS,
 )
+from vllm_omni.model_extras.sparkstreamer_h3 import sparkstreamer_transformer_config_subfolder
 from vllm_omni.model_extras.vace import (
     VACE_EXTRA_BODY_PARAMS,
     VACE_EXTRA_OUTPUT_PARAMS,
@@ -314,6 +315,9 @@ _EXTRA_SPECS: dict[str, dict[str, Any]] = {
             "MiniMaxH3Pipeline",
             "MiniMaxH3ModularPipeline",
         )
+    },
+    "SparkStreamerH3Pipeline": {
+        "transformer_config_subfolder_resolver": sparkstreamer_transformer_config_subfolder,
     },
     # PAN 2 scales and center crops the first frame to the requested size itself.
     "PAN2ModularPipeline": {

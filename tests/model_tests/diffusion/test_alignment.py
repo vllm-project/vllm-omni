@@ -107,6 +107,9 @@ EXCLUDED_MODELS = [
     # Requires full MiniMax-H3 FL2VA weights, the TaoMate LoRA, and AR sessions;
     # covered by tests/diffusion/models/taomate_h3 and manual real-checkpoint E2E.
     "TaoMateH3Pipeline",
+    # Requires converted MiniMax-H3 base weights plus a SparkStreamer adapter or
+    # packed merged transformer; covered by tests/diffusion/models/sparkstreamer_h3.
+    "SparkStreamerH3Pipeline",
     # The 270+ GiB multimodal checkpoint needs 4/8-way native sequence/head
     # parallel execution; covered by focused native contract and GPU tests.
     "Magi2Pipeline",
