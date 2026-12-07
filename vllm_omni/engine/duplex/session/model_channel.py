@@ -198,7 +198,7 @@ def _with_action_capture_envelope(
     prompt: dict[str, object], *, seed: int | None, response_index: int
 ) -> dict[str, object]:
     """Stamp ``duplex.action_capture`` on the append envelope (enabled flag,
-    seed, response index); mirrors ``with_perf_chunk`` for envelope-less prompts."""
+    seed, scope index); mirrors ``with_perf_chunk`` for envelope-less prompts."""
     buffer = prompt.get("model_intermediate_buffer")
     if buffer is None:
         buffer = {}
@@ -641,7 +641,7 @@ class ModelChannel:
                 prompt = _with_action_capture_envelope(
                     prompt,
                     seed=session.config.seed,
-                    response_index=session.capture_response_count,
+                    response_index=session.capture_scope_index(),
                 )
             try:
                 runtime_patch = self._ctx.plugin.runtime_patch_for_submitted_prompt(prompt)

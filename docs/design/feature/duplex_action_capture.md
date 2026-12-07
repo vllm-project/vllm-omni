@@ -122,10 +122,17 @@ level earlier, by the producer's `action_capture_expected` flag making a
 unit-bearing delivery without a payload session-fatal. Every check runs before
 the ledger stores anything, so a rejected payload leaves the scope as it was.
 The payload's `session_id`, epoch and stage must match the delivery and the
-ledger's session, and `effective_seed` must be an integer or null. A unit
-still in flight when listening seals folds back into that sealed set while it
-is inside the retention window: it is recognized by
-the submit-time `response_index` of the listening scope and by continuing that
+ledger's session, and `effective_seed` must be an integer or null. Every record
+set is drawn from its own generator: an append's capture envelope carries a
+scope index, a response's bind count for the appends submitted while that
+response is bound, and for the appends submitted while no response is bound —
+from the first after a response ends or the epoch advances until the next
+response binds — `-(n + 1)` for the session's *n*-th listening scope; the
+producer derives one seed and generator per `(session_id, epoch, scope index)`.
+A unit still in flight when its scope seals folds back into that sealed set
+while it is inside the retention window — the listening unit in flight at a
+response bind, the response unit drawn before a cancel sealed its response. It
+is recognized by the scope index it was drawn under and by continuing that
 scope's last unit, with or without a seed.
 
 Each record set carries flat token-level arrays (`token_ids`, `logprobs`,
@@ -246,9 +253,11 @@ A model that sets `supports_action_capture` provides four things of its own:
 else. `DuplexActionCaptureProducer` (one per model instance, created lazily)
 resolves the step's capture rows from their `DuplexSamplingRow` envelopes
 (`begin_step`), derives and caches one generator per
-`(session_id, epoch, response_index)` on the logits device (a listening scope,
-which has no response, derives and caches under `LISTENING_RESPONSE_INDEX`,
-`-1`, so it never shares response 0's seed or generator; `capture_seed` is
+`(session_id, epoch, response_index)` on the logits device — the envelope's
+`response_index` is the scope index, a response's bind count (positive) or a
+listening scope's `-(serial + 1)` (negative), so no two scopes of a session
+share a seed or generator; a null index derives and caches under
+`LISTENING_RESPONSE_INDEX`, `-1`; `capture_seed` is
 the recorded `effective_seed`; `effective_generators` overrides the metadata's
 generators for capture rows and returns the metadata's own map otherwise),
 advances the strictly monotone per-scope `seq` from the envelope seq
@@ -300,13 +309,16 @@ generator map is the sampling metadata's own.
 
 - `tests/engine/duplex/test_action_ledger.py`: schema strictness and the
   universal/namespaced split, ordering and stale-seq rejection, unit folding,
-  per-action provenance kept per action, the four seal statuses, retention
-  overflow without a sink, the wire roundtrip.
+  per-action provenance kept per action, a unit in flight when its scope seals
+  folding back into that set (listening at a bind, response at a cancel), the
+  four seal statuses, retention overflow without a sink, the wire roundtrip.
 - `tests/engine/duplex/test_action_capture_session.py`: the real manager,
   runner and model channel against scripted stage outputs — capture off
-  stamps nothing, records reach the post-close drain with forced kinds and
-  engine-origin units, each forced action's own provenance, validation
-  failure closes the session, close
+  stamps nothing, the scope index each append's envelope carries (a
+  listening scope's negative serial, a response's bind count) and the seed
+  each drained set derives from it, records reach the post-close drain with
+  forced kinds and engine-origin units, each forced action's own provenance,
+  validation failure closes the session, close
   mid-response returns the partial set, a multi-turn episode spills and drains
   every set in order, the cancel and interruption funnels own their statuses,
   admission rejection, `session.update` immutability.

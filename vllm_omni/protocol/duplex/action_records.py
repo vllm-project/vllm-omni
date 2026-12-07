@@ -343,7 +343,11 @@ def build_unit_payload(
         streams: Named token sequences over the flat arrays.
         terminators: Model-sampled terminator tokens with their kinds.
         sampling_params: Effective per-unit sampling parameters.
-        effective_seed: The derived per-response seed, when set.
+        effective_seed: The derived per-scope seed, when set.
+        response_index: The scope index the unit was drawn under: a response's
+            bind count (positive) or a listening scope's ``-(serial + 1)``
+            (negative). The ledger joins a unit still in flight when its scope
+            seals back into that sealed scope by it.
         model: Namespaced engine-opaque extension of the scope; the ledger merges
             it across the scope's steps.
         model_actions: Per-action namespaced provenance, parallel to ``token_ids``
@@ -432,7 +436,8 @@ def decode_unit_payload(data: bytes | Mapping[str, Any]) -> dict[str, Any]:
             ``terminators`` must be lists when present; the producer always
             emits both, empty when there is nothing to carry. ``model_actions``
             is optional: a list parallel to ``token_ids`` whose entries are
-            objects or ``None``.
+            objects or ``None``. ``effective_seed`` and ``response_index`` are
+            integers or null.
     """
     try:
         payload = json.loads(data) if isinstance(data, (bytes, bytearray)) else dict(data)

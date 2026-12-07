@@ -3,7 +3,7 @@
 """Model-side producer of duplex action-capture payloads.
 
 The machinery every duplex model needs to emit one capture payload per sampled
-unit step: the per-response seed derivation, the pre-truncation log-probability
+unit step: the per-scope seed derivation, the pre-truncation log-probability
 measure, the per-step row identity with its derived generators, the per-scope
 ``seq`` counter, and the stash the sampler publishes on
 ``OmniSamplingOutput.action_capture``. A model adds its own unit counter,
@@ -44,17 +44,19 @@ LISTENING_RESPONSE_INDEX = -1
 
 
 def capture_seed(session_seed: int, epoch: int, response_index: int) -> int:
-    """The derived per-response seed: a splitmix64 mix of ``(session_seed, epoch, response_index)``.
+    """The derived per-scope seed: a splitmix64 mix of ``(session_seed, epoch, response_index)``.
 
     Deterministic and hash-seed independent, so a trainer re-derives it from the
-    record's session seed, epoch and response index; the payload carries it as
+    record's session seed, epoch and scope index; the payload carries it as
     ``effective_seed``.
 
     Args:
         session_seed: The session's seed.
-        epoch: The session epoch the response was submitted in.
-        response_index: The session's submit-time response counter, or
-            ``LISTENING_RESPONSE_INDEX`` for a listening scope.
+        epoch: The session epoch the scope's appends were submitted in.
+        response_index: The capture envelope's scope index: a response's bind
+            count (positive), a listening scope's ``-(serial + 1)`` (negative;
+            ``LISTENING_RESPONSE_INDEX`` is a session's first listening scope),
+            or ``LISTENING_RESPONSE_INDEX`` for a null index.
 
     Returns:
         A non-negative 63-bit integer.
@@ -152,9 +154,11 @@ class DuplexActionCaptureProducer:
 
         A row with a capture envelope is a capture row. Its generator is derived
         once per ``(session_id, epoch, response_index)`` and cached, so a fixed
-        seed replays identically and a new response re-derives it. A listening
-        scope (``response_index`` null) derives and caches under
-        ``LISTENING_RESPONSE_INDEX``.
+        seed replays identically and a new scope re-derives it. The envelope's
+        ``response_index`` is the scope index the append was submitted under: a
+        response's bind count (positive) or a listening scope's ``-(serial + 1)``
+        (negative), so every scope of a session draws from its own generator; a
+        null index derives and caches under ``LISTENING_RESPONSE_INDEX``.
 
         Args:
             rows: The step's duplex rows as the runner built them.
@@ -244,7 +248,7 @@ class DuplexActionCaptureProducer:
         return None if row is None else row.effective_seed
 
     def response_index(self, row_idx: int) -> int | None:
-        """The submit-time response index stamped on ``row_idx``'s capture envelope."""
+        """The scope index stamped on ``row_idx``'s capture envelope (``None`` when absent)."""
         row = self._step.rows.get(row_idx)
         return None if row is None else row.response_index
 

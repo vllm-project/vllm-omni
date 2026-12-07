@@ -13,6 +13,7 @@ from vllm_omni.engine.duplex.session.action_ledger import (
     ActionLedgerError,
     SessionActionLedger,
 )
+from vllm_omni.model_executor.duplex_action_capture import capture_seed
 from vllm_omni.protocol.duplex.action_records import (
     ACTION_CAPTURE_WIRE_VERSION,
     RECORD_STATUSES,
@@ -401,12 +402,16 @@ def test_pop_oldest_sealed_spills_in_seal_order_until_the_window_has_room() -> N
 
 
 def test_in_flight_listening_unit_joins_the_sealed_scope() -> None:
-    """A unit sampled under the listening seed lands there after the response bind."""
-    listen_seed, response_seed = 11, 22
+    """A unit sampled under the listening seed lands there after the response bind.
+
+    The seeds are the producer's, derived from the scope indexes the engine stamps:
+    ``-1`` for a session's first listening scope, the response's bind count for it.
+    """
+    listen_seed, response_seed = capture_seed(7, 0, -1), capture_seed(7, 0, 1)
     ledger = SessionActionLedger(session_id="s1")
     ledger.note_input_unit(0, 1, modality="audio", origin="client", commit_ns=5)
     ledger.ingest(
-        _payload(seq=1, unit_index=3, seed=listen_seed, response_index=0),
+        _payload(seq=1, unit_index=3, seed=listen_seed, response_index=-1),
         epoch=0,
         turn_id=1,
         response_id=None,
@@ -416,7 +421,7 @@ def test_in_flight_listening_unit_joins_the_sealed_scope() -> None:
     ledger.bind_response("r1", epoch=0, turn_id=1)
     # The step still in flight shares the listening unit's counter, then one more unit of that draw.
     ledger.ingest(
-        _payload(seq=2, unit_index=3, seed=listen_seed, response_index=0, token_ids=(12,), logprobs=(-0.5,)),
+        _payload(seq=2, unit_index=3, seed=listen_seed, response_index=-1, token_ids=(12,), logprobs=(-0.5,)),
         epoch=0,
         turn_id=1,
         response_id="r1",
@@ -424,7 +429,7 @@ def test_in_flight_listening_unit_joins_the_sealed_scope() -> None:
         input_modality="",
     )
     ledger.ingest(
-        _payload(seq=3, unit_index=4, seed=listen_seed, response_index=0, token_ids=(13,), logprobs=(-0.4,)),
+        _payload(seq=3, unit_index=4, seed=listen_seed, response_index=-1, token_ids=(13,), logprobs=(-0.4,)),
         epoch=0,
         turn_id=1,
         response_id="r1",
@@ -450,6 +455,65 @@ def test_in_flight_listening_unit_joins_the_sealed_scope() -> None:
     assert response.num_units() == 1
     assert response.effective_seed == response_seed
     assert response.token_ids == (14,)
+
+
+def test_unit_in_flight_when_cancel_seals_its_response_joins_the_sealed_response() -> None:
+    """A response unit sampled before a cancel lands after the cancel sealed its response.
+
+    It returns to that response, and the listening scope the next unit opens is
+    a new one: a second listening scope of the same turn seals under its own key.
+    """
+    response_seed, second_listen_seed = capture_seed(7, 0, 1), capture_seed(7, 0, -2)
+    ledger = SessionActionLedger(session_id="s1")
+    ledger.ingest(
+        _payload(seq=1, seed=capture_seed(7, 0, -1), response_index=-1),
+        epoch=0,
+        turn_id=1,
+        response_id=None,
+        stage_id=0,
+        input_modality="",
+    )
+    ledger.bind_response("r1", epoch=0, turn_id=1)
+    ledger.ingest(
+        _payload(seq=2, seed=response_seed, response_index=1, token_ids=(12,)),
+        epoch=0,
+        turn_id=1,
+        response_id="r1",
+        stage_id=0,
+        input_modality="",
+    )
+    spilled = ledger.pop_oldest_sealed()
+    ledger.seal_for_cancel()
+    ledger.ingest(
+        _payload(seq=3, seed=response_seed, response_index=1, token_ids=(13,)),
+        epoch=0,
+        turn_id=1,
+        response_id=None,
+        stage_id=0,
+        input_modality="",
+    )
+    ledger.ingest(
+        _payload(seq=4, seed=second_listen_seed, response_index=-2, token_ids=(14,)),
+        epoch=0,
+        turn_id=1,
+        response_id=None,
+        stage_id=0,
+        input_modality="",
+    )
+    ledger.seal_for_close()
+    [response, second_listen] = ledger.take_terminal_sets()
+    assert (spilled.response_id, spilled.token_ids, spilled.effective_seed) == (None, (11,), capture_seed(7, 0, -1))
+    assert (response.response_id, response.status, response.token_ids, response.effective_seed) == (
+        "r1",
+        "truncated_cancel",
+        (12, 13),
+        response_seed,
+    )
+    assert (second_listen.response_id, second_listen.status, second_listen.effective_seed) == (
+        None,
+        "truncated_close",
+        second_listen_seed,
+    )
 
 
 def test_late_listening_steps_keep_their_per_action_provenance() -> None:
@@ -715,7 +779,7 @@ def test_straggler_with_a_contradicting_seed_is_invalid() -> None:
         _payload(seq=1, seed=42, response_index=0), epoch=0, turn_id=1, response_id=None, stage_id=0, input_modality=""
     )
     ledger.bind_response("r1", epoch=0, turn_id=2)
-    with pytest.raises(ActionLedgerError, match="contradicts sealed listening scope seed"):
+    with pytest.raises(ActionLedgerError, match="contradicts sealed scope"):
         ledger.ingest(
             _payload(seq=2, unit_index=1, seed=43, response_index=0),
             epoch=0,
@@ -801,7 +865,7 @@ def test_late_listening_step_with_another_seed_is_rejected_once_the_scope_has_on
         stage_id=0,
         input_modality="",
     )
-    with pytest.raises(ActionLedgerError, match="contradicts sealed listening scope seed"):
+    with pytest.raises(ActionLedgerError, match="contradicts sealed scope"):
         ledger.ingest(
             _payload(seq=3, unit_index=1, seed=43, response_index=0),
             epoch=0,

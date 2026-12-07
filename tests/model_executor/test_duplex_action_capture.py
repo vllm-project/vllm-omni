@@ -126,6 +126,19 @@ def test_listening_scope_and_response_0_derive_separate_seeds_and_generators() -
     assert len(seeds) == 16
 
 
+def test_every_listening_scope_and_response_of_a_session_derives_its_own_generator() -> None:
+    """The engine's envelope convention: a response's bind count (positive), a listening scope's -(serial + 1)."""
+    producer = DuplexActionCaptureProducer()
+    indexes = (-2, -1, 1, 2)
+    step = producer.begin_step(tuple(_row(i, response_index=index) for i, index in enumerate(indexes)), CPU)
+    assert [step.rows[i].response_index for i in range(4)] == list(indexes)
+    assert [step.rows[i].effective_seed for i in range(4)] == [capture_seed(11, 0, index) for index in indexes]
+    assert len({id(generator) for generator in step.generators.values()}) == 4
+    again = producer.begin_step((_row(0, response_index=-1), _row(1, response_index=-2)), CPU)
+    assert again.generators[0] is step.generators[1] and again.generators[1] is step.generators[0]
+    assert again.rows[0].effective_seed == capture_seed(11, 0, -1)
+
+
 def test_effective_generators_leaves_the_metadata_map_alone_when_off_and_overrides_when_on() -> None:
     producer = DuplexActionCaptureProducer()
     own = {0: torch.Generator().manual_seed(1), 1: torch.Generator().manual_seed(2)}

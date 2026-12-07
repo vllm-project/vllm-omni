@@ -95,7 +95,7 @@ class _OpenScope:
     units: list[_UnitRow] = field(default_factory=list)
     streams: dict[tuple[str, int, str], DuplexActionStream] = field(default_factory=dict)
     effective_seed: int | None = None
-    # The submit-time response index the scope's draws used; stragglers match it.
+    # The scope index the scope's draws used; stragglers match it.
     response_index: int | None = None
     model: dict[str, Any] = field(default_factory=dict)
     last_seq: int | None = None
@@ -122,12 +122,7 @@ class SessionActionLedger:
         self._sealed_keys: set[str] = set()
         # ``(last_seq, last_unit_index, response_index)`` of each sealed scope.
         self._sealed_cursors: dict[str, tuple[int | None, int | None, int | None]] = {}
-
-    # ---- scope keys ----
-
-    @staticmethod
-    def _scope_key(response_id: str | None, epoch: int, turn_id: int) -> str:
-        return response_id if response_id is not None else f"~listen-{epoch}-{turn_id}"
+        self._listening_seals = 0
 
     # ---- engine-side annotations (no payload involved) ----
 
@@ -237,9 +232,7 @@ class SessionActionLedger:
             raise ActionLedgerError(f"capture payload epoch {record['epoch']} != delivery epoch {epoch}")
         if int(record["stage_id"]) != int(stage_id):
             raise ActionLedgerError(f"capture payload stage {record['stage_id']} != delivery stage {stage_id}")
-        absorbed = self._absorb_listening_straggler(
-            record, epoch=int(epoch), response_id=response_id, stage_id=int(stage_id)
-        )
+        absorbed = self._absorb_sealed_scope_straggler(record, epoch=int(epoch), stage_id=int(stage_id))
         if absorbed is not None:
             return absorbed
         seq = int(record["seq"])
@@ -316,31 +309,33 @@ class SessionActionLedger:
         )
         return len(scope.units) - 1
 
-    def _absorb_listening_straggler(
+    def _absorb_sealed_scope_straggler(
         self,
         record: Mapping[str, Any],
         *,
         epoch: int,
-        response_id: str | None,
         stage_id: int,
     ) -> int | None:
-        """Fold a payload drawn under a just-sealed listening scope back into that scope.
+        """Fold a payload drawn under a just-sealed scope back into that scope.
 
-        Per-unit generation leaves one unit in flight when the response bind
-        seals listening. Such a payload carries the submit-time response index
-        of the listening scope, not of the response now open, and continues that
-        scope's last unit. ``None`` means this payload is not that straggler.
-        Only a sealed set still in the retention window can be reached.
+        Per-unit generation leaves one unit drawn under a scope that seals
+        before it lands: the listening unit in flight when a response bind
+        seals listening, or the response unit in flight when a cancel seals its
+        response. Such a payload carries the scope index it was drawn under,
+        not that of any scope now open, and continues the sealed scope's last
+        unit. ``None`` means this payload is not that straggler. Only a sealed
+        set still in the retention window can be reached.
         """
-        if response_id is None or self._open is None or self._open.is_listening:
-            return None
         payload_index = record.get("response_index")
-        if self._open.response_id != response_id or payload_index is None:
+        if payload_index is None:
             return None
         payload_index = int(payload_index)
-        # A payload already consistent with the open scope is not a straggler.
-        if self._open.response_index == payload_index:
-            return None
+        if self._open is not None:
+            if self._open.epoch != epoch:
+                return None
+            # A payload already consistent with the open scope is not a straggler.
+            if self._open.response_index == payload_index:
+                return None
         seed = record.get("effective_seed")
         seed = None if seed is None else int(seed)
         seq = int(record["seq"])
@@ -348,16 +343,16 @@ class SessionActionLedger:
         for key in reversed(self._sealed):
             sealed = self._sealed[key]
             last_seq, last_unit, scope_index = self._sealed_cursors.get(key, (None, None, None))
-            if sealed.response_id is not None or sealed.epoch != epoch or scope_index != payload_index:
+            if sealed.epoch != epoch or scope_index != payload_index:
                 continue
             if seed is not None and sealed.effective_seed is not None and sealed.effective_seed != seed:
                 raise ActionLedgerError(
-                    f"capture payload seed {seed} contradicts sealed listening scope seed {sealed.effective_seed}"
+                    f"capture payload seed {seed} contradicts sealed scope {key} seed {sealed.effective_seed}"
                 )
             if last_seq is None or last_unit is None or seq <= last_seq or unit_index < last_unit:
                 raise ActionLedgerError(
                     f"capture payload seq {seq} unit_index {unit_index} is not a monotone continuation "
-                    f"of sealed listening scope {key}"
+                    f"of sealed scope {key}"
                 )
             self._sealed[key] = self._extend_sealed(
                 sealed,
@@ -476,7 +471,11 @@ class SessionActionLedger:
         if scope is None:
             return
         self._open = None
-        key = self._scope_key(scope.response_id, scope.epoch, scope.turn_id)
+        if scope.response_id is not None:
+            key = scope.response_id
+        else:
+            self._listening_seals += 1
+            key = f"~listen-{scope.epoch}-{scope.turn_id}-{self._listening_seals}"
         if key in self._sealed_keys:
             raise ActionLedgerError(f"capture scope {key} was sealed twice")
         if not force and len(self._sealed) >= RETAINED_SEALED_SETS:

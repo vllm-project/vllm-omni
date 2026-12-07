@@ -9,7 +9,9 @@ are scripted, exactly like the session-stats suite beside it. Nothing here
 exercises a model sampler. Pinned: complete, ordered, schema-valid records
 including forced kinds; a unit's per-step deliveries fold into one record;
 each forced action drains with its own per-action provenance; capture off
-stamps nothing; validation failure closes the session; retention
+stamps nothing; each scope's appends carry their own index and each set
+derives its own seed, a unit in flight when its scope seals folding back into
+that set; validation failure closes the session; retention
 spills into the terminal cache so a multi-turn episode never overflows; the
 terminating funnel owns the seal status; close mid-response returns the partial
 set sealed.
@@ -39,6 +41,7 @@ from tests.engine.duplex.test_session_runner import (
 from vllm_omni.engine.duplex import commands
 from vllm_omni.engine.duplex.messages import CloseDuplexSessionMessage, CollectActionRecordsMessage, DuplexSessionError
 from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession
+from vllm_omni.model_executor.duplex_action_capture import capture_seed
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import MiniCPMO45DuplexPlugin
 from vllm_omni.protocol.duplex.action_records import (
     DuplexActionRecordSet,
@@ -71,6 +74,7 @@ def _unit_payload(
     kinds: tuple[str, ...] | None = None,
     reasons: tuple[str | None, ...] | None = None,
     seed: int | None = 7,
+    response_index: int | None = None,
     model: dict | None = None,
     model_actions: tuple[dict | None, ...] | None = None,
 ) -> bytes:
@@ -88,9 +92,46 @@ def _unit_payload(
             streams=[{"name": "content", "stage": 0, "modality": "audio"}],
             sampling_params={"temperature": 0.7},
             effective_seed=seed,
+            response_index=response_index,
             model={"rep_penalty": 1.05} if model is None else model,
             model_actions=model_actions,
         )
+    )
+
+
+def _stamped_scope(h: Harness, submission: int = -1) -> int:
+    """The scope index the engine stamped on one submitted append's capture envelope."""
+    duplex = h.port.submissions[submission].prompt["model_intermediate_buffer"]["duplex"]
+    return duplex["action_capture"]["response_index"]
+
+
+def _drawn_payload(
+    h: Harness,
+    *,
+    seq: int,
+    submission: int = -1,
+    unit_index: int | None = None,
+    token_ids: tuple[int, ...] = (11, LISTEN_TOKEN_ID),
+) -> bytes:
+    """A payload as the producer builds it: drawn under the envelope of the append that fed the unit."""
+    envelope = h.port.submissions[submission].prompt["model_intermediate_buffer"]["duplex"]["action_capture"]
+    scope = envelope["response_index"]
+    return _unit_payload(
+        seq=seq,
+        unit_index=unit_index,
+        token_ids=token_ids,
+        seed=capture_seed(envelope["seed"], h.session.epoch, scope),
+        response_index=scope,
+    )
+
+
+def _speak_output(request_id: str, *, token_id: int) -> SimpleNamespace:
+    """A mid-response Stage0 unit that sampled one content token."""
+    return SimpleNamespace(
+        request_id=request_id,
+        finished=False,
+        outputs=[SimpleNamespace(text="", token_ids=[token_id], multimodal_output={})],
+        multimodal_output={},
     )
 
 
@@ -167,7 +208,7 @@ async def test_capture_off_appends_no_envelope_and_drains_nothing_post_close() -
 
 
 @pytest.mark.asyncio
-async def test_capture_on_stamps_the_envelope_with_seed_and_response_index() -> None:
+async def test_capture_on_stamps_the_envelope_with_seed_and_listening_scope_index() -> None:
     h = await open_capture_harness()
     try:
         await h.run(append_audio())
@@ -176,7 +217,114 @@ async def test_capture_on_stamps_the_envelope_with_seed_and_response_index() -> 
         ]
         assert stamped
         for entry in stamped:
-            assert entry == {"enabled": True, "seed": 7, "response_index": 0}
+            assert entry == {"enabled": True, "seed": 7, "response_index": -1}
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_listening_append_after_a_response_carries_its_own_scope_and_seed() -> None:
+    """Every scope's appends carry their own index, so every drained set derives its own seed.
+
+    A listening append after a response ends in the same epoch must not reuse
+    the response's index: the producer keys its generator on the envelope, and
+    a record set replayed from a shared, advanced seed would not start at its
+    own RNG position. The unit in flight at the bind folds back into the
+    listening set it was drawn under.
+    """
+    h = await open_capture_harness()
+    try:
+        await h.run(append_audio())
+        request_id = h.stage0_request_id()
+        events = await h.deliver_and_settle(
+            listen_output(request_id),
+            stage_id=0,
+            segment_finished=True,
+            capture_payload=_drawn_payload(h, seq=1),
+        )
+        h.session.begin_response(turn_id=h.session.turn_id)
+        events += await h.deliver_and_settle(
+            _speak_output(request_id, token_id=20),
+            stage_id=0,
+            segment_finished=False,
+            capture_payload=_drawn_payload(h, seq=2, submission=0, unit_index=2, token_ids=(20,)),
+        )
+        await h.run(append_audio())
+        events += await h.deliver_and_settle(
+            _speak_output(request_id, token_id=21),
+            stage_id=0,
+            segment_finished=False,
+            capture_payload=_drawn_payload(h, seq=3, unit_index=3, token_ids=(21,)),
+        )
+        h.session.complete_model_turn(h.session.turn_id)
+        h.session.end_response(commit_text=False)
+        await h.run(append_audio())
+        events += await h.deliver_and_settle(
+            listen_output(request_id),
+            stage_id=0,
+            segment_finished=True,
+            capture_payload=_drawn_payload(h, seq=4, unit_index=4),
+        )
+        assert "error" not in types(events), events
+        assert [_stamped_scope(h, i) for i in range(len(h.port.submissions))] == [-1, 1, -2]
+        sets = await drain_after_close(h)
+        assert [(set_.response_id is None, set_.status, set_.token_ids, set_.effective_seed) for set_ in sets] == [
+            (True, "truncated_close", (11, LISTEN_TOKEN_ID), capture_seed(7, 0, -2)),
+            (False, "completed", (21,), capture_seed(7, 0, 1)),
+            (True, "completed", (11, LISTEN_TOKEN_ID, 20), capture_seed(7, 0, -1)),
+        ]
+        assert len({set_.effective_seed for set_ in sets}) == 3
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_response_unit_in_flight_folds_into_its_sealed_set() -> None:
+    """The response unit drawn before a cancel lands after the cancel sealed its set.
+
+    It belongs to the response it was drawn under, not to the listening scope
+    the interruption control opens: recorded there, that scope would carry two
+    generators and the next listening unit would contradict its seed.
+    """
+    h = await open_capture_harness()
+    try:
+        await h.run(append_audio())
+        request_id = h.stage0_request_id()
+        events = await h.deliver_and_settle(
+            listen_output(request_id),
+            stage_id=0,
+            segment_finished=True,
+            capture_payload=_drawn_payload(h, seq=1),
+        )
+        response_id = h.session.begin_response(turn_id=h.session.turn_id)
+        await h.run(append_audio())
+        events += await h.deliver_and_settle(
+            _speak_output(request_id, token_id=20),
+            stage_id=0,
+            segment_finished=False,
+            capture_payload=_drawn_payload(h, seq=2, unit_index=2, token_ids=(20,)),
+        )
+        events += await h.run(commands.CancelResponse(event_id="evt_cancel"))
+        events += await h.deliver_and_settle(
+            _speak_output(request_id, token_id=21),
+            stage_id=0,
+            segment_finished=False,
+            capture_payload=_drawn_payload(h, seq=3, submission=1, unit_index=3, token_ids=(21,)),
+        )
+        events += await h.deliver_and_settle(
+            listen_output(request_id),
+            stage_id=0,
+            segment_finished=True,
+            capture_payload=_drawn_payload(h, seq=4, unit_index=4),
+        )
+        assert "error" not in types(events), events
+        assert [_stamped_scope(h, i) for i in range(len(h.port.submissions))] == [-1, 1, -2]
+        sets = await drain_after_close(h)
+        assert [(set_.response_id, set_.status, set_.token_ids, set_.effective_seed) for set_ in sets] == [
+            (None, "truncated_close", (11, LISTEN_TOKEN_ID), capture_seed(7, 0, -2)),
+            (response_id, "truncated_cancel", (20, 21), capture_seed(7, 0, 1)),
+            (None, "completed", (11, LISTEN_TOKEN_ID), capture_seed(7, 0, -1)),
+        ]
     finally:
         await close_harness(h)
 
