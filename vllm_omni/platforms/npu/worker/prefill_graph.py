@@ -148,13 +148,15 @@ def _kv_rows(kv, indices):
     return [cache.index_select(0, indices[name]) for name, cache in kv]
 
 
-def run_prefill(runner, model_inputs, batch, desc, *, startup_path, thinker=False):
+def run_prefill(runner, model_inputs, batch, desc, *, startup_path, thinker=False, qualify_on_request=False):
     lengths = THINKER_STARTUP_LENGTHS if thinker else TALKER_STARTUP_LENGTHS
     if batch.num_reqs != 1 or batch.num_tokens not in lengths:
         return None
     prefix = THINKER_STARTUP_PREFIX if thinker else TALKER_STARTUP_PREFIX
-    startup = batch.req_ids[0].startswith(prefix) and Path(startup_path).is_file()
-    if not startup and batch.num_tokens not in getattr(runner, "_exact_prefill_passed", ()):
+    startup = bool(startup_path and batch.req_ids[0].startswith(prefix) and Path(startup_path).is_file())
+    qualified = batch.num_tokens in getattr(runner, "_exact_prefill_passed", ())
+    live_qualification = qualify_on_request and not qualified
+    if not (startup or qualified or live_qualification):
         return None
     if (
         not batch.has_prefill
@@ -254,7 +256,7 @@ def run_prefill(runner, model_inputs, batch, desc, *, startup_path, thinker=Fals
         runner._exact_prefill_disabled = True
         logger.exception("[%s-prefill-graph] capture or replay failed", stage)
         return None
-    if not startup:
+    if not (startup or live_qualification):
         graph.replays += 1
         if graph.replays == 1:
             logger.info("[%s-prefill-graph] active replay tokens=%d", stage, size)
@@ -282,6 +284,8 @@ def run_prefill(runner, model_inputs, batch, desc, *, startup_path, thinker=Fals
     )
     if hidden_match and kv_match:
         runner._exact_prefill_passed.add(size)
+        if live_qualification:
+            logger.info("[%s-prefill-graph] qualified live req=%s tokens=%d", stage, batch.req_ids[0], size)
     else:
         runner._exact_prefill_disabled = True
         logger.warning("[%s-prefill-graph] shadow discrepancy", stage)

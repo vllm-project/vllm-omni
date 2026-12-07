@@ -31,6 +31,11 @@ The NPU K-step fallback skips the remaining slots after every request in an
 HTTP batch has stopped.
 The MiniCPM-o Talker excludes `ScatterPaKvCache` from the static attention backend.
 
+On Ascend, without a startup prefill marker, the first eligible single-request
+prefill validates its exact-length graph against the reference forward. Subsequent
+requests can replay the graph for that length once the hidden states and KV values
+match. This moves capture and validation latency to the first eligible request.
+
 The one-card profile provides the shared Code2Wav tail graph settings. Its
 Code2Wav stage defaults to `async_scheduling: false` and accepts a stage
 override. The two-card profile applies synchronous scheduling to its primary

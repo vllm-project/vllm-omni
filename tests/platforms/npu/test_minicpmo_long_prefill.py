@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -42,28 +43,37 @@ def test_only_active_long_prefill_with_a_decode_peer_uses_eager(lengths, prefill
 
 
 @pytest.mark.parametrize(
-    ("native_duplex", "graph_hit", "expected"),
+    ("startup_marker", "enforce_eager", "native_duplex", "graph_hit", "expected"),
     [
-        (False, False, "eager"),
-        (False, True, "graph"),
-        (True, False, None),
+        (True, False, False, False, "eager"),
+        (True, False, False, True, "graph"),
+        (True, False, True, False, None),
+        (False, False, False, True, "graph"),
+        (False, False, True, False, None),
+        (False, True, False, False, "eager"),
     ],
 )
 def test_kstep_talker_prefill_skips_compile_for_graph_reference_and_fallback(
-    monkeypatch, native_duplex, graph_hit, expected
+    monkeypatch, startup_marker, enforce_eager, native_duplex, graph_hit, expected
 ):
     runner = object.__new__(MiniCPMONPUARModelRunner)
-    runner.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(model_stage="tts", architectures=["MiniCPMO45OmniForConditionalGeneration"]),
+    runner.model_config = SimpleNamespace(
+        model_stage="tts", architectures=["MiniCPMO45OmniForConditionalGeneration"], enforce_eager=enforce_eager
     )
-    monkeypatch.setenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP", "startup-marker")
+    runner.vllm_config = SimpleNamespace(model_config=runner.model_config)
+    marker = "MINICPMO_NPU_TALKER_PREFILL_STARTUP"
+    if startup_marker:
+        monkeypatch.setenv(marker, "startup-marker")
+    else:
+        monkeypatch.delenv(marker, raising=False)
     runner._kstep_ran_last = True
     context = SimpleNamespace(skip_compiled=False)
     monkeypatch.setattr(minicpmo_runner, "get_forward_context", lambda: context)
 
-    def replay(*args, startup_path):
+    def replay(*args, startup_path, qualify_on_request):
         assert context.skip_compiled is (not native_duplex)
-        assert startup_path == "startup-marker"
+        assert startup_path == ("startup-marker" if startup_marker else None)
+        assert qualify_on_request is (not startup_marker and not native_duplex and not enforce_eager)
         return "graph" if graph_hit else None
 
     def eager(*args, **kwargs):
@@ -71,10 +81,12 @@ def test_kstep_talker_prefill_skips_compile_for_graph_reference_and_fallback(
         assert not graph_hit
         return "eager"
 
-    monkeypatch.setattr(prefill_graph, "run_prefill", replay)
+    replay_graph = Mock(side_effect=replay)
+    monkeypatch.setattr(prefill_graph, "run_prefill", replay_graph)
     monkeypatch.setattr(OmniGPUModelRunner, "_call_model", eager)
     batch = SimpleNamespace(is_dummy=False, num_reqs=1, num_tokens=12)
     inputs: dict[str, list[dict[str, object]]] = {"model_intermediate_buffer": [{"native_duplex": native_duplex}]}
     assert runner._call_talker_prefill(inputs, batch, None) == expected
+    assert replay_graph.called is (startup_marker or (not native_duplex and not enforce_eager))
     assert runner._kstep_ran_last is (expected is None)
     assert not context.skip_compiled

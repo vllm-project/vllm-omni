@@ -28,7 +28,8 @@ pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"np
 
 @pytest.mark.parametrize("mismatch", [None, "hidden", "kv"])
 @pytest.mark.parametrize("thinker", [False, True], ids=["talker", "thinker-ngram"])
-def test_startup_prefill_qualifies_before_replay(tmp_path, monkeypatch, mismatch, thinker):
+@pytest.mark.parametrize("on_request", [False, True], ids=["startup", "on-request"])
+def test_prefill_qualifies_before_replay(tmp_path, monkeypatch, mismatch, thinker, on_request):
     marker = tmp_path / "prefill"
     lengths = prefill_graph.THINKER_STARTUP_LENGTHS if thinker else prefill_graph.TALKER_STARTUP_LENGTHS
     prefix = prefill_graph.THINKER_STARTUP_PREFIX if thinker else prefill_graph.TALKER_STARTUP_PREFIX
@@ -72,7 +73,7 @@ def test_startup_prefill_qualifies_before_replay(tmp_path, monkeypatch, mismatch
         is_dummy=False,
         num_tokens=length,
         num_tokens_after_padding=length,
-        req_ids=[f"{prefix}0"],
+        req_ids=["ordinary-request" if on_request else f"{prefix}0"],
     )
 
     class Graph:
@@ -99,11 +100,14 @@ def test_startup_prefill_qualifies_before_replay(tmp_path, monkeypatch, mismatch
         inputs["input_ids"] = torch.arange(length)
     descriptor = Mock(cg_mode=CUDAGraphMode.NONE)
     assert prefill_graph.run_prefill(runner, inputs, batch, descriptor, startup_path=marker, thinker=thinker) is None
-    marker.touch()
-    first = prefill_graph.run_prefill(runner, inputs, batch, descriptor, startup_path=marker, thinker=thinker)
+    if not on_request:
+        marker.touch()
+    options = {"startup_path": None if on_request else marker, "thinker": thinker, "qualify_on_request": on_request}
+    first = prefill_graph.run_prefill(runner, inputs, batch, descriptor, **options)
     assert first is output and model.call_count == 1
-    marker.unlink()
-    second = prefill_graph.run_prefill(runner, inputs, batch, descriptor, startup_path=marker, thinker=thinker)
+    if not on_request:
+        marker.unlink()
+    second = prefill_graph.run_prefill(runner, inputs, batch, descriptor, **options)
     if mismatch:
         assert runner._exact_prefill_disabled and second is None
         assert not runner._exact_prefill_passed

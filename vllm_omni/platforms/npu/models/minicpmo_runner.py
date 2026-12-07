@@ -92,6 +92,16 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
         thinker = getattr(self.model, "thinker", None)
         return thinker if getattr(thinker, "rope_row_offsets", None) is not None else None
 
+    def _thinker_can_replay_prefill_rope(self, request_id: str) -> bool:
+        if request_id in self._minicpmo_native_rope_reqs:
+            return True
+        thinker = getattr(self.model, "thinker", None)
+        if thinker is None or thinker.rope_row_offsets is not None:
+            return False
+        config = thinker.llm.config
+        rope = getattr(config, "rope_parameters", None) or getattr(config, "rope_scaling", None) or {}
+        return rope.get("rope_type", rope.get("type", "default")) == "default"
+
     def add_requests(self, scheduler_output):
         if self._visual_a16_prefill:
             for data in scheduler_output.scheduled_new_reqs:
@@ -187,15 +197,28 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
                 minicpmo_visual_precision.visual_prefill_active = False
                 context.skip_compiled = previous
         startup_path = self._thinker_prefill_startup_path
+        qualify_on_request = not startup_path and not self.model_config.enforce_eager
         if (
-            startup_path
+            (startup_path or qualify_on_request)
             and input_batch.has_prefill
             and input_batch.num_reqs == 1
-            and input_batch.req_ids[0] in self._minicpmo_native_rope_reqs
+            and (
+                self._thinker_can_replay_prefill_rope(input_batch.req_ids[0])
+                if qualify_on_request
+                else input_batch.req_ids[0] in self._minicpmo_native_rope_reqs
+            )
         ):
             from vllm_omni.platforms.npu.worker.prefill_graph import run_prefill
 
-            output = run_prefill(self, model_inputs, input_batch, batch_desc, thinker=True, startup_path=startup_path)
+            output = run_prefill(
+                self,
+                model_inputs,
+                input_batch,
+                batch_desc,
+                thinker=True,
+                startup_path=startup_path,
+                qualify_on_request=qualify_on_request,
+            )
             if output is not None:
                 return output
         if self._kstep_active():
@@ -243,10 +266,18 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             context.skip_compiled = True
         try:
             startup_path = os.getenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP")
-            if startup_path:
+            qualify_on_request = not startup_path and use_eager and not self.model_config.enforce_eager
+            if startup_path or qualify_on_request:
                 from vllm_omni.platforms.npu.worker.prefill_graph import run_prefill
 
-                output = run_prefill(self, model_inputs, input_batch, batch_desc, startup_path=startup_path)
+                output = run_prefill(
+                    self,
+                    model_inputs,
+                    input_batch,
+                    batch_desc,
+                    startup_path=startup_path,
+                    qualify_on_request=qualify_on_request,
+                )
                 if output is not None:
                     self._kstep_ran_last = False
                     return output
