@@ -168,6 +168,8 @@ def should_request_stage_metrics(args: Any) -> bool:
     if isinstance(percentile_metrics, str):
         percentile_metrics = percentile_metrics.split(",")
     selected_metrics = {str(metric).strip().lower() for metric in percentile_metrics}
+    if backend == "openai-chat-omni" and "icl" in selected_metrics:
+        return True
     if backend == "openai-chat-omni" and selected_metrics.intersection({"tpot", "itl"}):
         # Client receive timestamps normally provide these metrics. Under
         # enough load, however, every text token can be coalesced into one
@@ -1153,6 +1155,8 @@ class MixRequestFuncOutput(RequestFuncOutput):
     # Request start to receipt of the last non-empty audio payload; None for
     # backends without this request-level clock (e.g. multi-turn duplex).
     audio_latency: float | None = None
+    # Client-side arrival gaps between non-empty audio payloads, in seconds.
+    audio_chunk_intervals_s: list[float] | None = None
     audio_frames: int = 0
     audio_rtf: float = 0.0
     audio_stream_details: AudioStreamDetails | None = None
@@ -1323,7 +1327,7 @@ def _iter_video_reference_inputs(value: Any) -> Iterable[dict[str, str]]:
             yield from _iter_video_reference_inputs(value[key])
 
 
-def _add_image_edit_input_to_form(form: aiohttp.FormData, image_input: Any) -> None:
+def _add_image_edit_input_to_form(form: aiohttp.FormData, image_input: Any, *, inline_as_file: bool = True) -> None:
     if isinstance(image_input, dict) and "bytes" in image_input:
         form.add_field(
             "image",
@@ -1336,10 +1340,23 @@ def _add_image_edit_input_to_form(form: aiohttp.FormData, image_input: Any) -> N
     if isinstance(image_input, Mapping) and _is_structured_image_reference(image_input):
         image_url = image_input.get("image_url")
         if isinstance(image_url, str) and image_url:
-            _add_image_edit_input_to_form(form, image_url)
+            _add_image_edit_input_to_form(form, image_url, inline_as_file=inline_as_file)
             return
 
     if isinstance(image_input, str):
+        if inline_as_file and image_input.startswith("data:image"):
+            header, separator, payload = image_input.partition(",")
+            if not separator or not header.lower().endswith(";base64"):
+                raise ValueError("Image edit data URL must be base64 encoded")
+            mime = header.removeprefix("data:").split(";", 1)[0]
+            suffix = mimetypes.guess_extension(mime) or ".bin"
+            form.add_field(
+                "image",
+                base64.b64decode(payload, validate=True),
+                filename=f"benchmark{suffix}",
+                content_type=mime,
+            )
+            return
         if image_input.startswith(("data:image", "http://", "https://")):
             form.add_field("url", image_input)
             return
@@ -2206,6 +2223,7 @@ async def async_request_openai_chat_omni_completions(
         output.audio_ttfp = 0.0
         output.audio_duration = 0.0
         output.audio_latency = None
+        output.audio_chunk_intervals_s = None
         output.audio_frames = 0
         output.audio_rtf = 0.0
         output.text_latency = 0.0
@@ -2317,9 +2335,16 @@ async def async_request_openai_chat_omni_completions(
                                             generated_text += content
                                     elif modality == "audio":
                                         if content:
+                                            audio_elapsed = timestamp - st
+                                            if output.audio_latency is not None:
+                                                if output.audio_chunk_intervals_s is None:
+                                                    output.audio_chunk_intervals_s = []
+                                                output.audio_chunk_intervals_s.append(
+                                                    audio_elapsed - output.audio_latency
+                                                )
                                             if output.audio_ttfp == 0.0:
-                                                output.audio_ttfp = timestamp - st
-                                            output.audio_latency = timestamp - st
+                                                output.audio_ttfp = audio_elapsed
+                                            output.audio_latency = audio_elapsed
                                             audio_bytes = base64.b64decode(content)
                                             if response_format == "wav":
                                                 try:
@@ -2782,8 +2807,10 @@ async def async_request_openai_image_edits_omni(
                 "openai-image-edits-omni requires image multimodal content. "
                 "For synthetic inputs, use --dataset-name random-mm with an image bucket."
             )
+        image_urls = (image.get("image_url") if isinstance(image, Mapping) else image for image in image_inputs)
+        inline_as_file = not any(isinstance(url, str) and url.startswith(("http://", "https://")) for url in image_urls)
         for image_input in image_inputs:
-            _add_image_edit_input_to_form(form, image_input)
+            _add_image_edit_input_to_form(form, image_input, inline_as_file=inline_as_file)
     except Exception:
         output.success = False
         output.error = traceback.format_exc()
@@ -4435,6 +4462,8 @@ async def benchmark(
             "max_concurrent_requests": mm_metrics.max_concurrent_requests,
             "rtfx": mm_metrics.rtfx,
         }
+        if "icl" in selected_percentile_metrics:
+            result[defs.STAGE_ICL_MS] = getattr(mm_metrics, defs.STAGE_ICL_MS)
         if getattr(mm_metrics, defs.TOTAL_VIDEO_DURATION_S) > 0:
             result["video_metric_scopes"] = {defs.VIDEO_RTF: defs.VIDEO_RTF_SERVER_SCOPE}
         for sample_count in (
@@ -4619,6 +4648,8 @@ async def benchmark(
         result["duplex_metric_aggregation"] = _DUPLEX_METRIC_AGGREGATION
 
     if task_type == TaskType.GENERATION:
+        if defs.AUDIO_ICL in result_percentile_metrics:
+            result["num_audio_icl_samples"] = metrics.num_audio_icl_samples
         for metric in result_percentile_metrics:
             process_one_metric(metric)
     else:

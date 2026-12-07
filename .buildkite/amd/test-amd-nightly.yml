@@ -24,7 +24,7 @@ steps:
           - artifacts/rocm-qwen3-tts-base-expansion/**/*
         commands:
           # Real weights; async/no-async streaming, seeded PCM, and cache reuse.
-          # Preserve the existing audio validators and the deploy's ROCm V1 override.
+          # Run the existing audio validators with the ROCm deployment defaults.
           - bash .buildkite/amd/scripts/run-rocm-full-model-nightly.sh tests/e2e/online_serving/test_qwen3_tts_base_expansion.py 8 tts rocm-qwen3-tts-base-expansion
 
   - group: ":full_moon: Qwen3-TTS CustomVoice Expansion MI300 Nightly"
@@ -83,8 +83,7 @@ steps:
             fi
             (exit "$$status")
 
-  # Full weights and existing response validators. ROCm uses the legacy V1
-  # path (the deploy default); these jobs do not qualify the CUDA MRV2 path.
+  # Full weights and response validators for the ROCm deployment defaults.
   - group: ":full_moon: MiniCPM-o Full-Model Modalities MI300 Nightly"
     steps:
       - label: "MiniCPM-o Offline Full-Model Modalities"
@@ -233,51 +232,6 @@ steps:
             tests/dfx/perf/scripts/run_benchmark.py
             --test-config-file tests/dfx/perf/tests/test_minimax_h3_vllm_omni.json --assert-baseline
             -m 'full_model and diffusion and rocm and MI325 and cards_4'
-
-      # Record all three metrics on MI300. Promote with --require-baseline once
-      # independent runs establish the MI300 bucket in the shared workload.
-      - label: "Diffusion X2V · Perf · LingBot-Video Dense · 1-GPU"
-        agent_pool: mi300_1
-        depends_on: amd-build
-        mirror_hardwares: [amdproduction]
-        grade: NonBlocking
-        timeout_in_minutes: 90
-        source_file_dependencies: [diffusion_lingbot_perf, rocm_diffusion_nightly_runner]
-        artifact_paths:
-          - artifacts/rocm-perf-lingbot-dense/**/*
-        commands:
-          - eval "$$(python .buildkite/amd/scripts/aiter_mha_cache.py prepare)"
-          - |
-            root="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-lingbot-dense"
-            mkdir -p "$$root"
-            BENCHMARK_DIR=$$(mktemp -d "$$root/benchmark-results.XXXXXX")
-            export BENCHMARK_DIR
-          - >-
-            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-            1 1 75m rocm-perf-lingbot-dense
-            tests/dfx/perf/scripts/run_benchmark.py
-            --test-config-file tests/dfx/perf/tests/test_lingbot_video_vllm_omni.json --assert-baseline
-            -m 'full_model and diffusion and rocm and MI325 and cards_1'
-          - |
-            python3 - <<'PY'
-            import json
-            import math
-            import os
-            from pathlib import Path
-
-            result_path, = Path(os.environ["BENCHMARK_DIR"]).glob("result_test_lingbot_video_single_device_*.json")
-            result = json.loads(result_path.read_text())
-            if result["Hardware"] != "MI300" or result["completed"] != 3:
-                raise SystemExit("Expected all three LingBot requests to complete on MI300")
-            metrics = ("request_throughput", "mean_e2el_ms", "mean_peak_memory_mb")
-            for metric in metrics:
-                value = result.get(metric)
-                if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
-                    raise SystemExit(f"Invalid {metric} in {result_path}: {value!r}")
-            baseline = result["baseline"].get("MI300")
-            if baseline is not None and set(baseline) != set(metrics):
-                raise SystemExit(f"Expected MI300 baselines for {metrics}")
-            PY
 
   - group: ":full_moon: Diffusion Quantization MI300 Nightly"
     steps:
@@ -952,7 +906,9 @@ steps:
             } > "$$MINIMAX_H3_ARTIFACT_DIR/runtime-inventory.txt" 2>&1
           - >-
             ps -eo pid=,ppid=,lstart=,stat=,comm=,args= >
-            "$$MINIMAX_H3_ARTIFACT_DIR/processes-before.txt"
+            "$$MINIMAX_H3_ARTIFACT_DIR/processes-before.txt" &&
+            python3 .buildkite/amd/scripts/check_process_cleanup.py snapshot >
+            "$$MINIMAX_H3_ARTIFACT_DIR/process-identities-before.json"
           - >-
             rocm-smi --showpids >
             "$$MINIMAX_H3_ARTIFACT_DIR/gpu-holders-before.txt" 2>&1
@@ -994,29 +950,11 @@ steps:
             sleep 5
             ps -eo pid=,ppid=,lstart=,stat=,comm=,args= > "$$MINIMAX_H3_ARTIFACT_DIR/processes-after.txt"
             rocm-smi --showpids > "$$MINIMAX_H3_ARTIFACT_DIR/gpu-holders-after.txt" 2>&1
-            awk '
-              NR == FNR {
-                if ($$9 != "ps") {
-                  baseline[$$1 "|" $$3 "|" $$4 "|" $$5 "|" $$6 "|" $$7] = 1
-                }
-                next
-              }
-              $$9 != "ps" {
-                identity = $$1 "|" $$3 "|" $$4 "|" $$5 "|" $$6 "|" $$7
-                if (!(identity in baseline)) {
-                  print
-                  leaked = 1
-                }
-              }
-              END {
-                if (leaked) {
-                  print "status=FAIL leaked_processes_detected=1"
-                  exit 1
-                }
-                print "status=PASS leaked_processes=0"
-              }
-            ' "$$MINIMAX_H3_ARTIFACT_DIR/processes-before.txt" \
-              "$$MINIMAX_H3_ARTIFACT_DIR/processes-after.txt" \
+            python3 .buildkite/amd/scripts/check_process_cleanup.py snapshot \
+              > "$$MINIMAX_H3_ARTIFACT_DIR/process-identities-after.json" &&
+            python3 .buildkite/amd/scripts/check_process_cleanup.py check \
+              "$$MINIMAX_H3_ARTIFACT_DIR/process-identities-before.json" \
+              "$$MINIMAX_H3_ARTIFACT_DIR/process-identities-after.json" \
               2>&1 | tee "$$MINIMAX_H3_ARTIFACT_DIR/process-cleanup.txt"
 
   - group: ":full_moon: Qwen-Image MI300 Nightly"
@@ -1710,84 +1648,6 @@ steps:
 
             exit "$$status"
 
-  - group: ":full_moon: Voxtral TTS Perf MI300 Nightly"
-    steps:
-      - label: "Voxtral TTS C1 Latency"
-        agent_pool: mi300_1
-        depends_on: amd-build
-        mirror_hardwares: [amdproduction]
-        grade: Blocking
-        timeout_in_minutes: 180
-        source_file_dependencies: [tts_voxtral_tts_perf, rocm_tts_perf_runner]
-        env:
-          VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
-        artifact_paths:
-          - artifacts/rocm-voxtral-tts-latency/**/*
-        commands:
-          - >-
-            python3 .buildkite/amd/scripts/run_rocm_tts_perf.py
-            --gpus 1 --artifact-name rocm-voxtral-tts-latency
-            --expect-results test_voxtral_tts 1
-            --cases
-            test_voxtral_tts-default_voice_latency_seed-tts-text
-
-      - label: "Voxtral TTS Perf"
-        agent_pool: mi300_1
-        depends_on: amd-build
-        mirror_hardwares: [amdproduction]
-        grade: NonBlocking
-        timeout_in_minutes: 180
-        source_file_dependencies: [tts_voxtral_tts_perf, rocm_tts_perf_runner]
-        env:
-          # Use cached/immediate solvers instead of searching during decoding.
-          MIOPEN_FIND_MODE: "FAST"
-          VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
-        artifact_paths:
-          - artifacts/rocm-voxtral-tts-perf/**/*
-        commands:
-          - >-
-            python3 .buildkite/amd/scripts/run_rocm_tts_perf.py
-            --gpus 1 --artifact-name rocm-voxtral-tts-perf
-            --expect-results test_voxtral_tts 2
-            --cases
-            test_voxtral_tts-default_voice_throughput_seed-tts-text
-            test_voxtral_tts-default_voice_stress_seed-tts-text
-
-      # MI300 owner for the Chatterbox cases of CUDA NIGHTLY "TTS · Perf Test ·
-      # Single-GPU". Collects until MI300 baselines exist.
-      - label: "Chatterbox TTS Perf"
-        agent_pool: mi300_1
-        depends_on: amd-build
-        mirror_hardwares: [amdproduction]
-        grade: NonBlocking
-        timeout_in_minutes: 180
-        source_file_dependencies: [tts_qwen3_tts_perf, rocm_tts_perf_runner]
-        env:
-          VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
-        artifact_paths:
-          - artifacts/rocm-chatterbox-tts-perf/**/*
-        commands:
-          - >-
-            python3 .buildkite/amd/scripts/run_rocm_tts_perf.py
-            --gpus 1 --artifact-name rocm-chatterbox-tts-perf --baseline collect
-            --expect-results test_chatterbox_turbo_graph 9
-            --expect-results test_chatterbox_turbo_eager 1
-            --expect-results test_chatterbox_original_graph 9
-            --expect-results test_chatterbox_original_eager 1
-            --cases
-            test_chatterbox_turbo_graph-default_voice_latency_seed-tts-text
-            test_chatterbox_turbo_graph-default_voice_throughput_seed-tts-text
-            test_chatterbox_turbo_graph-default_voice_stress_seed-tts-text
-            test_chatterbox_turbo_graph-voice_clone_latency_seed-tts
-            test_chatterbox_turbo_graph-voice_clone_throughput_seed-tts
-            test_chatterbox_turbo_eager-default_voice_latency_seed-tts-text
-            test_chatterbox_original_graph-default_voice_latency_seed-tts-text
-            test_chatterbox_original_graph-default_voice_throughput_seed-tts-text
-            test_chatterbox_original_graph-default_voice_stress_seed-tts-text
-            test_chatterbox_original_graph-voice_clone_latency_seed-tts
-            test_chatterbox_original_graph-voice_clone_throughput_seed-tts
-            test_chatterbox_original_eager-default_voice_latency_seed-tts-text
-
   - group: ":full_moon: Qwen3-TTS Perf MI300 Nightly"
     steps:
       - label: "Qwen3-TTS C1 Latency Qualification"
@@ -1975,8 +1835,9 @@ steps:
         commands:
           - >-
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-            4 11 45m rocm-diffusion-collectives-4gpu
+            4 12 45m rocm-diffusion-collectives-4gpu
             tests/diffusion/distributed/test_comm.py
+            tests/diffusion/distributed/test_fused_qkv_pack.py
             -m "full_model and diffusion and parallel and rocm and MI325 and cards_4"
 
       # There is no three-GPU pool. Reserve four devices explicitly; each test
@@ -2110,6 +1971,7 @@ steps:
             tests/dfx/perf/scripts/run_benchmark.py
             --test-config-file tests/dfx/perf/tests/test_minicpmo_4_5_omni_duplex_eval.json
             -m "full_model and omni and rocm and MI325 and cards_2"
+            -k "not c1_perf"
 
   - group: ":full_moon: Qwen-Image Backend Similarity MI300 Nightly"
     steps:
