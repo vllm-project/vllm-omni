@@ -24,18 +24,24 @@ def _attention_layer(role: str | None):
     return layer
 
 
-def test_dense_attention_import_without_paged_spec():
-    if hasattr(kv_cache_interface, "FullAttentionSpec"):
+@pytest.mark.parametrize("spec_source", ["simulated", "native"])
+def test_dense_attention_import_without_paged_spec(spec_source: str):
+    if spec_source == "native" and hasattr(kv_cache_interface, "FullAttentionSpec"):
         pytest.skip("This scenario requires a vLLM without the legacy paged cache API")
     result = subprocess.run(
         [
             sys.executable,
             "-c",
             textwrap.dedent("""
+                import sys
+
                 import torch
                 from vllm.v1 import kv_cache_interface
 
+                if sys.argv[1] == "simulated" and hasattr(kv_cache_interface, "FullAttentionSpec"):
+                    delattr(kv_cache_interface, "FullAttentionSpec")
                 assert not hasattr(kv_cache_interface, "FullAttentionSpec")
+                assert "vllm_omni.diffusion.attention.layer" not in sys.modules
 
                 from vllm_omni.diffusion.attention.layer import Attention
 
@@ -44,6 +50,7 @@ def test_dense_attention_import_without_paged_spec():
                 layer.paged_kv_cache_role = None
                 assert layer.get_kv_cache_spec(None) is None
             """),
+            spec_source,
         ],
         capture_output=True,
         text=True,
