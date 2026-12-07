@@ -112,7 +112,7 @@ reply's `<|tts_bos|>`: send `"chat_template_kwargs": {"use_tts_template": true}`
 with the request, or the whole reply waits for the Thinker. It also drops the
 Talker's 50-code floor for every request, non-streaming ones included, so short
 replies sound different from `minicpmo_4_5_turn.yaml`. See
-[the chunked handoff](../../docs/design/minicpm_o45_mrv2_performance.md#turn-mode-chunked-talker-handoff).
+[the chunked handoff](../../docs/design/minicpm_o45_turn_performance.md#turn-mode-chunked-talker-handoff).
 
 Stage-0 speculative decoding (including n-gram) cannot be combined with the
 stage-output prefix cache. Existing CUDA turn overlays that enable speculation
