@@ -607,8 +607,7 @@ def _cuda_kstep_upload(model: Any, workspace: Any, name: str, row: int, values: 
         host = torch.empty(target.shape, dtype=target.dtype, pin_memory=target.is_cuda)
         staging[key] = host
     if isinstance(values, (list, tuple)):
-        for index, value in enumerate(values):
-            host.view(-1)[index] = value
+        host.view(-1)[: len(values)].copy_(torch.as_tensor(values, dtype=host.dtype, device="cpu"))
     else:
         host.fill_(values)
     target.copy_(host, non_blocking=False)

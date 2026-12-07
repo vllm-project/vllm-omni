@@ -1508,6 +1508,14 @@ def test_cuda_kstep_parameters_reuse_staging_and_refresh_changes(monkeypatch):
     states["a"]["codec_top_k"] = 7
     prepare()
     assert workspace.top_k.tolist() == [7, 0]
+    states["a"]["codec_stop_token_ids"] = [3, 9]
+    prepare()
+    assert workspace.stop_mask[0].nonzero().flatten().tolist() == [3, 9]
+    assert not workspace.stop_mask[1].any()
+    states["a"]["codec_stop_token_ids"] = [7]
+    prepare(("b", "a"))
+    assert not workspace.stop_mask[0].any()
+    assert workspace.stop_mask[1].nonzero().flatten().tolist() == [7]
     assert pointers == {key: value.data_ptr() for key, value in model._cuda_kstep_host_staging.items()}
 
 

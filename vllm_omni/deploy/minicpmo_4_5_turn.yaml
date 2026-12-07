@@ -19,6 +19,9 @@ platforms:
         additional_config: {}
       - stage_id: 1
         hf_overrides: {}
+      - stage_id: 2
+        num_replicas: 4
+        devices: "0,0,0,0"
   rocm:
     stages:
       - stage_id: 0

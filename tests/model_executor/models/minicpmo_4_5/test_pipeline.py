@@ -203,7 +203,13 @@ class TestDeployTopology:
         assert deploy.async_chunk is True
         assert [stage.stage_id for stage in stages] == [0, 1, 2]
         assert [stage.yaml_runtime["devices"] for stage in stages] == expected_devices
-        assert ("additional_config" in stages[1].yaml_engine_args) is npu_replicas
+        if platform == "cuda" and filename != "minicpmo_4_5_8x4090.yaml":
+            assert stages[1].yaml_engine_args["additional_config"] == {
+                "ar_prefill_admission_min_batch": 4,
+                "ar_prefill_admission_max_wait_ms": 100,
+            }
+        else:
+            assert ("additional_config" in stages[1].yaml_engine_args) is npu_replicas
         assert "skip_mm_profiling" not in stages[0].yaml_engine_args
         assert stages[1].yaml_engine_args["skip_mm_profiling"] is True
         assert stages[2].yaml_engine_args["skip_mm_profiling"] is True
@@ -225,9 +231,7 @@ class TestDeployTopology:
         else:
             assert "hf_overrides" not in stages[1].yaml_engine_args
         if filename == "minicpmo_4_5.yaml":
-            # CUDA uses two Code2Wav replicas with eight sequences each.
-            # NPU caps all stages at eight and CPU retains the base layout.
-            expected_seqs = {"cuda": [16, 16, 8], "npu": [8, 8, 8], "cpu": [16, 16, 16]}[platform]
+            expected_seqs = {"cuda": [64, 64, 64], "npu": [8, 8, 8], "cpu": [16, 16, 16]}[platform]
             assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == expected_seqs
             assert stages[2].yaml_runtime["num_replicas"] == (2 if platform == "cuda" else 1)
             memory_utilizations = [stage.yaml_engine_args["gpu_memory_utilization"] for stage in stages]
