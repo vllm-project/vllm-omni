@@ -12,7 +12,9 @@ import threading
 import time
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from copy import deepcopy
+from dataclasses import asdict, dataclass, fields
+from operator import attrgetter
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -32,12 +34,12 @@ _SIM_STATS_FLUSH_INTERVAL = 50  # flush similarity stats to file every N searche
 @dataclass(frozen=True)
 class CacheKey:
     prompt: str
-    negative_prompt: str
-    height: int
-    width: int
-    num_inference_steps: int
-    guidance_scale: float
-    true_cfg_scale: float
+    negative_prompt: str | None
+    height: int | None
+    width: int | None
+    num_inference_steps: int | None
+    guidance_scale: float | None
+    true_cfg_scale: float | None
     seed: int
     sigmas: tuple[float, ...] | None
     max_sequence_length: int | None
@@ -54,26 +56,21 @@ class CacheKey:
     # images to latent consumers or vice versa.
     output_type: str = "default"
 
+    guidance_scale_2: float | None = None
+    boundary_ratio: float | None = None
+    fps: float | None = None
+    # Canonical JSON for model-specific options, including Wan flow_shift and sample_solver.
+    extra_args_json: str = "{}"
+
     def to_hash(self) -> str:
-        data = {
-            "prompt": self.prompt,
-            "negative_prompt": self.negative_prompt,
-            "height": self.height,
-            "width": self.width,
-            "num_inference_steps": self.num_inference_steps,
-            "guidance_scale": self.guidance_scale,
-            "true_cfg_scale": self.true_cfg_scale,
-            "seed": self.seed,
-            "sigmas": list(self.sigmas) if self.sigmas is not None else None,
-            "max_sequence_length": self.max_sequence_length,
-            "num_images_per_prompt": self.num_images_per_prompt,
-            "num_frames": self.num_frames,
-            "model_digest": self.model_digest,
-            "lora_digest": self.lora_digest,
-            "output_type": self.output_type,
-        }
-        serialized = json.dumps(data, sort_keys=True)
+        # Adding identity fields changes the hash and isolates older disk/LMCache entries.
+        serialized = json.dumps(asdict(self), sort_keys=True)
         return hashlib.sha256(serialized.encode()).hexdigest()
+
+
+# CLIP may substitute the positive text and starting noise. All other inputs
+# must describe the same denoising trajectory. Include new key fields by default.
+_trajectory_parameters = attrgetter(*(f.name for f in fields(CacheKey) if f.name not in {"prompt", "seed"}))
 
 
 @dataclass
@@ -433,6 +430,13 @@ class DiTCacheStore:
         return True
 
     def get(self, key: CacheKey, target_device: torch.device | str | None = None) -> torch.Tensor | None:
+        cached = self.get_with_metadata(key, target_device)
+        return None if cached is None else cached[0]
+
+    def get_with_metadata(
+        self, key: CacheKey, target_device: torch.device | str | None = None
+    ) -> tuple[torch.Tensor, dict[str, Any] | None] | None:
+        """Read the tensor and its output description from the same cache entry."""
         key_hash = key.to_hash()
 
         with self._lock:
@@ -454,7 +458,7 @@ class DiTCacheStore:
 
             latents = entry.latents
             if target_device is not None:
-                latents = latents.to(device=target_device)
+                latents = latents.to(device=target_device, copy=True)
             else:
                 latents = latents.clone()
 
@@ -473,7 +477,7 @@ class DiTCacheStore:
                 self._misses,
                 self.hit_rate * 100,
             )
-            return latents
+            return latents, deepcopy(entry.metadata)
 
     # The runner allocates embedding matrices inside inference mode. The CLIP
     # callback runs on a different thread, where that mode is not inherited.
@@ -501,6 +505,7 @@ class DiTCacheStore:
         required_sigmas: tuple[float, ...] | None = None,
         required_lora_digest: str | None = None,
         *,
+        required_key: CacheKey | None = None,
         return_key_hash: bool = False,
     ) -> tuple[torch.Tensor | None, list[StepLatentData] | None, float, str | None, str | None]:
         if query_embedding.dim() == 1:
@@ -511,6 +516,7 @@ class DiTCacheStore:
         best_t2t = 0.0
         best_t2i = 0.0
         best_penalty = 1.0
+        required_parameters = _trajectory_parameters(required_key) if required_key is not None else None
 
         with self._lock:
             # ---- Vectorized retrieval using pre-stacked matrices ----
@@ -539,6 +545,10 @@ class DiTCacheStore:
                     continue  # freed row
                 entry = self._store.get(kh)
                 if entry is None:
+                    continue
+                if required_parameters is not None and (
+                    entry.cache_key is None or _trajectory_parameters(entry.cache_key) != required_parameters
+                ):
                     continue
                 if entry.cache_key is not None:
                     if required_height is not None and entry.cache_key.height != required_height:
@@ -1033,14 +1043,22 @@ def build_cache_key_from_request(
             return None
 
         prompt_text = ""
-        negative_prompt_text = ""
+        negative_prompt_text = None
         if isinstance(prompt_item, str):
             prompt_text = prompt_item
         elif isinstance(prompt_item, dict):
             if prompt_item.get("multi_modal_data") or prompt_item.get("additional_information"):
                 # External conditioning is not part of the text identity.
                 return None
-            if prompt_item.get("prompt_embeds") is not None:
+            if any(
+                prompt_item.get(name) is not None
+                for name in (
+                    "prompt_embeds",
+                    "negative_prompt_embeds",
+                    "prompt_embeds_mask",
+                    "negative_prompt_embeds_mask",
+                )
+            ):
                 # Embedding prompts have no stable text identity.
                 return None
             prompt_text = prompt_item.get("prompt")
@@ -1048,7 +1066,9 @@ def build_cache_key_from_request(
                 # Token dicts / structured payloads without a text prompt
                 # have no stable text identity either.
                 return None
-            negative_prompt_text = prompt_item.get("negative_prompt", "") or ""
+            negative_prompt_text = prompt_item.get("negative_prompt")
+            if negative_prompt_text is not None and not isinstance(negative_prompt_text, str):
+                return None
         else:
             # OmniTokensPrompt / OmniCustomPrompt / other structured forms:
             # no stable text identity.
@@ -1056,18 +1076,23 @@ def build_cache_key_from_request(
 
         sampling = req.sampling_params
 
-        height = sampling.height
-        width = sampling.width
-        if height is None and hasattr(pipeline, "default_sample_size"):
-            vae_sf = getattr(pipeline, "vae_scale_factor", 8)
-            height = pipeline.default_sample_size * vae_sf
-        if width is None and hasattr(pipeline, "default_sample_size"):
-            vae_sf = getattr(pipeline, "vae_scale_factor", 8)
-            width = pipeline.default_sample_size * vae_sf
-
-        num_inference_steps = sampling.num_inference_steps or 50
-        guidance_scale = sampling.guidance_scale if sampling.guidance_scale_provided else 1.0
-        true_cfg_scale = sampling.true_cfg_scale or 1.0
+        # Preserve omission: the pipelines own their defaults. In particular,
+        # OmniDiffusionRequest populates both CFG fields even when omitted.
+        guidance_scale = sampling.guidance_scale if sampling.guidance_scale_provided else None
+        guidance_scale_2 = sampling.guidance_scale_2 if getattr(sampling, "guidance_scale_2_provided", False) else None
+        # A seed does not identify caller-supplied noise or custom tensor inputs.
+        if any(
+            getattr(sampling, name, None) is not None
+            for name in ("latents", "timesteps", "attention_schedule", "attention_sigma_schedule")
+        ):
+            return None
+        extra_args = dict(getattr(sampling, "extra_args", None) or {})
+        default_shift = getattr(getattr(pipeline, "od_config", None), "flow_shift", None)
+        if default_shift is not None and extra_args.get("flow_shift") is None:
+            extra_args["flow_shift"] = default_shift
+        boundary_ratio = getattr(pipeline, "boundary_ratio", None)
+        if boundary_ratio is None:
+            boundary_ratio = getattr(sampling, "boundary_ratio", None)
         seed = sampling.seed
         if seed is None and sampling.generator is not None:
             try:
@@ -1099,11 +1124,15 @@ def build_cache_key_from_request(
         return CacheKey(
             prompt=prompt_text,
             negative_prompt=negative_prompt_text,
-            height=height,
-            width=width,
-            num_inference_steps=num_inference_steps,
+            height=sampling.height,
+            width=sampling.width,
+            num_inference_steps=sampling.num_inference_steps,
             guidance_scale=guidance_scale,
-            true_cfg_scale=true_cfg_scale,
+            true_cfg_scale=sampling.true_cfg_scale,
+            guidance_scale_2=guidance_scale_2,
+            boundary_ratio=boundary_ratio,
+            fps=getattr(sampling, "fps", None),
+            extra_args_json=json.dumps(extra_args, sort_keys=True, allow_nan=False),
             seed=seed,
             sigmas=sigmas,
             max_sequence_length=max_sequence_length,

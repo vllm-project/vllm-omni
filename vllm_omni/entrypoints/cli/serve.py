@@ -959,7 +959,8 @@ class OmniServeCommand(CLISubcommand):
             default="none",
             help=(
                 "Cache backend for diffusion models, options: 'tea_cache', "
-                "'cache_dit', 'mag_cache', 'sea_cache', 'step_cache'"
+                "'cache_dit', 'mag_cache', 'sea_cache', 'step_cache', "
+                "'inter_request', 'inter_request+cache_dit'"
             ),
         )
         omni_config_group.add_argument(

@@ -454,6 +454,9 @@ class Wan22Pipeline(
     # Both CFG branches share latents, timestep and the active expert; UMT5
     # prompts are zero-padded back to max_sequence_length.
     supports_cfg_batching = True
+    # Non-decoding ranks return either the tiled VAE's empty tensor or the
+    # pipeline-parallel decode wrapper's None. The runner votes before replay.
+    supports_inter_request_video_placeholders = True
     supports_request_batch = True
     _dit_modules: ClassVar[list[str]] = ["transformer", "transformer_2"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
@@ -711,6 +714,17 @@ class Wan22Pipeline(
     @property
     def current_timestep(self):
         return self._current_timestep
+
+    def supports_cached_step_resume(self, req: OmniDiffusionRequest) -> bool:
+        # UniPC requires its multistep history. A recorded latent alone can
+        # resume the deterministic Euler loop.
+        return (
+            type(self).forward is Wan22Pipeline.forward
+            and type(self).diffuse is Wan22Pipeline.diffuse
+            and self.stage_role == DiffusionStageRole.FULL
+            and not self.is_dmd
+            and resolve_wan_sample_solver(req) == "euler"
+        )
 
     def diffuse(
         self,
@@ -1271,7 +1285,7 @@ class Wan22Pipeline(
                 current["num_inference_steps"] = (
                     40 if sampling.num_inference_steps is None else sampling.num_inference_steps
                 )
-                current["sample_solver"] = resolve_wan_sample_solver(request, default=self._sample_solver)
+                current["sample_solver"] = resolve_wan_sample_solver(request)
                 current["flow_shift"] = resolve_wan_flow_shift(request, self.od_config)
             settings.append(current)
         validate_wan_batch_settings(settings, stage="generation")
@@ -1420,7 +1434,7 @@ class Wan22Pipeline(
             timesteps = torch.tensor(FASTWAN_DMD_TIMESTEPS, device=device, dtype=torch.float32)
         else:
             first_request = req.requests[0]
-            sample_solver = resolve_wan_sample_solver(first_request, default=self._sample_solver)
+            sample_solver = resolve_wan_sample_solver(first_request)
             flow_shift = resolve_wan_flow_shift(first_request, self.od_config)
             if sample_solver != self._sample_solver or abs(flow_shift - self._flow_shift) > 1e-6:
                 self.scheduler = build_wan_scheduler(sample_solver, flow_shift)
@@ -1522,6 +1536,8 @@ class Wan22Pipeline(
         if DEBUG_PERF:
             _t_denoise_start = time.perf_counter()
         resume_from_step, resume_latents = req.collate_resume_state()
+        if resume_from_step and not self.supports_cached_step_resume(req.requests[0]):
+            resume_from_step, resume_latents = 0, None
         latents = self.diffuse(
             latents=latents,
             timesteps=timesteps,

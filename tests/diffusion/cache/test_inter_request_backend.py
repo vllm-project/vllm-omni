@@ -21,6 +21,9 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 class FakePipeline:
+    def supports_cached_step_resume(self, req):
+        return True
+
     def __init__(self):
         self._diffuse_step_hooks = []
 
@@ -192,6 +195,42 @@ class TestResumePath:
 
 
 class TestEnableGuards:
+    def test_qwen_resume_requires_the_wired_loop_and_deterministic_scheduler(self):
+        from diffusers import FlowMatchEulerDiscreteScheduler
+
+        from vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image import QwenImagePipeline
+        from vllm_omni.diffusion.models.qwen_image_21.cfg_parallel import QwenImage21CFGParallelMixin
+
+        req = make_req()
+        pipeline = object.__new__(QwenImagePipeline)
+        torch.nn.Module.__init__(pipeline)
+        pipeline.scheduler = FlowMatchEulerDiscreteScheduler()
+        assert pipeline.supports_cached_step_resume(req)
+        pipeline.scheduler = FlowMatchEulerDiscreteScheduler(stochastic_sampling=True)
+        assert not pipeline.supports_cached_step_resume(req)
+        assert hasattr(QwenImage21CFGParallelMixin, "register_diffuse_step_hook")
+        assert not hasattr(QwenImage21CFGParallelMixin, "supports_cached_step_resume")
+
+    def test_registration_only_pipeline_uses_exact_outputs(self, monkeypatch):
+        from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
+
+        pipeline = ProgressBarMixin()
+        backend = InterRequestCacheBackend(DiffusionCacheConfig(inter_request_clip_model_path="unused"))
+        monkeypatch.setattr(backend, "_init_clip_encoder", lambda: pytest.fail("unsupported loop loaded CLIP"))
+        backend.enable(pipeline)
+        try:
+            assert backend.recorder is None
+            result = torch.ones(1, 2)
+            backend.store(make_req(), result)
+            hits, remaining = backend.short_circuit_requests([make_req()], None)
+            assert not remaining and torch.equal(hits[0][1].output, result)
+            req = make_req(prompt="similar prompt", resume_from_step=1, resume_latents=result)
+            assert backend.short_circuit_requests([req], None) == ([], [req])
+            assert req.sampling_params.resume_from_step == 0
+            assert req.sampling_params.resume_latents is None
+        finally:
+            backend.shutdown()
+
     def test_pipeline_without_step_hook_bypasses_cache(self):
         b = InterRequestCacheBackend(DiffusionCacheConfig())
         b.enable(SimpleNamespace())
@@ -260,10 +299,12 @@ class TestPostForwardStoreGuards:
         hits, remaining = backend.short_circuit_requests([make_req()], target_device=None)
         assert hits == [] and len(remaining) == 1
 
-    def test_media_output_not_stored(self, backend):
-        # Media-typed outputs carry output=None (payload on .media); the store
-        # guard must skip them. DiffusionOutput validates .media's type, so we
-        # exercise the output=None path directly.
+    def test_untagged_empty_cache_entry_is_a_miss(self, backend):
+        req = make_req()
+        backend.store(req, torch.empty(0))
+        assert backend.short_circuit_requests([req], target_device=None) == ([], [req])
+
+    def test_missing_output_not_stored(self, backend):
         req = make_req()
         out = DiffusionOutput(output=None)
         backend.post_forward_store([req], [out], target_device=None, runner=None)

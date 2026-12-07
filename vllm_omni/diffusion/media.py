@@ -115,6 +115,35 @@ class VideoMediaOutput:
         if not self.tensor.is_contiguous():
             raise ValueError("UINT8_FRAMES video tensor must be contiguous")
 
+    def describe_tensor(self) -> dict[str, Any]:
+        """Describe the tensor without copying storage, for IPC and cache snapshots."""
+        return {
+            "layout": self.spec.layout.value,
+            "encoding": self.spec.encoding.value,
+            "value_range": self.spec.value_range.value,
+            "color_model": self.spec.color_model.value,
+            "preserve_input_dtype": self.spec.preserve_input_dtype,
+            "pending_float_consumers": sorted(consumer.value for consumer in self.constraints.pending_float_consumers),
+        }
+
+    @classmethod
+    def from_tensor_description(cls, tensor: torch.Tensor, description: dict[str, Any]) -> VideoMediaOutput:
+        return cls(
+            tensor=tensor,
+            spec=VideoTensorSpec(
+                layout=VideoTensorLayout(description["layout"]),
+                encoding=VideoTensorEncoding(description["encoding"]),
+                value_range=VideoValueRange(description["value_range"]),
+                color_model=VideoColorModel(description["color_model"]),
+                preserve_input_dtype=description.get("preserve_input_dtype", False),
+            ),
+            constraints=VideoTransportConstraints(
+                pending_float_consumers=frozenset(
+                    FloatVideoConsumer(value) for value in description.get("pending_float_consumers", [])
+                ),
+            ),
+        )
+
     def with_tensor(self, tensor: torch.Tensor) -> VideoMediaOutput:
         return replace(self, tensor=tensor)
 

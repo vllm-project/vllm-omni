@@ -27,7 +27,7 @@ redundant computation and providing significant end-to-end speedup.
 | Tier | Match Condition | Speedup | Quality |
 |------|----------------|---------|---------|
 | **Exact hit** | Identical prompt + seed + params | Skip all DiT steps | Replay the cached output |
-| **Semantic hit** | CLIP text similarity > threshold | Partial (skip first N steps) | Near-identical |
+| **Semantic hit** | Compatible sampling settings and sufficient CLIP similarity | Resume from a cached step | Output can change |
 | **Miss** | No match | No speedup (compute & cache) | Normal |
 
 Only **text-prompt** requests with an **explicit seed** (or a resolvable
@@ -38,20 +38,28 @@ below.
 Cross-request reuse currently applies to full, non-streaming pipeline requests.
 Waves with cross-stage payloads, scheduler-managed KV metadata or an attention
 schedule follow their normal forward path. Pipelines without a denoising-step
-hook also follow their normal forward path. Workload-specific throughput and
-request latency are reported in `benchmarks/inter_request_cache/`.
+hook also follow their normal forward path. Pipelines with a registration hook but
+without a supported resume loop can replay exact hits.
+
+The standard Qwen-Image deterministic Euler loop supports semantic resume.
+Wan2.2 full-pipeline text-to-video supports semantic resume with its Euler solver.
+The default Wan UniPC solver needs its previous model predictions and timestep history.
+A similar prompt therefore runs the full schedule from fresh noise under UniPC. An
+identical seeded request can still replay the completed video.
 
 ---
 
 ## How It Works
 
 1. **Exact matching**: Each request's full parameter set (prompt, seed, dimensions, guidance
-   scale, steps, etc.) is hashed into a cache key. An exact match means the cached final latent
-   can be returned directly — skipping the entire DiT forward.
+   scale, steps, etc.) is hashed into a cache key. An exact match replays the completed pipeline output without
+   running DiT. For decoded Wan video, the cache retains the tensor and its media
+   description. Transport preparation then uses the current request's settings.
 
 2. **Semantic matching (optional)**: When CLIP is configured, a text embedding is computed for
    the incoming prompt and compared (via vectorized cosine similarity) against all cached prompt
-   embeddings. If similarity exceeds the threshold, the cached entry's per-step latents are used
+   embeddings with compatible negative prompts, guidance and noise schedules. If the
+   pipeline supports resume and similarity exceeds the threshold, the cached entry's per-step latents are used
    to **resume** denoising from an intermediate step rather than starting from scratch.
 
 3. **Hybrid similarity**: When image embeddings are available, the semantic score combines

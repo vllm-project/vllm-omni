@@ -20,21 +20,10 @@ import base64
 import io
 import json
 import logging
-import os
 import random
-import sys
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-# Force unbuffered stdout so logs show immediately
-sys.stdout = os.fdopen(sys.stdout.fileno(), "w", buffering=1)
-sys.stderr = os.fdopen(sys.stderr.fileno(), "w", buffering=1)
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    force=True,
-)
 logger = logging.getLogger(__name__)
 
 omni = None
@@ -261,4 +250,9 @@ def main():
 
 
 if __name__ == "__main__":
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        force=True,
+    )
     main()

@@ -11,6 +11,9 @@ Covers the defect classes found in review:
 - persistence round-trip (save_to_disk / load_from_disk)
 """
 
+import hashlib
+import json
+from dataclasses import asdict
 from types import SimpleNamespace
 
 import pytest
@@ -124,6 +127,112 @@ class TestBuildCacheKey:
         # Same digest → stable hash
         k3 = build_cache_key_from_request(make_req(), FakePipeline(), model_digest="aaa")
         assert k1.to_hash() == k3.to_hash()
+
+
+def _request(prompt=None, **options):
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+    params = OmniDiffusionSamplingParams(seed=42, **options)
+    return OmniDiffusionRequest(
+        prompt={"prompt": "a cat", "negative_prompt": "blurry"} if prompt is None else prompt,
+        sampling_params=params,
+        request_id="key-regression",
+    )
+
+
+class TestRequestTrajectoryIdentity:
+    @pytest.mark.parametrize(
+        "override",
+        [
+            {"num_inference_steps": 50},  # Wan defaults to 40.
+            {"guidance_scale": 1.0},  # The request object auto-fills 1; Wan defaults to 4.
+            {"true_cfg_scale": 1.0},  # Qwen uses 4 with a negative prompt.
+            {"guidance_scale_2": 1.0},
+            {"guidance_scale": 0.0},
+            {"boundary_ratio": 0.5},
+            {"extra_args": {"flow_shift": 4.0}},
+            {"extra_args": {"sample_solver": "euler"}},
+            {"sigmas": [1.0, 0.5]},
+        ],
+    )
+    def test_distinct_settings_do_not_match_exact_or_semantic(self, override):
+        pipeline = FakePipeline()
+        base = build_cache_key_from_request(_request(), pipeline)
+        changed_req = _request(**override)
+        changed = build_cache_key_from_request(changed_req, pipeline)
+        assert changed.to_hash() != base.to_hash()
+
+        store = DiTCacheStore()
+        embedding = torch.tensor([1.0, 0.0])
+        try:
+            store.put(base, torch.ones(1), clip_embedding=embedding)
+            assert store.get(changed) is None
+            assert store.semantic_search(embedding, required_key=changed)[3] is None
+            assert store.semantic_search(embedding, required_key=base)[3] == "a cat"
+        finally:
+            store.close()
+
+    def test_backend_semantic_lookup_respects_conditioning(self, monkeypatch):
+        from tests.diffusion.cache.test_inter_request_backend import FakePipeline as HookPipeline
+        from vllm_omni.diffusion.cache.inter_request.backend import InterRequestCacheBackend
+        from vllm_omni.diffusion.data import DiffusionCacheConfig
+
+        backend = InterRequestCacheBackend(DiffusionCacheConfig())
+        backend.enable(HookPipeline())
+        backend._clip_model = object()
+        embedding = torch.tensor([1.0, 0.0])
+        monkeypatch.setattr(backend, "encode_prompt", lambda prompt: embedding)
+        try:
+            source = _request(guidance_scale=4.0, true_cfg_scale=4.0)
+            key = build_cache_key_from_request(source, backend._pipeline, model_digest=backend._model_digest)
+            backend.cache_store.put(key, torch.ones(1), clip_embedding=embedding)
+            for request in (
+                _request(guidance_scale=3.0, true_cfg_scale=4.0),
+                _request(guidance_scale=4.0, true_cfg_scale=3.0),
+                _request({"prompt": "a cat", "negative_prompt": "dark"}, guidance_scale=4.0, true_cfg_scale=4.0),
+            ):
+                assert backend.semantic_lookup(request)[0] is None
+            compatible = _request(
+                {"prompt": "a kitten", "negative_prompt": "blurry"}, guidance_scale=4.0, true_cfg_scale=4.0
+            )
+            assert backend.semantic_lookup(compatible)[3] == "a cat"
+        finally:
+            backend.shutdown()
+
+    def test_empty_negative_prompt_is_distinct_from_omission(self):
+        # An explicitly empty string enables Qwen's negative conditioning branch.
+        pipe = FakePipeline()
+        a = build_cache_key_from_request(_request("test"), pipe)
+        b = build_cache_key_from_request(_request({"prompt": "test", "negative_prompt": ""}), pipe)
+        assert a.to_hash() != b.to_hash()
+
+    def test_legacy_snapshot_cannot_resurface_as_semantic_hit(self, tmp_path):
+        key = make_key()
+        old = asdict(key)
+        for name in ("guidance_scale_2", "boundary_ratio", "fps", "extra_args_json"):
+            del old[name]
+        old_hash = hashlib.sha256(json.dumps(old, sort_keys=True).encode()).hexdigest()
+        embedding = torch.tensor([1.0, 0.0])
+        torch.save(
+            dict(
+                cache_key=old,
+                latents=torch.ones(1),
+                step_latents=[],
+                metadata=None,
+                clip_embedding=embedding,
+                image_embedding=None,
+            ),
+            tmp_path / f"{old_hash}.pt",
+        )
+        store = DiTCacheStore()
+        try:
+            assert old_hash != key.to_hash()
+            assert store.load_from_disk(tmp_path) == 0
+            assert store.get(key) is None
+            assert store.semantic_search(embedding, required_key=key)[3] is None
+        finally:
+            store.close()
 
 
 class TestEvictionAndAccounting:

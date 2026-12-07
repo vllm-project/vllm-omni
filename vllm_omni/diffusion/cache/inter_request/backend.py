@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import logging
+from copy import deepcopy
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -18,7 +19,8 @@ from vllm_omni.diffusion.cache.inter_request.cache_store import (
     build_cache_key_from_request,
 )
 from vllm_omni.diffusion.cache.inter_request.step_recorder import StepLatentsRecorder
-from vllm_omni.diffusion.data import DiffusionCacheConfig
+from vllm_omni.diffusion.data import DiffusionCacheConfig, DiffusionOutput
+from vllm_omni.diffusion.media import DiffusionMediaOutput, VideoMediaOutput
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +29,8 @@ class _CacheHit(NamedTuple):
     key_hash: str
     # Zero denotes a complete cached output; positive values resume denoising.
     resume_step: int
-    tensor: torch.Tensor
+    tensor: torch.Tensor | None = None
+    output: DiffusionOutput | None = None
 
 
 def _agreed_hits(hits: list[_CacheHit | None]) -> list[bool]:
@@ -83,13 +86,12 @@ class InterRequestCacheBackend(CacheBackend):
 
     The cache stores:
     - Key: Hash of all inputs that determine the DiT output (prompt, seed, etc.)
-    - Value: Final latents after all denoising steps (before VAE decode)
+    - Value: The completed pipeline tensor, including the media description for decoded video
     - Step latents: Intermediate latents at every denoising step (for future
       partial-resume capability)
 
-    A :class:`StepLatentsRecorder` is always attached to the pipeline to capture
-    intermediate latents during denoising.  These are stored in the cache
-    alongside the final latent.
+    Pipelines with a resumable denoising loop use :class:`StepLatentsRecorder`
+    to store intermediate latents alongside the final result.
 
     Usage:
         omni = Omni(
@@ -202,35 +204,31 @@ class InterRequestCacheBackend(CacheBackend):
             self.enabled = False
             return
 
-        # Tiled/sharded VAE decode (vae_patch_parallel_size > 1) returns the
-        # real output only on the owning rank; other ranks get placeholders.
-        # Rank-divergent cache-hit decisions would desynchronize the
-        # collectives inside pipeline.forward (owner short-circuits, peers
-        # block) — refuse inter-request reuse in that topology.
+        # Sharded decoders need a defined rank-local result on every worker.
         parallel_config = getattr(getattr(pipeline, "od_config", None), "parallel_config", None)
-        vae_patch_parallel_size = getattr(parallel_config, "vae_patch_parallel_size", 1)
-        if vae_patch_parallel_size > 1:
-            logger.warning(
-                "InterRequestCacheBackend disabled: vae_patch_parallel_size=%d "
-                "shards outputs across ranks; cross-request reuse would "
-                "desynchronize collectives on a hit.",
-                vae_patch_parallel_size,
-            )
+        if getattr(parallel_config, "vae_patch_parallel_size", 1) > 1 and not getattr(
+            pipeline, "supports_inter_request_video_placeholders", False
+        ):
+            logger.warning("Inter-request cache disabled: pipeline has no sharded video replay contract")
             self.enabled = False
             return
 
         self._pipeline = pipeline
         self._model_digest = self._compute_model_digest(pipeline)
         self._configure_disk_storage()
-        self._recorder = StepLatentsRecorder()
-        # Register as a general-purpose denoising-step hook (see
-        # ProgressBarMixin). Kept also as an attribute for backwards compat.
-        register_step_hook(self._recorder)
-        pipeline._step_latents_recorder = self._recorder
+        # The registration API is shared by pipelines whose loops never call
+        # the hooks. Only an opted-in denoiser can consume intermediate latents.
+        if callable(getattr(pipeline, "supports_cached_step_resume", None)):
+            self._recorder = StepLatentsRecorder()
+            register_step_hook(self._recorder)
+            pipeline._step_latents_recorder = self._recorder
+            if self._clip_model_path is not None:
+                self._init_clip_encoder()
+        else:
+            self._recorder = None
+            self._clip_model = None
+            logger.info("Inter-request cache uses exact hits only on %s", type(pipeline).__name__)
         self.enabled = True
-
-        if self._clip_model_path is not None:
-            self._init_clip_encoder()
 
         # Snapshot files contain complete hot entries saved at a clean shutdown.
         if self._persistent_cache_dir is not None:
@@ -453,7 +451,7 @@ class InterRequestCacheBackend(CacheBackend):
     def semantic_lookup(
         self, req: Any, target_device: torch.device | str | None = None, *, return_key_hash: bool = False
     ) -> tuple[torch.Tensor | None, list[StepLatentData] | None, float, str | None, str | None]:
-        if not self.enabled or self._clip_model is None:
+        if not self.enabled or self._clip_model is None or not self._supports_step_resume(req):
             return None, None, 0.0, None, None
 
         cache_key = build_cache_key_from_request(req, self._pipeline, model_digest=self._model_digest)
@@ -468,12 +466,7 @@ class InterRequestCacheBackend(CacheBackend):
             query_emb,
             threshold=self._clip_threshold,
             target_device=target_device,
-            required_height=cache_key.height,
-            required_width=cache_key.width,
-            required_num_inference_steps=cache_key.num_inference_steps,
-            required_num_frames=cache_key.num_frames,
-            required_sigmas=cache_key.sigmas,
-            required_lora_digest=cache_key.lora_digest,
+            required_key=cache_key,
             return_key_hash=return_key_hash,
         )
 
@@ -594,6 +587,48 @@ class InterRequestCacheBackend(CacheBackend):
     # These encapsulate the runner logic so the runner can call every
     # backend uniformly without isinstance() checks.
     # ------------------------------------------------------------------
+    def _cacheable_output(self, output: DiffusionOutput) -> tuple[torch.Tensor, dict | None] | None:
+        """Capture the pipeline representation, before request-specific video transport."""
+        if output.error or output.aborted or not output.finished:
+            return None
+        if output.media is not None:
+            media = output.media
+            media.validate()
+            if media.prepared_for_transport or output.output is not None:
+                raise ValueError("Expected unprepared diffusion media as the sole pipeline output")
+            return media.video.tensor, {
+                "video": media.video.describe_tensor(),
+                "media_metadata": deepcopy(media.metadata),
+            }
+        tensor = output.output
+        if isinstance(tensor, torch.Tensor) and tensor.numel() > 0:
+            return tensor, None
+        if self._is_video_non_owner(tensor):
+            # The store persists a tensor on every rank, including PP ranks
+            # whose decode wrapper returns None.
+            if tensor is None:
+                return torch.empty(0), {"non_owner": "none"}
+            return tensor, {"non_owner": "empty"}
+        return None
+
+    def _is_video_non_owner(self, tensor: Any) -> bool:
+        if not getattr(self._pipeline, "supports_inter_request_video_placeholders", False):
+            return False
+        if not torch.distributed.is_initialized():
+            return False
+        parallel = self._pipeline.od_config.parallel_config
+        if isinstance(tensor, torch.Tensor) and tensor.numel() == 0:
+            # DistributedVaeExecutor gathers decoded pixels onto WORLD rank zero.
+            return parallel.vae_patch_parallel_size > 1 and torch.distributed.get_rank() != 0
+        if tensor is None and parallel.pipeline_parallel_size > 1:
+            from vllm_omni.diffusion.distributed.parallel_state import is_pipeline_first_stage
+
+            return not is_pipeline_first_stage()
+        return False
+
+    def _supports_step_resume(self, req: Any) -> bool:
+        return self._recorder is not None and self._pipeline.supports_cached_step_resume(req)
+
     def _local_hit(self, req: Any, target_device: Any) -> _CacheHit | None:
         key = build_cache_key_from_request(req, self._pipeline, model_digest=self._model_digest)
         if key is None:
@@ -601,12 +636,30 @@ class InterRequestCacheBackend(CacheBackend):
 
         step = getattr(req.sampling_params, "resume_from_step", 0) or 0
         if step > 0:
+            if not self._supports_step_resume(req):
+                return None
             steps = self._cache_store.get_step_latents(key, target_device)
             source = key.to_hash()
         else:
-            output = self._cache_store.get(key, target_device)
-            if output is not None:
-                return _CacheHit(key.to_hash(), 0, output)
+            cached = self._cache_store.get_with_metadata(key, target_device)
+            if cached is not None:
+                tensor, metadata = cached
+                if metadata and "video" in metadata:
+                    media = DiffusionMediaOutput(
+                        video=VideoMediaOutput.from_tensor_description(tensor, metadata["video"]),
+                        metadata=metadata["media_metadata"],
+                    )
+                    media.validate()
+                    output = DiffusionOutput(media=media)
+                elif tensor.numel() == 0:
+                    kind = (metadata or {}).get("non_owner")
+                    placeholder = None if kind == "none" else tensor
+                    if kind not in ("none", "empty") or not self._is_video_non_owner(placeholder):
+                        return None
+                    output = DiffusionOutput(output=placeholder)
+                else:
+                    output = DiffusionOutput(output=tensor)
+                return _CacheHit(key.to_hash(), 0, output=output)
             if not self.clip_enabled:
                 return None
             _, steps, similarity, source, _ = self.semantic_lookup(req, target_device, return_key_hash=True)
@@ -627,8 +680,6 @@ class InterRequestCacheBackend(CacheBackend):
         if not self.enabled or self._pipeline is None:
             return [], reqs
 
-        from vllm_omni.diffusion.data import DiffusionOutput
-
         candidates = []
         for req in reqs:
             try:
@@ -644,9 +695,9 @@ class InterRequestCacheBackend(CacheBackend):
         remaining_reqs = []
         for idx, (req, hit, agreed) in enumerate(zip(reqs, candidates, _agreed_hits(candidates))):
             if agreed and hit is not None:
-                if hit.resume_step == 0:
+                if hit.output is not None:
                     logger.info("Inter-request cache HIT: skipping DiT computation entirely")
-                    hit_outputs.append((idx, DiffusionOutput(output=hit.tensor)))
+                    hit_outputs.append((idx, hit.output))
                     continue
                 logger.info("Inter-request cache: resuming from step %d", hit.resume_step)
                 req.sampling_params.resume_from_step = hit.resume_step
@@ -689,14 +740,10 @@ class InterRequestCacheBackend(CacheBackend):
         for req, output, count in zip(reqs, outputs, output_counts, strict=True):
             start = offset
             offset += count
-            if output.output is None:
-                # Media-typed outputs (decoded video on DiffusionOutput.media)
-                # have no cacheable tensor representation; bypass silently.
+            cached = self._cacheable_output(output)
+            if cached is None:
                 continue
-            if not hasattr(output.output, "numel") or output.output.numel() == 0:
-                # Placeholder tensors (e.g. non-owner ranks under sharded
-                # decode) must not poison the cache.
-                continue
+            tensor, metadata = cached
             # Skip step latents when this was a resume (incomplete step history).
             step_latents_data = None
             if records:
@@ -708,7 +755,7 @@ class InterRequestCacheBackend(CacheBackend):
                     )
                     for r in records
                 ]
-            cache_key_hash = self.store(req, output.output, step_latents=step_latents_data)
+            cache_key_hash = self.store(req, tensor, step_latents=step_latents_data, metadata=metadata)
             if recorder_resumed:
                 steps_desc = "skipped(resumed)"
             else:
@@ -718,7 +765,7 @@ class InterRequestCacheBackend(CacheBackend):
                 cache_key_hash[:8] if cache_key_hash else "n/a",
                 steps_desc,
             )
-            if cache_key_hash is not None and runner is not None and hasattr(runner, "_update_cache_image_embedding"):
+            if cache_key_hash is not None and metadata is None and hasattr(runner, "_update_cache_image_embedding"):
                 runner._update_cache_image_embedding(cache_key_hash, output.output)
         return outputs
 

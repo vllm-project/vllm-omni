@@ -373,6 +373,15 @@ class Wan22I2VPipeline(
     def current_timestep(self):
         return self._current_timestep
 
+    def supports_cached_step_resume(self, req: OmniDiffusionRequest) -> bool:
+        # UniPC requires its multistep history. A recorded latent alone can
+        # resume the deterministic Euler loop.
+        return (
+            type(self).forward is Wan22I2VPipeline.forward
+            and type(self).diffuse is Wan22I2VPipeline.diffuse
+            and resolve_wan_sample_solver(req) == "euler"
+        )
+
     def diffuse(
         self,
         latents: torch.Tensor,
@@ -656,7 +665,7 @@ class Wan22I2VPipeline(
             _t_img_enc_ms = (time.perf_counter() - _t_img_enc_start) * 1000
 
         first_request = req.requests[0]
-        sample_solver = resolve_wan_sample_solver(first_request, default=self._sample_solver)
+        sample_solver = resolve_wan_sample_solver(first_request)
         flow_shift = resolve_wan_flow_shift(first_request, self.od_config)
         if sample_solver != self._sample_solver or abs(flow_shift - self._flow_shift) > 1e-6:
             self.scheduler = build_wan_scheduler(sample_solver, flow_shift)
@@ -742,6 +751,8 @@ class Wan22I2VPipeline(
         if DEBUG_PERF:
             _t_denoise_start = time.perf_counter()
         resume_from_step, resume_latents = req.collate_resume_state()
+        if resume_from_step and not self.supports_cached_step_resume(req.requests[0]):
+            resume_from_step, resume_latents = 0, None
         latents = self.diffuse(
             latents=latents,
             timesteps=timesteps,

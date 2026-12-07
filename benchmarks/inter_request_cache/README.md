@@ -22,25 +22,26 @@ score of 26.22. The baseline mean CLIP score was 27.90.
 
 Raw metrics in `t2i_qwen_image_7975/summary.json`.
 
-## T2V — Wan2.2
+## T2V — Wan2.2 historical run
 
-200 prompts, 832x480, 81 frames, 40 steps, seed=42. The prompts are a
-CLIP-similarity cluster picked from T2V-CompBench (a seed prompt plus its
-199 nearest neighbours), so semantic reuse kicks in during the warmup pass
-itself.
+The workload used 200 prompts from a T2V-CompBench similarity cluster,
+832×480, 81 frames, 40 steps and seed 42. The archived run script executed the
+warmup and replay stages and reused a previously saved baseline.
 
-| stage | wallclock (s) | throughput (req/s) | mean latency (s) | p50 (s) | ViCLIP |
-|-------|---------------|--------------------|-------------------|---------|--------|
-| baseline (cache_dit) | 24946.0 | 0.0080 | 124.73 | 121.9 | 0.2437 |
-| warmup (build cache)  | 24277.3 | 0.0082 | 120.71 | 123.8 | 0.2328 |
-| cache hit (reuse)     | 335.1   | 0.5968 | 0.99   | 0.86  | 0.2328 |
+| Stage | Client elapsed (s) | Requests/s | Sum of reported generation times (s) | Mean generation time (s) | Mean ViCLIP |
+|-------|-------------------:|-----------:|-------------------------------------:|-------------------------:|------------:|
+| Baseline (cache_dit) | unavailable | unavailable | 24946.00 | 124.7300 | 0.2437 |
+| Warmup (inter_request+cache_dit) | 24277.27 | 0.0082 | 24141.47 | 120.7074 | 0.2328 |
+| Replay (inter_request+cache_dit) | 335.13 | 0.5968 | 197.57 | 0.9878 | 0.2328 |
 
-All 200 reuse-pass requests hit the cache on this prompt cluster. Using the
-recorded wallclock duration for the same number of requests, the reuse pass
-achieved 74.44× end-to-end throughput and a 126.27× reduction in mean request
-latency. During warmup, 89 of the 199 requests after the first matched a
-cached neighbour semantically and skipped an average of 8.1 of 40 steps.
-Warmup wallclock duration was 2.68% lower than the baseline. Mean ViCLIP was
-0.2437 at baseline and 0.2328 in both the warmup and reuse passes.
+The client calculated throughput from 200 completed requests divided by the
+elapsed time for the stage. The baseline recorded zero for elapsed time, so
+its throughput and the end-to-end speedup are unavailable. Each response's
+generation timer stopped before MP4 encoding. Client elapsed time also covers
+encoding, HTTP transfer and client processing. The archive does not break
+down the difference among those costs. The latency sums use the recorded
+per-request samples, which were rounded to two decimal places.
 
-Raw metrics in `t2v_wan22_200/summary.json`.
+These historical stages predate the current cache implementation. The
+[summary](t2v_wan22_200/summary.json) includes the original workload and
+summary fingerprints so the timings can be traced to the archived run.

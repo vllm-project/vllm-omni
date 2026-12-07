@@ -12,10 +12,12 @@ import logging
 from typing import Any
 
 import torch
+from diffusers.schedulers.scheduling_flow_match_euler_discrete import FlowMatchEulerDiscreteScheduler
 
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
 from vllm_omni.diffusion.distributed.parallel_state import get_classifier_free_guidance_world_size
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
+from vllm_omni.diffusion.request import OmniDiffusionRequest
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +26,14 @@ class QwenImageCFGParallelMixin(CFGParallelMixin, ProgressBarMixin):
     """
     Base Mixin class for Qwen Image pipelines providing shared CFG methods.
     """
+
+    def supports_cached_step_resume(self, req: OmniDiffusionRequest) -> bool:
+        # The standard Qwen Euler loop needs only the latent and step index.
+        return (
+            type(self).diffuse is QwenImageCFGParallelMixin.diffuse
+            and isinstance(self.scheduler, FlowMatchEulerDiscreteScheduler)
+            and not self.scheduler.config.stochastic_sampling
+        )
 
     def diffuse(
         self,

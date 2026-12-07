@@ -973,7 +973,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             cache_backend = self.cache_backend
             original_reqs = reqs
             inter_request_outputs: list[tuple[int, DiffusionOutput]] = []
-            # Reuse only represents the final tensor. Keep staged payloads,
+            # Reuse represents completed pipeline outputs. Keep staged payloads,
             # streaming chunks and scheduler-owned KV on the full forward path.
             if cache_backend is not None and (
                 diffusion_kv_metadata is not None
@@ -990,6 +990,10 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 cache_backend = None
             if cache_backend is not None:
                 inter_request_outputs, reqs = cache_backend.short_circuit_requests(reqs, target_device=self.device)
+                inter_request_outputs = [
+                    (idx, self._prepare_output_for_transport(output, original_reqs[idx].sampling_params))
+                    for idx, output in inter_request_outputs
+                ]
                 if not reqs:
                     outputs = cache_backend.merge_hit_outputs([], inter_request_outputs)
                     self._maybe_send_stage_payload(original_reqs, outputs)
@@ -1098,6 +1102,12 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                             [req.request_id for req in reqs],
                         )
                         outputs = [DiffusionOutput(aborted=True, abort_message=str(exc)) for _ in reqs]
+                if cache_backend is not None:
+                    # Snapshot raw media. Its representation on the wire depends
+                    # on each request's transport policy and float consumers.
+                    outputs = cache_backend.post_forward_store(
+                        reqs, outputs, target_device=self.device, runner=self, is_dummy=is_dummy
+                    )
                 with record_function("prepare_output_for_transport"):
                     outputs = [
                         self._prepare_output_for_transport(output, req.sampling_params)
@@ -1109,15 +1119,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 for output in outputs:
                     output.peak_memory_mb = max(output.peak_memory_mb, batch_peak_memory_mb)
 
-            # Inter-request cache: store computed outputs for future reuse.
             if cache_backend is not None:
-                outputs = cache_backend.post_forward_store(
-                    reqs,
-                    outputs,
-                    target_device=self.device,
-                    runner=self,
-                    is_dummy=is_dummy,
-                )
                 cache_backend.after_diffuse(is_dummy=is_dummy)
 
                 # Merge exact-hit outputs back into position.

@@ -16,7 +16,15 @@ import torch.distributed as dist
 from tests.diffusion.cache.test_inter_request_backend import FakePipeline, make_req
 from vllm_omni.diffusion.cache.inter_request.backend import InterRequestCacheBackend
 from vllm_omni.diffusion.cache.inter_request.cache_store import StepLatentData
-from vllm_omni.diffusion.data import DiffusionCacheConfig
+from vllm_omni.diffusion.data import DiffusionCacheConfig, DiffusionOutput
+from vllm_omni.diffusion.media import (
+    DiffusionMediaOutput,
+    VideoMediaOutput,
+    VideoTensorEncoding,
+    VideoTensorLayout,
+    VideoTensorSpec,
+    VideoValueRange,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -101,20 +109,60 @@ def _exercise_disk_restart(rank, device):
         roots = [root]
         dist.broadcast_object_list(roots, src=0, group=group)
         cfg = DiffusionCacheConfig(inter_request_persistent_cache_dir=roots[0])
+        # Reproduce the Wan sharded VAE's rank-local result contract: only
+        # WORLD rank zero owns decoded pixels; all ranks own DiT step slices.
+        pipe = FakePipeline()
+        pipe.supports_inter_request_video_placeholders = True
+        pipe.od_config = SimpleNamespace(
+            parallel_config=SimpleNamespace(vae_patch_parallel_size=2, pipeline_parallel_size=1)
+        )
+        video = torch.arange(12, device=device).float().view(1, 3, 1, 2, 2)
+        media = DiffusionMediaOutput(
+            video=VideoMediaOutput(
+                video,
+                VideoTensorSpec(
+                    VideoTensorLayout.BCTHW, VideoTensorEncoding.NORMALIZED_FLOAT, VideoValueRange.NEGATIVE_ONE_TO_ONE
+                ),
+            ),
+            metadata={"tag": "test-video"},
+        )
+        video_req = make_req("typed video")
         backend = InterRequestCacheBackend(cfg)
-        backend.enable(FakePipeline())
+        backend.enable(pipe)
         try:
             backend.store(make_req("persist"), torch.tensor([rank + 10.0]))
+            step = torch.full((1, 4), rank + 1.0, device=device)
+            backend.before_diffuse()
+            backend.recorder.record(0, 12.0, step)
+            output = DiffusionOutput(media=media) if rank == 0 else DiffusionOutput(output=step.new_empty(0))
+            backend.post_forward_store([video_req], [output], device, None)
         finally:
             backend.shutdown()
 
         dist.barrier(group=group)
         restored = InterRequestCacheBackend(cfg)
-        restored.enable(FakePipeline())
+        restored.enable(pipe)
         try:
             hits, remaining = restored.short_circuit_requests([make_req("persist")], target_device=device)
             assert not remaining and len(hits) == 1
             assert hits[0][1].output.item() == rank + 10
+
+            hits, remaining = restored.short_circuit_requests([video_req, make_req("miss")], device)
+            assert [r.prompt for r in remaining] == ["miss"]
+            assert len(hits) == 1 and hits[0][0] == 0
+            result = hits[0][1]
+            if rank == 0:
+                assert result.output is None and not result.media.prepared_for_transport
+                assert result.media.metadata == media.metadata
+                assert result.media.video.spec == media.video.spec
+                torch.testing.assert_close(result.media.video.tensor, video)
+            else:
+                assert result.media is None and result.output.numel() == 0
+            torch.testing.assert_close(restored.lookup_step_latents(video_req, device)[0].latent, step)
+            if rank == 1:
+                restored.clear()
+            hits, remaining = restored.short_circuit_requests([video_req], device)
+            assert not hits and remaining == [video_req]
         finally:
             restored.shutdown()
         dist.barrier(group=group)

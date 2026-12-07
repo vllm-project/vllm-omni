@@ -1377,6 +1377,50 @@ def test_execute_model_batch_prepares_typed_media_before_return(monkeypatch):
 
 @pytest.mark.core_model
 @pytest.mark.cpu
+@pytest.mark.parametrize("mixed", [False, True])
+def test_inter_request_video_replay_uses_current_transport_policy(monkeypatch, mixed):
+    monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+    monkeypatch.setattr(model_runner_module, "current_omni_platform", _fake_platform_for_peak_memory())
+    raw = _raw_video_media()
+    pipeline = _BatchPipeline([DiffusionOutput(media=raw)])
+    pipeline.register_diffuse_step_hook = Mock()
+    runner = _make_batch_runner(pipeline)
+    runner.od_config.cache_backend = "inter_request"
+    runner.od_config.video_output_transport = VideoOutputTransportConfig(enable_device_postprocess=True)
+    cache = InterRequestCacheBackend(DiffusionCacheConfig())
+    cache.enable(pipeline)
+    runner.cache_backend = cache
+    cold = _make_scheduler_output(1)
+    repeat = _make_scheduler_output(2 if mixed else 1)
+    for schedule in [cold, repeat]:
+        for i, record in enumerate(schedule.scheduled_new_reqs):
+            req = record.req
+            req.prompt = f"video {i}"
+            req.sampling_params.seed = 42
+            req.is_dummy_run = lambda: False
+    try:
+        first = runner.execute_model_batch(cold, runner.od_config).runner_outputs[0].result.media
+        assert first.prepared_for_transport and first.video.spec.encoding is VideoTensorEncoding.UINT8_FRAMES
+        # Same generation, new presentation. Interpolation needs the original
+        # float samples even when the earlier caller received reduced frames.
+        repeat.scheduled_new_reqs[0].req.sampling_params.enable_frame_interpolation = True
+        pipeline.last_batch = None
+        pipeline._outputs = [DiffusionOutput(media=_raw_video_media())] if mixed else []
+        outputs = runner.execute_model_batch(repeat, runner.od_config).runner_outputs
+        hit = outputs[0].result.media
+        assert hit.prepared_for_transport and hit.video.spec.encoding is VideoTensorEncoding.NORMALIZED_FLOAT
+        torch.testing.assert_close(hit.video.tensor, raw.video.tensor)
+        if mixed:
+            assert [r.prompt for r in pipeline.last_batch.requests] == ["video 1"]
+            assert outputs[1].result.media.video.spec.encoding is VideoTensorEncoding.UINT8_FRAMES
+        else:
+            assert pipeline.last_batch is None
+    finally:
+        runner.shutdown()
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
 def test_split_diffusion_output_by_request_slices_single_and_multi_request_outputs():
     reqs = [_make_request(), _make_request()]
     reqs[0].request_id = "req-0"
