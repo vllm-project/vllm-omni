@@ -533,6 +533,7 @@ def test_offloaded_text_encoder_is_released_after_the_encode(monkeypatch, offloa
     pipe.text_encoder = _RecordingEncoder()
     pipe.tokenizer = None
     pipe._dit_rank = 0
+    pipe._conditioning_group = None
     pipe.text_encoder_tp_size = 1
     pipe.device = torch.device("cpu")
     monkeypatch.setattr(

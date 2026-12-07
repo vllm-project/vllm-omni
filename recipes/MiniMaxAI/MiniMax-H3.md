@@ -181,6 +181,38 @@ To use whole-component behavior, change the config to
 offload swaps the complete encoder and DiT and therefore has a higher
 encode-phase peak than encoder blockwise offload.
 
+### Data-parallel requests with distributed layerwise offload
+
+With DiT AllGather enabled and one rank per DP replica, MiniMax H3 keeps
+each request's conditioning on its assigned rank. The ranks must use the
+same DiT and denoise schedule so they can gather the weight shards together.
+
+When loaded in the diffusion worker, the text encoder must use
+`--text-encoder-tp-size 1` and the VAE must use
+`--vae-patch-parallel-size 1` for concurrent requests. If the
+deployment uses encoder tensor parallelism, VAE patch parallelism, or
+multiple ranks per DP replica, H3 runs one request per wave and shares
+conditioning across those ranks.
+
+With separate encoder and diffusion stages, a combined H3 deployment groups
+requests using the task in inline encoder conditioning or an explicit task.
+If the task only becomes available after a worker fetches the conditioning
+through a connector, H3 schedules one request per wave. In-request continuation
+can batch text and first-frame requests when their actual window boundaries
+match. With an external encoder, H3 uses the frame count in the inline header
+or schedules the windowed request alone if the frame count is unavailable.
+
+With DiT DP AllGather, request-level `quality=high` supports one rank per
+DiT replica when all replicas share conditioning for one request, for example
+with text encoder TP2. Use the default `cache_backend=none` at startup.
+Independent requests and multi-rank DiT replicas still require `quality=lossless`
+or the default uncached profile.
+
+Deployments with rank-local conditioning and DP AllGather reject
+[`continue_from`](../../docs/serving/videos_api.md#minimax-h3-continuation-across-requests)
+before scheduling and disable the worker-local clip cache. Use in-request
+long-video continuation on this layout.
+
 ### Two 24/32 GB GPUs: TP2 distributed layerwise offload
 
 For two PCIe consumer GPUs, combine TP2 with distributed layerwise offload

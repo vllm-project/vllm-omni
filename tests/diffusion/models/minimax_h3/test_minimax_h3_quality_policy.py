@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from types import SimpleNamespace
 
@@ -75,6 +75,28 @@ def test_high_quality_policy_emits_cache_profile_without_deployment_gates():
     assert spec.cache_config.max_continuous_cached_steps == 1
     assert spec.cache_config.enable_taylorseer is False
     assert spec.cache_config.scm_steps_mask_policy is None
+
+
+@pytest.mark.parametrize("use_allgather", [True, False])
+def test_request_cache_preserves_dlo_collective_schedule(tmp_path, use_allgather):
+    from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3.quality_policy import MiniMaxH3QualityPolicy
+    from vllm_omni.errors import OmniClientError
+
+    policy = MiniMaxH3QualityPolicy(
+        OmniDiffusionConfig(
+            model=str(tmp_path),
+            parallel_config=DiffusionParallelConfig(data_parallel_size=2),
+            enable_distributed_layerwise_offload=True,
+            dlo_use_allgather=use_allgather,
+        )
+    )
+    assert _resolve_quality(policy, quality="lossless").cache_dit is None
+    if use_allgather:
+        with pytest.raises(OmniClientError, match="DLO AllGather across data-parallel ranks"):
+            _resolve_quality(policy, quality="high")
+    else:
+        assert _resolve_quality(policy, quality="high").cache_dit is not None
 
 
 def test_h3_force_refresh_is_model_owned_and_request_scoped():

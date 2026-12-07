@@ -427,6 +427,14 @@ The server streams source files to temporary request-scoped storage and removes
 them after synchronous or asynchronous generation finishes. Models that do not
 declare latent-mask editing support reject these fields.
 
+With `--kv-isolate`, H3 rejects latent-mask editing before sampling.
+`POST /v1/videos/sync` returns HTTP 400. For an asynchronous job, the client
+receives the error when it polls `GET /v1/videos/{video_id}`. In a DLO
+AllGather wave, the other requests receive a retry message.
+
+`--kv-isolate` with reference rows also requires an attention backend that
+supports compact reference KV. `FASTVIDEO_VSA` does not support this case.
+
 ### MiniMax H3 Regenerate
 
 A server started with the
@@ -558,6 +566,13 @@ curl -s http://localhost:8091/v1/videos \
   `--additional-config '{"latent_cache_clips": N}'` to change it (`0` disables
   it). They are lost on restart and not shared across data-parallel replicas.
   A missing or evicted source returns 400; regenerate it or start a new chain.
+- MiniMax H3 rejects `continue_from` before scheduling when DLO AllGather
+  serves requests with rank-local conditioning. Every rank would need the
+  source latent for continuation, so this layout disables the worker-local
+  clip cache. With a completed source job, the synchronous endpoint returns
+  HTTP 400. The asynchronous endpoint creates a job, and polling the failed
+  job returns HTTP 400.
+  Use the in-request latent-tail continuation on this layout.
 
 ### MiniMax H3 Early-Only Video Conditioning (`keep_steps`)
 

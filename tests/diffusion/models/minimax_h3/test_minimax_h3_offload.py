@@ -191,103 +191,49 @@ def _recording_release(events, releases):
     return release
 
 
-def test_forward_releases_video_after_quantization_and_before_next_seed(monkeypatch):
+def test_forward_quantizes_and_releases_video_before_next_seed():
     from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
 
-    # MiniMaxH3VideoVAE.decode_latent ends in frames.float(), so this is what
-    # the release hook would see if it ran before the quantizer.
-    decoded_dtype = torch.float32
     events: list[str] = []
-    releases: list[torch.Tensor] = []
+    released_dtypes: list[torch.dtype] = []
+    decoded_refs: list[weakref.ref] = []
+    live_decodes_at_denoise: list[int] = []
 
     def diffuse(**kwargs):
         events.append(f"diffuse:{kwargs['seed']}")
+        live_decodes_at_denoise.append(sum(ref() is not None for ref in decoded_refs))
         return torch.zeros(1), torch.zeros(1)
 
     def decode(video_latent, audio_latent, *, height, width):
         events.append("decode")
-        return (
-            torch.zeros((1, 3, 2, height, width), dtype=decoded_dtype),
-            torch.zeros((1, 8)),
-        )
-
-    # ``forward`` indexes ``preencode_mp4`` (#7018): this test drives the
-    # tensor-decode branch, which is the one the release hook wraps.
-    context = {"num_outputs": 2, "seed": 41, "height": 4, "width": 4, "preencode_mp4": False}
-    pipeline = SimpleNamespace(
-        load_vae_decoder=True,
-        od_config=SimpleNamespace(),
-        _extract_prompt=lambda raw: ("a prompt", {}),
-        _extract_text_conditioning=lambda raw: None,
-        _extract_prepared_reference_videos=lambda raw: None,
-        _prepare_request_inputs=lambda *args, **kwargs: context,
-        _denoise_kwargs=lambda ctx: {},
-        diffuse=diffuse,
-        decode=decode,
-        _offload_model_cpu_stage_output=_recording_release(events, releases),
-        _release_stage_cache=lambda: None,
-    )
-    pipeline._file_backed_vaes = MiniMaxH3Pipeline._file_backed_vaes.__get__(pipeline)
-    request = SimpleNamespace(prompts=["a prompt"], sampling_params=SimpleNamespace())
-
-    output = MiniMaxH3Pipeline.forward(pipeline, request)
-
-    # The release must see the quantized frames, not the decoded floats.
-    assert len(releases) == 2
-    assert [tensor.dtype for tensor in releases] == [torch.uint8, torch.uint8]
-    assert decoded_dtype is not torch.uint8
-    # ... and it must still happen before the next seed reloads the DiT.
-    assert events == ["diffuse:41", "decode", "release", "diffuse:42", "decode", "release"]
-    assert output.output[0].dtype is torch.uint8
-
-
-def test_forward_drops_the_decoded_video_before_the_next_seed_diffuses(monkeypatch):
-    """Releasing the copy is not enough if a local still pins the original.
-
-    ``_offload_model_cpu_stage_output`` hands back a *new* tensor, so the
-    decoded frames stay alive for as long as anything still references them.
-    The whole point of this branch is that they are gone before the next seed
-    reloads the DiT, and ``diffuse`` is where that reload happens.
-    """
-    from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
-
-    decoded_refs: list[weakref.ref] = []
-    alive_at_diffuse: list[int] = []
-
-    def diffuse(**kwargs):
-        alive_at_diffuse.append(sum(1 for ref in decoded_refs if ref() is not None))
-        return torch.zeros(1), torch.zeros(1)
-
-    def decode(video_latent, audio_latent, *, height, width):
         video = torch.zeros((1, 3, 2, height, width), dtype=torch.float32)
         decoded_refs.append(weakref.ref(video))
         return video, torch.zeros((1, 8))
 
-    # ``forward`` indexes ``preencode_mp4`` (#7018): this test drives the
-    # tensor-decode branch, which is the one the release hook wraps.
+    def release(video):
+        events.append("release")
+        released_dtypes.append(video.dtype)
+        return video.clone()
+
     context = {"num_outputs": 2, "seed": 41, "height": 4, "width": 4, "preencode_mp4": False}
-    pipeline = SimpleNamespace(
-        load_vae_decoder=True,
-        od_config=SimpleNamespace(),
-        _extract_prompt=lambda raw: ("a prompt", {}),
-        _extract_text_conditioning=lambda raw: None,
-        _extract_prepared_reference_videos=lambda raw: None,
-        _prepare_request_inputs=lambda *args, **kwargs: context,
-        _denoise_kwargs=lambda ctx: {},
-        diffuse=diffuse,
-        decode=decode,
-        _offload_model_cpu_stage_output=lambda value: value.clone(),
-        _release_stage_cache=lambda: None,
-    )
-    pipeline._file_backed_vaes = MiniMaxH3Pipeline._file_backed_vaes.__get__(pipeline)
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.od_config = SimpleNamespace()
+    pipeline._prepare_request_inputs = lambda *args, **kwargs: context
+    pipeline._denoise_kwargs = lambda ctx: {}
+    pipeline.diffuse = diffuse
+    pipeline.decode = decode
+    pipeline._offload_model_cpu_stage_output = release
+    pipeline._release_stage_cache = lambda: None
     request = SimpleNamespace(prompts=["a prompt"], sampling_params=SimpleNamespace())
 
-    MiniMaxH3Pipeline.forward(pipeline, request)
+    output = pipeline.forward(request)
 
+    assert released_dtypes == [torch.uint8, torch.uint8]
     assert len(decoded_refs) == 2
-    # Seed 1's diffuse sees nothing decoded yet; seed 2's must not see seed 1's
-    # decoded frames still resident.
-    assert alive_at_diffuse == [0, 0]
+    assert live_decodes_at_denoise == [0, 0]
+    assert events == ["diffuse:41", "decode", "release", "diffuse:42", "decode", "release"]
+    assert output.output[0].dtype is torch.uint8
 
 
 def test_post_decode_releases_video_after_quantization(monkeypatch):

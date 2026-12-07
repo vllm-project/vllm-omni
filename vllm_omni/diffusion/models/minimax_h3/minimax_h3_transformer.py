@@ -41,6 +41,7 @@ from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION_STATE
 from vllm_omni.diffusion.layers.indexed_modulation import indexed_scale_shift_
 from vllm_omni.diffusion.models.host_weight_contract import FinalLayoutModelContract
 from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, OffloadStrategy, resolve_offload
+from vllm_omni.errors import OmniClientError
 from vllm_omni.platforms import current_omni_platform
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache
@@ -1461,7 +1462,10 @@ class MiniMaxH3DiTModel(nn.Module):
             if getattr(self, "vdn_config", None) is not None:
                 raise ValueError("--kv-isolate does not support VDN-H3")
             if global_reference_rows > 0 and not _supports_reference_kv_compaction(self.blocks):
-                raise ValueError("--kv-isolate requires no SP or pure Ulysses attention")
+                raise OmniClientError(
+                    "--kv-isolate with reference rows requires no SP or pure Ulysses attention, "
+                    "and an attention backend that supports reference KV compaction. FASTVIDEO_VSA is unsupported."
+                )
             from .reference_isolation_cache import create_isolated_reference_cache
             from .reference_kv_cache_dit import iter_minimax_h3_blocks
 
@@ -1476,7 +1480,7 @@ class MiniMaxH3DiTModel(nn.Module):
         if getattr(self, "vdn_config", None) is not None:
             raise ValueError("MiniMax H3 reference-KV offload does not support VDN-H3 hybrid attention")
         if global_reference_rows > 0 and not _supports_reference_kv_compaction(self.blocks):
-            raise ValueError(
+            raise OmniClientError(
                 "MiniMax H3 reference-KV reuse requires no SP or pure Ulysses attention, and FASTVIDEO_VSA "
                 "in neither the base attention nor any attention schedule profile"
             )
