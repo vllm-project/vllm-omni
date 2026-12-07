@@ -921,7 +921,7 @@ async def test_capture_steps_reach_the_session_ahead_of_withheld_outputs(mocker)
     assert runner is not None and request_state.streaming.enabled
     mocker.patch.object(orchestrator, "_handle_kv_ready_raw_outputs", new_callable=mocker.AsyncMock)
 
-    def final_only_process(replica_id, raw_outputs, iteration_stats=None):
+    def final_only_process(replica_id, raw_outputs, iteration_stats=None, *, prom_metrics=None):
         # The FINAL_ONLY rule of the real output processor: no output until finished.
         return [
             _audio_request_output(eco.request_id, samples=0, finished=True)
