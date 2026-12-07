@@ -24,6 +24,8 @@ def test_page_exposes_focused_call_conversation_and_log_surfaces():
     assert 'id="modelState"' in html
     assert 'id="conversation"' in html
     assert 'id="eventLog"' in html
+    assert 'id="cameraSwitchButton"' in html
+    assert 'id="transcriptToggle"' in html
     assert "<details" in html
     assert "Automatic barge-in" not in html
     assert "Server VAD" not in html
@@ -331,11 +333,10 @@ def test_aura_camera_preview_size_is_not_shared() -> None:
     app = (STATIC_ROOT / "app.js").read_text(encoding="utf-8")
     minicpm = (STATIC_ROOT / "profiles" / "minicpm_native.js").read_text(encoding="utf-8")
     qwen = (STATIC_ROOT / "profiles" / "qwen3_turn.js").read_text(encoding="utf-8")
-    html = (APP_ROOT / "index.html").read_text(encoding="utf-8")
+    css = (STATIC_ROOT / "styles.css").read_text(encoding="utf-8")
 
     assert "cameraPreviewLarge: true" in aura
     assert "cameraPreviewLarge" not in minicpm
     assert "cameraPreviewLarge" not in qwen
     assert "profile.cameraPreviewLarge" in app
-    assert "camera-preview-break" not in app
-    assert "width:96px;height:72px" in html
+    assert "[data-camera-first] .camera-tile" in css
