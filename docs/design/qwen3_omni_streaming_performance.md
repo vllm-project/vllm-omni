@@ -154,6 +154,9 @@ startup; `enforce_eager: true` on stage 2 disables inner graphs. NPU audio uses 
 host materialization path before the native data plane publishes output and
 releases each chunk slot. CUDA retains its asynchronous output path. This
 adaptation alone does not establish a performance or audio-quality gain.
+When the codec pre-transformer uses SDPA, NPU graph capture temporarily selects
+explicit attention. This avoids an unjoined stream at capture end. Uncaptured
+shapes continue to use the configured attention backend.
 The NPU duplex profile also selects MRv2. Duplex audio and interruption behavior
 still need separate validation on Ascend hardware.
 

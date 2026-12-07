@@ -321,7 +321,17 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
             prepare_code2wav_graph_runtime()
             shapes = list(npu_graph_shapes)
             npu_wrapper = NPUGraphDecoderWrapper(self, self.config.num_quantizers)
-            npu_wrapper.warmup(device, shapes)
+            # Capturing the fused NPU SDPA path can leave an auxiliary stream
+            # unjoined (ACL 107025). Capture the equivalent explicit attention
+            # operations, then restore the backend for uncaptured shapes.
+            attention_backend = self.pre_transformer.config._attn_implementation
+            try:
+                if attention_backend == "sdpa":
+                    self.pre_transformer.set_attn_implementation("eager")
+                npu_wrapper.warmup(device, shapes)
+            finally:
+                if attention_backend == "sdpa":
+                    self.pre_transformer.set_attn_implementation(attention_backend)
             self._cudagraph_wrapper = npu_wrapper
             self._cudagraph_enabled = True
             logger.info(

@@ -1,0 +1,26 @@
+# Qwen3-Omni-30B-A3B-Instruct on one 96 GB-class Ascend NPU.
+base_config: qwen3_omni_moe.yaml
+
+platforms:
+  npu:
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          talker_first_audio: false
+          codec_chunk_ramp: null
+          codec_graph_batch_sizes: [1, 2, 4, 8]
+    stages:
+      - stage_id: 0
+        devices: "0"
+        tensor_parallel_size: 1
+        gpu_memory_utilization: 0.75
+        max_num_batched_tokens: 1024
+        compilation_config:
+          cudagraph_mode: FULL
+          prefill_cudagraph_capture_token_sizes: [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024]
+      - stage_id: 1
+        devices: "0"
+        gpu_memory_utilization: 0.12
+      - stage_id: 2
+        devices: "0"
+        gpu_memory_utilization: 0.07

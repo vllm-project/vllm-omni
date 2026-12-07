@@ -1254,6 +1254,11 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                     self._last_multimodal_outputs = cast(dict[str, Any], stepped.multimodal_outputs)
             else:
                 replayed = self.cudagraph_manager.run_fullgraph(batch_desc)
+                if not dummy_run and not is_profile and getattr(self.model_config, "model_stage", None) == "thinker":
+                    if scheduler_output.total_num_scheduled_tokens > num_reqs:
+                        logger.info_once("Thinker FULL replay completed for a multi-token step")
+                    else:
+                        logger.info_once("Thinker FULL replay completed for a one-token-per-request step")
                 shared_aux = self._shares_drafter_aux_output()
                 if self.use_aux_hidden_state_outputs and not shared_aux:
                     replayed, draft_aux_hidden_states = replayed

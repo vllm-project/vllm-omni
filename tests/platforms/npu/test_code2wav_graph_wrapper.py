@@ -229,10 +229,20 @@ def test_codec_captures_npu_graphs_before_enabling(monkeypatch):
     decoder = object.__new__(Qwen3OmniMoeCode2Wav)
     torch.nn.Module.__init__(decoder)
     decoder.config = Qwen3OmniMoeCode2WavConfig()
+    decoder.pre_transformer = Mock()
+    decoder.pre_transformer.config._attn_implementation = "sdpa"
+    decoder.pre_transformer.set_attn_implementation.side_effect = (
+        lambda backend: setattr(decoder.pre_transformer.config, "_attn_implementation", backend)
+    )
     decoder._cudagraph_wrapper = None
     decoder._cudagraph_enabled = False
     wrapper = Mock()
-    wrapper.return_value.warmup.side_effect = RuntimeError("capture failed")
+
+    def fail_capture(*args):
+        assert decoder.pre_transformer.config._attn_implementation == "eager"
+        raise RuntimeError("capture failed")
+
+    wrapper.return_value.warmup.side_effect = fail_capture
     monkeypatch.setattr(code2wav_graph, "prepare_code2wav_graph_runtime", Mock())
     monkeypatch.setattr(code2wav_graph, "NPUGraphDecoderWrapper", wrapper)
     device = Mock(type="npu")
@@ -241,12 +251,14 @@ def test_codec_captures_npu_graphs_before_enabling(monkeypatch):
         decoder.enable_cudagraph(device=device, npu_graph_shapes=[(1, 4)])
     assert not decoder._cudagraph_enabled
     assert decoder._cudagraph_wrapper is None
+    assert decoder.pre_transformer.config._attn_implementation == "sdpa"
 
     wrapper.return_value.warmup.side_effect = None
     decoder.enable_cudagraph(device=device, npu_graph_shapes=[(1, 4), (2, 50)])
     wrapper.return_value.warmup.assert_called_with(device, [(1, 4), (2, 50)])
     assert decoder._cudagraph_enabled
     assert decoder._cudagraph_wrapper is wrapper.return_value
+    assert decoder.pre_transformer.config._attn_implementation == "sdpa"
 
 
 @pytest.mark.parametrize("length", [1, 7, 9, 19])

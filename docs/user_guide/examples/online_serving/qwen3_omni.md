@@ -39,6 +39,8 @@ Asynchronous chunk streaming is **enabled by default** within the bundled config
 On CUDA and NPU the same file selects model runner v2 for all three stages. The Thinker prefix cache is enabled on CUDA only; the Talker and Code2Wav keep prefix caching disabled.
 The default includes a `[1, 2, 4, 8, 16, 25]` codec chunk ramp, grouped codec graph buckets and CUDA fused Snake blocks. Eligible CUDA Talkers deliver the first audio frame directly. See the [codec tuning and opt-out settings](../../../design/qwen3_omni_streaming_performance.md) for platform conditions and overrides.
 The NPU Thinker and Talker use an Ascend model state for attention metadata while retaining Omni request lifecycle and M-RoPE handling. Code2Wav uses Ascend input batches and forward context with the shared V2 chunk lifecycle. It runs without outer graph padding and copies audio to host synchronously before publishing each output. Code2Wav captures up to 32 exact-shape NPU graphs at startup for its streaming decode windows; other shapes run eagerly and nothing is captured while serving. Set `enforce_eager: true` on stage 2 to disable them.
+
+For streaming on one Ascend NPU, select `--deploy-config vllm_omni/deploy/qwen3_omni_moe_single_npu_full.yaml`. This profile places all three stages on device 0, limits each Thinker scheduling step to 1,024 tokens and captures prefill FULL graphs through that size. It uses a four-frame first audio chunk and 25-frame subsequent chunks. The tested device exposed 91.75 GiB of memory.
 All AR and generation stages use Model Runner V2.
 
 On B200/B300-class GPUs (SM100/SM103) with cuDNN 9.20.0, Qwen3-Omni
