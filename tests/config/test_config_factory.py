@@ -1774,10 +1774,10 @@ stages:
         assert [stage.yaml_engine_args["use_v2_model_runner"] for stage in stages] == [True] * 3
         assert [stage.model_config.use_v2_model_runner for stage in structured.stage_configs] == [True] * 3
         assert all(stage.yaml_engine_args["async_chunk"] for stage in stages)
-        thinker_prefix_cache = platform == "cuda" and session_mode == "turn"
-        assert stages[0].yaml_engine_args["enable_prefix_caching"] is thinker_prefix_cache
+        cuda_turn = platform == "cuda" and session_mode == "turn"
+        assert stages[0].yaml_engine_args["enable_prefix_caching"] is cuda_turn
         assert "limit_mm_per_prompt" not in stages[0].yaml_engine_args
-        assert deploy.connectors["connector_of_shared_memory"]["extra"]["talker_first_audio"] is True
+        assert deploy.connectors["connector_of_shared_memory"]["extra"]["talker_first_audio"] is (not cuda_turn)
 
         if platform == "rocm":
             assert deploy.stages[0].engine_extras["enable_prefix_caching"] is False

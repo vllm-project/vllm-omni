@@ -283,6 +283,19 @@ Reference extraction and initial cache setup remain separate for each
 reference; speaker conditioning, attention lengths and cache trimming stay
 per request. Cache epochs remain separate unless cross-turn batching is enabled.
 
+The Whole-Euler CUDA-device graph path, including ROCm, reserves space for a
+wider query when its shared attention arena grows. Nearby shapes reuse the
+new arena without synchronizing the device and retiring the full cache again.
+If setup or warmup runs out of memory, even on a later batch, the wrapper
+checks whether dropping the reserve saves space after frame alignment. If so,
+it retires graphs using that arena, releases the buffers and retries once at
+the capacity needed by the current shape. This retry ends when capture begins.
+If the input clone still runs out of memory, or no smaller allocation is
+available, CUDA disables Whole-Euler graphs and continues the same decode
+through the step or eager path. This also applies to slot graphs. Active
+requests retain their resident history until the fallback reads it. On NPU,
+the same pre-warmup failure leaves the wrapper eligible for lazy capture.
+
 The MiniCPM Code2Wav stage runs CAM++ speaker embedding on CUDA and NPU using
 the in-tree torch model with FP32 weights and inputs, loaded from the
 checkpoint's `campplus.onnx`. On CUDA, reference preparation follows the

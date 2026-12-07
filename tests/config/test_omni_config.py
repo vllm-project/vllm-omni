@@ -1587,6 +1587,78 @@ def _qwen3_omni_pipeline() -> PipelineConfig:
     return replace(pipeline, stages=tuple(replace(s, supports_native_mrv2_data_plane=True) for s in pipeline.stages))
 
 
+def test_qwen3_omni_default_cuda_projects_one_replica_per_stage(monkeypatch):
+    from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    path = _DEPLOY_DIR / "qwen3_omni_moe.yaml"
+    deploy = load_deploy_config(path)
+    pipeline = _qwen3_omni_pipeline()
+    legacy = merge_pipeline_deploy(pipeline, deploy)
+    structured = VllmOmniConfig.from_pipeline_config(pipeline, deploy_config_path=str(path))
+    assert [s.yaml_runtime["devices"] for s in legacy] == ["0", "1", "1"]
+    assert [s.runtime_config.devices for s in structured.stage_configs] == ["0", "1", "1"]
+    assert legacy[0].yaml_engine_args["block_size"] == 16
+    thinker_args = build_engine_args_dict_from_omni_stage_config(structured.stage_configs[0], model="test-model")
+    assert thinker_args["block_size"] == 16
+    assert all(s.runtime_config.cuda_mps and s.runtime_config.num_replicas == 1 for s in structured.stage_configs)
+    assert all(s.yaml_runtime["num_replicas"] == 1 for s in legacy)
+    extra = deploy.connectors["connector_of_shared_memory"]["extra"]
+    assert (extra["initial_codec_chunk_frames"], extra["codec_chunk_frames"]) == (4, 25)
+    assert extra["codec_chunk_ramp"] is None
+    assert extra["talker_first_audio"] is False
+    assert extra["codec_state_slots"] == 32
+    assert extra["talker_text_projection_cache"] is True
+    assert extra["code_predictor_fused_seeded_uniforms"] is True
+    assert thinker_args["gpu_memory_utilization"] == 0.90
+
+
+def test_qwen3_omni_cuda_connector_overlay(tmp_path):
+    overlay = tmp_path / "overlay.yaml"
+    overlay.write_text(
+        f"base_config: {(_DEPLOY_DIR / 'qwen3_omni_moe.yaml').as_posix()}\n"
+        "connectors:\n"
+        "  connector_of_shared_memory:\n"
+        "    extra: {talker_text_projection_cache_max_mib: 16}\n"
+        "platforms:\n"
+        "  cuda:\n"
+        "    connectors:\n"
+        "      connector_of_shared_memory:\n"
+        "        extra: {codec_chunk_ramp: [1, 25], codec_state_slots: 0, talker_first_audio: true}\n"
+    )
+    resolved = _apply_platform_overrides(load_deploy_config(overlay), "cuda")
+    extra = resolved.connectors["connector_of_shared_memory"]["extra"]
+    assert extra["talker_text_projection_cache_max_mib"] == 16
+    assert extra["codec_chunk_ramp"] == [1, 25]
+    assert extra["codec_state_slots"] == 0
+    assert extra["talker_first_audio"] is True
+
+
+@pytest.mark.parametrize("platform", ["rocm", "npu", "xpu", "musa"])
+def test_qwen3_omni_default_keeps_throughput_settings_cuda_only(platform):
+    deploy = _apply_platform_overrides(load_deploy_config(_DEPLOY_DIR / "qwen3_omni_moe.yaml"), platform)
+    extra = deploy.connectors["connector_of_shared_memory"]["extra"]
+    assert extra["codec_chunk_ramp"] == [1, 2, 4, 8, 16, 25]
+    assert extra["talker_first_audio"] is True
+    assert not deploy.cuda_mps
+    assert "codec_state_slots" not in extra
+    assert "code_predictor_fused_seeded_uniforms" not in extra
+    assert "talker_text_projection_cache" not in extra
+
+
+@pytest.mark.parametrize("profile", ["qwen3_omni_moe_h200.yaml", "qwen3_omni_duplex.yaml"])
+def test_qwen3_omni_derived_cuda_profiles_keep_codec_ramp(profile):
+    deploy = _apply_platform_overrides(load_deploy_config(_DEPLOY_DIR / profile), "cuda")
+    if profile == "qwen3_omni_moe_h200.yaml":
+        assert [s.gpu_memory_utilization for s in deploy.stages] == [0.60, 0.22, 0.10]
+    extra = deploy.connectors["connector_of_shared_memory"]["extra"]
+    assert extra["codec_chunk_ramp"] == [1, 2, 4, 8, 16, 25]
+    assert extra["talker_first_audio"] is True
+    assert extra["code_predictor_fused_seeded_uniforms"] is False
+    assert extra["talker_text_projection_cache"] is False
+
+
 def test_qwen3_omni_downstream_mrv2_accepts_duplex_sessions():
     stages = [
         StageDeployConfig(stage_id=0),
@@ -1648,7 +1720,7 @@ def test_qwen3_omni_first_frame_requires_matching_codec(tmp_path, talker_model, 
 
     model = "/checkpoint"
     deploy = tmp_path / "deploy.yaml"
-    base = _DEPLOY_DIR / "qwen3_omni_moe.yaml"
+    base = _DEPLOY_DIR / "qwen3_omni_duplex.yaml"
     deploy.write_text(
         f"base_config: {base}\n"
         + (f"stages:\n  - stage_id: 1\n    engine_extras:\n      model: {talker_model}\n" if talker_model else "")
@@ -1678,7 +1750,7 @@ async def test_sync_talker_skips_first_frame_weight_rpc(tmp_path, pipeline_async
     from vllm_omni.engine.stage_init_utils import get_stage_connector_spec, load_omni_transfer_config_for_model
     from vllm_omni.engine.stage_pool import StagePool
 
-    base = _DEPLOY_DIR / "qwen3_omni_moe.yaml"
+    base = _DEPLOY_DIR / "qwen3_omni_duplex.yaml"
     deploy = tmp_path / "deploy.yaml"
     settings = (
         "async_chunk: false"
@@ -1731,7 +1803,7 @@ def test_first_frame_respects_worker_hub_cache(monkeypatch, modelscope, override
     monkeypatch.setenv("VLLM_USE_MODELSCOPE", "1" if modelscope else "0")
     monkeypatch.setenv("MODELSCOPE_CACHE", "/shared/modelscope")
     model = overrides.get("model", "org/Qwen3-Omni")
-    deploy = str(_DEPLOY_DIR / "qwen3_omni_moe.yaml")
+    deploy = str(_DEPLOY_DIR / "qwen3_omni_duplex.yaml")
     config = VllmOmniConfig.from_pipeline_config(
         _qwen3_omni_pipeline(), deploy_config_path=deploy, cli_overrides={"model": model, **overrides}
     )
@@ -1751,7 +1823,7 @@ def test_first_frame_requires_codec_match_hook(monkeypatch, declares_hook):
     from vllm_omni.platforms import current_omni_platform
 
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
-    deploy = str(_DEPLOY_DIR / "qwen3_omni_moe.yaml")
+    deploy = str(_DEPLOY_DIR / "qwen3_omni_duplex.yaml")
     config = VllmOmniConfig.from_pipeline_config(
         _qwen3_omni_pipeline(), deploy_config_path=deploy, cli_overrides={"model": "/checkpoint"}
     )
@@ -1814,7 +1886,7 @@ async def test_first_frame_stage_plans_require_static_membership(
     from vllm_omni.model_executor.models.qwen3_omni.codec_config import talker_first_audio_enabled
     from vllm_omni.platforms import current_omni_platform
 
-    deploy = str(_DEPLOY_DIR / "qwen3_omni_moe.yaml")
+    deploy = str(_DEPLOY_DIR / "qwen3_omni_duplex.yaml")
     config = VllmOmniConfig.from_pipeline_config(
         _qwen3_omni_pipeline(),
         deploy_config_path=deploy,
@@ -1934,7 +2006,7 @@ async def test_first_audio_uses_resolved_worker_checkpoints(
         return config, executor
 
     monkeypatch.setattr(stage_runtime, "build_vllm_config", build)
-    deploy = str(_DEPLOY_DIR / "qwen3_omni_moe.yaml")
+    deploy = str(_DEPLOY_DIR / "qwen3_omni_duplex.yaml")
     stages = VllmOmniConfig.from_pipeline_config(
         _qwen3_omni_pipeline(), deploy_config_path=deploy, cli_overrides=overrides
     ).stage_configs
@@ -1976,7 +2048,7 @@ def test_qwen3_omni_first_frame_checks_the_codec_incoming_connector(tmp_path, co
 
     deploy = tmp_path / "separate-connectors.yaml"
     deploy.write_text(
-        f"base_config: {_DEPLOY_DIR / 'qwen3_omni_moe.yaml'}\n"
+        f"base_config: {_DEPLOY_DIR / 'qwen3_omni_duplex.yaml'}\n"
         "connectors:\n  codec_edge:\n    name: SharedMemoryConnector\n"
         f"    extra: {json.dumps({'codec_fused_snake': True, **codec_options})}\n"
         "stages:\n  - stage_id: 2\n    input_connectors:\n      from_stage_1: codec_edge\n"
