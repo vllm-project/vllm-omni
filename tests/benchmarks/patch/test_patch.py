@@ -1088,6 +1088,68 @@ async def test_audio_speech_stream_server_wav_is_handled_explicitly(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("save_audio", [False, True])
+async def test_audio_speech_stream_streaming_wav_header_uses_received_payload(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, tmp_path, save_audio
+):
+    """Streaming WAV: the header's 0xFFFFFFFF placeholders must not become metrics.
+
+    The speech server streams response_format=wav with a 44-byte header that
+    declares unknown lengths (0xFFFFFFFF, matching OpenAI's streaming WAV).
+    getnframes() trusts the placeholder and reports 2147483647 frames —
+    44739.24 s for 48 kHz mono, a near-zero RTF, and the same bogus counts in
+    the export manifest, with export enabled and disabled. The frame count
+    must come from the received data payload instead.
+    """
+    import itertools
+
+    from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
+
+    if save_audio:
+        monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
+        patch._BENCH_AUDIO_SAVE_INDEX = itertools.count(1)
+    else:
+        monkeypatch.delenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", raising=False)
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="streaming wav check",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+    )
+    # The exact header the serving stack sends, then 0.25 s / 48 kHz mono of
+    # payload (12000 frames). The stream also splits the 12-byte magic after
+    # byte 8, so this exercises the boundary probe with a streaming header.
+    header = _create_wav_header(48000, 1, 16)
+    assert len(header) == 44
+    wav_bytes = header + _pcm_s16le_sine(0.5, 0.25)
+    mock_response = MockResponse(200, [wav_bytes[:8], wav_bytes[8:64], wav_bytes[64:]])
+    mock_session = mocker.AsyncMock()
+    mock_session.post = mocker.MagicMock(return_value=mock_response)
+
+    output = await async_request_openai_audio_speech(request_input, mock_session)
+
+    assert output.success is True
+    assert output.audio_frames == 12000
+    assert output.audio_duration == pytest.approx(0.25)
+    # The placeholder would make this divisor 44739.24 s instead of 0.25 s.
+    assert output.audio_rtf == pytest.approx((output.audio_latency or 0.0) / 0.25)
+    if not save_audio:
+        return
+    await patch._await_pending_audio_saves()
+    run_dir = Path(patch._BENCH_AUDIO_RUN_DIRS[str(tmp_path)])
+    wavs = list(run_dir.glob("bench_*.wav"))
+    assert len(wavs) == 1
+    # The stream is stored verbatim, placeholder header included: it is what
+    # the server sent, and players resolve the placeholder themselves.
+    assert wavs[0].read_bytes() == wav_bytes
+    entry = json.loads((run_dir / "manifest.jsonl").read_text(encoding="utf-8").strip())
+    assert entry["frames"] == 12000
+    assert entry["duration_s"] == pytest.approx(0.25)
+
+
+@pytest.mark.asyncio
 async def test_benchmark_duration_excludes_queued_wav_saves(monkeypatch, tmp_path):
     """A slow WAV save after the last response must not count as benchmark time.
 
@@ -1106,7 +1168,7 @@ async def test_benchmark_duration_excludes_queued_wav_saves(monkeypatch, tmp_pat
         time.sleep(0.4)
         return real_save(*args, **kwargs)
 
-    monkeypatch.setattr(patch, "_save_streamed_pcm_as_wav", side_effect=slow_save)
+    monkeypatch.setattr(patch, "_save_streamed_pcm_as_wav", slow_save)
 
     async def request_func(request_func_input, session, pbar=None):
         run_dir = patch._resolve_audio_save_run_dir(str(tmp_path))

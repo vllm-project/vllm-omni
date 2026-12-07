@@ -3069,6 +3069,25 @@ async def _await_pending_audio_saves() -> None:
         await asyncio.gather(*list(_BENCH_AUDIO_SAVE_TASKS), return_exceptions=True)
 
 
+def _wav_data_chunk_extent(buf: bytes) -> tuple[int, int] | None:
+    """Walk the RIFF chunk list; return ``(data_offset, declared_size)``.
+
+    The speech server's streaming WAV header declares an unknown length
+    (0xFFFFFFFF placeholder, matching OpenAI's streaming implementation), so
+    the declared data size cannot be trusted for frame math — callers derive
+    the frame count from the received payload instead. Returns ``None`` when
+    no ``data`` chunk is found.
+    """
+    pos = 12  # skip the RIFF prefix: "RIFF" + size + "WAVE"
+    while pos + 8 <= len(buf):
+        chunk_id = buf[pos : pos + 4]
+        declared = int.from_bytes(buf[pos + 4 : pos + 8], "little")
+        if chunk_id == b"data":
+            return pos + 8, declared
+        pos += 8 + declared + (declared & 1)  # chunks are word-aligned
+    return None
+
+
 async def async_request_openai_audio_speech(
     request_func_input: RequestFuncInput, session: aiohttp.ClientSession, pbar: tqdm | None = None
 ) -> MixRequestFuncOutput:
@@ -3179,7 +3198,22 @@ async def async_request_openai_audio_speech(
                         sample_rate = wav_file.getframerate()
                         channels = wav_file.getnchannels()
                         sample_width = wav_file.getsampwidth()
-                        total_samples = wav_file.getnframes()
+                        extent = _wav_data_chunk_extent(bytes(server_wav_bytes))
+                        if extent is None:
+                            # No parseable data chunk: fall back to the
+                            # parser's frame count rather than guessing.
+                            total_samples = wav_file.getnframes()
+                        else:
+                            data_offset, declared_size = extent
+                            received_data = max(len(server_wav_bytes) - data_offset, 0)
+                            # Streaming headers declare 0xFFFFFFFF (unknown
+                            # length); a truncated finalized stream declares
+                            # more than arrived. Both must count the received
+                            # payload, not the placeholder — trusting it
+                            # reported 2147483647 frames / 44739 s for a
+                            # 0.25 s clip and a near-zero RTF.
+                            usable = min(declared_size, received_data)
+                            total_samples = usable // (sample_width * channels)
                 else:
                     if total_pcm_bytes % (sample_width * channels):
                         raise ValueError(
