@@ -1953,7 +1953,7 @@ formats (`pcm16`, `pcm_s16le`, `s16le`, `pcm_f32le`, `g711_ulaw`,
 | `input_audio_buffer.speech_started` | 1 | Speech onset detected (server VAD, client hint, or RMS heuristic). |
 | `input_audio_buffer.speech_stopped` | 1 | Speech end detected. |
 | `input_audio_buffer.committed` | 2 | Commit accepted. OpenAI name; wraps the native `input.committed` payload under `event` (`turn_id`, `epoch`, `response_create_deferred`, ...). |
-| `duplex.input.processed` | 3 | The committed model unit has finished Stage0. Raw `input.processed` under `event` carries `session_id`, `epoch`, `item_id`, and `model_listen`. Emitted by models with `supports_input_processing_ack`; match it to commits advertising `event.processing_required: true`. |
+| `duplex.input.processed` | 3 | Stage0 finished the committed model unit. Match `event.item_id` and `event.epoch` to the commit advertising `processing_required: true`. For a speaking unit, `event.response_id` identifies its already-bound response when available. |
 | `input_audio_buffer.cleared` | 1 | Input buffer cleared (after `input_audio_buffer.clear` or `input.cancel`). |
 | `input_audio_buffer.processed` | 3 | Input-clocked sessions only: one per append / commit / `response.create`, after all of its outputs (see [Input-clocked sessions](#input-clocked-sessions)). |
 | `conversation.item.added` | 2 | Item entered history (GA spelling). OpenAI name; carries `previous_item_id` and echoes the originating event. |
@@ -2316,9 +2316,12 @@ and submits its buffered audio. A commit that only retains audio for a later
 the commit's top-level `item_id` and `event.epoch` before considering that input
 processed. A delayed `response.listen` may belong to earlier queued audio.
 `model_listen: true` means the committed unit chose silence. This includes
-Sage delegates with an empty query. For a speaking unit or a standalone tool
-call, match its `model_turn_id` and epoch to `response.created.response.metadata.duplex_event`
-when available, then wait for that response ID to finish. If the model ends the
+Sage delegates with an empty query. For a speaking unit, wait for
+`response.done` with the `event.response_id` from `duplex.input.processed`
+when present. This ID stays valid when a reply is reserved before Stage0
+confirms an interruption. Otherwise, match the unit's `model_turn_id` and epoch
+to `response.created.response.metadata.duplex_event` when available, including
+for a standalone tool call, then wait for that response ID to finish. If the model ends the
 turn without opening a response, it emits a `response.listen` with reason
 `model_turn_completed_without_output` or `continuation_limit`, the same epoch, and a matching
 `response.metadata.vllm_omni.model_turn_id`. A listen from a later

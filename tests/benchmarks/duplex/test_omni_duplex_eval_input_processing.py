@@ -115,6 +115,27 @@ def test_speaking_ack_without_turn_id_ignores_padding_and_timeout_fallback():
     assert not _residual_unit_decided(events, 1, settled_silence_is_terminal=True)
 
 
+def test_cancelled_bound_response_cannot_be_replaced_by_another_completion_for_the_same_turn():
+    ack = processed(model_listen=False)
+    ack["event"].update(model_turn_id=7, response_id="bound")
+    terminal_listen = listen()
+    terminal_listen["response"]["metadata"].update(
+        reason="model_turn_completed_without_output", epoch=0, vllm_omni={"model_turn_id": 7}
+    )
+    events = [
+        commit(),
+        {"type": "response.created", "response_id": "bound"},
+        ack,
+        {"type": "response.done", "response": {"id": "bound", "status": "cancelled"}},
+        {
+            "type": "response.created",
+            "response": {"id": "other", "metadata": {"duplex_event": {"epoch": 0, "model_turn_id": 7}}},
+        },
+    ]
+    assert not _residual_unit_decided([*events, {"type": "response.done", "response_id": "other"}], 0)
+    assert not _residual_unit_decided([*events[:4], terminal_listen], 0)
+
+
 def test_malformed_processing_promise_reports_missing_item():
     event = commit()
     del event["item_id"]

@@ -476,7 +476,7 @@ def _completion_trace(
         if event_type in {"input_audio_buffer.committed", "duplex.input.processed"}:
             details = event.get("event")
             if isinstance(details, dict):
-                for key in ("epoch", "item_id", "processing_required", "model_listen", "model_turn_id"):
+                for key in ("epoch", "item_id", "processing_required", "model_listen", "model_turn_id", "response_id"):
                     if key in details:
                         row[key] = details[key]
         if (
@@ -560,7 +560,7 @@ def _processed_commit_finished(
             if isinstance(details, dict) and details.get("item_id") == item_id and details.get("epoch") == epoch:
                 processed = details
                 decision_from = index
-        elif kind == "response.listen" and processed is not None:
+        elif kind == "response.listen" and processed is not None and processed.get("response_id") is None:
             metadata = _response_metadata(event)
             runtime = metadata.get("vllm_omni")
             if (
@@ -582,7 +582,10 @@ def _processed_commit_finished(
             open_responses.discard(response_id)
             if processed is not None and status != "cancelled":
                 turn = processed.get("model_turn_id")
-                if turn is not None:
+                bound_id = processed.get("response_id")
+                if bound_id is not None:
+                    reply_finished |= response_id == bound_id
+                elif turn is not None:
                     reply_finished |= created.get(response_id) == turn
                 else:
                     # Older processing acknowledgements do not identify a model turn.

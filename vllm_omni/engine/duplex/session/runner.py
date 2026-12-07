@@ -1175,7 +1175,8 @@ class DuplexSessionRunner:
                     "model_listen": model_listen,
                 }
                 if not model_listen:
-                    turn = item.payload.get("model_turn_id")
+                    producer_turn = item.payload.get("model_turn_id")
+                    turn = producer_turn
                     if output is not None:
                         # The final Thinker projects this snapshot next, on the same mailbox.
                         turn = self.session.active_response_turn_id
@@ -1183,6 +1184,13 @@ class DuplexSessionRunner:
                             turn = self.session.turn_id
                     if turn is not None:
                         processed["model_turn_id"] = turn
+                        if (
+                            not self.run.interruption_pending
+                            and self.session.active_response_id is not None
+                            and self.session.active_response_turn_id == turn
+                            and producer_turn in (None, turn)
+                        ):
+                            processed["response_id"] = self.session.active_response_id
                 self.emit(processed)
             return
         if item.kind == "stage_metrics":

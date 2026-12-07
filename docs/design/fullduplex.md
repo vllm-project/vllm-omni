@@ -1033,7 +1033,10 @@ for queue updates and the final validity check before delivery.
   when that row finishes prefill. The orchestrator retains the first nonempty identity through the
   segment's terminal decode and clears it at the boundary. Intermediate
   snapshots carry only the identity. For a speaking unit the benchmark waits
-  for the response belonging to its model turn to finish. A standalone tool
+  for the response belonging to its model turn to finish. If that response is
+  already bound when Stage0 acknowledges the input, the acknowledgement carries
+  its stable response ID. A response reserved during a resident interruption
+  acquires its model turn when Stage0 confirms the interruption. A standalone tool
   call carries the same epoch and model turn ID on its response. Sage classifies
   a delegate with an empty query as a listen. A turn that ends
   without output, including at the continuation limit, emits a terminal listen
