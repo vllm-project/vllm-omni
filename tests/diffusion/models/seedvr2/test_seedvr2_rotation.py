@@ -111,13 +111,15 @@ def test_read_video_ignores_non_cardinal_display_rotation(tmp_path: Path) -> Non
     clip = tmp_path / "skewed.mov"
     _write_clip(clip, 46.0)
     frames, _ = read_video(clip)
+    # A quarter turn would swap height and width; the shape alone rules it out.
     assert frames.shape == (4, _HEIGHT, _WIDTH, 3)
     actual = frames[0].numpy().astype(np.int16)
     coded_error = np.abs(actual - _pattern().astype(np.int16)).mean()
-    snapped = np.ascontiguousarray(np.rot90(_pattern(), 1))
-    snapped_error = np.abs(actual - snapped.astype(np.int16)).mean()
+    # The 180-degree reading keeps the shape, so the comparison is decisive.
+    flipped = np.ascontiguousarray(np.rot90(_pattern(), 2))
+    flipped_error = np.abs(actual - flipped.astype(np.int16)).mean()
     assert coded_error < 12
-    assert coded_error < snapped_error
+    assert coded_error < flipped_error
 
 
 def test_read_video_without_display_rotation_keeps_coded_orientation(tmp_path: Path) -> None:
