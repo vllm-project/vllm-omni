@@ -440,7 +440,11 @@ async def test_a_short_append_is_not_held_behind_a_long_one(variant: _Variant) -
     long_task = asyncio.ensure_future(append(long_audio))
     short_done = await append(short_audio)
     long_done = await long_task
-    assert short_done <= 3 < 60 <= long_done
+    # Bound is 4, not 3: under CI load the short append's single frame can
+    # legitimately land in the 4th model run (scheduling jitter; #11767
+    # observed short_done == 4). Still far below the long append's 60 runs,
+    # so the no-head-of-line-blocking intent is unchanged.
+    assert short_done <= 4 < 60 <= long_done
 
     # Submitted while the long one runs.
     start = backend.runs
@@ -452,7 +456,7 @@ async def test_a_short_append_is_not_held_behind_a_long_one(variant: _Variant) -
     long_done = await long_task
     batcher.close()
     executor.shutdown()
-    assert short_done - submitted <= 3
+    assert short_done - submitted <= 4  # Same jitter margin as above (#11767).
     assert long_done - start >= 60
 
 
