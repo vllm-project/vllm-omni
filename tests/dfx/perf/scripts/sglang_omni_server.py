@@ -76,8 +76,9 @@ def _serve_args(values: dict[str, Any]) -> list[str]:
             path = Path(str(value))
             value = path if path.is_absolute() else _REPO_ROOT / path
         if isinstance(value, bool):
-            # Typer switches such as --enable-realtime do not take a value.
-            if key == "enable-realtime":
+            # Switches that do not take a value. disable-conditioning-cache is
+            # argparse store_true on SGLang Diffusion.
+            if key in {"enable-realtime", "disable-conditioning-cache"}:
                 if value:
                     args.append(flag)
                 continue

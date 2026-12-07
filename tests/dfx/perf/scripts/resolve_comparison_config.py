@@ -624,6 +624,7 @@ DIFFUSION_PROFILES = {
     "hunyuan-image-ar-dit",
     "hunyuan-image-dit",
     "qwen-image-21-turbo",
+    "minimax-h3-image",
 }
 
 
@@ -705,8 +706,17 @@ def resolve_comparison_config(adapter_path: str | Path, *, repo_root: Path = ROO
         raise ValueError("Source model changed; review the adapter")
     for workload in workloads:
         for field in ("backend", "endpoint"):
-            if workload.get(field) != selection[field]:
+            expected = selection[field]
+            actual = workload.get(field)
+            if isinstance(expected, list):
+                if actual not in expected:
+                    raise ValueError(f"Source {field} changed; review the adapter")
+            elif actual != expected:
                 raise ValueError(f"Source {field} changed; review the adapter")
+    if isinstance(selection.get("endpoint"), list):
+        seen = {workload.get("endpoint") for workload in workloads}
+        if seen != set(selection["endpoint"]):
+            raise ValueError("Selected workloads do not cover the reviewed endpoints")
     marks = copy.deepcopy(source["mark"])
     hardware = [mark["hardware_marks"] for mark in marks if isinstance(mark, dict) and "hardware_marks" in mark]
     if len(hardware) != 1:

@@ -179,10 +179,20 @@ def test_backend_comparison_pipeline_has_only_required_jobs() -> None:
             "tests/dfx/perf/adapters/qwen_image_21_turbo_edit_h100.json",
             "h100_1",
         ),
+        "perf-sglang-minimax-h3-image-h100-1": (
+            "tests/dfx/perf/adapters/minimax_h3_image_h100_1.json",
+            "h100_1",
+        ),
+        "perf-sglang-minimax-h3-image-h100-4": (
+            "tests/dfx/perf/adapters/minimax_h3_image_h100_4.json",
+            "h100_4",
+        ),
     }
     diffusion_keys = {
         "perf-sglang-qwen-image-21-turbo-t2i",
         "perf-sglang-qwen-image-21-turbo-edit",
+        "perf-sglang-minimax-h3-image-h100-1",
+        "perf-sglang-minimax-h3-image-h100-4",
     }
     assert "perf-sglang-hunyuan-image3-ar-dit" not in by_key
     assert "perf-sglang-hunyuan-image3-dit-sp4" not in by_key

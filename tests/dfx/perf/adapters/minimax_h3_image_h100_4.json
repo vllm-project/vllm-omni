@@ -1,0 +1,47 @@
+{
+  "source": {
+    "file": "tests/dfx/perf/tests/test_minimax_h3_image_vllm_omni.json",
+    "test_name": "test_minimax_h3_image_tp4",
+    "benchmark_names": ["t2i_2048x2048_steps6", "edit_2048x2048_steps6"],
+    "model": "MiniMaxAI/MiniMax-H3-Image",
+    "hardware": {"resource": "H100", "num_cards": 4},
+    "backend": null,
+    "endpoint": ["/v1/images/generations", "/v1/images/edits"]
+  },
+  "test_name": "test_sglang_minimax_h3_image_h100_4",
+  "server_type": "sglang-diffusion",
+  "server_params": {
+    "serve_args": {"config": "tests/dfx/perf/deploy/sgl_minimax_h3_image_h100_4.yaml"}
+  },
+  "source_deploy": {
+    "profile": "minimax-h3-image",
+    "expected": {
+      "serve_args": {
+        "num-gpus": 4,
+        "tensor-parallel-size": 4,
+        "usp": 1,
+        "text-encoder-tp-size": 4
+      }
+    },
+    "target_serve_args": {
+      "backend": "sglang",
+      "num-gpus": 4,
+      "tp-size": 4,
+      "sp-degree": 1,
+      "encoder-parallel": "fold",
+      "dit-layerwise-offload": false,
+      "dit-cpu-offload": false,
+      "text-encoder-cpu-offload": false,
+      "enable-torch-compile": false,
+      "disable-conditioning-cache": true
+    }
+  },
+  "result_metadata": {
+    "comparison_status": "candidate",
+    "comparison_gaps": [
+      "Issue 192 H100 4-card rows: resident DiT TP4/SP1 with text-encoder fold, 2048x2048 six-step text-to-image and single-reference edit, concurrency 1 and 16. One server runs both official workloads.",
+      "SGLang v1.0.0 flags are num-gpus 4, tp-size 4, sp-degree 1, encoder-parallel fold, layerwise and CPU offload off, enable-torch-compile false, and disable-conditioning-cache.",
+      "Issue 192 NPU rows are not scheduled. The SGLang column is empty, so this comparison does not invent an A3 topology. The removed two-card H100 profile is not a job."
+    ]
+  }
+}

@@ -68,6 +68,8 @@ rows that already have a matching source JSON. Each job calls
 | MiniCPM Seed-TTS C64 | `perf-sglang-minicpm-o-seed-tts-c64` | `h100_2` | `tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json` |
 | Qwen-Image 2.1 Turbo T2I | `perf-sglang-qwen-image-21-turbo-t2i` | `h100_1` | `tests/dfx/perf/adapters/qwen_image_21_turbo_t2i_h100.json` |
 | Qwen-Image 2.1 Turbo edit | `perf-sglang-qwen-image-21-turbo-edit` | `h100_1` | `tests/dfx/perf/adapters/qwen_image_21_turbo_edit_h100.json` |
+| MiniMax-H3-Image 1 H100 | `perf-sglang-minimax-h3-image-h100-1` | `h100_1` | `tests/dfx/perf/adapters/minimax_h3_image_h100_1.json` |
+| MiniMax-H3-Image 4 H100 | `perf-sglang-minimax-h3-image-h100-4` | `h100_4` | `tests/dfx/perf/adapters/minimax_h3_image_h100_4.json` |
 
 MiniCPM Seed-TTS selects only `seed-tts-c64` from
 `test_minicpmo_4_5_cuda_async_seed_tts` (1088 prompts, concurrency 64).
@@ -114,8 +116,20 @@ vLLM cases. Issue 192 leaves the SGLang NPU column empty, and the public
 Ascend recipe serves this model with vLLM, so no NPU comparison job is
 scheduled.
 
+MiniMax-H3-Image H100 jobs use the same diffusion image. Each topology is
+one server start: `test_minimax_h3_image_single_gpu_dlo` on `h100_1` and
+`test_minimax_h3_image_tp4` on `h100_4`. Both jobs run official
+`t2i_2048x2048_steps6` (`random`) and `edit_2048x2048_steps6` (`random-mm`),
+each sweeping concurrency 1 and 16 at 2048×2048 with six steps. The 1-card
+deploy sets DiT TP1/SP1, layerwise offload of DiT and the text encoder,
+online AdaLN, eager, and `--disable-conditioning-cache`. The 4-card deploy
+sets DiT TP4/SP1, `--encoder-parallel fold`, resident weights, eager, and
+the same cache switch. Issue 192 leaves the A3 SGLang column empty, so no
+NPU comparison job is scheduled. The removed two-card profile is not a job.
+MiniMax H3 T2VA stays off this schedule.
+
 Rows without a matching source stay off this schedule: Qwen3-TTS 1-card C1,
-the older Qwen-Image rows, MiniMax H3, Wan2.2, H3-image, and lingbot
+the older Qwen-Image rows, MiniMax H3 T2VA, Wan2.2, and lingbot
 4-card USP4. `qwen3_omni_seed_tts_replica2.json` is not a job. The old weekly
 SGLang JSON files for Qwen3-Omni QPS, Qwen3-TTS
 20-prompt C1, Qwen-Image, MiniCPM, MiniMax, and Wan are deleted.
