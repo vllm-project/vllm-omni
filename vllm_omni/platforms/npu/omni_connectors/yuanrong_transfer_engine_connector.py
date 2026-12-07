@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import queue
 import socket
@@ -66,12 +66,26 @@ class QueryResponse:
 
 
 def _resolve_device_name(configured_device: Any, protocol: str) -> str:
-    device_name = str(expand_env_value(configured_device or "auto")).strip()
-    if device_name.lower() not in AUTO_DEVICE_VALUES:
-        return device_name
-    if protocol.lower() in {"ascend", "hccl", "npu"}:
-        return f"npu:{get_connector_local_rank()}"
-    return ""
+    """Resolve the device this connector registers its transfer pool on.
+
+    ``auto`` means the worker's own logical NPU, and only for the Ascend
+    protocols; every other value has to name an NPU this connector can use.
+    The device name reaches the Yuanrong TransferEngine verbatim, so an
+    unresolved environment reference or a device of another platform is
+    rejected here instead of surfacing later as an engine error.
+    """
+    device_name = str(expand_env_value(configured_device or "auto", strict=True, field_name="device_name")).strip()
+    if device_name.lower() in AUTO_DEVICE_VALUES:
+        if protocol.lower() in {"ascend", "hccl", "npu"}:
+            return f"npu:{get_connector_local_rank()}"
+        return ""
+    lowered = device_name.lower()
+    if lowered != "npu" and not lowered.startswith("npu:"):
+        raise ValueError(
+            f"YuanrongTransferEngineConnector requires an NPU device. Got device_name={device_name!r}. "
+            "Expected 'auto', 'npu' or 'npu:<id>'."
+        )
+    return device_name
 
 
 def _resolve_pool_device(configured_device: Any) -> str:
