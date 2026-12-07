@@ -1594,23 +1594,26 @@ def test_request_latents_reproduce_a_seeded_stochastic_sampler_step(make_cosmos3
     Supplying the noise the seed would have drawn must leave that generator where the
     seeded run has it, so the step's own noise and therefore the result are reproduced.
     """
-    from vllm_omni.diffusion.models.schedulers.scheduling_flow_match_euler_discrete import (
-        FlowMatchEulerDiscreteScheduler,
-    )
+    # The scheduler class the pipeline itself uses for distilled checkpoints.
+    from diffusers import FlowMatchEulerDiscreteScheduler
 
     pipeline = make_cosmos3_pipeline()
     shape = (1, 2, 2, 2, 2)
     model_output = torch.linspace(-1.0, 1.0, steps=16).reshape(shape)
 
-    def first_step(latents: torch.Tensor | None) -> torch.Tensor:
+    def first_step(latents: torch.Tensor | None, seed: int = 123) -> torch.Tensor:
         scheduler = FlowMatchEulerDiscreteScheduler(stochastic_sampling=True)
         scheduler.set_timesteps(4, device="cpu")
-        generator = torch.Generator().manual_seed(123)
+        generator = torch.Generator().manual_seed(seed)
         sample = pipeline._initial_noise(shape, generator, latents=latents)
         return scheduler.step(model_output, scheduler.timesteps[0], sample, generator=generator, return_dict=False)[0]
 
     seeded_noise = pipeline._initial_noise(shape, torch.Generator().manual_seed(123))
-    torch.testing.assert_close(first_step(seeded_noise.clone()), first_step(None))
+    seeded = first_step(None)
+    # Same seed: the supplied noise replaces the draw and the step's own noise is unchanged.
+    torch.testing.assert_close(first_step(seeded_noise.clone()), seeded)
+    # Another seed: the initial noise is the same, the step's own noise is not.
+    assert not torch.equal(first_step(seeded_noise.clone(), seed=456), seeded)
 
 
 def test_request_video_noise_leaves_the_sound_draw_seeded(make_cosmos3_pipeline) -> None:
