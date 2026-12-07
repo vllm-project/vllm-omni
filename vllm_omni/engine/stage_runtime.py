@@ -61,6 +61,7 @@ from vllm_omni.engine.stage_init_utils import (
     ReplicaInitPlan,
     StageMetadata,
     _inject_inferred_kv_tp_topology,
+    _resolve_omni_metadata_hook,
     acquire_device_locks,
     build_engine_args_dict,
     build_engine_args_dict_from_omni_stage_config,
@@ -77,6 +78,7 @@ from vllm_omni.engine.stage_init_utils import (
     parse_physical_device_ids,
     prepare_engine_environment,
     release_device_locks,
+    stage_pipeline_hook,
     stage_runtime_env,
 )
 from vllm_omni.engine.stage_pool import StagePool
@@ -115,6 +117,7 @@ class OmniClientConfig(TypedDict, total=False):
     client_count: int
     client_index: int
     stage_addresses: dict[int | str, dict[int | str, dict[str, Any]]]
+    first_frame_codec_stages: dict[str, int]
     input_address: str
     output_address: str
     stats_update_address: str
@@ -236,6 +239,7 @@ class StageRuntime:
         if self._client_index != -1 and not 0 <= self._client_index < self._client_count:
             raise ValueError(f"client_index must be in [0, {self._client_count}), got {self._client_index}")
         self._external_stage_addresses = (client_config or {}).get("stage_addresses")
+        self._launched_first_frame_codecs = (client_config or {}).get("first_frame_codec_stages")
         self._api_process_rank = self._client_index
 
         # Populated by initialize()
@@ -425,11 +429,19 @@ class StageRuntime:
             self._reject_unguardable_executors(stage_plans)
             self._run_stage_admission(stage_plans)
 
+        # API frontends attach to these workers and may resolve model refs later.
+        first_frame_codec_stages = {
+            str(plan.stage_id): replica.stage_connector_spec["first_frame_codec_stage_id"]
+            for plan in stage_plans
+            for replica in plan.replicas
+            if "first_frame_codec_stage_id" in replica.stage_connector_spec
+        }
         client_configs: list[OmniClientConfig] = [
             OmniClientConfig(
                 client_count=num_api_servers,
                 client_index=client_index,
                 stage_addresses={},
+                first_frame_codec_stages=first_frame_codec_stages,
             )
             for client_index in range(num_api_servers)
         ]
@@ -943,6 +955,10 @@ class StageRuntime:
                 omni_transfer_config=omni_transfer_config,
                 stage_id=stage_id,
                 async_chunk=self._async_chunk,
+                stage_config=stage_cfg,
+                # A distributed head can register remote replicas even if it
+                # initially launches every stage locally.
+                local_stages=() if isinstance(self, DistStageRuntime) else self._stage_configs,
             )
             omni_kv_connector = resolve_omni_kv_config_for_stage(omni_transfer_config, stage_id)
             num_replicas = replicas_per_stage[stage_idx]
@@ -1044,6 +1060,16 @@ class StageRuntime:
                 )
             )
 
+        for plan in stage_plans:
+            for replica in plan.replicas:
+                codec_id = replica.stage_connector_spec.get("first_frame_codec_stage_id")
+                if codec_id is not None:
+                    finalize = _resolve_omni_metadata_hook(
+                        stage_pipeline_hook(replica.stage_cfg, "first_frame_finalize_func")
+                    )
+                    assert finalize is not None, "first_frame_codec_stage_id requires first_frame_finalize_func"
+                    codec_replicas = stage_plans[codec_id].replicas
+                    finalize(replica, codec_replicas[0] if codec_replicas else None)
         return stage_plans
 
     def _get_launch_mode(self, stage_id: int) -> str:
@@ -1542,6 +1568,17 @@ class StageRuntime:
                     output_processor=output_processor,
                     stage_vllm_config=stage_vllm_config,
                     watermarkers=watermarkers,
+                    # Attached API frontends can resolve a moving ref again. Use the
+                    # dependency confirmed by the process that spawned the workers.
+                    first_frame_codec_stage_id=(
+                        self._launched_first_frame_codecs.get(str(plan.stage_id))
+                        if self._launched_first_frame_codecs is not None
+                        else (
+                            plan.replicas[0].stage_connector_spec.get("first_frame_codec_stage_id")
+                            if plan.replicas
+                            else None
+                        )
+                    ),
                     strict_watermarking=self._watermark_config is not None and self._watermark_config.strict,
                 )
             )

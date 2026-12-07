@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Literal
 
 import numpy as np
 from tokenizers import Tokenizer
@@ -17,7 +18,7 @@ from vllm_omni.engine.duplex.contracts import (
 )
 from vllm_omni.engine.duplex.plugin import DuplexDataPlane, DuplexDataPlaneContext
 from vllm_omni.engine.duplex.token_log import Decode, TokenLogConfig, log_token_record
-from vllm_omni.model_executor.common.request_outputs import coerce_int
+from vllm_omni.model_executor.common.request_outputs import coerce_int, first_completion, multimodal_output
 from vllm_omni.model_executor.common.request_outputs import coerce_int_list as _coerce_int_list
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import INTERRUPTION_KEY, MiniCPMO45DuplexPolicy
 from vllm_omni.model_executor.models.minicpmo_4_5.handoff import TEXT_WITHOUT_AUDIO_KEY
@@ -139,6 +140,17 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
         #: output record is built and no id is decoded for one.
         self.token_log: TokenLogConfig | None = None
         self.token_decode: Decode | None = None
+
+    def final_stage0_is_listen(self, output: object) -> bool:
+        completion = first_completion(output)
+        end, tail = _stage0_snapshot_ids(completion, -2)
+        state = self._requests.get(getattr(output, "request_id", None))
+        start = state.stage0_consumed_tokens if state is not None else 0
+        if end <= start or not tail:
+            return False
+        previous = tail[-2] if end - start > 1 and len(tail) == 2 else None
+        special = _special_token_ids(multimodal_output(output, completion))
+        return _stage0_unit_outcome(tail[-1], previous, special) == "listen"
 
     def begin_request(self, request_id: str) -> None:
         state = self._requests.setdefault(request_id, _RequestState())
@@ -716,7 +728,6 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
         log_turn_id = stale_turn_id if stale and stale_turn_id is not None else turn_id
         special_token_ids = _special_token_ids(mm_output)
         listen_id = special_token_ids.get("listen_token_id")
-        turn_eos_id = special_token_ids.get("turn_eos_token_id")
         terminators = {
             token_id
             for token_id in (
@@ -781,14 +792,14 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
             if text_parts:
                 yield make_result(is_listen=False, text="".join(text_parts), end_of_turn=False, model_turn_id=turn_id)
                 text_parts.clear()
-            # Later text or a SPEAK token reopens a turn after an intermediate EOS.
-            ends_turn = index > unit_start and new_token_ids[index - 1] == turn_eos_id
+            previous = new_token_ids[index - 1] if index > unit_start else None
+            outcome = _stage0_unit_outcome(token_id, previous, special_token_ids)
             unit_start = index + 1
-            if ends_turn:
+            if outcome == "turn_end":
                 yield make_result(is_listen=False, text="", end_of_turn=True, model_turn_id=turn_id)
                 turn_id += 1
                 log_turn_id += 1
-            elif token_id == listen_id:
+            elif outcome == "listen":
                 yield make_result(
                     is_listen=True,
                     model_listen=True,
@@ -1151,6 +1162,16 @@ def _completion_token_ids(completion: object) -> list[int]:
         if token_ids:
             return token_ids
     return []
+
+
+def _stage0_unit_outcome(
+    terminator: int, previous: int | None, special_token_ids: dict[str, int]
+) -> Literal["turn_end", "listen", "segment_complete"]:
+    if previous is not None and previous == special_token_ids.get("turn_eos_token_id"):
+        return "turn_end"
+    if terminator == special_token_ids.get("listen_token_id"):
+        return "listen"
+    return "segment_complete"
 
 
 def _stage0_snapshot_ids(completion: object, start: int) -> tuple[int, list[int]]:
