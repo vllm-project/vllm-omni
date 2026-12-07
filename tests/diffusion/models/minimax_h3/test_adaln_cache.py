@@ -259,11 +259,15 @@ def image_dlo_adaln_config(offload_model_config, monkeypatch):
 
 
 @pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("tp_size", [1, 2])
 def test_image_dlo_cpu_adaln_requires_explicit_opt_in(
     image_dlo_adaln_config,
     explicit,
+    tp_size,
+    monkeypatch,
 ):
     config = image_dlo_adaln_config
+    monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: tp_size)
     config.cache_config = {"minimax_h3_adaln_offload": True} if explicit else {}
     with torch.device("meta"):
         model = h3.MiniMaxH3DiTModel(config)
@@ -276,7 +280,7 @@ def test_image_dlo_cpu_adaln_requires_explicit_opt_in(
         assert all(p.device.type == "cpu" for p in parameters)
 
 
-@pytest.mark.parametrize("setting", ["hwr", "cache_disabled", "video", "tp1", "npu"])
+@pytest.mark.parametrize("setting", ["hwr", "cache_disabled", "video", "tp4", "npu"])
 def test_image_dlo_cpu_adaln_rejects_unqualified_compositions(
     image_dlo_adaln_config,
     monkeypatch,
@@ -293,7 +297,7 @@ def test_image_dlo_cpu_adaln_rejects_unqualified_compositions(
         monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: False)
         monkeypatch.setattr(h3.current_omni_platform, "is_npu", lambda: True)
     else:
-        monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
+        monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 4)
     with pytest.raises(ValueError):
         h3.MiniMaxH3DiTModel(config)
 

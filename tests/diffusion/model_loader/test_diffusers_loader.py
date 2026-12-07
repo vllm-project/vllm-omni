@@ -32,6 +32,7 @@ from vllm_omni.diffusion.model_loader.host_weight_plan import (
 from vllm_omni.diffusion.model_loader.host_weights import source_identity as source_identity_module
 from vllm_omni.diffusion.models.helios import HeliosPipeline
 from vllm_omni.diffusion.models.host_weight_contract import FinalLayoutModelContract
+from vllm_omni.diffusion.offloader.offload_plan import OffloadPlan
 from vllm_omni.diffusion.registry import DiffusionModelRegistry, initialize_model
 from vllm_omni.quantization.component_config import ComponentQuantizationConfig
 from vllm_omni.transformers_utils.repo_utils import hf_api
@@ -1076,7 +1077,8 @@ def test_dlo_transfers_loader_plan_and_skips_ordinary_weight_loading(monkeypatch
     assert loader.take_host_weight_plan() is None
 
 
-def test_compact_rank_local_layer_offload_skips_dlo_mmap_planning(monkeypatch):
+@pytest.mark.parametrize("independent_projection", [False, True])
+def test_rank_local_offload_skips_incompatible_dlo_mmap_planning(monkeypatch, independent_projection):
     import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
     from vllm_omni.diffusion.offloader.config import materialize_legacy_offload_flags
 
@@ -1096,10 +1098,15 @@ def test_compact_rank_local_layer_offload_skips_dlo_mmap_planning(monkeypatch):
         pin_cpu_memory=True,
         model="unused",
     )
+    if independent_projection:
+        od_config.diffusion_offload_config["layer_options"] = {"dit": {"resident_layers": 1}}
     materialize_legacy_offload_flags(od_config)
     loader = DiffusersPipelineLoader(LoadConfig(), od_config)
     model = nn.Module()
     model.transformer = nn.Linear(2, 2, bias=False)
+    if independent_projection:
+        model.transformer.adaln_proj = nn.Linear(2, 2, bias=False)
+        model._offload_plan = OffloadPlan(independently_managed_submodules=frozenset({"transformer.adaln_proj"}))
     calls: list[str] = []
 
     loader._init_from_load_format = lambda *_args, **_kwargs: model  # type: ignore[method-assign]
@@ -1109,7 +1116,7 @@ def test_compact_rank_local_layer_offload_skips_dlo_mmap_planning(monkeypatch):
     monkeypatch.setattr(
         loader_mod,
         "build_checkpoint_mmap_plan",
-        lambda *_args, **_kwargs: pytest.fail("ordinary rank-local offload must not plan DLO mmap"),
+        lambda *_args, **_kwargs: pytest.fail("this rank-local offload configuration must not plan DLO mmap"),
     )
 
     assert loader.load_model(load_device="cpu") is model
