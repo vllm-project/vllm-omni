@@ -168,6 +168,7 @@ def test_backend_comparison_pipeline_has_only_required_jobs() -> None:
     assert build["timeout_in_minutes"] == 120
     assert by_key["image-build-sglang-omni-npu"]["timeout_in_minutes"] == 90
     expected = {
+        "perf-sglang-qwen3-omni-seed-tts-c1": ("tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100_c1.json", "h100_2"),
         "perf-sglang-qwen3-omni-seed-tts-c64": ("tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json", "h100_2"),
         "perf-sglang-qwen3-tts-base-c64": ("tests/dfx/perf/adapters/qwen3_tts_base_h100_c64.json", "h100_2"),
         "perf-sglang-minicpm-o-seed-tts-c64": ("tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json", "h100_2"),
@@ -292,12 +293,13 @@ def test_qwen3_omni_comparison_matches_seed_tts_source() -> None:
     hardware = next(mark["hardware_marks"] for mark in config["mark"] if isinstance(mark, dict))
     assert hardware == {"res": {"cuda": "H100"}, "num_cards": 2}
     deploy = yaml.safe_load(Path(config["server_params"]["serve_args"]["config"]).read_text())
-    assert deploy["config_cls"] == "Qwen3OmniSpeechPipelineConfig"
+    assert deploy["config_cls"] == "Qwen3OmniSessionPipelineConfig"
     assert deploy["model_path"] == config["server_params"]["model"] == "Qwen/Qwen3-Omni-30B-A3B-Instruct"
+    assert deploy["max_sessions"] == 4
     assert "processes" not in deploy
     assert {name: stage["gpu"] for name, stage in deploy["stages"].items()} == {
         "image_encoder": 0,
-        "audio_encoder": 0,
+        "audio_encoder": 1,
         "thinker": 0,
         "talker_ar": 1,
         "code2wav": 1,
@@ -314,15 +316,16 @@ def test_qwen3_omni_comparison_matches_seed_tts_source() -> None:
         baseline["max_concurrency"],
         baseline["num_prompts"],
     )
-    assert workload["omni_isolate_prefix_cache"] is False
+    assert workload["omni_isolate_prefix_cache"] is True
     assert workload["benchmark_env"]["SEED_TTS_WER_EVAL"] == "0"
     assert workload["benchmark_env"]["SEED_TTS_UTMOS_EVAL"] == "0"
     assert "SEED_TTS_SIM_EVAL" not in workload["benchmark_env"]
     assert workload["seed_tts_wer_eval"] is False
     assert workload["result_validation"]["accuracy"] is False
     assert "min_seed_tts_mean_sim" not in workload["result_validation"].get("accuracy_baseline", {})
-    assert deploy["stages"]["thinker"]["engine"]["disable_radix_cache"] is True
-    assert deploy["stages"]["talker_ar"]["engine"]["disable_radix_cache"] is True
+    assert "disable_radix_cache" not in deploy["stages"]["thinker"].get("engine", {})
+    assert "engine" not in deploy["stages"]["talker_ar"]
+    assert "async_chunk" not in deploy
 
 
 def test_backend_comparison_labels_skip_npu_entry_only_for_prs() -> None:

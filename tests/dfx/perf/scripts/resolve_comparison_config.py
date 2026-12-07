@@ -109,6 +109,8 @@ def _qwen_speech_projection(
     }
     if actual != expected:
         raise ValueError(f"Source deployment changed; review the adapter: {actual}")
+    if layout == "h100-session":
+        return _qwen_session_h100_target(target, stages)
     target_stages = target["stages"]
     if target.get("config_cls") != "Qwen3OmniSpeechPipelineConfig":
         raise ValueError("SGLang pipeline class changed; review the adapter")
@@ -173,6 +175,29 @@ def _qwen_speech_projection(
         talker_chunks.get("codec_coalesce_frames"),
     ] != [actual["codec_windows"][0], 0, actual["codec_windows"][1]]:
         raise ValueError("SGLang codec windows differ from the reviewed source")
+    return _talker_sampling(stages)
+
+
+def _qwen_session_h100_target(target: dict, stages: list[dict]) -> dict:
+    """Audit the official H100 session file. It already enables historical KV and async chunk."""
+    target_stages = target["stages"]
+    placement = [target_stages[name].get("gpu") for name in ("thinker", "talker_ar", "code2wav")]
+    rendered = json.dumps(target)
+    if (
+        target.get("config_cls") != "Qwen3OmniSessionPipelineConfig"
+        or target.get("max_sessions") != 4
+        or "processes" in target
+        or placement != [0, 1, 1]
+        or target_stages["image_encoder"].get("gpu") != 0
+        or target_stages["audio_encoder"].get("gpu") != 1
+        or "disable_radix_cache" in rendered
+        or "async_chunk" in rendered
+    ):
+        raise ValueError("Official H100 session config changed; review the adapter")
+    return _talker_sampling(stages)
+
+
+def _talker_sampling(stages: list[dict]) -> dict:
     sampling = stages[1]["default_sampling_params"]
     mapping = {
         "seed": "seed",
@@ -510,11 +535,13 @@ def _speech_projection(source: dict, spec: dict, target: dict, root: Path) -> tu
         layout = "npu-a3-main"
     elif profile == "qwen3-omni-speech-h100":
         layout = "h100-one-replica"
+    elif profile == "qwen3-omni-session-h100":
+        layout = "h100-session"
     elif profile.endswith("-npu"):
         layout = "npu-two-card"
     else:
         layout = "h100-replica2"
-    if profile.startswith("qwen3-omni-speech"):
+    if profile.startswith("qwen3-omni-speech") or profile == "qwen3-omni-session-h100":
         if len(deploy_chain) != 1:
             raise ValueError("Qwen source deploy inheritance needs adapter review")
         sampling = _qwen_speech_projection(source, deploy, target, spec["expected"], layout=layout)
@@ -687,6 +714,7 @@ def resolve_comparison_config(adapter_path: str | Path, *, repo_root: Path = ROO
     if profile in {
         "qwen3-omni-speech",
         "qwen3-omni-speech-h100",
+        "qwen3-omni-session-h100",
         "qwen3-omni-speech-npu",
         "qwen3-omni-duplex-h100",
         "qwen3-omni-duplex-npu",

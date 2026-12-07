@@ -179,13 +179,14 @@ def test_h100_adapter_keeps_cuda_mark(name):
         assert "quantization" not in serve_args
     if name == "qwen3-omni":
         assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == ("seed-tts", [64], [1088])
-        assert params["omni_isolate_prefix_cache"] is False
+        assert params["omni_isolate_prefix_cache"] is True
         assert mark["num_cards"] == 2
         deploy_path = resolver.ROOT / case["server_params"]["serve_args"]["config"]
         deploy = yaml.safe_load(deploy_path.read_text(encoding="utf-8"))
+        assert deploy["config_cls"] == "Qwen3OmniSessionPipelineConfig"
         assert "processes" not in deploy
         assert [deploy["stages"][name]["gpu"] for name in ("thinker", "talker_ar", "code2wav")] == [0, 1, 1]
-        assert deploy["stages"]["thinker"]["engine"]["disable_radix_cache"] is True
+        assert "disable_radix_cache" not in deploy["stages"]["thinker"].get("engine", {})
     elif name == "qwen3-omni-duplex":
         assert (params["name"], params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == (
             "c1_response_stats",

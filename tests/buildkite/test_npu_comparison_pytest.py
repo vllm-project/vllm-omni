@@ -22,6 +22,7 @@ NPU_CASE_KEYS = (
     "perf-sglang-npu-qwen3-tts-base-c64",
 )
 CUDA_CASE_KEYS = (
+    "perf-sglang-qwen3-omni-seed-tts-c1",
     "perf-sglang-qwen3-omni-seed-tts-c64",
     "perf-sglang-qwen3-tts-base-c64",
     "perf-sglang-minicpm-o-seed-tts-c64",

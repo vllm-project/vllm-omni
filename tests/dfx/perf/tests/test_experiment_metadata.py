@@ -161,7 +161,7 @@ def test_comparison_config_has_explicit_reproducible_workload():
     )
     assert workload["num_prompts"] == 1088
     assert workload["max_concurrency"] == 64
-    assert workload["omni_isolate_prefix_cache"] is False
+    assert workload["omni_isolate_prefix_cache"] is True
     assert params["num_prompts"] == [1088]
     assert params["max_concurrency"] == [64]
 

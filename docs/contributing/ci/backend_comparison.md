@@ -63,6 +63,7 @@ rows that already have a matching source JSON. Each job calls
 
 | Model | Step key | Preset | Adapter |
 | --- | --- | --- | --- |
+| Qwen3-Omni Seed-TTS C1 | `perf-sglang-qwen3-omni-seed-tts-c1` | `h100_2` | `tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100_c1.json` |
 | Qwen3-Omni Seed-TTS C64 | `perf-sglang-qwen3-omni-seed-tts-c64` | `h100_2` | `tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json` |
 | Qwen3-TTS Base C64 | `perf-sglang-qwen3-tts-base-c64` | `h100_2` | `tests/dfx/perf/adapters/qwen3_tts_base_h100_c64.json` |
 | MiniCPM Seed-TTS C64 | `perf-sglang-minicpm-o-seed-tts-c64` | `h100_2` | `tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json` |
@@ -82,7 +83,14 @@ and NPU jobs are not scheduled. SGLang-Omni does not implement the vLLM-Omni
 The NPU Qwen3-Omni Seed-TTS adapter stays in the tree, but
 `perf-sglang-npu-qwen3-omni-seed-tts-c64` is not scheduled. talker decode
 NPUGraph capture fails in sglang-omni / torch_npu (`aclnnNonzeroV2`). The H100
-job `perf-sglang-qwen3-omni-seed-tts-c64` remains.
+jobs `perf-sglang-qwen3-omni-seed-tts-c1` and `perf-sglang-qwen3-omni-seed-tts-c64` remain.
+Both resolve the official sglang-omni `examples/qwen3_omni/session_h100.yaml`
+(`tests/dfx/perf/deploy/sgl_qwen3_omni_session_h100.yaml`): Thinker on GPU 0,
+Talker and Code2Wav on GPU 1, with the audio encoder on GPU 1 as that file
+places it. Historical KV cache and async chunk stay at the file's defaults.
+The workloads are the official `async-prefix-seed-tts-c1` (32 prompts,
+concurrency 1) and `async-prefix-seed-tts-c64` (1088 prompts, concurrency 64)
+points. WER and SIM stay off. DuplexEval stays unscheduled.
 
 HunyuanImage AR+DiT and DiT SP4 adapters, their shared deploy YAML, and the
 official source JSON stay in the tree. `perf-sglang-hunyuan-image3-ar-dit` and

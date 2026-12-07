@@ -221,7 +221,7 @@ def test_issue_192_omni_job_resolves_one_replica_adapter(comparison_runner, tmp_
     deploy = yaml.safe_load((output / "target-deploy.yaml").read_text())
     assert "processes" not in deploy
     assert case_spec["benchmark_params"][0]["max_concurrency"] == [64]
-    assert case_spec["benchmark_params"][0]["omni_isolate_prefix_cache"] is False
+    assert case_spec["benchmark_params"][0]["omni_isolate_prefix_cache"] is True
 
 
 def test_removed_weekly_cases_are_not_selectable(comparison_runner):
@@ -335,11 +335,13 @@ def test_built_weekly_image_uploads_only_validated_sglang_workloads(comparison_r
     assert pipeline["env"] == {"BACKEND_COMPARISON_COMMIT": "${BUILDKITE_COMMIT}"}
     jobs = {step["key"]: step for step in pipeline["steps"]}
     assert set(jobs) == {
+        "perf-sglang-qwen3-omni-seed-tts-c1",
         "perf-sglang-qwen3-omni-seed-tts-c64",
         "perf-sglang-qwen3-tts-base-c64",
         "perf-sglang-minicpm-o-seed-tts-c64",
     }
     for key, cards in (
+        ("perf-sglang-qwen3-omni-seed-tts-c1", 2),
         ("perf-sglang-qwen3-omni-seed-tts-c64", 2),
         ("perf-sglang-qwen3-tts-base-c64", 2),
         ("perf-sglang-minicpm-o-seed-tts-c64", 2),
