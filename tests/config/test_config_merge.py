@@ -5,9 +5,36 @@ from copy import deepcopy
 
 import pytest
 
-from vllm_omni.config.stage_config import _merge_config_fields, resolve_deploy_yaml
+from vllm_omni.config.stage_config import (
+    DeployConfig,
+    StageDeployConfig,
+    _apply_platform_overrides,
+    _merge_config_fields,
+    resolve_deploy_yaml,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@pytest.mark.parametrize("model", ["higgs", "moss"])
+def test_legacy_talker_tuning_keys_round_trip_as_canonical_names(model):
+    from vllm_omni.model_executor.models.moss_tts.configuration_moss_tts import MossTTSLocalConfig
+    from vllm_omni.transformers_utils.configs.higgs_audio_v3 import HiggsAudioV3Config
+
+    config_cls = HiggsAudioV3Config if model == "higgs" else MossTTSLocalConfig
+    aliases = config_cls.attribute_map
+    legacy = dict.fromkeys(aliases, False)
+    canonical = dict.fromkeys(aliases.values(), True)
+    config = config_cls.from_dict(legacy)
+    assert all(getattr(config, name) is False for name in canonical)
+    config.update(canonical)
+    saved = config.to_dict()
+    assert all(saved[name] is True for name in canonical)
+    assert not legacy.keys() & saved.keys()
+    mixed = config_cls(**(canonical | legacy))
+    assert all(getattr(mixed, name) is True for name in canonical)
+    config.update(legacy)
+    assert all(getattr(config, name) is False for name in canonical)
 
 
 def test_selected_fields_merge_recursively_without_mutating_inputs():
@@ -37,6 +64,51 @@ def test_recursive_deploy_inheritance(tmp_path):
     assert merged["async_chunk"] is False
 
 
+def test_platform_stage_engine_extras_merge_recursively():
+    deploy = DeployConfig(
+        stages=[
+            StageDeployConfig(
+                stage_id=0,
+                engine_extras={
+                    "hf_overrides": {
+                        "runtime": {
+                            "preserved": 1,
+                            "replaced": 1,
+                        },
+                    },
+                },
+            ),
+        ],
+        platforms={
+            "rocm": {
+                "stages": [
+                    {
+                        "stage_id": 0,
+                        "engine_extras": {
+                            "hf_overrides": {
+                                "runtime": {
+                                    "replaced": 2,
+                                },
+                            },
+                        },
+                    },
+                ],
+            },
+        },
+    )
+
+    merged = _apply_platform_overrides(deploy, platform="rocm")
+
+    assert merged.stages[0].engine_extras == {
+        "hf_overrides": {
+            "runtime": {
+                "preserved": 1,
+                "replaced": 2,
+            },
+        },
+    }
+
+
 def test_single_stage_streaming_capability_uses_central_async_resolver():
     from vllm_omni.config.stage_config import DeployConfig, _resolve_pipeline_async_chunk_enabled
     from vllm_omni.model_executor.models.qwen3_tts.pipeline import QWEN3_TTS_FUSED_PIPELINE
@@ -49,7 +121,7 @@ def test_single_stage_streaming_capability_uses_central_async_resolver():
 @pytest.mark.parametrize(
     "pipeline_key,profile,stage_count",
     [
-        ("qwen3_tts", "qwen3_tts_high_concurrency_mrv2_single_gpu.yaml", 2),
+        ("qwen3_tts", "qwen3_tts_high_concurrency_single_gpu.yaml", 2),
         ("qwen3_tts_fused", "qwen3_tts_fused_single_gpu.yaml", 1),
     ],
 )

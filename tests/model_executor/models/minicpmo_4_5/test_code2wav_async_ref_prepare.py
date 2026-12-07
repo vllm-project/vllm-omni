@@ -28,7 +28,7 @@ from tests.model_executor.models.minicpmo_4_5.test_code2wav_batching import (
     _runtime_ref_info,
 )
 from vllm_omni.core.sched.output import OmniRequestPrewarm
-from vllm_omni.model_executor.models.minicpmo_4_5.batched_token2wav import BatchedToken2Wav
+from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import MiniCPMO45Code2Wav
 from vllm_omni.platforms import current_omni_platform
 
@@ -48,17 +48,18 @@ class _SplitFakeToken2Wav(_FakeToken2Wav):
         self.device_calls = 0
         self.fail_host = False
 
-    def _prepare_prompt_host(self, prompt_wav):
+    def _prepare_prompt_cpu(self, prompt_wav):
         self.host_threads.append(threading.get_ident())
         if self.fail_host:
             raise RuntimeError("injected host failure")
         assert Path(prompt_wav).is_file()
         return ("host", prompt_wav)
 
-    def _prepare_prompt_device(self, host):
-        assert host[0] == "host"
-        self.device_calls += 1
-        return self._prepare_prompt(host[1])
+    def _prepare_prompt(self, prompt_wav, *, cpu_features=None):
+        if cpu_features is not None:
+            assert cpu_features == ("host", prompt_wav)
+            self.device_calls += 1
+        return super()._prepare_prompt(prompt_wav)
 
 
 @pytest.fixture
@@ -149,13 +150,13 @@ def test_idle_step_also_queues_the_device_half(cuda_platform):
 def test_chunk0_before_the_job_finishes_runs_inline_and_the_late_result_is_dropped(cuda_platform, monkeypatch):
     model, token2wav = _model()
     release = threading.Event()
-    original = token2wav._prepare_prompt_host
+    original = token2wav._prepare_prompt_cpu
 
     def blocked_host(prompt_wav):
         release.wait(timeout=10)
         return original(prompt_wav)
 
-    monkeypatch.setattr(token2wav, "_prepare_prompt_host", blocked_host)
+    monkeypatch.setattr(token2wav, "_prepare_prompt_cpu", blocked_host)
     model.on_requests_added([_prewarm("req-a")])
     _chunk0(model)
     assert model._ref_stats["chunk0_inline"] == 1
@@ -182,6 +183,51 @@ def test_failed_preparation_falls_back_to_inline(cuda_platform):
     _assert_no_pins(model)
 
 
+def test_device_failure_does_not_interrupt_another_voice(cuda_platform, monkeypatch):
+    model, token2wav = _model()
+    baseline, _ = _model(async_prepare=False)
+    original = token2wav._prepare_prompt
+
+    def fail_first_install(path, *, cpu_features=None):
+        if cpu_features is not None:
+            monkeypatch.setattr(token2wav, "_prepare_prompt", original)
+            raise ValueError("unsupported speaker input")
+        return original(path)
+
+    monkeypatch.setattr(token2wav, "_prepare_prompt", fail_first_install)
+    model.on_requests_added([_prewarm("a"), _prewarm("b", _REF_B)])
+    _finish_jobs(model)
+    infos = [_runtime_ref_info("a", _REF_A), _runtime_ref_info("b", _REF_B)]
+    got = _forward(model, infos, request_ids=["a", "b"]).multimodal_outputs["model_outputs"]
+    want = _forward(baseline, infos, request_ids=["a", "b"]).multimodal_outputs["model_outputs"]
+    torch.testing.assert_close(got, want, rtol=0, atol=0)
+    assert model._ref_stats["async_failed"] == model._ref_stats["chunk0_inline"] == 1
+    assert model._ref_stats["chunk0_prepared_async"] == 1
+    _assert_no_pins(model)
+
+
+def test_outstanding_budget_spans_jobs_and_pins(cuda_platform, monkeypatch):
+    monkeypatch.setattr("vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav._MAX_QUEUED_PREFETCHES", 2)
+    model, _ = _model(capacity=0)
+    for i in range(6):
+        model.on_requests_added([_prewarm(str(i), torch.eye(6)[i])])
+        _finish_jobs(model)
+        model.run_idle_prefetch()
+    assert set(model._prefetch_pins) == {"0", "1"}
+    assert model._ref_stats["async_queue_full"] == 4
+    assert len(model.backend._prompt_features) == len(list(Path(model._runtime_prompt_dir.name).glob("*.wav"))) == 2
+
+    _chunk0(model, torch.eye(6)[0], "0")
+    model.on_requests_added([_prewarm("2"), _prewarm("3", _REF_B)])
+    assert set(model._ref_jobs) == {"2"}
+    model.on_requests_finished(["1"])
+    model.on_requests_added([_prewarm("3", _REF_B)])
+    assert set(model._ref_jobs) == {"2", "3"}
+    _finish_jobs(model)
+    model.run_idle_prefetch()
+    assert set(model._prefetch_pins) == {"2", "3"}
+
+
 def test_finishing_before_chunk0_cancels_the_job_and_releases_the_pin(cuda_platform):
     model, _ = _model()
     model.on_requests_added([_prewarm("req-a")])
@@ -196,14 +242,14 @@ def test_finishing_before_chunk0_cancels_the_job_and_releases_the_pin(cuda_platf
 def _block_host(token2wav: _SplitFakeToken2Wav, monkeypatch) -> tuple[threading.Event, threading.Event]:
     """Hold the worker inside the host half, after it has written the WAV."""
     entered, release = threading.Event(), threading.Event()
-    original = token2wav._prepare_prompt_host
+    original = token2wav._prepare_prompt_cpu
 
     def blocked_host(prompt_wav):
         entered.set()
         release.wait(timeout=10)
         return original(prompt_wav)
 
-    monkeypatch.setattr(token2wav, "_prepare_prompt_host", blocked_host)
+    monkeypatch.setattr(token2wav, "_prepare_prompt_cpu", blocked_host)
     return entered, release
 
 
