@@ -89,3 +89,20 @@ with code 1011; rejected client input closes with code 1008.
 Reconnecting starts a new episode even with the same rollout ID. The client
 owns command execution and robot control. CPU tests cover protocol/lifecycle;
 model numerical, hardware and simulation evidence belongs in its guide/recipe.
+
+## Integration boundary
+
+Phase 1 ships in-tree so Praxis and its transport can be tested and deployed
+together. The adapter translates and validates the Positronic wire protocol;
+worker reservation, model history and inference remain in the native policy.
+It calls the shared robot serving object's `build_request`, `generate_result`,
+`close_sessions`, `has_single_worker` and `get_policy_model_config` interfaces.
+`await_policy` handles in-flight disconnects. Native command replies do not use
+OpenPI's action-array envelope; OpenPI still validates its own action replies.
+
+An external endpoint plugin remains a possible packaging follow-up, not a
+requirement for this release. Extraction would retain the shared codec, serving
+interface and 64 MiB WebSocket transport limit in Omni, and would need plugin
+startup/cleanup integration and tests for plugin selection. No `VLLM_PLUGINS`
+setting or separate Positronic package is required for this in-tree adapter.
+See the [RFC discussion](https://github.com/vllm-project/vllm-omni/issues/10490#issuecomment-7405460685).
