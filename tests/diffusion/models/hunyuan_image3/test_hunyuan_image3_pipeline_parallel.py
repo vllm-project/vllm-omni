@@ -617,3 +617,454 @@ def _null_context():
     from contextlib import nullcontext
 
     return nullcontext()
+
+
+def test_paged_kv_negative_cfg_prefill_routes_activations_across_pp_stages(monkeypatch):
+    from contextlib import contextmanager
+
+    wire: dict[str, torch.Tensor] = {}
+    active_prefill_events: list[tuple[int, int, int]] = []
+    prefill_active = False
+
+    class _DoneHandle:
+        def __init__(self) -> None:
+            self.waited = False
+
+        def is_completed(self) -> bool:
+            return self.waited
+
+        def wait(self) -> None:
+            self.waited = True
+
+    send_handles: list[_DoneHandle] = []
+
+    class _FakePPGroup:
+        world_size = 2
+
+        def __init__(self, rank: int) -> None:
+            self.is_first_rank = rank == 0
+            self.is_last_rank = rank == 1
+
+        def isend_tensor_dict(self, tensor_dict, nonblocking_metadata=False):
+            assert nonblocking_metadata is False
+            wire.clear()
+            wire.update({k: v.detach().clone() for k, v in tensor_dict.items()})
+            handle = _DoneHandle()
+            send_handles.append(handle)
+            return [handle]
+
+        def recv_tensor_dict(self):
+            return {k: v.detach().clone() for k, v in wire.items()}
+
+    class _StageBackbone(torch.nn.Module):
+        def __init__(self, stage_rank: int) -> None:
+            super().__init__()
+            self.stage_rank = stage_rank
+            self.seen_inputs: list[tuple[object, object, bool, int, bool]] = []
+            self.embed_tokens = torch.nn.Embedding(16, 4) if stage_rank == 0 else PPMissingLayer()
+
+        def forward(
+            self,
+            input_ids=None,
+            inputs_embeds=None,
+            uncond_cfg_prefill=False,
+            ar_kv_reuse_len=0,
+            intermediate_tensors=None,
+            **kwargs,
+        ):
+            self.seen_inputs.append(
+                (input_ids, intermediate_tensors, uncond_cfg_prefill, ar_kv_reuse_len, prefill_active)
+            )
+            if intermediate_tensors is not None:
+                hidden = intermediate_tensors["hidden_states"] + 2.0
+            else:
+                hidden = inputs_embeds + 1.0
+            if self.stage_rank == 0:
+                return IntermediateTensors({"hidden_states": hidden})
+            return SimpleNamespace(
+                __getitem__=lambda _self, idx: hidden,
+                past_key_values=None,
+                hidden_states=(hidden,),
+                attentions=None,
+            )
+
+    def _build_stage_pipeline(stage_rank: int):
+        host = object.__new__(pipeline_module.HunyuanImage3Pipeline)
+        torch.nn.Module.__init__(host)
+        host.config = SimpleNamespace(use_return_dict=True, hidden_size=4)
+        host.hf_config = SimpleNamespace(patch_size=2)
+        host.od_config = SimpleNamespace(step_execution=False)
+        host.vllm_config = SimpleNamespace()
+        host.model = _StageBackbone(stage_rank)
+        host._check_inputs = lambda *a, **k: None
+        host.get_pos_emb = lambda custom_pos_emb, position_ids: custom_pos_emb
+        host._uses_scheduler_paged_kv = lambda: False
+        host.ragged_final_layer = lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("ragged_final_layer must not run during uncond_cfg_prefill")
+        )
+        t2i = object.__new__(transformer_module.HunyuanImage3Text2ImagePipeline)
+        t2i.model = host
+        return host, t2i
+
+    stage0_host, stage0_t2i = _build_stage_pipeline(0)
+    stage1_host, stage1_t2i = _build_stage_pipeline(1)
+    with torch.no_grad():
+        stage0_host.model.embed_tokens.weight.fill_(5.0)
+
+    current_stage = 0
+
+    @contextmanager
+    def _fake_paged_kv_prefill(seq_id: int, num_tokens: int):
+        nonlocal prefill_active
+        active_prefill_events.append((current_stage, seq_id, num_tokens))
+        prefill_active = True
+        try:
+            yield
+        finally:
+            prefill_active = False
+
+    monkeypatch.setattr(transformer_module, "is_forward_context_available", lambda: False)
+    monkeypatch.setattr(transformer_module, "get_paged_kv_computed_tokens", lambda: (3, 1))
+    monkeypatch.setattr(transformer_module, "paged_kv_prefill", _fake_paged_kv_prefill)
+    monkeypatch.setattr(transformer_module, "is_pp_group_initialized", lambda: True)
+    monkeypatch.setattr("vllm.forward_context.set_forward_context", lambda *a, **k: nullcontext())
+
+    def _make_inputs():
+        input_ids = torch.tensor([[1, 2, 3, 4, 5], [6, 7, 8, 9, 10]])
+        model_kwargs = {
+            "attention_mask": torch.ones(2, 1, 5, 5),
+            "position_ids": torch.arange(5).unsqueeze(0).expand(2, 5).clone(),
+            "custom_pos_emb": (torch.ones(2, 5, 2), torch.ones(2, 5, 2)),
+            "query_lens": [5, 5],
+            "image_mask": torch.zeros(2, 5, dtype=torch.bool),
+            "gen_timestep_scatter_index": torch.tensor([[4], [4]]),
+        }
+        return input_ids, model_kwargs
+
+    current_stage = 0
+    monkeypatch.setattr(transformer_module, "get_pp_group", lambda: _FakePPGroup(0))
+    ids0, kwargs0 = _make_inputs()
+    out_ids0, reuse0 = stage0_t2i._maybe_handle_ar_kv_reuse(
+        ids0, kwargs0, batch_size=1, cfg_parallel_ready=False, cfg_rank=None, device=torch.device("cpu")
+    )
+    assert reuse0 == 3
+    assert out_ids0.shape == (2, 2)
+    assert len(send_handles) == 1
+    assert send_handles[0].waited is True
+    assert "hidden_states" in wire
+    torch.testing.assert_close(wire["hidden_states"], torch.full((1, 2, 4), 6.0))
+    assert stage0_host.model.seen_inputs[0][4] is True
+
+    current_stage = 1
+    monkeypatch.setattr(transformer_module, "get_pp_group", lambda: _FakePPGroup(1))
+    ids1, kwargs1 = _make_inputs()
+    out_ids1, reuse1 = stage1_t2i._maybe_handle_ar_kv_reuse(
+        ids1, kwargs1, batch_size=1, cfg_parallel_ready=False, cfg_rank=None, device=torch.device("cpu")
+    )
+    assert reuse1 == 3
+    assert out_ids1.shape == (2, 2)
+    assert active_prefill_events == [(0, 1, 3), (1, 1, 3)]
+    assert len(stage1_host.model.seen_inputs) == 1
+    seen_ids, seen_it, seen_uncond, seen_ar_len, seen_active = stage1_host.model.seen_inputs[0]
+    assert seen_ids is None
+    assert seen_uncond is True
+    assert seen_ar_len == 1
+    assert seen_active is True
+    assert isinstance(seen_it, IntermediateTensors)
+    torch.testing.assert_close(seen_it["hidden_states"], torch.full((1, 2, 4), 6.0))
+
+
+@pytest.mark.parametrize(
+    ("scenario", "stage0_match", "stage1_match"),
+    [
+        (
+            "missing_stage0_layer",
+            "missing key/value tensors for layer 0",
+            "AR KV cache validation failed on another pipeline parallel stage.*layer 0",
+        ),
+        (
+            "missing_stage1_layer",
+            "AR KV cache validation failed on another pipeline parallel stage.*layer 1",
+            "missing key/value tensors for layer 1",
+        ),
+        (
+            "stage1_shorter_than_negative_boundary",
+            "negative CFG prefill boundary",
+            "negative CFG prefill boundary",
+        ),
+    ],
+)
+def test_dense_ar_kv_validation_failure_aborts_all_pp_stages_before_exchange(
+    monkeypatch, scenario, stage0_match, stage1_match
+):
+    import threading
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.models.hunyuan_image3.hunyuan_image3_tokenizer import TokenizerEncodeOutput
+
+    stage_local = threading.local()
+    barrier = threading.Barrier(2, timeout=5.0)
+    shared_statuses: list[object] = [None, None]
+    cpu_group_sentinel = object()
+
+    class _StrictNoExchangePPGroup:
+        world_size = 2
+        cpu_group = cpu_group_sentinel
+
+        def __init__(self, rank: int) -> None:
+            self.is_first_rank = rank == 0
+            self.is_last_rank = rank == 1
+
+        def isend_tensor_dict(self, *_args, **_kwargs):
+            raise AssertionError("isend_tensor_dict must not run when AR KV validation fails")
+
+        def recv_tensor_dict(self):
+            raise AssertionError("recv_tensor_dict must not run when AR KV validation fails")
+
+    def _fake_all_gather_object(output_list, obj, group=None):
+        assert group is cpu_group_sentinel
+        rank = stage_local.rank
+        shared_statuses[rank] = obj
+        barrier.wait()
+        output_list[:] = list(shared_statuses)
+
+    def _make_stage(stage_rank: int):
+        layer = SimpleNamespace(layer_idx=stage_rank)
+        decoder = object.__new__(HunyuanImage3Model)
+        decoder.layers = [layer, PPMissingLayer()] if stage_rank == 0 else [PPMissingLayer(), layer]
+        decoder.start_layer = stage_rank
+        decoder.end_layer = stage_rank + 1
+        host = SimpleNamespace(
+            config=SimpleNamespace(cfg_distilled=False),
+            model=decoder,
+            inject_ar_kv_into_layers=Mock(),
+        )
+        t2i = object.__new__(transformer_module.HunyuanImage3Text2ImagePipeline)
+        t2i._guidance_scale = 5.0
+        t2i.model = host
+        return t2i, host
+
+    if scenario == "missing_stage0_layer":
+        ar_kv_data = {1: {"key": torch.zeros(8, 1, 2), "value": torch.zeros(8, 1, 2)}}
+        neg_boundary = 4
+    elif scenario == "missing_stage1_layer":
+        ar_kv_data = {0: {"key": torch.zeros(8, 1, 2), "value": torch.zeros(8, 1, 2)}}
+        neg_boundary = 4
+    else:
+        ar_kv_data = {
+            0: {"key": torch.zeros(8, 1, 2), "value": torch.zeros(8, 1, 2)},
+            1: {"key": torch.zeros(3, 1, 2), "value": torch.zeros(3, 1, 2)},
+        }
+        neg_boundary = 4
+
+    def _make_inputs():
+        input_ids = torch.arange(24).reshape(2, 12)
+        tokenizer_output = TokenizerEncodeOutput(
+            think_recaption_end_pos=[[8]],
+            uncond_cfg_start_pos=[[None], [neg_boundary]],
+            joint_image_slices=[[]],
+        )
+        kwargs = {
+            "ar_kv_data": ar_kv_data,
+            "tokenizer_output": tokenizer_output,
+            "query_lens": [12, 12],
+            "attention_mask": torch.ones(2, 1, 12, 12),
+            "position_ids": input_ids.clone(),
+            "custom_pos_emb": (torch.ones(2, 12, 2), torch.ones(2, 12, 2)),
+            "image_mask": torch.zeros_like(input_ids, dtype=torch.bool),
+            "gen_timestep_scatter_index": torch.tensor([[9], [9]]),
+        }
+        return input_ids, kwargs
+
+    pp_groups = [_StrictNoExchangePPGroup(0), _StrictNoExchangePPGroup(1)]
+    monkeypatch.setattr(transformer_module, "is_forward_context_available", lambda: False)
+    monkeypatch.setattr(transformer_module, "get_paged_kv_computed_tokens", lambda: ())
+    monkeypatch.setattr(transformer_module, "is_pp_group_initialized", lambda: True)
+    monkeypatch.setattr(transformer_module, "get_pp_group", lambda: pp_groups[stage_local.rank])
+    monkeypatch.setattr(torch.distributed, "all_gather_object", _fake_all_gather_object)
+
+    stages = [_make_stage(0), _make_stage(1)]
+    errors: list[BaseException | None] = [None, None]
+
+    def _run(rank: int) -> None:
+        stage_local.rank = rank
+        t2i, _ = stages[rank]
+        ids, kwargs = _make_inputs()
+        try:
+            t2i._maybe_handle_ar_kv_reuse(
+                ids, kwargs, batch_size=1, cfg_parallel_ready=False, cfg_rank=None, device=torch.device("cpu")
+            )
+        except BaseException as exc:
+            errors[rank] = exc
+
+    threads = [threading.Thread(target=_run, args=(rank,)) for rank in (0, 1)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+        assert not t.is_alive(), "PP stage hung waiting for peer after validation failure"
+
+    import re
+
+    assert isinstance(errors[0], ValueError)
+    assert isinstance(errors[1], ValueError)
+    assert re.search(stage0_match, str(errors[0]))
+    assert re.search(stage1_match, str(errors[1]))
+    stages[0][1].inject_ar_kv_into_layers.assert_not_called()
+    stages[1][1].inject_ar_kv_into_layers.assert_not_called()
+
+
+def test_dense_ar_kv_validation_syncs_min_reuse_len_across_pp_stages(monkeypatch):
+    import queue
+    import threading
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.models.hunyuan_image3.hunyuan_image3_tokenizer import TokenizerEncodeOutput
+
+    stage_local = threading.local()
+    barrier = threading.Barrier(2, timeout=5.0)
+    shared_statuses: list[object] = [None, None]
+    cpu_group_sentinel = object()
+    channel: queue.Queue[dict[str, torch.Tensor]] = queue.Queue()
+
+    class _DoneHandle:
+        def is_completed(self) -> bool:
+            return True
+
+        def wait(self) -> None:
+            return None
+
+    class _ThreadedPPGroup:
+        world_size = 2
+        cpu_group = cpu_group_sentinel
+
+        def __init__(self, rank: int) -> None:
+            self.is_first_rank = rank == 0
+            self.is_last_rank = rank == 1
+
+        def isend_tensor_dict(self, tensor_dict, nonblocking_metadata=False):
+            channel.put({k: v.detach().clone() for k, v in tensor_dict.items()})
+            return [_DoneHandle()]
+
+        def recv_tensor_dict(self):
+            return channel.get(timeout=5.0)
+
+    def _fake_all_gather_object(output_list, obj, group=None):
+        assert group is cpu_group_sentinel
+        rank = stage_local.rank
+        shared_statuses[rank] = obj
+        barrier.wait()
+        output_list[:] = list(shared_statuses)
+
+    class _StageBackbone(torch.nn.Module):
+        def __init__(self, stage_rank: int) -> None:
+            super().__init__()
+            self.stage_rank = stage_rank
+            self.start_layer = stage_rank
+            self.end_layer = stage_rank + 1
+            layer = SimpleNamespace(layer_idx=stage_rank)
+            self.layers = [layer, PPMissingLayer()] if stage_rank == 0 else [PPMissingLayer(), layer]
+            self.embed_tokens = torch.nn.Embedding(32, 4) if stage_rank == 0 else PPMissingLayer()
+            self.seen_seq_lens: list[int] = []
+
+        def iter_local_decoder_layers(self):
+            return HunyuanImage3Model.iter_local_decoder_layers(self)
+
+        def forward(
+            self,
+            input_ids=None,
+            inputs_embeds=None,
+            uncond_cfg_prefill=False,
+            intermediate_tensors=None,
+            **kwargs,
+        ):
+            hidden = (
+                inputs_embeds + 1.0 if intermediate_tensors is None else intermediate_tensors["hidden_states"] + 2.0
+            )
+            self.seen_seq_lens.append(hidden.shape[1])
+            if self.stage_rank == 0:
+                return IntermediateTensors({"hidden_states": hidden})
+            return SimpleNamespace(
+                __getitem__=lambda _self, idx: hidden,
+                past_key_values=None,
+                hidden_states=(hidden,),
+                attentions=None,
+            )
+
+    def _build_stage(stage_rank: int):
+        host = object.__new__(pipeline_module.HunyuanImage3Pipeline)
+        torch.nn.Module.__init__(host)
+        host.config = SimpleNamespace(use_return_dict=True, hidden_size=4, cfg_distilled=False)
+        host.hf_config = SimpleNamespace(patch_size=2)
+        host.od_config = SimpleNamespace(step_execution=False)
+        host.vllm_config = SimpleNamespace()
+        host.model = _StageBackbone(stage_rank)
+        host._check_inputs = lambda *a, **k: None
+        host.get_pos_emb = lambda custom_pos_emb, position_ids: custom_pos_emb
+        host._uses_scheduler_paged_kv = lambda: False
+        host.inject_ar_kv_into_layers = Mock()
+        t2i = object.__new__(transformer_module.HunyuanImage3Text2ImagePipeline)
+        t2i._guidance_scale = 5.0
+        t2i.model = host
+        return t2i, host
+
+    stages = [_build_stage(0), _build_stage(1)]
+    pp_groups = [_ThreadedPPGroup(0), _ThreadedPPGroup(1)]
+    ar_kv_data = {
+        0: {"key": torch.zeros(8, 1, 2), "value": torch.zeros(8, 1, 2)},
+        1: {"key": torch.zeros(5, 1, 2), "value": torch.zeros(5, 1, 2)},
+    }
+
+    monkeypatch.setattr(transformer_module, "is_forward_context_available", lambda: False)
+    monkeypatch.setattr(transformer_module, "get_paged_kv_computed_tokens", lambda: ())
+    monkeypatch.setattr(transformer_module, "is_pp_group_initialized", lambda: True)
+    monkeypatch.setattr(transformer_module, "get_pp_group", lambda: pp_groups[stage_local.rank])
+    monkeypatch.setattr(torch.distributed, "all_gather_object", _fake_all_gather_object)
+    monkeypatch.setattr("vllm.forward_context.set_forward_context", lambda *a, **k: nullcontext())
+
+    results: list[tuple[torch.Tensor, int] | None] = [None, None]
+    errors: list[BaseException | None] = [None, None]
+
+    def _run(rank: int) -> None:
+        stage_local.rank = rank
+        t2i, _ = stages[rank]
+        input_ids = torch.arange(24).reshape(2, 12)
+        tokenizer_output = TokenizerEncodeOutput(
+            think_recaption_end_pos=[[8]],
+            uncond_cfg_start_pos=[[None], [2]],
+            joint_image_slices=[[]],
+        )
+        kwargs = {
+            "ar_kv_data": ar_kv_data,
+            "tokenizer_output": tokenizer_output,
+            "query_lens": [12, 12],
+            "attention_mask": torch.ones(2, 1, 12, 12),
+            "position_ids": input_ids.clone(),
+            "custom_pos_emb": (torch.ones(2, 12, 2), torch.ones(2, 12, 2)),
+            "image_mask": torch.zeros_like(input_ids, dtype=torch.bool),
+            "gen_timestep_scatter_index": torch.tensor([[9], [9]]),
+        }
+        try:
+            results[rank] = t2i._maybe_handle_ar_kv_reuse(
+                input_ids, kwargs, batch_size=1, cfg_parallel_ready=False, cfg_rank=None, device=torch.device("cpu")
+            )
+        except BaseException as exc:
+            errors[rank] = exc
+
+    threads = [threading.Thread(target=_run, args=(rank,)) for rank in (0, 1)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+
+    assert errors == [None, None]
+    assert results[0] is not None and results[1] is not None
+    assert results[0][1] == 5
+    assert results[1][1] == 5
+    assert results[0][0].shape == (2, 7)
+    assert results[1][0].shape == (2, 7)
+    stages[0][1].inject_ar_kv_into_layers.assert_called_once_with(ar_kv_data, 5)
+    stages[1][1].inject_ar_kv_into_layers.assert_called_once_with(ar_kv_data, 5)
+    assert stages[0][1].model.seen_seq_lens == [3]
+    assert stages[1][1].model.seen_seq_lens == [3]
