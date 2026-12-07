@@ -500,11 +500,11 @@ def test_joyai_system_prompt_extra_replaces_silence_persona():
 
 
 def test_delegate_action_precedes_session_instructions_in_system_prompt():
-    from vllm_omni.experimental.fullduplex.joyvl.decision.prompts import SILENT_SYSTEM_PROMPT
     from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.delegation import (
         delegation_system_section,
         delegation_tool_definition,
     )
+    from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.prompts import SILENT_SYSTEM_PROMPT
 
     runtime = {"instructions": "Answer delegated results aloud.", "realtime_tools": [delegation_tool_definition()]}
     assert JoyAIDuplexPlugin._system_prompt(runtime) == "\n\n".join(
@@ -1563,6 +1563,8 @@ async def test_async_chunk_prewarm_request_crosses_engine_wire(mocker, monkeypat
     # joyai_vl_interaction_duplex.yaml: the Talker is orchestrator-fed, Code2Wav is prewarmed.
     orchestrator.async_chunk = True
     clients[1].custom_process_input_func = joyai_action_to_tts
+    # FakeStageClient defaults to a custom input processor; Code2Wav has none, so it takes async chunks.
+    clients[2].custom_process_input_func = None
 
     async def process_inputs(stage_id, *, request_id, params, **kwargs):
         return _processed_request(request_id, params)
@@ -1601,6 +1603,8 @@ async def test_async_chunk_turn_without_speech_aborts_prewarmed_code2wav(mocker,
     orchestrator, clients, rpc_q, _ = _build(stages=3, plugin=plugin)
     orchestrator.async_chunk = True
     clients[1].custom_process_input_func = joyai_action_to_tts
+    # FakeStageClient defaults to a custom input processor; Code2Wav has none, so it takes async chunks.
+    clients[2].custom_process_input_func = None
 
     async def process_inputs(stage_id, *, request_id, params, **kwargs):
         return _processed_request(request_id, params)

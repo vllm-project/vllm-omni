@@ -419,6 +419,10 @@ class DuplexUnitOutputs:
 class DuplexDataPlane(ABC):
     """Projects raw stage outputs of one model into internal duplex events."""
 
+    def final_stage0_is_listen(self, output: object) -> bool:
+        """Read a final Stage0 unit's listen outcome before projecting it on the session mailbox."""
+        return False
+
     @abstractmethod
     def begin_request(self, request_id: str) -> None: ...
 
@@ -666,6 +670,28 @@ class DuplexModelPlugin(ABC):
             "sample_rate_hz": int(self.silence_continuation_sample_rate_hz),
         }
 
+    def interruption_payload(self) -> dict[str, object] | None:
+        """An ordered model control unit that stops a reply while retaining its request.
+
+        Opting in requires a projected ``interruption_completed`` result after
+        this unit, with the model turn it closed. Other models keep epoch-based
+        cancellation. This hook is used only for automatic resumable sessions.
+        """
+        return None
+
+    def fast_path_active(self, request_id: str, output_metadata: Mapping[str, object]) -> bool:
+        """Whether this decoded Stage-0 frame opens a back-to-back stretch.
+
+        While it holds, the session appends the model's own silence frame as
+        soon as each frame is handled instead of waiting for the client's next
+        unit, so a model that emits several tokens per spoken frame (a tool call
+        the user never hears) is not paced by the client's 80 ms clock. The
+        plugin owns the step budget; the runner does not count these appends
+        against the response continuation limit. Default is off.
+        """
+        del request_id, output_metadata
+        return False
+
     def startup_warmup_turn(self) -> dict[str, object] | None:
         """One spoken warmup append, or None to keep the shared probe.
 
@@ -678,6 +704,22 @@ class DuplexModelPlugin(ABC):
         model. None leaves the shared probe unchanged.
         """
         return None
+
+    def action_capture_stage_ids(self) -> frozenset[int]:
+        """Stages whose per-step segment deliveries carry action-capture payloads.
+
+        With per-session ``action_capture`` on, every unit-bearing (not
+        finished) segment delivery of these stages must carry a capture
+        payload; one without it is the session-fatal ``action_capture_invalid``.
+        A finished delivery closes its segment and carries a payload only when
+        its final step sampled a token. Models that never set
+        ``supports_action_capture`` keep the empty default. The guarantee is
+        per delivery: a model emits one payload per decode step, keyed by the
+        model-side ``seq`` and stamped with the unit's counter, and the ledger
+        folds a unit's steps into one record; a mid-segment poll without a
+        payload surfaces as a missing-payload failure.
+        """
+        return frozenset()
 
     # ---- engine policy (was DuplexRuntimeExtension) ----
 

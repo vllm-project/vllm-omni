@@ -155,6 +155,14 @@ def test_venus_deploy_inherits_minicpm_settings(mode, suffix, platform):
     )
     assert config.session_mode == mode
     expected.pipeline = "realtime_venus_omni"
+    if platform == "cuda":
+        thinker, talker, vocoder = expected.stages
+        thinker.max_num_seqs = talker.max_num_seqs = 16
+        vocoder.max_num_seqs = 8
+        vocoder.num_replicas, vocoder.devices = 2, "0,0"
+        for stage in (talker, vocoder):
+            stage.engine_extras["additional_config"] = {}
+        expected.connectors["connector_of_shared_memory"]["extra"]["token2wav_runtime_prompt_cache_size"] = 4
     # Compare the applied settings; inheritance can add empty platform stage lists.
     config.platforms = expected.platforms = None
     assert config == expected
