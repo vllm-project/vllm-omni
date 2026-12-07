@@ -218,9 +218,15 @@
         "dataset_name": "random",
         "tokenizer": "gpt2",
         "endpoint": "/v1/images/generations",
-        "num_prompts": 10,
+        "num_prompts": [
+          10,
+          32
+        ],
         "num_warmups": 2,
-        "max_concurrency": 1,
+        "max_concurrency": [
+          1,
+          16
+        ],
         "random_input_len": 32,
         "random_output_len": 1,
         "random_range_ratio": 0.0,
@@ -238,9 +244,15 @@
         "dataset_name": "random-mm",
         "tokenizer": "gpt2",
         "endpoint": "/v1/images/edits",
-        "num_prompts": 10,
+        "num_prompts": [
+          10,
+          32
+        ],
         "num_warmups": 2,
-        "max_concurrency": 1,
+        "max_concurrency": [
+          1,
+          16
+        ],
         "random_input_len": 32,
         "random_output_len": 1,
         "random_range_ratio": 0.0,
@@ -294,9 +306,15 @@
         "dataset_name": "random",
         "tokenizer": "gpt2",
         "endpoint": "/v1/images/generations",
-        "num_prompts": 10,
+        "num_prompts": [
+          10,
+          32
+        ],
         "num_warmups": 2,
-        "max_concurrency": 1,
+        "max_concurrency": [
+          1,
+          16
+        ],
         "random_input_len": 32,
         "random_output_len": 1,
         "random_range_ratio": 0.0,
@@ -314,9 +332,15 @@
         "dataset_name": "random-mm",
         "tokenizer": "gpt2",
         "endpoint": "/v1/images/edits",
-        "num_prompts": 10,
+        "num_prompts": [
+          10,
+          32
+        ],
         "num_warmups": 2,
-        "max_concurrency": 1,
+        "max_concurrency": [
+          1,
+          16
+        ],
         "random_input_len": 32,
         "random_output_len": 1,
         "random_range_ratio": 0.0,
