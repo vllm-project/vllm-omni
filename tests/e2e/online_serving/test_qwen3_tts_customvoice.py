@@ -42,6 +42,7 @@ from vllm_omni.entrypoints.openai.tts_adapters.base import conditioning_cache_sa
 from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import Qwen3TTSPromptEmbedsBuilder
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.watermarking import AudioSealWatermarker, AudioTensor
+from vllm_omni.watermarking.metrics import WatermarkStatus
 
 MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
 
@@ -293,7 +294,7 @@ def test_tts_audio_watermarking(
         request_config["stream_format"] = "audio"
     # Watermarking metrics are created at startup time, so are available regardless of test order
     counts_before = online_client.get_watermark_request_counts("audio")
-    assert counts_before.keys() == {"watermarked", "skipped", "not_watermarked"}
+    assert counts_before.keys() == {status.value for status in WatermarkStatus}
     # Ensure that the appropriate status is incremented
     status = "watermarked" if watermarking else "not_watermarked"
     expected_counts = counts_before | {status: counts_before[status] + 1}

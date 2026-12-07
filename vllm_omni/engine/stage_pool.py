@@ -358,6 +358,8 @@ class StagePool:
         # fail for some part of a sequence but not all of it, e.g., in audio streaming.
         # If this happens, we should count the whole request as a failure.
         self._watermark_failed_request_ids: set[str] = set()
+        # Requests with at least one output that actually had media watermarked
+        self._watermarked_request_ids: set[str] = set()
 
         # Distributed-mode stable IDs. Address mappings survive client removal
         # so reattaching the same address restores its previous slot.
@@ -931,6 +933,7 @@ class StagePool:
         self._requested_replica_ids.pop(request_id, None)
         self._request_watermarking.pop(request_id, None)
         self._watermark_failed_request_ids.discard(request_id)
+        self._watermarked_request_ids.discard(request_id)
         self._output_timestamps_by_request.pop(str(request_id), None)
         self._non_empty_first_output_timestamps_by_request.pop(str(request_id), None)
         self._audio_frames_by_request.pop(str(request_id), None)
@@ -1981,6 +1984,7 @@ class StagePool:
                 self._watermarkers.keys(),
                 self._request_watermarking,
                 finished_request_ids,
+                self._watermarked_request_ids,
                 self._watermark_failed_request_ids,
             )
             self._discard_completed_llm_watermark_state(raw_outputs.outputs, processor.request_states)
@@ -2158,9 +2162,11 @@ class StagePool:
                 self._watermarkers.keys(),
                 self._request_watermarking,
                 running_request_ids,
+                self._watermarked_request_ids,
                 self._watermark_failed_request_ids,
             )
-        # Discard all request IDs from failing watermark IDs after updating count (if needed)
+        # Discard all request IDs from watermark results after updating count (if needed)
+        self._watermarked_request_ids.difference_update(running_request_ids)
         self._watermark_failed_request_ids.difference_update(running_request_ids)
 
     def _should_watermark(self, request_id: str) -> bool:
@@ -2185,12 +2191,14 @@ class StagePool:
             async with self._watermark_lock:
                 worker = asyncio.create_task(asyncio.to_thread(watermark_outputs, outputs, self._watermarkers))
                 try:
-                    watermark_failed_request_ids = await asyncio.shield(worker)
+                    results = await asyncio.shield(worker)
+                    watermark_failed_request_ids = results.failed_request_ids
                     # Skip any requests released meanwhile
+                    self._watermarked_request_ids.update(
+                        results.watermarked_request_ids & self._request_watermarking.keys()
+                    )
                     self._watermark_failed_request_ids.update(
-                        request_id
-                        for request_id in watermark_failed_request_ids
-                        if request_id in self._request_watermarking
+                        watermark_failed_request_ids & self._request_watermarking.keys()
                     )
                 except asyncio.CancelledError:
                     await worker
@@ -2221,6 +2229,7 @@ class StagePool:
                 self._watermarkers.keys(),
                 self._request_watermarking,
                 [output.request_id],
+                self._watermarked_request_ids,
                 self._watermark_failed_request_ids,
             )
         return output
