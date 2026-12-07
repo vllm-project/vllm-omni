@@ -29,7 +29,7 @@ AMD_WEEKLY_PIPELINE = Path(".buildkite/amd/test-amd-weekly.yml")
 AMD_READY_PIPELINE = Path(".buildkite/amd/test-amd-ready.yml")
 AMD_BOOTSTRAP = Path(".buildkite/amd/scripts/bootstrap-amd-omni.sh")
 AMD_COLLECTION_GUARD = Path(".buildkite/amd/scripts/assert-pytest-collection.sh")
-R2_01_EXPECTED_COUNT = 1460
+R2_01_EXPECTED_COUNT = 1465
 AMD_SOURCE_DEPENDENCIES = Path(".buildkite/common/ci_source_file_dependencies.yml")
 AMD_SUITE_COMBINER = Path(__file__).resolve().parents[2] / ".buildkite/amd/scripts/combine_test_suites.py"
 AMD_RUNNER = Path(".buildkite/amd/scripts/run-amd-test.sh")
@@ -858,7 +858,7 @@ _ROCM_MIGRATED_AMD_GPU_JOBS = (
         "Diffusion · Model Test",
         AMD_READY_PIPELINE,
         "Blocking",
-        118,
+        120,
         "core_model and rocm and MI325 and not nvidia_only and not "
         "(cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)",
     ),
@@ -1034,17 +1034,17 @@ def test_r2_02_entrypoint_execution_guard_is_blocking() -> None:
     assert _R2_02_JUNIT_MESSAGE in joined
     assert "PIPESTATUS[0]" in joined
     assert '(exit "$$status")' in joined
-    assert "leaked_processes_detected=1" in joined
+    assert "check_process_cleanup.py check" in joined
     assert "set -o pipefail" in joined
     pytest_index = next(i for i, command in enumerate(commands) if _R2_02_JUNIT_MESSAGE in command)
-    cleanup_index = next(i for i, command in enumerate(commands) if "leaked_processes_detected=1" in command)
+    cleanup_index = next(i for i, command in enumerate(commands) if "check_process_cleanup.py check" in command)
     assert pytest_index < cleanup_index
 
 
 @pytest.mark.parametrize(
     ("second_ps", "expected_status"),
-    [("same", 0), ("leak", 1), ("ps", 0)],
-    ids=("clean", "leaked-process", "ignored-ps"),
+    [("same", 0), ("leak", 1), ("ps", 0), ("clock-shift", 0)],
+    ids=("clean", "leaked-process", "ignored-ps", "wall-clock-correction"),
 )
 def test_r2_02_entrypoint_cleanup_failure_propagates(
     tmp_path: Path,
@@ -1053,13 +1053,17 @@ def test_r2_02_entrypoint_cleanup_failure_propagates(
 ) -> None:
     step = _find_step(_R2_02_LABEL, AMD_READY_PIPELINE)
     before = next(command for command in step["commands"] if "processes-before.txt" in command)
-    cleanup = next(command for command in step["commands"] if "leaked_processes_detected=1" in command)
+    cleanup = next(command for command in step["commands"] if "check_process_cleanup.py check" in command)
     commands = "\n".join((before, cleanup)).replace("$$", "$")
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     artifact_dir = tmp_path / "artifacts"
     artifact_dir.mkdir()
     count_file = tmp_path / "ps-count"
+    proc = tmp_path / "proc/10"
+    proc.mkdir(parents=True)
+    proc.joinpath("stat").write_text("10 (python) S 1 " + "0 " * 17 + "1000", encoding="utf-8")
+    leak_stat = "99 (leaked) S 1 " + "0 " * 17 + "2000"
 
     def write_executable(name: str, body: str) -> None:
         path = fake_bin / name
@@ -1070,17 +1074,22 @@ def test_r2_02_entrypoint_cleanup_failure_propagates(
     write_executable("sleep", "exit 0\n")
     write_executable(
         "python3",
-        'if [[ "${1:-}" == "-" ]]; then cat >/dev/null; exit 0; fi\nexit 0\n',
+        'if [[ "${1:-}" == "-" ]]; then cat >/dev/null; exit 0; fi\n'
+        'if [[ "${1:-}" == *check_process_cleanup.py && "${2:-}" == snapshot ]]; then\n'
+        '  exec "$REAL_PYTHON" "$@" --proc-root "$PROC_ROOT"; fi\n'
+        'exec "$REAL_PYTHON" "$@"\n',
     )
     write_executable(
         "ps",
         "n=0\n"
         'if [[ -f "$PS_COUNT_FILE" ]]; then n=$(cat "$PS_COUNT_FILE"); fi\n'
         'printf "%s\\n" "$((n + 1))" > "$PS_COUNT_FILE"\n'
-        'printf "%s\\n" "10 1 Mon Nov 2 00:00:00 2026 S python"\n'
+        'start="10:00:00"; if [[ "$n" != 0 && "$PS_SECOND" == clock-shift ]]; then start="09:59:59"; fi\n'
+        'printf "%s\\n" "10 1 Mon Nov 2 $start 2026 S python"\n'
         'if [[ "$n" == "0" ]]; then exit 0; fi\n'
         'case "$PS_SECOND" in\n'
-        '  leak) printf "%s\\n" "99 1 Mon Nov 2 00:00:01 2026 S leaked" ;;\n'
+        '  leak) mkdir -p "$PROC_ROOT/99"\n'
+        f'    printf "%s\\n" "{leak_stat}" > "$PROC_ROOT/99/stat" ;;\n'
         '  ps) printf "%s\\n" "99 1 Mon Nov 2 00:00:01 2026 S ps" ;;\n'
         "esac\n"
         "exit 0\n",
@@ -1095,6 +1104,8 @@ def test_r2_02_entrypoint_cleanup_failure_propagates(
             "HF_HOME": str(tmp_path / "hf"),
             "R2_02_ARTIFACT_DIR": str(artifact_dir),
             "PS_COUNT_FILE": str(count_file),
+            "PROC_ROOT": str(tmp_path / "proc"),
+            "REAL_PYTHON": sys.executable,
             "PS_SECOND": second_ps,
             "TEST_COMMANDS": commands,
         }
@@ -4003,9 +4014,7 @@ def test_weekly_tts_jobs_match_cuda_files_on_rocm() -> None:
             "count": 9,
             "artifact_name": "rocm-voxcpm2-tts-weekly",
             "dependency": "tts_voxcpm2_weekly",
-            "env": {
-                "VLLM_OMNI_CI_MODEL_RUNNER": "v2",
-            },
+            "env": {},
             "files": (
                 "tests/e2e/offline_inference/test_voxcpm2_tts.py",
                 "tests/e2e/online_serving/test_voxcpm2_tts.py",
@@ -4019,9 +4028,7 @@ def test_weekly_tts_jobs_match_cuda_files_on_rocm() -> None:
             "count": 10,
             "artifact_name": "rocm-voxtral-tts-weekly",
             "dependency": "tts_voxtral_weekly",
-            "env": {
-                "VLLM_OMNI_CI_MODEL_RUNNER": "v2",
-            },
+            "env": {},
             "files": (
                 "tests/e2e/offline_inference/test_voxtral_tts_expansion.py",
                 "tests/e2e/online_serving/test_voxtral_tts_expansion.py",
@@ -4240,8 +4247,7 @@ def test_weekly_tts_jobs_match_cuda_files_on_rocm() -> None:
         assert "vllm_omni/metrics/utils.py" in dependency_paths
         assert "vllm_omni/outputs/" in dependency_paths
         if dependency == "tts_breeze_tts2_weekly":
-            # This focused ROCm key excludes CUDA-specific MRv2 dependency paths.
-            assert not any(path.startswith("vllm_omni/worker_v2/") for path in dependency_paths)
+            assert "vllm_omni/worker_v2/" in dependency_paths
 
         for pipeline_path in (AMD_READY_PIPELINE, AMD_MERGE_PIPELINE, AMD_NIGHTLY_PIPELINE):
             assert label not in pipeline_path.read_text(encoding="utf-8")
@@ -4880,6 +4886,7 @@ def test_omni_duplex_eval_is_one_blocking_nightly_completion_job() -> None:
     assert step["env"]["BENCHMARK_DIR"] == f"{root}/benchmark-results"
     assert step["env"]["ACC_BENCH_RESULT_DIR"] == f"{root}/accuracy"
     assert "test_minicpmo_4_5_omni_duplex_eval.json" in commands
+    assert '-k "not c1_perf"' in commands
     for pipeline_path in (AMD_READY_PIPELINE, AMD_MERGE_PIPELINE):
         text = pipeline_path.read_text(encoding="utf-8")
         assert "MiniCPM-o Omni-DuplexEval CI Guard" not in text
@@ -5682,7 +5689,6 @@ def test_entrypoints_full_nightly_uses_focused_source_dependencies() -> None:
         "tests/e2e/online_serving/helpers/minicpmo_4_5_duplex.py",
         "tests/assets/minicpmo_4_5/",
         "vllm_omni/deploy/qwen3_omni_duplex.yaml",
-        "vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml",
         "vllm_omni/engine/duplex/",
         "vllm_omni/model_executor/models/qwen3_omni/",
     } <= qwen_paths
@@ -5769,7 +5775,7 @@ def test_minicpmo_ready_jobs_select_marked_core_model_nodes() -> None:
         run_level = "advanced_model" if label == "ROCm · MiniCPM-o 4.5 Duplex Coverage" else "core_model"
         assert f"--run-level {run_level}" in command
         assert command.count("--shard-id=0 --num-shards=1") == 2
-        assert "test_minicpmo_4_5_duplex_mrv2.py" not in command
+        assert "test_minicpmo_4_5_duplex_concurrency.py" not in command
         assert "test_minicpmo_4_5_ready.json" not in command
         assert "test_minicpmo_4_5_duplex_expansion.py" not in command
         assert junit_message in command
@@ -5835,7 +5841,7 @@ def test_minicpmo_merge_jobs_repeat_the_ready_nodes() -> None:
         assert "--run-level advanced_model" in command
         assert "--run-level core_model" not in command
         assert _MINICPMO_READY_MARKER not in command
-        assert "test_minicpmo_4_5_duplex_mrv2.py" not in command
+        assert "test_minicpmo_4_5_duplex_concurrency.py" not in command
         assert "--junitxml=" in command
         for node in nodes:
             assert command.count(node) == 2
@@ -5848,7 +5854,7 @@ def test_minicpmo_merge_jobs_repeat_the_ready_nodes() -> None:
     assert _MINICPMO_READY_MARKER in command
     assert "--run-level core_model" in command
     assert "advanced_model" not in command
-    assert "test_minicpmo_4_5_duplex_mrv2.py" not in command
+    assert "test_minicpmo_4_5_duplex_concurrency.py" not in command
     for node in nodes:
         assert command.count(node) == 2
 

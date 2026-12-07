@@ -60,7 +60,7 @@ def test_cancelled_audio_is_scoped_to_response_in_a_retained_epoch(audio_type):
     ],
 )
 def test_interrupted_recall_transcript(transcript, valid):
-    from tests.e2e.online_serving.test_minicpmo_4_5_duplex_mrv2 import _recalls_own_secret
+    from tests.e2e.online_serving.test_minicpmo_4_5_duplex_concurrency import _recalls_own_secret
 
     assert _recalls_own_secret(transcript, "robin", ("robin", "squirrel")) is valid
 

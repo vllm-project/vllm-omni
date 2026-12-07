@@ -1356,7 +1356,7 @@ def test_minicpmo_duplex_eval_skips_per_session_client_latency():
     result, _, count, _ = _qwen3_joint_result("omni_duplex_eval")
     params = json.loads((Path(__file__).parent / "test_minicpmo_4_5_omni_duplex_eval.json").read_text())[0][
         "benchmark_params"
-    ][0]
+    ][1]
     result["test_name"] = "test_minicpmo_4_5_omni_duplex_eval"
     for session in result["duplex_session_metrics"]:
         session["client_ttft_ms"] = {"count": 0, "mean": 0.0}
@@ -1406,7 +1406,7 @@ def test_minicpmo_duplex_eval_config_replays_pr_correction_ids_at_c8(monkeypatch
 
     config = json.loads((Path(__file__).parent / "test_minicpmo_4_5_omni_duplex_eval.json").read_text())[0]
     qwen3 = json.loads((Path(__file__).parent / "test_qwen3_omni_duplex_omni_duplex_eval.json").read_text())[0]
-    params = config["benchmark_params"][0]
+    params = next(p for p in config["benchmark_params"] if p["max_concurrency"] == [8])
     qwen3_c8 = _qwen3_c8_params(qwen3)
     qwen3_ids = qwen3_c8["duplex_eval_ids"]
     assert params["duplex_eval_ids"] == qwen3_ids
@@ -1465,7 +1465,7 @@ def test_minicpmo_duplex_eval_config_replays_pr_correction_ids_at_c8(monkeypatch
     assert args.duplex_eval_split == "PR_correction"
     assert args.duplex_eval_mix == "question"
     assert args.disable_shuffle
-    assert call["num_warmups"] == 0
+    assert call["num_warmups"] == 2
     assert args.ready_check_timeout_sec == 0
     assert args.trust_remote_code
     assert args.duplex_eval_evaluate
@@ -1478,13 +1478,69 @@ def test_minicpmo_duplex_eval_config_replays_pr_correction_ids_at_c8(monkeypatch
     assert call["accuracy_baseline"] is None
 
 
+def test_minicpmo_duplex_eval_c1_shares_server_and_skips_judging(monkeypatch, pytestconfig, tmp_path):
+    from tests.dfx.conftest import create_paired_omni_benchmark_pytest_params
+    from tests.dfx.perf.scripts import run_benchmark
+    from vllm_omni.entrypoints.cli.benchmark.serve import OmniBenchmarkServingSubcommand
+    from vllm_omni.utils.tracking_parser import TrackingArgumentParser
+
+    config = json.loads((Path(__file__).parent / "test_minicpmo_4_5_omni_duplex_eval.json").read_text())[0]
+    params, c8_params = config["benchmark_params"]
+    c1, c8 = create_paired_omni_benchmark_pytest_params([config], tmp_path)
+    assert c1.id.endswith("-c1_perf")
+    assert c8.id.endswith("-omni-duplex-eval")
+    assert c1.values[0] == c8.values[0]
+    assert (c1.values[1][1], c8.values[1][1]) == (0, 1)
+    # Duration-quantile PR_correction cohort from Omni-DuplexEval snapshot
+    # de63329f76daa5e0c604363ef6a2c383dfba45f6, in C8 replay order.
+    expected_ids = ["3", "25", "42", "55", "72", "78", "81", "82", "96", "97", "100", "104", "119", "121", "128"]
+    assert params["duplex_eval_ids"] == expected_ids
+    sample_ids = set(expected_ids)
+    assert params["duplex_eval_ids"] == [sample for sample in c8_params["duplex_eval_ids"] if sample in sample_ids]
+    assert params["duplex_eval_response_root"] != c8_params["duplex_eval_response_root"]
+    assert params["required_duplex_metrics"] == c8_params["required_duplex_metrics"]
+    assert not params.get("duplex_performance_only", False)
+
+    calls = []
+    monkeypatch.setattr(run_benchmark, "BENCHMARK_CONFIGS", [config])
+    monkeypatch.setattr(run_benchmark, "get_runtime_resource_label", lambda: "H100")
+
+    def benchmark(**kwargs):
+        calls.append(kwargs)
+        return {"completed": 15}
+
+    monkeypatch.setattr(run_benchmark, "run_benchmark", benchmark)
+    monkeypatch.setattr(run_benchmark, "assert_result", lambda *args, **kwargs: None)
+    run_benchmark.test_performance_benchmark(
+        ServerEndpoint(model=config["server_params"]["model"], judge_base_url="http://localhost:8001"),
+        {"test_name": config["test_name"], "params": params},
+        pytestconfig=pytestconfig,
+    )
+    (call,) = calls
+    parser = TrackingArgumentParser()
+    OmniBenchmarkServingSubcommand.add_cli_args(parser)
+    args = parser.parse_args(call["args"])
+    assert args.duplex_eval_ids == params["duplex_eval_ids"]
+    assert args.num_prompts == 15
+    assert args.max_concurrency == 1
+    assert args.duplex_eval_split == "PR_correction"
+    assert args.duplex_eval_mix == "question"
+    assert args.disable_shuffle
+    assert args.save_detailed
+    assert call["num_warmups"] == 2
+    assert not args.duplex_eval_evaluate
+    assert "--duplex-eval-judge-base-url" not in call["args"]
+    assert args.duplex_metric_aggregation == "response"
+    assert call["accuracy_baseline"] is None
+
+
 def test_minicpmo_pr_correction_accepts_zero_success_without_floor():
     from tests.dfx.perf.scripts.run_benchmark import assert_result
 
     result, _, count, accuracy = _qwen3_joint_result("omni_duplex_eval")
     params = json.loads((Path(__file__).parent / "test_minicpmo_4_5_omni_duplex_eval.json").read_text())[0][
         "benchmark_params"
-    ][0]
+    ][1]
     accuracy["pr"]["mean_all_success"] = 0.0
     assert_result(result, params, count)
 
@@ -2627,32 +2683,65 @@ def test_offline_model_resolution_uses_the_pinned_revision(monkeypatch, extra):
     assert calls == [("org/model", {"revision": "a" * 40 if extra else None, "local_files_only": True})]
 
 
-def test_minicpmo_nightly_default_and_async_prefix_seed_tts_matrix():
+def test_minicpmo_cuda_nightly_seed_tts_shares_async_service():
+    import yaml
+
+    from tests.dfx.conftest import create_paired_omni_benchmark_pytest_params
+    from tests.dfx.perf.scripts.run_benchmark import DEPLOY_CONFIGS_DIR, _cli_flag_value
+
     configs = json.loads((Path(__file__).parent / "test_minicpmo_4_5.json").read_text())
-    by_name = {config["test_name"]: config for config in configs}
-    default = by_name["test_minicpmo_4_5_default"]
-    prefix = by_name["test_minicpmo_4_5_async_prefix"]
-    default_params = default["benchmark_params"][0]
-    prefix_perf, prefix_acc = prefix["benchmark_params"]
-    assert default["server_params"]["update"]["async_chunk"] is False
-    assert "--no-async-chunk" in default["server_params"]["extra_cli_args"]
-    assert default_params["max_concurrency"] == [64]
-    assert default_params["num_prompts"] == [1088]
-    assert default_params["seed_tts_wer_eval"] is True
-    assert default_params["max_seed_tts_mean_wer"] == 0.05
-    assert default_params["min_seed_tts_mean_sim"] == 0.80
-    assert "tpot" in default_params["percentile-metrics"]
-    assert prefix["server_params"]["extra_cli_args"][1] == "vllm_omni/deploy/minicpmo_4_5_turn.yaml"
-    assert prefix["server_params"]["update"]["stages"]["0"]["enable_prefix_caching"] is True
-    assert prefix_perf["max_concurrency"] == [1, 16, 32]
-    assert prefix_perf["num_prompts"] == [32, 256, 512]
-    assert "seed_tts_wer_eval" not in prefix_perf
-    assert prefix_acc["max_concurrency"] == [64]
-    assert prefix_acc["num_prompts"] == [1088]
-    assert prefix_acc["seed_tts_wer_eval"] is True
-    assert prefix_acc["min_seed_tts_mean_sim"] == 0.80
-    assert "test_minicpmo_4_5_nightly_seed_c1" not in by_name
-    daily = by_name["test_minicpmo_4_5_async_prefix_daily_omni"]
+    cuda_seed_tts = {
+        case["test_name"]: case
+        for case in configs
+        if "cuda" in case["mark"][0]["hardware_marks"]["res"]
+        and any(params["dataset_name"] == "seed-tts" for params in case["benchmark_params"])
+    }
+    assert set(cuda_seed_tts) == {"test_minicpmo_4_5_default", "test_minicpmo_4_5_cuda_async_seed_tts"}
+    default = cuda_seed_tts["test_minicpmo_4_5_default"]
+    default_server = default["server_params"]
+    assert default_server["extra_cli_args"][1] == "vllm_omni/deploy/minicpmo_4_5.yaml"
+    assert "--no-async-chunk" in default_server["extra_cli_args"]
+    assert default_server["update"]["async_chunk"] is False
+    assert default_server["update"]["duplex_session.max_sessions"] == 64
+    (default_c64,) = default["benchmark_params"]
+    assert (default_c64["max_concurrency"], default_c64["num_prompts"]) == ([64], [1088])
+    assert default_c64["seed_tts_wer_eval"] is True
+    assert default_c64["baseline"]["H100"]
+
+    config = cuda_seed_tts["test_minicpmo_4_5_cuda_async_seed_tts"]
+    c1, mid, c64 = config["benchmark_params"]
+    assert (c1["max_concurrency"], c1["num_prompts"], c1["num_warmups"]) == ([1], [32], 2)
+    assert (c64["max_concurrency"], c64["num_prompts"], c64["num_warmups"]) == ([64], [1088], 0)
+    assert (mid["max_concurrency"], mid["num_prompts"]) == ([16, 32], [256, 512])
+    assert "seed_tts_wer_eval" not in c1 and "seed_tts_wer_eval" not in mid
+    assert c64["seed_tts_wer_eval"] is True
+    assert c64["max_seed_tts_mean_wer"] == 0.05
+    assert c64["min_seed_tts_mean_sim"] == 0.80
+    assert all(not point.get("baseline") for point in (c1, c64, mid))
+
+    pairs = create_paired_omni_benchmark_pytest_params([config], DEPLOY_CONFIGS_DIR)
+    assert [pair.values[1][1] for pair in pairs] == [0, 1, 2]
+    assert pairs[0].values[0] == pairs[1].values[0] == pairs[2].values[0]
+    cli_args = pairs[0].values[0][4]
+    assert "--no-async-chunk" not in cli_args
+    deploy_path = _cli_flag_value(cli_args, "--deploy-config")
+    assert deploy_path is not None
+    deploy = yaml.safe_load(Path(deploy_path).read_text(encoding="utf-8"))
+    assert deploy["session_mode"] == "duplex"
+    assert deploy["duplex_session"]["max_sessions"] == 64
+    assert deploy["async_chunk"] is True
+    cuda_stages = {stage["stage_id"]: stage for stage in deploy["platforms"]["cuda"]["stages"]}
+    assert cuda_stages[0]["enable_prefix_caching"] is False
+    assert cuda_stages[0]["kernel_config"] == {}
+    assert cuda_stages[0]["compilation_config"] == {}
+    assert cuda_stages[0]["speculative_config"]["method"] == "ngram"
+    assert cuda_stages[0]["speculative_config"]["num_speculative_tokens"] == 7
+    assert cuda_stages[1]["speculative_config"]["num_speculative_tokens"] == 15
+
+
+def test_minicpmo_cuda_nightly_daily_omni_keeps_async_prefix():
+    configs = json.loads((Path(__file__).parent / "test_minicpmo_4_5.json").read_text())
+    daily = next(case for case in configs if case["test_name"] == "test_minicpmo_4_5_async_prefix_daily_omni")
     daily_params = daily["benchmark_params"][0]
     assert daily["mark"][0]["hardware_marks"]["num_cards"] == 2
     assert daily_params["max_concurrency"] == [8]
