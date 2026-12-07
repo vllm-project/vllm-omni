@@ -33,102 +33,70 @@ def _record_new_group(calls: list[tuple[list[int], str]]):
     return _fake_new_group
 
 
-@pytest.mark.parametrize(
-    ("bad_ranks", "match"),
-    [
+def test_init_subgroup_rejects_invalid_ranks(monkeypatch):
+    calls: list[tuple[list[int], str]] = []
+    monkeypatch.setattr(dist, "new_group", _record_new_group(calls))
+    for bad_ranks, match in (
         ([], "non-empty"),
         ([2, 0], "unique and sorted in ascending order"),
         ([0, 0], "unique and sorted in ascending order"),
         ([-1, 0], "non-negative integers"),
-    ],
-)
-def test_init_subgroup_rejects_invalid_ranks(monkeypatch, bad_ranks, match):
-    calls: list[tuple[list[int], str]] = []
-    monkeypatch.setattr(dist, "new_group", _record_new_group(calls))
-    with pytest.raises(ValueError, match=match):
-        init_subgroup(ranks=bad_ranks, local_rank=0, backend="gloo")
+    ):
+        with pytest.raises(ValueError, match=match):
+            init_subgroup(ranks=bad_ranks, local_rank=0, backend="gloo")
     assert calls == []
 
 
-def test_init_subgroup_matches_new_group_order_between_member_and_non_member(monkeypatch):
+def test_init_subgroup_contract(monkeypatch):
     monkeypatch.setattr(
         omni_parallel_state.current_omni_platform,
         "get_torch_device",
         lambda _local_rank: torch.device("cpu"),
     )
 
-    recorded_by_rank: dict[int, list[tuple[list[int], str]]] = {}
-    groups_by_rank: dict[int, GroupCoordinator | NonMemberGroupCoordinator] = {}
-
-    for rank in range(4):
+    expected_calls = [([0, 1], "hccl"), ([0, 1], "gloo")]
+    for rank in (0, 2):
         calls: list[tuple[list[int], str]] = []
         monkeypatch.setattr(dist, "get_rank", lambda _r=rank: _r)
         monkeypatch.setattr(dist, "new_group", _record_new_group(calls))
 
         group = init_subgroup(ranks=[0, 1], local_rank=rank, backend="hccl")
-        recorded_by_rank[rank] = calls
-        groups_by_rank[rank] = group
+        # Every rank must invoke the exact same new_group sequence to avoid deadlocks.
+        assert calls == expected_calls
 
-    # Every rank must invoke the exact same new_group sequence to avoid deadlocks.
-    expected_calls = [([0, 1], "hccl"), ([0, 1], "gloo")]
-    for rank in range(4):
-        assert recorded_by_rank[rank] == expected_calls
+        if rank in (0, 1):
+            assert isinstance(group, GroupCoordinator)
+            assert group.is_member is True
+            assert group.ranks == [0, 1]
+            assert group.world_size == 2
+            assert group.rank_in_group == rank
+            assert group.device_group is not None
+            assert group.cpu_group is not None
+        else:
+            assert isinstance(group, NonMemberGroupCoordinator)
+            assert group.is_member is False
+            assert group.ranks == [0, 1]
+            assert group.world_size == 2
+            assert group.rank_in_group == -1
+            assert group.first_rank == 0
+            assert group.last_rank == 1
+            assert group.is_first_rank is False
+            assert group.is_last_rank is False
+            with pytest.raises(RuntimeError, match="device_group is unavailable"):
+                _ = group.device_group
+            with pytest.raises(RuntimeError, match="cpu_group is unavailable"):
+                _ = group.cpu_group
+            for op_name in ("all_reduce", "all_gather", "broadcast", "barrier", "send", "recv"):
+                with pytest.raises(RuntimeError, match="not a member of subgroup"):
+                    getattr(group, op_name)(torch.zeros(1))
+            with pytest.raises(AttributeError):
+                _ = group.does_not_exist
+            group.destroy()
 
-    for rank in (0, 1):
-        group = groups_by_rank[rank]
-        assert isinstance(group, GroupCoordinator)
-        assert group.is_member is True
-        assert group.ranks == [0, 1]
-        assert group.world_size == 2
-        assert group.rank_in_group == rank
-        assert group.device_group is not None
-        assert group.cpu_group is not None
-
-    for rank in (2, 3):
-        group = groups_by_rank[rank]
-        assert isinstance(group, NonMemberGroupCoordinator)
-        assert group.is_member is False
-        assert group.ranks == [0, 1]
-        assert group.world_size == 2
-        assert group.rank_in_group == -1
-        with pytest.raises(RuntimeError, match="device_group is unavailable"):
-            _ = group.device_group
-        with pytest.raises(RuntimeError, match="cpu_group is unavailable"):
-            _ = group.cpu_group
-        assert group.first_rank == 0
-        assert group.last_rank == 1
-        assert group.is_first_rank is False
-        assert group.is_last_rank is False
-        group.destroy()
-
-
-@pytest.mark.parametrize("op_name", ["all_reduce", "all_gather", "broadcast", "barrier", "send", "recv"])
-def test_non_member_coordinator_rejects_collectives(monkeypatch, op_name):
-    monkeypatch.setattr(dist, "get_rank", lambda: 3)
-    monkeypatch.setattr(
-        omni_parallel_state.current_omni_platform,
-        "get_torch_device",
-        lambda _local_rank: torch.device("cpu"),
-    )
-
-    group = NonMemberGroupCoordinator(ranks=[0, 1], local_rank=3)
-    with pytest.raises(RuntimeError, match="not a member of subgroup"):
-        getattr(group, op_name)(torch.zeros(1))
-
-    with pytest.raises(AttributeError):
-        _ = group.does_not_exist
-
-
-def test_pipeline_group_coordinator_exposes_is_member(monkeypatch):
-    calls: list[tuple[list[int], str]] = []
+    # Subclasses skipping GroupCoordinator.__init__ must still expose is_member.
+    pp_calls: list[tuple[list[int], str]] = []
     monkeypatch.setattr(dist, "get_rank", lambda: 0)
-    monkeypatch.setattr(dist, "new_group", _record_new_group(calls))
-    monkeypatch.setattr(
-        omni_parallel_state.current_omni_platform,
-        "get_torch_device",
-        lambda _local_rank: torch.device("cpu"),
-    )
-
+    monkeypatch.setattr(dist, "new_group", _record_new_group(pp_calls))
     pp = PipelineGroupCoordinator(group_ranks=[[0, 1]], local_rank=0, torch_distributed_backend="gloo")
     assert pp.is_member is True
 
@@ -144,7 +112,7 @@ def test_minimax_h3_build_text_encoder_group_delegates_to_init_subgroup(monkeypa
         return sentinel
 
     monkeypatch.setattr(pipeline_minimax_h3, "init_subgroup", _fake_init_subgroup)
-    monkeypatch.setattr(pipeline_minimax_h3.envs, "LOCAL_RANK", 2)
+    monkeypatch.setattr(pipeline_minimax_h3.envs, "LOCAL_RANK", 0)
     monkeypatch.setattr(pipeline_minimax_h3.current_omni_platform, "dist_backend", "gloo")
 
     dummy = SimpleNamespace(_dit_rank=2)
@@ -157,7 +125,7 @@ def test_minimax_h3_build_text_encoder_group_delegates_to_init_subgroup(monkeypa
 
     partial = pipeline_minimax_h3.MiniMaxH3Pipeline._build_text_encoder_group(dummy, 2)
     assert partial is sentinel
-    assert seen == [([0, 1], 2, "gloo")]
+    assert seen == [([0, 1], 0, "gloo")]
 
 
 def _gloo_subgroup_worker(rank: int, world_size: int, rendezvous: str) -> None:

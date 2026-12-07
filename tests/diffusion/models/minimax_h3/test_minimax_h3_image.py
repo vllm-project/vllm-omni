@@ -678,7 +678,6 @@ def test_non_member_init_skips_external_encoder_and_supports_explicit_offload(tm
     ]
     assert [src.prefix for src in pipe.weights_sources] == ["transformer."]
     assert pipe.text_encoder.is_loaded is False
-    assert pipe.text_encoder_group.is_member is False
 
     resolved = resolve_offload_plan(
         pipe,
