@@ -1705,6 +1705,10 @@ class OmniDiffusionConfig:
                             f"diffusion_attention_schedule does not support block_sparse in {source} ({role}); "
                             "use block_sparse with fixed roles or remove it from the scheduled configuration."
                         )
+
+        from vllm_omni.diffusion.attention.strategy import validate_strategy_runtime
+
+        validate_strategy_runtime(self)
         validate_kv_cache_dtype_vs_attention_specs(
             self.diffusion_kv_cache_dtype, self.diffusion_attention_config, self.diffusion_attention_schedule
         )
@@ -2768,8 +2772,16 @@ class AttentionConfig:
 
     default: AttentionSpec | BlockSparseAttentionSpec | None = None
     per_role: dict[str, AttentionSpec | BlockSparseAttentionSpec] = field(default_factory=dict)
+    presets: dict[str, AttentionSpec | BlockSparseAttentionSpec] = field(default_factory=dict)
+    layout: dict[str, Any] | None = None
+    layouts: dict[str, Any] | None = None
+    schedule: dict[str, Any] | None = None
+    small_request: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
+        active = any(value is not None for value in (self.layout, self.layouts, self.schedule))
+        if active and (self.default is not None or self.per_role):
+            raise ValueError("An active strategy is mutually exclusive with default and per_role")
         if self.default is not None:
             self.default = self._coerce_spec_or_none(self.default, "default")
 
@@ -2779,6 +2791,24 @@ class AttentionConfig:
             if spec is not None:
                 normalized_per_role[role_key] = spec
         self.per_role = normalized_per_role
+        if not isinstance(self.presets, Mapping):
+            raise ValueError("presets must be a mapping")
+        normalized_presets = {}
+        for name, raw in self.presets.items():
+            if not isinstance(name, str) or not name:
+                raise ValueError("Preset names must be nonempty strings")
+            spec = self._coerce_spec(raw, f"presets[{name!r}]")
+            normalized_presets[name] = spec
+        self.presets = normalized_presets
+        self.strategy = None
+        if active:
+            from vllm_omni.diffusion.attention.strategy import AttentionStrategy
+
+            self.strategy = AttentionStrategy(
+                self.presets, self.layout, self.layouts, self.schedule, self.small_request
+            )
+        elif self.small_request is not None:
+            raise ValueError("small_request requires an active strategy with layouts and a schedule")
 
     @staticmethod
     def _coerce_spec(spec_data: Any, field_name: str) -> AttentionSpec | BlockSparseAttentionSpec:
@@ -2859,6 +2889,8 @@ class AttentionConfig:
         role_category: str | None = None,
     ) -> tuple[AttentionSpec | BlockSparseAttentionSpec | None, str | None]:
         """Resolve the AttentionSpec and report which config entry matched."""
+        if self.strategy is not None:
+            raise ValueError("Active attention strategies require operation/layout resolution, not a single role spec")
         spec = self.per_role.get(role)
         if spec is not None:
             return spec, f"attention_config.per_role[{role!r}]"
@@ -2960,6 +2992,8 @@ def parse_attention_config(
         )
 
     if attention_backend is not None:
+        if normalized.strategy is not None:
+            raise ValueError("An active strategy is mutually exclusive with --diffusion-attention-backend")
         if normalized.default is not None:
             raise ValueError(
                 "--diffusion-attention-backend is mutually exclusive with --diffusion-attention-config.default.backend."
@@ -2989,7 +3023,7 @@ def build_attention_config(
     """
     normalized = parse_attention_config(attention_config)
 
-    if normalized.default is not None:
+    if normalized.strategy is not None or normalized.default is not None:
         return normalized
 
     env_attention_backend = os.environ.get("DIFFUSION_ATTENTION_BACKEND")

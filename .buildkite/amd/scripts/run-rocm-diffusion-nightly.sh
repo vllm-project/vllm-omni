@@ -34,17 +34,12 @@ check_cleanup() {
         ps -eo pid=,ppid=,lstart=,stat=,comm=,args= > "$artifact_dir/processes-after.txt"
         cleanup_status=$?
         if ((cleanup_status == 0)); then
-            awk '
-                NR == FNR {
-                    if ($9 != "ps") baseline[$1 "|" $3 "|" $4 "|" $5 "|" $6 "|" $7] = 1
-                    next
-                }
-                $9 != "ps" && !(($1 "|" $3 "|" $4 "|" $5 "|" $6 "|" $7) in baseline) {
-                    print; leaked = 1
-                }
-                END { print "leaked_processes=" (leaked ? 1 : 0); exit leaked }
-            ' "$artifact_dir/processes-before.txt" "$artifact_dir/processes-after.txt" \
-                > "$artifact_dir/process-cleanup.txt"
+            {
+                python3 .buildkite/amd/scripts/check_process_cleanup.py snapshot \
+                    > "$artifact_dir/process-identities-after.json" &&
+                python3 .buildkite/amd/scripts/check_process_cleanup.py check \
+                    "$artifact_dir/process-identities-before.json" "$artifact_dir/process-identities-after.json"
+            } > "$artifact_dir/process-cleanup.txt" 2>&1
             cleanup_status=$?
             cat "$artifact_dir/process-cleanup.txt"
         fi
@@ -83,6 +78,7 @@ PY
 } > "$artifact_dir/runtime-inventory.txt" 2>&1
 python3 -m pip freeze > "$artifact_dir/dependencies.txt"
 ps -eo pid=,ppid=,lstart=,stat=,comm=,args= > "$artifact_dir/processes-before.txt"
+python3 .buildkite/amd/scripts/check_process_cleanup.py snapshot > "$artifact_dir/process-identities-before.json"
 baseline_ready=1
 
 pytest_args=(

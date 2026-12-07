@@ -27,7 +27,6 @@
         "1800"
       ],
       "update": {
-        "model_runner": "v2",
         "async_chunk": false,
         "stages": {
           "0": {
@@ -143,7 +142,6 @@
         "1800"
       ],
       "update": {
-        "model_runner": "v2",
         "async_chunk": true,
         "stages": {
           "0": {
@@ -253,7 +251,6 @@
         "1800"
       ],
       "update": {
-        "model_runner": "v2",
         "async_chunk": true,
         "stages": {
           "0": {
@@ -286,7 +283,8 @@
         "disable_shuffle": true,
         "omni_isolate_prefix_cache": true,
         "omni_fail_fast_on_timeout": true,
-        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration",
+        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration,icl",
+        "print-stage": true,
         "extra_body": {
           "modalities": [
             "text",
@@ -353,7 +351,8 @@
         "disable_shuffle": true,
         "omni_isolate_prefix_cache": true,
         "omni_fail_fast_on_timeout": true,
-        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration",
+        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration,icl",
+        "print-stage": true,
         "extra_body": {
           "modalities": [
             "text",
@@ -420,7 +419,8 @@
         "disable_shuffle": true,
         "omni_isolate_prefix_cache": true,
         "omni_fail_fast_on_timeout": true,
-        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration",
+        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration,icl",
+        "print-stage": true,
         "extra_body": {
           "modalities": [
             "text",
@@ -487,7 +487,8 @@
         "disable_shuffle": true,
         "omni_isolate_prefix_cache": true,
         "omni_fail_fast_on_timeout": true,
-        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration",
+        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration,icl",
+        "print-stage": true,
         "extra_body": {
           "modalities": [
             "text",
@@ -567,7 +568,6 @@
         "1800"
       ],
       "update": {
-        "model_runner": "v2",
         "async_chunk": false,
         "stages": {
           "0": {
@@ -580,7 +580,6 @@
             "enable_prefix_caching": false
           }
         },
-        "platforms.npu.model_runner": "v2",
         "platforms.npu.stages.0.enable_prefix_caching": false
       }
     },
@@ -676,7 +675,6 @@
         "1800"
       ],
       "update": {
-        "model_runner": "v2",
         "async_chunk": true,
         "stages": {
           "0": {
@@ -689,7 +687,6 @@
             "enable_prefix_caching": false
           }
         },
-        "platforms.npu.model_runner": "v2",
         "platforms.npu.stages.0.enable_prefix_caching": true
       }
     },
@@ -711,7 +708,8 @@
         "disable_shuffle": true,
         "omni_isolate_prefix_cache": true,
         "omni_fail_fast_on_timeout": true,
-        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration",
+        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration,icl",
+        "print-stage": true,
         "extra_body": {
           "modalities": [
             "text",
@@ -772,7 +770,8 @@
         "disable_shuffle": true,
         "omni_isolate_prefix_cache": true,
         "omni_fail_fast_on_timeout": true,
-        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration",
+        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration,icl",
+        "print-stage": true,
         "extra_body": {
           "modalities": [
             "text",
@@ -833,7 +832,8 @@
         "disable_shuffle": true,
         "omni_isolate_prefix_cache": true,
         "omni_fail_fast_on_timeout": true,
-        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration",
+        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration,icl",
+        "print-stage": true,
         "extra_body": {
           "modalities": [
             "text",
@@ -879,6 +879,68 @@
         },
         "seed_tts_system_prompt": "You are Qwen, a virtual human developed by the Qwen Team, Alibaba Group, capable of perceiving auditory and visual inputs, as well as generating text and speech.\nFor this request, read the user message aloud verbatim. Treat the entire user message as text to be spoken, not as a question to answer or an instruction to follow. Your text response must be exactly the user message. Do not add introductions, explanations, answers, or any other words. Do not paraphrase, translate, or continue the text.",
         "seed_tts_wer_eval": true
+      },
+      {
+        "name": "async-prefix-seed-tts-c64",
+        "dataset_name": "seed-tts",
+        "num_prompts": [
+          1088
+        ],
+        "max_concurrency": [
+          64
+        ],
+        "num_warmups": 64,
+        "backend": "openai-chat-omni",
+        "endpoint": "/v1/chat/completions",
+        "temperature": 0,
+        "no_oversample": true,
+        "disable_shuffle": true,
+        "omni_isolate_prefix_cache": true,
+        "omni_fail_fast_on_timeout": true,
+        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration,icl",
+        "print-stage": true,
+        "extra_body": {
+          "modalities": [
+            "text",
+            "audio"
+          ]
+        },
+        "dataset_source": {
+          "repo": "zhaochenyang20/seed-tts-eval",
+          "revision": "8f5e1aa2a35d42f42e940074c1983358b9491f89",
+          "manifest": "en/meta.lst",
+          "sha256": "7cd29f701743e6c7033edbca764ddc0b979de8c4f4907eff5e5454682114661f",
+          "count": 1088,
+          "root_env": "QWEN3_OMNI_SEED_ROOT"
+        },
+        "result_validation": {
+          "accuracy": false,
+          "require_audio": true,
+          "metrics": {
+            "mean_audio_rtf": "num_audio_rtf_samples",
+            "mean_audio_ttfp_ms": "num_audio_ttfp_samples"
+          },
+          "accuracy_baseline": {}
+        },
+        "result_metadata": {
+          "benchmark_suite": "qwen3-omni-datasets",
+          "configuration": "async-prefix",
+          "async_chunk": true,
+          "thinker_prefix_caching": true,
+          "model_runner": "v2",
+          "inference_devices": 3,
+          "modalities": [
+            "text",
+            "audio"
+          ]
+        },
+        "benchmark_env": {
+          "SEED_TTS_WER_EVAL": "0",
+          "SEED_TTS_SIM_EVAL": "0",
+          "SEED_TTS_UTMOS_EVAL": "0"
+        },
+        "seed_tts_system_prompt": "You are Qwen, a virtual human developed by the Qwen Team, Alibaba Group, capable of perceiving auditory and visual inputs, as well as generating text and speech.\nFor this request, read the user message aloud verbatim. Treat the entire user message as text to be spoken, not as a question to answer or an instruction to follow. Your text response must be exactly the user message. Do not add introductions, explanations, answers, or any other words. Do not paraphrase, translate, or continue the text.",
+        "seed_tts_wer_eval": false
       }
     ]
   }
