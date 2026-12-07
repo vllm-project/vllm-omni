@@ -259,3 +259,117 @@ def test_snapshot_download_failure_retries_the_original_resolved_main(producer, 
     producer.main()
     assert resolutions == [SHA]
     assert snapshots == [(SHA, "pyproject.toml"), (SHA, "pyproject.toml"), (SHA, "docker/Dockerfile")]
+
+
+def _dockerfile_instructions(text: str) -> list[tuple[str, str]]:
+    """Logical Dockerfile instructions, with heredoc bodies kept on the RUN."""
+    instructions = []
+    pending = ""
+    heredoc = None
+    for raw in text.splitlines():
+        if heredoc is not None:
+            pending += "\n" + raw
+            if raw.strip() == heredoc:
+                op, _, body = pending.partition(" ")
+                instructions.append((op, body))
+                pending = ""
+                heredoc = None
+            continue
+        if pending:
+            pending += " " + raw.strip().removesuffix("\\").strip()
+            if not raw.rstrip().endswith("\\"):
+                op, _, body = pending.partition(" ")
+                instructions.append((op, body))
+                pending = ""
+            continue
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("RUN ") and "<<" in stripped:
+            marker = stripped.split("<<", 1)[1].strip().strip("'\"")
+            heredoc = marker
+            pending = stripped
+            continue
+        if raw.rstrip().endswith("\\"):
+            pending = stripped.removesuffix("\\").strip()
+            continue
+        op, _, body = stripped.partition(" ")
+        instructions.append((op, body))
+    if pending or heredoc is not None:
+        raise AssertionError("Unterminated Dockerfile instruction")
+    return instructions
+
+
+def _stages(text: str) -> dict[str, list[tuple[str, str]]]:
+    stages: dict[str, list[tuple[str, str]]] = {}
+    name = ""
+    for op, body in _dockerfile_instructions(text):
+        if op == "FROM":
+            label = body.rsplit(" AS ", 1)[-1] if " AS " in body else body
+            name = label if label not in stages else f"{label}#{len(stages)}"
+            stages[name] = []
+            continue
+        stages.setdefault(name, []).append((op, body))
+    return stages
+
+
+def _run_indexes_seeing(stage: list[tuple[str, str]], arg: str) -> list[int]:
+    """RUN indexes whose environment includes arg. BuildKit does this for every later RUN."""
+    declared = False
+    seen = []
+    for index, (op, body) in enumerate(stage):
+        if op == "ARG" and body.split("=", 1)[0].strip() == arg:
+            declared = True
+        elif op == "RUN" and declared:
+            seen.append(index)
+    return seen
+
+
+def test_weekly_pins_are_declared_at_first_use():
+    other = (ROOT / "docker/Dockerfile.other").read_text()
+    stages = _stages(other)
+    deps = stages["comparison-deps"]
+    runtime = stages["runtime"]
+    apt = next(i for i, (op, body) in enumerate(deps) if op == "RUN" and "apt-get install" in body)
+    ucx = next(i for i, (op, body) in enumerate(deps) if op == "RUN" and "openucx/ucx.git" in body)
+    checkout = next(
+        i
+        for i, (op, body) in enumerate(deps)
+        if op == "RUN" and "sglang-omni.git" in body and "checkout" in body
+    )
+    audit = next(i for i, (op, body) in enumerate(deps) if op == "RUN" and "SGLANG_BASE_IMAGE" in body)
+    install = next(i for i, (op, body) in enumerate(deps) if op == "RUN" and "qwen-tts==0.1.1" in body)
+    assert apt < ucx < checkout < audit < install
+    assert _run_indexes_seeing(deps, "SGLANG_OMNI_COMMIT") == [checkout, audit, install]
+    assert _run_indexes_seeing(deps, "UCX_COMMIT") == [ucx, checkout, audit, install]
+    assert _run_indexes_seeing(deps, "SGLANG_BASE_IMAGE") == [audit, install]
+    assert not any(op == "ARG" and body.startswith("VLLM_") for op, body in deps)
+    assert any(
+        op == "ARG" and body == "VLLM_PRECOMPILED_WHEEL_COMMIT=62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
+        for op, body in runtime
+    )
+    client = next(i for i, (op, body) in enumerate(runtime) if op == "RUN" and "vllm==${VLLM_VERSION}" in body)
+    evidence = next(i for i, (op, body) in enumerate(runtime) if op == "RUN" and "emit_comparison_evidence.py" in body)
+    assert client < evidence
+    assert _run_indexes_seeing(runtime, "SGLANG_OMNI_COMMIT") == [evidence]
+    assert _run_indexes_seeing(runtime, "VLLM_VERSION") == [
+        i for i, (op, _) in enumerate(runtime) if op == "RUN" and i >= client
+    ]
+    # Unchanged pins and recipes in the other comparison images.
+    diffusion = (ROOT / "docker/Dockerfile.sglang-diffusion").read_text()
+    assert "SGLANG_OMNI_COMMIT" not in diffusion and "UCX_COMMIT" not in diffusion
+    assert "sha256:e48aa4d5616bcd0c6e817a91625b0664148b389be8d542fc987021ac8a0a2475" in diffusion
+    diffusion_stage = _stages(diffusion)
+    (diffusion_body,) = [body for body in diffusion_stage.values() if any(op == "RUN" for op, _ in body)]
+    version_checks = [
+        i
+        for i, (op, body) in enumerate(diffusion_body)
+        if op == "RUN" and "sglang" in body and "vllm==" not in body
+    ]
+    vllm_arg = next(
+        i for i, (op, body) in enumerate(diffusion_body) if op == "ARG" and body.startswith("VLLM_VERSION=")
+    )
+    assert version_checks and max(version_checks) < vllm_arg
+    npu = (ROOT / "docker/Dockerfile.comparison-npu").read_text()
+    assert "\nARG " not in "\n" + npu and "SGLANG_OMNI_COMMIT" not in npu
+    assert "137eaa97b7ba426b13aa8837d37c5ba4e0a0daba" in (ROOT / ".buildkite/cuda/test-sglang-omni.yml").read_text()

@@ -7,11 +7,6 @@ ARG SGLANG_BASE_IMAGE
 FROM ${SGLANG_BASE_IMAGE} AS comparison-deps
 
 ARG APP_DIR=/opt/vllm-omni
-ARG SGLANG_OMNI_COMMIT
-ARG UCX_COMMIT
-ARG SGLANG_BASE_IMAGE
-# Keep the common benchmark client aligned with docker/Dockerfile.ci.
-ARG VLLM_PRECOMPILED_WHEEL_COMMIT=62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
 
 ENV VLLM_OMNI_VENV=/opt/vllm-omni-benchmark
 ENV SGLANG_OMNI_EXECUTABLE=/opt/sglang/bin/sgl-omni
@@ -19,19 +14,35 @@ ENV VLLM_OMNI_VERSION_OVERRIDE=0.0.0
 
 WORKDIR ${APP_DIR}
 
-# These layers do not need the vllm-omni checkout. Keep them above COPY so a
-# runner-commit change can reuse the registry cache.
+# apt-get does not use the weekly pins. Declare those ARGs after this RUN so a
+# new SGLANG_OMNI_COMMIT or UCX_COMMIT does not rebuild it. BuildKit puts every
+# ARG declared so far into later RUN environments.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends espeak-ng ffmpeg git jq sox libsox-fmt-all && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 
+# UCX is cloned from its own pin and does not read the SGLang-Omni checkout.
+# Keep this ARG and compile ahead of SGLANG_OMNI_COMMIT so that layer stays
+# cached when only the weekly SGLang-Omni SHA changes. The checkout audit
+# below still rejects a UCX pin that disagrees with that checkout.
+ARG UCX_COMMIT
+RUN git clone --filter=blob:none https://github.com/openucx/ucx.git /tmp/ucx && \
+    git -C /tmp/ucx checkout "${UCX_COMMIT}" && \
+    cd /tmp/ucx && ./autogen.sh && \
+    ./contrib/configure-release-mt --enable-shared --disable-static --disable-doxygen-doc \
+      --enable-optimizations --enable-cma --enable-devel-headers \
+      --with-cuda=/usr/local/cuda --with-verbs --with-dm --prefix=/usr/local && \
+    make -j"$(nproc)" && make install-strip && ldconfig && rm -rf /tmp/ucx
+
 # Inspect exactly the requested source, never resolve main again inside the build.
+ARG SGLANG_OMNI_COMMIT
 RUN git clone --filter=blob:none --no-checkout https://github.com/sgl-project/sglang-omni.git /tmp/sglang-omni && \
     git -C /tmp/sglang-omni checkout "${SGLANG_OMNI_COMMIT}" && \
     test "$(git -C /tmp/sglang-omni rev-parse HEAD)" = "${SGLANG_OMNI_COMMIT}"
 
 # uv does not inherit tool.uv overrides from a Git dependency. Reuse the exact
 # checkout's overrides and FlashInfer pin, including future upstream changes.
+ARG SGLANG_BASE_IMAGE
 RUN /opt/sglang/bin/python3 - <<'PY'
 import os
 import tomllib
@@ -58,14 +69,6 @@ assert len(flashinfer) == 1 and str(flashinfer[0].specifier).startswith('==')
 Path('/tmp/sglang-flashinfer.txt').write_text(f'flashinfer-python{flashinfer[0].specifier}\n')
 PY
 
-RUN git clone --filter=blob:none https://github.com/openucx/ucx.git /tmp/ucx && \
-    git -C /tmp/ucx checkout "${UCX_COMMIT}" && \
-    cd /tmp/ucx && ./autogen.sh && \
-    ./contrib/configure-release-mt --enable-shared --disable-static --disable-doxygen-doc \
-      --enable-optimizations --enable-cma --enable-devel-headers \
-      --with-cuda=/usr/local/cuda --with-verbs --with-dm --prefix=/usr/local && \
-    make -j"$(nproc)" && make install-strip && ldconfig && rm -rf /tmp/ucx
-
 # Keep the matching FlashInfer AOT providers from the upstream base together.
 RUN uv pip install --python /opt/sglang/bin/python3 --no-build-isolation --prerelease=allow \
       --overrides /tmp/sglang-overrides.txt \
@@ -76,10 +79,14 @@ RUN uv pip install --python /opt/sglang/bin/python3 --no-build-isolation --prere
     rm -rf /tmp/sglang-omni /tmp/sglang-overrides.txt /tmp/sglang-flashinfer.txt
 
 FROM comparison-deps AS runtime
-# Stage ARGs are not inherited. The client install below still uses this default.
-ARG VLLM_VERSION=0.34.0
-
+# Stage ARGs are not inherited. Copy does not use the client pins.
 COPY . .
+
+# Keep the common benchmark client aligned with docker/Dockerfile.ci.
+# These pins are stable across weekly upstream SHA changes. Declare them at
+# the client install, not in comparison-deps, so they cannot bust that cache.
+ARG VLLM_VERSION=0.34.0
+ARG VLLM_PRECOMPILED_WHEEL_COMMIT=62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
 
 RUN uv venv --python /opt/sglang/bin/python3 "${VLLM_OMNI_VENV}" && \
     "${VLLM_OMNI_VENV}/bin/python" tools/build_gradio_pillow13.py --output-dir /tmp/gradio-pillow13 && \
@@ -107,7 +114,10 @@ RUN /opt/sglang/bin/python3 docker/patches/apply_comparison_patches.py && \
 
 # The weekly job reads this file from a scratch stage. It does not load or pull
 # the runtime image to collect package, commit, hash, and patch evidence.
+# SGLANG_OMNI_COMMIT is not inherited from comparison-deps. Declare it here so
+# the evidence script can see it without putting it on the client-install RUNs.
 ARG SGLANG_VERSION
+ARG SGLANG_OMNI_COMMIT
 RUN /opt/sglang/bin/python3 docker/scripts/emit_comparison_evidence.py
 
 # pytest and the common benchmark client use vLLM; only the server uses SGLang.
