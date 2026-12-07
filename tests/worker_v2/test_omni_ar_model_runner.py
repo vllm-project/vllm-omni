@@ -474,6 +474,119 @@ def test_last_pp_rank_orchestration_and_kv_resolver(
     assert runner._resolve_global_request_id("unknown") == "unknown"  # fallback to the local id
 
 
+@pytest.mark.parametrize(
+    "sampling_mode", ["grid", "grid_draft", "grid_adaptive_trimmed", "grid_adaptive_redistributed"]
+)
+@pytest.mark.cpu
+def test_last_pp_rank_grid_sampling_metadata(monkeypatch, mocker, sampling_mode) -> None:
+    from vllm.v1.worker.gpu.input_batch import InputBatch
+
+    adaptive = sampling_mode.startswith("grid_adaptive")
+    req_ids = ["req", "image-a", "image-b"] if adaptive else ["req"]
+    prompt_lens = np.array([3, 5, 7] if adaptive else [3])
+    query_start_loc = [0, 3, 7, 9] if adaptive else [0, 3]
+    input_batch = mocker.Mock(
+        spec=InputBatch,
+        req_ids=req_ids,
+        num_reqs=len(req_ids),
+        idx_mapping=torch.arange(len(req_ids)),
+        query_start_loc=torch.tensor(query_start_loc),
+        seq_lens=torch.tensor([3, 9, 12] if adaptive else [3]),
+        num_draft_tokens=0,
+    )
+    expected_lengths = [0]
+    expected_row_counts = None
+    if adaptive:
+        input_batch.num_draft_tokens = 4
+        input_batch.positions = torch.tensor([0, 1, 2, 5, 6, 7, 8, 10, 11])
+        input_batch.logits_indices = torch.arange(2, 9)
+        input_batch.expanded_idx_mapping = torch.tensor([0, 1, 1, 1, 1, 2, 2])
+        input_batch.cu_num_logits = torch.tensor([0, 1, 5, 7])
+        # The CPU estimate can overcount or place the boundary at the wrong row.
+        input_batch.cu_num_logits_np = np.array(
+            [0, 1, 5, 9] if sampling_mode == "grid_adaptive_trimmed" else [0, 1, 4, 7]
+        )
+        input_batch.num_admitted_draft_tokens = None
+        expected_lengths, expected_row_counts = [0, 1, 2, 3, 4, 4, 5], [1, 4, 2]
+    elif sampling_mode == "grid_draft":
+        input_batch.num_draft_tokens = 1
+        input_batch.seq_lens = torch.tensor([7])
+        input_batch.positions = torch.tensor([4, 5, 6])
+        input_batch.logits_indices = torch.tensor([1, 2])
+        input_batch.expanded_idx_mapping = torch.tensor([0, 0])
+        input_batch.cu_num_logits = torch.tensor([0, 2])
+        input_batch.cu_num_logits_np = np.array([0, 2])
+        input_batch.num_admitted_draft_tokens = None
+        expected_lengths, expected_row_counts = [3, 4], [2]
+
+    hidden = torch.zeros(query_start_loc[-1], 2)
+    runtime_infos = [{"req_id": req_id, "omni_task": ["t2i"]} for req_id in req_ids]
+    gather = mocker.Mock(return_value=runtime_infos)
+    calls = []
+
+    @contextmanager
+    def sampling_context(*, req_ids, num_output_tokens, runtime_additional_information, **kwargs):
+        assert req_ids == input_batch.req_ids
+        assert runtime_additional_information is runtime_infos
+        assert num_output_tokens.tolist() == expected_lengths
+        expected_kwargs = {} if expected_row_counts is None else {"num_logits_per_req": expected_row_counts}
+        assert kwargs == expected_kwargs
+        calls.append("enter")
+        yield
+        calls.append("exit")
+
+    def sample(*_):
+        calls.append("sample")
+        tokens = SimpleNamespace(sampled_token_ids=torch.full((len(req_ids), 1), 2))
+        return tokens, torch.ones(len(req_ids), dtype=torch.int32), torch.zeros(len(req_ids), dtype=torch.int32)
+
+    def compute_prompt_logprobs(*_):
+        calls.append("prompt_logprobs")
+        return {}
+
+    runner = OmniARModelRunner.__new__(OmniARModelRunner)
+    runner.execute_model_state = SimpleNamespace(
+        input_batch=input_batch, hidden_states=hidden, finished_req_ids=set(), ec_connector_output=None
+    )
+    runner._kv_extracted_req_ids = runner._last_aux_output = runner._last_multimodal_outputs = None
+    runner.is_last_pp_rank, runner.pp_handler, runner.check_ep_fault = True, None, False
+    runner.aux_output_connector = None
+    runner.model_config = SimpleNamespace(async_chunk=False)
+    runner.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(engine_output_type="latent"), kv_transfer_config=None
+    )
+    runner.model = SimpleNamespace(
+        compute_logits=lambda hidden: hidden,
+        mrv2_sampling_needs_runtime_info=True,
+        mrv2_sampling_context=sampling_context,
+    )
+    runner.model_state = SimpleNamespace(
+        postprocess_model_output=lambda *_: (hidden, {}),
+        intermediate_buffer=SimpleNamespace(gather=gather),
+    )
+    runner.req_states = SimpleNamespace(
+        prompt_len=SimpleNamespace(np=prompt_lens, gpu=torch.from_numpy(prompt_lens)),
+        all_token_ids=SimpleNamespace(gpu=torch.ones(len(req_ids), 1, dtype=torch.long)),
+        num_computed_tokens=SimpleNamespace(gpu=torch.zeros(len(req_ids), dtype=torch.long)),
+    )
+    runner.main_stream = runner.output_copy_stream = mocker.Mock()
+    runner.eplb = runner._finalize_native_data_plane_output = runner._reserve_native_data_plane_outputs = mocker.Mock()
+    runner.sampler = runner.speculator = None
+    runner.num_speculative_steps = 0
+    runner.sample = sample
+    runner.prompt_logprobs_worker = SimpleNamespace(
+        compute_prompt_logprobs=compute_prompt_logprobs, compute_prompt_token_id_logprobs=lambda *_: {}
+    )
+    runner.postprocess_sampled = mocker.Mock()
+    runner.kv_connector = SimpleNamespace(post_forward=mocker.Mock())
+    monkeypatch.setattr(omni_ar_model_runner, "OmniAsyncOutput", lambda **_: SimpleNamespace(copy_event=None))
+
+    runner.sample_tokens(None)
+
+    gather.assert_called_once_with(input_batch)
+    assert calls == ["enter", "sample", "exit", "prompt_logprobs"]
+
+
 @pytest.mark.parametrize("num_spec_tokens", [3, 2])
 @pytest.mark.cpu
 def test_sample_tokens_drafts_from_target_layers_after_postprocess(monkeypatch, num_spec_tokens) -> None:
@@ -1177,7 +1290,7 @@ def test_rejected_rows_trim_latent_and_ledger_together_and_spare_prefill(monkeyp
 
 @pytest.mark.cpu
 def test_finalized_full_payload_latent_ledger_is_accumulated_once(monkeypatch):
-    from tests.engine.test_output_processor_mrv2_text import (
+    from tests.engine.test_output_processor_text_and_payload import (
         _Detokenizer,
         _make_processor,
         _rehydrated_output,
