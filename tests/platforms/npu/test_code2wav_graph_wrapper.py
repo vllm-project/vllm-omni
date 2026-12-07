@@ -231,8 +231,8 @@ def test_codec_captures_npu_graphs_before_enabling(monkeypatch):
     decoder.config = Qwen3OmniMoeCode2WavConfig()
     decoder.pre_transformer = Mock()
     decoder.pre_transformer.config._attn_implementation = "sdpa"
-    decoder.pre_transformer.set_attn_implementation.side_effect = (
-        lambda backend: setattr(decoder.pre_transformer.config, "_attn_implementation", backend)
+    decoder.pre_transformer.set_attn_implementation.side_effect = lambda backend: setattr(
+        decoder.pre_transformer.config, "_attn_implementation", backend
     )
     decoder._cudagraph_wrapper = None
     decoder._cudagraph_enabled = False
