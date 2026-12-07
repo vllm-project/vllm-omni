@@ -120,8 +120,6 @@ def test_private_dispatch_keeps_decoder_and_other_instances_unchanged(monkeypatc
     expected = global_helper(x, model.encoder.norm) + x
     assert torch.equal(model.encoder(x), expected)
     assert not calls
-    # Exercise the installed dispatcher on CPU without pretending this is
-    # numerical qualification of the actual NPU kernel.
     monkeypatch.setattr(ops, "_eligible", lambda *_: True)
     assert torch.equal(model.encoder(x), expected)
     assert len(calls) == 1
@@ -131,7 +129,6 @@ def test_private_dispatch_keeps_decoder_and_other_instances_unchanged(monkeypatc
 
 
 def test_unknown_encoder_and_norm_subclasses_keep_original_forward(monkeypatch):
-    # Class-name equality is insufficient: it must be the checkpoint's type.
     impostor = type("EncoderFCN3D", (EncoderFCN3D,), {})
     model = nn.Module()
     model.encoder = impostor().eval()
@@ -242,7 +239,6 @@ def test_910b_target_device_installs_fusion(monkeypatch):
     model.encoder = EncoderFCN3D().eval()
     device = Device()
     assert ops.install_npu_group_norm_silu(model, device=device) == 1
-    # The SoC is read from the device the VAE is being built for.
     assert queries == [device]
     assert "forward" in model.encoder.__dict__
     monkeypatch.setattr(ops, "_eligible", lambda *_: True)

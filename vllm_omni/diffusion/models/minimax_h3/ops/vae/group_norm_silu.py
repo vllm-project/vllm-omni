@@ -15,11 +15,6 @@ import torch.nn as nn
 
 _IMAGE_ENCODE = ContextVar("h3_npu_image_norm", default=False)
 _VIDEO_ENCODE = ContextVar("h3_npu_video_norm", default=False)
-# Only the 910B and 950 families have validated output parity. The torch_npu
-# support table for npu_group_norm_silu does not list Atlas A3 (910_93 / 910C),
-# so every other or unreadable device name keeps the checkpoint forward. On 950
-# the operator returns bit-identical results to separate GroupNorm + SiLU and
-# is measurably faster, so the prefix is admitted rather than gated out.
 _FUSED_SOC_PREFIXES = ("ascend910b", "ascend950")
 
 
