@@ -16,10 +16,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
+resume_download=(python3 "${repo}/docker/scripts/resume_download.py")
+
 if ! command -v buildctl >/dev/null; then
   scratch=$(mktemp -d)
-  curl -fsSL https://github.com/moby/buildkit/releases/download/v0.29.0/buildkit-v0.29.0.linux-arm64.tar.gz \
-    -o "${scratch}/buildkit.tar.gz"
+  "${resume_download[@]}" \
+    --url https://github.com/moby/buildkit/releases/download/v0.29.0/buildkit-v0.29.0.linux-arm64.tar.gz \
+    --output "${scratch}/buildkit.tar.gz"
   tar -xzf "${scratch}/buildkit.tar.gz" -C "${scratch}"
   export PATH="${scratch}/bin:${PATH}"
 fi
@@ -39,8 +43,9 @@ if [[ "${image_only}" == 1 ]]; then
   alias="${image}:${BUILDKITE_COMMIT}-a3"
   if ! command -v crane >/dev/null; then
     crane_dir=$(mktemp -d)
-    curl -fsSL -o "${crane_dir}/crane.tar.gz" \
-      https://github.com/google/go-containerregistry/releases/download/v0.20.6/go-containerregistry_Linux_arm64.tar.gz
+    "${resume_download[@]}" \
+      --url https://github.com/google/go-containerregistry/releases/download/v0.20.6/go-containerregistry_Linux_arm64.tar.gz \
+      --output "${crane_dir}/crane.tar.gz"
     tar -xzf "${crane_dir}/crane.tar.gz" -C "${crane_dir}" crane
     export PATH="${crane_dir}:${PATH}"
   fi

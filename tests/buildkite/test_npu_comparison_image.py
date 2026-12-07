@@ -4,12 +4,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import http.server
 import importlib.util
 import json
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -181,6 +184,10 @@ def test_append_layer_installs_formal_client_packages():
     assert official not in server_pip
     assert renamed not in server_pip
     rename = f"mv /tmp/{official} /tmp/{renamed}"
+    assert "urlretrieve" not in text
+    assert text.index("COPY --from=vllm-omni . /opt/vllm-omni") < text.index("docker/scripts/resume_download.py")
+    assert "--sha256 2621c0e1f231b09bd225f316447ad87ad9a857e582c08ed7f5cf735a3084225d" in text
+    assert "--size 78561625" in text
     assert text.index(official) < text.index(rename) < client_install
     assert f"/tmp/{renamed}" in client_block
     assert "github.com/vllm-project/vllm/releases" not in client_block
@@ -317,3 +324,143 @@ def test_image_build_freezes_main_in_process_and_writes_json(builder, upstream, 
     script = (ROOT / ".buildkite/npu/scripts/build-comparison-image.sh").read_text()
     assert "buildkite-agent meta-data" not in script
     assert "comparison-npu-image.json" in script
+    assert "docker/scripts/resume_download.py" in script
+    assert script.count("--url https://github.com/") == 2
+    assert "curl " not in script
+    assert "gh-proxy" not in script
+    assert "buildkit-v0.29.0.linux-arm64.tar.gz" in script
+    assert "go-containerregistry_Linux_arm64.tar.gz" in script
+
+
+def _resume_download():
+    spec = importlib.util.spec_from_file_location("resume_download", ROOT / "docker/scripts/resume_download.py")
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _serve(payload: bytes, *, short_reads: int):
+    ranges: list[str] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            start = 0
+            requested = self.headers.get("Range")
+            if requested:
+                ranges.append(requested)
+                start = int(requested.removeprefix("bytes=").split("-", 1)[0])
+            if short_reads and len(ranges) <= short_reads and start == 0:
+                body = payload[: max(1, len(payload) // 3)]
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.close_connection = True
+                return
+            body = payload[start:]
+            if requested:
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{len(payload) - 1}/{len(payload)}")
+            else:
+                self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, ranges
+
+
+def test_wheel_download_resumes_after_a_short_read(monkeypatch, tmp_path):
+    module = _resume_download()
+    monkeypatch.setattr(module.time, "sleep", lambda _seconds: None)
+    payload = b"published-wheel-bytes-that-must-survive-a-dropped-transfer"
+    server, ranges = _serve(payload, short_reads=1)
+    dest = tmp_path / "wheel.bin"
+    try:
+        module.download(
+            f"http://127.0.0.1:{server.server_address[1]}/wheel",
+            dest,
+            sha256=hashlib.sha256(payload).hexdigest(),
+            size=len(payload),
+            attempts=4,
+            timeout=5,
+        )
+    finally:
+        server.shutdown()
+    assert dest.read_bytes() == payload
+    assert ranges == [f"bytes={max(1, len(payload) // 3)}-"]
+
+
+def test_ignored_range_replaces_a_partial_file(monkeypatch, tmp_path):
+    module = _resume_download()
+    monkeypatch.setattr(module.time, "sleep", lambda _seconds: None)
+    payload = b"complete-body"
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    dest = tmp_path / "wheel.bin"
+    dest.write_bytes(b"short")
+    try:
+        module.download(
+            f"http://127.0.0.1:{server.server_address[1]}/wheel",
+            dest,
+            sha256=hashlib.sha256(payload).hexdigest(),
+            size=len(payload),
+            attempts=2,
+            timeout=5,
+        )
+    finally:
+        server.shutdown()
+    assert dest.read_bytes() == payload
+
+
+def test_checksum_mismatch_rejects_the_file(monkeypatch, tmp_path):
+    module = _resume_download()
+    monkeypatch.setattr(module.time, "sleep", lambda _seconds: None)
+    payload = b"wrong-bytes"
+    server, _ranges = _serve(payload, short_reads=0)
+    dest = tmp_path / "wheel.bin"
+    try:
+        with pytest.raises(module.DownloadError, match="sha256 mismatch"):
+            module.download(
+                f"http://127.0.0.1:{server.server_address[1]}/wheel",
+                dest,
+                sha256="0" * 64,
+                size=len(payload),
+                attempts=2,
+                timeout=5,
+            )
+    finally:
+        server.shutdown()
+    assert not dest.exists()
+
+
+def test_generated_npu_recipe_resumes_the_published_cpu_wheel(builder):
+    text = builder.assemble_dockerfile(b"ARG SGLANG_IMAGE\nFROM ${SGLANG_IMAGE}\n").decode()
+    assert "docker/scripts/resume_download.py" in text
+    assert "--sha256 2621c0e1f231b09bd225f316447ad87ad9a857e582c08ed7f5cf735a3084225d" in text
+    assert "--size 78561625" in text
+    assert "urlretrieve" not in text
+    assert "Range" in (ROOT / "docker/scripts/resume_download.py").read_text()

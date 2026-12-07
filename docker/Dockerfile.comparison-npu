@@ -18,7 +18,9 @@ RUN --mount=from=comparison-evidence,target=/run/comparison \
 # `vllm bench serve --omni` to vllm-omni. Its published filename is
 # manylinux_2_39, which pip rejects on this glibc 2.35 base. The wheel's own
 # tag is linux_aarch64 and the binaries only need GLIBC <= 2.34, so rename
-# before install. torch==2.14.0+cpu stays in this venv. vllm's dependencies
+# before install. The GitHub wheel download retries and resumes with HTTP
+# Range, then checks the published sha256 before that rename.
+# torch==2.14.0+cpu stays in this venv. vllm's dependencies
 # then select generic torchvision/torchaudio; those miss torchvision::nms, so
 # the matching +cpu wheels are force-installed from the PyTorch CPU index.
 # vllm._C may warn that this base lacks CXXABI_1.3.15; bench help still runs.
@@ -45,7 +47,11 @@ RUN printf '%s\n' 'numpy>=2' 'scipy>=1.18' > /tmp/comparison-npu-floor.txt \
     && python -c "import onnx" \
     && python -c "import audioread" \
     && python -m venv "${VLLM_OMNI_VENV}" \
-    && python -c 'import urllib.request; urllib.request.urlretrieve("https://github.com/vllm-project/vllm/releases/download/v0.34.0/vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl", "/tmp/vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl")' \
+    && python /opt/vllm-omni/docker/scripts/resume_download.py \
+        --url https://github.com/vllm-project/vllm/releases/download/v0.34.0/vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl \
+        --output /tmp/vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl \
+        --sha256 2621c0e1f231b09bd225f316447ad87ad9a857e582c08ed7f5cf735a3084225d \
+        --size 78561625 \
     && mv /tmp/vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl /tmp/vllm-0.34.0+cpu-cp38-abi3-linux_aarch64.whl \
     && VLLM_OMNI_TARGET_DEVICE=cpu VLLM_OMNI_VERSION_OVERRIDE=0.0.0 \
         "${VLLM_OMNI_VENV}/bin/python" -m pip install --upgrade-strategy only-if-needed \
