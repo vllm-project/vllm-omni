@@ -3,6 +3,7 @@
 
 """Tests for diffusion benchmark tokenizer bypass (Issue #6873)."""
 
+import dataclasses
 from argparse import Namespace
 from unittest.mock import MagicMock, patch
 
@@ -65,14 +66,17 @@ def test_non_diffusion_not_detected(endpoint, backend):
     assert not is_diffusion_benchmark(Namespace(endpoint=endpoint, backend=backend))
 
 
-def test_prepare_diffusion_args_sets_skip_tokenizer():
-    args = Namespace()
+@pytest.mark.parametrize("dataset", ["random", "sharegpt", None, "custom"])
+def test_prepare_diffusion_args_sets_skip_tokenizer_for_any_dataset(dataset):
+    """The omni diffusion loader handles every diffusion dataset without a
+    tokenizer, so the bypass is not restricted by ``--dataset-name``."""
+    args = Namespace(dataset_name=dataset)
     _prepare_diffusion_args(args)
     assert args.skip_tokenizer_init is True
 
 
 def test_prepare_diffusion_args_respects_explicit_tokenizer():
-    args = Namespace(tokenizer="gpt2")
+    args = Namespace(dataset_name="custom", tokenizer="gpt2")
     _prepare_diffusion_args(args)
     assert not getattr(args, "skip_tokenizer_init", False)
 
@@ -99,7 +103,10 @@ def _make_bench_args(**overrides):
         seed=0,
         plot_timeline=False,
         ramp_up_strategy=None,
-        base_url="http://localhost:8000",
+        # A guaranteed-closed port: the main-level tests rely on the
+        # alignment probe failing to connect, which must not depend on
+        # whatever a developer happens to run on a well-known port.
+        base_url="http://127.0.0.1:1",
         model="test-model",
         served_model_name="test-model",
         skip_tokenizer_init=False,
@@ -111,16 +118,6 @@ def _make_bench_args(**overrides):
     return Namespace(**defaults)
 
 
-def test_main_skips_tokenizer_init_for_diffusion():
-    """Verify get_tokenizer is never called when main routes a diffusion endpoint."""
-    args = _make_bench_args()
-    with patch("vllm.benchmarks.serve.get_tokenizer") as mock_tokenizer:
-        mock_tokenizer.side_effect = AssertionError("get_tokenizer should not be called")
-        with pytest.raises(ValueError, match="dataset-name"):
-            main(args)
-    mock_tokenizer.assert_not_called()
-
-
 def test_main_does_not_skip_tokenizer_when_explicit():
     """With --tokenizer set, get_tokenizer must be called even for diffusion endpoints."""
     args = _make_bench_args(tokenizer="gpt2")
@@ -128,26 +125,6 @@ def test_main_does_not_skip_tokenizer_when_explicit():
         with pytest.raises(ValueError, match="dataset-name"):
             main(args)
     mock_tokenizer.assert_called_once()
-
-
-def test_main_slashless_endpoint_skips_tokenizer():
-    """Slashless endpoints like 'v1/videos' must also bypass tokenizer init."""
-    args = _make_bench_args(endpoint="v1/videos")
-    with patch("vllm.benchmarks.serve.get_tokenizer") as mock_tokenizer:
-        mock_tokenizer.side_effect = AssertionError("get_tokenizer should not be called")
-        with pytest.raises(ValueError, match="dataset-name"):
-            main(args)
-    mock_tokenizer.assert_not_called()
-
-
-def test_main_backend_spelling_skips_tokenizer():
-    """--backend /v1/videos (endpoint path as backend) must also bypass tokenizer init."""
-    args = _make_bench_args(endpoint="/v1/completions", backend="/v1/videos")
-    with patch("vllm.benchmarks.serve.get_tokenizer") as mock_tokenizer:
-        mock_tokenizer.side_effect = AssertionError("get_tokenizer should not be called")
-        with pytest.raises(ValueError, match="dataset-name"):
-            main(args)
-    mock_tokenizer.assert_not_called()
 
 
 def test_main_image_edit_keeps_tokenizer_init():
@@ -188,13 +165,23 @@ class _ReachedBenchmarkError(Exception):
     """Sentinel raised by the mocked benchmark() to stop main_async."""
 
 
-def test_main_tokenizer_less_diffusion_run_reaches_sampling(tmp_path):
+@pytest.mark.parametrize(
+    ("endpoint", "backend"),
+    [
+        ("/v1/images/generations", ""),
+        ("v1/videos", ""),
+        ("/v1/completions", "/v1/videos"),
+    ],
+    ids=["endpoint", "slashless-endpoint", "endpoint-path-backend"],
+)
+def test_main_tokenizer_less_diffusion_run_reaches_sampling(tmp_path, endpoint, backend):
     """A tokenizer-less diffusion run must get past tokenizer init, dataset
     validation, and sampling, and reach the benchmark loop with tokenizer=None.
 
     This exercises the full region of upstream main_async between
     ``skip_tokenizer_init`` and ``benchmark()`` — the previously untested
-    stretch behind the ``--dataset-name`` stop point of the other tests.
+    stretch behind the ``--dataset-name`` stop point — for every diffusion
+    spelling (endpoint, slashless endpoint, endpoint path as backend).
     """
     dataset_path = tmp_path / "prompts.jsonl"
     dataset_path.write_text(
@@ -202,6 +189,8 @@ def test_main_tokenizer_less_diffusion_run_reaches_sampling(tmp_path):
         encoding="utf-8",
     )
     args = _make_bench_args(
+        endpoint=endpoint,
+        backend=backend,
         dataset_name="custom",
         dataset_path=str(dataset_path),
         num_prompts=2,
@@ -259,3 +248,74 @@ def test_main_tokenizer_less_diffusion_run_reaches_sampling(tmp_path):
     # Content check: the custom JSONL prompts must be what reaches the
     # benchmark, not synthetic random filler.
     assert captured["input_requests"][0].prompt == "a cat sitting on a mat"
+
+
+def test_main_random_dataset_uses_diffusion_loader_without_tokenizer():
+    """``random`` (the CLI default) on a diffusion endpoint routes to the
+    omni diffusion loader, which samples synthetic prompts without a
+    tokenizer — where the standalone bypass would crash in upstream's
+    RandomDataset."""
+    args = _make_bench_args(
+        dataset_name="random",
+        num_prompts=2,
+        # Post-dataset fields read by upstream main_async before benchmark()
+        input_len=None,
+        output_len=None,
+        self_timed=None,
+        goodput=None,
+        top_p=None,
+        top_k=None,
+        min_p=None,
+        temperature=None,
+        frequency_penalty=None,
+        presence_penalty=None,
+        repetition_penalty=None,
+        percentile_metrics=None,
+        metric_percentiles="99",
+        logprobs=None,
+        request_rate=1.0,
+        burstiness=1.0,
+        disable_tqdm=True,
+        num_warmups=0,
+        profile=False,
+        ignore_eos=False,
+        lora_modules=None,
+        lora_assignment=None,
+        ramp_up_start_rps=None,
+        ramp_up_end_rps=None,
+        ready_check_timeout_sec=None,
+        probe_request_rate=None,
+    )
+
+    captured: dict = {}
+
+    async def _fake_benchmark(**kwargs):
+        captured.update(kwargs)
+        raise _ReachedBenchmarkError
+
+    async def _blanking_align(base_url, model_id, input_requests, ssl_context=None):
+        """Stand-in for upstream's alignment against a tokenizer-serving
+        server: a token-count mismatch truncates every prompt to ""."""
+        return [dataclasses.replace(request, prompt="") for request in input_requests]
+
+    import vllm_omni.benchmarks.patch.patch as patch_mod
+
+    with patch("vllm.benchmarks.serve.get_tokenizer") as mock_tokenizer:
+        mock_tokenizer.side_effect = AssertionError("get_tokenizer should not be called")
+        with patch("vllm.benchmarks.serve.benchmark", side_effect=_fake_benchmark):
+            with patch.object(
+                patch_mod,
+                "_align_prompts_to_server_tokenizer_orig",
+                _blanking_align,
+            ):
+                with pytest.raises(_ReachedBenchmarkError):
+                    main(args)
+
+    mock_tokenizer.assert_not_called()
+    assert args.skip_tokenizer_init is True
+    assert captured["tokenizer"] is None
+    assert len(captured["input_requests"]) == 2
+    # The prompts survive a hostile align step: upstream's alignment would
+    # blank them (prompt_len 0 vs the server's token count), so the wrapper
+    # must skip loader-produced prompts.
+    assert captured["input_requests"][0].prompt.startswith("Random prompt")
