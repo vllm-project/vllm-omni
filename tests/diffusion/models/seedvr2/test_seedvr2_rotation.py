@@ -50,6 +50,12 @@ def _rotated_matrix(rotation: float) -> list[int]:
         (_rotated_matrix(90), 1),
         (_rotated_matrix(180), 2),
         (_rotated_matrix(270), 3),
+        # Non-cardinal angles must not snap to the nearest quarter turn.
+        (_rotated_matrix(46), 0),
+        (_rotated_matrix(-46), 0),
+        (_rotated_matrix(91.1), 0),  # just outside the one-degree cardinal window
+        (_rotated_matrix(90.9), 1),  # inside the window, e.g. fixed-point rounding noise
+        (_rotated_matrix(-90.5), 3),
         ([-65536, 0, 0, 0, 65536, 0, 0, 0, 1073741824], 0),  # mirrored: no rotation-only fix
         ([0, 0, 0, 0, 0, 0, 0, 0, 0], 0),  # degenerate scales
         ([65536, 0, 0], 0),  # truncated matrix
@@ -98,6 +104,20 @@ def test_read_video_applies_display_rotation(tmp_path: Path, rotation: float, k:
     wrong_error = np.abs(actual - wrong.astype(np.int16)).mean()
     assert rotated_error < 12
     assert rotated_error < wrong_error
+
+
+def test_read_video_ignores_non_cardinal_display_rotation(tmp_path: Path) -> None:
+    """A 46-degree display matrix must not come out as a 90-degree rotation."""
+    clip = tmp_path / "skewed.mov"
+    _write_clip(clip, 46.0)
+    frames, _ = read_video(clip)
+    assert frames.shape == (4, _HEIGHT, _WIDTH, 3)
+    actual = frames[0].numpy().astype(np.int16)
+    coded_error = np.abs(actual - _pattern().astype(np.int16)).mean()
+    snapped = np.ascontiguousarray(np.rot90(_pattern(), 1))
+    snapped_error = np.abs(actual - snapped.astype(np.int16)).mean()
+    assert coded_error < 12
+    assert coded_error < snapped_error
 
 
 def test_read_video_without_display_rotation_keeps_coded_orientation(tmp_path: Path) -> None:
