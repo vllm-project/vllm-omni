@@ -21,9 +21,10 @@ report generation. The `function` filter excludes these benchmark jobs.
 | NPU | default | English Seed-TTS | 32 | 1088 | yes |
 | NPU | async-prefix | English Seed-TTS | 1 / 16 / 32 / 64 | 32 / 256 / 1088 / 1088 | at 32 |
 
-The CUDA matrix has six runs. The NPU matrix has five local candidate runs,
-including a performance-only c64 trial. Seed-TTS accuracy cases use all 1088
-utterances. Performance-only tiers use fixed prefixes of the pinned manifest:
+The CUDA matrix has six runs. A3 nightly runs the four async-prefix Seed-TTS
+cases and uploads their performance JSON. The default NPU case is available
+for local runs. Seed-TTS accuracy cases use all 1088 utterances.
+Performance-only tiers use fixed prefixes of the pinned manifest:
 32 utterances at c1, 256 at c16 and 512 at CUDA c32. Every tier requires
 complete request/audio/metric coverage for its configured sample count.
 Daily-Omni uses all 1197 questions, including both 30-second and 60-second videos. Sources are
@@ -66,8 +67,6 @@ c8 on the same model server, so c8 may reuse prefixes cached during c1. The
 c1 case requires a valid response-level busy RTF measurement. Accuracy scoring
 and calibrated busy RTF references apply to c8. CUDA uses device 2 for the judge and A3
 uses device 3. CUDA also runs OmniInteract `1q1a_math` (60 sessions, c8).
-The five non-duplex NPU cases are available for local execution and await
-A3 qualification.
 
 ## Completeness, accuracy and performance
 
@@ -106,7 +105,9 @@ the expected number of samples. The H100 references in
 Default Seed-TTS uses three runs, and each async-prefix scenario uses two.
 Both CUDA nightly jobs pass `--assert-baseline` and fail if a calibrated
 H100 metric exceeds its reference by more than 10%. B200 has no calibrated
-reference and continues to collect measurements.
+reference and continues to collect measurements. The A3 Seed-TTS nightly
+collects performance measurements for calibration. The c32 accuracy checks
+apply during collection.
 
 The H100 full-duplex reference is the arithmetic mean of each day's
 response-level `mean_duplex_busy_rtf` on November 17, 18 and 20, 2026, after

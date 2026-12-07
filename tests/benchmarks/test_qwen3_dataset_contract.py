@@ -251,6 +251,16 @@ def test_a3_nightly_runs_qwen3_accuracy_and_perf_jobs():
     assert "test_qwen3_omni_no_async_chunk.json" in commands
     assert "test_qwen3_omni_async_chunk.json" in commands
 
+    seed_tts = next(step for step in steps if step.get("key") == "nightly-omni-qwen3-omni-npu-async-prefix-seed-tts")
+    assert seed_tts["mirror_hardwares"] == "a3_npu_4"
+    assert seed_tts["env"]["SEED_TTS_EVAL_DEVICE"] == "npu:3"
+    args = shlex.split(next(command for command in seed_tts["commands"] if command.startswith("pytest ")))
+    assert args[args.index("-k") + 1] == "test_qwen3_omni_datasets_npu_async_prefix"
+    assert args[args.index("--test-config-file") + 1] == "tests/dfx/perf/tests/test_qwen3_omni_non_full_duplex.json"
+    assert seed_tts["artifact_paths"] == [
+        "tests/dfx/perf/results/result_test_qwen3_omni_datasets_npu_async_prefix_*.json"
+    ]
+
 
 def test_duplex_eval_runs_fixed_c1_subset_before_c8_on_both_platforms():
     configs = json.loads((ROOT / "tests/dfx/perf/tests/test_qwen3_omni_duplex_omni_duplex_eval.json").read_text())
