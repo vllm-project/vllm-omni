@@ -57,7 +57,23 @@ _STRIDE_NEW = """                if kv_block_len > block_len:
 
 
 def install() -> bool:
-    """Apply the adapters to vLLM's MooncakeConnector (idempotent)."""
+    """Apply the adapters to vLLM's MooncakeConnector (idempotent).
+
+    Strictly Ascend-NPU-only: on any other platform the upstream
+    vLLM connector keeps its original behavior, including the physical
+    block-stride guard (raising on P/D layout disagreement) and the
+    CUDA-style page-size derivation.
+    """
+    try:
+        from vllm_omni.platforms import current_omni_platform
+
+        if not current_omni_platform.is_npu():
+            return False
+    except Exception:
+        # Unknown platform (e.g. documentation build without vllm): fail
+        # closed -- never modify the upstream connector off Ascend NPU.
+        return False
+
     try:
         import vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector as mc
     except ImportError:

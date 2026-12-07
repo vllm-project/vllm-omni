@@ -22,13 +22,16 @@ Architecture:
 # mooncake-transfer-engine 0.3.14: dlopen of libmooncake_py.so
 # segfaults once vllm_omni's patch chain has loaded conflicting NPU symbols
 # (repro: import vllm_omni; import mooncake).  Preload mooncake before the
-# patch chain runs so every vllm_omni process (APIServer + workers) has the
-# store .so mapped with a still-clean symbol table.  Optional dependency:
-# environments without mooncake are unaffected.
+# patch chain runs so every vllm_omni process (APIServer + workers) on the
+# Ascend NPU has the store .so mapped with a still-clean symbol table.
+# Optional dependency / other platforms: mooncake is not touched.
 try:
-    import mooncake  # noqa: F401
-    import mooncake.store  # noqa: F401
-    from mooncake.store import MooncakeDistributedStore, ReplicateConfig  # noqa: F401
+    from vllm_omni.platforms import current_omni_platform
+
+    if current_omni_platform.is_npu():
+        import mooncake  # noqa: F401
+        import mooncake.store  # noqa: F401
+        from mooncake.store import MooncakeDistributedStore, ReplicateConfig  # noqa: F401
 except Exception:
     pass
 
@@ -88,6 +91,10 @@ __all__ = [
     # processors.*, schedulers.*, executors.*, etc.
 ]
 
+import logging as _logging  # noqa: E402
+
+_log = _logging.getLogger(__name__)
+
 # Runtime adapter for vLLM native Mooncake connector on Ascend NPU views
 # (monkeypatch only; no vllm/vllm-ascend source edits). Installed whenever
 # workers load the package; idempotent. Import failures are ignored here and
@@ -99,5 +106,7 @@ try:
 
     def _ascend_kv_adapt_installed() -> bool:
         return _ascend_kv_adapt_mod.install()
-except Exception:  # pragma: no cover - vllm may not be importable yet
-    pass
+except Exception as _exc:  # pragma: no cover - vllm may not be importable yet
+    # Do not fail the import (vllm may be absent, e.g. doc builds), but do
+    # log adapt drift so a silently missing NPU KV adapter stays visible.
+    _log.warning("failed to install Ascend KV adapter: %s", _exc)
