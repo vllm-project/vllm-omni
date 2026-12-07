@@ -660,7 +660,10 @@ vllm-omni serve /models/10eros-max/10Eros_Max_h3_TURBO-hybrid_beta5.safetensors 
 
 The [disaggregated deployments](MiniMax-H3-Disaggregated.md) accept a single
 file the same way. The DiT stage loads the file; the encoder and VAE-decode
-stages load the shared components from `base_model` / `base_revision`:
+stages load the shared components from `base_model` / `base_revision`.
+Offline (`Omni`) disaggregated runs currently stop at the stage-0 to stage-1
+shared-memory transfer for official and single-file checkpoints alike;
+single-file runs passed before that connector check was added:
 
 ```bash
 vllm-omni serve /models/10eros-max/10Eros_Max_h3_TURBO-hybrid_beta5.safetensors \
