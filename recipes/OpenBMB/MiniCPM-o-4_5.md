@@ -45,7 +45,7 @@ vllm serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
   --deploy-config vllm_omni/deploy/minicpmo_4_5_turn.yaml
 ```
 
-See the [performance contract](../../docs/design/minicpm_o45_mrv2_performance.md#seed-tts-experimental-optimization-bundle)
+See the [performance contract](../../docs/design/minicpm_o45_turn_performance.md#seed-tts-experimental-optimization-bundle)
 for controls and performance-evidence limits. CPU background
 reference extraction remains disabled because it regressed the C16 screen.
 
@@ -89,46 +89,55 @@ the buckets. The HTTP benchmark below measures generated-audio RTF, not realtime
 case explicitly removes Thinker speculation and enables prefix caching, so
 its server overrides select a different configuration.
 
-To reproduce the request sequence, prepare the English
-`zhaochenyang20/seed-tts-eval` dataset and the dependencies used by the
-[Seed-TTS evaluator](../../vllm_omni/benchmarks/data_modules/seed_tts_eval.py).
-Set `SEED_TTS_DATA` to the dataset directory and give the evaluator the same
-GPU visibility as the service.
-Run all four phases against the same freshly started service, with no extra
-requests between phases. C64 scoring starts after the timed request phase.
+Prepare the English `zhaochenyang20/seed-tts-eval` dataset and set
+`SEED_TTS_DATA` to its directory. Run the sweep against one fresh server.
+C1, C4, C16 and C32 run in order with 2, 4, 16 and 32 warmup requests.
+The two C64 passes then reuse that server with zero additional warmups.
+Average `mean_audio_rtf` from `c64-r1.json` and `c64-r2.json` after checking
+all 1,088 requests produced audio in each pass.
 
 ```bash
-RESULTS=results-r1
-export SEED_TTS_EVAL_DEVICE=cuda:0
-export SEED_TTS_SIM_EVAL=1 SEED_TTS_SIM_DEVICE=cuda:0
-export SEED_TTS_UTMOS_EVAL=1 SEED_TTS_UTMOS_DEVICE=cuda:0
-export SEED_TTS_WER_SAVE_AUDIO_DIR="$RESULTS/c64-audio"
+RESULTS=results
+mkdir -p "$RESULTS"
 
-for phase in '1 32 2' '16 256 16' '32 512 32' '64 1088 0'; do
-  read -r concurrency prompts warmups <<< "$phase"
-  quality=()
-  if [ "$concurrency" -eq 64 ]; then
-    quality=(--seed-tts-wer-eval --seed-tts-wer-save-items)
-  fi
+bench_seed_tts() {
+  local concurrency=$1 prompts=$2 warmups=$3 result=$4
+  shift 4
   vllm bench serve --omni --model "$MODEL" --tokenizer "$MODEL" \
     --trust-remote-code --host 127.0.0.1 --port 8000 \
     --backend openai-chat-omni --endpoint /v1/chat/completions \
     --dataset-name seed-tts --dataset-path "$SEED_TTS_DATA" --seed-tts-locale en \
     --no-oversample --disable-shuffle --seed 0 --request-rate inf \
     --num-prompts "$prompts" --max-concurrency "$concurrency" \
-    --num-warmups "$warmups" --omni-fail-fast-on-timeout \
-    --ready-check-timeout-sec 0 \
+    --num-warmups "$warmups" --ready-check-timeout-sec 0 \
     --extra-body '{"modalities":["text","audio"],"chat_template_kwargs":{"enable_thinking":false,"use_tts_template":true}}' \
     --percentile-metrics ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration \
     --save-result --save-detailed --result-dir "$RESULTS" \
-    --result-filename "c${concurrency}-n${prompts}.json" "${quality[@]}"
-done
+    --result-filename "$result" "$@"
+}
+
+bench_seed_tts 1 32 2 c1.json
+bench_seed_tts 4 32 4 c4.json
+bench_seed_tts 16 256 16 c16.json
+bench_seed_tts 32 512 32 c32.json
+bench_seed_tts 64 1088 0 c64-r1.json
+bench_seed_tts 64 1088 0 c64-r2.json
 ```
 
-Repeat with a fresh service and a separate results directory. Each complete
-sweep submits 1,938 HTTP requests, including warmups, and scores all 1,088
-C64 utterances. Preserve every repeat and inspect request/scoring failures
-alongside RTF, WER and SIM.
+Run quality scoring as a separate pass after the timing sweep. Install the
+[Seed-TTS evaluator](../../vllm_omni/benchmarks/data_modules/seed_tts_eval.py)
+dependencies and set the evaluation devices to match your GPU visibility.
+
+```bash
+(
+  export SEED_TTS_EVAL_DEVICE=cuda:0
+  export SEED_TTS_SIM_EVAL=1 SEED_TTS_SIM_DEVICE=cuda:0
+  export SEED_TTS_UTMOS_EVAL=1 SEED_TTS_UTMOS_DEVICE=cuda:0
+  export SEED_TTS_WER_SAVE_AUDIO_DIR="$RESULTS/c64-audio"
+  bench_seed_tts 64 1088 0 quality-n1088.json \
+    --seed-tts-wer-eval --seed-tts-wer-save-items
+)
+```
 
 ## References
 
@@ -183,7 +192,7 @@ Talker uses FlashAttention and decodes up to sixteen codec frames per K-step.
 CUDA turn serving inherits Thinker ngram speculation and disabled prefix
 caching, and passes the completed Thinker payload to the Talker. The Talker
 streams codec chunks to Code2Wav. Model Runner V2 is the only supported runner
-with vLLM 0.34; a custom overlay that selects V1 is rejected.
+with vLLM 0.34.
 
 Stage-0 speculative decoding (including n-gram) cannot be combined with the
 stage-output prefix cache. Existing CUDA turn overlays that enable speculation
@@ -196,7 +205,7 @@ number of blocks as the Thinker KV pool, with no independent block limit.
 It stores hidden states, `latent`, token ids and positions. Temporary GPU rows
 awaiting a host copy use a 512 MiB flush threshold, not a hard allocation cap.
 The 4 GiB CUDA Talker KV reservation does not budget these Thinker buffers.
-See [cache memory sizing](../../docs/design/minicpm_o45_mrv2_performance.md#turn-prefix-cache-memory)
+See [cache memory sizing](../../docs/design/minicpm_o45_turn_performance.md#turn-prefix-cache-memory)
 before enabling large Thinker KV pools or increasing concurrency.
 
 ### Migration from the fused deployment
@@ -473,8 +482,7 @@ vllm serve openbmb/MiniCPM-o-4_5 --omni \
 
 ## Intel XPU
 
-`minicpmo_4_5.yaml` sets `platforms.xpu.model_runner: v2`, so on XPU all three
-stages build on Model Runner V2, as on CUDA. Thinker and Talker capture XPU
+All three stages in `minicpmo_4_5.yaml` use Model Runner V2 on XPU. Thinker and Talker capture XPU
 graphs (`PIECEWISE` + `FULL`). Code2Wav keeps its HiFT/CFM device graphs
 disabled on XPU and runs them eagerly.
 

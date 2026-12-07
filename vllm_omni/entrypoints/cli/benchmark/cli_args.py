@@ -590,6 +590,8 @@ def update_omni_help(parser: argparse.ArgumentParser) -> None:
                 'stage metrics. "tpop" also requests text TPOT/TPOP globally and per stage, and internal '
                 'stream TPOP. "ttfc", "tpoc", and "icl" only affect internal stream stage metrics. '
                 'Audio metrics include "audio_ttfp", "audio_rtf", "audio_duration", and "audio_underrun". '
+                '"audio_icl" reports client-side gaps in milliseconds between successive non-empty audio chunks '
+                "from successful openai-chat-omni requests. "
                 'Realtime video supports "e2el", "video_ttfc", "video_fps", "video_rtf", and '
                 '"video_steady_interval"; all are selected by default for that backend.'
             )

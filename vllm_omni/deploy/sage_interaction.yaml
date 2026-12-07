@@ -6,3 +6,21 @@ pipeline: sage_interaction
 session_mode: duplex
 duplex_session:
   max_sessions: 16
+
+platforms:
+  cuda:
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          token2wav_runtime_prompt_cache_size: 4
+    stages:
+      - stage_id: 0
+        max_num_seqs: 16
+      - stage_id: 1
+        max_num_seqs: 16
+        additional_config: {}
+      - stage_id: 2
+        num_replicas: 2
+        devices: "0,0"
+        max_num_seqs: 8
+        additional_config: {}

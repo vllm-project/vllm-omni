@@ -380,7 +380,7 @@ steps:
         # H3 VAE ops assume NVIDIA CUDA; ROCm sets torch.version.hip.
         # MAGI-2 NPU modules import torch_npu before marker selection.
         - >-
-          bash .buildkite/amd/scripts/assert-pytest-collection.sh 118
+          bash .buildkite/amd/scripts/assert-pytest-collection.sh 120
           tests/diffusion/models/
           --ignore=tests/diffusion/models/auk/test_auk_vae_fastpath.py
           --ignore=tests/diffusion/models/magi2/test_npu_attention.py
@@ -722,13 +722,13 @@ steps:
     # do not duplicate its model startup in this time-bounded coverage lane.
     # The CUDA ready job also covers tests/worker/test_batched_omni_output.py.
     # Keep the initial ROCm burn-in scoped to tests/model_executor/.
-    # Shard 0 checks the full 1460-node set with a GPU visible, including
+    # Shard 0 checks the full 1465-node set with a GPU visible, including
     # MiniCPM's two CUDA device-parameter cases. The other shards skip that
     # collection and run their pytest slice immediately. CUDA READY runs the
     # same guard when tests/model_executor/ or this file changes.
     - |
       if [[ "$${BUILDKITE_PARALLEL_JOB:-0}" == "0" ]]; then
-        bash .buildkite/amd/scripts/assert-pytest-collection.sh 1460 \
+        bash .buildkite/amd/scripts/assert-pytest-collection.sh 1465 \
           tests/model_executor/ \
           -m 'core_model and rocm and MI325 and not nvidia_only and not (cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)' \
           --run-level "core_model"
@@ -1015,7 +1015,9 @@ steps:
     - mkdir -p "$$R2_02_ARTIFACT_DIR"
     - >-
       ps -eo pid=,ppid=,lstart=,stat=,comm= >
-      "$$R2_02_ARTIFACT_DIR/processes-before.txt"
+      "$$R2_02_ARTIFACT_DIR/processes-before.txt" &&
+      python3 .buildkite/amd/scripts/check_process_cleanup.py snapshot >
+      "$$R2_02_ARTIFACT_DIR/process-identities-before.json"
     # The preflight prevents marker drift. Collection is not execution:
     # the run below fails when JUnit is not exactly three tests and zero skips.
     # The inner timeout leaves five minutes for teardown verification and
@@ -1071,31 +1073,11 @@ steps:
       set -o pipefail
       sleep 5
       ps -eo pid=,ppid=,lstart=,stat=,comm= > "$$R2_02_ARTIFACT_DIR/processes-after.txt"
-      # Compare PID plus process start time so PID reuse cannot hide a leak.
-      # Double dollars preserve awk field references through Buildkite interpolation.
-      awk '
-        NR == FNR {
-          if ($$9 != "ps") {
-            baseline[$$1 "|" $$3 "|" $$4 "|" $$5 "|" $$6 "|" $$7] = 1
-          }
-          next
-        }
-        $$9 != "ps" {
-          identity = $$1 "|" $$3 "|" $$4 "|" $$5 "|" $$6 "|" $$7
-          if (!(identity in baseline)) {
-            print
-            leaked = 1
-          }
-        }
-        END {
-          if (leaked) {
-            print "status=FAIL leaked_processes_detected=1"
-            exit 1
-          }
-          print "status=PASS leaked_processes=0"
-        }
-      ' "$$R2_02_ARTIFACT_DIR/processes-before.txt" \
-        "$$R2_02_ARTIFACT_DIR/processes-after.txt" \
+      python3 .buildkite/amd/scripts/check_process_cleanup.py snapshot \
+        > "$$R2_02_ARTIFACT_DIR/process-identities-after.json" &&
+      python3 .buildkite/amd/scripts/check_process_cleanup.py check \
+        "$$R2_02_ARTIFACT_DIR/process-identities-before.json" \
+        "$$R2_02_ARTIFACT_DIR/process-identities-after.json" \
         2>&1 | tee "$$R2_02_ARTIFACT_DIR/process-cleanup.txt"
 
 - label: "Omni Model Test Qwen3-Omni"

@@ -507,11 +507,6 @@ def run_cuda_fused_step(
         _decline("fused:kstep-workspace")
         return None
     owner = _sampling_owner(prepare, model)
-    initial = narrow._fused_initial_embeds
-    if initial is None:
-        initial = narrow.inputs_embeds.clone()
-        narrow._fused_initial_embeds = initial
-    initial.copy_(narrow.inputs_embeds)
     transaction = FlashAttentionKVTransaction(caches, {name: slots for name, (slots, _) in narrow.layer_steps.items()})
 
     generators = tuple(g for g in getattr(owner, "_cuda_kstep_generators", ()) if g is not None)
@@ -531,31 +526,9 @@ def run_cuda_fused_step(
         for generator, state in zip(generators, saved[3]):
             generator.set_state(state)
 
-    def forward_frames():
-        narrow.inputs_embeds.copy_(initial)
-        stops = []
-        hidden_frames = []
-        for frame in range(narrow.frames):
-            narrow.select(frame)
-            hidden = model.tts_model(
-                input_ids=None,
-                positions=narrow.positions,
-                intermediate_tensors=None,
-                inputs_embeds=narrow.inputs_embeds,
-            )
-            hidden_frames.append(hidden.clone())
-            feedback, stop = model.cuda_kstep_frame(hidden, frame)
-            narrow.inputs_embeds.copy_(feedback)
-            stops.append(stop)
-        return (
-            torch.stack(hidden_frames, dim=1).reshape(-1, hidden.shape[-1]),
-            torch.stack(stops, dim=1),
-        )
-
     state_key = (
         id(model),
         workspace.storage_key(),
-        initial.data_ptr(),
         tuple(id(g) for g in generators),
         getattr(owner, "_cuda_kstep_sampling", ()),
         cache_fingerprint,
@@ -577,8 +550,40 @@ def run_cuda_fused_step(
             restore=restore,
         )
     else:
+        initial = narrow._fused_initial_embeds
+        if initial is None:
+            initial = narrow.inputs_embeds.clone()
+            narrow._fused_initial_embeds = initial
+        else:
+            initial.copy_(narrow.inputs_embeds)
+
+        def forward_frames():
+            narrow.inputs_embeds.copy_(initial)
+            stops = []
+            hidden_frames = []
+            for frame in range(narrow.frames):
+                narrow.select(frame)
+                hidden = model.tts_model(
+                    input_ids=None,
+                    positions=narrow.positions,
+                    intermediate_tensors=None,
+                    inputs_embeds=narrow.inputs_embeds,
+                )
+                hidden_frames.append(hidden.clone())
+                feedback, stop = model.cuda_kstep_frame(hidden, frame)
+                narrow.inputs_embeds.copy_(feedback)
+                stops.append(stop)
+            return (
+                torch.stack(hidden_frames, dim=1).reshape(-1, hidden.shape[-1]),
+                torch.stack(stops, dim=1),
+            )
+
         hidden, stops = narrow.run_fused(
-            forward_frames, state_key=state_key, snapshot=snapshot, restore=restore, generators=generators
+            forward_frames,
+            state_key=(state_key, initial.data_ptr()),
+            snapshot=snapshot,
+            restore=restore,
+            generators=generators,
         )
     output = model.commit_cuda_kstep(hidden.clone())
     return output, stops.clone()
