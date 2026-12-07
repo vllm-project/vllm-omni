@@ -448,7 +448,7 @@ class Cosmos3NanoSimTransferPipeline(Cosmos3NanoSimBimanualPipeline):
     # -- Request admission ------------------------------------------------
 
     def _request_controls(self, sp, extra: Mapping, typed_tick) -> _RequestControls:
-        """Accept only offline full-clip requests; Transfer has no tick transport."""
+        """Give every full clip a fresh session and close it after the rollout."""
 
         if typed_tick is not None or bool(self._get_sp_param(sp, "chunk_only", False)):
             raise ARDiffusionRequestRejectedError(
@@ -456,8 +456,8 @@ class Cosmos3NanoSimTransferPipeline(Cosmos3NanoSimBimanualPipeline):
             )
         return _RequestControls(
             session_id=str(extra.get("session_id") or "default"),
-            reset=bool(extra.get("reset", False)),
-            close_session=bool(extra.get("close_session", False)),
+            reset=True,
+            close_session=True,
             tick=False,
             measure_tick_latency=False,
             domain_id=None,

@@ -471,6 +471,16 @@ def test_tick_transport_is_rejected(extra, tick) -> None:
     assert not p._request_controls(full_clip, full_clip.extra_args, None).tick
 
 
+@pytest.mark.parametrize("extra", [{}, {"reset": False, "close_session": False}])
+def test_full_clip_always_resets_and_closes_session(extra) -> None:
+    p = pipeline()
+    sp = params(**extra)
+
+    controls = p._request_controls(sp, sp.extra_args, None)
+
+    assert controls.reset and controls.close_session
+
+
 @pytest.mark.parametrize(
     "extra,prompt_data",
     [
