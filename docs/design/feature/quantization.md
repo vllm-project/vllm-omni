@@ -169,12 +169,16 @@ completion tracking. The quantizer computes its scales from the fused policy. Th
 rejects pre-quantized checkpoints and never reconstructs quantized base weights.
 See the [LoRA guide](../../user_guide/diffusion/lora.md#fixed-startup-fusion-before-quantization-minimax-h3).
 
-MiniMax H3's `additional_config.offline_quantization` overrides the transformer
-weight source with ModelSlim MXFP8/MXFP4 deliveries while keeping the original
-snapshot's architecture and other components (`dequantize` reconstructs on CPU;
-`native_mx` on Ascend A5 encodes once into plain ND uint8 bytes for native MX
-GEMM without floating fallback, compatible with DLO AllGather and bypassing
-direct mmap; HSDP/HWR rejected). See the
+MiniMax H3's `additional_config.offline_quantization` overrides component weight
+sources (`transformer`, `video_vae`, `audio_vae`) with ModelSlim MXFP8/MXFP4
+deliveries while keeping the original snapshot's architecture and non-overridden
+components (`dequantize` reconstructs on CPU; `native_mx` on Ascend A5 encodes
+once into plain ND uint8 bytes for native MX GEMM without floating fallback,
+compatible with DLO AllGather and bypassing direct mmap; HSDP/HWR rejected).
+Offline native MX VAE layers are installed on CPU before resident transfer or
+staging, storing `packed_weight` so floating activation-dtype helpers stay
+unchanged alongside instance-local audio QKV adapters; split `vae_decode`
+rejects offline VAE overrides. See the
 [MXFP8 guide](../../user_guide/quantization/mxfp8.md#minimax-h3-offline-mx-checkpoints).
 
 ## Model and layer integration
