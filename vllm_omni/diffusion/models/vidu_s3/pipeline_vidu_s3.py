@@ -90,7 +90,9 @@ from .conditioning import (
     Wav2Vec2Encoder,
     build_avatar_audio,
     canvas_size,
+    editing_canvas_size,
     image_size,
+    load_editing_reference,
     load_image,
     load_video,
     pil_to_tensor,
@@ -531,8 +533,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         # The preset names the backbone area. The refiner doubles both axes, and
         # every canvas dimension is rounded to a 16-pixel grid.
         side = float(RESOLUTION_PRESETS[payload["resolution"]])
-        w, h = canvas_size(side, payload["aspect"])
-        ref_sizes = [canvas_size(side, aspect) for aspect in payload.get("reference_aspects", ())]
+        if task == "avatar":
+            w, h = canvas_size(side, payload["aspect"])
+            ref_sizes = []
+        else:
+            w, h = editing_canvas_size(side, *payload["source_size"])
+            ref_sizes = [editing_canvas_size(side, *size) for size in payload["reference_sizes"]]
         if self.od_config.step_execution:
             if num_frames > MAX_REALTIME_FRAMES:
                 raise OmniClientError(f"Vidu S3 realtime supports at most {MAX_REALTIME_FRAMES} frames")
@@ -590,10 +596,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 cond_latent = vae.encode(src)
                 references = payload.get("reference_images", payload.get("reference_image_paths"))
                 ref_latents = tuple(
-                    vae.encode(
-                        load_request_image(image, size, resample=Image.Resampling.BILINEAR).to(self.device),
-                        image=True,
-                    )
+                    vae.encode(load_editing_reference(image, size).to(self.device), image=True)
                     for image, size in zip(references, ref_sizes, strict=True)
                 )
         finally:
@@ -1015,7 +1018,7 @@ def build_payload(request: DiffusionRequestBatch, task: str) -> dict:
             images = inline if isinstance(inline, list) else [inline]
             if not 1 <= len(images) <= 2 or not all(isinstance(image, Image.Image) for image in images):
                 raise OmniClientError("Editing requires 1 or 2 reference_image_paths or reference images")
-            images = [ImageOps.exif_transpose(image).convert("RGB") for image in images]
+            images = [ImageOps.exif_transpose(image) for image in images]
             ref_sizes = [image.size for image in images]
             reference_input = {"reference_images": images}
         # num_frames above 1 edits that many leading source frames; the default edits the whole source.
@@ -1029,7 +1032,7 @@ def build_payload(request: DiffusionRequestBatch, task: str) -> dict:
             "aspect": width / height,
             "video_path": str(video_path),
             "source_size": (width, height),
-            "reference_aspects": [width / height for width, height in ref_sizes],
+            "reference_sizes": ref_sizes,
             **reference_input,
         }
 

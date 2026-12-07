@@ -24,6 +24,7 @@ import math
 import shutil
 import subprocess
 from collections.abc import Sequence
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -122,6 +123,12 @@ def canvas_size(side: float, aspect: float) -> tuple[int, int]:
     return max(16, round(height * aspect / 16) * 16), max(16, round(height / 16) * 16)
 
 
+def editing_canvas_size(side: float, width: int, height: int) -> tuple[int, int]:
+    """Fit the native Editing canvas by rounding each scaled axis down."""
+    scale = math.sqrt(side * side / (width * height))
+    return max(1, int(width * scale / 16)) * 16, max(1, int(height * scale / 16)) * 16
+
+
 def load_image(
     path: str | Path,
     size: tuple[int, int] | None = None,
@@ -140,6 +147,17 @@ def load_image(
 def pil_to_tensor(image: Image.Image, size: tuple[int, int] | None, *, resample: Image.Resampling) -> torch.Tensor:
     rgb = np.asarray(image.convert("RGB").resize(size or image.size, resample), dtype=np.float32)
     return torch.from_numpy(rgb / 127.5 - 1).permute(2, 0, 1)[None, :, None]
+
+
+def load_editing_reference(image: str | Image.Image, size: tuple[int, int]) -> torch.Tensor:
+    image_context = nullcontext(image) if isinstance(image, Image.Image) else Image.open(image)
+    with image_context as source:
+        reference = ImageOps.exif_transpose(source)
+        if reference.mode == "RGBA":
+            background = Image.new("RGB", reference.size, "white")
+            background.paste(reference, mask=reference.getchannel("A"))
+            reference = background
+        return pil_to_tensor(reference, size, resample=Image.Resampling.BILINEAR)
 
 
 def load_video(

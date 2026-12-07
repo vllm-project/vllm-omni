@@ -38,7 +38,7 @@ component: without a local copy the pipeline resolves it from
 | --- | --- |
 | Container | H.264 MP4 at 24 fps with the required `AI-generated` watermark |
 | Duration | Avatar `num_frames = 1 + 12*N`, 25..1441 (1–60 s); Editing follows the source |
-| Geometry | `backbone_resolution` sets the backbone area, `512` (the default) is 512² pixels, at the source or portrait aspect ratio, rounded to 16; the refiner doubles both axes. Editing references and the source are resized bilinearly to that area |
+| Geometry | `backbone_resolution` sets the backbone area. `512` selects 512² pixels at the source or portrait aspect ratio. Avatar rounds to the nearest 16 pixels and Editing rounds down. The refiner doubles both axes. Editing uses bilinear resizing and composites transparent references over white |
 | Audio | Avatar muxes the driving audio as a 48 kHz AAC track; Editing exports video only |
 | Audio alignment | Avatar prepends one video frame of silence (1/24 s) so the first frame matches the portrait |
 | Frames returned | Exactly the requested count; VAE grid padding is cropped |
