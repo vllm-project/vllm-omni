@@ -10,12 +10,24 @@ sampling objects exist without a GPU or a Qwen weight download.
 """
 
 import copy
+import os
+import sys
 from dataclasses import fields
 
 import pytest
+import vllm.config.compilation as vllm_compilation_config
+import vllm.config.lora as vllm_lora_config
+import vllm.config.model as vllm_model_config
+import vllm.config.parallel as vllm_parallel_config
+import vllm.config.vllm as vllm_config_module
+import vllm.engine.arg_utils as vllm_arg_utils
+import vllm.platforms
+import vllm.triton_utils
 from transformers import LlamaConfig, Qwen3OmniMoeConfig
 from vllm import SamplingParams
 from vllm.platforms import current_platform
+from vllm.platforms.cpu import CpuPlatform
+from vllm.platforms.interface import Platform, UnspecifiedPlatform
 
 from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.config.omni_config import (
@@ -207,7 +219,9 @@ def _project_vllm_config(stage, model_dir: str):
     assert not unexpected, f"stage {stage.stage_id} silently dropped engine args {unexpected}"
     kwargs["model"] = model_dir
     kwargs["skip_tokenizer_init"] = True
-    return OmniEngineArgs(**kwargs).create_engine_config()
+    args = OmniEngineArgs(**kwargs)
+    assert args.async_scheduling == stage.scheduler_config.async_scheduling
+    return args.create_engine_config()
 
 
 @pytest.mark.parametrize(("platform", "thinker_budget"), [("cuda", 0.92), ("rocm", 0.9)])
@@ -270,3 +284,55 @@ def test_production_deploy_projects_into_vllm_config_and_sampling(
         assert expected.items() <= (stage.model_config.default_sampling_params or {}).items()
         normalized = SamplingParams(**expected)
         assert all(getattr(runtime_params, name) == getattr(normalized, name) for name in expected)
+
+
+@pytest.mark.parametrize(
+    ("platform_kind", "expected_is_cpu", "expected_vllm_async"),
+    [
+        ("cpu", True, False),
+        ("unspecified_cpu_device", False, True),
+    ],
+)
+def test_async_scheduling_projection_distinguishes_cpu_platform_from_unspecified(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    platform_kind: str,
+    expected_is_cpu: bool,
+    expected_vllm_async: bool,
+) -> None:
+    """Real CpuPlatform forces async_scheduling=False, whereas UnspecifiedPlatform with device_type='cpu' does not."""
+    fake_platform: Platform
+    if platform_kind == "cpu":
+        fake_platform = CpuPlatform()
+    else:
+        fake_platform = UnspecifiedPlatform()
+        monkeypatch.setattr(fake_platform, "device_type", "cpu")
+
+    for module in (
+        vllm.platforms,
+        vllm_config_module,
+        vllm_model_config,
+        vllm_parallel_config,
+        vllm_compilation_config,
+        vllm_lora_config,
+        vllm_arg_utils,
+        sys.modules[__name__],
+    ):
+        monkeypatch.setattr(module, "current_platform", fake_platform)
+    monkeypatch.setattr(vllm.triton_utils, "HAS_TRITON", True)
+
+    saved_environ = os.environ.copy()
+    try:
+        _, resolved_stages = _production_resolution(monkeypatch, "cuda")
+        thinker = resolved_stages[0]
+        assert thinker.scheduler_config.async_scheduling is True
+        assert current_platform.is_cpu() is expected_is_cpu
+
+        vllm_config = _project_vllm_config(thinker, _stand_in_model_dir(tmp_path, thinker))
+        assert vllm_config.device_config.device_type == "cpu"
+        assert vllm_config.scheduler_config.async_scheduling is expected_vllm_async
+    finally:
+        for key in list(os.environ):
+            if key not in saved_environ:
+                os.environ.pop(key, None)
+        os.environ.update(saved_environ)

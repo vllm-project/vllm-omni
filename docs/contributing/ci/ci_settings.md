@@ -153,7 +153,7 @@ Canonical layout (prefer these paths for new changes):
     - A5: `a5_npu_2`, `a5_npu_4`, `a5_npu_8`, `a5_npu_16`
     - 310P: `310p_npu_1`, `310p_npu_2`, `310p_npu_4`
 
-    **Path filter in YAML:** same `source_file_dependencies` presets as CUDA, on **L4** leaf jobs in `test-npu-nightly.yml`. Filtering applies on the PR `nightly-test` label; a release line (`main` or `release/vX.Y.Z`) + `NIGHTLY=1` keeps every job. If no job-key prefix matches, a change to the pipeline YAML being uploaded, or to any path under `source_filter_fallback`, keeps every job in that upload. See [Step filtering](#step-filtering).
+    **Path filter in YAML:** NPU reuses the shared `source_file_dependencies` presets and composes `ci_npu`. Files that exist only on NPU go in an NPU key that aliases the shared preset with a YAML anchor. The NPU step lists that key and `ci_npu`. CUDA jobs keep the shared preset, so those files do not select them. Filtering applies to **L2 E2E Test** jobs in `test-npu-ready.yml` on PRs labeled `ready` and `npu-test`, and to **L4** leaf jobs in `test-npu-nightly.yml` on PRs labeled `nightly-test`. A release line (`main` or `release/vX.Y.Z`) with `NIGHTLY=1` keeps every nightly job. If no job-key prefix matches, a change to the pipeline YAML being uploaded or to any path under `source_filter_fallback` keeps every job in that upload. See [Step filtering](#step-filtering).
 
     **Conventions**
 
@@ -164,7 +164,7 @@ Canonical layout (prefer these paths for new changes):
 
     1. Edit `test-npu-ready.yml` (L2) or `test-npu-nightly.yml` (L4).
     2. Add a step with `mirror_hardwares` (add a new preset in `ci_mirror_hardwares.yml` first if needed).
-    3. Set `commands` to your pytest file and markers. For L4, set `source_file_dependencies` to a job key from `ci_source_file_dependencies.yml` that aliases the model anchor and lists that pytest file.
+    3. Set `commands` to your pytest file and markers. For L2 E2E Test and L4 jobs, set `source_file_dependencies` to a job key from `ci_source_file_dependencies.yml` that aliases the model anchor and lists that pytest file. Put NPU-only paths in an NPU key that aliases the shared preset, then list that NPU key and `ci_npu` on the NPU step.
     4. Dry-run:
 
     ```bash
@@ -628,13 +628,17 @@ E2E model jobs stay one job. A hung command is bounded only by `timeout_in_minut
 
 Qwen3-Omni nightly accuracy and performance jobs compose their evaluation key
 with the reusable platform key `ci_cuda`, `ci_npu`, or `ci_rocm`. CUDA jobs also
-compose `omni_v2_runtime` for their V2 and prefix-cache dependencies.
+compose `omni_worker_runtime` for their worker and prefix-cache dependencies.
 Other models can opt into a platform key without inheriting these runtime choices.
 Shared scheduling, engine, SHM transport, data contracts, serving, configuration,
 benchmark infrastructure, and test fixtures select both accuracy and performance
 on all three platforms, including the existing CUDA Duplex performance jobs.
-Platform workers, CI images, requirements, build scripts,
-and nightly YAML select the corresponding platform. Accuracy datasets/evaluators
+Platform workers, CI images, requirements, and build scripts select the
+corresponding platform. A change to the nightly pipeline file being uploaded
+keeps every job in that upload through the pipeline-file fallback. Ready and
+other non-nightly jobs that compose `ci_cuda`, `ci_npu`, or `ci_rocm` are not
+selected by a nightly YAML change, including when that change is mixed with
+another matching path. Accuracy datasets/evaluators
 and performance runners also have their own dependencies; Duplex helpers select
 the existing CUDA Duplex jobs.
 
@@ -642,8 +646,7 @@ These are direct dependencies, so a diff containing both `tests/helpers/runtime.
 and MiniCPM model code retains Qwen3 accuracy/performance even when another job
 matches. CUDA V2 and prefix-cache dependencies select the existing CUDA jobs;
 selection alone does not add a cache-hit workload or exercise every deploy
-override. Scheduled full uploads still keep every job. Routing regressions live
-in `tests/buildkite/test_qwen3_omni_source_dependencies.py`.
+override. Scheduled full uploads still keep every job.
 
 ### YAML examples
 

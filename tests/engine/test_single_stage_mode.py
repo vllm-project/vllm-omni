@@ -781,7 +781,7 @@ class TestSingleStageInitialization:
         [("0,1", 1, ["0", "1", None]), ("0,1,2,3", 2, ["0,1", "2,3", None]), ("0", 1, ["0", "1", None])],
     )
     def test_prepare_stage_plans_splits_only_local_device_pool(
-        self, mocker: MockerFixture, devices, tp_size, expected_devices
+        self, mocker: MockerFixture, tmp_path, devices, tp_size, expected_devices
     ):
         import vllm_omni.engine.stage_runtime as runtime_mod
 
@@ -798,7 +798,7 @@ class TestSingleStageInitialization:
         stage_cfgs[1].runtime_config.devices = "4,5,6"
         runtime = DistStageRuntime(
             stage_configs=stage_cfgs,
-            model="fake-model",
+            model=str(tmp_path),
             config_path="/fake/stages.yaml",
             stage_init_timeout=60,
             async_chunk=False,
