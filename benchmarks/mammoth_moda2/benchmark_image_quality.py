@@ -8,6 +8,7 @@ import argparse
 import json
 import math
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -17,6 +18,7 @@ from vllm import SamplingParams
 
 from vllm_omni import Omni
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+from vllm_omni.model_executor.stage_input_processors import mammoth_moda2 as stage_processor
 from vllm_omni.model_extras import (
     build_text_to_image_prompt,
     get_model_class_name,
@@ -98,10 +100,25 @@ def generate(
 
 def run_scenario(args: argparse.Namespace) -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    omni = Omni(
-        model=args.model,
-        deploy_config=DEPLOY_CONFIGS[args.scenario],
-    )
+    captures = []
+    original_ar2diffusion = stage_processor.ar2diffusion
+
+    def capture_ar2diffusion(source_outputs, prompts=None, requires_multimodal_data=False):
+        dit_input = original_ar2diffusion(source_outputs, prompts, requires_multimodal_data)
+        ar_output = source_outputs[0]
+        captures.append({
+            "prompt_tokens": int(dit_input["additional_information"]["answer_start_index"]),
+            "cached_tokens": int(ar_output.num_cached_tokens or 0),
+            "cache_creation_tokens": int(ar_output.num_cache_creation_tokens or 0),
+        })
+        return dit_input
+
+    # Stage initialization binds the processor callable, so install before Omni().
+    with patch.object(stage_processor, "ar2diffusion", capture_ar2diffusion):
+        omni = Omni(
+            model=args.model,
+            deploy_config=DEPLOY_CONFIGS[args.scenario],
+        )
     records = []
     try:
         for prompt_index, prompt in enumerate(PROMPTS):
@@ -109,7 +126,16 @@ def run_scenario(args: argparse.Namespace) -> None:
                 request, params = build_request(omni, prompt, seed)
                 if args.scenario == "b2":
                     generate(omni, request, params)
+                captures.clear()
                 image = generate(omni, request, params)
+                if len(captures) != 1:
+                    raise RuntimeError(f"Expected one AR capture, got {len(captures)}")
+                cache = captures[0]
+                expected_cached = (cache["prompt_tokens"] - 1) // 16 * 16
+                if args.scenario == "a" and (cache["cached_tokens"] or cache["cache_creation_tokens"]):
+                    raise RuntimeError(f"Expected cache-disabled request: {cache}")
+                if args.scenario == "b2" and (expected_cached <= 0 or cache["cached_tokens"] != expected_cached):
+                    raise RuntimeError(f"Expected verified warm cache hit: {cache}")
                 path = args.output_dir / (f"{args.scenario}_p{prompt_index}_s{seed}.npy")
                 np.save(path, image)
                 records.append(
@@ -119,6 +145,7 @@ def run_scenario(args: argparse.Namespace) -> None:
                         "seed": seed,
                         "path": str(path),
                         "shape": list(image.shape),
+                        **cache,
                     }
                 )
     finally:
