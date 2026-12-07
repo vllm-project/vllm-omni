@@ -2155,8 +2155,6 @@ source_file_dependencies:
     - *hunyuan_video
     - tests/dfx/perf/scripts/run_benchmark.py
     - tests/dfx/conftest.py
-    - tests/dfx/perf/tests/test_hunyuanvideo15_t2v_vllm_omni.json
-    - tests/dfx/perf/tests/test_hunyuanvideo15_i2v_vllm_omni.json
 
   diffusion_z_image_function:
     - *z_image
@@ -2189,7 +2187,6 @@ source_file_dependencies:
     - *lingbot_video
     - tests/dfx/perf/scripts/run_benchmark.py
     - tests/dfx/conftest.py
-    - tests/dfx/perf/tests/test_lingbot_video_vllm_omni.json
 
   # Invalid-param jobs: model business code only, plus the reliability scripts.
   reliability_invalid_param_h100:
