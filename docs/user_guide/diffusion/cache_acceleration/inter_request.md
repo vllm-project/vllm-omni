@@ -1,6 +1,5 @@
 # Inter-Request Cache Reuse Guide
 
-
 ## Table of Content
 
 - [Overview](#overview)
@@ -25,7 +24,7 @@ redundant computation and providing significant end-to-end speedup.
 ### Three Cache Tiers
 
 | Tier | Match Condition | Speedup | Quality |
-|------|----------------|---------|---------|
+| ------ | ---------------- | --------- | --------- |
 | **Exact hit** | Identical prompt + seed + params | Skip all DiT steps | Replay the cached output |
 | **Semantic hit** | Compatible sampling settings and sufficient CLIP similarity | Resume from a cached step | Output can change |
 | **Miss** | No match | No speedup (compute & cache) | Normal |
@@ -149,7 +148,7 @@ vllm serve Qwen/Qwen-Image --omni \
 All parameters use the `inter_request_` prefix in the `cache_config` dictionary:
 
 | Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
+| ----------- | ------ | --------- | ------------- |
 | `inter_request_max_entries` | int | 100 | Maximum number of cached entries (LRU eviction) |
 | `inter_request_max_memory_gb` | float | 4.0 | Maximum total memory for cached latents (GB). Without LMCache, entries beyond the budget are LRU-evicted entirely; `0` is only meaningful in LMCache mode (embedding shells only, heavy tensors tiered to disk) |
 | `inter_request_persistent_cache_dir` | str \| None | None | Directory for snapshots that can be reused across restarts with matching inference settings |
@@ -166,7 +165,7 @@ All parameters use the `inter_request_` prefix in the `cache_config` dictionary:
 ### CLI Flags (example scripts)
 
 | Flag | Maps to |
-|------|---------|
+| ------ | --------- |
 | `--persistent-cache-dir` | `inter_request_persistent_cache_dir` |
 | `--max-entries` | `inter_request_max_entries` |
 | `--max-memory-gb` | `inter_request_max_memory_gb` |
