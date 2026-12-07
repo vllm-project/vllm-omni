@@ -773,6 +773,38 @@ def _rocm_flash_attn_varlen_func():
         return flash_attn_varlen_func
 
 
+@torch.inference_mode()
+def validate_flash_attn_4_paged(
+    device: torch.device, dtype: torch.dtype, block_size: int, num_kv_heads: int, head_size: int
+) -> None:
+    """Probe the installed FA4 paged kernel before allocating the persistent KV pool."""
+    if device.type != "cuda" or torch.version.hip is not None:
+        raise ValueError("attention_backend='flash_attn_4' requires NVIDIA CUDA")
+    try:
+        kv = torch.zeros((1, block_size, num_kv_heads, head_size), device=device, dtype=dtype)
+        ar_diffusion_paged_attention(
+            kv[0],
+            kv,
+            kv,
+            block_table=torch.tensor([[0]], device=device, dtype=torch.int32),
+            query_start_loc=torch.tensor([0, block_size], device=device, dtype=torch.int32),
+            seq_lens=torch.tensor([block_size], device=device, dtype=torch.int32),
+            max_query_len=block_size,
+            max_seq_len=block_size,
+            softmax_scale=head_size**-0.5,
+            attention_backend="flash_attn_4",
+        )
+        torch.accelerator.synchronize(device)
+    except (ImportError, AssertionError, RuntimeError, ValueError) as exc:
+        raise ValueError(
+            f"FA4 paged attention is unsupported on {device} with {dtype}, "
+            f"head_size={head_size}, block_size={block_size}: {exc}. "
+            "Install a compatible flash-attn-4 build. SM120 requires a build containing "
+            "https://github.com/Dao-AILab/flash-attention/pull/3060; "
+            "the stock .[fa4] b33 wheel does not support SM120 page tables."
+        ) from exc
+
+
 def ar_diffusion_paged_attention(
     query: torch.Tensor,
     key_cache: torch.Tensor,

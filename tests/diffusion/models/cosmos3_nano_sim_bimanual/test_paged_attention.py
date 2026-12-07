@@ -40,7 +40,10 @@ def runner_for_page(page, device="cpu", dtype=torch.float32):
 
 
 @pytest.mark.cpu
-def test_cosmos_uses_shared_session_and_exact_frame_pages():
+def test_cosmos_uses_shared_session_and_exact_frame_pages(monkeypatch):
+    monkeypatch.setattr(
+        "vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention.validate_flash_attn_4_paged", lambda *args: None
+    )
     runner = runner_for_page(12)
     assert runner.kv_cache.block_size == 12
     state = runner._get_or_create_session("test")
