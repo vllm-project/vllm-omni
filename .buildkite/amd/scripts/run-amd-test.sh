@@ -82,6 +82,17 @@ if [[ -n "${VLLM_CI_PREWARM_HF_MODELS:-}" ]]; then
     python3 "$(dirname "${BASH_SOURCE[0]}")/prewarm_hf_weights.py" || echo "Weight prewarm failed; continuing." >&2
 fi
 
+# Steps that list models in VLLM_CI_HF_OFFLINE_MODELS run with HF_HUB_OFFLINE=1
+# when all of them are fully cached, so a Hub or DNS outage cannot fail them.
+if [[ -n "${VLLM_CI_HF_OFFLINE_MODELS:-}" ]]; then
+    if python3 "$(dirname "${BASH_SOURCE[0]}")/hf_offline_check.py"; then
+        export HF_HUB_OFFLINE=1
+        echo "All listed models are cached; running with HF_HUB_OFFLINE=1."
+    else
+        echo "Not every listed model is cached; keeping Hugging Face network access."
+    fi
+fi
+
 echo "Commands:${commands}"
 if /bin/bash -o pipefail -c '
 set -E
