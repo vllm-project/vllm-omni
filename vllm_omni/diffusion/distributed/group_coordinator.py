@@ -5,7 +5,7 @@
 # Copyright (c) 2022, NVIDIA CORPORATION. All rights reserved.
 import pickle
 from collections import namedtuple
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed
@@ -14,6 +14,9 @@ from vllm.logger import init_logger
 
 from vllm_omni.diffusion import envs
 from vllm_omni.platforms import current_omni_platform
+
+if TYPE_CHECKING:
+    from mindiesd.parallel import ParallelState
 
 logger = init_logger(__name__)
 
@@ -1037,6 +1040,7 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
         self.ulysses_group = ulysses_group
         self.ring_group = ring_group
         self.allgather_group = allgather_group
+        self.dense_attention_state: ParallelState | None = None
 
         self.ulysses_world_size = torch.distributed.get_world_size(self.ulysses_group)
         self.ulysses_rank = torch.distributed.get_rank(self.ulysses_group)
@@ -1047,6 +1051,7 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
 
     def destroy(self):
         groups = [self.ulysses_group, self.ring_group, self.allgather_group]
+        self.dense_attention_state = None
         seen = {id(self.device_group), id(self.cpu_group)}
         for group in groups:
             if group is not None and id(group) not in seen:

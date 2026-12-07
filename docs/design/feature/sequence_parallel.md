@@ -93,6 +93,27 @@ collective, chunking only pays when each chunk's per-peer slice is large
 enough; on NPU the path is skipped below 3 MiB per peer, which keeps small
 shapes on the standard exchange. CUDA-graph capture also disables it.
 
+### MiniMax-H3 dense attention on Ascend
+
+For a single BF16 request with standard Ulysses or Ulysses × AllGather-KV,
+the DiT stage can delegate dense FlashAttention and its collective schedule to
+MindIE-SD. Install a MindIE-SD build exporting `mindiesd.parallel.distributed_attention`.
+Set the following in the DiT stage's `additional_config` on all workers:
+
+```yaml
+mindiesd_dense_attention:
+  head_splits: [1, 6]
+  overlap_comm: true
+```
+
+Widths count heads per Ulysses rank. For example, 56 heads on Ulysses 8
+give seven local heads. With `overlap_comm: false` the same groups execute
+serially. Omit the configuration to use the existing attention path. CP
+collects K/V across its group before trimming the global padding suffix.
+Changing group widths can change attention kernel rounding. Reference-K/V
+reuse, custom masks, packed multi-request execution and paged K/V use their
+existing routes.
+
 ## Packed QKV exchanges
 
 Set `VLLM_OMNI_PACKED_QKV=1` before worker startup to opt into a packed
