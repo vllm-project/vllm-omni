@@ -14,6 +14,7 @@ It is off by default.
 | ---------- | --------------------------- |
 | Wan2.1 / Wan2.2 (`Wan22Pipeline`) | `Wan DiT` |
 | Z-Image (`ZImagePipeline`) | `ZImage DiT` |
+| GR00T N1.7 (`Gr00tN1d7Pipeline`) | `GR00T action head` |
 
 Capture and replay use the platform's graphed-forward class
 (`current_omni_platform.get_graphed_forward_cls()`: CUDA graphs on CUDA, XPU
@@ -103,6 +104,11 @@ Measured on one Intel Arc Pro B70 with Z-Image-Turbo, 1024x1024, 8 steps:
 |---------------------|--------------|--------------|------------------------|
 | 8 distinct prompts  | 4.43 s       | 5.18 s       | 1 per request          |
 | One prompt repeated | 4.45 s       | 4.44 s       | 1 on the first request |
+
+For GR00T the graph covers one denoising step of the action head; the Qwen3-VL
+backbone stays eager. The backbone's token count is part of the shape, so a new
+instruction length or camera layout captures again. The bundled GR00T deploy YAML
+sets `enforce_eager: true`, which refuses graphs; set it to `false` as well.
 
 Graphs pay off when a step is launch-bound (many small kernels relative to the
 work per kernel) and the same shapes repeat across requests. Benchmark your own

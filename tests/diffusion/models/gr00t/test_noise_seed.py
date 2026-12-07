@@ -54,6 +54,7 @@ def pipeline(monkeypatch) -> Gr00tN1d7Pipeline:
         model="nvidia/GR00T-N1.7-3B",
         model_config={"embodiment_tag": "LIBERO_PANDA", "strict": False},
         custom_pipeline_args={},
+        diffusion_use_graph=False,
     )
     return Gr00tN1d7Pipeline(od_config=od_config)
 
