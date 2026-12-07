@@ -980,8 +980,13 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             return
 
         if msg.kind in (AsyncOutputKind.RPC_RESULT, AsyncOutputKind.COMPUTE_DONE):
+            if not msg.rpc_id:
+                # rpc_id is what routes a reply back to its caller, which
+                # otherwise waits in _rpc_futures until its own timeout.
+                logger.error("Dropping %s with no rpc_id; its caller cannot be resolved", msg.kind)
+                return
             with self._futures_lock:
-                fut = self._rpc_futures.pop(msg.rpc_id, None) if msg.rpc_id else None
+                fut = self._rpc_futures.pop(msg.rpc_id, None)
             if fut is not None and not fut.done():
                 if msg.error:
                     try_set_exception(fut, RuntimeError(msg.error))
@@ -997,6 +1002,12 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 # the request hangs until its own timeout. Say so rather than
                 # dropping the message silently.
                 logger.error("Dropping OUTPUT_READY with no async_output_id; its request cannot be resolved")
+                # Still unpack: it is the only receive-side path that unlinks
+                # the named SHM segments, which would otherwise leak.
+                try:
+                    unpack_diffusion_output_shm(msg.output)
+                except Exception:
+                    logger.exception("SHM unpack failed for unroutable OUTPUT_READY")
                 return
             with self._futures_lock:
                 per_req_map = self._batch_split_map.pop(batch_id, None)
@@ -1142,6 +1153,15 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             if not p.is_alive():
                 self._is_failed = True
                 raise EngineDeadError(f"Worker process {p.name} is dead")
+        # Each pump is the only reader of its rank's result queue. If one dies,
+        # the workers stay alive and keep finishing requests whose results
+        # never come back, so report it like a dead worker. A pump that stopped
+        # because shutdown asked it to is not a failure.
+        if self._pump_running and not self._pump_stop.is_set():
+            for thread in getattr(self, "_result_pump_threads", []):
+                if not thread.is_alive():
+                    self._is_failed = True
+                    raise EngineDeadError(f"Result pump thread {thread.name} is dead")
 
     def shutdown(self) -> None:
         self._closed = True
