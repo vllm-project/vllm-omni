@@ -14,10 +14,10 @@ import copy
 import gc
 import math
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from functools import partial
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 from torch.profiler import record_function
@@ -69,6 +69,7 @@ from vllm_omni.diffusion.models.interface import (
     SupportsSamplingStep,
     adopt_request_scoped_cache_dit,
     is_request_scoped_cache_dit_enabled,
+    supports_chunk_step_grouping,
     supports_interaction_apply,
     supports_step_execution,
 )
@@ -83,6 +84,7 @@ from vllm_omni.diffusion.offloader.config import (
 from vllm_omni.diffusion.postprocess.device_reduction import prepare_diffusion_media_for_transport
 from vllm_omni.diffusion.registry import _NO_CACHE_ACCELERATION, DiffusionModelRegistry
 from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.diffusion.request_streaming import request_chunk_emitter
 from vllm_omni.diffusion.sched.interface import (
     CachedRequestData,
     DiffusionSchedulerOutput,
@@ -90,6 +92,7 @@ from vllm_omni.diffusion.sched.interface import (
     NewRequestData,
     validate_new_request_data_identity,
 )
+from vllm_omni.diffusion.worker.chunk_executor import advance_chunk
 from vllm_omni.diffusion.worker.input_batch import InputBatch, scatter_latents
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.diffusion.worker.stage_payload import DiffusionStagePayloadMixin
@@ -224,6 +227,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
     The Worker only handles infrastructure (device, distributed env).
     """
 
+    _chunk_step_grouping: ClassVar[bool] = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -239,6 +244,9 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             device: The device to run on.
         """
         self.vllm_config = vllm_config
+        from vllm_omni.diffusion.attention.strategy import validate_strategy_runtime
+
+        validate_strategy_runtime(od_config)
         self.od_config = od_config
         self.device = device
         self.pipeline: Any | None = None
@@ -262,9 +270,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
 
         # Initialize KV cache manager for connector management.
         payload_transfer_manager = OmniKVTransferManager.from_od_config(od_config)
-        self.kv_transfer_manager = (
-            payload_transfer_manager if getattr(od_config, "kv_transfer_config", None) is None else None
-        )
+        self.kv_transfer_manager = payload_transfer_manager if od_config.kv_transfer_config is None else None
         self.init_omni_connectors(od_config, payload_transfer_manager, synchronous=True)  # type: ignore[arg-type]
         self._kv_connector = None
         from vllm_omni.diffusion.diffusion_kv.kv_connector import KVReceiveProgress, native_prefetch_enabled
@@ -273,7 +279,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
 
         # Prefetch covers TP / SP / CFG-Parallel / HSDP.  Disabled when a CFG
         # companion KV collector is set (that KV is not backgrounded).
-        has_cfg_companion_kv = getattr(od_config, "cfg_kv_collect_func", None) is not None
+        has_cfg_companion_kv = od_config.cfg_kv_collect_func is not None
 
         self._kv_prefetch_enabled = (
             self.kv_transfer_manager is not None
@@ -292,7 +298,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         request_id: str,
         metadata: DiffusionKVMetadata | None,
     ) -> None:
-        cache_mode = getattr(self.od_config, "diffusion_kv_mode", DiffusionKVCacheMode.DENSE_LEGACY)
+        cache_mode = self.od_config.diffusion_kv_mode
         if cache_mode is DiffusionKVCacheMode.PAGED_SCHEDULER and metadata is None:
             raise ValueError(f"paged_scheduler request {request_id!r} requires Diffusion KV metadata")
         if cache_mode is not DiffusionKVCacheMode.PAGED_SCHEDULER and metadata is not None:
@@ -302,6 +308,21 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             raise ValueError(
                 f"Diffusion KV metadata request mismatch: expected={request_id!r}, got={metadata.request_id!r}"
             )
+
+    def _compile_pipeline_transformers(self) -> None:
+        """Compile the pipeline's transformer attributes when it has no ``setup_compile()`` hook."""
+        transformer_attrs = getattr(self.pipeline, "_dit_modules", None)
+        if not transformer_attrs:
+            transformer_attrs = ("transformer", "transformer_2")
+        if all(getattr(self.pipeline, attr_name, None) is None for attr_name in transformer_attrs):
+            logger.debug(
+                "Model runner: %s has no setup_compile(), _dit_modules or transformer attribute; "
+                "torch.compile is not applied.",
+                type(self.pipeline).__name__,
+            )
+            return
+        for attr_name in transformer_attrs:
+            self._compile_transformer(attr_name)
 
     def _compile_transformer(self, attr_name: str) -> None:
         """Compile a transformer attribute on the pipeline with torch.compile."""
@@ -313,7 +334,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         graph_layer = None
         if getattr(model, "enable_cuda_graph_decode", False):
             graph_layer = "CUDA graph decode"
-        elif getattr(self.od_config, "diffusion_use_graph", False):
+        elif self.od_config.diffusion_use_graph:
             graph_layer = "denoise graphs"
         if graph_layer is not None:
             # Graph capture records the compiled (fused) kernels. Scope inductor
@@ -326,6 +347,17 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             logger.info("Model runner: %s combines %s with torch.compile.", attr_name, graph_layer)
 
         compile_granularity = self.od_config.diffusion_compile_granularity
+        compile_dynamic = self.od_config.diffusion_compile_dynamic
+        strategy_runner = getattr(model, "_attention_strategy_runner", None)
+        if strategy_runner is not None:
+            strategy_runner.compile(dynamic=compile_dynamic, granularity=compile_granularity)
+            logger.info(
+                "Configured %s compilation for %d attention layouts on %s",
+                compile_granularity,
+                len(strategy_runner.plan.layout_names),
+                attr_name,
+            )
+            return
         try:
             if compile_granularity == "full":
                 model.compile(**compile_kwargs)
@@ -388,11 +420,11 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         # Resolve environment overrides before model loading. Rank-local
         # prompt-cache hits cannot safely skip text-encoder collectives.
         enable_pec, pec_size = resolve_prompt_embed_cache_config(
-            enable=getattr(self.od_config, "enable_prompt_embed_cache", False),
-            max_size=getattr(self.od_config, "prompt_embed_cache_size", 32),
+            enable=self.od_config.enable_prompt_embed_cache,
+            max_size=self.od_config.prompt_embed_cache_size,
         )
         resolved_offload = resolve_offload(self.od_config)
-        dp_size = int(getattr(getattr(self.od_config, "parallel_config", None), "data_parallel_size", 1))
+        dp_size = int(self.od_config.parallel_config.data_parallel_size)
         if (
             enable_pec
             and dp_size > 1
@@ -455,22 +487,23 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         logger.info("Model runner: Model loaded successfully.")
         warn_if_denoise_graph_unsupported(self.od_config, self.pipeline)
 
-        if self.od_config.streaming_output and not getattr(self.od_config, "step_execution", False):
-            logger.warning("streaming_output=True requires step_execution=True; enabling step execution.")
+        if self.od_config.streaming_output and not self.od_config.step_execution and self._supports_step_mode():
+            logger.warning("streaming_output=True enables step execution for a step-capable pipeline.")
             self.od_config.step_execution = True
 
-        if getattr(self.od_config, "step_execution", False) and not self._supports_step_mode():
+        if self.od_config.step_execution and not self._supports_step_mode():
             raise ValueError(
                 "step_execution=True requires a pipeline implementing "
                 "prepare_encode(), denoise_step(), post_decode(), and either "
                 "step_scheduler() or denoise_step_updates_state=True; "
                 f"{self.od_config.model_class_name} does not support that contract."
             )
-        if self.od_config.streaming_output and not self._supports_step_mode():
-            raise ValueError(
-                "streaming_output=True requires step execution support; "
-                f"{self.od_config.model_class_name} does not support that contract."
-            )
+        from vllm_omni.diffusion.attention.strategy import (
+            iter_attention_strategy_runners,
+            validate_pipeline_attention_strategy,
+        )
+
+        validate_pipeline_attention_strategy(self.pipeline, self.od_config)
 
         # The offloader owns loader-plan handoff and startup recovery. The
         # runner only receives the pipeline/backend pair that is ready to use.
@@ -479,6 +512,15 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             self.pipeline,
             device=self.device,
         )
+
+        # A strategy may not silently fall back to eager or a pipeline-specific
+        # compilation path that bypasses its immutable forward bank.
+        active_strategy = (
+            getattr(getattr(self.od_config, "diffusion_attention_config", None), "strategy", None) is not None
+        )
+        if active_strategy and not self.od_config.enforce_eager:
+            if not current_omni_platform.supports_torch_inductor() or hasattr(self.pipeline, "setup_compile"):
+                raise ValueError("Attention strategies require the shared transformer compiler")
 
         # Apply torch.compile if not in eager mode
         if not self.od_config.enforce_eager:
@@ -492,16 +534,21 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                             exc,
                         )
                 else:
-                    transformer_attrs = getattr(self.pipeline, "_dit_modules", None)
-                    if not transformer_attrs:
-                        transformer_attrs = ("transformer", "transformer_2")
-                    for attr_name in transformer_attrs:
-                        self._compile_transformer(attr_name)
+                    if active_strategy:
+                        for attr_name in self.pipeline.attention_strategy_components:
+                            self._compile_transformer(attr_name)
+                    else:
+                        self._compile_pipeline_transformers()
             else:
                 logger.warning(
                     "Model runner: Platform %s does not support torch inductor, skipping torch.compile.",
                     current_omni_platform.get_torch_device(),
                 )
+
+        if active_strategy and not self.od_config.enforce_eager:
+            runners = [runner for _, runner in iter_attention_strategy_runners(self.pipeline)]
+            if not runners or any(runner is None or not runner.compiled for runner in runners):
+                raise ValueError("Every strategy transformer must activate its configured compilation mode")
 
         # Setup cache backend
         self.cache_backend = get_cache_backend(self.od_config.cache_backend, self.od_config.cache_config)
@@ -555,7 +602,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         are accepted; a custom pipeline is not. A stage that runs no denoising, such as the encode
         stage of a disaggregated deployment, is also rejected: its schedule would never apply.
         """
-        if getattr(self.od_config, "diffusion_attention_schedule", None) is None:
+        if self.od_config.diffusion_attention_schedule is None:
             return
         model_class_name = self.od_config.model_class_name
         pipeline_class_name = None
@@ -579,7 +626,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         scheduled step would not run the attention it selects. Runs after the cache backend is
         final, because a model without cache acceleration clears ``od_config.cache_backend``.
         """
-        service = getattr(self.od_config, "diffusion_attention_schedule", None)
+        service = self.od_config.diffusion_attention_schedule
         if service is None:
             return
         cache_backend = self.od_config.cache_backend
@@ -589,6 +636,25 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 f"but cache_backend={cache_backend!r} reuses or skips transformer evaluations across denoise "
                 "steps. Disable the cache backend or remove the schedule."
             )
+
+    def run_helios_vae_warmup(self) -> None:
+        """Run configured Helios VAE profiles after engine startup dummy work."""
+        additional_config = getattr(self.od_config, "additional_config", None) or {}
+        if not isinstance(additional_config, Mapping):
+            raise TypeError("additional_config must be a mapping to configure Helios VAE warmup")
+        if "helios_vae_warmup_profiles" not in additional_config:
+            return
+
+        profiles = additional_config["helios_vae_warmup_profiles"]
+        if profiles is None or (
+            isinstance(profiles, Sequence) and not isinstance(profiles, (str, bytes, Mapping)) and not profiles
+        ):
+            return
+
+        warmup = getattr(self.pipeline, "warmup_vae_profiles", None)
+        if not callable(warmup):
+            raise ValueError("additional_config.helios_vae_warmup_profiles is only supported by HeliosPipeline")
+        warmup(profiles)
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """Collect native specs from cache-enabled loaded attention modules."""
@@ -625,7 +691,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
 
         self.diffusion_kv_backend.initialize_kv_cache(kv_cache_config)
         self.kv_cache_config = self.diffusion_kv_backend.kv_cache_config
-        if getattr(self.od_config, "kv_transfer_config", None) is not None:
+        if self.od_config.kv_transfer_config is not None:
             from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
             self._kv_connector = ActiveKVConnector(self.vllm_config, self.diffusion_kv_backend.kv_caches_by_layer)
@@ -662,7 +728,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
     ) -> DiffusionPagedAttentionMetadata:
         """Translate Scheduler sequence state into ordered request-level rows."""
 
-        cfg_size = int(getattr(self.od_config.parallel_config, "cfg_parallel_size", 1) or 1)
+        cfg_size = int(self.od_config.parallel_config.cfg_parallel_size or 1)
         cfg_rank = get_classifier_free_guidance_rank() if cfg_size > 1 else None
         prefill_rows: list[DiffusionPagedAttentionRow] = []
         denoise_rows: list[DiffusionPagedAttentionRow] = []
@@ -686,7 +752,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 # Imported AR KV and local hits have separate owners.
                 kv_start_pos = (
                     sequence.num_computed_tokens
-                    if getattr(self.od_config, "kv_transfer_config", None) is not None
+                    if self.od_config.kv_transfer_config is not None
                     else sequence.cached_prefix_len
                 )
                 prefill_rows.append(
@@ -800,7 +866,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         else:
             self.kv_transfer_manager.receive_multi_kv_cache_distributed(
                 req,
-                cfg_kv_collect_func=getattr(od_config, "cfg_kv_collect_func", None),
+                cfg_kv_collect_func=od_config.cfg_kv_collect_func,
                 target_device=self._target_device if use_prefetch else getattr(self.pipeline, "device", None),
             )
         kv_recv_ms = (time.perf_counter() - kv_recv_t0) * 1000
@@ -921,7 +987,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 raise ValueError("Cannot execute model with empty prompt")
         if require_request_batch_support and not getattr(self.pipeline, "supports_request_batch", False):
             raise RuntimeError(f"{type(self.pipeline).__name__} does not support request-batch forward.")
-        service = getattr(od_config, "diffusion_attention_schedule", None)
+        service = od_config.diffusion_attention_schedule
         sampling_params = [req.sampling_params for req in reqs]
         attention_schedule = resolve_batch_attention_schedule(sampling_params, service)
         sigma_schedule = resolve_batch_attention_sigma_schedule(sampling_params, service)
@@ -930,7 +996,10 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         # better perf. HSDP2's fully_shard pre-forward hooks need tensor version
         # counters, which inference tensors do not track.
         use_hsdp = od_config.parallel_config.use_hsdp
-        use_distributed_offload = resolve_offload_strategy(self.od_config) is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+        use_distributed_offload = resolve_offload_strategy(self.od_config) in (
+            OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+            OffloadStrategy.SUBMODULE,
+        )
         grad_context = torch.no_grad() if (use_hsdp or use_distributed_offload) else torch.inference_mode()
         with grad_context:
             for req in reqs:
@@ -956,7 +1025,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                         "Diffusion KV metadata count must match the request batch: "
                         f"metadata={len(diffusion_kv_metadata)}, requests={len(reqs)}"
                     )
-                native_kv_transfer = getattr(self.od_config, "kv_transfer_config", None) is not None
+                native_kv_transfer = self.od_config.kv_transfer_config is not None
                 if native_kv_transfer:
                     for req, metadata in zip(reqs, diffusion_kv_metadata, strict=True):
                         # This field is consumed by Hunyuan only for native
@@ -1001,6 +1070,10 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                     in_diffusion_kv_memory_profile=in_diffusion_kv_memory_profile,
                 ),
                 paged_kv_context,
+                request_chunk_emitter(
+                    reqs,
+                    enabled=self.od_config.streaming_output,
+                ),
                 request_cancellation_scope(
                     [getattr(req, "cancellation_signal", None) for req in reqs],
                     enabled=getattr(self.pipeline, "supports_request_cancellation", False) is True,
@@ -1150,7 +1223,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         runner_output: BatchRunnerOutput | None = None
         request_ids = [request.request_id for request in requests]
         try:
-            if getattr(self.od_config, "step_execution", False):
+            if self.od_config.step_execution:
                 packed_requests = [info for request in requests if (info := request.mixfusion_info) is not None]
                 if packed_requests and (
                     len(packed_requests) != len(requests) or not fits_chunk_budget(packed_requests)
@@ -1266,11 +1339,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         finished_req_ids = scheduler_output.finished_req_ids
         self.release_step_requests(list(finished_req_ids))
 
-        if (
-            getattr(self.od_config, "diffusion_kv_mode", DiffusionKVCacheMode.DENSE_LEGACY)
-            is DiffusionKVCacheMode.PAGED_SCHEDULER
-            and finished_req_ids
-        ):
+        if self.od_config.diffusion_kv_mode is DiffusionKVCacheMode.PAGED_SCHEDULER and finished_req_ids:
             self.remove_diffusion_kv_requests(list(finished_req_ids))
 
     def _update_states(self, scheduler_output: DiffusionSchedulerOutput) -> tuple[list[StepRequestState], list[str]]:
@@ -1295,16 +1364,13 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                     external_req_id=getattr(sched_new_req.req, "external_req_id", None),
                     mixfusion_info=sched_new_req.req.mixfusion_info,
                     attention_schedule=resolve_request_attention_schedule(
-                        sched_new_req.req.sampling_params, getattr(self.od_config, "diffusion_attention_schedule", None)
+                        sched_new_req.req.sampling_params, self.od_config.diffusion_attention_schedule
                     ),
                     attention_sigma_schedule=resolve_request_attention_sigma_schedule(
-                        sched_new_req.req.sampling_params, getattr(self.od_config, "diffusion_attention_schedule", None)
+                        sched_new_req.req.sampling_params, self.od_config.diffusion_attention_schedule
                     ),
                 )
-                if (
-                    sched_new_req.diffusion_kv_metadata is not None
-                    and getattr(self.od_config, "kv_transfer_config", None) is not None
-                ):
+                if sched_new_req.diffusion_kv_metadata is not None and self.od_config.kv_transfer_config is not None:
                     new_state.extra["kv_computed_tokens"] = tuple(
                         seq.num_computed_tokens for seq in sched_new_req.diffusion_kv_metadata.sequences
                     )
@@ -1313,7 +1379,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 if self.kv_transfer_manager is not None:
                     self.kv_transfer_manager.receive_multi_kv_cache_distributed(
                         state_req,
-                        cfg_kv_collect_func=getattr(self.od_config, "cfg_kv_collect_func", None),
+                        cfg_kv_collect_func=self.od_config.cfg_kv_collect_func,
                         target_device=self._target_device,
                     )
                 self.state_cache[request_id] = new_state
@@ -1556,16 +1622,84 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 if new_req.diffusion_kv_metadata is not None:
                     self.install_diffusion_kv_metadata(new_req.diffusion_kv_metadata)
                     installed_request_ids.append(new_req.request_id)
-            return self._execute_stepwise_core(
-                scheduler_output,
+            run_step = partial(
+                self._execute_stepwise_core,
                 record_output_peak_memory=record_output_peak_memory,
                 in_diffusion_kv_memory_profile=in_diffusion_kv_memory_profile,
             )
+            if self._groups_chunk_steps(scheduler_output):
+                return self._execute_grouped_chunk(scheduler_output, run_step)
+            return run_step(scheduler_output)
         except Exception:
             self.release_step_requests(scheduler_output.scheduled_request_ids)
             if installed_request_ids:
                 self.remove_diffusion_kv_requests(installed_request_ids)
             raise
+
+    def _groups_chunk_steps(self, scheduler_output: DiffusionSchedulerOutput) -> bool:
+        """Policy: does this stepwise call run the scheduled request's chunk to its boundary?
+
+        Only on a runner that opts in, for a lone streaming request of a
+        pipeline that declares ``supports_chunk_step_grouping``. The step that
+        reaches the chunk boundary is left for a fresh call. This lets the
+        scheduler process an interaction that arrived during the grouped work
+        before the pipeline applies interactions and prepares the next chunk.
+
+        This can only reduce interaction latency for chunks with at least two
+        denoise steps. A one-step chunk has no pre-boundary step at which to
+        yield, so it retains the baseline one-call interaction latency.
+        """
+        return (
+            self._chunk_step_grouping
+            and bool(self.od_config.streaming_output)
+            and len(scheduler_output.scheduled_request_ids) == 1
+            and supports_chunk_step_grouping(self.pipeline)
+        )
+
+    def _execute_grouped_chunk(
+        self,
+        scheduler_output: DiffusionSchedulerOutput,
+        run_step: Callable[[DiffusionSchedulerOutput], BatchRunnerOutput],
+    ) -> BatchRunnerOutput:
+        """Run the single-step core once, then repeatedly up to the step before the chunk boundary.
+
+        Further steps of the request's current chunk use a continuation of the
+        scheduler output: the request is presented as a cached request, with
+        nothing to admit or retire and none of the wave's one-time connector,
+        resume or interaction-boundary fields, so every further step is what
+        the next scheduler cycle would have asked for. Grouping steps this way
+        drops the scheduler/executor round trips between them.
+
+        The final step is deliberately not grouped. Returning at the
+        penultimate step gives the scheduler an opportunity to process RPCs
+        before the next call reaches the chunk boundary. One-step chunks have
+        no penultimate step, so their boundary remains part of the first call.
+
+        The loop stops at the first call that emits a result (a chunk or an
+        error), finishes the request, or leaves it without state; the core
+        already handles a mid-chunk failure or interrupt by finishing the
+        request with an error and dropping its state.
+        """
+        (request_id,) = scheduler_output.scheduled_request_ids
+        initial_state = self.state_cache.get(request_id)
+        previous_step_in_chunk = initial_state.step_in_chunk if initial_state is not None else None
+        output = run_step(scheduler_output)
+        continuation = DiffusionSchedulerOutput(
+            step_id=scheduler_output.step_id,
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=CachedRequestData(request_ids=[request_id]),
+            finished_req_ids=set(),
+            num_running_reqs=scheduler_output.num_running_reqs,
+            num_waiting_reqs=scheduler_output.num_waiting_reqs,
+            use_mixfusion=scheduler_output.use_mixfusion,
+        )
+        return advance_chunk(
+            request_id,
+            self.state_cache,
+            output,
+            partial(run_step, continuation),
+            previous_step=previous_step_in_chunk,
+        )
 
     def _step_execution_batch(self, states: Sequence[StepRequestState]) -> ExecutionBatch:
         """Describe independent step members before packing model-specific tensors."""
@@ -1780,11 +1914,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                     runner_output.request_id for runner_output in runner_output_list if runner_output.finished
                 ]
                 self._update_states_after(states, input_batch, pipeline_interrupted)
-                if (
-                    getattr(self.od_config, "diffusion_kv_mode", DiffusionKVCacheMode.DENSE_LEGACY)
-                    is DiffusionKVCacheMode.PAGED_SCHEDULER
-                    and terminal_request_ids
-                ):
+                if self.od_config.diffusion_kv_mode is DiffusionKVCacheMode.PAGED_SCHEDULER and terminal_request_ids:
                     self.remove_diffusion_kv_requests(terminal_request_ids)
 
                 return BatchRunnerOutput.from_list(runner_output_list)

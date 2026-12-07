@@ -32,6 +32,8 @@ EXCLUDED_MODELS = [
     # Covered by tests/diffusion/test_mossimage_*.py and
     # test_mossimage_registry.py.
     "MOSSImagePipeline",
+    # Motubrain uses a robot observation and has its own tiny native reference-parity test.
+    "Motubrain2Pipeline",
     "GlmImagePipeline",
     "ZImagePipeline",
     "OvisImagePipeline",
@@ -41,7 +43,6 @@ EXCLUDED_MODELS = [
     # Action expert that needs the reasoning stage's KV prefix; covered by
     # tests/diffusion/models/alpamayo2_super and the full-model E2E test.
     "Alpamayo2SuperPipeline",
-    "WanPipeline",
     # Uses a full checkpoint and video input; covered by its checkpoint-gated E2E test.
     "SeedVR2Pipeline",
     "WanDMDPipeline",
@@ -116,6 +117,12 @@ EXCLUDED_MODELS = [
     "OmniVoice",
     "Cosmos3OmniDiffusersPipeline",
     "Cosmos3OmniPipeline",
+    # Multi-camera AV variant of Cosmos3; covered by the dedicated
+    # tests/diffusion/models/cosmos3 multiview tests instead of a tiny model.
+    "Cosmos3MultiviewPipeline",
+    # Causal AR bimanual sim model requiring action/camera assets and
+    # persistent AR state; covered by tests/diffusion/models/cosmos3_nano_sim_bimanual.
+    "Cosmos3NanoSimBimanualPipeline",
     "DiffusersAdapterPipeline",
     "HiDreamO1ImagePipeline",
     "DreamZeroPipeline",
@@ -142,6 +149,8 @@ EXCLUDED_MODELS = [
     # tests/diffusion/models/video_depth_anything and the /v1/videos/depth
     # endpoint tests.
     "VideoDepthAnythingPipeline",
+    "DepthAnything3Pipeline",
+    "Sam3DBodyPipeline",
     # Covered by the dedicated e2e harnesses
     # tests/e2e/offline_inference/test_flux3.py and
     # tests/e2e/online_serving/test_flux3.py (FLUX3_MODEL_PATH) instead of the
