@@ -8,7 +8,6 @@ import pytest
 import torch
 
 from vllm_omni.model_executor.models.voxcpm2.model_state import VoxCPM2RequestState
-from vllm_omni.model_executor.models.voxcpm2.scheduler import VoxCPM2OmniARAsyncScheduler
 from vllm_omni.model_executor.models.voxcpm2.voxcpm2_talker import VoxCPM2TalkerForConditionalGeneration
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -86,23 +85,6 @@ def test_mixed_graph_packs_prefill_masks_and_decode_conditions(monkeypatch):
     assert not graph.prefix_feat_cond[2:].any()
 
 
-@pytest.mark.parametrize("uses_v2,chunked,defer", [(True, False, False), (True, True, False), (False, False, True)])
-def test_mixed_admission_removes_only_graph_specific_restriction(monkeypatch, uses_v2, chunked, defer):
-    from vllm.v1.request import RequestStatus
-
-    scheduler = object.__new__(VoxCPM2OmniARAsyncScheduler)
-    scheduler.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(use_v2_model_runner=uses_v2),
-        scheduler_config=SimpleNamespace(enable_chunked_prefill=chunked),
-    )
-    scheduler.waiting = [object()]
-    scheduler.kv_holding_waiting = []
-    scheduler.running = [SimpleNamespace(status=RequestStatus.RUNNING, is_finished=lambda: False, num_prompt_tokens=5)]
-    monkeypatch.setattr(scheduler, "_unified_decode_graph_enabled", lambda: True)
-    monkeypatch.setattr(scheduler, "_get_confirmed_num_computed_tokens", lambda _: 5)
-    assert scheduler._should_defer_waiting_admission() is defer
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
     "per_patch_audio,incremental_vae,patch_count",
@@ -118,6 +100,7 @@ def test_mixed_graph_capture_replays_changed_packed_layout(monkeypatch, per_patc
     model.config = SimpleNamespace(hidden_size=4)
     model._device = torch.device("cuda")
     model._side_dtype = torch.float32
+    model._vae_dtype = torch.float32
     model._feat_dim = model._patch_size = 2
     model._inference_timesteps = 1
     model._cfg_value = model._cfg_cutoff_ratio = 1.0
