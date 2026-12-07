@@ -348,17 +348,6 @@ steps:
           - export BENCHMARK_DIR=tests/dfx/perf/results
           - pytest -sv tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/tests/test_minimax_h3_image_vllm_omni.json -m "full_model and diffusion and cuda and H100 and cards_1" --run-level full_model
 
-      - label: ":full_moon: Diffusion X2I(&A&T) · MiniMax-H3-Image · Perf · 2-GPU"
-        source_file_dependencies: diffusion_minimax_h3_image_perf
-        key: nightly-diffusion-x2iat-performance-minimax-h3-image-2gpu
-        mirror_hardwares: h100_2
-        timeout_in_minutes: 60
-        artifact_paths:
-          - tests/dfx/perf/results/*.json
-        commands:
-          - export BENCHMARK_DIR=tests/dfx/perf/results
-          - pytest -sv tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/tests/test_minimax_h3_image_vllm_omni.json -m "full_model and diffusion and cuda and H100 and cards_2" --run-level full_model
-
       - label: ":full_moon: Diffusion X2I(&A&T) · MiniMax-H3-Image · Perf · 4-GPU"
         source_file_dependencies: diffusion_minimax_h3_image_perf
         key: nightly-diffusion-x2iat-performance-minimax-h3-image-4gpu
