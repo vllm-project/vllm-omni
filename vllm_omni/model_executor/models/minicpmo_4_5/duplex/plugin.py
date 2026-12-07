@@ -973,7 +973,13 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             return None
         # A marked control is its own append. A length-capped predecessor can
         # leave TURN_EOS immediately before this LISTEN in cumulative output.
-        if not interruption and MiniCPMO45DuplexPolicy.speech_unit_closed_by_listen(unit_ids, special_token_ids):
+        if not interruption and (
+            MiniCPMO45DuplexPolicy.speech_unit_closed_by_listen(unit_ids, special_token_ids)
+            or (
+                _coerce_int(output_metadata.get("duplex_speech_yield")) == 1
+                and MiniCPMO45DuplexPolicy.listen_unit_carries_speech(unit_ids, special_token_ids)
+            )
+        ):
             # The unit's final speech and <|turn_eos|> must reach the Talker,
             # or the response never ends.
             return None

@@ -580,6 +580,34 @@ def test_native_duplex_speech_yield_after_a_mid_unit_turn_eos_ends_the_turn(
     assert context.bridge_states["duplex"]["model_turn_id"] == 7 + int(ends_turn)
 
 
+@pytest.mark.parametrize("yielded", [True, False], ids=["flagged", "unflagged"])
+def test_native_duplex_speech_yield_without_turn_eos_hands_the_speech_to_the_talker(yielded) -> None:
+    """`[SPEAK, text, LISTEN]` with no `<|turn_eos|>`: the kept listen closes the Talker's condition, and only the flag gives that handoff the turn end."""
+    source, latent = _native_source(
+        prompt_ids=[101, 102],
+        output_ids=[9304, 21, 9303],
+        row_ids=[101, 102, 9304, 21],
+    )
+    source.outputs[0].multimodal_output["duplex_speech_yield"] = int(yielded)
+    context = StreamingInputState(
+        bridge_states={"duplex": {"epoch": 3, "model_turn_id": 7}},
+        source_token_decoder=lambda ids, **_: "".join({21: "Sure"}.get(int(i), "") for i in ids),
+    )
+
+    info = llm2tts([source], prompt=[{}], _streaming_context=context)[0]["model_intermediate_buffer"]
+
+    assert info["ids"]["tts"] == [21]
+    assert torch.equal(torch.as_tensor(unpack_handoff_tensor(info["hidden_states"]["tts"])), latent[3:4])
+    assert info["meta"]["turn_end"] is yielded
+    assert info["meta"]["turn_text_ends_sentence"] is False
+    assert "segment_end" not in info["meta"]
+    assert info["meta"]["next_stage_prompt_len"] == 2
+    assert info["meta"]["next_stage_generation_tokens"] == (
+        MINICPMO45_DUPLEX_TURN_END_CODEC_TOKENS if yielded else MINICPMO45_DUPLEX_CODEC_TOKENS_PER_CHUNK
+    )
+    assert context.bridge_states["duplex"]["model_turn_id"] == 7 + int(yielded)
+
+
 @pytest.mark.parametrize("previous_units", [[9303, 9303], [9303, 9308], [9308, 9309]])
 def test_native_duplex_ledger_anchors_on_unit_after_reinjected_controls(previous_units: list[int]) -> None:
     """Listens and empty chunks sit at the head of the segment delta but
