@@ -252,8 +252,8 @@ class MiniMaxH3Encoder(MiniMaxH3TextEncoderBackbone):
 class MiniMaxH3StandaloneEncoder(MiniMaxH3Encoder):
     """MiniMax H3 encoder deployed as the terminal stage.
 
-    Expose only conditioning on the client channel; the shared encoder keeps
-    its full inter-stage payload contract.
+    Declares the conditioning keys its clients read. The non-async-chunk
+    runner publishes the full stage payload, which is exactly these keys.
 
     Text-encoder path validated; multimodal path unvalidated.
     """
