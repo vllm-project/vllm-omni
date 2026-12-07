@@ -120,6 +120,24 @@ def cfg_zero_star_blend(
     return noise_uncond * alpha_cfg + guidance_scale * (noise_pred - noise_uncond * alpha_cfg)
 
 
+def combine_cfg_zero_star(
+    positive_noise_pred: torch.Tensor,
+    negative_noise_pred: torch.Tensor,
+    guidance_scale: float,
+    zero_init: bool,
+) -> torch.Tensor:
+    """CFG-Zero* combination for ``combine_cfg_noise``.
+
+    Runs on every rank after the cfg-parallel branch all-gather (and on the
+    sequential path), so the zero-star math lives in one place instead of
+    being duplicated per denoise loop.
+    """
+    if zero_init:
+        return positive_noise_pred * 0.0
+    alpha_cfg = cfg_zero_star_alpha(positive_noise_pred, negative_noise_pred)
+    return cfg_zero_star_blend(positive_noise_pred, negative_noise_pred, alpha_cfg, guidance_scale)
+
+
 def build_transformer_kwargs(
     *,
     latents: torch.Tensor,
@@ -859,21 +877,16 @@ class HeliosPipeline(
         self._current_timestep = t
         timestep = t.expand(batch_size)
         transformer_kwargs = stepwise_transformer_kwargs(extra, latents, timestep)
+        # Route CFG-Zero* through the shared CFG path so cfg-parallel
+        # deployments keep their per-rank branch split; the zero-star math
+        # runs in combine_cfg_noise() on every rank after the all-gather.
+        zero_star_ctx = None
         if extra["use_cfg_zero_star"] and state.do_true_cfg:
-            noise_pred = self.transformer(
-                encoder_hidden_states=state.prompt_embeds,
-                **transformer_kwargs,
-            )[0]
-            noise_uncond = self.transformer(
-                encoder_hidden_states=state.negative_prompt_embeds,
-                conditioning_branch="negative",
-                **transformer_kwargs,
-            )[0]
-            alpha_cfg = cfg_zero_star_alpha(noise_pred, noise_uncond)
-            if (state.step_in_chunk <= extra["zero_steps"]) and extra["use_zero_init"]:
-                return noise_pred * 0.0
-            return cfg_zero_star_blend(noise_pred, noise_uncond, alpha_cfg, extra["guidance_scale"])
-
+            zero_star_ctx = {
+                "helios_cfg_zero_star": {
+                    "zero_init": bool(extra["use_zero_init"]) and state.step_in_chunk <= extra["zero_steps"],
+                }
+            }
         positive_kwargs = {
             "encoder_hidden_states": state.prompt_embeds,
             **transformer_kwargs,
@@ -893,6 +906,7 @@ class HeliosPipeline(
             positive_kwargs=positive_kwargs,
             negative_kwargs=negative_kwargs,
             cfg_normalize=False,
+            kwargs=zero_star_ctx,
         )
 
     def _denoise_stage2_step(self, state: StepRequestState) -> torch.Tensor:
@@ -905,24 +919,35 @@ class HeliosPipeline(
         self._current_timestep = t
         timestep = t.expand(batch_size).to(torch.int64)
         transformer_kwargs = stepwise_transformer_kwargs(extra, latents, timestep)
-        noise_pred = self.transformer(encoder_hidden_states=state.prompt_embeds, **transformer_kwargs)[0]
-        if state.do_true_cfg:
-            noise_uncond = self.transformer(
-                encoder_hidden_states=state.negative_prompt_embeds, conditioning_branch="negative", **transformer_kwargs
-            )[0]
-            if extra["use_cfg_zero_star"]:
-                alpha_cfg = cfg_zero_star_alpha(noise_pred, noise_uncond)
-                if (
-                    extra["stage_index"] == 0
-                    and extra["stage_step_index"] <= extra["zero_steps"]
-                    and extra["use_zero_init"]
-                ):
-                    noise_pred = noise_pred * 0.0
-                else:
-                    noise_pred = cfg_zero_star_blend(noise_pred, noise_uncond, alpha_cfg, extra["guidance_scale"])
-            else:
-                noise_pred = noise_uncond + extra["guidance_scale"] * (noise_pred - noise_uncond)
-        return noise_pred
+        # Same as stage1: keep CFG (including CFG-Zero*) on the shared
+        # cfg-parallel path instead of running both branches on every rank.
+        zero_star_ctx = None
+        if extra["use_cfg_zero_star"] and state.do_true_cfg:
+            zero_star_ctx = {
+                "helios_cfg_zero_star": {
+                    "zero_init": bool(extra["use_zero_init"])
+                    and extra["stage_index"] == 0
+                    and extra["stage_step_index"] <= extra["zero_steps"],
+                }
+            }
+        positive_kwargs = {"encoder_hidden_states": state.prompt_embeds, **transformer_kwargs}
+        negative_kwargs = (
+            {
+                "encoder_hidden_states": state.negative_prompt_embeds,
+                "conditioning_branch": "negative",
+                **transformer_kwargs,
+            }
+            if state.do_true_cfg
+            else None
+        )
+        return self.predict_noise_maybe_with_cfg(
+            do_true_cfg=state.do_true_cfg,
+            true_cfg_scale=extra["guidance_scale"],
+            positive_kwargs=positive_kwargs,
+            negative_kwargs=negative_kwargs,
+            cfg_normalize=False,
+            kwargs=zero_star_ctx,
+        )
 
     def step_scheduler(
         self,
@@ -1512,45 +1537,39 @@ class HeliosPipeline(
                     dtype=transformer_dtype,
                 )
 
+                # Route CFG-Zero* through the shared CFG path (same as the
+                # step-execution stages) so cfg-parallel deployments keep
+                # their per-rank branch split; the zero-star math runs in
+                # combine_cfg_noise() on every rank after the all-gather.
+                zero_star_ctx = None
                 if use_cfg_zero_star and do_true_cfg:
-                    noise_pred = self.transformer(
-                        encoder_hidden_states=prompt_embeds,
-                        **transformer_kwargs,
-                    )[0]
-
-                    noise_uncond = self.transformer(
-                        encoder_hidden_states=negative_prompt_embeds,
-                        conditioning_branch="negative",
-                        **transformer_kwargs,
-                    )[0]
-
-                    alpha_cfg = cfg_zero_star_alpha(noise_pred, noise_uncond)
-
-                    if (i <= zero_steps) and use_zero_init:
-                        noise_pred = noise_pred * 0.0
-                    else:
-                        noise_pred = cfg_zero_star_blend(noise_pred, noise_uncond, alpha_cfg, guidance_scale)
-                else:
-                    positive_kwargs = {
-                        "encoder_hidden_states": prompt_embeds,
+                    zero_star_ctx = {
+                        "helios_cfg_zero_star": {
+                            "zero_init": bool(use_zero_init) and i <= zero_steps,
+                        }
+                    }
+                positive_kwargs = {
+                    "encoder_hidden_states": prompt_embeds,
+                    **transformer_kwargs,
+                }
+                negative_kwargs = (
+                    {
+                        "encoder_hidden_states": negative_prompt_embeds,
+                        "conditioning_branch": "negative",
                         **transformer_kwargs,
                     }
-                    if do_true_cfg:
-                        negative_kwargs = {
-                            "encoder_hidden_states": negative_prompt_embeds,
-                            "conditioning_branch": "negative",
-                            **transformer_kwargs,
-                        }
-                    else:
-                        negative_kwargs = None
+                    if do_true_cfg
+                    else None
+                )
 
-                    noise_pred = self.predict_noise_maybe_with_cfg(
-                        do_true_cfg=do_true_cfg,
-                        true_cfg_scale=guidance_scale,
-                        positive_kwargs=positive_kwargs,
-                        negative_kwargs=negative_kwargs,
-                        cfg_normalize=False,
-                    )
+                noise_pred = self.predict_noise_maybe_with_cfg(
+                    do_true_cfg=do_true_cfg,
+                    true_cfg_scale=guidance_scale,
+                    positive_kwargs=positive_kwargs,
+                    negative_kwargs=negative_kwargs,
+                    cfg_normalize=False,
+                    kwargs=zero_star_ctx,
+                )
 
                 if self.is_distilled:
                     latents = self.scheduler.step(
@@ -1674,27 +1693,38 @@ class HeliosPipeline(
                         dtype=transformer_dtype,
                     )
 
-                    noise_pred = self.transformer(
-                        encoder_hidden_states=prompt_embeds,
+                    # Same routing as _stage1_sample: keep CFG (including
+                    # CFG-Zero*) on the shared cfg-parallel path instead of
+                    # running both branches on every rank.
+                    zero_star_ctx = None
+                    if use_cfg_zero_star and do_true_cfg:
+                        zero_star_ctx = {
+                            "helios_cfg_zero_star": {
+                                "zero_init": bool(use_zero_init) and i_s == 0 and idx <= zero_steps,
+                            }
+                        }
+                    positive_kwargs = {
+                        "encoder_hidden_states": prompt_embeds,
                         **transformer_kwargs,
-                    )[0]
-
-                    if do_true_cfg:
-                        noise_uncond = self.transformer(
-                            encoder_hidden_states=negative_prompt_embeds,
-                            conditioning_branch="negative",
+                    }
+                    negative_kwargs = (
+                        {
+                            "encoder_hidden_states": negative_prompt_embeds,
+                            "conditioning_branch": "negative",
                             **transformer_kwargs,
-                        )[0]
+                        }
+                        if do_true_cfg
+                        else None
+                    )
 
-                        if use_cfg_zero_star:
-                            alpha_cfg = cfg_zero_star_alpha(noise_pred, noise_uncond)
-
-                            if (i_s == 0 and idx <= zero_steps) and use_zero_init:
-                                noise_pred = noise_pred * 0.0
-                            else:
-                                noise_pred = cfg_zero_star_blend(noise_pred, noise_uncond, alpha_cfg, guidance_scale)
-                        else:
-                            noise_pred = noise_uncond + guidance_scale * (noise_pred - noise_uncond)
+                    noise_pred = self.predict_noise_maybe_with_cfg(
+                        do_true_cfg=do_true_cfg,
+                        true_cfg_scale=guidance_scale,
+                        positive_kwargs=positive_kwargs,
+                        negative_kwargs=negative_kwargs,
+                        cfg_normalize=False,
+                        kwargs=zero_star_ctx,
+                    )
 
                     latents = self.scheduler.step(
                         noise_pred,
@@ -1731,6 +1761,29 @@ class HeliosPipeline(
 
     def predict_noise(self, **kwargs: Any) -> torch.Tensor:
         return self.transformer(**kwargs)[0]
+
+    def combine_cfg_noise(
+        self,
+        positive_noise_pred: torch.Tensor | tuple[torch.Tensor, ...],
+        negative_noise_pred: torch.Tensor | tuple[torch.Tensor, ...],
+        true_cfg_scale: float,
+        cfg_normalize: bool = False,
+        kwargs: dict | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        helios_ctx = (kwargs or {}).get("helios_cfg_zero_star")
+        if helios_ctx is None:
+            return super().combine_cfg_noise(positive_noise_pred, negative_noise_pred, true_cfg_scale, cfg_normalize)
+        zero_init = bool(helios_ctx.get("zero_init", False))
+        if isinstance(positive_noise_pred, (tuple, list)):
+            # Multi-output form: the dispatcher all-gather reconstructs
+            # per-element tuples even for single-output models, so mirror
+            # the base class container handling (single-element unwraps).
+            combined = type(positive_noise_pred)(
+                combine_cfg_zero_star(p, n, true_cfg_scale, zero_init)
+                for p, n in zip(positive_noise_pred, negative_noise_pred)
+            )
+            return combined[0] if len(combined) == 1 and not isinstance(positive_noise_pred, list) else combined
+        return combine_cfg_zero_star(positive_noise_pred, negative_noise_pred, true_cfg_scale, zero_init)
 
     def encode_prompt(
         self,
