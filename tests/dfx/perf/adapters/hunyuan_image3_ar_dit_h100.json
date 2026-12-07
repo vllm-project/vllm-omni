@@ -87,18 +87,8 @@
     "comparison_status": "candidate",
     "comparison_gaps": [
       "H100 issue 192 row: 4-card distil, AR TP2 + DiT TP1/SP2, custom, concurrency 1 and 16. Source case is test_hunyuan_image3_distil_fp8_ar_tp2_dit_sp2. vLLM main already serves this case with quantization fp8; the H100 serve args add --quantization fp8 after the shared YAML audit.",
-      "sglang 0.5.23 has no --stages, so it cannot split AR TP2 on devices 0,1 from DiT TP1/SP2 on devices 2,3. One HunyuanImage3Pipeline and one set of num-gpus/tp/sp is all that can be passed.",
-      "Weekly CI for this adapter is dropped until that deploy shape can be aligned. The adapter stays in the tree. A3 INT8 quantization_config still has no equivalent --quantization mapping and is not written into the shared YAML."
+      "The 4-H100 comparison job launches the SGLang 1.0.0 diffusion image. Its native pipeline builds a single HunyuanImage3AR stage followed by decoding. The four-GPU launch does not place AR TP2 on GPUs 0,1 and DiT SP2 on GPUs 2,3. See https://github.com/sgl-project/sglang/blob/168f85b3a1d85935da845cef2dd7fdd777329db1/python/sglang/multimodal_gen/runtime/pipelines/hunyuan_image3.py#L364-L398",
+      "At the shared guidance scale of 2.5, the native stage takes two CFG branches. The Distil checkpoint requires embedded guidance and a MeanFlow next timestep. Keep measurements as candidates pending output and topology validation. See https://github.com/sgl-project/sglang/blob/168f85b3a1d85935da845cef2dd7fdd777329db1/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/hunyuan_image3/ar_stage.py#L1219-L1220"
     ]
-  },
-  "benchmark_additions": {
-    "num_warmups": {
-      "value": 2,
-      "reason": "PR 11661's A3 cases exclude two warmups. The GPU source case on this branch does not set num_warmups."
-    },
-    "seed": {
-      "value": 42,
-      "reason": "PR 11661's A3 cases set seed 42. The GPU source case does not set a top-level seed."
-    }
   }
 }

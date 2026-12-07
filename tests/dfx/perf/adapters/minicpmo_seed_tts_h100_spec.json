@@ -1,0 +1,88 @@
+{
+  "source": {
+    "file": "tests/dfx/perf/tests/test_minicpmo_4_5.json",
+    "test_name": "test_minicpmo_4_5_cuda_async_seed_tts",
+    "benchmark_name": "seed-tts-c64",
+    "model": "openbmb/MiniCPM-o-4_5",
+    "hardware": {"resource": "H100", "num_cards": 2},
+    "backend": "openai-chat-omni",
+    "endpoint": "/v1/chat/completions"
+  },
+  "hardware_override": {
+    "expected": {"platform": "cuda", "resource": "H100", "num_cards": 2},
+    "value": {"platform": "cuda", "resource": "H100", "num_cards": 1},
+    "reason": "Run the issue 192 single-model-card configuration.",
+    "card_count_reason": "The CUDA source reserves the second H100 for WER and SIM scoring. Both are disabled here."
+  },
+  "test_name": "test_sglang_minicpmo_seed_tts_h100_spec_c64",
+  "server_type": "sglang-omni",
+  "server_params": {
+    "serve_args": {"config": "tests/dfx/perf/deploy/sgl_minicpmo_seed_tts_h100_spec.yaml"},
+    "env": {
+      "SGLANG_OMNI_STARTUP_TIMEOUT": "1800",
+      "SGLANG_OMNI_WARMUP_TIMEOUT": "1800"
+    }
+  },
+  "source_deploy": {
+    "file": "vllm_omni/deploy/minicpmo_4_5.yaml",
+    "profile": "minicpm-o-direct-dspark",
+    "expected": {
+      "update": {
+        "async_chunk": true,
+        "session_mode": "duplex",
+        "duplex_session.max_sessions": 64,
+        "stages": {
+          "0": {"enable_prefix_caching": false, "max_num_seqs": 64},
+          "1": {"max_num_seqs": 64},
+          "2": {"max_num_seqs": 64}
+        },
+        "platforms.cuda.stages.0.enable_prefix_caching": false,
+        "platforms.cuda.stages.2.max_num_seqs": 64
+      }
+    }
+  },
+  "extra_body_overrides": {
+    "talker_max_new_tokens": {
+      "expected": 4096,
+      "value": 3968,
+      "reason": "The Talker context is 4096 tokens and the scheduler capacity is 4095. A 4096-token generation budget plus the 21-32 token prompt is rejected for every Seed-TTS request. 3968 leaves 127 tokens for that prompt. The thinker text budget stays the Seed-TTS default of 2048."
+    }
+  },
+  "benchmark_additions": {
+    "seed_tts_chat_ref_audio_field": {
+      "value": "audio.ref_audio",
+      "reason": "MiniCPM's SGLang chat route forwards the inline speaker reference to Code2Wav through audio.ref_audio."
+    }
+  },
+  "benchmark_overrides": {
+    "seed_tts_wer_eval": {
+      "expected": true,
+      "value": false,
+      "reason": "Official GPU comparison does not score Seed-TTS WER or SIM."
+    },
+    "max_seed_tts_mean_wer": {
+      "expected": 0.05,
+      "value": null,
+      "reason": "The WER gate stays in the source workload only. This comparison does not apply it."
+    },
+    "min_seed_tts_mean_sim": {
+      "expected": 0.8,
+      "value": null,
+      "reason": "SIM stays off. SEED_TTS_SIM_EVAL is not set."
+    }
+  },
+  "result_metadata": {
+    "benchmark_suite": "minicpmo-seed-tts",
+    "configuration": "sglang-h100-dspark-code2wav-replica2",
+    "comparison_status": "candidate",
+    "comparison_gaps": [
+      "Thinker and Talker both request pinned DSpark drafts. The vLLM deployment uses ngram on both stages. Runtime draft acceptance and performance need verification.",
+      "The turn pipeline returns one completed waveform. Equivalence with vLLM asynchronous chunk delivery and audio TTFP remains unverified.",
+      "Thinker radix caching is enabled on SGLang and disabled in the vLLM source. SGLang Talker uses a 3968-token generation limit instead of 4096.",
+      "Model stages and both Code2Wav replicas share a single H100. WER and SIM scoring are disabled."
+    ],
+    "speaker_source": "dataset_reference_audio",
+    "inference_devices": 1,
+    "stage2_replicas": 2
+  }
+}

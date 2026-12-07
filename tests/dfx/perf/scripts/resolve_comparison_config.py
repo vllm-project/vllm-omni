@@ -115,7 +115,7 @@ def _qwen_speech_projection(
     if layout == "h100-replica2":
         if target.get("processes") != {"code2wav": {"num_replicas": 2, "replica_devices": [1, 1]}}:
             raise ValueError("SGLang stage2 topology changed; review the adapter")
-        placement = [0, 1, 1]
+        placement: list[int | list[int]] = [0, 1, 1]
     elif layout == "h100-one-replica":
         # Issue 192: one replica of each stage, Thinker on GPU 0 and Talker/Code2Wav on GPU 1.
         if "processes" in target:
@@ -189,9 +189,7 @@ def _qwen_speech_projection(
     return {wire: sampling.get(field, 1.0) for field, wire in mapping.items()}
 
 
-def _qwen_duplex_projection(
-    source: dict, chain: list[dict], target: dict, expected: dict, *, layout: str
-) -> dict:
+def _qwen_duplex_projection(source: dict, chain: list[dict], target: dict, expected: dict, *, layout: str) -> dict:
     """Audit the duplex deploy chain, then the reused SGLang speech layout."""
     if len(chain) != 3:
         raise ValueError("Qwen duplex deploy chain changed; review the adapter")
@@ -226,7 +224,7 @@ def _merged_minicpm_stages(deploy: dict, updates: dict) -> list[dict]:
     stages = []
     for index in range(3):
         base = _stage(deploy, index)
-        platform = next((stage for stage in cuda.get("stages", []) if stage.get("stage_id") == index), {})
+        platform: dict = next((stage for stage in cuda.get("stages", []) if stage.get("stage_id") == index), {})
         override = updates.get("stages", {}).get(str(index), {})
         stage = {**base, **override, **platform}
         stage["default_sampling_params"] = {
@@ -243,9 +241,7 @@ def _merged_minicpm_stages(deploy: dict, updates: dict) -> list[dict]:
     return stages
 
 
-def _minicpm_direct_projection(
-    source: dict, deploy: dict, target: dict, expected: dict, *, layout: str
-) -> dict:
+def _minicpm_direct_projection(source: dict, deploy: dict, target: dict, expected: dict, *, layout: str) -> dict:
     """Audit main's one-GPU MiniCPM deploy and the SGLang layout selected for it."""
     if deploy.get("base_config") or deploy.get("pipeline") != "minicpmo_4_5" or deploy.get("async_chunk") is not True:
         raise ValueError("MiniCPM direct deploy changed; review the adapter")
@@ -271,7 +267,7 @@ def _minicpm_direct_projection(
         raise ValueError(
             f"MiniCPM source stage topology changed: devices={devices} replicas={replicas} speculation={speculation}"
         )
-    if layout == "h100-replica2":
+    if layout in {"h100-replica2", "h100-dspark"}:
         if (
             target.get("config_cls") != "MiniCPMOSpeechPipelineConfig"
             or target.get("processes") != {"code2wav": {"num_replicas": 2, "replica_devices": [0, 0]}}
@@ -281,13 +277,21 @@ def _minicpm_direct_projection(
                 for name, stage in target["stages"].items()
             )
             or target["stages"]["thinker"]["engine"].get("disable_radix_cache") is not False
-            or any(
-                target["stages"][name]["engine"].get("disable_speculative_decoding") is not True
-                or target["stages"][name]["engine"].get("max_running_requests") != 64
-                for name in ("thinker", "talker")
-            )
+            or any(target["stages"][name]["engine"].get("max_running_requests") != 64 for name in ("thinker", "talker"))
         ):
             raise ValueError("MiniCPM target process placement or engine policy changed")
+        for name in ("thinker", "talker"):
+            engine = target["stages"][name]["engine"]
+            if layout == "h100-dspark":
+                if (
+                    engine.get("disable_speculative_decoding")
+                    or engine.get("speculative_algorithm") != "DSPARK"
+                    or not engine.get("speculative_draft_model_path")
+                    or not engine.get("speculative_draft_model_revision")
+                ):
+                    raise ValueError(f"MiniCPM {name} requires a pinned DSpark draft")
+            elif engine.get("disable_speculative_decoding") is not True:
+                raise ValueError(f"MiniCPM {name} speculation changed")
     elif layout == "npu-two-card":
         stages_t = target["stages"]
         if (
@@ -514,10 +518,17 @@ def _speech_projection(source: dict, spec: dict, target: dict, root: Path) -> tu
         if len(deploy_chain) != 1:
             raise ValueError("Qwen source deploy inheritance needs adapter review")
         sampling = _qwen_speech_projection(source, deploy, target, spec["expected"], layout=layout)
-    elif profile in {"minicpm-o-direct", "minicpm-o-direct-npu", "minicpm-o-direct-npu-replica2"}:
+    elif profile in {
+        "minicpm-o-direct",
+        "minicpm-o-direct-dspark",
+        "minicpm-o-direct-npu",
+        "minicpm-o-direct-npu-replica2",
+    }:
         if len(deploy_chain) != 1:
             raise ValueError("MiniCPM direct deploy inheritance needs adapter review")
-        if profile == "minicpm-o-direct-npu-replica2":
+        if profile == "minicpm-o-direct-dspark":
+            direct_layout = "h100-dspark"
+        elif profile == "minicpm-o-direct-npu-replica2":
             direct_layout = "npu-replica2"
         elif profile.endswith("-npu"):
             direct_layout = "npu-two-card"
@@ -681,6 +692,7 @@ def resolve_comparison_config(adapter_path: str | Path, *, repo_root: Path = ROO
         "minicpm-o-speech",
         "minicpm-o-speech-npu",
         "minicpm-o-direct",
+        "minicpm-o-direct-dspark",
         "minicpm-o-direct-npu",
         "minicpm-o-direct-npu-replica2",
     }:

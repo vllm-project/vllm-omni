@@ -165,6 +165,16 @@ def test_h100_adapter_keeps_cuda_mark(name):
             (resolver.ROOT / adapter["server_params"]["serve_args"]["config"]).read_text(encoding="utf-8")
         )
         assert "quantization" not in shared["serve_args"]
+        source = adapter["source"]
+        source_case = next(
+            entry
+            for entry in json.loads((resolver.ROOT / source["file"]).read_text(encoding="utf-8"))
+            if entry["test_name"] == source["test_name"]
+        )
+        workload = next(entry for entry in source_case["benchmark_params"] if entry["name"] == source["benchmark_name"])
+        # Dataset seed and warmups must follow CUDA, including runner defaults when omitted.
+        for field in ("seed", "num_warmups", "num_prompts", "max_concurrency"):
+            assert params.get(field) == workload.get(field)
     else:
         assert "quantization" not in serve_args
     if name == "qwen3-omni":
@@ -196,11 +206,7 @@ def test_h100_adapter_keeps_cuda_mark(name):
         assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == ("seed-tts", [64], [128])
         assert mark["num_cards"] == 2
     elif name == "hunyuan-ar-dit":
-        assert (params["dataset_name"], params["max_concurrency"], params["num_warmups"]) == (
-            "custom_image",
-            [1, 16],
-            2,
-        )
+        assert (params["dataset_name"], params["max_concurrency"]) == ("custom_image", [1, 16])
         assert case["server_params"]["serve_args"]["num-gpus"] == 4
         assert case["server_params"]["serve_args"]["quantization"] == "fp8"
         assert mark["num_cards"] == 4

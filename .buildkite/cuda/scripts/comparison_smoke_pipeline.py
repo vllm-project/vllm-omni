@@ -30,6 +30,10 @@ WEEKLY_MODEL_KEYS = {
 }
 
 
+# Variants under validation are reachable only through an explicit CUDA refresh.
+OPT_IN_MODEL_KEYS = {"minicpm-o-seed-tts-spec-c64": "perf-sglang-minicpm-o-seed-tts-spec-c64"}
+
+
 def _expander():
     if str(COMMON_SCRIPTS) not in sys.path:
         sys.path.insert(0, str(COMMON_SCRIPTS))
@@ -76,12 +80,14 @@ def _normalize_step(step: dict) -> None:
         step.pop("commands", None)
 
 
-def render_pipeline() -> dict:
+def render_pipeline(*, include_opt_in: bool = False) -> dict:
     """Expand mirror_hardwares the way main's uploader does, then retarget images."""
     document = yaml.safe_load(PIPELINE.read_text())
     expand = _expander()
     steps = []
     for step in document["steps"]:
+        if not include_opt_in and step["key"] in OPT_IN_MODEL_KEYS.values():
+            continue
         preset = step.get("mirror_hardwares")
         expanded = expand(copy.deepcopy(step))
         if expanded is None:
@@ -171,14 +177,13 @@ def comparison_pipeline(
     environment: dict | None = None,
     only_models: list[str] | None = None,
 ) -> dict:
-    unknown = set(only_models or []) - WEEKLY_MODEL_KEYS.keys()
+    available = WEEKLY_MODEL_KEYS | OPT_IN_MODEL_KEYS
+    unknown = set(only_models or []) - available.keys()
     if only_models is not None and (
         not weekly or not only_models or len(only_models) != len(set(only_models)) or unknown
     ):
-        raise ValueError(
-            "Select distinct issue 192 comparison model keys from: " + ", ".join(sorted(WEEKLY_MODEL_KEYS))
-        )
-    rendered = render_pipeline()
+        raise ValueError("Select distinct issue 192 comparison model keys from: " + ", ".join(sorted(available)))
+    rendered = render_pipeline(include_opt_in=bool(only_models))
     by_key = {step["key"]: step for step in rendered["steps"]}
     image = copy.deepcopy(by_key["image-build-sglang-omni"])
     if weekly and environment is None:
@@ -205,10 +210,9 @@ def comparison_pipeline(
         raise ValueError("An environment lock is only supported for weekly jobs")
     if not weekly:
         raise ValueError(
-            "Removed comparison workloads are not issue 192 cases. "
-            "Select one of: " + ", ".join(sorted(WEEKLY_MODEL_KEYS))
+            "Removed comparison workloads are not issue 192 cases. Select one of: " + ", ".join(sorted(available))
         )
-    selected = WEEKLY_MODEL_KEYS if only_models is None else {name: WEEKLY_MODEL_KEYS[name] for name in only_models}
+    selected = WEEKLY_MODEL_KEYS if only_models is None else {name: available[name] for name in only_models}
     jobs = []
     for key in selected.values():
         job = copy.deepcopy(by_key[key])

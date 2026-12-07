@@ -97,6 +97,7 @@ def comparison_runner(tmp_path: Path):
     [
         ("api", "qwen3-tts-base-c64", True),
         ("api", "qwen3-omni-seed-tts-c64", True),
+        ("api", "minicpm-o-seed-tts-spec-c64", True),
         ("api", "hunyuan-image3-dit-sp4", False),
         ("schedule", "qwen3-omni-seed-tts-c64", False),
         ("api", "wan22-i2v", False),
@@ -128,24 +129,31 @@ def test_targeted_refresh_builds_image_only_for_explicit_valid_selection(
         assert "docker build --progress=plain" not in job["command"]
 
 
-def test_targeted_refresh_uploads_only_the_selected_model(comparison_runner, tmp_path):
+@pytest.mark.parametrize(
+    ("case", "adapter", "cards"),
+    [
+        ("qwen3-tts-base-c64", "qwen3_tts_base_h100_c64.json", 2),
+        ("minicpm-o-seed-tts-spec-c64", "minicpmo_seed_tts_h100_spec.json", 1),
+    ],
+)
+def test_targeted_refresh_uploads_only_the_selected_model(comparison_runner, tmp_path, case, adapter, cards):
     digest = "sha256:" + "c" * 64
     environment = {
         "image_digest": digest,
         "sglang_omni_revision": "b" * 40,
         "installed_packages": {"sglang": {"sglang": "0.5.23"}},
     }
-    result, calls = comparison_runner({}, environment, only_models="qwen3-tts-base-c64")
+    result, calls = comparison_runner({}, environment, only_models=case)
     assert result.returncode == 0, result.stderr
     assert calls == ["buildkite-agent pipeline upload"]
     (job,) = json.loads((tmp_path / "calls.json").read_text())["steps"]
-    assert job["key"] == "perf-sglang-qwen3-tts-base-c64"
+    assert job["key"] == f"perf-sglang-{case}"
     assert job["depends_on"] == "image-build-sglang-omni"
     container = next(iter(job["plugins"][0].values()))["podSpec"]["containers"][0]
-    assert container["resources"]["limits"]["nvidia.com/gpu"] == 2
+    assert container["resources"]["limits"]["nvidia.com/gpu"] == cards
     assert container["image"].endswith("@" + digest)
     assert "artifact download" in job["command"]
-    assert "qwen3_tts_base_h100_c64.json" in job["command"]
+    assert adapter in job["command"]
     assert "git -C /tmp apply" not in job["command"]
 
 

@@ -109,6 +109,16 @@ steps:
       - export BENCHMARK_DIR=tests/dfx/perf/results
       - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/hunyuan-image3-dit-sp4/resolved.json --run-level full_model
 
+  - <<: *cuda_case
+    label: ":speaker: SGLang-Omni · MiniCPM Seed-TTS DSpark · 1 H100 · C64"
+    key: perf-sglang-minicpm-o-seed-tts-spec-c64
+    mirror_hardwares: h100_1
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/minicpmo_seed_tts_h100_spec.json --output-dir tests/dfx/perf/results/generated/minicpm-o-seed-tts-spec-c64
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minicpm-o-seed-tts-spec-c64/resolved.json --run-level full_model
+
   # MiniCPM and Qwen3-Omni duplexEval C1 adapters stay in the tree. Their CUDA
   # and NPU jobs are not scheduled: SGLang-Omni does not implement playback.ack
   # and closes the official Omni duplexEval session.
