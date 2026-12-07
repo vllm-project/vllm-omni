@@ -25,9 +25,9 @@ vllm-omni serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
   --deploy-config vllm_omni/deploy/minicpmo_4_5.yaml
 ```
 
-This profile uses a two-token minimum for n-gram proposals. On a step with a
+This profile uses a one-token minimum for n-gram proposals. On a step with a
 native duplex request, the Thinker scheduler drops the proposed drafts before
-booking tokens. Replay RTF alone does not measure the threshold's effect.
+booking tokens.
 
 The following `--stage-overrides` JSON configures both encoders on stage 0.
 

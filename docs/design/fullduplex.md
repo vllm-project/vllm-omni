@@ -1762,11 +1762,11 @@ within a model turn, not by text equality or a shared prefix. Adjacent chunks
 containing `1` and `1` must deliver `11`. Legacy outputs without a chunk
 identity retain the cumulative-text snapshot handling.
 
-The default MiniCPM-o deployment selects SDPA for the CUDA SigLIP vision tower.
-The H200 profile uses the model's reference attention for CUDA BF16 duplex
-sessions. SDPA and reference attention produce different BF16 embeddings, which
-can change scene descriptions during long video sessions. Turn-mode and
-non-CUDA vision use SDPA by default.
+The MiniCPM-o SigLIP vision tower defaults to reference attention for CUDA BF16 duplex
+sessions. SDPA and eager produce different BF16 embeddings, which can change
+scene descriptions during long video sessions. Turn-mode and non-CUDA vision
+retain SDPA by default. An explicit engine or vision attention setting still
+overrides the default.
 
 The reference vision path fuses scaling and softmax for unmasked CUDA BF16
 inputs, preserving BF16 score/probability rounding and FP32 accumulation.

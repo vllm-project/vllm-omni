@@ -88,15 +88,18 @@ async def test_other_handshake_failures_propagate(monkeypatch, code, retryable, 
 
 
 @pytest.mark.asyncio
-async def test_admission_stops_at_deadline(monkeypatch):
+async def test_admission_deadline_during_backoff_does_not_count_a_retry(monkeypatch):
     rejected = _session({"type": "error", "error": {"code": "resource_exhausted", "retryable": True}})
     factory = Mock(return_value=rejected)
     monkeypatch.setattr("vllm_omni.clients.realtime.RealtimeDuplexClient", factory)
     monkeypatch.setattr(runner, "_ADMISSION_RETRY_WINDOW_S", 0.0)
+    metrics = runner.AdmissionMetrics()
     with pytest.raises(TimeoutError):
-        async with runner._admitted_session("ws://example", "model", None):
+        async with runner._admitted_session("ws://example", "model", None, admission=metrics):
             pytest.fail("unexpected admission")
     factory.assert_called_once()
+    rejected.configure.assert_awaited_once()
+    assert metrics.retry_count == 0
 
 
 @pytest.mark.asyncio

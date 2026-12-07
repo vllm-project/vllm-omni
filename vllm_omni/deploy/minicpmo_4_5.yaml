@@ -194,8 +194,6 @@ platforms:
       - stage_id: 0
         kv_cache_memory_bytes: 8589934592
         hf_overrides:
-          vision_config:
-            _attn_implementation: sdpa
           vision_fused_layers: false
           vision_cuda_graph: true
           duplex_overlap_encoders: true
@@ -204,7 +202,7 @@ platforms:
         speculative_config:
           method: ngram
           num_speculative_tokens: 7
-          prompt_lookup_min: 2
+          prompt_lookup_min: 1
           prompt_lookup_max: 4
         kernel_config: {}
         # Wait for four only when the resolved scheduler capacity and topology support it.

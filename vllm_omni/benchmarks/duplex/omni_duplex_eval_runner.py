@@ -900,11 +900,11 @@ async def _admitted_session(
                             raise
                     else:
                         break
+                    await session.aclose()
+                    await asyncio.sleep(1.0)
+                    logger.warning("DuplexEval session admission is at capacity; retrying before sending input")
                     if admission is not None:
                         admission.retry_count += 1
-                    await session.aclose()
-                    logger.warning("DuplexEval session admission is at capacity; retrying before sending input")
-                    await asyncio.sleep(1.0)
         finally:
             if admission is not None:
                 admission.wait_ms += (time.monotonic() - started) * 1000

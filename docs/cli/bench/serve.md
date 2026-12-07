@@ -742,8 +742,10 @@ the turn, so Qwen3-Omni's prompt preparation after that event is included. OmniI
 append sends, so `duplex_client_ttfp_ms` starts at the last append in that turn window rather than at `response.created`.
 
 Omni-DuplexEval reports each sample's `admission_retry_count` and
-`admission_wait_ms`. The wait covers connection, configuration and capacity
-backoff before input, across all attempts for that sample. The run totals are
+`admission_wait_ms`. The count increases when the client starts another
+connection attempt after a capacity rejection. The wait covers connection,
+configuration and capacity backoff before input, across all attempts for that
+sample. The run totals are
 `duplex_admission_retry_count` and `duplex_admission_wait_ms_total`.
 Sessions that fail before returning a sample result appear under
 `admission_without_result` with their split, ID, retry count and wait time.

@@ -54,13 +54,12 @@ def test_duplex_cuda_profile(monkeypatch) -> None:
     assert all(s.yaml_engine_args["duplex_max_sessions"] == 16 for s in stages)
     thinker = stages[0].yaml_engine_args
     assert thinker["hf_overrides"] == {
-        "vision_config": {"_attn_implementation": "sdpa"},
         "vision_fused_layers": False,
         "vision_cuda_graph": True,
         "duplex_overlap_encoders": True,
         "duplex_audio_encoder_cuda_graph_batch_sizes_from_sessions": True,
     }
-    assert thinker["speculative_config"]["prompt_lookup_min"] == 2
+    assert thinker["speculative_config"]["prompt_lookup_min"] == 1
     assert thinker["compilation_config"]["cudagraph_mode"] == "FULL"
     assert thinker["additional_config"] == {
         "ar_default_generation_min_batch_size": 4,

@@ -494,11 +494,11 @@ for the command and configuration requirements.
 #### Compare MiniCPM-o attention backends
 
 The default `minicpmo_4_5.yaml` selects Triton attention for the CUDA Thinker
-(stage 0) and FlashAttention for the CUDA Talker (stage 1). Its CUDA vision
-tower uses SDPA. The named H200 profile uses reference attention for CUDA
-BF16 duplex sessions. These backends can produce different scene descriptions
-in long video sessions. Turn-mode and non-CUDA vision default to SDPA.
-The turn-mode profile inherits the CUDA Thinker's Triton backend.
+(stage 0) and FlashAttention for the CUDA Talker (stage 1). The vision tower defaults to reference attention for CUDA BF16 duplex sessions to
+preserve long-video scene recognition. Turn-mode and non-CUDA vision use
+SDPA by default; explicit engine or vision overrides still win. The turn-mode
+profile also inherits the CUDA Thinker's Triton backend from the base
+deployment. NPU backend selection is unchanged.
 
 The reference vision path fuses scaling and softmax for unmasked CUDA BF16
 inputs, preserving BF16 score/probability rounding and FP32 accumulation.
