@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.helpers.media import get_asset_path
 from vllm_omni.diffusion.models.seedvr2.pipeline_seedvr2 import (
     _quarter_turns_from_display_matrix,
     read_video,
@@ -65,18 +66,14 @@ def test_quarter_turns_from_display_matrix(matrix: list[int], expected: int) -> 
     assert _quarter_turns_from_display_matrix(matrix) == expected
 
 
-def _write_clip(path: Path, rotation: float | None) -> None:
-    """Mux a tiny constant-rate clip; with ``rotation`` the frames carry a display matrix."""
+def _write_clip(path: Path) -> None:
+    """Mux a tiny constant-rate clip without a display matrix."""
     import av
 
-    if rotation is not None and not hasattr(av.video.stream.VideoStream, "set_display_rotation"):
-        pytest.skip("writing a display-matrix fixture needs PyAV >= 17")
     container = av.open(str(path), "w")
     stream = container.add_stream("mpeg4", rate=8)
     stream.width, stream.height = _WIDTH, _HEIGHT
     stream.pix_fmt = "yuv420p"
-    if rotation is not None:
-        stream.set_display_rotation(rotation)
     pattern = _pattern()
     for index in range(4):
         frame = av.VideoFrame.from_ndarray(pattern, format="rgb24")
@@ -88,11 +85,23 @@ def _write_clip(path: Path, rotation: float | None) -> None:
     container.close()
 
 
-@pytest.mark.parametrize(("rotation", "k"), [(-90.0, 3), (90.0, 1), (180.0, 2)])
-def test_read_video_applies_display_rotation(tmp_path: Path, rotation: float, k: int) -> None:
-    clip = tmp_path / "rotated.mov"
-    _write_clip(clip, rotation)
-    frames, _ = read_video(clip)
+# Pre-muxed clips carrying display matrices (4 frames of _pattern(), mpeg4 in
+# MOV). Writing a display matrix needs PyAV >= 17 (set_display_rotation);
+# checking the fixtures in keeps the read path exercised on the pinned
+# minimum PyAV 14 too. Regenerate by muxing _pattern() with
+# stream.set_display_rotation(angle) for -90, +90, 180 and 46 degrees.
+
+
+@pytest.mark.parametrize(
+    ("fixture", "k"),
+    [
+        ("display_matrix_minus90.mov", 3),
+        ("display_matrix_plus90.mov", 1),
+        ("display_matrix_180.mov", 2),
+    ],
+)
+def test_read_video_applies_display_rotation(fixture: str, k: int) -> None:
+    frames, _ = read_video(get_asset_path(f"seedvr2/{fixture}"))
     expected = np.ascontiguousarray(np.rot90(_pattern(), k))
     assert frames.shape == (4, *expected.shape)
     assert frames.dtype == torch.uint8
@@ -106,11 +115,9 @@ def test_read_video_applies_display_rotation(tmp_path: Path, rotation: float, k:
     assert rotated_error < wrong_error
 
 
-def test_read_video_ignores_non_cardinal_display_rotation(tmp_path: Path) -> None:
+def test_read_video_ignores_non_cardinal_display_rotation() -> None:
     """A 46-degree display matrix must not come out as a 90-degree rotation."""
-    clip = tmp_path / "skewed.mov"
-    _write_clip(clip, 46.0)
-    frames, _ = read_video(clip)
+    frames, _ = read_video(get_asset_path("seedvr2/display_matrix_46.mov"))
     # A quarter turn would swap height and width; the shape alone rules it out.
     assert frames.shape == (4, _HEIGHT, _WIDTH, 3)
     actual = frames[0].numpy().astype(np.int16)
@@ -124,7 +131,7 @@ def test_read_video_ignores_non_cardinal_display_rotation(tmp_path: Path) -> Non
 
 def test_read_video_without_display_rotation_keeps_coded_orientation(tmp_path: Path) -> None:
     clip = tmp_path / "plain.mov"
-    _write_clip(clip, None)
+    _write_clip(clip)
     frames, _ = read_video(clip)
     assert frames.shape == (4, _HEIGHT, _WIDTH, 3)
     actual = frames[0].numpy().astype(np.int16)
