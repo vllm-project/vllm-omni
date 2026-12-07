@@ -286,9 +286,10 @@ per request. Cache epochs remain separate unless cross-turn batching is enabled.
 The Whole-Euler CUDA-device graph path, including ROCm, reserves space for a
 wider query when its shared attention arena grows. Nearby shapes reuse the
 new arena without synchronizing the device and retiring the full cache again.
-If allocating the larger arena or its static buffers raises an out-of-memory
-error, the wrapper releases those allocations and retries static-buffer setup
-at the original arena capacity.
+If setup or Euler warmup raises an out-of-memory error before graph capture,
+the wrapper releases the expanded arena and its buffers, then retries once at
+the original capacity. Failures during graph capture follow the existing
+capture failure handling.
 
 The MiniCPM Code2Wav stage runs CAM++ speaker embedding on CUDA and NPU using
 the in-tree torch model with FP32 weights and inputs, loaded from the

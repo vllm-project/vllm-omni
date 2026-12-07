@@ -1732,46 +1732,45 @@ class WholeEulerCFMGraphWrapper:
                 reserve = max(capacity, offset + 2 * query_cap)
             self._flush()
 
-        def allocate(frames: int) -> tuple[_WholeEulerStatics, torch.Tensor, torch.Tensor]:
-            statics = self._statics(
-                arena,
-                graph_batch=graph_batch,
-                channels=channels,
-                query_cap=query_cap,
-                spk_dim=spk_dim,
-                att_cache=arena.att_cache_view(graph_batch, offset, start=query_cap, capacity=frames, rows=rows),
-                key_frames=offset + query_cap,
-            )
-            out_cnn_cache = arena.get_cnn_cache_out(graph_batch)
-            # The output view aliases the input view; see WholeEulerExecutionArena.
-            out_att_cache = arena.att_cache_view(graph_batch, offset + query_cap, capacity=frames, rows=rows)
-            return statics, out_cnn_cache, out_att_cache
-
-        try:
+        def capture_at(frames: int) -> tuple | None:
+            retry_oom = frames > capacity
             try:
-                buffers = allocate(reserve)
-            except torch.OutOfMemoryError:
-                if reserve == capacity:
+                statics = self._statics(
+                    arena,
+                    graph_batch=graph_batch,
+                    channels=channels,
+                    query_cap=query_cap,
+                    spk_dim=spk_dim,
+                    att_cache=arena.att_cache_view(graph_batch, offset, start=query_cap, capacity=frames, rows=rows),
+                    key_frames=offset + query_cap,
+                )
+                out_cnn_cache = arena.get_cnn_cache_out(graph_batch)
+                out_att_cache = arena.att_cache_view(graph_batch, offset + query_cap, capacity=frames, rows=rows)
+                fill(statics)
+            except Exception as error:
+                if retry_oom and isinstance(error, torch.OutOfMemoryError):
                     raise
-                buffers = None
-            if buffers is None:
-                arena.clear()
-                buffers = allocate(capacity)
-            statics, out_cnn_cache, out_att_cache = buffers
-            fill(statics)
-        except Exception:
-            logger.warning("Failed to allocate static buffers for Whole-Euler graph key: %s", key, exc_info=True)
-            self._unsupported.add(key)
-            return None
-        storage = arena._att
-        return self._record(
-            key,
-            statics,
-            out_cnn_cache,
-            out_att_cache,
-            graph_batch=graph_batch,
-            where=f"att storage rows/frames={int(storage.shape[3]) // 2}/{int(storage.shape[5])}",
-        )
+                logger.warning("Failed to allocate static buffers for Whole-Euler graph key: %s", key, exc_info=True)
+                self._unsupported.add(key)
+                return None
+            storage = arena._att
+            return self._record(
+                key,
+                statics,
+                out_cnn_cache,
+                out_att_cache,
+                graph_batch=graph_batch,
+                where=f"att storage rows/frames={int(storage.shape[3]) // 2}/{int(storage.shape[5])}",
+                retry_pre_capture_oom=retry_oom,
+            )
+
+        if reserve > capacity:
+            try:
+                return capture_at(reserve)
+            except torch.OutOfMemoryError:
+                pass
+            arena.clear()
+        return capture_at(capacity)
 
     def _record(
         self,
@@ -1782,27 +1781,34 @@ class WholeEulerCFMGraphWrapper:
         *,
         graph_batch: int,
         where: str,
+        retry_pre_capture_oom: bool = False,
     ) -> tuple | None:
         """Warm up and capture one graph over filled ``statics``; ``None`` (and disabled) on failure."""
         static_x = statics.x
-        # The fused Euler step integrates static_x in place, so every warmup
-        # and the capture itself start from the same initial state.
-        initial_x = static_x.clone()
         loop_args = (statics, out_cnn_cache, out_att_cache)
         memory_before = _memory_snapshot(self.device)
         warmup_started = time.perf_counter()
+        capture_entered = False
         try:
+            initial_x = static_x.clone()
             current_stream = _graph_api(self.device).current_stream(self.device)
             warmup_stream = _graph_api(self.device).Stream(device=self.device)
             warmup_stream.wait_stream(current_stream)
-            with _graph_api(self.device).stream(warmup_stream), torch.no_grad(), _graph_execution_context(self.device):
-                for _ in range(3):
-                    static_x.copy_(initial_x)
-                    self._run_euler_loop(*loop_args, batch_size=graph_batch)
-            current_stream.wait_stream(warmup_stream)
+            try:
+                with (
+                    _graph_api(self.device).stream(warmup_stream),
+                    torch.no_grad(),
+                    _graph_execution_context(self.device),
+                ):
+                    for _ in range(3):
+                        static_x.copy_(initial_x)
+                        self._run_euler_loop(*loop_args, batch_size=graph_batch)
+            finally:
+                current_stream.wait_stream(warmup_stream)
             warmup_host_s = time.perf_counter() - warmup_started
             static_x.copy_(initial_x)
             graph = _new_graph(self.device)
+            capture_entered = True
             capture_started = time.perf_counter()
             with (
                 torch.no_grad(),
@@ -1811,7 +1817,9 @@ class WholeEulerCFMGraphWrapper:
             ):
                 static_final_x = self._run_euler_loop(*loop_args, batch_size=graph_batch)
             capture_host_s = time.perf_counter() - capture_started
-        except Exception:
+        except Exception as error:
+            if retry_pre_capture_oom and not capture_entered and isinstance(error, torch.OutOfMemoryError):
+                raise
             _raise_npu_capture_failure(self)
             self._disable("capture failed", key)
             return None

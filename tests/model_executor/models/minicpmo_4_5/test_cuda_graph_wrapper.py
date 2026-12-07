@@ -1843,7 +1843,9 @@ def test_whole_euler_graphs_share_one_attention_storage(monkeypatch: pytest.Monk
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
-@pytest.mark.parametrize("oom_at", [None, "arena", "mask"], ids=["headroom", "arena_oom", "mask_oom"])
+@pytest.mark.parametrize(
+    "oom_at", [None, "arena", "mask", "warmup"], ids=["headroom", "arena_oom", "mask_oom", "warmup_oom"]
+)
 def test_whole_euler_storage_growth_retires_the_graphs_on_the_old_storage(
     monkeypatch: pytest.MonkeyPatch, oom_at: str | None
 ) -> None:
@@ -1877,13 +1879,15 @@ def test_whole_euler_storage_growth_retires_the_graphs_on_the_old_storage(
     arena = wrapper.arena
     cache_view = arena.att_cache_view
     mask_staging = arena.get_mask_staging
+    run_euler_loop = wrapper._run_euler_loop
     failures = []
+    expanded_warmups = 0
 
     def constrained_cache_view(*args, capacity=0, **kwargs):
         if oom_at == "arena" and capacity > 3 * w:
             failures.append("arena")
             raise torch.OutOfMemoryError("simulated attention arena OOM")
-        if failures == ["mask"] and arena._att is None:
+        if failures and arena._att is None:
             assert not arena._buffers
         return cache_view(*args, capacity=capacity, **kwargs)
 
@@ -1893,8 +1897,18 @@ def test_whole_euler_storage_growth_retires_the_graphs_on_the_old_storage(
             raise torch.OutOfMemoryError("simulated mask staging OOM")
         return mask_staging(*args)
 
+    def constrained_euler_loop(*args, **kwargs):
+        nonlocal expanded_warmups
+        if oom_at == "warmup" and arena.att_cache_fits(1, 5 * w):
+            expanded_warmups += 1
+            if expanded_warmups == 2:
+                failures.append("warmup")
+                raise torch.OutOfMemoryError("simulated Euler warmup OOM")
+        return run_euler_loop(*args, **kwargs)
+
     monkeypatch.setattr(arena, "att_cache_view", constrained_cache_view)
     monkeypatch.setattr(arena, "get_mask_staging", constrained_mask_staging)
+    monkeypatch.setattr(wrapper, "_run_euler_loop", constrained_euler_loop)
     wide = _whole_euler_chunk(1, 2 * w)
     output = wrapper.replay(**wide, cnn_cache=cnn, att_cache=att)
     assert failures == ([oom_at] if oom_at is not None else [])
@@ -1929,6 +1943,10 @@ def test_whole_euler_storage_growth_retires_the_graphs_on_the_old_storage(
     assert wrapper.stats_snapshot()["captures"] == captures
 
     assert arena.att_cache_fits(1, 5 * w) == (oom_at is None)
+    if oom_at == "warmup":
+        assert wrapper.replay(**_whole_euler_chunk(1, w), cnn_cache=cnn, att_cache=att) is not None
+        assert wrapper.stats_snapshot()["captures"] == captures + 1
+        assert wrapper.arena._att is storage
     if oom_at is None:
         wider = _whole_euler_chunk(1, 4 * w)
         assert wrapper.replay(**wider, cnn_cache=cnn, att_cache=att) is not None
