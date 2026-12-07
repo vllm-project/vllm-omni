@@ -97,10 +97,14 @@ class BatchedTalkerGraph(CompactGraph):
             current.wait_stream(warmup)
         self.restore_kv(saved)
         graph = torch.npu.NPUGraph()
-        with torch.npu.graph(
-            graph, pool=runner._talker_fused_batch_pool, stream=runner._talker_fused_batch_capture_stream
-        ):
-            self.forward_step()
+        capture_stream = runner._talker_fused_batch_capture_stream
+        try:
+            with torch.npu.graph(graph, pool=runner._talker_fused_batch_pool, stream=capture_stream):
+                self.forward_step()
+        finally:
+            current.wait_stream(capture_stream)
+        # The first qualification replay must start from the original KV.
+        self.restore_kv(saved)
         self.graph = graph
         logger.info("[talker-fused-batch] captured rows=%d frames=%d capacity=%d", self.rows, WIDTH, self.capacity)
 

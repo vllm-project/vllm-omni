@@ -190,6 +190,67 @@ def test_fused_decode_checks_shadow_before_commit(monkeypatch, matches):
     assert graph.run.call_count == (2 if matches else 1)
 
 
+def test_fused_batch_restores_kv_before_qualification(monkeypatch):
+    rows, width = 2, talker_fused_batch.WIDTH
+    size = rows * width
+    slots = torch.arange(size)
+    cache = slots.clone()
+    metadata = Mock(seq_lens_device=torch.full((rows,), width), block_tables=torch.zeros(rows, 4), slot_mapping=slots)
+    runner = Mock(
+        model=Mock(talker=Mock(batch_stop_logits=torch.tensor([0.0, -torch.inf]).expand(size, -1))),
+        model_state=Mock(attn_metadata={"layer": metadata}),
+        use_aux_hidden_state_outputs=False,
+        vllm_config=Mock(
+            cache_config=Mock(block_size=128),
+            parallel_config=Mock(tensor_parallel_size=1, pipeline_parallel_size=1),
+        ),
+    )
+    runner.model_state._request_token_spans.return_value = [(0, width), (width, size)]
+    graph = talker_fused_batch.BatchedTalkerGraph.__new__(talker_fused_batch.BatchedTalkerGraph)
+    graph.runner, graph.rows, graph.capacity = runner, rows, talker_fused_batch.CAPACITY
+    graph.graph, graph.qualified = None, False
+    graph.metadata = runner.model_state.attn_metadata
+    graph.step_slots, graph.kv = slots.view(rows, width).t(), [cache]
+    graph.packed = torch.zeros(width, rows, 4, dtype=torch.long)
+    graph.packed[..., 1].fill_(1)
+    runner._talker_fused_batch_graphs = {rows: graph}
+
+    def forward_step():
+        cache.add_(1)
+        graph.packed[..., 0].copy_(cache.view(rows, width).t())
+
+    def baseline(*args, **kwargs):
+        cache.add_(1)
+        return Mock(
+            multimodal_outputs={
+                "codes": {"audio": cache.view(rows, width).unbind(0)},
+                "meta": {"finished": [torch.tensor(False)] * rows},
+            }
+        )
+
+    replay = Mock(side_effect=forward_step)
+    monkeypatch.setattr(torch.npu, "NPUGraph", lambda: Mock(replay=replay))
+    monkeypatch.setattr(torch.npu, "graph", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(torch.npu, "current_stream", Mock)
+    monkeypatch.setattr(torch.npu, "stream", lambda _: nullcontext())
+    monkeypatch.setattr(graph, "forward_step", forward_step)
+    monkeypatch.setattr(graph, "bind_step", Mock())
+    monkeypatch.setattr(talker_fused_batch, "prepare_request", Mock(return_value=object()))
+    runner._run_kstep_frames.side_effect = baseline
+
+    batch = Mock(num_reqs=rows, has_prefill=False, seq_lens_np=np.full(rows, width))
+    inputs = {
+        "model_intermediate_buffer": [{} for _ in range(rows)],
+        "inputs_embeds": torch.zeros(size, 2, dtype=torch.bfloat16),
+        "positions": slots,
+    }
+    talker_fused_batch.run_fused_batch_step(runner, Mock(num_reqs=rows, num_tokens=size), inputs, batch, None)
+
+    replay.assert_called_once_with()
+    assert graph.qualified
+    assert torch.equal(cache, slots + 1)
+
+
 def test_fused_batch_commits_per_request_eos_and_rng():
     width = talker_fused_decode.WIDTH
     eos = 255
