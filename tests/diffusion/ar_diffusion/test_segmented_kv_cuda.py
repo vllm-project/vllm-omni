@@ -114,4 +114,4 @@ def test_cuda_graph_replays_assembled_views_with_stable_independent_storage(cuda
         torch.testing.assert_close(captured_key, expected, rtol=0, atol=0)
         torch.testing.assert_close(captured_value, -expected, rtol=0, atol=0)
         assert addresses == tuple(tensor.data_ptr() for tensor in state._staging().layers[0])
-    assert state.history_gathers == 2
+    assert state.history_gathers == 1

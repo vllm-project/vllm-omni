@@ -21,8 +21,22 @@ python -m http.server 18862 --bind 127.0.0.1 --directory "$DEMO_DIR"
 ```
 
 Open `http://127.0.0.1:18862` and provide the WebSocket address, reference image, and prompt.
-Start a session and click the proxy canvas. Press W to accelerate, A or D to steer, and S to brake.
+Start a session and click the main driving view. Press W to accelerate, A or D to steer, and S to brake.
+The proxy appears as a preview in the upper-right corner of the driving view.
+The simulation advances by one frame interval between consecutive proxy frames.
 The simulation pauses when input credit runs out or the number of frames awaiting playback reaches its limit.
+A short key press during the pause is applied to the first proxy frame after capture resumes.
+To try the experimental short-packet profile with a TAE bundle, open the page with `?low_latency=1`.
+The session sends the two standard bootstrap packets before switching to packets of five or eight frames.
+With the default decoder configuration, the pipeline publishes each non-final continuation chunk to the output stream
+before committing its history for the next window.
+After bootstrap the demo permits up to nine captured frames ahead of the displayed video during driving.
+This includes one frame that the fMP4 muxer can hold until the next packet.
+The short-packet profiles use the same four Euler steps as the standard profile.
+Open the page with `?low_latency=fast` to briefly catch up at 1.35× when a turn and its following frame are buffered.
+Use `?playback=smooth` for slower, steadier playback with the same four-step short-packet stream.
+This profile permits up to 17 captured frames ahead of the player and plays the 24 FPS media at a steady 8 FPS.
+The added playback reserve increases input latency.
 Use the middle session button to finish and drain the stream. The client captures the final packet at a valid
 input boundary. You can start another session when the server reports completion.
 

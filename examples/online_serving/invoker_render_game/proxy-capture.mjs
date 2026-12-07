@@ -1,10 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+export const SMOOTH_PLAYBACK_RATE = 1 / 3;
+
+export function continuousBufferEnd(buffered, currentTime) {
+  for (let i = 0; i < buffered.length; i++) {
+    const end = buffered.end(i);
+    if (buffered.start(i) <= currentTime + 0.001 && end > currentTime) return end;
+  }
+  return currentTime;
+}
+
+export function bufferedTurnPlaybackRate(buffered, currentTime, targetFrame, fps) {
+  const nextFrameEnd = (targetFrame + 2) / fps;
+  return currentTime < targetFrame / fps && continuousBufferEnd(buffered, currentTime) + 0.001 >= nextFrameEnd
+    ? 1.35 : 1;
+}
+
 export class ProxyCapture {
-  constructor(config) {
+  constructor(config, {pairedLead} = {}) {
     this.config = config;
     this.frameBytes = config.width * config.height * 3;
+    const continuation = config.continuation_packet_frames;
+    // Leave room for a frame the fMP4 muxer can hold until the next packet.
+    this.pairedLead = continuation ? (pairedLead ?? Math.max(...continuation) + 1) : null;
     this.credit = config.credit_frames;
     this.acknowledged = 0;
     this.sent = 0;
@@ -35,7 +54,11 @@ export class ProxyCapture {
   get canCapture() {
     const inFlight = this.sent + this.pending.length - this.displayed;
     const unacknowledged = this.sent - this.acknowledged + this.pending.length;
-    return !this.ended && inFlight < this.config.credit_frames && unacknowledged < this.credit;
+    const playbackLead = this.sequence >= 2 && this.pairedLead !== null
+      ? this.pairedLead : this.config.credit_frames;
+    // EOS can unblock a renderer waiting for the last proxy packet.
+    return !this.ended && (this.finishing || inFlight < playbackLead) &&
+      unacknowledged < this.credit;
   }
 
   capture(rgb, time) {
@@ -54,8 +77,11 @@ export class ProxyCapture {
 
   packet() {
     const {packet_frames: packetFrames, tail_frames: tailFrames} = this.config;
-    const tail = this.finishing && this.sent >= 2 * packetFrames && this.pending.length <= tailFrames;
-    const count = tail ? tailFrames : packetFrames;
+    const continuation = this.sequence >= 2 ? this.config.continuation_packet_frames : undefined;
+    const tail = this.finishing && this.sent >= 2 * packetFrames &&
+      (continuation !== undefined || this.pending.length <= tailFrames);
+    const count = continuation ? continuation[(this.sequence - 2) % continuation.length]
+      : (tail ? tailFrames : packetFrames);
     if (this.ended || this.pending.length !== count) return null;
     const pixels = new Uint8Array(count * this.frameBytes);
     const captureMs = [];

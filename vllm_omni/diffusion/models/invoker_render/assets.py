@@ -57,6 +57,7 @@ class InvokerRenderAssets:
     system_prompt: str
     proxy_size: tuple[int, int]
     proxy_resize: str
+    tae_weights: Path | None = None
 
     @classmethod
     def read(cls, model: str) -> "InvokerRenderAssets":
@@ -94,11 +95,16 @@ class InvokerRenderAssets:
             cwm["posterior"] != "mean"
             or (cwm["proxy_encode_width"], cwm["proxy_encode_height"]) != VIDEO_SIZE
             or resize not in ("nearest", "lanczos")
-            or codec["encoder"] != "h3"
+            or codec["encoder"] not in ("h3", "tae")
             or codec["decoder"] != "causal"
             or codec["window"] != 16
         ):
-            raise ValueError("Invoker-Render requires full-size H3 mean encoding and the 16-token causal decoder")
+            raise ValueError("Invoker-Render requires full-size H3 or TAE encoding and the 16-token causal decoder")
+        tae_weights = None
+        if codec["encoder"] == "tae":
+            if not isinstance(codec.get("tae_weights"), str):
+                raise ValueError("Invoker-Render TAE bundles require codec.tae_weights")
+            tae_weights = _file(codec["tae_weights"])
         with _file(manifest["recipe_selection"]["source_artifact"]).open() as source:
             artifact = json.load(source)
         prompt = artifact["encoders"]["recipe"]["system_prompt"].strip()
@@ -129,4 +135,5 @@ class InvokerRenderAssets:
             prompt,
             proxy_size,
             resize,
+            tae_weights,
         )

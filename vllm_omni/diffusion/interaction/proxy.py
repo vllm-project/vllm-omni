@@ -28,7 +28,11 @@ class ProxyPacket:
         seq, start, eos = header.get("input_seq"), header.get("frame_start"), header.get("eos")
         if type(seq) is not int or seq < 0 or type(start) is not int or start < 0 or type(eos) is not bool:
             raise ValueError("Proxy input_seq and frame_start must be nonnegative integers and eos must be boolean")
-        count = spec.tail_frames if eos else spec.packet_frames
+        continuation = spec.continuation_packet_frames
+        if continuation and seq >= spec.bootstrap_packets:
+            count = continuation[(seq - spec.bootstrap_packets) % len(continuation)]
+        else:
+            count = spec.tail_frames if eos else spec.packet_frames
         if type(header.get("num_frames")) is not int or header["num_frames"] != count:
             raise ValueError(f"Proxy packet requires {count} frames")
         timestamps = header.get("capture_ms")

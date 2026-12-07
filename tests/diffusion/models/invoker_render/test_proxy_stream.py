@@ -5,7 +5,8 @@ import asyncio
 import io
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
 
 import av
 import numpy as np
@@ -14,15 +15,17 @@ import torch
 from fastapi import FastAPI
 from starlette.testclient import TestClient
 
+from vllm_omni.diffusion.models.invoker_render.codec import DecodeState
 from vllm_omni.diffusion.models.invoker_render.interaction import ProxyQueue
-from vllm_omni.diffusion.models.invoker_render.pipeline import InvokerRenderPipeline
+from vllm_omni.diffusion.models.invoker_render.pipeline import InvokerRenderPipeline, _Session
 from vllm_omni.diffusion.models.invoker_render.proxy import (
     BOOTSTRAP_KEY,
+    PAIRED_PACKETS_KEY,
     PROXY_MODALITY,
     invoker_render_proxy_spec,
 )
-from vllm_omni.diffusion.models.invoker_render.schedule import Window
-from vllm_omni.diffusion.worker.utils import StepRequestState
+from vllm_omni.diffusion.models.invoker_render.schedule import Window, WindowPlanner
+from vllm_omni.diffusion.worker.utils import StepRequestState, StepWait
 from vllm_omni.entrypoints.openai.serving_video_output_stream import OmniStreamingVideoOutputHandler
 from vllm_omni.entrypoints.openai.video.proxy_ingress import ProxyIngress
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -68,21 +71,48 @@ def test_credit_wait_and_unknown_length():
 
 
 @dataclass
-class _FakeCausal:
-    prepare: Callable[[object, Window], torch.Tensor]
-
-
-@dataclass
-class _FakeSession:
-    windows: deque[Window]
-    causal: _FakeCausal
-    active: Window | None = None
-
-
-@dataclass
 class _FakeEngine:
     abort: Callable[..., object]
     submit_interaction_async: Callable[..., object] | None = field(default=None)
+
+
+def test_short_proxy_packets_reuse_the_source_credit():
+    proxy = ProxyIngress(invoker_render_proxy_spec((32, 32), paired_packets=True))
+    rgb = bytes(17 * 32 * 32 * 3)
+    proxy.receive(header(0), rgb)
+    proxy.receive(header(1), rgb)
+    assert proxy.bootstrap_ready.is_set()
+    with pytest.raises(ValueError, match="requires 5 frames"):
+        proxy.receive(header(2), rgb)
+
+    def short(seq, start, count, eos=False):
+        return proxy.receive(
+            {
+                **header(seq),
+                "frame_start": start,
+                "num_frames": count,
+                "capture_ms": list(range(10000 + start, 10000 + start + count)),
+                "eos": eos,
+            },
+            bytes(count * 32 * 32 * 3),
+        )
+
+    assert short(2, 34, 5).frame_count == 5
+    assert short(3, 39, 8).frame_count == 8
+    assert short(4, 47, 5).frame_count == 5
+    with pytest.raises(ValueError, match="queue is full"):
+        short(5, 52, 8)
+    proxy.sequence.consume(34)
+    assert short(5, 52, 8).frame_count == 8
+    assert short(6, 60, 8, eos=True).eos
+    assert proxy.sequence.accepted == 68
+
+
+@pytest.mark.parametrize(("value", "error"), [(True, "unavailable"), ("true", "must be a boolean")])
+def test_short_proxy_packets_require_bundle_support(value, error):
+    spec = replace(invoker_render_proxy_spec((32, 32)), continuation_option=PAIRED_PACKETS_KEY)
+    with pytest.raises(ValueError, match=error):
+        spec.for_session({PAIRED_PACKETS_KEY: value})
 
 
 def test_resume_starts_each_window_at_first_timestep(monkeypatch):
@@ -108,7 +138,9 @@ def test_resume_starts_each_window_at_first_timestep(monkeypatch):
         chunk_num_steps=4,
     )
     state.extra[PROXY_MODALITY] = ProxyQueue((32, 32))
-    state.extra["invoker_session"] = _FakeSession(windows=deque([window]), causal=_FakeCausal(prepare=prepare))
+    state.extra["invoker_session"] = _Session(
+        SimpleNamespace(prepare=prepare), DecodeState([], []), windows=deque([window])
+    )
 
     pipeline.ar_diffusion_resume_step(state, "interaction")
 
@@ -117,7 +149,105 @@ def test_resume_starts_each_window_at_first_timestep(monkeypatch):
     assert state.latents is latents
 
 
-def test_websocket_uses_bootstrap_and_muxes_eos(monkeypatch):
+@pytest.mark.parametrize("input_ready", [False, True])
+def test_paired_history_commit_runs_between_media_and_next_window(mocker, input_ready):
+    pipeline = object.__new__(InvokerRenderPipeline)
+    torch.nn.Module.__init__(pipeline)
+    cache = object()
+    window = Window(10, 12, False)
+    next_window = Window(12, 14, False)
+    latents = torch.ones((1, 2, 2, 2))
+    video = torch.zeros((5, 1, 1, 3), dtype=torch.uint8)
+    causal = mocker.Mock()
+    causal.prepare.return_value = latents
+    pipeline._cache = mocker.Mock(return_value=cache)
+    pipeline._decoder_stream = None
+    pipeline.decoder = mocker.Mock()
+    pipeline.decoder.decode.return_value = video
+    pipeline.apply_interaction_at_chunk_boundary = mocker.Mock()
+    session = _Session(causal, DecodeState([], []), delivered=34, active=window)
+    state = StepRequestState(
+        request_id="live",
+        sampling=OmniDiffusionSamplingParams(),
+        latents=latents,
+        chunk_index=2,
+        step_index=4,
+        step_in_chunk=4,
+        chunk_num_steps=4,
+        total_chunks=None,
+        extra={"invoker_session": session, PROXY_MODALITY: ProxyQueue((32, 32), paired_packets=True)},
+    )
+
+    result = pipeline.post_decode(state)
+    assert result.output["payload"]["video"] is video and session.delivered == 39
+    causal.commit.assert_not_called()
+    pipeline.prepare_next_chunk(state)
+    assert session.active is None and pipeline.ar_diffusion_step_wait(state) == StepWait(timeout_seconds=0.001)
+    if input_ready:
+        session.windows.append(next_window)
+        assert pipeline.ar_diffusion_resume_step(state, "interaction") is None
+    else:
+        assert pipeline.ar_diffusion_resume_step(state, "timeout") == StepWait()
+        assert session.active is None
+        causal.prepare.assert_not_called()
+        session.windows.append(next_window)
+        assert pipeline.ar_diffusion_resume_step(state, "interaction") is None
+
+    assert session.active is next_window and state.step_index == state.step_in_chunk == 0
+    assert session.pending_history_commit is None
+    assert causal.method_calls == [mocker.call.commit(cache, window, latents), mocker.call.prepare(cache, next_window)]
+
+
+def test_paired_windows_preserve_bootstrap_and_flush_every_latent():
+    planner = WindowPlanner(paired_windows=True)
+    assert not planner.append()
+    assert planner.append() == (Window(0, 9, False), Window(9, 10, False))
+    assert planner.append() == (Window(10, 12, False), Window(12, 14, False))
+    assert planner.append(eos=True) == (Window(14, 16, False), Window(16, 17, True))
+
+
+def test_paired_continuation_preserves_the_four_step_schedule(mocker):
+    pipeline = object.__new__(InvokerRenderPipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline._cache = mocker.Mock()
+    sigmas = torch.tensor([1, 36 / 37, 12 / 13, 0.8, 0], dtype=torch.float64)
+    causal = SimpleNamespace(sigmas=sigmas, prepare=mocker.Mock(return_value=torch.ones(1, 2, 2, 2)))
+    windows = deque([Window(0, 9, False), Window(9, 10, False), Window(10, 12, False), Window(12, 14, False)])
+    state = StepRequestState(
+        request_id="live",
+        sampling=OmniDiffusionSamplingParams(),
+        chunk_num_steps=4,
+        timesteps=(1 - sigmas[:-1]).float(),
+        extra={
+            "invoker_session": _Session(causal, DecodeState([], []), windows=windows),
+            PROXY_MODALITY: ProxyQueue((32, 32), paired_packets=True),
+        },
+    )
+    for window in tuple(windows):
+        pipeline.prepare_next_chunk(state)
+        assert state.extra["invoker_session"].active == window
+        assert state.chunk_num_steps == 4
+        torch.testing.assert_close(causal.sigmas, sigmas, rtol=0, atol=0)
+        torch.testing.assert_close(state.timesteps, (1 - sigmas[:-1]).float(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("window", "pending", "frames"), [(Window(0, 9, False), None, 26), (Window(9, 10, False), object(), 8)]
+)
+def test_paired_window_media_counts_decoder_carry(window, pending, frames):
+    pipeline = object.__new__(InvokerRenderPipeline)
+    torch.nn.Module.__init__(pipeline)
+    state = StepRequestState(request_id="live", sampling=OmniDiffusionSamplingParams())
+    state.extra["invoker_session"] = SimpleNamespace(
+        active=window,
+        decoder=SimpleNamespace(pending=pending),
+        causal=SimpleNamespace(planner=WindowPlanner(paired_windows=True)),
+    )
+    assert pipeline.peek_chunk_media(state).num_media_frames == frames
+
+
+@pytest.mark.parametrize("paired_packets", [False, True])
+def test_websocket_uses_bootstrap_and_muxes_eos(monkeypatch, paired_packets):
     tail_received = asyncio.Event()
 
     async def submit(request_id, *, interaction, on_error):
@@ -130,7 +260,9 @@ def test_websocket_uses_bootstrap_and_muxes_eos(monkeypatch):
 
     handler = OmniStreamingVideoOutputHandler(
         _FakeEngine(submit_interaction_async=submit, abort=abort),
-        proxy_spec=invoker_render_proxy_spec((32, 32)),
+        proxy_spec=replace(
+            invoker_render_proxy_spec((32, 32), paired_packets=True), continuation_option=PAIRED_PACKETS_KEY
+        ),
         stall_timeout=4,
     )
 
@@ -160,8 +292,17 @@ def test_websocket_uses_bootstrap_and_muxes_eos(monkeypatch):
     app = FastAPI()
     app.add_api_websocket_route("/v1/realtime/video", handler.handle_session)
     with TestClient(app) as client, client.websocket_connect("/v1/realtime/video") as ws:
-        ws.send_json({"type": "session.start", "prompt": "road", "seed": 42})
-        assert ws.receive_json()["proxy"]["credit_frames"] == 56
+        ws.send_json(
+            {
+                "type": "session.start",
+                "prompt": "road",
+                "seed": 42,
+                "extra_params": {PAIRED_PACKETS_KEY: paired_packets},
+            }
+        )
+        profile = ws.receive_json()["proxy"]
+        assert profile["credit_frames"] == 56
+        assert profile.get("continuation_packet_frames") == ([5, 8, 5, 8, 8] if paired_packets else None)
         for seq in range(3):
             packet = header(seq, eos=seq == 2)
             ws.send_json(packet)

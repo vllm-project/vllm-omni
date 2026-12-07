@@ -68,6 +68,62 @@ def test_runtime_budget_retains_reusable_entries_without_schedule_thrashing(mock
         assert cache._bytes == 0 and not cache._entries
 
 
+@pytest.mark.parametrize("peer_miss", [False, True])
+def test_tp_projection_votes_batch_hits_and_recompute_peer_misses(mocker, peer_miss):
+    cache = ExactProjectionCache()
+    first, second = torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)
+    embedding = torch.ones(1, 2)
+    projections = (("first", first), ("second", second))
+    compute_first = mocker.Mock(side_effect=lambda: first(embedding))
+    compute_second = mocker.Mock(side_effect=lambda: second(embedding))
+    with torch.no_grad():
+        cache.prepare(embedding)
+        expected_first = cache.project("first", first, embedding, compute_first)
+        expected_second = cache.project("second", second, embedding, compute_second)
+
+        def reduce_votes(votes):
+            assert votes.dtype == torch.int32 and votes.tolist() == [1, 1, 1]
+            return votes + votes.new_tensor([1, 1, int(not peer_miss)])
+
+        all_reduce = mocker.Mock(side_effect=reduce_votes)
+        mocker.patch("vllm.distributed.get_tensor_model_parallel_world_size", return_value=2)
+        mocker.patch("vllm.distributed.get_tp_group", return_value=SimpleNamespace(all_reduce=all_reduce))
+        cache.prepare(embedding)
+        cache.prepare_tp_projection_votes(embedding, projections, allowed=True)
+        torch.testing.assert_close(cache.project("first", first, embedding, compute_first), expected_first)
+        torch.testing.assert_close(cache.project("second", second, embedding, compute_second), expected_second)
+        assert compute_first.call_count == 1
+        assert compute_second.call_count == 1 + int(peer_miss)
+        all_reduce.assert_called_once()
+
+        changed = embedding + 1
+        all_reduce.side_effect = lambda votes: votes * 2
+        cache.prepare(changed)
+        torch.testing.assert_close(cache.project("first", first, changed, lambda: first(changed)), first(changed))
+        assert all_reduce.call_count == 2
+        assert all_reduce.call_args.args[0].tolist() == [0]
+
+
+def test_tp_projection_votes_retain_live_voting_after_rank_veto(mocker):
+    cache = ExactProjectionCache()
+    linear = torch.nn.Linear(2, 2)
+    embedding = torch.ones(1, 2)
+    compute = mocker.Mock(side_effect=lambda: linear(embedding))
+    with torch.no_grad():
+        cache.prepare(embedding)
+        expected = cache.project("layer", linear, embedding, compute)
+        all_reduce = mocker.Mock(side_effect=lambda votes: votes if votes.numel() == 2 else votes * 2)
+        mocker.patch("vllm.distributed.get_tensor_model_parallel_world_size", return_value=2)
+        mocker.patch("vllm.distributed.get_tp_group", return_value=SimpleNamespace(all_reduce=all_reduce))
+
+        cache.prepare(embedding)
+        cache.prepare_tp_projection_votes(embedding, (("layer", linear),), allowed=True)
+        torch.testing.assert_close(cache.project("layer", linear, embedding, compute), expected)
+
+    assert compute.call_count == 1
+    assert [args.args[0].tolist() for args in all_reduce.call_args_list] == [[1, 1], [1]]
+
+
 def test_dynamic_lora_buffers_and_suspend_mask_invalidate_entries(mocker):
     cache = ExactProjectionCache()
     linear = torch.nn.Linear(2, 2)

@@ -12,9 +12,10 @@ from .proxy import PROXY_MODALITY, ProxyPacket, ProxySequence, invoker_render_pr
 
 
 class ProxyQueue:
-    def __init__(self, size: tuple[int, int]) -> None:
-        self.spec = invoker_render_proxy_spec(size)
+    def __init__(self, size: tuple[int, int], *, paired_packets: bool = False) -> None:
+        self.spec = invoker_render_proxy_spec(size, paired_packets=paired_packets)
         self.size = self.spec.size
+        self.paired_packets = paired_packets
         self.sequence = ProxySequence(self.spec)
         self.pending: deque[ProxyPacket] = deque()
 

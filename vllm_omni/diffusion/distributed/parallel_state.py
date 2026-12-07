@@ -864,11 +864,15 @@ def _initialize_model_parallel(
     use_hsdp: bool = False,
     hsdp_data_parallel: bool = False,
     backend: str | None = None,
+    *,
+    use_vllm_tp: bool = False,
 ) -> None:
     global _FS, _HSDP_REPLICATE
 
     if backend is None:
         backend = current_omni_platform.dist_backend
+    if use_vllm_tp and (tensor_parallel_size <= 1 or backend != "nccl" or not current_omni_platform.is_cuda()):
+        raise ValueError("use_vllm_tp requires CUDA with NCCL and tensor_parallel_size greater than one")
     """
     Initialize model parallel groups.
 
@@ -1081,7 +1085,7 @@ def _initialize_model_parallel(
 
     assert vllm_parallel_state._TP is None, "Tensor parallel group is already initialized"
     tp_group_ranks = get_rank_groups("tp")
-    if use_moe_parallel_mapping:
+    if use_moe_parallel_mapping or use_vllm_tp:
         vllm_parallel_state._TP = init_vllm_model_parallel_group(
             group_ranks=tp_group_ranks,
             local_rank=get_world_group().local_rank,
@@ -1157,6 +1161,8 @@ def initialize_model_parallel(
     use_hsdp: bool = False,
     hsdp_data_parallel: bool = False,
     backend: str | None = None,
+    *,
+    use_vllm_tp: bool = False,
 ) -> None:
     """Atomically initialize diffusion parallel groups.
 
@@ -1196,6 +1202,7 @@ def initialize_model_parallel(
             use_hsdp=use_hsdp,
             hsdp_data_parallel=hsdp_data_parallel,
             backend=backend,
+            use_vllm_tp=use_vllm_tp,
         )
     except BaseException:
         destroy_model_parallel()

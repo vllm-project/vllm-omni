@@ -683,6 +683,35 @@ def test_execute_stepwise_resumes_inside_bound_session_before_batch(monkeypatch,
     assert pipeline.bound_state is None
 
 
+def test_step_resume_can_wait_again_without_denoising(monkeypatch, platform_synchronize_calls):
+    from vllm_omni.diffusion.worker.utils import StepWait
+
+    pipeline = StepCapablePipeline(lingbot_like_spec())
+    runner = make_runner(pipeline, step_execution=True)
+    state = SimpleNamespace(step_index=4)
+    runner.state_cache = {"req-1": state}
+
+    def resume(request_state, reason):
+        assert request_state is state and reason == "timeout"
+        assert pipeline.bound_state is not None
+        return StepWait()
+
+    def execute(self, output):
+        pytest.fail("A request that returned to waiting must not denoise")
+
+    monkeypatch.setattr(pipeline, "ar_diffusion_resume_step", resume, raising=False)
+    monkeypatch.setattr(DiffusionModelRunner, "execute_stepwise", execute)
+    scheduled = scheduler_output()
+    scheduled.step_resumes["req-1"] = "timeout"
+    result = runner.execute_stepwise(scheduled).get_request_output("req-1")
+
+    assert result is not None and result.result is None and not result.finished
+    assert result.step_index == 4 and result.wait_for_interaction == StepWait()
+    assert platform_synchronize_calls == [None]
+    assert "req-1" in runner._sessions and "req-1" not in runner._stepwise_chunk_started
+    assert not runner._perf_e2e_times and pipeline.bound_state is None
+
+
 def test_step_resume_failure_releases_session(monkeypatch):
     pipeline = StepCapablePipeline(lingbot_like_spec())
     runner = make_runner(pipeline, step_execution=True)

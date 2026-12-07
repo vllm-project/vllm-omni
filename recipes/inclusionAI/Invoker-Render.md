@@ -75,8 +75,45 @@ Send the reference image, frozen prompt, and seed in `session.start`.
   order. Send at least two regular 17-frame packets before the final five-frame EOS packet.
 - `session.proxy.credit` returns `accepted_frames`, `consumed_frames`, `next_input_seq`, and `credit_frames`. The client
   subtracts sent but unacknowledged frames from its credit. Playback time follows source frame indices on the 24 FPS timeline.
+- With a TAE bundle, set `extra_params.invoker_render_paired_packets` to `true` when starting a session to negotiate
+  shorter continuation packets. Send the two regular bootstrap packets first, then use the repeating sizes advertised
+  in `video.start.proxy.continuation_packet_frames`. The final packet uses its assigned continuation size and sets `eos`.
 - `video.chunk_metadata` reports separate `generation_chunk_index` and `transport_chunk_index` values, along with the
   associated `source_frame_start` and `source_frame_count`. Binary messages carry fMP4 data. The server sends
   `session.done` after it drains the stream at EOS and finishes muxing. `session.stop` cancels the request.
 
 See the [interactive racing example](../../examples/online_serving/invoker_render_game/README.md) for browser integration.
+
+### Four-GPU Streaming
+
+On NVIDIA Hopper, use the four-GPU streaming profile to run TP4 for the DiT and distribute H3 encoder tiles across
+the same workers. This profile uses vLLM's TP communicator, packed FlashAttention windows in the causal decoder,
+and batched AdaLN cache checks. The launch command disables FlashInfer all-reduce to avoid compilation on the first request.
+
+```bash
+VLLM_ALLREDUCE_USE_FLASHINFER=0 vllm serve /models/invoker-render/bundle --omni --trust-remote-code \
+  --deploy-config vllm_omni/deploy/invoker_render_streaming_4gpu.yaml \
+  --served-model-name invoker-render --port 8091
+```
+
+To use the lightweight TAE proxy encoder, prepare a separate CodeWorldModel bundle with
+`--proxy-encoder tae --tae-weights /models/taeh3_official.pth`. The reference image uses the H3 VAE.
+Use the bundle path in the same serving command. Set `invoker_render_decoder_tp: true` under `cache_config`
+to shard the causal decoder across the same TP ranks.
+With paired packets, `cache_config.invoker_render_stateful_tae: true` reuses the encoder's temporal state instead of
+encoding the padded prefix again. This experimental setting can change latent values.
+
+`cache_config.invoker_render_recent_latents` controls how many recent latent positions the model retains
+when preparing subsequent windows after bootstrap. The default is 12. A lower value reduces attention
+work and can change the rendered scene during continuation.
+
+Use the four-GPU FP8 streaming profile with a TAE bundle. It runs the decoder with TP4, retains four recent
+latent positions after bootstrap, and keeps AdaLN weights on the GPUs. The command quantizes the DiT block
+projections and uses BF16 attention.
+
+```bash
+VLLM_ALLREDUCE_USE_FLASHINFER=0 vllm serve /models/invoker-render/bundle-tae --omni --trust-remote-code \
+  --deploy-config vllm_omni/deploy/invoker_render_streaming_4gpu_fp8.yaml \
+  --diffusion-quantization-config '{"method":"fp8","ignored_layers":["condition_proj","token_refiner.*","final_layer.*"]}' \
+  --served-model-name invoker-render --port 8091
+```

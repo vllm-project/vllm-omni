@@ -21,8 +21,8 @@ class ProxyIngress:
     def size(self) -> tuple[int, int]:
         return self.spec.size
 
-    def start_metadata(self) -> dict[str, int]:
-        return {
+    def start_metadata(self) -> dict[str, int | tuple[int, ...]]:
+        metadata: dict[str, int | tuple[int, ...]] = {
             "width": self.spec.width,
             "height": self.spec.height,
             "fps": self.spec.fps,
@@ -30,6 +30,9 @@ class ProxyIngress:
             "tail_frames": self.spec.tail_frames,
             "credit_frames": self.spec.credit_frames,
         }
+        if self.spec.continuation_packet_frames:
+            metadata["continuation_packet_frames"] = self.spec.continuation_packet_frames
+        return metadata
 
     def validate_start(
         self, *, num_frames: int | None, fps: int | float | None, streaming_buffer_seconds: float | None

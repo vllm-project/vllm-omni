@@ -7,7 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
@@ -45,6 +45,7 @@ class ExactProjectionCache:
         self._bytes = 0
         self._input: weakref.ReferenceType[torch.Tensor] | None = None
         self._key: str | None = None
+        self._tp_projection_votes: dict[tuple[str, int], torch.Tensor | None] = {}
         self.hits = self.misses = 0
 
     def clear(self) -> None:
@@ -52,10 +53,12 @@ class ExactProjectionCache:
         self._bytes = 0
         self._input = None
         self._key = None
+        self._tp_projection_votes.clear()
 
     def prepare(self, embedding: torch.Tensor) -> None:
         self._input = None
         self._key = None
+        self._tp_projection_votes.clear()
         if not self.max_bytes or torch.is_grad_enabled() or torch.compiler.is_compiling():
             return
         self._key = tensor_digest(embedding)
@@ -101,6 +104,52 @@ class ExactProjectionCache:
             ),
         )
 
+    def _read_signature(self, module: nn.Module) -> tuple[Any, ...] | None:
+        try:
+            if not self._has_forward_hooks(module):
+                return self._signature(module)
+        except RuntimeError:
+            # Inference tensors without version counters cannot establish a hit.
+            pass
+        return None
+
+    def prepare_tp_projection_votes(
+        self,
+        embedding: torch.Tensor,
+        projections: Sequence[tuple[str, nn.Module]],
+        *,
+        allowed: bool,
+    ) -> None:
+        """Agree once for projections whose weights and math settings stay fixed through the forward.
+
+        Every TP rank supplies the same projection order. A rank with mutable
+        state votes to retain live per-projection agreement for the whole batch.
+        """
+        self._tp_projection_votes.clear()
+        if self._key is None or self._input is None or self._input() is not embedding or not projections:
+            return
+        from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
+
+        world_size = get_tensor_model_parallel_world_size()
+        if world_size == 1:
+            return
+        settings = self._numerical_settings(embedding.device.type)
+        local_hits = []
+        for name, module in projections:
+            cached = self._entries.get((self._key, name, settings)) if allowed else None
+            local_hits.append(cached[1] if cached is not None and self._read_signature(module) == cached[0] else None)
+        votes = torch.tensor(
+            [int(allowed), *(int(value is not None) for value in local_hits)],
+            device=embedding.device,
+            dtype=torch.int32,
+        )
+        agreement = get_tp_group().all_reduce(votes).tolist()
+        if agreement[0] == world_size:
+            self._tp_projection_votes = {
+                (name, id(module)): value if total == world_size else None
+                for (name, module), value, total in zip(projections, local_hits, agreement[1:], strict=True)
+            }
+
     def project(
         self,
         name: str,
@@ -116,26 +165,24 @@ class ExactProjectionCache:
             or self._input() is not embedding
         ):
             return compute()
+        vote_key = name, id(module)
+        agreed_hit = self._tp_projection_votes.get(vote_key)
+        if agreed_hit is not None:
+            self.hits += 1
+            return agreed_hit
         key = self._key, name, self._numerical_settings(embedding.device.type)
-        signature: tuple[Any, ...] | None
-        try:
-            signature = self._signature(module)
-            if self._has_forward_hooks(module):
-                # A linear hook may mutate weights or transform the output;
-                # executing it only on misses would change its semantics.
-                signature = None
-        except RuntimeError:
-            # Inference tensors without version counters cannot establish that
-            # weights stayed unchanged. Still participate in the TP vote.
-            signature = None
+        signature = self._read_signature(module)
         cached = self._entries.get(key)
         hit = signature is not None and cached is not None and cached[0] == signature
         from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
 
         world_size = get_tensor_model_parallel_world_size()
         if world_size > 1:
-            vote = torch.tensor([int(hit)], device=embedding.device, dtype=torch.int32)
-            hit = int(get_tp_group().all_reduce(vote).item()) == world_size
+            if vote_key in self._tp_projection_votes:
+                hit = False
+            else:
+                vote = torch.tensor([int(hit)], device=embedding.device, dtype=torch.int32)
+                hit = int(get_tp_group().all_reduce(vote).item()) == world_size
         if hit:
             assert cached is not None
             self.hits += 1

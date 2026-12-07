@@ -212,8 +212,13 @@ class OmniStreamingVideoOutputHandler:
                 return
             request, output_format = start
             pacing = request.streaming_pacing
-            proxy = ProxyIngress(self._proxy_spec) if self._proxy_spec is not None else None
-            if proxy is not None:
+            proxy = None
+            if self._proxy_spec is not None:
+                try:
+                    proxy = ProxyIngress(self._proxy_spec.for_session(request.extra_params))
+                except ValueError as exc:
+                    await self._send_error(websocket, str(exc))
+                    return
                 video_params = request.resolve_video_params()
                 start_error = proxy.validate_start(
                     num_frames=video_params.num_frames,
@@ -1269,6 +1274,7 @@ class OmniStreamingVideoOutputHandler:
         if not lora_requests:
             return
 
+        assert lora_scales is not None
         gen_params.lora_request = lora_requests
         gen_params.lora_scale = lora_scales
 

@@ -111,8 +111,6 @@
       margin-top: 1.5rem;
     }
 
-    .side { display: grid; gap: 1.25rem; min-width: 0; }
-
     .section-line {
       display: flex;
       flex-wrap: wrap;
@@ -135,6 +133,7 @@
       position: relative;
       display: grid;
       aspect-ratio: 7 / 4;
+      overflow: hidden;
       border: 1px solid var(--line);
       border-radius: .75rem;
       background: var(--screen);
@@ -148,6 +147,7 @@
       height: 100%;
       border-radius: inherit;
       object-fit: contain;
+      pointer-events: none;
     }
 
     .waiting {
@@ -164,6 +164,30 @@
     }
 
     .waiting[hidden] { display: none; }
+
+    .proxy-inset {
+      position: absolute;
+      inset-block-start: clamp(.375rem, 1.4vw, .875rem);
+      inset-inline-end: clamp(.375rem, 1.4vw, .875rem);
+      width: clamp(4rem, 23%, 13rem);
+      aspect-ratio: 7 / 4;
+      overflow: hidden;
+      border: 1px solid var(--control-line);
+      border-radius: .375rem;
+      background: var(--screen);
+      pointer-events: none;
+    }
+
+    .proxy-inset figcaption {
+      position: absolute;
+      inset-inline-start: .25rem;
+      inset-block-end: .25rem;
+      padding-inline: .25rem;
+      border-radius: .125rem;
+      background: var(--screen);
+      color: var(--text);
+      font-size: .625rem;
+    }
 
     .frame-counts {
       display: flex;
@@ -293,52 +317,44 @@
           <h2 id="render-title">Rendered Output</h2>
           <span id="render-format" class="metadata">1344 × 768 · 24 FPS</span>
         </div>
-        <div class="monitor">
+        <div id="playfield" class="monitor" tabindex="0" aria-labelledby="render-title" aria-describedby="controls-note">
           <video id="vllm-streaming-video-player" aria-label="Rendered output" autoplay muted playsinline></video>
           <div id="render-waiting" class="waiting">Generated video will play here once a session starts</div>
+          <figure class="proxy-inset" aria-hidden="true">
+            <canvas id="proxy" width="448" height="256"></canvas>
+            <figcaption>Proxy Preview</figcaption>
+          </figure>
         </div>
+        <p id="controls-note" class="controls-note">
+          <span>Click the driving view</span>
+          <span><kbd>W</kbd>Accelerate</span>
+          <span><kbd>A</kbd><kbd>D</kbd>Steer</span>
+          <span><kbd>S</kbd>Brake</span>
+        </p>
         <dl class="frame-counts">
           <div><dt>Sent</dt><dd id="sent-frames">0 frames</dd></div>
           <div><dt>Played</dt><dd id="played-frames">0 frames</dd></div>
         </dl>
       </section>
 
-      <div class="side">
-        <section aria-labelledby="proxy-title">
-          <div class="section-line">
-            <h2 id="proxy-title">Game Proxy</h2>
-            <span class="metadata">448 × 256</span>
-          </div>
-          <div class="monitor">
-            <canvas id="proxy" width="448" height="256" tabindex="0" aria-describedby="controls-note"></canvas>
-          </div>
-          <p id="controls-note" class="controls-note">
-            <span>Click canvas:</span>
-            <span><kbd>W</kbd>Accelerate</span>
-            <span><kbd>A</kbd><kbd>D</kbd>Steer</span>
-            <span><kbd>S</kbd>Brake</span>
-          </p>
-        </section>
-
-        <form id="inputs" aria-labelledby="settings-title">
-          <h2 id="settings-title">Session Settings</h2>
-          <label>vLLM-Omni WebSocket URL
-            <input id="endpoint" type="url" value="ws://127.0.0.1:8091/v1/realtime/video" spellcheck="false" required>
-          </label>
-          <label>
-            <span class="field-label">Reference Image <span class="field-note">1344 × 768</span></span>
-            <input id="reference" type="file" accept="image/*" required>
-          </label>
-          <label>Frozen Prompt
-            <textarea id="prompt" rows="2" placeholder="Paste the frozen system prompt from the artifact" required></textarea>
-          </label>
-          <div class="actions">
-            <button id="start" type="submit" disabled>Start</button>
-            <button id="finish" type="button" disabled>Finish &amp; Drain</button>
-            <button id="cancel" type="button" disabled>Cancel</button>
-          </div>
-        </form>
-      </div>
+      <form id="inputs" aria-labelledby="settings-title">
+        <h2 id="settings-title">Session Settings</h2>
+        <label>vLLM-Omni WebSocket URL
+          <input id="endpoint" type="url" value="ws://127.0.0.1:8091/v1/realtime/video" spellcheck="false" required>
+        </label>
+        <label>
+          <span class="field-label">Reference Image <span class="field-note">1344 × 768</span></span>
+          <input id="reference" type="file" accept="image/*" required>
+        </label>
+        <label>Frozen Prompt
+          <textarea id="prompt" rows="2" placeholder="Paste the frozen system prompt from the artifact" required></textarea>
+        </label>
+        <div class="actions">
+          <button id="start" type="submit" disabled>Start</button>
+          <button id="finish" type="button" disabled>Finish &amp; Drain</button>
+          <button id="cancel" type="button" disabled>Cancel</button>
+        </div>
+      </form>
     </main>
   </div>
   <script src="./video-stream-view.js"></script>
