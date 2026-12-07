@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from vllm_omni.model_executor.duplex_action_capture import (
+    LISTENING_RESPONSE_INDEX,
     DuplexActionCaptureProducer,
     capture_log,
     capture_log1m,
@@ -110,6 +111,19 @@ def test_begin_step_derives_one_generator_per_response_on_the_requested_device()
     assert again.generators[0] is step.generators[0]
     assert again.generators[2] is not step.generators[2]
     assert again.rows[2].effective_seed == capture_seed(11, 0, 2)
+
+
+def test_listening_scope_and_response_0_derive_separate_seeds_and_generators() -> None:
+    """The listening scope sampled before a session's first response shares nothing with response 0."""
+    producer = DuplexActionCaptureProducer()
+    step = producer.begin_step((_row(0, response_index=None), _row(1, response_index=0)), CPU)
+    assert step.rows[0].response_index is None
+    assert step.rows[0].effective_seed == capture_seed(11, 0, LISTENING_RESPONSE_INDEX)
+    assert step.rows[1].effective_seed == capture_seed(11, 0, 0)
+    assert step.rows[0].effective_seed != step.rows[1].effective_seed
+    assert step.generators[0] is not step.generators[1]
+    seeds = {capture_seed(11, epoch, response) for epoch in range(4) for response in (-1, 0, 1, 2)}
+    assert len(seeds) == 16
 
 
 def test_effective_generators_leaves_the_metadata_map_alone_when_off_and_overrides_when_on() -> None:

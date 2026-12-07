@@ -26,6 +26,7 @@ from vllm_omni.model_executor.duplex_sampling import DuplexSamplingRow
 from vllm_omni.worker_v2.omni_sampler import OmniSamplingOutput
 
 __all__ = [
+    "LISTENING_RESPONSE_INDEX",
     "CaptureRow",
     "CaptureStep",
     "DuplexActionCaptureProducer",
@@ -39,6 +40,7 @@ __all__ = [
 _MASK64 = (1 << 64) - 1
 _HIT_FLOOR = torch.finfo(torch.float32).tiny
 _MISS_FLOOR = 1e-7
+LISTENING_RESPONSE_INDEX = -1
 
 
 def capture_seed(session_seed: int, epoch: int, response_index: int) -> int:
@@ -51,7 +53,8 @@ def capture_seed(session_seed: int, epoch: int, response_index: int) -> int:
     Args:
         session_seed: The session's seed.
         epoch: The session epoch the response was submitted in.
-        response_index: The session's submit-time response counter.
+        response_index: The session's submit-time response counter, or
+            ``LISTENING_RESPONSE_INDEX`` for a listening scope.
 
     Returns:
         A non-negative 63-bit integer.
@@ -60,9 +63,10 @@ def capture_seed(session_seed: int, epoch: int, response_index: int) -> int:
     value = (value ^ (value >> 30)) * 0xBF58476D1CE4E5B9 & _MASK64
     value = (value ^ (value >> 27)) * 0x94D049BB133111EB & _MASK64
     for mix in (int(epoch), int(response_index)):
-        value = (value ^ (mix & 0xFFFFFFFF) ^ ((mix >> 32) & 0xFFFFFFFF)) & _MASK64
-        value = ((value << 17) | (value >> 47)) & _MASK64
-        value = (value ^ (value >> 22)) * 0x2545F4914F6CDD1D & _MASK64
+        for half in (mix & 0xFFFFFFFF, (mix >> 32) & 0xFFFFFFFF):
+            value = (value ^ half) & _MASK64
+            value = ((value << 17) | (value >> 47)) & _MASK64
+            value = (value ^ (value >> 22)) * 0x2545F4914F6CDD1D & _MASK64
     return value & 0x7FFFFFFFFFFFFFFF
 
 
@@ -148,7 +152,9 @@ class DuplexActionCaptureProducer:
 
         A row with a capture envelope is a capture row. Its generator is derived
         once per ``(session_id, epoch, response_index)`` and cached, so a fixed
-        seed replays identically and a new response re-derives it.
+        seed replays identically and a new response re-derives it. A listening
+        scope (``response_index`` null) derives and caches under
+        ``LISTENING_RESPONSE_INDEX``.
 
         Args:
             rows: The step's duplex rows as the runner built them.
@@ -176,10 +182,11 @@ class DuplexActionCaptureProducer:
             seed = envelope.get("seed")
             effective_seed = None
             if _is_int(seed):
-                key = (row.session_id, epoch, response_index if response_index is not None else 0)
+                scope_index = response_index if response_index is not None else LISTENING_RESPONSE_INDEX
+                key = (row.session_id, epoch, scope_index)
                 entry = self._generators.get(key)
                 if entry is None:
-                    effective_seed = capture_seed(seed, epoch, key[2])
+                    effective_seed = capture_seed(seed, epoch, scope_index)
                     generator = torch.Generator(device=device)
                     generator.manual_seed(effective_seed)
                     entry = (effective_seed, generator)

@@ -246,7 +246,9 @@ A model that sets `supports_action_capture` provides four things of its own:
 else. `DuplexActionCaptureProducer` (one per model instance, created lazily)
 resolves the step's capture rows from their `DuplexSamplingRow` envelopes
 (`begin_step`), derives and caches one generator per
-`(session_id, epoch, response_index)` on the logits device (`capture_seed` is
+`(session_id, epoch, response_index)` on the logits device (a listening scope,
+which has no response, derives and caches under `LISTENING_RESPONSE_INDEX`,
+`-1`, so it never shares response 0's seed or generator; `capture_seed` is
 the recorded `effective_seed`; `effective_generators` overrides the metadata's
 generators for capture rows and returns the metadata's own map otherwise),
 advances the strictly monotone per-scope `seq` from the envelope seq
