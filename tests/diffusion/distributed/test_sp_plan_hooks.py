@@ -1498,3 +1498,129 @@ class TestSequenceParallelConfig:
 
         config = SequenceParallelConfig(ulysses_degree=2, ring_degree=4)
         assert config.sequence_parallel_size == 8
+
+
+# =============================================================================
+# Padded gather for unequally long shards (advanced_uaa / row compaction)
+# =============================================================================
+
+
+@pytest.mark.cpu
+class TestSequenceParallelPaddedGather:
+    """``sp_gather_padded`` restores exactly ``global_size`` rows."""
+
+    @staticmethod
+    def _fake_group(monkeypatch, global_tensor, dim, world_size):
+        from vllm_omni.diffusion.distributed import sp_sharding as mod
+
+        chunks = list(torch.chunk(global_tensor, world_size, dim=dim))
+        assert len(chunks) == world_size, "valid layout expected"
+        chunk = max(int(c.size(dim)) for c in chunks)
+        monkeypatch.setattr(mod, "get_sequence_parallel_world_size", lambda: world_size)
+        rank_holder = {"rank": 0}
+        monkeypatch.setattr(mod, "get_sequence_parallel_rank", lambda: rank_holder["rank"])
+
+        class FoldGroup:
+            def all_gather(self, tensor, dim):
+                assert int(tensor.size(dim)) == chunk, "every rank must pad to the largest chunk"
+                parts = []
+                for shard in chunks:
+                    if int(shard.size(dim)) < chunk:
+                        pad_shape = list(shard.shape)
+                        pad_shape[dim] = chunk - int(shard.size(dim))
+                        shard = torch.cat([shard, shard.new_zeros(pad_shape)], dim=dim)
+                    parts.append(shard)
+                return torch.cat(parts, dim=dim)
+
+        monkeypatch.setattr(mod, "get_sp_group", lambda: FoldGroup())
+        return chunks, rank_holder
+
+    @pytest.mark.parametrize(("total", "world"), [(10, 4), (11, 3), (12, 4), (240, 16)])
+    @pytest.mark.parametrize("dim", [0, 1])
+    def test_every_rank_shards_and_regathers(self, monkeypatch, total, world, dim):
+        from vllm_omni.diffusion.distributed.sp_sharding import sp_gather_padded, sp_shard
+
+        torch.manual_seed(0)
+        shape = [total, 2, 3] if dim == 0 else [2, total, 3]
+        global_tensor = torch.randn(*shape)
+        chunks, rank_holder = self._fake_group(monkeypatch, global_tensor, dim=dim, world_size=world)
+
+        # Exercise sp_shard on every rank: enumerating torch.chunk()'s output
+        # would silently skip the trailing ranks of a short layout.
+        for rank in range(world):
+            rank_holder["rank"] = rank
+            local = sp_shard(global_tensor, dim, validate=False)
+            assert int(local.size(dim)) == int(chunks[rank].size(dim))
+            value = sp_gather_padded(local, dim=dim, global_size=total)
+            assert value.shape == global_tensor.shape
+            torch.testing.assert_close(value, global_tensor, rtol=0, atol=0)
+
+    @pytest.mark.parametrize(("total", "world"), [(9, 4), (193, 16), (225, 16)])
+    @pytest.mark.parametrize("dim", [0, 1])
+    def test_missing_rank_layouts_fail_fast_on_every_rank(self, monkeypatch, total, world, dim):
+        """torch.chunk() can return fewer chunks than the SP world size.
+
+        The guard must raise the same ValueError on every rank (the chunk count
+        only depends on the size), not IndexError on the trailing rank while
+        the others enter a collective.
+        """
+        from vllm_omni.diffusion.distributed import sp_sharding as mod
+        from vllm_omni.diffusion.distributed.sp_sharding import sp_shard
+
+        monkeypatch.setattr(mod, "get_sequence_parallel_world_size", lambda: world)
+        rank_holder = {"rank": 0}
+        monkeypatch.setattr(mod, "get_sequence_parallel_rank", lambda: rank_holder["rank"])
+        shape = [total, 2, 3] if dim == 0 else [2, total, 3]
+        tensor = torch.randn(*shape)
+
+        for rank in range(world):
+            rank_holder["rank"] = rank
+            with pytest.raises(ValueError, match="splits into only"):
+                sp_shard(tensor, dim, validate=False)
+
+    def test_rejects_a_shard_larger_than_the_global_chunk(self, monkeypatch):
+        from vllm_omni.diffusion.distributed.sp_sharding import sp_gather_padded
+
+        global_tensor = torch.randn(1, 10, 2)
+        self._fake_group(monkeypatch, global_tensor, dim=1, world_size=3)
+        with pytest.raises(ValueError, match="allows at most"):
+            # ceil(10 / 3) == 4 rows per rank, so a 5-row shard is impossible.
+            sp_gather_padded(torch.randn(1, 5, 2), dim=1, global_size=10)
+
+    def test_world_size_one_requires_the_full_tensor(self, monkeypatch):
+        from vllm_omni.diffusion.distributed import sp_sharding as mod
+        from vllm_omni.diffusion.distributed.sp_sharding import sp_gather_padded
+
+        monkeypatch.setattr(mod, "get_sequence_parallel_world_size", lambda: 1)
+        value = sp_gather_padded(torch.randn(1, 6, 2), dim=1, global_size=6)
+        assert value.shape == (1, 6, 2)
+        with pytest.raises(ValueError, match="expected global_size"):
+            sp_gather_padded(torch.randn(1, 5, 2), dim=1, global_size=6)
+
+
+@pytest.mark.cpu
+class TestGatherHookGlobalRows:
+    """The gather hook prefers the module's exact global row count."""
+
+    def test_module_global_rows_drive_the_padded_gather(self, monkeypatch):
+        from vllm_omni.diffusion.distributed.sp_plan import SequenceParallelConfig, SequenceParallelOutput
+        from vllm_omni.diffusion.hooks import sequence_parallel as hooks
+
+        seen: dict[str, int] = {}
+
+        def fake_gather(tensor, dim, global_size):
+            seen["global_size"] = global_size
+            return tensor
+
+        monkeypatch.setattr(hooks, "sp_gather_padded", fake_gather)
+        hook = hooks.SequenceParallelGatherHook(
+            SequenceParallelOutput(gather_dim=1),
+            SequenceParallelConfig(ulysses_degree=2),
+        )
+        module = nn.Module()
+        module.sp_gather_global_rows = 203266
+
+        out = hook.post_forward(module, torch.randn(1, 3, 4))
+
+        assert seen["global_size"] == 203266
+        assert out.shape == (1, 3, 4)
