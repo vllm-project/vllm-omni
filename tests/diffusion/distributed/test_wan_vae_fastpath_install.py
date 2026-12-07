@@ -724,13 +724,14 @@ class _StubPipeline(nn.Module):
         self.vae = vae
 
 
-@pytest.mark.parametrize("device_type", ["cuda", "xpu"])
+@pytest.mark.parametrize("device_type", ["cuda", "xpu", "musa"])
 @pytest.mark.parametrize(("level", "expected"), [("lossless", True), ("channels_last", True), ("off", False)])
 def test_registry_hook_installs_on_supported_platform(mocker, device_type: str, level: str, expected: bool) -> None:
     _, vae = _build_pair(TINY_RESIDUAL, torch.float32)
     platform = mocker.Mock()
     platform.is_cuda.return_value = device_type == "cuda"
     platform.is_xpu.return_value = device_type == "xpu"
+    platform.is_musa.return_value = device_type == "musa"
     mocker.patch.object(registry_module, "current_omni_platform", platform)
 
     registry_module._apply_vae_fast_paths_if_enabled(_StubPipeline(vae), SimpleNamespace(vae_fast_path=level))
@@ -781,6 +782,7 @@ def test_registry_hook_skips_unsupported_platform_and_non_wan_vaes(mocker) -> No
     platform = mocker.Mock()
     platform.is_cuda.return_value = False
     platform.is_xpu.return_value = False
+    platform.is_musa.return_value = False
     mocker.patch.object(registry_module, "current_omni_platform", platform)
     registry_module._apply_vae_fast_paths_if_enabled(_StubPipeline(vae), SimpleNamespace(vae_fast_path="lossless"))
     assert not is_installed(vae)
@@ -863,3 +865,30 @@ def test_decode_releases_previous_chunk_before_next_decoder_call() -> None:
     latents = torch.rand(1, 2, 3, 2, 2)
     torch.testing.assert_close(decode_frames(vae, latents), latents, rtol=0, atol=0)
     assert all(ref() is None for ref in chunks)
+
+
+@pytest.mark.parametrize(
+    ("device_type", "channels_last", "expected"),
+    [
+        ("cuda", False, True),
+        ("cuda", True, True),
+        ("xpu", False, False),
+        ("xpu", True, True),
+        ("musa", False, False),
+        ("musa", True, True),
+    ],
+)
+def test_kernel_devices_and_conv_bias_deferral_policy(
+    mocker, device_type: str, channels_last: bool, expected: bool
+) -> None:
+    """Verify kernel device admission and per-backend convolution-bias deferral."""
+    from vllm_omni.diffusion.layers import vae_norm_epilogue as rn
+
+    owner = nn.Identity()
+    setattr(owner, fastpath_forwards.CFG_ATTR, fastpath_forwards.FastPathConfig(channels_last=channels_last))
+    fake_tensor = mocker.Mock(spec=torch.Tensor)
+    fake_tensor.device = torch.device("meta")
+    mocker.patch.object(fake_tensor, "device", mocker.Mock(spec=torch.device, type=device_type))
+    assert rn.on_kernel_device(fake_tensor) is True
+    assert fastpath_forwards._may_defer_conv_bias(owner, fake_tensor) is expected
+    assert rn.on_kernel_device(torch.empty(1, device="cpu")) is False

@@ -21,6 +21,7 @@ from vllm.model_executor.kernels.linear import (
 from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
     Int8ScaledMMLinearLayerConfig,
 )
+from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import (
     LinearBase,
     LinearMethodBase,
@@ -186,6 +187,8 @@ class DiffusionInt8Config(QuantizationConfig):
         ignored_layers: list[str] | None = None,
         smoothquant: bool | dict[str, Any] | None = None,
         runtime: dict[str, Any] | None = None,
+        *,
+        quantize_experts: bool = False,
     ) -> None:
         super().__init__()
 
@@ -196,6 +199,7 @@ class DiffusionInt8Config(QuantizationConfig):
         if runtime is not None and not isinstance(runtime, dict):
             raise ValueError(f"runtime must be a dict, got {runtime!r}")
         self.runtime = runtime or {}
+        self.quantize_experts = quantize_experts
 
         if activation_scheme not in ACTIVATION_SCHEMES:
             raise ValueError(f"Unsupported activation scheme {activation_scheme}")
@@ -281,6 +285,15 @@ class DiffusionInt8Config(QuantizationConfig):
                 else:
                     raise NotImplementedError("The current platform is not supported int8 offline quant.")
                 return offline_method
+        if (
+            self.quantize_experts
+            and isinstance(layer, RoutedExperts)
+            and current_omni_platform.is_npu()
+            and not self.is_checkpoint_int8_serialized
+        ):
+            from vllm_omni.platforms.npu.layers.moe.online_moe import AscendOnlineMoEMethod
+
+            return AscendOnlineMoEMethod("int8", layer.moe_config)
         return None
 
 
@@ -601,6 +614,7 @@ class NPUInt8LinearMethod(BaseInt8LinearMethod):
     def process_weights_after_loading(self, layer: Module) -> None:
         layer.weight.data = layer.weight.data.t().contiguous()
         layer.weight_scale.data = layer.weight_scale.data.squeeze()
+        layer.register_buffer("weight_scale_fp32", layer.weight_scale.data.float(), persistent=False)
 
     def apply(
         self,
@@ -698,6 +712,7 @@ class NPUInt8OnlineLinearMethod(LazyWeightMixin, NPUInt8LinearMethod):
         # Update layer with new values.
         replace_parameter(layer, "weight", qweight)
         replace_parameter(layer, "weight_scale", weight_scale)
+        layer.register_buffer("weight_scale_fp32", weight_scale.float(), persistent=False)
 
         # Prevent duplicate processing (e.g., during weight reload)
         layer._already_called_process_weights_after_loading = True
