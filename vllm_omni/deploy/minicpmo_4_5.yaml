@@ -239,6 +239,8 @@ platforms:
         default_sampling_params:
           stop_token_ids: [1]
       - stage_id: 2
+        num_replicas: 2
+        devices: "0,0"
         gpu_memory_utilization: 0.15
         max_num_seqs: 8
 

@@ -12,12 +12,12 @@ managers and does not consult `encoder_cuda_graph_max_graphs` or
 `encoder_cuda_graph_min_free_bytes`. Set `vision_cuda_graph: false` in the
 stage 0 HF overrides to disable packed capture.
 
-The default MiniCPM-o deployment admits up to 16 live sessions. On CUDA it uses
-one Code2Wav replica. Realtime-Venus and Sage-Interaction retain 16 sessions
-and two CUDA Code2Wav replicas. The native MiniCPM-o Talker keeps up to the
-stage scheduler's maximum number of sequences in decoder graph views, capped
-at 16. Each captured view retains its CUDA graph and buffers; different
-metadata or backing storage can use distinct entries at the same row count.
+The default MiniCPM-o, Realtime-Venus and Sage-Interaction deployments each
+admit up to 16 live sessions and use two Code2Wav replicas on CUDA. The
+native MiniCPM-o Talker keeps up to the stage scheduler's maximum number of
+sequences in decoder graph views, capped at 16. Each captured view retains its
+CUDA graph and buffers. Different metadata or backing storage can use distinct
+entries at the same row count.
 Start the MiniCPM-o deployment with:
 
 ```bash

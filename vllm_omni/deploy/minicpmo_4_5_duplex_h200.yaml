@@ -43,6 +43,3 @@ platforms:
       - stage_id: 0
         # Use the H200 encoder flags above and the model's reference vision attention.
         hf_overrides: {}
-      - stage_id: 2
-        devices: "0,0"
-        num_replicas: 2
