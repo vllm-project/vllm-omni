@@ -13,6 +13,8 @@ from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
 from vllm.model_executor.layers.quantization.modelopt import ModelOptFp8MoEMethod
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+from vllm_omni.platforms import current_omni_platform
+
 from .strategy import _validate_positive_finite_scale
 
 if TYPE_CHECKING:
@@ -48,7 +50,7 @@ if HAS_TRITON:
 
 
 def _dequant_expert_weight(weight: torch.Tensor, scale: torch.Tensor, *, swap_halves: bool = False) -> torch.Tensor:
-    if HAS_TRITON and weight.is_cuda and weight.is_contiguous():
+    if HAS_TRITON and current_omni_platform.is_cuda() and weight.is_cuda and weight.is_contiguous():
         output = torch.empty_like(weight, dtype=torch.bfloat16)
         expert_elems = weight.shape[1] * weight.shape[2]
         _dequant_experts_kernel[(triton.cdiv(expert_elems, 1024), weight.shape[0])](

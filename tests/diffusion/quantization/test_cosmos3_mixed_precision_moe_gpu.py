@@ -48,8 +48,9 @@ HUNYUAN_FP8 = os.environ.get("HUNYUAN_IMAGE3_FP8_MODEL", "feizhai123/hunyuan-ima
 
 @hardware_test(res={"cuda": ["H100", "B200"]})
 @pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize("on_cuda", [True, False])
 @pytest.mark.parametrize("backend", [Fp8MoeBackend.TRITON, Fp8MoeBackend.FLASHINFER_CUTLASS])
-def test_fused_expert_dequantization(monkeypatch, backend: Fp8MoeBackend) -> None:
+def test_fused_expert_dequantization(monkeypatch, backend: Fp8MoeBackend, on_cuda: bool) -> None:
     kernel, grids = moe._dequant_experts_kernel, []
 
     class KernelSpy:
@@ -58,6 +59,7 @@ def test_fused_expert_dequantization(monkeypatch, backend: Fp8MoeBackend) -> Non
             return kernel[grid]
 
     monkeypatch.setattr(moe, "_dequant_experts_kernel", KernelSpy())
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: on_cuda)
     device = torch.device("cuda:0")
     generator = torch.Generator(device).manual_seed(0)
     layer = torch.nn.Module()
@@ -79,7 +81,7 @@ def test_fused_expert_dequantization(monkeypatch, backend: Fp8MoeBackend) -> Non
 
         for result, reference in zip(actual, expected, strict=True):
             torch.testing.assert_close(result, reference, rtol=0, atol=0)
-    assert len(grids) == 4
+    assert len(grids) == (4 if on_cuda else 0)
 
 
 @pytest.fixture
