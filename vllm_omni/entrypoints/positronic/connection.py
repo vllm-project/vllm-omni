@@ -41,7 +41,6 @@ def authorized(request: Request | WebSocket) -> bool:
 
 async def refuse(websocket: WebSocket, reason: str) -> None:
     await websocket.send_bytes(pack({"status": "error", "error": reason}))
-    # Close frames carry at most 123 bytes of UTF-8 reason; the full text is in the error payload.
     await websocket.close(code=1008, reason=reason.encode("utf-8")[:120].decode("utf-8", "ignore"))
 
 
@@ -125,7 +124,7 @@ async def handle_session(websocket: WebSocket, model_id: str | None = None) -> N
         await refuse(websocket, "Unknown model; see /api/v1/models")
         return
     defaults = {
-        **serving._get_policy_model_config(serving.engine_client),
+        **serving.get_policy_model_config(serving.engine_client),
         **{k: config[k] for k in ("stack_keys", "embodiment") if k in config},
     }
     for params in get_default_sampling_params_list(serving.engine_client):
@@ -175,20 +174,17 @@ async def handle_session(websocket: WebSocket, model_id: str | None = None) -> N
                     codec_timing,
                     tuple(config.get("camera_keys", ("image.exterior", "image.wrist"))),
                 )
-                # Transport settings belong to the connection, never to untrusted observations.
                 supplied = obs.get("task")
                 if not isinstance(supplied, (str, bytes)) or not supplied:
                     supplied = obs.get("prompt")
                 if isinstance(supplied, (str, bytes)) and supplied:
                     prompt = decode_prompt(supplied).strip() or prompt
             except (ValueError, TypeError, OSError) as exc:
-                # Malformed, oversized or unsupported client input is the client's error, not a failure.
                 logger.info("Positronic observation rejected on %s: %s", session_id, exc)
                 await refuse(websocket, f"Invalid observation: {exc}")
                 return
             decoded = time.monotonic()
             request = _build_policy_request(serving, obs, prompt, session_id, options, cast(int, values["sample_seed"]))
-            # Mark before awaiting: a failed or cancelled inference may already own worker state.
             allocated = True
             output = await await_policy(serving.generate_result(request), receive, websocket)
             payload = output.multimodal_output
