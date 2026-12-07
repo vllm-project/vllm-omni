@@ -47,7 +47,7 @@ steps:
             exit $$EXIT
       - label: ":full_moon: Omni · Qwen3-Omni · Duplex Omni-DuplexEval Accuracy and Perf Test"
         key: nightly-omni-performance-qwen3-omni-duplex-omni-duplex-eval
-        source_file_dependencies: [omni_qwen3_omni_duplex_perf, ci_npu, omni_v2_runtime]
+        source_file_dependencies: [omni_qwen3_omni_duplex_perf, ci_npu, omni_worker_runtime]
         timeout_in_minutes: 120
         depends_on: image-build-a3
         mirror_hardwares: a3_npu_4
@@ -254,16 +254,16 @@ steps:
     key: nightly-tts-test-group
     if: build.env("NIGHTLY") == "1" || build.pull_request.labels includes "nightly-test"
     steps:
-      - label: ":sound: TTS · MOSS-TTS Local MRV2 Test (A3)"
-        key: nightly-tts-moss-local-mrv2-npu
-        source_file_dependencies: tts_moss_tts_local_npu_mrv2_function
+      - label: ":sound: TTS · MOSS-TTS Local Test (A3)"
+        key: nightly-tts-moss-local-npu
+        source_file_dependencies: tts_moss_tts_local_npu_function
         depends_on: image-build-a3
         mirror_hardwares: a3_npu_2
         timeout_in_minutes: 60
         env:
           VLLM_WORKER_MULTIPROC_METHOD: spawn
         commands:
-          - pytest -s -v tests/e2e/online_serving/test_moss_tts_local_npu_mrv2.py -m 'full_model and npu and A3' --run-level 'full_model'
+          - pytest -s -v tests/e2e/online_serving/test_moss_tts_local_npu.py -m 'full_model and npu and A3' --run-level 'full_model'
 
       - label: ":full_moon: TTS · Perf Test"
         source_file_dependencies: tts_qwen3_tts_perf
@@ -308,8 +308,8 @@ steps:
             -m "full_model and diffusion and npu and A3 and cards_1"
             --run-level full_model
             --junitxml=tests/e2e/accuracy/artifacts/qwen_image_21/pytest.xml'
-      - label: ":full_moon: Diffusion Perf · HunyuanImage3 TP=2 CFGP=2"
-        source_file_dependencies: diffusion_hunyuan_image3_perf
+      - label: ":full_moon: HunyuanImage3 Distil INT8 · A3 · AR TP2 + DiT SP2"
+        source_file_dependencies: diffusion_hunyuan_image3_perf_npu
         timeout_in_minutes: 180
         depends_on: image-build-a3
         mirror_hardwares: a3_npu_4
@@ -317,17 +317,17 @@ steps:
           VLLM_WORKER_MULTIPROC_METHOD: spawn
           HF_TOKEN: "${HF_TOKEN}"
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
+        artifact_paths:
+          - tests/dfx/perf/results/*.json
         commands:
-          - export DIFFUSION_BENCHMARK_DIR=tests/dfx/perf/results
-          - |
-            set +e
-            pytest -s -v tests/dfx/perf/scripts/run_diffusion_benchmark.py --assert-baseline -m A3 --test-config-file tests/dfx/perf/tests/test_hunyuan_image_tp2_cfgp2.json
-            EXIT=$$?
-            buildkite-agent artifact upload "tests/dfx/perf/results/diffusion_result_*.json"
-            buildkite-agent artifact upload "tests/dfx/perf/results/logs/*.log"
-            exit $$EXIT
-      - label: ":full_moon: Diffusion Perf · HunyuanImage3 TP=2 SP=2"
-        source_file_dependencies: diffusion_hunyuan_image3_perf
+          - export BENCHMARK_DIR=tests/dfx/perf/results
+          - >-
+            pytest -sv tests/dfx/perf/scripts/run_benchmark.py
+            --assert-baseline
+            --test-config-file tests/dfx/perf/tests/test_hunyuan_image3_ar_tp2_dit_sp2.json
+            -m "full_model and diffusion and npu and A3 and cards_4" --run-level full_model
+      - label: ":full_moon: HunyuanImage3 Distil INT8 · A3 · DiT SP4"
+        source_file_dependencies: diffusion_hunyuan_image3_perf_npu
         timeout_in_minutes: 180
         depends_on: image-build-a3
         mirror_hardwares: a3_npu_4
@@ -335,33 +335,15 @@ steps:
           VLLM_WORKER_MULTIPROC_METHOD: spawn
           HF_TOKEN: "${HF_TOKEN}"
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
+        artifact_paths:
+          - tests/dfx/perf/results/*.json
         commands:
-          - export DIFFUSION_BENCHMARK_DIR=tests/dfx/perf/results
-          - |
-            set +e
-            pytest -s -v tests/dfx/perf/scripts/run_diffusion_benchmark.py --assert-baseline -m A3 --test-config-file tests/dfx/perf/tests/test_hunyuan_image_tp2_sp2.json
-            EXIT=$$?
-            buildkite-agent artifact upload "tests/dfx/perf/results/diffusion_result_*.json"
-            buildkite-agent artifact upload "tests/dfx/perf/results/logs/*.log"
-            exit $$EXIT
-      - label: ":full_moon: Diffusion Perf · HunyuanImage3 TP=4"
-        source_file_dependencies: diffusion_hunyuan_image3_perf
-        timeout_in_minutes: 180
-        depends_on: image-build-a3
-        mirror_hardwares: a3_npu_4
-        env:
-          VLLM_WORKER_MULTIPROC_METHOD: spawn
-          HF_TOKEN: "${HF_TOKEN}"
-          DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
-        commands:
-          - export DIFFUSION_BENCHMARK_DIR=tests/dfx/perf/results
-          - |
-            set +e
-            pytest -s -v tests/dfx/perf/scripts/run_diffusion_benchmark.py --assert-baseline -m A3 --test-config-file tests/dfx/perf/tests/test_hunyuan_image_tp4.json
-            EXIT=$$?
-            buildkite-agent artifact upload "tests/dfx/perf/results/diffusion_result_*.json"
-            buildkite-agent artifact upload "tests/dfx/perf/results/logs/*.log"
-            exit $$EXIT
+          - export BENCHMARK_DIR=tests/dfx/perf/results
+          - >-
+            pytest -sv tests/dfx/perf/scripts/run_benchmark.py
+            --assert-baseline
+            --test-config-file tests/dfx/perf/tests/test_hunyuan_image3_dit_sp4.json
+            -m "full_model and diffusion and npu and A3 and cards_4" --run-level full_model
       - label: ":full_moon: HunyuanImage3 Accuracy (4 NPU)"
         key: nightly-hunyuan-image3-accuracy-npu
         source_file_dependencies: diffusion_hunyuan_image3_accuracy
@@ -416,6 +398,29 @@ steps:
             EXIT=$$?
             buildkite-agent artifact upload "tests/dfx/perf/results/*.json"
             exit $$EXIT
+      - label: ":full_moon: Diffusion X2I(&A&T) · Perf Test · Qwen-Image-2.1-Turbo · Single-NPU"
+        source_file_dependencies: diffusion_qwen_image_21_turbo_perf
+        key: nightly-diffusion-x2iat-performance-qwen-image-21-turbo-single-npu
+        timeout_in_minutes: 180
+        depends_on: image-build-a3
+        mirror_hardwares: a3_npu_2
+        env:
+          VLLM_WORKER_MULTIPROC_METHOD: spawn
+          HF_TOKEN: "${HF_TOKEN}"
+          DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
+          PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+        commands:
+          - export BENCHMARK_DIR=tests/dfx/perf/results
+          - |
+            set +e
+            pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline -m "npu and A3 and cards_1" --test-config-file tests/dfx/perf/tests/test_qwen_image_21_turbo_vllm_omni.json
+            EXIT=$$?
+            buildkite-agent artifact upload "tests/dfx/perf/results/*.json"
+            UPLOAD_EXIT=$$?
+            if [ $$EXIT -ne 0 ]; then
+              exit $$EXIT
+            fi
+            exit $$UPLOAD_EXIT
       - label: ":full_moon: Diffusion X2I(&A&T) · MiniMax-H3-Image · Diffusers Accuracy Calibration · A3"
         key: nightly-diffusion-minimax-h3-image-diffusers-accuracy-a3
         source_file_dependencies: [diffusion_minimax_h3_image_diffusers_accuracy, ci_npu]
@@ -449,24 +454,6 @@ steps:
           - |
             set +e
             pytest -sv tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/tests/test_minimax_h3_image_vllm_omni.json -m "full_model and diffusion and npu and A3 and cards_2" --run-level full_model
-            EXIT=$$?
-            buildkite-agent artifact upload "tests/dfx/perf/results/*.json"
-            exit $$EXIT
-      - label: ":full_moon: Diffusion X2I(&A&T) · MiniMax-H3-Image · Perf · A3 2-card (4 dies)"
-        source_file_dependencies: [diffusion_minimax_h3_image_perf, ci_npu]
-        key: nightly-diffusion-x2iat-performance-minimax-h3-image-a3-2card
-        timeout_in_minutes: 60
-        depends_on: image-build-a3
-        mirror_hardwares: a3_npu_4
-        env:
-          VLLM_WORKER_MULTIPROC_METHOD: spawn
-          PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
-          HCCL_NPU_SOCKET_PORT_RANGE: auto
-        commands:
-          - export BENCHMARK_DIR=tests/dfx/perf/results
-          - |
-            set +e
-            pytest -sv tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/tests/test_minimax_h3_image_vllm_omni.json -m "full_model and diffusion and npu and A3 and cards_4" --run-level full_model
             EXIT=$$?
             buildkite-agent artifact upload "tests/dfx/perf/results/*.json"
             exit $$EXIT
@@ -581,26 +568,6 @@ steps:
         commands:
           - pytest -s -v tests/e2e/accuracy/hunyuanvideo15_t2v/test_hunyuanvideo15_t2v_video_similarity.py -m "full_model and diffusion and npu and A3 and cards_1" --run-level full_model
           - pytest -s -v tests/e2e/accuracy/hunyuanvideo15_i2v/test_hunyuanvideo15_i2v_video_similarity.py -m "full_model and diffusion and npu and A3 and cards_1" --run-level full_model
-      - label: ":full_moon: Diffusion X2V · HunyuanVideo-1.5 Perf Test"
-        source_file_dependencies: diffusion_hunyuan_video_perf
-        key: nightly-diffusion-x2v-performance-hunyuanvideo15
-        timeout_in_minutes: 180
-        depends_on: image-build-a3
-        mirror_hardwares: a3_npu_2
-        env:
-          VLLM_WORKER_MULTIPROC_METHOD: spawn
-          VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
-          HF_TOKEN: "${HF_TOKEN}"
-          HF_HUB_OFFLINE: "1"
-          DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
-        commands:
-          - export BENCHMARK_DIR=tests/dfx/perf/results
-          - |
-            set +e
-            pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline -m "npu and A3" --test-config-file tests/dfx/perf/tests/test_hunyuanvideo15_t2v_vllm_omni.json
-            EXIT=$$?
-            buildkite-agent artifact upload "tests/dfx/perf/results/*.json"
-            exit $$EXIT
       - label: ":full_moon: Diffusion X2V · Wan 2.2 Function Test"
         source_file_dependencies: diffusion_wan22_function
         timeout_in_minutes: 180
