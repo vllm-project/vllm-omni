@@ -9,7 +9,6 @@ import pytest
 import requests
 import soundfile
 import torch
-from prometheus_client.parser import text_string_to_metric_families
 
 from tests.helpers.mark import hardware_test
 from tests.helpers.runtime import OmniServerParams
@@ -43,19 +42,6 @@ def audio_watermarker() -> Generator[AudioSealWatermarker, None, None]:
     watermarker.close()
 
 
-def _watermark_counts(base_url: str) -> dict[str, int]:
-    """Read the server's watermark request counts by status."""
-    metrics = requests.get(f"{base_url}/metrics", timeout=30).text
-    counts = {}
-    for family in text_string_to_metric_families(metrics):
-        for sample in family.samples:
-            if sample.name == "vllm_omni:watermark_requests_total":
-                # Audio is the only modality with a watermarker on this server
-                assert sample.labels["modality"] == "audio"
-                counts[sample.labels["status"]] = int(sample.value)
-    return counts
-
-
 @pytest.mark.advanced_model
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
@@ -82,7 +68,7 @@ def test_tts_audio_watermarking(
     if stream:
         payload["stream_format"] = "audio"
     # Watermarking metrics should be reported at startup time, before counting
-    counts_before = _watermark_counts(online_client.base_url)
+    counts_before = online_client.get_watermark_request_counts("audio")
     assert counts_before.keys() == {"watermarked", "skipped", "not_watermarked"}
     # Ensure that the appropriate status is incremented
     status = "watermarked" if watermarking else "not_watermarked"
@@ -101,4 +87,4 @@ def test_tts_audio_watermarking(
     samples = torch.from_numpy(audio.T.copy()).unsqueeze(0)
 
     assert audio_watermarker.is_watermarked(AudioTensor(samples, sample_rate)) is watermarking
-    assert _watermark_counts(online_client.base_url) == expected_counts
+    assert online_client.get_watermark_request_counts("audio") == expected_counts

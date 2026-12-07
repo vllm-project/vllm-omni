@@ -1391,17 +1391,16 @@ class _OffsetAudioWatermarker(AudioWatermarkerBase[None]):
 
 
 class _FailingAudioWatermarker(_OffsetAudioWatermarker):
-    """A fake watermarker whose backend fails after n_until_fail happy calls."""
+    """A fake watermarker whose backend fails while fail is set."""
 
-    def __init__(self, n_until_fail: int = 0) -> None:
+    def __init__(self, fail: bool = True) -> None:
         super().__init__()
-        self.n_until_fail = n_until_fail
+        self.fail = fail
 
     def _watermark_audio(self, data: AudioTensor, state: None) -> AudioTensor:
-        if self.n_until_fail:
-            self.n_until_fail -= 1
-            return super()._watermark_audio(data, state)
-        raise RuntimeError("watermarking failed")
+        if self.fail:
+            raise RuntimeError("watermarking failed")
+        return super()._watermark_audio(data, state)
 
 
 def _audio_stage_pool(
@@ -1471,13 +1470,15 @@ def _watermark_counts(model_name: str) -> dict[str, float]:
 async def _start_failing_stream(
     model_name: str, prom_metrics: OmniPrometheusMetrics, strict: bool, req_id: str
 ) -> StagePool:
-    pool = await _llm_audio_pool_with_request(_FailingAudioWatermarker(n_until_fail=1), strict=strict, req_id=req_id)
+    watermarker = _FailingAudioWatermarker(fail=False)
+    pool = await _llm_audio_pool_with_request(watermarker, strict=strict, req_id=req_id)
 
     # The first chunk is watermarked, and nothing is counted before the request ends
     await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False), prom_metrics=prom_metrics)
     assert _watermark_counts(model_name) == {}
 
     # The second chunk fails. Note that the error output ends the request if strict is True
+    watermarker.fail = True
     await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False), prom_metrics=prom_metrics)
     return pool
 
@@ -1670,6 +1671,60 @@ async def test_request_aborted_during_watermarking_is_not_counted(request: pytes
     release_watermark.set()
     await asyncio.gather(processing, aborting)
     assert _watermark_counts(model_name) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("count", "failed_period_counts"),
+    [
+        pytest.param(True, {"skipped": 1}),
+        pytest.param(False, {}),
+    ],
+)
+async def test_watermark_period_is_counted_by_its_own_chunks(
+    request: pytest.FixtureRequest, count: bool, failed_period_counts: dict[str, float]
+) -> None:
+    """Ensure each period of a long-running request, e.g., a duplex response, is counted by its own chunks, if at all."""
+    model_name = request.node.nodeid
+    prom_metrics = OmniPrometheusMetrics(model_name=model_name)
+    req_id = "resumable-req"
+    watermarker = _FailingAudioWatermarker()
+    pool = await _llm_audio_pool_with_request(watermarker, strict=False, req_id=req_id)
+
+    # A period with a failed chunk is skipped if it's counted (e.g., a completed response), and not otherwise
+    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False), prom_metrics=prom_metrics)
+    pool.end_watermark_period([req_id], prom_metrics, count=count)
+    assert _watermark_counts(model_name) == failed_period_counts
+
+    # Run a successful watermarking and ensure the previous fail count doesn't carry forward too
+    watermarker.fail = False
+    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False), prom_metrics=prom_metrics)
+    pool.end_watermark_period([req_id], prom_metrics, count=True)
+    assert _watermark_counts(model_name) == failed_period_counts | {"watermarked": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("strict", "finished", "counts"),
+    [
+        pytest.param(False, True, {"watermarked": 1}),
+        pytest.param(True, False, {"skipped": 1}),
+    ],
+)
+async def test_ended_request_is_not_counted_again_at_watermark_period_end(
+    request: pytest.FixtureRequest, strict: bool, finished: bool, counts: dict[str, float]
+) -> None:
+    """Ensure a request that ended, by finishing or failing strict watermarking, isn't counted again at its period end."""
+    model_name = request.node.nodeid
+    prom_metrics = OmniPrometheusMetrics(model_name=model_name)
+    req_id = "resumable-req"
+    # Watermarking only fails with strict set here, which ends the request
+    pool = await _llm_audio_pool_with_request(_FailingAudioWatermarker(fail=strict), strict=strict, req_id=req_id)
+
+    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=finished), prom_metrics=prom_metrics)
+    assert _watermark_counts(model_name) == counts
+    pool.end_watermark_period([req_id], prom_metrics, count=True)
+    assert _watermark_counts(model_name) == counts
 
 
 @pytest.mark.asyncio
