@@ -1,0 +1,104 @@
+[
+  {
+    "test_name": "test_qwen3_tts_base",
+    "mark": [
+      {
+        "hardware_marks": {
+          "res": {
+            "cuda": "H100",
+            "npu": "A3"
+          },
+          "num_cards": 2
+        }
+      },
+      "full_model",
+      "tts"
+    ],
+    "server_params": {
+      "model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+      "stage_overrides": {
+        "1": {
+          "devices": "1"
+        }
+      }
+    },
+    "benchmark_params": [
+      {
+        "task": "voice_clone",
+        "eval_phase": "throughput",
+        "dataset_name": "seed-tts",
+        "backend": "openai-audio-speech",
+        "endpoint": "/v1/audio/speech",
+        "dataset_path": "linyueqian/seed-tts-eval-subset",
+        "num_prompts": [
+          128
+        ],
+        "max_concurrency": [
+          64
+        ],
+        "seed_tts_locale": "en",
+        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_icl",
+        "baseline_confirmation": {
+          "H100": {
+            "metrics": [
+              "median_audio_ttfp_ms",
+              "mean_audio_ttfp_ms"
+            ],
+            "attempts": 3,
+            "tolerance": [
+              0.2
+            ]
+          }
+        },
+        "baseline": {
+          "H100": {
+            "median_audio_ttfp_ms": [
+              596.889
+            ],
+            "median_audio_rtf": [
+              0.3753
+            ],
+            "audio_throughput": [
+              159.1806
+            ],
+            "request_throughput": [
+              37.1243
+            ],
+            "mean_e2el_ms": [
+              1579.9485
+            ],
+            "mean_audio_ttfp_ms": [
+              629.0015
+            ],
+            "mean_audio_rtf": [
+              0.3847
+            ]
+          },
+          "A3": {
+            "median_audio_ttfp_ms": [
+              1140.1605
+            ],
+            "median_audio_rtf": [
+              1.7064
+            ],
+            "audio_throughput": [
+              31.6908
+            ],
+            "request_throughput": [
+              7.0458
+            ],
+            "mean_e2el_ms": [
+              7559.9614
+            ],
+            "mean_audio_ttfp_ms": [
+              1336.6221
+            ],
+            "mean_audio_rtf": [
+              1.7718
+            ]
+          }
+        }
+      }
+    ]
+  }
+]
