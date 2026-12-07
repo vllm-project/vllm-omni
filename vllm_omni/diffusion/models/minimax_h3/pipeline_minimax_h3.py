@@ -2898,6 +2898,47 @@ class MiniMaxH3Pipeline(
             audio_t=audio_t,
         )
 
+    @staticmethod
+    def _trim_decoded_audio(audio_np: np.ndarray, trim: Mapping[str, Any] | None) -> np.ndarray:
+        if audio_np.ndim == 3 and audio_np.shape[0] == 1:
+            audio_np = audio_np[0]
+        if trim is not None:
+            # A continuation's hidden overlap is decoded for causal context, never encoded.
+            audio_np = audio_np[..., round(audio_np.shape[-1] * trim["audio_fraction"]) :]
+        return audio_np
+
+    def _audio_waveform_source(self, audio_latent: torch.Tensor, trim: Mapping[str, Any] | None):
+        """Return the waveform, or a fetch callable when it can decode concurrently.
+
+        A fetch callable is returned only when the audio VAE stays resident:
+        moving the component would race the still-running side-stream decode.
+        """
+        staged = self._uses_manual_component_offload(self.audio_vae) or bool(
+            getattr(self, "_model_cpu_offload_modules", None)
+        )
+        if staged or self.device.type != "cuda":
+            audio = self.audio_vae.decode_latent(audio_latent)
+            return self._trim_decoded_audio(audio.detach().float().cpu().numpy(), trim)
+
+        stream = getattr(self, "_h3_audio_stream", None)
+        if stream is None:
+            stream = torch.cuda.Stream(device=self.device, priority=-1)
+            self._h3_audio_stream = stream
+        stream.wait_stream(torch.cuda.current_stream(self.device))
+        audio_latent.record_stream(stream)
+        ready = torch.cuda.Event()
+        with torch.cuda.stream(stream):
+            decoded = self.audio_vae.decode_latent(audio_latent).detach().float()
+            host = torch.empty(decoded.shape, dtype=torch.float32, pin_memory=True)
+            host.copy_(decoded, non_blocking=True)
+            ready.record(stream)
+
+        def fetch() -> np.ndarray:
+            ready.synchronize()
+            return self._trim_decoded_audio(host.numpy(), trim)
+
+        return fetch
+
     def decode_to_mp4(
         self,
         video_latent: torch.Tensor,
@@ -2913,11 +2954,13 @@ class MiniMaxH3Pipeline(
     ) -> bytes:
         """Decode and encode one output on the worker without full-video materialization.
 
-        Audio is decoded first so the incremental mux session can attach its
-        audio stream before temporal video chunks arrive. Everything after a
-        chunk is committed -- crop, quantization, transfer, encoding -- is the
-        shared consumer's job; this method only supplies what is specific to
-        H3: the audio waveform, the requested-size crop, and the fixed rate.
+        The mux session declares its audio stream before temporal video chunks
+        arrive and fetches the waveform after it has muxed the first frame, so
+        the audio decode runs on a side stream while the first video chunk is
+        still being decoded. Everything after a chunk is committed -- crop,
+        quantization, transfer, encoding -- is the shared consumer's job; this
+        method only supplies what is specific to H3: the audio waveform, the
+        requested-size crop, and the fixed rate.
 
         Every rank of a distributed VAE group drives the temporal collectives,
         but only the output owner receives chunks, so a peer rank returns empty
@@ -2935,18 +2978,15 @@ class MiniMaxH3Pipeline(
         decode_failed = False
         try:
             with self._component_on_device(self.audio_vae):
-                audio = self.audio_vae.decode_latent(audio_latent)
-                audio_np = audio.detach().float().cpu().numpy()
-                if audio_np.ndim == 3 and audio_np.shape[0] == 1:
-                    audio_np = audio_np[0]
-                if trim is not None:
-                    # A continuation's hidden overlap is decoded for causal context, never encoded.
-                    audio_np = audio_np[..., round(audio_np.shape[-1] * trim["audio_fraction"]) :]
+                audio_source = self._audio_waveform_source(audio_latent, trim)
                 session = ChunkedVideoMP4Session(
                     value_range=self.video_vae.chunk_value_range,
                     fps=MINIMAX_H3_FPS,
-                    audio_waveforms=[audio_np],
+                    audio_waveforms=[audio_source],
                     audio_sample_rate=MINIMAX_H3_AUDIO_SAMPLE_RATE,
+                    # H3 decodes 32 kHz stereo, so the stream can be declared
+                    # before the waveform exists.
+                    audio_layout="stereo",
                     batch_frames=batch_frames,
                     max_pending=max_pending,
                     video_codec_options=video_codec_options,

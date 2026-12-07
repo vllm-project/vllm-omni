@@ -124,6 +124,90 @@ def test_ready_audio_is_encoded_before_waiting_for_video(audio_done, eager_sessi
     assert result
 
 
+def test_lazy_audio_is_fetched_once_after_the_first_frame() -> None:
+    """A callable waveform defers the producer's work until video encoding starts."""
+    frames = _frames()
+    fetches: list[int] = []
+    observed: list[int] = []
+
+    def video():
+        for index, frame in enumerate(frames):
+            observed.append(len(fetches))
+            yield av.VideoFrame.from_ndarray(frame, format="rgb24")
+
+    def waveform() -> np.ndarray:
+        fetches.append(1)
+        time = np.arange(8000, dtype=np.float32) / 24000
+        return np.stack([0.1 * np.sin(2 * np.pi * frequency * time) for frequency in (440, 660)])
+
+    result = mux_av_video_audio_bytes(
+        video(),
+        width=24,
+        height=16,
+        fps=24,
+        audio_waveform=waveform,
+        audio_sample_rate=24000,
+        audio_layout="stereo",
+    )
+
+    assert observed[0] == 0, "waveform fetched before the first frame was muxed"
+    assert observed[1] == 1, "waveform was not fetched between frame 0 and frame 1"
+    assert len(fetches) == 1, "waveform must be fetched exactly once"
+    with av.open(io.BytesIO(result)) as container:
+        assert container.streams.audio
+
+
+def test_lazy_audio_requires_a_declared_layout() -> None:
+    with pytest.raises(ValueError, match="audio_layout"):
+        mux_av_video_audio_bytes(
+            (av.VideoFrame.from_ndarray(frame, format="rgb24") for frame in _frames()),
+            width=24,
+            height=16,
+            fps=24,
+            audio_waveform=lambda: np.zeros((2, 8000), dtype=np.float32),
+            audio_sample_rate=24000,
+        )
+
+
+def test_lazy_audio_rejects_a_layout_mismatch() -> None:
+    with pytest.raises(ValueError, match="channels"):
+        mux_av_video_audio_bytes(
+            (av.VideoFrame.from_ndarray(frame, format="rgb24") for frame in _frames()),
+            width=24,
+            height=16,
+            fps=24,
+            audio_waveform=lambda: np.zeros((1, 8000), dtype=np.float32),
+            audio_sample_rate=24000,
+            audio_layout="stereo",
+        )
+
+
+def test_chunked_session_accepts_a_lazy_waveform() -> None:
+    import torch
+
+    fetched: list[int] = []
+
+    def waveform() -> np.ndarray:
+        fetched.append(1)
+        return np.zeros((2, 8000), dtype=np.float32)
+
+    session = ChunkedVideoMP4Session(
+        value_range=(0.0, 1.0),
+        fps=24,
+        audio_waveforms=[waveform],
+        audio_sample_rate=24000,
+        audio_layout="stereo",
+        transfer_slots=0,
+    )
+    try:
+        session.start(width=24, height=16, batch_size=1)
+        session.push(torch.zeros(1, 3, 8, 16, 24))
+        assert session.finish()
+    finally:
+        session.abort()
+    assert fetched, "the session never fetched the lazy waveform"
+
+
 @pytest.mark.parametrize("encode_audio_first", [False, True])
 def test_early_audio_preserves_decoded_media_and_timestamps(encode_audio_first) -> None:
     """Moving AAC work must preserve samples, video pixels and stream timing."""

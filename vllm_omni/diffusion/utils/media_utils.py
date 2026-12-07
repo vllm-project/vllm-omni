@@ -91,8 +91,9 @@ class ChunkedMP4Encoder:
         width: int,
         height: int,
         fps: float,
-        audio_waveform: np.ndarray | None = None,
+        audio_waveform: np.ndarray | Callable[[], np.ndarray] | None = None,
         audio_sample_rate: int | None = None,
+        audio_layout: str | None = None,
         max_pending: int = 2,
         video_codec: str = "h264",
         audio_codec: str = "aac",
@@ -124,11 +125,12 @@ class ChunkedMP4Encoder:
                     audio_waveform=audio_waveform,
                     fps=fps,
                     audio_sample_rate=audio_sample_rate,
+                    audio_layout=audio_layout,
                     video_codec=video_codec,
                     audio_codec=audio_codec,
                     crf=crf,
                     video_codec_options=video_codec_options,
-                    encode_audio_first=True,
+                    encode_audio_first=not callable(audio_waveform),
                 )
             except BaseException as exc:
                 self._error = exc
@@ -701,21 +703,39 @@ def mux_video_audio_ffmpeg_bytes(
             return output.read()
 
 
+def _as_channel_major(samples: np.ndarray) -> np.ndarray:
+    """Return audio as ``(channels, samples)`` float32, transposing if needed."""
+    if samples.ndim == 1:
+        return samples.reshape(1, -1)
+    if samples.ndim == 2 and samples.shape[0] > samples.shape[1]:
+        return np.ascontiguousarray(samples.T)
+    return samples
+
+
 def mux_av_video_audio_bytes(
     video_frames: Iterable[av.VideoFrame],
     width: int,
     height: int,
-    audio_waveform: np.ndarray | None = None,
+    audio_waveform: np.ndarray | Callable[[], np.ndarray] | None = None,
     *,
     fps: float = 25.0,
     audio_sample_rate: int | None = None,
+    audio_layout: str | None = None,
     video_codec: str = "h264",
     audio_codec: str = "aac",
     crf: str = "18",
     video_codec_options: dict[str, str] | None = None,
     encode_audio_first: bool = False,
 ) -> bytes:
-    """Mux MP4 bytes, optionally encoding ready audio before waiting for video."""
+    """Mux MP4 bytes, optionally encoding ready audio before waiting for video.
+
+    ``audio_waveform`` may be a callable that returns the waveform. The audio
+    stream is then declared up front from ``audio_layout`` and the waveform is
+    fetched and encoded right after the first video frame is muxed, so a
+    producer that is still decoding audio overlaps video encoding instead of
+    delaying it.
+    """
+    lazy_audio = callable(audio_waveform)
     buf = io.BytesIO()
     with cast(Any, av.open(buf, mode="w", format="mp4")) as container:
         v_stream = cast(
@@ -736,18 +756,26 @@ def mux_av_video_audio_bytes(
         layout: str | None = None
         if audio_waveform is not None:
             effective_audio_sample_rate = 44100 if audio_sample_rate is None else audio_sample_rate
-            samples = audio_waveform.astype(np.float32)
-            if samples.ndim == 1:
-                samples = samples.reshape(1, -1)
-            elif samples.ndim == 2 and samples.shape[0] > samples.shape[1]:
-                samples = np.ascontiguousarray(samples.T)
-            num_channels = samples.shape[0]
-            layout = "stereo" if num_channels >= 2 else "mono"
+            if lazy_audio:
+                if audio_layout is None:
+                    raise ValueError("audio_layout is required when audio_waveform is a callable")
+                layout = audio_layout
+            else:
+                samples = _as_channel_major(audio_waveform.astype(np.float32))
+                layout = "stereo" if samples.shape[0] >= 2 else "mono"
             a_stream = cast(av.AudioStream, container.add_stream(audio_codec, rate=effective_audio_sample_rate))
             a_stream.layout = layout
 
         def encode_audio() -> None:
+            nonlocal samples
             if a_stream is not None and audio_waveform is not None:
+                if lazy_audio:
+                    samples = _as_channel_major(np.asarray(audio_waveform(), dtype=np.float32))
+                    expected_channels = {"mono": 1, "stereo": 2}.get(layout or "")
+                    if expected_channels is not None and samples.shape[0] != expected_channels:
+                        raise ValueError(
+                            f"audio_waveform returned {samples.shape[0]} channels, audio_layout is {layout!r}"
+                        )
                 if samples is None or layout is None:
                     raise ValueError("Audio samples were not prepared for muxing.")
                 audio_frame = av.AudioFrame.from_ndarray(samples, format="fltp", layout=layout)
@@ -764,14 +792,18 @@ def mux_av_video_audio_bytes(
 
         if encode_audio_first:
             encode_audio()
+        audio_muxed = encode_audio_first
 
-        for frame in video_frames:
+        for frame_index, frame in enumerate(video_frames):
             for packet in v_stream.encode(frame):
                 container.mux(packet)
+            if lazy_audio and not audio_muxed:
+                encode_audio()
+                audio_muxed = True
         for packet in v_stream.encode():
             container.mux(packet)
 
-        if not encode_audio_first:
+        if not audio_muxed:
             encode_audio()
 
     return buf.getvalue()

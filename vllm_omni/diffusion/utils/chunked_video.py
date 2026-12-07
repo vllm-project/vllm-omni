@@ -361,8 +361,9 @@ class ChunkedVideoMP4Session:
         *,
         value_range: tuple[float, float],
         fps: float,
-        audio_waveforms: list[np.ndarray | None] | None = None,
+        audio_waveforms: list[np.ndarray | Callable[[], np.ndarray] | None] | None = None,
         audio_sample_rate: int | None = None,
+        audio_layout: str | None = None,
         batch_frames: int = 1,
         max_pending: int = 2,
         video_codec_options: dict[str, str] | None = None,
@@ -381,6 +382,7 @@ class ChunkedVideoMP4Session:
         self._fps = fps
         self._audio_waveforms = audio_waveforms
         self._audio_sample_rate = audio_sample_rate
+        self._audio_layout = audio_layout
         self._batch_frames = batch_frames
         self._max_pending = max_pending
         self._video_codec_options = video_codec_options
@@ -414,6 +416,7 @@ class ChunkedVideoMP4Session:
                         fps=self._fps,
                         audio_waveform=waveform,
                         audio_sample_rate=self._audio_sample_rate,
+                        audio_layout=self._audio_layout,
                         max_pending=self._max_pending,
                         video_codec_options=self._video_codec_options,
                     )
@@ -530,7 +533,7 @@ class ChunkedVideoMP4Session:
             )
         return self._ring
 
-    def _waveform_for(self, index: int, batch_size: int) -> np.ndarray | None:
+    def _waveform_for(self, index: int, batch_size: int) -> np.ndarray | Callable[[], np.ndarray] | None:
         if self._audio_waveforms is None:
             return None
         if len(self._audio_waveforms) != batch_size:
