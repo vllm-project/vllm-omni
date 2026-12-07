@@ -496,7 +496,7 @@ class Qwen3OmniMoeForConditionalGeneration(
                 from vllm_omni.model_executor.models.qwen3_omni.codec_stream import CodecStream
 
                 self.codec_stream = CodecStream(
-                    slots, int(extra.get("initial_codec_chunk_frames", 0)), int(extra.get("codec_chunk_frames", 25))
+                    slots, int(extra.get("initial_codec_chunk_frames") or 0), int(extra.get("codec_chunk_frames", 25))
                 )
                 self.requires_request_ids = True
                 self.on_requests_finished = self.codec_stream.release_requests
@@ -2111,18 +2111,19 @@ class Qwen3OmniMoeForConditionalGeneration(
         # ``codec_graph_batch_sizes``, e.g. [2, 3, 4, 6, 8, 12, 16]).
         batch_sizes = self._get_codec_connector_extra().get("codec_graph_batch_sizes") or ()
         max_batch_size = self.vllm_config.scheduler_config.max_num_seqs
+        streaming_batch_sizes = sorted({min(int(b), max_batch_size) for b in batch_sizes}) if streaming else []
         self.code2wav.enable_cudagraph(
             codec_chunk_frames=chunk_frames,
             codec_left_context_frames=left_frames,
             extra_capture_sizes=self._get_codec_ramp_windows() if streaming else (),
-            streaming_batch_sizes=[min(int(b), max_batch_size) for b in batch_sizes] if streaming else (),
+            streaming_batch_sizes=streaming_batch_sizes,
             npu_graph_shapes=self._plan_npu_code2wav_graph_shapes(streaming) if current_omni_platform.is_npu() else (),
         )
 
         stream = getattr(self, "codec_stream", None)
         if stream is not None:
             try:
-                stream.warmup(self.code2wav, batch_sizes)
+                stream.warmup(self.code2wav, streaming_batch_sizes)
             except RuntimeError as error:
                 if not is_recoverable_capture_error(error):
                     raise
@@ -2162,11 +2163,14 @@ class Qwen3OmniMoeForConditionalGeneration(
             max_batch_size=max_batch_size,
         )
 
-    def process_weights_after_loading(self) -> None:
+    def invalidate_weight_caches(self) -> None:
         if getattr(self, "_projected_text", None) is not None:
             self._projected_text.clear()
             self._text_cache_bytes = 0
             self._text_cache_hits = self._text_cache_misses = 0
+
+    def process_weights_after_loading(self) -> None:
+        self.invalidate_weight_caches()
         if getattr(self, "code2wav", None) is None:
             return
         # Release graphs that read the old Snake buffers before allocating replacements.

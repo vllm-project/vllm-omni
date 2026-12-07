@@ -24,7 +24,7 @@ for LoRA, resumable requests and Thinkers configured for weight transfer. The re
 different budget. A miss beyond the budget projects the embedding directly.
 The key includes a digest of the CPU embedding that the Thinker sends. A
 stage-local Thinker reload or a different replica can therefore reuse a
-projection only for matching input values. Reloading Talker weights clears its entries. Reloading Code2Wav weights releases
+projection only for matching input values. Reloading or resetting Talker weights clears its entries. Reloading Code2Wav weights releases
 the windowed and incremental graphs and clears slot history before rebuilding
 the Snake activation buffers.
 
@@ -97,12 +97,37 @@ Graph memory estimation and warmup both cap the Talker's first-frame graph
 batch sizes at its scheduler's `max_num_seqs`.
 The extensible KV cache measures available memory with the serving graphs resident.
 Other deployments retain the regular Code2Wav path.
-Set `talker_first_audio: false` in connector extra, or
-`VLLM_OMNI_TALKER_FIRST_AUDIO=0` in the server environment, to disable
-first-frame delivery. To restore the previous codec defaults, also set
-`codec_chunk_ramp: null`, `codec_graph_batch_sizes: []` and
-`codec_fused_snake: false` in connector extra. Thinker prefix caching is set
-separately on stage 0; it does not control Talker first-frame eligibility.
+### Override or roll back the default CUDA codec settings
+
+To keep the four-frame first packet and 25-frame continuations but use the
+windowed decoder for every request, set `codec_state_slots: 0` under
+`platforms.cuda.connectors.connector_of_shared_memory.extra`.
+
+To restore the upstream ramp and direct first-frame delivery on eligible CUDA
+Talkers, use this deployment overlay. The CUDA connector settings take
+precedence over the top-level connector settings. The optional 16 MiB budget
+below overrides the Talker's 300 MiB default independently of the codec.
+
+```yaml
+base_config: qwen3_omni_moe.yaml
+connectors:
+  connector_of_shared_memory:
+    extra:
+      talker_text_projection_cache_max_mib: 16
+platforms:
+  cuda:
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          codec_state_slots: 0
+          codec_chunk_ramp: [1, 2, 4, 8, 16, 25]
+          talker_first_audio: true
+```
+
+For a two-step ramp, use `codec_chunk_ramp: [1, 25]` at the same CUDA path.
+Set `talker_first_audio: false` there, or set
+`VLLM_OMNI_TALKER_FIRST_AUDIO=0` in the server environment, to send the first
+frame through Code2Wav. The Thinker prefix cache is configured on stage 0.
 
 ## Measured effect of the codec defaults
 

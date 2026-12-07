@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -163,8 +164,37 @@ def test_default_cuda_capture_fallback(monkeypatch, mocker, phase, recoverable):
     assert model.on_requests_finished is None
 
 
+def test_null_first_chunk_uses_steady_width(monkeypatch):
+    extra = {"initial_codec_chunk_frames": None, "codec_chunk_frames": 25, "codec_state_slots": 32}
+    model = _code2wav_with_connector(monkeypatch, {"extra": extra})
+    assert (model.codec_stream.first, model.codec_stream.steady) == (25, 25)
+
+
+def test_one_row_scheduler_only_captures_replayable_codec_graphs(monkeypatch, mocker):
+    deploy = _apply_platform_overrides(load_deploy_config(get_deploy_config_path("qwen3_omni_moe.yaml")), "cuda")
+    model = _code2wav_with_connector(monkeypatch, deploy.connectors["connector_of_shared_memory"])
+    model.vllm_config.scheduler_config.max_num_seqs = 1
+    monkeypatch.setattr(model_module.current_omni_platform, "is_npu", lambda: False)
+    model.code2wav.code_offset = torch.tensor(0)
+    model.code2wav.config = SimpleNamespace(num_quantizers=2)
+    model.code2wav._cudnn_benchmark = False
+    model.code2wav.enable_cudagraph = mocker.Mock()
+    mocker.patch.object(model.codec_stream, "decode", return_value=torch.zeros(1))
+    mocker.patch.object(torch.cuda, "graph_pool_handle")
+    mocker.patch.object(torch.cuda, "CUDAGraph")
+    mocker.patch.object(torch.cuda, "graph", return_value=nullcontext())
+
+    model._maybe_enable_code2wav_cudagraph()
+    assert model.code2wav.enable_cudagraph.call_args.kwargs["streaming_batch_sizes"] == [1]
+    assert {key: tuple(replay.codes.shape) for key, replay in model.codec_stream.graphs.items()} == {
+        (True, 1): (1, 2, 4),
+        (False, 1): (1, 2, 25),
+    }
+
+
 @torch.no_grad()
-def test_kernel_format_reload_invalidates_talker_projection():
+@pytest.mark.parametrize("operation", ["reload", "reset"])
+def test_stage_local_weight_change_invalidates_talker_projection(operation):
     from vllm.model_executor.model_loader.reload.inplace import reload_weights
 
     model = _talker()
@@ -182,8 +212,16 @@ def test_kernel_format_reload_invalidates_talker_projection():
 
     before = project()
     config = SimpleNamespace(model_config=SimpleNamespace(quantization=None), load_config=None, lora_config=None)
-    weights = [("talker.text_projection.weight", torch.full((_H, _H), 2.0))]
-    reload_weights(config, model, iter(weights), None, is_checkpoint_format=False)
+    if operation == "reload":
+        weights = [("talker.text_projection.weight", torch.full((_H, _H), 2.0))]
+        reload_weights(config, model, iter(weights), None, is_checkpoint_format=False)
+    else:
+        from vllm_omni.worker.gpu_ar_worker import GPUARWorker
+
+        worker = object.__new__(GPUARWorker)
+        worker.model_runner = SimpleNamespace(get_model=lambda: model)
+        worker.reset_weights()
+        assert torch.count_nonzero(model.talker.text_projection.weight) == 0
     after = project()
     assert not torch.equal(before, after)
     torch.testing.assert_close(after, model.talker.text_projection(row))

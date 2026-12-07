@@ -58,6 +58,11 @@ def _stream(manager, num_frames, finish_after_last=True):
     return chunks
 
 
+def test_null_initial_width_emits_two_steady_packets():
+    chunks = _stream(_manager(initial_codec_chunk_frames=None), 50)
+    assert [len(window) - left for window, left, _ in chunks] == [25, 25]
+
+
 def test_ramp_decode_windows_include_left_context():
     assert ramp_decode_windows(_RAMP, 25) == [1, 3, 7, 15, 31, 50]
     assert ramp_decode_windows([1, 2], 0) == [1, 2]
