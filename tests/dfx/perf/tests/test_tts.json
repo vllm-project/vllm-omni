@@ -333,7 +333,32 @@
         "num_warmups": 2,
         "max_concurrency": [1],
         "seed_tts_locale": "en",
-        "percentile-metrics": "e2el,audio_rtf,audio_ttfp,audio_icl,audio_duration"
+        "percentile-metrics": "e2el,audio_rtf,audio_ttfp,audio_icl,audio_duration",
+        "baseline": {
+          "A3": {
+            "median_audio_ttfp_ms": [
+              125.1279
+            ],
+            "median_audio_rtf": [
+              0.2146
+            ],
+            "request_throughput": [
+              1.0296
+            ],
+            "mean_e2el_ms": [
+              971.0203
+            ],
+            "mean_audio_ttfp_ms": [
+              121.5994
+            ],
+            "mean_audio_rtf": [
+              0.217
+            ],
+            "audio_throughput": [
+              4.6578
+            ]
+          }
+        }
       }
     ]
   },

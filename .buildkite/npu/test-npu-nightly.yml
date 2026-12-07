@@ -281,6 +281,7 @@ steps:
           - export BENCHMARK_DIR=tests/dfx/perf/results
           - >-
             pytest -sv tests/dfx/perf/scripts/run_benchmark.py
+            --assert-baseline
             --test-config-file tests/dfx/perf/tests/test_tts.json
             -k qwen3_tts_base_single_card_c1
             -m "full_model and tts and npu and A3 and cards_1" --run-level full_model
