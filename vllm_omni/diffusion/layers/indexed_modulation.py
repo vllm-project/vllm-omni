@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 from torch.library import Library
 from vllm.triton_utils import tl, triton
@@ -207,6 +209,133 @@ def _indexed_gate_rms_norm_scale_shift_kernel(
     )
 
 
+@triton.jit
+def _indexed_scale_shift_maskless_kernel(
+    output_ptr,
+    x_ptr,
+    shift_ptr,
+    scale_ptr,
+    indices_ptr,
+    stride_out_row,
+    stride_x_row,
+    stride_shift_row,
+    stride_scale_row,
+    stride_indices,
+    row_offset,
+    hidden_size: tl.constexpr,
+):
+    row = tl.program_id(0) + row_offset
+    col = tl.arange(0, hidden_size)
+    idx = tl.load(indices_ptr + row * stride_indices).to(tl.int32)
+    x = tl.load(x_ptr + row * stride_x_row + col).to(tl.float32)
+    shift = tl.load(shift_ptr + idx * stride_shift_row + col).to(tl.float32)
+    scale = tl.load(scale_ptr + idx * stride_scale_row + col).to(tl.float32)
+    tl.store(output_ptr + row * stride_out_row + col, x * (1.0 + scale) + shift)
+
+
+@triton.jit
+def _indexed_gate_maskless_kernel(
+    output_ptr,
+    x_ptr,
+    gate_ptr,
+    other_ptr,
+    indices_ptr,
+    stride_out_row,
+    stride_x_row,
+    stride_gate_row,
+    stride_other_row,
+    stride_indices,
+    row_offset,
+    hidden_size: tl.constexpr,
+):
+    row = tl.program_id(0) + row_offset
+    col = tl.arange(0, hidden_size)
+    idx = tl.load(indices_ptr + row * stride_indices).to(tl.int32)
+    x = tl.load(x_ptr + row * stride_x_row + col).to(tl.float32)
+    gate = tl.load(gate_ptr + idx * stride_gate_row + col).to(tl.float32)
+    other = tl.load(other_ptr + row * stride_other_row + col).to(tl.float32)
+    tl.store(output_ptr + row * stride_out_row + col, x + gate * other)
+
+
+@triton.jit
+def _rms_norm_indexed_scale_shift_maskless_kernel(
+    output_ptr,
+    x_ptr,
+    weight_ptr,
+    shift_ptr,
+    scale_ptr,
+    indices_ptr,
+    stride_out_row,
+    stride_x_row,
+    stride_shift_row,
+    stride_scale_row,
+    stride_indices,
+    row_offset,
+    hidden_size: tl.constexpr,
+    eps: tl.constexpr,
+):
+    row = tl.program_id(0) + row_offset
+    col = tl.arange(0, hidden_size)
+    idx = tl.load(indices_ptr + row * stride_indices).to(tl.int32)
+    x = tl.load(x_ptr + row * stride_x_row + col).to(tl.float32)
+    weight = tl.load(weight_ptr + col).to(tl.float32)
+    variance = tl.sum(x * x, axis=0) / hidden_size
+    normalized = x * tl.rsqrt(variance + eps) * weight
+    shift = tl.load(shift_ptr + idx * stride_shift_row + col).to(tl.float32)
+    scale = tl.load(scale_ptr + idx * stride_scale_row + col).to(tl.float32)
+    tl.store(output_ptr + row * stride_out_row + col, normalized * (1.0 + scale) + shift)
+
+
+@triton.jit
+def _indexed_gate_rms_norm_scale_shift_maskless_kernel(
+    residual_out_ptr,
+    modulated_out_ptr,
+    residual_ptr,
+    gate_ptr,
+    branch_ptr,
+    weight_ptr,
+    shift_ptr,
+    scale_ptr,
+    indices_ptr,
+    stride_res_out_row,
+    stride_mod_out_row,
+    stride_residual_row,
+    stride_gate_row,
+    stride_branch_row,
+    stride_shift_row,
+    stride_scale_row,
+    stride_indices,
+    row_offset,
+    hidden_size: tl.constexpr,
+    eps: tl.constexpr,
+):
+    row = tl.program_id(0) + row_offset
+    col = tl.arange(0, hidden_size)
+    idx = tl.load(indices_ptr + row * stride_indices).to(tl.int32)
+    residual = tl.load(residual_ptr + row * stride_residual_row + col).to(tl.float32)
+    gate = tl.load(gate_ptr + idx * stride_gate_row + col).to(tl.float32)
+    branch = tl.load(branch_ptr + row * stride_branch_row + col).to(tl.float32)
+    updated = (residual + gate * branch).to(tl.bfloat16).to(tl.float32)
+    tl.store(residual_out_ptr + row * stride_res_out_row + col, updated)
+    weight = tl.load(weight_ptr + col).to(tl.float32)
+    variance = tl.sum(updated * updated, axis=0) / hidden_size
+    normalized = updated * tl.rsqrt(variance + eps) * weight
+    shift = tl.load(shift_ptr + idx * stride_shift_row + col).to(tl.float32)
+    scale = tl.load(scale_ptr + idx * stride_scale_row + col).to(tl.float32)
+    tl.store(modulated_out_ptr + row * stride_mod_out_row + col, normalized * (1.0 + scale) + shift)
+
+
+def _npu_maskless_enabled(device_type: str, hidden_size: int, *tensors: torch.Tensor) -> bool:
+    """Enable maskless vectorized Triton modulation on Ascend NPU when hidden_size is 16-aligned."""
+    if device_type != "npu":
+        return False
+    if os.getenv("VLLM_OMNI_NPU_MOD_MASKLESS", "1") == "0":
+        return False
+    if hidden_size <= 0 or hidden_size > 8192 or hidden_size % 16 != 0:
+        return False
+    return all(t.stride(-1) == 1 for t in tensors)
+
+
 def indexed_scale_shift_(
     x: torch.Tensor,
     shift: torch.Tensor,
@@ -219,6 +348,24 @@ def indexed_scale_shift_(
         return x
     rows, hidden_size = x.shape
     if rows == 0:
+        return x
+    if _npu_maskless_enabled(x.device.type, hidden_size, x, shift, scale):
+        _launch_row_chunks(
+            _indexed_scale_shift_maskless_kernel,
+            rows,
+            x.device.type,
+            x,
+            x,
+            shift,
+            scale,
+            indices,
+            x.stride(0),
+            x.stride(0),
+            shift.stride(0),
+            scale.stride(0),
+            indices.stride(0),
+            hidden_size=hidden_size,
+        )
         return x
     _launch_row_chunks(
         _indexed_scale_shift_kernel,
@@ -271,6 +418,24 @@ def _indexed_gate_impl(
             num_warps=4,
         )
         return output
+    if _npu_maskless_enabled(x.device.type, hidden_size, output, x, gate, other):
+        _launch_row_chunks(
+            _indexed_gate_maskless_kernel,
+            rows,
+            x.device.type,
+            output,
+            x,
+            gate,
+            other,
+            indices,
+            output.stride(0),
+            x.stride(0),
+            gate.stride(0),
+            other.stride(0),
+            indices.stride(0),
+            hidden_size=hidden_size,
+        )
+        return output
     _launch_row_chunks(
         _indexed_gate_kernel,
         rows,
@@ -310,6 +475,26 @@ def _rms_norm_indexed_scale_shift_impl(
         return (normalized * (1.0 + scale.index_select(0, indices)) + shift.index_select(0, indices)).to(input_dtype)
     output = torch.empty_like(x)
     rows, hidden_size = x.shape
+    if rows and _npu_maskless_enabled(x.device.type, hidden_size, output, x, weight, shift, scale):
+        _launch_row_chunks(
+            _rms_norm_indexed_scale_shift_maskless_kernel,
+            rows,
+            x.device.type,
+            output,
+            x,
+            weight,
+            shift,
+            scale,
+            indices,
+            output.stride(0),
+            x.stride(0),
+            shift.stride(0),
+            scale.stride(0),
+            indices.stride(0),
+            hidden_size=hidden_size,
+            eps=eps,
+        )
+        return output
     if rows:
         _launch_row_chunks(
             _rms_norm_indexed_scale_shift_kernel,
@@ -358,6 +543,34 @@ def _indexed_gate_rms_norm_scale_shift_impl(
     residual_out = torch.empty_like(residual)
     modulated_out = torch.empty_like(residual)
     rows, hidden_size = residual.shape
+    if rows and _npu_maskless_enabled(
+        residual.device.type, hidden_size, residual_out, modulated_out, residual, gate, branch, weight, shift, scale
+    ):
+        _launch_row_chunks(
+            _indexed_gate_rms_norm_scale_shift_maskless_kernel,
+            rows,
+            residual.device.type,
+            residual_out,
+            modulated_out,
+            residual,
+            gate,
+            branch,
+            weight,
+            shift,
+            scale,
+            indices,
+            residual_out.stride(0),
+            modulated_out.stride(0),
+            residual.stride(0),
+            gate.stride(0),
+            branch.stride(0),
+            shift.stride(0),
+            scale.stride(0),
+            indices.stride(0),
+            hidden_size=hidden_size,
+            eps=eps,
+        )
+        return residual_out, modulated_out
     if rows:
         _launch_row_chunks(
             _indexed_gate_rms_norm_scale_shift_kernel,
