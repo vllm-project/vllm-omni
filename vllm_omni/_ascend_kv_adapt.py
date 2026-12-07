@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Runtime adapters for vLLM's native Mooncake KV connector on Ascend NPU.
 
 Installed monkeypatch-style at import time -- no edits to the vllm or
