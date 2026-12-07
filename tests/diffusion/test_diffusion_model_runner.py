@@ -1210,15 +1210,21 @@ def _make_batch_runner(pipeline):
     return runner
 
 
-def _make_scheduler_output(num_reqs: int):
-    reqs = [_make_request() for _ in range(num_reqs)]
-    for i, req in enumerate(reqs):
-        req.request_id = f"req-{i}"
-    return SimpleNamespace(
-        scheduled_new_reqs=[
-            SimpleNamespace(request_id=req.request_id, req=req, diffusion_kv_metadata=None) for req in reqs
-        ],
-    )
+def _make_scheduler_output(num_reqs: int, *, seeded_prompt_prefix: str | None = None):
+    records = []
+    for i in range(num_reqs):
+        request_id = f"req-{i}"
+        if seeded_prompt_prefix is None:
+            req = _make_request()
+            req.request_id = request_id
+        else:
+            req = OmniDiffusionRequest(
+                request_id=request_id,
+                prompt=f"{seeded_prompt_prefix} {i}",
+                sampling_params=OmniDiffusionSamplingParams(num_inference_steps=4, seed=i),
+            )
+        records.append(SimpleNamespace(request_id=request_id, req=req, diffusion_kv_metadata=None))
+    return SimpleNamespace(scheduled_new_reqs=records)
 
 
 @pytest.mark.core_model
@@ -1236,12 +1242,9 @@ def test_inter_request_hits_preserve_output_routing(monkeypatch, hit_count, stag
     cache = InterRequestCacheBackend(DiffusionCacheConfig())
     cache.enable(pipeline)
     runner.cache_backend = cache
-    scheduler_output = _make_scheduler_output(num_reqs=2)
+    scheduler_output = _make_scheduler_output(num_reqs=2, seeded_prompt_prefix="prompt")
     requests = [entry.req for entry in scheduler_output.scheduled_new_reqs]
     for index, req in enumerate(requests):
-        req.prompt = f"prompt {index}"
-        req.sampling_params.seed = index
-        req.is_dummy_run = lambda: False
         if index < hit_count:
             cache.store(req, torch.tensor([index]))
         if staged or index >= hit_count:
@@ -1390,14 +1393,8 @@ def test_inter_request_video_replay_uses_current_transport_policy(monkeypatch, m
     cache = InterRequestCacheBackend(DiffusionCacheConfig())
     cache.enable(pipeline)
     runner.cache_backend = cache
-    cold = _make_scheduler_output(1)
-    repeat = _make_scheduler_output(2 if mixed else 1)
-    for schedule in [cold, repeat]:
-        for i, record in enumerate(schedule.scheduled_new_reqs):
-            req = record.req
-            req.prompt = f"video {i}"
-            req.sampling_params.seed = 42
-            req.is_dummy_run = lambda: False
+    cold = _make_scheduler_output(1, seeded_prompt_prefix="video")
+    repeat = _make_scheduler_output(2 if mixed else 1, seeded_prompt_prefix="video")
     try:
         first = runner.execute_model_batch(cold, runner.od_config).runner_outputs[0].result.media
         assert first.prepared_for_transport and first.video.spec.encoding is VideoTensorEncoding.UINT8_FRAMES
