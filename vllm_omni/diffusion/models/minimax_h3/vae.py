@@ -1481,8 +1481,6 @@ class MiniMaxH3AudioVAE(nn.Module):
         else:
             encoder = [module for name, module in children.items() if name not in _AUDIO_VAE_DECODER_MODULES]
             decoder = [module for name, module in children.items() if name in _AUDIO_VAE_DECODER_MODULES]
-            # Distinct empty storages all report address zero. Still guard
-            # tensors registered in both groups, even when they have no storage.
             storage_keys = [
                 {
                     tensor.untyped_storage().data_ptr() or ("empty", id(tensor))
