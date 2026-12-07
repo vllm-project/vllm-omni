@@ -417,9 +417,6 @@ class DiffusionParallelConfig:
     hsdp_replicate_size: int = 1
     """Number of replica groups for HSDP. Each replica holds a full sharded copy."""
 
-    use_vllm_tp: bool = False
-    """Use vLLM's tensor-parallel communicator for a CUDA NCCL group."""
-
     @model_validator(mode="after")
     def _validate_parallel_config(self) -> Self:
         """Validates the config relationships among the parallel strategies."""

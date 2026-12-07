@@ -964,43 +964,6 @@ def test_decoder_pixel_output_false_skips_pixel_head_and_preserves_frame_counts(
     assert counts == [5, 8, 5, 4]
 
 
-@pytest.mark.parametrize("use_vllm_tp", [False, True])
-def test_cuda_nccl_tp_uses_vllm_model_parallel_group_when_enabled(monkeypatch, use_vllm_tp):
-    from types import SimpleNamespace
-
-    import vllm_omni.diffusion.distributed.parallel_state as parallel_state
-
-    calls: list[tuple[str, str | None]] = []
-
-    def fake_init_omni(group_ranks, local_rank, backend, parallel_mode=None, **kwargs):
-        del local_rank, backend, kwargs
-        calls.append(("omni", parallel_mode))
-        return SimpleNamespace(world_size=len(group_ranks[0]), group_ranks=group_ranks)
-
-    def fake_init_vllm(group_ranks, local_rank, backend, group_name, use_all2all=False):
-        del local_rank, backend, use_all2all
-        calls.append(("vllm", group_name))
-        return SimpleNamespace(world_size=len(group_ranks[0]), group_ranks=group_ranks, is_vllm=True)
-
-    fake_world = SimpleNamespace(rank_in_group=0, local_rank=0, device_group=object())
-    monkeypatch.setattr(parallel_state.torch.distributed, "is_initialized", lambda: True)
-    monkeypatch.setattr(parallel_state.torch.distributed, "get_world_size", lambda: 4)
-    monkeypatch.setattr(parallel_state.torch.distributed, "get_backend", lambda *_a, **_k: "nccl")
-    monkeypatch.setattr(parallel_state.torch.distributed, "new_group", lambda ranks: tuple(ranks))
-    monkeypatch.setattr(parallel_state, "get_world_group", lambda: fake_world)
-    monkeypatch.setattr(parallel_state.current_omni_platform, "is_cuda", lambda: True)
-    monkeypatch.setattr(parallel_state, "init_model_parallel_group", fake_init_omni)
-    monkeypatch.setattr(parallel_state, "init_vllm_model_parallel_group", fake_init_vllm)
-    for name in ("_DP", "_CFG", "_SP", "_PP", "_EXPERT_PARALLEL_GROUP_RANKS"):
-        monkeypatch.setattr(parallel_state, name, None)
-    for name in ("_TP", "_PCP", "_DP", "_EP", "_PP"):
-        monkeypatch.setattr(parallel_state.vllm_parallel_state, name, None, raising=False)
-
-    parallel_state.initialize_model_parallel(tensor_parallel_size=4, backend="nccl", use_vllm_tp=use_vllm_tp)
-    assert getattr(parallel_state.vllm_parallel_state._TP, "is_vllm", False) is use_vllm_tp
-    assert (("vllm", "tp") in calls) is use_vllm_tp
-
-
 def test_row_parallel_decoder_linear_uses_coordinator_all_reduce():
     from vllm_omni.diffusion.models.invoker_render.codec import _RowParallelDecoderLinear
 

@@ -70,20 +70,6 @@ def _fake_new_group_factory(created_groups: list[SimpleNamespace]):
     return _fake_new_group
 
 
-@pytest.mark.parametrize(
-    ("tp_size", "backend", "is_cuda"),
-    [(1, "nccl", True), (2, "gloo", True), (2, "nccl", False)],
-)
-def test_vllm_tp_requires_a_cuda_nccl_group(tp_size, backend, is_cuda, monkeypatch):
-    monkeypatch.setattr(omni_parallel_state.current_omni_platform, "is_cuda", lambda: is_cuda)
-    with pytest.raises(ValueError, match="use_vllm_tp requires CUDA with NCCL"):
-        omni_parallel_state._initialize_model_parallel(
-            tensor_parallel_size=tp_size,
-            backend=backend,
-            use_vllm_tp=True,
-        )
-
-
 @pytest.mark.cpu
 @pytest.mark.parametrize(
     "rank, expected_ulysses, expected_ring",

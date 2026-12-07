@@ -2225,7 +2225,6 @@ def test_sub_config_fields_match_structured_scopes():
         "mask_sp_padding",
         "hsdp_shard_size",
         "hsdp_replicate_size",
-        "use_vllm_tp",
     }
 
 
@@ -2320,23 +2319,23 @@ def test_diffusion_parallel_config_fields_cover_legacy_surface():
 
 
 @pytest.mark.parametrize(
-    ("profile", "expected_tp", "use_vllm_tp"),
+    ("profile", "expected_tp", "expected_ulysses", "expected_vae_parallel"),
     [
-        ("invoker_render_streaming", 1, False),
-        ("invoker_render_streaming_4gpu", 4, True),
-        ("invoker_render_streaming_4gpu_fp8", 4, True),
+        ("invoker_render_streaming", 1, 8, 1),
+        ("invoker_render_streaming_4gpu", 4, 1, 4),
+        ("invoker_render_streaming_4gpu_fp8", 4, 1, 4),
     ],
 )
-def test_invoker_render_deploy_projects_tp_communicator(profile, expected_tp, use_vllm_tp):
+def test_invoker_render_deploy_projects_parallelism(profile, expected_tp, expected_ulysses, expected_vae_parallel):
     config = _from_pipeline_key("invoker_render", deploy_config_path=str(_DEPLOY_DIR / f"{profile}.yaml"))
     stage = config.stage_by_id(0)
     assert isinstance(stage, VllmOmniDiffusionStageConfig)
-    assert stage.parallel_config.use_vllm_tp is use_vllm_tp
 
     engine_args = build_engine_args_dict_from_omni_stage_config(stage, "test-model")
     parallel = DiffusionParallelConfig.from_stage_overrides(engine_args)
     assert parallel.tensor_parallel_size == expected_tp
-    assert parallel.use_vllm_tp is use_vllm_tp
+    assert parallel.ulysses_degree == expected_ulysses
+    assert parallel.vae_patch_parallel_size == expected_vae_parallel
 
 
 def test_diffusion_parallel_config_keeps_current_diffusion_parallel_surface():

@@ -8,7 +8,6 @@ stages:
       minimax_h3_adaln_offload: true
     parallel_config:
       tensor_parallel_size: 4
-      use_vllm_tp: true
       sequence_parallel_size: 1
       ulysses_degree: 1
       ring_degree: 1

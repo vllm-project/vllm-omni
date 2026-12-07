@@ -630,7 +630,6 @@ class DiffusionWorker:
                 enable_expert_parallel=parallel_config.enable_expert_parallel,
                 use_hsdp=parallel_config.use_hsdp,
                 hsdp_data_parallel=getattr(parallel_config, "hsdp_data_parallel", False),
-                use_vllm_tp=parallel_config.use_vllm_tp,
             )
             _setup_diffusion_worker_proc_title_and_log_prefix(
                 enable_ep=parallel_config.enable_expert_parallel,

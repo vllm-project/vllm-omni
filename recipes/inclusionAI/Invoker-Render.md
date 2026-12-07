@@ -89,12 +89,12 @@ See the [interactive racing example](../../examples/online_serving/invoker_rende
 
 ### Four-GPU Streaming
 
-On NVIDIA Hopper, use the four-GPU streaming profile to run TP4 for the DiT and distribute H3 encoder tiles across
-the same workers. This profile uses vLLM's TP communicator, packed FlashAttention windows in the causal decoder,
-and batched AdaLN cache checks. The launch command disables FlashInfer all-reduce to avoid compilation on the first request.
+On NVIDIA Hopper, the four-GPU streaming profile sets `parallel_config.tensor_parallel_size: 4` to shard the DiT using
+[diffusion tensor parallelism](../../docs/user_guide/diffusion/parallelism/tensor_parallel.md). The profile also enables
+packed FlashAttention windows in the causal decoder and batched AdaLN cache checks.
 
 ```bash
-VLLM_ALLREDUCE_USE_FLASHINFER=0 vllm serve /models/invoker-render/bundle --omni --trust-remote-code \
+vllm serve /models/invoker-render/bundle --omni --trust-remote-code \
   --deploy-config vllm_omni/deploy/invoker_render_streaming_4gpu.yaml \
   --served-model-name invoker-render --port 8091
 ```
@@ -115,7 +115,7 @@ latent positions after bootstrap, and keeps AdaLN weights on the GPUs. The comma
 projections and uses BF16 attention.
 
 ```bash
-VLLM_ALLREDUCE_USE_FLASHINFER=0 vllm serve /models/invoker-render/bundle-tae --omni --trust-remote-code \
+vllm serve /models/invoker-render/bundle-tae --omni --trust-remote-code \
   --deploy-config vllm_omni/deploy/invoker_render_streaming_4gpu_fp8.yaml \
   --diffusion-quantization-config '{"method":"fp8","ignored_layers":["condition_proj","token_refiner.*","final_layer.*"]}' \
   --served-model-name invoker-render --port 8091

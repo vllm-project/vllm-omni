@@ -29,10 +29,6 @@ The Tensor Parallel implementation relies vLLM's Parallel Layers:
 
 [vLLM Parallel Layers API Reference](https://docs.vllm.ai/en/latest/contributing/model/basic/?h=column#3-optional-implement-tensor-parallelism-and-quantization-support)
 
-On CUDA with NCCL, a deployment can set `parallel_config.use_vllm_tp: true`
-to use vLLM's device communicator for the diffusion TP group. This option
-requires more than one TP rank.
-
 **Parallel Layer Types:**
 
 | Layer Type | Purpose | Weight Partitioning |
