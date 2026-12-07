@@ -10,7 +10,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from copy import copy
 from dataclasses import dataclass, field
-from functools import cached_property, lru_cache
+from functools import lru_cache
 from math import ceil, sqrt
 
 import torch
@@ -1167,6 +1167,9 @@ class LocalWindowContext:
     text_len: int
     local_windows: int
     global_windows: int
+    window_shapes_cpu: tuple[Size3, ...]
+    _group_starts: dict[int, list[int]]
+    max_joint_len: int
     _rope_tables: _RoPETables | None = field(default=None, init=False, repr=False, compare=False)
     _sdpa_rows: dict[torch.device, list[tuple[int, int, torch.Tensor]]] = field(
         default_factory=dict, init=False, repr=False, compare=False
@@ -1179,22 +1182,6 @@ class LocalWindowContext:
     @property
     def joint_len(self) -> int:
         return int(self.joint_order.numel())
-
-    @property
-    def joint_lengths(self) -> torch.Tensor:
-        return (self.joint_cu_seqlens[1:] - self.joint_cu_seqlens[:-1]).to(torch.int64)
-
-    @cached_property
-    def window_shapes_cpu(self) -> tuple[Size3, ...]:
-        return tuple((t, h, w) for t, h, w in self.window_shapes.tolist())
-
-    @cached_property
-    def _group_starts(self) -> dict[int, list[int]]:
-        return _group_window_starts(self.joint_cu_seqlens.tolist())
-
-    @cached_property
-    def max_joint_len(self) -> int:
-        return max(self._group_starts, default=0)
 
     def _sdpa_groups(self, device: torch.device) -> list[tuple[int, int, torch.Tensor]]:
         # Materialize gather/scatter indices only for the grouped backend.
@@ -1243,7 +1230,8 @@ def build_local_window_context(
         vid_src = torch.empty(0, dtype=torch.int64, device=device)
         txt_src = torch.empty(0, dtype=torch.int64, device=device)
 
-    ctx = LocalWindowContext(
+    group_starts = _group_window_starts(joint_offsets)
+    return LocalWindowContext(
         layout_key=rank_plan.layout_key,
         window_shapes=rank_plan.window_shapes.to(device=device, dtype=torch.int64, non_blocking=True),
         video_cu_seqlens=video_cu.to(device=device, non_blocking=True),
@@ -1254,12 +1242,10 @@ def build_local_window_context(
         text_len=int(text_len),
         local_windows=num_windows,
         global_windows=int(global_windows),
+        window_shapes_cpu=tuple((t, h, w) for t, h, w in rank_plan.window_shapes.tolist()),
+        _group_starts=group_starts,
+        max_joint_len=max(group_starts, default=0),
     )
-    # Keep the public device tensors while seeding their host views from the CPU plan.
-    ctx.window_shapes_cpu = tuple((t, h, w) for t, h, w in rank_plan.window_shapes.tolist())
-    ctx._group_starts = _group_window_starts(joint_offsets)
-    ctx.max_joint_len = max(ctx._group_starts, default=0)
-    return ctx
 
 
 def pack_joint_windows(video: torch.Tensor, text: torch.Tensor, ctx: LocalWindowContext) -> torch.Tensor:
@@ -2019,6 +2005,7 @@ class SeedVR2NaDiT(nn.Module):
         # Each block has its own checkpointed bank. Identify equal fp32 banks
         # in one small transfer before the layer loop, including after a reload.
         ropes = [block.attn.rope for block in self.blocks]
+        # Cache key lacks bank content; clear pre-reload axis tables before each forward.
         for rope in ropes:
             rope._axis_cache.clear()
         if len(ropes) < 2 or any(rope.freqs.requires_grad for rope in ropes):
@@ -2026,7 +2013,7 @@ class SeedVR2NaDiT(nn.Module):
         formats = {(r.freqs.device, r.freqs.shape, r.rot_dim, r.num_axes) for r in ropes}
         if len(formats) != 1:
             return ropes
-        banks = torch.stack([rope.freqs for rope in ropes]).float().view(torch.uint8).cpu().tolist()
+        banks = torch.stack([rope.freqs for rope in ropes]).float().cpu().contiguous().view(torch.uint8).tolist()
         sources: dict[bytes, NaMMRotaryEmbedding3d] = {}
         return [sources.setdefault(bytes(bank), rope) for rope, bank in zip(ropes, banks)]
 
@@ -2069,6 +2056,7 @@ class SeedVR2NaDiT(nn.Module):
         # Regular and shifted layouts alternate. Bound the full-size tables and
         # release them after this forward, even when the runtime is reused.
         window_tables = lru_cache(maxsize=2)(NaMMRotaryEmbedding3d._window_tables)
+        sdpa_rows_by_layout: dict[WindowLayoutKey, dict[torch.device, list[tuple[int, int, torch.Tensor]]]] = {}
         current = first_layout.key
         for index, block in enumerate(self.blocks):
             layout = runtime.layout_for_layer(index)
@@ -2076,6 +2064,7 @@ class SeedVR2NaDiT(nn.Module):
             current = layout.key
             # Bind tables to this layer without retaining them on a caller-owned runtime.
             ctx = copy(runtime.context(layout, vid_hidden.device))
+            ctx._sdpa_rows = sdpa_rows_by_layout.setdefault(layout.key, {})
             ctx._rope_tables = window_tables(
                 table_sources[index], ctx.window_shapes_cpu, ctx.text_len, vid_hidden.device, torch.float32
             )
