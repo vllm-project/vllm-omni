@@ -224,7 +224,12 @@ class OmniBase(PDDisaggregationMixin):
         # TX-side emit; see OrchestratorBase._forward_to_next_stage).
         # Use the same model_name the wrapped upstream vllm:* families get from
         # ModelConfig.served_model_name, so one model_name selector matches both.
-        self.metrics_model_name = get_served_model_name(model, kwargs.get("served_model_name"))
+        # Forward the default to stage engines too so stages that load from a
+        # model_subdir (e.g. GLM-Image, Audex) do not fall back to the subdir path.
+        served_model_name = kwargs.get("served_model_name")
+        self.metrics_model_name = get_served_model_name(model, served_model_name)
+        if not served_model_name:
+            kwargs["served_model_name"] = self.metrics_model_name
         self.transfer_metrics = OmniTransferMetrics(model_name=self.metrics_model_name, log_stats=log_stats)
         self.prom_metrics = OmniPrometheusMetrics(model_name=self.metrics_model_name, log_stats=log_stats)
         st = time.time()

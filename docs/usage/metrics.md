@@ -3,14 +3,14 @@
 vLLM-Omni exposes Prometheus metrics via the `/metrics` endpoint on the OpenAI-compatible API server.
 
 ```bash
-vllm-omni serve Qwen/Qwen3-Omni-30B-A3B-Instruct --port 8000 --log-stats
+vllm-omni serve Qwen/Qwen3-Omni-30B-A3B-Instruct --port 8000
 curl http://localhost:8000/metrics
 ```
 
 API serving (`vllm serve ... --omni` / `vllm-omni serve`) populates metric data by default; pass `--disable-log-stats` to turn it off. With statistics off, the endpoint still returns `200 OK` but the upstream `vllm:*` wrap is not registered at all, and the 15 `vllm_omni:*` families are registered as placeholders with no data written to them. This keeps the runtime cost essentially zero for deployments that don't need monitoring. With statistics on, all ~80 families populate.
 
 !!! note
-    Releases before v0.24.0 did not enable statistics by default for API serving; pass `--log-stats` there. The offline Python interface (`Omni` / `AsyncOmni`) still defaults to `log_stats=False`.
+    Releases before v0.24.0 did not enable statistics by default for API serving; pass `--log-stats` there. Standalone `--headless` workers and the offline Python interface (`Omni` / `AsyncOmni`) still default to `log_stats=False` (pass `--log-stats` on `--headless` workers to populate their `vllm:*` metrics).
 
 Both namespaces carry the same `model_name` label: the served model name (`--served-model-name`, defaulting to the model path), so one dashboard `model_name` selector matches `vllm:*` and `vllm_omni:*` series alike.
 
@@ -128,7 +128,7 @@ For the full list of upstream metrics, see [the vLLM docs](https://github.com/vl
 | `vllm_omni:` request tracking + latency | Default (off with `--disable-log-stats`) |
 | `vllm_omni:` audio modality | Default, if pipeline has a talker stage |
 | `vllm_omni:` transfer | Default, if pipeline has ≥ 2 stages |
-| `vllm:` engine metrics (per `(stage, replica)`) | Default |
+| `vllm:` engine metrics (per `(stage, replica)`) | Default on the API process; `--headless` workers still need `--log-stats` |
 | `vllm:` MFU metrics | With `--enable-mfu-metrics` |
 
 ## Naming Convention

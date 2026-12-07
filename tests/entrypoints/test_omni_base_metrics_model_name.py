@@ -32,20 +32,26 @@ def _make_omni_base(mocker: MockerFixture, model: str = MODEL_PATH, **kwargs):
         stage_type="llm", final_output=True, final_output_type="audio"
     )
     create_engine = mocker.patch.object(OmniBase, "_create_engine", return_value=engine)
-    mocker.patch("vllm_omni.entrypoints.omni_base.omni_snapshot_download", side_effect=lambda x: x)
+    mocker.patch(
+        "vllm_omni.entrypoints.omni_base.omni_snapshot_download",
+        side_effect=lambda model, *, revision=None: model,
+    )
     mocker.patch("vllm_omni.entrypoints.omni_base.weakref.finalize")
     return OmniBase(model=model, log_stats=True, **kwargs), create_engine
 
 
 @pytest.mark.parametrize(
-    ("served_model_name", "expected"),
+    ("served_model_name", "expected", "expected_engine_served_name"),
     [
-        ("voxcpm2", "voxcpm2"),
-        (["voxcpm2", "voxcpm2-alias"], "voxcpm2"),
-        (None, MODEL_PATH),
+        ("voxcpm2", "voxcpm2", "voxcpm2"),
+        (["voxcpm2", "voxcpm2-alias"], "voxcpm2", ["voxcpm2", "voxcpm2-alias"]),
+        (None, MODEL_PATH, MODEL_PATH),
+        ([], MODEL_PATH, MODEL_PATH),
     ],
 )
-def test_omni_metrics_use_served_model_name(mocker: MockerFixture, served_model_name, expected):
+def test_omni_metrics_use_served_model_name(
+    mocker: MockerFixture, served_model_name, expected, expected_engine_served_name
+):
     kwargs = {} if served_model_name is None else {"served_model_name": served_model_name}
     omni, create_engine = _make_omni_base(mocker, **kwargs)
 
@@ -53,10 +59,11 @@ def test_omni_metrics_use_served_model_name(mocker: MockerFixture, served_model_
     assert omni.prom_metrics._model_name == expected
     assert omni.mod_metrics._model_name == expected
     assert omni.transfer_metrics._model_name == expected
-    # Weights are still loaded from the model path, and the stage engines still
-    # receive the raw served name to resolve the identical vllm:* label.
+    # Weights are still loaded from the model path, and stage engines receive the
+    # served name (defaulting to the pipeline root) so stages using model_subdir
+    # resolve the same vllm:* label instead of their subdir path.
     assert omni.model == MODEL_PATH
-    assert create_engine.call_args.kwargs.get("served_model_name") == served_model_name
+    assert create_engine.call_args.kwargs.get("served_model_name") == expected_engine_served_name
 
 
 def test_omni_samples_are_labelled_with_served_model_name(mocker: MockerFixture):
