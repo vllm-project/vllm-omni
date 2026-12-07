@@ -62,7 +62,9 @@ from .duplex.duplex_prompt_snapshot import pack_duplex_prompt_ids
 logger = init_logger(__name__)
 
 
-def _duplex_row_outputs(request_infos: list[Any], *, pack_prompt_ids: bool = False) -> dict[str, Any]:
+def _duplex_row_outputs(
+    request_infos: list[Any], *, completes_prefill: Iterable[bool], pack_prompt_ids: bool = False
+) -> dict[str, Any]:
     """Build the per-row duplex handoff metadata for Thinker outputs."""
     duplex_rows = []
     for req_info in request_infos:
@@ -75,6 +77,20 @@ def _duplex_row_outputs(request_infos: list[Any], *, pack_prompt_ids: bool = Fal
     outputs["duplex_text_input"] = [info.get("text_input") is True for info in duplex_rows]
     outputs["duplex_explicit_reply"] = [info.get("duplex_explicit_reply") is True for info in duplex_rows]
     outputs[INTERRUPTION_KEY] = [info.get(INTERRUPTION_KEY) is True for info in duplex_rows]
+    # Wire multimodal metadata accepts tensors only. Publish the host identity
+    # with prefill; the orchestrator retains it until this unit finishes.
+    if any(info.get("data_plane") is True for info in duplex_rows):
+        outputs["meta"] = {
+            "duplex_input_item_id_utf8": [
+                torch.tensor(
+                    list(str(payload.get("realtime_item_id") or "").encode("utf-8"))
+                    if row_finished_prefill and isinstance(payload := duplex_info.get("payload"), dict)
+                    else [],
+                    dtype=torch.uint8,
+                )
+                for duplex_info, row_finished_prefill in zip(duplex_rows, completes_prefill, strict=True)
+            ]
+        }
     prompt_rows = []
     for duplex_info in duplex_rows:
         prompt_token_ids = duplex_info.get("duplex_prompt_token_ids")
@@ -104,13 +120,15 @@ def _duplex_row_outputs(request_infos: list[Any], *, pack_prompt_ids: bool = Fal
         # accumulated metadata over the values later appends publish.
         # Host tensors: every consumer reads them on the host, and a pageable
         # host->device copy per row and key would wait for the whole forward.
-        outputs["meta"] = {
-            key: [
-                torch.tensor([value if isinstance(value, int) and value >= 0 else constant], dtype=torch.long)
-                for value in (special.get(key) for special in special_rows)
-            ]
-            for key, constant in sorted(special_values.items())
-        }
+        outputs.setdefault("meta", {}).update(
+            {
+                key: [
+                    torch.tensor([value if isinstance(value, int) and value >= 0 else constant], dtype=torch.long)
+                    for value in (special.get(key) for special in special_rows)
+                ]
+                for key, constant in sorted(special_values.items())
+            }
+        )
     return outputs
 
 
@@ -1085,6 +1103,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 packed = getattr(self, "_colocated_npu_duplex", False)
                 handoff = _duplex_row_outputs(
                     model_intermediate_buffer,
+                    completes_prefill=completes_prefill,
                     pack_prompt_ids=packed,
                 )
                 if packed and not getattr(self, "_duplex_packed_prompt_logged", False):
