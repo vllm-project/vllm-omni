@@ -267,7 +267,7 @@ class TestAttentionScheduleConfig:
         ids=["none", "empty", "no-profiles", "no-profiles-empty-default", "json", "typed"],
     )
     def test_schedule_without_profiles_is_no_schedule(self, raw):
-        # A config that can select nothing is no schedule.
+        # No schedule adds no compile boundary; a config that can select nothing is no schedule.
         assert parse_attention_schedule_config(raw) is None
         assert OmniDiffusionConfig(diffusion_attention_schedule=raw).diffusion_attention_schedule is None
 
@@ -327,6 +327,25 @@ class TestAttentionScheduleConfig:
         with pytest.raises((TypeError, ValueError)):
             OmniDiffusionConfig(diffusion_attention_schedule=raw)
 
+    @pytest.mark.parametrize(
+        ("baseline", "profile", "source"),
+        [
+            (
+                {"per_role": {"cosmos3.gen": {"name": "block_sparse"}}},
+                {"default": "TORCH_SDPA"},
+                "baseline (cosmos3.gen)",
+            ),
+            ({"default": "TORCH_SDPA"}, {"default": {"name": "block_sparse"}}, "profile 'candidate' (default)"),
+        ],
+    )
+    def test_schedule_rejects_block_sparse(self, baseline, profile, source):
+        with pytest.raises(ValueError, match="diffusion_attention_schedule does not support block_sparse") as exc:
+            OmniDiffusionConfig(
+                diffusion_attention_config=baseline,
+                diffusion_attention_schedule={"profiles": {"candidate": profile}},
+            )
+        assert source in str(exc.value)
+
     def test_unused_profiles_still_validate_backend_parameters(self):
         with pytest.raises(ValueError, match="skip_softmax"):
             OmniDiffusionConfig(
@@ -334,6 +353,21 @@ class TestAttentionScheduleConfig:
                     "profiles": {"unused": {"default": {"backend": "TORCH_SDPA", "skip_softmax": {"threshold": 0.1}}}}
                 }
             )
+
+    def test_schedule_profiles_reject_full_compile_granularity(self):
+        # The scheduled_attention op and its eager fallback are tested only under regional
+        # compilation, so config creation rejects profiles with 'full', as it rejects 'full' with
+        # HSDP, sequence parallelism or offload.
+        raw = {"profiles": {"dense": {"default": "TORCH_SDPA"}}}
+        with pytest.raises(ValueError, match="'full' is incompatible with diffusion_attention_schedule"):
+            OmniDiffusionConfig(diffusion_attention_schedule=raw, diffusion_compile_granularity="full")
+        # The same profiles load with regional compilation, and a schedule without profiles is no
+        # schedule, so it loads with 'full'.
+        assert OmniDiffusionConfig(diffusion_attention_schedule=raw).diffusion_attention_schedule is not None
+        unscheduled = OmniDiffusionConfig(
+            diffusion_attention_schedule={"profiles": {}}, diffusion_compile_granularity="full"
+        )
+        assert unscheduled.diffusion_attention_schedule is None
 
 
 class TestAttentionConfig:
@@ -1600,6 +1634,15 @@ class TestDense4DMaskRouting:
         # above cannot become dead code after a platform check regresses.
         monkeypatch.setattr(flash_attn_mod.current_omni_platform, "is_npu", lambda: is_npu)
         assert FlashAttentionBackend.supports_dense_4d_mask() is is_npu
+
+
+@pytest.mark.parametrize("per_role", [False, True])
+def test_quant_conflict_validation_accepts_sparse_specs(per_role):
+    from vllm_omni.diffusion.data import BlockSparseAttentionSpec, validate_kv_cache_dtype_vs_attention_specs
+
+    sparse = BlockSparseAttentionSpec(name="block_sparse")
+    config = AttentionConfig(per_role={"self": sparse}) if per_role else AttentionConfig(default=sparse)
+    validate_kv_cache_dtype_vs_attention_specs("fp8", config)
 
 
 class TestScheduledDense4DMaskRouting:
