@@ -141,7 +141,7 @@ steps:
   # A3 comparison image. The builder is comparison_image.py; its recipe stays
   # the digest-pinned lmsysorg/sglang:v0.5.23-cann9.1.0-a3 base. --image-only
   # copies that digest to a commit tag this file can name at upload time.
-  - label: ":buildkit: Build Ascend SGLang comparison image"
+  - label: ":docker: Build Ascend SGLang comparison image"
     key: image-build-sglang-omni-npu
     if: build.env("BACKEND_COMPARISON_PLATFORM") == "npu"
     timeout_in_minutes: 90
