@@ -16,6 +16,7 @@ depends_on:
 validation_paths:
   - tests/benchmarks/**
   - tests/dfx/perf/**
+  - tests/entrypoints/test_bench_startup.py
 upstream_refs:
   - vllm.benchmarks
 last_reviewed: 2026-07-16
@@ -51,6 +52,35 @@ The DFX Omni runner validates the local Silero backend before model startup
 when an enabled workload requires `server_vad`. This CPU preflight uses the
 effective deploy configuration, including inherited VAD model paths. It does
 not create the model engine or a duplex session.
+
+HunyuanImage distilled performance cases on A3 share the GPU workload
+JSONs and DFX Omni runner. The four-device layouts are AR TP2 plus DiT SP2
+(EP2, VAE patch2, image edits, concurrency 1/16), and standalone DiT SP4
+(EP4, VAE patch4, image generation, concurrency 1/4).
+DiT uses `quantization_config: {method: int8, quantize_experts: true}` for
+online INT8 routed experts and supported dense linears. Unsupported wide
+linear shards retain the existing BF16 fallback. AR uses the structured
+`quantization_config: {moe: {weight: int8_per_channel_static}}` spec for
+routed experts; its dense linears remain BF16 because the AR online registry
+has no INT8 linear method. The diffusion shorthand must not be passed as
+the AR engine's `quantization` method on Ascend.
+VAE tiling is enabled.
+The A3 image-edit case enables `custom_ensure_client_side_data` so the shared
+dataset loader fetches the input image and encodes it as a PNG data URL before
+warmup and measurement. Requests reuse that payload instead of asking the
+server to download the remote image for every request. The image-edit backend
+uploads fully inlined images as multipart image files, avoiding the server's
+size limit for ordinary text fields. Mixed HTTP/inline image references retain
+URL fields to preserve their order; their existing text-field limit remains.
+Initial dataset preparation still requires access to the image source.
+Two excluded warmups precede the fixed eight-step, guidance-2.5, seed-42
+workloads. The A3 DiT SP4 case checks its baseline calibrated from
+[NPU CI build #13654](https://buildkite.com/vllm/vllm-omni-npu-ci/builds/13654).
+The A3 AR plus DiT case checks its baseline calibrated from
+[NPU CI build #13665](https://buildkite.com/vllm/vllm-omni-npu-ci/builds/13665),
+which completed all 16 C1 and 96 C16 measured requests without failures.
+Both are independent of the GPU FP8 and legacy chat-client baselines.
+The legacy diffusion runner remains available for other models.
 
 The Realtime benchmark probe lives in `vllm_omni.clients.realtime` and reuses
 the public duplex event collector. Benchmark modules import client libraries

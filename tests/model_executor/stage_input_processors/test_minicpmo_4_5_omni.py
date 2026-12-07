@@ -1050,7 +1050,7 @@ def test_venus_mixed_delegate_zero_frames_reaches_tool_parser(split_delegate, tu
     from vllm.sampling_params import SamplingParams
 
     from tests.model_executor.models.minicpmo_4_5.test_code2wav_batching import _forward, _model
-    from tests.model_executor.models.minicpmo_4_5.test_talker_mrv2 import _EOS, _batch, _req_states, _talker
+    from tests.model_executor.models.minicpmo_4_5.test_minicpmo_talker_output import _EOS, _batch, _req_states, _talker
     from tests.model_executor.stage_input_processors.test_minicpmo_4_5_async_chunk import (
         _duplex_delta,
         _manager,

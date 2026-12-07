@@ -387,6 +387,7 @@ class OmniEngineArgs(EngineArgs):
     # model-owned streaming state (codec, decoder, and similar resources).
     duplex_max_sessions: int = 1
     omni_kv_config: dict | None = None
+    dit_load_aware_config: dict[str, Any] | None = None
     quantization_config: Any | None = None
     force_cutlass_fp8: bool | None = None
     diffusion_flashinfer_autotune: bool | None = None
@@ -521,7 +522,7 @@ class OmniEngineArgs(EngineArgs):
 
     def __post_init__(self) -> None:
         if not self.use_v2_model_runner:
-            raise ValueError("Model Runner V1 is not supported with vLLM 0.34; select model_runner: v2")
+            raise ValueError("Model Runner V1 is not supported with vLLM 0.34")
         if self.worker_cls in (None, "auto"):
             if self.worker_type == "ar":
                 self.worker_cls = current_omni_platform.get_omni_ar_worker_cls()
@@ -727,6 +728,7 @@ class OmniEngineArgs(EngineArgs):
             subtalker_sampling_params=self.subtalker_sampling_params,
             silence_ban_frames=self.silence_ban_frames,
             omni_kv_config=self.omni_kv_config,
+            dit_load_aware_config=self.dit_load_aware_config,
             task_type=self.task_type,
             has_sampling_extra_args=self.has_sampling_extra_args,
             sampling_extra_args_keys=tuple(self.sampling_extra_args_keys or ()),
