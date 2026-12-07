@@ -211,9 +211,7 @@ def test_fp16_weights_warns_when_the_decoder_structure_is_rejected(
     assert any("does not match the fused-path structure" in line for line in warned)
 
 
-def test_fp16_weights_defers_to_video_vae_mxfp8(
-    component_dir, compile_spy, linears, fake_checkpoint, monkeypatch
-):
+def test_fp16_weights_defers_to_video_vae_mxfp8(component_dir, compile_spy, linears, fake_checkpoint, monkeypatch):
     """MXFP8 owns the decoder-block linears, so an enabled switch must stand down and say why.
 
     ``install_h3_vae_mxfp8`` replaces each block ``nn.Linear`` with its own adapter holding a
