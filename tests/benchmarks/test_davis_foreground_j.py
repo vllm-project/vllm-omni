@@ -258,7 +258,7 @@ def test_main_lets_structural_response_errors_propagate(tmp_path, monkeypatch, c
         )
 
 
-def test_main_marks_unwritable_overlay_directory_as_failed(tmp_path, monkeypatch, capsys):
+def test_main_keeps_score_when_overlay_cannot_be_written(tmp_path, monkeypatch, capsys):
     blocker = tmp_path / "not_a_directory"
     blocker.write_text("")
     code, captured = _run_with_responses(
@@ -268,10 +268,11 @@ def test_main_marks_unwritable_overlay_directory_as_failed(tmp_path, monkeypatch
         {"blackswan": _good(tmp_path)},
         ("--save-overlays", str(blocker / "overlays"), "--overlay-threshold", "0.9", "--match-gt-count"),
     )
-    assert code == 1
-    assert "| blackswan (swan) | failed |" in captured.out
-    assert "Mean of" not in captured.out
-    assert "failed sequences: blackswan" in captured.err
+    assert code == 0
+    assert "| blackswan (swan) | 1 | 2 | 3 | 0.667 | 1.000 |" in captured.out
+    assert "| **Mean of 1** | | | | **0.667** | **1.000** |" in captured.out
+    assert "blackswan: overlay not written" in captured.err
+    assert "overlay: " not in captured.out
 
 
 def test_main_rejects_empty_sequence_list(tmp_path):

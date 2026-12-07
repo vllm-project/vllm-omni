@@ -199,12 +199,15 @@ def evaluate_sequence(args: argparse.Namespace, name: str) -> tuple[str, float, 
     saved: list[str] = []
     if args.save_overlays and mean < args.overlay_threshold:
         output = args.save_overlays / f"{name}_{prompt}_J{mean:.3f}.jpg"
-        save_overlay(result, frames_dir, annotations_dir, output)
-        saved.append(str(output))
-        if keep_ids is not None:
-            oracle_output = output.with_name(f"{output.stem}_oracle.jpg")
-            save_overlay(result, frames_dir, annotations_dir, oracle_output, keep_ids=keep_ids)
-            saved.append(str(oracle_output))
+        try:
+            save_overlay(result, frames_dir, annotations_dir, output)
+            saved.append(str(output))
+            if keep_ids is not None:
+                oracle_output = output.with_name(f"{output.stem}_oracle.jpg")
+                save_overlay(result, frames_dir, annotations_dir, oracle_output, keep_ids=keep_ids)
+                saved.append(str(oracle_output))
+        except OSError as error:
+            print(f"{name}: overlay not written: {error}", file=sys.stderr)
     return row, mean, oracle_mean, saved
 
 

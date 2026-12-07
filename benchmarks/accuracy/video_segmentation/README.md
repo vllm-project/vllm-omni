@@ -58,7 +58,8 @@ A sequence that fails to run (ffmpeg error, HTTP error, timeout, unreadable
 file) is printed as `failed`, the rest still run, the mean line says how many
 failed (`Mean of 9, 1 failed`), and the exit code is 1. A response that does
 not have the documented shape raises instead of being skipped, so schema drift
-cannot hide inside the mean. The script exits with 2 if `ffmpeg` is not on
+cannot hide inside the mean. An overlay that cannot be written only prints a
+warning; the score still counts. The script exits with 2 if `ffmpeg` is not on
 `PATH`.
 
 `--url` accepts the base URL with or without `/v1`. `--sequences` selects a
