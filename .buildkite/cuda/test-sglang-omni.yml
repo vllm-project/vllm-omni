@@ -135,10 +135,6 @@ steps:
       - export BENCHMARK_DIR=tests/dfx/perf/results
       - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minimax-h3-image-h100-4/resolved.json --run-level full_model
 
-  # The separate DSpark-only C64 job is not scheduled. Thinker DSpark now lives
-  # on perf-sglang-minicpm-o-seed-tts. minicpmo_seed_tts_h100_spec.json stays in
-  # the tree and is not a weekly or refresh target.
-
   # MiniCPM and Qwen3-Omni duplexEval C1 adapters stay in the tree. Their CUDA
   # and NPU jobs are not scheduled: SGLang-Omni does not implement playback.ack
   # and closes the official Omni duplexEval session.

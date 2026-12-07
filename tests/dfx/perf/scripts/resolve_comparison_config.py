@@ -317,7 +317,7 @@ def _minicpm_direct_projection(source: dict, deploy: dict, target: dict, expecte
         raise ValueError(
             f"MiniCPM source stage topology changed: devices={devices} replicas={replicas} speculation={speculation}"
         )
-    if layout in {"h100-replica2", "h100-dspark"}:
+    if layout == "h100-replica2":
         if (
             target.get("config_cls") != "MiniCPMOSpeechPipelineConfig"
             or target.get("processes") != {"code2wav": {"num_replicas": 2, "replica_devices": [0, 0]}}
@@ -344,18 +344,6 @@ def _minicpm_direct_projection(source: dict, deploy: dict, target: dict, expecte
                 or talker.get("disable_speculative_decoding")
             ):
                 raise ValueError("MiniCPM GPU speculation no longer matches the official Thinker DSpark recipe")
-        for name in ("thinker", "talker"):
-            engine = target["stages"][name]["engine"]
-            if layout == "h100-dspark":
-                if (
-                    engine.get("disable_speculative_decoding")
-                    or engine.get("speculative_algorithm") != "DSPARK"
-                    or not engine.get("speculative_draft_model_path")
-                    or not engine.get("speculative_draft_model_revision")
-                ):
-                    raise ValueError(f"MiniCPM {name} requires a pinned DSpark draft")
-            elif layout != "h100-replica2" and engine.get("disable_speculative_decoding") is not True:
-                raise ValueError(f"MiniCPM {name} speculation changed")
     elif layout == "npu-two-card":
         stages_t = target["stages"]
         if (
@@ -592,15 +580,12 @@ def _speech_projection(source: dict, spec: dict, target: dict, root: Path) -> tu
         sampling = _qwen_speech_projection(source, deploy, target, spec["expected"], layout=layout)
     elif profile in {
         "minicpm-o-direct",
-        "minicpm-o-direct-dspark",
         "minicpm-o-direct-npu",
         "minicpm-o-direct-npu-replica2",
     }:
         if len(deploy_chain) != 1:
             raise ValueError("MiniCPM direct deploy inheritance needs adapter review")
-        if profile == "minicpm-o-direct-dspark":
-            direct_layout = "h100-dspark"
-        elif profile == "minicpm-o-direct-npu-replica2":
+        if profile == "minicpm-o-direct-npu-replica2":
             direct_layout = "npu-replica2"
         elif profile.endswith("-npu"):
             direct_layout = "npu-two-card"
@@ -778,7 +763,6 @@ def resolve_comparison_config(adapter_path: str | Path, *, repo_root: Path = ROO
         "minicpm-o-speech",
         "minicpm-o-speech-npu",
         "minicpm-o-direct",
-        "minicpm-o-direct-dspark",
         "minicpm-o-direct-npu",
         "minicpm-o-direct-npu-replica2",
     }:

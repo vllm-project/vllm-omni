@@ -98,7 +98,6 @@ def comparison_runner(tmp_path: Path):
         ("api", "qwen3-tts-base-c64", True),
         ("api", "qwen3-omni-seed-tts", True),
         ("api", "minicpm-o-seed-tts", True),
-        ("api", "minicpm-o-seed-tts-spec-c64", False),
         ("api", "hunyuan-image3-dit-sp4", False),
         ("schedule", "qwen3-omni-seed-tts", False),
         ("api", "wan22-i2v", False),

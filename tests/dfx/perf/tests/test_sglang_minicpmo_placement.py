@@ -13,7 +13,7 @@ pytest.importorskip("sglang_omni")
 
 @pytest.mark.parametrize(
     ("platform", "code2wav_devices"),
-    [("h100", [0, 0]), ("h100_spec", [0, 0]), ("ascend", [1])],
+    [("h100", [0, 0]), ("ascend", [1])],
 )
 def test_minicpm_seed_tts_process_placement(platform, code2wav_devices):
     from sglang_omni.config import build_process_topology_plan, build_stage_placement_plan, compile_logical_processes
@@ -36,22 +36,11 @@ def test_minicpm_seed_tts_process_placement(platform, code2wav_devices):
     for name in vocoders:
         assert any(tuple(group.stage_names) == (name,) for group in processes.groups)
     assert config.stage_named("thinker").engine.disable_radix_cache is False
-    if platform == "h100_spec":
-        from sglang_omni.speculative.draft_registry import DRAFT_REGISTRY
-
-        for name in ("thinker", "talker"):
-            engine = config.stage_named(name).engine.overrides()
-            draft = next(
-                d
-                for d in DRAFT_REGISTRY
-                if d.model_path == config.model_path
-                and d.stage == name
-                and d.draft_model_path == engine["speculative_draft_model_path"]
-            )
-            assert engine["speculative_algorithm"] == draft.algorithm == "DSPARK"
-            assert engine["speculative_draft_model_revision"] == draft.draft_model_revision
-        assert config.stage_named("thinker").engine.overrides()["enable_mixed_chunk"] is False
-        assert config.stage_named("talker").engine.overrides()["sampling_backend"] == "pytorch"
+    if platform == "h100":
+        thinker = config.stage_named("thinker").engine.overrides()
+        assert thinker["speculative_algorithm"] == "DSPARK"
+        assert thinker["speculative_draft_model_path"] == "Qun1023/MiniCPM-o-4_5-thinker-DSpark-mm"
+        assert "speculative_algorithm" not in config.stage_named("talker").engine.overrides()
     else:
         assert all(config.stage_named(stage).engine.disable_speculative_decoding for stage in ("thinker", "talker"))
     # Turn speech sends the completed codec payload. Text can stream to the

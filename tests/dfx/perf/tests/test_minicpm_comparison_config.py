@@ -115,26 +115,3 @@ def test_stage_capacity_and_index_drift_require_review(recipe, change):
     with pytest.raises(ValueError, match="MiniCPM"):
         workload(recipe)
 
-
-def test_h100_spec_variant_reuses_the_c64_workload_and_binds_the_drafts():
-    adapter = ADAPTER.with_name("minicpmo_seed_tts_h100_spec.json")
-    result = resolver.resolve_comparison_config(adapter)[0]
-    case = result["benchmark_params"][0]
-    original = next(
-        item
-        for item in resolver.resolve_comparison_config(ADAPTER)[0]["benchmark_params"]
-        if item["name"] == "seed-tts-c64"
-    )
-    assert case["seed_tts_chat_ref_audio_field"] == "audio.ref_audio"
-    assert {k: v for k, v in case.items() if k not in {"result_metadata", "seed_tts_chat_ref_audio_field"}} == {
-        k: v for k, v in original.items() if k != "result_metadata"
-    }
-    assert result["mark"][0]["hardware_marks"] == {"res": {"cuda": "H100"}, "num_cards": 1}
-    assert case["result_metadata"]["comparison_status"] == "candidate"
-    target = resolver.ROOT / case["result_metadata"]["comparison_config"]["target_deploy"]["path"]
-    stages = yaml.safe_load(target.read_bytes())["stages"]
-    for name in ("thinker", "talker"):
-        engine = stages[name]["engine"]
-        assert engine["speculative_algorithm"] == "DSPARK"
-        assert name in engine["speculative_draft_model_path"]
-        assert len(engine["speculative_draft_model_revision"]) == 40
