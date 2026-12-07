@@ -16,6 +16,11 @@ a judgment. A text-prompted API cannot compute standard semi-supervised J&F,
 which starts from a ground-truth first-frame mask. Use it to compare models or
 revisions on the same script, not against published DAVIS leaderboards.
 
+The script parses the HTTP response of `/v1/videos/segmentations` (each frame
+has `instances` with `id`, `score` and `mask`, see the
+[API reference](../../../docs/serving/video_segmentation_api.md#response)), not
+the offline `Omni.generate` payload.
+
 The default sequence-to-prompt mapping is `DEFAULT_SEQUENCES` in the script
 (ten sequences). `person` finds more people than DAVIS annotates for
 `breakdance` and `dance-twirl`, which lowers J there.

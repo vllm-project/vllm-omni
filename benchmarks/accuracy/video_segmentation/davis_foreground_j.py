@@ -49,20 +49,24 @@ def count_gt_objects(annotations_dir: Path) -> int:
     return len(labels)
 
 
+def frame_instances(frame: dict[str, Any]) -> list[tuple[int, float, dict[str, Any]]]:
+    return [(instance["id"], instance["score"], instance["mask"]) for instance in frame["instances"]]
+
+
 def select_top_objects(result: dict[str, Any], count: int) -> set[int]:
     first_score: dict[int, float] = {}
     for frame in result["frames"]:
-        for instance in frame["instances"]:
-            first_score.setdefault(instance["id"], instance["score"])
+        for object_id, score, _ in frame_instances(frame):
+            first_score.setdefault(object_id, score)
     ranked = sorted(first_score, key=lambda object_id: first_score[object_id], reverse=True)
     return set(ranked[:count])
 
 
 def predicted_mask(frame: dict[str, Any], height: int, width: int, keep_ids: set[int] | None = None) -> np.ndarray:
     predicted = np.zeros((height, width), dtype=bool)
-    for instance in frame["instances"]:
-        if keep_ids is None or instance["id"] in keep_ids:
-            predicted |= decode_rle(instance["mask"], height, width)
+    for object_id, _, mask in frame_instances(frame):
+        if keep_ids is None or object_id in keep_ids:
+            predicted |= decode_rle(mask, height, width)
     return predicted
 
 

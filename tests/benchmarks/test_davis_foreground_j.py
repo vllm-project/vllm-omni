@@ -9,6 +9,7 @@ from PIL import Image
 from benchmarks.accuracy.video_segmentation.davis_foreground_j import (
     count_gt_objects,
     decode_rle,
+    frame_instances,
     main,
     mask_iou,
     save_overlay,
@@ -64,11 +65,17 @@ def test_score_sequence_unions_instances(tmp_path):
         "height": 4,
         "width": 6,
         "frames": [
-            {"frame_index": 0, "instances": [{"mask": _encode_rle(left)}, {"mask": _encode_rle(right)}]},
+            {
+                "frame_index": 0,
+                "instances": [
+                    {"id": 0, "score": 0.9, "mask": _encode_rle(left)},
+                    {"id": 1, "score": 0.8, "mask": _encode_rle(right)},
+                ],
+            },
         ],
     }
     assert score_sequence(result, tmp_path) == [1.0]
-    result["frames"][0]["instances"] = [{"mask": _encode_rle(left)}]
+    result["frames"][0]["instances"] = [{"id": 0, "score": 0.9, "mask": _encode_rle(left)}]
     assert score_sequence(result, tmp_path) == [0.5]
 
 
@@ -110,10 +117,11 @@ def test_count_gt_objects_ignores_background(tmp_path):
 
 
 def test_select_top_objects_uses_first_detection_score():
+    mask = {"size": [1, 1], "counts": [0, 1]}
     result = {
         "frames": [
-            {"instances": [{"id": 5, "score": 0.4}, {"id": 7, "score": 0.9}]},
-            {"instances": [{"id": 5, "score": 0.99}, {"id": 8, "score": 0.6}]},
+            {"instances": [{"id": 5, "score": 0.4, "mask": mask}, {"id": 7, "score": 0.9, "mask": mask}]},
+            {"instances": [{"id": 5, "score": 0.99, "mask": mask}, {"id": 8, "score": 0.6, "mask": mask}]},
         ]
     }
     assert select_top_objects(result, 2) == {7, 8}
@@ -273,3 +281,32 @@ def test_main_rejects_empty_sequence_list(tmp_path):
     with pytest.raises(SystemExit) as error:
         main(["--davis", str(tmp_path), "--sequences"])
     assert error.value.code == 2
+
+
+DOCUMENTED_RESPONSE = {
+    "created": 1793201902,
+    "model": "facebook/sam3",
+    "width": 6,
+    "height": 4,
+    "num_frames": 1,
+    "fps": 30.0,
+    "objects": [{"id": 0, "prompt": "person", "mask_video": None}],
+    "frames": [
+        {
+            "frame_index": 0,
+            "instances": [
+                {"id": 0, "score": 0.93, "box": [0.0, 0.0, 2.0, 4.0], "mask": {"size": [4, 6], "counts": [0, 8, 16]}}
+            ],
+        }
+    ],
+}
+
+
+def test_documented_http_response_shape_is_parsed(tmp_path):
+    frame = DOCUMENTED_RESPONSE["frames"][0]
+    assert frame_instances(frame) == [(0, 0.93, {"size": [4, 6], "counts": [0, 8, 16]})]
+    assert select_top_objects(DOCUMENTED_RESPONSE, 1) == {0}
+    truth = np.zeros((4, 6), dtype=np.uint8)
+    truth[:, :2] = 1
+    Image.fromarray(truth).save(tmp_path / "00000.png")
+    assert score_sequence(DOCUMENTED_RESPONSE, tmp_path) == [1.0]
