@@ -63,7 +63,7 @@
             "use_tts_template": true
           }
         },
-        "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration",
+        "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
         "baseline": {
           "H100": {
             "mean_audio_rtf": 0.918119,
@@ -74,8 +74,8 @@
     ]
   },
   {
-    "test_name": "test_minicpmo_4_5_async_prefix",
-    "description": "CUDA nightly async_chunk + Thinker prefix cache on turn serving. Seed-TTS C1/C16/C32 are perf-only prefixes (32/256/512); C64 also gates WER 0.05 / SIM 0.80 on all 1088 English utterances. max_num_seqs is 64; drop to 32 if C64 OOMs. Stage-0 ngram is removed because omni prefix cache refuses speculative decoding. H100 rtf/ttfp references are two-run arithmetic means; the C1/C16/C32 list is sweep-aligned. B200 has no calibrated reference.",
+    "test_name": "test_minicpmo_4_5_cuda_async_seed_tts",
+    "description": "CUDA nightly duplex serving with async_chunk and Thinker speculation. One model service runs Seed-TTS C1/32, C16/256, C32/512, and C64/1088 in order. C64 gates WER 0.05 and SIM 0.80. The second GPU scores audio. Performance baselines await calibration for this configuration.",
     "mark": [
       {
         "hardware_marks": {
@@ -90,17 +90,14 @@
     ],
     "server_params": {
       "model": "openbmb/MiniCPM-o-4_5",
-      "extra_cli_args": [
-        "--deploy-config",
-        "vllm_omni/deploy/minicpmo_4_5_turn.yaml",
-        "--trust-remote-code"
-      ],
+      "extra_cli_args": ["--deploy-config", "vllm_omni/deploy/minicpmo_4_5.yaml", "--trust-remote-code"],
       "update": {
         "async_chunk": true,
-        "session_mode": "turn",
+        "session_mode": "duplex",
+        "duplex_session.max_sessions": 64,
         "stages": {
           "0": {
-            "enable_prefix_caching": true,
+            "enable_prefix_caching": false,
             "max_num_seqs": 64
           },
           "1": {
@@ -110,14 +107,8 @@
             "max_num_seqs": 64
           }
         },
-        "platforms.cuda.stages.0.enable_prefix_caching": true,
+        "platforms.cuda.stages.0.enable_prefix_caching": false,
         "platforms.cuda.stages.2.max_num_seqs": 64
-      },
-      "delete": {
-        "stages": {
-          "0": ["speculative_config"]
-        },
-        "platforms.cuda.stages.0.speculative_config": null
       }
     },
     "benchmark_params": [
@@ -126,8 +117,8 @@
         "dataset_path": "zhaochenyang20/seed-tts-eval",
         "backend": "openai-chat-omni",
         "endpoint": "/v1/chat/completions",
-        "num_prompts": [32, 256, 512],
-        "max_concurrency": [1, 16, 32],
+        "num_prompts": [32],
+        "max_concurrency": [1],
         "no_oversample": true,
         "disable_shuffle": true,
         "trust_remote_code": true,
@@ -140,13 +131,31 @@
             "use_tts_template": true
           }
         },
-        "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration",
-        "baseline": {
-          "H100": {
-            "mean_audio_rtf": [0.084132, 0.303207, 0.518391],
-            "mean_audio_ttfp_ms": [224.02943, 713.77122, 1049.99754]
+        "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
+        "name": "seed-tts-c1",
+        "num_warmups": 2
+      },
+      {
+        "dataset_name": "seed-tts",
+        "dataset_path": "zhaochenyang20/seed-tts-eval",
+        "backend": "openai-chat-omni",
+        "endpoint": "/v1/chat/completions",
+        "num_prompts": [256, 512],
+        "max_concurrency": [16, 32],
+        "no_oversample": true,
+        "disable_shuffle": true,
+        "trust_remote_code": true,
+        "seed_tts_locale": "en",
+        "omni_fail_fast_on_timeout": true,
+        "extra_body": {
+          "modalities": ["text", "audio"],
+          "chat_template_kwargs": {
+            "enable_thinking": false,
+            "use_tts_template": true
           }
-        }
+        },
+        "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
+        "name": "seed-tts-c16-c32"
       },
       {
         "dataset_name": "seed-tts",
@@ -171,19 +180,14 @@
             "use_tts_template": true
           }
         },
-        "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration",
-        "baseline": {
-          "H100": {
-            "mean_audio_rtf": 0.954979,
-            "mean_audio_ttfp_ms": 1872.73552
-          }
-        }
+        "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
+        "name": "seed-tts-c64"
       }
     ]
   },
   {
     "test_name": "test_minicpmo_4_5_async_prefix_daily_omni",
-    "description": "CUDA nightly async_chunk + Thinker prefix cache, turn serving. One C8 pass of all 1197 Daily-Omni items records ttft/tpot/e2e and gates overall accuracy at 0.77. MiniCPM interleaved recipe: temperature 0, output-len 512, minicpm-interleave, text modalities. H100 mean_ttft_ms is the arithmetic mean of two Buildkite runs; rtf/ttfp are not calibrated because this recipe is text-only. B200 has no calibrated reference. Stage-0 ngram is removed because omni prefix cache refuses speculative decoding. Shares the async-prefix CUDA nightly job with Seed-TTS, so this entry is cards_2.",
+    "description": "CUDA nightly async_chunk + Thinker prefix cache, turn serving. One C8 pass of all 1197 Daily-Omni items records ttft/tpot/e2e and gates overall accuracy at 0.77. MiniCPM interleaved recipe: temperature 0, output-len 512, minicpm-interleave, text modalities. H100 mean_ttft_ms is the arithmetic mean of two Buildkite runs; rtf/ttfp are not calibrated because this recipe is text-only. B200 has no calibrated reference. Stage-0 ngram is removed because omni prefix cache refuses speculative decoding.",
     "mark": [
       {
         "hardware_marks": {
@@ -323,7 +327,7 @@
             "use_tts_template": true
           }
         },
-        "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration",
+        "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
         "baseline": {
           "A3": {
             "mean_audio_rtf": 0.923612,
@@ -407,7 +411,7 @@
             "use_tts_template": true
           }
         },
-        "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration",
+        "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
         "baseline": {
           "A3": {
             "mean_audio_rtf": 0.222293,
@@ -439,7 +443,7 @@
             "use_tts_template": true
           }
         },
-        "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration",
+        "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
         "baseline": {
           "A3": {
             "mean_audio_rtf": 0.898745,
