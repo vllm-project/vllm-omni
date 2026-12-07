@@ -16,6 +16,7 @@ from torch import nn
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from tests.diffusion.ar_diffusion.test_capability_runner import make_runner
+from tests.diffusion.models.hy_nomas.test_pixelumm_parallel import make_decoder
 from vllm_omni.config.resolver import resolve_omni_config
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.interaction.coordinator import InteractionCoordinator
@@ -106,6 +107,8 @@ class PipelineWithCPUComponents(HyNomasPipeline):
         self.fail_clean = False
         self.device = torch.device("cpu")
         self.sp_size = 1
+        self._sp_error_status = torch.empty(1, dtype=torch.int32)
+        self.decoder_parallel_mode = "none"
         self._cpu_offload = False
         self._vae_offloaded = False
 
@@ -127,7 +130,7 @@ class PipelineWithCPUComponents(HyNomasPipeline):
     def transformer_forward(self, **kwargs):
         hidden = kwargs["hidden_states"]
         start = kwargs["cache_valid_len"]
-        image = hidden.shape[2]
+        image = hidden.shape[2] * hidden.shape[3] * hidden.shape[4]
         count = image + (kwargs["text_states"].shape[1] if kwargs["cache_txt"] else 0)
         history = None
         for layer in range(self.num_double_blocks):
@@ -226,8 +229,10 @@ def sampling(*, frames=9, seed=7, extra=None):
     )
 
 
-def batch(*, session="s", index=0, close=False, seed=7, prompt="forest", controls=()):
-    tick = ARDiffusionTickRequest(session, f"request-{index}", index, (index,), prompt, controls, close_session=close)
+def batch(*, session="s", index=0, close=False, seed=7, prompt="forest", controls=(), request_id=None):
+    tick = ARDiffusionTickRequest(
+        session, request_id or f"request-{index}", index, (index,), prompt, controls, close_session=close
+    )
     return DiffusionRequestBatch(
         requests=[
             OmniDiffusionRequest(
@@ -538,7 +543,10 @@ def test_empty_decoder_chunk_preserves_tick_metadata(runner):
     assert len(execute(runner, batch(index=1, close=True)).output["payload"]["video"]) == 18
 
 
-def test_public_deploy_resolution_preserves_ar_configuration(tmp_path):
+@pytest.mark.parametrize(
+    ("decoder_mode", "sp_size"), [(None, 2), ("window", 2), ("window", 4), ("window", 8), ("window", 16)]
+)
+def test_public_deploy_resolution_preserves_ar_configuration(tmp_path, decoder_mode, sp_size):
     for relative in REQUIRED_FILES:
         path = tmp_path / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -550,18 +558,29 @@ def test_public_deploy_resolution_preserves_ar_configuration(tmp_path):
         str(tmp_path),
         trust_remote_code=None,
         deploy_config_path=str(deployment),
-        cli_overrides={},
-        stage_overrides=None,
+        cli_overrides=(
+            {}
+            if decoder_mode is None
+            else {"ulysses_degree": sp_size, "custom_pipeline_args": {"decoder_parallel_mode": decoder_mode}}
+        ),
+        stage_overrides=None
+        if decoder_mode is None
+        else {"0": {"devices": ",".join(str(rank) for rank in range(sp_size))}},
         strategy_config_path=None,
     )
     [stage] = resolution.stage_configs
     assert stage.diffusion_config.engine_backend == "vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine"
     assert stage.diffusion_config.step_execution and stage.diffusion_config.streaming_output
-    assert stage.parallel_config.ulysses_degree == 2
+    assert stage.parallel_config.ulysses_degree == sp_size
+    assert stage.parallel_config.sequence_parallel_size == sp_size
+    if decoder_mode is not None:
+        assert stage.runtime_config.devices == ",".join(str(rank) for rank in range(sp_size))
+        assert stage.diffusion_config.custom_pipeline_args["decoder_parallel_mode"] == decoder_mode
     assert stage.diffusion_config.custom_pipeline_args["ar_max_latent_frames"] == 120
 
 
-def test_offline_deploy_selects_isolated_executor(tmp_path):
+@pytest.mark.parametrize("sp_size", [1, 2, 4, 8, 16])
+def test_offline_deploy_selects_isolated_executor(tmp_path, sp_size):
     for relative in REQUIRED_FILES:
         path = tmp_path / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -573,14 +592,22 @@ def test_offline_deploy_selects_isolated_executor(tmp_path):
         str(tmp_path),
         trust_remote_code=None,
         deploy_config_path=str(deployment),
-        cli_overrides={},
-        stage_overrides=None,
+        cli_overrides=(
+            {}
+            if sp_size == 1
+            else {"ulysses_degree": sp_size, "custom_pipeline_args": {"decoder_parallel_mode": "window"}}
+        ),
+        stage_overrides=None if sp_size == 1 else {"0": {"devices": ",".join(str(rank) for rank in range(sp_size))}},
         strategy_config_path=None,
     )
     [stage] = resolution.stage_configs
     assert stage.diffusion_config.distributed_executor_backend == "mp"
     assert stage.model_config.enforce_eager
     assert not stage.diffusion_config.step_execution
+    assert stage.parallel_config.ulysses_degree == sp_size
+    if sp_size > 1:
+        assert stage.runtime_config.devices == ",".join(str(rank) for rank in range(sp_size))
+        assert stage.diffusion_config.custom_pipeline_args["decoder_parallel_mode"] == "window"
 
 
 @pytest.mark.parametrize("local_failure", [False, True])
@@ -684,6 +711,140 @@ def test_recent_noise_is_independent_of_storage_budget_and_sessions(recent_runne
     torch.testing.assert_close(runner.pipeline._ar_sessions["s"].noise_generator.get_state(), noise_state)
     torch.testing.assert_close(runner.pipeline._ar_sessions["s"].generator.get_state(), commit_state)
     np.testing.assert_array_equal(execute(runner, batch(index=1, close=True)).output["payload"]["video"], second)
+
+
+@pytest.fixture
+def undo_runner(pipeline, monkeypatch):
+    pipeline.target_dtype = torch.bfloat16
+    pipeline.vae = make_decoder().to(dtype=torch.bfloat16)
+    pipeline.ar_config = replace(
+        pipeline.ar_config,
+        history_mode="recent",
+        history_latent_frames=18,
+        history_archive_max_bytes=1 << 20,
+        enable_undo=True,
+    )
+    monkeypatch.setattr(
+        "vllm_omni.experimental.ar_diffusion.runner.current_omni_platform", SimpleNamespace(synchronize=lambda: None)
+    )
+    runner = make_runner(pipeline, preallocate=False)
+    runner.od_config.dtype = torch.bfloat16
+    runner._preallocate_kv_cache(available_bytes=1 << 28)
+    return runner
+
+
+def _published_undo_state(runner):
+    session = runner.pipeline._ar_sessions["s"]
+    cache = runner._sessions["s"].segmented("cond")
+    cache.prepare_layer_views(1, 0)
+    current = torch.zeros(1, cache.cache.num_kv_heads, cache.cache.head_size, dtype=cache.cache.dtype)
+    layers = []
+    for layer in range(runner.pipeline.num_double_blocks):
+        key, value = cache.assemble(layer, current[:0], current[:0], current, current)
+        layers.append((key[: cache.history_tokens].clone(), value[: cache.history_tokens].clone()))
+    decoder = session.decoder
+    archive = session.history_archive
+    return {
+        "layers": layers,
+        "positions": [frame.position for frame in session.history_frames],
+        "mask": session.history_mask.clone(),
+        "action_tails": list(session.action_tails),
+        "rng": (session.generator.get_state().clone(), session.noise_generator.get_state().clone()),
+        "timeline": (session.tick_index, session.segments, session.latent_frames, session.emitted_frames),
+        "decoder": (decoder.available_latent_frames, decoder.available_pixel_frames, decoder.withheld_pixel_frames),
+        "archive": (archive.frames, archive.payload_bytes, [record.frame_start for record in archive.records]),
+    }
+
+
+def test_undo_restores_evicted_rows_and_replays_the_same_pixels(undo_runner, monkeypatch):
+    runner = undo_runner
+    free = runner.kv_cache.manager.block_pool.get_num_free_blocks()
+    camera = ARDiffusionControlInput("camera", "hy_nomas.camera.v1", {"camera_trajectory": "pan_left"})
+    noise = []
+    prepare = runner.pipeline.prepare_next_chunk
+
+    def record_noise(state):
+        prepare(state)
+        noise.append(state.latents.clone())
+
+    monkeypatch.setattr(runner.pipeline, "prepare_next_chunk", record_noise)
+
+    def generate(index, *, session="s", replay=False):
+        tick = batch(
+            session=session,
+            index=index,
+            close=index == 3,
+            prompt="longer prompt" if index == 2 else "forest",
+            controls=(camera,) if index == 2 else (),
+            request_id=f"{session}-{index}-{'replay' if replay else 'initial'}",
+        )
+        return execute(runner, tick, session).output
+
+    prefix = [generate(index)["payload"]["video"] for index in (0, 1)]
+    before = _published_undo_state(runner)
+    original = generate(2)
+    after = _published_undo_state(runner)
+    assert set(before["positions"]) - set(after["positions"])
+    assert original["metadata"]["hy_nomas"]["frame_start"] == sum(map(len, prefix))
+    assert len(original["payload"]["video"]) > 0
+
+    assert runner.undo_last_segment("s", 1) is None
+    torch.testing.assert_close(_published_undo_state(runner), after, rtol=0, atol=0)
+    assert runner.undo_last_segment("s", 2) == sum(map(len, prefix))
+    torch.testing.assert_close(_published_undo_state(runner), before, rtol=0, atol=0)
+    assert runner.undo_last_segment("s", 1) is None
+
+    replay = generate(2, replay=True)
+    torch.testing.assert_close(noise[3], noise[2], rtol=0, atol=0)
+    np.testing.assert_array_equal(replay["payload"]["video"], original["payload"]["video"])
+    assert replay["metadata"]["hy_nomas"] == original["metadata"]["hy_nomas"]
+    torch.testing.assert_close(_published_undo_state(runner), after, rtol=0, atol=0)
+    actual = np.concatenate([*prefix, replay["payload"]["video"], generate(3)["payload"]["video"]])
+    expected = np.concatenate([generate(index, session="reference")["payload"]["video"] for index in range(4)])
+    assert len(actual) == len(expected) == 36
+    np.testing.assert_array_equal(actual, expected)
+    runner.close_session("s")
+    runner.close_session("reference")
+    assert runner.kv_cache.manager.block_pool.get_num_free_blocks() == free
+
+
+def test_undo_failed_second_layer_preserves_current_history_and_can_retry(undo_runner, monkeypatch):
+    runner = undo_runner
+    for index in range(3):
+        execute(runner, batch(index=index))
+    cache = runner._sessions["s"].segmented("cond")
+    original = _published_undo_state(runner)
+    handles = cache.handles
+    free = runner.kv_cache.manager.block_pool.get_num_free_blocks()
+    validate_layer = cache._validate_layer
+    attempted = []
+
+    def fail_second_layer(layer):
+        attempted.append(layer)
+        if layer == 1:
+            raise RuntimeError("injected restore failure on second layer")
+        validate_layer(layer)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cache, "_validate_layer", fail_second_layer)
+        assert runner.undo_last_segment("s", 2) is None
+    assert attempted == [0, 1]
+    assert cache.handles == handles and not cache.commit_active
+    assert runner.kv_cache.manager.block_pool.get_num_free_blocks() == free
+    torch.testing.assert_close(_published_undo_state(runner), original, rtol=0, atol=0)
+    assert runner.undo_last_segment("s", 2) is not None
+    runner.close_session("s")
+
+
+def test_default_recent_undo_is_non_destructive(recent_runner):
+    runner = recent_runner
+    assert runner.undo_last_segment("absent", 0) is None
+    assert not runner._sessions and not runner.pipeline._ar_sessions
+    execute(runner, batch())
+    assert runner.undo_last_segment("s", 0) is None
+    continued = execute(runner, batch(index=1, close=True)).output
+    assert continued["metadata"]["hy_nomas"]["latent_position"] == 6
+    runner.close_session("s")
 
 
 @pytest.mark.parametrize("limit", ["max_total_latent_frames", "max_total_segments"])

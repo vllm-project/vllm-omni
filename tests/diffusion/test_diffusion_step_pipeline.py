@@ -17,10 +17,11 @@ from pytest_mock import MockerFixture
 
 import vllm_omni.diffusion.worker.diffusion_model_runner as model_runner_module
 from tests.helpers.mark import hardware_test
+from tests.helpers.runtime import get_open_port
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.diffusion.attention import schedule as schedule_module
 from vllm_omni.diffusion.attention.schedule import AttentionScheduleRange, AttentionSigmaWindow
-from vllm_omni.diffusion.data import DiffusionOutput, parse_attention_schedule_config
+from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig, parse_attention_schedule_config
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVMetadata
@@ -336,15 +337,18 @@ class _AutoDenoiseProfilerPipeline(DiffusionPipelineProfilerMixin):
     def forward(self):
         return None
 
-    def denoise_step(self):
+    # Signature matches the pipeline protocol so the override type-checks; the
+    # profiler calls it without arguments.
+    def denoise_step(self, input_batch=None, **kwargs):
+        del input_batch, kwargs
         return "ok"
 
 
 class _InterruptingStepPipeline(_StepPipeline):
     interrupt = True
 
-    def denoise_step(self, state, **kwargs):
-        del state, kwargs
+    def denoise_step(self, input_batch, **kwargs):
+        del input_batch, kwargs
         self.denoise_calls += 1
         return None
 
@@ -508,10 +512,17 @@ def _make_runner(
     runner = object.__new__(runner_cls)
     runner.vllm_config = _make_vllm_config()
     runner.od_config = SimpleNamespace(
+        kv_transfer_config=None,
+        cfg_kv_collect_func=None,
+        step_execution=False,
+        diffusion_use_graph=False,
+        enable_prompt_embed_cache=False,
+        prompt_embed_cache_size=32,
         cache_backend=None,
         diffusion_kv_mode=diffusion_kv_mode,
-        parallel_config=SimpleNamespace(use_hsdp=False),
+        parallel_config=SimpleNamespace(data_parallel_size=1, cfg_parallel_size=1, use_hsdp=False),
         streaming_output=False,
+        diffusion_attention_schedule=None,
     )
     runner.device = torch.device("cpu")
     runner.pipeline = _StepPipeline()
@@ -528,10 +539,17 @@ def _make_distributed_runner(mode: str, device: torch.device):
     runner = object.__new__(DiffusionModelRunner)
     runner.vllm_config = _make_vllm_config()
     runner.od_config = SimpleNamespace(
+        kv_transfer_config=None,
+        cfg_kv_collect_func=None,
+        step_execution=False,
+        diffusion_use_graph=False,
+        enable_prompt_embed_cache=False,
+        prompt_embed_cache_size=32,
         cache_backend=None,
         diffusion_kv_mode=DiffusionKVCacheMode.DENSE_LEGACY,
-        parallel_config=SimpleNamespace(use_hsdp=False),
+        parallel_config=SimpleNamespace(data_parallel_size=1, cfg_parallel_size=1, use_hsdp=False),
         streaming_output=False,
+        diffusion_attention_schedule=None,
     )
     runner.device = device
     runner.pipeline = _DistributedStepPipeline(mode=mode, device=device)
@@ -602,6 +620,7 @@ def _make_engine(scheduler, execute_fn=None) -> DiffusionEngine:
     engine._cv = threading.Condition(engine._rpc_lock)
     engine._closed = False
     engine.abort_queue = queue.Queue()
+    engine._request_chunk_states = {}
     return engine
 
 
@@ -1143,6 +1162,10 @@ class TestRunner:
         """The first step admits the new request; every further step of the chunk is a cached-request continuation."""
         runner = self._make_grouping_runner(_ThreeStepChunkPipeline(), grouping=True)
         monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+        received = []
+        runner.kv_transfer_manager = SimpleNamespace(
+            receive_multi_kv_cache_distributed=lambda req, **kwargs: received.append(req.request_id)
+        )
         seen = []
         original_core = DiffusionModelRunner._execute_stepwise_core
 
@@ -1152,10 +1175,16 @@ class TestRunner:
 
         monkeypatch.setattr(DiffusionModelRunner, "_execute_stepwise_core", recording_core)
 
-        first = runner.execute_stepwise(_make_scheduler_output(_make_step_request(4), finished_req_ids={"old"}))
+        wave = _make_scheduler_output(_make_step_request(4), finished_req_ids={"old"})
+        wave.kv_transfer_request_ids = {"req-1"}
+        wave.kv_required_request_ids = {"req-1"}
+        wave.kv_prefetch_request_ids = {"next"}
+        wave.kv_finished_request_ids = {"old"}
+        first = runner.execute_stepwise(wave)
 
         assert first.get_request_output("req-1").result is None
         assert runner.pipeline.prepare_calls == 1
+        assert received == ["req-1"]
         assert len(seen) == 2
         assert [n.request_id for n in seen[0].scheduled_new_reqs] == ["req-1"]
         continuation = seen[1]
@@ -1163,6 +1192,9 @@ class TestRunner:
         assert continuation.scheduled_cached_reqs.request_ids == ["req-1"]
         assert continuation.finished_req_ids == set()
         assert continuation.kv_prefetch_job is None and continuation.kv_connector_metadata is None
+        assert continuation.kv_transfer_request_ids == set() and continuation.kv_required_request_ids is None
+        assert continuation.kv_prefetch_request_ids == set() and continuation.kv_finished_request_ids == set()
+        assert continuation.step_resumes == {} and continuation.interaction_boundaries == {}
         assert continuation.step_id == seen[0].step_id
 
     def test_ar_runner_grouped_steps_see_the_same_inputs_as_per_step_calls(self, monkeypatch):
@@ -1227,6 +1259,23 @@ class TestRunner:
         assert ar._groups_chunk_steps(two) is False  # not for a batch
         ar.od_config.streaming_output = False
         assert ar._groups_chunk_steps(one) is False  # not without streaming output
+
+    def test_main_runner_groups_chunk_steps_for_a_subclass_that_opts_in(self, monkeypatch):
+        """The grouping loop lives in the main runner; a subclass only sets the opt-in flag."""
+
+        class _OptInRunner(DiffusionModelRunner):
+            _chunk_step_grouping = True
+
+        runner = _make_runner(runner_cls=_OptInRunner)
+        runner.od_config.streaming_output = True
+        runner.pipeline = _ThreeStepChunkPipeline()
+        runner.pipeline.supports_chunk_step_grouping = True
+        monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+
+        first = runner.execute_stepwise(_make_scheduler_output(_make_step_request(4)))
+
+        assert first.get_request_output("req-1").result is None
+        assert runner.pipeline.denoise_calls == 2
 
     def test_stepwise_output_includes_stage_and_peak_metrics(self, monkeypatch):
         runner = _make_runner()
@@ -1443,6 +1492,8 @@ class TestRunner:
         kv_payload = object()
 
         class _CapturingStepPipeline(_StepPipeline):
+            device: torch.device
+
             def prepare_encode(self, state, **kwargs):
                 captured["past_key_values"] = getattr(state.sampling, "past_key_values", None)
                 return super().prepare_encode(state, **kwargs)
@@ -1517,6 +1568,12 @@ class TestRunner:
         runner = object.__new__(DiffusionModelRunner)
         runner.vllm_config = _make_vllm_config()
         runner.od_config = SimpleNamespace(
+            kv_transfer_config=None,
+            cfg_kv_collect_func=None,
+            diffusion_kv_mode=DiffusionKVCacheMode.DENSE_LEGACY,
+            diffusion_use_graph=False,
+            enable_prompt_embed_cache=False,
+            prompt_embed_cache_size=32,
             enable_cpu_offload=False,
             enable_layerwise_offload=False,
             enforce_eager=True,
@@ -1524,8 +1581,9 @@ class TestRunner:
             cache_config=None,
             step_execution=True,
             model_class_name="RequestOnlyPipeline",
-            parallel_config=SimpleNamespace(use_hsdp=False),
+            parallel_config=SimpleNamespace(data_parallel_size=1, cfg_parallel_size=1, use_hsdp=False),
             streaming_output=False,
+            diffusion_attention_schedule=None,
         )
         runner.device = torch.device("cpu")
         runner.pipeline = None
@@ -1566,6 +1624,14 @@ class _RecordingLoRAManager:
 def _make_step_worker(lora_manager=None, *, expected_output=None):
     """Build a bare DiffusionWorker primed for execute_stepwise tests."""
     worker = object.__new__(DiffusionWorker)
+    worker.rank = 0
+    worker.od_config = SimpleNamespace(
+        model="Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+        quantization_config="fp8",
+        dtype="bfloat16",
+        num_gpus=1,
+        parallel_config="usp1",
+    )
     worker.lora_manager = lora_manager
     worker._step_lora_state = {}
     output = expected_output if expected_output is not None else RunnerOutput(request_id="req-1")
@@ -1752,7 +1818,7 @@ class TestEngine:
     )
     def test_step_engine_returns_error(self, execute_fn, expected_error, mocker: MockerFixture):
         scheduler = StepScheduler()
-        scheduler.initialize(SimpleNamespace())
+        scheduler.initialize(OmniDiffusionConfig(diffusion_attention_schedule=None))
         engine = _make_engine(scheduler, execute_fn=execute_fn)
 
         output = engine.add_req_and_wait_for_response(_make_engine_request("req-error", num_inference_steps=2))
@@ -1762,7 +1828,7 @@ class TestEngine:
 
     def test_step_execution_completes(self, mocker: MockerFixture):
         scheduler = StepScheduler()
-        scheduler.initialize(SimpleNamespace())
+        scheduler.initialize(OmniDiffusionConfig(diffusion_attention_schedule=None))
         engine = _make_engine(scheduler)
         request = _make_engine_request("req-step", num_inference_steps=2)
 
@@ -1788,7 +1854,7 @@ class TestEngine:
 
     def test_step_abort_stops_rescheduling_after_first_step(self, mocker: MockerFixture):
         scheduler = StepScheduler()
-        scheduler.initialize(SimpleNamespace())
+        scheduler.initialize(OmniDiffusionConfig(diffusion_attention_schedule=None))
         engine = _make_engine(scheduler)
         request = _make_engine_request("req-stop", num_inference_steps=4)
 
@@ -1813,7 +1879,7 @@ class TestEngine:
 
     def test_step_abort_after_reschedule_returns_aborted_output(self, mocker: MockerFixture):
         scheduler = StepScheduler()
-        scheduler.initialize(SimpleNamespace())
+        scheduler.initialize(OmniDiffusionConfig(diffusion_attention_schedule=None))
         engine = _make_engine(scheduler)
         request = _make_engine_request("req-mid", num_inference_steps=4)
 
@@ -1840,7 +1906,7 @@ class TestEngine:
 
     def test_finished_step_without_result_returns_error(self, mocker: MockerFixture):
         scheduler = StepScheduler()
-        scheduler.initialize(SimpleNamespace())
+        scheduler.initialize(OmniDiffusionConfig(diffusion_attention_schedule=None))
         engine = _make_engine(
             scheduler,
             execute_fn=lambda _: RunnerOutput(
@@ -1898,7 +1964,7 @@ class TestSupportedPipelines:
 
 
 @hardware_test(
-    res={"cuda": "L4"},
+    res={"cuda": "L4", "xpu": "B60"},
     num_cards=2,
 )
 def test_execute_stepwise_with_ulysses_parallel():
@@ -1908,13 +1974,13 @@ def test_execute_stepwise_with_ulysses_parallel():
 
     torch.multiprocessing.spawn(
         _distributed_step_worker,
-        args=(world_size, "ulysses", "29540"),
+        args=(world_size, "ulysses", str(get_open_port())),
         nprocs=world_size,
     )
 
 
 @hardware_test(
-    res={"cuda": "L4"},
+    res={"cuda": "L4", "xpu": "B60"},
     num_cards=2,
 )
 def test_execute_stepwise_with_ring_parallel():
@@ -1924,13 +1990,13 @@ def test_execute_stepwise_with_ring_parallel():
 
     torch.multiprocessing.spawn(
         _distributed_step_worker,
-        args=(world_size, "ring", "29541"),
+        args=(world_size, "ring", str(get_open_port())),
         nprocs=world_size,
     )
 
 
 @hardware_test(
-    res={"cuda": "L4"},
+    res={"cuda": "L4", "xpu": "B60"},
     num_cards=2,
 )
 def test_execute_stepwise_with_cfg_parallel():
@@ -1940,6 +2006,6 @@ def test_execute_stepwise_with_cfg_parallel():
 
     torch.multiprocessing.spawn(
         _distributed_step_worker,
-        args=(world_size, "cfg", "29542"),
+        args=(world_size, "cfg", str(get_open_port())),
         nprocs=world_size,
     )

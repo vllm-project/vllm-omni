@@ -7,6 +7,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -14,23 +15,24 @@ from vllm.logger import init_logger
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVMetadata
+from vllm_omni.diffusion.distributed.member_batch import ExecutionBatch
 from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan import cfg_step_replicas
 from vllm_omni.diffusion.models.interface import supports_step_execution
 from vllm_omni.diffusion.request import OmniDiffusionRequest
-from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput, KVPrefetchJob
+from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput, KVPrefetchJob
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
-from vllm_omni.diffusion.worker.utils import BatchRunnerOutput
+from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, StepRequestState
 from vllm_omni.experimental.ar_diffusion.capability import (
     ARDiffusionKVCacheSpec,
     SupportsARDiffusionNoisyKV,
     SupportsARDiffusionPipeline,
     SupportsARDiffusionWarmup,
-    supports_chunk_step_grouping,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.config import ARDiffusionKVConfig
 from vllm_omni.experimental.ar_diffusion.kv_cache.manager import ARDiffusionKVCache
 from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import NoisyKVCache, NoisyKVState
 from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
+from vllm_omni.experimental.ar_diffusion.request_binding import kv_request_binding
 from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
 from vllm_omni.platforms import current_omni_platform
 
@@ -38,6 +40,11 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backend import MultipleOf
 
 logger = init_logger(__name__)
+
+
+def _is_legal_paging_size(supported: Sequence[int | Any], size: int) -> bool:
+    """Whether the kernel accepts ``size`` as a paging unit."""
+    return size > 0 and any(size == entry if isinstance(entry, int) else size % entry.base == 0 for entry in supported)
 
 
 def paging_block_size(tokens_per_frame: int, supported: Sequence[int | MultipleOf] | None = None) -> int:
@@ -76,10 +83,7 @@ def paging_block_size(tokens_per_frame: int, supported: Sequence[int | MultipleO
     if not supported:
         raise ValueError("The attention kernel advertises no legal block size.")
 
-    def legal(size: int) -> bool:
-        return size > 0 and any(
-            size == entry if isinstance(entry, int) else size % entry.base == 0 for entry in supported
-        )
+    legal = partial(_is_legal_paging_size, supported)
 
     if legal(tokens_per_frame):
         return tokens_per_frame
@@ -115,6 +119,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
     """
 
     _WARMUP_SID = "__ardiffusion_warmup__"
+    _chunk_step_grouping = True
 
     def __init__(self, vllm_config: object, od_config: OmniDiffusionConfig, device: torch.device) -> None:
         super().__init__(vllm_config, od_config, device)
@@ -371,7 +376,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         errors: list[Exception] = []
         if state is not None:
             try:
-                state.close()
+                state.release_history(session_id)
             except Exception as exc:  # noqa: BLE001 - notify the pipeline even if pool cleanup fails
                 errors.append(exc)
         capability = self._ar_diffusion_capability
@@ -408,6 +413,19 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
     def close_session(self, session_id: str) -> None:
         """Release KV and notify the pipeline to drop model-owned state."""
         self._release_session(session_id, reset_model=False, reason="close")
+
+    def undo_last_segment(self, session_id: str, expected_chunk_index: int) -> int | None:
+        undo = getattr(self._ar_diffusion_capability, "undo_last_ar_diffusion_segment", None)
+        if not callable(undo):
+            return None
+        try:
+            result = undo(session_id, expected_chunk_index, self._sessions.get(session_id))
+            if result is not None:
+                current_omni_platform.synchronize()
+            return result
+        except Exception:
+            self._release_session(session_id, reset_model=False, reason="failed_undo", suppress_errors=True)
+            raise
 
     def _get_or_create_session(self, session_id: str) -> ARDiffusionKVState:
         state = self._sessions.get(session_id)
@@ -453,6 +471,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                 yield
             if synchronize:
                 current_omni_platform.synchronize()
+                state.finish_request(session_id)
         except Exception:
             self._release_session(
                 session_id,
@@ -504,22 +523,14 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         otherwise the request id is ephemeral and versions are released after
         the forward.
         """
-        session_id, extra_args, tick = ARDiffusionModelRunner._request_session(req)
-        if tick is not None:
-            return tick.session_id, not bool(tick.close_session), bool(tick.reset), bool(tick.close_session)
-        raw = extra_args.get("session_id")
-        explicit = raw is not None and str(raw) != ""
-        kv_id = str(raw) if explicit else str(getattr(req, "request_id", None) or session_id)
-        reset = bool(extra_args.get("reset", False))
-        close_session = bool(extra_args.get("close_session", False))
-        persist = explicit and not close_session
-        return kv_id, persist, reset, close_session
+        binding = kv_request_binding(req)
+        return binding.owner, binding.persist, binding.reset, binding.close
 
     def release_noisy_kv(self, kv_id: str) -> None:
-        """Drop retained Noisy PP versions for ``kv_id`` (outer session reset/close)."""
+        """Drop retained Noisy PP versions for ``kv_id`` via the cache owner."""
         if self.noisy_kv_cache is None:
             return
-        NoisyKVState(self.noisy_kv_cache).release_session(kv_id)
+        self.noisy_kv_cache.release_session(kv_id)
         logger.debug("AR-Diffusion released noisy KV id=%s", kv_id)
 
     def _bound_noisy_kv(self) -> AbstractContextManager[None]:
@@ -679,112 +690,16 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             "ARDiffusionModelRunner does not support request-batch execution; use request mode with max_num_seqs=1."
         )
 
-    def _groups_chunk_steps(self, scheduler_output: DiffusionSchedulerOutput) -> bool:
-        """Policy: does this stepwise call run the scheduled request's chunk to its boundary?
-
-        Only on the realtime AR path, for a lone streaming request of a
-        pipeline that declares ``supports_chunk_step_grouping``. The session's
-        KV is bound for the whole call, but the step that reaches the chunk
-        boundary is left for a fresh call. This lets the scheduler process an
-        interaction that arrived during the grouped work before the pipeline
-        applies interactions and prepares the next chunk.
-
-        This can only reduce interaction latency for chunks with at least two
-        denoise steps. A one-step chunk has no pre-boundary step at which to
-        yield, so it retains the baseline one-call interaction latency.
-        """
-        return (
-            bool(self.od_config.streaming_output)
-            and len(scheduler_output.scheduled_request_ids) == 1
-            and supports_chunk_step_grouping(self.pipeline)
-        )
-
-    def _execute_stepwise_core(
-        self,
-        scheduler_output: DiffusionSchedulerOutput,
-        *,
-        record_output_peak_memory: bool,
-        in_diffusion_kv_memory_profile: bool = False,
-    ) -> BatchRunnerOutput:
-        """Run the shared single-step core once, or repeatedly up to the step before the chunk boundary.
-
-        The shared runner keeps its one-step-per-call semantics. When the
-        grouping policy applies, further steps of the request's current
-        chunk are driven from here with a continuation of the scheduler
-        output: the request is presented as a cached request, with nothing
-        new to admit, nothing to retire and no connector work, so every
-        further step is exactly what the next scheduler cycle would have
-        asked for. Grouping steps this way drops the scheduler/executor
-        round trips between them.
-
-        The final step is deliberately not grouped. Returning at the
-        penultimate step gives the scheduler an opportunity to process RPCs
-        before the next call reaches the chunk boundary.
-        One-step chunks have no penultimate step, so their boundary remains
-        part of the first call.
-
-        The loop stops at the first call that emits a result (a chunk or an
-        error), finishes the request, or leaves it without state; the base
-        core already handles a mid-chunk failure or interrupt by finishing
-        the request with an error and dropping its state.
-        """
-        request_ids = scheduler_output.scheduled_request_ids
-        request_id = request_ids[0] if len(request_ids) == 1 else None
-        initial_state = self.state_cache.get(request_id) if request_id is not None else None
-        previous_step_in_chunk = initial_state.step_in_chunk if initial_state is not None else None
-
-        output = super()._execute_stepwise_core(
-            scheduler_output,
-            record_output_peak_memory=record_output_peak_memory,
-            in_diffusion_kv_memory_profile=in_diffusion_kv_memory_profile,
-        )
-        if not self._groups_chunk_steps(scheduler_output):
-            return output
-        assert request_id is not None
-        continuation = dataclasses.replace(
-            scheduler_output,
-            scheduled_new_reqs=[],
-            scheduled_cached_reqs=CachedRequestData(request_ids=[request_id]),
-            finished_req_ids=set(),
-            kv_prefetch_job=None,
-            kv_connector_metadata=None,
-        )
-        if not self._chunk_step_pending(output, request_id):
-            return output
-        max_steps = self.state_cache[request_id].chunk_num_steps
-        if max_steps is None:
-            return output
-        steps = 1
-        while self._chunk_step_pending(output, request_id):
-            state = self.state_cache[request_id]
-            if (
-                state.step_in_chunk > 0
-                and state.step_in_chunk == max_steps - 1
-                and state.step_in_chunk != previous_step_in_chunk
-            ):
-                break
-            if steps >= max_steps:
-                self.state_cache.pop(request_id)
-                runner_output = output.get_request_output(request_id)
-                assert runner_output is not None
-                runner_output.finished = True
-                runner_output.result = DiffusionOutput(error=f"Chunk did not complete within {max_steps} denoise steps")
-                break
-            previous_step_in_chunk = state.step_in_chunk
-            steps += 1
-            output = super()._execute_stepwise_core(
-                continuation,
-                record_output_peak_memory=record_output_peak_memory,
-                in_diffusion_kv_memory_profile=in_diffusion_kv_memory_profile,
+    def _step_execution_batch(self, states: Sequence[StepRequestState]) -> ExecutionBatch:
+        batch = super()._step_execution_batch(states)
+        return ExecutionBatch(
+            tuple(
+                dataclasses.replace(
+                    member, kv_view=getattr(self, "_sessions", {}).get(member.request_id, member.kv_view)
+                )
+                for member in batch.members
             )
-        return output
-
-    def _chunk_step_pending(self, output: BatchRunnerOutput, request_id: str) -> bool:
-        """More steps of the request's current chunk remain after ``output``."""
-        runner_output = output.get_request_output(request_id)
-        if runner_output is None or runner_output.finished or runner_output.result is not None:
-            return False
-        return request_id in self.state_cache
+        )
 
     def execute_stepwise(self, scheduler_output: DiffusionSchedulerOutput) -> BatchRunnerOutput:
         """Bind runner-owned KV for one stepwise invocation, then inherit the step loop."""
@@ -846,6 +761,8 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                 # it must sit inside the same fail-closed scope as the step
                 # itself rather than leave cleanup to the scheduler's next cycle.
                 current_omni_platform.synchronize()
+                if not errored:
+                    self._sessions[session_id].finish_request(session_id)
         except Exception:
             self._fail_closed_stepwise(request_id)
             raise
