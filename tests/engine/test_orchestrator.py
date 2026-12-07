@@ -4046,6 +4046,109 @@ async def test_stage_pool_abort_requests_logs_when_binding_is_missing(caplog) ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("weight_method", ["reload_weights", "reset_weights"])
+@pytest.mark.parametrize(
+    ("targets", "codec_stage_id", "ack", "expected"),
+    [
+        ([2], 2, [True], [(1, "prepare"), (2, "mutate")]),
+        ([1], 2, [True], [(1, "prepare"), (1, "mutate")]),
+        (None, 2, [True], [(1, "prepare"), (0, "mutate"), (1, "mutate"), (2, "mutate")]),
+        ([0], 2, [True], [(0, "mutate")]),
+        ([0, 2], 2, {"supported": False, "error": "timeout"}, [(1, "prepare")]),
+        ([2], None, None, [(2, "mutate")]),
+    ],
+)
+async def test_weight_change_retires_first_frame_before_mutating_either_stage(
+    orchestrator_factory, targets, codec_stage_id, ack, expected, weight_method
+) -> None:
+    expected_kwargs = {"weights_path": "/next"} if weight_method == "reload_weights" else {}
+    calls = []
+
+    class Client(FakeCollectiveRpcStageClient):
+        async def collective_rpc_async(self, *, method, timeout=None, args=(), kwargs=None):
+            if method == "prepare_first_frame_weight_change":
+                assert args == (False,)
+                calls.append((self.stage_id, "prepare"))
+                return ack
+            assert method == weight_method
+            assert kwargs == expected_kwargs
+            calls.append((self.stage_id, "mutate"))
+            return [None]
+
+    clients = [Client() for _ in range(3)]
+    for stage_id, client in enumerate(clients):
+        client.stage_id = stage_id
+    pools = _build_stage_pools([[client] for client in clients])
+    pools[1].first_frame_codec_stage_id = codec_stage_id
+    fixture = orchestrator_factory([], stage_pools=pools)
+    try:
+        fixture.request_sync_q.put_nowait(
+            CollectiveRPCRequestMessage(
+                rpc_id="weights", method=weight_method, args=(), kwargs=expected_kwargs, stage_ids=targets
+            )
+        )
+        msg = await _get_rpc_message(fixture)
+        assert calls == expected
+        assert msg.stage_ids == (list(range(3)) if targets is None else targets)
+        if isinstance(ack, dict):
+            assert all(result["supported"] is False and "timeout" in result["error"] for result in msg.results)
+    finally:
+        await _shutdown_orchestrator(fixture)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("weight_method", ["reload_weights", "reset_weights"])
+@pytest.mark.parametrize("targets", [[1], [2], None])
+async def test_shared_talker_rejects_weight_change_from_idle_frontend(targets, mocker, weight_method):
+    from vllm_omni.worker.mixins import OmniWorkerMixin
+
+    decoder = SimpleNamespace(release=Mock())
+    model = SimpleNamespace(first_frame_decoder=decoder)
+    worker = SimpleNamespace(
+        parallel_config=SimpleNamespace(_api_process_count=2),
+        model_runner=SimpleNamespace(get_model=lambda: model),
+    )
+    clients = [FakeCollectiveRpcStageClient(rpc_result=[None]) for _ in range(3)]
+
+    def talker_rpc(*, method, args, **kwargs):
+        if method == "prepare_first_frame_weight_change":
+            return [OmniWorkerMixin.prepare_first_frame_weight_change(worker, *args)]
+        return [None]
+
+    talker_calls = mocker.patch.object(clients[1], "collective_rpc_async", side_effect=talker_rpc)
+
+    def frontend():
+        pools = _build_stage_pools([[client] for client in clients])
+        pools[1].first_frame_codec_stage_id = 2
+        return Orchestrator(
+            asyncio.Queue(),
+            asyncio.Queue(),
+            asyncio.Queue(),
+            pools,
+            async_chunk=True,
+            stage_metadata=[
+                stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)
+            ],
+        )
+
+    busy, idle = frontend(), frontend()
+    busy.request_states["stream"] = OrchestratorRequestState("stream", final_stage_id=2, upstream_first_audio=True)
+    await idle._handle_collective_rpc(
+        CollectiveRPCRequestMessage(rpc_id="weights", method=weight_method, stage_ids=targets, args=(), kwargs={})
+    )
+
+    result = await idle.rpc_async_queue.get()
+    assert result.stage_ids == (list(range(3)) if targets is None else targets)
+    assert all(isinstance(r, dict) and r["supported"] is False and "multiple API" in r["error"] for r in result.results)
+    talker_calls.assert_awaited_once_with(
+        method="prepare_first_frame_weight_change", timeout=None, args=(False,), kwargs={}
+    )
+    assert not clients[0].collective_rpc_calls and not clients[2].collective_rpc_calls
+    assert model.first_frame_decoder is decoder
+    decoder.release.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_collective_rpc_ignores_invalid_stage_ids(orchestrator_factory, caplog) -> None:
     stage0 = FakeCollectiveRpcStageClient(stage_type="llm", final_output=True, rpc_result={"stage": 0})
     stage1 = FakeCollectiveRpcStageClient(stage_type="llm", final_output=True, rpc_result={"stage": 1})

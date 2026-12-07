@@ -150,6 +150,7 @@ EXCLUDED_MODELS = [
     # endpoint tests.
     "VideoDepthAnythingPipeline",
     "DepthAnything3Pipeline",
+    "Sam3DBodyPipeline",
     # Covered by the dedicated e2e harnesses
     # tests/e2e/offline_inference/test_flux3.py and
     # tests/e2e/online_serving/test_flux3.py (FLUX3_MODEL_PATH) instead of the
