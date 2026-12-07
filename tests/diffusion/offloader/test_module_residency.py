@@ -283,8 +283,7 @@ def test_pack_by_dtype_keeps_module_boundaries_and_values(patched_runtime, mocke
         pack_by_dtype=True,
     )
 
-    # left float, left int64, and right float are separate transfer groups.
-    assert len(stager._groups) == 3
+    assert len(stager._groups) == 3, "left float, left int64, and right float are separate transfer groups"
     assert sorted(len(group.bindings) for group in stager._groups) == [1, 2, 2]
     stager.load()
     stager.offload()

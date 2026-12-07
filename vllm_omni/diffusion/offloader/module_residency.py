@@ -20,8 +20,6 @@ from .tensor_utils import dtype_size, is_dtensor, set_tensor_storage
 logger = init_logger(__name__)
 
 _PINNED_ALIGNMENT_BYTES = 256
-# Keep every supported element size on an element boundary inside a pack and
-# match the granularity of the H2D copies the pack feeds.
 _PACKED_ALIGNMENT_BYTES = 512
 _PINNED_SLAB_BYTES = 4 * 1024 * 1024 * 1024
 
@@ -542,8 +540,13 @@ class PinnedModuleStager:
 
     @staticmethod
     def _pack_groups(groups: list[_StorageGroup], pin_memory: bool) -> _StorageGroup:
-        # Keep each backing storage aligned and preserve aliases by moving
-        # all bindings of that storage together.
+        """Copy storage groups into one master storage, preserving aliases.
+
+        Every backing storage starts on a pack-aligned boundary, which keeps
+        each supported element size on an element boundary inside the pack
+        and matches the granularity of the H2D copies the pack feeds. All
+        bindings of a storage move together.
+        """
         alignment = _PACKED_ALIGNMENT_BYTES
         lengths = [group.master.numel() for group in groups]
         spans = [(length + alignment - 1) // alignment * alignment for length in lengths]

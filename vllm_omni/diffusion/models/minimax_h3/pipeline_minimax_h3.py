@@ -3372,6 +3372,11 @@ class MiniMaxH3Pipeline(
         return videos
 
     def encode_prompt(self, prepared: PreparedEncoderInputs | None) -> tuple[torch.Tensor, torch.Tensor]:
+        """Encode the prompt on the encoder ranks and broadcast the result.
+
+        Only rank 0 supplies the broadcast. On NPU, the other encoder ranks
+        drop their local hidden states before allocating receive buffers.
+        """
         _, rank, _ = _dit_rank_world()
         ids = tags = hidden = None
         vision_kwargs: dict[str, torch.Tensor] = {}
@@ -3454,8 +3459,6 @@ class MiniMaxH3Pipeline(
             _publish_any_rank_exception(encode_error)
         else:
             _broadcast_rank0_exception(encode_error)
-        # Only rank 0 supplies the broadcast. Drop other TP ranks' local
-        # outputs before allocating their receive buffers.
         if self.device.type == "npu" and rank != 0:
             hidden = None
         return (

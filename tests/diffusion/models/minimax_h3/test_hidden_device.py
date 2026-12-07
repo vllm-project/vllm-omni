@@ -205,9 +205,8 @@ def test_real_module_hooks_and_component_cleanup(mocker, branch, fail):
             call(obj, torch.arange(4), {})
     else:
         hidden = call(obj, torch.arange(4), {})
-        # The real scope/hooks have released the parameter; activation remains usable.
-        assert enc.weight.numel() == 0
-        assert torch.equal(hidden, torch.arange(4) + 1)
+        assert enc.weight.numel() == 0, "the scope and hooks must release the parameter"
+        assert torch.equal(hidden, torch.arange(4) + 1), "the activation must remain usable"
         assert not torch._C._is_alias_of(hidden, enc.weight)
     assert events == ["load", "offload"]
 
@@ -238,8 +237,9 @@ def test_encode_prompt_preserves_backend_hidden_lifetime(mocker, mode, rank, tp_
                 assert tensor is output_ref()
             elif device_type == "npu" or rank >= tp_size:
                 assert tensor is None
-                # Check lifetime at receive allocation, not just the argument.
-                assert output_ref is None or output_ref() is None
+                assert output_ref is None or output_ref() is None, (
+                    "the local output must be freed before receive allocation"
+                )
             else:
                 assert output_ref is not None
                 assert tensor is output_ref()

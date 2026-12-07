@@ -1292,7 +1292,13 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         return loaded
 
     def prepare_packed_offload(self) -> None:
-        """Build reusable host packs for the manually staged NPU encoder."""
+        """Build reusable host packs for the manually staged NPU encoder.
+
+        Freed allocator blocks stay reusable after the live GPU weights are
+        discarded. Native layerwise deployments have no component cache,
+        unlike DLO, so one is created here; without that retention policy
+        every packed offload empties the cache.
+        """
         if not self.is_loaded or self.device_target.type != "npu":
             return
         stager = getattr(self, "_omni_non_block_stager", None)
@@ -1307,9 +1313,6 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         if not getattr(self, "_omni_layerwise_enabled", False):
             modules.extend(self.vision.blocks)
             modules.extend(self.text_model.layers)
-        # Keep freed allocator blocks reusable after discarding the live GPU
-        # weights. Native layerwise deployments have no component cache,
-        # unlike DLO; without this policy every packed offload empties it.
         cache_retention = getattr(self, "_omni_component_cache", None)
         if cache_retention is None:
             cache_retention = BoundedAllocatorCache(self.device_target)
@@ -1528,6 +1531,11 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         video_grid_thw: torch.Tensor | None = None,
         return_on_device: bool = False,
     ) -> torch.Tensor:
+        """Encode inputs, returning hidden states on the CPU by default.
+
+        The pipeline sets ``return_on_device`` to broadcast directly from the
+        activation device.
+        """
         if not self.is_loaded:
             raise RuntimeError("MiniMax H3 text encoder is only loaded on the encoder TP ranks")
         if input_ids.ndim != 1:
@@ -1549,8 +1557,6 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
                 pixel_values_videos=pixel_values_videos,
                 video_grid_thw=video_grid_thw,
             )
-            # The pipeline can broadcast directly from the activation device.
-            # Keep the standalone encoder's CPU-return contract by default.
             return hidden if return_on_device else hidden.cpu()
         finally:
             torch.backends.cuda.enable_cudnn_sdp(cudnn_sdp_enabled)

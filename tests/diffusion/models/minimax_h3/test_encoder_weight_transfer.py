@@ -92,8 +92,9 @@ def test_packed_staging_reuses_supplied_cache_or_creates_bounded_policy(mocker, 
     )
     assert stager.call_args.kwargs["cache_retention"] is (existing if supplied_cache else factory.return_value)
     assert stager.call_args.kwargs["pack_by_dtype"] is True
-    # Cache reuse must not turn into live GPU weight residency.
-    assert "retain_device_storage" not in stager.call_args.kwargs
+    assert "retain_device_storage" not in stager.call_args.kwargs, (
+        "cache reuse must not turn into live GPU weight residency"
+    )
     if supplied_cache:
         factory.assert_not_called()
     else:
