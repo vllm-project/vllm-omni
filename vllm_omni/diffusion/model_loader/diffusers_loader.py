@@ -208,7 +208,7 @@ class _PreShardedHSDPLoadPlan:
 
 
 def _dit_modules_for_mmap_plan(
-    modules: object, plan: object, *, selected: bool = True
+    modules: PipelineModules, plan: OffloadPlan | None, *, selected: bool = True
 ) -> tuple[tuple[str, nn.Module], ...]:
     """DiTs whose resolved backing keeps the checkpoint-mmap plan.
 
@@ -973,6 +973,10 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                             uses_allgather=encoder_uses_allgather,
                         ),
                         uses_allgather=encoder_uses_allgather,
+                        # A DiT that still AllGathers over the effective group
+                        # (DP or SP) releases the mmap handles after loading, so
+                        # an encoder planned beside it would never be realized.
+                        dit_mmap_ready=not dit_uses_allgather or dlo_group_size <= 1,
                     )
                     # The mmap path bypasses quantization finalization, so an
                     # online-quantized encoder must keep the ordinary loader.
@@ -1177,6 +1181,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         use_hsdp: bool,
         dp_size: int,
         uses_allgather: bool,
+        dit_mmap_ready: bool = True,
     ) -> tuple[tuple[str, nn.Module], ...]:
         """Encoders whose declaration the loader can serve from checkpoint mmap.
 
@@ -1184,16 +1189,17 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         so an encoder never joins the plan with a backing the backend will
         refuse to stream; every other encoder keeps the ordinary loader.
 
-        Eligibility is per-component: the encoder's own transport decides, so a
-        rank-local encoder still streams even when the DiT uses a multi-rank
-        AllGather transfer. The backend resolves each component's transport
-        independently of the DiT.
+        The backend enables rank-local mmap from the DiT transport, and a
+        multi-rank AllGather DiT group releases the mmap handles after loading.
+        An encoder added to the plan in that topology would therefore skip its
+        ordinary weight source without anyone realizing it from the plan, so
+        ``dit_mmap_ready`` keeps the encoder on the ordinary loader instead.
 
         A rank that owns no encoder shard holds a weight-less stub. It has no
         weight source to plan from, and planning it would fail the whole plan,
         the DiT included, so the stub stays on the ordinary loader.
         """
-        if plan is None or not selected:
+        if plan is None or not selected or not dit_mmap_ready:
             return ()
         selected_encoders: list[tuple[str, nn.Module]] = []
         for name, encoder in zip(modules.encoder_names, modules.encoders):

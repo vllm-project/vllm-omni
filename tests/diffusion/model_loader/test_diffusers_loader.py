@@ -3014,7 +3014,24 @@ def test_dlo_plan_failure_on_a_meta_model_fails_loudly(monkeypatch):
         loader.load_model(load_device="cpu", device=torch.device("cpu"))
 
 
-def test_fused_source_shapes_must_match_each_projection(tmp_path):
+@pytest.mark.parametrize(
+    ("keys", "source_shapes", "target_rows", "expected_shapes"),
+    [
+        (
+            ("q_proj.weight", "k_proj.weight", "v_proj.weight"),
+            ((3, 2), (3, 2), (2, 2)),
+            8,
+            ((4, 2), (2, 2), (2, 2)),
+        ),
+        (
+            ("gate_proj.weight", "up_proj.weight"),
+            ((3, 2), (1, 2)),
+            4,
+            ((2, 2), (2, 2)),
+        ),
+    ],
+)
+def test_fused_source_shapes_must_match_each_projection(tmp_path, keys, source_shapes, target_rows, expected_shapes):
     """A fusion that concatenates to the right total can still misalign rows."""
     from safetensors.torch import save_file
 
@@ -3025,25 +3042,31 @@ def test_fused_source_shapes_must_match_each_projection(tmp_path):
 
     path = tmp_path / "fused.safetensors"
     save_file(
-        {
-            "q_proj.weight": torch.zeros(3, 2),
-            "k_proj.weight": torch.zeros(3, 2),
-            "v_proj.weight": torch.zeros(2, 2),
-        },
+        {key: torch.zeros(shape) for key, shape in zip(keys, source_shapes, strict=True)},
         str(path),
     )
-    target = torch.empty(8, 2, device="meta")
+    target = torch.empty(target_rows, 2, device="meta")
     binding = FusedTensorBinding(
-        checkpoint_keys=("q_proj.weight", "k_proj.weight", "v_proj.weight"),
-        file_paths=(str(path), str(path), str(path)),
+        checkpoint_keys=keys,
+        file_paths=(str(path),) * len(keys),
         fuse=torch.cat,
-        expected_shapes=((4, 2), (2, 2), (2, 2)),
+        expected_shapes=expected_shapes,
     )
     with pytest.raises(RuntimeError, match="shape mismatch for fused source"):
-        _validate_source_metadata(
-            {"text_encoder.qkv_proj.weight": target},
-            {"text_encoder.qkv_proj.weight": binding},
-        )
+        _validate_source_metadata({"encoder.proj.weight": target}, {"encoder.proj.weight": binding})
+
+    corrected = tmp_path / "corrected.safetensors"
+    save_file(
+        {key: torch.zeros(shape) for key, shape in zip(keys, expected_shapes, strict=True)},
+        str(corrected),
+    )
+    aligned = FusedTensorBinding(
+        checkpoint_keys=keys,
+        file_paths=(str(corrected),) * len(keys),
+        fuse=torch.cat,
+        expected_shapes=expected_shapes,
+    )
+    _validate_source_metadata({"encoder.proj.weight": target}, {"encoder.proj.weight": aligned})
 
 
 def test_meta_component_outside_a_partial_plan_is_rejected():
