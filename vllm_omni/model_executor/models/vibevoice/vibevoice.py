@@ -353,7 +353,7 @@ def _check_supported_config(vllm_config: VllmConfig) -> None:
     parallel = vllm_config.parallel_config
     unsupported = {
         "enforce_eager=False": not vllm_config.model_config.enforce_eager,
-        "model runner V1": not vllm_config.model_config.use_v2_model_runner,
+        "model runner V1": not getattr(vllm_config.model_config, "use_v2_model_runner", True),
         "a quantized KV cache": vllm_config.cache_config.cache_dtype not in ("auto", "bfloat16"),
         "async_scheduling": vllm_config.scheduler_config.async_scheduling,
         "enable_prefix_caching": vllm_config.cache_config.enable_prefix_caching,
