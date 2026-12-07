@@ -185,3 +185,25 @@ def test_mrv2_async_chunk_emission_through_real_scheduler(
     assert terminal is not None and terminal.outputs
     assert terminal.outputs[-1].finish_reason == FinishReason.LENGTH
     assert 13 in terminal.outputs[-1].new_token_ids
+
+
+def test_aura_omni_pipeline_topology_emits_tokens_where_needed() -> None:
+    """Production-shape check: build per-stage configs from the real AURA pipeline.
+
+    Stage 0 (ASR) is orchestrator-fed, stage 1 and 3 are final outputs, and only
+    stage 2 (Talker) is the connector sender whose per-step output stays suppressed.
+    """
+    from vllm_omni.model_executor.models.aura_omni.pipeline import AURA_OMNI_PIPELINE
+
+    emits = {}
+    for stage in AURA_OMNI_PIPELINE.stages:
+        model_config = SimpleNamespace(
+            async_chunk=True,
+            final_output=bool(stage.final_output),
+            use_v2_model_runner=True,
+            stage_id=stage.stage_id,
+            stage_connector_config=None,
+        )
+        emits[stage.stage_id] = _should_emit_engine_output(model_config, stopped=False, has_control=False)
+
+    assert emits == {0: True, 1: True, 2: False, 3: True}
