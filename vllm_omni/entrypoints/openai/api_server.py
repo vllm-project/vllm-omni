@@ -137,6 +137,7 @@ from vllm_omni.entrypoints.openai.errors import (
 from vllm_omni.entrypoints.openai.image_api_utils import (
     SUPPORTED_LAYERED_RESOLUTIONS,
     encode_image_base64_with_compression,
+    encode_image_with_compression,
     parse_size,
     validate_layered_layers,
 )
@@ -168,6 +169,7 @@ from vllm_omni.entrypoints.openai.protocol.images import (
     ImageSegmentationResponse,
     ResponseFormat,
     SegmentationMaskFormat,
+    stream_image_file_response,
 )
 from vllm_omni.entrypoints.openai.protocol.rollout import (
     CreateSessionRequest,
@@ -175,6 +177,7 @@ from vllm_omni.entrypoints.openai.protocol.rollout import (
 )
 from vllm_omni.entrypoints.openai.protocol.run import RunRequest
 from vllm_omni.entrypoints.openai.protocol.videos import (
+    VideoBodiesResponse,
     VideoDeleteResponse,
     VideoDepthResponse,
     VideoGenerationRequest,
@@ -210,6 +213,14 @@ from vllm_omni.entrypoints.openai.stage_params import (
 from vllm_omni.entrypoints.openai.storage import STORAGE_MANAGER, FileStorageHandle
 from vllm_omni.entrypoints.openai.stores import VIDEO_STORE, VIDEO_TASKS
 from vllm_omni.entrypoints.openai.utils import get_stage_type
+from vllm_omni.entrypoints.openai.video.bodies.helpers import (
+    VIDEO_BODIES_MAX_BYTES,
+    extract_video_bodies,
+    parse_video_bodies_prompts,
+    read_json_form_field,
+    render_video_bodies_response,
+    supports_video_bodies,
+)
 from vllm_omni.entrypoints.openai.video.depth.helpers import (
     VIDEO_DEPTH_COLORMAPS,
     VIDEO_DEPTH_MAX_BYTES,
@@ -2391,6 +2402,17 @@ def _build_image_generation_response(
 ) -> ImageGenerationResponse | StreamingResponse:
     """Encode generated images and apply the requested response format."""
     output_format = _choose_output_format(request.output_format or "png", None)
+    if request.response_format == ResponseFormat.FILE:
+        return stream_image_file_response(
+            [
+                encode_image_with_compression(
+                    image, format=output_format, output_compression=request.output_compression
+                )
+                for image in images
+            ],
+            output_format,
+        )
+
     image_data = [
         ImageData(
             b64_json=encode_image_base64_with_compression(
@@ -2413,10 +2435,7 @@ def _build_image_generation_response(
     size = _generated_size_str(images, request.size)
     if size is not None:
         response_kwargs["size"] = size
-    response = ImageGenerationResponse(**response_kwargs)
-    if request.response_format == ResponseFormat.FILE:
-        return response.stream_response()
-    return response
+    return ImageGenerationResponse(**response_kwargs)
 
 
 @router.post(
@@ -3220,11 +3239,36 @@ async def estimate_video_depth(
     video: UploadFile | None = File(None),
     input_size: int | None = Form(None),
     max_res: int | None = Form(None),
+    frame_stride: int | None = Form(None),
     colormap: str = Form("grayscale"),
     return_depth: bool = Form(False),
     model: str | None = Form(None),
 ) -> Response:
-    """Estimate temporally consistent depth for every frame of a video."""
+    """Estimate depth and, with multi-view models, cameras for the frames of a video.
+
+    The served pipeline validates ``input_size``, ``max_res`` and
+    ``frame_stride``, including whether it takes a frame stride at all, and is
+    told through ``return_confidence`` whether raw maps were requested.
+
+    Args:
+        raw_request: The HTTP request.
+        video: The uploaded video.
+        input_size: Network input size; the model's default when omitted.
+        max_res: Bound on the longer side of the returned maps.
+        frame_stride: Estimate every ``frame_stride``-th frame, for models
+            that sample frames.
+        colormap: Rendering of the depth video.
+        return_depth: Also return the raw maps as a base64 NPZ archive.
+        model: Must match the served model when given.
+
+    Returns:
+        A JSON ``VideoDepthResponse``, or an error response of the engine.
+
+    Raises:
+        HTTPException: 400 for a model mismatch, a model without video depth
+            support, a missing upload, an unknown colormap or a request the
+            pipeline rejects; 500 for other failures.
+    """
     engine_client, model_name, stage_configs = _get_engine_and_model(raw_request)
     if model not in (None, "auto", model_name):
         raise HTTPException(
@@ -3251,9 +3295,9 @@ async def estimate_video_depth(
         path = await _persist_uploaded_reference(
             video, field_name="video", suffix=suffix, max_bytes=VIDEO_DEPTH_MAX_BYTES
         )
-        extra_args = {
-            key: value for key, value in (("input_size", input_size), ("max_res", max_res)) if value is not None
-        }
+        options = (("input_size", input_size), ("max_res", max_res), ("frame_stride", frame_stride))
+        extra_args = {key: value for key, value in options if value is not None}
+        extra_args["return_confidence"] = return_depth
         result = await _generate_with_async_omni(
             engine_client=engine_client,
             gen_params=OmniDiffusionSamplingParams(extra_args=extra_args),
@@ -3277,6 +3321,104 @@ async def estimate_video_depth(
         logger.exception("Video depth estimation failed: %s", e)
         raise HTTPException(
             status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=f"Video depth estimation failed: {e}"
+        ) from e
+    finally:
+        if path is not None and os.path.exists(path):
+            os.unlink(path)
+
+
+@router.post(
+    "/v1/videos/bodies",
+    response_model=None,
+    responses={
+        HTTPStatus.OK.value: {"model": VideoBodiesResponse},
+        HTTPStatus.BAD_REQUEST.value: {"model": ErrorResponse},
+        HTTPStatus.SERVICE_UNAVAILABLE.value: {"model": ErrorResponse},
+        HTTPStatus.INTERNAL_SERVER_ERROR.value: {"model": ErrorResponse},
+    },
+)
+@with_cancellation
+async def estimate_video_bodies(
+    raw_request: Request,
+    video: UploadFile | None = File(None),
+    frames: UploadFile | str | None = File(None),
+    intrinsics: UploadFile | str | None = File(None),
+    use_masks: bool = Form(True),
+    return_vertices: bool = Form(False),
+    model: str | None = Form(None),
+) -> Response:
+    """Reconstruct a 3D human body for every person box of a video.
+
+    Args:
+        raw_request: The incoming request.
+        video: The uploaded video or still image.
+        frames: JSON, inline or as a file part: the people to reconstruct as
+            ``[{"frame_index": i, "instances": [{"id": .., "box": [..], "mask": ..}]}]``,
+            the ``frames`` of a ``/v1/videos/segmentations`` response.
+        intrinsics: JSON, inline or as a file part: one 3x3 camera matrix, one
+            per video frame, or an object keyed by frame index.
+        use_masks: Whether to give the instances' masks to the network.
+        return_vertices: Whether to return the meshes as a base64 NPZ.
+        model: Served model name; must match when given.
+
+    Returns:
+        A JSON ``VideoBodiesResponse``, or the engine's error response.
+
+    Raises:
+        HTTPException: 400 for a model mismatch, a model without support, a
+            missing video, or invalid ``frames`` or ``intrinsics``; 500 when
+            estimation fails.
+    """
+    engine_client, model_name, stage_configs = _get_engine_and_model(raw_request)
+    if model not in (None, "auto", model_name):
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST.value,
+            detail=f"Model mismatch: request specifies '{model}' but server is running '{model_name}'.",
+        )
+    if not supports_video_bodies(raw_request, engine_client):
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST.value,
+            detail=f"Model '{model_name}' does not support 3D body estimation.",
+        )
+    if video is None:
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail="Upload the input 'video'.")
+    path = None
+    try:
+        request_id = f"vid_bodies-{random_uuid()}"
+        raw_request.state.request_metadata = RequestResponseMetadata(request_id=request_id)
+        extra_args = await asyncio.to_thread(
+            parse_video_bodies_prompts,
+            await read_json_form_field(frames, "frames"),
+            await read_json_form_field(intrinsics, "intrinsics"),
+            return_vertices,
+        )
+        extra_args.update(use_masks=use_masks, return_vertices=return_vertices)
+        suffix = os.path.splitext(video.filename or "")[1].lower() or ".mp4"
+        path = await _persist_uploaded_reference(
+            video, field_name="video", suffix=suffix, max_bytes=VIDEO_BODIES_MAX_BYTES
+        )
+        result = await _generate_with_async_omni(
+            engine_client=engine_client,
+            gen_params=OmniDiffusionSamplingParams(extra_args=extra_args),
+            stage_configs=stage_configs,
+            prompt=OmniTextPrompt(prompt="", multi_modal_data={"video": path}),
+            request_id=request_id,
+        )
+        payload = extract_video_bodies(result)
+        body = await asyncio.to_thread(render_video_bodies_response, payload, model_name)
+        return Response(content=body, media_type="application/json")
+    except (EngineGenerateError, EngineDeadError) as exc:
+        return _create_engine_error_json_response(raw_request, exc)
+    except HTTPException:
+        raise
+    except OmniClientError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.message) from e
+    except ValueError as e:
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail=str(e))
+    except Exception as e:
+        logger.exception("3D body estimation failed: %s", e)
+        raise HTTPException(
+            status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=f"3D body estimation failed: {e}"
         ) from e
     finally:
         if path is not None and os.path.exists(path):
