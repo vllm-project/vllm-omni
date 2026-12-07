@@ -482,7 +482,9 @@ server errors, failed responses, and drain/close timeouts still fail the sample.
 Failed measured sessions write a compact control-state trace under
 `failed_sessions/<split>/<id>.json`. These files record the committed event,
 response IDs and statuses, listen metadata, open responses, and quiet-window
-timing, but are never passed to the judge.
+timing, but are never passed to the judge. The timeout warning identifies the
+sample and reports the quiet and terminal decisions, unfinished response IDs,
+the latest error, and the model error used by the wait.
 
 `--duplex-eval-response-root` is a **parent directory** and may already exist.
 Each invocation creates an exclusive `run-*` subdirectory, so repeated runs and
@@ -541,6 +543,17 @@ reply still counts as an evaluated sample. Raw judge replies are saved beside ea
 reply trace. A failed retry leaves no active score; a new score is published only
 after all required judge calls succeed.
 
+Empty or whitespace-only PR responses receive `success_score=0` without a judge
+call, including correction tasks and reminders without event timestamps. This
+matches the handling of empty reminder windows: a reference answer cannot earn
+credit for a model that did not respond. Run `evaluate` with the original
+`--response-root` to upgrade older per-event PR scores. It checks the cached
+text and reminder times against the recorded response. Matching entries keep
+their judge results and receive a score format version. A mismatch or a
+credited empty response triggers rescoring. Until that check has run,
+`summarize` identifies the per-event score file that needs verification.
+Historical aggregate-only summaries remain readable.
+
 The saved `omni_duplex_eval.published_with_unfinished_responses` counts published
 samples with non-empty `unfinished_response_ids` in their metadata. A nonzero count
 also emits a warning. These samples remain eligible for scoring using their collected
@@ -576,7 +589,8 @@ An RTD score without a recorded cap counts as source resolution. To change
 the cap, use a fresh `--score-root` or rescore all previously scored RTD samples
 in that root with `--overwrite`.
 
-The standalone `generate` command remains available. It still skips an existing
+Standalone `generate` saves the full drain timeout trace in the sample's
+`<id>.meta.json` under `diagnostics.drain_timeout_state`. It skips an existing
 sample unless `--overwrite` is set, and it reuses that sample only when the
 recorded mix matches (metadata without a mix counts as `question`). A different
 mix is rejected instead of returning the other artifact. This integration does
@@ -586,29 +600,30 @@ For shuffled runs, use `evaluate --ids` with the successful selected sample IDs
 instead of `--limit`. Failed sessions have no judge input; do not silently drop
 them when reporting coverage or accuracy.
 
-This adapter retains the standalone runner's completion policy. Without
-`server_vad`, a session finishes once every created response has its
-`response.done`, no commit, listen, or response event has arrived for 2 seconds,
-and the residual unit flushed by the commit has decided. That decision is a
-`response.done` for a response created after `input_audio_buffer.committed`, or a
-`response.listen` with `model_listen` after every reply that was still open at
-that commit has finished. A reply already open when the clip ends does not
-decide the session: completing it normally is what starts the residual unit, and
-that unit can still open a response. A cancelled reply does not decide the
-session either: barge-in cancels that turn, and the residual response can still
-open afterwards. If the full drain timeout expires with every created response
-finished, no completion activity during the same 2-second quiet window, and no
-later response open, the runner accepts the settled terminal silence after the
-in-flight reply completes or is cancelled instead of reporting a drain timeout.
-It never takes this fallback during the normal wait. A failed reply does end the
-wait. The server does not promote another unit after a failure, and a failed
-response created after the commit is itself the residual. The listening outcome is
-a session in which the model never spoke; it publishes empty judge input and
-scores 0 instead of failing on the drain timeout. The runner withholds the last
-PCM sample when the clip ends on a model-unit boundary, so the commit always
-flushes a residual unit and that decision covers the end of the clip. A
-successful transport/session result is therefore not proof that every final
-input produced a response, nor an accuracy score.
+The adapter and the standalone runner use the same completion policy. Without
+`server_vad`, the final commit flushes a residual input unit. When the clip ends
+on a model-unit boundary, the runner withholds one PCM sample. If that would
+drop the last video frame, it appends one sample of silence instead.
+
+- When the commit advertises `processing_required: true`, the runner waits for
+  `duplex.input.processed` with the committed item ID and epoch. A listen
+  decision completes that input. For speech, the runner also waits for the
+  corresponding model turn to finish.
+- Deferred commits and older servers can omit the flag. The runner then uses
+  event order. Completing a reply that was already open at commit can release
+  the deferred input. Its reply or model listen can arrive later.
+
+In both cases, every opened response must finish and completion activity must
+stay quiet for two seconds. Listens generated by silence padding leave that
+timer running. An unattributed model error restarts the timer and can settle a
+failed sample at the full drain deadline. A listening decision can complete a
+session successfully even when it produces no text. An empty proactive reply
+scores zero. For cancellation, failures, and deadline fallbacks, see the
+[Realtime duplex input protocol](../../serving/realtime_duplex_api.md#input).
+
+In `server_vad` mode, the runner waits for detected speech and open responses
+to finish, then for turn activity to stay quiet for two seconds. Timeout traces
+include speech boundaries and use the VAD quiet timer.
 
 #### Per-stage metrics
 
