@@ -646,13 +646,11 @@ def _residual_unit_decided(
 async def _wait_for_server_turns(client: RealtimeDuplexClient, *, timeout_s: float) -> None:
     """Wait until no server-detected speech or response is open and turns are quiet."""
     deadline = time.monotonic() + timeout_s
-    activity = turn_activity_count(client.events.events)
+    activity = 0
     stable_since = time.monotonic()
     while time.monotonic() < deadline:
-        if client.events.model_failure_drained:
-            return
         client.raise_if_reader_stopped()
-        current = turn_activity_count(client.events.events)
+        current = turn_activity_count(client.events.events) + client.events.unanswered_model_errors
         if current != activity:
             activity, stable_since = current, time.monotonic()
         if not server_turns_pending(client.events.events) and time.monotonic() - stable_since >= _SERVER_TURN_SETTLE_S:
@@ -967,21 +965,20 @@ async def generate_sample(
                 # completes, and Stage1 can still open a response afterwards.
                 # Either ending waits until this activity has been quiet.
                 nonlocal seen_activity, stable_since
-                if client.events.model_failure_drained:
-                    return True
                 client.raise_if_reader_stopped()
                 events = client.events.events
                 # The drain wait runs after the commit, where 'none' mode only
                 # streams silence padding; the server's per-unit listens must
                 # not reset the quiet window (see _DRAIN_ACTIVITY).
                 activity = _completion_activity(events, commit_from, activity_types=_DRAIN_ACTIVITY)
+                activity += client.events.unanswered_model_errors
                 if activity != seen_activity:
                     seen_activity, stable_since = activity, time.monotonic()
                 if not client.events.all_responses_done:
                     return False
                 if time.monotonic() - stable_since < _COMPLETION_SETTLE_S:
                     return False
-                return _residual_unit_decided(
+                return bool(client.events.unanswered_model_errors) or _residual_unit_decided(
                     events,
                     commit_from,
                     settled_silence_is_terminal=settled_silence_is_terminal,

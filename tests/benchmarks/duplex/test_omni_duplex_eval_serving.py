@@ -889,18 +889,39 @@ async def test_padding_listens_do_not_reset_the_drain_quiet_window(tmp_path, pre
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("turn_detection", ["none", "server_vad"])
-@pytest.mark.parametrize("queued_reply", ["none", "completed", "stalled"])
-async def test_model_failure_drains_queued_responses(tmp_path, prepared, monkeypatch, turn_detection, queued_reply):
+@pytest.mark.parametrize(
+    ("queued_reply", "after_drain_check"),
+    [("none", False), ("completed", False), ("stalled", False), ("completed", True), ("stalled", True)],
+)
+async def test_model_failure_drains_queued_responses(
+    tmp_path, prepared, monkeypatch, turn_detection, queued_reply, after_drain_check
+):
     sample = _samples(tmp_path)[0]
     error = {"code": "runtime_data_plane_unterminated_unit", "message": "Stage0 stopped without a unit terminator"}
     monkeypatch.setattr(runner, "_drain_timeout_s", lambda duration: 0.3 if queued_reply == "stalled" else 5.0)
     monkeypatch.setattr(runner, "SERVER_VAD_TAIL_S", 0.0)
     trigger = "input_audio_buffer.commit" if turn_detection == "none" else "input_audio_buffer.append"
     failed = False
+    checked_after_error = asyncio.Event()
+    queued_response = json.dumps({"type": "response.created", "response": {"id": "queued"}})
+    activity_name = "_completion_activity" if turn_detection == "none" else "turn_activity_count"
+    count_activity = getattr(runner, activity_name)
+
+    def observe_drain_check(events, *args, **kwargs):
+        if any(event.get("error") == error for event in events):
+            checked_after_error.set()
+        return count_activity(events, *args, **kwargs)
+
+    monkeypatch.setattr(runner, activity_name, observe_drain_check)
+
+    async def open_after_drain_check(socket):
+        await checked_after_error.wait()
+        await socket.send(queued_response)
 
     async def handler(socket):
         nonlocal failed
         queued_acks = 0
+        queued_task = None
         async for raw in socket:
             event = json.loads(raw)
             if event["type"] == "session.update":
@@ -920,8 +941,10 @@ async def test_model_failure_drains_queued_responses(tmp_path, prepared, monkeyp
                 await socket.send(json.dumps({"type": "response.created", "response": {"id": "prior"}}))
                 await socket.send(json.dumps({"type": "response.done", "response": {"id": "prior"}}))
                 await socket.send(json.dumps({"type": "error", "error": error}))
-                if queued_reply != "none":
-                    await socket.send(json.dumps({"type": "response.created", "response": {"id": "queued"}}))
+                if after_drain_check:
+                    queued_task = asyncio.create_task(open_after_drain_check(socket))
+                elif queued_reply != "none":
+                    await socket.send(queued_response)
             elif event["type"] == "playback.ack" and event.get("response_id") == "queued":
                 queued_acks += 1
                 if queued_reply == "completed" and queued_acks == 2:
@@ -932,6 +955,9 @@ async def test_model_failure_drains_queued_responses(tmp_path, prepared, monkeyp
                         json.dumps({"type": "response.done", "response": {"id": "queued", "status": "completed"}})
                     )
             elif event["type"] == "session.close":
+                if queued_task is not None:
+                    queued_task.cancel()
+                    await asyncio.gather(queued_task, return_exceptions=True)
                 await socket.send(json.dumps({"type": "session.closed"}))
                 return
 

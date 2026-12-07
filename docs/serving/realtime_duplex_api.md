@@ -2325,9 +2325,10 @@ turn without opening a response, it emits a `response.listen` with reason
 silence-padding unit can arrive before the reply opens. Any open response must
 still finish before a client closes the session. A response failure terminates
 the request without promising a processing event. If the model fails before
-opening a response, that failure has no response ID. A queued unit can still open a
-response. Wait for its `response.done` or the drain deadline and retain the
-original error in either case. For example, MiniCPM-o
+opening a response, that failure has no response ID. Omni-DuplexEval restarts
+its quiet window on the error so a queued unit has time to open a response.
+If one opens, the evaluator waits for its `response.done` or the drain deadline.
+It retains the original error in either case. For example, MiniCPM-o
 reports `runtime_data_plane_unterminated_unit` if Stage0 reaches its token limit
 without a unit terminator.
 
