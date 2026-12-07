@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -12,12 +13,28 @@ from tests.diffusion.models.vidu_s3.test_pipeline import _batch, _config_for
 from vllm_omni.diffusion.models.vidu_s3 import pipeline_vidu_s3 as vidu
 from vllm_omni.diffusion.models.vidu_s3.interaction import ViduS3PromptInteractionHandler
 from vllm_omni.diffusion.models.vidu_s3.kv_history import BODY_AUDIO, BODY_FRAMES, HEAD_AUDIO, ViduS3PagedHistory
+from vllm_omni.diffusion.models.vidu_s3.weights import validate_export
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.input_batch import InputBatch
 from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, RunnerOutput, StepRequestState
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
+
+
+@pytest.mark.parametrize(("kind", "field"), [("mini", "gemm_backend"), ("refiner", "precision"), ("pro", "precision")])
+def test_vidu_export_precision_fields(tmp_path, kind, field):
+    precision = "w4a8" if kind == "pro" else "int8"
+    config = {"task": "avatar", "gemm_backend": precision}
+    manifest = {"task": "avatar", "kind": kind, field: precision, "shards": ["model.safetensors"]}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    (tmp_path / "export_manifest.json").write_text(json.dumps(manifest))
+    (tmp_path / "model.safetensors").touch()
+    validate_export(tmp_path, "avatar", kind)
+    manifest["gemm_backend"] = "bf16"
+    (tmp_path / "export_manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match=f"expected avatar {kind} {precision} weights"):
+        validate_export(tmp_path, "avatar", kind)
 
 
 class _Codec:
