@@ -199,11 +199,15 @@ caches and offload combinations require separate validation. Intrinsic compiled
 attention helpers and JIT linear kernels can still execute in eager mode. No
 throughput improvement or BF16 quality parity is implied.
 
-Camera preprocessing normalizes one view at a time and releases RGB pixels
-before allocating WSM pixels. With replicated VAEs, only the replica's output
-owner decodes RGB/LiDAR; other ranks complete denoising without allocating
-camera-sized output buffers. Camera ordering, VAE calls on the output rank and
-numeric LiDAR presentation retain the same contract.
+VAE work is scheduled by owner rank. Each camera encode (vision or control
+field), the LiDAR control encode, the LiDAR condition encode, each camera
+decode and the LiDAR decode is one task. On the SP x CFG rank grid (grid rank
+`cfg_rank * sp_size + sp_rank`), each task runs on one owner rank. Encode
+results are broadcast to every grid rank. Decode results are gathered on grid
+rank 0, which returns the request output; the other ranks return no output.
+Camera preprocessing prepares one camera field at a time, one task ahead of the
+VAE call. Without a usable grid, every rank runs every task. Camera ordering
+and numeric LiDAR presentation retain the same contract.
 
 ## References
 
@@ -457,7 +461,8 @@ pytest -q \
 
 pytest -q \
   tests/diffusion/models/cosmos3/test_multiview_attention.py \
-  tests/diffusion/models/cosmos3/test_multiview_maskless_attention.py
+  tests/diffusion/models/cosmos3/test_multiview_maskless_attention.py \
+  tests/diffusion/models/cosmos3/test_multiview_vae.py
 ```
 
 These cover strict checkpoint metadata, single-camera and reordered subsets,
