@@ -204,7 +204,6 @@ class _StepOutputs:
     immediate: dict[str, torch.Tensor]
     deferred: dict[str, torch.Tensor]
     leftover: dict[str, Any]
-    # Completion of asynchronous leftover device→host copies, if any.
     leftover_event: torch.cuda.Event | None = None
     # Pool storage allocated (unlocked) for keys first seen this step;
     # published into the pool / occupancy tables under the state lock.

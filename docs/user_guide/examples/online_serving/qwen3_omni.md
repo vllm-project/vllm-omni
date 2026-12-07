@@ -131,20 +131,16 @@ vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091 \
 ```
 
 The default Ascend placement uses three cards: Thinker TP2 on devices 0 and
-1, with Talker and Code2Wav sharing device 2. The graph/cache settings were
-exercised with BF16 Instruct weights on 3× Ascend 910B1 (64 GiB), CANN 9.2.1
-and torch_npu 2.10.0.post7, including non-duplex SeedTTS English at C1/C16/C32
-and directed two-turn duplex audio sessions at C1/C4/C8 with an explicit V2
-override. The historical duplex YAMLs still select V1 on NPU, which vLLM
-0.34 rejects; this default-setting change does not migrate their runners.
-Qwen duplex sessions require one API worker because session resume routing
-across API workers is unsupported.
+1, with Talker and Code2Wav sharing device 2. Both the turn and duplex
+profiles use Model Runner V2. The duplex profile inherits the graph settings
+and keeps its explicit Thinker prefix-cache opt-out. Qwen duplex sessions
+require one API worker because session resume routing across API workers
+is unsupported.
 
 Larger capture sets increase startup work and persistent graph-buffer memory.
-The measured Thinker graph-memory estimate increased from about 0.12 to
-1.13 GiB per TP card. Adjust the NPU stage-0 capture sizes for deployments
-with tighter memory or startup budgets; shapes outside capture coverage use
-the runner's normal fallback.
+Adjust the NPU stage-0 capture sizes for deployments with tighter memory or
+startup budgets; shapes outside capture coverage use the runner's normal
+fallback.
 
 ### Thinking checkpoint chat template
 

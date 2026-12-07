@@ -174,18 +174,6 @@ streaming graph plan. Talker and Code2Wav share a device in the default NPU
 deployment, so graph-count limits alone do not provide a memory budget for
 these longer non-streaming windows (#10090).
 
-## Ascend prefix cache
-
-The default Thinker prefix cache is enabled on CUDA only. On NPU, cold/hit
-Thinker token parity still needs to be established; set
-`enable_prefix_caching: true` on stage 0 to opt in. Talker and Code2Wav
-retain disabled prefix caching. When enabled, the NPU V2 AR runner
-initializes the Omni stage-output cache after native Ascend KV setup; KV
-reuse alone would omit the cached Thinker rows needed by the Talker. The
-shared cache manager restores hidden and multimodal output rows on hits
-using its synchronous non-CUDA copy path. Duplex and the separate
-experimental profiles retain their explicit settings.
-
 ## Ascend Thinker graphs and prefix cache
 
 The turn profile enables Thinker prefix caching on NPU; the duplex profile
