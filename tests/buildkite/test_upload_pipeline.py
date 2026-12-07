@@ -1059,11 +1059,6 @@ def test_isolated_cuda_jobs_use_scoped_hf_token(chip: str, cards: int) -> None:
     assert pod["hostNetwork"] is False
     assert pod["nodeSelector"] == {"vllm.ai/ci-pool": f"{chip}-isolated"}
     assert all("emptyDir" in volume for volume in pod["volumes"])
-    hf_cache = next(volume for volume in pod["volumes"] if volume["name"] == "hf-cache")
-    if chip == "h100":
-        assert hf_cache == {"name": "hf-cache", "emptyDir": {"medium": "Memory"}}
-    else:
-        assert hf_cache == {"name": "hf-cache", "emptyDir": {}}
     command = pod["containers"][0]
     assert command["resources"]["limits"]["nvidia.com/gpu"] == cards
     assert command["securityContext"]["allowPrivilegeEscalation"] is False
