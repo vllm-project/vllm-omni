@@ -130,8 +130,10 @@ The five formal NPU adapters are steps in `test-sglang-omni.yml`. The
 `vllm-omni` comparison uploader includes them when
 `BACKEND_COMPARISON_PLATFORM=npu`. Each step resolves `--adapter` and runs on
 Ascend A3. The same file's CUDA steps are the issue 192 H100 rows that have a
-matching source: Qwen3-Omni Seed-TTS C64, Qwen3-TTS Base C64, and the two
-HunyuanImage cases. Those steps also resolve `--adapter`. Machine blocks come
+matching source and remain scheduled: Qwen3-Omni Seed-TTS C64, Qwen3-TTS
+Base C64, and Qwen-Image-2.1-Turbo. HunyuanImage AR+DiT and DiT SP4 adapters
+stay in the tree and are not scheduled. The scheduled steps also resolve
+`--adapter`. Machine blocks come
 from `mirror_hardwares`.
 
 Qwen3-Omni's dataset scenarios use the shared DFX JSON runner. An explicit

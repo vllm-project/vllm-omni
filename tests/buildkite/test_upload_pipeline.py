@@ -171,14 +171,6 @@ def test_backend_comparison_pipeline_has_only_required_jobs() -> None:
         "perf-sglang-qwen3-omni-seed-tts-c64": ("tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json", "h100_2"),
         "perf-sglang-qwen3-tts-base-c64": ("tests/dfx/perf/adapters/qwen3_tts_base_h100_c64.json", "h100_2"),
         "perf-sglang-minicpm-o-seed-tts-c64": ("tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json", "h100_2"),
-        "perf-sglang-hunyuan-image3-ar-dit": (
-            "tests/dfx/perf/adapters/hunyuan_image3_ar_dit_h100.json",
-            "h100_4",
-        ),
-        "perf-sglang-hunyuan-image3-dit-sp4": (
-            "tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_h100.json",
-            "h100_4",
-        ),
         "perf-sglang-qwen-image-21-turbo-t2i": (
             "tests/dfx/perf/adapters/qwen_image_21_turbo_t2i_h100.json",
             "h100_1",
@@ -189,11 +181,11 @@ def test_backend_comparison_pipeline_has_only_required_jobs() -> None:
         ),
     }
     diffusion_keys = {
-        "perf-sglang-hunyuan-image3-ar-dit",
-        "perf-sglang-hunyuan-image3-dit-sp4",
         "perf-sglang-qwen-image-21-turbo-t2i",
         "perf-sglang-qwen-image-21-turbo-edit",
     }
+    assert "perf-sglang-hunyuan-image3-ar-dit" not in by_key
+    assert "perf-sglang-hunyuan-image3-dit-sp4" not in by_key
     diffusion = by_key["image-build-sglang-diffusion"]
     assert diffusion["if"] == cuda_if
     assert diffusion["agents"] == {"queue": "medium_cpu_queue_premerge"}

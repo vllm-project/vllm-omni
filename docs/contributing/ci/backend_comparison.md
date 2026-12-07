@@ -3,8 +3,8 @@
 PR #1994 is a long-lived experimental branch, periodically synchronized with
 main and kept open for CI. The CUDA comparison jobs are the issue 192 H100
 rows that already have a matching source JSON: Qwen3-Omni Seed-TTS C64,
-Qwen3-TTS Base C64, the two HunyuanImage cases, and Qwen-Image-2.1-Turbo
-text-to-image plus one-image edit. Each weekly build resolves
+Qwen3-TTS Base C64, and Qwen-Image-2.1-Turbo text-to-image plus one-image
+edit. HunyuanImage AR+DiT and DiT SP4 stay unscheduled. Each weekly build resolves
 SGLang-Omni main once, uses its declared compatible SGLang dependency, and
 builds one immutable image for those jobs. Reuse the existing daily vLLM-Omni
 H100 artifacts for the other side of the comparison.
@@ -66,8 +66,6 @@ rows that already have a matching source JSON. Each job calls
 | Qwen3-Omni Seed-TTS C64 | `perf-sglang-qwen3-omni-seed-tts-c64` | `h100_2` | `tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json` |
 | Qwen3-TTS Base C64 | `perf-sglang-qwen3-tts-base-c64` | `h100_2` | `tests/dfx/perf/adapters/qwen3_tts_base_h100_c64.json` |
 | MiniCPM Seed-TTS C64 | `perf-sglang-minicpm-o-seed-tts-c64` | `h100_2` | `tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json` |
-| HunyuanImage AR+DiT | `perf-sglang-hunyuan-image3-ar-dit` | `h100_4` | `tests/dfx/perf/adapters/hunyuan_image3_ar_dit_h100.json` |
-| HunyuanImage DiT SP4 | `perf-sglang-hunyuan-image3-dit-sp4` | `h100_4` | `tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_h100.json` |
 | Qwen-Image 2.1 Turbo T2I | `perf-sglang-qwen-image-21-turbo-t2i` | `h100_1` | `tests/dfx/perf/adapters/qwen_image_21_turbo_t2i_h100.json` |
 | Qwen-Image 2.1 Turbo edit | `perf-sglang-qwen-image-21-turbo-edit` | `h100_1` | `tests/dfx/perf/adapters/qwen_image_21_turbo_edit_h100.json` |
 
@@ -86,14 +84,18 @@ The NPU Qwen3-Omni Seed-TTS adapter stays in the tree, but
 NPUGraph capture fails in sglang-omni / torch_npu (`aclnnNonzeroV2`). The H100
 job `perf-sglang-qwen3-omni-seed-tts-c64` remains.
 
-HunyuanImage AR+DiT and DiT SP4 CUDA jobs use the SGLang 1.0.0 diffusion image
-(`image-build-sglang-diffusion`, tag `${BUILDKITE_COMMIT}-sglang-diffusion`).
-Their existing adapters and shared deploy YAML are unchanged: that YAML still
-does not split AR and DiT devices. H100 serve args still add `--quantization fp8`.
-NPU Hunyuan jobs stay unscheduled because A3 INT8 is not mapped.
+HunyuanImage AR+DiT and DiT SP4 adapters, their shared deploy YAML, and the
+official source JSON stay in the tree. `perf-sglang-hunyuan-image3-ar-dit` and
+`perf-sglang-hunyuan-image3-dit-sp4` are not scheduled, and the NPU Hunyuan
+jobs stay unscheduled. [Issue 403](https://github.com/JiusiServe/omni-reviewbot/issues/403)
+records these Distil deploy and load-shape scenarios as unsupported: SGLang
+has no `--stages` split, the native pipeline always loads AR, and the shared
+deploy YAML does not place AR and DiT on separate devices. A3 INT8 is still
+not mapped. Do not invent a topology to run them.
 
-Qwen-Image-2.1-Turbo T2I and one-image edit use the same diffusion image and
-`h100_1`. Both jobs resolve `test_qwen_image_21_turbo_single_device` from
+Qwen-Image-2.1-Turbo T2I and one-image edit use the SGLang 1.0.0 diffusion
+image (`image-build-sglang-diffusion`, tag `${BUILDKITE_COMMIT}-sglang-diffusion`)
+and `h100_1`. Both jobs resolve `test_qwen_image_21_turbo_single_device` from
 `tests/dfx/perf/tests/test_qwen_image_21_turbo_vllm_omni.json`: `1024x1024_t2i`
 (`random`) and `1024x1024_edit_1img` (`random-mm`), each sweeping concurrency
 1 and 8 at 1024×1024 with the checkpoint's native 8-step schedule. The deploy

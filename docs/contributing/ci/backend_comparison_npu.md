@@ -68,9 +68,12 @@ setting `BACKEND_COMPARISON_PLATFORM`.
 | Qwen3-Omni Seed-TTS C64 | `tests/dfx/perf/adapters/qwen3_omni_seed_tts_npu.json` | `npu-4` (3 devices: Thinker TP2 on 0,1 and Talker plus Code2Wav on 2, matching main `platforms.npu`; there is no 3-card class) |
 | Qwen3-TTS Base C64 | `tests/dfx/perf/adapters/qwen3_tts_base_npu_c64.json` | `npu-2` |
 
-HunyuanImage AR+DiT and DiT SP4 adapters remain, but their NPU jobs are not
-uploaded. sglang 0.5.23 cannot match the vLLM stage split or the DiT-only
-load, and A3 INT8 has no `--quantization` mapping.
+HunyuanImage AR+DiT and DiT SP4 adapters remain. Their NPU jobs stay
+unscheduled, and the CUDA jobs `perf-sglang-hunyuan-image3-ar-dit` and
+`perf-sglang-hunyuan-image3-dit-sp4` are unscheduled again.
+[Issue 403](https://github.com/JiusiServe/omni-reviewbot/issues/403) records
+the Distil deploy and load-shape gap. sglang 0.5.23 cannot match the vLLM
+stage split or the DiT-only load, and A3 INT8 has no `--quantization` mapping.
 
 Qwen-Image-2.1-Turbo has official single-A3 vLLM rows, but no NPU comparison
 job. Issue 192 leaves the SGLang column empty, and the public Ascend recipe

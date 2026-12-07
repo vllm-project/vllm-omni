@@ -271,11 +271,11 @@ def test_schedule_first_uploads_cuda_image_and_npu_cases(comparison_runner, tmp_
     assert "docker/Dockerfile.other" in omni_recipe
     diffusion_cases = [step for step in steps if step.get("depends_on") == "image-build-sglang-diffusion"]
     assert [step["key"] for step in diffusion_cases] == [
-        "perf-sglang-hunyuan-image3-ar-dit",
-        "perf-sglang-hunyuan-image3-dit-sp4",
         "perf-sglang-qwen-image-21-turbo-t2i",
         "perf-sglang-qwen-image-21-turbo-edit",
     ]
+    assert "perf-sglang-hunyuan-image3-ar-dit" not in by_key
+    assert "perf-sglang-hunyuan-image3-dit-sp4" not in by_key
     assert all("-sglang-diffusion" in str(step) for step in diffusion_cases)
     assert all("-sglang-omni" not in str(step) for step in diffusion_cases)
     assert all("if" not in step for step in diffusion_cases)
