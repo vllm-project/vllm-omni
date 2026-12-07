@@ -3122,6 +3122,14 @@ async def async_request_openai_audio_speech(
     # with a RIFF header; reading it as raw PCM would count the header as
     # samples and misframe the clip.
     server_wav_bytes: bytearray | None = None
+    # The RIFF/"WAVE" magic spans 12 bytes and the transport may split the
+    # stream prefix anywhere (e.g. right after the 8-byte RIFF size field),
+    # so the format decision needs the buffered stream prefix, not the first
+    # chunk alone. The buffer is the head of the WAV file (it may extend
+    # beyond the probe window), not a disposable probe scrap.
+    _WAV_PROBE_BYTES = 12
+    wav_prefix = bytearray()
+    wav_format_decided = False
     chunk_arrival_times_s: list[float] = []
     chunk_sizes: list[int] = []
     response_end_s: float | None = None
@@ -3141,9 +3149,14 @@ async def async_request_openai_audio_speech(
                     total_pcm_bytes += len(chunk)
                     chunk_arrival_times_s.append(timestamp - st)
                     chunk_sizes.append(len(chunk))
-                    if server_wav_bytes is None and chunk[:4] == b"RIFF" and chunk[8:12] == b"WAVE":
-                        server_wav_bytes = bytearray()
-                    if server_wav_bytes is not None:
+                    if not wav_format_decided:
+                        wav_prefix.extend(chunk)
+                        if len(wav_prefix) >= _WAV_PROBE_BYTES:
+                            if wav_prefix[:4] == b"RIFF" and wav_prefix[8:12] == b"WAVE":
+                                server_wav_bytes = bytearray(wav_prefix)
+                            wav_prefix.clear()
+                            wav_format_decided = True
+                    elif server_wav_bytes is not None:
                         server_wav_bytes.extend(chunk)
                     if pcm_capture is not None:
                         pcm_capture.extend(chunk)

@@ -1016,14 +1016,28 @@ async def test_audio_speech_stream_gets_one_folder_per_run(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("save_audio", [False, True])
+@pytest.mark.parametrize("split_at", [None, 8])
 async def test_audio_speech_stream_server_wav_is_handled_explicitly(
-    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, tmp_path
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, tmp_path, split_at, save_audio
 ):
-    """response_format=wav via --extra-body: the RIFF header must not be misread as PCM samples."""
+    """response_format=wav via --extra-body: the RIFF header must not be misread as PCM samples.
+
+    The RIFF/"WAVE" magic spans 12 bytes, so the format probe must survive a
+    transport split anywhere inside that prefix — a split right after the
+    8-byte RIFF size field leaves "WAVE" in the second chunk, and probing the
+    first chunk alone misses WAV detection (the 44-byte header would count as
+    22 PCM frames: 12022 instead of 12000). Both chunkings and both export
+    settings must agree on frames, duration, and RTF for identical arrival
+    timing.
+    """
     import itertools
 
-    monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
-    patch._BENCH_AUDIO_SAVE_INDEX = itertools.count(1)
+    if save_audio:
+        monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
+        patch._BENCH_AUDIO_SAVE_INDEX = itertools.count(1)
+    else:
+        monkeypatch.delenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", raising=False)
     request_input = RequestFuncInput(
         model="test-model",
         model_name="test-model",
@@ -1032,8 +1046,9 @@ async def test_audio_speech_stream_server_wav_is_handled_explicitly(
         prompt_len=10,
         output_len=20,
     )
-    # A complete 0.25 s / 48 kHz mono WAV (12000 frames), streamed in two
-    # chunks so the RIFF header and the samples travel separately.
+    # A complete 0.25 s / 48 kHz mono WAV (12000 frames). Contiguous: the
+    # whole 12-byte magic rides in the first chunk. Split at byte 8: the
+    # first chunk is exactly "RIFF" + size, "WAVE" opens the second one.
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wav_file:
         wav_file.setnchannels(1)
@@ -1041,7 +1056,11 @@ async def test_audio_speech_stream_server_wav_is_handled_explicitly(
         wav_file.setframerate(48000)
         wav_file.writeframes(_pcm_s16le_sine(0.5, 0.25))
     wav_bytes = buf.getvalue()
-    mock_response = MockResponse(200, [wav_bytes[:64], wav_bytes[64:]])
+    if split_at is None:
+        chunks = [wav_bytes[:64], wav_bytes[64:]]
+    else:
+        chunks = [wav_bytes[:split_at], wav_bytes[split_at:]]
+    mock_response = MockResponse(200, chunks)
     mock_session = mocker.AsyncMock()
     mock_session.post = mocker.MagicMock(return_value=mock_response)
 
@@ -1051,6 +1070,12 @@ async def test_audio_speech_stream_server_wav_is_handled_explicitly(
     # Metrics come from the RIFF header, not from raw-PCM framing of the bytes.
     assert output.audio_frames == 12000
     assert output.audio_duration == pytest.approx(0.25)
+    # RTF derives from the header duration: with the header misframed as PCM
+    # (12022 frames / 0.25046 s) this divisor would change, so any of the
+    # four combinations above catching the bug would break this equality.
+    assert output.audio_rtf == pytest.approx((output.audio_latency or 0.0) / 0.25)
+    if not save_audio:
+        return
     await patch._await_pending_audio_saves()
     run_dir = Path(patch._BENCH_AUDIO_RUN_DIRS[str(tmp_path)])
     wavs = list(run_dir.glob("bench_*.wav"))
