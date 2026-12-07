@@ -12,6 +12,7 @@ import torch
 import torch.nn.functional as F
 
 from vllm_omni.diffusion.layers import fused_qk_norm_rope as fused
+from vllm_omni.diffusion.layers import indexed_modulation as idx_mod
 from vllm_omni.diffusion.layers.indexed_modulation import _npu_maskless_enabled
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
@@ -97,3 +98,53 @@ def test_npu_maskless_modulation_gate(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setenv("VLLM_OMNI_NPU_MOD_MASKLESS", "0")
     assert _npu_maskless_enabled("npu", 3584, t_ok) is False
+
+
+def test_npu_maskless_non_pow2_compile_error_falls_back_to_masked_kernel(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify strict-pow2 Triton compile errors cache the width and fall back to the masked kernel."""
+    monkeypatch.delenv("VLLM_OMNI_NPU_MOD_MASKLESS", raising=False)
+    monkeypatch.setattr(idx_mod, "_NPU_MASKLESS_UNSUPPORTED_SIZES", set())
+
+    class _FakeNpuTensor:
+        is_cpu = False
+        device = types.SimpleNamespace(type="npu")
+
+        def __init__(self, t: torch.Tensor) -> None:
+            self._t = t
+
+        def __getattr__(self, name: str):
+            return getattr(self._t, name)
+
+    rows, hidden_size = 4, 3072
+    x = _FakeNpuTensor(torch.zeros(rows, hidden_size, dtype=torch.bfloat16))
+    w = _FakeNpuTensor(torch.ones(hidden_size, dtype=torch.bfloat16))
+    shift = _FakeNpuTensor(torch.zeros(2, hidden_size, dtype=torch.bfloat16))
+    scale = _FakeNpuTensor(torch.zeros(2, hidden_size, dtype=torch.bfloat16))
+    indices = _FakeNpuTensor(torch.zeros(rows, dtype=torch.int64))
+    out_buf = _FakeNpuTensor(torch.empty(rows, hidden_size, dtype=torch.bfloat16))
+
+    monkeypatch.setattr(torch, "empty_like", lambda _t: out_buf)
+
+    launched: list[object] = []
+
+    def fake_launch_row_chunks(kernel, *args, **kwargs):
+        launched.append(kernel)
+        if kernel is idx_mod._rms_norm_indexed_scale_shift_maskless_kernel:
+            raise ValueError("arange2 must be a power of 2")
+
+    monkeypatch.setattr(idx_mod, "_launch_row_chunks", fake_launch_row_chunks)
+
+    # First call: maskless kernel raises -> width 3072 is cached and masked kernel runs immediately.
+    res1 = idx_mod._rms_norm_indexed_scale_shift_impl(x, w, shift, scale, indices, 1e-6)
+    assert res1 is out_buf
+    assert 3072 in idx_mod._NPU_MASKLESS_UNSUPPORTED_SIZES
+    assert launched == [
+        idx_mod._rms_norm_indexed_scale_shift_maskless_kernel,
+        idx_mod._rms_norm_indexed_scale_shift_kernel,
+    ]
+
+    # Second call: bypasses maskless directly to the masked kernel with zero exception overhead.
+    launched.clear()
+    res2 = idx_mod._rms_norm_indexed_scale_shift_impl(x, w, shift, scale, indices, 1e-6)
+    assert res2 is out_buf
+    assert launched == [idx_mod._rms_norm_indexed_scale_shift_kernel]

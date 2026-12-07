@@ -767,19 +767,19 @@ if HAS_TRITON:
         out_stride_t,
         out_stride_h,
         rope_stride_t,
-        BH: tl.constexpr,
-        BT: tl.constexpr,
+        bh: tl.constexpr,
+        bt: tl.constexpr,
         eps: tl.constexpr,
     ):
-        tb = tl.program_id(0).to(tl.int64) * BT + tok_offset
+        tb = tl.program_id(0).to(tl.int64) * bt + tok_offset
         hg = tl.program_id(1).to(tl.int64)
-        h = hg * BH + tl.arange(0, BH)
+        h = hg * bh + tl.arange(0, bh)
         d48 = tl.arange(0, 48)
         d32 = tl.arange(0, 32)
         w0 = tl.load(w_ptr + d48).to(tl.float32)[None, :]
         w1 = tl.load(w_ptr + 48 + d48).to(tl.float32)[None, :]
         w2 = tl.load(w_ptr + 96 + d32).to(tl.float32)[None, :]
-        for i in tl.static_range(BT):
+        for i in tl.static_range(bt):
             tok = tb + i
             if tok < total_toks:
                 xbase = x_ptr + tok * x_stride_t + h[:, None] * x_stride_h
@@ -813,18 +813,18 @@ if HAS_TRITON:
         wire_stride_t,
         wire_stride_h,
         rope_stride_t,
-        H_SHARD: tl.constexpr,
-        BT: tl.constexpr,
+        h_shard: tl.constexpr,
+        bt: tl.constexpr,
         eps: tl.constexpr,
     ):
-        tb = tl.program_id(0).to(tl.int64) * BT + tok_offset
-        h0 = tl.arange(0, H_SHARD)
+        tb = tl.program_id(0).to(tl.int64) * bt + tok_offset
+        h0 = tl.arange(0, h_shard)
         d48 = tl.arange(0, 48)
         d32 = tl.arange(0, 32)
         w0 = tl.load(w_ptr + d48).to(tl.float32)[None, :]
         w1 = tl.load(w_ptr + 48 + d48).to(tl.float32)[None, :]
         w2 = tl.load(w_ptr + 96 + d32).to(tl.float32)[None, :]
-        for i in tl.static_range(BT):
+        for i in tl.static_range(bt):
             tok = tb + i
             if tok < total_toks:
                 rbase = rope_ptr + tok * rope_stride_t
@@ -846,7 +846,7 @@ if HAS_TRITON:
                 tl.store(ob0 + 48 + d48[None, :], (n1 * cos + n0 * sin).to(tl.bfloat16))
                 tl.store(ob0 + 96 + d32[None, :], n2)
 
-                xb1 = x_ptr + tok * x_stride_t + (H_SHARD + h0)[:, None] * x_stride_h
+                xb1 = x_ptr + tok * x_stride_t + (h_shard + h0)[:, None] * x_stride_h
                 y0 = tl.load(xb1 + d48[None, :]).to(tl.float32)
                 y1 = tl.load(xb1 + 48 + d48[None, :]).to(tl.float32)
                 y2 = tl.load(xb1 + 96 + d32[None, :]).to(tl.float32)
@@ -875,20 +875,20 @@ if HAS_TRITON:
         wire_stride_t,
         wire_stride_h,
         rope_stride_t,
-        H_SHARD: tl.constexpr,
-        BT: tl.constexpr,
+        h_shard: tl.constexpr,
+        bt: tl.constexpr,
         eps: tl.constexpr,
     ):
-        tb = tl.program_id(0).to(tl.int64) * BT + tok_offset
+        tb = tl.program_id(0).to(tl.int64) * bt + tok_offset
         shard = tl.program_id(1).to(tl.int64)
-        h_local = tl.arange(0, H_SHARD)
-        h_src = shard * H_SHARD + h_local
+        h_local = tl.arange(0, h_shard)
+        h_src = shard * h_shard + h_local
         d48 = tl.arange(0, 48)
         d32 = tl.arange(0, 32)
         w0 = tl.load(w_ptr + d48).to(tl.float32)[None, :]
         w1 = tl.load(w_ptr + 48 + d48).to(tl.float32)[None, :]
         w2 = tl.load(w_ptr + 96 + d32).to(tl.float32)[None, :]
-        for i in tl.static_range(BT):
+        for i in tl.static_range(bt):
             tok = tb + i
             if tok < total_toks:
                 xbase = x_ptr + tok * x_stride_t + h_src[:, None] * x_stride_h
@@ -949,9 +949,7 @@ def npu_fused_rms_norm_rope_single(
     )
 
     if can_triton and out_ulysses is not None:
-        wire_view = (
-            out_ulysses.squeeze(2) if (out_ulysses.ndim == 5 and out_ulysses.shape[2] == 1) else out_ulysses
-        )
+        wire_view = out_ulysses.squeeze(2) if (out_ulysses.ndim == 5 and out_ulysses.shape[2] == 1) else out_ulysses
         if (
             wire_view.ndim == 4
             and wire_view.dtype == torch.bfloat16
@@ -984,8 +982,8 @@ def npu_fused_rms_norm_rope_single(
                         wire_view.stride(1),
                         wire_view.stride(2),
                         rope_table.stride(0),
-                        H_SHARD=h_shard,
-                        BT=bt,
+                        h_shard=h_shard,
+                        bt=bt,
                         eps=eps,
                     )
                 return out_ulysses
@@ -1006,8 +1004,8 @@ def npu_fused_rms_norm_rope_single(
                         wire_view.stride(1),
                         wire_view.stride(2),
                         rope_table.stride(0),
-                        H_SHARD=h_shard,
-                        BT=bt,
+                        h_shard=h_shard,
+                        bt=bt,
                         eps=eps,
                     )
                 return out_ulysses
@@ -1040,8 +1038,8 @@ def npu_fused_rms_norm_rope_single(
                     out.stride(0),
                     out.stride(1),
                     rope_table.stride(0),
-                    BH=bh,
-                    BT=bt,
+                    bh=bh,
+                    bt=bt,
                     eps=eps,
                 )
             return out

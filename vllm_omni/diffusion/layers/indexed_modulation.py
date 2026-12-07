@@ -325,15 +325,43 @@ def _indexed_gate_rms_norm_scale_shift_maskless_kernel(
     tl.store(modulated_out_ptr + row * stride_mod_out_row + col, normalized * (1.0 + scale) + shift)
 
 
+_NPU_MASKLESS_UNSUPPORTED_SIZES: set[int] = set()
+
+
 def _npu_maskless_enabled(device_type: str, hidden_size: int, *tensors: torch.Tensor) -> bool:
-    """Enable maskless vectorized Triton modulation on Ascend NPU when hidden_size is 16-aligned."""
+    """Enable maskless vectorized Triton modulation on Ascend NPU when hidden_size is 16-aligned.
+
+    Triton-Ascend natively supports non-power-of-two 16-aligned ``tl.arange(0, hidden_size)``
+    widths (verified bit-exact on Ascend A3 for 3072, 3584, 4096, and 5376). If a Triton build
+    rejects a non-power-of-two width at compile time, ``_try_launch_npu_maskless`` records it in
+    ``_NPU_MASKLESS_UNSUPPORTED_SIZES`` so subsequent calls bypass directly to the masked kernel.
+    """
     if device_type != "npu":
         return False
     if os.getenv("VLLM_OMNI_NPU_MOD_MASKLESS", "1") == "0":
         return False
     if hidden_size <= 0 or hidden_size > 8192 or hidden_size % 16 != 0:
         return False
+    if hidden_size in _NPU_MASKLESS_UNSUPPORTED_SIZES:
+        return False
     return all(t.stride(-1) == 1 for t in tensors)
+
+
+def _try_launch_npu_maskless(
+    kernel,
+    rows: int,
+    device_type: str,
+    hidden_size: int,
+    *args,
+    **kwargs,
+) -> bool:
+    """Launch a maskless NPU kernel, falling back cleanly to the masked kernel on compile failure."""
+    try:
+        _launch_row_chunks(kernel, rows, device_type, *args, hidden_size=hidden_size, **kwargs)
+        return True
+    except Exception:
+        _NPU_MASKLESS_UNSUPPORTED_SIZES.add(hidden_size)
+        return False
 
 
 def indexed_scale_shift_(
@@ -349,23 +377,22 @@ def indexed_scale_shift_(
     rows, hidden_size = x.shape
     if rows == 0:
         return x
-    if _npu_maskless_enabled(x.device.type, hidden_size, x, shift, scale):
-        _launch_row_chunks(
-            _indexed_scale_shift_maskless_kernel,
-            rows,
-            x.device.type,
-            x,
-            x,
-            shift,
-            scale,
-            indices,
-            x.stride(0),
-            x.stride(0),
-            shift.stride(0),
-            scale.stride(0),
-            indices.stride(0),
-            hidden_size=hidden_size,
-        )
+    if _npu_maskless_enabled(x.device.type, hidden_size, x, shift, scale) and _try_launch_npu_maskless(
+        _indexed_scale_shift_maskless_kernel,
+        rows,
+        x.device.type,
+        hidden_size,
+        x,
+        x,
+        shift,
+        scale,
+        indices,
+        x.stride(0),
+        x.stride(0),
+        shift.stride(0),
+        scale.stride(0),
+        indices.stride(0),
+    ):
         return x
     _launch_row_chunks(
         _indexed_scale_shift_kernel,
@@ -418,23 +445,22 @@ def _indexed_gate_impl(
             num_warps=4,
         )
         return output
-    if _npu_maskless_enabled(x.device.type, hidden_size, output, x, gate, other):
-        _launch_row_chunks(
-            _indexed_gate_maskless_kernel,
-            rows,
-            x.device.type,
-            output,
-            x,
-            gate,
-            other,
-            indices,
-            output.stride(0),
-            x.stride(0),
-            gate.stride(0),
-            other.stride(0),
-            indices.stride(0),
-            hidden_size=hidden_size,
-        )
+    if _npu_maskless_enabled(x.device.type, hidden_size, output, x, gate, other) and _try_launch_npu_maskless(
+        _indexed_gate_maskless_kernel,
+        rows,
+        x.device.type,
+        hidden_size,
+        output,
+        x,
+        gate,
+        other,
+        indices,
+        output.stride(0),
+        x.stride(0),
+        gate.stride(0),
+        other.stride(0),
+        indices.stride(0),
+    ):
         return output
     _launch_row_chunks(
         _indexed_gate_kernel,
@@ -475,11 +501,14 @@ def _rms_norm_indexed_scale_shift_impl(
         return (normalized * (1.0 + scale.index_select(0, indices)) + shift.index_select(0, indices)).to(input_dtype)
     output = torch.empty_like(x)
     rows, hidden_size = x.shape
-    if rows and _npu_maskless_enabled(x.device.type, hidden_size, output, x, weight, shift, scale):
-        _launch_row_chunks(
+    if (
+        rows
+        and _npu_maskless_enabled(x.device.type, hidden_size, output, x, weight, shift, scale)
+        and _try_launch_npu_maskless(
             _rms_norm_indexed_scale_shift_maskless_kernel,
             rows,
             x.device.type,
+            hidden_size,
             output,
             x,
             weight,
@@ -491,9 +520,9 @@ def _rms_norm_indexed_scale_shift_impl(
             shift.stride(0),
             scale.stride(0),
             indices.stride(0),
-            hidden_size=hidden_size,
             eps=eps,
         )
+    ):
         return output
     if rows:
         _launch_row_chunks(
@@ -543,13 +572,16 @@ def _indexed_gate_rms_norm_scale_shift_impl(
     residual_out = torch.empty_like(residual)
     modulated_out = torch.empty_like(residual)
     rows, hidden_size = residual.shape
-    if rows and _npu_maskless_enabled(
-        residual.device.type, hidden_size, residual_out, modulated_out, residual, gate, branch, weight, shift, scale
-    ):
-        _launch_row_chunks(
+    if (
+        rows
+        and _npu_maskless_enabled(
+            residual.device.type, hidden_size, residual_out, modulated_out, residual, gate, branch, weight, shift, scale
+        )
+        and _try_launch_npu_maskless(
             _indexed_gate_rms_norm_scale_shift_maskless_kernel,
             rows,
             residual.device.type,
+            hidden_size,
             residual_out,
             modulated_out,
             residual,
@@ -567,9 +599,9 @@ def _indexed_gate_rms_norm_scale_shift_impl(
             shift.stride(0),
             scale.stride(0),
             indices.stride(0),
-            hidden_size=hidden_size,
             eps=eps,
         )
+    ):
         return residual_out, modulated_out
     if rows:
         _launch_row_chunks(
