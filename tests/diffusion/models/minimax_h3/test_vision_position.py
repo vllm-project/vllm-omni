@@ -167,18 +167,12 @@ def sp_namespace(mocker, rank, size):
     tree = ast.parse(path.read_text(encoding="utf-8"))
     method = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "forward_vision_sp")
     parallel = load_module()
-    exact_path = path.with_name("vision_exact.py")
-    exact_spec = importlib.util.spec_from_file_location("vision_exact_position_test", exact_path)
-    assert exact_spec is not None and exact_spec.loader is not None
-    exact = importlib.util.module_from_spec(exact_spec)
-    exact_spec.loader.exec_module(exact)
     namespace = {
         "torch": torch,
         "dist": mocker.Mock(get_world_size=mocker.Mock(return_value=size)),
         "build_vision_plan": parallel.build_vision_plan,
         "VisionAllToAll": lambda *args, **kwargs: mocker.Mock(rank=rank),
         "gather_vision_outputs": lambda result, *args, **kwargs: result,
-        "positions": exact.positions,
     }
     exec(compile(extracted_module(method), str(path), "exec"), namespace)
     return namespace

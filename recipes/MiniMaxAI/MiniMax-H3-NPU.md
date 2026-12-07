@@ -242,24 +242,75 @@ Available degrees are `1` (default), `2`, `4`, and `8`. An enabled degree must
 match `--text-encoder-tp-size`; for TP4, set the vision SP degree to `4`.
 Python and deployment YAML use
 `text_encoder_vision_sp_size` in the diffusion `parallel_config`.
-The default `1` leaves vision computation replicated.
-Each rank runs patch embedding, projections, normalization, and the MLP on
-its local token rows. Attention exchanges tokens for heads and runs SDPA on
-the assigned heads. Outputs are gathered in the original token order.
-The Ascend BF16 path uses the same single-group GEMM for patch embedding and
-vision projections in SP1 and SP. Switching from native Conv3d and Linear can
-change the reference rounding. Validate bitwise agreement on your CANN
-version and input shapes.
+The default `1` leaves vision computation replicated and preserves the native
+SP1 operators. The implementation uses standard token-local SP: every rank
+runs patch embedding, projections, normalization, the MLP and mergers on its
+own token rows. It retains native `nn.Conv3d` patch embedding and `nn.Linear`
+projections (the measured Ascend projection route is called **V2** below).
+Attention exchanges tokens for heads through the encoder TP group and runs
+SDPA on exactly the assigned heads: two of the 16 heads per rank for SP8.
+Final and DeepStack outputs are gathered in their original merger order.
+Only transport buffers are padded; compute is not expanded back to global
+rows, and attention heads are not replicated. Original module calls retain
+the layerwise-offload hooks.
 
-BF16 vision inference also reuses the FP32 fused bias and static position
-values, and runs the rotary multiplication through the FP32 fused RoPE path.
-The cached values are keyed by tensor storage/version and input geometry;
-visual activations are never cached. Set
-`MINIMAX_H3_VISION_EXACT_OPT=0` before startup to keep the unoptimized GMM
-path for comparison. These optimizations require the same input/backend
-precision qualification as vision SP.
-SP2 is supported, but showed no net speedup in the tested standalone shape;
-it is not a performance recommendation.
+**Precision scope: standard SP8 V2 is not bitwise equivalent to native SP1.**
+On Ascend 910B4 / CANN 9.0.1, isolated full-row versus shard-row probes and
+profiling identify the native `MatMulV2` Linear route as a source of numerical
+differences. Changing the row dimension changes the kernel's numerical
+behavior despite identical input rows and weights. The differences occur in
+QKV/output projections, MLP and merger Linears and accumulate through the
+vision tower; they are not explained by a lossy token transport or a change
+in weight precision. Patch `Conv3d` is another shape-dependent source:
+it matched for the tested `[[3,84,48]]` grid but differed for
+`[[3,80,44]]` and `[[1,32,32]]`.
+
+After replacing each observed divergent operator output with its aligned SP1
+output and continuing the same SP8 execution, the tested RoPE, LayerNorm,
+GELU, SDPA and communication boundaries showed no additional independent
+differences. This attribution is limited to the tested backend and grids.
+Experimental V3/GMM patch and Linear replacements could align SP1/SP8 within
+that new backend, but also changed the original SP1 reference. They and their
+FP32-bias cache, static-position cache and fused-RoPE optimizations are not
+part of the standard V2 implementation.
+
+For the real-weight case01 ViT input `[12096,1536]`, grid `[[3,84,48]]`,
+BF16 on eight Ascend 910B4 devices (CANN 9.0.1, PyTorch 2.10.0+cpu,
+torch_npu 2.10.0.post2), the measured differences are:
+
+| SP8 V2 output vs native SP1 V2 | Relative L2 | Max absolute error | Cosine similarity |
+| --- | ---: | ---: | ---: |
+| Final embedding | 3.09917% | 2.1875 | 0.99951998 |
+| DeepStack 0 | 0.81340% | 0.078125 | 0.99996692 |
+| DeepStack 1 | 1.39569% | 0.4375 | 0.99990260 |
+| DeepStack 2 | 2.39187% | 0.3603515625 | 0.99971399 |
+
+The final V2 source reproduced both stored SP1 and SP8 case01 outputs byte
+for byte. The same eight-rank validation also measured the other two grids:
+
+| Input grid | Final relative L2 | DeepStack 0 | DeepStack 1 | DeepStack 2 |
+| --- | ---: | ---: | ---: | ---: |
+| `[[3,84,48]]` (case01 capture) | 3.09917% | 0.81340% | 1.39569% | 2.39187% |
+| `[[3,80,44]]` (earlier case01 capture) | 3.46311% | 0.86966% | 1.58146% | 2.61116% |
+| `[[1,32,32]]` (1024-token diagnostic slice) | 4.72267% | 1.03269% | 2.00299% | 3.24076% |
+
+Relative L2 is `||SP8 - SP1||_2 / ||SP1||_2`; the four case01 outputs have
+shape `[3024,5120]`. These are component tensor distances, not percentages of
+video-quality degradation or independent FP32-reference errors. Repeated
+same-configuration ViT outputs were byte-identical in the measured run.
+Complete case01 and case06 three-arm video comparisons (native SP1, SP8 V2,
+experimental SP8 V3; two full warmups and one formal generation per arm)
+passed media-integrity checks, but neither those checks nor tensor cosine
+similarity establish a visual-quality pass or absence of artifacts. Full
+generation can vary on repeated requests even when ViT outputs repeat.
+
+Keep vision SP at `1` for workloads requiring the native baseline's exact
+output, and qualify numerical and visual quality on the target shapes before
+enabling SP. No stable end-to-end gain or general quality acceptance is claimed
+for this V2 revision. Earlier byte-equality and speedup claims for global-row
+padding/head replication do not qualify this standard local-compute path.
+See [RFC #10779](https://github.com/vllm-project/vllm-omni/issues/10779) for
+the implementation decision and validation scope.
 
 #### Cache-DiT
 
