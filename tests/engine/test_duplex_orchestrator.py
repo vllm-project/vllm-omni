@@ -41,6 +41,7 @@ from vllm_omni.engine.duplex.contracts import (
     duplex_resource_request_id,
 )
 from vllm_omni.engine.duplex.delivery import DuplexOutputBuffer
+from vllm_omni.engine.duplex.events import ResponseDone
 from vllm_omni.engine.duplex.messages import (
     CloseDuplexSessionMessage,
     CollectActionRecordsMessage,
@@ -1117,6 +1118,61 @@ async def test_terminal_stage_error_preserves_plugin_cleanup_policy(mocker, plug
         )
     finally:
         await orchestrator.session_manager.shutdown()
+
+
+@pytest.fixture
+async def resumable_session(mocker):
+    """An open resumable session with its stage0 request, and a spy on its stage pool's watermark period end."""
+    orchestrator, _, rpc_q, _ = _build()
+    opened = await _open(orchestrator, rpc_q)
+    assert opened.ok, opened
+    await _submit(orchestrator, _append_audio())
+    end_period = mocker.spy(orchestrator.stage_pools[0], "end_watermark_period")
+    yield orchestrator, orchestrator.session_manager.runners[SESSION_ID].session, end_period
+    await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "counted"),
+    [
+        ("completed", True),
+        ("incomplete", True),
+        ("cancelled", False),
+        ("failed", False),
+    ],
+)
+async def test_response_done_counts_completed_response(resumable_session, status: str, counted: bool) -> None:
+    """Ensure response.done ends the watermark period of the request spanning its session and handles count correctly."""
+    orchestrator, session, end_period = resumable_session
+    orchestrator.session_manager.emit(session, [ResponseDone(response={"status": status})])
+    end_period.assert_called_once_with([_stage0_request_id()], orchestrator._prom_metrics, count=counted)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_id", "session_id"),
+    [
+        pytest.param(
+            duplex_resource_request_id(DuplexFence(SESSION_ID, epoch=0), "auxiliary-memory"), SESSION_ID, id="auxiliary"
+        ),
+        pytest.param(
+            duplex_resource_request_id(DuplexFence("other-session", epoch=0), "stage0"),
+            "other-session",
+            id="other-session",
+        ),
+    ],
+)
+async def test_response_done_skips_request_not_spanning_session(
+    resumable_session, request_id: str, session_id: str
+) -> None:
+    """A response.done doesn't end the watermark period of a request that doesn't span its session."""
+    orchestrator, session, end_period = resumable_session
+    orchestrator.request_states[request_id] = DuplexOrchestratorRequestState(
+        request_id=request_id, session_owned=True, session_id=session_id
+    )
+    orchestrator.session_manager.emit(session, [ResponseDone(response={"status": "completed"})])
+    end_period.assert_called_once_with([_stage0_request_id()], orchestrator._prom_metrics, count=True)
 
 
 @pytest.mark.asyncio

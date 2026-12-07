@@ -38,6 +38,16 @@ def _ref_audio_data_url(path: str) -> str:
     return _scenario_module()._ref_audio_data_url(path)
 
 
+def _session_update(args) -> dict[str, object]:
+    """The ``session.update`` each probe session opens with."""
+    session: dict[str, object] = {"model": args.model, "modalities": ["audio", "text"]}
+    if getattr(args, "ref_audio", None):
+        session["ref_audio"] = _ref_audio_data_url(args.ref_audio)
+    if getattr(args, "watermarking", None) is not None:
+        session["watermarking"] = args.watermarking
+    return {"type": "session.update", "session": session}
+
+
 def _url_with_model(*args, **kwargs) -> str:
     return _scenario_module()._url_with_model(*args, **kwargs)
 
@@ -228,18 +238,7 @@ async def _open_admission_session(
         autostart=False if getattr(args, "ref_audio", None) else None,
     )
     ws = await websockets.connect(url, max_size=64 * 1024 * 1024)
-    await ws.send(
-        json.dumps(
-            {
-                "type": "session.update",
-                "session": {
-                    "model": args.model,
-                    "modalities": ["audio", "text"],
-                    **({"ref_audio": _ref_audio_data_url(args.ref_audio)} if getattr(args, "ref_audio", None) else {}),
-                },
-            }
-        )
-    )
+    await ws.send(json.dumps(_session_update(args)))
     created, _ = await _receive_until(ws, "session.created", timeout_s=args.timeout_s)
     return ws, created
 
@@ -267,22 +266,7 @@ async def _admission_probe(args: argparse.Namespace, *, limit: int) -> dict[str,
             autostart=False if getattr(args, "ref_audio", None) else None,
         )
         async with websockets.connect(overflow_url, max_size=64 * 1024 * 1024) as overflow:
-            await overflow.send(
-                json.dumps(
-                    {
-                        "type": "session.update",
-                        "session": {
-                            "model": args.model,
-                            "modalities": ["audio", "text"],
-                            **(
-                                {"ref_audio": _ref_audio_data_url(args.ref_audio)}
-                                if getattr(args, "ref_audio", None)
-                                else {}
-                            ),
-                        },
-                    }
-                )
-            )
+            await overflow.send(json.dumps(_session_update(args)))
             error, _ = await _receive_until(overflow, "error", timeout_s=args.timeout_s)
             overflow_code = _error_code(error)
 
@@ -330,22 +314,7 @@ async def _resume_probe(
         autostart=False if getattr(args, "ref_audio", None) else None,
     )
     async with websockets.connect(url, max_size=64 * 1024 * 1024) as first:
-        await first.send(
-            json.dumps(
-                {
-                    "type": "session.update",
-                    "session": {
-                        "model": args.model,
-                        "modalities": ["audio", "text"],
-                        **(
-                            {"ref_audio": _ref_audio_data_url(args.ref_audio)}
-                            if getattr(args, "ref_audio", None)
-                            else {}
-                        ),
-                    },
-                }
-            )
-        )
+        await first.send(json.dumps(_session_update(args)))
         created, first_events = await _receive_until(first, "session.created", timeout_s=args.timeout_s)
         session_id = _created_session_id(created)
         token = created.get("resume_token")
@@ -431,22 +400,7 @@ async def _takeover_probe(
     first = await websockets.connect(url, max_size=64 * 1024 * 1024)
     second = None
     try:
-        await first.send(
-            json.dumps(
-                {
-                    "type": "session.update",
-                    "session": {
-                        "model": args.model,
-                        "modalities": ["audio", "text"],
-                        **(
-                            {"ref_audio": _ref_audio_data_url(args.ref_audio)}
-                            if getattr(args, "ref_audio", None)
-                            else {}
-                        ),
-                    },
-                }
-            )
-        )
+        await first.send(json.dumps(_session_update(args)))
         created, first_events = await _receive_until(first, "session.created", timeout_s=args.timeout_s)
         session_id = _created_session_id(created)
         token = created.get("resume_token")
@@ -549,6 +503,7 @@ def _demo_args(
         timeout_s=args.timeout_s,
         model_policy_settle_ms=args.model_policy_settle_ms,
         start_barrier=start_barrier,
+        watermarking=getattr(args, "watermarking", None),
     )
 
 

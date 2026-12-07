@@ -2130,6 +2130,39 @@ class StagePool:
             for status in WatermarkStatus:
                 prom_metrics.get_request_watermark_status_counter(modality, status.value)
 
+    def end_watermark_period(
+        self,
+        request_ids: Sequence[str],
+        prom_metrics: OmniPrometheusMetrics | None,
+        *,
+        count: bool,
+    ) -> None:
+        """Count the watermark status of running requests' output since the last call.
+        If count is set, update the applicable watermarking metrics.
+
+        This is only used for duplex requests currently.
+        """
+        if not self._watermarkers:
+            return
+        # Skip finished requests and strict watermark failures since these
+        # would already have been counted by process_llm_raw_outputs
+        running_request_ids = [
+            request_id
+            for request_id in request_ids
+            if request_id in self.output_processor.request_states
+            and not (self._strict_watermarking and request_id in self._watermark_failed_request_ids)
+        ]
+        if count:
+            count_finished_requests_watermark_status(
+                prom_metrics,
+                self._watermarkers.keys(),
+                self._request_watermarking,
+                running_request_ids,
+                self._watermark_failed_request_ids,
+            )
+        # Discard all request IDs from failing watermark IDs after updating count (if needed)
+        self._watermark_failed_request_ids.difference_update(running_request_ids)
+
     def _should_watermark(self, request_id: str) -> bool:
         """Indicates whether a given request should watermark or not."""
         if request_id in self._request_watermarking:

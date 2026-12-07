@@ -519,12 +519,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             return False
         # Resumable resident Stage0: stage failure closes the session.
         # Ephemeral turn-commit: free this turn's stages without tearing down WS.
-        close_session = (
-            not duplex_is_auxiliary_request(req_id)
-            and self.plugin.capabilities(
-                max_sessions=self.duplex_session_config.max_sessions
-            ).supports_core_resumable_request
-        )
+        close_session = self._request_spans_session(req_id)
         runner = self.session_manager.runner_for_request_id(req_id)
         if runner is not None:
             runner.on_stage_failure(next_stage_id, exc, request_id=req_id)
@@ -535,6 +530,17 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             trace_error=type(exc).__name__,
         )
         return True
+
+    def _request_spans_session(self, request_id: str) -> bool:
+        """Whether a session request stays open for the whole session, i.e.,
+        is resumed each turn until the session closes.
+        """
+        return (
+            not duplex_is_auxiliary_request(request_id)
+            and self.plugin.capabilities(
+                max_sessions=self.duplex_session_config.max_sessions
+            ).supports_core_resumable_request
+        )
 
     async def _cleanup_request_ids(
         self,
@@ -647,6 +653,23 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
     def reject_session(self, reason: str) -> None:
         if self.replica_placement is not None and self._prom_metrics is not None:
             self._prom_metrics.inc_duplex_admission_rejected(reason)
+
+    def response_done(self, session_id: str, response_status: str | None) -> None:
+        """Count the watermark status of the requests spanning a session per response, since they never finish.
+
+        Like aborts and engine errors for requests, cancelled and failed responses aren't counted.
+        """
+        spanning_request_ids = [
+            request_id
+            for request_id, req_state in self.request_states.items()
+            if isinstance(req_state, DuplexOrchestratorRequestState)
+            and req_state.session_id == session_id
+            and self._request_spans_session(request_id)
+        ]
+        # Pools can't tell responses apart, so output watermarked after response.done counts toward the next response
+        completed = response_status in ("completed", "incomplete")
+        for pool in self.stage_pools:
+            pool.end_watermark_period(spanning_request_ids, self._prom_metrics, count=completed)
 
     def _update_placement_metrics(self) -> None:
         if self.replica_placement is not None and self._prom_metrics is not None:
