@@ -888,7 +888,7 @@ async def test_padding_listens_do_not_reset_the_drain_quiet_window(tmp_path, pre
 
 
 @pytest.mark.asyncio
-async def test_drain_timeout_reports_the_error_used_by_the_deadline_decision(tmp_path, prepared, monkeypatch):
+async def test_drain_timeout_reports_the_error_used_by_the_deadline_decision(tmp_path, prepared, monkeypatch, caplog):
     sample = _samples(tmp_path)[0]
     code = "runtime_data_plane_unterminated_unit"
     monkeypatch.setattr(runner, "_COMPLETION_SETTLE_S", 60.0)
@@ -910,6 +910,10 @@ async def test_drain_timeout_reports_the_error_used_by_the_deadline_decision(tmp
                     )
                 )
                 await socket.send(json.dumps({"type": "error", "error": {"code": code}}))
+                for _ in range(151):
+                    await socket.send(
+                        json.dumps({"type": "response.listen", "response": {"metadata": {"buffering": True}}})
+                    )
             elif kind == "session.close":
                 await socket.send(json.dumps({"type": "error", "error": {"code": "close_error"}}))
                 await socket.send(json.dumps({"type": "session.closed"}))
@@ -930,12 +934,24 @@ async def test_drain_timeout_reports_the_error_used_by_the_deadline_decision(tmp
     assert state["quiet_window_satisfied"] is False
     assert state["normal_terminal_decision"] is False
     assert state["settled_silence_terminal_decision"] is True
-    assert state["completion_state_events"][-1] == {"type": "error", "error_code": code}
+    logged = next(message for message in caplog.messages if message.startswith("duplex drain timeout state: "))
+    logged_state = json.loads(logged.split(": ", 1)[1])
+    assert logged_state["quiet_window_satisfied"] is False
+    assert logged_state["normal_terminal_decision"] is False
+    assert logged_state["settled_silence_terminal_decision"] is True
+    assert logged_state["last_error_code"] == code
+    assert logged_state["unfinished_response_ids"] == []
+    assert logged_state["recent_event_types"][-1] == "response.listen"
+    failure_path = runner.write_failed_sample_diagnostics(result)
+    assert json.loads(failure_path.read_text())["diagnostics"]["drain_timeout_state"] == state
+    assert state["completion_event_type_counts"]["response.listen"] == 151
+    assert sum(row["type"] == "response.listen" for row in state["completion_state_events"]) == 151
+    assert {"type": "error", "error_code": code} in state["completion_state_events"]
     assert state["completion_state_events_after_timeout"] == [{"type": "error", "error_code": "close_error"}]
 
 
 @pytest.mark.asyncio
-async def test_vad_timeout_uses_the_last_turn_activity(tmp_path, prepared, monkeypatch):
+async def test_vad_timeout_uses_the_last_turn_activity(tmp_path, prepared, monkeypatch, caplog):
     sample = _samples(tmp_path)[0]
     monkeypatch.setattr(runner, "SERVER_VAD_TAIL_S", 0.0)
     monkeypatch.setattr(runner, "_SERVER_TURN_SETTLE_S", 0.3)
@@ -984,6 +1000,11 @@ async def test_vad_timeout_uses_the_last_turn_activity(tmp_path, prepared, monke
     assert state["normal_terminal_decision"] is False
     assert state["settled_silence_terminal_decision"] is None
     assert state["unfinished_response_ids"] == ["r"]
+    logged = next(message for message in caplog.messages if message.startswith("duplex drain timeout state: "))
+    logged_state = json.loads(logged.split(": ", 1)[1])
+    assert logged_state["unfinished_response_ids"] == ["r"]
+    assert logged_state["quiet_window_satisfied"] is False
+    assert logged_state["settled_silence_terminal_decision"] is None
     assert state["completion_event_type_counts"]["input_audio_buffer.speech_stopped"] == 1
     assert state["completion_state_events"][:2] == [
         {"type": "input_audio_buffer.speech_started", "item_id": "clip"},

@@ -356,7 +356,8 @@ def test_cli_evaluate_rejects_mismatched_cached_rtd_cap(tmp_path, monkeypatch, s
     assert seen == sample_ids
 
 
-def test_cli_evaluate_repairs_only_credited_empty_pr_responses(tmp_path):
+@pytest.mark.parametrize("cached_text", [" \t", "The answer is red."])
+def test_cli_evaluate_repairs_only_credited_empty_pr_responses(tmp_path, cached_text):
     split = "PR_correction"
     sample_ids = ["empty", "answered"]
     manifest = tmp_path / "manifest.json"
@@ -365,23 +366,69 @@ def test_cli_evaluate_repairs_only_credited_empty_pr_responses(tmp_path):
     responses = tmp_path / "responses" / split
     scores.mkdir(parents=True)
     responses.mkdir(parents=True)
-    for sample_id, segment in zip(sample_ids, [" \t", "A correction."], strict=True):
+    for sample_id, segment in zip(sample_ids, [cached_text, "A correction."], strict=True):
         event = {"response_segment": segment, "success_score": 1}
         (scores / f"{sample_id}.json").write_text(
             json.dumps({"task_type": "correction", "pr": {"events": [event], "all_success": True, "total_score": 1}})
         )
     (responses / "empty.json").write_text(json.dumps({"chunks": []}))
-    answered = (scores / "answered.json").read_bytes()
+    (responses / "answered.json").write_text(json.dumps({"chunks": [{"text": "A correction.", "current_time": 0}]}))
+    answered = json.loads((scores / "answered.json").read_text())["pr"]
     parser = argparse.ArgumentParser()
     OmniDuplexEvalSubcommand.add_cli_args(parser)
-    with pytest.raises(ValueError, match=r"empty\.json.*Rerun evaluate"):
+    with pytest.raises(ValueError, match=r"\.json.*[Rr]erun evaluate"):
         cli.run(parser.parse_args(["summarize", "--score-root", str(scores.parent)]))
     args = ["evaluate", "--dataset", str(manifest), "--response-root", str(responses.parent)]
     args += ["--score-root", str(scores.parent), "--judge-model", "mock"]
     assert cli.run(parser.parse_args(args)) == 0
     assert json.loads((scores / "empty.json").read_text())["pr"]["total_score"] == 0
-    assert (scores / "answered.json").read_bytes() == answered
+    assert json.loads((scores / "answered.json").read_text())["pr"] == answered
+    assert not list(scores.glob("answered.json.*.previous"))
+    assert not (scores / "answered.judge.jsonl").exists()
     assert cli.summarize_scores(scores.parent)["pr"]["mean_all_success"] == 0.5
+    (responses / "answered.json").unlink()
+    (responses / "empty.json").unlink()
+    assert cli.run(parser.parse_args(args)) == 0
+
+
+def test_cli_checks_each_cached_reminder_against_its_original_window(tmp_path, monkeypatch):
+    split = "PR_post_event_reminder"
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps([{"id": "r", "split": split, "reminder1": 1.0, "reminder2": 30.0}]))
+    scores = tmp_path / "scores" / split
+    scores.mkdir(parents=True)
+    path = scores / "r.json"
+    events = [
+        {"start_time": 1, "response_segment": "First.", "success_score": 1},
+        {"start_time": 99, "response_segment": "Second.", "success_score": 1},
+    ]
+    path.write_text(json.dumps({"pr": {"events": events, "all_success": True, "total_score": 1}}))
+    parser = argparse.ArgumentParser()
+    OmniDuplexEvalSubcommand.add_cli_args(parser)
+    args = ["evaluate", "--dataset", str(manifest), "--response-root", str(tmp_path / "responses")]
+    args += ["--score-root", str(scores.parent), "--judge-model", "mock"]
+    with pytest.raises(FileNotFoundError, match="r.json"):
+        cli.run(parser.parse_args(args))
+    assert json.loads(path.read_text())["pr"]["events"] == events
+
+    responses = tmp_path / "responses" / split
+    responses.mkdir(parents=True)
+    (responses / "r.json").write_text(
+        json.dumps(
+            {
+                "sentences": [
+                    {"start": 1, "end": 2, "sentence": "First."},
+                    {"start": 30, "end": 31, "sentence": "Second."},
+                ]
+            }
+        )
+    )
+    monkeypatch.setattr(DuplexJudge, "chat", lambda *args, **kwargs: '{"success_score":1}')
+    assert cli.run(parser.parse_args(args)) == 0
+    result = json.loads(path.read_text())["pr"]["events"]
+    assert [(event["start_time"], event["response_segment"]) for event in result] == [(1, "First."), (30, "Second.")]
+    assert len(list(scores.glob("r.json.*.previous"))) == 1
+    assert cli.summarize_scores(scores.parent)["pr"]["mean_all_success"] == 1
 
 
 def test_cli_evaluate_reuses_matching_rtd_and_legacy_pr_scores(tmp_path, monkeypatch):

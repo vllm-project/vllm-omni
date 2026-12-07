@@ -411,6 +411,7 @@ def _completion_trace(
     start: int,
     *,
     server_turns: bool,
+    timeout_decisions: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Return a compact state trace for a drain timeout."""
     events = collector.events
@@ -486,12 +487,28 @@ def _completion_trace(
                 row["buffering"] = metadata.get("buffering")
         state_events.append(row)
     known_response_ids = sorted(set(collector.response_ids))
+    unfinished = sorted(set(known_response_ids) - finished)
+    if timeout_decisions is not None:
+        last_error = next((row["error_code"] for row in reversed(state_events) if row["type"] == "error"), None)
+        logger.warning(
+            "duplex drain timeout state: %s",
+            json.dumps(
+                {
+                    **timeout_decisions,
+                    "unfinished_response_count": len(unfinished),
+                    "unfinished_response_ids": [item[:48] for item in unfinished[:3]],
+                    "last_error_code": last_error[:80] if isinstance(last_error, str) else None,
+                    "recent_event_types": [row["type"] for row in state_events[-5:]],
+                }
+            ),
+        )
     return {
+        **(timeout_decisions or {}),
         "committed_observed": committed_at is not None,
         "open_response_ids_at_commit": sorted(created_before - finished_before),
         "created_response_ids_after_commit": sorted(created_after),
         "response_ids": known_response_ids,
-        "unfinished_response_ids": sorted(set(known_response_ids) - finished),
+        "unfinished_response_ids": unfinished,
         "completion_event_type_counts": event_type_counts,
         "completion_state_events": state_events,
     }
@@ -1031,24 +1048,21 @@ async def generate_sample(
                 else:
                     drain_timeout = str(exc)
                     quiet_for_s = max(0.0, time.monotonic() - stable_since)
-                    drain_timeout_state = {
-                        **_completion_trace(
-                            client.events, 0 if server_turns else commit_from, server_turns=server_turns
-                        ),
-                        "quiet_for_s": quiet_for_s,
-                        "settle_required_s": settle_s,
-                        "quiet_window_satisfied": quiet_for_s >= settle_s,
-                        "normal_terminal_decision": terminal_decision(),
-                        "settled_silence_terminal_decision": None
-                        if server_turns
-                        else terminal_decision(settled_silence_is_terminal=True),
-                    }
-                    drain_timeout_event_count = len(client.events.events)
-                    # No artifacts survive a drain timeout, so the trace has to reach the log.
-                    logger.warning(
-                        "duplex drain timeout state: %s",
-                        json.dumps(drain_timeout_state, default=str)[:4000],
+                    drain_timeout_state = _completion_trace(
+                        client.events,
+                        0 if server_turns else commit_from,
+                        server_turns=server_turns,
+                        timeout_decisions={
+                            "quiet_for_s": quiet_for_s,
+                            "settle_required_s": settle_s,
+                            "quiet_window_satisfied": quiet_for_s >= settle_s,
+                            "normal_terminal_decision": terminal_decision(),
+                            "settled_silence_terminal_decision": None
+                            if server_turns
+                            else terminal_decision(settled_silence_is_terminal=True),
+                        },
                     )
+                    drain_timeout_event_count = len(client.events.events)
             finally:
                 if silence_task is not None:
                     silence_stop.set()
