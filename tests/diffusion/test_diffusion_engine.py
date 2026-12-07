@@ -1469,3 +1469,46 @@ class TestPreTokenizedPromptCustomPipelines:
         )
 
         assert len(engine.scheduler._waiting_queue) == 1
+
+
+@pytest.mark.parametrize(
+    ("enable_mixfusion", "streaming_output", "expected"),
+    [(True, False, True), (False, True, True), (False, False, False)],
+    ids=["enable_mixfusion", "streaming_output", "request_execution"],
+)
+def test_step_execution_is_final_before_executor_init(
+    monkeypatch: pytest.MonkeyPatch, enable_mixfusion: bool, streaming_output: bool, expected: bool
+) -> None:
+    """Workers mount MixFusion from ``od_config.step_execution`` at model load, so the
+    engine must apply both step-execution upgrades before it creates the executor."""
+    od_config = SimpleNamespace(
+        model_class_name="QwenImagePipeline",
+        custom_pipeline_args=None,
+        enable_mixfusion=enable_mixfusion,
+        streaming_output=streaming_output,
+        step_execution=False,
+        diffusion_kv_mode=DiffusionKVCacheMode.DENSE_LEGACY,
+        max_num_seqs=1,
+    )
+    seen: list[bool] = []
+
+    class _StopError(Exception):
+        pass
+
+    def _record(self, config) -> None:
+        seen.append(config.step_execution)
+        raise _StopError
+
+    for name in ("get_diffusion_post_process_func", "get_diffusion_pre_process_func"):
+        monkeypatch.setattr(diffusion_engine_module, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(diffusion_engine_module, "supports_pre_tokenized_prompt_ids", lambda config: False)
+    monkeypatch.setattr(diffusion_engine_module, "supports_mixfusion", lambda config: True)
+    monkeypatch.setattr(diffusion_engine_module, "resolve_pipeline_cls", lambda config: object)
+    monkeypatch.setattr(diffusion_engine_module, "supports_step_execution", lambda cls: True)
+    monkeypatch.setattr(diffusion_engine_module, "supports_request_batch", lambda config: False)
+    monkeypatch.setattr(DiffusionEngine, "_init_executor", _record)
+
+    with pytest.raises(_StopError):
+        DiffusionEngine(od_config)
+
+    assert seen == [expected]
