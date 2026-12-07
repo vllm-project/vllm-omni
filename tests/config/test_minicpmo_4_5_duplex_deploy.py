@@ -476,3 +476,12 @@ def test_explicit_duplex_flag_cannot_enable_single_stage_preparation(monkeypatch
     worker_config = engine_args["additional_config"]
     assert worker_config[COLOCATED_NPU_DUPLEX_KEY] is True
     assert not has_colocated_npu_duplex_placement(worker_config)
+
+
+def test_epd_overlay_only_changes_the_cuda_thinker(monkeypatch):
+    base = resolve_deploy_yaml(get_deploy_config_path(_DEPLOY))
+    epd = resolve_deploy_yaml(get_deploy_config_path("minicpmo_4_5_duplex_epd.yaml"))
+    assert epd["platforms"]["cuda"]["stages"][0]["additional_config"].pop("minicpmo_duplex_epd") is True
+    assert epd == base
+    _, stages = _resolve_stages(monkeypatch, "cuda", "minicpmo_4_5_duplex_epd.yaml")
+    assert stages[0].yaml_engine_args["additional_config"]["minicpmo_duplex_epd"] is True

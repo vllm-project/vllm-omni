@@ -45,6 +45,25 @@ the model plugins.
 The optional process runtime isolates the orchestrator from the frontend GIL
 and serves sessions only. See [process runtime usage, ownership, and limits](../serving/full_duplex_api.md#run-the-duplex-runtime-in-a-separate-process).
 
+## Single-GPU MiniCPM-o encoder, prefill and decode
+
+The experimental CUDA profile `minicpmo_4_5_duplex_epd.yaml` separates three
+logical phases inside the native Thinker. The encoder stages the audio and video
+embeddings for each append on the session, keyed by epoch and sequence number.
+Prefill consumes these embeddings and writes to the session's paged KV cache.
+Decode reads the same pages to generate the next tokens. Talker and Code2Wav
+continue to stream speech from the Thinker's output.
+
+When requests for both prefill and decode are ready, the scheduler alternates
+between the two, starting with decode. It can batch several sessions in the
+same phase. A new append returns its session to prefill. All phases share the
+Thinker worker, GPU, model weights and KV allocator.
+
+```bash
+vllm-omni serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
+  --deploy-config vllm_omni/deploy/minicpmo_4_5_duplex_epd.yaml
+```
+
 ## Incremental text input
 
 `AppendText` is admitted only when the model advertises `text` as an input

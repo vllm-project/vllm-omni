@@ -232,6 +232,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
     max_num_scheduled_tokens: int
 
     _dtps: DTPSScheduler | None = None
+    _duplex_epd = False
+    _epd_decode_first = True
 
     def _update_request_with_output(
         self, request: Request, new_token_ids: list[int], is_stale: bool = False
@@ -347,6 +349,19 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # External finishes release Request before their terminal output is assembled.
         self._held_token_ids: dict[str, list[int]] = {}
         extra = self._get_scheduler_extra_config()
+        self._duplex_epd = (getattr(self.vllm_config, "additional_config", None) or {}).get(
+            "minicpmo_duplex_epd", False
+        )
+        if not isinstance(self._duplex_epd, bool):
+            raise ValueError("minicpmo_duplex_epd must be a boolean")
+        if self._duplex_epd:
+            model = self.vllm_config.model_config
+            if (
+                getattr(model, "model_arch", None) != "MiniCPMO45OmniForConditionalGeneration"
+                or model.model_stage != "llm"
+                or model.session_mode != "duplex"
+            ):
+                raise ValueError("minicpmo_duplex_epd requires the MiniCPM-o 4.5 duplex Thinker")
         self._init_prefill_admission_policy(extra)
         self._init_generation_coalescing(extra)
 
@@ -1064,8 +1079,41 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 blocked_ids.add(request_id)
         return blocked_ids
 
-    def _prepare_text_input_waits(self, blocked_ids: set[str]):
-        """Park input-starved requests and return this tick's restoration data."""
+    def _epd_deferred_requests(self) -> set[str]:
+        """Choose a single Thinker phase before booking any KV or tokens.
+
+        Admission and replay after preemption start with a prefill. On a
+        persistent running request, an append extends the prompt boundary,
+        even if only one prompt token remains. A pending output placeholder
+        can make an async decode runnable before its sampled ID returns.
+        """
+        prefill = set()
+        decode = set()
+        for request in self.running:
+            if request.num_computed_tokens >= request.num_tokens_with_spec + request.num_output_placeholders:
+                continue
+            if request.num_computed_tokens < request.num_prompt_tokens or request.is_prefill_chunk:
+                prefill.add(request.request_id)
+            else:
+                decode.add(request.request_id)
+        if not decode:
+            return set()
+        queued = [*self.kv_holding_waiting, *self.waiting]
+        free_slot = len(self.running) + self.num_waiting_for_streaming_input < self.max_num_active_reqs
+        if not prefill and not (
+            free_slot and any(r.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED) for r in queued)
+        ):
+            return set()
+        serve_decode = self._epd_decode_first
+        self._epd_decode_first = not serve_decode
+        logger.info_once("MiniCPM-o duplex EPD splitting ready prefill and decode requests")
+        if serve_decode:
+            prefill.update(r.request_id for r in queued)
+            return prefill
+        return decode
+
+    def _park_step_requests(self, blocked_ids: set[str]):
+        """Keep ineligible requests and their KV slots reserved for a later step."""
         if not blocked_ids:
             return None
         original_running = list(self.running)
@@ -1084,7 +1132,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             self.max_num_active_reqs -= len(held)
         return original_running, held, held_waiting, original_running_limit, original_active_limit
 
-    def _restore_text_input_waits(self, waiting_state) -> None:
+    def _restore_step_requests(self, waiting_state) -> None:
         """Restore parked requests before the outer Omni queue/limit restoration."""
         if waiting_state is None:
             return
@@ -1098,7 +1146,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 request for request in self.running if request not in original_running
             ]
         for waiting_queue, blocked in held_waiting:
-            waiting_queue.prepend_requests(blocked)
+            waiting_queue.prepend_requests(reversed(blocked))
 
     def _attach_text_input_updates(self, scheduler_output: SchedulerOutput) -> None:
         streams = getattr(self, "_model_input_streams", None)
@@ -1462,6 +1510,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         original_max_num_active_reqs = self.max_num_active_reqs
         self.max_num_active_reqs = step.limit
         text_input_waits = None
+        epd_waits = None
         scheduled_any = False
         original_token_budget = self.max_num_scheduled_tokens if coalescing_enabled else None
         held_terminal_steps = self._hold_minicpmo45_terminal_steps()
@@ -1471,7 +1520,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if self._dtps is not None:
             self._dtps.maybe_reorder_waiting(self.waiting, self.running)
         try:
-            text_input_waits = self._prepare_text_input_waits(blocked_text_requests)
+            text_input_waits = self._park_step_requests(blocked_text_requests)
             defer_generation = False
             if coalescing_enabled:
                 # Isolation owns solo and drain steps. Count only the queues
@@ -1484,6 +1533,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     self.max_num_scheduled_tokens = 0
             if coalesce_talker_refill or (coalescing_enabled and not defer_generation):
                 self._drop_talker_drafts_if_prefill_pending(prefill_admission_deferred=prefill_admission_deferred)
+            if self._duplex_epd and not defer_generation:
+                epd_waits = self._park_step_requests(self._epd_deferred_requests())
             scheduler_output = super().schedule(throttle_prefills)
             scheduled_tokens = getattr(scheduler_output, "num_scheduled_tokens", None)
             if scheduled_tokens is None and isinstance(scheduler_output, dict):
@@ -1492,7 +1543,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         finally:
             if original_token_budget is not None:
                 self.max_num_scheduled_tokens = original_token_budget
-            self._restore_text_input_waits(text_input_waits)
+            self._restore_step_requests(epd_waits)
+            self._restore_step_requests(text_input_waits)
             self._release_minicpmo45_terminal_holds(held_terminal_steps)
             self.max_num_active_reqs = original_max_num_active_reqs
             self._finish_seeded_isolation(step, scheduled_any=scheduled_any)

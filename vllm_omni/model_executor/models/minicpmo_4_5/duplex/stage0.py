@@ -739,6 +739,12 @@ class MiniCPMO45Stage0DuplexRuntime:
 
         Results are staged on the session for the append's own ``preprocess`` this step.
         """
+        if len(appends) == 1:
+            state, waveform, kwargs = appends[0]
+            # Retain the singleton audio/vision stream overlap inside the encoder.
+            result = self._stage_prefill_embeddings_only(state, waveform, **kwargs)
+            state.staged_prefill = ((kwargs.get("epoch"), kwargs["seq"]), result)
+            return
         if len({id(state) for state, _, _ in appends}) != len(appends):
             raise ValueError("stage_prefill_batch needs one append per session")
         steps = [self._stage_prefill_steps(state, audio, **kwargs) for state, audio, kwargs in appends]

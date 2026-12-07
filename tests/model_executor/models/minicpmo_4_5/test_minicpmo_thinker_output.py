@@ -704,3 +704,33 @@ def test_mrv2_thinker_only_skips_latent_and_preserves_control_meta(mocker):
         engine_output_type="latent",
     )
     assert decode_inter is None and decode_client is None
+
+
+def test_epd_singleton_append_is_encoded_once_before_prefill(mocker):
+    from tests.model_executor.models.minicpmo_4_5.helpers import stage0_vision_runtime
+
+    model = _model(mocker, session="duplex")
+    model._duplex_epd = True
+    runtime = stage0_vision_runtime()
+    state = _MiniCPMO45Stage0SessionState(session_id="s1")
+    runtime.sessions = {"s1": state}
+    runtime._prefetched_vision = {}
+    model._minicpmo45_duplex_data_plane_helper = runtime
+    # Four zero float32 PCM samples, one complete test encoder unit.
+    duplex = {"data_plane": True, "session_id": "s1", "epoch": 1, "seq": 1, "payload": {"audio": "A" * 22 + "=="}}
+    record = {"req_id": "req-1", "duplex": duplex}
+    encode = mocker.spy(runtime.stage_model, "get_audio_hidden_states")
+    model.preprocess_batch_mrv2(req_infos=[record], device=torch.device("cpu"))
+    encode.assert_called_once()
+    identity, staged = state.staged_prefill
+    assert identity == (1, 1)
+    ids, embeds, _ = model.preprocess(torch.zeros(2, dtype=torch.long), torch.zeros(2, 2), **record)
+    assert ids.tolist() == [runtime.unit_token_id, runtime.audio_placeholder_token_id]
+    torch.testing.assert_close(embeds, staged["inputs_embeds"], rtol=0, atol=0)
+    assert state.staged_prefill is None
+    # Chunked prefill of the same append reuses the prepared embeddings.
+    model.preprocess_batch_mrv2(req_infos=[record], device=torch.device("cpu"))
+    model.preprocess(
+        torch.zeros(1, dtype=torch.long), torch.zeros(1, 2), _omni_num_computed_tokens=1, _omni_prompt_len=2, **record
+    )
+    encode.assert_called_once()

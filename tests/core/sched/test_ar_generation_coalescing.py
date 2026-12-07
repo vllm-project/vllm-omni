@@ -625,3 +625,41 @@ def test_derived_cuda_profile_preserves_explicit_thinker_scheduling(tmp_path, mo
     for elapsed in (0, 0.007, 0.009):
         monkeypatch.setattr("vllm_omni.core.sched.omni_ar_scheduler.time.monotonic", lambda: elapsed)
         assert not s._should_defer_ar_generation({"0"})
+
+
+@pytest.mark.parametrize("epd", [False, True])
+def test_duplex_epd_dispatches_one_phase_at_a_time(monkeypatch, epd):
+    s = scheduler()
+    s._duplex_epd = epd
+    s.num_waiting_for_streaming_input = 0
+    decode, chunk, new, resumed = s.requests.values()
+    decode.status = chunk.status = RequestStatus.RUNNING
+    decode.num_computed_tokens = decode.num_prompt_tokens
+    decode.num_output_placeholders = 1
+    # Even a one-token prompt tail belongs to P.
+    chunk.num_computed_tokens = chunk.num_prompt_tokens - 1
+    s.running = [chunk, decode]
+    s.waiting.add_request(new)
+    resumed.status = RequestStatus.PREEMPTED
+    s.waiting.add_request(resumed)
+    prepare_schedule_boundary(monkeypatch, s)
+    seen = []
+
+    def book(self, throttle_prefills=False):
+        ids = [r.request_id for r in (*self.running, *self.waiting)]
+        seen.append(ids)
+        out = SchedulerOutput.make_empty()
+        out.num_scheduled_tokens = dict.fromkeys(ids, 1)
+        out.total_num_scheduled_tokens = len(ids)
+        return out
+
+    monkeypatch.setattr(VLLMScheduler, "schedule", book)
+    for _ in range(2):
+        s.schedule()
+        assert s.running == [chunk, decode]
+        assert list(s.waiting) == [new, resumed]
+        assert s.max_num_active_reqs == s.max_num_running_reqs == 128
+    if epd:
+        assert seen == [[decode.request_id], [r.request_id for r in (chunk, new, resumed)]]
+    else:
+        assert seen == [[r.request_id for r in (chunk, decode, new, resumed)]] * 2
