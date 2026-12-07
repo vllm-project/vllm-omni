@@ -2082,6 +2082,37 @@ class TestStepScheduler:
 
         assert decision.should_wait is False
 
+    def test_text_request_without_step_count_runs_until_runner_finishes(self) -> None:
+        # Text chat leaves num_inference_steps unset; the request runs only prepare ticks.
+        request = OmniDiffusionRequest(
+            prompt={"prompt": "hi", "modalities": ["text"]},
+            sampling_params=OmniDiffusionSamplingParams(num_inference_steps=None),
+            request_id="text",
+        )
+        req_id = self.scheduler.add_request(request)
+
+        for _ in range(3):
+            sched_output = self.scheduler.schedule()
+            assert self.scheduler.update_from_output(sched_output, _make_step_output(req_id, step_index=0)) == set()
+            assert self.scheduler.get_request_state(req_id).status == DiffusionRequestStatus.RUNNING
+
+        sched_output = self.scheduler.schedule()
+        finished = self.scheduler.update_from_output(sched_output, _make_step_output(req_id, 0, finished=True))
+        assert finished == {req_id}
+        assert self.scheduler.get_request_state(req_id).status == DiffusionRequestStatus.FINISHED_COMPLETED
+
+    @pytest.mark.parametrize("prompt", ["image please", {"prompt": "image please", "modalities": ["image"]}])
+    def test_image_request_without_step_count_is_rejected(self, prompt: object) -> None:
+        request = OmniDiffusionRequest(
+            prompt=prompt,
+            sampling_params=OmniDiffusionSamplingParams(num_inference_steps=None),
+            request_id="image",
+        )
+
+        with pytest.raises(ValueError, match="requires num_inference_steps"):
+            self.scheduler.add_request(request)
+        assert self.scheduler.get_request_state("image") is None
+
     def test_single_request_step_lifecycle(self) -> None:
         request = _make_step_request("step", num_inference_steps=3)
         req_id = self.scheduler.add_request(request)

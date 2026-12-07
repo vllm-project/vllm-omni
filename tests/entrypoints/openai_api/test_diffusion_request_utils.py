@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from __future__ import annotations
 
@@ -128,3 +128,17 @@ def test_public_containers_must_be_objects(scope: str, name: str) -> None:
 def test_container_keys_must_be_strings() -> None:
     with pytest.raises(ValueError, match="must be a JSON object with string keys"):
         normalize_diffusion_request_args(root={"extra_args": {1: "invalid"}})
+
+
+def test_sensenova_text_sampling_args_from_chat_root_reach_extra_args() -> None:
+    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+    from vllm_omni.model_extras import get_extra_body_params
+
+    normalized, _ = normalize_diffusion_request_args(
+        root={"do_sample": True, "temperature": 0.5},
+        serving_root_fields=OmniOpenAIServingChat._diffusion_serving_root_fields,
+        registered_extra_fields=get_extra_body_params("SenseNovaU1Pipeline"),
+        root_field_aliases=OmniOpenAIServingChat._diffusion_root_field_aliases,
+    )
+
+    assert normalized == {"do_sample": True, "temperature": 0.5}

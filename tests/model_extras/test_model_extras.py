@@ -111,10 +111,25 @@ def test_sensenova_extra_registry_declares_request_and_response_params() -> None
             "t_eps",
             "img_cfg_scale",
             "max_tokens",
+            "do_sample",
+            "temperature",
         }
     )
     assert get_extra_output_params("SenseNovaU1Pipeline") == frozenset({"think_text"})
     assert should_init_extra_args_for_non_diffusion_stages("SenseNovaU1Pipeline") is False
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_sensenova_text_sampling_args_route_into_sampling_params() -> None:
+    params = OmniDiffusionSamplingParams()
+    apply_declared_extra_args(
+        params,
+        get_extra_body_params("SenseNovaU1Pipeline"),
+        {"do_sample": True, "temperature": 0.5, "max_tokens": 64},
+    )
+
+    assert params.extra_args == {"do_sample": True, "temperature": 0.5, "max_tokens": 64}
 
 
 @pytest.mark.core_model

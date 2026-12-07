@@ -218,12 +218,17 @@ denoise forward, then applies scheduler updates per request:
 
 1. Receive transferred KV payloads, then run `prepare_encode()` for newly
    admitted requests.
-2. Build or refresh `InputBatch`.
-3. Run one batched `denoise_step(input_batch, states=states)`.
-4. Slice noise predictions back to each request.
-5. Run each request's `step_scheduler()`.
-6. Run `post_decode()` at a chunk boundary or request completion.
-7. Scatter updated latents back into persistent request state.
+2. If the pipeline implements `SupportsResumablePrepare`, run one
+   `prepare_step()` for every request still preparing and leave it out of this
+   tick's denoise batch. A request whose prepare phase is done and whose
+   `state.timesteps` is unset is decoded with `post_decode()` and finished here.
+3. Build or refresh `InputBatch` from the requests that are ready to denoise.
+   If none are, drop the cached batch and end the tick.
+4. Run one batched `denoise_step(input_batch, states=states)`.
+5. Slice noise predictions back to each request.
+6. Run each request's `step_scheduler()`.
+7. Run `post_decode()` at a chunk boundary or request completion.
+8. Scatter updated latents back into persistent request state.
 
 `StepBatchSamplingParamsKey` protects the batched tensor contract. Requests can
 have different total step counts and current step indices, but shape-sensitive,
@@ -415,7 +420,9 @@ When converting a request-level pipeline:
 - Reuse the same helpers as `forward()` to avoid behavior drift.
 - Copy request-scoped scheduler state into `state.scheduler`.
 - Advance `state.step_index` only in `step_scheduler()`.
-- Keep model forward work in `denoise_step()`.
+- Keep model forward work in `denoise_step()`. A `SupportsResumablePrepare`
+  pipeline may also run the autoregressive forward of its prepare phase in
+  `prepare_step()`.
 - Keep latent mutation in `step_scheduler()`.
 - Keep final decoding equivalent to the tail of `forward()`.
 - Store masks, condition latents, and other request-local tensors in the

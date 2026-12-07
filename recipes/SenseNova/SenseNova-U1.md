@@ -94,11 +94,11 @@ Fixed case used for the stage split and the torch.profiler kernel table:
 | Stage | Time | Share |
 | --- | --- | --- |
 | Text prefix (`_t2i_prefix` / `_t2i_caches`, understanding tower) | 0.06 s | 0.7% |
-| Denoising (`_denoise_one` x50 and `_denoising_output`, generation tower) | 7.56 s | 98.5% |
+| Denoising (`_denoise_one` x50, `_advance_latents` x50 and `_denoising_output`, generation tower; one loop total measured before the split) | 7.56 s | 98.5% |
 | Pipeline `forward` | 7.68 s | 100% |
 
-There is no VAE. The loop ends in unpatchify / denorm / PIL, which is inside the denoise
-row and is a few tens of milliseconds at 1024x1024.
+There is no VAE. Unpatchify runs in `_advance_latents` and denorm / PIL in `_denoising_output`;
+both are inside the denoise row and take a few tens of milliseconds at 1024x1024.
 
 A warm 8-step generate at the same resolution, wrapped in `torch.profiler` after one
 unprofiled warmup request, spent 1.19 s of self-CUDA time as:
@@ -128,7 +128,7 @@ Other configurations on the same machine (second run, warm kernels):
 | text2img 1024x1024, 50 steps, think off, TP=2 | 5.64 s | 36.7 GiB per GPU |
 | img2img 2048x2048 output, 25 steps, think off | 20.93 s | 74.6 GiB |
 
-Think-on spends 1.37 s in the think decode (`_think_step`, 215 tokens). At the same seed TP=2 differs
+Think-on spends 1.37 s in the think decode (`_think_step` and `_finish_think`, 215 tokens, one total measured before the split). At the same seed TP=2 differs
 from TP=1 only numerically (MAE 2.97/255, identical composition) from the changed
 reduction order.
 
