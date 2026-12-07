@@ -11,6 +11,7 @@ from collections.abc import Callable, Generator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path, PurePosixPath
 from threading import BoundedSemaphore, Event, Lock
 from types import SimpleNamespace
@@ -1571,19 +1572,46 @@ class MiniCPMO45Stage0DuplexRuntime:
         results: list[torch.Tensor | None] = [None] * len(requests)
         encoder = self._batched_audio_encoder()
         batched: list[tuple[int, _MiniCPMO45AudioEncodeRequest, Any]] = []
+        native_cache = getattr(self, "_colocated_npu_duplex", False)
         for index, request in enumerate(requests):
-            chunk = self._batched_audio_chunk(request) if encoder is not None else None
+            chunk = (
+                self._batched_audio_chunk(request, native_cache=native_cache)
+                if encoder is not None and (not native_cache or len(requests) > 1)
+                else None
+            )
             if chunk is None:
                 results[index] = self._stage_audio_embeddings(request.batch_feature, state=request.state)
             else:
                 batched.append((index, request, chunk))
         if batched:
-            assert encoder is not None
-            embeds, caches = encoder([chunk for _, _, chunk in batched])
-            for (index, request, _), embed, cache in zip(batched, embeds, caches, strict=True):
-                assert request.state is not None
-                request.state.audio_past_key_values = cache
-                results[index] = embed
+            groups = [batched]
+            if native_cache:
+                compatible: dict[tuple[object, ...], list[tuple[int, _MiniCPMO45AudioEncodeRequest, Any]]] = {}
+                for item in batched:
+                    _, _, chunk = item
+                    key = (chunk.features.shape, chunk.features.dtype, chunk.features.device, chunk.prefix_extra_frames)
+                    compatible.setdefault(key, []).append(item)
+                # Packing more than two units can select a different BF16 linear kernel on Ascend.
+                groups = [group[i : i + 2] for group in compatible.values() for i in range(0, len(group), 2)]
+            for group in groups:
+                if encoder is not None and (not native_cache or len(group) == 2):
+                    try:
+                        embeds, caches = encoder([chunk for _, _, chunk in group])
+                    except (RuntimeError, NotImplementedError):
+                        if not native_cache:
+                            raise
+                        self._batched_audio_encoder_fn = encoder = None
+                        logger.warning(
+                            "MiniCPM-o Ascend streaming audio batch failed; encoding per session", exc_info=True
+                        )
+                    else:
+                        for (index, request, _), embed, cache in zip(group, embeds, caches, strict=True):
+                            assert request.state is not None
+                            request.state.audio_past_key_values = cache
+                            results[index] = embed
+                        continue
+                for index, request, _ in group:
+                    results[index] = self._stage_audio_embeddings(request.batch_feature, state=request.state)
         return results
 
     def _batched_audio_encoder(self) -> Callable[[list[Any]], tuple[list[Any], list[Any]]] | None:
@@ -1594,13 +1622,22 @@ class MiniCPMO45Stage0DuplexRuntime:
             thinker = getattr(self, "thinker", None)
             batch = getattr(thinker, "get_audio_embedding_streaming_batch", None)
             supported = getattr(thinker, "supports_streaming_audio_batch", None)
-            encoder = batch if callable(batch) and callable(supported) and supported() else None
+            encoder = None
+            if callable(batch) and callable(supported):
+                if getattr(self, "_colocated_npu_duplex", False):
+                    if supported(native_cache=True):
+                        encoder = partial(batch, native_cache=True)
+                elif supported():
+                    encoder = batch
             self._batched_audio_encoder_fn = encoder
         return encoder
 
     @staticmethod
-    def _batched_audio_chunk(request: _MiniCPMO45AudioEncodeRequest) -> Any | None:  # Any: StreamingAudioChunk
+    def _batched_audio_chunk(
+        request: _MiniCPMO45AudioEncodeRequest, *, native_cache: bool = False
+    ) -> Any | None:  # Any: StreamingAudioChunk
         import torch
+        from transformers.cache_utils import EncoderDecoderCache
 
         from vllm_omni.model_executor.models.minicpmo_4_5.streaming_audio_encoder import (
             StreamingAudioChunk,
@@ -1608,7 +1645,8 @@ class MiniCPMO45Stage0DuplexRuntime:
         )
 
         cache = getattr(request.state, "audio_past_key_values", None)
-        if request.state is None or (cache is not None and not isinstance(cache, StreamingAudioKVCache)):
+        cache_type = EncoderDecoderCache if native_cache else StreamingAudioKVCache
+        if request.state is None or (cache is not None and not isinstance(cache, cache_type)):
             return None
         feature = request.batch_feature
         try:
@@ -1621,11 +1659,14 @@ class MiniCPMO45Stage0DuplexRuntime:
             lengths = lengths[0]
         if not isinstance(lengths, torch.Tensor) or lengths.numel() != 1:
             return None
+        prefix = 0 if int(getattr(feature, "chunk_idx", 0)) == 0 else 2
+        if native_cache and (features.shape[-1] + 1) // 2 - prefix // 2 - 1 != 50:
+            return None  # Only the checkpoint's native one-second encoder units take the Ascend fast path.
         # Same extra-context frames the per-session call passes.
         return StreamingAudioChunk(
             features=features,
             cache=cache,
-            prefix_extra_frames=0 if int(getattr(feature, "chunk_idx", 0)) == 0 else 2,
+            prefix_extra_frames=prefix,
             suffix_extra_frames=2,
             feature_length=int(lengths.reshape(-1)[0]),
         )

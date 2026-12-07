@@ -87,6 +87,46 @@ def test_batched_rounds_match_sequential_sessions() -> None:
 
 
 @pytest.mark.cpu
+def test_native_cache_can_switch_between_batched_and_single_units() -> None:
+    thinker = _thinker()
+    reference = [None, None]
+    current = [None, None]
+
+    def encode_one(chunk):
+        thinker.audio_past_key_values = chunk.cache
+        data = {"audio_features": chunk.features, "audio_feature_lens": [torch.tensor([24])]}
+        output = thinker.get_audio_embedding_streaming(
+            data, use_extra_context=True, prefix_extra_frames=2, suffix_extra_frames=2
+        )
+        return output[0][0], thinker.audio_past_key_values
+
+    with torch.inference_mode():
+        for active in ((0, 1), (0,), (0, 1), (1,), (0, 1), (0, 1)):
+            features = [torch.randn(1, N_MELS, 24) for _ in active]
+            expected = []
+            for index, feat in zip(active, features, strict=True):
+                output, reference[index] = encode_one(StreamingAudioChunk(feat, reference[index], 2, 2))
+                expected.append(output)
+            chunks = [StreamingAudioChunk(feat, current[index], 2, 2) for index, feat in zip(active, features)]
+            if len(chunks) == 1:
+                output, cache = encode_one(chunks[0])
+                outputs, caches = [output], [cache]
+            else:
+                old_lengths = [chunk.cache.get_seq_length() if chunk.cache is not None else 0 for chunk in chunks]
+                outputs, caches = thinker.get_audio_embedding_streaming_batch(chunks, native_cache=True)
+                assert [
+                    chunk.cache.get_seq_length() if chunk.cache is not None else 0 for chunk in chunks
+                ] == old_lengths
+            for index, output, cache, want in zip(active, outputs, caches, expected, strict=True):
+                torch.testing.assert_close(output, want)
+                for actual, original in zip(
+                    cache.self_attention_cache.layers, reference[index].self_attention_cache.layers, strict=True
+                ):
+                    torch.testing.assert_close((actual.keys, actual.values), (original.keys, original.values))
+                current[index] = cache
+
+
+@pytest.mark.cpu
 def test_graph_build_honors_eager_without_engine_config() -> None:
     # The thinker keeps no vllm_config: the gate reads the flag __init__ stored.
     thinker = _thinker()
