@@ -24,7 +24,7 @@ from vllm.v1.engine.input_processor import InputProcessor
 
 from vllm_omni.config import WatermarkConfig
 from vllm_omni.config.config_factory import StageConfigFactory, with_trust_remote_code_override
-from vllm_omni.config.omni_config import StageConfigType
+from vllm_omni.config.omni_config import StageConfigType, VllmOmniDiffusionStageConfig
 from vllm_omni.config.resolver import OmniConfigResolution, resolve_omni_config
 from vllm_omni.config.stage_config import (
     _DEPLOY_DIR,
@@ -32,6 +32,8 @@ from vllm_omni.config.stage_config import (
     PipelineConfig,
     load_deploy_config,
 )
+from vllm_omni.config.weight_sharing import WeightSharingConfig
+from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 from vllm_omni.engine.arg_utils import is_frontend_only
 from vllm_omni.engine.async_engine_utils import (
     SHUTDOWN_ENQUEUE_TIMEOUT_S,
@@ -67,6 +69,7 @@ from vllm_omni.entrypoints.utils import prepare_stage_config_inputs
 from vllm_omni.inputs.data import OmniSamplingParams
 from vllm_omni.inputs.preprocess import build_omni_renderer
 from vllm_omni.metrics.prometheus import OmniRequestCounter
+from vllm_omni.outputs.output_metadata import FinalOutputModalityType
 
 logger = init_logger(__name__)
 
@@ -75,6 +78,36 @@ _REQUEST_QUEUE_MAXSIZE = 256
 # Output messages one serving-loop wakeup takes before yielding the event loop.
 _OUTPUT_DRAIN_MAX_BATCH = 256
 _ConfigResolutionResult = OmniConfigResolution | tuple[str | None, list[Any], str | None]
+
+
+def _derive_supported_tasks(stage_configs: Sequence[StageConfigType]) -> tuple[str, ...]:
+    """Derive serving tasks from the deployed topology without loading model weights."""
+    tasks: set[str] = set()
+    for stage in stage_configs:
+        if stage.is_comprehension:
+            tasks.add("generate")
+        if not stage.final_output:
+            continue
+
+        output_types = {stage.final_output_type}
+        audio_task = "speech"
+        if isinstance(stage, VllmOmniDiffusionStageConfig):
+            model_class = stage.diffusion_config.model_class_name or stage.model_config.model_arch
+            metadata = get_diffusion_model_metadata(model_class)
+            # A custom topology may select a different output, e.g. Cosmos3
+            # policy serving uses an action stage instead of the video stage.
+            if stage.final_output_type == metadata.final_output_type:
+                output_types.update(metadata.additional_output_types)
+            if metadata.supports_audio_generation:
+                audio_task = "audio_generate"
+
+        if "audio" in output_types:
+            tasks.add(audio_task)
+        if "image" in output_types:
+            tasks.add("x2i")
+        if "video" in output_types:
+            tasks.add("x2v")
+    return tuple(sorted(tasks)) or ("generate",)
 
 
 def load_and_resolve_stage_configs(
@@ -127,6 +160,7 @@ class OmniEngineBase:
     _client_config: OmniClientConfig | None = None
     _output_sink: OutputQueueSink | None = None
     _watermark_config: WatermarkConfig | None = None
+    _weight_sharing_config: WeightSharingConfig | None = None
 
     def __init__(
         self,
@@ -174,16 +208,19 @@ class OmniEngineBase:
         # ------------------------------------------------------------------ #
         # Single-stage mode detection                                        #
         # ------------------------------------------------------------------ #
-        # Single-stage mode is enabled when the caller explicitly passes      #
-        # single_stage_mode=True, or when a stage_id is provided in the args. #
-        if self._single_stage_id_filter is not None and not single_stage_mode:
+        # single_stage_mode means distributed mode, where each process runs one
+        # stage and registers with the master server. A stage_id without a master
+        # runs only that stage in this process instead.
+        # TODO (Alex): Rename single stage mode vars throughout the code
+        self._omni_master_address: str | None = kwargs.get("omni_master_address")
+        self._omni_master_port: int | None = kwargs.get("omni_master_port")
+        if self._single_stage_id_filter is not None and (
+            self._omni_master_address is not None or is_frontend_only(self._single_stage_id_filter)
+        ):
             single_stage_mode = True
         if client_config is not None and int(client_config.get("client_count", 1)) > 1 and single_stage_mode:
             raise ValueError("Multiple API servers cannot be combined with single-stage distributed mode")
         self.single_stage_mode: bool = single_stage_mode
-
-        self._omni_master_address: str | None = kwargs.get("omni_master_address")
-        self._omni_master_port: int | None = kwargs.get("omni_master_port")
 
         # New omni-coordinator flags. Consumed only in single_stage_mode.
         # ``omni_dp_size_local`` is process-local: each invocation (head and
@@ -222,6 +259,7 @@ class OmniEngineBase:
             model=model,
             trust_remote_code=bool(trust_remote_code),
             deploy_config_path=deploy_config_path,
+            revision=kwargs.get("revision"),
         )
         self.pipeline_config = pipeline_config
         self.endpoint_restrictions = pipeline_config.endpoint_restrictions if pipeline_config is not None else ()
@@ -272,8 +310,40 @@ class OmniEngineBase:
             trust_remote_code=trust_remote_code,
         )
 
+        resolution: OmniConfigResolution | None = getattr(self, "_config_resolution", None)
+        self._weight_sharing_config = resolution.weight_sharing if resolution is not None else None
+        if self._weight_sharing_config is not None and (
+            single_stage_mode or self._omni_master_address is not None or self._parallel_stage_init
+        ):
+            raise ValueError("weight sharing requires local two-stage ownership and sequential initialization")
+
+        self.async_chunk = any(
+            bool(
+                getattr(
+                    getattr(stage, "connector_config", None),
+                    "async_chunk",
+                    getattr(getattr(stage, "engine_args", None), "async_chunk", False),
+                )
+            )
+            for stage in self.stage_configs
+        )
+
         if self._single_stage_id_filter is not None:
             self._validate_single_stage_choice(self._single_stage_id_filter, self.stage_configs)
+
+            # If a stage is being served by itself (i.e., no master server, and only
+            # taking Run requests), 0 out replicas of the nonselected stages. We also
+            # clear their devices, since they'd be sized for replicas that won't run here.
+            if not self.single_stage_mode:
+                if self.async_chunk:
+                    raise ValueError(
+                        "--stage-id without a master serves only /v1/run, which does not support async_chunk; "
+                        "pass --no-async-chunk"
+                    )
+                for stage_cfg in self.stage_configs:
+                    if stage_cfg.stage_id != self._single_stage_id_filter:
+                        stage_cfg.runtime_config.num_replicas = 0
+                        stage_cfg.runtime_config.devices = None
 
         if self._config_resolution is None:
             # Same model, trust_remote_code and deploy path as the resolution
@@ -286,16 +356,6 @@ class OmniEngineBase:
             )
 
         self.num_stages = len(self.stage_configs)
-        self.async_chunk = any(
-            bool(
-                getattr(
-                    getattr(stage, "connector_config", None),
-                    "async_chunk",
-                    getattr(getattr(stage, "engine_args", None), "async_chunk", False),
-                )
-            )
-            for stage in self.stage_configs
-        )
         self.stage_pools: list[StagePool] = []
         self.stage_clients: list[StageClient] = []  # logical-stage view for external readers
         self.input_processor: InputProcessor | None = None
@@ -418,8 +478,11 @@ class OmniEngineBase:
             client_config=self._client_config,
             watermark_config=self._watermark_config,
         )
-        self._runtime.initialize()
+        if self._weight_sharing_config is None:
+            self._runtime.initialize()
+            self._assign_stage_runtime_fields()
 
+    def _assign_stage_runtime_fields(self) -> None:
         self.num_stages = len(self.stage_configs)
         self.stage_pools = self._runtime.stage_pools
         self.stage_clients = [
@@ -428,7 +491,11 @@ class OmniEngineBase:
         self.stage_vllm_configs = [pool.stage_vllm_config for pool in self.stage_pools]
         self.output_processors = [pool.output_processor for pool in self.stage_pools]
         self.input_processor = (
-            build_stage0_input_processor(self.stage_vllm_configs[0])
+            build_stage0_input_processor(
+                self.stage_vllm_configs[0],
+                # Distributed frontends can gain replicas after initialization.
+                replicated=self.single_stage_mode or self.stage_pools[0].live_num_replicas > 1,
+            )
             if self.stage_vllm_configs and self.stage_vllm_configs[0] is not None
             else None
         )
@@ -436,33 +503,25 @@ class OmniEngineBase:
             # Chat requests that bypass stage 0 are rendered for stage 1; the
             # orchestrator runs their multimodal processing.
             self._entry_stage_renderers[1] = build_omni_renderer(self.stage_vllm_configs[1])
-        self.prompt_transform_func = (
-            getattr(self.stage_clients[0], "prompt_transform_func", None) if self.stage_clients else None
-        )
+        # Per-stage lists come from stage metadata, which still exists with no client
+        metadata_by_stage = self._runtime.stage_metadata
+        self.prompt_transform_func = metadata_by_stage[0].prompt_transform_func
         self.prompt_expand_func = next(
-            (
-                getattr(client, "prompt_expand_func", None)
-                for client in self.stage_clients
-                if getattr(client, "prompt_expand_func", None) is not None
-            ),
+            (metadata.prompt_expand_func for metadata in metadata_by_stage if metadata.prompt_expand_func is not None),
             None,
         )
-        self.default_sampling_params_list = [client.default_sampling_params for client in self.stage_clients]
+        self.default_sampling_params_list = [metadata.default_sampling_params for metadata in metadata_by_stage]
         self.stage_metadata = [
             StageRuntimeInfo(
-                final_output=client.final_output,
-                final_output_type=client.final_output_type,
-                stage_type=client.stage_type,
-                model_stage=getattr(client, "model_stage", None),
+                final_output=metadata.final_output,
+                final_output_type=cast(FinalOutputModalityType | None, metadata.final_output_type),
+                stage_type=metadata.stage_type,
+                model_stage=metadata.model_stage,
+                mrv2_unsupported_sampling_params=metadata.mrv2_unsupported_sampling_params,
             )
-            for client in self.stage_clients
+            for metadata in metadata_by_stage
         ]
-        supported_tasks: set[str] = set()
-        if any(getattr(stage_config, "is_comprehension", False) for stage_config in self.stage_configs):
-            supported_tasks.add("generate")
-        if any(meta.final_output_type == "audio" for meta in self.stage_metadata):
-            supported_tasks.add("speech")
-        self.supported_tasks = tuple(supported_tasks) if supported_tasks else ("generate",)
+        self.supported_tasks = _derive_supported_tasks(self.stage_configs)
 
     def _bootstrap_orchestrator(
         self,
@@ -476,6 +535,9 @@ class OmniEngineBase:
 
         async def _run_orchestrator() -> None:
             self._initialize_stages(stage_init_timeout)
+            if self._weight_sharing_config is not None:
+                await self._runtime.initialize_shared(self._weight_sharing_config)
+                self._assign_stage_runtime_fields()
 
             pd_config = self._detect_pd_config()
 
@@ -486,6 +548,7 @@ class OmniEngineBase:
                 output_async_queue=self._output_sink,
                 rpc_async_queue=self.rpc_output_queue.async_q,
                 stage_pools=self.stage_pools,
+                stage_metadata=self._runtime.stage_metadata,
                 async_chunk=self.async_chunk,
                 pd_config=pd_config,
                 membership_controller=membership_controller,
@@ -498,6 +561,8 @@ class OmniEngineBase:
                 collect_stage_metrics=self._collect_stage_metrics,
                 enable_orch_monitor=self._enable_orch_monitor,
             )
+            if self._weight_sharing_config is not None:
+                orchestrator.weight_sharing = self._runtime.sharing
             await orchestrator.publish_stage_post_warmup_memory()
             if not startup_future.done():
                 startup_future.set_result(asyncio.get_running_loop())
@@ -528,6 +593,10 @@ class OmniEngineBase:
                     task.cancel()
                 if pending:
                     loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                sharing = getattr(getattr(self, "_runtime", None), "sharing", None)
+                if sharing is not None and not sharing.termination_complete:
+                    # Also covers failures between stage readiness and run().
+                    loop.run_until_complete(sharing.close())
                 loop.run_until_complete(loop.shutdown_asyncgens())
                 if hasattr(loop, "shutdown_default_executor"):
                     loop.run_until_complete(loop.shutdown_default_executor())
