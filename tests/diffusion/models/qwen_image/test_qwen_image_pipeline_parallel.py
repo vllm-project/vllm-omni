@@ -456,3 +456,216 @@ def test_qwen_edit_variants_reject_pipeline_parallelism(module_path, class_name)
     od_config = SimpleNamespace(parallel_config=SimpleNamespace(pipeline_parallel_size=2))
     with pytest.raises(ValueError, match=f"{class_name} does not support pipeline parallelism"):
         pipeline_cls(od_config=od_config)
+
+
+def test_pp_serial_cfg_modulation_cache_with_mixfusion_and_interrupted_pair(monkeypatch):
+    """PP2xCFG1 reuses per-block modulation across serial CFG pairs with MixFusion."""
+    from vllm_omni.diffusion.forward_context import ForwardContext, MixFusionStep, override_forward_context
+    from vllm_omni.diffusion.hooks.mixfusion import apply_mixfusion, remove_mixfusion
+    from vllm_omni.diffusion.models.qwen_image.qwen_image_transformer import QwenImageTransformerBlock
+
+    class _CountingLinear(nn.Module):
+        def __init__(self, weight: torch.Tensor) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(weight.clone(), requires_grad=False)
+            self.calls = 0
+
+        def forward(self, value: torch.Tensor) -> torch.Tensor:
+            self.calls += 1
+            return value @ self.weight
+
+    class _ModCacheMixFusionBlock(nn.Module):
+        def __init__(self, seed: int) -> None:
+            super().__init__()
+            gen = torch.Generator().manual_seed(seed)
+            self.img_mod = _CountingLinear(torch.randn(4, 4, generator=gen) * 0.25)
+            self.txt_mod = _CountingLinear(torch.randn(4, 4, generator=gen) * 0.25)
+            self.zero_cond_t = False
+            self._modulation_cache = None
+
+        _get_modulation_params = QwenImageTransformerBlock._get_modulation_params
+
+        def forward(
+            self,
+            hidden_states,
+            encoder_hidden_states,
+            temb,
+            *,
+            modulation_cache_enabled: bool = False,
+            modulation_timestep: torch.Tensor | None = None,
+            modulation_guidance: torch.Tensor | None = None,
+            modulation_additional_t_cond: torch.Tensor | None = None,
+            **kwargs,
+        ):
+            img_mod_params, txt_mod_params = self._get_modulation_params(
+                temb,
+                modulation_cache_enabled,
+                modulation_timestep,
+                modulation_guidance,
+                modulation_additional_t_cond,
+                hidden_states,
+            )
+            assert img_mod_params.shape[0] == hidden_states.shape[0]
+            ctx = model_module.get_forward_context()
+            step = getattr(ctx, "mixfusion_step", None)
+            if step is not None and step.plan is not None:
+                chunk_text = encoder_hidden_states.index_select(0, step.plan.chunk_to_request)
+                img_out = hidden_states + img_mod_params.unsqueeze(1) + chunk_text.mean(dim=1, keepdim=True)
+                txt_updates = [
+                    hidden_states[start:end].mean(dim=(0, 1), keepdim=True)
+                    for start, end in step.plan.request_chunk_ranges
+                ]
+                txt_out = encoder_hidden_states + txt_mod_params.unsqueeze(1) + torch.cat(txt_updates, dim=0)
+            else:
+                img_out = hidden_states + img_mod_params.unsqueeze(1) + encoder_hidden_states.mean(dim=1, keepdim=True)
+                txt_out = encoder_hidden_states + txt_mod_params.unsqueeze(1) + hidden_states.mean(dim=1, keepdim=True)
+            return txt_out, img_out
+
+    class _MixFusionImagePrepare(nn.Module):
+        def forward(self, hidden_states, img_shapes, txt_seq_lens):
+            seq_len = hidden_states.shape[1]
+            vid_freqs = torch.arange(seq_len, dtype=torch.float32).unsqueeze(-1).expand(-1, 2)
+            txt_freqs = torch.ones(max(txt_seq_lens), 2, dtype=torch.float32)
+            return hidden_states + 1.0, vid_freqs, txt_freqs
+
+    class _MixFusionTimeEmbed(nn.Module):
+        def forward(self, timestep, hidden_states, additional_t_cond=None):
+            return timestep.unsqueeze(-1).expand(-1, 4).to(dtype=hidden_states.dtype)
+
+    class _MixFusionNorm(nn.Module):
+        def forward(self, x, conditioning_embedding):
+            return x + conditioning_embedding.unsqueeze(1)
+
+    def _build_stage(start: int, end: int, *, last_stage: bool, do_true_cfg: bool) -> QwenImageTransformer2DModel:
+        model = QwenImageTransformer2DModel.__new__(QwenImageTransformer2DModel)
+        nn.Module.__init__(model)
+        model.parallel_config = SimpleNamespace(sequence_parallel_size=1)
+        model.reference_precision = True
+        model.do_true_cfg = do_true_cfg
+        model.image_rope_prepare = _MixFusionImagePrepare()
+        model.modulate_index_prepare = _Modulate()
+        model.txt_norm = nn.Identity()
+        model.txt_in = _TextPrepare()
+        model.time_text_embed = _MixFusionTimeEmbed()
+        model.start_layer, model.end_layer = start, end
+        model.transformer_blocks = nn.ModuleList(
+            [_ModCacheMixFusionBlock(100 + i) if start <= i < end else PPMissingLayer() for i in range(4)]
+        )
+        if last_stage:
+            model.norm_out = _MixFusionNorm()
+            model.proj_out = nn.Identity()
+        else:
+            model.norm_out = PPMissingLayer()
+            model.proj_out = PPMissingLayer()
+        model.zero_cond_t = False
+        model.eval()
+        return model
+
+    stage = SimpleNamespace(first=True, last=True)
+    monkeypatch.setattr(model_module, "is_pipeline_first_stage", lambda: stage.first)
+    monkeypatch.setattr(model_module, "is_pipeline_last_stage", lambda: stage.last)
+    monkeypatch.setattr(model_module, "get_classifier_free_guidance_world_size", lambda: 1)
+
+    reference = _build_stage(0, 4, last_stage=True, do_true_cfg=False)
+    stage0 = _build_stage(0, 2, last_stage=False, do_true_cfg=True)
+    stage1 = _build_stage(2, 4, last_stage=True, do_true_cfg=True)
+    apply_mixfusion(stage0, stage0._mixfusion_plan)
+    apply_mixfusion(stage1, stage1._mixfusion_plan)
+
+    def _make_batch(seed: int):
+        gen = torch.Generator().manual_seed(seed)
+        latents = [torch.randn(1, 2, 4, generator=gen), torch.randn(1, 4, 4, generator=gen)]
+        img_shapes = [[(1, 1, 2)], [(1, 2, 2)]]
+        timestep = torch.tensor([0.2 + 0.1 * seed, 0.3 + 0.1 * seed])
+        pos = dict(
+            hidden_states=latents,
+            encoder_hidden_states=torch.randn(2, 3, 4, generator=gen),
+            encoder_hidden_states_mask=torch.ones(2, 3, dtype=torch.bool),
+            timestep=timestep,
+            img_shapes=img_shapes,
+            txt_seq_lens=[3, 3],
+        )
+        neg = dict(
+            hidden_states=latents,
+            encoder_hidden_states=torch.randn(2, 5, 4, generator=gen),
+            encoder_hidden_states_mask=torch.ones(2, 5, dtype=torch.bool),
+            timestep=timestep,
+            img_shapes=img_shapes,
+            txt_seq_lens=[5, 5],
+        )
+        return pos, neg
+
+    def _run_pp2_branch(kwargs):
+        stage.first, stage.last = True, False
+        with override_forward_context(ForwardContext(mixfusion_step=MixFusionStep())):
+            inter = stage0(**kwargs)
+        stage.first, stage.last = False, True
+        with override_forward_context(ForwardContext(mixfusion_step=MixFusionStep())):
+            return stage1(**kwargs, intermediate_tensors=inter)
+
+    def _run_ref_branch(kwargs):
+        stage.first, stage.last = True, True
+        outputs = []
+        with override_forward_context(ForwardContext()):
+            for idx in range(2):
+                out = reference(
+                    hidden_states=kwargs["hidden_states"][idx],
+                    encoder_hidden_states=kwargs["encoder_hidden_states"][idx : idx + 1],
+                    encoder_hidden_states_mask=kwargs["encoder_hidden_states_mask"][idx : idx + 1],
+                    timestep=kwargs["timestep"][idx : idx + 1],
+                    img_shapes=kwargs["img_shapes"][idx],
+                    txt_seq_lens=[kwargs["txt_seq_lens"][idx]],
+                )
+                outputs.append(out.sample)
+        return outputs
+
+    try:
+        with torch.inference_mode():
+            # Two batches x two steps: each completed pair invokes img_mod/txt_mod once per local block.
+            for seed in (1, 2, 3, 4):
+                pos, neg = _make_batch(seed)
+                for branch in (pos, neg):
+                    got = _run_pp2_branch(branch)
+                    exp = _run_ref_branch(branch)
+                    for actual_t, expected_t in zip(got, exp, strict=True):
+                        torch.testing.assert_close(actual_t, expected_t, rtol=0, atol=1e-6)
+
+            for block in (*stage0.transformer_blocks[:2], *stage1.transformer_blocks[2:]):
+                assert block.img_mod.calls == 4
+                assert block.txt_mod.calls == 4
+
+            # Interrupt after the positive branch, then run a fresh batch.
+            pos_interrupted, _ = _make_batch(5)
+            _run_pp2_branch(pos_interrupted)
+            pos_fresh, neg_fresh = _make_batch(6)
+            for branch in (pos_fresh, neg_fresh):
+                got = _run_pp2_branch(branch)
+                exp = _run_ref_branch(branch)
+                for actual_t, expected_t in zip(got, exp, strict=True):
+                    torch.testing.assert_close(actual_t, expected_t, rtol=0, atol=1e-6)
+
+            for block in (*stage0.transformer_blocks[:2], *stage1.transformer_blocks[2:]):
+                assert block.img_mod.calls == 6
+                assert block.txt_mod.calls == 6
+    finally:
+        remove_mixfusion(stage0, stage0._mixfusion_plan)
+        remove_mixfusion(stage1, stage1._mixfusion_plan)
+
+
+def test_qwen_merged_lora_spec_rejected_under_pipeline_parallelism():
+    from vllm_omni.lora.capability import MergedLoRACapabilityError
+
+    pipeline = object.__new__(pipeline_module.QwenImagePipeline)
+    nn.Module.__init__(pipeline)
+    pipeline.od_config = SimpleNamespace(parallel_config=SimpleNamespace(pipeline_parallel_size=2))
+    pipeline.transformer = nn.Module()
+    with pytest.raises(MergedLoRACapabilityError, match="pipeline parallelism"):
+        pipeline.merged_lora_spec()
+
+    # Also fail closed if PPMissingLayer is present regardless of od_config.
+    pipeline_sharded = object.__new__(pipeline_module.QwenImagePipeline)
+    nn.Module.__init__(pipeline_sharded)
+    pipeline_sharded.od_config = SimpleNamespace(parallel_config=SimpleNamespace(pipeline_parallel_size=1))
+    pipeline_sharded.transformer = nn.Sequential(PPMissingLayer())
+    with pytest.raises(MergedLoRACapabilityError, match="pipeline parallelism"):
+        pipeline_sharded.merged_lora_spec()
