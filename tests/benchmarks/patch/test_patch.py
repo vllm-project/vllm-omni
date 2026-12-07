@@ -1080,8 +1080,15 @@ async def test_audio_speech_stream_server_wav_is_handled_explicitly(
     run_dir = Path(patch._BENCH_AUDIO_RUN_DIRS[str(tmp_path)])
     wavs = list(run_dir.glob("bench_*.wav"))
     assert len(wavs) == 1
-    # The server WAV is stored verbatim: same header, same frames, byte-identical.
+    # The server WAV is stored with its sample bytes and layout untouched;
+    # its sizes were already final, so the copy stays byte-identical.
     assert wavs[0].read_bytes() == wav_bytes
+    # Reopening must agree with the manifest, not just with the bytes.
+    with wave.open(wavs[0], "rb") as wav_file:
+        assert wav_file.getnframes() == 12000
+        assert wav_file.getframerate() == 48000
+        assert wav_file.readframes(12000) == wav_bytes[44:]
+        assert wav_file.readframes(1) == b""
     entry = json.loads((run_dir / "manifest.jsonl").read_text(encoding="utf-8").strip())
     assert entry["frames"] == 12000
     assert entry["duration_s"] == pytest.approx(0.25)
@@ -1141,12 +1148,73 @@ async def test_audio_speech_stream_streaming_wav_header_uses_received_payload(
     run_dir = Path(patch._BENCH_AUDIO_RUN_DIRS[str(tmp_path)])
     wavs = list(run_dir.glob("bench_*.wav"))
     assert len(wavs) == 1
-    # The stream is stored verbatim, placeholder header included: it is what
-    # the server sent, and players resolve the placeholder themselves.
-    assert wavs[0].read_bytes() == wav_bytes
+    saved = wavs[0].read_bytes()
+    # Sample bytes and chunk layout are untouched: "RIFF" magic, "WAVE"
+    # format tag, and the whole fmt chunk are byte-identical; only the two
+    # size fields are finalized.
+    assert saved[44:] == wav_bytes[44:]
+    assert saved[:4] == wav_bytes[:4]
+    assert saved[8:12] == wav_bytes[8:12]
+    assert saved[12:40] == wav_bytes[12:40]
+    # ...but the size placeholders are finalized, so the QA copy reopens
+    # with the same frame count its manifest row reports.
+    data_offset, _ = patch._wav_data_chunk_extent(saved)
+    assert int.from_bytes(saved[4:8], "little") == len(saved) - 8
+    assert int.from_bytes(saved[data_offset - 4 : data_offset], "little") == len(saved) - data_offset
+    with wave.open(wavs[0], "rb") as wav_file:
+        assert wav_file.getnframes() == 12000
+        assert wav_file.getframerate() == 48000
+        assert wav_file.readframes(12000) == wav_bytes[44:]
+        assert wav_file.readframes(1) == b""
     entry = json.loads((run_dir / "manifest.jsonl").read_text(encoding="utf-8").strip())
     assert entry["frames"] == 12000
     assert entry["duration_s"] == pytest.approx(0.25)
+
+
+@pytest.mark.asyncio
+async def test_wer_capture_on_wav_stream_passes_data_chunk_only(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch):
+    """Seed-TTS WER capture on a WAV response must not feed the header to scoring.
+
+    The optional WER capture grabs the wire buffer, which for a server WAV
+    includes the RIFF header (12,022 s16 samples instead of 12,000 on the
+    44-byte fixture). Detected WAV: the normalizer receives only the data
+    chunk, so the audio scored is the audio the server synthesized.
+    """
+    from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
+
+    monkeypatch.setenv("SEED_TTS_WER_EVAL", "1")
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="wer capture check",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+    )
+    request_input.seed_tts_row = True
+    payload = _pcm_s16le_sine(0.5, 0.25)  # 12000 s16 frames
+    wav_bytes = _create_wav_header(48000, 1, 16) + payload
+    mock_response = MockResponse(200, [wav_bytes[:8], wav_bytes[8:64], wav_bytes[64:]])
+    mock_session = mocker.AsyncMock()
+    mock_session.post = mocker.MagicMock(return_value=mock_response)
+
+    seen: list[bytes] = []
+    real_norm = patch._pcm_s16le_to_seed_tts_wer_bytes
+
+    def spy(pcm_bytes, **kwargs):
+        seen.append(pcm_bytes)
+        return real_norm(pcm_bytes, **kwargs)
+
+    mocker.patch.object(patch, "_pcm_s16le_to_seed_tts_wer_bytes", spy)
+
+    output = await async_request_openai_audio_speech(request_input, mock_session)
+
+    assert output.success is True
+    assert len(seen) == 1
+    # The normalizer gets exactly the data chunk: header bytes excluded, so
+    # the sample count matches the metrics (12000, not 12022).
+    assert seen[0] == payload
+    assert output.tts_output_pcm_bytes  # normalized 24 kHz bytes came back
 
 
 @pytest.mark.asyncio

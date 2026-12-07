@@ -3004,9 +3004,12 @@ def _save_streamed_pcm_as_wav(
     filename = f"bench_{index:04d}.wav"
     path = os.path.join(save_dir, filename)
     if raw_wav:
-        # Server WAV: write verbatim (its RIFF header already self-describes).
+        # Server WAV: keep the sample bytes and chunk layout, but finalize
+        # the RIFF/data sizes. A streaming header carries 0xFFFFFFFF
+        # placeholders, and a QA copy whose manifest says 12000 frames must
+        # not reopen as 2147483647 (the manifest and the file must agree).
         with open(path, "wb") as wav_file:
-            wav_file.write(pcm)
+            wav_file.write(_finalize_riff_sizes(pcm))
     else:
         with wave.open(path, "wb") as wav_file:
             wav_file.setnchannels(channels)
@@ -3086,6 +3089,43 @@ def _wav_data_chunk_extent(buf: bytes) -> tuple[int, int] | None:
             return pos + 8, declared
         pos += 8 + declared + (declared & 1)  # chunks are word-aligned
     return None
+
+
+def _wav_data_payload(buf: bytes | bytearray) -> bytes | None:
+    """Return the data-chunk payload of a captured WAV stream.
+
+    Streaming headers declare an unknown length (0xFFFFFFFF) and a truncated
+    finalized stream declares more than arrived; either way the usable
+    payload is ``min(declared, received)`` bytes from the data offset. All
+    WAV consumers (frame metrics, WER capture, QA export) must share this
+    view so the metrics, the captured PCM, and the saved file agree. Returns
+    ``None`` when no data chunk can be located.
+    """
+    extent = _wav_data_chunk_extent(bytes(buf))
+    if extent is None:
+        return None
+    data_offset, declared = extent
+    usable = min(declared, max(len(buf) - data_offset, 0))
+    return bytes(buf[data_offset : data_offset + usable])
+
+
+def _finalize_riff_sizes(buf: bytes) -> bytes:
+    """Patch RIFF ChunkSize and the data chunk size to the real byte counts.
+
+    Streaming headers carry 0xFFFFFFFF placeholders; a QA copy whose manifest
+    says 12000 frames must not reopen as 2147483647. Sample bytes and chunk
+    layout are untouched — only the two size fields are finalized, so players
+    and ``wave`` reopen the copy with its true length.
+    """
+    extent = _wav_data_chunk_extent(buf)
+    if extent is None:
+        return buf
+    data_offset, declared = extent
+    data_size = min(declared, max(len(buf) - data_offset, 0))
+    out = bytearray(buf)
+    out[4:8] = (len(out) - 8).to_bytes(4, "little")  # RIFF size = file size - 8
+    out[data_offset - 4 : data_offset] = data_size.to_bytes(4, "little")
+    return bytes(out)
 
 
 async def async_request_openai_audio_speech(
@@ -3198,22 +3238,19 @@ async def async_request_openai_audio_speech(
                         sample_rate = wav_file.getframerate()
                         channels = wav_file.getnchannels()
                         sample_width = wav_file.getsampwidth()
-                        extent = _wav_data_chunk_extent(bytes(server_wav_bytes))
-                        if extent is None:
+                        data_payload = _wav_data_payload(server_wav_bytes)
+                        if data_payload is None:
                             # No parseable data chunk: fall back to the
                             # parser's frame count rather than guessing.
                             total_samples = wav_file.getnframes()
                         else:
-                            data_offset, declared_size = extent
-                            received_data = max(len(server_wav_bytes) - data_offset, 0)
                             # Streaming headers declare 0xFFFFFFFF (unknown
                             # length); a truncated finalized stream declares
                             # more than arrived. Both must count the received
                             # payload, not the placeholder — trusting it
                             # reported 2147483647 frames / 44739 s for a
                             # 0.25 s clip and a near-zero RTF.
-                            usable = min(declared_size, received_data)
-                            total_samples = usable // (sample_width * channels)
+                            total_samples = len(data_payload) // (sample_width * channels)
                 else:
                     if total_pcm_bytes % (sample_width * channels):
                         raise ValueError(
@@ -3246,8 +3283,17 @@ async def async_request_openai_audio_speech(
                 output.audio_underrun_event_count = continuity.underrun_event_count
                 if pcm_capture is not None and pcm_capture:
                     try:
+                        # A captured WAV stream includes the RIFF header; the
+                        # WER normalizer expects PCM only. Detected WAV: pass
+                        # just the data chunk (the header would count as 22
+                        # s16 samples on a 44-byte header).
+                        wer_pcm = bytes(pcm_capture)
+                        if server_wav_bytes is not None:
+                            data_payload = _wav_data_payload(pcm_capture)
+                            if data_payload is not None:
+                                wer_pcm = data_payload
                         output.tts_output_pcm_bytes = _pcm_s16le_to_seed_tts_wer_bytes(
-                            bytes(pcm_capture),
+                            wer_pcm,
                             sample_rate=sample_rate,
                             channels=channels,
                         )
