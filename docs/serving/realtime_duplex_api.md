@@ -2340,6 +2340,11 @@ without a unit terminator.
 
 A commit deferred behind an active response can be combined with later input before
 Stage0 receives it. Its acceptance event omits `processing_required`, as shown below.
+Completing the earlier response releases the deferred input. If an unattributed
+error arrives, the evaluator keeps waiting for the deferred input's listen or
+reply until the drain deadline. It records the error even if a reply follows.
+If the deadline passes with only the earlier reply complete and that error
+unanswered, the sample reports `response_done: false`.
 
 ```json
 {

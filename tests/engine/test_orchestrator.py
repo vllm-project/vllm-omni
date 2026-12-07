@@ -4653,18 +4653,19 @@ _PAUSE_MESSAGE = "Generation is paused. Please retry after it resumes."
 
 
 @pytest.mark.asyncio
-async def test_input_identity_survives_speaking_unit_decode_but_not_next_segment(mocker):
-    pools = _build_stage_pools([[FakeStageClient()]])
-    mocker.patch.object(pools[0], "process_llm_raw_outputs", new_callable=mocker.AsyncMock, return_value=[])
+@pytest.mark.parametrize(("session_owned", "stage_id"), [(True, 0), (False, 0), (True, 1)])
+async def test_input_identity_survives_speaking_unit_decode_but_not_next_segment(mocker, session_owned, stage_id):
+    pools = _build_stage_pools([[FakeStageClient()] for _ in range(stage_id + 1)])
+    mocker.patch.object(pools[stage_id], "process_llm_raw_outputs", new_callable=mocker.AsyncMock, return_value=[])
     orchestrator = Orchestrator(
         request_async_queue=asyncio.Queue(),
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[],
-        stage_metadata=[stage_metadata_for_client(0, pools[0].stage_client)],
+        stage_metadata=[stage_metadata_for_client(i, pool.stage_client) for i, pool in enumerate(pools)],
     )
     orchestrator.stage_pools = pools
-    state = OrchestratorRequestState(request_id="speaking", session_owned=True)
+    state = OrchestratorRequestState(request_id="speaking", session_owned=session_owned)
     state.streaming.enabled = True
     orchestrator.request_states[state.request_id] = state
     mocker.patch.object(orchestrator, "_handle_kv_ready_raw_outputs", new_callable=mocker.AsyncMock)
@@ -4687,10 +4688,14 @@ async def test_input_identity_survives_speaking_unit_decode_but_not_next_segment
                 )
             ]
         )
-        await orchestrator._process_llm_stage_outputs(0, 0, raw, set())
-        return state.streaming.segment(0).output_metadata
+        await orchestrator._process_llm_stage_outputs(stage_id, 0, raw, set())
+        return state.streaming.segment(stage_id).output_metadata
 
     prefill = await deliver({key: identity, "latent": torch.ones(16, 8)})
+    if not session_owned or stage_id != 0:
+        assert prefill == {}
+        assert await deliver({"ordinary": 1}, finished=True, generation_tokens=7) == {"ordinary": 1}
+        return
     assert set(prefill) == {key}  # Do not retain the model's activation buffer.
     assert (await deliver({}))[key] is identity
     finished = await deliver({}, finished=True, generation_tokens=7)

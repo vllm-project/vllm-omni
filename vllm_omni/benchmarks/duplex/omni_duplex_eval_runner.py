@@ -576,7 +576,7 @@ def _residual_unit_decided(
     A processing_required commit must receive an item- and epoch-matched
     input.processed event. Earlier listens or replies can belong to queued
     input, even when they reach the client after the commit acknowledgement.
-    Legacy servers retain the event-order fallback below.
+    Deferred commits and legacy servers use the event-order fallback below.
 
     A response created before ``input_audio_buffer.committed`` is the in-flight
     reply. Ending it normally promotes the residual unit, so that ``response.done``
@@ -606,8 +606,6 @@ def _residual_unit_decided(
             last_unanswered_error=last_unanswered_error,
             settled_silence_is_terminal=settled_silence_is_terminal,
         )
-    if last_unanswered_error > committed_at:
-        return True
     created: set[str] = set()
     finished: set[str] = set()
     for event in events[:committed_at]:
@@ -657,6 +655,10 @@ def _residual_unit_decided(
         if event_type == "response.listen" and finished_open >= open_at_commit and _is_model_listen_decision(event):
             return True
     if settled_silence_is_terminal:
+        # A data-plane error has no input ID. A deferred or legacy commit can
+        # still produce a reply after another unit fails and the socket goes quiet.
+        if last_unanswered_error > committed_at:
+            return True
         if created_after and cancelled_after >= created_after:
             return True
         if bool(open_at_commit) and finished_open >= open_at_commit and not created_after:
@@ -1068,9 +1070,10 @@ async def generate_sample(
                         # padding path and must surface instead of silently
                         # looking like a drain timeout.
                         pass
+            # After an unanswered error, only an observed decision can mark the
+            # input complete. Settled silence at the deadline just ends the wait.
             if client.events.model_failed_without_response and (
-                server_turns
-                or not _residual_unit_decided(client.events.events, commit_from, settled_silence_is_terminal=True)
+                server_turns or not _residual_unit_decided(client.events.events, commit_from)
             ):
                 response_done = False
         finally:

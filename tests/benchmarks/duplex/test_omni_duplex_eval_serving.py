@@ -1078,6 +1078,70 @@ async def test_prior_model_error_cannot_finish_new_input(tmp_path, prepared, mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["reply", "listen", "stalled", "absent"])
+async def test_deferred_commit_drains_past_an_unattributed_error(tmp_path, prepared, monkeypatch, outcome):
+    sample = _samples(tmp_path)[0]
+    monkeypatch.setattr(runner, "_COMPLETION_SETTLE_S", 0.05)
+    monkeypatch.setattr(runner, "_drain_timeout_s", lambda duration: 1.0)
+    error = {"code": "runtime_data_plane_unterminated_unit", "message": "Earlier queued unit failed"}
+    tail_reached = False
+
+    async def handler(socket):
+        nonlocal tail_reached
+
+        async def emit(kind, **fields):
+            await socket.send(json.dumps({"type": kind, **fields}))
+
+        tail_due_at = math.inf
+        async for raw in socket:
+            kind = json.loads(raw)["type"]
+            if kind == "session.update":
+                await emit("response.created", response={"id": "earlier"})
+                await emit("session.created", session={"capabilities": {"chunk_period_ms": 40}})
+            elif kind == "input_audio_buffer.commit":
+                await emit(
+                    "input_audio_buffer.committed",
+                    item_id="clip",
+                    event={"epoch": 0, "overlap_deferred": True, "response_create_deferred": True},
+                )
+                await emit("response.done", response={"id": "earlier", "status": "completed"})
+                await emit("error", error=error)
+                tail_due_at = time.monotonic() + 0.25
+            elif kind == "input_audio_buffer.append" and not tail_reached and time.monotonic() >= tail_due_at:
+                # Only a client still draining beyond the ordinary quiet window sends this padding.
+                tail_reached = True
+                if outcome in ("reply", "stalled"):
+                    await emit("response.created", response={"id": "clip-reply"})
+                    if outcome == "reply":
+                        await emit("response.output_text.delta", response_id="clip-reply", delta="Final reply.")
+                        await emit("response.done", response={"id": "clip-reply", "status": "completed"})
+                elif outcome == "listen":
+                    await emit("response.listen", response={"metadata": {"model_listen": True}})
+            elif kind == "session.close":
+                await emit("session.closed")
+                return
+
+    async with websockets.serve(handler, "127.0.0.1", 0) as server:
+        result = await runner.generate_sample(
+            sample.sample,
+            url=f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1/realtime",
+            model="mock",
+            ref_audio=None,
+            output_root=tmp_path,
+            prepared=prepared,
+            turn_detection="none",
+            defer_artifacts=True,
+        )
+
+    assert tail_reached
+    assert error["code"] in result.error
+    assert result.metadata["response_done"] is (outcome in ("reply", "listen"))
+    assert (result.metadata["drain_timeout"] is not None) is (outcome == "stalled")
+    assert result.metadata["unfinished_response_ids"] == (["clip-reply"] if outcome == "stalled" else [])
+    assert [row["sentence"] for row in result.timed_sentences] == (["Final reply."] if outcome == "reply" else [])
+
+
+@pytest.mark.asyncio
 async def test_drain_settles_when_the_committed_clip_gets_only_a_listen(tmp_path, prepared, monkeypatch):
     """A model that answers the committed clip by listening still settles.
 

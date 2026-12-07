@@ -1278,37 +1278,28 @@ class OrchestratorBase:
             if req_state.streaming.enabled:
                 raw_mm = self._completion_multimodal_output(eco, None)
                 output_metadata = dict(raw_mm) if segment_finished and isinstance(raw_mm, dict) else {}
-                # Prefill identifies the consumed input, but a speaking unit
-                # finishes on a later decode step that may carry no metadata.
-                # Retain only this small identity within the current segment;
-                # never retain activations or inherit it across a boundary.
-                # Batched steps republish every row's current buffer payload,
-                # so keep the first nonempty identity of a segment. An empty
-                # tensor can arrive before this row completes its own prefill.
-                # MRv2 Thinkers carry it only in pooling_output.
-                input_key = "meta.duplex_input_item_id_utf8"
-                previous_segment = req_state.streaming.segment(stage_id)
-                input_item_id = None if previous_segment.finished else previous_segment.output_metadata.get(input_key)
-                if input_item_id is None:
-                    for channel in (raw_mm, getattr(eco, "pooling_output", None)):
-                        candidate = channel.get(input_key) if isinstance(channel, dict) else None
-                        if isinstance(candidate, torch.Tensor) and candidate.numel():
-                            input_item_id = candidate
-                            break
-                if input_item_id is not None:
-                    output_metadata[input_key] = input_item_id
-                new_token_ids = getattr(eco, "new_token_ids", None)
-                if (
-                    stage_id == 0
-                    and req_state.session_owned
-                    and (segment_finished or getattr(eco, "finish_reason", None) is not None)
-                ):
-                    generation_tokens = getattr(eco, "num_generation_tokens", None)
-                    if generation_tokens is not None:
-                        output_metadata["segment_output_token_count"] = generation_tokens
+                if stage_id == 0 and req_state.session_owned:
+                    # Preserve the first nonempty prefill identity until this unit's
+                    # terminal decode. Batched steps can republish another append's
+                    # payload, and MRv2 Thinkers carry the ID only in pooling_output.
+                    input_key = "meta.duplex_input_item_id_utf8"
+                    previous = req_state.streaming.segment(stage_id)
+                    input_item_id = None if previous.finished else previous.output_metadata.get(input_key)
+                    if input_item_id is None:
+                        for channel in (raw_mm, getattr(eco, "pooling_output", None)):
+                            candidate = channel.get(input_key) if isinstance(channel, dict) else None
+                            if isinstance(candidate, torch.Tensor) and candidate.numel():
+                                input_item_id = candidate
+                                break
+                    if input_item_id is not None:
+                        output_metadata[input_key] = input_item_id
+                    if segment_finished or getattr(eco, "finish_reason", None) is not None:
+                        generation_tokens = getattr(eco, "num_generation_tokens", None)
+                        if generation_tokens is not None:
+                            output_metadata["segment_output_token_count"] = generation_tokens
                 req_state.streaming.segments[stage_id] = StreamingSegmentState(
                     finished=segment_finished,
-                    token_ids=self._coerce_int_list(new_token_ids) if segment_finished else [],
+                    token_ids=self._coerce_int_list(getattr(eco, "new_token_ids", None)) if segment_finished else [],
                     output_metadata=output_metadata,
                 )
                 req_state.streaming.new_prompt_len_snapshot = getattr(
