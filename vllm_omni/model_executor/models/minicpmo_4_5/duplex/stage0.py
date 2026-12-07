@@ -341,7 +341,11 @@ class MiniCPMO45Stage0DuplexRuntime:
         )
         self._vision_cpu_workers = None
         self._vision_prefetch_workers = 0
+        self._bf16_vision_processor = None
         if colocated_npu_duplex:
+            from .vision_bf16 import BF16VisionFrameProcessor
+
+            self._bf16_vision_processor = BF16VisionFrameProcessor.try_create(self.processor)
             total_workers = _vision_cpu_budget()
             self._vision_prefetch_workers = total_workers // 2 if total_workers >= 4 else 0
             self._vision_cpu_workers = total_workers - self._vision_prefetch_workers
@@ -1911,16 +1915,19 @@ class MiniCPMO45Stage0DuplexRuntime:
             return [1]
         return [2] + [1] * (frame_count - 1)
 
-    def _encode_processed_vision_batch(self, processed: list[Any]) -> list[list[torch.Tensor]] | None:  # BatchFeature
-        """Encode every slice of the ``processed`` frames in one vision-tower call."""
+    def _vision_encoders(self) -> Generator[tuple[Callable, nn.Module], None, None]:
         targets = (self.stage_model, self.thinker, getattr(self.stage_model, "model", None))
         for target in targets:
             if target is None:
                 continue
             get_hidden = getattr(target, "get_vision_hidden_states", None)
             vpm = getattr(target, "vpm", None)
-            if not callable(get_hidden) or vpm is None:
-                continue
+            if callable(get_hidden) and vpm is not None:
+                yield get_hidden, vpm
+
+    def _encode_processed_vision_batch(self, processed: list[Any]) -> list[list[torch.Tensor]] | None:  # BatchFeature
+        """Encode every slice of the ``processed`` frames in one vision-tower call."""
+        for get_hidden, vpm in self._vision_encoders():
             try:
                 import torch
 
@@ -1982,10 +1989,21 @@ class MiniCPMO45Stage0DuplexRuntime:
         process_image = getattr(self.processor, "process_image", None)
         if not callable(process_image):
             return None
+        fast = getattr(self, "_bf16_vision_processor", None)
+        if fast is not None:
+            import torch
+
+            encoder = next(self._vision_encoders(), None)
+            weight = next(encoder[1].parameters(), None) if encoder is not None else None
+            if weight is None or weight.device.type != "npu" or weight.dtype != torch.bfloat16:
+                fast = None
         out: list[Any] = []
         for frame, max_slices in zip(frames, self._official_max_slice_nums(len(frames))):
             try:
-                out.append(process_image([frame], max_slice_nums=max_slices))
+                if fast is None:
+                    out.append(process_image([frame], max_slice_nums=max_slices))
+                else:
+                    out.append(fast.process(frame, max_slices))
             except Exception:  # noqa: BLE001 - prefill fails with a reason
                 return None
         return out
