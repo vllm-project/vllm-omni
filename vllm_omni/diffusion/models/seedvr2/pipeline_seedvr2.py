@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import ctypes
 import functools
-from collections.abc import Callable, Iterable, Iterator
+import math
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from fractions import Fraction
@@ -16,6 +18,7 @@ from typing import ClassVar
 import av
 import numpy as np
 import torch
+from av.sidedata.sidedata import Type as SideDataType
 from PIL import Image
 from torch import Tensor, nn
 from torch.nn import functional as F
@@ -137,6 +140,38 @@ class SourceVideo:
     audio_sample_rate: int | None
 
 
+def _quarter_turns_from_display_matrix(matrix: Sequence[int]) -> int:
+    """Quarter-turns (the ``np.rot90`` ``k``) mapping coded frames to display orientation.
+
+    The MOV/MP4 display matrix is a 3x3 fixed-point (16.16) transform in
+    row-major order. The angle matches FFmpeg's ``av_display_rotation_get``;
+    right-angle rotations are applied through ``np.rot90``. Mirrored matrices
+    (negative determinant) keep the coded orientation, because a flip cannot
+    be expressed as a rotation.
+    """
+    if len(matrix) < 9:
+        return 0
+    a, b = matrix[0] / 65536.0, matrix[1] / 65536.0
+    c, d = matrix[3] / 65536.0, matrix[4] / 65536.0
+    scale_a, scale_b = math.hypot(a, c), math.hypot(b, d)
+    if scale_a == 0.0 or scale_b == 0.0 or a * d - b * c < 0:
+        return 0
+    rotation = -math.degrees(math.atan2(b / scale_b, a / scale_a))
+    return round(rotation / 90) % 4
+
+
+def _display_quarter_turns(frame: av.VideoFrame) -> int:
+    """Quarter-turns rotating a decoded frame upright, from its DISPLAYMATRIX side data."""
+    side_data = frame.side_data
+    if side_data is None:
+        return 0
+    display_matrix = side_data.get(SideDataType.DISPLAYMATRIX)
+    if display_matrix is None:
+        return 0
+    words = (ctypes.c_int32 * (display_matrix.buffer_size // 4)).from_address(display_matrix.buffer_ptr)
+    return _quarter_turns_from_display_matrix(list(words[:9]))
+
+
 def read_video(
     path: str | Path, frame_pixels: int = MAX_FRAME_PIXELS, clip_pixels: int = MAX_CLIP_PIXELS
 ) -> tuple[torch.Tensor, SourceVideo]:
@@ -162,11 +197,19 @@ def _read_video(path: str | Path, frame_pixels: int, clip_pixels: int) -> tuple[
                 raise OmniClientError("SeedVR2 input exceeds the maximum duration")
         frames = []
         pts = []
+        quarter_turns: int | None = None
         for frame in container.decode(stream):
             validate_clip_size(len(frames) + 1, frame.height, frame.width, frame_pixels, clip_pixels)
             if frame.pts is None:
                 raise OmniClientError("SeedVR2 input video is missing frame timestamps")
-            frames.append(torch.from_numpy(frame.to_ndarray(format="rgb24")))
+            if quarter_turns is None:
+                # The display matrix is a stream-level property; the first frame carries it.
+                quarter_turns = _display_quarter_turns(frame)
+            array = frame.to_ndarray(format="rgb24")
+            if quarter_turns:
+                # np.rot90 returns a negative-stride view that torch.from_numpy rejects.
+                array = np.ascontiguousarray(np.rot90(array, quarter_turns))
+            frames.append(torch.from_numpy(array))
             pts.append(frame.pts)
         if not frames:
             raise OmniClientError("SeedVR2 input video contains no decoded frames")

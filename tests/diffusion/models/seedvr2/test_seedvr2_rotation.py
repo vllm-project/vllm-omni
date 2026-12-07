@@ -1,0 +1,109 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Display-rotation handling in SeedVR2 input loading.
+
+Regression tests for https://github.com/vllm-project/vllm-omni/issues/11795:
+a portrait MOV whose only orientation signal is the display matrix reached the
+model sideways because the coded frames were used as-is.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from vllm_omni.diffusion.models.seedvr2.pipeline_seedvr2 import (
+    _quarter_turns_from_display_matrix,
+    read_video,
+)
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+_HEIGHT, _WIDTH = 48, 64
+_IDENTITY = [65536, 0, 0, 0, 65536, 0, 0, 0, 1073741824]
+
+
+def _pattern() -> np.ndarray:
+    """An asymmetric pattern: a wrong rotation is visible, not just a blur."""
+    image = np.zeros((_HEIGHT, _WIDTH, 3), dtype=np.uint8)
+    image[0, :, 1] = np.linspace(0, 255, _WIDTH).astype(np.uint8)
+    image[:, 0, 2] = np.linspace(0, 255, _HEIGHT).astype(np.uint8)
+    image[2:10, 2:10] = (255, 0, 0)
+    return image
+
+
+def _rotated_matrix(rotation: float) -> list[int]:
+    """The display matrix FFmpeg writes for a given ``av_display_rotation_get`` angle."""
+    theta = np.radians(-rotation)
+    a, b = round(np.cos(theta) * 65536), round(np.sin(theta) * 65536)
+    return [a, b, 0, -b, a, 0, 0, 0, 1073741824]
+
+
+@pytest.mark.parametrize(
+    ("matrix", "expected"),
+    [
+        (_IDENTITY, 0),
+        (_rotated_matrix(-90), 3),  # iPhone portrait: coded landscape, displayed upright
+        (_rotated_matrix(90), 1),
+        (_rotated_matrix(180), 2),
+        (_rotated_matrix(270), 3),
+        ([-65536, 0, 0, 0, 65536, 0, 0, 0, 1073741824], 0),  # mirrored: no rotation-only fix
+        ([0, 0, 0, 0, 0, 0, 0, 0, 0], 0),  # degenerate scales
+        ([65536, 0, 0], 0),  # truncated matrix
+    ],
+)
+def test_quarter_turns_from_display_matrix(matrix: list[int], expected: int) -> None:
+    assert _quarter_turns_from_display_matrix(matrix) == expected
+
+
+def _write_clip(path: Path, rotation: float | None) -> None:
+    """Mux a tiny constant-rate clip; with ``rotation`` the frames carry a display matrix."""
+    import av
+
+    if rotation is not None and not hasattr(av.video.stream.VideoStream, "set_display_rotation"):
+        pytest.skip("writing a display-matrix fixture needs PyAV >= 17")
+    container = av.open(str(path), "w")
+    stream = container.add_stream("mpeg4", rate=8)
+    stream.width, stream.height = _WIDTH, _HEIGHT
+    stream.pix_fmt = "yuv420p"
+    if rotation is not None:
+        stream.set_display_rotation(rotation)
+    pattern = _pattern()
+    for index in range(4):
+        frame = av.VideoFrame.from_ndarray(pattern, format="rgb24")
+        frame.pts = index
+        for packet in stream.encode(frame):
+            container.mux(packet)
+    for packet in stream.encode():
+        container.mux(packet)
+    container.close()
+
+
+@pytest.mark.parametrize(("rotation", "k"), [(-90.0, 3), (90.0, 1), (180.0, 2)])
+def test_read_video_applies_display_rotation(tmp_path: Path, rotation: float, k: int) -> None:
+    clip = tmp_path / "rotated.mov"
+    _write_clip(clip, rotation)
+    frames, _ = read_video(clip)
+    expected = np.ascontiguousarray(np.rot90(_pattern(), k))
+    assert frames.shape == (4, *expected.shape)
+    assert frames.dtype == torch.uint8
+    # mpeg4 is lossy; the comparison only needs to beat the unrotated reading decisively.
+    actual = frames[0].numpy().astype(np.int16)
+    rotated_error = np.abs(actual - expected.astype(np.int16)).mean()
+    # The 180-degree-off reading has the same shape, so the comparison is decisive.
+    wrong = np.ascontiguousarray(np.rot90(_pattern(), (k + 2) % 4))
+    wrong_error = np.abs(actual - wrong.astype(np.int16)).mean()
+    assert rotated_error < 12
+    assert rotated_error < wrong_error
+
+
+def test_read_video_without_display_rotation_keeps_coded_orientation(tmp_path: Path) -> None:
+    clip = tmp_path / "plain.mov"
+    _write_clip(clip, None)
+    frames, _ = read_video(clip)
+    assert frames.shape == (4, _HEIGHT, _WIDTH, 3)
+    actual = frames[0].numpy().astype(np.int16)
+    assert np.abs(actual - _pattern().astype(np.int16)).mean() < 12
