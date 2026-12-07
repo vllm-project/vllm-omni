@@ -335,6 +335,29 @@
         "seed_tts_locale": "en",
         "percentile-metrics": "e2el,audio_rtf,audio_ttfp,audio_icl,audio_duration",
         "baseline": {
+          "H100": {
+            "median_audio_ttfp_ms": [
+              78.9463
+            ],
+            "median_audio_rtf": [
+              0.0959
+            ],
+            "request_throughput": [
+              2.2861
+            ],
+            "mean_e2el_ms": [
+              437.0467
+            ],
+            "mean_audio_ttfp_ms": [
+              81.316
+            ],
+            "mean_audio_rtf": [
+              0.0978
+            ],
+            "audio_throughput": [
+              10.4248
+            ]
+          },
           "A3": {
             "median_audio_ttfp_ms": [
               125.1279
