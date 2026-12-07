@@ -338,6 +338,7 @@ steps:
         timeout_in_minutes: 180
         source_file_dependencies: omni_qwen3_omni_function
         env:
+          VLLM_CI_PREWARM_HF_MODELS: "Qwen/Qwen3-Omni-30B-A3B-Instruct"
           VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
           PYTHONFAULTHANDLER: "1"
           QWEN3_OMNI_ARTIFACT_DIR: "$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-qwen3-omni-function-expansion"
@@ -360,6 +361,8 @@ steps:
         grade: Blocking
         timeout_in_minutes: 180
         source_file_dependencies: [omni_qwen3_omni_accuracy, ci_rocm]
+        env:
+          VLLM_CI_PREWARM_HF_MODELS: "Qwen/Qwen3-Omni-30B-A3B-Instruct"
         artifact_paths:
           - artifacts/rocm-qwen3-omni-accuracy/**/*
           - tests/e2e/accuracy/qwen3_omni/results/qwen_omni_acc/*.json
@@ -444,6 +447,7 @@ steps:
         artifact_paths:
           - artifacts/rocm-qwen3-omni-aiter-smoke/**/*
         env:
+          VLLM_CI_PREWARM_HF_MODELS: "Qwen/Qwen3-Omni-30B-A3B-Instruct"
           QWEN3_OMNI_EXPECT_AITER_MM_ENCODER: "1"
         commands:
           - export VLLM_ROCM_USE_AITER=1
@@ -511,6 +515,7 @@ steps:
         timeout_in_minutes: 180
         source_file_dependencies: [omni_qwen3_omni_perf, ci_rocm]
         env:
+          VLLM_CI_PREWARM_HF_MODELS: "Qwen/Qwen3-Omni-30B-A3B-Instruct"
           MIOPEN_FIND_MODE: "FAST"
           OMP_NUM_THREADS: "1"
           OPENBLAS_NUM_THREADS: "1"
@@ -1200,6 +1205,7 @@ steps:
         timeout_in_minutes: 180
         source_file_dependencies: omni_minicpmo_4_5_accuracy
         env:
+          VLLM_CI_PREWARM_HF_MODELS: "openbmb/MiniCPM-o-4_5"
           ROCM_E2E_TIMEOUT_MINUTES: "165"
           ACC_BENCH_RESULT_DIR: "$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-minicpmo-daily-omni-accuracy/results"
         artifact_paths:
@@ -1234,6 +1240,7 @@ steps:
         timeout_in_minutes: 180
         source_file_dependencies: omni_minicpmo_4_5_accuracy
         env:
+          VLLM_CI_PREWARM_HF_MODELS: "openbmb/MiniCPM-o-4_5"
           ROCM_E2E_TIMEOUT_MINUTES: "165"
           SEED_TTS_WER_EVAL: "1"
           SEED_TTS_SIM_EVAL: "1"
@@ -2058,6 +2065,8 @@ steps:
         grade: Blocking
         timeout_in_minutes: 180
         source_file_dependencies: omni_qwen3_omni_duplex_playback_function
+        env:
+          VLLM_CI_PREWARM_HF_MODELS: "Qwen/Qwen3-Omni-30B-A3B-Instruct"
         artifact_paths:
           - artifacts/rocm-qwen3-omni-duplex-playback/**/*
         commands:
