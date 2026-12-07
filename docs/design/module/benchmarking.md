@@ -53,11 +53,6 @@ when an enabled workload requires `server_vad`. This CPU preflight uses the
 effective deploy configuration, including inherited VAD model paths. It does
 not create the model engine or a duplex session.
 
-For streaming `/v1/audio/speech`, `audio_icl` measures the client-observed
-time between successive non-empty PCM reads from a successful response.
-The benchmark reports these intervals in milliseconds. It also reports audio
-TTFP. The endpoint emits no text tokens, so it cannot measure text TTFT.
-
 HunyuanImage distilled performance cases on A3 share the GPU workload
 JSONs and DFX Omni runner. The four-device layouts are AR TP2 plus DiT SP2
 (EP2, VAE patch2, image edits, concurrency 1/16), and standalone DiT SP4
