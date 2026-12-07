@@ -208,6 +208,7 @@ class CEOverlapUlysses:
                 self.stage_qkv = prepare_ce_qkv_staging(query, key, value, self.self_inputs[0], n, rank, k)
                 self.staging_pitches = pitches
         compute = torch.cuda.current_stream(self.device)
+        capturing = torch.cuda.is_current_stream_capturing()
         self.epoch += 1
         width, hpr = hc * d * es, h // n
 
@@ -228,7 +229,8 @@ class CEOverlapUlysses:
                     dst = self.peer_base[p] + offset
                     self._copy(stream, dst, width, ptr + head0 * d * es, pitch, width, s)
                 self._signal(stream, p, "in", c)
-            self.ev_in_done[p].record(stream)
+            if capturing:
+                self.ev_in_done[p].record(stream)
 
         if fused_staging and self.stage_qkv is not None:
             self.stage_qkv(query, key, value)
@@ -236,9 +238,6 @@ class CEOverlapUlysses:
             for dst, x in zip(self.self_inputs, (query, key, value)):
                 dst.copy_(x[0, :, rank * hpr : (rank + 1) * hpr].view(s, k, hc, d).permute(1, 0, 2, 3))
 
-        for p in self.peers:
-            self.t_out[p].wait_event(self.ev_inputs)
-            self._wait(self.t_out[p], p, "ready")
         pending = []
         for c in range(k):
             for p in self.peers:
@@ -252,6 +251,7 @@ class CEOverlapUlysses:
             col0 = rank * hpr + c * hc
             for p in self.peers:
                 stream = self.t_out[p]
+                # ev_attn follows all peer IN signals, and therefore their READY.
                 stream.wait_event(self.ev_attn[c])
                 dst = self.peer_base[p] + self.out_off + col0 * d * es
                 self._copy(stream, dst, h * d * es, out.data_ptr() + p * s * width, width, width, s)
@@ -262,7 +262,10 @@ class CEOverlapUlysses:
 
         # Every peer's output rows have landed; sources and chunk outputs may be released afterwards.
         for p in self.peers:
-            compute.wait_event(self.ev_in_done[p])
+            # Peer OUT follows its reads of every IN from this rank. Only capture
+            # also needs an explicit local edge joining the input stream.
+            if capturing:
+                compute.wait_event(self.ev_in_done[p])
             compute.wait_event(self.ev_out_done[p])
             self._wait(compute, p, "out")
         del pending

@@ -277,19 +277,6 @@ class _CEPlan:
         p, rank = world_size, handle.rank
         order = [rank ^ i for i in range(p)] if p & (p - 1) == 0 else [(rank + i) % p for i in range(p)]
         self.remote = order[1:]
-        self.local_qkv = None
-        self.stage_qkv = None
-        if (
-            self.coalesce_inputs
-            and shared.is_cuda
-            and not reverse
-            and all(x.dtype == torch.bfloat16 for x in inputs)
-            and inputs[0].shape[0] == 1
-            and inputs[0].numel() > 0
-        ):
-            local_elements = inputs[0].numel() // p
-            self.local_qkv = shared[rank * local_elements :]
-
         self.operations: list[list[tuple[int, int, list[int] | _Memcpy3DParams]]] = [[] for _ in range(p)]
         section = 0
         for index, x in enumerate(inputs):
@@ -363,30 +350,13 @@ class _CEPlan:
                     result = runtime.lib.cudaMemcpy3DAsync(ctypes.byref(args), stream)
                 runtime.CUDART_CHECK(result)
 
-        aligned = self.local_qkv is not None and all(ptr % 16 == 0 for ptr in pointers)
-        if (
-            self.local_qkv is not None
-            and aligned
-            and self.stage_qkv is None
-            and not torch.cuda.is_current_stream_capturing()
-        ):
-            from vllm_omni.diffusion.distributed.ce_qkv_staging import prepare_ce_qkv_staging
-
-            query, key, value = inputs
-            self.stage_qkv = prepare_ce_qkv_staging(
-                query, key, value, self.local_qkv, len(self.operations), self.handle.rank, 1
-            )
-
         # Peers must finish their previous copy-outs before we overwrite them.
         self.handle.barrier()
         self.ready.record(self.current)
         self.transfer.wait_event(self.ready)
         for peer in self.remote:
             emit(peer, self.transfer.cuda_stream)
-        if not aligned or self.stage_qkv is None:
-            emit(self.handle.rank, self.current.cuda_stream)
-        else:
-            self.stage_qkv(*inputs)
+        emit(self.handle.rank, self.current.cuda_stream)
         self.done.record(self.transfer)
         self.current.wait_event(self.done)
         self.handle.barrier()
