@@ -68,7 +68,7 @@ def test_projection_cache_follows_merged_rows_across_requests(capacity):
     device = torch.device("cpu")
     rows = torch.arange(3 * _H, dtype=torch.float32).view(3, _H)
     for _ in range(2):
-        embed = {"decode": rows[:2], "decode_text_ids": [7, 8]}
+        embed = {"decode": rows[:2], "decode_projection_keys": ["a", "b"]}
         for i in range(3):
             if i == 1:
                 # An untagged capture arrives behind an already queued row.
@@ -78,9 +78,9 @@ def test_projection_cache_follows_merged_rows_across_requests(capacity):
             torch.testing.assert_close(actual, model.talker.text_projection(rows[i : i + 1]), rtol=0, atol=0)
             embed.update(update["embed"])
     assert (model._text_cache_hits, model._text_cache_misses) == (capacity, 4 - capacity)
-    assert set(model._projected_text) == set(range(7, 7 + capacity))
+    assert set(model._projected_text) == set(["a", "b"][:capacity])
     assert model._text_cache_bytes == model._text_cache_max_bytes
-    assert model._queued_text_ids({"decode": rows, "decode_text_ids": [8]}) == [None] * 3
+    assert model._queued_projection_keys({"decode": rows, "decode_projection_keys": ["b"]}) == [None] * 3
 
 
 def _code2wav_with_connector(monkeypatch, connector, *, async_chunk=True, enforce_eager=False):
@@ -177,7 +177,7 @@ def test_kernel_format_reload_invalidates_talker_projection():
 
     def project():
         return model._thinker_decode_to_talker_decode(
-            {"embed": {"decode": row, "decode_text_ids": [7]}}, row.device, {}
+            {"embed": {"decode": row, "decode_projection_keys": ["a"]}}, row.device, {}
         )
 
     before = project()

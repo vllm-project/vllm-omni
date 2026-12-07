@@ -1489,8 +1489,8 @@ class Qwen3OmniMoeForConditionalGeneration(
             update_dict.setdefault("meta", {})["eos_emitted"] = False
         self._talker_cache_thinker_decode_embeds(embed, update_dict)
         if getattr(self, "_projected_text", None) is not None and not meta.get("resumable"):
-            update_dict["embed"]["pending_text_ids"] = self._queued_text_ids(embed)
-            update_dict["embed"]["decode_text_ids"] = None
+            update_dict["embed"]["pending_projection_keys"] = self._queued_projection_keys(embed)
+            update_dict["embed"]["decode_projection_keys"] = None
 
         return req_input_ids[start_index:end_index], req_embeds[start_index:end_index], update_dict
 
@@ -1623,10 +1623,13 @@ class Qwen3OmniMoeForConditionalGeneration(
         return talker_input_id, talker_input_embed, trailing_text_hidden_all
 
     @staticmethod
-    def _queued_text_ids(embed: Embeddings) -> list[int | None]:
-        """Match IDs to pending and incoming rows, falling back for untagged tensors."""
+    def _queued_projection_keys(embed: Embeddings) -> list[str | None]:
+        """Match cache keys to pending and incoming rows, falling back for untagged tensors."""
         keys = []
-        for data_field, id_field in (("cached_decode", "pending_text_ids"), ("decode", "decode_text_ids")):
+        for data_field, id_field in (
+            ("cached_decode", "pending_projection_keys"),
+            ("decode", "decode_projection_keys"),
+        ):
             rows = embed.get(data_field)
             if rows is None or not rows.numel():
                 continue
@@ -1652,13 +1655,15 @@ class Qwen3OmniMoeForConditionalGeneration(
         cached_thinker_decode_embeds = embed.get("cached_decode", None)
         thinker_decode_embed = embed.get("decode", None)
         if not meta.get("resumable", False) or meta.get("decode_span", False):
-            projection_id = None
+            projection_key = None
             if getattr(self, "_projected_text", None) is not None and not meta.get("resumable", False):
-                keys = self._queued_text_ids(embed)
-                projection_id = keys[0] if keys else None
-                update_dict.setdefault("embed", {}).update(pending_text_ids=keys[1:], decode_text_ids=None)
+                keys = self._queued_projection_keys(embed)
+                projection_key = keys[0] if keys else None
+                update_dict.setdefault("embed", {}).update(
+                    pending_projection_keys=keys[1:], decode_projection_keys=None
+                )
             return self._next_thinker_decode_text_step(
-                cached_thinker_decode_embeds, thinker_decode_embed, meta, device, update_dict, projection_id
+                cached_thinker_decode_embeds, thinker_decode_embed, meta, device, update_dict, projection_key
             )
         start_index = meta.get("num_processed_tokens", 0)
         if cached_thinker_decode_embeds is not None and start_index < cached_thinker_decode_embeds.shape[0]:
@@ -1690,7 +1695,7 @@ class Qwen3OmniMoeForConditionalGeneration(
         meta: OmniPayloadMeta,
         device: torch.device,
         update_dict: OmniPayload,
-        projection_id: int | None = None,
+        projection_key: str | None = None,
     ) -> torch.Tensor:
         """Take the oldest unconsumed Thinker decode row as this step's text.
 
@@ -1717,21 +1722,21 @@ class Qwen3OmniMoeForConditionalGeneration(
             return self.tts_eos_embed.to(device)
         pending = to_device_nonblocking(pending, device)
         embed_update["cached_decode"] = pending[1:] if pending.shape[0] > 1 else None
-        if projection_id is None:
+        if projection_key is None:
             return self.talker.text_projection(pending[:1]).to(device)
-        value = self._projected_text.get(projection_id)
+        value = self._projected_text.get(projection_key)
         if value is None:
             value = self.talker.text_projection(pending[:1]).to(device)
             cache_bytes = self._text_cache_bytes + value.untyped_storage().nbytes()
             if cache_bytes <= self._text_cache_max_bytes:
-                self._projected_text[projection_id] = value.detach()
+                self._projected_text[projection_key] = value.detach()
                 self._text_cache_bytes = cache_bytes
             self._text_cache_misses += 1
         else:
             if getattr(self, "_text_cache_verify_remaining", 0) > 0:
                 direct = self.talker.text_projection(pending[:1]).to(device)
                 if not torch.equal(direct, value):
-                    raise RuntimeError(f"Cached Talker text projection disagrees for token {projection_id}")
+                    raise RuntimeError(f"Cached Talker text projection disagrees for embedding {projection_key}")
                 self._text_cache_verify_remaining -= 1
                 if not self._text_cache_verify_remaining:
                     logger.info("Talker text projection warmup verification complete")

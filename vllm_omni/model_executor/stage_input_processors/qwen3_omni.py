@@ -3,6 +3,7 @@
 # Copyright 2025 The Qwen team.
 """Stage input processor for Qwen3 Omni MoE: Thinker → Talker transition."""
 
+import hashlib
 import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -881,7 +882,8 @@ def thinker2talker_async_chunk(
         # Only the explicitly published sample is a static text embedding
         # for the ID sampled on this step. Layer captures can refer to the
         # preceding token, prompt data, or a speculative span.
-        cache_ids = None
+        decode = thinker_emb.detach().cpu()
+        cache_keys = None
         producer_config = getattr(transfer_manager, "vllm_config", None)
         if (
             sampled_stream
@@ -894,10 +896,12 @@ def thinker2talker_async_chunk(
             sample_ids = getattr(request, "sampled_token_ids", None)
             if extra.get("talker_text_projection_cache") is True and isinstance(sample_ids, list):
                 if len(sample_ids) == 1 and sample_ids[0] == getattr(request, "last_output_token_id", None):
-                    cache_ids = sample_ids
+                    # A stage-local reload can change this row without notifying the Talker.
+                    raw = decode.contiguous().view(torch.uint8).numpy()
+                    cache_keys = [f"{decode.dtype}:{hashlib.sha256(raw).hexdigest()}"]
         payload = OmniPayloadStruct(
             meta=meta,
-            embed=EmbeddingsStruct(decode=thinker_emb.detach().cpu(), decode_text_ids=cache_ids),
+            embed=EmbeddingsStruct(decode=decode, decode_projection_keys=cache_keys),
             speaker=speaker,
             language=language,
         )

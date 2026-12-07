@@ -22,7 +22,9 @@ for LoRA, resumable requests and Thinkers configured for weight transfer. The re
 300 MiB per Talker worker by default. Set
 `talker_text_projection_cache_max_mib` in the connector's `extra` to set a
 different budget. A miss beyond the budget projects the embedding directly.
-Reloading Talker weights clears its entries. Reloading Code2Wav weights releases
+The key includes a digest of the CPU embedding that the Thinker sends. A
+stage-local Thinker reload or a different replica can therefore reuse a
+projection only for matching input values. Reloading Talker weights clears its entries. Reloading Code2Wav weights releases
 the windowed and incremental graphs and clears slot history before rebuilding
 the Snake activation buffers.
 
