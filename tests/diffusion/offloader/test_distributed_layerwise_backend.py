@@ -48,6 +48,7 @@ from vllm_omni.diffusion.offloader.host_registration import (
 )
 from vllm_omni.diffusion.offloader.module_residency import PinnedModuleStager
 from vllm_omni.diffusion.offloader.offload_plan import (
+    BackingKind,
     OffloadPlan,
     get_offload_plan,
 )
@@ -1998,6 +1999,86 @@ class TestMmapWeightLoading:
                 registry = getattr(module, "_hook_registry", None)
                 if registry is not None:
                     assert registry.get_hook("distributed_layerwise_offload") is None
+
+    def test_pinned_dit_keeps_ordinary_weights_beside_a_planned_dit(self, tmp_path, patched_offload_runtime):
+        class Transformer(nn.Module):
+            _layerwise_offload_blocks_attrs = ["blocks"]
+
+            def __init__(self):
+                super().__init__()
+                self.blocks = nn.ModuleList([nn.Linear(2, 2, bias=False) for _ in range(2)])
+
+            def forward(self, x):
+                for block in self.blocks:
+                    x = block(x)
+                return x
+
+        class Pipeline(nn.Module):
+            _offload_plan = OffloadPlan(component_backing={"transformer_2": BackingKind.PINNED})
+
+            def __init__(self):
+                super().__init__()
+                self.transformer = Transformer()
+                self.transformer_2 = Transformer()
+
+            @staticmethod
+            def _remap_ckpt_key(key):
+                return key
+
+        pipeline = Pipeline()
+        with torch.no_grad():
+            for block in pipeline.transformer.blocks:
+                block.weight.copy_(torch.randn_like(block.weight))
+            for block in pipeline.transformer_2.blocks:
+                block.weight.copy_(torch.randn_like(block.weight))
+        planned_weights = {
+            name: parameter.detach().clone()
+            for name, parameter in pipeline.named_parameters()
+            if name.startswith("transformer.")
+        }
+        pinned_weights = {
+            name: parameter.detach().clone()
+            for name, parameter in pipeline.named_parameters()
+            if name.startswith("transformer_2.")
+        }
+        x = torch.randn(1, 2)
+        with torch.no_grad():
+            expected_planned = pipeline.transformer(x)
+            expected_pinned = pipeline.transformer_2(x)
+        checkpoint_file = tmp_path / "model.safetensors"
+        save_file(planned_weights, str(checkpoint_file))
+        plan = HostWeightPlan(
+            backing_kind="checkpoint_mmap",
+            bindings={
+                name: TensorBinding(checkpoint_key=name, file_path=str(checkpoint_file)) for name in planned_weights
+            },
+            planned_source_prefixes=frozenset({"transformer."}),
+        )
+        backend = DistributedLayerwiseOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                pin_cpu_memory=False,
+            ),
+            torch.device("cpu"),
+            host_weight_plan=plan,
+        )
+
+        try:
+            backend.enable(pipeline)
+            # The backend stages the PINNED DiT instead of converting it to
+            # meta; its forward below proves the ordinary weights survived.
+            assert all(not parameter.is_meta for parameter in pipeline.transformer_2.parameters())
+            with torch.no_grad():
+                torch.testing.assert_close(pipeline.transformer(x), expected_planned)
+                torch.testing.assert_close(pipeline.transformer_2(x), expected_pinned)
+        finally:
+            backend.disable()
+
+        for name, parameter in pipeline.named_parameters():
+            torch.testing.assert_close(
+                parameter,
+                planned_weights.get(name, pinned_weights.get(name)),
+            )
 
     def test_runs_model_post_load_hook(self, tmp_path, patched_offload_runtime):
         pipeline = _MmapPostLoadPipeline()
