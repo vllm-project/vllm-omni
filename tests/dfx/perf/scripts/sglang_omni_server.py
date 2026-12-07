@@ -35,6 +35,23 @@ def _executable() -> str:
     return shutil.which("sgl-omni") or "sgl-omni"
 
 
+def diffusion_executable(omni_executable: str | None = None) -> str:
+    """Absolute ``sglang`` binary for a diffusion server.
+
+    The comparison client venv is first on ``PATH`` and does not provide
+    ``sgl-omni``. Resolve ``sglang`` itself so its sibling interpreter is the
+    official SGLang environment.
+    """
+    candidate = _executable() if omni_executable is None else omni_executable
+    sibling = Path(shutil.which(candidate) or candidate).with_name("sglang")
+    if sibling.is_file():
+        return str(sibling.resolve())
+    found = shutil.which("sglang")
+    if found:
+        return found
+    return str(sibling)
+
+
 def _installed_revision(executable: str) -> str | None:
     # The server has its own environment; the benchmark client's distribution
     # metadata describes vLLM and cannot identify the SGLang installation.
@@ -108,8 +125,8 @@ class SglangOmniServer:
     def __enter__(self) -> SglangOmniServer:
         executable = _executable()
         if self.server_type == "sglang-diffusion":
-            launcher = Path(shutil.which(executable) or executable).with_name("sglang")
-            executable = str(launcher)
+            executable = diffusion_executable(executable)
+            launcher = Path(executable)
             self.server_revision = subprocess.check_output(
                 [
                     str(launcher.with_name("python3")),

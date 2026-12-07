@@ -254,7 +254,28 @@ def test_schedule_first_uploads_cuda_image_and_npu_cases(comparison_runner, tmp_
     minicpm = by_key["perf-sglang-npu-minicpm-o-seed-tts-c64"]
     assert minicpm["agents"] == {"queue": "ascend-a3", "resource_class": "npu-2"}
     assert minicpm["image"].endswith("sglang-omni-comparison-npu:${BUILDKITE_COMMIT}-a3")
-    assert {step["key"] for step in steps} == {cuda["key"], npu_image["key"], *(step["key"] for step in npu_cases)}
+    diffusion = by_key["image-build-sglang-diffusion"]
+    assert "if" not in diffusion
+    assert "docker/Dockerfile.sglang-diffusion" in diffusion["command"]
+    assert "sha256:e48aa4d5616bcd0c6e817a91625b0664148b389be8d542fc987021ac8a0a2475" in diffusion["command"]
+    omni_recipe = (ROOT / ".buildkite/cuda/test-sglang-omni.yml").read_text()
+    assert "sha256:5fc09edb6a0bb1d5b6992b543723c66d08f86d7a507e951e87e0d05db4ac766e" in omni_recipe
+    assert "docker/Dockerfile.other" in omni_recipe
+    diffusion_cases = [step for step in steps if step.get("depends_on") == "image-build-sglang-diffusion"]
+    assert [step["key"] for step in diffusion_cases] == [
+        "perf-sglang-hunyuan-image3-ar-dit",
+        "perf-sglang-hunyuan-image3-dit-sp4",
+    ]
+    assert all("-sglang-diffusion" in str(step) for step in diffusion_cases)
+    assert all("-sglang-omni" not in str(step) for step in diffusion_cases)
+    assert all("if" not in step for step in diffusion_cases)
+    assert {step["key"] for step in steps} == {
+        cuda["key"],
+        diffusion["key"],
+        npu_image["key"],
+        *(step["key"] for step in npu_cases),
+        *(step["key"] for step in diffusion_cases),
+    }
 
 
 @pytest.mark.parametrize("toml_available", [False, True])

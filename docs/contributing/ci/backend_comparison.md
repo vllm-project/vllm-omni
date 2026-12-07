@@ -65,11 +65,14 @@ rows that already have a matching source JSON. Each job calls
 | Qwen3-Omni Seed-TTS C64 | `perf-sglang-qwen3-omni-seed-tts-c64` | `h100_2` | `tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json` |
 | Qwen3-TTS Base C64 | `perf-sglang-qwen3-tts-base-c64` | `h100_2` | `tests/dfx/perf/adapters/qwen3_tts_base_h100_c64.json` |
 | MiniCPM Seed-TTS C64 | `perf-sglang-minicpm-o-seed-tts-c64` | `h100_2` | `tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json` |
+| HunyuanImage AR+DiT | `perf-sglang-hunyuan-image3-ar-dit` | `h100_4` | `tests/dfx/perf/adapters/hunyuan_image3_ar_dit_h100.json` |
+| HunyuanImage DiT SP4 | `perf-sglang-hunyuan-image3-dit-sp4` | `h100_4` | `tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_h100.json` |
 
 MiniCPM Seed-TTS selects only `seed-tts-c64` from
 `test_minicpmo_4_5_cuda_async_seed_tts` (1088 prompts, concurrency 64).
-It uses `h100_2` because the second card scores; the model topology is one
-GPU with two stage-2 replicas. Seed-TTS C1/C16/C32 are not jobs.
+It uses `h100_2` because the source case is marked for two cards. WER and SIM
+are off. The model topology is one GPU with two stage-2 replicas. Seed-TTS
+C1/C16/C32 are not jobs.
 
 MiniCPM and Qwen3-Omni duplexEval C1 adapters stay in the tree, but their CUDA
 and NPU jobs are not scheduled. SGLang-Omni does not implement the vLLM-Omni
@@ -80,10 +83,11 @@ The NPU Qwen3-Omni Seed-TTS adapter stays in the tree, but
 NPUGraph capture fails in sglang-omni / torch_npu (`aclnnNonzeroV2`). The H100
 job `perf-sglang-qwen3-omni-seed-tts-c64` remains.
 
-HunyuanImage AR+DiT and DiT SP4 adapters stay in the tree, but their CUDA and
-NPU jobs are not scheduled. sglang 0.5.23 cannot split AR and DiT devices, and
-its HunyuanImage3 pipeline always loads the AR module. H100 serve args still
-add `--quantization fp8` on top of the shared YAML. A3 INT8 is not mapped.
+HunyuanImage AR+DiT and DiT SP4 CUDA jobs use the SGLang 1.0.0 diffusion image
+(`image-build-sglang-diffusion`, tag `${BUILDKITE_COMMIT}-sglang-diffusion`).
+Their existing adapters and shared deploy YAML are unchanged: that YAML still
+does not split AR and DiT devices. H100 serve args still add `--quantization fp8`.
+NPU Hunyuan jobs stay unscheduled because A3 INT8 is not mapped.
 
 Rows without a matching source stay off this schedule: Qwen3-TTS 1-card C1,
 Qwen-Image, MiniMax H3, Wan2.2, H3-image, and lingbot
@@ -113,9 +117,9 @@ labels. This route does not upload the regular CUDA bootstrap/test pipelines
 or hardware mirrors.
 
 `BACKEND_COMPARISON_ONLY=1` does not set `BACKEND_COMPARISON_PLATFORM`. The
-first upload still builds the CUDA comparison image, and it also builds
-`image-build-sglang-omni-npu` and runs the NPU cases that depend on that
-image. Those NPU steps are not gated on `BACKEND_COMPARISON_PLATFORM=npu`.
+first upload still builds the CUDA SGLang-Omni comparison image, the SGLang
+1.0.0 diffusion image, and `image-build-sglang-omni-npu`, and it runs the
+diffusion and NPU cases that depend on those images. Those NPU steps are not gated on `BACKEND_COMPARISON_PLATFORM=npu`.
 After the CUDA image lock is recorded, the second upload is only the CUDA
 jobs. A targeted refresh stays on the CUDA image.
 Do not change labels to test the schedule: that would create a separate event.

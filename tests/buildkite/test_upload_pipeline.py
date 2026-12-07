@@ -171,13 +171,33 @@ def test_backend_comparison_pipeline_has_only_required_jobs() -> None:
         "perf-sglang-qwen3-omni-seed-tts-c64": ("tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json", "h100_2"),
         "perf-sglang-qwen3-tts-base-c64": ("tests/dfx/perf/adapters/qwen3_tts_base_h100_c64.json", "h100_2"),
         "perf-sglang-minicpm-o-seed-tts-c64": ("tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json", "h100_2"),
+        "perf-sglang-hunyuan-image3-ar-dit": (
+            "tests/dfx/perf/adapters/hunyuan_image3_ar_dit_h100.json",
+            "h100_4",
+        ),
+        "perf-sglang-hunyuan-image3-dit-sp4": (
+            "tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_h100.json",
+            "h100_4",
+        ),
     }
+    diffusion = by_key["image-build-sglang-diffusion"]
+    assert diffusion["if"] == cuda_if
+    assert diffusion["agents"] == {"queue": "medium_cpu_queue_premerge"}
+    diffusion_command = "\n".join(diffusion["commands"])
+    assert "docker/Dockerfile.sglang-diffusion" in diffusion_command
+    assert "${BUILDKITE_COMMIT}-sglang-diffusion" in diffusion_command
+    assert "sglang-omni" not in diffusion_command
+    omni_command = "\n".join(build["commands"])
+    assert "sha256:5fc09edb6a0bb1d5b6992b543723c66d08f86d7a507e951e87e0d05db4ac766e" in omni_command
+    assert "Dockerfile.other" in omni_command
     assert "nightly-sglang-omni-qwen3-omni" not in by_key
     assert "nightly-sglang-omni-qwen3-tts" not in by_key
     for key, (adapter, preset) in expected.items():
         step = by_key[key]
         assert step["if"] == cuda_if
-        assert step["depends_on"] == "image-build-sglang-omni"
+        assert step["depends_on"] == (
+            "image-build-sglang-diffusion" if preset == "h100_4" else "image-build-sglang-omni"
+        )
         assert step["mirror_hardwares"] == preset
         assert "agents" not in step and "plugins" not in step and "image" not in step
         rendered = "\n".join(step["commands"])

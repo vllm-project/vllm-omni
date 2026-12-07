@@ -28,6 +28,24 @@ steps:
     agents:
       queue: medium_cpu_queue_premerge
 
+  # Official SGLang 1.0.0 with diffusion. Does not install sglang-omni and does
+  # not replace the 0.5.23 SGLang-Omni comparison image above.
+  - label: ":docker: Build SGLang Diffusion comparison image"
+    key: image-build-sglang-diffusion
+    if: 'build.env("BACKEND_COMPARISON_PLATFORM") == null || build.env("BACKEND_COMPARISON_PLATFORM") == "" || build.env("BACKEND_COMPARISON_PLATFORM") == "cuda"'
+    timeout_in_minutes: 180
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - "aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin public.ecr.aws/q9t5s3a7"
+      - >-
+        docker build --progress=plain --file docker/Dockerfile.sglang-diffusion
+        --build-arg SGLANG_IMAGE=lmsysorg/sglang:v1.0.0@sha256:e48aa4d5616bcd0c6e817a91625b0664148b389be8d542fc987021ac8a0a2475
+        -t vllm-omni-ci-sglang-diffusion .
+      - "docker tag vllm-omni-ci-sglang-diffusion public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:${BUILDKITE_COMMIT}-sglang-diffusion"
+      - "docker push public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:${BUILDKITE_COMMIT}-sglang-diffusion"
+    agents:
+      queue: medium_cpu_queue_premerge
+
   - &cuda_case
     label: ":speaker: SGLang-Omni · Qwen3-Omni Seed-TTS · 2 H100 · C64"
     key: perf-sglang-qwen3-omni-seed-tts-c64
@@ -62,6 +80,34 @@ steps:
       - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json --output-dir tests/dfx/perf/results/generated/minicpm-o-seed-tts-c64
       - export BENCHMARK_DIR=tests/dfx/perf/results
       - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minicpm-o-seed-tts-c64/resolved.json --run-level full_model
+
+  # Existing HunyuanImage adapters. They need official SGLang Diffusion, not
+  # sglang-omni. Qwen-Image 2.1-turbo, MiniMax-H3 T2VA/fl2va, Wan2.2 TI2V-5B,
+  # H3-image, and lingbot world have no comparison adapter here, so they stay
+  # off this schedule. No NPU jobs are added for those models.
+  - &diffusion_case
+    label: ":frame_with_picture: SGLang Diffusion · HunyuanImage AR+DiT · 4 H100"
+    key: perf-sglang-hunyuan-image3-ar-dit
+    if: *cuda_if
+    mirror_hardwares: h100_4
+    depends_on: image-build-sglang-diffusion
+    timeout_in_minutes: 240
+    artifact_paths:
+      - tests/dfx/perf/results/**/*
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/hunyuan_image3_ar_dit_h100.json --output-dir tests/dfx/perf/results/generated/hunyuan-image3-ar-dit
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/hunyuan-image3-ar-dit/resolved.json --run-level full_model
+
+  - <<: *diffusion_case
+    label: ":frame_with_picture: SGLang Diffusion · HunyuanImage DiT SP4 · 4 H100"
+    key: perf-sglang-hunyuan-image3-dit-sp4
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/hunyuan_image3_dit_sp4_h100.json --output-dir tests/dfx/perf/results/generated/hunyuan-image3-dit-sp4
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/hunyuan-image3-dit-sp4/resolved.json --run-level full_model
 
   # MiniCPM and Qwen3-Omni duplexEval C1 adapters stay in the tree. Their CUDA
   # and NPU jobs are not scheduled: SGLang-Omni does not implement playback.ack

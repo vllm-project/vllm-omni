@@ -19,6 +19,7 @@ KUBERNETES_PLUGIN = "github.com/buildkite-plugins/kubernetes-buildkite-plugin"
 NPU_COMPARISON_IMAGE = (
     "swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/sglang-omni-comparison-npu:${BUILDKITE_COMMIT}-a3"
 )
+DIFFUSION_IMAGE_KEY = "image-build-sglang-diffusion"
 
 # CUDA jobs the comparison schedule and the label upload actually run.
 # Each key is an issue 192 row that already has a matching source JSON.
@@ -48,11 +49,12 @@ def _use_benchmark_client_check(step: dict) -> None:
 def _retarget_comparison_image(step: dict, preset: str) -> None:
     """Keep main's machine preset and point it at the comparison image tag."""
     if preset.startswith("h100_"):
+        suffix = "-sglang-diffusion" if step.get("depends_on") == DIFFUSION_IMAGE_KEY else "-sglang-omni"
         container = step["plugins"][0]["kubernetes"]["podSpec"]["containers"][0]
         image = container["image"]
         for token in ("${BUILDKITE_COMMIT}", "$BUILDKITE_COMMIT"):
             if image.endswith(token):
-                container["image"] = image[: -len(token)] + token + "-sglang-omni"
+                container["image"] = image[: -len(token)] + token + suffix
                 return
         raise ValueError(f"H100 preset image is not the standard CI tag: {image}")
     if preset.startswith("a3_"):
@@ -149,6 +151,20 @@ def weekly_npu_steps(rendered: dict) -> list[dict]:
     return [image, *cases]
 
 
+def weekly_diffusion_steps(rendered: dict) -> list[dict]:
+    """SGLang 1.0.0 diffusion image and the HunyuanImage cases that depend on it."""
+    image = copy.deepcopy(next(step for step in rendered["steps"] if step["key"] == DIFFUSION_IMAGE_KEY))
+    image.pop("if", None)
+    cases = []
+    for step in rendered["steps"]:
+        if step.get("depends_on") != DIFFUSION_IMAGE_KEY:
+            continue
+        job = copy.deepcopy(step)
+        job.pop("if", None)
+        cases.append(job)
+    return [image, *cases]
+
+
 def comparison_pipeline(
     *,
     weekly: bool = False,
@@ -180,8 +196,9 @@ def comparison_pipeline(
         image["command"] = "\n".join(commands)
         steps = [image]
         # The schedule sets only BACKEND_COMPARISON_ONLY=1. Refresh still asks
-        # for a CUDA model list and stays on the CUDA image.
+        # for a CUDA model list and stays on the SGLang-Omni image.
         if only_models is None:
+            steps.extend(weekly_diffusion_steps(rendered))
             steps.extend(weekly_npu_steps(rendered))
         return {"env": rendered.get("env", {}), "steps": steps}
     if environment is not None and not weekly:
