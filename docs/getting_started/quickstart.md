@@ -23,7 +23,7 @@ uv pip check
 ```
 
 These commands install the latest published release pair. A source checkout of
-`main` targets the vLLM 0.35.0rc1 pre-release instead, which is installed from
+`main` targets the vLLM 0.35.0rc2 pre-release instead, which is installed from
 a commit-scoped CUDA 13.2 (`cu132`) wheel index with a separately selected
 PyTorch backend; follow the
 [CUDA build-from-source instructions](installation/gpu.md#build-wheel-from-source).

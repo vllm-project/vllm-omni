@@ -59,7 +59,15 @@ BASE = "".join(takewhile(lambda char: char.isdigit() or char == ".", VERSION)).r
 # pinned one (an RC or the final release) is the only accepted variant.
 WRONG_VERSIONS = [
     version
-    for version in (BASE, f"{BASE}rc0", f"{BASE}rc1", f"{BASE}rc2", f"{BASE}.dev1+{GOOD}", f"{BASE}.post1")
+    for version in (
+        BASE,
+        f"{BASE}rc0",
+        f"{BASE}rc1",
+        f"{BASE}rc2",
+        f"{BASE}rc3",
+        f"{BASE}.dev1+{GOOD}",
+        f"{BASE}.post1",
+    )
     if version != VERSION
 ]
 PREAMBLE = "# Private runtime pin\n\n"

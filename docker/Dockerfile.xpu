@@ -1,5 +1,5 @@
-# Target vLLM release: v0.35.0rc1 at commit
-# 76491c69304a0da39d7a99d591000285745a0206, the same identity the CUDA and ROCm
+# Target vLLM release: v0.35.0rc2 at commit
+# c16520179720fa8b49a6c0af2333fee21c33bafc, the same identity the CUDA and ROCm
 # builds use. Keep VLLM_VERSION and VLLM_COMMIT aligned with the target vLLM
 # release on every rebase, here and in .buildkite/intel/pipeline-intel.yml.
 #
@@ -42,9 +42,9 @@ COPY . .
 
 ENV VLLM_OMNI_TARGET_DEVICE=xpu
 
-ARG VLLM_VERSION=v0.35.0rc1
-ARG VLLM_COMMIT=76491c69304a0da39d7a99d591000285745a0206
-ARG VLLM_XPU_WHEEL_SHA256=ee4d310796ce677c416f6e098dc45b341d8fd45b48d25ba476f1cbcf15212eb7
+ARG VLLM_VERSION=v0.35.0rc2
+ARG VLLM_COMMIT=c16520179720fa8b49a6c0af2333fee21c33bafc
+ARG VLLM_XPU_WHEEL_SHA256=27f53f4befb6c5342412a337708209fd81c87ea680991df50e7cc059f6b8c6a2
 
 # Install the target vLLM and keep the base's matching XPU Torch and Triton.
 # Exclude the separate triton-xpu package, which would overwrite Triton.

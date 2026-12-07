@@ -21,7 +21,7 @@ from vllm_omni.inputs.video import _AFFECTED_VLLM_VERSIONS, apply_opencv_capture
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
-_REVIEWED_NATIVE_CAPTURE_REUSE_VERSIONS = frozenset({"0.35.0rc0", "0.35.0rc1"})
+_REVIEWED_NATIVE_CAPTURE_REUSE_VERSIONS = frozenset({"0.35.0rc0", "0.35.0rc1", "0.35.0rc2"})
 
 requires_capture_reuse_workaround = pytest.mark.skipif(
     Version(vllm.__version__).public not in _AFFECTED_VLLM_VERSIONS
@@ -153,6 +153,7 @@ def test_native_video_decode_capture_count(video_bytes, native_decoder, monkeypa
         "0.34.1",
         "0.35.0rc0",
         "0.35.0rc1",
+        "0.35.0rc2",
         "0.33.0.post1",
         "0.33.0.dev1",
         "dev",

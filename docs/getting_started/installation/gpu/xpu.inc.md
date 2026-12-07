@@ -20,7 +20,7 @@ following the
 [vLLM XPU installation guide](https://github.com/vllm-project/vllm/blob/v0.34.0/docs/getting_started/installation/gpu.xpu.inc.md)
 for vLLM 0.34.0, the release the published 0.34.0 XPU wheel below is built
 for, including the oneAPI runtime packages it lists for XPU graph support.
-A source checkout of this branch instead targets vLLM 0.35.0rc1, installed
+A source checkout of this branch instead targets vLLM 0.35.0rc2, installed
 over that runtime; see the source and Docker build instructions below.
 
 #### Installation of vLLM-Omni
@@ -42,32 +42,32 @@ matching development runtime.
 
 # --8<-- [start:build-wheel-from-source]
 
-This checkout targets vLLM v0.35.0rc1 at commit
-`76491c69304a0da39d7a99d591000285745a0206`; it does not import on vLLM 0.34.0.
+This checkout targets vLLM v0.35.0rc2 at commit
+`c16520179720fa8b49a6c0af2333fee21c33bafc`; it does not import on vLLM 0.34.0.
 Start from a Python 3.12 environment (vLLM-Omni requires Python <3.14) that
 has the vLLM 0.34.0 XPU runtime installed as described above. That runtime
-ships the same Torch 2.15.0+xpu and Triton 3.9.0+xpu that vLLM 0.35.0rc1
+ships the same Torch 2.15.0+xpu and Triton 3.9.0+xpu that vLLM 0.35.0rc2
 requires.
 
 For development or Gradio demos, run from the Omni repository root. The
-command replaces vLLM with the official `0.35.0rc1+xpu` wheel from the
+command replaces vLLM with the official `0.35.0rc2+xpu` wheel from the
 commit-scoped index in the same solve as Omni's dependencies:
 
 ```bash
 python tools/build_gradio_pillow13.py --output-dir /tmp/gradio-pillow13
 VLLM_OMNI_TARGET_DEVICE=xpu uv pip install --no-build-isolation \
   --excludes <(printf 'torch\ntriton\ntriton-xpu\n') \
-  --extra-index-url https://wheels.vllm.ai/76491c69304a0da39d7a99d591000285745a0206/xpu \
+  --extra-index-url https://wheels.vllm.ai/c16520179720fa8b49a6c0af2333fee21c33bafc/xpu \
   --find-links https://vllm-project.github.io/vllm-xpu-kernels/whl/vllm-xpu-kernels/ \
   --extra-index-url https://download.pytorch.org/whl/xpu \
   --index-strategy unsafe-first-match \
-  'vllm==0.35.0rc1+xpu' -e '.[dev,demo]' \
+  'vllm==0.35.0rc2+xpu' -e '.[dev,demo]' \
   /tmp/gradio-pillow13/gradio-6.31.0+omni.pillow13-py3-none-any.whl
 uv pip check
 python -c 'import vllm, vllm._version as v; print(vllm.__version__, v.__commit_id__)'
 ```
 
-The last command should print `0.35.0rc1 g76491c693`. `--excludes` leaves the
+The last command should print `0.35.0rc2 gc16520179`. `--excludes` leaves the
 installed PyTorch and Triton builds in place.
 
 Keep the upstream PyTorch and Triton packages paired. See the
@@ -85,22 +85,22 @@ XPU runtime acceptance remains pending.
 DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile.xpu -t vllm-omni-xpu --shm-size=4g .
 ```
 
-The Dockerfile targets vLLM v0.35.0rc1 at commit
-`76491c69304a0da39d7a99d591000285745a0206`, the same release the CUDA and ROCm
+The Dockerfile targets vLLM v0.35.0rc2 at commit
+`c16520179720fa8b49a6c0af2333fee21c33bafc`, the same release the CUDA and ROCm
 builds use. No `vllm/vllm-openai-xpu` image is published for that tag, so the
 build starts from the published `vllm/vllm-openai-xpu:v0.34.0` image
 (`VLLM_BASE_TAG`) for the XPU runtime and installs the official
-`vllm==0.35.0rc1+xpu` wheel from
-`https://wheels.vllm.ai/76491c69304a0da39d7a99d591000285745a0206/xpu` together
+`vllm==0.35.0rc2+xpu` wheel from
+`https://wheels.vllm.ai/c16520179720fa8b49a6c0af2333fee21c33bafc/xpu` together
 with Omni's dependencies. Keep the base's PyTorch and Triton packages paired:
 the Dockerfile excludes them from the install and does not add the older
 `triton-xpu` package. The build then fails unless the installed wheel is
-`0.35.0rc1+xpu`, vLLM reports version `0.35.0rc1` and the pinned commit, and
+`0.35.0rc2+xpu`, vLLM reports version `0.35.0rc2` and the pinned commit, and
 Torch and Triton are unchanged from the base and satisfy that wheel's
 requirements. This check needs no XPU device.
 
 The resulting image combines the v0.34.0 image's system and PyTorch runtime
-with the v0.35.0rc1 Python packages; it is not an upstream v0.35.0rc1 XPU
+with the v0.35.0rc2 Python packages; it is not an upstream v0.35.0rc2 XPU
 image, and XPU runtime validation with this checkout remains pending.
 
 To target a different vLLM release, pass `--build-arg VLLM_VERSION=<tag>`,
