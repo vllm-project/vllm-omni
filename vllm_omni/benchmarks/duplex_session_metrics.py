@@ -212,7 +212,7 @@ def apply_session_stats_to_request_metrics(
     """Copy RFC #8325 turn fields onto request rows that share a ``response_id``.
 
     No-op when ``session_stats`` is omitted (server did not collect, or the
-    client never asked). Same keys as the Seed-TTS probe's ``turn_session_stats``.
+    client never asked).
     """
     if session_stats is None:
         return
