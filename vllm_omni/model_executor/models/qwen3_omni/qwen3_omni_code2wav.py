@@ -231,11 +231,7 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
         )
         if fused_snake:
             use_fused_snake(self.decoder)
-        # Opt-in: run upsample + decoder through Qwen3-TTS's time-major conv
-        # stack (one tensor-core GEMM per conv). It reads the fused SnakeBeta
-        # caches and keeps GEMM-layout weight copies, so the owner builds it
-        # with enable_time_major_conv() after precompute_snake_caches().
-        self._time_major_conv = bool(time_major_conv and fused_snake)
+        self._time_major_conv = time_major_conv and fused_snake
         if time_major_conv and not fused_snake:
             logger.warning("codec_time_major_conv is CUDA-only; keeping the reference Code2Wav decoder")
 
@@ -294,9 +290,6 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
         if count > 0:
             logger.info("Precomputed exp caches for %d SnakeBeta activations", count)
 
-    # Set from codec_time_major_conv in __init__; the stack is set by
-    # enable_time_major_conv() and is a plain object so it stays out of state_dict().
-    _time_major_conv = False
     _time_major_stack = None
 
     def enable_time_major_conv(self) -> None:
@@ -491,7 +484,6 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
 
     def _decode_waveform(self, hidden: torch.Tensor) -> torch.Tensor:
         if self._time_major_stack is not None:
-            # Same upsample + decoder on [batch, seq_len, hidden_size] activations.
             return self._time_major_stack(hidden).clamp(min=-1.0, max=1.0)
         # Stage 3: Upsampling
         hidden = hidden.permute(0, 2, 1)  # [batch, hidden_size, seq_len]

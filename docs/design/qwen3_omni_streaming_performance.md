@@ -142,7 +142,10 @@ semantics are unchanged; the stack applies Code2Wav's two-sided transposed-conv
 trim, and arithmetic is not bitwise-equivalent to the NCT path. It keeps
 GEMM-layout weight copies built after weight loading. Like the other codec
 kernel options, the Talker's first-frame decoder must use the same setting as
-Code2Wav, so set it in the shared connector extra.
+Code2Wav, so set it in the shared connector extra. Streaming requests admitted
+to a `codec_state_slots` slot are decoded by the stateful `CodecStream` and do
+not use the stack; non-streaming decodes, windowed fallback rows and the
+first-frame decoder do.
 
 ## Measured effect of the codec defaults
 

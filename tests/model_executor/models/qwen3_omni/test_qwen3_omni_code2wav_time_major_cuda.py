@@ -41,7 +41,7 @@ def test_time_major_stack_matches_reference_on_cuda(monkeypatch, dtype, tol, row
 def test_time_major_stack_replays_in_cuda_graph(monkeypatch):
     model = _cuda_code2wav(monkeypatch, torch.bfloat16)
     hidden = torch.randn(2, 50, model.config.hidden_size, device="cuda", dtype=torch.bfloat16)
-    eager = model._decode_waveform(hidden)  # also runs the Triton autotuning before capture
+    eager = model._decode_waveform(hidden)
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):

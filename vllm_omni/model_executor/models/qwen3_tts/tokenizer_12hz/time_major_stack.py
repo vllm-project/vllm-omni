@@ -53,12 +53,9 @@ class _Transposed:
         self.kernel_size = conv.kernel_size[0]
         self.stride = conv.stride[0]
         self.out_channels = conv.out_channels
-        # The overlap-add returns the transposed conv output with ``k - s`` trimmed on
-        # the right. Qwen3-Omni's Code2Wav also trims ``k - s`` on the left, dropping
-        # the first output block, which only the first input contributes to.
         pad = self.kernel_size - self.stride
-        left = int(getattr(causal_trans_conv, "left_pad", 0))
-        right = int(getattr(causal_trans_conv, "right_pad", pad))
+        left = causal_trans_conv.left_pad
+        right = causal_trans_conv.right_pad
         if right != pad or not 0 <= left <= pad:
             raise ValueError(f"unsupported transposed conv trim: left={left} right={right} kernel-stride={pad}")
         self.left_trim = left

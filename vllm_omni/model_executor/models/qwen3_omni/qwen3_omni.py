@@ -2180,7 +2180,6 @@ class Qwen3OmniMoeForConditionalGeneration(
         self._code2wav_capture_pending = False
         try:
             self.code2wav.precompute_snake_caches()
-            self.code2wav.enable_time_major_conv()
         except Exception:
             if self._code2wav_warmup_done or current_omni_platform.is_npu():
                 raise
@@ -2189,6 +2188,7 @@ class Qwen3OmniMoeForConditionalGeneration(
                 exc_info=True,
             )
         else:
+            self.code2wav.enable_time_major_conv()
             # NPU keeps capturing while the stage loads; vLLM's allocator
             # split limit does not apply there.
             if current_omni_platform.is_npu() or self._code2wav_warmup_done:

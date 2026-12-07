@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -16,7 +17,6 @@ def make_code2wav(monkeypatch, extra: dict, device: str = "cuda") -> Qwen3OmniMo
     """A small Code2Wav with the real upsample/decoder rates (1920 samples per frame)."""
     from vllm_omni.platforms import current_omni_platform
 
-    # The fused blocks are CUDA opt-ins; construct them, then run wherever the test runs.
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
     config = Qwen3OmniMoeCode2WavConfig(
         hidden_size=32,
@@ -37,7 +37,6 @@ def make_code2wav(monkeypatch, extra: dict, device: str = "cuda") -> Qwen3OmniMo
     ).eval()
     with torch.no_grad():
         for name, param in model.named_parameters():
-            # Non-trivial SnakeBeta and ConvNeXt scales so every term matters.
             if name.endswith(("alpha", "beta")):
                 param.uniform_(-0.5, 0.5)
             elif name.endswith("gamma"):
@@ -65,11 +64,8 @@ def test_time_major_stack_matches_reference_decoder(monkeypatch, frames):
     expected = reference_waveform(model, hidden)
     actual = model._decode_waveform(hidden)
 
-    # Each kernel-2s transposed conv trims kernel - stride on both sides: 555
-    # samples short of 1920 per frame at the real rates.
     assert actual.shape == expected.shape == (2, 1, 1920 * frames - 555)
     torch.testing.assert_close(actual, expected, rtol=0, atol=2e-5)
-    # The stack keeps weight copies outside the module tree.
     assert not any("time_major" in key for key in model.state_dict())
 
 
@@ -98,3 +94,31 @@ def test_time_major_stack_stays_off_without_cuda_device(monkeypatch):
 def test_time_major_stack_validates_config(monkeypatch, extra, message):
     with pytest.raises(ValueError, match=message):
         make_code2wav(monkeypatch, extra)
+
+
+def test_weight_reload_rebuilds_the_stack_after_the_snake_caches():
+    from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
+
+    model = object.__new__(Qwen3OmniMoeForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    model.code2wav = MagicMock()
+    model._code2wav_warmup_done = False
+
+    model.process_weights_after_loading()
+
+    calls = [name for name, _, _ in model.code2wav.method_calls]
+    assert calls == ["release_cudagraph", "precompute_snake_caches", "enable_time_major_conv"]
+
+
+def test_first_frame_decoder_builds_the_stack_after_loading():
+    from vllm_omni.model_executor.models.qwen3_omni.first_frame_decoder import Qwen3OmniFirstFrameDecoder
+
+    code2wav = MagicMock()
+    code2wav.config.num_quantizers = 16
+    code2wav.load_weights.return_value = set()
+    decoder = Qwen3OmniFirstFrameDecoder(code2wav, sample_rate=24000)
+
+    decoder.load_weights(iter(()))
+
+    calls = [name for name, _, _ in code2wav.method_calls]
+    assert calls == ["load_weights", "precompute_snake_caches", "enable_time_major_conv"]
