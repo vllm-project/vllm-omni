@@ -274,8 +274,8 @@ that new backend, but also changed the original SP1 reference. They and their
 FP32-bias cache, static-position cache and fused-RoPE optimizations are not
 part of the standard V2 implementation.
 
-For the real-weight case01 ViT input `[12096,1536]`, grid `[[3,84,48]]`,
-BF16 on eight Ascend 910B4 devices (CANN 9.0.1, PyTorch 2.10.0+cpu,
+For a real-weight ViT input `[12096,1536]` with grid `[[3,84,48]]`, BF16 on
+eight Ascend 910B4 devices (CANN 9.0.1, PyTorch 2.10.0+cpu,
 torch_npu 2.10.0.post2), the measured differences are:
 
 | SP8 V2 output vs native SP1 V2 | Relative L2 | Max absolute error | Cosine similarity |
@@ -285,24 +285,25 @@ torch_npu 2.10.0.post2), the measured differences are:
 | DeepStack 1 | 1.39569% | 0.4375 | 0.99990260 |
 | DeepStack 2 | 2.39187% | 0.3603515625 | 0.99971399 |
 
-The final V2 source reproduced both stored SP1 and SP8 case01 outputs byte
-for byte. The same eight-rank validation also measured the other two grids:
+The final V2 source reproduced the previously stored SP1 and SP8 outputs for
+this input byte for byte. The same eight-rank validation also measured two
+other grids:
 
 | Input grid | Final relative L2 | DeepStack 0 | DeepStack 1 | DeepStack 2 |
 | --- | ---: | ---: | ---: | ---: |
-| `[[3,84,48]]` (case01 capture) | 3.09917% | 0.81340% | 1.39569% | 2.39187% |
-| `[[3,80,44]]` (earlier case01 capture) | 3.46311% | 0.86966% | 1.58146% | 2.61116% |
-| `[[1,32,32]]` (1024-token diagnostic slice) | 4.72267% | 1.03269% | 2.00299% | 3.24076% |
+| `[[3,84,48]]` (12096 tokens) | 3.09917% | 0.81340% | 1.39569% | 2.39187% |
+| `[[3,80,44]]` (10560 tokens) | 3.46311% | 0.86966% | 1.58146% | 2.61116% |
+| `[[1,32,32]]` (1024 tokens) | 4.72267% | 1.03269% | 2.00299% | 3.24076% |
 
-Relative L2 is `||SP8 - SP1||_2 / ||SP1||_2`; the four case01 outputs have
-shape `[3024,5120]`. These are component tensor distances, not percentages of
-video-quality degradation or independent FP32-reference errors. Repeated
-same-configuration ViT outputs were byte-identical in the measured run.
-Complete case01 and case06 three-arm video comparisons (native SP1, SP8 V2,
-experimental SP8 V3; two full warmups and one formal generation per arm)
-passed media-integrity checks, but neither those checks nor tensor cosine
-similarity establish a visual-quality pass or absence of artifacts. Full
-generation can vary on repeated requests even when ViT outputs repeat.
+Relative L2 is `||SP8 - SP1||_2 / ||SP1||_2`; the four outputs for the
+`[[3,84,48]]` grid have shape `[3024,5120]`. These are component tensor
+distances, not percentages of video-quality degradation or independent
+FP32-reference errors. Repeated same-configuration ViT outputs were
+byte-identical in the measured run. End-to-end video generations with native
+SP1 and SP8 V2 passed media-integrity checks, but neither those checks nor
+tensor cosine similarity establish a visual-quality pass or absence of
+artifacts. Full generation can vary on repeated requests even when ViT
+outputs repeat.
 
 Keep vision SP at `1` for workloads requiring the native baseline's exact
 output, and qualify numerical and visual quality on the target shapes before
