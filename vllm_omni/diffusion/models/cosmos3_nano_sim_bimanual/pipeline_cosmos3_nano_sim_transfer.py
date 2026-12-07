@@ -159,10 +159,12 @@ def _transfer_media_source(sampling_params: Any, prompt_data: Any) -> Any:
         return control_video
     for hint in TRANSFER_HINTS:
         raw_hint = _request_value(sampling_params, prompt_data, hint)
-        if isinstance(raw_hint, Mapping):
-            for key in ("control", "control_path"):
-                if raw_hint.get(key) is not None:
-                    return raw_hint[key]
+        if raw_hint is not None:
+            parsed_hint = parse_transfer_hint(hint, raw_hint)
+            if parsed_hint.control is not None:
+                return parsed_hint.control
+            if parsed_hint.control_path is not None:
+                return parsed_hint.control_path
     return None
 
 
@@ -210,11 +212,12 @@ def resolve_cosmos3_nano_sim_transfer_geometry(
         raise ValueError(f"Cosmos3-Nano-Sim-Transfer supports only resolution '480', got {resolution!r}.")
 
     aspect_ratio = _request_value(sampling_params, prompt_data, "aspect_ratio")
+    media_source = _transfer_media_source(sampling_params, prompt_data) if aspect_ratio is None else None
     try:
         if aspect_ratio is not None:
             target_width, target_height = VIDEO_RES_SIZE_INFO[_TRANSFER_RESOLUTION][str(aspect_ratio)]
         else:
-            source_hw = _transfer_media_hw(_transfer_media_source(sampling_params, prompt_data))
+            source_hw = _transfer_media_hw(media_source)
             if source_hw is None:
                 source_hw = policy.default_resolution
             target_width, target_height = find_closest_target_size(*source_hw, _TRANSFER_RESOLUTION)

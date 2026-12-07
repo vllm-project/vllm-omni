@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm_omni.diffusion.models.cosmos3_nano_sim_bimanual import pipeline_cosmos3_nano_sim_transfer as transfer_module
 from vllm_omni.diffusion.models.cosmos3_nano_sim_bimanual.control_contract import (
     Cosmos3NanoSimBimanualControlVideoConditioning,
 )
@@ -125,6 +126,18 @@ def test_transfer_hint_control_drives_bucket_without_input_video() -> None:
     params = _sampling_params(depth={"control": {"height": 832, "width": 480}})
 
     geometry = pipeline()._resolve_request_geometry(params, {"prompt": "test"})
+
+    assert (geometry.height, geometry.width) == (832, 480)
+
+
+@pytest.mark.parametrize("hint", ["portrait.mp4", {"control_path": "portrait.mp4"}])
+def test_transfer_control_path_selects_portrait_bucket(monkeypatch, hint) -> None:
+    def portrait_size(path):
+        return (832, 480) if path == "portrait.mp4" else None
+
+    monkeypatch.setattr(transfer_module, "media_hw", portrait_size)
+
+    geometry = pipeline()._resolve_request_geometry(_sampling_params(depth=hint), {})
 
     assert (geometry.height, geometry.width) == (832, 480)
 
