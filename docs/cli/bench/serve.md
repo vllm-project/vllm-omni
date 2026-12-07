@@ -758,14 +758,14 @@ comparable within one adapter / chunk size.
 The keys appear only when serve has `duplex_session.collect_stats: true` and the turn is final; otherwise the
 flatten keys are omitted. Compare them only on a single-host deployment that collected stats.
 `duplex_response_ttfp_ms` and `duplex_client_ttfp_ms` start at the last append before the first output or
-`response.created`, and so do the standard `audio TTFP` rows and an `audio_ttfp` goodput objective, which use the
-per-session mean of the server key. When the server falls more than one input period behind, the appends that
-arrive after the speak-open chunk move that start forward, so all of these read short by whole periods (a 2.3 s
-reply on 1 s units reads 0.3 s). `duplex_stats_ttfp_ms` starts at the speak-open chunk instead (RFC #8283,
-origin 2), when the server took up that chunk's append, so unlike the server key it also counts the plugin's
-prompt preparation for that chunk. Like `duplex_busy_rtf` it needs `collect_stats` and a final turn, and it is
-omitted for a turn bound to more than one response. OmniInteract and Omni-DuplexEval report it; the Seed-TTS
-per-turn stats do not.
+`response.created`, and so do the standard `audio TTFP` rows, which pool the server key per session or per response
+(`--duplex-metric-aggregation response`), and an `audio_ttfp` goodput objective, which uses its per-session mean.
+When the server falls more than one input period behind, the appends that arrive after the speak-open chunk move
+that start forward, so all of these read short by whole periods (a 2.3 s reply on 1 s units reads 0.3 s).
+`duplex_stats_ttfp_ms` starts at the speak-open chunk instead (RFC #8283, origin 2), when the server took up that
+chunk's append, so unlike the server key it also counts the plugin's prompt preparation for that chunk. Like
+`duplex_busy_rtf` it needs `collect_stats` and a final turn, and it is omitted for a turn bound to more than one
+response. OmniInteract and Omni-DuplexEval report it; the Seed-TTS per-turn stats do not.
 Qwen3-Omni duplex reports no per-token timing, so TPOT and ITL are unavailable. A turn-based model acknowledges a proactive request right away but does not speak again when the
 event later happens, so proactive and 1QnA scenarios score low by construction.
 

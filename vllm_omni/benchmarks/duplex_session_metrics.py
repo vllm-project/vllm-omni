@@ -172,7 +172,10 @@ def session_stats_speak_open_ttfp_ms(
     *,
     audio_stage_id: int | None,
 ) -> float | None:
-    """Milliseconds from a final turn's speak-open chunk to ``response_id``'s first audio piece, or None."""
+    """Milliseconds from the turn's first chunk with work on ``audio_stage_id`` to ``response_id``'s first audio piece.
+
+    None unless the turn is final and bound to ``response_id`` alone.
+    """
     chunks = turn.get("chunks")
     audio = turn.get("audio")
     response_ids = turn.get("response_ids")
