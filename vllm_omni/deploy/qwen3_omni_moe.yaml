@@ -114,7 +114,7 @@ platforms:
           code_predictor_kv_cache: true
           code_predictor_short_kv: true
           code_predictor_fused_sampling: true
-          code_predictor_fused_seeded_uniforms: true
+          code_predictor_fused_seeded_uniforms: false
           codec_cudnn_benchmark: true
           codec_state_slots: 32
           talker_text_projection_cache: true

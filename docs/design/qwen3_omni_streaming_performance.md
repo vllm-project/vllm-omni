@@ -5,8 +5,9 @@
 `vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni` selects
 `qwen3_omni_moe.yaml`. On CUDA, the Thinker runs on GPU 0 with 16-token KV
 blocks for shared prompts. The Talker and Code2Wav share GPU 1 through MPS.
-The Talker caches static text projections and fuses seeded residual-codebook
-draws. Audio starts with four codec frames and continues in 25-frame chunks.
+The Talker caches static text projections. Seeded residual-codebook fusion
+is opt-in until its CUDA kernel is warmed at startup. Audio starts with four
+codec frames and continues in 25-frame chunks.
 The default Thinker retains its 0.90 GPU memory utilization target. Earlier throughput comparisons used 0.78.
 
 Code2Wav retains transformer and convolution history in 32 request-owned slots.
