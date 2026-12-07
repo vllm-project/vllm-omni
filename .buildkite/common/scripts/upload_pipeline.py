@@ -989,15 +989,21 @@ def _render_comment_job(selector: str, bootstrap_path: Path) -> str:
         path = bootstrap_path.with_name(f"{test_prefix}-{tier}.yml")
         doc = yaml.safe_load(path.read_text(encoding="utf-8"))
         group_dependency = None if platform == "npu" else f"upload-{tier}-pipeline"
-        for group in doc["steps"]:
-            # Only groups admitted on PRs are eligible. Scheduled-only groups and
-            # standalone maintenance steps (such as the nightly report) stay out.
-            if not isinstance(group, dict) or "group" not in group or group.get("depends_on") != group_dependency:
+        for entry in doc["steps"]:
+            if not isinstance(entry, dict) or entry.get("depends_on") != group_dependency:
                 continue
-            condition = group.get("if")
+            if "group" not in entry:
+                # A standalone CUDA test can omit its usual tier uploader edge.
+                # The selected step will instead depend on the image build.
+                if platform == "cuda" and selector in (entry.get("key"), entry.get("label")):
+                    step = dict(entry)
+                    step.pop("depends_on")
+                    matches.append((doc, path, step))
+                continue
+            condition = entry.get("if")
             if condition and condition.rsplit(" || ", 1)[-1] != f'build.pull_request.labels includes "{tier}-test"':
                 continue
-            for step in group.get("steps", []):
+            for step in entry.get("steps", []):
                 if isinstance(step, dict) and selector in (step.get("key"), step.get("label")):
                     matches.append((doc, path, step))
 
@@ -1021,8 +1027,6 @@ def _render_comment_job(selector: str, bootstrap_path: Path) -> str:
     ):
         raise ValueError(f"step {selector!r} cannot run as an independent job")
 
-    step = dict(step)
-    step.pop("automatic_shard", None)
     selected = _render_test_pipeline({**doc, "steps": [step]}, None, pipeline_path=path)
     if not selected["steps"]:
         raise ValueError(f"step {selector!r} is unavailable with the configured CUDA hardware selector")

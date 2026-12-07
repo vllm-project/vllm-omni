@@ -13,6 +13,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / ".buildkite" / "common" / "scripts"))
 
+import runtime_shard  # noqa: E402
 import upload_pipeline  # noqa: E402
 from ci_conditions import NIGHTLY_LABEL_IF, RELEASE_LINE_BUILDKITE_PATTERN  # noqa: E402
 from skip_ci import resolve_ci_decision  # noqa: E402
@@ -57,6 +58,9 @@ def _render(changed_files: list[str]) -> str:
     ("bootstrap", "body", "expected", "image_key"),
     [
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple Test", "Simple Test", "image-build"),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Entrypoints Test", "Entrypoints Test", "image-build"),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Distributed Test", "Distributed Test", "image-build"),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda :email: Nightly Collection & Email", None, None),
         (
             CUDA_BOOTSTRAP_STEPS,
             "/ci-cuda nightly-omni-minicpmo-4-5-default-seed-tts",
@@ -93,22 +97,40 @@ def test_comment_job_upload(monkeypatch, capsys, bootstrap, body, expected, imag
         return json.dumps({"action": "created", "comment": {"body": body}})
 
     uploads = []
+    artifact_uploads = []
+    monkeypatch.setattr(upload_pipeline, "_upload_shard_file_lists", lambda: artifact_uploads.append(len(uploads)))
+    monkeypatch.setattr(runtime_shard, "_write_file_shards", lambda root, slug, bins: None)
+    timings = None
+    if expected == "Simple Test":
+        files = ["tests/test_first.py", "tests/test_second.py"]
+        monkeypatch.setattr(runtime_shard, "discover_test_files", lambda command, root: files)
+        monkeypatch.setattr(runtime_shard, "load_step_queues", dict)
+        timings = {"Simple Test": dict.fromkeys(files, 900.0)}
+    monkeypatch.setattr(upload_pipeline, "_shard_timings", lambda: timings)
     monkeypatch.setattr(upload_pipeline.subprocess, "check_output", read_webhook)
     monkeypatch.setattr(upload_pipeline, "_upload_to_buildkite", uploads.append)
 
     assert upload_pipeline.main() == (1 if expected is None else 0)
     if expected is None:
         assert not uploads
+        assert not artifact_uploads
         assert capsys.readouterr().err
         return
 
     assert len(uploads) == 1
+    assert artifact_uploads == [0]
     image, job = yaml.safe_load(uploads[0])["steps"]
-    assert expected in (job.get("key"), job["label"])
+    assert expected in (job.get("key"), job["label"].removesuffix(" · Shard %N/%t"))
     assert image["key"] == job["depends_on"] == image_key
     assert "if" not in job
     assert "automatic_shard" not in job
-    assert job.get("parallelism", 1) == 1
+    if expected == "Simple Test":
+        ready = yaml.safe_load(CUDA_READY_YAML.read_text(encoding="utf-8"))
+        source = next(step for step in _leaf_steps(ready["steps"]) if step.get("label") == expected)
+        ordinary = _render_test_pipeline({"steps": [source]}, None, pipeline_path=CUDA_READY_YAML)["steps"][0]
+        assert job == {**ordinary, "depends_on": image_key}
+        assert job["parallelism"] == 2
+        assert job["timeout_in_minutes"] == source["timeout_in_minutes"]
 
 
 @pytest.mark.parametrize("bootstrap", [CUDA_BOOTSTRAP_STEPS, NPU_BOOTSTRAP_STEPS])

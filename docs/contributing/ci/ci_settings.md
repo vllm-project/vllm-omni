@@ -16,10 +16,10 @@ that require other test jobs are rejected.
 
 The comment build runs the selected step for the PR commit, including its CI
 image prerequisite. The uploader skips the label and changed-file filters for
-this build and disables automatic sharding so it schedules one test job. Jobs
-keep their original timeout and hardware configuration. A normally sharded
-sweep can take longer as a single job. NPU builds only the image used by the
-selected job. Both pipelines continue to handle their regular triggers.
+this build and uploads one test step. If that step uses automatic sharding,
+the same shard planner determines how many parallel jobs to run. Each shard
+keeps the step's timeout and hardware configuration. NPU builds only the image
+used by the selected job. Both pipelines continue to handle their regular triggers.
 
 In each existing pipeline's GitHub settings, use Code trigger mode and enable
 **Build on new pull request comment** with **contains** matching. Set the CUDA
