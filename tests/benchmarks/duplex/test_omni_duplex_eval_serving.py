@@ -891,6 +891,7 @@ async def test_padding_listens_do_not_reset_the_drain_quiet_window(tmp_path, pre
 async def test_drain_timeout_reports_the_error_used_by_the_deadline_decision(tmp_path, prepared, monkeypatch, caplog):
     sample = _samples(tmp_path)[0]
     code = "runtime_data_plane_unterminated_unit"
+    retry = False
     monkeypatch.setattr(runner, "_COMPLETION_SETTLE_S", 60.0)
     monkeypatch.setattr(runner, "_drain_timeout_s", lambda duration: 1.0)
 
@@ -909,27 +910,49 @@ async def test_drain_timeout_reports_the_error_used_by_the_deadline_decision(tmp
                         }
                     )
                 )
+                if retry:
+                    await socket.send(
+                        json.dumps(
+                            {
+                                "type": "duplex.input.processed",
+                                "event": {"item_id": "clip", "epoch": 0, "model_listen": True},
+                            }
+                        )
+                    )
+                    continue
                 await socket.send(json.dumps({"type": "error", "error": {"code": code}}))
+                await socket.send(json.dumps({"type": "error", "error": {"code": "playback_ack_too_late"}}))
                 for _ in range(151):
                     await socket.send(
                         json.dumps({"type": "response.listen", "response": {"metadata": {"buffering": True}}})
                     )
             elif kind == "session.close":
-                await socket.send(json.dumps({"type": "error", "error": {"code": "close_error"}}))
+                if not retry:
+                    await socket.send(json.dumps({"type": "error", "error": {"code": "close_error"}}))
                 await socket.send(json.dumps({"type": "session.closed"}))
                 return
 
     async with websockets.serve(handler, "127.0.0.1", 0) as server:
-        result = await runner.generate_sample(
-            sample.sample,
-            url=f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1/realtime",
-            model="mock",
-            ref_audio=None,
-            output_root=tmp_path,
-            prepared=prepared,
-            turn_detection="none",
-            defer_artifacts=True,
-        )
+
+        async def generate():
+            return await runner.generate_sample(
+                sample.sample,
+                url=f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1/realtime",
+                model="mock",
+                ref_audio=None,
+                output_root=tmp_path,
+                prepared=prepared,
+                turn_detection="none",
+                overwrite=retry,
+            )
+
+        result = await generate()
+        meta_path = result.output.with_suffix(".meta.json")
+        failed_meta = json.loads(meta_path.read_text())
+        retry = True
+        monkeypatch.setattr(runner, "_COMPLETION_SETTLE_S", 0)
+        assert not (await generate()).error
+        assert "diagnostics" not in json.loads(meta_path.read_text())
     state = result.diagnostics["drain_timeout_state"]
     assert state["quiet_window_satisfied"] is False
     assert state["normal_terminal_decision"] is False
@@ -939,11 +962,13 @@ async def test_drain_timeout_reports_the_error_used_by_the_deadline_decision(tmp
     assert logged_state["quiet_window_satisfied"] is False
     assert logged_state["normal_terminal_decision"] is False
     assert logged_state["settled_silence_terminal_decision"] is True
-    assert logged_state["last_error_code"] == code
+    assert logged_state["sample_id"] == sample.sample.id
+    assert logged_state["split"] == sample.sample.split
+    assert logged_state["last_error_code"] == "playback_ack_too_late"
+    assert logged_state["last_unanswered_model_error_code"] == code
     assert logged_state["unfinished_response_ids"] == []
     assert logged_state["recent_event_types"][-1] == "response.listen"
-    failure_path = runner.write_failed_sample_diagnostics(result)
-    assert json.loads(failure_path.read_text())["diagnostics"]["drain_timeout_state"] == state
+    assert failed_meta["diagnostics"]["drain_timeout_state"] == state
     assert state["completion_event_type_counts"]["response.listen"] == 151
     assert sum(row["type"] == "response.listen" for row in state["completion_state_events"]) == 151
     assert {"type": "error", "error_code": code} in state["completion_state_events"]

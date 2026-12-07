@@ -222,7 +222,10 @@ def write_sample_result(result: GenerateSampleResult) -> None:
     meta_path = output.with_name(output.stem + ".meta.json")
     # Publish the judge-visible JSON last. A failed write cannot leave a partial
     # response that the evaluator would mistake for a complete sample.
-    meta_path.write_text(json.dumps(result.metadata, indent=2), encoding="utf-8")
+    metadata = dict(result.metadata)
+    if result.diagnostics:
+        metadata["diagnostics"] = result.diagnostics
+    meta_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     temporary = output.with_suffix(".json.part")
     try:
         response = {"sentences": result.timed_sentences, "chunks": result.timed_chunks}
@@ -338,6 +341,12 @@ def _session_stats_diagnostics(stats: object) -> dict[str, object]:
         retained_turns.append(retained)
     result["turns"] = retained_turns
     return result
+
+
+def _event_error_code(event: dict[str, object]) -> str | None:
+    error = event.get("error")
+    code = error.get("code") if isinstance(error, dict) else event.get("code")
+    return code if isinstance(code, str) else None
 
 
 def _event_related_ids(event: dict[str, object]) -> tuple[str, ...]:
@@ -463,8 +472,7 @@ def _completion_trace(
             continue
         row: dict[str, object] = {"type": event_type}
         if event_type == "error":
-            error = event.get("error")
-            row["error_code"] = error.get("code") if isinstance(error, dict) else event.get("code")
+            row["error_code"] = _event_error_code(event)
         if event_type in {"input_audio_buffer.committed", "duplex.input.processed"}:
             details = event.get("event")
             if isinstance(details, dict):
@@ -490,6 +498,8 @@ def _completion_trace(
     unfinished = sorted(set(known_response_ids) - finished)
     if timeout_decisions is not None:
         last_error = next((row["error_code"] for row in reversed(state_events) if row["type"] == "error"), None)
+        model_error_index = collector.last_unanswered_model_error
+        model_error = _event_error_code(events[model_error_index]) if model_error_index >= 0 else None
         logger.warning(
             "duplex drain timeout state: %s",
             json.dumps(
@@ -498,6 +508,7 @@ def _completion_trace(
                     "unfinished_response_count": len(unfinished),
                     "unfinished_response_ids": [item[:48] for item in unfinished[:3]],
                     "last_error_code": last_error[:80] if isinstance(last_error, str) else None,
+                    "last_unanswered_model_error_code": model_error[:80] if model_error else None,
                     "recent_event_types": [row["type"] for row in state_events[-5:]],
                 }
             ),
@@ -1053,6 +1064,8 @@ async def generate_sample(
                         0 if server_turns else commit_from,
                         server_turns=server_turns,
                         timeout_decisions={
+                            "sample_id": sample.id,
+                            "split": sample.split,
                             "quiet_for_s": quiet_for_s,
                             "settle_required_s": settle_s,
                             "quiet_window_satisfied": quiet_for_s >= settle_s,
@@ -1160,8 +1173,7 @@ async def generate_sample(
     # Server-side failures are recorded apart from the timeouts below, which are
     # folded into ``error``: a retry policy must tell a reported failure from a stall.
     for event in client.events.errors():
-        error = event.get("error")
-        code = error.get("code") if isinstance(error, dict) else event.get("code")
+        code = _event_error_code(event)
         if _correlates_to_request(event, stats_event_id):
             session_stats_errors.append(str(event))
             continue

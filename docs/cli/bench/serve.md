@@ -482,7 +482,9 @@ server errors, failed responses, and drain/close timeouts still fail the sample.
 Failed measured sessions write a compact control-state trace under
 `failed_sessions/<split>/<id>.json`. These files record the committed event,
 response IDs and statuses, listen metadata, open responses, and quiet-window
-timing, but are never passed to the judge.
+timing, but are never passed to the judge. The timeout warning identifies the
+sample and reports the quiet and terminal decisions, unfinished response IDs,
+the latest error, and the model error used by the wait.
 
 `--duplex-eval-response-root` is a **parent directory** and may already exist.
 Each invocation creates an exclusive `run-*` subdirectory, so repeated runs and
@@ -587,7 +589,8 @@ An RTD score without a recorded cap counts as source resolution. To change
 the cap, use a fresh `--score-root` or rescore all previously scored RTD samples
 in that root with `--overwrite`.
 
-The standalone `generate` command remains available. It still skips an existing
+Standalone `generate` saves the full drain timeout trace in the sample's
+`<id>.meta.json` under `diagnostics.drain_timeout_state`. It skips an existing
 sample unless `--overwrite` is set, and it reuses that sample only when the
 recorded mix matches (metadata without a mix counts as `question`). A different
 mix is rejected instead of returning the other artifact. This integration does
