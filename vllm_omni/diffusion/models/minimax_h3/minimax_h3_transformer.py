@@ -782,7 +782,11 @@ class MiniMaxH3DiTModel(nn.Module):
             raise ValueError(f"hsdp_shard_layers={shard_layers} exceeds the {num_blocks} DiT blocks in this checkpoint")
 
     def _apply_partial_hsdp(self, shard_layers: int) -> None:
-        """Shard the leading blocks and keep the rest resident."""
+        """Shard the leading blocks and keep the rest resident.
+
+        ``shard_layers`` equal to the block count leaves no resident tail, which is
+        plain full sharding with the layout still recorded for the loader's check.
+        """
         self._shard_layer_limit = shard_layers
         self._hsdp_shard_conditions = [self._is_sharded_block]
         self._hsdp_ignored_modules = [
@@ -1050,7 +1054,7 @@ class MiniMaxH3DiTModel(nn.Module):
         parallel_config = od_config.parallel_config
         shard_layers = parallel_config.hsdp_shard_layers
         self._check_shard_layers(shard_layers, len(self.blocks))
-        if parallel_config.use_hsdp and 0 < shard_layers < len(self.blocks):
+        if parallel_config.use_hsdp and 0 < shard_layers <= len(self.blocks):
             self._apply_partial_hsdp(shard_layers)
             logger.info(
                 "MiniMax-H3 partial HSDP: sharding the first %d of %d blocks, keeping %d resident",

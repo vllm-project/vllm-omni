@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Rejection paths and the block predicate for partial HSDP sharding."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -134,3 +136,62 @@ def test_partial_wiring_shards_the_leading_blocks_only() -> None:
 def test_out_of_range_layer_counts_are_rejected() -> None:
     with pytest.raises(ValueError, match="exceeds the 50 DiT blocks"):
         MiniMaxH3DiTModel._check_shard_layers(51, 50)
+
+
+def test_a_layer_count_equal_to_the_block_count_is_still_a_layout(monkeypatch) -> None:
+    """Full-stack sharding must record the layout the loader compares against.
+
+    ``hsdp_shard_layers == num_blocks`` leaves no resident tail, but the guard in
+    ``prepare_hsdp_shard_context`` still compares the requested count with the one
+    the model applied, so skipping the layout here fails startup for a valid count.
+    """
+    from tests.diffusion.models.minimax_h3.test_minimax_h3_quantization import (
+        _FakeAttention,
+        _FakeLinear,
+        _small_od_config,
+    )
+    from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
+    from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_transformer as h3
+
+    for owner, name in (
+        (h3, "ColumnParallelLinear"),
+        (h3, "RowParallelLinear"),
+        (blocks, "ColumnParallelLinear"),
+        (blocks, "MergedColumnParallelLinear"),
+        (blocks, "QKVParallelLinear"),
+        (blocks, "RowParallelLinear"),
+    ):
+        monkeypatch.setattr(owner, name, _FakeLinear)
+    monkeypatch.setattr(blocks, "Attention", _FakeAttention)
+    monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
+
+    od_config = _small_od_config()
+    block_count = od_config.tf_model_config["num_layers"]
+    od_config.parallel_config = SimpleNamespace(ulysses_degree=1, use_hsdp=True, hsdp_shard_layers=block_count)
+
+    model = h3.MiniMaxH3DiTModel(od_config)
+
+    assert model._shard_layer_limit == block_count
+    assert list(model._hsdp_ignored_modules) == list(type(model)._hsdp_ignored_modules)
+
+    # The loader forwards hsdp_shard_layers == block_count to prepare_hsdp_shard_context;
+    # stop right after the guard by using a sentinel world group so no distributed mesh is needed.
+    from vllm_omni.diffusion.distributed import hsdp as hsdp_module
+
+    class _AfterGuardError(Exception):
+        pass
+
+    def _stop_after_guard():
+        raise _AfterGuardError
+
+    monkeypatch.setattr(hsdp_module, "get_world_group", _stop_after_guard)
+    with pytest.raises(_AfterGuardError):
+        prepare_hsdp_shard_context(
+            model,
+            HSDPInferenceConfig(
+                enabled=True,
+                hsdp_replicate_size=1,
+                hsdp_shard_size=4,
+                hsdp_shard_layers=block_count,
+            ),
+        )
