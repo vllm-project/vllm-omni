@@ -792,6 +792,16 @@ def test_paged_kv_negative_cfg_prefill_routes_activations_across_pp_stages(monke
             "negative CFG prefill boundary",
             "negative CFG prefill boundary",
         ),
+        (
+            "stage0_incompatible_value_width",
+            "incompatible per-token width",
+            "AR KV cache validation failed on another pipeline parallel stage.*incompatible per-token width",
+        ),
+        (
+            "stage0_wrong_kv_width_both",
+            "incompatible per-token width",
+            "AR KV cache validation failed on another pipeline parallel stage.*incompatible per-token width",
+        ),
     ],
 )
 def test_dense_ar_kv_validation_failure_aborts_all_pp_stages_before_exchange(
@@ -829,7 +839,10 @@ def test_dense_ar_kv_validation_failure_aborts_all_pp_stages_before_exchange(
         output_list[:] = list(shared_statuses)
 
     def _make_stage(stage_rank: int):
-        layer = SimpleNamespace(layer_idx=stage_rank)
+        layer = SimpleNamespace(
+            layer_idx=stage_rank,
+            self_attn=SimpleNamespace(image_attn=SimpleNamespace(num_kv_heads=2, head_dim=4)),
+        )
         decoder = object.__new__(HunyuanImage3Model)
         decoder.layers = [layer, PPMissingLayer()] if stage_rank == 0 else [PPMissingLayer(), layer]
         decoder.start_layer = stage_rank
@@ -845,15 +858,27 @@ def test_dense_ar_kv_validation_failure_aborts_all_pp_stages_before_exchange(
         return t2i, host
 
     if scenario == "missing_stage0_layer":
-        ar_kv_data = {1: {"key": torch.zeros(8, 1, 2), "value": torch.zeros(8, 1, 2)}}
+        ar_kv_data = {1: {"key": torch.zeros(8, 2, 4), "value": torch.zeros(8, 2, 4)}}
         neg_boundary = 4
     elif scenario == "missing_stage1_layer":
-        ar_kv_data = {0: {"key": torch.zeros(8, 1, 2), "value": torch.zeros(8, 1, 2)}}
+        ar_kv_data = {0: {"key": torch.zeros(8, 2, 4), "value": torch.zeros(8, 2, 4)}}
+        neg_boundary = 4
+    elif scenario == "stage0_incompatible_value_width":
+        ar_kv_data = {
+            0: {"key": torch.zeros(8, 2, 4), "value": torch.zeros(8, 1, 4)},
+            1: {"key": torch.zeros(8, 2, 4), "value": torch.zeros(8, 2, 4)},
+        }
+        neg_boundary = 4
+    elif scenario == "stage0_wrong_kv_width_both":
+        ar_kv_data = {
+            0: {"key": torch.zeros(8, 1, 4), "value": torch.zeros(8, 1, 4)},
+            1: {"key": torch.zeros(8, 2, 4), "value": torch.zeros(8, 2, 4)},
+        }
         neg_boundary = 4
     else:
         ar_kv_data = {
-            0: {"key": torch.zeros(8, 1, 2), "value": torch.zeros(8, 1, 2)},
-            1: {"key": torch.zeros(3, 1, 2), "value": torch.zeros(3, 1, 2)},
+            0: {"key": torch.zeros(8, 2, 4), "value": torch.zeros(8, 2, 4)},
+            1: {"key": torch.zeros(3, 2, 4), "value": torch.zeros(3, 2, 4)},
         }
         neg_boundary = 4
 
@@ -1068,3 +1093,189 @@ def test_dense_ar_kv_validation_syncs_min_reuse_len_across_pp_stages(monkeypatch
     stages[1][1].inject_ar_kv_into_layers.assert_called_once_with(ar_kv_data, 5)
     assert stages[0][1].model.seen_seq_lens == [3]
     assert stages[1][1].model.seen_seq_lens == [3]
+
+
+def test_hunyuan_request_mode_rejected_under_pipeline_parallelism(monkeypatch):
+    od_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(pipeline_parallel_size=2),
+        step_execution=False,
+        streaming_output=False,
+        additional_config={},
+    )
+    with pytest.raises(ValueError, match="requires step execution"):
+        pipeline_module.HunyuanImage3Pipeline(od_config)
+
+    pipe = object.__new__(pipeline_module.HunyuanImage3Pipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.od_config = od_config
+    with pytest.raises(ValueError, match="requires step execution"):
+        pipe.forward(SimpleNamespace())
+
+    pipe_pp_group = object.__new__(pipeline_module.HunyuanImage3Pipeline)
+    torch.nn.Module.__init__(pipe_pp_group)
+    pipe_pp_group.od_config = SimpleNamespace(parallel_config=SimpleNamespace(pipeline_parallel_size=1))
+    monkeypatch.setattr(pipeline_module, "is_pp_group_initialized", lambda: True)
+    monkeypatch.setattr(pipeline_module, "get_pipeline_parallel_world_size", lambda: 2)
+    with pytest.raises(ValueError, match="requires step execution"):
+        pipe_pp_group.forward(SimpleNamespace())
+
+    t2i = object.__new__(transformer_module.HunyuanImage3Text2ImagePipeline)
+    monkeypatch.setattr(transformer_module, "is_pp_group_initialized", lambda: True)
+    monkeypatch.setattr(transformer_module, "get_pp_group", lambda: SimpleNamespace(world_size=2))
+    with pytest.raises(ValueError, match="requires step execution"):
+        t2i(batch_size=1, image_size=[64, 64])
+
+
+def _hunyuan_ar_kv_pp_gloo_worker(local_rank: int, init_method: str, result_queue) -> None:
+    from unittest.mock import Mock
+
+    import vllm.forward_context as vllm_forward_context
+
+    from tests.helpers.distributed import configure_cpu_collective_worker
+    from vllm_omni.diffusion.distributed.parallel_state import (
+        destroy_distributed_env,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm_omni.diffusion.models.hunyuan_image3.hunyuan_image3_tokenizer import TokenizerEncodeOutput
+
+    configure_cpu_collective_worker()
+    init_distributed_environment(
+        world_size=2,
+        rank=local_rank,
+        distributed_init_method=init_method,
+        backend="gloo",
+    )
+    initialize_model_parallel(pipeline_parallel_size=2, backend="gloo")
+
+    class _StageBackbone(torch.nn.Module):
+        def __init__(self, stage_rank: int) -> None:
+            super().__init__()
+            self.stage_rank = stage_rank
+            self.start_layer = stage_rank
+            self.end_layer = stage_rank + 1
+            layer = SimpleNamespace(
+                layer_idx=stage_rank,
+                self_attn=SimpleNamespace(image_attn=SimpleNamespace(num_kv_heads=2, head_dim=4)),
+            )
+            self.layers = [layer, PPMissingLayer()] if stage_rank == 0 else [PPMissingLayer(), layer]
+            self.embed_tokens = torch.nn.Embedding(32, 4) if stage_rank == 0 else PPMissingLayer()
+            if stage_rank == 0:
+                with torch.no_grad():
+                    self.embed_tokens.weight.fill_(3.0)
+            self.seen_shapes: list[tuple[int, ...]] = []
+
+        def iter_local_decoder_layers(self):
+            return HunyuanImage3Model.iter_local_decoder_layers(self)
+
+        def forward(
+            self,
+            input_ids=None,
+            inputs_embeds=None,
+            uncond_cfg_prefill=False,
+            intermediate_tensors=None,
+            **kwargs,
+        ):
+            hidden = (
+                inputs_embeds + 1.0 if intermediate_tensors is None else intermediate_tensors["hidden_states"] + 2.0
+            )
+            self.seen_shapes.append(tuple(hidden.shape))
+            if self.stage_rank == 0:
+                return IntermediateTensors({"hidden_states": hidden})
+            return SimpleNamespace(
+                __getitem__=lambda _self, idx: hidden,
+                past_key_values=None,
+                hidden_states=(hidden,),
+                attentions=None,
+            )
+
+    orig_set_fc = vllm_forward_context.set_forward_context
+    vllm_forward_context.set_forward_context = lambda *a, **k: nullcontext()
+    try:
+        host = object.__new__(pipeline_module.HunyuanImage3Pipeline)
+        torch.nn.Module.__init__(host)
+        host.config = SimpleNamespace(use_return_dict=True, hidden_size=4, cfg_distilled=False)
+        host.hf_config = SimpleNamespace(patch_size=2)
+        host.od_config = SimpleNamespace(step_execution=True)
+        host.vllm_config = SimpleNamespace()
+        host.model = _StageBackbone(local_rank)
+        host._check_inputs = lambda *a, **k: None
+        host.get_pos_emb = lambda custom_pos_emb, position_ids: custom_pos_emb
+        host._uses_scheduler_paged_kv = lambda: False
+        host.inject_ar_kv_into_layers = Mock()
+        t2i = object.__new__(transformer_module.HunyuanImage3Text2ImagePipeline)
+        t2i._guidance_scale = 5.0
+        t2i.model = host
+
+        def _make_inputs(ar_kv_data):
+            input_ids = torch.arange(24).reshape(2, 12)
+            tokenizer_output = TokenizerEncodeOutput(
+                think_recaption_end_pos=[[8]],
+                uncond_cfg_start_pos=[[None], [2]],
+                joint_image_slices=[[]],
+            )
+            kwargs = {
+                "ar_kv_data": ar_kv_data,
+                "tokenizer_output": tokenizer_output,
+                "query_lens": [12, 12],
+                "attention_mask": torch.ones(2, 1, 12, 12),
+                "position_ids": input_ids.clone(),
+                "custom_pos_emb": (torch.ones(2, 12, 2), torch.ones(2, 12, 2)),
+                "image_mask": torch.zeros_like(input_ids, dtype=torch.bool),
+                "gen_timestep_scatter_index": torch.tensor([[9], [9]]),
+            }
+            return input_ids, kwargs
+
+        # 1. Stage-0 bad value width aborts both ranks cleanly before any PP recv.
+        bad_ids, bad_kwargs = _make_inputs(
+            {
+                0: {"key": torch.zeros(8, 2, 4), "value": torch.zeros(8, 1, 4)},
+                1: {"key": torch.zeros(8, 2, 4), "value": torch.zeros(8, 2, 4)},
+            }
+        )
+        try:
+            t2i._maybe_handle_ar_kv_reuse(
+                bad_ids, bad_kwargs, batch_size=1, cfg_parallel_ready=False, cfg_rank=None, device=torch.device("cpu")
+            )
+            bad_err = None
+        except ValueError as exc:
+            bad_err = str(exc)
+
+        # 2. Valid asymmetric lengths converge to min=5 and exchange activations over real Gloo PP.
+        ok_ids, ok_kwargs = _make_inputs(
+            {
+                0: {"key": torch.zeros(8, 2, 4), "value": torch.zeros(8, 2, 4)},
+                1: {"key": torch.zeros(5, 2, 4), "value": torch.zeros(5, 2, 4)},
+            }
+        )
+        out_ids, reuse_len = t2i._maybe_handle_ar_kv_reuse(
+            ok_ids, ok_kwargs, batch_size=1, cfg_parallel_ready=False, cfg_rank=None, device=torch.device("cpu")
+        )
+        host._sync_pp_send()
+        result_queue.put((local_rank, bad_err, reuse_len, tuple(out_ids.shape), list(host.model.seen_shapes)))
+        torch.distributed.barrier()
+    finally:
+        vllm_forward_context.set_forward_context = orig_set_fc
+        destroy_distributed_env()
+
+
+def test_dense_ar_kv_pp_gloo_validation_and_exchange():
+    from vllm.utils.network_utils import get_file_store_init_method
+
+    from tests.helpers.distributed import collective_context, start_collective_workers
+
+    mp_context = collective_context("cpu")
+    manager = mp_context.Manager()
+    q = manager.Queue()
+    start_collective_workers(
+        _hunyuan_ar_kv_pp_gloo_worker,
+        args=(get_file_store_init_method(), q),
+        nprocs=2,
+        device_kind="cpu",
+    )
+    outcomes = {rank: rest for rank, *rest in (q.get(), q.get())}
+    assert outcomes[0][0] is not None and "incompatible per-token width" in outcomes[0][0]
+    assert outcomes[1][0] is not None and "another pipeline parallel stage" in outcomes[1][0]
+    assert outcomes[0][1] == 5 and outcomes[1][1] == 5
+    assert outcomes[0][2] == (2, 7) and outcomes[1][2] == (2, 7)
+    assert outcomes[0][3] == [(1, 3, 4)] and outcomes[1][3] == [(1, 3, 4)]
