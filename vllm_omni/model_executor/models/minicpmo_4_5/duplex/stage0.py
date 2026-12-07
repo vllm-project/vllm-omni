@@ -738,10 +738,10 @@ class MiniCPMO45Stage0DuplexRuntime:
         """Build distinct sessions' appends (each with a ``seq``), batching their ``k``-th unit encodes.
 
         Results are staged on the session for the append's own ``preprocess`` this step.
+        A single append uses the runtime's overlapping audio and vision encoders.
         """
         if len(appends) == 1:
             state, waveform, kwargs = appends[0]
-            # Retain the singleton audio/vision stream overlap inside the encoder.
             result = self._stage_prefill_embeddings_only(state, waveform, **kwargs)
             state.staged_prefill = ((kwargs.get("epoch"), kwargs["seq"]), result)
             return

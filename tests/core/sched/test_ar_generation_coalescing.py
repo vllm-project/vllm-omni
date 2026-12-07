@@ -46,6 +46,7 @@ def scheduler(*, native=False, extras=None, population=4, async_scheduling=False
     s.policy = SchedulingPolicy.FCFS
     s.waiting = create_request_queue(s.policy)
     s.kv_holding_waiting = create_request_queue(s.policy)
+    s.async_kv_waiting = create_request_queue(s.policy)
     s.deferred_waiting = set()
     s.use_v2_model_runner = True
     s._window_policy = None
@@ -636,7 +637,6 @@ def test_duplex_epd_dispatches_one_phase_at_a_time(monkeypatch, epd):
     decode.status = chunk.status = RequestStatus.RUNNING
     decode.num_computed_tokens = decode.num_prompt_tokens
     decode.num_output_placeholders = 1
-    # Even a one-token prompt tail belongs to P.
     chunk.num_computed_tokens = chunk.num_prompt_tokens - 1
     s.running = [chunk, decode]
     s.waiting.add_request(new)
@@ -646,7 +646,9 @@ def test_duplex_epd_dispatches_one_phase_at_a_time(monkeypatch, epd):
     seen = []
 
     def book(self, throttle_prefills=False):
-        ids = [r.request_id for r in (*self.running, *self.waiting)]
+        ids = [r.request_id for r in self.running]
+        if len(ids) < self.max_num_active_reqs:
+            ids.extend(r.request_id for r in self.waiting)
         seen.append(ids)
         out = SchedulerOutput.make_empty()
         out.num_scheduled_tokens = dict.fromkeys(ids, 1)
@@ -663,3 +665,45 @@ def test_duplex_epd_dispatches_one_phase_at_a_time(monkeypatch, epd):
         assert seen == [[decode.request_id], [r.request_id for r in (chunk, new, resumed)]]
     else:
         assert seen == [[r.request_id for r in (chunk, decode, new, resumed)]] * 2
+
+
+@pytest.mark.parametrize("queue_name", ["waiting", "kv_holding_waiting", "async_kv_waiting"])
+def test_epd_separates_newly_ready_grammar_from_decode(monkeypatch, mocker, queue_name):
+    from concurrent.futures import Future
+
+    from vllm.sampling_params import StructuredOutputsParams
+    from vllm.v1.structured_output.backend_types import StructuredOutputGrammar
+    from vllm.v1.structured_output.request import StructuredOutputRequest
+
+    s = scheduler()
+    s._duplex_epd = True
+    s.num_waiting_for_streaming_input = 0
+    decode, prompt, *_ = s.requests.values()
+    decode.status = RequestStatus.RUNNING
+    decode.num_computed_tokens = decode.num_prompt_tokens
+    decode.num_output_placeholders = 1
+    s.running = [decode]
+    grammar: Future[StructuredOutputGrammar] = Future()
+    prompt.structured_output_request = StructuredOutputRequest(StructuredOutputsParams(json_object=True))
+    prompt.structured_output_request.grammar = grammar
+    prompt.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    queue = getattr(s, queue_name)
+    queue.add_request(prompt)
+    prepare_schedule_boundary(monkeypatch, s)
+
+    def book(self, throttle_prefills=False):
+        scheduled = list(self.running)
+        if len(scheduled) < self.max_num_active_reqs:
+            scheduled.extend(r for r in queue if self._handle_blocked_waiting_request(r))
+        out = SchedulerOutput.make_empty()
+        out.num_scheduled_tokens = {r.request_id: 1 for r in scheduled}
+        out.total_num_scheduled_tokens = len(scheduled)
+        return out
+
+    monkeypatch.setattr(VLLMScheduler, "schedule", book)
+    assert s.schedule().num_scheduled_tokens == {decode.request_id: 1}
+    assert prompt.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    grammar.set_result(mocker.Mock(spec=StructuredOutputGrammar))
+    assert s.schedule().num_scheduled_tokens == {decode.request_id: 1}
+    assert s.schedule().num_scheduled_tokens == {prompt.request_id: 1}
+    assert prompt.status == RequestStatus.WAITING

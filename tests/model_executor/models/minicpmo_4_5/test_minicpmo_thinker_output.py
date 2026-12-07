@@ -5,6 +5,7 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pybase64
 import pytest
 import torch
 
@@ -716,8 +717,8 @@ def test_epd_singleton_append_is_encoded_once_before_prefill(mocker):
     runtime.sessions = {"s1": state}
     runtime._prefetched_vision = {}
     model._minicpmo45_duplex_data_plane_helper = runtime
-    # Four zero float32 PCM samples, one complete test encoder unit.
-    duplex = {"data_plane": True, "session_id": "s1", "epoch": 1, "seq": 1, "payload": {"audio": "A" * 22 + "=="}}
+    audio = pybase64.b64encode(np.zeros(4, dtype=np.float32).tobytes()).decode("ascii")
+    duplex = {"data_plane": True, "session_id": "s1", "epoch": 1, "seq": 1, "payload": {"audio": audio}}
     record = {"req_id": "req-1", "duplex": duplex}
     encode = mocker.spy(runtime.stage_model, "get_audio_hidden_states")
     model.preprocess_batch_mrv2(req_infos=[record], device=torch.device("cpu"))
@@ -728,7 +729,6 @@ def test_epd_singleton_append_is_encoded_once_before_prefill(mocker):
     assert ids.tolist() == [runtime.unit_token_id, runtime.audio_placeholder_token_id]
     torch.testing.assert_close(embeds, staged["inputs_embeds"], rtol=0, atol=0)
     assert state.staged_prefill is None
-    # Chunked prefill of the same append reuses the prepared embeddings.
     model.preprocess_batch_mrv2(req_infos=[record], device=torch.device("cpu"))
     model.preprocess(
         torch.zeros(1, dtype=torch.long), torch.zeros(1, 2), _omni_num_computed_tokens=1, _omni_prompt_len=2, **record

@@ -50,14 +50,17 @@ and serves sessions only. See [process runtime usage, ownership, and limits](../
 The experimental CUDA profile `minicpmo_4_5_duplex_epd.yaml` separates three
 logical phases inside the native Thinker. The encoder stages the audio and video
 embeddings for each append on the session, keyed by epoch and sequence number.
-Prefill consumes these embeddings and writes to the session's paged KV cache.
+Per-row prefill consumes these embeddings in the same worker step and writes
+to the session's paged KV cache.
 Decode reads the same pages to generate the next tokens. Talker and Code2Wav
 continue to stream speech from the Thinker's output.
 
 When requests for both prefill and decode are ready, the scheduler alternates
 between the two, starting with decode. It can batch several sessions in the
 same phase. A new append returns its session to prefill. All phases share the
-Thinker worker, GPU, model weights and KV allocator.
+Thinker worker, GPU, model weights and KV allocator. The deployment overlay
+repeats the base Thinker's coalescing settings because the CUDA stage override
+replaces its `additional_config` map.
 
 ```bash
 vllm-omni serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \

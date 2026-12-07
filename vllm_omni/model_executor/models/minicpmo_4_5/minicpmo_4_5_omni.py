@@ -832,8 +832,6 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 logger.warning("MiniCPM-o duplex frame prefetch failed; encoding per request", exc_info=True)
         elif helper is not None:
             helper.prefetch_vision([])  # drop entries the previous step did not consume
-        # The EPD encoder publishes even a singleton append before per-row
-        # prefill consumes it. Keep the usual inline path for the base profile.
         min_appends = 1 if getattr(self, "_duplex_epd", False) else 2
         if helper is None or len(req_ids) < min_appends or (min_appends > 1 and not helper.batches_audio_encoder()):
             return

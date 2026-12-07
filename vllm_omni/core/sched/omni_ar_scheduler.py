@@ -1079,13 +1079,34 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 blocked_ids.add(request_id)
         return blocked_ids
 
-    def _epd_deferred_requests(self) -> set[str]:
-        """Choose a single Thinker phase before booking any KV or tokens.
+    def _epd_has_waiting_prefill(self) -> bool:
+        if self._pause_state == PauseState.PAUSED_ALL:
+            return False
+        queues = [self.kv_holding_waiting]
+        if self._pause_state == PauseState.UNPAUSED:
+            queues.extend((self.waiting, self.async_kv_waiting))
+        for queue in queues:
+            for request in queue:
+                if request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
+                    structured = request.structured_output_request
+                    if structured is not None and structured.grammar is not None:
+                        return True
+                elif request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                    if request.request_id in self.finished_recving_kv_req_ids:
+                        return True
+                elif request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED):
+                    return True
+        return False
+
+    def _epd_step(self) -> tuple[set[str], bool]:
+        """Return running requests to park and whether upstream may admit prefills.
 
         Admission and replay after preemption start with a prefill. On a
         persistent running request, an append extends the prompt boundary,
         even if only one prompt token remains. A pending output placeholder
-        can make an async decode runnable before its sampled ID returns.
+        can make an async decode runnable before its sampled ID returns. A
+        decode step closes admission so a grammar finishing during booking
+        cannot introduce a prefill into that step.
         """
         prefill = set()
         decode = set()
@@ -1097,20 +1118,16 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             else:
                 decode.add(request.request_id)
         if not decode:
-            return set()
-        queued = [*self.kv_holding_waiting, *self.waiting]
+            return set(), True
         free_slot = len(self.running) + self.num_waiting_for_streaming_input < self.max_num_active_reqs
-        if not prefill and not (
-            free_slot and any(r.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED) for r in queued)
-        ):
-            return set()
+        if not prefill and not (free_slot and self._epd_has_waiting_prefill()):
+            return set(), False
         serve_decode = self._epd_decode_first
         self._epd_decode_first = not serve_decode
         logger.info_once("MiniCPM-o duplex EPD splitting ready prefill and decode requests")
         if serve_decode:
-            prefill.update(r.request_id for r in queued)
-            return prefill
-        return decode
+            return prefill, False
+        return decode, True
 
     def _park_step_requests(self, blocked_ids: set[str]):
         """Keep ineligible requests and their KV slots reserved for a later step."""
@@ -1146,7 +1163,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 request for request in self.running if request not in original_running
             ]
         for waiting_queue, blocked in held_waiting:
-            waiting_queue.prepend_requests(reversed(blocked))
+            waiting_queue.prepend_requests(blocked)
 
     def _attach_text_input_updates(self, scheduler_output: SchedulerOutput) -> None:
         streams = getattr(self, "_model_input_streams", None)
@@ -1534,7 +1551,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             if coalesce_talker_refill or (coalescing_enabled and not defer_generation):
                 self._drop_talker_drafts_if_prefill_pending(prefill_admission_deferred=prefill_admission_deferred)
             if self._duplex_epd and not defer_generation:
-                epd_waits = self._park_step_requests(self._epd_deferred_requests())
+                deferred_running, admit_prefills = self._epd_step()
+                epd_waits = self._park_step_requests(deferred_running)
+                if not admit_prefills:
+                    self.max_num_active_reqs = 0
             scheduler_output = super().schedule(throttle_prefills)
             scheduled_tokens = getattr(scheduler_output, "num_scheduled_tokens", None)
             if scheduled_tokens is None and isinstance(scheduler_output, dict):
