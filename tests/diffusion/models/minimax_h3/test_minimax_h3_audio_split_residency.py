@@ -12,9 +12,27 @@ from torch import nn
 from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 from vllm_omni.diffusion.models.minimax_h3.vae import MiniMaxH3AudioVAE, _VAEPartProxy
+from vllm_omni.diffusion.offloader import module_residency
 from vllm_omni.model_executor.models.minimax_h3.conditioning import MiniMaxH3EncoderMediaInput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
+
+
+@pytest.fixture(autouse=True)
+def cpu_residency_runtime(monkeypatch, mocker):
+    platform = module_residency.current_omni_platform
+    stream = mocker.Mock()
+
+    @contextmanager
+    def use_stream(_stream):
+        yield
+
+    monkeypatch.setattr(platform, "Stream", lambda: stream)
+    monkeypatch.setattr(platform, "Event", mocker.Mock())
+    monkeypatch.setattr(platform, "current_stream", lambda: stream)
+    monkeypatch.setattr(platform, "stream", use_stream)
+    monkeypatch.setattr(platform, "empty_cache", mocker.Mock())
+    monkeypatch.setattr(platform, "synchronize", mocker.Mock())
 
 
 class _AudioModel(nn.Module):
@@ -27,7 +45,6 @@ class _AudioModel(nn.Module):
             self.pre_block = nn.Linear(4, 4)
             self.pre_block.register_buffer("scale", torch.ones(4))
         self.mean_proj = nn.Linear(4, 4)
-        # A synthetic checkpoint child used by preprocessing.
         self.preprocess_proj = nn.Linear(4, 4)
         self.logs_proj = nn.Linear(4, 4)
         self.dec_in_proj = nn.Linear(4, 4)
@@ -65,6 +82,7 @@ def _vae(
         vae.model.encoder.register_buffer("extra", encoder_buffer)
         vae.model.decoder.register_buffer("extra", decoder_buffer)
     vae._device_target = torch.device("cpu")
+    vae._pin_memory = False
     vae._stager = vae._encoder_stager = vae._decoder_stager = None
     vae._build_residency_stagers(torch.device("cpu"))
     vae.encoder_component = _VAEPartProxy(vae, "encoder")
@@ -123,7 +141,6 @@ def test_root_state_and_partial_adapters_keep_whole_staging(options):
 
 @pytest.mark.parametrize("storage", ["independent", "same_tensor", "shared_backing"])
 def test_empty_buffers_only_fall_back_when_shared(storage):
-    # Synthetic tensors exercise the aliasing cases without checkpoint data.
     encoder_buffer = torch.ones(1) if storage == "shared_backing" else torch.empty(0)
     if storage == "independent":
         decoder_buffer = torch.empty(0)
@@ -164,9 +181,9 @@ def test_encode_waveform_uses_model_device_for_parameterless_encoder(module_enco
     assert length == 1
 
 
-def test_encode_waveform_uses_split_encoder_device_with_parameterless_encoder():
-    vae = _vae(projection=False, parameterless_encoder=True)
-    # Use meta to model a decoder on a different device in a CPU-only test.
+@pytest.mark.parametrize("parameterless_encoder", [False, True])
+def test_encode_waveform_uses_split_encoder_device(parameterless_encoder):
+    vae = _vae(projection=False, parameterless_encoder=parameterless_encoder)
     vae.model.decoder.to("meta")
     vae.config_dict = {"latent_channels": 4, "latents_mean": [0] * 4, "latents_std": [1] * 4}
 
@@ -206,7 +223,7 @@ def test_production_audio_entry_points_stage_only_encoder(monkeypatch, entry_poi
     vae.encode_waveform = encode_waveform
     if entry_point == "reference":
         pipeline.video_vae = SimpleNamespace(is_distributed_enabled=lambda: False)
-        monkeypatch.setattr(pipeline_module, "_dit_rank_world", lambda: (None, 0, 1))
+        monkeypatch.setattr(pipeline_module, "_dit_cpu_rank_world", lambda: (None, 0, 1))
         media = MiniMaxH3EncoderMediaInput(
             task="ref2va",
             height=32,
