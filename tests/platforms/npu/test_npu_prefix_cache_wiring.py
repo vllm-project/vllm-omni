@@ -7,6 +7,7 @@ misses and hit merges. V1 runner-specific tuple wiring is retired.
 """
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -129,3 +130,21 @@ def test_npu_mode_continuation_uses_adapter_observations(monkeypatch):
         assert torch.equal(rows, _expected_rows(view.slots_for("a", 8, 9)))
     finally:
         mgr.shutdown()
+
+
+def test_ar_runner_factory_uses_npu_streams_without_cuda(monkeypatch):
+    """Exercise the production AR runner, including its platform factory."""
+    pytest.importorskip("vllm_ascend")
+    from vllm_omni.platforms.npu.worker.npu_omni_model_runner import NPUOmniARModelRunner
+
+    backend = SimpleNamespace(is_available=lambda: True, Stream=Mock())
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch, "get_device_module", lambda device: backend if device == "npu" else torch.cuda)
+    monkeypatch.setattr("vllm_omni.core.prefix_cache.controller.threading.Thread", Mock())
+    runner = NPUOmniARModelRunner.__new__(NPUOmniARModelRunner)
+    manager = runner._new_prefix_cache_manager(PrefixCacheConfig(num_blocks=NUM_BLOCKS, block_size=BLOCK_SIZE))
+    try:
+        assert not manager._controller._eager
+        assert backend.Stream.call_count == 2
+    finally:
+        manager.shutdown()

@@ -9,8 +9,6 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm_omni.core.prefix_cache.controller import OmniPrefixCacheController
-from vllm_omni.core.prefix_cache.interface import PrefixCacheConfig
 from vllm_omni.core.prefix_cache.manager import _snapshot_leftover_mm_cpu
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -62,17 +60,3 @@ def test_cpu_leftover_snapshot_owns_values_without_device_queries(monkeypatch):
     tensor.fill_(99)
     assert event is None
     assert torch.equal(output["embed.tts_bos"][0], torch.arange(8).reshape(1, 1, 8))
-
-
-def test_explicit_npu_controller_uses_npu_streams_when_cuda_unavailable(monkeypatch):
-    backend = SimpleNamespace(is_available=lambda: True, Stream=Mock())
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    monkeypatch.setattr(torch, "get_device_module", lambda device: backend if device == "npu" else torch.cuda)
-    # Do not start a real worker; only test backend selection/stream creation.
-    monkeypatch.setattr("vllm_omni.core.prefix_cache.controller.threading.Thread", Mock())
-    controller = OmniPrefixCacheController(Mock(), PrefixCacheConfig(num_blocks=16, block_size=4), device_type="npu")
-    try:
-        assert not controller._eager
-        assert backend.Stream.call_count == 2
-    finally:
-        controller.shutdown()
