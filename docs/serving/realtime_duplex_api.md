@@ -2315,9 +2315,9 @@ and submits its buffered audio. A commit that only retains audio for a later
 `response.create` omits the flag. Wait for `duplex.input.processed.event.item_id` and `.epoch` matching
 the commit's top-level `item_id` and `event.epoch` before considering that input
 processed. A delayed `response.listen` may belong to earlier queued audio.
-`model_listen: true` means the committed unit chose silence; it is a valid
-decision and does not require a generated response. For a speaking unit, match
-its `model_turn_id` and epoch to `response.created.response.metadata.duplex_event`
+`model_listen: true` means the committed unit chose silence. This includes
+Sage delegates with an empty query. For a speaking unit or a standalone tool
+call, match its `model_turn_id` and epoch to `response.created.response.metadata.duplex_event`
 when available, then wait for that response ID to finish. If the model ends the
 turn without opening a response, it emits a `response.listen` with reason
 `model_turn_completed_without_output` or `continuation_limit`, the same epoch, and a matching

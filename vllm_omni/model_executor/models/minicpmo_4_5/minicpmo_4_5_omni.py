@@ -60,7 +60,7 @@ from vllm_omni.utils.device_copy import index_to_device, to_device_nonblocking
 logger = init_logger(__name__)
 
 
-def _duplex_row_outputs(request_infos: list[Any]) -> dict[str, Any]:
+def _duplex_row_outputs(request_infos: list[Any], *, completes_prefill: Iterable[bool]) -> dict[str, Any]:
     """Build the per-row duplex handoff metadata for Thinker outputs."""
     duplex_rows = []
     for req_info in request_infos:
@@ -80,11 +80,11 @@ def _duplex_row_outputs(request_infos: list[Any]) -> dict[str, Any]:
             "duplex_input_item_id_utf8": [
                 torch.tensor(
                     list(str(payload.get("realtime_item_id") or "").encode("utf-8"))
-                    if isinstance(payload := duplex_info.get("payload"), dict)
+                    if row_finished_prefill and isinstance(payload := duplex_info.get("payload"), dict)
                     else [],
                     dtype=torch.uint8,
                 )
-                for duplex_info in duplex_rows
+                for duplex_info, row_finished_prefill in zip(duplex_rows, completes_prefill, strict=True)
             ]
         }
     prompt_rows = []
@@ -1077,7 +1077,9 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 >= input_batch.prefill_len_np[:num_reqs]
             )
             if completes_prefill.any():
-                multimodal_outputs.update(_duplex_row_outputs(model_intermediate_buffer))
+                multimodal_outputs.update(
+                    _duplex_row_outputs(model_intermediate_buffer, completes_prefill=completes_prefill)
+                )
 
         return OmniOutput(
             text_hidden_states=model_outputs,

@@ -24,6 +24,7 @@ def test_native_input_item_identity_is_per_row_and_cleared_by_next_unit():
             {"duplex": {"data_plane": True, "payload": {"realtime_item_id": "first"}}},
             {"duplex": {"data_plane": True, "payload": {"realtime_item_id": "second"}}},
         ],
+        completes_prefill=[True, True],
     )
     for index, expected in enumerate(["first", "second"]):
         payload = to_payload_element(first["meta"], idx=index, start=index, end=index + 1)
@@ -40,6 +41,7 @@ def test_native_input_item_identity_is_per_row_and_cleared_by_next_unit():
             {"duplex": {"data_plane": True, "payload": {}}},
             {"duplex": {"data_plane": True, "payload": {}}},
         ],
+        completes_prefill=[True, True],
     )
     assert [value.numel() for value in following["meta"]["duplex_input_item_id_utf8"]] == [0, 0]
 
@@ -317,10 +319,11 @@ def test_mrv2_thinker_duplex_output_and_prompt_rows(mocker):
                 "duplex_prompt_token_ids": [1, 2, 3],
                 "duplex_explicit_reply": True,
                 "text_input": True,
+                "data_plane": True,
                 "special_token_ids": {"tts_bos_token_id": 151703, "turn_start_token_id": 151644},
             }
         },
-        {},
+        {"duplex": {"data_plane": True, "payload": {"realtime_item_id": "next-commit"}}},
     ]
     out = model.make_omni_output_mrv2(
         hidden,
@@ -340,6 +343,13 @@ def test_mrv2_thinker_duplex_output_and_prompt_rows(mocker):
     assert out.multimodal_outputs["meta"]["tts_bos_token_id"][1].item() == 151703
     # Host-only metadata: a device tensor would cost a blocking H2D per row and key.
     assert out.multimodal_outputs["meta"]["tts_bos_token_id"][0].device.type == "cpu"
+    item_key = "duplex_input_item_id_utf8"
+    assert [row.numel() for row in out.multimodal_outputs["meta"][item_key]] == [0, 0]
+
+    batch.is_prefilling_np = np.array([False, True])
+    batch.num_computed_prefill_tokens_np[1] = 4
+    out = model.make_omni_output_mrv2(hidden, input_batch=batch, req_states=None, model_intermediate_buffer=buffers)
+    assert [bytes(row.tolist()) for row in out.multimodal_outputs["meta"][item_key]] == [b"", b"next-commit"]
 
     # Pure decode steps leave the accumulated prompt/meta snapshot untouched.
     batch.is_prefilling_np = np.array([False, False])

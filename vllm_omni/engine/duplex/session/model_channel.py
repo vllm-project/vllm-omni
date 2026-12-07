@@ -1532,7 +1532,8 @@ class ModelChannel:
             session.end_response(commit_text=False, preserve_request=False)
         else:
             session.clear_request()
-        await self._expose_function_call(function_call, response_id=response_id)
+        model_turn_id = coerce_int(model_result.get("model_turn_id"))
+        await self._expose_function_call(function_call, response_id=response_id, model_turn_id=model_turn_id)
         if response_id is not None:
             self._out.emit(
                 {
@@ -1550,7 +1551,6 @@ class ModelChannel:
             if callable(mark_terminal):
                 mark_terminal(data_plane_request_id)
             await self._abort_request([data_plane_request_id], notify=False)
-        model_turn_id = coerce_int(model_result.get("model_turn_id"))
         if model_turn_id is not None:
             session.complete_model_turn(model_turn_id)
         await self._release_ephemeral_request(data_plane_request_id, whole_turn=True)
@@ -1560,6 +1560,7 @@ class ModelChannel:
         function_call: Mapping[str, object],
         *,
         response_id: str | None = None,
+        model_turn_id: int | None = None,
     ) -> None:
         """Register a recognized call before publishing it.
 
@@ -1618,18 +1619,19 @@ class ModelChannel:
             return
         if updated_runtime is not None:
             session.replace_runtime_config(updated_runtime)
-        self._out.emit(
-            {
-                "type": "function_call.done",
-                "session_id": session.session_id,
-                "epoch": session.epoch,
-                "call_id": call_id,
-                "name": name,
-                "arguments": arguments,
-                "item_id": item_id,
-                "response_id": response_id,
-            }
-        )
+        event: dict[str, object] = {
+            "type": "function_call.done",
+            "session_id": session.session_id,
+            "epoch": session.epoch,
+            "call_id": call_id,
+            "name": name,
+            "arguments": arguments,
+            "item_id": item_id,
+            "response_id": response_id,
+        }
+        if session.capabilities.supports_input_processing_ack and model_turn_id is not None:
+            event["model_turn_id"] = model_turn_id
+        self._out.emit(event)
 
     async def _suppress_function_call(self, call_id: str, name: str, arguments: str, blocked_by: str) -> None:
         """Refuse a repeat without exposing or recording it.
@@ -1751,6 +1753,7 @@ class ModelChannel:
                 await self._expose_function_call(
                     function_call,
                     response_id=speech_response_id if isinstance(speech_response_id, str) else None,
+                    model_turn_id=coerce_int(model_result.get("model_turn_id")),
                 )
             return close_reason, True
         model_turn_id = coerce_int(model_result.get("model_turn_id"))

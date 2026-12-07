@@ -1029,11 +1029,13 @@ for queue updates and the final validity check before delivery.
   output supplies the generation token count before the request is reset.
   An earlier unit's listen cannot acknowledge the new input. Unattributed errors
   after commit can settle a failed sample at the full drain deadline.
-  Batched output can carry an empty identity before a row finishes
-  prefill. The orchestrator retains the first nonempty identity through the
+  In a mixed prefill/decode batch, each row publishes its input identity only
+  when that row finishes prefill. The orchestrator retains the first nonempty identity through the
   segment's terminal decode and clears it at the boundary. Intermediate
   snapshots carry only the identity. For a speaking unit the benchmark waits
-  for the response belonging to its model turn to finish. A turn that ends
+  for the response belonging to its model turn to finish. A standalone tool
+  call carries the same epoch and model turn ID on its response. Sage classifies
+  a delegate with an empty query as a listen. A turn that ends
   without output, including at the continuation limit, emits a terminal listen
   with the same epoch and turn ID. A later padding
   unit's listen can arrive while that response is still in the Talker.
