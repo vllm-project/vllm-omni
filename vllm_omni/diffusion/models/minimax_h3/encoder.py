@@ -32,10 +32,11 @@ from __future__ import annotations
 
 import itertools
 import re
+from bisect import bisect_left
 from collections.abc import Iterable
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
@@ -50,6 +51,11 @@ from vllm_omni.diffusion.offloader.module_residency import (
     BoundedAllocatorCache,
     PinnedModuleStager,
 )
+
+if TYPE_CHECKING:
+    import torch.distributed as dist
+
+    from .vision_parallel import VisionAllToAll
 
 MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER = 50
 MINIMAX_H3_QWEN3VL_HIDDEN_DIM = 5120
@@ -632,16 +638,21 @@ class MiniMaxH3Qwen3VLVisionBlock(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        cu_seqlens: torch.Tensor,
+        cu_seqlens: torch.Tensor | None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        sequence_parallel: VisionAllToAll | None = None,
     ) -> torch.Tensor:
-        hidden_states = hidden_states + self.attn(
-            self.norm1(hidden_states),
-            cu_seqlens=cu_seqlens,
-            position_embeddings=position_embeddings,
-        )
-        hidden_states = hidden_states + self.mlp(self.norm2(hidden_states))
-        return hidden_states
+        normalized = self.norm1(hidden_states)
+        if sequence_parallel is None:
+            output = self.attn(normalized, cu_seqlens=cu_seqlens, position_embeddings=position_embeddings)
+        else:
+            from .vision_sp import attention_vision_sp
+
+            output = attention_vision_sp(
+                self.attn, normalized, position_embeddings, sequence_parallel, _apply_rotary_pos_emb_vision
+            )
+        hidden_states = hidden_states + output
+        return hidden_states + self.mlp(self.norm2(hidden_states))
 
 
 class MiniMaxH3Qwen3VLVisionModel(nn.Module):
@@ -670,13 +681,35 @@ class MiniMaxH3Qwen3VLVisionModel(nn.Module):
                 for _ in range(len(config.deepstack_visual_indexes))
             ]
         )
+        # Set by MiniMaxH3Qwen3VLEncoder when vision SP is enabled; ``None``
+        # keeps the replicated vision path.
+        self.sequence_parallel_group: dist.ProcessGroup | None = None
 
-    def rot_pos_emb(self, grid_thw: torch.Tensor) -> torch.Tensor:
+    def rot_pos_emb(self, grid_thw: torch.Tensor, *, token_indices: tuple[int, ...] | None = None) -> torch.Tensor:
+        """Build rotary frequencies for all tokens or one ordered SP shard."""
         merge_size = self.spatial_merge_size
         grid_thw_list = grid_thw.tolist()
         max_hw = max(max(h, w) for _, h, w in grid_thw_list)
         freq_table = self.rotary_pos_emb(max_hw).to(device=grid_thw.device)
         device = freq_table.device
+        if token_indices is not None:
+            coordinates = []
+            offset = cursor = 0
+            for frames, height, width in grid_thw_list:
+                area = height * width
+                end = offset + frames * area
+                stop = bisect_left(token_indices, end, lo=cursor)
+                for token in token_indices[cursor:stop]:
+                    block, inner = divmod((token - offset) % area, merge_size**2)
+                    block_y, block_x = divmod(block, width // merge_size)
+                    inner_y, inner_x = divmod(inner, merge_size)
+                    coordinates.append((block_y * merge_size + inner_y, block_x * merge_size + inner_x))
+                offset, cursor = end, stop
+            if cursor != len(token_indices):
+                raise ValueError("vision rotary position token lies outside the grid")
+            positions = torch.tensor(coordinates, dtype=torch.long, device=device).view(-1, 2)
+            return freq_table[positions].flatten(1)
+
         total_tokens = sum(t * h * w for t, h, w in grid_thw_list)
         pos_ids = torch.empty((total_tokens, 2), dtype=torch.long, device=device)
         offset = 0
@@ -700,7 +733,14 @@ class MiniMaxH3Qwen3VLVisionModel(nn.Module):
         embeddings = embeddings.flatten(1)
         return embeddings
 
-    def fast_pos_embed_interpolate(self, grid_thw: torch.Tensor) -> torch.Tensor:
+    def fast_pos_embed_interpolate(
+        self, grid_thw: torch.Tensor, *, token_indices: tuple[int, ...] | None = None
+    ) -> torch.Tensor:
+        """Interpolate all positions, or selected rows in final merger order.
+
+        Selection moves only the lookup before interpolation: coordinates, weight
+        conversion and the original four-term addition order remain unchanged.
+        """
         grid_thw_list = grid_thw.tolist()
         grid_ts = [row[0] for row in grid_thw_list]
         grid_hs = [row[1] for row in grid_thw_list]
@@ -734,10 +774,33 @@ class MiniMaxH3Qwen3VLVisionModel(nn.Module):
             for i in range(4):
                 idx_list[i].extend(indices[i].tolist())
                 weight_list[i].extend(weights[i].tolist())
+        if token_indices is not None:
+            # Undo frame repetition and spatial merger ordering using CPU metadata.
+            # Keep the original scalar weights, including their dtype conversion.
+            spatial_rows = []
+            merge = self.spatial_merge_size
+            for token in token_indices:
+                full_start = spatial_start = 0
+                for t, h, w in grid_thw_list:
+                    if full_start <= token < full_start + t * h * w:
+                        row = (token - full_start) % (h * w)
+                        block, inner = divmod(row, merge * merge)
+                        block_y, block_x = divmod(block, w // merge)
+                        inner_y, inner_x = divmod(inner, merge)
+                        spatial_rows.append(spatial_start + (block_y * merge + inner_y) * w + block_x * merge + inner_x)
+                        break
+                    full_start += t * h * w
+                    spatial_start += h * w
+                else:
+                    raise ValueError(f"vision position token index out of range: {token}")
+            idx_list = [[values[row] for row in spatial_rows] for values in idx_list]
+            weight_list = [[values[row] for row in spatial_rows] for values in weight_list]
         idx_tensor = torch.tensor(idx_list, dtype=torch.long, device=device)
         weight_tensor = torch.tensor(weight_list, dtype=self.pos_embed.weight.dtype, device=device)
         pos_embeds = self.pos_embed(idx_tensor).to(device) * weight_tensor[:, :, None]
         patch_pos_embeds = pos_embeds[0] + pos_embeds[1] + pos_embeds[2] + pos_embeds[3]
+        if token_indices is not None:
+            return patch_pos_embeds
         patch_pos_embeds = patch_pos_embeds.split([h * w for h, w in zip(grid_hs, grid_ws)])
         patch_pos_embeds_permute = []
         merge_size = self.spatial_merge_size
@@ -756,6 +819,11 @@ class MiniMaxH3Qwen3VLVisionModel(nn.Module):
         hidden_states: torch.Tensor,
         grid_thw: torch.Tensor,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        group = self.sequence_parallel_group
+        if group is not None:
+            from .vision_sp import forward_vision_sp
+
+            return forward_vision_sp(self, hidden_states, grid_thw, group=group)
         hidden_states = self.patch_embed(hidden_states)
         pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
         hidden_states = hidden_states + pos_embeds
@@ -1143,6 +1211,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         device: torch.device,
         load_model: bool,
         encoder_group: Any | None = None,
+        vision_sp_size: int = 1,
         quant_config: QuantizationConfig | None = None,
     ) -> None:
         super().__init__()
@@ -1194,7 +1263,13 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             self.quant_config = quant_config
         _validate_encoder_quant_config(quant_config)
         dtype = torch.bfloat16
+        from .vision_parallel import resolve_vision_sp_group
+
+        vision_sp_group = resolve_vision_sp_group(
+            vision_sp_size, encoder_group, num_heads=config.vision_config.num_heads
+        )
         self.vision = MiniMaxH3Qwen3VLVisionModel(config.vision_config)
+        self.vision.sequence_parallel_group = vision_sp_group
         self.vision.to(dtype=dtype)
         self.text_model = MiniMaxH3Qwen3VLTextModel(
             encoder_group,
@@ -1206,9 +1281,11 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         if not isinstance(quant_config, FastH3NVFP4Config):
             self.text_model.to(dtype=dtype)
         logger.info(
-            "MiniMax H3 Qwen3-VL encoder: %d retained decoder layers, text_encoder_tp_size=%d, vision replicated",
+            "MiniMax H3 Qwen3-VL encoder: %d retained decoder layers, text_encoder_tp_size=%d, "
+            "text_encoder_vision_sp_size=%d",
             MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER,
             self._tp_size,
+            vision_sp_size,
         )
 
     @property
