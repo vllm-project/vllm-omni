@@ -1,4 +1,4 @@
-# FLUX.2-klein-4B
+# FLUX.2-klein-4B — L40S
 
 > Offline text-to-image generation on one NVIDIA L40S 48 GB
 
@@ -8,15 +8,15 @@
 - Model: `black-forest-labs/FLUX.2-klein-4B`
 - Task: Text-to-image generation
 - Mode: Offline inference with the shared text-to-image runner
+- Hardware: 1x NVIDIA L40S 48 GB
 - Maintainer: Community
 
 ## When to use this recipe
 
 Use this recipe for a personally validated starting point for generating a
-1024x1024 image with FLUX.2-klein-4B on one NVIDIA L40S. The shared example's
-unoptimized memory table reports a peak above the card's 48 GB capacity, so
-this configuration uses model-level CPU offload and VAE tiling for memory
-headroom.
+1024x1024 image with FLUX.2-klein-4B on one NVIDIA L40S. This validated
+configuration uses model-level CPU offload and VAE tiling for memory headroom;
+execution without offload was not measured.
 
 This is a conservative compatibility configuration. It does not attempt to
 optimize throughput with quantization or cache acceleration.
@@ -28,6 +28,8 @@ optimize throughput with quantization or cache acceleration.
   [`docs/user_guide/examples/offline_inference/text_to_image.md`](../../docs/user_guide/examples/offline_inference/text_to_image.md)
 - Shared runnable example:
   [`examples/offline_inference/text_to_image`](../../examples/offline_inference/text_to_image)
+- CPU offload guide:
+  [`docs/user_guide/diffusion/cpu_offload.md`](../../docs/user_guide/diffusion/cpu_offload.md)
 - Community recipe tracker:
   [#2645](https://github.com/vllm-project/vllm-omni/issues/2645)
 
@@ -44,6 +46,7 @@ This configuration was personally validated end to end on August 23, 2026.
 - Platform: Lightning AI Studio on Linux
 - Python: 3.12.14
 - GPU: 1x NVIDIA L40S, 46,068 MiB reported by `nvidia-smi`
+- Host RAM: installed capacity and peak usage were not recorded
 - Driver / runtime: NVIDIA driver 580.173.02; CUDA 13.0 reported by
   `nvidia-smi`
 - PyTorch: 2.13.0
@@ -95,8 +98,11 @@ from PIL import Image, ImageStat
 path = Path("flux2-klein-4b-l40s.png")
 with Image.open(path) as image:
     image.load()
+    assert image.format == "PNG"
+    assert image.size == (1024, 1024)
     rgb = image.convert("RGB")
     stats = ImageStat.Stat(rgb)
+    assert max(stats.stddev) > 1, "Image is nearly uniform"
     print(f"format={image.format}")
     print(f"size={image.width}x{image.height}")
     print(f"mode={image.mode}")
@@ -139,17 +145,18 @@ background. No obvious tile-boundary seams were visible in the output.
 | Measurement | Result |
 | --- | ---: |
 | Generation latency | 13.3234 seconds |
-| Denoising latency per step | 3.330 seconds |
 | Engine initialization | 55.48 seconds |
 | Initial model download | 32.93 seconds |
 | Full cold-process wall time | 133.38 seconds |
-| Worker-reported peak GPU memory | 12,110 MB |
+| Worker-reported peak GPU memory (`peak_memory_mb`) | 12,110 MiB |
 | Sampled device-wide peak GPU memory | 12,707 MiB (12.409 GiB) |
 
 Generation latency is the shared runner's timed `generate()` call after engine
 initialization and its dummy warmup. Full wall time also includes Python
 startup, the initial model download, model loading, warmup/compilation,
 generation, and shutdown.
+
+Despite the worker field name `peak_memory_mb`, its value is reported in MiB.
 
 Device memory was sampled with `nvidia-smi` every 100 ms for the process
 lifetime. Because the GPU was idle before launch, the device-wide maximum is
@@ -159,11 +166,12 @@ a useful peak for this run, but it is not a process-isolated allocator metric.
 
 - `--enable-cpu-offload` swaps the transformer and text encoder between host
   and device memory at phase boundaries. This reduces peak VRAM but requires
-  sufficient host RAM and adds transfer overhead. Peak host RAM was not
-  captured in this validation.
-- `--vae-use-tiling` decodes the image in smaller regions to reduce VAE decode
-  memory. This run validated tiling, but did not compare memory, latency, or
-  image quality against a non-tiled run.
+  sufficient host RAM and adds transfer overhead. CPU offload does not imply
+  CPU-only computation: the tested model-level offload backend keeps the VAE
+  on the GPU.
+- `--vae-use-tiling` decodes the image in smaller regions to bound on-GPU VAE
+  decode memory. This run validated tiling, but did not compare memory,
+  latency, or image quality against a non-tiled run.
 - The first download used unauthenticated Hugging Face Hub access. Set
   `HF_TOKEN` when higher rate limits or more reliable repeated downloads are
   needed.
