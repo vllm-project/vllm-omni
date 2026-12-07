@@ -1614,10 +1614,7 @@ def test_qwen3_omni_default_cuda_projects_one_replica_per_stage(monkeypatch):
     assert thinker_args["gpu_memory_utilization"] == 0.90
 
 
-def test_qwen3_omni_cuda_connector_overlay(tmp_path, monkeypatch):
-    from vllm_omni.platforms import current_omni_platform
-
-    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+def test_qwen3_omni_cuda_connector_overlay(tmp_path):
     overlay = tmp_path / "overlay.yaml"
     overlay.write_text(
         f"base_config: {(_DEPLOY_DIR / 'qwen3_omni_moe.yaml').as_posix()}\n"
@@ -1630,7 +1627,8 @@ def test_qwen3_omni_cuda_connector_overlay(tmp_path, monkeypatch):
         "      connector_of_shared_memory:\n"
         "        extra: {codec_chunk_ramp: [1, 25], codec_state_slots: 0, talker_first_audio: true}\n"
     )
-    extra = load_deploy_config(overlay).connectors["connector_of_shared_memory"]["extra"]
+    resolved = _apply_platform_overrides(load_deploy_config(overlay), "cuda")
+    extra = resolved.connectors["connector_of_shared_memory"]["extra"]
     assert extra["talker_text_projection_cache_max_mib"] == 16
     assert extra["codec_chunk_ramp"] == [1, 25]
     assert extra["codec_state_slots"] == 0
