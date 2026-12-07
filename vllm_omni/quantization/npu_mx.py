@@ -108,6 +108,24 @@ def native_mx_linear(
     return output.reshape(*shape[:-1], weight.shape[0])
 
 
+class NativeMXLinear(nn.Module):
+    """Quantized Linear with packed uint8 MX storage and floating input/output contract."""
+
+    def __init__(self, linear: nn.Linear, bits: int, device: torch.device) -> None:
+        super().__init__()
+        self.in_features, self.out_features, self.bits = linear.in_features, linear.out_features, bits
+        weight, scale = quantize_mx_weight(linear.weight, bits, device)
+        storage_device = linear.weight.device
+        self.packed_weight = nn.Parameter(weight.to(storage_device), requires_grad=False)
+        self.weight_scale = nn.Parameter(scale.to(storage_device), requires_grad=False)
+        self.register_parameter("bias", linear.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.ndim < 1 or x.shape[-1] != self.in_features:
+            raise ValueError("native MX input does not match logical Linear width")
+        return native_mx_linear(x, self.packed_weight, self.weight_scale, self.bits, self.bias)
+
+
 class NativeMXLinearMethod(LazyWeightMixin, LinearMethodBase):
     """TP-aware lazy loading followed by native MX conversion once per layer."""
 

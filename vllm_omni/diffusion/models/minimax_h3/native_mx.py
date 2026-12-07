@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""MiniMax H3 delivery-driven projection mapping for Ascend native MX."""
+"""MiniMax H3 delivery-driven projection mapping and VAE wiring for Ascend native MX."""
 
 from __future__ import annotations
 
+from types import MethodType
 from typing import TYPE_CHECKING
 
 import torch
@@ -12,7 +13,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import LinearBase, LinearMethodBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
-from vllm_omni.quantization.npu_mx import NativeMXLinearMethod
+from vllm_omni.quantization.npu_mx import NativeMXLinear, NativeMXLinearMethod
 
 from .offline_quantization import MX4_SCHEMES, MX8_SCHEME
 
@@ -24,6 +25,63 @@ logger = init_logger(__name__)
 
 def _target_bits(scheme: str) -> int | None:
     return 4 if scheme in MX4_SCHEMES else (8 if scheme == MX8_SCHEME else None)
+
+
+def _native_mx_causal_attention(self: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """Checkpoint audio attention routing QKV through NativeMXLinear with external biases."""
+    batch, sequence, _ = x.shape
+    qkv = self.qkv(x) + torch.cat((self.q_bias, self.zero_k_bias, self.v_bias)).to(dtype=x.dtype)
+    q, k, v = qkv.reshape(batch, sequence, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4).unbind(0)
+    x = nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=True)
+    if self.in_dim > self.out_dim:
+        x = torch.mean(x, dim=1)
+        if self.in_dim // self.num_heads != self.out_dim:
+            x = nn.functional.adaptive_avg_pool1d(x, self.out_dim)
+    else:
+        x = x.transpose(1, 2).reshape(batch, sequence, -1)
+    return self.proj(x)
+
+
+def _install_native_mx_audio_attention(model: nn.Module) -> None:
+    """Bind instance-local forward on patched audio attention modules without mutating globals."""
+    for module in model.modules():
+        qkv = getattr(module, "qkv", None)
+        if not isinstance(qkv, NativeMXLinear):
+            continue
+        if qkv.bias is not None or not all(
+            hasattr(module, a)
+            for a in ("q_bias", "zero_k_bias", "v_bias", "in_dim", "out_dim", "num_heads", "head_dim", "proj")
+        ):
+            raise ValueError(
+                "unsupported native MX audio attention contract: expected bias-free QKV and external biases"
+            )
+        module.forward = MethodType(_native_mx_causal_attention, module)
+
+
+def install_native_mx_vae(model: nn.Module, checkpoint: OfflineComponentCheckpoint, device: torch.device) -> int:
+    """Replace only delivery-quantized Linear modules before staging is built."""
+    count = 0
+    for name in checkpoint.tensors:
+        if not name.endswith(".weight"):
+            continue
+        bits = _target_bits(checkpoint.description.get(name, "FLOAT"))
+        if bits is None:
+            continue
+        path = name.removesuffix(".weight")
+        linear = model.get_submodule(path)
+        if not isinstance(linear, nn.Linear):
+            raise ValueError(f"native MX VAE weight does not target Linear: {path}")
+        parent_path, _, child = path.rpartition(".")
+        parent = model.get_submodule(parent_path) if parent_path else model
+        try:
+            setattr(parent, child, NativeMXLinear(linear, bits, device))
+        except ValueError as exc:
+            raise ValueError(f"{path}: {exc}") from exc
+        count += 1
+    if count:
+        _install_native_mx_audio_attention(model)
+    logger.info("Installed H3 native MX VAE mode=%s matrices=%d", checkpoint.execution_mode, count)
+    return count
 
 
 class H3NativeMXConfig(QuantizationConfig):
