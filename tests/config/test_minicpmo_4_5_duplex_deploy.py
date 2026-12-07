@@ -68,10 +68,10 @@ def test_duplex_cuda_profile(monkeypatch, deploy_name) -> None:
             "vision_fused_layers",
             "vision_cuda_graph",
             "duplex_audio_encoder_cuda_graph",
-            "duplex_audio_encoder_cuda_graph_batch_sizes_from_sessions",
             "duplex_audio_encoder_pinned_h2d",
         ):
             assert options[flag] is True
+        assert "duplex_audio_encoder_cuda_graph_batch_sizes_from_sessions" not in options
     else:
         assert options == {
             "vision_fused_layers": False,
