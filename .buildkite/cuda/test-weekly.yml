@@ -803,20 +803,23 @@ steps:
           - pytest -s -v tests/e2e/online_serving/test_hunyuan_video_15_expansion.py -m 'slow and cuda and diffusion and cards_2' --run-level 'full_model'
         mirror_hardwares: h100_2
 
+      # Dense baseline (T2I, T2V+TI2V) and dense expansion (cfg-off, batch CFG)
+      # share one robbyant/lingbot-video-dense-1.3b cold start: one module and
+      # equal OmniServerParams. cards_1 keeps a future multi-GPU row off this
+      # agent. MoE and offload stay on the job below.
+      #
+      # Timeout: there is no measured wall for this combined job. Nightly
+      # expansion, both cases including that file's cold start, was 2.8 min
+      # (build 21836) and 6.3 min (build 21782). Dense smokes are the short
+      # step-2 cases and were not timed together with expansion. Sibling H100
+      # full_model diffusion jobs budget 60 and 90. 60 minutes covers one
+      # dense cold start plus the four cases; the 90-minute MoE budget was
+      # sized for a 30B cold start.
       - label: "Diffusion · LingBot-Video Test"
-        timeout_in_minutes: 40
+        timeout_in_minutes: 60
         commands:
           - export VLLM_IMAGE_FETCH_TIMEOUT=60
-          - pytest -s -v tests/e2e/online_serving/test_lingbot_video.py -m 'slow and cuda and diffusion' --run-level 'full_model'
-        mirror_hardwares: h100_1
-
-      # Dense expansion only (cfg-off and batch CFG). Nightly measured
-      # 2.8 min (build 21836) and 6.3 min (build 21782) for both cases.
-      - label: "Diffusion · LingBot-Video Expansion Test"
-        timeout_in_minutes: 40
-        commands:
-          - export VLLM_IMAGE_FETCH_TIMEOUT=60
-          - pytest -s -v tests/e2e/online_serving/test_lingbot_video_expansion.py -m 'slow and cuda and diffusion and cards_1' --run-level 'full_model'
+          - pytest -s -v tests/e2e/online_serving/test_lingbot_video.py -m 'slow and cuda and diffusion and cards_1' --run-level 'full_model'
         mirror_hardwares: h100_1
 
       # MoE 30B modes plus layerwise and CPU offload. Do not fold these into

@@ -5239,7 +5239,7 @@ _LINGBOT_EXPANSION_NIGHTLY_JOBS = (
         "LingBot-Video Dense Batch CFG",
         1,
         "rocm-lingbot-dense-batch-cfg",
-        ("tests/e2e/online_serving/test_lingbot_video_expansion.py::test_batch_cfg_extra_params",),
+        ("tests/e2e/online_serving/test_lingbot_video.py::test_batch_cfg_extra_params",),
     ),
     (
         "LingBot-Video MoE Image and Video Modes",

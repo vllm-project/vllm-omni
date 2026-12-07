@@ -745,9 +745,9 @@ steps:
         artifact_paths:
           - artifacts/rocm-lingbot-nightly/**/*
         commands:
-          - pytest --collect-only -q tests/e2e/online_serving/test_lingbot_video_expansion.py::test_cfg_off -m "slow and diffusion and rocm and MI325 and cards_1" --run-level full_model
+          - pytest --collect-only -q tests/e2e/online_serving/test_lingbot_video.py::test_cfg_off -m "slow and diffusion and rocm and MI325 and cards_1" --run-level full_model
           - |
-            pytest -s -v tests/e2e/online_serving/test_lingbot_video_expansion.py::test_cfg_off -m "slow and diffusion and rocm and MI325 and cards_1" --run-level full_model --junitxml=/tmp/lingbot-pytest.xml
+            pytest -s -v tests/e2e/online_serving/test_lingbot_video.py::test_cfg_off -m "slow and diffusion and rocm and MI325 and cards_1" --run-level full_model --junitxml=/tmp/lingbot-pytest.xml
             python -c 'import sys, xml.etree.ElementTree as ET
             root = ET.parse(sys.argv[1]).getroot()
             if root.tag not in {"testsuite", "testsuites"}:
@@ -779,7 +779,7 @@ steps:
           - >-
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
             1 1 75m rocm-lingbot-dense-batch-cfg
-            tests/e2e/online_serving/test_lingbot_video_expansion.py::test_batch_cfg_extra_params
+            tests/e2e/online_serving/test_lingbot_video.py::test_batch_cfg_extra_params
             -m "slow and diffusion and rocm and MI325 and cards_1"
 
       # Keep the full-resident MoE boot separate from dense and offload cases
