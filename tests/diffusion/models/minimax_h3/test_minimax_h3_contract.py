@@ -4866,3 +4866,95 @@ def test_default_lifecycle_still_downloads_every_component(monkeypatch):
         "FL2VA/tokenizer/**",
         "FL2VA/processor/**",
     } <= set(patterns)
+
+
+def test_fasth3_v2_external_vae_upscaler_startup_reads_the_native_config(monkeypatch, tmp_path):
+    """FastH3 V2 + external VAE + upscaler must start without the VAE weights."""
+    from vllm_omni.diffusion.data import DiffusionParallelConfig
+
+    module = pipeline_minimax_h3
+    (tmp_path / "fastvideo_inference.json").write_text(json.dumps({}), encoding="utf-8")
+    native_config_dir = tmp_path / "native" / "FL2VA" / "video_vae"
+    native_config_dir.mkdir(parents=True)
+    (native_config_dir / "config.json").write_text(
+        json.dumps({"latent_channels": 2, "latents_mean": [0.0, 0.0], "latents_std": [1.0, 1.0]}),
+        encoding="utf-8",
+    )
+    calls: dict[str, Any] = {"native_vaes": [], "config": 0, "stats": None}
+
+    class FakeSpec:
+        name = "FastH3 V2"
+        partition = "fl2va"
+        transformer_component = "transformer"
+        vsa_sparsity = 0.8
+        vsa_tile_size = 64
+        vsa_ref_policy = None
+        vsa_ref_keep_rate = None
+        video_shift = 10.0
+
+        @classmethod
+        def from_metadata(cls, metadata):
+            return cls()
+
+        def release_metadata(self):
+            return {
+                "partition": "fl2va",
+                "tasks": ["t2va"],
+                "sigma_shift_scales": {"video": 10.0, "audio": 3.0},
+                "base_schedule": [1.0, 0.5, 0.0],
+            }
+
+        def check_serving_contract(self, **kwargs):
+            return None
+
+        def resolve_native_vaes(self, model_root, *, load_vaes=True):
+            calls["native_vaes"].append(load_vaes)
+            return model_root
+
+        def resolve_native_vae_config(self, model_root):
+            calls["config"] += 1
+            return native_config_dir
+
+    class FakeTransformer:
+        def __init__(self, *args, **kwargs):
+            self.adaln_cache = SimpleNamespace(max_bytes=0)
+
+        def enable_vsa_gates(self, **kwargs):
+            return None
+
+    def fake_upscaler(od_config, *, device, latent_stats, default_path=None):
+        calls["stats"] = latent_stats()
+        return object()
+
+    monkeypatch.setattr(module, "FastH3CheckpointSpec", FakeSpec)
+    monkeypatch.setattr(module, "is_minimax_h3_modular", lambda *args, **kwargs: True)
+    monkeypatch.setattr(module, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(module, "download_weights_from_hf_specific", lambda **kwargs: str(tmp_path))
+    monkeypatch.setattr("vllm_omni.diffusion.data.get_model_path", lambda model, revision: model)
+    monkeypatch.setattr(module.VDNCheckpoint, "from_od_config", lambda *args, **kwargs: None)
+    monkeypatch.setattr(module, "resolve_fasth3_fusion", lambda *args, **kwargs: None)
+    monkeypatch.setattr(module, "resolve_regenerate_adapter", lambda *args, **kwargs: None)
+    monkeypatch.setattr(module, "MiniMaxH3DiTModel", FakeTransformer)
+    monkeypatch.setattr(module, "resolve_minimax_h3_latent_upscaler", fake_upscaler)
+
+    od_config = OmniDiffusionConfig(
+        model="FastVideo/FastH3-V2",
+        trust_remote_code=False,
+        revision=None,
+        task_type="t2va",
+        quantization_config=None,
+        parallel_config=DiffusionParallelConfig(cfg_parallel_size=1, text_encoder_tp_size=1),
+        additional_config={"latent_upscaler_path": str(tmp_path / "upscaler")},
+    )
+    od_config.model_loaded["transformer"] = True
+    od_config.model_loaded["text_encoder"] = False
+    od_config.model_loaded["vae_encoder"] = False
+    od_config.model_loaded["vae_decoder"] = False
+
+    pipeline = module.MiniMaxH3Pipeline(od_config=od_config)
+
+    assert pipeline.transformer is not None
+    assert pipeline.video_vae is None and pipeline.audio_vae is None
+    assert calls["native_vaes"] == [False]
+    assert calls["config"] == 1
+    assert calls["stats"] == ([0.0, 0.0], [1.0, 1.0])

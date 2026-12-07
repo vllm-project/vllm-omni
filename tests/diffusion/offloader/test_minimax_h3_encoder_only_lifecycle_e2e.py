@@ -12,8 +12,8 @@ It asserts the P5 acceptance contract (RFC #10943 §enc-dec):
 * ``model_loaded`` selects only the text encoder, so the pipeline never
   constructs the DiT or the VAEs and declares no DiT/VAE weight source;
 * the loader still produces a checkpoint-mmap plan for the encoder alone;
-* one encoder forward returns ``[seq, 5120]`` BF16 finite states with bounded
-  host-RSS growth.
+* the standalone ``pipeline.encode_prompt`` entry returns ``[seq, 5120]``
+  BF16 finite states and matching token tags with bounded host-RSS growth.
 
 When ``VLLM_TEST_MINIMAX_H3_BENCHMARK_CONDITIONING`` points at a previously
 saved ``text_conditioning.pt``, the test also asserts the encoder output is
@@ -61,9 +61,8 @@ def test_text_encoder_streams_without_dit_or_vae() -> None:
     from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
     from vllm_omni.diffusion.offloader import enable_offload_backend
     from vllm_omni.diffusion.vllm_config import create_diffusion_vllm_config
-    from vllm_omni.model_executor.models.minimax_h3.preprocessing import (
-        build_minimax_h3_presentation,
-    )
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+    from vllm_omni.model_executor.models.minimax_h3.encoder_processing import prepare_encoder_inputs
 
     if not torch.cuda.is_available():
         pytest.skip("MiniMax H3 encoder streaming requires a CUDA device")
@@ -132,19 +131,12 @@ def test_text_encoder_streams_without_dit_or_vae() -> None:
             "DiT must not be planned when the lifecycle excludes it"
         )
 
-        encoder = pipeline.text_encoder
-        encoder.load_to_device()
-
-        merge_size = int(pipeline.processor.image_processor.merge_size)
-        ids, tags = build_minimax_h3_presentation(
-            pipeline.tokenizer,
-            prompt=BENCHMARK_PROMPT,
+        # Exercise the standalone pipeline entry, not the encoder module: it
+        # stages the encoder and returns both conditioning tensors.
+        prepared = prepare_encoder_inputs(
+            {"prompt": BENCHMARK_PROMPT},
+            OmniDiffusionSamplingParams(height=768, width=1344, extra_args={"task": "t2va", "aspect_ratio": "16:9"}),
             task="t2va",
-            condition_labels=[],
-            image_grid_thw=None,
-            video_grid_thw=None,
-            video_timestamps=None,
-            merge_size=merge_size,
         )
 
         import threading
@@ -162,21 +154,22 @@ def test_text_encoder_streams_without_dit_or_vae() -> None:
         sampler.start()
         try:
             with torch.no_grad():
-                hidden = encoder(ids)
+                hidden, tags = pipeline.encode_prompt(prepared)
             torch.accelerator.synchronize()
         finally:
             stop.set()
             sampler.join()
 
-        assert tuple(hidden.shape) == (ids.numel(), 5120)
+        assert tuple(hidden.shape) == (int(tags.numel()), 5120)
         assert hidden.dtype is torch.bfloat16
         assert torch.isfinite(hidden).all()
+        assert tags.dtype == torch.long
 
         benchmark_path = os.environ.get(BENCHMARK_ENV)
         if benchmark_path:
             reference = torch.load(benchmark_path, map_location="cpu", weights_only=True)
-            ref_hidden = reference["hidden_states"]
-            ref_tags = reference["token_tags"]
+            ref_hidden = reference["hidden_states"].to(hidden.device)
+            ref_tags = reference["token_tags"].to(tags.device)
             assert ref_hidden.shape == hidden.shape, (
                 f"benchmark shape {tuple(ref_hidden.shape)} != encoder output {tuple(hidden.shape)}"
             )
