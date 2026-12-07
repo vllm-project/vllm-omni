@@ -64,7 +64,7 @@ def test_tiny_transformer_forward() -> None:
             out_channels=2,
             hidden_size=16,
             num_attention_heads=1,
-            depth=0,
+            depth=1,
             intermediate_size=32,
             text_dim=8,
             freq_dim=8,
