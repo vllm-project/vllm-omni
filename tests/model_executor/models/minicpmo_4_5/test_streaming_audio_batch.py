@@ -89,8 +89,8 @@ def test_batched_rounds_match_sequential_sessions() -> None:
 @pytest.mark.cpu
 def test_native_cache_can_switch_between_batched_and_single_units() -> None:
     thinker = _thinker()
-    reference = [None, None]
-    current = [None, None]
+    reference: list[Any] = [None, None]
+    current: list[Any] = [None, None]
 
     def encode_one(chunk):
         thinker.audio_past_key_values = chunk.cache

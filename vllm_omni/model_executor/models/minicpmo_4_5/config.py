@@ -19,6 +19,12 @@ logger = init_logger(__name__)
 COLOCATED_NPU_DUPLEX_KEY = "_minicpmo_colocated_npu_duplex"
 
 
+def supports_colocated_npu_duplex_preparation() -> bool:
+    from vllm_omni.platforms.npu.ascend_warmup_patch import _probe_soc_name
+
+    return _probe_soc_name().strip().lower().removeprefix("ascend") == "910b1"
+
+
 def stage_connector_extra(vllm_config: object) -> dict[str, Any]:
     """Read per-stage knobs from the selected connector's mapping or config.
 

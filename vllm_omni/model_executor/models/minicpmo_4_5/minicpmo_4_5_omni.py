@@ -176,11 +176,14 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         from vllm_omni.model_executor.models.minicpmo_4_5.config import (
             COLOCATED_NPU_DUPLEX_KEY,
             patch_minicpmo_remote_config,
+            supports_colocated_npu_duplex_preparation,
         )
 
         patch_minicpmo_remote_config(config)
         additional_config = getattr(vllm_config, "additional_config", None) or {}
-        self._colocated_npu_duplex = additional_config.get(COLOCATED_NPU_DUPLEX_KEY) is True
+        self._colocated_npu_duplex = (
+            additional_config.get(COLOCATED_NPU_DUPLEX_KEY) is True and supports_colocated_npu_duplex_preparation()
+        )
 
         self.model_stage = vllm_config.model_config.model_stage
         # Turn-mode Thinker outputs (latent, token ids and positions) are all

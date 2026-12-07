@@ -67,6 +67,10 @@ def _vision_cpu_budget() -> int:
     return workers
 
 
+def _unescape_mountinfo_path(path: str) -> str:
+    return path.replace(r"\040", " ").replace(r"\011", "\t").replace(r"\012", "\n").replace(r"\134", "\\")
+
+
 def _cgroup_cpu_budget(groups: str, mounts: str) -> int | None:
     memberships: dict[str, PurePosixPath] = {}
     for entry in groups.splitlines():
@@ -82,13 +86,13 @@ def _cgroup_cpu_budget(groups: str, mounts: str) -> int | None:
         if kind not in memberships or (kind == "cgroup" and "cpu" not in options.split(",")):
             continue
         mount_root, mount_point = mount.split()[3:5]
-        root = PurePosixPath(mount_root)
+        root = PurePosixPath(_unescape_mountinfo_path(mount_root))
         group_path = memberships[kind]
         if not group_path.is_absolute() or ".." in group_path.parts:
             continue
         direct = group_path.is_relative_to(root)
         relative = group_path.relative_to(root if direct else "/")
-        directory = Path(mount_point)
+        directory = Path(_unescape_mountinfo_path(mount_point))
         group = directory.joinpath(*relative.parts)
         if group.is_dir():
             resolved = direct_mounts if direct else relative_mounts

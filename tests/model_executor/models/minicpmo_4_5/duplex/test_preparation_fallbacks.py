@@ -9,9 +9,11 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
+from vllm_omni.model_executor.models.minicpmo_4_5.config import supports_colocated_npu_duplex_preparation
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex import stage0
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.duplex_zero_fbank import enable_zero_fbank
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import MiniCPMO45Stage0DuplexRuntime
+from vllm_omni.platforms.npu import ascend_warmup_patch
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -139,6 +141,79 @@ def test_cpu_budget_respects_v1_parent_quota(tmp_path):
     mount = f"31 18 0:29 / {tmp_path.as_posix()} rw - cgroup cgroup rw,cpu,cpuacct"
 
     assert stage0._cgroup_cpu_budget("3:cpu,cpuacct:/service", mount) == 3
+
+
+def test_cpu_budget_decodes_escaped_mount_paths(tmp_path):
+    directory = tmp_path / "cgroup cpu"
+    child = directory / "service"
+    child.mkdir(parents=True)
+    (child / "cpu.max").write_text("100000 100000", encoding="utf-8")
+    mount_point = directory.as_posix().replace(" ", r"\040")
+    mount = rf"31 18 0:29 /projects/vision\040cpu {mount_point} rw - cgroup2 cgroup rw"
+
+    assert stage0._cgroup_cpu_budget("0::/projects/vision cpu/service", mount) == 1
+
+
+@pytest.mark.parametrize(
+    ("device", "supported"),
+    [("Ascend910B1", True), ("910B1", True), ("Ascend910B2", False), ("Ascend910C", False), ("", False)],
+)
+def test_colocated_preparation_checks_worker_device(monkeypatch, device, supported):
+    monkeypatch.setattr(ascend_warmup_patch, "_probe_soc_name", lambda: device)
+    assert supports_colocated_npu_duplex_preparation() is supported
+
+
+def test_clearing_session_preserves_neighbor_and_returns_slots(monkeypatch):
+    runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
+    runtime._early_vision_frames_lock = Lock()
+    runtime._early_vision_frames = {}
+    runtime._early_vision_slots = BoundedSemaphore(2)
+    runtime._vision_prefetch_workers = 2
+    runtime._carried_window_units = {}
+    runtime._handed_window_units = {}
+    runtime._replay_sources = {}
+    runtime._replay_windows = {}
+    runtime._prepare_vision_payload = list
+    queued = []
+
+    def submit(function, *args):
+        future: Future[list[object] | None] = Future()
+        queued.append((function, args, future))
+        return future
+
+    def append(session_id, epoch, frame):
+        runtime.prefetch_vision_cpu(
+            {
+                "duplex": {
+                    "data_plane": True,
+                    "session_id": session_id,
+                    "epoch": epoch,
+                    "seq": 0,
+                    "payload": {"video_frames": [frame]},
+                }
+            }
+        )
+
+    def finish(index):
+        function, args, future = queued[index]
+        future.set_result(function(*args))
+
+    monkeypatch.setattr(stage0, "_frame_preprocess_pool", lambda *args, **kwargs: SimpleNamespace(submit=submit))
+    append("s", 0, "old")
+    append("neighbor", 0, "neighbor-frame")
+    runtime.release_session_window("s")
+    append("s", 1, "new")
+    assert len(queued) == 2
+    finish(0)
+    assert runtime._take_early_vision_frames(("s", 0, 0), ("old",)) is None
+    append("s", 1, "new")
+    assert len(queued) == 3
+    finish(1)
+    finish(2)
+    assert runtime._take_early_vision_frames(("neighbor", 0, 0), ("neighbor-frame",)).result() == ["neighbor-frame"]
+    assert runtime._take_early_vision_frames(("s", 1, 0), ("new",)).result() == ["new"]
+    assert runtime._early_vision_slots.acquire(blocking=False)
+    assert runtime._early_vision_slots.acquire(blocking=False)
 
 
 @pytest.mark.parametrize("membership", ["/", "/actual/service"])
