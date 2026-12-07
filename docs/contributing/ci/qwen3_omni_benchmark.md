@@ -91,9 +91,12 @@ Daily-Omni records TTFT, TPOT, ITL, E2E latency and request throughput.
 The text-only case retains the H100 mean TTFT reference of 3647.318585 ms
 from the two earlier runs with text and audio output. Seed-TTS also records audio
 duration and uses audio RTF and TTFP for performance regression checks.
-Async-prefix Seed-TTS also reports inter-chunk latency (ICL) for internal
+CUDA async-prefix Seed-TTS reports inter-chunk latency (ICL) for internal
 stream stages. The result's `stage_icl_ms` object stores counts, means,
-medians and selected percentiles by stage ID in milliseconds.
+medians and selected percentiles by stage ID in milliseconds. A3 async-prefix
+Seed-TTS reports client-side audio ICL as `mean_audio_icl_ms`. This is the
+mean interval between successive audio chunks received for successful requests.
+`num_audio_icl_samples` is the number of intervals included in the summary.
 Throughput is an aggregate metric, not a per-request percentile.
 `result_validation.metrics` checks that each metric has a valid value and
 the expected number of samples. The H100 references in

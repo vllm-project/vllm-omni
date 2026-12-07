@@ -19,9 +19,7 @@ from _pytest.mark.expression import Expression
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.benchmark]
 ROOT = Path(__file__).resolve().parents[2]
-CUDA_COMBINED_JOB_KEYS = (
-    "nightly-omni-performance-async-chunk",
-)
+CUDA_COMBINED_JOB_KEYS = ("nightly-omni-performance-async-chunk",)
 
 
 def _load(name, path):
@@ -62,7 +60,8 @@ def test_non_duplex_dataset_matrix(platform):
         assert p["dataset_source"]["count"] == full_count
         concurrency = p["max_concurrency"][0]
         if p["result_metadata"]["configuration"] == "async-prefix" and p["dataset_name"] == "seed-tts":
-            assert "icl" in p["percentile-metrics"].split(",")
+            expected_icl = "audio_icl" if platform == "npu" else "icl"
+            assert set(p["percentile-metrics"].split(",")) & {"icl", "audio_icl"} == {expected_icl}
         count = full_count if p["result_validation"]["accuracy"] else {1: 32, 16: 256, 32: 512, 64: 1088}[concurrency]
         assert p["num_prompts"] == [count]
 
