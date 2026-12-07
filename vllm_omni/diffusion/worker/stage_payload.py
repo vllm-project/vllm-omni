@@ -56,7 +56,7 @@ class DiffusionStagePayloadMixin(OmniConnectorModelRunnerMixin):
         groups = list(super()._stage_payload_broadcast_groups())
         from vllm_omni.diffusion.distributed import parallel_state
 
-        for getter_name in ("get_sp_group", "get_pp_group"):
+        for getter_name in ("get_sp_group", "get_cfg_group", "get_pp_group"):
             parallel_group: Any = None
             try:
                 parallel_group = getattr(parallel_state, getter_name)()

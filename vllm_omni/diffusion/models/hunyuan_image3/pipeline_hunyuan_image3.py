@@ -1952,10 +1952,13 @@ class HunyuanImage3Pipeline(
         if intermediate_tensors is not None:
             if mode != "gen_image":
                 raise ValueError("HunyuanImage3 PP currently supports the DiT gen_image path only.")
-            if not isinstance(images, torch.Tensor):
-                raise ValueError("HunyuanImage3 PP requires batched tensor latents on non-first stages.")
-            token_h = images.shape[-2] // self.hf_config.patch_size
-            token_w = images.shape[-1] // self.hf_config.patch_size
+            if uncond_cfg_prefill:
+                token_h, token_w = None, None
+            else:
+                if not isinstance(images, torch.Tensor):
+                    raise ValueError("HunyuanImage3 PP requires batched tensor latents on non-first stages.")
+                token_h = images.shape[-2] // self.hf_config.patch_size
+                token_w = images.shape[-1] // self.hf_config.patch_size
             from vllm.forward_context import set_forward_context
 
             with set_forward_context(None, self.vllm_config):
@@ -1984,8 +1987,12 @@ class HunyuanImage3Pipeline(
                 )
             if isinstance(outputs, IntermediateTensors):
                 return outputs
-            diffusion_prediction = self.ragged_final_layer(
-                outputs[0], image_mask, timestep, token_h, token_w, first_step, num_special_tokens
+            diffusion_prediction = (
+                None
+                if uncond_cfg_prefill
+                else self.ragged_final_layer(
+                    outputs[0], image_mask, timestep, token_h, token_w, first_step, num_special_tokens
+                )
             )
             return CausalMMOutputWithPast(
                 logits=None,

@@ -766,6 +766,7 @@ class PipelineGroupCoordinator(GroupCoordinator):
         self.local_rank = local_rank
         self.device_group = None
         self.cpu_group = None
+        self.shm_broadcaster = None
         self.cpu_groups = []
         self.device_groups = []
         if len(group_ranks[0]) > 2 or len(group_ranks[0]) == 1:

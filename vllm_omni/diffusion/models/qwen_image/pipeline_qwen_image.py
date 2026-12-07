@@ -979,7 +979,8 @@ class QwenImagePipeline(
                 latents.device, latents.dtype
             )
             latents = latents / latents_std + latents_mean
-        image = self.vae.decode(latents, return_dict=False)[0][:, :, 0]
+        decoded = self.vae.decode(latents, return_dict=False)[0]
+        image = decoded[:, :, 0] if decoded is not None else None
         return DiffusionOutput(
             output=image,
             stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None,

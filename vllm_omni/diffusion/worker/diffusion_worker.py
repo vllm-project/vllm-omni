@@ -2117,7 +2117,7 @@ class WorkerProc:
         if self.od_config.video_output_transport.enable_registered_shm is True:
             transport_options["enable_registered_shm"] = True
         d2h_stream: torch.Stream | None = None
-        init_error: Exception | None = None
+        init_error_msg: str | None = None
         try:
             device = getattr(self, "_async_output_device", None)
             if device is None:
@@ -2127,7 +2127,7 @@ class WorkerProc:
             d2h_stream = torch.Stream(device=device)
         except Exception as exc:
             logger.exception("Async output thread initialization failed")
-            init_error = exc
+            init_error_msg = str(exc) or type(exc).__name__
         while True:
             item = output_queue.get()
             if item is None:
@@ -2135,8 +2135,23 @@ class WorkerProc:
             job = _coerce_async_output_job(item)
             dependency = job.gpu_event
             try:
-                if init_error is not None:
-                    raise init_error
+                if init_error_msg is not None:
+                    if isinstance(job.output, RpcReply):
+                        self._enqueue_result(
+                            RpcReply(
+                                rpc_id=job.output.rpc_id,
+                                error=f"Background step reply failed: {init_error_msg}",
+                            )
+                        )
+                    else:
+                        self._enqueue_result(
+                            self._async_output_message(
+                                job,
+                                output=None,
+                                error="Background D2H/SHM packing failed",
+                            )
+                        )
+                    continue
                 if isinstance(dependency, _PendingStepEvent):
                     if dependency.event is not None:
                         dependency.event.synchronize()
