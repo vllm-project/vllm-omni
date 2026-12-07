@@ -237,6 +237,10 @@ def test_cuda_rms_norm_requires_cuda(monkeypatch):
     )
 
     monkeypatch.setattr("vllm_omni.diffusion.layers.fused_qk_norm_rope.current_platform.is_cuda", lambda: False)
+    # Keep the base availability gate satisfied (as on real RDNA4) so the
+    # assertions below isolate cuda_rms_norm's own is_cuda() requirement,
+    # independent of which platform exercises this test.
+    monkeypatch.setattr("vllm_omni.diffusion.layers.fused_qk_norm_rope._on_rocm_rdna4", lambda: True)
 
     cos = torch.randn(17, 64, device="cuda")
     sin = torch.randn(17, 64, device="cuda")
