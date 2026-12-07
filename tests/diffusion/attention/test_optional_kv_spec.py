@@ -33,15 +33,30 @@ def test_dense_attention_import_without_paged_spec(spec_source: str):
             sys.executable,
             "-c",
             textwrap.dedent("""
+                import builtins
                 import sys
 
                 import torch
                 from vllm.v1 import kv_cache_interface
 
-                if sys.argv[1] == "simulated" and hasattr(kv_cache_interface, "FullAttentionSpec"):
-                    delattr(kv_cache_interface, "FullAttentionSpec")
-                assert not hasattr(kv_cache_interface, "FullAttentionSpec")
-                assert "vllm_omni.diffusion.attention.layer" not in sys.modules
+                layer_module = "vllm_omni.diffusion.attention.layer"
+                assert layer_module not in sys.modules
+                if sys.argv[1] == "simulated":
+                    original_import = builtins.__import__
+
+                    def import_without_paged_spec(name, globals=None, locals=None, fromlist=(), level=0):
+                        if (
+                            name == kv_cache_interface.__name__
+                            and globals is not None
+                            and globals.get("__name__") == layer_module
+                            and "FullAttentionSpec" in (fromlist or ())
+                        ):
+                            raise ImportError("cannot import name 'FullAttentionSpec' from " + name)
+                        return original_import(name, globals, locals, fromlist, level)
+
+                    builtins.__import__ = import_without_paged_spec
+                else:
+                    assert not hasattr(kv_cache_interface, "FullAttentionSpec")
 
                 from vllm_omni.diffusion.attention.layer import Attention
 
