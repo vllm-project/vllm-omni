@@ -249,8 +249,12 @@ class PDDisaggregationMixin:
                 if (getattr(stg, "engine_extras", None) or {}).get("omni_kv_config"):
                     return True
                 cc = getattr(stg, "connector_config", None)
-                if cc is not None and (getattr(cc, "omni_kv_config", None) or (getattr(cc, "omni_kv_config", None) or (cc.get("omni_kv_config") if isinstance(cc, dict) else None))):
-                    return True
+                if cc is not None:
+                    kv = getattr(cc, "omni_kv_config", None)
+                    if kv is None and isinstance(cc, dict):
+                        kv = cc.get("omni_kv_config")
+                    if kv:
+                        return True
                 ea = getattr(stg, "engine_args", None)
                 if ea is not None:
                     val = ea.get("omni_kv_config") if isinstance(ea, dict) else getattr(ea, "omni_kv_config", None)
@@ -258,7 +262,10 @@ class PDDisaggregationMixin:
                         return True
                 return False
 
-            logger.debug("PD validation fallback: stage types=%s", [type(stg).__name__ for stg in (getattr(self, "stage_configs", []) or [])])
+            logger.debug(
+                "PD validation fallback: stage types=%s",
+                [type(stg).__name__ for stg in (getattr(self, "stage_configs", []) or [])],
+            )
             if any(_has_legacy_plane(stg) for stg in getattr(self, "stage_configs", []) or []):
                 return
             raise
