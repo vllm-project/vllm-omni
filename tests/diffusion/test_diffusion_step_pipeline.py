@@ -1359,6 +1359,28 @@ class TestRunner:
         assert "req-1" not in runner.state_cache
         assert runner.pipeline.denoise_calls == 1
 
+    def test_step_wait_requires_a_clean_nonterminal_output(self):
+        """An errored or finished chunk may not install a wait."""
+        runner = _make_runner()
+        waits: list[object] = []
+        state = object()
+        runner.state_cache = {"req-1": state}
+        runner.pipeline = SimpleNamespace(
+            ar_diffusion_step_wait=lambda request_state: waits.append(request_state) or StepWait()
+        )
+        scheduled = _make_cached_scheduler_output(step_id=1)
+
+        def apply(result: DiffusionOutput | None, *, finished: bool = False) -> RunnerOutput:
+            output = BatchRunnerOutput.from_list([RunnerOutput("req-1", finished=finished, result=result)])
+            runner._apply_step_wait(scheduled, output)
+            return output.get_request_output("req-1")
+
+        assert apply(DiffusionOutput(error="boom")).wait_for_interaction is None
+        assert apply(DiffusionOutput(), finished=True).wait_for_interaction is None
+        assert waits == []
+        assert apply(DiffusionOutput()).wait_for_interaction == StepWait()
+        assert waits == [state]
+
     def test_stepwise_output_includes_stage_and_peak_metrics(self, monkeypatch):
         runner = _make_runner()
         runner.pipeline = _ProfilingStepPipeline()
