@@ -1162,7 +1162,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             return None
         clip_length, prep_pad, mean, std = metadata
         processor = model.processor
-        crop_mode = getattr(processor, "crop_mode", "top_left")
+        crop_mode = getattr(processor, "crop_mode", None)
         if crop_mode not in ("top_left", "center"):
             logger.info_once("MiniMax H3 video tile streaming skipped: unsupported checkpoint crop mode.")
             return None
@@ -1177,6 +1177,11 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         x_idx, x_len, x_overlap = model.split_tiles(aligned_w, False)
         if len(set(y_len)) != 1 or len(set(x_len)) != 1:
             logger.info_once("MiniMax H3 video tile streaming skipped: expected nonempty uniform spatial tiles.")
+            return None
+        # Native tiling slices an already cropped tensor. Leave any tile that
+        # needs edge truncation to that path to preserve the encoded pixels.
+        if y_idx[-1] + y_len[-1] > aligned_h or x_idx[-1] + x_len[-1] > aligned_w:
+            logger.info_once("MiniMax H3 video tile streaming skipped: spatial tile crosses the aligned crop.")
             return None
         tile_count = len(y_idx) * len(x_idx)
         parallel = bool(getattr(model, "parallel_tiling", False))

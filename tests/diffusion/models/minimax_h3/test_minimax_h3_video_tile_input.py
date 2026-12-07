@@ -270,6 +270,24 @@ def test_unsupported_checkpoint_uses_ordinary_preparation(attribute):
     assert vae.model.inputs == []
 
 
+def test_missing_crop_mode_falls_back():
+    vae = _vae()
+    del vae.model.processor.crop_mode
+    assert vae._stream_encode_video_tiles(_frames(), torch.device("cpu")) is None
+    assert vae.model.inputs == []
+
+
+def test_tile_crossing_crop_boundary_falls_back(monkeypatch):
+    vae, frames = _vae("center"), _frames(size=(11, 11))
+    vae.model.processor.patch_size = 4
+    vae.model.vae_ratio = 2
+    # The native path slices an already cropped tensor and truncates the edge tile.
+    # Seven-pixel tiles with five pixels of overlap leave the last tile ending at 9.
+    monkeypatch.setattr(vae.model, "split_tiles", lambda *_: ([0, 2], [7, 7], [5]))
+    assert vae._stream_encode_video_tiles(frames, torch.device("cpu")) is None
+    assert vae.model.inputs == []
+
+
 def test_missing_posterior_lookup_falls_back():
     vae = _vae()
     vae.model.encode_base = partial(vae.model.encode_base)

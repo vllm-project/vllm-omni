@@ -634,37 +634,7 @@ Warm up each configuration before comparing timings and inspect per-request
 reference row counts, refresh counts, and effective host quantization in worker
 logs. A successful HTTP response alone does not prove the cache was used.
 
-## Known limitations
-
-- Task serving is partitioned by `--task-type`: T2VA/FL2VA and Ref2VA load
-  different DiTs, so switching between them requires a restart with the other
-  partition.
-- H3 currently executes one generation request per diffusion batch.
-- The first regional-compile request is a warmup and should not be included
-  in steady-state performance measurements.
-- The official H3 input matrix and media limits are documented in the [GPU
-  recipe](MiniMax-H3.md#official-input-matrix-and-limits); this NPU path uses
-  the same HTTP request contract.
-- VAE patch parallelism requires size 1 or the full DiT group size and
-  supports the H3 native `tile` mode only.
-- The lossy configuration (RainFusion + INT8) is validated for T2VA and
-  Ref2VA; use the lossless configuration for FL2VA or re-validate first.
-
-## Additional resources
-
-- [MiniMax-H3.md](MiniMax-H3.md) — full GPU guide
-- [MiniMax-H3-NPU-950PR.md](MiniMax-H3-NPU-950PR.md) — four-card
-  Ascend 950PR / 950DT guide
-- [NPU installation](../../docs/getting_started/installation/npu.md)
-- [RainFusion attention](../../docs/user_guide/diffusion/attention_backends/rainfusion.md)
-  — block-sparse knobs and tuning
-- [Online quantization](../../docs/user_guide/quantization/online.md)
-  — INT8 / MXFP8 / MXFP4
-- [Cache-DiT guide](../../docs/user_guide/diffusion/cache_acceleration/cache_dit.md)
-- [Supported models](../../docs/models/supported_models.md)
-- [Video API](../../docs/serving/videos_api.md)
-
-### Reference-video tile input (experimental)
+## Experimental reference-video tile input
 
 Set `VLLM_OMNI_H3_VAE_STREAM_TILE=1` to upload only each rank's spatial tiles
 for the native FP32 CNN reference-video encoder. This opt-in path preserves
@@ -706,4 +676,35 @@ bootstrap CI -1.46% to +0.56%, 10,000 resamples).
 The [validation archive](https://github.com/cflin27/iskill-archive/blob/cc5f986ec608dbecd85743acbac95567d9cd43d4/materials/prs/vllm-omni-11003-h3-stream-tile/validation-and-benefit.md)
 links the pinned serving recipe and public fixture and gives the request
 parameters and measurement boundaries. The experimental timing harness was
-unpublished. These measurements apply to the commit pair above.
+unpublished. These measurements predate the per-clip fallback coordination
+collective and apply to the commit pair above.
+
+## Known limitations
+
+- Task serving is partitioned by `--task-type`: T2VA/FL2VA and Ref2VA load
+  different DiTs, so switching between them requires a restart with the other
+  partition.
+- H3 currently executes one generation request per diffusion batch.
+- The first regional-compile request is a warmup and should not be included
+  in steady-state performance measurements.
+- The official H3 input matrix and media limits are documented in the [GPU
+  recipe](MiniMax-H3.md#official-input-matrix-and-limits); this NPU path uses
+  the same HTTP request contract.
+- VAE patch parallelism requires size 1 or the full DiT group size and
+  supports the H3 native `tile` mode only.
+- The lossy configuration (RainFusion + INT8) is validated for T2VA and
+  Ref2VA; use the lossless configuration for FL2VA or re-validate first.
+
+## Additional resources
+
+- [MiniMax-H3.md](MiniMax-H3.md) — full GPU guide
+- [MiniMax-H3-NPU-950PR.md](MiniMax-H3-NPU-950PR.md) — four-card
+  Ascend 950PR / 950DT guide
+- [NPU installation](../../docs/getting_started/installation/npu.md)
+- [RainFusion attention](../../docs/user_guide/diffusion/attention_backends/rainfusion.md)
+  — block-sparse knobs and tuning
+- [Online quantization](../../docs/user_guide/quantization/online.md)
+  — INT8 / MXFP8 / MXFP4
+- [Cache-DiT guide](../../docs/user_guide/diffusion/cache_acceleration/cache_dit.md)
+- [Supported models](../../docs/models/supported_models.md)
+- [Video API](../../docs/serving/videos_api.md)
