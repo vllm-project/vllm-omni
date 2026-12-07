@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Capacity preemption through the production scheduler and real KV allocator.
+"""Production scheduling and capacity preemption with the real KV allocator.
 
 Only model configuration, runner output and connector I/O are synthetic. No
 schedule, finish, allocation or terminal-output method is replaced.
@@ -27,7 +27,13 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 def _scheduler(
-    mode="fail", requires_kv_delivery=False, auxiliary=False, block_size=16, num_blocks=2, async_scheduling=False
+    mode="fail",
+    requires_kv_delivery=False,
+    auxiliary=False,
+    block_size=16,
+    num_blocks=2,
+    async_scheduling=False,
+    duplex_epd=False,
 ):
     config = VllmConfig()
     # Avoid downloading model weights/config; all scheduler/cache objects are real.
@@ -42,9 +48,20 @@ def _scheduler(
         return_sampling_mask=False,
         recompute_preemption=mode,
     )
+    if duplex_epd:
+        config.model_config.model_arch = "MiniCPMO45OmniForConditionalGeneration"
+        config.model_config.model_stage = "llm"
+        config.model_config.session_mode = "duplex"
+        config.model_config.stage_id = 0
+        config.additional_config = {
+            "minicpmo_duplex_epd": True,
+            "ar_default_generation_min_batch_size": 4,
+            "generation_max_wait_ms": 8,
+            "generation_always_wait_target_batch": True,
+        }
     config.scheduler_config = SchedulerConfig(
         max_model_len=64,
-        max_num_seqs=2,
+        max_num_seqs=4 if duplex_epd else 2,
         max_num_batched_tokens=64,
         is_encoder_decoder=False,
     )
@@ -85,12 +102,12 @@ def _scheduler(
     return scheduler
 
 
-def _output(request=None):
-    ids = [] if request is None else [request.request_id]
+def _output(*requests):
+    ids = [request.request_id for request in requests]
     return ModelRunnerOutput(
         req_ids=ids,
         # req_id_to_index was dropped upstream; the pin derives it from req_ids.
-        sampled_token_ids=[] if request is None else [[1]],
+        sampled_token_ids=[[1] for _ in ids],
         logprobs=None,
         prompt_logprobs_dict={},
         pooler_output=[],
@@ -215,3 +232,26 @@ def test_epd_keeps_deferred_decode_eligible_for_kv_preemption(epd, async_schedul
     assert prefill.num_computed_tokens == 31
     assert decode.status == RequestStatus.PREEMPTED
     assert not any(scheduler.kv_cache_manager.get_block_ids(decode.request_id))
+
+
+def test_epd_coalesces_across_phases_before_selecting_decode():
+    scheduler = _scheduler(mode="allow", num_blocks=8, duplex_epd=True)
+    assert scheduler._generation_min_batch_size == 4
+    assert scheduler._generation_max_wait_s == 0.008
+
+    def add(name):
+        request = Request(name, [1, 2, 3], SamplingParams(max_tokens=8), None)
+        scheduler.add_request(request)
+        return request
+
+    first, second = add("decode-1"), add("decode-2")
+    prefill = scheduler.schedule()
+    assert prefill.num_scheduled_tokens == {"decode-1": 3, "decode-2": 3}
+    scheduler.update_from_output(prefill, _output(first, second))
+
+    add("prefill-1")
+    add("prefill-2")
+    decode = scheduler.schedule()
+    assert decode.num_scheduled_tokens == {"decode-1": 1, "decode-2": 1}
+    scheduler.update_from_output(decode, _output(first, second))
+    assert scheduler.schedule().num_scheduled_tokens == {"prefill-1": 3, "prefill-2": 3}

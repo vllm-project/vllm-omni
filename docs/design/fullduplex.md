@@ -59,10 +59,17 @@ When requests for both prefill and decode are ready, the scheduler alternates
 between the two, starting with decode. It can batch several sessions in the
 same phase. A running request deferred to the other phase keeps its place in
 the scheduler’s KV preemption order. A new append returns its session to
-prefill. All phases share the
-Thinker worker, GPU, model weights and KV allocator. The deployment overlay
-repeats the base Thinker's coalescing settings because the CUDA stage override
-replaces its `additional_config` map.
+prefill. All phases share the Thinker worker, GPU, model weights and KV allocator.
+
+The CUDA profile gives the Thinker up to 8 ms to collect runnable requests
+across both phases. Its target is four requests, capped at the number
+registered. Once the target is ready, it selects a phase immediately. For
+example, two ready prefills and two ready decodes can produce a step with
+just the two decodes. This lets mixed traffic make
+progress without waiting for four requests in one phase, at the cost of
+smaller batches. The deployment overlay repeats the base Thinker's
+coalescing settings because the CUDA stage override replaces its
+`additional_config` map.
 
 ```bash
 vllm-omni serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
