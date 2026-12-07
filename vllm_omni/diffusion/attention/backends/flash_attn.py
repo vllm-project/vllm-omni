@@ -248,6 +248,76 @@ if not hasattr(torch.ops.vllm_omni, "aiter_dense_attention"):
 _aiter_dense_attention_op = torch.ops.vllm_omni.aiter_dense_attention
 
 
+def _run_varlen_dense_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    softmax_scale: float,
+    causal: bool,
+) -> torch.Tensor:
+    """Run a dense (b, s, h, d) attention through ``flash_attn_varlen_func``.
+
+    NOTE: careful to keep the kwargs on these aligned and to pass everything as a keyword
+    argument, because some of the args differ positionally at the moment.
+
+    https://github.com/vllm-project/vllm/blob/v0.20.0/vllm/vllm_flash_attn/flash_attn_interface.py#L176
+    https://github.com/vllm-project/vllm/blob/v0.20.0/vllm/_xpu_ops.py#L310
+    """
+    from vllm_omni.diffusion.attention.backends.utils.fa import (
+        flash_attn_varlen_func,
+        vllm_varlen_version_kwargs,
+    )
+
+    if flash_attn_varlen_func is None:
+        raise ImportError("Dense variable-length attention requires flash_attn_varlen_func")
+    batch_size, q_len = query.size()[:2]
+    k_len = key.size(1)
+    cu_seqlens_q = torch.arange(0, (batch_size + 1) * q_len, step=q_len, dtype=torch.int32, device=query.device)
+    cu_seqlens_k = torch.arange(0, (batch_size + 1) * k_len, step=k_len, dtype=torch.int32, device=query.device)
+    out = flash_attn_varlen_func(
+        # b s ... -> (b s) ...
+        q=query.flatten(0, 1),
+        k=key.flatten(0, 1),
+        v=value.flatten(0, 1),
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_q=q_len,
+        max_seqlen_k=k_len,
+        causal=causal,
+        softmax_scale=softmax_scale,
+        **vllm_varlen_version_kwargs(flash_attn_varlen_func),
+    )
+    out = out[0] if isinstance(out, tuple) else out
+    # (b s) h d -> b s h d
+    return out.reshape(batch_size, q_len, *out.shape[1:])
+
+
+if not hasattr(torch.ops.vllm_omni, "varlen_dense_attention"):
+
+    @torch.library.custom_op("vllm_omni::varlen_dense_attention", mutates_args=())
+    def _varlen_dense_attention_op(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        softmax_scale: float,
+        causal: bool,
+    ) -> torch.Tensor:
+        return _run_varlen_dense_attention(query, key, value, softmax_scale, causal)
+
+    @_varlen_dense_attention_op.register_fake
+    def _varlen_dense_attention_fake(
+        query,
+        key,
+        value,
+        softmax_scale,
+        causal,
+    ):
+        return query.new_empty((*query.shape[:-1], value.shape[-1]))
+
+
+_varlen_dense_attention_op = torch.ops.vllm_omni.varlen_dense_attention
+
+
 _PACKED_KEYS = ("cu_seqlens_q", "cu_seqlens_k", "max_seqlen_q", "max_seqlen_k")
 
 
@@ -744,45 +814,8 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         key: torch.Tensor,
         value: torch.Tensor,
     ) -> torch.Tensor:
-        """Common wrapper for calling flash_attn_varlen_func for XPU and CUDA in vLLM.
-
-        NOTE: careful to keep the kwargs on these aligned and to pass everything as a keyword
-        argument, because some of the args differ positionally at the moment.
-
-        https://github.com/vllm-project/vllm/blob/v0.20.0/vllm/vllm_flash_attn/flash_attn_interface.py#L176
-        https://github.com/vllm-project/vllm/blob/v0.20.0/vllm/_xpu_ops.py#L310
-        """
-        from vllm_omni.diffusion.attention.backends.utils.fa import (
-            flash_attn_varlen_func,
-            vllm_varlen_version_kwargs,
-        )
-
-        if flash_attn_varlen_func is None:
-            raise ImportError("Dense variable-length attention requires flash_attn_varlen_func")
-        batch_size, q_len = query.size()[:2]
-        k_len = key.size(1)
-        cu_seqlens_q = torch.arange(0, (batch_size + 1) * q_len, step=q_len, dtype=torch.int32, device=query.device)
-        cu_seqlens_k = torch.arange(0, (batch_size + 1) * k_len, step=k_len, dtype=torch.int32, device=query.device)
-        # b s ... -> (b s) ...
-        query = query.flatten(0, 1)
-        key = key.flatten(0, 1)
-        value = value.flatten(0, 1)
-
-        out = flash_attn_varlen_func(
-            q=query,
-            k=key,
-            v=value,
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_k=cu_seqlens_k,
-            max_seqlen_q=q_len,
-            max_seqlen_k=k_len,
-            causal=self.causal,
-            softmax_scale=self.softmax_scale,
-            **vllm_varlen_version_kwargs(flash_attn_varlen_func),
-        )
-        out = self._unwrap_flash_output(out)
-        # (b s) h d -> b s h d
-        return out.reshape(batch_size, q_len, *out.shape[1:])
+        """Common wrapper for calling flash_attn_varlen_func for XPU and CUDA in vLLM."""
+        return _varlen_dense_attention_op(query, key, value, self.softmax_scale, self.causal)
 
     def forward_paged(self, paged_kv_context) -> torch.Tensor:
         """Run platform-native paged attention through the Omni backend.
