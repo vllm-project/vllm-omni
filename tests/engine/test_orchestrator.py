@@ -1591,8 +1591,8 @@ async def test_finished_request_watermark_status_is_counted(
 
 
 @pytest.mark.asyncio
-async def test_diffusion_engine_error_is_not_counted(request: pytest.FixtureRequest) -> None:
-    """Ensure a diffusion engine error isn't counted, since it has no output to watermark."""
+async def test_diffusion_engine_error_is_counted_as_no_media(request: pytest.FixtureRequest) -> None:
+    """Ensure a diffusion engine error is counted as no media, since it has no output to watermark."""
     model_name = request.node.nodeid
     req_id = "error-req"
     pool = _audio_stage_pool(_audio_stage_client("diffusion"))
@@ -1603,7 +1603,7 @@ async def test_diffusion_engine_error_is_not_counted(request: pytest.FixtureRequ
     error_output = OmniRequestOutput.from_error(req_id, "This request failed!")
     await pool.process_diffusion_output(error_output, prom_metrics=OmniPrometheusMetrics(model_name=model_name))
 
-    assert _watermark_counts(model_name) == {}
+    assert _watermark_counts(model_name) == {"no_media": 1}
 
 
 @pytest.mark.asyncio
