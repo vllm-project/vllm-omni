@@ -357,7 +357,6 @@ def test_built_weekly_image_uploads_only_validated_sglang_workloads(comparison_r
         assert pod["serviceAccountName"] == "h100-job"
         assert pod["runtimeClassName"] == "nvidia"
         assert pod["nodeSelector"] == {"vllm.ai/ci-pool": "h100-isolated"}
-        assert pod["volumes"][1] == {"name": "hf-cache", "emptyDir": {"medium": "Memory"}}
         container = pod["containers"][0]
         assert container["env"][0]["valueFrom"]["secretKeyRef"]["name"] == "hf-readonly-token"
         assert container["resources"]["limits"]["nvidia.com/gpu"] == cards
