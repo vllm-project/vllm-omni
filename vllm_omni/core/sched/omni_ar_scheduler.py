@@ -117,8 +117,7 @@ def _should_emit_engine_output(
     if stopped or has_control:
         return True
     return not (
-        bool(getattr(model_config, "use_v2_model_runner", False))
-        and bool(getattr(model_config, "async_chunk", False))
+        bool(getattr(model_config, "async_chunk", False))
         and not bool(getattr(model_config, "final_output", False))
         # Only suppress per-step IPC on stages that stream async outputs over a
         # connector (e.g. Talker). Orchestrator-fed stages (e.g. Stage-0 ASR)
@@ -331,7 +330,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         self._init_omni_io_scheduling_state()
         # Snapshot prompt length for each streaming input update
         self._new_prompt_len_snapshot: dict[str, int] = {}
-        self._finished_req_output_token_ids: dict[str, list[int]] = {}
         # Streaming sessions finished because their next prompt extension
         # would exceed max_model_len: request_id -> (client_index, reason).
         # Drained into an explicit FinishReason.ERROR output on the next
@@ -803,8 +801,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         speculative = getattr(config, "speculative_config", None)
         model = getattr(config, "model_config", None)
         if (
-            getattr(self, "use_v2_model_runner", False)
-            and getattr(model, "model_stage", None) == "llm"
+            getattr(model, "model_stage", None) == "llm"
             and any("MiniCPMO45" in arch for arch in (getattr(model, "architectures", None) or ()))
             and getattr(model, "session_mode", None) == "duplex"
             and speculative is not None
@@ -1361,9 +1358,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             else original_max_num_active_reqs
         )
         async_chunk_transport = self._async_chunk_transport_enabled()
-        reserved_running_slots = (
-            self._get_async_chunk_reserved_running_slots() if async_chunk_transport and self.use_v2_model_runner else 0
-        )
+        reserved_running_slots = self._get_async_chunk_reserved_running_slots() if async_chunk_transport else 0
         if reserved_running_slots:
             limit = min(limit, max(0, original_max_num_active_reqs - reserved_running_slots))
         return _SeededIsolationStep(
@@ -1508,6 +1503,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
         pooler_outputs = model_runner_output.pooler_output
         mm_outputs = getattr(model_runner_output, "multimodal_outputs", None)
+        capture_outputs = getattr(model_runner_output, "action_capture_payloads", None)
+        capture_expected_flags = getattr(model_runner_output, "action_capture_expected", None)
         inter_stage_outputs = getattr(model_runner_output, "inter_stage_outputs", None)
         # Token-only processors need sampled IDs even without a tensor payload.
         processor = getattr(getattr(self, "chunk_transfer_adapter", None), "custom_process_next_stage_input_func", None)
@@ -1761,13 +1758,20 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                         emit_every_step = _should_emit_engine_output(
                             self.vllm_config.model_config, stopped=False, has_control=False
                         )
-                    if emit_every_step:
+                    capture_output = capture_outputs[req_index] if capture_outputs else None
+                    capture_expected = bool(capture_expected_flags[req_index]) if capture_expected_flags else False
+                    # A step that sampled a capture unit is emitted even when the
+                    # model otherwise withholds per-step outputs: the ledger ingests
+                    # per delivery and a dropped step is a lost unit.
+                    if emit_every_step or capture_output is not None or capture_expected:
                         OmniSchedulerMixin._append_request_output(
                             self,
                             outputs,
                             request,
                             new_token_ids=new_token_ids,
                             multimodal_output=mm_outputs[req_index] if mm_outputs else None,
+                            action_capture_payload=capture_output,
+                            action_capture_expected=capture_expected,
                             stop_reason=request.stop_reason,
                             prefill_stats=prefill_stats,
                             num_nans_in_logits=request.num_nans_in_logits,
@@ -1889,6 +1893,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             new_token_ids = generated_token_ids
             pooler_output = pooler_outputs[req_index] if pooler_outputs else None
             mm_output = mm_outputs[req_index] if mm_outputs else None
+            capture_output = capture_outputs[req_index] if capture_outputs else None
+            capture_expected = bool(capture_expected_flags[req_index]) if capture_expected_flags else False
             inter_stage_output = inter_stage_outputs[req_index] if inter_stage_outputs else None
             if sampling_validation_failed:
                 pooler_output = mm_output = inter_stage_output = None
@@ -2105,6 +2111,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 bool(new_token_ids)
                 or mm_output is not None
                 or pooler_output is not None
+                or capture_output is not None
+                or capture_expected
                 or kv_transfer_params
                 or stopped
             )
@@ -2113,6 +2121,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 and not stopped
                 and not mm_output
                 and pooler_output is None
+                and capture_output is None
+                and not capture_expected
                 and prefill_stats is None
                 and new_logprobs is None
                 and prompt_logprobs_tensors is None
@@ -2132,7 +2142,13 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 emit_every_step = _should_emit_engine_output(
                     self.vllm_config.model_config, stopped=False, has_control=False
                 )
-            if has_stage_output and (stopped or kv_transfer_params is not None or emit_every_step):
+            if has_stage_output and (
+                stopped
+                or kv_transfer_params is not None
+                or emit_every_step
+                or capture_output is not None
+                or capture_expected
+            ):
                 OmniSchedulerMixin._append_request_output(
                     self,
                     outputs,
@@ -2144,6 +2160,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     prompt_token_id_logprobs=prompt_token_id_logprobs,
                     pooling_output=pooling_output_payload,
                     multimodal_output=mm_output,
+                    action_capture_payload=capture_output,
+                    action_capture_expected=capture_expected,
                     stop_reason=request.stop_reason,
                     prefill_stats=prefill_stats,
                     kv_transfer_params=kv_transfer_params,
@@ -2566,7 +2584,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 getattr(model, "model_arch", None) == "MiniCPMO45OmniForConditionalGeneration"
                 and getattr(model, "model_stage", None) == "llm"
                 and getattr(model, "session_mode", "turn") == "turn"
-                and getattr(self, "use_v2_model_runner", False)
                 and not getattr(model, "async_chunk", False)
             )
         return cache
@@ -2873,14 +2890,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             ):
                 self._dtps.register_finished_downstream(request_id)
 
-        if (
-            getattr(self, "num_spec_tokens", 0) > 0
-            and not self.use_v2_model_runner
-            and not self.vllm_config.model_config.async_chunk
-        ):
-            # Worker histories can contain post-stop verifier samples or async
-            # placeholders. Preserve the scheduler's final history before free.
-            self._finished_req_output_token_ids[request_id] = list(request.output_token_ids)
         self._new_prompt_len_snapshot.pop(request_id, None)
         if self.finished_req_ids_dict is not None:
             self.finished_req_ids_dict[request.client_index].add(request_id)
