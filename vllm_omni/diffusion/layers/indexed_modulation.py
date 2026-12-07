@@ -4,12 +4,16 @@
 
 from __future__ import annotations
 
+import importlib
 import os
 
 import torch
 from torch.library import Library
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
+
+logger = init_logger(__name__)
 
 # Ascend CANN limits the launch coreDim to uint16.
 _MAX_1D_GRID_SIZE = 65535
@@ -328,6 +332,45 @@ def _indexed_gate_rms_norm_scale_shift_maskless_kernel(
 _NPU_MASKLESS_UNSUPPORTED_SIZES: set[int] = set()
 
 
+def _is_triton_compile_rejection(exc: BaseException) -> bool:
+    """Return True only for expected Triton compile or specialization rejections."""
+    if isinstance(exc, MemoryError):
+        return False
+    oom_type = getattr(torch, "OutOfMemoryError", None)
+    if oom_type is not None and isinstance(exc, oom_type):
+        return False
+    exc_types: list[type[BaseException]] = []
+    for mod_path, cls_name in (
+        ("triton.compiler.errors", "CompilationError"),
+        ("triton.runtime.errors", "OutOfResources"),
+        ("triton.runtime.errors", "InterpreterError"),
+    ):
+        try:
+            mod = importlib.import_module(mod_path)
+            cls = getattr(mod, cls_name, None)
+            if isinstance(cls, type) and issubclass(cls, BaseException):
+                exc_types.append(cls)
+        except Exception:
+            pass
+    if exc_types and isinstance(exc, tuple(exc_types)):
+        return True
+    if isinstance(exc, (ValueError, TypeError, RuntimeError)):
+        msg = str(exc).lower()
+        return any(
+            token in msg
+            for token in (
+                "power of 2",
+                "power of two",
+                "pow2",
+                "arange",
+                "triton",
+                "compile",
+                "mlir",
+            )
+        )
+    return False
+
+
 def _npu_maskless_enabled(device_type: str, hidden_size: int, *tensors: torch.Tensor) -> bool:
     """Enable maskless vectorized Triton modulation on Ascend NPU when hidden_size is 16-aligned.
 
@@ -347,21 +390,44 @@ def _npu_maskless_enabled(device_type: str, hidden_size: int, *tensors: torch.Te
     return all(t.stride(-1) == 1 for t in tensors)
 
 
+def _launch_single_chunk(kernel, chunk_rows: int, row_offset: int, *args, **kwargs) -> None:
+    kernel[(chunk_rows,)](*args, row_offset, **kwargs)
+
+
 def _try_launch_npu_maskless(
     kernel,
     rows: int,
-    device_type: str,
     hidden_size: int,
     *args,
     **kwargs,
 ) -> bool:
-    """Launch a maskless NPU kernel, falling back cleanly to the masked kernel on compile failure."""
-    try:
-        _launch_row_chunks(kernel, rows, device_type, *args, hidden_size=hidden_size, **kwargs)
+    """Launch a maskless NPU kernel, falling back to the masked kernel only on chunk-0 compile rejection.
+
+    Chunk 0 executes under the narrow ``_is_triton_compile_rejection`` guard before any rows are
+    modified. Subsequent chunks (``chunk_idx >= 1``) execute unguarded so in-place ops such as
+    ``indexed_scale_shift_`` never re-run chunk 0 on a mid-op runtime error.
+    """
+    chunks = _iter_row_chunks(rows)
+    first = next(chunks, None)
+    if first is None:
         return True
-    except Exception:
+    row_offset, chunk_rows = first
+    try:
+        _launch_single_chunk(kernel, chunk_rows, row_offset, *args, hidden_size=hidden_size, **kwargs)
+    except Exception as exc:
+        if not _is_triton_compile_rejection(exc):
+            raise
         _NPU_MASKLESS_UNSUPPORTED_SIZES.add(hidden_size)
+        logger.warning(
+            "Maskless NPU Triton modulation kernel rejected hidden_size=%d (%s); "
+            "falling back to masked kernel for this width.",
+            hidden_size,
+            exc,
+        )
         return False
+    for row_offset, chunk_rows in chunks:
+        _launch_single_chunk(kernel, chunk_rows, row_offset, *args, hidden_size=hidden_size, **kwargs)
+    return True
 
 
 def indexed_scale_shift_(
@@ -380,7 +446,6 @@ def indexed_scale_shift_(
     if _npu_maskless_enabled(x.device.type, hidden_size, x, shift, scale) and _try_launch_npu_maskless(
         _indexed_scale_shift_maskless_kernel,
         rows,
-        x.device.type,
         hidden_size,
         x,
         x,
@@ -448,7 +513,6 @@ def _indexed_gate_impl(
     if _npu_maskless_enabled(x.device.type, hidden_size, output, x, gate, other) and _try_launch_npu_maskless(
         _indexed_gate_maskless_kernel,
         rows,
-        x.device.type,
         hidden_size,
         output,
         x,
@@ -507,7 +571,6 @@ def _rms_norm_indexed_scale_shift_impl(
         and _try_launch_npu_maskless(
             _rms_norm_indexed_scale_shift_maskless_kernel,
             rows,
-            x.device.type,
             hidden_size,
             output,
             x,
@@ -580,7 +643,6 @@ def _indexed_gate_rms_norm_scale_shift_impl(
         and _try_launch_npu_maskless(
             _indexed_gate_rms_norm_scale_shift_maskless_kernel,
             rows,
-            residual.device.type,
             hidden_size,
             residual_out,
             modulated_out,

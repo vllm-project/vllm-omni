@@ -40,17 +40,21 @@ per-stream fused path) keep the default.
 
 from __future__ import annotations
 
+import importlib
 import os
 
 import torch
 import torch.nn.functional as F
 from torch.library import Library
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_omni.diffusion import envs
 from vllm_omni.platforms import current_omni_platform
+
+logger = init_logger(__name__)
 
 _FUSED_HEAD_DIM = 128
 _FUSED_ROTARY_DIM = 96
@@ -911,12 +915,90 @@ if HAS_TRITON:
 
 _NPU_ROPE96_MAX_GRID_T = 65535
 _NPU_ROPE96_BT = 4
+_NPU_TRITON_ROPE96_UNSUPPORTED = False
+
+
+def _is_triton_compile_rejection(exc: BaseException) -> bool:
+    """Return True only for expected Triton compile or specialization rejections."""
+    if isinstance(exc, MemoryError):
+        return False
+    oom_type = getattr(torch, "OutOfMemoryError", None)
+    if oom_type is not None and isinstance(exc, oom_type):
+        return False
+    exc_types: list[type[BaseException]] = []
+    for mod_path, cls_name in (
+        ("triton.compiler.errors", "CompilationError"),
+        ("triton.runtime.errors", "OutOfResources"),
+        ("triton.runtime.errors", "InterpreterError"),
+    ):
+        try:
+            mod = importlib.import_module(mod_path)
+            cls = getattr(mod, cls_name, None)
+            if isinstance(cls, type) and issubclass(cls, BaseException):
+                exc_types.append(cls)
+        except Exception:
+            pass
+    if exc_types and isinstance(exc, tuple(exc_types)):
+        return True
+    if isinstance(exc, (ValueError, TypeError, RuntimeError)):
+        msg = str(exc).lower()
+        return any(
+            token in msg
+            for token in (
+                "power of 2",
+                "power of two",
+                "pow2",
+                "arange",
+                "triton",
+                "compile",
+                "mlir",
+            )
+        )
+    return False
 
 
 def _npu_triton_rope96_enabled() -> bool:
-    if not HAS_TRITON:
+    if not HAS_TRITON or _NPU_TRITON_ROPE96_UNSUPPORTED:
         return False
-    return os.getenv("VLLM_OMNI_NPU_TRITON_QK_ROPE", "2").strip() not in ("0", "false", "False")
+    return os.getenv("VLLM_OMNI_NPU_TRITON_QK_ROPE", "0").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _try_launch_npu_rope96_chunks(
+    kernel,
+    tokens: int,
+    bt: int,
+    grid_fn,
+    launch_fn,
+) -> bool:
+    """Launch NPU Triton RoPE96 chunks, falling back to torch_npu only on chunk-0 compile rejection."""
+    global _NPU_TRITON_ROPE96_UNSUPPORTED
+    max_toks_chunk = _NPU_ROPE96_MAX_GRID_T * bt
+    offsets = iter(range(0, tokens, max_toks_chunk))
+    first_off = next(offsets, None)
+    if first_off is None:
+        return True
+    chunk_toks = min(max_toks_chunk, tokens - first_off)
+    try:
+        launch_fn(kernel, grid_fn(chunk_toks), first_off)
+    except Exception as exc:
+        if not _is_triton_compile_rejection(exc):
+            raise
+        _NPU_TRITON_ROPE96_UNSUPPORTED = True
+        logger.warning(
+            "NPU Triton RMSNorm+RoPE96 kernel rejected at compile time (%s); falling back to torch_npu primitives.",
+            exc,
+        )
+        return False
+    for tok_off in offsets:
+        chunk_toks = min(max_toks_chunk, tokens - tok_off)
+        launch_fn(kernel, grid_fn(chunk_toks), tok_off)
+    return True
 
 
 def npu_fused_rms_norm_rope_single(
@@ -963,13 +1045,14 @@ def npu_fused_rms_norm_rope_single(
             if tokens == 0:
                 return out_ulysses
             bt = _NPU_ROPE96_BT
-            max_toks_chunk = _NPU_ROPE96_MAX_GRID_T * bt
             wire_mode = os.getenv("VLLM_OMNI_NPU_TRITON_QK_ROPE_WIRE_MODE", "2shard").strip().lower()
             if n_shards == 2 and h_shard in (14, 28) and wire_mode != "nshard":
-                for tok_off in range(0, tokens, max_toks_chunk):
-                    chunk_toks = min(max_toks_chunk, tokens - tok_off)
-                    grid = ((chunk_toks + bt - 1) // bt,)
-                    _npu_rms_norm_rope96_to_wire_2shard_bt_kernel[grid](
+                if _try_launch_npu_rope96_chunks(
+                    _npu_rms_norm_rope96_to_wire_2shard_bt_kernel,
+                    tokens,
+                    bt,
+                    lambda chunk_toks: ((chunk_toks + bt - 1) // bt,),
+                    lambda k, grid, tok_off: k[grid](
                         wire_view,
                         x,
                         weight,
@@ -985,13 +1068,16 @@ def npu_fused_rms_norm_rope_single(
                         h_shard=h_shard,
                         bt=bt,
                         eps=eps,
-                    )
-                return out_ulysses
-            if h_shard in (7, 8, 14, 16, 28, 32, 56):
-                for tok_off in range(0, tokens, max_toks_chunk):
-                    chunk_toks = min(max_toks_chunk, tokens - tok_off)
-                    grid = ((chunk_toks + bt - 1) // bt, n_shards)
-                    _npu_rms_norm_rope96_to_wire_nshard_bt_kernel[grid](
+                    ),
+                ):
+                    return out_ulysses
+            elif h_shard in (7, 8, 14, 16, 28, 32, 56):
+                if _try_launch_npu_rope96_chunks(
+                    _npu_rms_norm_rope96_to_wire_nshard_bt_kernel,
+                    tokens,
+                    bt,
+                    lambda chunk_toks: ((chunk_toks + bt - 1) // bt, n_shards),
+                    lambda k, grid, tok_off: k[grid](
                         wire_view,
                         x,
                         weight,
@@ -1007,8 +1093,9 @@ def npu_fused_rms_norm_rope_single(
                         h_shard=h_shard,
                         bt=bt,
                         eps=eps,
-                    )
-                return out_ulysses
+                    ),
+                ):
+                    return out_ulysses
 
     if can_triton and out_ulysses is None:
         bh = 0
@@ -1021,12 +1108,13 @@ def npu_fused_rms_norm_rope_single(
             if tokens == 0:
                 return out
             bt = _NPU_ROPE96_BT
-            max_toks_chunk = _NPU_ROPE96_MAX_GRID_T * bt
             n_hg = heads // bh
-            for tok_off in range(0, tokens, max_toks_chunk):
-                chunk_toks = min(max_toks_chunk, tokens - tok_off)
-                grid = ((chunk_toks + bt - 1) // bt, n_hg)
-                _npu_rms_norm_rope96_3chunk48_bt_kernel[grid](
+            if _try_launch_npu_rope96_chunks(
+                _npu_rms_norm_rope96_3chunk48_bt_kernel,
+                tokens,
+                bt,
+                lambda chunk_toks: ((chunk_toks + bt - 1) // bt, n_hg),
+                lambda k, grid, tok_off: k[grid](
                     out,
                     x,
                     weight,
@@ -1041,8 +1129,9 @@ def npu_fused_rms_norm_rope_single(
                     bh=bh,
                     bt=bt,
                     eps=eps,
-                )
-            return out
+                ),
+            ):
+                return out
 
     import torch_npu
 
@@ -1069,7 +1158,7 @@ def _npu_qk_norm_rope(
     eps: float,
     rotary_dim: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Use single-load Triton-Ascend RMSNorm+RoPE96 (or Ascend primitives fallback) for MiniMax-H3 DiT."""
+    """Use opt-in Triton-Ascend RMSNorm+RoPE96 (or Ascend primitives by default) for MiniMax-H3 DiT."""
     if _npu_triton_rope96_enabled():
         return (
             npu_fused_rms_norm_rope_single(q, q_weight, rope_table, eps, rotary_dim=rotary_dim),
