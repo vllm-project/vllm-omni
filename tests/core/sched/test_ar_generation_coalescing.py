@@ -643,11 +643,13 @@ def test_duplex_epd_dispatches_one_phase_at_a_time(monkeypatch, epd):
     resumed.status = RequestStatus.PREEMPTED
     s.waiting.add_request(resumed)
     prepare_schedule_boundary(monkeypatch, s)
+    s.current_step = 0
     seen = []
 
     def book(self, throttle_prefills=False):
-        ids = [r.request_id for r in self.running]
-        if len(ids) < self.max_num_active_reqs:
+        self.current_step += 1
+        ids = [r.request_id for r in self.running if r.next_decode_eligible_step <= self.current_step]
+        if len(self.running) < self.max_num_active_reqs:
             ids.extend(r.request_id for r in self.waiting)
         seen.append(ids)
         out = SchedulerOutput.make_empty()
@@ -677,6 +679,7 @@ def test_epd_separates_newly_ready_grammar_from_decode(monkeypatch, mocker, queu
 
     s = scheduler()
     s._duplex_epd = True
+    s.current_step = 0
     s.num_waiting_for_streaming_input = 0
     decode, prompt, *_ = s.requests.values()
     decode.status = RequestStatus.RUNNING
@@ -692,8 +695,9 @@ def test_epd_separates_newly_ready_grammar_from_decode(monkeypatch, mocker, queu
     prepare_schedule_boundary(monkeypatch, s)
 
     def book(self, throttle_prefills=False):
-        scheduled = list(self.running)
-        if len(scheduled) < self.max_num_active_reqs:
+        self.current_step += 1
+        scheduled = [r for r in self.running if r.next_decode_eligible_step <= self.current_step]
+        if len(self.running) < self.max_num_active_reqs:
             scheduled.extend(r for r in queue if self._handle_blocked_waiting_request(r))
         out = SchedulerOutput.make_empty()
         out.num_scheduled_tokens = {r.request_id: 1 for r in scheduled}

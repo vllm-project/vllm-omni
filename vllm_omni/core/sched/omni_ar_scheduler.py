@@ -1098,8 +1098,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     return True
         return False
 
-    def _epd_step(self) -> tuple[set[str], bool]:
-        """Return running requests to park and whether upstream may admit prefills.
+    def _epd_step(self) -> tuple[list[Request], bool]:
+        """Return running requests to defer and whether upstream may admit prefills.
 
         Admission and replay after preemption start with a prefill. On a
         persistent running request, an append extends the prompt boundary,
@@ -1108,20 +1108,20 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         decode step closes admission so a grammar finishing during booking
         cannot introduce a prefill into that step.
         """
-        prefill = set()
-        decode = set()
+        prefill = []
+        decode = []
         for request in self.running:
             if request.num_computed_tokens >= request.num_tokens_with_spec + request.num_output_placeholders:
                 continue
             if request.num_computed_tokens < request.num_prompt_tokens or request.is_prefill_chunk:
-                prefill.add(request.request_id)
+                prefill.append(request)
             else:
-                decode.add(request.request_id)
+                decode.append(request)
         if not decode:
-            return set(), True
+            return [], True
         free_slot = len(self.running) + self.num_waiting_for_streaming_input < self.max_num_active_reqs
         if not prefill and not (free_slot and self._epd_has_waiting_prefill()):
-            return set(), False
+            return [], False
         serve_decode = self._epd_decode_first
         self._epd_decode_first = not serve_decode
         logger.info_once("MiniCPM-o duplex EPD splitting ready prefill and decode requests")
@@ -1527,10 +1527,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         original_max_num_active_reqs = self.max_num_active_reqs
         self.max_num_active_reqs = step.limit
         text_input_waits = None
-        epd_waits = None
         scheduled_any = False
         original_token_budget = self.max_num_scheduled_tokens if coalescing_enabled else None
-        held_terminal_steps = self._hold_minicpmo45_terminal_steps()
+        held_steps = self._hold_minicpmo45_terminal_steps()
 
         # [OmniDTPS] Reorder waiting by task-type priority before admission.
         # No-op when self._dtps is None (non-AR+DiT or disabled).
@@ -1552,7 +1551,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 self._drop_talker_drafts_if_prefill_pending(prefill_admission_deferred=prefill_admission_deferred)
             if self._duplex_epd and not defer_generation:
                 deferred_running, admit_prefills = self._epd_step()
-                epd_waits = self._park_step_requests(deferred_running)
+                # Keep the whole running queue available for KV victim selection.
+                for request in deferred_running:
+                    held_steps.append((request, request.next_decode_eligible_step))
+                    request.next_decode_eligible_step = _HELD_DECODE_STEP
                 if not admit_prefills:
                     self.max_num_active_reqs = 0
             scheduler_output = super().schedule(throttle_prefills)
@@ -1563,9 +1565,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         finally:
             if original_token_budget is not None:
                 self.max_num_scheduled_tokens = original_token_budget
-            self._restore_step_requests(epd_waits)
             self._restore_step_requests(text_input_waits)
-            self._release_minicpmo45_terminal_holds(held_terminal_steps)
+            self._release_step_holds(held_steps)
             self.max_num_active_reqs = original_max_num_active_reqs
             self._finish_seeded_isolation(step, scheduled_any=scheduled_any)
 
@@ -2867,9 +2868,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if trimmed:
             scheduler_output.total_num_scheduled_tokens = sum(scheduler_output.num_scheduled_tokens.values())
 
-    def _release_minicpmo45_terminal_holds(self, held: list[tuple[Request, int]]) -> None:
+    def _release_step_holds(self, held: list[tuple[Request, int]]) -> None:
         """Undo the holds, keeping any value schedule() wrote for a held request."""
-        for request, eligible_step in held:
+        for request, eligible_step in reversed(held):
             if request.next_decode_eligible_step == _HELD_DECODE_STEP:
                 request.next_decode_eligible_step = eligible_step
 

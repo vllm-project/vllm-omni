@@ -57,7 +57,9 @@ continue to stream speech from the Thinker's output.
 
 When requests for both prefill and decode are ready, the scheduler alternates
 between the two, starting with decode. It can batch several sessions in the
-same phase. A new append returns its session to prefill. All phases share the
+same phase. A running request deferred to the other phase keeps its place in
+the scheduler’s KV preemption order. A new append returns its session to
+prefill. All phases share the
 Thinker worker, GPU, model weights and KV allocator. The deployment overlay
 repeats the base Thinker's coalescing settings because the CUDA stage override
 replaces its `additional_config` map.

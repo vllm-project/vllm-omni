@@ -21,12 +21,14 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
-from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
+from vllm_omni.core.sched.omni_ar_scheduler import OmniARAsyncScheduler, OmniARScheduler
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def _scheduler(mode="fail", requires_kv_delivery=False, auxiliary=False, block_size=16, num_blocks=2):
+def _scheduler(
+    mode="fail", requires_kv_delivery=False, auxiliary=False, block_size=16, num_blocks=2, async_scheduling=False
+):
     config = VllmConfig()
     # Avoid downloading model weights/config; all scheduler/cache objects are real.
     config.model_config = SimpleNamespace(
@@ -67,7 +69,8 @@ def _scheduler(mode="fail", requires_kv_delivery=False, auxiliary=False, block_s
             )
         ],
     )
-    scheduler = OmniARScheduler(config, kv_config, Mock(spec=StructuredOutputManager), block_size)
+    scheduler_cls = OmniARAsyncScheduler if async_scheduling else OmniARScheduler
+    scheduler = scheduler_cls(config, kv_config, Mock(spec=StructuredOutputManager), block_size)
     if requires_kv_delivery:
         connector = Mock(spec=KVConnectorBase_V1)
         connector.requires_kv_delivery = True
@@ -181,3 +184,34 @@ def test_prefix_cache_reset_scope_is_cleared_on_error(monkeypatch):
     with pytest.raises(RuntimeError, match="Failed to reset KV cache"):
         scheduler.reset_prefix_cache(reset_running_requests=True)
     assert not scheduler._resetting_prefix_cache
+
+
+@pytest.mark.parametrize("epd", [False, True])
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_epd_keeps_deferred_decode_eligible_for_kv_preemption(epd, async_scheduling):
+    scheduler = _scheduler(mode="allow", num_blocks=4, async_scheduling=async_scheduling)
+    scheduler._duplex_epd = epd
+    scheduler._epd_decode_first = False
+    scheduler.scheduler_reserve_full_isl = True
+    prefill = Request("prefill", list(range(31)), SamplingParams(max_tokens=16), None)
+    decode = Request("decode", list(range(17)), SamplingParams(max_tokens=16), None)
+    for request, computed in ((prefill, 16), (decode, 17)):
+        scheduler.add_request(request)
+        scheduler.waiting.remove_requests([request])
+        assert scheduler.kv_cache_manager.allocate_slots(request, computed)
+        request.num_computed_tokens = computed
+        request.status = RequestStatus.RUNNING
+        scheduler.running.append(request)
+    prefill.is_prefill_chunk = True
+    decode.is_prefill_chunk = False
+    decode.append_output_token_ids(1)
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 0
+
+    scheduled = scheduler.schedule()
+
+    assert scheduled.num_scheduled_tokens == {"prefill": 15}
+    assert scheduler.running == [prefill]
+    assert list(scheduler.waiting) == [decode]
+    assert prefill.num_computed_tokens == 31
+    assert decode.status == RequestStatus.PREEMPTED
+    assert not any(scheduler.kv_cache_manager.get_block_ids(decode.request_id))
