@@ -150,9 +150,8 @@ def test_weight_reload_after_warmup_recaptures_at_once(enable):
 
 @torch.inference_mode()
 def test_kernel_weight_reload_refreshes_snake_and_releases_old_graphs():
-    from vllm.model_executor.model_loader.reload.inplace import reload_weights
-
     from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import Qwen3OmniMoeCode2WavConfig
+    from vllm.model_executor.model_loader.reload.inplace import reload_weights
 
     from vllm_omni.model_executor.models.qwen3_omni.codec_stream import CodecStream
     from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_code2wav import Qwen3OmniMoeCode2Wav
