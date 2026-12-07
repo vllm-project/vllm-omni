@@ -1,4 +1,3 @@
-# Qwen3-Omni-30B-A3B-Instruct on one 96 GB-class Ascend NPU.
 base_config: qwen3_omni_moe.yaml
 
 platforms:
