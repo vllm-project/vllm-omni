@@ -774,7 +774,7 @@ def test_owned_sessions_release_worker_slots_across_reconnections(ending):
                 self.live.discard(session_id)
                 self.closed.append(session_id)
             else:
-                assert not self.live  # Previous socket must have released its worker slot.
+                assert not self.live
                 self.live.add(session_id)
                 if fail:
                     raise RuntimeError("inference failed after allocating state")
@@ -811,3 +811,24 @@ def test_owned_sessions_release_worker_slots_across_reconnections(ending):
 
 def test_single_worker_requires_resolved_topology():
     assert not openpi_serving.ServingRealtimeRobotOpenPI(_engine_with_policy_config()).has_single_worker()
+
+
+@pytest.mark.parametrize("deployment,dim", [("praxis1", 13), ("praxis1_yam", 26)])
+@pytest.mark.parametrize("horizon", [21, 24])
+def test_praxis_deployment_accepts_first_and_later_action_chunks(deployment, dim, horizon):
+    """Validate native chunk lengths against the actual deployment handshake."""
+    from pathlib import Path
+
+    import yaml
+
+    path = Path(__file__).resolve().parents[3] / "vllm_omni/deploy" / f"{deployment}.yaml"
+    config = yaml.safe_load(path.read_text())["stages"][0]["model_config"]["policy_server_config"]
+    serving = openpi_serving.ServingRealtimeRobotOpenPI(_engine_with_policy_config(config))
+    result = OmniRequestOutput.from_diffusion(
+        request_id="praxis", images=[], multimodal_output={"actions": np.zeros((horizon, dim))}
+    )
+    assert serving._extract_actions(result).shape == (horizon, dim)
+    for shape, message in [((25, dim), "exceeds"), ((horizon, dim + 1), "dimension")]:
+        result.multimodal_output["actions"] = np.zeros(shape)
+        with pytest.raises(ValueError, match=message):
+            serving._extract_actions(result)

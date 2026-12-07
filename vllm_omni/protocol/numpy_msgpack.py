@@ -60,8 +60,6 @@ def _decode_vllm_numpy_marker(obj: dict[Any, Any]) -> Any:
         return _MISSING
 
     kind_text = _decode_marker_text(kind)
-    # Structured markers carry a dtype descriptor list in `type`, so reject them
-    # before `np.dtype()` sees something it cannot parse.
     if kind_text == "V":
         raise ValueError("Unsupported dtype: structured arrays")
 

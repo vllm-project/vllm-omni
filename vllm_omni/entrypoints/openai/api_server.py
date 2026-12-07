@@ -658,7 +658,6 @@ async def omni_run_server_worker(
         if getattr(app.state, "openai_serving_realtime_robot", None) is not None:
             from vllm_omni.protocol.numpy_msgpack import MAX_PAYLOAD_BYTES
 
-            # Camera histories must reach the handler's own payload check.
             uvicorn_kwargs.setdefault("ws_max_size", MAX_PAYLOAD_BYTES)
 
         shutdown_task = await serve_http(

@@ -21,6 +21,8 @@ from vllm.logger import init_logger
 from vllm.utils.import_utils import resolve_obj_by_qualname
 
 if TYPE_CHECKING:
+    from vllm import SamplingParams
+
     from vllm_omni.diffusion.request import OmniDiffusionRequest
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniPromptType, OmniSamplingParams
     from vllm_omni.outputs import OmniRequestOutput
@@ -92,7 +94,7 @@ class ServingRealtimeRobotOpenPI:
     ) -> None:
         self.engine_client = engine_client
         self.model_name = model_name
-        policy_model_config = self._get_policy_model_config(engine_client)
+        policy_model_config = self.get_policy_model_config(engine_client)
         self.policy_server_config = PolicyServerConfig.from_model_config(policy_model_config)
         validate_action_config(self.policy_server_config.values)
         self.prompt_builder = self._load_prompt_builder(engine_client, policy_model_config, self.policy_server_config)
@@ -113,7 +115,7 @@ class ServingRealtimeRobotOpenPI:
             return None
 
     @staticmethod
-    def _get_policy_model_config(engine_client: Any) -> Any:
+    def get_policy_model_config(engine_client: Any) -> Any:
         """The model config that declares ``policy_server_config``, normally the diffusion stage's."""
         model_config = None
         get_od_config = getattr(engine_client, "get_diffusion_od_config", None)
@@ -286,7 +288,7 @@ class ServingRealtimeRobotOpenPI:
                 if not isinstance(params, OmniDiffusionSamplingParams):
                     params.seed = diffusion_params.seed
         if num_samples > 1:
-            params_list[0].n = num_samples
+            cast("SamplingParams", params_list[0]).n = num_samples
         return params_list
 
     def _next_request_id(self, session_id: str) -> str:

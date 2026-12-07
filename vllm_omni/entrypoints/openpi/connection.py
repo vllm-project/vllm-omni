@@ -41,7 +41,6 @@ async def await_policy(operation: Awaitable[Any], receive: asyncio.Task, websock
     try:
         done, _ = await asyncio.wait((work, receive), return_when=asyncio.FIRST_COMPLETED)
         if work not in done:
-            # A failed receive is a transport error: treat it as a disconnect rather than an inference error.
             if receive.exception() is None and receive.result()["type"] != "websocket.disconnect":
                 await websocket.close(code=1008, reason="Wait for the policy reply before sending another request")
             raise WebSocketDisconnect()
@@ -162,8 +161,6 @@ class RobotRealtimeConnection:
                         self.serving.reset(obs)
                         await self.websocket.send_bytes(_pack({"status": "reset successful"}))
                     else:
-                        # Client ids are namespaced per connection, so a client that sends none
-                        # still gets a connection-private "default" episode.
                         raw_id = obs.get("session_id")
                         session_id = (
                             (self._session_prefix + str(raw_id))

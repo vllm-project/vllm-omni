@@ -291,9 +291,9 @@ policy accuracy, physical units, robot safety, closed-loop performance, or
 model inference parity. Engine scheduling, offline endpoint integration, and
 model-specific realtime backends remain outside this change.
 
-For deployments declaring `needs_session_id: true`, each inference must carry a
-nonempty string `session_id`. The server namespaces client IDs by WebSocket
-connection. Reset and disconnect release that connection's owned worker sessions
+The server namespaces client session IDs by WebSocket connection. Omitting
+`session_id` reuses the current episode, or starts a connection-private default
+episode if none exists. Reset and disconnect release that connection's owned worker sessions
 when the policy declares `supports_close_session`; other adapters use their
 existing session-drop hook. Reconnect with a fresh episode rather than resuming
 state from another socket. Policies using worker-owned sessions require one
