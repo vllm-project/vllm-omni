@@ -60,5 +60,9 @@ class TestLatentChannelsFromVae:
         vae = _FakeVAE(_FakeConfig())
         assert latent_channels_from_vae(vae, default=32) == 32
 
+    def test_qwen_image_21_combo(self):
+        """The only site combining a non-default key with a non-16 default."""
+        assert latent_channels_from_vae(None, config_key="z_dim", default=64) == 64
+
     def test_qwen_z_dim_with_none_vae(self):
         assert latent_channels_from_vae(None, config_key="z_dim") == 16
