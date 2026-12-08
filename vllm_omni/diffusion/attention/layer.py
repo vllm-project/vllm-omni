@@ -1519,6 +1519,17 @@ class Attention(nn.Module):
             if not isinstance(isolation, tuple) or len(isolation) != 2:
                 raise TypeError("reference isolation metadata must be a (state, compact) tuple")
             isolated_dense = self._reference_isolation_dense_impl()
+        if (
+            attn_metadata is not None
+            and attn_metadata.video_layout is not None
+            and self.computation is AttentionComputation.SELF
+            and current_omni_platform.is_npu()
+        ):
+            from vllm_omni.diffusion.attention.distributed_sparse_attention import try_distributed_sparse_attention
+
+            output = try_distributed_sparse_attention(self, query, key, value, attn_metadata)
+            if output is not None:
+                return output
         chunks = self._ulysses_ce_overlap_chunks(strategy, query, key, value, attn_metadata, use_paged_attention)
         if chunks:
             output = self._ulysses_ce_overlap_or_none(strategy, query, key, value, attn_metadata, chunks)
