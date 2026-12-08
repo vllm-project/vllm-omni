@@ -314,17 +314,17 @@ class StagePool:
         self._code2wav_secondary_limit = 16
         if self._route_code2wav_by_load:
             weight = options.get(
-                "minicpmo_code2wav_primary_weight",
+                "code2wav_primary_weight",
                 options.get("minicpmo_vocoder_primary_weight", self._code2wav_primary_weight),
             )
             limit = options.get(
-                "minicpmo_code2wav_secondary_max_inflight",
+                "code2wav_secondary_max_inflight",
                 options.get("minicpmo_vocoder_secondary_limit", self._code2wav_secondary_limit),
             )
             if not isinstance(weight, (int, float)) or not math.isfinite(weight) or weight <= 0:
-                raise ValueError("minicpmo_code2wav_primary_weight must be a finite positive number")
+                raise ValueError("code2wav_primary_weight must be a finite positive number")
             if type(limit) is not int or limit <= 0:
-                raise ValueError("minicpmo_code2wav_secondary_max_inflight must be a positive integer")
+                raise ValueError("code2wav_secondary_max_inflight must be a positive integer")
             self._code2wav_primary_weight = weight
             self._code2wav_secondary_limit = limit
         self._talker_route_cursor = 0

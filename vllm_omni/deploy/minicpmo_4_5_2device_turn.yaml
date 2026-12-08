@@ -14,5 +14,5 @@ platforms:
       - stage_id: 2
         engine_extras:
           additional_config:
-            minicpmo_code2wav_primary_weight: 1.8
-            minicpmo_code2wav_secondary_max_inflight: 12
+            code2wav_primary_weight: 1.8
+            code2wav_secondary_max_inflight: 12
