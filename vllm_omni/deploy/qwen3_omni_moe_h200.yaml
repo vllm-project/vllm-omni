@@ -26,3 +26,18 @@ stages:
   - stage_id: 2
     devices: "0"
     gpu_memory_utilization: 0.10
+
+platforms:
+  cuda:
+    cuda_mps: false
+    stages:
+      - stage_id: 0
+        block_size: null
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          codec_chunk_ramp: [1, 2, 4, 8, 16, 25]
+          talker_first_audio: true
+          code_predictor_fused_seeded_uniforms: false
+          talker_text_projection_cache: false
+          codec_state_slots: 0
