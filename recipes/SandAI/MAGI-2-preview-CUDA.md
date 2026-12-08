@@ -33,7 +33,7 @@ git -C "$MAGI2_FI" checkout --detach FETCH_HEAD
 On RTX PRO 6000, the FlashInfer revision above supports the released
 checkpoint's 256-wide heads. The additional 512-wide SM120 test cases use
 the [extended FlashInfer revision](https://github.com/lishunyang12/flashinfer/commit/d32020a583a51c5a2ff03a624e8a6dfd813f98a5).
-To run those cases, select that revision in the source mount:
+To run those cases, select that revision in the source mount.
 
 ```bash
 git -C "$MAGI2_FI" fetch --depth 1 https://github.com/lishunyang12/flashinfer.git \
@@ -43,10 +43,10 @@ git -C "$MAGI2_FI" checkout --detach FETCH_HEAD
 
 ## Start the service
 
-Choose four GPUs on one node. The DiT stays resident while the text encoder
-uses layerwise offload. Allow host memory for the checkpoint-layout expert
-weights on each rank. The RTX PRO 6000 profile uses expandable allocator
-segments and a longer worker timeout.
+Choose four GPUs on one node. The pipeline stages its auxiliary components
+from host memory. With an unsharded text encoder, the output rank moves its
+DiT shard to the host during prompt encoding. Allow host memory for the
+checkpoint-layout expert weights on each rank and for these transfers.
 
 ```bash
 docker run --rm --gpus '"device=0,1,2,3"' --ipc=host \
@@ -58,7 +58,6 @@ docker run --rm --gpus '"device=0,1,2,3"' --ipc=host \
   -e VLLM_OMNI_VIDEO_SYNC_TIMEOUT=1800 -e VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=1800 \
   "$MAGI2_IMAGE" vllm serve /checkpoint --omni --model-class-name Magi2Pipeline \
   --num-gpus 4 --tensor-parallel-size 1 --ulysses-degree 4 --ulysses-a2a-backend auto \
-  --diffusion-offload-config '{"mode":"layer","components":["text_encoder"]}' \
   --host 0.0.0.0 --port 8091
 ```
 
