@@ -2035,7 +2035,11 @@ class OnlineOmniClient:
             if current_status == "completed":
                 return
             if current_status == "failed":
-                error_msg = status_data.get("last_error", "Unknown error")
+                error = status_data.get("error")
+                if isinstance(error, dict):
+                    error_msg = error.get("message") or error
+                else:
+                    error_msg = error or "Unknown error"
                 raise RuntimeError(f"Job failed: {error_msg}")
             time.sleep(poll_interval_seconds)
         raise TimeoutError(f"Video job {video_id} did not complete within {timeout_seconds}s")

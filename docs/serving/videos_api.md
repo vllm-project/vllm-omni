@@ -122,6 +122,12 @@ job status becomes `completed`.
 The status changes to `in_progress` when the scheduler first selects the
 request for execution.
 
+Failed jobs are terminal too: `GET /v1/videos/{video_id}` returns HTTP 200 with
+`status: failed` and an `error` object. The content route continues to return
+HTTP 422 for failed jobs. Clients migrating from the previous behavior should
+poll the response body's `status` field rather than using the retrieve HTTP
+status as the job failure signal, and read failure details from `error.message`.
+
 `DELETE /v1/videos/{video_id}` issues a bounded engine abort
 (`VLLM_OMNI_ABORT_TIMEOUT`, default 2s), then cancels the frontend
 task. Cancellation cleanup is also bounded and best-effort: it confirms
