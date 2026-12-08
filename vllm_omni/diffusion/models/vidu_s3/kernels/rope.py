@@ -175,7 +175,7 @@ def video_rotary(
     mode: str,
     pinned: bool = False,
 ) -> RotaryPhases:
-    """Build all T/H/W tables in one launch, in frame/row/column raster order."""
+    """Build all T/H/W tables in frame/row/column raster order."""
     if device.type not in ("cuda", "npu"):
         raise ValueError("RoPE requires a CUDA or Ascend NPU device")
     if head_dim <= 0 or head_dim % 16:
@@ -184,9 +184,7 @@ def video_rotary(
     tokens = sum(f * h * w for f, h, w in grids)
     widths = (head_dim // 4, 3 * head_dim // 8, 3 * head_dim // 8)
     if device.type == "npu":
-        from vllm_omni.platforms.npu.models import vidu_s3
-
-        cosine, sine = vidu_s3.video_rotary(grids, start, widths, device, mode=mode, pinned=pinned)
+        cosine, sine = _video_rotary_torch(grids, start, widths, device, mode=mode, pinned=pinned)
         return RotaryPhases(cosine, sine, widths)
     cosine = torch.empty((tokens, head_dim // 2), device=device, dtype=torch.float32)
     sine = torch.empty_like(cosine)
@@ -226,12 +224,9 @@ def temporal_rotary(
     if dim <= 0 or dim % 2:
         raise ValueError("Temporal RoPE requires a positive even width")
     if device.type == "npu":
-        from vllm_omni.platforms.npu.models import vidu_s3
-
-        cosine, sine = vidu_s3.temporal_rotary(
-            start, length, dim, device, mode=mode, interpolation=interpolation, dtype=dtype
-        )
-        return RotaryPhases(cosine, sine, (dim,))
+        position = torch.arange(start, start + length, device=device, dtype=torch.float32) / interpolation
+        angle = position[:, None] * _rotary_frequency(dim, device, mode)[None, :]
+        return RotaryPhases(angle.cos().to(dtype), angle.sin().to(dtype), (dim,))
     cosine = torch.empty((length, dim // 2), device=device, dtype=dtype)
     sine = torch.empty_like(cosine)
     if length:
@@ -278,9 +273,9 @@ def apply_rotary(
     if cosine.device != x.device or sine.device != x.device:
         raise ValueError("RoPE tables and input must share a device")
     if x.device.type == "npu":
-        from vllm_omni.platforms.npu.models import vidu_s3
+        from vllm_omni.platforms.npu.layers.rotary_embedding import apply_grouped_rotary
 
-        return vidu_s3.apply_rotary(
+        return apply_grouped_rotary(
             x, cosine, sine, widths, fused=fused, low_precision=low_precision, dtype=output_dtype or x.dtype
         )
     output = torch.empty(x.shape, device=x.device, dtype=output_dtype or x.dtype)
@@ -308,3 +303,41 @@ def apply_rotary(
                 enable_fp_fusion=False,
             )
     return output
+
+
+def _rotary_frequency(width: int, device: torch.device, mode: str) -> Tensor:
+    exponent = torch.arange(width // 2, device=device, dtype=torch.float32) * (-2.0 / width)
+    if mode == "exp2":
+        return torch.exp2(exponent * 8.0)
+    if mode == "pow":
+        return torch.pow(256.0, -exponent).reciprocal()
+    if mode == "exp":
+        return torch.exp(exponent * math.log(256.0))
+    raise ValueError(f"Unknown rotary frequency mode: {mode}")
+
+
+def _video_rotary_torch(
+    grids: Sequence[tuple[int, int, int]],
+    start: int,
+    widths: tuple[int, ...],
+    device: torch.device,
+    *,
+    mode: str,
+    pinned: bool,
+) -> tuple[Tensor, Tensor]:
+    tables = []
+    frequencies = [_rotary_frequency(width, device, mode) for width in widths]
+    for frames, height, width in grids:
+        time = torch.arange(start, start + frames, dtype=torch.float32, device=device)
+        if pinned:
+            time.zero_()
+        y = torch.arange(height, dtype=torch.float32, device=device)
+        x = torch.arange(width, dtype=torch.float32, device=device)
+        time_angle = (time[:, None] * frequencies[0])[..., None, None, :]
+        y_angle = (y[:, None] * frequencies[1])[None, :, None, :]
+        x_angle = (x[:, None] * frequencies[2])[None, None, :, :]
+        axes = (time_angle, y_angle, x_angle)
+        tables.append(torch.cat([axis.expand(frames, height, width, -1) for axis in axes], dim=-1).flatten(0, 2))
+        start += frames
+    angle = torch.cat(tables) if tables else torch.empty((0, sum(widths) // 2), device=device)
+    return angle.cos(), angle.sin()

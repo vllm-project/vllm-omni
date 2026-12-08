@@ -105,3 +105,17 @@ def test_vidu_rotary_tables(device: torch.device) -> None:
     phases = video_rotary([(1, 2, 3), (1, 2, 3)], 2, 128, device, mode="pow", pinned=True)
     assert phases.cos.shape == (12, 64)
     torch.testing.assert_close(phases.cos.cpu()[:6], phases.cos.cpu()[6:])
+
+    phases = video_rotary([(1, 2, 2), (2, 1, 1)], 2, 128, device, mode="exp")
+    positions = torch.tensor([[2, 0, 0], [2, 0, 1], [2, 1, 0], [2, 1, 1], [3, 0, 0], [4, 0, 0]])
+    widths = (32, 48, 48)
+    angles = torch.cat(
+        [
+            axis[:, None] * 256.0 ** (-2.0 * torch.arange(width // 2) / width)
+            for axis, width in zip(positions.unbind(1), widths)
+        ],
+        dim=-1,
+    )
+    assert phases.widths == widths
+    torch.testing.assert_close(phases.cos.cpu(), angles.cos(), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(phases.sin.cpu(), angles.sin(), atol=1e-5, rtol=1e-5)

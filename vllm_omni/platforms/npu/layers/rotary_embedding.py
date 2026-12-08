@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 """Shared NPU rotary embedding helpers."""
 
@@ -55,3 +55,39 @@ def npu_rotary_mul_with_bsnd_fallback(
         sin.unsqueeze(2),
     )
     return output_bsnd.transpose(1, 2)
+
+
+def apply_grouped_rotary(
+    x: torch.Tensor,
+    cosine: torch.Tensor,
+    sine: torch.Tensor,
+    widths: tuple[int, ...],
+    *,
+    fused: bool,
+    low_precision: bool,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Apply split-half rotations with a separate phase table for each channel group."""
+    if x.ndim == 3:
+        cosine, sine = cosine[:, None, :], sine[:, None, :]
+    rotated: list[torch.Tensor] = []
+    channel = 0
+    for width in widths:
+        half = width // 2
+        left, right = x[..., channel : channel + width].float().split(half, dim=-1)
+        cos = cosine[..., channel // 2 : channel // 2 + half].float()
+        sin = sine[..., channel // 2 : channel // 2 + half].float()
+        if low_precision:
+            rotated.extend(
+                (
+                    (left * cos).to(x.dtype) - (right * sin).to(x.dtype),
+                    (right * cos).to(x.dtype) + (left * sin).to(x.dtype),
+                )
+            )
+        elif fused:
+            rotated.extend((torch.addcmul(left * cos, -right, sin), torch.addcmul(right * cos, left, sin)))
+        else:
+            rotated.extend((left * cos - right * sin, right * cos + left * sin))
+        channel += width
+    rotated.append(x[..., channel:])
+    return torch.cat([part.to(dtype) for part in rotated], dim=-1)
