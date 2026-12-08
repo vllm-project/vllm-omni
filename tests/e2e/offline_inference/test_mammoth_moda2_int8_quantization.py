@@ -21,8 +21,8 @@ Coverage:
   stage to emit visual tokens, which exercises the generation experts
   (``gen_mlp``, kept in BF16 by the checkpoint's ``ignore`` list) and the extra
   vocabulary/head (``gen_embed_tokens`` stays BF16; ``gen_head`` must either
-  stay BF16 or carry a valid per-channel scale), and compares the decoded
-  image.
+  stay BF16 or carry a valid per-channel scale). The decoded-image quality
+  gate uses LPIPS.
 * ``test_int8_checkpoint_quantization_scales`` — checkpoint-loading metadata +
   quantization scales: the serialized checkpoint declares compressed-tensors
   W8A8 (int8 weights, per-channel symmetric; dynamic per-token int8
@@ -170,9 +170,7 @@ MIN_LOGPROB_COSINE = 0.90
 # than fall back to NaN and silently skip the gate.
 MIN_SHARED_PREFIX = 5
 
-# Decoded-image A/B thresholds (same seed + greedy AR + deterministic DiT).
-MIN_IMAGE_COSINE = 0.98
-MAX_IMAGE_REL_L2 = 0.10
+MAX_IMAGE_LPIPS = 0.15  # Match the MammothModa2 FP8 image quality gate.
 
 _PROMPT = "Explain multimodal generation in three sentences."
 
@@ -625,7 +623,11 @@ def _image_metrics(a: torch.Tensor, b: torch.Tensor) -> dict[str, float]:
 @pytest.mark.usefixtures("int8_cuda_device")
 @pytest.mark.diffusion
 def test_bf16_vs_int8_t2i_image_consistency(checkpoint_pair: tuple[str, str]):
-    """A/B: BF16 vs INT8 t2i — decoded image must match (gen experts + head OK)."""
+    """Gate decoded-image LPIPS with INT8 quantization on the AR stage."""
+    from torchvision.transforms.functional import to_pil_image
+
+    from tests.diffusion.quantization.test_quantization_quality import _compute_lpips
+
     bf16_model, int8_model = checkpoint_pair
     bf16_img = _generate_t2i_image(bf16_model, None, bf16_model)
     int8_img = _generate_t2i_image(int8_model, INT8_QUANTIZATION, bf16_model)
@@ -638,14 +640,12 @@ def test_bf16_vs_int8_t2i_image_consistency(checkpoint_pair: tuple[str, str]):
     for name in ("psnr_db", "mae", "max_abs", "cosine", "rel_l2", "pixel_match"):
         print(f"  {name:12s} = {metrics[name]:.6f}")
 
-    # Compare decoded images under the same seed and greedy AR sampling.
-    # INT8 can change visual tokens, so exact token/pixel identity is not gated.
-    assert metrics["cosine"] >= MIN_IMAGE_COSINE, (
-        f"BF16/INT8 t2i images diverge too much: cosine={metrics['cosine']:.6f} < {MIN_IMAGE_COSINE}"
-    )
-    assert metrics["rel_l2"] < MAX_IMAGE_REL_L2, (
-        f"BF16/INT8 t2i images diverge too much: rel_l2={metrics['rel_l2']:.6f} >= {MAX_IMAGE_REL_L2}"
-    )
+    # Recover the decoded uint8 pixels before applying the shared LPIPS preprocessing.
+    bf16_pil = to_pil_image((bf16_img * 255.0).round().to(torch.uint8))
+    int8_pil = to_pil_image((int8_img * 255.0).round().to(torch.uint8))
+    lpips_score = _compute_lpips(bf16_pil, int8_pil, "t2i")
+    print(f"  lpips        = {lpips_score:.6f} (threshold: {MAX_IMAGE_LPIPS})")
+    assert lpips_score <= MAX_IMAGE_LPIPS, f"BF16/INT8 t2i LPIPS {lpips_score:.4f} exceeds {MAX_IMAGE_LPIPS}"
 
 
 # ---------------------------------------------------------------------------
