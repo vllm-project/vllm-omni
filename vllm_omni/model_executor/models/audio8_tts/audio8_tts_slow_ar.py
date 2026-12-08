@@ -5,7 +5,7 @@
 Text (+ optional reference voice) -> one semantic token per codec frame; the
 frame's remaining 9 codebooks are produced by the nested Fast AR.
 
-Backbone is vLLM's ``Qwen2Model`` (qkv bias, no q/k norm), with three
+Backbone is vLLM's ``Qwen3Model`` with Qwen2 attention (qkv bias, no q/k norm), with three
 adjustments: interleaved (GPT-J) RoPE, multi-codebook input embedding at
 semantic positions (summed, unlike Fish Speech's ``1/sqrt(Q+1)`` rescale), and
 logits masked to the semantic range + ``<|im_end|>`` then Repetition-Aware
@@ -32,6 +32,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.models.qwen3 import Qwen3Model, use_qwen2_attention
 from vllm.model_executor.models.utils import PPMissingLayer, maybe_prefix
 from vllm.sequence import IntermediateTensors
 from vllm.v1.outputs import SamplerOutput
@@ -40,7 +41,6 @@ from vllm.v1.worker.gpu.sample.logits_processor.interface import LogitsContext
 from vllm.v1.worker.gpu.sample.sampler import Sampler as MRv2Sampler
 
 from vllm_omni.model_executor.models.output_templates import OmniOutput
-from vllm_omni.model_executor.models.qwen2_native import Qwen2Model
 from vllm_omni.utils.speaker_cache import get_speaker_cache
 from vllm_omni.worker.sampling_utils import get_tts_local_seed
 
@@ -180,7 +180,8 @@ class Audio8TTSSlowARForConditionalGeneration(nn.Module):
         self.has_talker_mtp = True
         self.mtp_output_key = ("codes", "audio")
 
-        self.model = Qwen2Model(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
+        use_qwen2_attention(self.text_config)
+        self.model = Qwen3Model(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
         self._fix_rope_style()
 
         if get_pp_group().is_last_rank:

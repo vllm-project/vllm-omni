@@ -245,8 +245,7 @@ class KimiAudioInputEncoder(torch.nn.Module):
 class KimiAudioARStage(torch.nn.Module, SupportsPP):
     """Own both output branches and load all three input/model checkpoints.
 
-    Decoder layers use Omni's vendored native Qwen2 implementation
-    (``qwen2_native``) and follow Kimi's shared trunk and text/audio branches.
+    Decoder layers are vLLM's Qwen3 layers with Qwen2 attention and follow Kimi's shared trunk and text/audio branches.
     Model Runner V2 samples both streams through ``mrv2_custom_sampler``.
 
     ``additional_config["kimi_audio"]["glm_tokenizer_path"]`` can point to an
@@ -275,10 +274,9 @@ class KimiAudioARStage(torch.nn.Module, SupportsPP):
         from vllm.model_executor.layers.layernorm import RMSNorm
         from vllm.model_executor.layers.logits_processor import LogitsProcessor
         from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
+        from vllm.model_executor.models.qwen3 import Qwen3DecoderLayer, use_qwen2_attention
         from vllm.model_executor.models.utils import PPMissingLayer, make_layers, maybe_prefix
         from vllm.model_executor.offloader import get_offloader
-
-        from vllm_omni.model_executor.models.qwen2_native import Qwen2DecoderLayer
 
         pp = get_pp_group()
         if pp.world_size > 1:
@@ -307,6 +305,7 @@ class KimiAudioARStage(torch.nn.Module, SupportsPP):
         # Normalize the original HF config to Qwen2's current RoPE fields without
         # changing the Kimi config held by the worker.
         decoder_config = Qwen2Config(**config.to_dict())
+        use_qwen2_attention(decoder_config)
         self.embed_tokens = (
             VocabParallelEmbedding(
                 config.vocab_size,
@@ -319,7 +318,7 @@ class KimiAudioARStage(torch.nn.Module, SupportsPP):
         )
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
-            lambda prefix: Qwen2DecoderLayer(
+            lambda prefix: Qwen3DecoderLayer(
                 config=decoder_config,
                 cache_config=vllm_config.cache_config,
                 quant_config=self.quant_config,
@@ -334,7 +333,7 @@ class KimiAudioARStage(torch.nn.Module, SupportsPP):
         self.mimo_layers = torch.nn.ModuleList(
             [PPMissingLayer() for _ in range(self.mimo_start_layer)]
             + get_offloader().wrap_modules(
-                Qwen2DecoderLayer(
+                Qwen3DecoderLayer(
                     config=decoder_config,
                     cache_config=vllm_config.cache_config,
                     quant_config=self.quant_config,
@@ -627,11 +626,10 @@ class KimiAudioARStage(torch.nn.Module, SupportsPP):
         return torch.tensor(scheduler_tokens, device=logits.device, dtype=torch.long).reshape(-1, 1)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        from vllm.model_executor.models.qwen3 import Qwen3Model
         from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 
-        from vllm_omni.model_executor.models.qwen2_native import Qwen2Model
-
-        mapper = Qwen2Model.hf_to_vllm_mapper | WeightsMapper(
+        mapper = Qwen3Model.hf_to_vllm_mapper | WeightsMapper(
             orig_to_new_prefix={"model.vq_adaptor.layers.": "vq_adaptor.", "model.": ""},
             # vLLM derives RoPE frequencies from config. Both MIMO and text
             # branch parameters must load; do not inherit the ASR-only skips.

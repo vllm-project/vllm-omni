@@ -21,7 +21,7 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.bagel import BagelForConditionalGeneration
 from vllm.model_executor.models.interfaces import MultiModalEmbeddings
-from vllm.model_executor.models.qwen3 import Qwen3DecoderLayer
+from vllm.model_executor.models.qwen3 import Qwen3DecoderLayer, Qwen3MLP
 from vllm.model_executor.models.utils import AutoWeightsLoader, PPMissingLayer, WeightsMapper
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
@@ -64,7 +64,6 @@ from vllm_omni.diffusion.models.bagel.image_transforms import (
     vit_size,
 )
 from vllm_omni.diffusion.models.bagel.pipeline_bagel import default_ae_params
-from vllm_omni.model_executor.models.qwen2_native import Qwen2MLP
 
 
 class OmniBagelProcessor(BagelProcessor):
@@ -567,7 +566,7 @@ class OmniBagelForConditionalGeneration(BagelForConditionalGeneration):
             attn.q_norm_moe_gen = VllmRMSNorm(head_dim, eps=rms_eps)
             attn.k_norm_moe_gen = VllmRMSNorm(head_dim, eps=rms_eps)
 
-            layer.mlp_moe_gen = Qwen2MLP(
+            layer.mlp_moe_gen = Qwen3MLP(
                 hidden_size=hidden_size,
                 intermediate_size=intermediate_size,
                 hidden_act=llm_cfg.hidden_act,

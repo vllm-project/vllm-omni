@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 from vllm.forward_context import create_forward_context, override_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.models.qwen3 import Qwen3Model
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import AttentionSpec
@@ -26,7 +27,6 @@ from vllm_omni.model_executor.models.model_local_kv import (
     RowDriver,
     spec_from_hf_config,
 )
-from vllm_omni.model_executor.models.qwen2_native import Qwen2Model
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -50,7 +50,7 @@ class VibeVoiceNegativeKV:
     ``s*K .. s*K+K-1``; no dynamic allocation, hashing or sharing.
     """
 
-    def __init__(self, *, language_model: Qwen2Model, vllm_config: VllmConfig) -> None:
+    def __init__(self, *, language_model: Qwen3Model, vllm_config: VllmConfig) -> None:
         self._language_model = language_model
         self._vllm_config = vllm_config
         text_config = vllm_config.model_config.hf_config.get_text_config()

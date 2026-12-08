@@ -57,15 +57,6 @@ def _build_mock_modules() -> dict[str, object]:
     vllm_omni_glm_image_pkg.__path__ = [os.path.abspath(_BASE)]
     vllm_omni_output = MagicMock()
 
-    # glm_image_ar aliases Qwen2MLP at import time; these tests never build the
-    # decoder layers, so the stub fails loudly if anything tries to construct it.
-    class Qwen2MLP:
-        def __init__(self, *args, **kwargs):
-            raise AssertionError("Qwen2MLP stub must not be constructed in GLM-Image AR unit tests")
-
-    vllm_omni_qwen2_native = types.ModuleType("vllm_omni.model_executor.models.qwen2_native")
-    setattr(vllm_omni_qwen2_native, "Qwen2MLP", Qwen2MLP)
-
     return {
         "transformers.models.glm_image": glm_image_mod,
         "transformers.models.glm_image.configuration_glm_image": glm_config_mod,
@@ -75,7 +66,6 @@ def _build_mock_modules() -> dict[str, object]:
         "vllm_omni.model_executor.models": vllm_omni_models,
         "vllm_omni.model_executor.models.glm_image": vllm_omni_glm_image_pkg,
         "vllm_omni.model_executor.models.output_templates": vllm_omni_output,
-        "vllm_omni.model_executor.models.qwen2_native": vllm_omni_qwen2_native,
     }
 
 
