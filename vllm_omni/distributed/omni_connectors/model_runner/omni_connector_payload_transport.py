@@ -1544,7 +1544,6 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 # receiver. Do not recreate delivery state for that request.
                 return False
             self._get_req_chunk[req_id] += 1
-            is_first_chunk = self._get_req_chunk[req_id] == 1
 
         if self._async_chunk:
             is_finished = self._payload_finished(payload_data)
@@ -1575,6 +1574,8 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                     # before the recv thread publishes it to the local cache.
                     payload_data = self._accumulate_payload(external_req_id, payload_data)
                     payload_consumable = incoming_payload_consumable
+                    if incoming_payload_consumable:
+                        self._recv_input_req_ids.add(req_id)
                 if segment_finished:
                     self._paused_chunk_receivers.add(req_id)
                     self._pending_load_reqs.pop(req_id, None)
@@ -1613,15 +1614,9 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 if (
                     self._model_mode == "ar"
                     and is_finished
-                    and is_first_chunk
-                    and not incoming_payload_consumable
+                    and req_id not in self._recv_input_req_ids
                     and not getattr(self, "_native_resumable", False)
                 ):
-                    # The upstream request finished before producing any input
-                    # for this stage (e.g. a Thinker turn ended by its first
-                    # sample). Unlike a resumable segment, an ordinary chunk
-                    # carries no replace_prompt, so tell the scheduler that this
-                    # prewarmed request has nothing to run.
                     update = replace(update or SchedulingMetadataUpdate(), terminal_without_input=True)
                 if update is not None:
                     previous = self._local_request_metadata.get(req_id)

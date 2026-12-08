@@ -182,8 +182,6 @@ def test_ordinary_native_talker_prefills_when_first_chunk_and_terminal_coalesce(
 
 
 class _InMemoryConnector:
-    """Keyed store with the connector get/put contract used by the receive poll."""
-
     def __init__(self, stage_id: int):
         self.stage_id = stage_id
         self.store: dict[str, object] = {}
@@ -201,7 +199,6 @@ class _InMemoryConnector:
 
 
 def _receive_first_talker_chunk(payload: dict) -> OmniConnectorOutput:
-    """Deliver ``payload`` as chunk 0 to a non-resumable async-chunk Talker receiver."""
     from vllm_omni.worker.omni_connector_model_runner_mixin import OmniConnectorModelRunnerMixin
 
     host = type("_TalkerReceiver", (OmniConnectorModelRunnerMixin,), {})()
@@ -237,7 +234,6 @@ def _make_prewarmed_talker_scheduler(output: OmniConnectorOutput):
     from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
 
     sched = _make_scheduler(stage_id=1)
-    # A prewarmed Talker request: placeholder prompt, never scheduled.
     req = Request(
         request_id="req-talker",
         prompt_token_ids=[0] * 129,
@@ -262,13 +258,6 @@ def _make_prewarmed_talker_scheduler(output: OmniConnectorOutput):
 
 @pytest.mark.parametrize("max_model_len", [0, 129])
 def test_talker_finishes_turn_whose_first_chunk_is_only_the_finish_marker(max_model_len):
-    """A Thinker turn that ends before producing Talker conditioning (an empty
-    answer) publishes only the finish marker as chunk 0 (#11346). The prewarmed
-    Talker request must finish without a prefill, and its own terminal must still
-    be published downstream; admitting it ran talker_preprocess_prefill on a
-    payload without ``embed`` and killed the stage with ``KeyError: 'prefill'``.
-    With ``max_model_len=129`` the 129-token placeholder plus the sample room would
-    fail the prompt-length check; the empty turn must still finish as stopped."""
     output = _receive_first_talker_chunk({"meta": {"finished": torch.tensor(True)}})
     sched, req = _make_prewarmed_talker_scheduler(output)
     sched.max_model_len = max_model_len
@@ -284,8 +273,6 @@ def test_talker_finishes_turn_whose_first_chunk_is_only_the_finish_marker(max_mo
 
 
 def test_talker_still_prefills_when_first_chunk_carries_conditioning_and_finish():
-    """The same terminal flag on a chunk 0 that carries the prefill (a one-chunk
-    answer) is real input: the request must stay admitted for its prefill."""
     output = _receive_first_talker_chunk(
         {
             "meta": {"finished": torch.tensor(True)},

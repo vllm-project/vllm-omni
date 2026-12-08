@@ -151,6 +151,7 @@ class _OmniConnectorRuntimeMixin:
     _local_request_metadata: dict[str, SchedulingMetadataUpdate]
     _run_stage_payloads: dict[str, bytes]
     _chunk_stream_completed: set[str]
+    _recv_input_req_ids: set[str]
     _pending_full_payload_send: dict[str, tuple[Any, ...]]
     _full_payload_token_ends: dict[str, dict[str, int]]
     _kv_sent_req_ids: list[str]
@@ -319,6 +320,7 @@ class _OmniConnectorRuntimeMixin:
         # -- persistent set of request IDs whose chunk stream is complete --
         # Prevents re-registration after the finish sentinel has been received.
         self._chunk_stream_completed: set[str] = set()
+        self._recv_input_req_ids: set[str] = set()
 
         # -- full_payload_mode: accumulate latest pooler_output per request,
         #    send only when the request finishes (next-cycle flush) --
@@ -493,6 +495,7 @@ class _OmniConnectorRuntimeMixin:
         self._chunk_ready_req_ids.discard(req_id)
         self._chunk_finished_req_ids.discard(req_id)
         self._chunk_stream_completed.discard(req_id)
+        self._recv_input_req_ids.discard(req_id)
         self._stage_recv_req_ids.discard(req_id)
         self._full_payload_pending_broadcast_req_ids.discard(req_id)
         self._async_chunk_updated_req_ids.discard(req_id)
@@ -555,6 +558,7 @@ class _OmniConnectorRuntimeMixin:
             "_chunk_ready_req_ids",
             "_chunk_finished_req_ids",
             "_chunk_stream_completed",
+            "_recv_input_req_ids",
             "_stage_recv_req_ids",
             "_full_payload_pending_broadcast_req_ids",
             "_async_chunk_updated_req_ids",

@@ -566,8 +566,6 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
 
     def register_receivers(self, handles: list[Any]) -> None:
         for handle in handles:
-            # Keep the handle so request_terminal() can still publish this
-            # request's terminal if it finishes without ever running a step.
             if getattr(self, "_native_resumable", False) or self._async_chunk:
                 self._chunk_receiver_handles[handle.request_id] = handle
             self.register_chunk_recv(handle)

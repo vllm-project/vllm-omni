@@ -280,10 +280,6 @@ def test_native_resumable_publishes_only_scheduler_commits(plane, reserve_output
 
 
 def test_prewarmed_non_resumable_receiver_publishes_terminal_without_a_step(plane, monkeypatch):
-    """A prewarmed downstream request whose upstream ended before producing any
-    input (#11346) is finished by the scheduler without a GPU slot. Its own
-    terminal must still reach the next stage, or that stage waits for the
-    input deadline."""
     from vllm_omni.core.sched.output import OmniChunkRecvHandle
 
     monkeypatch.setattr(plane, "register_chunk_recv", lambda handle: None)
@@ -1113,6 +1109,7 @@ def test_abort_before_first_chunk_cleans_receiver_state():
         "_chunk_ready_req_ids",
         "_chunk_finished_req_ids",
         "_chunk_stream_completed",
+        "_recv_input_req_ids",
         "_stage_recv_req_ids",
         "_full_payload_pending_broadcast_req_ids",
         "_async_chunk_updated_req_ids",

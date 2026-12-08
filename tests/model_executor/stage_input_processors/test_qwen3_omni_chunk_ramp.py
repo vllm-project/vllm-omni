@@ -106,9 +106,6 @@ def test_ramp_finish_on_chunk_boundary_leaves_the_marker_to_the_transport():
 
 @pytest.mark.parametrize("ramp", [None, _RAMP])
 def test_finish_without_any_frame_sends_explicit_empty_codes(ramp):
-    """A Talker that ends before emitting a codec frame (e.g. an empty Thinker
-    turn) must clear Code2Wav's prewarmed placeholder prompt with explicit empty
-    codes, as the other codec senders do, instead of leaving the bare marker."""
     manager = _manager() if ramp is None else _manager(codec_chunk_ramp=ramp)
     payload = q3.talker2code2wav_async_chunk(manager, None, _request(), is_finished=True)
 

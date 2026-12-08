@@ -742,12 +742,6 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
                 request = self.requests.get(req_id)
                 if request is None or not update.terminal_without_input or request.num_computed_tokens > 0:
                     continue
-                # The upstream request ended before it produced any input for
-                # this stage (e.g. an empty Thinker answer). A prefill would run
-                # on the placeholder prompt with no conditioning, so finish here
-                # and let the data plane publish this request's own terminal.
-                # This runs before the prompt-length check below, which measures
-                # the placeholder and could fail a turn that needs no model work.
                 request_metadata.pop(req_id)
                 chunk_ready_req_ids.discard(req_id)
                 chunk_finished_req_ids.discard(req_id)
