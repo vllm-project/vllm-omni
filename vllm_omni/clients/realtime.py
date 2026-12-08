@@ -77,7 +77,7 @@ class RealtimeEventCollector(EventCollector):
 
     def __init__(self) -> None:
         super().__init__()
-        self._backend_error: dict[str, object] | None = None
+        self._terminal_error: dict[str, object] | None = None
         self._response_count_at_model_failure: int | None = None
         self.last_unanswered_model_error = -1
 
@@ -102,8 +102,10 @@ class RealtimeEventCollector(EventCollector):
         if code.startswith("runtime_data_plane_") and self.all_responses_done:
             self._response_count_at_model_failure = len(self.response_ids)
             self.last_unanswered_model_error = len(self.events) - 1
-        if self._backend_error is None and code in _BACKEND_UNAVAILABLE_CODES:
-            self._backend_error = event
+        if self._terminal_error is None and (
+            code in _BACKEND_UNAVAILABLE_CODES or (code == "resource_exhausted" and not self.count("session.created"))
+        ):
+            self._terminal_error = event
 
 
 class RealtimeDuplexClient:
@@ -212,9 +214,9 @@ class RealtimeDuplexClient:
         )
 
     def raise_if_reader_stopped(self) -> None:
-        """Stop waiting after a transport failure or an unavailable backend."""
+        """Stop waiting after a transport failure or terminal protocol error."""
 
-        event = self.events._backend_error
+        event = self.events._terminal_error
         if event is not None:
             error = event["error"]
             assert isinstance(error, dict)
