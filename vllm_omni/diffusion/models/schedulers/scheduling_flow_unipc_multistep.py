@@ -27,11 +27,15 @@ from vllm_omni.diffusion.utils.flow_matching import safe_linalg_solve
 
 
 def _weighted_sum(weights: list[float], terms: torch.Tensor) -> torch.Tensor:
-    """sum_k weights[k] * terms[:, k] (the einsum "k,bkc...->bc..." with host-side weights)."""
-    out = terms[:, 0] * weights[0]
+    """sum_k weights[k] * terms[:, k] (the einsum "k,bkc...->bc..." with host-side weights).
+
+    Accumulates in fp32 and rounds to ``terms.dtype`` once, like the einsum contraction, so
+    bf16/fp16 results match it instead of rounding after every product and add.
+    """
+    out = terms[:, 0].float() * weights[0]
     for k in range(1, len(weights)):
-        out = out + terms[:, k] * weights[k]
-    return out
+        out = out + terms[:, k].float() * weights[k]
+    return out.to(terms.dtype)
 
 
 class FlowUniPCMultistepScheduler(SchedulerMixin, ConfigMixin, BaseScheduler):

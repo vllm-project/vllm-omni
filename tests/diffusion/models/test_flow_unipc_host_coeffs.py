@@ -71,12 +71,20 @@ def test_cpu_steps_keep_dtype_and_stay_finite(dtype: torch.dtype, solver_order: 
     assert torch.isfinite(out).all()
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("num_terms", [1, 2, 3])
-def test_weighted_sum_matches_einsum(num_terms: int) -> None:
+def test_weighted_sum_matches_einsum(num_terms: int, dtype: torch.dtype) -> None:
     from vllm_omni.diffusion.models.schedulers.scheduling_flow_unipc_multistep import _weighted_sum
 
     gen = torch.Generator().manual_seed(1)
-    terms = torch.randn(2, num_terms, 3, 5, generator=gen)
-    weights = torch.randn(num_terms, generator=gen)
+    terms = torch.randn(2, num_terms, 64, 33, generator=gen).to(dtype)
+    # rhos are rounded to the sample dtype before use, as in the scheduler
+    weights = torch.randn(num_terms, generator=gen).to(dtype)
     expected = torch.einsum("k,bkc...->bc...", weights, terms)
-    torch.testing.assert_close(_weighted_sum(weights.tolist(), terms), expected)
+    out = _weighted_sum(weights.tolist(), terms)
+    assert out.dtype == dtype
+    if dtype == torch.bfloat16:
+        # one rounding of an fp32 accumulation, like the contraction
+        torch.testing.assert_close(out, expected, atol=0, rtol=0)
+    else:
+        torch.testing.assert_close(out, expected)
