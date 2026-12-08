@@ -127,7 +127,6 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 | [`SandAI/MAGI-2-preview/H200.md`](./SandAI/MAGI-2-preview/H200.md) | Preview 540p text-to-video with stereo audio | 4x H200 (SM90), TP1/SP4 |
 | [`SandAI/MAGI-2-preview/B200.md`](./SandAI/MAGI-2-preview/B200.md) | Preview 540p text-to-video with stereo audio | 4x B200 (SM100), TP1/SP4 |
 | [`SandAI/MAGI-2-preview/RTX-PRO-6000.md`](./SandAI/MAGI-2-preview/RTX-PRO-6000.md) | Preview 540p text-to-video with stereo audio | 4x RTX PRO 6000 Blackwell Server Edition (SM120), TP1/SP4 |
-| [`SandAI/MAGI-2-preview/MUSA.md`](./SandAI/MAGI-2-preview/MUSA.md) | Offline Preview-stage text-to-video with audio on MUSA | 8x MTT S5000, SP4/CFG2 |
 | [`SandAI/MAGI-2-preview/NPU.md`](./SandAI/MAGI-2-preview/NPU.md) | Online Preview-stage T2VA at 272p | 4x NPU, 112 GiB each; TP1/SP4 eager |
 | [`Robbyant/LingBot-World-2.0.md`](./Robbyant/LingBot-World-2.0.md) | Offline and experimental realtime interactive world generation | 1x H200/B200 or 2x B200 for TP=2 |
 | [`TaoLiveAIGC/TaoMate-H3.md`](./TaoLiveAIGC/TaoMate-H3.md) | Realtime streaming presenter: MiniMax-H3 + TaoMate LoRA on the AR-Diffusion runtime | 2x H200-class FP8 (USP2) or 4x BF16 (USP4) |
