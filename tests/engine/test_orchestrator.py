@@ -1478,9 +1478,13 @@ def _watermark_counts(model_name: str) -> dict[str, float]:
 
 
 async def _start_failing_stream(
-    model_name: str, prom_metrics: OmniPrometheusMetrics, strict: bool, req_id: str
+    model_name: str,
+    prom_metrics: OmniPrometheusMetrics,
+    watermarker: _FailingAudioWatermarker,
+    *,
+    strict: bool,
+    req_id: str,
 ) -> StagePool:
-    watermarker = _FailingAudioWatermarker(fail=False)
     pool = await _llm_audio_pool_with_request(watermarker, strict=strict, req_id=req_id, prom_metrics=prom_metrics)
 
     # The first chunk is watermarked, and nothing is counted before the request ends
@@ -1647,7 +1651,8 @@ async def test_stream_failure_with_strict_watermark_increments_skipped(
     model_name = request.node.nodeid
     prom_metrics = OmniPrometheusMetrics(model_name=model_name)
     req_id = "stream-req"
-    await _start_failing_stream(model_name, prom_metrics, strict=True, req_id=req_id)
+    watermarker = _FailingAudioWatermarker(fail=False)
+    await _start_failing_stream(model_name, prom_metrics, watermarker, strict=True, req_id=req_id)
     assert _watermark_counts(model_name) == {"skipped": 1}
 
 
@@ -1659,10 +1664,13 @@ async def test_stream_failure_with_non_strict_watermark_increments_skipped(
     model_name = request.node.nodeid
     prom_metrics = OmniPrometheusMetrics(model_name=model_name)
     req_id = "stream-req"
-    pool = await _start_failing_stream(model_name, prom_metrics, strict=False, req_id=req_id)
+    watermarker = _FailingAudioWatermarker(fail=False)
+    pool = await _start_failing_stream(model_name, prom_metrics, watermarker, strict=False, req_id=req_id)
 
-    # With non-strict, nothing is counted until the request finishes, and then it's counted as skipped
+    # Since the request is not finished, we have no counts yet
     assert _watermark_counts(model_name) == {}
+    watermarker.fail = False
+    # Even though the final chunk was successful, this is a skip because of earlier failures
     await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=True))
     assert _watermark_counts(model_name) == {"skipped": 1}
 
