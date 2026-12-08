@@ -44,7 +44,9 @@ from __future__ import annotations
 import gc
 import json
 import os
+import queue
 import subprocess
+import threading
 from collections.abc import Iterable
 from pathlib import Path
 from typing import ClassVar
@@ -513,29 +515,31 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
             self.release()
 
         # ── stage: refiner + causal VAE decode ────────────────────────────────
-        output_rank = group.rank == 0
-        video_frames = self.refine_and_decode(
-            task=task,
-            windows=windows,
-            reference=reference,
-            audio_ref=audio_ref if task == "avatar" else None,
-            seed=seed,
-            num_frames=num_frames,
-            output_rank=output_rank,
-        )
-
-        if not output_rank:
-            return None, None
-
-        video = torch.cat(video_frames, dim=2)
-        mp4_bytes = encode_mp4(
-            video,
-            fps=24,
-            audio=soundtrack if task == "avatar" else None,
-            audio_sample_rate=48_000 if task == "avatar" else None,
-        )
+        # The output rank encodes each window while the next one is refined.
         sample_rate = 48_000 if task == "avatar" else None
-        return mp4_bytes, sample_rate
+        encoder = None
+        if group.rank == 0:
+            encoder = Mp4Encoder(
+                fps=24,
+                audio_channels=soundtrack.size(0) if task == "avatar" else None,
+                audio_sample_rate=sample_rate or 48_000,
+            )
+        try:
+            self.refine_and_decode(
+                task=task,
+                windows=windows,
+                reference=reference,
+                audio_ref=audio_ref if task == "avatar" else None,
+                seed=seed,
+                num_frames=num_frames,
+                encoder=encoder,
+            )
+            if encoder is None:
+                return None, None
+            return encoder.finish(soundtrack if task == "avatar" else None), sample_rate
+        finally:
+            if encoder is not None:
+                encoder.close()
 
     def refine_and_decode(
         self,
@@ -546,15 +550,15 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         audio_ref: torch.Tensor | None,
         seed: int,
         num_frames: int,
-        output_rank: bool,
-    ) -> list[torch.Tensor]:
+        encoder: Mp4Encoder | None,
+    ) -> None:
         """Refine and causally decode every backbone window.
 
-        Returns the watermarked frames on the output rank and nothing elsewhere.
-        The refiner and the VAE load inside the guarded region, so a failure
-        while loading either still releases whatever is already resident.
+        The output rank hands the watermarked frames of each window to
+        *encoder*; the other ranks pass ``None``. The refiner and the VAE load
+        inside the guarded region, so a failure while loading either still
+        releases whatever is already resident.
         """
-        video_frames: list[torch.Tensor] = []
         start = 0
         remaining = num_frames
         try:
@@ -582,15 +586,14 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
                 frames = self.vae.decode_chunk(z)
                 if i + 1 < len(windows):
                     reference = self.vae.encode(frames[:, :, -1:], image=True)
-                if output_rank and remaining > 0:
+                if encoder is not None and remaining > 0:
                     n = min(remaining, frames.size(2))
-                    video_frames.append(watermark_frames(frames[:, :, :n]).cpu())
+                    encoder.put(rgb24_frames(watermark_frames(frames[:, :, :n])))
                     remaining -= n
                 start += lr.size(2)
         finally:
             self.refiner = self.vae = None
             self.release()
-        return video_frames
 
     def run_backbone(
         self,
@@ -915,26 +918,71 @@ def encode_prompts(
     return embeds, masks
 
 
-def encode_mp4(
-    video: torch.Tensor,
-    fps: int = 24,
-    audio: torch.Tensor | None = None,
-    audio_sample_rate: int | None = None,
-) -> bytes:
-    """Encode ``[1, 3, F, H, W]`` float32 ``[-1, 1]`` video to MP4 bytes.
+def rgb24_frames(video: torch.Tensor) -> torch.Tensor:
+    """Convert ``[1, 3, F, H, W]`` float32 ``[-1, 1]`` video to host ``[F, H, W, 3]`` uint8."""
+    return video[0].permute(1, 2, 3, 0).clamp(-1.0, 1.0).mul(127.5).add(127.5).byte().cpu()
 
-    Reuses :func:`vllm_omni.diffusion.utils.media_utils.mux_video_audio_bytes`,
-    the shared H.264 muxer used by the OpenAI video endpoints.  When ``audio``
-    is given (Avatar output) the AAC track is muxed into the same container.
+
+class Mp4Encoder:
+    """Encode frames to MP4 on a worker thread while the pipeline produces later ones.
+
+    Wraps :class:`vllm_omni.diffusion.utils.media_utils.Mp4StreamWriter`, the
+    shared H.264 muxer used by the OpenAI video endpoints. Frames are encoded in
+    the order they are put; with ``audio_channels`` set (Avatar output) the AAC
+    track is muxed into the same container by :meth:`finish`.
     """
-    from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
 
-    frames = video[0].permute(1, 2, 3, 0).clamp(-1.0, 1.0).mul(127.5).add(127.5).byte().cpu().numpy()
-    waveform = audio.cpu().float().numpy() if audio is not None else None
-    return mux_video_audio_bytes(
-        frames,
-        waveform,
-        fps=fps,
-        audio_sample_rate=audio_sample_rate or 48_000,
-        crf="18",
-    )
+    def __init__(self, *, fps: int = 24, audio_channels: int | None = None, audio_sample_rate: int = 48_000) -> None:
+        self.settings = {
+            "fps": fps,
+            "crf": "18",
+            "audio_channels": audio_channels,
+            "audio_sample_rate": audio_sample_rate,
+        }
+        self.writer = None
+        self.error: Exception | None = None
+        self.frames: queue.Queue[torch.Tensor | None] = queue.Queue()
+        self.thread = threading.Thread(target=self.encode_queued, name="vidu-s3-mp4", daemon=True)
+        self.thread.start()
+
+    def encode_queued(self) -> None:
+        from vllm_omni.diffusion.utils.media_utils import Mp4StreamWriter
+
+        # Keep draining after a failure so put() never blocks the pipeline.
+        while (frames := self.frames.get()) is not None:
+            if self.error is not None:
+                continue
+            try:
+                if self.writer is None:
+                    self.writer = Mp4StreamWriter(frames.size(2), frames.size(1), **self.settings)
+                self.writer.write(frames.numpy())
+            except Exception as exc:
+                self.error = exc
+
+    def put(self, frames: torch.Tensor) -> None:
+        """Queue host ``[F, H, W, 3]`` uint8 frames."""
+        self.frames.put(frames)
+
+    def stop(self) -> None:
+        if self.thread.is_alive():
+            self.frames.put(None)
+            self.thread.join()
+
+    def finish(self, audio: torch.Tensor | None = None) -> bytes:
+        """Wait for the queued frames, mux *audio* (``[C, N]`` float) and return the MP4 bytes."""
+        from vllm_omni.diffusion.utils.media_utils import planar_audio
+
+        self.stop()
+        if self.error is not None:
+            raise self.error
+        if self.writer is None:
+            raise ValueError("No frames found to encode.")
+        writer, self.writer = self.writer, None
+        return writer.finish(None if audio is None else planar_audio(audio.cpu().float().numpy()))
+
+    def close(self) -> None:
+        """Stop the worker and drop an unfinished file; a no-op after :meth:`finish`."""
+        self.stop()
+        if self.writer is not None:
+            self.writer.close()
+            self.writer = None

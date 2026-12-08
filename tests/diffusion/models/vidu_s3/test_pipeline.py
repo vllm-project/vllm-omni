@@ -532,8 +532,11 @@ def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, "load_vae", _VAE)
     monkeypatch.setattr(pipeline, "load_backbone", lambda: None)
     monkeypatch.setattr(pipeline, "run_backbone", lambda **kwargs: [])
-    monkeypatch.setattr(pipeline, "refine_and_decode", lambda **kwargs: [torch.zeros(1, 3, 1, 16, 16)])
-    monkeypatch.setattr(pipeline_vidu_s3, "encode_mp4", lambda *args, **kwargs: b"")
+    monkeypatch.setattr(
+        pipeline,
+        "refine_and_decode",
+        lambda **kwargs: kwargs["encoder"].put(torch.zeros(1, 16, 16, 3, dtype=torch.uint8)),
+    )
 
     portrait = tmp_path / "portrait.png"
     Image.new("RGB", (480, 640)).save(portrait)
@@ -715,3 +718,38 @@ def test_validate_export_accepts_gemm_backend_metadata(tmp_path):
     (directory / "config.json").write_text('{"task": "editing", "gemm_backend": "w4a8"}')
     with pytest.raises(ValueError, match="expected editing mini int8 weights"):
         validate_export(directory, "editing", "mini")
+
+
+# ---------------------------------------------------------------------------
+# MP4 output
+# ---------------------------------------------------------------------------
+
+
+def test_streamed_mp4_matches_a_single_mux():
+    """Windows encoded as they arrive give the file a single mux of all frames gives."""
+    from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
+
+    generator = torch.Generator().manual_seed(0)
+    video = torch.rand((1, 3, 13, 32, 48), generator=generator) * 2.4 - 1.2
+    audio = torch.rand((2, 26_000), generator=generator) - 0.5
+    frames = pipeline_vidu_s3.rgb24_frames(video)
+
+    encoder = pipeline_vidu_s3.Mp4Encoder(fps=24, audio_channels=2, audio_sample_rate=48_000)
+    for window in (frames[:1], frames[1:7], frames[7:]):
+        encoder.put(window)
+    streamed = encoder.finish(audio)
+    encoder.close()
+
+    expected = video[0].permute(1, 2, 3, 0).clamp(-1.0, 1.0).mul(127.5).add(127.5).byte().numpy()
+    single = mux_video_audio_bytes(expected, audio.numpy(), fps=24, audio_sample_rate=48_000, crf="18")
+    assert streamed == single
+
+
+def test_mp4_encoder_reports_a_failed_window():
+    encoder = pipeline_vidu_s3.Mp4Encoder(fps=24)
+    encoder.put(torch.zeros(1, 16, 16, 3, dtype=torch.uint8))
+    encoder.put(torch.zeros(1, 16, 16, 4, dtype=torch.uint8))
+    encoder.put(torch.zeros(1, 16, 16, 3, dtype=torch.uint8))
+    with pytest.raises(Exception):
+        encoder.finish()
+    encoder.close()
