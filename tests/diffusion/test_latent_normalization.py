@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_omni.diffusion.models.utils import (
+from vllm_omni.diffusion.models.latent_stats import (
     denormalize_latents,
     normalize_latents,
     vae_latent_mean_std,

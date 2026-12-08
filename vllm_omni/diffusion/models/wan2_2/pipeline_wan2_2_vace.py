@@ -30,7 +30,7 @@ from vllm_omni.diffusion.forward_context import (
     clear_scheduled_denoise_step_on_exit,
 )
 from vllm_omni.diffusion.models.interface import SupportImageInput
-from vllm_omni.diffusion.models.utils import denormalize_latents, vae_latent_mean_std
+from vllm_omni.diffusion.models.latent_stats import denormalize_latents, vae_latent_mean_std
 from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import (
     Wan22Pipeline,
     load_wan_weights_with_optional_gate,
