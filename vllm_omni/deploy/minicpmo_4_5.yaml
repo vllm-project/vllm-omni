@@ -212,6 +212,7 @@ platforms:
           ar_default_generation_min_batch_size: 4
           generation_max_wait_ms: 8
           generation_always_wait_target_batch: true
+          minicpmo_duplex_encoder_staging: true
         compilation_config:
           cudagraph_mode: FULL
         # Match the CUDA Thinker backend used for Transformers accuracy validation.

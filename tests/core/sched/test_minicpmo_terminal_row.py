@@ -363,11 +363,11 @@ def test_release_keeps_an_eligible_step_written_during_schedule(monkeypatch):
     request.max_tokens = 5
     request.num_output_placeholders = 4
     held, _ = _held(scheduler, request)
-    scheduler._release_step_holds(held)
+    scheduler._release_minicpmo45_terminal_holds(held)
     assert request.next_decode_eligible_step == 0
     held, _ = _held(scheduler, request)
     request.next_decode_eligible_step = 9
-    scheduler._release_step_holds(held)
+    scheduler._release_minicpmo45_terminal_holds(held)
     assert request.next_decode_eligible_step == 9
 
 

@@ -1,8 +1,0 @@
-base_config: minicpmo_4_5.yaml
-pipeline: minicpmo_4_5
-platforms:
-  cuda:
-    stages:
-      - stage_id: 0
-        additional_config_defaults:
-          minicpmo_duplex_epd: true

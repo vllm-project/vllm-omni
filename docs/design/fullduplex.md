@@ -45,38 +45,17 @@ the model plugins.
 The optional process runtime isolates the orchestrator from the frontend GIL
 and serves sessions only. See [process runtime usage, ownership, and limits](../serving/full_duplex_api.md#run-the-duplex-runtime-in-a-separate-process).
 
-## Single-GPU MiniCPM-o encoder, prefill and decode
+## MiniCPM-o duplex encoder staging
 
-The experimental CUDA profile `minicpmo_4_5_duplex_epd.yaml` separates three
-logical phases inside the native Thinker. The encoder stages the audio and video
-embeddings for each append on the session, keyed by epoch and sequence number.
-Per-row prefill consumes these embeddings in the same worker step and writes
-to the session's paged KV cache.
-Decode reads the same pages to generate the next tokens. Talker and Code2Wav
-continue to stream speech from the Thinker's output.
+The default MiniCPM-o 4.5 CUDA deployment stages each append's audio and video
+embeddings before per-row prefill, including when only one append is ready.
+The Thinker stores the result on the session under the append's epoch and
+sequence number. Prefill consumes it in the same worker step. The scheduler
+can still run prefill and decode requests together.
 
-When requests for both prefill and decode are ready, the scheduler alternates
-between the two, starting with decode. When a request's final allowed token is
-already in flight, a ready prefill can run. When vLLM throttles prefill, ready
-decodes continue until prefill can run again. The scheduler can batch several
-sessions in the same phase. A running request deferred to the other phase keeps
-its place in the scheduler’s KV preemption order. A new append returns its session to
-prefill. All phases share the Thinker worker, GPU, model weights and KV allocator.
-
-The CUDA profile gives the Thinker up to 8 ms to collect runnable requests
-across both phases. Its target is four requests, capped at the number
-registered. Once the target is ready, it selects a phase immediately. For
-example, two ready prefills and two ready decodes can produce a step with
-just the two decodes. This lets mixed traffic make
-progress without waiting for four requests in one phase, at the cost of
-smaller batches. The EPD profile inherits the base Thinker's CUDA scheduling
-defaults. Derived profiles can override the wait and batch size through
-Stage 0's `additional_config`. A CUDA-specific wait override also keeps EPD enabled.
-
-```bash
-vllm-omni serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
-  --deploy-config vllm_omni/deploy/minicpmo_4_5_duplex_epd.yaml
-```
+To use per-row encoding for a lone append, set
+`minicpmo_duplex_encoder_staging: false` in Stage 0's `additional_config`.
+Eligible appends from multiple sessions can still share encoder calls.
 
 ## Incremental text input
 

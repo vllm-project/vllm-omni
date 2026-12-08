@@ -228,6 +228,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         additional_config = getattr(vllm_config, "additional_config", None) or {}
         self.model_stage = vllm_config.model_config.model_stage
         is_duplex = getattr(vllm_config.model_config, "session_mode", "turn") == "duplex"
+        self._duplex_encoder_staging = is_duplex and additional_config.get("minicpmo_duplex_encoder_staging") is True
         self._colocated_npu_duplex = False
         if self.model_stage == "llm" and is_duplex and current_omni_platform.is_npu():
             if has_colocated_npu_duplex_placement(additional_config):
@@ -377,7 +378,6 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         if self.model_stage == "llm" and is_duplex:
             # Only the duplex Thinker exposes the MRv2 batch-preprocess hook.
             self.preprocess_batch_mrv2 = self._preprocess_batch_mrv2
-            self._duplex_epd = (getattr(vllm_config, "additional_config", None) or {}).get("minicpmo_duplex_epd", False)
 
         if self.model_stage == "llm" and getattr(vllm_config.model_config, "session_mode", "turn") == "duplex":
             # Build the Stage-0 duplex runtime (remote-code processor and
@@ -814,7 +814,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         With two or more appends, camera frames share vision-tower calls (``prefetch_vision``) and
         unbuilt appends share streaming-encoder passes (``stage_prefill_batch``); ``preprocess``
         takes the staged results and builds or reports anything skipped here.
-        Single-GPU EPD also stages a lone append at this boundary.
+        With encoder staging enabled, a lone append is prepared here as well.
         """
         del device
         if self.model_stage != "llm":
@@ -832,8 +832,10 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 logger.warning("MiniCPM-o duplex frame prefetch failed; encoding per request", exc_info=True)
         elif helper is not None:
             helper.prefetch_vision([])  # drop entries the previous step did not consume
-        min_appends = 1 if getattr(self, "_duplex_epd", False) else 2
-        if helper is None or len(req_ids) < min_appends or (min_appends > 1 and not helper.batches_audio_encoder()):
+        min_appends = 1 if self._duplex_encoder_staging else 2
+        if helper is None or len(appends) < min_appends:
+            return
+        if not self._duplex_encoder_staging and not helper.batches_audio_encoder():
             return
         candidates: list[tuple[str, dict[str, Any], dict[str, Any], dict[str, Any]]] = []
         seen: set[str] = set()

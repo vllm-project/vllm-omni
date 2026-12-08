@@ -62,6 +62,7 @@ def test_duplex_cuda_profile(monkeypatch, deploy_name) -> None:
     assert thinker["speculative_config"]["prompt_lookup_min"] == 1
     assert thinker["compilation_config"]["cudagraph_mode"] == "FULL"
     assert thinker["additional_config"] == {
+        "minicpmo_duplex_encoder_staging": True,
         "ar_default_generation_min_batch_size": 4,
         "generation_max_wait_ms": 8,
         "generation_always_wait_target_batch": True,
@@ -163,6 +164,7 @@ def test_nested_cuda_engine_extras_override_duplex_defaults(tmp_path, monkeypatc
             "ar_default_generation_min_batch_size": 4,
             "generation_always_wait_target_batch": True,
             "shared_key": 2,
+            "minicpmo_duplex_encoder_staging": True,
             **scheduling,
         }
     )
@@ -206,6 +208,7 @@ def test_inherited_cuda_engine_extras(tmp_path, monkeypatch, parent_nested, clea
             "generation_always_wait_target_batch": True,
             "generation_min_batch_size": 4,
             "generation_max_wait_ms": 0,
+            "minicpmo_duplex_encoder_staging": True,
         }
     )
     assert thinker.scheduler_config.max_model_len == 4096
@@ -237,6 +240,7 @@ def test_turn_cuda_stage_settings(tmp_path, monkeypatch, pipeline, custom):
 def test_duplex_rocm_profile_preserves_shared_contract(monkeypatch) -> None:
     config, stages = _resolve_stages(monkeypatch, "rocm")
     assert config.session_mode == "duplex"
+    assert "minicpmo_duplex_encoder_staging" not in (stages[0].yaml_engine_args.get("additional_config") or {})
     assert [s.yaml_engine_args["use_v2_model_runner"] for s in stages] == [True, True, True]
     assert [s.yaml_engine_args["async_chunk"] for s in stages] == [True, True, True]
     assert [s.yaml_runtime["devices"] for s in stages] == ["0", "0", "0"]
@@ -476,12 +480,3 @@ def test_explicit_duplex_flag_cannot_enable_single_stage_preparation(monkeypatch
     worker_config = engine_args["additional_config"]
     assert worker_config[COLOCATED_NPU_DUPLEX_KEY] is True
     assert not has_colocated_npu_duplex_placement(worker_config)
-
-
-def test_epd_overlay_only_changes_the_cuda_thinker(monkeypatch):
-    base = resolve_deploy_yaml(get_deploy_config_path(_DEPLOY))
-    epd = resolve_deploy_yaml(get_deploy_config_path("minicpmo_4_5_duplex_epd.yaml"))
-    assert epd["platforms"]["cuda"]["stages"][0]["additional_config_defaults"].pop("minicpmo_duplex_epd") is True
-    assert epd == base
-    _, stages = _resolve_stages(monkeypatch, "cuda", "minicpmo_4_5_duplex_epd.yaml")
-    assert stages[0].yaml_engine_args["additional_config"]["minicpmo_duplex_epd"] is True
