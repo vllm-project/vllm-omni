@@ -2871,6 +2871,39 @@ def test_chat_accuracy_gates_daily_omni_and_seed_tts():
     )
 
 
+@pytest.mark.parametrize(
+    "mean, scored, failed, content_scored, error",
+    [
+        (None, 0, 2, 3, "seed_tts_sim_mean"),
+        (float("nan"), 2, 0, 3, "seed_tts_sim_mean"),
+        (0.1, 1, 0, 3, "coverage is incomplete"),
+        (0.1, 1, 0, 2, "did not reach scoring"),
+        (0.1, 2, 0, 3, None),
+    ],
+)
+def test_a3_c64_seed_tts_sim_coverage_without_floor(mean, scored, failed, content_scored, error):
+    from tests.dfx.perf.scripts.run_benchmark import _assert_chat_accuracy
+
+    config = json.loads(Path(__file__).with_name("test_minicpmo_4_5_a3_2card.json").read_text())
+    params = next(p for p in config[0]["benchmark_params"] if p["max_concurrency"] == [64])
+    assert "min_seed_tts_mean_sim" not in params
+    result = {
+        "completed": 3,
+        "seed_tts_session_count": 3,
+        "seed_tts_turn_count": 3,
+        "seed_tts_content_evaluated": content_scored,
+        "seed_tts_sim_skipped_no_ref": 1,
+        "seed_tts_sim_evaluated": scored,
+        "seed_tts_sim_failed": failed,
+        "seed_tts_sim_mean": mean,
+    }
+    if error:
+        with pytest.raises(AssertionError, match=error):
+            _assert_chat_accuracy(result, params)
+    else:
+        _assert_chat_accuracy(result, params)
+
+
 def test_tpot_in_percentile_metrics_requires_samples():
     from tests.dfx.perf.scripts.run_benchmark import assert_result
 
