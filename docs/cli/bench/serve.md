@@ -13,6 +13,20 @@ inside an HTTP 200 SSE stream. Other server errors and partial responses remain
 failed requests. Request latency and time to first output include failed
 attempts and retry delays.
 
+## Profiling selected stages
+
+Add `--profile --profiler-stages 0 2` to `vllm bench serve --omni` to profile
+stages 0 and 2. Configure profiling on those server stages first; see
+[online profiling](../../contributing/profiling.md).
+Omit `--profiler-stages` to retain the server's default stage selection.
+Stage IDs must be non-negative, and `--profiler-stages` requires `--profile`.
+
+The benchmark starts profiling after warmup and sends the same stage selection
+when stopping. It reuses the existing cleanup on measurement failure or
+cancellation; cleanup requires a reachable server and cannot survive a hard
+process termination. Profiling control requests are outside the reported
+measurement duration. Backends that reject `--profile` remain unsupported.
+
 ## Basic Parameter Description
 
 You can use `vllm bench serve --omni --help=all` to get descriptions of all parameters. The commonly used parameters are described below:
