@@ -3299,27 +3299,27 @@ async def async_request_openai_audio_speech(
                 continuity_arrival_times_s = chunk_arrival_times_s
                 continuity_chunk_sizes = chunk_sizes
                 if server_wav_bytes is not None:
-                    # Continuity must measure playable PCM: a WAV stream's
-                    # first bytes are the RIFF header, and a header-only chunk
-                    # arriving before any PCM cannot starve a player with
-                    # nothing to play yet. Drop the header bytes from the
-                    # chunk list and let the playback clock start at the
-                    # first PCM-bearing chunk.
                     extent = _wav_data_chunk_extent(bytes(server_wav_bytes))
-                    header_left = extent[0] if extent else 0
-                    arrivals, sizes = [], []
-                    for _ts, _size in zip(chunk_arrival_times_s, chunk_sizes):
-                        _pcm = _size
-                        if header_left:
-                            _drop = min(header_left, _size)
-                            header_left -= _drop
-                            _pcm = _size - _drop
-                        if _pcm > 0:
-                            arrivals.append(_ts)
-                            sizes.append(_pcm)
-                    if arrivals:
-                        continuity_arrival_times_s = arrivals
-                        continuity_chunk_sizes = sizes
+                    if extent is not None:
+                        data_offset, declared = extent
+                        data_end = data_offset + min(declared, max(len(server_wav_bytes) - data_offset, 0))
+                        # Continuity measures playable PCM: intersect each
+                        # wire chunk with the WAV data range, so the RIFF
+                        # header and any trailing metadata chunk (a finalized
+                        # WAV may carry LIST/INFO after the data chunk) never
+                        # enter the playback accounting, and the clock starts
+                        # at the first playable byte.
+                        arrivals, sizes = [], []
+                        pos = 0
+                        for _ts, _size in zip(chunk_arrival_times_s, chunk_sizes):
+                            overlap = min(pos + _size, data_end) - max(pos, data_offset)
+                            pos += _size
+                            if overlap > 0:
+                                arrivals.append(_ts)
+                                sizes.append(overlap)
+                        if arrivals:
+                            continuity_arrival_times_s = arrivals
+                            continuity_chunk_sizes = sizes
                 continuity = compute_continuity_stats(
                     chunk_arrival_times_s=continuity_arrival_times_s,
                     chunk_bytes=continuity_chunk_sizes,
