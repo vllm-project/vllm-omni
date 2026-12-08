@@ -1,8 +1,21 @@
 <!-- This file and the corresponding JS file are needed to display a streamable video view in the Gradio demo.
  Gradio's built-in video player does not support modern M4S streaming format. -->
+<style>
+  #vllm-camera-controls button { min-height:44px; padding:0 12px; border:1px solid currentColor; border-radius:6px; }
+  #vllm-camera-controls button[aria-pressed="true"] { background:#1e40af; color:white; }
+</style>
 <div id="vllm-streaming-video-view" style="display:flex; flex-direction:column; gap:10px;">
   <video id="vllm-streaming-video-player" autoplay muted controls playsinline
     style="width:100%; min-height:320px; background:#111; border-radius:8px;"></video>
+  <div id="vllm-camera-controls" role="group" aria-label="Camera controls" tabindex="0" hidden>
+    <p>Focus here and hold an arrow key, or hold a camera button.</p>
+    <div style="display:flex; flex-wrap:wrap; gap:6px; touch-action:none; user-select:none;">
+      <button type="button" data-trajectory="pan_left">← Pan left</button>
+      <button type="button" data-trajectory="pan_right">Pan right →</button>
+      <button type="button" data-trajectory="tilt_up">↑ Tilt up</button>
+      <button type="button" data-trajectory="tilt_down">↓ Tilt down</button>
+    </div>
+  </div>
   <div style="display:flex; align-items:center; gap:10px;">
     <span id="vllm-streaming-video-status" style="font-weight:600;">Ready</span>
   </div>
