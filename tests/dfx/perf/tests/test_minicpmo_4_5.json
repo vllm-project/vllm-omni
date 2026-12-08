@@ -133,7 +133,7 @@
         },
         "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
         "name": "seed-tts-c1",
-        "num_warmups": 2
+        "num_warmups": 4
       },
       {
         "dataset_name": "seed-tts",

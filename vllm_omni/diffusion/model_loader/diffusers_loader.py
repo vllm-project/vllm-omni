@@ -64,7 +64,7 @@ from vllm_omni.diffusion.offloader.config import (
     resolve_offload,
 )
 from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery, PipelineModules
-from vllm_omni.diffusion.offloader.offload_plan import get_offload_plan
+from vllm_omni.diffusion.offloader.offload_plan import BackingKind, OffloadPlan, get_offload_plan
 from vllm_omni.diffusion.registry import DiffusionModelRegistry, initialize_model
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.transformers_utils.repo_utils import hf_api
@@ -185,6 +185,21 @@ class _PreShardedHSDPLoadPlan:
     groups: list[_HSDPModuleLoadGroup]
     bindings: dict[str, TensorBinding]
     binding_names: frozenset[str]
+
+
+def _dit_modules_for_mmap_plan(modules: PipelineModules, plan: OffloadPlan | None) -> tuple[tuple[str, nn.Module], ...]:
+    """DiTs whose resolved backing keeps the checkpoint-mmap plan.
+
+    A DiT declaring ``PINNED`` (or a reserved ``DISK`` declaration the resolver
+    degrades) keeps the ordinary loader and pinned staging; planning it from
+    the checkpoint would leave meta parameters behind.
+    """
+    declared = plan.component_backing if plan is not None else {}
+    return tuple(
+        (name, dit)
+        for name, dit in zip(modules.dit_names, modules.dits)
+        if declared.get(name, BackingKind.CHECKPOINT_MMAP) is BackingKind.CHECKPOINT_MMAP
+    )
 
 
 class DiffusersPipelineLoader(HWRLoaderMixin):
@@ -853,6 +868,13 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     )
 
                 plan_result = None
+                # A DiT that resolves to PINNED (declared explicitly, or a
+                # reserved DISK declaration the resolver degrades) must keep the
+                # ordinary loader and its pinned staging. Planning it from the
+                # checkpoint would skip ordinary materialization while the
+                # backend's per-component eligibility keeps it out of mmap
+                # realization, leaving meta parameters behind.
+                dit_mmap_modules = _dit_modules_for_mmap_plan(modules, plan)
                 weight_sources = self._get_weight_sources(model)
                 hwr_state = None
                 if not self._force_canonical_load:
@@ -883,6 +905,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     self.host_weight_plan = cast(HostWeightPlan | None, hwr_state.get("plan"))
                 if (
                     dit_distributed_offload
+                    and dit_mmap_modules
                     and not hwr_active
                     and not self._force_canonical_load
                     and not (plan and plan.independently_managed_submodules)
@@ -893,12 +916,12 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     )
                     plan_result = build_checkpoint_mmap_plan(
                         model,
-                        dit_modules=tuple(zip(modules.dit_names, modules.dits)),
+                        dit_modules=dit_mmap_modules,
                         sources=weight_sources,
                         model_path=str(self.od_config.model) or None,
                         tensor_parallel_size=tensor_parallel_size,
                         use_hsdp=use_hsdp,
-                        online_quantization=any(self._has_online_quant(dit) for dit in modules.dits),
+                        online_quantization=any(self._has_online_quant(dit) for _, dit in dit_mmap_modules),
                         has_distilled_lora=has_distilled_lora,
                     )
                     self.host_weight_plan = plan_result.plan
@@ -2001,6 +2024,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             enabled=True,
             hsdp_replicate_size=self.parallel_config.hsdp_replicate_size,
             hsdp_shard_size=self.parallel_config.hsdp_shard_size,
+            hsdp_shard_layers=self.parallel_config.hsdp_shard_layers,
             param_dtype=self.od_config.dtype,
         )
 

@@ -1481,6 +1481,7 @@ steps:
           - diffusion_qwen_image_edit_weekly
           - .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
         env:
+          VLLM_CI_PREWARM_HF_MODELS: "Qwen/Qwen-Image-Edit-2511 Qwen/Qwen-Image-Layered"
           VLLM_ROCM_USE_AITER: "0"
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
         artifact_paths:
@@ -1651,6 +1652,7 @@ steps:
           - diffusion_boogu_weekly
           - rocm_diffusion_nightly_runner
         env:
+          VLLM_CI_PREWARM_HF_MODELS: "Boogu/Boogu-Image-0.1-Base Boogu/Boogu-Image-0.1-Edit"
           VLLM_ROCM_USE_AITER: "0"
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
         artifact_paths:

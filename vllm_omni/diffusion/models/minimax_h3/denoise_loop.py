@@ -24,6 +24,7 @@ from vllm_omni.diffusion.forward_context import (
     set_forward_context_denoise_step_idx,
     set_forward_context_denoise_timestep,
     set_forward_context_denoise_total_steps,
+    start_attention_schedule_sequence,
 )
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION_STATE
 from vllm_omni.diffusion.sampler import SamplingState, sampler_object
@@ -261,6 +262,9 @@ class MiniMaxH3DenoiseBranch:
         ``static_kwargs`` makes every model call reuse the exact same BF16
         tensor without extending its lifetime beyond this request branch.
         """
+        from .attention.rf_reorder_hoist import maybe_hoist_branch
+
+        maybe_hoist_branch(self, model)
         prepare = getattr(model, "prepare_rope_table", None)
         if not callable(prepare):
             return
@@ -537,6 +541,7 @@ def minimax_h3_denoise_loop(
     # ranges runs only calls with the main num_steps. Sigma windows select from
     # the sigma each call publishes, including the refine call.
     num_steps = len(sigmas_video) - 1
+    start_attention_schedule_sequence()
     if base is not None:
         if type(keep_steps) is not int or not 1 <= keep_steps < num_steps:
             raise ValueError(f"keep_steps must be an integer in [1, {num_steps}) when a base branch is supplied")

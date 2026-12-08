@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import gc
+import hashlib
 import json
 import math
 import os
@@ -16,7 +17,7 @@ from dataclasses import fields, replace
 from functools import partial
 from itertools import groupby
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, NoReturn, TypeVar
 
 import numpy as np
 import torch
@@ -37,6 +38,7 @@ from vllm_omni.diffusion.cache.cachedit import (
     CacheDiTBackend,
     RequestScopedCacheDiTRuntime,
 )
+from vllm_omni.diffusion.cache.prompt_embed_cache import PromptEmbedCache
 from vllm_omni.diffusion.cache.teacache.hook import TeaCacheHook
 from vllm_omni.diffusion.cancellation import check_request_cancellation
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
@@ -239,6 +241,7 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.worker.utils import StepRequestState
 
 logger = init_logger(__name__)
+_Rank0Result = TypeVar("_Rank0Result")
 
 # A PDD adapter's fused heads are held per adapter ID, while a stack is cached
 # under a composed ID without its sources; and no stacked output has been checked.
@@ -427,6 +430,17 @@ def _minimax_h3_output_canvas(
     if target is None:
         return int(shape["height"]), int(shape["width"])
     return target.height, target.width
+
+
+def _minimax_h3_execution_facts(height: int, width: int, context: Mapping[str, Any]) -> dict[str, Any]:
+    """What the request ran with, for the execution summary; H3 is CFG-distilled, so no CFG."""
+    return {
+        "width": int(width),
+        "height": int(height),
+        "flow_shift": context.get("video_shift"),
+        "audio_flow_shift": context.get("audio_shift"),
+        "cfg": False,
+    }
 
 
 class _MiniMaxH3EncodedOutput(NamedTuple):
@@ -638,8 +652,8 @@ def _dit_cpu_rank_world() -> tuple[Any, int, int]:
     return group, dist.get_rank(group), dist.get_world_size(group)
 
 
-def _broadcast_rank0_exception(exc: Exception | None) -> None:
-    """Synchronize a rank-0-only exception across every DiT rank.
+def _broadcast_rank0_result(result: _Rank0Result, exc: Exception | None) -> _Rank0Result:
+    """Share rank-0 metadata or raise its exception on every DiT rank.
 
     H3 reference-video preparation runs only on rank 0; the other DiT ranks
     return ``None`` without touching disk. When rank 0 raises inside that
@@ -653,12 +667,12 @@ def _broadcast_rank0_exception(exc: Exception | None) -> None:
     if world_size == 1:
         if exc is not None:
             raise exc
-        return
-    payload: list[Any] = [_exception_metadata(exc) if rank == 0 else None]
+        return result
+    payload = [(result, _exception_metadata(exc) if rank == 0 else None)]
     dist.broadcast_object_list(payload, src=0, group=group)
-    info = payload[0]
+    result, info = payload[0]
     if info is None:
-        return
+        return result
     if rank == 0:
         assert exc is not None
         raise exc
@@ -677,7 +691,7 @@ def _exception_metadata(exc: Exception | None) -> dict[str, Any] | None:
     }
 
 
-def _raise_published_exception(info: dict[str, Any], source_rank: int) -> None:
+def _raise_published_exception(info: dict[str, Any], source_rank: int) -> NoReturn:
     """Raise a failure that ``source_rank`` published to the other ranks.
 
     The failing rank raises its own exception, so the original traceback is
@@ -700,7 +714,7 @@ def _raise_published_exception(info: dict[str, Any], source_rank: int) -> None:
 def _publish_any_rank_exception(exc: Exception | None) -> None:
     """Synchronize an exception raised by *any* DiT rank across every DiT rank.
 
-    ``_broadcast_rank0_exception`` can only carry rank 0's failure: the
+    ``_broadcast_rank0_result`` can only carry rank 0's failure: the
     broadcast source is fixed at rank 0 and every other rank's payload is
     ignored. That is enough for the preparation step, which only runs on
     rank 0, but not for the text encoder forward, which runs on the first
@@ -814,6 +828,8 @@ class MiniMaxH3Pipeline(
 
     supports_step_execution: ClassVar[bool] = True
     denoise_step_updates_state: ClassVar[bool] = True
+    manages_prompt_embed_cache: ClassVar[bool] = True
+    _prompt_embed_cache: PromptEmbedCache | None = None
     # DiT implementation constructed for the primary ``transformer``.
     # ``None`` means this module's ``MiniMaxH3DiTModel`` (resolved at call time);
     # a derived pipeline may point this at a subclass.
@@ -1451,7 +1467,7 @@ class MiniMaxH3Pipeline(
         with torch.device("meta") if file_backed else nullcontext():
             self.transformer = transformer_cls(
                 od_config,
-                quant_config=transformer_quant_config,
+                quant_config=self._record_component_quantization("transformer", transformer_quant_config),
                 diffusers_weights=modular,
             )
         if self._fasth3_checkpoint is not None:
@@ -1566,7 +1582,9 @@ class MiniMaxH3Pipeline(
                     device=self.device,
                     load_model=rank < text_encoder_tp_size,
                     encoder_group=self.text_encoder_group,
-                    quant_config=_resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config),
+                    quant_config=self._record_component_quantization(
+                        "text_encoder", _resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config)
+                    ),
                 )
             if rank < text_encoder_tp_size:
                 self.weights_sources.append(
@@ -2049,6 +2067,10 @@ class MiniMaxH3Pipeline(
         if text_encoder_tp_size == 1:
             return _SingleRankEncoderGroup(rank=self._dit_rank)
         ranks = list(range(text_encoder_tp_size))
+        if self._dit_rank >= text_encoder_tp_size:
+            torch.distributed.new_group(ranks, backend=current_omni_platform.dist_backend)
+            torch.distributed.new_group(ranks, backend="gloo")
+            return _SingleRankEncoderGroup(rank=self._dit_rank)
         return init_world_group(
             ranks=ranks,
             local_rank=envs.LOCAL_RANK,
@@ -3345,8 +3367,27 @@ class MiniMaxH3Pipeline(
             raise OmniClientError(str(exc)) from exc
         return videos
 
+    @staticmethod
+    def _prompt_embed_cache_key(prepared: PreparedEncoderInputs) -> tuple[object, ...]:
+        return (
+            prepared.prompt,
+            prepared.media.task,
+            tuple(prepared.condition_labels),
+            tuple(tuple(group) for group in prepared.video_timestamps),
+            tuple((image.mode, image.size, hashlib.sha256(image.tobytes()).digest()) for image in prepared.images),
+            tuple(
+                (frames.shape, frames.dtype.str, hashlib.sha256(memoryview(np.ascontiguousarray(frames))).digest())
+                for frames, _ in prepared.qwen_videos
+            ),
+        )
+
     def encode_prompt(self, prepared: PreparedEncoderInputs | None) -> tuple[torch.Tensor, torch.Tensor]:
-        _, rank, _ = _dit_rank_world()
+        _, rank, _ = _dit_cpu_rank_world()
+        cache = self._prompt_embed_cache
+        if cache is not None and not cache.enabled:
+            cache = None
+        cache_key = None
+        cached: tuple[torch.Tensor, torch.Tensor] | None = None
         ids = tags = hidden = None
         vision_kwargs: dict[str, torch.Tensor] = {}
         error = None
@@ -3354,84 +3395,97 @@ class MiniMaxH3Pipeline(
             try:
                 if prepared is None:
                     raise ValueError("rank 0 must prepare MiniMax H3 text inputs")
-                if prepared.images:
-                    vision = self.processor.image_processor(images=prepared.images, return_tensors="pt")
-                    vision_kwargs.update(
-                        pixel_values=vision["pixel_values"],
-                        image_grid_thw=vision["image_grid_thw"],
+                if cache is not None:
+                    if self._text_encoder_uses_distributed_layerwise_offload():
+                        cache.record_bypass()
+                    else:
+                        cache_key = self._prompt_embed_cache_key(prepared)
+                        cached = cache.get(cache_key, default=None)
+                if cached is None:
+                    if prepared.images:
+                        vision = self.processor.image_processor(images=prepared.images, return_tensors="pt")
+                        vision_kwargs.update(
+                            pixel_values=vision["pixel_values"],
+                            image_grid_thw=vision["image_grid_thw"],
+                        )
+                    if prepared.qwen_videos:
+                        vision = self.processor.video_processor(
+                            videos=[frames for frames, _ in prepared.qwen_videos],
+                            do_sample_frames=False,
+                            return_tensors="pt",
+                        )
+                        vision_kwargs.update(
+                            pixel_values_videos=vision["pixel_values_videos"],
+                            video_grid_thw=vision["video_grid_thw"],
+                        )
+                    ids, tags = build_minimax_h3_presentation(
+                        self.tokenizer,
+                        prompt=prepared.prompt,
+                        task=prepared.media.task,
+                        condition_labels=prepared.condition_labels,
+                        image_grid_thw=vision_kwargs.get("image_grid_thw"),
+                        video_grid_thw=vision_kwargs.get("video_grid_thw"),
+                        video_timestamps=prepared.video_timestamps,
+                        merge_size=int(self.processor.image_processor.merge_size),
                     )
-                if prepared.qwen_videos:
-                    vision = self.processor.video_processor(
-                        videos=[frames for frames, _ in prepared.qwen_videos],
-                        do_sample_frames=False,
-                        return_tensors="pt",
-                    )
-                    vision_kwargs.update(
-                        pixel_values_videos=vision["pixel_values_videos"],
-                        video_grid_thw=vision["video_grid_thw"],
-                    )
-                ids, tags = build_minimax_h3_presentation(
-                    self.tokenizer,
-                    prompt=prepared.prompt,
-                    task=prepared.media.task,
-                    condition_labels=prepared.condition_labels,
-                    image_grid_thw=vision_kwargs.get("image_grid_thw"),
-                    video_grid_thw=vision_kwargs.get("video_grid_thw"),
-                    video_timestamps=prepared.video_timestamps,
-                    merge_size=int(self.processor.image_processor.merge_size),
-                )
+                else:
+                    hidden, tags = cached
             except Exception as exc:
                 error = exc
-        _broadcast_rank0_exception(error)
-        encode_error = None
-        if rank < self.text_encoder_tp_size:
-            # The encoder inputs and the encoder forward are rank-local work
-            # that the other DiT ranks wait for through the broadcasts below.
-            # An operator failure here (an Ascend tiling error, an OOM, a
-            # shape mismatch) must reach every rank the same way a
-            # preparation failure does: otherwise this rank leaves the
-            # function while the peers block in ``_broadcast_tensor`` on a
-            # collective nobody will join, and the whole worker wedges until
-            # the collective times out.
-            #
-            # The publication below only reaches the peers while every
-            # encoder rank can still get to the publication point: a rank
-            # that leaves the encoder group strands the peers of the
-            # collective it was in, and those peers never get there, so they
-            # never learn the failure.
-            #
-            # With ``text_encoder_tp_size == 1`` the encoder group has no
-            # peer, so every failure of this work is publishable. With more
-            # than one encoder rank only a failure that happens after the
-            # encoder ranks have completed their last internal collective is
-            # publishable, and the input distribution is not part of that
-            # window: a failure there skips the collectives its peers still
-            # have to run, so they are stranded in the next one - an
-            # allocation that fails between the shape broadcast and the
-            # payload broadcast of ``_encoder_group_broadcast_tensor``, for
-            # example. Publishing such a failure needs the encoder ranks to
-            # exchange their status before they enter the collective they
-            # would otherwise block in.
-            try:
-                ids = self._distribute_encode_inputs(ids, vision_kwargs)
-                hidden = self._encode_text_hidden(ids, vision_kwargs)
-            except Exception as exc:
-                encode_error = exc
-        # Every rank calls this helper, including the ranks that did not run
-        # the encoder: it is a collective, and the ranks that skipped the
-        # encoder are exactly the ones that would otherwise wait in the
-        # broadcast below for a rank that failed.
-        if self.text_encoder_tp_size > 1:
-            # More than one rank runs the encoder, so the failure can come
-            # from any of them and the rank-0-only broadcast would drop the
-            # failure of a non-zero encoder rank.
-            _publish_any_rank_exception(encode_error)
-        else:
-            _broadcast_rank0_exception(encode_error)
-        return (
+        hit = _broadcast_rank0_result(cached is not None, error)
+        if not hit:
+            encode_error = None
+            if rank < self.text_encoder_tp_size:
+                # The encoder inputs and the encoder forward are rank-local work
+                # that the other DiT ranks wait for through the broadcasts below.
+                # An operator failure here (an Ascend tiling error, an OOM, a
+                # shape mismatch) must reach every rank the same way a
+                # preparation failure does: otherwise this rank leaves the
+                # function while the peers block in ``_broadcast_tensor`` on a
+                # collective nobody will join, and the whole worker wedges until
+                # the collective times out.
+                #
+                # The publication below only reaches the peers while every
+                # encoder rank can still get to the publication point: a rank
+                # that leaves the encoder group strands the peers of the
+                # collective it was in, and those peers never get there, so they
+                # never learn the failure.
+                #
+                # With ``text_encoder_tp_size == 1`` the encoder group has no
+                # peer, so every failure of this work is publishable. With more
+                # than one encoder rank only a failure that happens after the
+                # encoder ranks have completed their last internal collective is
+                # publishable, and the input distribution is not part of that
+                # window: a failure there skips the collectives its peers still
+                # have to run, so they are stranded in the next one - an
+                # allocation that fails between the shape broadcast and the
+                # payload broadcast of ``_encoder_group_broadcast_tensor``, for
+                # example. Publishing such a failure needs the encoder ranks to
+                # exchange their status before they enter the collective they
+                # would otherwise block in.
+                try:
+                    ids = self._distribute_encode_inputs(ids, vision_kwargs)
+                    hidden = self._encode_text_hidden(ids, vision_kwargs)
+                except Exception as exc:
+                    encode_error = exc
+            # Every rank calls this helper, including the ranks that did not run
+            # the encoder: it is a collective, and the ranks that skipped the
+            # encoder are exactly the ones that would otherwise wait in the
+            # broadcast below for a rank that failed.
+            if self.text_encoder_tp_size > 1:
+                # More than one rank runs the encoder, so the failure can come
+                # from any of them and the rank-0-only broadcast would drop the
+                # failure of a non-zero encoder rank.
+                _publish_any_rank_exception(encode_error)
+            else:
+                _broadcast_rank0_result(None, encode_error)
+        result = (
             _broadcast_tensor(hidden, dtype=torch.bfloat16, device=self.device),
             _broadcast_tensor(tags, dtype=torch.long, device=self.device),
         )
+        if cache is not None and cache_key is not None and not hit:
+            cache.put(cache_key, result)
+        return result
 
     def _distribute_media_inputs(self, media: MiniMaxH3EncoderMediaInput | None) -> MiniMaxH3EncoderMediaInput:
         group, rank, world_size = _dit_cpu_rank_world()
@@ -3660,7 +3714,7 @@ class MiniMaxH3Pipeline(
         Returns initial conditioning and optional request-owned window embeddings.
         Invalid continuation prompts are broadcast before any encoder collective.
         """
-        group, rank, world_size = _dit_cpu_rank_world()
+        _, rank, _ = _dit_cpu_rank_world()
         prompts = (sampling.extra_args or {}).get("continuation_prompts")
         prepared = text_conditioning = None
         initial_noise_params = None
@@ -3810,19 +3864,16 @@ class MiniMaxH3Pipeline(
                         }
             except Exception as exc:
                 error = exc
-        _broadcast_rank0_exception(error)
-        header = [
-            (
-                text_conditioning is not None,
-                initial_noise_params,
-                visual_noise_params,
-                base_encode_needed,
-                text_only_windows,
-            )
-        ]
-        if world_size > 1:
-            dist.broadcast_object_list(header, src=0, group=group)
-        reuse_text, initial_noise_params, visual_noise_params, base_encode_needed, text_only_windows = header[0]
+        header = (
+            text_conditioning is not None,
+            initial_noise_params,
+            visual_noise_params,
+            base_encode_needed,
+            text_only_windows,
+        )
+        reuse_text, initial_noise_params, visual_noise_params, base_encode_needed, text_only_windows = (
+            _broadcast_rank0_result(header, error)
+        )
         executor = (
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="minimax_h3_initial_noise")
             if initial_noise_params is not None
@@ -4758,6 +4809,29 @@ class MiniMaxH3Pipeline(
             "sampler": context.get("sampler", "euler"),
         }
 
+    def _record_component_quantization(
+        self, component: str, quant_config: QuantizationConfig | None
+    ) -> QuantizationConfig | None:
+        name = None if quant_config is None else quant_config.get_name()
+        self.__dict__.setdefault("_component_quantization", {})[component] = name
+        return quant_config
+
+    def execution_runtime_facts(self) -> dict[str, Any]:
+        """Execution summary facts the config and weights do not show: checkpoint-shipped quantization
+        (FastH3 FP8/NVFP4), the AdaLN cache (on by default), and the VAE decode precision."""
+        facts: dict[str, Any] = {"component_quantization": dict(self.__dict__.get("_component_quantization", {}))}
+        adaln_cache = getattr(getattr(self, "transformer", None), "adaln_cache", None)
+        if adaln_cache is not None:
+            facts["adaln_cache"] = adaln_cache.max_bytes > 0
+        video_vae = getattr(self, "video_vae", None)
+        if video_vae is not None:
+            facts["compute_dtypes"] = {"video_vae_decode": str(video_vae.decode_dtype).removeprefix("torch.")}
+            from vllm_omni.diffusion.models.minimax_h3.vae_nvfp4 import PackedNVFP4Linear
+
+            if any(isinstance(module, PackedNVFP4Linear) for module in video_vae.modules()):
+                facts["video_vae_decoder"] = "nvfp4"
+        return facts
+
     @torch.no_grad()
     def forward(self, request: DiffusionRequestBatch) -> DiffusionOutput:
         if len(request.prompts) != 1:
@@ -4892,6 +4966,7 @@ class MiniMaxH3Pipeline(
             video_output_index=0 if isinstance(video, torch.Tensor) else None,
             post_process_func=get_minimax_h3_post_process_func(self.od_config),
             stage_durations=(self.stage_durations if hasattr(self, "_stage_durations") else {}),
+            execution_facts=_minimax_h3_execution_facts(height, width, context),
         )
 
     def _cache_clip_latents(
@@ -5102,6 +5177,8 @@ class MiniMaxH3Pipeline(
                     "latent_continuation": context.get("latent_continuation"),
                     "latent_cache_key": context.get("latent_cache_key"),
                     "num_frames": context["num_frames"],
+                    "video_shift": context.get("video_shift"),
+                    "audio_shift": context.get("audio_shift"),
                 },
             }
         )
@@ -5151,6 +5228,7 @@ class MiniMaxH3Pipeline(
                         model_rows=request.extra.get(_STEP_MODEL_ROWS),
                         attention_schedule=request.attention_schedule,
                         attention_sigma_schedule=request.attention_sigma_schedule,
+                        attention_schedule_trace=request.attention_schedule_trace,
                     )
                     request.extra[_STEP_MODEL_ROWS] = adapter.model_rows
                     models[sample] = adapter
@@ -5241,6 +5319,7 @@ class MiniMaxH3Pipeline(
             video_output_index=0 if isinstance(video, torch.Tensor) else None,
             post_process_func=get_minimax_h3_post_process_func(self.od_config),
             stage_durations=(self.stage_durations if hasattr(self, "_stage_durations") else {}),
+            execution_facts=_minimax_h3_execution_facts(height, width, shape),
         )
 
 
