@@ -36,6 +36,15 @@ def decode_rle(rle: dict[str, Any], height: int, width: int) -> np.ndarray:
     return runs.reshape((height, width), order="F")
 
 
+VOID_LABEL = 255
+
+
+def load_annotation(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    labels = np.array(Image.open(path))
+    void = labels == VOID_LABEL
+    return (labels > 0) & ~void, void
+
+
 def mask_iou(a: np.ndarray, b: np.ndarray) -> float:
     union = np.logical_or(a, b).sum()
     return 1.0 if union == 0 else float(np.logical_and(a, b).sum() / union)
@@ -46,6 +55,7 @@ def count_gt_objects(annotations_dir: Path) -> int:
     for path in annotations_dir.glob("*.png"):
         labels.update(np.unique(np.array(Image.open(path))).tolist())
     labels.discard(0)
+    labels.discard(VOID_LABEL)
     return len(labels)
 
 
@@ -74,8 +84,12 @@ def score_sequence(result: dict[str, Any], annotations_dir: Path, keep_ids: set[
     height, width = result["height"], result["width"]
     scores = []
     for frame in result["frames"]:
-        truth = np.array(Image.open(annotations_dir / f"{frame['frame_index']:05d}.png")) > 0
-        scores.append(mask_iou(predicted_mask(frame, height, width, keep_ids), truth))
+        truth, void = load_annotation(annotations_dir / f"{frame['frame_index']:05d}.png")
+        if not truth.any():
+            continue
+        scores.append(mask_iou(predicted_mask(frame, height, width, keep_ids) & ~void, truth))
+    if not scores:
+        raise ValueError(f"no frame with annotated foreground in {annotations_dir}")
     return scores
 
 
@@ -100,7 +114,7 @@ def save_overlay(
     for position in picks:
         frame = frames[position]
         image = np.array(Image.open(frames_dir / f"{frame['frame_index']:05d}.jpg").convert("RGB"))
-        truth = np.array(Image.open(annotations_dir / f"{frame['frame_index']:05d}.png")) > 0
+        truth, _ = load_annotation(annotations_dir / f"{frame['frame_index']:05d}.png")
         rows.append(
             np.concatenate(
                 [

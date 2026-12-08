@@ -9,6 +9,9 @@ For each sequence, the frames are packed into a lossless MP4 and sent with one
 text prompt. On every returned frame, the union of all predicted masks is
 compared with the union of all ground-truth objects (IoU), then averaged over
 the frames of the sequence. The final number is the mean over sequences.
+Frames with no annotated foreground are skipped, DAVIS void pixels (label 255)
+are ignored on both masks, and 255 is not counted as an object. The `Frames`
+column is the number of scored frames.
 
 It is **not** the standard DAVIS J&F: objects are merged (no identity
 matching), there is no boundary F-measure, and the prompt-to-object mapping is

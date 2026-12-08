@@ -390,3 +390,54 @@ def test_main_reports_ffmpeg_timeout_as_failed(tmp_path, monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "| blackswan (swan) | failed | |" in captured.out
     assert "TimeoutExpired" in captured.err
+
+
+def _frame_with(mask, frame_index):
+    return {"frame_index": frame_index, "instances": [{"id": 0, "score": 0.9, "mask": _encode_rle(mask)}]}
+
+
+def test_score_sequence_skips_frames_without_annotated_foreground(tmp_path):
+    left = np.zeros((4, 6), dtype=bool)
+    left[:, :2] = True
+    nothing = np.zeros((4, 6), dtype=bool)
+    Image.fromarray(np.zeros((4, 6), dtype=np.uint8)).save(tmp_path / "00000.png")
+    Image.fromarray(left.astype(np.uint8)).save(tmp_path / "00001.png")
+    Image.fromarray(np.zeros((4, 6), dtype=np.uint8)).save(tmp_path / "00002.png")
+    result = {
+        "height": 4,
+        "width": 6,
+        "frames": [_frame_with(nothing, 0), _frame_with(left, 1), _frame_with(left, 2)],
+    }
+    assert score_sequence(result, tmp_path) == [1.0]
+
+
+def test_score_sequence_raises_when_no_frame_is_annotated(tmp_path):
+    for index in range(2):
+        Image.fromarray(np.zeros((4, 6), dtype=np.uint8)).save(tmp_path / f"{index:05d}.png")
+    nothing = np.zeros((4, 6), dtype=bool)
+    result = {"height": 4, "width": 6, "frames": [_frame_with(nothing, 0), _frame_with(nothing, 1)]}
+    with pytest.raises(ValueError, match="no frame with annotated foreground"):
+        score_sequence(result, tmp_path)
+
+
+def test_void_pixels_are_ignored_on_both_masks(tmp_path):
+    labels = np.zeros((4, 6), dtype=np.uint8)
+    labels[:, :2] = 1
+    labels[:, 2:4] = 255
+    Image.fromarray(labels).save(tmp_path / "00000.png")
+    object_and_void = np.zeros((4, 6), dtype=bool)
+    object_and_void[:, :4] = True
+    result = {"height": 4, "width": 6, "frames": [_frame_with(object_and_void, 0)]}
+    assert score_sequence(result, tmp_path) == [1.0]
+    missing_object = np.zeros((4, 6), dtype=bool)
+    missing_object[:, 2:4] = True
+    result = {"height": 4, "width": 6, "frames": [_frame_with(missing_object, 0)]}
+    assert score_sequence(result, tmp_path) == [0.0]
+
+
+def test_count_gt_objects_ignores_void_label(tmp_path):
+    labels = np.zeros((4, 6), dtype=np.uint8)
+    labels[:, :2] = 1
+    labels[:, 2:4] = 255
+    Image.fromarray(labels).save(tmp_path / "00000.png")
+    assert count_gt_objects(tmp_path) == 1
