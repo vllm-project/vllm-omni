@@ -16,6 +16,10 @@ ASCEND_RT_VISIBLE_DEVICES=0,1 vllm serve openbmb/MiniCPM-o-4_5 \
   --deploy-config vllm_omni/deploy/minicpmo_4_5_2device.yaml
 ```
 
+For Turn-only HTTP serving, use `vllm_omni/deploy/minicpmo_4_5_2device_turn.yaml`
+instead. This is the A3 Seed-TTS Nightly profile. It uses fixed YaRN so Thinker
+can reuse KV prefixes with Ngram. Keep the Duplex profile above for native sessions.
+
 Use a local model directory in place of the model ID for offline serving.
 Wait for `/health` before sending requests. The chat-capable frontend qualifies
 prefill graphs during startup. The session-only frontend selected by

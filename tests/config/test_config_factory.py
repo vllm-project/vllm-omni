@@ -1721,7 +1721,7 @@ class TestDeployConfigLoading:
         assert [stage.session_mode for stage in stages] == [mode] * 3
         assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [64, 64, 64]
         assert stages[2].yaml_runtime["devices"] == devices
-        assert stages[0].yaml_engine_args["enable_prefix_caching"] is False
+        assert stages[0].yaml_engine_args["enable_prefix_caching"] is (mode == "turn")
         assert stages[0].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 7
         assert stages[1].yaml_engine_args["additional_config"] == {
             "ar_prefill_admission_min_batch": 4,
@@ -2284,6 +2284,8 @@ stages:
             ("qwen3_omni_moe_h200.yaml", "cuda", False),
             ("qwen3_omni_duplex.yaml", "cuda", False),
             ("minicpmo_4_5_turn.yaml", "cuda", True),
+            ("realtime_venus_omni_turn.yaml", "cuda", False),
+            ("sage_interaction_turn.yaml", "cuda", False),
             *(("minicpmo_4_5_turn.yaml", platform, False) for platform in ("npu", "rocm", "xpu", "musa")),
             ("minicpmo_4_5.yaml", "cuda", False),
             ("minicpmo_4_5_duplex_h200.yaml", "cuda", False),

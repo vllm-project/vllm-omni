@@ -248,9 +248,16 @@ def test_duplex_rocm_profile_preserves_shared_contract(monkeypatch) -> None:
     assert structured.stage_by_id(2).model_config.enforce_eager is True
 
 
-def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
-    config, stages = _resolve_stages(monkeypatch, "npu", "minicpmo_4_5_2device.yaml")
+@pytest.mark.parametrize(
+    ("deploy_name", "mode"), [("minicpmo_4_5_2device.yaml", "duplex"), ("minicpmo_4_5_2device_turn.yaml", "turn")]
+)
+def test_two_card_deploy_inherits_common_npu_settings(monkeypatch, deploy_name, mode) -> None:
+    config, stages = _resolve_stages(monkeypatch, "npu", deploy_name)
+    assert config.session_mode == mode
     thinker, talker, vocoder = stages
+    assert thinker.yaml_engine_args["enable_prefix_caching"] is (mode == "turn")
+    assert thinker.yaml_engine_args["additional_config"]["minicpmo_request_rope"] is (mode == "duplex")
+    assert thinker.yaml_engine_args["additional_config"]["minicpmo_prefill_precapture"] is True
     assert thinker.yaml_engine_args["max_model_len"] == 40960
     assert thinker.yaml_runtime["env"]["MINICPMO_NPU_DSPARK_NATIVE_GATHER"] == "1"
     assert thinker.yaml_engine_args["interleave_mm_strings"] is True
@@ -285,6 +292,10 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
     }
     assert extra.keys().isdisjoint(coalescing)
     vocoder_options = vocoder.yaml_engine_args["additional_config"]
+    assert vocoder_options["minicpmo_vocoder_replica_route"] == "adaptive_secondary"
+    if mode == "turn":
+        assert vocoder_options["code2wav_primary_weight"] == 1.8
+        assert vocoder_options["code2wav_secondary_max_inflight"] == 12
     assert {key: vocoder_options[key] for key in coalescing} == coalescing
 
 
@@ -305,9 +316,11 @@ def test_two_card_prefill_startup_uses_private_markers(monkeypatch) -> None:
     assert not talker.parent.exists()
 
 
-@pytest.mark.parametrize(("cards", "code2wav_device"), [(2, "1"), (3, "2")])
-def test_multigpu_deploy_inherits_cuda_serving_defaults(monkeypatch, cards, code2wav_device) -> None:
-    config, stages = _resolve_stages(monkeypatch, "cuda", f"minicpmo_4_5_{cards}gpu.yaml")
+@pytest.mark.parametrize(
+    ("deploy_name", "code2wav_device"), [("minicpmo_4_5_2device.yaml", "1"), ("minicpmo_4_5_3gpu.yaml", "2")]
+)
+def test_multigpu_deploy_inherits_cuda_serving_defaults(monkeypatch, deploy_name, code2wav_device) -> None:
+    config, stages = _resolve_stages(monkeypatch, "cuda", deploy_name)
     thinker, talker, vocoder = stages
     assert config.duplex_session.max_sessions == 16
     assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [64, 64, 16]
@@ -406,7 +419,7 @@ def test_platform_connector_overlay_preserves_inherited_options(tmp_path, monkey
         ("npu", _DEPLOY, {}, "mr1", False),
         ("npu", _DEPLOY, {"stage_0_additional_config": {COLOCATED_NPU_DUPLEX_KEY: False}}, "default", False),
         ("npu", _DEPLOY, {"stage_2_devices": "1"}, "default", False),
-        ("npu", "minicpmo_4_5_2gpu.yaml", {}, "default", False),
+        ("npu", "minicpmo_4_5_2device.yaml", {}, "default", False),
         ("cuda", _DEPLOY, {}, "default", False),
     ],
 )

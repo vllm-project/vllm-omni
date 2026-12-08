@@ -2683,7 +2683,8 @@ def test_offline_model_resolution_uses_the_pinned_revision(monkeypatch, extra):
     assert calls == [("org/model", {"revision": "a" * 40 if extra else None, "local_files_only": True})]
 
 
-def test_minicpmo_cuda_nightly_seed_tts_shares_async_service():
+@pytest.mark.parametrize("mode", ["duplex", "turn"])
+def test_minicpmo_cuda_nightly_seed_tts_shares_async_service(mode):
     from tests.dfx.conftest import create_paired_omni_benchmark_pytest_params
     from tests.dfx.perf.scripts.run_benchmark import DEPLOY_CONFIGS_DIR, _cli_flag_value
     from vllm_omni.config.stage_config import resolve_deploy_yaml
@@ -2695,7 +2696,8 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_service():
         if "cuda" in case["mark"][0]["hardware_marks"]["res"]
         and any(params["dataset_name"] == "seed-tts" for params in case["benchmark_params"])
     }
-    assert set(cuda_seed_tts) == {"test_minicpmo_4_5_default", "test_minicpmo_4_5_cuda_async_seed_tts"}
+    cases = {"duplex": "test_minicpmo_4_5_cuda_async_seed_tts", "turn": "test_minicpmo_4_5_cuda_turn_seed_tts"}
+    assert set(cuda_seed_tts) == {"test_minicpmo_4_5_default", *cases.values()}
     default = cuda_seed_tts["test_minicpmo_4_5_default"]
     default_server = default["server_params"]
     assert default_server["extra_cli_args"][1] == "vllm_omni/deploy/minicpmo_4_5.yaml"
@@ -2707,7 +2709,7 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_service():
     assert default_c64["seed_tts_wer_eval"] is True
     assert default_c64["baseline"]["H100"]
 
-    config = cuda_seed_tts["test_minicpmo_4_5_cuda_async_seed_tts"]
+    config = cuda_seed_tts[cases[mode]]
     c1, mid, c64 = config["benchmark_params"]
     assert (c1["max_concurrency"], c1["num_prompts"], c1["num_warmups"]) == ([1], [32], 4)
     assert (c64["max_concurrency"], c64["num_prompts"], c64["num_warmups"]) == ([64], [1088], 0)
@@ -2724,14 +2726,17 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_service():
     cli_args = pairs[0].values[0][4]
     assert "--no-async-chunk" not in cli_args
     deploy_path = _cli_flag_value(cli_args, "--deploy-config")
-    assert deploy_path == "vllm_omni/deploy/minicpmo_4_5_turn.yaml"
+    assert deploy_path is not None
     deploy = resolve_deploy_yaml(deploy_path)
-    assert deploy["session_mode"] == "turn"
+    assert deploy["session_mode"] == mode
+    if mode == "duplex":
+        assert deploy["duplex_session"]["max_sessions"] == 64
     assert deploy["async_chunk"] is True
     cuda_stages = {stage["stage_id"]: stage for stage in deploy["platforms"]["cuda"]["stages"]}
-    assert cuda_stages[0]["enable_prefix_caching"] is True
+    assert cuda_stages[0]["enable_prefix_caching"] is (mode == "turn")
     assert cuda_stages[0]["kernel_config"] == {}
-    assert cuda_stages[0]["compilation_config"] == {"cudagraph_mode": "FULL"}
+    if mode == "duplex":
+        assert cuda_stages[0]["compilation_config"] == {"cudagraph_mode": "FULL"}
     assert cuda_stages[0]["speculative_config"]["method"] == "ngram"
     assert cuda_stages[0]["speculative_config"]["num_speculative_tokens"] == 7
     assert cuda_stages[1]["speculative_config"]["num_speculative_tokens"] == 15

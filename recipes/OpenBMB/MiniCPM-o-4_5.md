@@ -194,13 +194,12 @@ completed Thinker payload to the Talker. The Talker
 streams codec chunks to Code2Wav. Model Runner V2 is the only supported runner
 with vLLM 0.34.
 
-Stage-0 speculative decoding (including n-gram) cannot be combined with the
-stage-output prefix cache. Existing CUDA turn overlays that enable speculation
-must also set stage 0 `enable_prefix_caching: false` under `platforms.cuda`;
-otherwise initialization raises an error asking to disable prefix caching.
-Setting it only at stage level does not override an explicit platform entry.
+With speculation enabled, the Thinker reuses only native KV blocks. Removing
+stage-0 speculation also enables caching of Thinker outputs when prefix caching
+is on. To disable both caches, set stage 0 `enable_prefix_caching: false` under
+`platforms.cuda`.
 
-The output cache also needs host RAM: its persistent CPU mirror has the same
+The stage-output cache also needs host RAM: its persistent CPU mirror has the same
 number of blocks as the Thinker KV pool, with no independent block limit.
 It stores hidden states, `latent`, token ids and positions. Temporary GPU rows
 awaiting a host copy use a 512 MiB flush threshold, not a hard allocation cap.
