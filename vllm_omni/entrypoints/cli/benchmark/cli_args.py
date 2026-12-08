@@ -536,6 +536,24 @@ def add_seed_tts_cli_args(parser: argparse.ArgumentParser) -> None:
         help="Override chat system message for --backend openai-chat-omni (Qwen3-Omni TTS). "
         "Default follows official Qwen3-Omni identity + zero-shot voice-clone instructions.",
     )
+    # Deprecated aliases — removed after v0.34.  Kept here (not in
+    # add_eval_output_cli_args) so a parser built from
+    # add_seed_tts_cli_args alone still accepts them, matching the
+    # daily-omni/videomme alias placement.
+    group.add_argument(
+        "--seed-tts-wer-eval",
+        dest="wer_eval",
+        action=_DeprecatedStoreTrue,
+        replacement="--wer-eval",
+        help=argparse.SUPPRESS,
+    )
+    group.add_argument(
+        "--seed-tts-wer-save-items",
+        dest="save_eval_items",
+        action=_DeprecatedStoreTrue,
+        replacement="--save-eval-items",
+        help=argparse.SUPPRESS,
+    )
 
 
 def add_eval_output_cli_args(parser: argparse.ArgumentParser) -> None:
@@ -568,21 +586,6 @@ def add_eval_output_cli_args(parser: argparse.ArgumentParser) -> None:
         "videomme_eval_items for Video-MME). Also controllable via env var SAVE_EVAL_ITEMS=1. "
         "For Seed-TTS-family datasets, per-item rows are produced by the --wer-eval "
         "pipeline, so pair this flag with --wer-eval.",
-    )
-    # Deprecated aliases — removed after v0.34
-    group.add_argument(
-        "--seed-tts-wer-eval",
-        dest="wer_eval",
-        action=_DeprecatedStoreTrue,
-        replacement="--wer-eval",
-        help=argparse.SUPPRESS,
-    )
-    group.add_argument(
-        "--seed-tts-wer-save-items",
-        dest="save_eval_items",
-        action=_DeprecatedStoreTrue,
-        replacement="--save-eval-items",
-        help=argparse.SUPPRESS,
     )
 
 

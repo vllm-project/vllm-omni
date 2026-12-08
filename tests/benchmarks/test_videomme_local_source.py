@@ -282,6 +282,7 @@ def test_save_eval_items_cli_sets_env(
     from vllm_omni.entrypoints.cli.benchmark.cli_args import (
         add_daily_omni_cli_args,
         add_eval_output_cli_args,
+        add_seed_tts_cli_args,
         add_videomme_cli_args,
     )
 
@@ -299,6 +300,7 @@ def test_save_eval_items_cli_sets_env(
     parser = ArgumentParser()
     add_videomme_cli_args(parser)
     add_daily_omni_cli_args(parser)
+    add_seed_tts_cli_args(parser)
     add_eval_output_cli_args(parser)
     if expects_warning:
         with pytest.warns(FutureWarning, match="deprecated"):
@@ -337,7 +339,7 @@ def test_wer_eval_cli_sets_env(
     from argparse import ArgumentParser
 
     from vllm_omni.benchmarks import serve
-    from vllm_omni.entrypoints.cli.benchmark.cli_args import add_eval_output_cli_args
+    from vllm_omni.entrypoints.cli.benchmark.cli_args import add_eval_output_cli_args, add_seed_tts_cli_args
 
     seen: dict[str, str | None] = {}
 
@@ -350,6 +352,7 @@ def test_wer_eval_cli_sets_env(
     monkeypatch.setattr(serve, "vllm_main_async", fake_main_async)
 
     parser = ArgumentParser()
+    add_seed_tts_cli_args(parser)
     add_eval_output_cli_args(parser)
     if expects_warning:
         with pytest.warns(FutureWarning, match="deprecated"):
@@ -378,12 +381,14 @@ def test_deprecated_eval_output_aliases_are_hidden_from_help() -> None:
     from vllm_omni.entrypoints.cli.benchmark.cli_args import (
         add_daily_omni_cli_args,
         add_eval_output_cli_args,
+        add_seed_tts_cli_args,
         add_videomme_cli_args,
     )
 
     parser = ArgumentParser()
     add_videomme_cli_args(parser)
     add_daily_omni_cli_args(parser)
+    add_seed_tts_cli_args(parser)
     add_eval_output_cli_args(parser)
     help_text = parser.format_help()
     for legacy_flag in (
@@ -744,3 +749,17 @@ def test_canonical_env_name_overrides_stale_legacy(monkeypatch: pytest.MonkeyPat
     # Legacy-only still works (backwards compatibility).
     monkeypatch.delenv("WER_EVAL")
     assert _env_flag("WER_EVAL", "SEED_TTS_WER_EVAL") is True
+
+
+def test_seed_tts_standalone_parser_keeps_deprecated_aliases():
+    """A parser built from add_seed_tts_cli_args alone must still register
+    the deprecated aliases (they lived there before the rename)."""
+    from argparse import ArgumentParser
+
+    from vllm_omni.entrypoints.cli.benchmark.cli_args import add_seed_tts_cli_args
+
+    parser = ArgumentParser()
+    add_seed_tts_cli_args(parser)
+    args = parser.parse_args(["--seed-tts-wer-eval", "--seed-tts-wer-save-items"])
+    assert args.wer_eval is True
+    assert args.save_eval_items is True
