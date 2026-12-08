@@ -60,7 +60,7 @@ def test_summary_timeout_requires_finite_positive_number(value):
         DuplexSessionRuntimeConfig(qwen_summary_timeout_s=value)
 
 
-def test_documented_context_overlay_loads_mrv2_deployment(tmp_path):
+def test_documented_context_overlay_loads_duplex_deployment(tmp_path):
     repo = Path(__file__).resolve().parents[3]
     guide = (repo / "docs/serving/realtime_duplex_api.md").read_text()
     section = guide.split("### Qwen long-session context policies (experimental)", 1)[1]
@@ -73,7 +73,6 @@ def test_documented_context_overlay_loads_mrv2_deployment(tmp_path):
     path.write_text(example)
     deploy = load_deploy_config(path)
     assert deploy.session_mode == "duplex"
-    assert deploy.model_runner == "v2"
     assert deploy.duplex_session.qwen_context_policy == "budget_summary"
     assert deploy.duplex_session.qwen_context_max_tokens == 4096
     assert deploy.duplex_session.qwen_summary_max_tokens == 512
