@@ -945,6 +945,33 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             )
         return output
 
+    def _maybe_empty_cache_before_stage_end(
+        self,
+        reqs: list[OmniDiffusionRequest],
+        outputs: list[DiffusionOutput],
+    ) -> None:
+        """Release this worker's idle cache before returning completed stage outputs."""
+        additional_config = getattr(self.od_config, "additional_config", None) or {}
+        if additional_config.get("empty_cache_before_stage_end") is not True:
+            return
+        completed = [
+            req.request_id
+            for req, output in zip(reqs, outputs, strict=True)
+            if not OmniDiffusionRequest.is_dummy_run_request_id(req.request_id)
+            and not output.aborted
+            and output.error is None
+        ]
+        if not completed:
+            return
+        start = time.perf_counter()
+        current_omni_platform.empty_cache()
+        logger.info(
+            "Stage %s empty_cache_before_stage_end completed for %s in %.3f ms",
+            self.od_config.stage_id,
+            completed,
+            (time.perf_counter() - start) * 1000,
+        )
+
     def _runner_output_from_outputs(
         self,
         reqs: list[OmniDiffusionRequest],
@@ -1133,6 +1160,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             ):
                 cache_summary(self.pipeline, details=True)
 
+        self._maybe_empty_cache_before_stage_end(reqs, outputs)
         self._maybe_send_stage_payload(reqs, outputs)
 
         return self._runner_output_from_outputs(reqs, outputs)
@@ -1859,6 +1887,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                                 else req.denoise_completed
                             )
                             if finished and result is not None:
+                                self._maybe_empty_cache_before_stage_end([req], [result])
                                 self._maybe_send_stage_payload([req], [result])  # type: ignore[list-item]
                             runner_output_list.append(
                                 RunnerOutput(

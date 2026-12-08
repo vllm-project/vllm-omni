@@ -116,6 +116,15 @@ has not been validated** here; these examples are not a tested multi-node
 launch procedure. CPU wiring and payload-contract tests do not establish native
 NIXL, GPU, Turbo-weight, or cross-node execution success.
 
+## DiT cache release on shared devices
+
+The [16-die three-stage deployment](../../vllm_omni/deploy/minimax_h3_disaggregated_16card_agkv2.yaml)
+sets Stage 0 `gpu_memory_utilization` to `0.375` for the encoder and enables
+`additional_config.empty_cache_before_stage_end` on Stage 1. Each DiT
+worker releases idle allocator blocks before handing the latents to the VAE,
+which decodes on eight of the same devices. The next DiT request may need to
+allocate these blocks again. The option defaults to `false` when omitted.
+
 ## Optional NIXL configuration
 
 The base deployments above use `SharedMemoryConnector` and require same-host
