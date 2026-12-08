@@ -1,8 +1,6 @@
 # Qwen3-Omni-MoE default deploy with streaming codec tuning.
 # Two-GPU placement: stage 0 on cuda:0, stages 1+2 on cuda:1.
 #
-#   The Thinker prefix cache is on for CUDA (stage 0). Other platforms, the
-#   duplex and H200 profiles, and the Talker and Code2Wav stages keep it off.
 #   qwen3_omni_duplex.yaml selects duplex sessions.
 #   When colocating all stages on one CUDA GPU, run under NVIDIA MPS;
 #   qwen3_omni_moe_h200.yaml provides the single-H200 tuning.
@@ -148,12 +146,41 @@ platforms:
           codec_graph_batch_sizes: []
     stages:
       - stage_id: 0
-        enable_prefix_caching: false
         gpu_memory_utilization: 0.6
         tensor_parallel_size: 2
         max_num_batched_tokens: 8192
         compilation_config:
-          cudagraph_mode: PIECEWISE   # Qwen3-Omni not FULL-cudagraph-safe on NPU
+          cudagraph_mode: FULL_AND_PIECEWISE
+          decode_cudagraph_capture_request_sizes:
+            - 1
+            - 2
+            - 4
+            - 8
+            - 16
+            - 24
+            - 32
+            - 40
+            - 48
+            - 56
+            - 64
+          prefill_cudagraph_capture_token_sizes:
+            - 1
+            - 2
+            - 4
+            - 8
+            - 16
+            - 32
+            - 64
+            - 128
+            - 144
+            - 160
+            - 192
+            - 256
+            - 512
+            - 1024
+            - 2048
+            - 4096
+            - 4608
         devices: "0,1"
       - stage_id: 1
         gpu_memory_utilization: 0.6

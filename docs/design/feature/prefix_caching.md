@@ -388,8 +388,11 @@ KV window cannot share cached blocks; the Talker does not opt into output
 replay.
 
 Duplex models that commit each utterance as a fresh request can use this path
-when their KV and model-state contracts permit reuse. The NPU MRv2 runner does
-not build the cache.
+when their KV and model-state contracts permit reuse. When enabled, the NPU
+MRv2 AR runner initializes the stage-output cache after Ascend KV setup. Its
+cache-manager factory selects native NPU streams and completion events for
+asynchronous snapshots, preserving completion before the next stage reads
+cached hidden and multimodal rows.
 
 Fish Omni retains the default `allow` policy: its MRv2 model state saves the
 generated codebooks before a slot is reused and restores full frame rows on

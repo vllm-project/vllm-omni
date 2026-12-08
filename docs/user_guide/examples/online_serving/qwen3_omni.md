@@ -36,7 +36,7 @@ The bundled Qwen3-Omni setup explicitly sets `moe_backend: triton` for the Think
 both stages on vLLM's Triton unquantized MoE path and avoids the unstable FlashInfer CUTLASS unquantized MoE path on
 some GPUs.
 Asynchronous chunk streaming is **enabled by default** within the bundled configuration.
-On CUDA and NPU the same file selects model runner v2 for all three stages. The Thinker prefix cache is enabled on CUDA only; the Talker and Code2Wav keep prefix caching disabled.
+On CUDA and NPU the same file selects model runner v2 for all three stages. The turn profile enables the Thinker prefix cache on CUDA and NPU. The duplex profile, Talker and Code2Wav keep it disabled.
 The default two-GPU CUDA deployment sends four codec frames in its first packet and 25 in each continuation. Code2Wav renders the first packet. The single-H200, duplex and non-CUDA profiles use the `[1, 2, 4, 8, 16, 25]` ramp. Eligible CUDA Talkers in the ramped profiles can deliver the first frame directly. See the [codec tuning and opt-out settings](../../../design/qwen3_omni_streaming_performance.md) for platform conditions and overrides.
 The NPU Thinker and Talker use an Ascend model state for attention metadata while retaining Omni request lifecycle and M-RoPE handling. Code2Wav uses Ascend input batches and forward context with the shared V2 chunk lifecycle. It runs without outer graph padding and copies audio to host synchronously before publishing each output. Code2Wav captures up to 32 exact-shape NPU graphs at startup for its streaming decode windows; other shapes run eagerly and nothing is captured while serving. Set `enforce_eager: true` on stage 2 to disable them.
 All AR and generation stages use Model Runner V2.
@@ -112,6 +112,35 @@ vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091 \
 
 Captioner / Thinking checkpoints (`enable_audio_output=false`) still auto-select
 the same single-stage pipeline without `--deploy-config`.
+
+### Ascend defaults
+
+The default `qwen3_omni_moe.yaml` enables full Thinker decode graphs,
+expands piecewise prefill capture through 4608 tokens, and enables the
+Thinker prefix cache. Short prompts have 128/144/160-token capture buckets;
+decode capture covers up to 64 requests. Default Thinker async scheduling
+and asynchronous chunk streaming remain enabled. Talker and Code2Wav retain
+their existing graph settings.
+
+Standard turn serving selects these defaults automatically. To use two API
+workers, which share the stage engines and weights:
+
+```bash
+vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091 \
+    --api-server-count 2
+```
+
+The default Ascend placement uses three cards: Thinker TP2 on devices 0 and
+1, with Talker and Code2Wav sharing device 2. Both the turn and duplex
+profiles use Model Runner V2. The duplex profile inherits the graph settings
+and keeps its explicit Thinker prefix-cache opt-out. Qwen duplex sessions
+require one API worker because session resume routing across API workers
+is unsupported.
+
+Larger capture sets increase startup work and persistent graph-buffer memory.
+Adjust the NPU stage-0 capture sizes for deployments with tighter memory or
+startup budgets; shapes outside capture coverage use the runner's normal
+fallback.
 
 ### Thinking checkpoint chat template
 

@@ -1824,9 +1824,11 @@ stages:
         assert [stage.yaml_engine_args["use_v2_model_runner"] for stage in stages] == [True] * 3
         assert [stage.model_config.use_v2_model_runner for stage in structured.stage_configs] == [True] * 3
         assert all(stage.yaml_engine_args["async_chunk"] for stage in stages)
-        cuda_turn = platform == "cuda" and session_mode == "turn"
-        assert stages[0].yaml_engine_args["enable_prefix_caching"] is cuda_turn
+        thinker_prefix_cache = platform in {"cuda", "npu"} and session_mode == "turn"
+        assert stages[0].yaml_engine_args["enable_prefix_caching"] is thinker_prefix_cache
+        assert structured.stage_by_id(0).cache_config.enable_prefix_caching is thinker_prefix_cache
         assert "limit_mm_per_prompt" not in stages[0].yaml_engine_args
+        cuda_turn = platform == "cuda" and session_mode == "turn"
         assert deploy.connectors["connector_of_shared_memory"]["extra"]["talker_first_audio"] is (not cuda_turn)
 
         if platform == "rocm":
@@ -2280,9 +2282,11 @@ stages:
         ("yaml_name", "platform", "enabled"),
         [
             ("qwen3_omni_moe.yaml", "cuda", True),
-            *(("qwen3_omni_moe.yaml", platform, False) for platform in ("npu", "rocm", "xpu", "musa")),
+            ("qwen3_omni_moe.yaml", "npu", True),
+            *(("qwen3_omni_moe.yaml", platform, False) for platform in ("rocm", "xpu", "musa")),
             ("qwen3_omni_moe_h200.yaml", "cuda", False),
             ("qwen3_omni_duplex.yaml", "cuda", False),
+            ("qwen3_omni_duplex.yaml", "npu", False),
             ("minicpmo_4_5_turn.yaml", "cuda", False),
             *(("minicpmo_4_5_turn.yaml", platform, False) for platform in ("npu", "rocm", "xpu", "musa")),
             ("minicpmo_4_5.yaml", "cuda", False),
@@ -2290,7 +2294,7 @@ stages:
         ],
     )
     def test_thinker_prefix_cache_defaults(self, monkeypatch, yaml_name: str, platform: str, enabled: bool):
-        """Only the default profile on CUDA enables stage-0 prefix caching.
+        """The turn profile enables stage-0 prefix caching on CUDA and NPU.
 
         Checked on the final engine args: the stage value rides in
         ``engine_extras`` and must keep winning over the pipeline-wide flag.
@@ -3615,6 +3619,47 @@ class TestPlatformOverrides:
             assert talker_sampling.items() <= stages[1].yaml_extras["default_sampling_params"].items()
             assert talker_sampling["temperature"] > 0.0, "talker is expected to sample, not decode greedily"
             assert talker_sampling.get("seed") == 42, f"talker sampling lost its seed on {platform}"
+
+    @pytest.mark.parametrize("filename,enabled", [("qwen3_omni_moe.yaml", True), ("qwen3_omni_duplex.yaml", False)])
+    @pytest.mark.parametrize("override_npu", [False, True], ids=["inherit", "npu-override"])
+    def test_qwen3_omni_npu_effective_cache_and_graph_settings(
+        self, monkeypatch, tmp_path, filename, enabled, override_npu
+    ):
+        from vllm_omni import platforms
+
+        monkeypatch.setattr(platforms.current_omni_platform, "device_name", "npu")
+        deploy_path = Path(get_deploy_config_path(filename))
+        if override_npu:
+            overlay = tmp_path / "npu.yaml"
+            overlay.write_text(
+                f"base_config: {deploy_path}\n"
+                "platforms:\n  npu:\n    stages:\n      - stage_id: 0\n"
+                "        enable_prefix_caching: false\n"
+                "        compilation_config:\n          cudagraph_mode: PIECEWISE\n"
+                "          decode_cudagraph_capture_request_sizes: [1, 2, 4]\n"
+                "          prefill_cudagraph_capture_token_sizes: [1, 2, 4, 8]\n",
+                encoding="utf-8",
+            )
+            deploy_path = overlay
+        deploy = load_deploy_config(deploy_path)
+        pipeline = resolve_pipeline_config("qwen3_omni_moe", Q3_OMNI_ALL_STAGES_HF_CONFIG)
+        stages = merge_pipeline_deploy(pipeline, deploy)
+        structured = VllmOmniConfig.from_pipeline_config(pipeline, user_deploy_config=deploy)
+        expected_cache = enabled and not override_npu
+        assert stages[0].yaml_engine_args["enable_prefix_caching"] is expected_cache
+        thinker = structured.stage_by_id(0)
+        assert thinker.cache_config.enable_prefix_caching is expected_cache
+        assert thinker.scheduler_config.async_scheduling is True
+        graphs = thinker.compilation_config
+        engine_graphs = stages[0].yaml_engine_args["compilation_config"]
+        assert graphs.decode_cudagraph_capture_request_sizes == engine_graphs["decode_cudagraph_capture_request_sizes"]
+        assert graphs.prefill_cudagraph_capture_token_sizes == engine_graphs["prefill_cudagraph_capture_token_sizes"]
+        assert graphs.cudagraph_mode.name == ("PIECEWISE" if override_npu else "FULL_AND_PIECEWISE")
+        assert max(graphs.decode_cudagraph_capture_request_sizes) == (4 if override_npu else 64)
+        assert max(graphs.prefill_cudagraph_capture_token_sizes) == (8 if override_npu else 4608)
+        assert [stage.model_config.use_v2_model_runner for stage in structured.stage_configs] == [True] * 3
+        for stage_id in (1, 2):
+            assert structured.stage_by_id(stage_id).cache_config.enable_prefix_caching is False
 
     @pytest.mark.parametrize("platform", ["cuda", "npu"])
     def test_minicpmo_4_5_caps_talker_kv_cache(self, platform):

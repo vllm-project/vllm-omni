@@ -114,7 +114,8 @@ def test_npu_matrix_preserves_platform_runtime_guards(config_file, test_name, pr
     for stage in original.stages:
         expected = asdict(stage)
         effective = asdict(stages[stage.stage_id])
-        assert expected["compilation_config"]["cudagraph_mode"] == "PIECEWISE"
+        expected_mode = "FULL_AND_PIECEWISE" if stage.stage_id == 0 else "PIECEWISE"
+        assert expected["compilation_config"]["cudagraph_mode"] == expected_mode
         if stage.stage_id == 0:
             expected["engine_extras"].pop("enable_prefix_caching", None)
             effective["engine_extras"].pop("enable_prefix_caching", None)
