@@ -172,7 +172,7 @@ def test_mismatched_text_rows_are_rejected():
         _packed(model, grids, latents, ctx[:3], mask[:3], cond)
 
 
-def test_dense_attention_mask_follows_layout_cache_and_request_turnover():
+def test_dense_attention_mask_is_deferred_across_request_turnover():
     model = _FakeDiT()
     apply_mixfusion(model, model._mixfusion_plan)
     latents = [torch.zeros(1, length, DIM) for length in (4, 4, 8)]
@@ -192,11 +192,7 @@ def test_dense_attention_mask_follows_layout_cache_and_request_turnover():
         if previous is not None:
             old_indices, old_plan = previous
             assert (plan is old_plan) == (indices == old_indices)
-        if len(indices) == 2 and set(indices) == {0, 1}:
-            expected = torch.cat([mask, torch.ones(2, 4, dtype=torch.bool)], dim=1)
-            assert torch.equal(plan.dense_attention_mask, expected)
-        else:
-            assert plan.dense_attention_mask is None
+        assert plan.dense_attention_mask is None
         previous = (indices, plan)
 
 

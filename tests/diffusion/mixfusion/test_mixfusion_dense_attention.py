@@ -30,27 +30,92 @@ class _MaskCapableBackend:
         return True
 
 
-class _DenseAttention:
-    def __init__(self):
-        self.calls = []
-
-    def supports_multi_doc_packed_varlen(self):
+class _MaskFreeBackend:
+    @staticmethod
+    def supports_attention_mask(spec):
         return False
 
+
+class _DenseAttention:
+    def __init__(self, *, varlen=False, mask_capable=True):
+        self.calls = []
+        self.inputs = []
+        self.varlen = varlen
+        self.mask_capable = mask_capable
+
+    def supports_multi_doc_packed_varlen(self):
+        return self.varlen
+
     def effective_attention(self):
-        return self, _MaskCapableBackend, None
+        return self, _MaskCapableBackend if self.mask_capable else _MaskFreeBackend, None
 
     def forward(self, q, k, v, metadata):
         assert MIXFUSION_PLAN_KEY not in metadata.extra
         self.calls.append(metadata)
+        self.inputs.append((q, k, v))
         mask = metadata.attn_mask
         return _sdpa(q, k, v, None if mask is None else mask[:, None, None, :])
+
+    def forward_packed(self, q, k, v, *, cu_seqlens, max_seqlen):
+        bounds = cu_seqlens.tolist()
+        return torch.cat(
+            [
+                _sdpa(q[start:end].unsqueeze(0), k[start:end].unsqueeze(0), v[start:end].unsqueeze(0)).squeeze(0)
+                for start, end in zip(bounds, bounds[1:])
+            ]
+        )
+
+
+def _two_row_attention_case():
+    plan = build_execution_plan(
+        layout=AttentionLayout((StreamSpec("text", "request"), StreamSpec("image", "chunked"))),
+        chunk_size=1,
+        request_chunk_ranges=[(0, 1), (1, 2)],
+        image_row_counts=(1, 1),
+        request_stream_lens={"text": (1, 2), "image": (1, 1)},
+        stream_padded_lens={"text": 2},
+        chunk_to_request=torch.tensor([0, 1]),
+        device=torch.device("cpu"),
+    )
+    text = tuple(torch.ones(2, 2, 1, 4) for _ in range(3))
+    image = tuple(torch.ones(2, 1, 1, 4) for _ in range(3))
+    metadata = AttentionMetadata(extra={MIXFUSION_PLAN_KEY: plan, MIXFUSION_STREAMS_KEY: {"text": text}})
+    return plan, text, image, metadata
+
+
+@pytest.mark.parametrize("component", [0, 1, 2])
+@pytest.mark.parametrize("padding_value", [float("nan"), float("inf"), float("-inf")])
+def test_nonfinite_padding_is_removed_before_attention_without_mutating_inputs(component, padding_value):
+    plan, text, image, metadata = _two_row_attention_case()
+    text[component][0, 1] = padding_value
+    original = tuple(tensor.clone() for tensor in text)
+    attn = _DenseAttention()
+    actual = run_mixfusion_packed_attention(attn, *image, metadata)
+    torch.testing.assert_close(actual["image"], torch.ones_like(actual["image"]))
+    torch.testing.assert_close(actual["text"][0, 0], torch.ones_like(actual["text"][0, 0]))
+    assert torch.count_nonzero(actual["text"][0, 1]) == 0
+    assert all(torch.isfinite(tensor).all() for tensor in attn.inputs[0])
+    for tensor, saved in zip(text, original):
+        torch.testing.assert_close(tensor, saved, equal_nan=True)
+    assert plan.dense_attention_mask is not None
+
+
+@pytest.mark.parametrize("varlen,mask_capable", [(True, True), (False, False)])
+def test_other_attention_routes_do_not_build_dense_mask(varlen, mask_capable):
+    plan, _, image, metadata = _two_row_attention_case()
+    assert plan.dense_attention_mask is None
+    actual = run_mixfusion_packed_attention(_DenseAttention(varlen=varlen, mask_capable=mask_capable), *image, metadata)
+    torch.testing.assert_close(actual["image"], torch.ones_like(actual["image"]))
+    assert plan.dense_attention_mask is None
 
 
 @pytest.mark.parametrize("chunks_per_row", [1, 2])
 @pytest.mark.parametrize("text_lens", [(2, 4, 1), (2, 2, 2), (0, 0, 0)])
 @pytest.mark.parametrize("stream_order", [("text", "image"), ("image", "text", "reference")])
-def test_uniform_dense_matches_independent_attention(monkeypatch, chunks_per_row, text_lens, stream_order):
+@pytest.mark.parametrize("padding_value", [None, float("nan"), float("inf"), float("-inf")])
+def test_uniform_dense_matches_independent_attention(
+    monkeypatch, chunks_per_row, text_lens, stream_order, padding_value
+):
     # Two image rows belong to one request. Attention still isolates each row.
     batch, chunk_size, dim = 3, 4, 8
     image_len = chunks_per_row * chunk_size
@@ -75,6 +140,9 @@ def test_uniform_dense_matches_independent_attention(monkeypatch, chunks_per_row
         rows, width = (batch * chunks_per_row, chunk_size) if name == "image" else (batch, padded[name])
         # Q/K/V views have the same non-contiguous strides as a fused projection.
         qkv = torch.randn(rows, width, 8, dim, generator=generator)
+        if name != "image" and padding_value is not None:
+            for row, length in enumerate(lengths[name]):
+                qkv[row, length:] = padding_value
         streams[name] = (qkv[:, :, :4], qkv[:, :, 4:6], qkv[:, :, 6:])
     expected = {name: torch.zeros_like(tensors[0]) for name, tensors in streams.items()}
     for row in range(batch):
@@ -108,6 +176,7 @@ def test_uniform_dense_matches_independent_attention(monkeypatch, chunks_per_row
             MIXFUSION_STREAMS_KEY: {name: tensors for name, tensors in streams.items() if name != "image"},
         }
     )
+    assert plan.dense_attention_mask is None
     for _ in range(2):
         actual = run_mixfusion_packed_attention(attn, *streams["image"], metadata)
         for name in stream_order:

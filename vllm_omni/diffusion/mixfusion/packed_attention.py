@@ -85,24 +85,45 @@ def _uniform_dense_attention(
 
     The chunked stream is already in request order. Reshape it to full rows,
     concatenate the streams once, and slice the result back into each stream.
-    Padding remains isolated by the plan's key mask; padded query outputs are
-    zeroed to preserve the packed output contract.
+    Build the key mask on first use and retain it with the layout. Zero padded
+    Q/K/V before attention so non-finite unused slots cannot contaminate valid
+    outputs. Padded query outputs retain the packed zero-padding contract.
     """
     num_requests = len(plan.request_chunk_ranges)
     widths = {name: max(lens) for name, lens in plan.request_stream_lens.items()}
+    mask = plan.dense_attention_mask
+    if mask is None and any(
+        len(set(plan.request_stream_lens[spec.name])) > 1 for spec in plan.layout.streams if spec.kind == "request"
+    ):
+        mask = torch.tensor(
+            [
+                [
+                    pos < plan.request_stream_lens[spec.name][row]
+                    for spec in plan.layout.streams
+                    for pos in range(widths[spec.name])
+                ]
+                for row in range(num_requests)
+            ],
+            dtype=torch.bool,
+            device=next(iter(streams.values()))[0].device,
+        )
+        plan.dense_attention_mask = mask
     grouped = []
     for component in range(3):
         stream_rows = []
+        offset = 0
         for spec in plan.layout.streams:
             tensor = streams[spec.name][component]
             if spec.kind == "chunked":
                 tensor = tensor.reshape(num_requests, widths[spec.name], *tensor.shape[2:])
             else:
                 tensor = tensor[:, : widths[spec.name]]
+                if mask is not None:
+                    tensor = tensor.masked_fill(~mask[:, offset : offset + widths[spec.name], None, None], 0)
             stream_rows.append(tensor)
+            offset += widths[spec.name]
         grouped.append(torch.cat(stream_rows, dim=1))
 
-    mask = plan.dense_attention_mask
     metadata = (
         AttentionMetadata()
         if mask is None
