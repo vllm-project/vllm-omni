@@ -116,7 +116,11 @@ def _load_cosmos_worker(rank, rendezvous, checkpoint_dir, edge):
                 num_weight_load_threads=1,
                 hsdp_weight_load_strategy="full",
                 parallel_config=SimpleNamespace(
-                    use_hsdp=True, hsdp_replicate_size=1, hsdp_shard_size=2, tensor_parallel_size=1
+                    use_hsdp=True,
+                    hsdp_replicate_size=1,
+                    hsdp_shard_size=2,
+                    hsdp_shard_layers=-1,
+                    tensor_parallel_size=1,
                 ),
             )
 

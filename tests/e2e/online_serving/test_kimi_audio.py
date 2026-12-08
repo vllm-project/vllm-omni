@@ -26,8 +26,9 @@ STAGE_CONFIG = modify_stage_config(
     get_deploy_config_path("kimi_audio_async_chunk.yaml"),
     updates={"stages": {0: {"max_num_seqs": 2}, 1: {"max_num_seqs": 2}}},
 )
+# Real-weight speech cases. CUDA weekly E2E collects them as slow.
 pytestmark = [
-    pytest.mark.advanced_model,
+    pytest.mark.slow,
     pytest.mark.tts,
     pytest.mark.parametrize(
         "omni_server",
