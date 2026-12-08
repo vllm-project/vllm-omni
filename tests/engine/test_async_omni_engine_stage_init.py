@@ -133,7 +133,14 @@ def test_build_ray_diffusion_config_preserves_explicit_stage_env(monkeypatch, ty
     assert env["OMP_NUM_THREADS"] == 2
 
 
-def test_build_diffusion_config_preserves_cpu_stage_execution(monkeypatch):
+@pytest.mark.parametrize(
+    ("stage_role", "model_stage"),
+    [
+        ("encode", None),
+        (None, "encode"),
+    ],
+)
+def test_build_diffusion_config_preserves_cpu_stage_execution(monkeypatch, stage_role, model_stage):
     from vllm_omni.engine import stage_init_utils as init_mod
 
     metadata = types.SimpleNamespace(
@@ -144,7 +151,8 @@ def test_build_diffusion_config_preserves_cpu_stage_execution(monkeypatch):
     )
     config = types.SimpleNamespace(
         execution_device=None,
-        stage_role="encode",
+        stage_role=stage_role,
+        model_stage=model_stage,
         distributed_executor_backend="mp",
         parallel_config=types.SimpleNamespace(world_size=1),
     )
@@ -158,14 +166,15 @@ def test_build_diffusion_config_preserves_cpu_stage_execution(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("stage_role", "world_size", "error"),
+    ("stage_role", "model_stage", "world_size", "error"),
     [
-        ("denoise", 1, "supported only for diffusion encode stages"),
-        ("encode", 2, "requires world_size=1"),
+        ("denoise", None, 1, "supported only for diffusion encode stages"),
+        (None, "dit", 1, "supported only for diffusion encode stages"),
+        ("encode", None, 2, "requires world_size=1"),
     ],
 )
 def test_build_diffusion_config_rejects_unsupported_cpu_stage(
-    monkeypatch, stage_role, world_size, error
+    monkeypatch, stage_role, model_stage, world_size, error
 ):
     from vllm_omni.engine import stage_init_utils as init_mod
 
@@ -178,6 +187,7 @@ def test_build_diffusion_config_rejects_unsupported_cpu_stage(
     config = types.SimpleNamespace(
         execution_device=None,
         stage_role=stage_role,
+        model_stage=model_stage,
         distributed_executor_backend="mp",
         parallel_config=types.SimpleNamespace(world_size=world_size),
     )
