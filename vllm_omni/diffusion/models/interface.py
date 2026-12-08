@@ -14,6 +14,8 @@ from typing import (
     runtime_checkable,
 )
 
+from vllm_omni.config.stage_config import DiffusionStage, DiffusionStageRole, resolve_diffusion_stage_role
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
@@ -209,28 +211,20 @@ def supports_chunk_step_grouping(pipeline: object) -> bool:
 
 # --- Generic role-based component loading for diffusion disaggregation ---------
 
-# Which component groups (as declared by ``SupportsComponentDiscovery``) each
-# diffusion stage role needs to load. ``encoder`` = text/image encoders,
-# ``dit`` = denoising transformer(s), ``vae`` = VAE. A stage skips loading every
-# group not listed for its role, which is what frees memory on disaggregated
-# workers (e.g. an ENCODE stage drops the DiT + VAE). This mapping is
-# model-agnostic: any pipeline that implements ``SupportsComponentDiscovery``
-# becomes role-splittable without model-specific ``if`` branches.
-_ROLE_COMPONENT_GROUPS: dict[str, frozenset[str]] = {
-    "full": frozenset({"encoder", "dit", "vae"}),
-    "encode": frozenset({"encoder"}),
-    "denoise": frozenset({"dit"}),
-    "denoise_decode": frozenset({"dit", "vae"}),
-    "decode": frozenset({"vae"}),
+_COMPONENT_STAGES: dict[str, DiffusionStage] = {
+    "encoder": DiffusionStage.ENCODE,
+    "dit": DiffusionStage.DENOISE,
+    "vae": DiffusionStage.DECODE,
 }
 
 
-def stage_component_groups(role: str) -> frozenset[str]:
+def stage_component_groups(role: DiffusionStageRole | str) -> frozenset[str]:
     """Return the component groups (``encoder``/``dit``/``vae``) a role loads."""
-    return _ROLE_COMPONENT_GROUPS.get(role, _ROLE_COMPONENT_GROUPS["full"])
+    stages = resolve_diffusion_stage_role(role).stages
+    return frozenset(group for group, stage in _COMPONENT_STAGES.items() if stage in stages)
 
 
-def role_loads_component(role: str, group: Literal["encoder", "dit", "vae"]) -> bool:
+def role_loads_component(role: DiffusionStageRole | str, group: Literal["encoder", "dit", "vae"]) -> bool:
     """Whether a diffusion stage ``role`` should load the given component group.
 
     Use inside a pipeline ``__init__`` to decide, model-agnostically, whether to
