@@ -129,7 +129,7 @@ def prepare_standalone_encoder_prompt(
     # The stage-0-only topology has no diffusion stage: /v1/run builds this
     # stage's params as SamplingParams, whose extra_args fix the canvas.
     if len(sampling_params_list) != 1:
-        raise RuntimeError(
+        raise OmniClientError(
             f"MiniMax H3 standalone encoding expects one stage parameter, got {len(sampling_params_list)}"
         )
     return _prepare_encoder_prompt(prompt, sampling_params_list[0])
