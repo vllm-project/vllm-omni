@@ -259,6 +259,39 @@ def test_split_prefill_decode_coalesces_across_phases_before_selecting_decode():
     assert scheduler.schedule().num_scheduled_tokens == {"prefill-1": 3, "prefill-2": 3}
 
 
+def test_decode_continues_until_waiting_prefill_fits_in_kv():
+    scheduler = _scheduler(mode="allow", num_blocks=3, split_prefill_decode=True)
+    decode = Request("decode", [1, 2, 3], SamplingParams(max_tokens=6), None)
+    scheduler.add_request(decode)
+    scheduler.update_from_output(scheduler.schedule(), _output(decode))
+    prefill = Request("prefill", list(range(25)), SamplingParams(max_tokens=8), None)
+    scheduler.add_request(prefill)
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 1
+    for _ in range(5):
+        step = scheduler.schedule()
+        assert step.num_scheduled_tokens == {"decode": 1}
+        scheduler.update_from_output(step, _output(decode))
+    assert scheduler.schedule().num_scheduled_tokens == {"prefill": 25}
+
+
+def test_decode_phase_preserves_prefill_throttle():
+    scheduler = _scheduler(mode="allow", num_blocks=32, split_prefill_decode=True)
+    decodes = [Request(f"d{i}", [1, 2, 3], SamplingParams(max_tokens=8), None) for i in range(2)]
+    for request in decodes:
+        scheduler.add_request(request)
+    scheduler.update_from_output(scheduler.schedule(), _output(*decodes))
+    for i in range(2):
+        scheduler.add_request(Request(f"p{i}", [4, 5, 6], SamplingParams(max_tokens=8), None))
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {"d0": 1, "d1": 1}
+    scheduler.update_from_output(first, _output(*decodes))
+    assert not scheduler.prefill_capacity_bound
+    throttled = scheduler.schedule(throttle_prefills=True)
+    assert throttled.num_scheduled_tokens == {"d0": 1, "d1": 1}
+    scheduler.update_from_output(throttled, _output(*decodes))
+    assert scheduler.schedule().num_scheduled_tokens == {"p0": 3, "p1": 3}
+
+
 def test_ready_prefill_runs_while_decode_waits_for_its_eligible_step():
     scheduler = _scheduler(mode="allow", num_blocks=8, split_prefill_decode=True)
     decode = Request("decode", [1, 2, 3], SamplingParams(max_tokens=8), None)

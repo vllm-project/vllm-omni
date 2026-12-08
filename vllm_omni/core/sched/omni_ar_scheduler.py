@@ -230,6 +230,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
     max_num_active_reqs: int
     max_num_running_reqs: int
     max_num_scheduled_tokens: int
+    prefill_capacity_bound: bool
 
     _dtps: DTPSScheduler | None = None
     _split_prefill_decode = False
@@ -1078,6 +1079,31 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 blocked_ids.add(request_id)
         return blocked_ids
 
+    def _waiting_prefill_fits(self, request: Request) -> bool:
+        """Check the full-input KV reservation without allocating blocks or starting transfers."""
+        if not self.scheduler_reserve_full_isl or self.connector is not None:
+            return True
+        cache = self.kv_cache_manager
+        blocks = cache.empty_kv_cache_blocks.blocks
+        computed = request.num_computed_tokens
+        if not computed and cache.prefix_cache_lookup_enabled(request):
+            blocks, computed, _ = cache.coordinator.find_longest_cache_hit(
+                request.block_hashes, request.get_max_cache_hit_length()
+            )
+        num_tokens = min(request.num_tokens, self.max_model_len)
+        required = cache.coordinator.get_num_blocks_to_allocate(
+            request_id=request.request_id,
+            num_tokens=num_tokens,
+            new_computed_blocks=blocks,
+            num_encoder_tokens=0,
+            total_computed_tokens=min(computed, self.max_model_len),
+            num_local_computed_tokens=computed,
+            num_tokens_main_model=num_tokens,
+            apply_admission_cap=True,
+            prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
+        )
+        return required + cache.watermark_blocks <= cache.block_pool.get_num_free_blocks()
+
     def _has_ready_waiting_prefill(self) -> bool:
         if self._pause_state == PauseState.PAUSED_ALL:
             return False
@@ -1088,13 +1114,14 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             for request in queue:
                 if request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
                     structured = request.structured_output_request
-                    if structured is not None and structured.grammar is not None:
-                        return True
+                    if structured is None or structured.grammar is None:
+                        continue
                 elif request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
-                    if request.request_id in self.finished_recving_kv_req_ids:
-                        return True
-                elif request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED):
-                    return True
+                    if request.request_id not in self.finished_recving_kv_req_ids:
+                        continue
+                elif request.status not in (RequestStatus.WAITING, RequestStatus.PREEMPTED):
+                    continue
+                return self._waiting_prefill_fits(request)
         return False
 
     def _select_prefill_decode_phase(self, throttle_prefills: bool) -> tuple[list[Request], bool]:
@@ -1543,6 +1570,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         scheduled_any = False
         original_token_budget = self.max_num_scheduled_tokens if coalescing_enabled else None
         held_steps = self._hold_minicpmo45_terminal_steps()
+        saved_prefill_capacity_bound: bool | None = None
 
         # [OmniDTPS] Reorder waiting by task-type priority before admission.
         # No-op when self._dtps is None (non-AR+DiT or disabled).
@@ -1567,7 +1595,11 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 for request in deferred_running:
                     held_steps.append((request, request.next_decode_eligible_step))
                     request.next_decode_eligible_step = _HELD_DECODE_STEP
-                if not admit_prefills:
+                if (
+                    not admit_prefills
+                    and len(self.running) + self.num_waiting_for_streaming_input < self.max_num_active_reqs
+                ):
+                    saved_prefill_capacity_bound = self.prefill_capacity_bound
                     self.max_num_active_reqs = 0
             scheduler_output = super().schedule(throttle_prefills)
             scheduled_tokens = getattr(scheduler_output, "num_scheduled_tokens", None)
@@ -1579,6 +1611,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 self.max_num_scheduled_tokens = original_token_budget
             self._restore_text_input_waits(text_input_waits)
             self._release_step_holds(held_steps)
+            if saved_prefill_capacity_bound is not None:
+                self.prefill_capacity_bound = saved_prefill_capacity_bound
             self.max_num_active_reqs = original_max_num_active_reqs
             self._finish_seeded_isolation(step, scheduled_any=scheduled_any)
 
