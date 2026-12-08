@@ -261,8 +261,30 @@ def test_expiring_tool_sources_preserves_calls_received_during_submission(proces
     updated = {**live, **patch}
     result = plugin.reconcile_submitted_runtime(live, updated) or updated
     assert set(result["qwen_call_anchors"]) == {"new"}
-    assert set(result[CONTEXT_TOOL_SOURCES]) == {"old-0", "new"}
-    assert len(live[CONTEXT_TOOL_SOURCES]) == 71
+    assert {"old-0", "old-1", "new"} <= set(result[CONTEXT_TOOL_SOURCES])
+    assert len(result[CONTEXT_TOOL_SOURCES]) == 71
+    # old-1 rolled out of the 64-entry expired list; keeping its origin lets a
+    # later source deletion retire a late result instead of admitting it stale.
+    assert "old-1" not in result["qwen_expired_call_ids"]
+    late = plugin.runtime_config_for_function_output(
+        DuplexSessionConfig(model="qwen"),
+        result,
+        {"call_id": "old-1", "name": "lookup", "arguments": "{}", "output": "late"},
+        history_len=5,
+    )
+    deleted_snapshot = DuplexHistorySnapshot(
+        messages=({"role": "user", "content": "later"},),
+        item_ids=("later",),
+        source_ids=(99,),
+        source_revisions=(0,),
+        history_revision=2,
+    )
+    retired = plugin.retire_stale_tool_results(late, deleted_snapshot)
+    assert retired is not None
+    assert retired["qwen_tool_turns"] == []
+    assert "old-0" not in retired[CONTEXT_TOOL_SOURCES]
+    assert "old-1" not in retired[CONTEXT_TOOL_SOURCES]
+    assert "new" in retired[CONTEXT_TOOL_SOURCES]
 
 
 @pytest.mark.parametrize(
