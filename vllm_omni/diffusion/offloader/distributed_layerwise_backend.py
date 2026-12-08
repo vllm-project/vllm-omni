@@ -861,12 +861,14 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         # overwritten by another group since our last forward.  If the
         # slot still contains our own data (from the tail hook's async
         # prefetch), skip the sync-prefetch and just wait for the event.
+        # A later offload_layer() can release that prefetch without clearing
+        # the group stamp, so an unmaterialized block must re-fetch.
         if self._is_group_first and self._prev_hook is not None:
             slot_contaminated = True
             if self._shared_slot_group is not None:
                 slot_contaminated = weights_overwritten or self._shared_slot_group[self.current_slot] != self._group_id
-            if slot_contaminated:
-                # Another group (or no group) wrote to our slot — re-fetch
+            if slot_contaminated or not self.is_materialized:
+                # Another group wrote this slot, or the stamped weights were released.
                 self._prev_hook.prefetch_layer(self.current_slot, non_blocking=False)
             elif not self.is_materialized:
                 # Component offload can clear the bindings while the tail's
