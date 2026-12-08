@@ -21,9 +21,9 @@ We use **HunyuanImage3.0** as the reference implementation.
 
 **Expert Parallel** is a parallelism strategy in Mixture-of-Experts (MoE) models that distributes different expert networks across distinct computational devices. Each device holds and computes only a subset of experts (local experts), with tokens dispatched to and gathered from remote devices via collective communication operations (e.g., All-to-All, All-Gather).
 
-| Backend | Description |
-|---------|-------------|
-| `allgather_reducescatter` | Default backend based on allgather/reducescatter primitives, suitable for general EP+DP deployments.|
+| Backend                   | Description                                                                                          |
+| ------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `allgather_reducescatter` | Default backend based on allgather/reducescatter primitives, suitable for general EP+DP deployments. |
 
 ## Configuration
 
@@ -32,7 +32,6 @@ Enable EP by setting the `--enable-expert-parallel` flag. The EP size is automat
 ```text
 EP_SIZE = TP_SIZE × SP_SIZE × CFG_SIZE × DP_SIZE
 ```
-
 
 Where:
 
@@ -43,6 +42,7 @@ Where:
 - `EP_SIZE`: Expert parallel size (computed automatically)
 
 Note:
+
 - Expert parallelism is only applicable to Mixture-of-Experts (MoE) models.
 - The EP group is created **per pipeline stage**, meaning it includes all ranks that participate in model parallelism except pipeline parallelism.
 - The underlying communication pattern for expert parallelism is **All-to-All** among the ranks in the EP group.
@@ -53,14 +53,13 @@ For example, consider a configuration with `TP=2`, `SP=1`, `CFG=2`, and `DP=4` (
 
 - Attention layers use tensor parallelism of size 2 within each of the 8 DP groups (because `DP×CFG×SP = 4×2×1 = 8` groups, each containing the 2 TP ranks). Inside each such group, the attention weights are sharded across the 2 GPUs.
 
-
 ## Step-by-Step Implementation
 
 ### Step 1: Configure Expert Parallelism Settings
 
 Calculate local experts per rank:
 
-```
+```python
 ep_size = 8  # Expert Parallel size (typically equals TP size)
 num_experts = 64
 num_local_experts = num_experts // ep_size  # 8 experts per card
@@ -69,10 +68,11 @@ num_local_experts = num_experts // ep_size  # 8 experts per card
 assert num_experts % ep_size == 0, "Experts must be divisible by EP size"
 ```
 
-### Step 2: Use Sparse MoE Block to enable EP routing.
+### Step 2: Use Sparse MoE Block to enable EP routing
 
 Example:
-```
+
+```python
 from vllm.model_executor.layers.linear import ReplicatedLinear
 class HunYuanSparseMoeBlock(nn.Module):
     def __init__(
@@ -101,14 +101,17 @@ class HunYuanSparseMoeBlock(nn.Module):
         # EP expert layer (factory loads platform-specific implementation)
         self.experts = HunyuanFusedMoE(...)
 ```
+
 **Key Points:**
+
 - gate is **ReplicatedLinear** (replicated on all ranks)
 - experts is created via **HunyuanFusedMoE factory**, which automatically handles EP dispatch
 
 ### Step 3: Initialize EP Runtime
 
 Initialize the EP communication context before model loading.
-```
+
+```python
 from vllm.utils.import_utils import resolve_obj_by_qualname
 # Call during __init__ or model loading
 op_name = "hunyuan_fused_moe"
@@ -125,7 +128,8 @@ impl = resolve_obj_by_qualname(
 ### Step 4: Expert Weight Mapping & Loading
 
 Each rank loads only the expert weights assigned to its local allocation.
-```
+
+```python
 # Get expert parameter mapping (different per rank)
 expert_mapping = HunyuanFusedMoE.make_expert_params_mapping(
     model=self,
@@ -149,10 +153,12 @@ for name, loaded_weight in weights:
         if not (local_expert_start <= expert_id < local_expert_end):
             continue  # Skip non-local expert weights
 ```
+
 ### Step 5: Forward Pass with EP
 
 Example (MoE Forward):
-```
+
+```python
 def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     orig_shape = hidden_states.shape
     hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
@@ -185,7 +191,9 @@ def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
 ```
 
 ## Testing
+
 After adding Expert Parallel support, test via command line:
+
 ```bash
 cd examples/offline_inference/text_to_image
 python text_to_image.py \
@@ -206,12 +214,13 @@ vLLM‑Omni currently focuses on core diffusion model inference acceleration, so
 Complete examples in the codebase:
 
 | Model | Path | Pattern | Notes |
-|-------|------|---------|-------|
+| ------- | ------ | --------- | ------- |
 | **HunyuanImage3.0** | `vllm_omni/diffusion/models/hunyuan_image3/hunyuan_image3_transformer.py` | Standard EP | Full implementation with validation |
 | **EP Tests** | `vllm-omni/tests/e2e/offline_inference/test_expert_parallel.py` | E2E testing | EP correctness and performance |
 | **Constraint Tests** | `vllm-omni/tests/diffusion/models/hunyuan_image3/test_hunyuan_fused_moe.py` | Unit testing | Validation logic |
 
 ---
+
 ## Summary
 
 Adding Expert Parallel support to diffusion model:
@@ -219,3 +228,30 @@ Adding Expert Parallel support to diffusion model:
 1. **Identify MoE layers** - Locate the router and expert networks in each transformer block.
 2. **Validate EP constraints** – Ensure num_experts is divisible by expert_parallel_size.
 3. **Test** - Run with enable-expert-parallel, check memory reduction, speedup, and output quality against single‑GPU baseline.
+
+### Ascend diffusion MoE
+
+NPU diffusion stages use MindIE-SD FusedMoE by default. The AR stage continues to use
+vLLM-Ascend. To select vLLM-Ascend for a diffusion stage, set the following stage option:
+
+```yaml
+additional_config:
+  fused_moe:
+    backend: vllm_ascend
+```
+
+MindIE-SD supports floating-point experts, dynamic INT8 on A2/A3 and MXFP8 on A5.
+Online quantization uses the existing Ascend expert quantizer during weight loading.
+Use the Omni quantization config `{method: int8, quantize_experts: true}`
+for INT8 or `{method: mxfp8}` for MXFP8. Set it in the DiT stage's
+`quantization_config` or in the HunyuanImage3 AR stage's
+`additional_config.quantization_config`.
+For serialized experts, supply each gate, up and down weight in checkpoint order
+`[out, in]`, together with its per-output INT8 scale or one E8M0 scale byte per
+32 input channels for MXFP8. For serialized INT8 expert weights, set
+`quantize_experts: true` in the checkpoint quantization config. MXFP8 requires input shards divisible by 64.
+
+The backend uses the framework TP or EP process group. MindIE-SD selects the EP
+dispatcher. With HunyuanImage 3.0 sequence parallelism, local experts consume
+the attention output shard directly. When EP spans sequence ranks, the runner
+distinguishes the replicated prompt from the sharded image tokens.

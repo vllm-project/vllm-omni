@@ -143,9 +143,10 @@
           "enforce_eager": true,
           "enable_prefix_caching": false,
           "max_num_batched_tokens": 32768,
-          "quantization_config": {
-            "moe": {
-              "weight": "int8_per_channel_static"
+          "additional_config": {
+            "quantization_config": {
+              "method": "int8",
+              "quantize_experts": true
             }
           }
         },

@@ -59,11 +59,9 @@ JSONs and DFX Omni runner. The four-device layouts are AR TP2 plus DiT SP2
 (EP4, VAE patch4, image generation, concurrency 1/4).
 DiT uses `quantization_config: {method: int8, quantize_experts: true}` for
 online INT8 routed experts and supported dense linears. Unsupported wide
-linear shards retain the existing BF16 fallback. AR uses the structured
-`quantization_config: {moe: {weight: int8_per_channel_static}}` spec for
-routed experts; its dense linears remain BF16 because the AR online registry
-has no INT8 linear method. The diffusion shorthand must not be passed as
-the AR engine's `quantization` method on Ascend.
+linear shards retain the existing BF16 fallback. HunyuanImage3 AR uses the
+same Omni config under `additional_config.quantization_config`, enabling
+INT8 for routed experts and supported dense linears.
 VAE tiling is enabled.
 The A3 image-edit case enables `custom_ensure_client_side_data` so the shared
 dataset loader fetches the input image and encodes it as a PNG data URL before

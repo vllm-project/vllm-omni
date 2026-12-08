@@ -79,32 +79,6 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
         return quant_config
 
     @classmethod
-    def resolve_expert_quant_config(cls, quant_config, prefix: str):
-        from vllm.config import get_current_vllm_config
-        from vllm.model_executor.layers.fused_moe import RoutedExperts
-        from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
-        from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8StaticChannelSym, kMxfp8Static
-
-        from vllm_omni.quantization.factory import build_quant_config
-
-        if type(quant_config) is not OnlineQuantizationConfig:
-            return quant_config
-        resolved = quant_config.resolve_quant_method_cls(RoutedExperts, prefix)
-        if resolved is None:
-            return None
-        source, key, pattern, spec, _ = resolved
-        if getattr(get_current_vllm_config().model_config.hf_config, "quantization_config", None):
-            raise ValueError(f"{prefix}: online Ascend MoE requires floating-point checkpoint weights")
-        if spec.weight == kInt8StaticChannelSym:
-            config = build_quant_config("int8", quantize_experts=True)
-        elif spec.weight == kMxfp8Static:
-            config = build_quant_config("mxfp8")
-        else:
-            raise ValueError(f"{prefix}: unsupported Ascend online MoE weight spec {spec.weight}")
-        quant_config.quantized_layers[prefix] = (source.value, key, pattern)
-        return config
-
-    @classmethod
     def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads: int | None = None):
         """Route short-context decoders onto the static-shape decode backend.
 
@@ -354,6 +328,24 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
     @classmethod
     def get_default_stage_config_path(cls) -> str:
         return "vllm_omni/deploy"
+
+    @classmethod
+    def _diffusion_moe_backend(cls) -> str:
+        from vllm.config import get_current_vllm_config
+
+        options = (get_current_vllm_config().additional_config or {}).get("fused_moe", {})
+        backend = options.get("backend", "mindiesd")
+        if backend not in ("mindiesd", "vllm_ascend"):
+            raise ValueError(f"Unsupported NPU diffusion fused_moe.backend: {backend!r}")
+        return backend
+
+    @classmethod
+    def create_diffusion_fused_moe(cls, **kwargs):
+        if cls._diffusion_moe_backend() == "vllm_ascend":
+            return None
+        from vllm_omni.platforms.npu.layers.moe.mindiesd_moe import MindIESDFusedMoE
+
+        return MindIESDFusedMoE(**kwargs)
 
     @classmethod
     def prepare_diffusion_op_runtime(cls, op_name: str, **kwargs: Any) -> None:

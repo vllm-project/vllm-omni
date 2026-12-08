@@ -101,6 +101,7 @@ from vllm_omni.model_executor.models.hunyuan_image3._hunyuan_v1_vendored import 
 from vllm_omni.model_executor.models.hunyuan_image3.autoencoder_kl_3d import AutoencoderKLConv3D
 from vllm_omni.model_executor.models.hunyuan_image3.siglip2 import LightProjector, Siglip2VisionTransformer
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.quantization import build_quant_config
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.sample.sampler import Sampler as MRv2Sampler
@@ -1441,7 +1442,7 @@ class HunyuanImage3SparseMoeBlock(HunYuanSparseMoeBlock):
             hidden_size=config.hidden_size,
             intermediate_size=intermediate_size,
             renormalize=False,
-            quant_config=current_omni_platform.resolve_expert_quant_config(quant_config, f"{prefix}.experts"),
+            quant_config=quant_config,
             prefix=f"{prefix}.experts",
             enable_eplb=self.enable_eplb,
             num_redundant_experts=self.n_redundant_experts,
@@ -1638,6 +1639,11 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
         quant_config = current_omni_platform.prepare_model_quant_config(
             vllm_config.quant_config, model_config=vllm_config.model_config
         )
+        omni_quant_spec = (vllm_config.additional_config or {}).get("quantization_config")
+        if omni_quant_spec is not None:
+            if quant_config is not None:
+                raise ValueError("HunyuanImage3 AR received both vLLM and Omni quantization configs")
+            quant_config = build_quant_config(omni_quant_spec)
 
         # Use mRoPE to preserve 2D positional encoding for image tokens.
         if isinstance(config.rope_parameters, dict):

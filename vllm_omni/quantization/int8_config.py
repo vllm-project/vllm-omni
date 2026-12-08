@@ -222,6 +222,7 @@ class DiffusionInt8Config(QuantizationConfig):
             is_checkpoint_int8_serialized=is_checkpoint_int8_serialized,
             activation_scheme=activation_scheme,
             ignored_layers=ignored_layers,
+            quantize_experts=config.get("quantize_experts", False),
         )
 
     def get_quant_method(
@@ -261,6 +262,12 @@ class DiffusionInt8Config(QuantizationConfig):
             from vllm_omni.platforms.npu.layers.moe.online_moe import AscendOnlineMoEMethod
 
             return AscendOnlineMoEMethod("int8", layer.moe_config)
+        if self.quantize_experts:
+            create_expert_quant_method = getattr(layer, "create_expert_quant_method", None)
+            if create_expert_quant_method is not None:
+                if self.activation_scheme != "dynamic":
+                    raise ValueError(f"{prefix}: INT8 expert quantization requires dynamic activations")
+                return create_expert_quant_method("int8", prefix, offline=self.is_checkpoint_int8_serialized)
         return None
 
 

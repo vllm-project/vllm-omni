@@ -16,31 +16,48 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 @pytest.mark.parametrize(
     ("spec", "method"),
     [
-        ({"moe": {"weight": "int8_per_channel_static"}}, "int8"),
-        ({"moe": {"weight": "mxfp8"}}, "mxfp8"),
-        ({"moe": {"weight": "mxfp8"}, "ignore": ["model.experts"]}, None),
-        ({"linear": {"weight": "mxfp8"}}, None),
-        ({"targets": {"*.experts": {"weight": "mxfp8"}}}, "mxfp8"),
-        ({"targets": {"*.proj": {"weight": "mxfp8"}}}, None),
+        ({"method": "int8", "quantize_experts": True}, "int8"),
+        ({"method": "int8"}, None),
+        ({"method": "mxfp8"}, "mxfp8"),
+        ({"default": None, "model.experts": {"method": "mxfp8"}}, "mxfp8"),
+        ({"default": None, "model.proj": {"method": "mxfp8"}}, None),
     ],
 )
 def test_stage_expert_selection(monkeypatch, stage, spec, method):
-    from vllm.config.quantization import QuantizationConfigArgs
-    from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
 
-    from vllm_omni.platforms.npu.platform import NPUOmniPlatform
+    from vllm_omni.platforms.npu.layers.moe import mindiesd_moe, online_moe
+    from vllm_omni.quantization.factory import build_quant_config
 
-    args = QuantizationConfigArgs(**spec)
-    stage_config = None if stage == "ar" else OnlineQuantizationConfig(args)
-    model = SimpleNamespace(quantization_config=args, hf_config=None)
-    monkeypatch.setattr("vllm.config.get_current_vllm_config", lambda: SimpleNamespace(model_config=model))
-    config = NPUOmniPlatform.prepare_model_quant_config(stage_config, model_config=model)
-    assert type(config) is OnlineQuantizationConfig
-    if stage_config is not None:
-        assert config is stage_config
-    selected = NPUOmniPlatform.resolve_expert_quant_config(config, "model.experts")
-    assert (selected.get_name() if selected is not None else None) == method
-    assert ("model.experts" in config.quantized_layers) == (method is not None)
+    config = build_quant_config(spec)
+    # Exercise targeting on all SKUs without constructing a kernel for a different SKU.
+    if stage == "ar":
+        layer = Mock(spec=RoutedExperts, moe_config=object())
+        monkeypatch.setattr(online_moe, "AscendOnlineMoEMethod", lambda mode, moe: mode)
+    else:
+        layer = Mock(
+            spec=mindiesd_moe.MindIESDFusedMoE,
+            create_expert_quant_method=mindiesd_moe.MindIESDFusedMoE.create_expert_quant_method,
+        )
+        monkeypatch.setattr(mindiesd_moe, "MindIESDExpertMethod", lambda mode, prefix, *, offline: mode)
+
+    assert config.get_quant_method(layer, "model.experts") == method
+
+
+@hardware_test(res={"npu": "A5"})
+def test_prebuilt_component_preserves_omni_expert_skip_rules():
+    from vllm_omni.platforms.npu.layers.moe.mindiesd_moe import MindIESDFusedMoE
+    from vllm_omni.quantization.component_config import ComponentQuantizationConfig
+    from vllm_omni.quantization.factory import build_quant_config
+
+    source = build_quant_config({"method": "mxfp8", "ignored_layers": ["dit.mapped.ignore"]})
+    component = build_quant_config(ComponentQuantizationConfig({"dit": source}, default_config=None))
+    assert component.resolve("dit.block.experts") is source
+    runner = Mock(spec=MindIESDFusedMoE)
+    assert component.get_quant_method(runner, "dit.mapped.ignore") is None
+    runner.create_expert_quant_method.assert_not_called()
+    assert component.resolve("vae.block") is None
+    assert build_quant_config(component) is component
 
 
 @hardware_test(res={"npu": "A5"})
@@ -54,28 +71,25 @@ def test_global_int8_leaves_routed_experts_unquantized():
 
 
 @pytest.mark.parametrize(
-    ("mode", "weight_spec"),
+    "mode",
     [
         pytest.param(
             "int8",
-            "int8_per_channel_static",
             marks=[*hardware_marks(res={"npu": "A2"}), *hardware_marks(res={"npu": "A3"})],
         ),
-        pytest.param("mxfp8", "mxfp8", marks=hardware_marks(res={"npu": "A5"})),
+        pytest.param("mxfp8", marks=hardware_marks(res={"npu": "A5"})),
     ],
 )
-def test_online_expert_load(mode, weight_spec, monkeypatch):
+def test_online_expert_load(mode, monkeypatch):
     """Compare load-time quantization with native packing of independently quantized expert matrices."""
     import torch
     import torch_npu
-    from vllm.config.quantization import QuantizationConfigArgs
     from vllm.model_executor.layers.fused_moe import RoutedExperts
-    from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
     from vllm.model_executor.model_loader.weight_utils import default_weight_loader
     from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
     from vllm_omni.platforms.npu.layers.moe.online_moe import AscendOnlineMoEMethod
-    from vllm_omni.platforms.npu.platform import NPUOmniPlatform
+    from vllm_omni.quantization.factory import build_quant_config
 
     supported = (AscendDeviceType.A2, AscendDeviceType.A3) if mode == "int8" else (AscendDeviceType.A5,)
     if get_ascend_device_type() not in supported:
@@ -91,16 +105,18 @@ def test_online_expert_load(mode, weight_spec, monkeypatch):
 
         expected_scheme = module.AscendW8A8MXFP8DynamicFusedMoEMethod
 
-    args = QuantizationConfigArgs(moe={"weight": weight_spec})
     runtime = SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=None, dtype=torch.bfloat16, quantization_config=args),
+        model_config=SimpleNamespace(hf_config=None, dtype=torch.bfloat16, quantization_config=None),
         quant_config=None,
         use_v2_model_runner=False,
         parallel_config=SimpleNamespace(enable_eplb=False),
     )
     monkeypatch.setattr("vllm.config.get_current_vllm_config", lambda: runtime)
     prefix = "model.experts"
-    config = NPUOmniPlatform.resolve_expert_quant_config(OnlineQuantizationConfig(args), prefix)
+    spec = {"method": mode}
+    if mode == "int8":
+        spec["quantize_experts"] = True
+    config = build_quant_config(spec)
     experts = Mock(spec=RoutedExperts, moe_config=SimpleNamespace(has_bias=False, w13_num_shards=2))
     layer = torch.nn.Module()
     ascend_config = SimpleNamespace(
