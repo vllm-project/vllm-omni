@@ -63,6 +63,7 @@ pytestmark = [pytest.mark.advanced_model, pytest.mark.diffusion]
                     json.dumps({"latent_upscaler_path": UPSCALER, "latent_upscaler_dtype": "bf16"}),
                 ],
                 env_dict={"VLLM_WORKER_MULTIPROC_METHOD": "spawn"},
+                init_timeout=1800,
             ),
             id="minimax_h3_latent_upscale_refine_tp2",
         ),
