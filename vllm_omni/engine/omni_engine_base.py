@@ -477,6 +477,7 @@ class OmniEngineBase:
             log_stats=self._log_stats,
             client_config=self._client_config,
             watermark_config=self._watermark_config,
+            prom_metrics=self._prom_metrics,
         )
         if self._weight_sharing_config is None:
             self._runtime.initialize()

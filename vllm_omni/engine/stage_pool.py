@@ -284,6 +284,7 @@ class StagePool:
         watermarkers: Mapping[str, Watermarker] | None = None,
         strict_watermarking: bool = False,
         first_frame_codec_stage_id: int | None = None,
+        prom_metrics: OmniPrometheusMetrics | None = None,
     ) -> None:
         self.stage_id = stage_id
         self.first_frame_codec_stage_id = first_frame_codec_stage_id
@@ -301,9 +302,18 @@ class StagePool:
         # and the task sending them (also the strong reference keeping it alive).
         self._pending_releases: dict[int, dict[str, None]] = {}
         self._release_flushers: dict[int, asyncio.Task[None]] = {}
+
+        # Metrics and watermarking
+        self._prom_metrics = prom_metrics
         self._watermarkers = watermarkers if watermarkers is not None else {}
         self._strict_watermarking = strict_watermarking
         self._watermark_lock = asyncio.Lock()
+        # Ensure watermarking statuses are initialized the modalities this stage watermarks
+        if prom_metrics is not None:
+            for modality in self._watermarkers:
+                for status in WatermarkStatus:
+                    prom_metrics.get_request_watermark_status_counter(modality, status.value)
+
         self._next_replica_id = 0
         options = getattr(stage_vllm_config, "additional_config", None)
         if not isinstance(options, Mapping):
@@ -1948,8 +1958,6 @@ class StagePool:
         replica_id: int,
         raw_outputs: OmniEngineCoreOutputs,
         iteration_stats: IterationStats | None = None,
-        *,
-        prom_metrics: OmniPrometheusMetrics | None = None,
     ) -> list[Any]:
         """Run the shared LLM output processor on one raw poll result."""
         raw_client = self.clients[replica_id]
@@ -1980,7 +1988,7 @@ class StagePool:
                 # If it's strict, we also need to count watermarked reqs as finished
                 finished_request_ids |= watermark_failed_request_ids & active_request_ids
             count_finished_requests_watermark_status(
-                prom_metrics,
+                self._prom_metrics,
                 self._watermarkers.keys(),
                 self._request_watermarking,
                 finished_request_ids,
@@ -2128,16 +2136,9 @@ class StagePool:
         ]
         self._discard_watermark_state(request_ids)
 
-    def init_watermark_metrics(self, prom_metrics: OmniPrometheusMetrics) -> None:
-        """Initialize every watermark status for the modalities this stage watermarks."""
-        for modality in self._watermarkers:
-            for status in WatermarkStatus:
-                prom_metrics.get_request_watermark_status_counter(modality, status.value)
-
     def end_watermark_period(
         self,
         request_ids: Sequence[str],
-        prom_metrics: OmniPrometheusMetrics | None,
         *,
         count: bool,
     ) -> None:
@@ -2158,7 +2159,7 @@ class StagePool:
         ]
         if count:
             count_finished_requests_watermark_status(
-                prom_metrics,
+                self._prom_metrics,
                 self._watermarkers.keys(),
                 self._request_watermarking,
                 running_request_ids,
@@ -2210,15 +2211,13 @@ class StagePool:
         """Build the terminal error output for a request that failed strict watermarking."""
         return OmniRequestOutput.from_error(request_id, "Failed to watermark output")
 
-    async def process_diffusion_output(
-        self, output: OmniRequestOutput, *, prom_metrics: OmniPrometheusMetrics | None = None
-    ) -> OmniRequestOutput:
+    async def process_diffusion_output(self, output: OmniRequestOutput) -> OmniRequestOutput:
         """Watermark one diffusion output without blocking the event loop."""
         if await self._process_watermark_outputs([output]):
             output = self._watermark_error_output(output.request_id)
         if self._watermarkers and output.finished:
             count_finished_requests_watermark_status(
-                prom_metrics,
+                self._prom_metrics,
                 self._watermarkers.keys(),
                 self._request_watermarking,
                 [output.request_id],

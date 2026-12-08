@@ -669,7 +669,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         # Pools can't tell responses apart, so output watermarked after response.done counts toward the next response
         completed = response_status in ("completed", "incomplete")
         for pool in self.stage_pools:
-            pool.end_watermark_period(spanning_request_ids, self._prom_metrics, count=completed)
+            pool.end_watermark_period(spanning_request_ids, count=completed)
 
     def _update_placement_metrics(self) -> None:
         if self.replica_placement is not None and self._prom_metrics is not None:

@@ -480,7 +480,6 @@ def _build_harness(
     stage_metadata: list[StageMetadata] | None = None,
     weight_sharing: SharingRuntime | None = None,
     dit_load_aware_config: list[dict[str, Any]] | None = None,
-    prom_metrics: OmniPrometheusMetrics | None = None,
 ) -> OrchestratorFixture:
     """Build an Orchestrator test harness.
 
@@ -522,7 +521,6 @@ def _build_harness(
                 async_chunk=async_chunk,
                 log_stats=log_stats,
                 dit_load_aware_config=dit_load_aware_config,
-                prom_metrics=prom_metrics,
             )
             orchestrator.weight_sharing = weight_sharing
             ready_future.set_result((orchestrator, request_queue, output_queue, rpc_queue))
@@ -1409,6 +1407,7 @@ def _audio_stage_pool(
     output_processor: FakeOutputProcessor | MultimodalOutputProcessor | None = None,
     watermarker: Watermarker | None = None,
     strict: bool = True,
+    prom_metrics: OmniPrometheusMetrics | None = None,
 ) -> StagePool:
     return StagePool(
         0,
@@ -1416,6 +1415,7 @@ def _audio_stage_pool(
         output_processor=output_processor,
         watermarkers={"audio": watermarker or _OffsetAudioWatermarker()},
         strict_watermarking=strict,
+        prom_metrics=prom_metrics,
     )
 
 
@@ -1432,11 +1432,21 @@ def _diffusion_audio_output(request_id: str, sample_rate: int | None) -> OmniReq
     )
 
 
-async def _llm_audio_pool_with_request(watermarker: Watermarker, *, strict: bool = True, req_id: str) -> StagePool:
+async def _llm_audio_pool_with_request(
+    watermarker: Watermarker,
+    *,
+    strict: bool = True,
+    req_id: str,
+    prom_metrics: OmniPrometheusMetrics | None = None,
+) -> StagePool:
     """Build an LLM audio stage pool with the real output processor, and submit a request to it."""
     processor = MultimodalOutputProcessor(tokenizer=None, log_stats=False)
     pool = _audio_stage_pool(
-        _audio_stage_client("llm"), output_processor=processor, watermarker=watermarker, strict=strict
+        _audio_stage_client("llm"),
+        output_processor=processor,
+        watermarker=watermarker,
+        strict=strict,
+        prom_metrics=prom_metrics,
     )
     params = SamplingParams(detokenize=False)
     request = _processed_request(req_id, params)
@@ -1471,15 +1481,15 @@ async def _start_failing_stream(
     model_name: str, prom_metrics: OmniPrometheusMetrics, strict: bool, req_id: str
 ) -> StagePool:
     watermarker = _FailingAudioWatermarker(fail=False)
-    pool = await _llm_audio_pool_with_request(watermarker, strict=strict, req_id=req_id)
+    pool = await _llm_audio_pool_with_request(watermarker, strict=strict, req_id=req_id, prom_metrics=prom_metrics)
 
     # The first chunk is watermarked, and nothing is counted before the request ends
-    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False), prom_metrics=prom_metrics)
+    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False))
     assert _watermark_counts(model_name) == {}
 
     # The second chunk fails. Note that the error output ends the request if strict is True
     watermarker.fail = True
-    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False), prom_metrics=prom_metrics)
+    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False))
     return pool
 
 
@@ -1564,12 +1574,10 @@ async def test_finished_request_watermark_status_is_counted(
     # We use this tests's ID as model name to ensure Prometheus metrics don't pollute other tests
     model_name = request.node.nodeid
     stage0 = _audio_stage_client("diffusion")
-    pool = _audio_stage_pool(stage0, watermarker=watermarker_cls())
-    orchestrator_fixture = orchestrator_factory(
-        [stage0],
-        stage_pools=[pool],
-        prom_metrics=OmniPrometheusMetrics(model_name=model_name),
+    pool = _audio_stage_pool(
+        stage0, watermarker=watermarker_cls(), prom_metrics=OmniPrometheusMetrics(model_name=model_name)
     )
+    orchestrator_fixture = orchestrator_factory([stage0], stage_pools=[pool])
     req_id = "wm-req"
     try:
         await _enqueue_add_request(
@@ -1595,13 +1603,15 @@ async def test_diffusion_engine_error_is_counted_as_no_media(request: pytest.Fix
     """Ensure a diffusion engine error is counted as no media, since it has no output to watermark."""
     model_name = request.node.nodeid
     req_id = "error-req"
-    pool = _audio_stage_pool(_audio_stage_client("diffusion"))
+    pool = _audio_stage_pool(
+        _audio_stage_client("diffusion"), prom_metrics=OmniPrometheusMetrics(model_name=model_name)
+    )
     params = OmniDiffusionSamplingParams()
     state = OrchestratorRequestState(request_id=req_id, sampling_params_list=[params], final_stage_id=0)
     await pool.submit_initial(req_id, state, {"prompt": "a drum loop"})
 
     error_output = OmniRequestOutput.from_error(req_id, "This request failed!")
-    await pool.process_diffusion_output(error_output, prom_metrics=OmniPrometheusMetrics(model_name=model_name))
+    await pool.process_diffusion_output(error_output)
 
     assert _watermark_counts(model_name) == {"no_media": 1}
 
@@ -1614,7 +1624,9 @@ async def test_diffusion_output_without_audio_is_counted_as_no_media(
     """Ensure a finished request without audio to watermark is labeled as no_media."""
     model_name = request.node.nodeid
     req_id = "no-media-req"
-    pool = _audio_stage_pool(_audio_stage_client("diffusion"))
+    pool = _audio_stage_pool(
+        _audio_stage_client("diffusion"), prom_metrics=OmniPrometheusMetrics(model_name=model_name)
+    )
     params = OmniDiffusionSamplingParams()
     state = OrchestratorRequestState(request_id=req_id, sampling_params_list=[params], final_stage_id=0)
     await pool.submit_initial(req_id, state, {"prompt": "a drum loop"})
@@ -1622,7 +1634,7 @@ async def test_diffusion_output_without_audio_is_counted_as_no_media(
     # Get a valid audio output, and patch the parametrized bad value over it
     output = _diffusion_audio_output(req_id, sample_rate=16_000)
     output.multimodal_output["audio"] = audio
-    await pool.process_diffusion_output(output, prom_metrics=OmniPrometheusMetrics(model_name=model_name))
+    await pool.process_diffusion_output(output)
 
     assert _watermark_counts(model_name) == {"no_media": 1}
 
@@ -1651,7 +1663,7 @@ async def test_stream_failure_with_non_strict_watermark_increments_skipped(
 
     # With non-strict, nothing is counted until the request finishes, and then it's counted as skipped
     assert _watermark_counts(model_name) == {}
-    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=True), prom_metrics=prom_metrics)
+    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=True))
     assert _watermark_counts(model_name) == {"skipped": 1}
 
 
@@ -1670,15 +1682,13 @@ async def test_stream_ending_with_empty_chunk_is_counted_by_its_audio(
     model_name = request.node.nodeid
     prom_metrics = OmniPrometheusMetrics(model_name=model_name)
     req_id = "stream-req"
-    pool = await _llm_audio_pool_with_request(_OffsetAudioWatermarker(), req_id=req_id)
+    pool = await _llm_audio_pool_with_request(_OffsetAudioWatermarker(), req_id=req_id, prom_metrics=prom_metrics)
     for _ in range(audio_chunks):
-        await pool.process_llm_raw_outputs(
-            0, _llm_audio_chunk(req_id=req_id, finished=False), prom_metrics=prom_metrics
-        )
+        await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False))
 
     final_chunk = _llm_audio_chunk(req_id=req_id, finished=True)
     final_chunk.outputs[0].multimodal_output["model_outputs"] = []
-    await pool.process_llm_raw_outputs(0, final_chunk, prom_metrics=prom_metrics)
+    await pool.process_llm_raw_outputs(0, final_chunk)
     assert _watermark_counts(model_name) == counts
 
 
@@ -1700,14 +1710,10 @@ async def test_request_aborted_during_watermarking_is_not_counted(request: pytes
 
     watermarker = MagicMock()
     watermarker.watermark_output.side_effect = watermark_output
-    pool = await _llm_audio_pool_with_request(watermarker, req_id=req_id)
-    processing = asyncio.create_task(
-        pool.process_llm_raw_outputs(
-            0,
-            _llm_audio_chunk(req_id=req_id, finished=False),
-            prom_metrics=OmniPrometheusMetrics(model_name=model_name),
-        )
+    pool = await _llm_audio_pool_with_request(
+        watermarker, req_id=req_id, prom_metrics=OmniPrometheusMetrics(model_name=model_name)
     )
+    processing = asyncio.create_task(pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False)))
     # Wait until processing is paused mid-watermark, holding the watermark lock, with the req still in the processor
     assert await asyncio.to_thread(watermark_started.wait, timeout_sec)
 
@@ -1737,21 +1743,21 @@ async def test_watermark_period_is_counted_by_its_own_chunks(
     prom_metrics = OmniPrometheusMetrics(model_name=model_name)
     req_id = "resumable-req"
     watermarker = _FailingAudioWatermarker()
-    pool = await _llm_audio_pool_with_request(watermarker, strict=False, req_id=req_id)
+    pool = await _llm_audio_pool_with_request(watermarker, strict=False, req_id=req_id, prom_metrics=prom_metrics)
 
     # A period with a failed chunk is skipped if it's counted (e.g., a completed response), and not otherwise
-    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False), prom_metrics=prom_metrics)
-    pool.end_watermark_period([req_id], prom_metrics, count=count)
+    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False))
+    pool.end_watermark_period([req_id], count=count)
     assert _watermark_counts(model_name) == failed_period_counts
 
     # Run a successful watermarking and ensure the previous fail count doesn't carry forward too
     watermarker.fail = False
-    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False), prom_metrics=prom_metrics)
-    pool.end_watermark_period([req_id], prom_metrics, count=True)
+    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False))
+    pool.end_watermark_period([req_id], count=True)
     assert _watermark_counts(model_name) == failed_period_counts | {"watermarked": 1}
 
     # A period without output (e.g., a response without audio) doesn't carry forward the previous success either
-    pool.end_watermark_period([req_id], prom_metrics, count=True)
+    pool.end_watermark_period([req_id], count=True)
     assert _watermark_counts(model_name) == failed_period_counts | {"watermarked": 1, "no_media": 1}
 
 
@@ -1771,11 +1777,13 @@ async def test_ended_request_is_not_counted_again_at_watermark_period_end(
     prom_metrics = OmniPrometheusMetrics(model_name=model_name)
     req_id = "resumable-req"
     # Watermarking only fails with strict set here, which ends the request
-    pool = await _llm_audio_pool_with_request(_FailingAudioWatermarker(fail=strict), strict=strict, req_id=req_id)
+    pool = await _llm_audio_pool_with_request(
+        _FailingAudioWatermarker(fail=strict), strict=strict, req_id=req_id, prom_metrics=prom_metrics
+    )
 
-    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=finished), prom_metrics=prom_metrics)
+    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=finished))
     assert _watermark_counts(model_name) == counts
-    pool.end_watermark_period([req_id], prom_metrics, count=True)
+    pool.end_watermark_period([req_id], count=True)
     assert _watermark_counts(model_name) == counts
 
 
