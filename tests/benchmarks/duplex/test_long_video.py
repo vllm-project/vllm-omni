@@ -344,10 +344,12 @@ def test_request_timeout_marks_failure_and_joins_cleanup(tmp_path, monkeypatch):
     assert cleaned == [True]
 
 
-def test_accuracy_artifact_uses_standard_envelope(tmp_path, monkeypatch):
+@pytest.mark.parametrize("dataset", ["ovo-bench", "videomme-streaming"])
+def test_accuracy_artifact_uses_standard_envelope(tmp_path, monkeypatch, dataset):
     from datetime import datetime
 
-    from tests.e2e.accuracy.long_video_qa.validation import assert_accuracy_result, write_accuracy_result
+    from tests.dfx.perf.scripts.run_benchmark import assert_result
+    from tests.e2e.accuracy.long_video_qa.validation import write_accuracy_result
 
     monkeypatch.setenv("ACC_BENCH_RESULT_DIR", str(tmp_path))
     item = dict(
@@ -371,10 +373,11 @@ def test_accuracy_artifact_uses_standard_envelope(tmp_path, monkeypatch):
         failed=0,
         long_video_qa=score,
     )
-    assert_accuracy_result(result, {"long_video_ids": ["37"]}, 1)
+    params = {"dataset_name": dataset, "long_video_ids": ["37"]}
+    assert_result(result, params, 1)
     path = write_accuracy_result(
         result,
-        args=["--dataset-name", "ovo-bench", "--dataset-path", "annotations.json", "--max-concurrency", "8"],
+        args=["--dataset-name", dataset, "--dataset-path", "annotations.json", "--max-concurrency", "8"],
         num_prompts=1,
         returncode=0,
         test_name="test_joyai_long_video_qa",
@@ -382,7 +385,7 @@ def test_accuracy_artifact_uses_standard_envelope(tmp_path, monkeypatch):
         when=datetime(2026, 11, 14, 12, 0, 0),
     )
     assert path.parent == tmp_path
-    assert path.name == "result_acc_JoyAI-VL-Interaction-Preview_ovo-bench_20261114_120000.json"
+    assert path.name == f"result_acc_JoyAI-VL-Interaction-Preview_{dataset}_20261114_120000.json"
     saved = json.loads(path.read_text())
     assert saved["Hardware"] == "H800"
     assert saved["max_concurrency"] == 8
@@ -390,4 +393,8 @@ def test_accuracy_artifact_uses_standard_envelope(tmp_path, monkeypatch):
     assert saved["generation"] == {"completed": 1, "failed": 0}
     score["valid_answers"] = 0
     with pytest.raises(AssertionError, match="Missing or invalid"):
-        assert_accuracy_result(result, {}, 1)
+        assert_result(result, params, 1)
+    score["valid_answers"] = 1
+    score["artifact_error"] = "result file could not be written"
+    with pytest.raises(AssertionError, match="result file could not be written"):
+        assert_result(result, params, 1)

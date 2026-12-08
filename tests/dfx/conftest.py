@@ -397,7 +397,7 @@ def load_benchmark_configs(
         return configs
     if config_dir is None:
         raise ValueError("load_benchmark_configs requires config_path or config_dir")
-    configs: list[dict[str, Any]] = []
+    configs = []
     for path in sorted(config_dir.glob("*.json")):
         loaded = load_configs(str(path))
         _reject_retired_perf_schema(loaded, str(path.resolve()))
