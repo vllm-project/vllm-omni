@@ -20,6 +20,12 @@ def _is_npu_tensor(x: torch.Tensor) -> bool:
     return x.device.type == "npu"
 
 
+def rms_norm_npu(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    import torch_npu
+
+    return torch_npu.npu_rms_norm(x, gamma=weight, epsilon=eps)[0]
+
+
 class LayerNorm(nn.LayerNorm, CustomOp):
     """
     LayerNorm implementation that inherits from both ``nn.LayerNorm`` and ``CustomOp``.
@@ -155,30 +161,24 @@ class RMSNorm(CustomOp):
         """
         if not _is_npu_tensor(x):
             return self.forward_native(x, residual)
-        import torch_npu
+        if residual is None:
+            return rms_norm_npu(x, self.weight, self.variance_epsilon)
 
-        if residual is not None:
-            if x.dtype == residual.dtype:
-                output, _, updated_residual = torch_npu.npu_add_rms_norm(
-                    x,
-                    residual,
-                    self.weight,
-                    self.variance_epsilon,
-                )
-                return output, updated_residual
+        if x.dtype == residual.dtype:
+            import torch_npu
 
-            # Materialize the promoted sum before normalization.
-            updated_residual = residual + x
-            output = torch_npu.npu_rms_norm(
-                updated_residual,
-                gamma=self.weight.to(updated_residual.dtype),
-                epsilon=self.variance_epsilon,
-            )[0]
+            output, _, updated_residual = torch_npu.npu_add_rms_norm(
+                x,
+                residual,
+                self.weight,
+                self.variance_epsilon,
+            )
             return output, updated_residual
 
-        output = torch_npu.npu_rms_norm(x, gamma=self.weight, epsilon=self.variance_epsilon)[0]
-
-        return output
+        # Materialize the promoted sum before normalization.
+        updated_residual = residual + x
+        output = rms_norm_npu(updated_residual, self.weight.to(updated_residual.dtype), self.variance_epsilon)
+        return output, updated_residual
 
     def forward_native(
         self,

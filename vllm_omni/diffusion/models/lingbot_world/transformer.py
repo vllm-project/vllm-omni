@@ -133,9 +133,9 @@ class _LingBotRMSNorm(nn.Module):
             and value.dtype in (torch.float16, torch.bfloat16, torch.float32)
             and self.weight.dtype in (value.dtype, torch.float32)
         ):
-            from vllm_omni.platforms.npu.models.lingbot_world.norm import projection_rms_norm
+            from vllm_omni.diffusion.layers.norm import rms_norm_npu
 
-            return projection_rms_norm(value, self.weight, self.eps)
+            return rms_norm_npu(value, self.weight, self.eps)
 
         value_float = value.float()
         sum_of_squares = value_float.pow(2).sum(dim=-1, keepdim=True)
@@ -1017,9 +1017,10 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
 
     def enable_npu_qk_rmsnorm(self) -> None:
         """Enable the guarded NPU RMSNorm path for every Q/K projection."""
-        for module in self.modules():
-            if isinstance(module, _LingBotRMSNorm):
-                module.use_npu_kernel = True
+        for block in self.blocks:
+            for attention in (block.self_attn, block.cross_attn):
+                attention.norm_q.use_npu_kernel = True
+                attention.norm_k.use_npu_kernel = True
 
     def _stage_timestep_projection(self, projection: torch.Tensor) -> torch.Tensor:
         """Hand the blocks the timestep projection from a buffer whose address never changes.
