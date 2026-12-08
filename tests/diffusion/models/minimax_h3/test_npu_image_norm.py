@@ -214,7 +214,10 @@ def test_temporal_merge_materializes_contiguous_kernel_input(monkeypatch):
     assert merged_layouts == [False]
     assert len(fused_inputs) == 1
     assert fused_inputs[0].is_contiguous()
-    assert torch.equal(actual, expected)
+    # The batched fused reduction and the per-frame reference can differ by
+    # 1 ULP depending on CPU reduction order (observed max_abs 1.19e-7 in the
+    # project CPU environment); the layout contract is what this test guards.
+    torch.testing.assert_close(actual, expected, rtol=0, atol=1e-6)
 
 
 def test_missing_backend_does_not_install(monkeypatch):
