@@ -51,7 +51,7 @@ from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineL
 from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComponentDiscovery
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
 from vllm_omni.diffusion.offloader import OffloadPlan
-from vllm_omni.diffusion.offloader.config import TEXT_ENCODER_COMPONENT
+from vllm_omni.diffusion.offloader.config import TEXT_ENCODER_COMPONENT, resolve_offload
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
@@ -76,6 +76,7 @@ from .minimax_h3_transformer import MiniMaxH3DiTModel, MiniMaxH3RefinedText
 from .packed_sequence import minimax_h3_packed_sequence_ref2va_blocks
 from .packed_tokens import minimax_h3_patchify_video_latent, minimax_h3_unpatchify_video_tokens
 from .pipeline_minimax_h3 import MiniMaxH3Pipeline, _broadcast_tensor, _dit_rank_world
+from .runtime_dtype import set_sequence_dtype
 
 logger = init_logger(__name__)
 
@@ -260,6 +261,26 @@ def _euler_target_step(rows: torch.Tensor, velocity: torch.Tensor, n_cond: int, 
     target.copy_(target + delta * velocity[n_cond:].float())
 
 
+def _debug_save(directory: str | None, name: str, tensor: torch.Tensor) -> None:
+    """Persist an intermediate tensor (``VLLM_OMNI_H3_IMAGE_DEBUG_DIR``)."""
+    if not directory:
+        return
+    try:
+        path = Path(directory)
+        path.mkdir(parents=True, exist_ok=True)
+        data = tensor.detach().float().cpu()
+        torch.save(data, path / f"{name}.pt")
+        logger.info(
+            "H3 image debug: %s shape=%s max=%.4f std=%.4f",
+            name,
+            tuple(data.shape),
+            float(data.abs().max()),
+            float(data.std()),
+        )
+    except Exception as exc:  # pragma: no cover - debug only
+        logger.warning("H3 image debug dump failed for %s: %s", name, exc)
+
+
 def _image_packed_seq_len(used_rows: int) -> int:
     """Used rows (text + target + references) rounded up to 16, plus 16 rows."""
     return ((used_rows + 15) // 16) * 16 + 16
@@ -355,6 +376,7 @@ class MiniMaxH3ImagePipeline(
         del prefix
         super().__init__()
         self.od_config = od_config
+        self.dtype = od_config.dtype
         self.device = get_local_device()
         parallel = od_config.parallel_config
         if int(parallel.cfg_parallel_size) != 1:
@@ -408,6 +430,11 @@ class MiniMaxH3ImagePipeline(
         from vllm_omni.quantization import resolve_component_quant_config
 
         transformer_quant_config = resolve_component_quant_config(od_config.quantization_config, "transformer")
+        # Blocks and the AdaLN cache size themselves from the packed-stream
+        # dtype, so pin it before the transformer allocates. The DiT model is
+        # shared with the H3 video pipeline, which keeps its released BF16
+        # layout; only this pipeline follows `od_config.dtype`.
+        set_sequence_dtype(self.dtype)
         self.transformer = MiniMaxH3DiTModel(od_config, quant_config=transformer_quant_config)
         if self.transformer.arch.audio_enabled:
             raise ValueError("MiniMax-H3-Image requires an audio-free DiT (audio_enabled: false)")
@@ -441,8 +468,6 @@ class MiniMaxH3ImagePipeline(
                 )
         independent = self.transformer.independently_managed_offload_paths()
         if retain:
-            from vllm_omni.diffusion.offloader.config import resolve_offload
-
             if not independent or resolve_offload(od_config).resident_layers <= 0:
                 raise ValueError("Retained cores need CPU AdaLN and resident DLO")
         if independent:
@@ -458,6 +483,7 @@ class MiniMaxH3ImagePipeline(
 
         dit_group, rank, dit_world = _dit_rank_world()
         self._dit_rank = rank
+        self._debug_dir = os.environ.get("VLLM_OMNI_H3_IMAGE_DEBUG_DIR") or None
         # VAE tiles are spread over every DiT rank; each tile keeps its
         # single-rank kernels, so outputs do not depend on the rank count.
         tile_parallel = (od_config.additional_config or {}).get("vae_tile_parallel", True)
@@ -480,11 +506,20 @@ class MiniMaxH3ImagePipeline(
         self.text_encoder_tp_size = tp_size
         self.text_encoder_group = self._build_text_encoder_group(tp_size)
         encoder_root = self._resolve_text_encoder_root(model_index, root)
+        # Online DiT quantization initializes the pipeline on the accelerator.
+        # Keep the large offloaded text tower on CPU during loading. Preserve
+        # the vision tower's initialization device: its FP32 RoPE frequencies
+        # depend on that device's arithmetic. The offloader owns runtime moves.
+        text_model_init_device = (
+            torch.device("cpu") if resolve_offload(od_config).offloads(TEXT_ENCODER_COMPONENT) else None
+        )
         self.text_encoder = MiniMaxH3Qwen3VLEncoder(
             os.path.join(encoder_root, "text_encoder"),
             device=self.device,
             load_model=rank < tp_size,
             encoder_group=self.text_encoder_group,
+            text_model_init_device=text_model_init_device,
+            dtype=self.dtype,
         )
         if rank >= tp_size:
             # Ranks outside the text-encoder TP group hold no encoder weights.
@@ -512,6 +547,9 @@ class MiniMaxH3ImagePipeline(
         # agreement with the reference (MiniMaxH3Qwen3VLEncoder.cudnn_sdp).
         self.text_encoder.cudnn_sdp = cudnn_sdp
         self.vae = MiniMaxH3ImageVAE.from_pretrained(root / "vae").to(self.device)
+        # The native VAE keeps FP32 weights; the decoder runs in the pipeline
+        # dtype so FP16-only platforms avoid BF16 vector-unit matmuls.
+        self.vae.decode_dtype = self.dtype
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=od_config.enable_diffusion_pipeline_profiler
         )
@@ -709,7 +747,11 @@ class MiniMaxH3ImagePipeline(
                 self.text_encoder.load_to_device()
                 hidden = self.text_encoder.encode_ids(ids, **vision)
             hidden = hidden[:text_len]
-        hidden = _broadcast_tensor(hidden, dtype=torch.bfloat16, device=self.device)
+        hidden = _broadcast_tensor(hidden, dtype=self.dtype, device=self.device)
+        if os.environ.get("VLLM_OMNI_H3_IMAGE_DEBUG_TEXT") == "zeros":
+            hidden = torch.zeros_like(hidden)
+        if self._debug_dir is not None and self._dit_rank == 0:
+            _debug_save(self._debug_dir, "text_hidden", hidden)
         return hidden.cpu(), tags
 
     def _encode_references(
@@ -785,7 +827,11 @@ class MiniMaxH3ImagePipeline(
                     refined_text=refined_text,
                     **kwargs,
                 )
+                if self._debug_dir is not None and self._dit_rank == 0:
+                    _debug_save(self._debug_dir, f"velocity_{step}", velocity)
                 _euler_target_step(video_rows, velocity, n_cond, deltas[step])
+                if self._debug_dir is not None and self._dit_rank == 0:
+                    _debug_save(self._debug_dir, f"rows_{step}", video_rows[n_cond:])
                 progress_bar.update()
         return video_rows[n_cond:]
 
@@ -803,6 +849,8 @@ class MiniMaxH3ImagePipeline(
         # Draw 1: target noise; draw 2: per-reference anchor noise; draw 3 (in
         # the VAE encode): per-reference posterior samples.
         target_noise = self._noise_rows(generator, latent_h, latent_w)
+        if self._debug_dir is not None and self._dit_rank == 0:
+            _debug_save(self._debug_dir, "target_noise", target_noise)
         vae_refs = [_bound_reference(image, MINIMAX_H3_IMAGE_VAE_SHORT_EDGE) for image in references]
         grids = [minimax_h3_image_reference_grid(*image.size) for image in vae_refs]
         anchor_noise = [self._noise_rows(generator, h, w) for h, w in grids]
@@ -831,6 +879,8 @@ class MiniMaxH3ImagePipeline(
         latent = minimax_h3_unpatchify_video_tokens(
             target.float(), latent_shape=(1, latent_h // 2, latent_w // 2, _LATENT_CHANNELS), patch_size=_PATCH
         )
+        if self._debug_dir is not None and self._dit_rank == 0:
+            _debug_save(self._debug_dir, "final_latent", latent)
         if parsed["output_type"] == "latent":
             return DiffusionOutput(output=latent)
         check_request_cancellation()

@@ -8,6 +8,11 @@ import torch
 from tests.helpers.mark import hardware_marks
 from vllm_omni.diffusion.models.minimax_h3.image_vae import MiniMaxH3ImageVAE
 
+# The tile graph path needs a real CUDA device; accelerator builds without it
+# (e.g. Ascend NPU) must skip before the first ``.cuda()`` call.
+if not torch.cuda.is_available():
+    pytest.skip("CUDA graph tile decode requires a CUDA device", allow_module_level=True)
+
 pytestmark = [
     pytest.mark.core_model,
     pytest.mark.diffusion,

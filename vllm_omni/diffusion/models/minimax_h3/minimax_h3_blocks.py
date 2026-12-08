@@ -44,6 +44,12 @@ from vllm_omni.diffusion.offloader.module_residency import BoundedAllocatorCache
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache
 from .ops.fc1_swiglu import fc1_swiglu, fc1_swiglu_supported
+from .runtime_dtype import (
+    attention_branch_scale,
+    mlp_branch_scale,
+    residual_dtype,
+    sequence_dtype,
+)
 from .vdnh3 import VDNConfig, VDNH3HybridAttention
 
 if TYPE_CHECKING:
@@ -52,7 +58,7 @@ if TYPE_CHECKING:
     from .reference_isolation import MiniMaxH3ReferenceIsolation
     from .reference_kv_cache import MiniMaxH3ReferenceKVTier2State
 
-_BF16_DTYPE = torch.bfloat16
+
 _FP32_DTYPE = torch.float32
 
 
@@ -192,11 +198,11 @@ class MiniMaxH3DiTArchConfig:
         return arch
 
 
-def _norm(size: int, *, eps: float, dtype: torch.dtype = _BF16_DTYPE) -> RMSNorm:
+def _norm(size: int, *, eps: float, dtype: torch.dtype | None = None) -> RMSNorm:
     # RMSNorm uses fp32 accumulation with bf16 inputs and outputs.
     # torch.nn.RMSNorm upcasts reduced-precision inputs for the variance
     # reduction, matching that accumulation semantic.
-    return RMSNorm(size, eps=eps, dtype=dtype)
+    return RMSNorm(size, eps=eps, dtype=sequence_dtype() if dtype is None else dtype)
 
 
 class MiniMaxH3Attention(nn.Module):
@@ -227,13 +233,16 @@ class MiniMaxH3Attention(nn.Module):
             total_num_heads=self.total_num_heads,
             total_num_kv_heads=self.total_num_heads,
             bias=False,
-            params_dtype=_BF16_DTYPE,
+            params_dtype=sequence_dtype(),
             quant_config=quant_config,
             prefix=f"{prefix}.qkv_proj",
             return_bias=True,
         )
         self.num_heads = self.qkv_proj.num_heads
         self.num_kv_heads = self.qkv_proj.num_kv_heads
+        # Pre-scale of `out_proj`'s operands; set by a block whose residual
+        # stream outgrows the FP16 range (see `runtime_dtype`).
+        self.branch_input_scale = 1.0
         self.rot_dim = 6 * arch.rope_inv_freq_len
         self.q_norm = _norm(arch.attention_head_dim, eps=arch.qk_norm_eps)
         self.k_norm = _norm(arch.attention_head_dim, eps=arch.qk_norm_eps)
@@ -243,7 +252,7 @@ class MiniMaxH3Attention(nn.Module):
             arch.hidden_size,
             bias=False,
             input_is_parallel=True,
-            params_dtype=_BF16_DTYPE,
+            params_dtype=sequence_dtype(),
             quant_config=quant_config,
             prefix=f"{prefix}.out_proj",
         )
@@ -288,7 +297,7 @@ class MiniMaxH3Attention(nn.Module):
             self._gate_hidden_size,
             self.total_num_heads * self.head_dim,
             bias=False,
-            params_dtype=_BF16_DTYPE,
+            params_dtype=sequence_dtype(),
             quant_config=self._gate_quant_config,
             prefix=self._gate_prefix,
         )
@@ -316,6 +325,11 @@ class MiniMaxH3Attention(nn.Module):
 
     def enable_vdn(self, config: VDNConfig) -> None:
         """Attach the learned half of VDN-H3 hybrid attention (see ``vdnh3.py``)."""
+        if self.branch_input_scale != 1.0:
+            # VDN adds a second projection to the branch after `out_proj`, so the
+            # power-of-two pre-scale that keeps FP16 serving inside range would
+            # no longer cover the whole branch.
+            raise ValueError("VDN-H3 hybrid attention needs a BF16 platform; FP16 serving pre-scales the branch")
         backend = self.attention.attn_backend.get_name()
         if backend != "VDNH3_ATTN":
             raise ValueError(f"VDN-H3 attention needs the VDNH3_ATTN backend, but {self._prefix} resolved {backend}")
@@ -591,6 +605,10 @@ class MiniMaxH3Attention(nn.Module):
         if self.vdn is not None:
             out = self.vdn.gate_softmax(out, x)
         out = out.reshape(total, self.num_heads * self.head_dim)
+        if self.branch_input_scale != 1.0:
+            # H3's attention output leaves the FP16 range on an FP16 platform;
+            # the block folds the compensating factor into the AdaLN gate.
+            out = out * self.branch_input_scale
         out, _ = self.out_proj(out)
         if self.vdn is not None:
             out = self.vdn.add_linear(out, x, q_raw, k_raw, v, vdn_window)
@@ -611,7 +629,7 @@ class MiniMaxH3MLP(nn.Module):
             [arch.ffn_hidden_size, arch.ffn_hidden_size],
             bias=False,
             gather_output=False,
-            params_dtype=_BF16_DTYPE,
+            params_dtype=sequence_dtype(),
             quant_config=quant_config,
             prefix=f"{prefix}.fc1",
         )
@@ -623,13 +641,25 @@ class MiniMaxH3MLP(nn.Module):
             arch.hidden_size,
             bias=False,
             input_is_parallel=True,
-            params_dtype=_BF16_DTYPE,
+            params_dtype=sequence_dtype(),
             quant_config=quant_config,
             prefix=f"{prefix}.fc2",
         )
+        # Pre-scale of `fc2`'s operands; set by a block whose residual stream
+        # outgrows the FP16 range (see `runtime_dtype`).
+        self.branch_input_scale = 1.0
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self._fuse_fc1_swiglu(x):
+        if self.branch_input_scale != 1.0:
+            # Pre-scale the `up` half before the SwiGLU. The activation output
+            # is what leaves the FP16 range, and the product is exact under a
+            # power-of-two scaling of its linear operand; the block folds the
+            # compensating factor into the AdaLN gate. The fused kernel applies
+            # the activation internally, so the scaled path stays unfused.
+            hidden, _ = self.fc1(x)
+            hidden[..., hidden.shape[-1] // 2 :] *= self.branch_input_scale
+            hidden = self.act_fn(hidden)
+        elif self._fuse_fc1_swiglu(x):
             hidden = fc1_swiglu(x, self.fc1.weight)
         else:
             hidden, _ = self.fc1(x)
@@ -690,7 +720,7 @@ class MiniMaxH3AdalnProj(nn.Module):
                 out_features,
                 bias=True,
                 gather_output=True,
-                params_dtype=_BF16_DTYPE,
+                params_dtype=sequence_dtype(),
                 quant_config=quant_config,
                 prefix=f"{prefix}.linear",
             )
@@ -745,10 +775,10 @@ class MiniMaxH3AdalnProj(nn.Module):
         def project() -> torch.Tensor:
             x = nn.functional.silu(t_emb)
             if self._weight_stager is None:
-                return self.linear(x.to(_BF16_DTYPE))[0]
+                return self.linear(x.to(sequence_dtype()))[0]
             self._weight_stager.load()
             try:
-                return self.linear(x.to(_BF16_DTYPE))[0]
+                return self.linear(x.to(sequence_dtype()))[0]
             finally:
                 self._weight_stager.offload()
 
@@ -823,6 +853,16 @@ class MiniMaxH3DiTBlock(nn.Module):
             prefix=f"{prefix}.adaln_proj",
             adaln_cache=adaln_cache,
         )
+        # The residual stream accumulates in `residual_dtype()` while the two
+        # branch projections keep `sequence_dtype()` operands. On a platform
+        # whose sequence dtype is FP16 the branches are pre-scaled and the
+        # factor is applied to the gates, which is where the branch meets the
+        # stream. On BF16 every factor stays 1.0 and the block is unchanged.
+        self.stream_dtype = residual_dtype()
+        self.attn.branch_input_scale = attention_branch_scale()
+        self.mlp.branch_input_scale = mlp_branch_scale()
+        self._attn_rescale = 1.0 / self.attn.branch_input_scale
+        self._mlp_rescale = 1.0 / self.mlp.branch_input_scale
 
     def forward(
         self,
@@ -860,6 +900,15 @@ class MiniMaxH3DiTBlock(nn.Module):
             scale_mlp,
             gate_mlp,
         ) = self.adaln_proj(t_emb)
+        if x.dtype != self.stream_dtype:
+            x = x.to(self.stream_dtype)
+        if self._attn_rescale != 1.0:
+            # Undo the branch pre-scale. The factor is a power of two, so the
+            # rescale is exact; it is applied in FP32 because the folded gate
+            # leaves the range the FP16 gate parameters were loaded with.
+            gate_msa = gate_msa.float() * self._attn_rescale
+        if self._mlp_rescale != 1.0:
+            gate_mlp = gate_mlp.float() * self._mlp_rescale
 
         if pending_gate is None:
             residual = x
@@ -870,6 +919,7 @@ class MiniMaxH3DiTBlock(nn.Module):
                 scale_msa,
                 combined_indices,
                 self.norm1.variance_epsilon,
+                out_dtype=sequence_dtype(),
             )
         else:
             residual, h = indexed_gate_rms_norm_scale_shift(
@@ -881,6 +931,7 @@ class MiniMaxH3DiTBlock(nn.Module):
                 scale_msa,
                 combined_indices,
                 self.norm1.variance_epsilon,
+                modulated_dtype=sequence_dtype(),
             )
         h = self.attn(
             h,
@@ -907,6 +958,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             scale_mlp,
             combined_indices,
             self.norm2.variance_epsilon,
+            modulated_dtype=sequence_dtype(),
         )
         residual = x
         h = self.mlp(h)

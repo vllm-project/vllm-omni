@@ -1144,11 +1144,16 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         load_model: bool,
         encoder_group: Any | None = None,
         quant_config: QuantizationConfig | None = None,
+        text_model_init_device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
     ) -> None:
         super().__init__()
         self.device_target = device
         self.encoder_group = encoder_group
         self.quant_config = quant_config
+        # The released Qwen3-VL tower is BF16. Platforms without BF16 matrix
+        # hardware (Ascend 310P) pass FP16 so the tower matches the DiT stream.
+        self.dtype = torch.bfloat16 if dtype is None else dtype
         self.image_token_id = 151655
         self.video_token_id = 151656
         self._tp_size = 1
@@ -1193,16 +1198,21 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
                 quant_config.block_name_to_quantize = [_MINIMAX_H3_TEXT_LAYER_PREFIX]
             self.quant_config = quant_config
         _validate_encoder_quant_config(quant_config)
-        dtype = torch.bfloat16
+        dtype = self.dtype
         self.vision = MiniMaxH3Qwen3VLVisionModel(config.vision_config)
         self.vision.to(dtype=dtype)
-        self.text_model = MiniMaxH3Qwen3VLTextModel(
-            encoder_group,
-            config.text_config,
-            MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER,
-            dtype,
-            quant_config=quant_config,
-        )
+        # A loader may quantize the DiT on the accelerator while keeping this
+        # unquantized text tower on CPU. Vision initialization stays outside
+        # this scope so its fixed FP32 rotary table keeps the original math.
+        text_init_context = text_model_init_device if text_model_init_device is not None else nullcontext()
+        with text_init_context:
+            self.text_model = MiniMaxH3Qwen3VLTextModel(
+                encoder_group,
+                config.text_config,
+                MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER,
+                dtype,
+                quant_config=quant_config,
+            )
         if not isinstance(quant_config, FastH3NVFP4Config):
             self.text_model.to(dtype=dtype)
         logger.info(
@@ -1385,7 +1395,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
 
         if pixel_values is not None:
             image_embeds, deepstack_image_embeds = self.vision(
-                pixel_values.to(device, torch.bfloat16),
+                pixel_values.to(device, self.dtype),
                 image_grid_thw.to(device, torch.long),
             )
             image_embeds = image_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
@@ -1393,7 +1403,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
         if pixel_values_videos is not None:
             video_embeds, deepstack_video_embeds = self.vision(
-                pixel_values_videos.to(device, torch.bfloat16),
+                pixel_values_videos.to(device, self.dtype),
                 video_grid_thw.to(device, torch.long),
             )
             video_embeds = video_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
@@ -1424,7 +1434,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         expected = (int(ids.shape[1]), MINIMAX_H3_QWEN3VL_HIDDEN_DIM)
         if tuple(hidden.shape) != expected:
             raise ValueError(f"unexpected Qwen3-VL hidden shape {tuple(hidden.shape)}, expected {expected}")
-        return hidden.to(torch.bfloat16)
+        return hidden.to(self.dtype)
 
     def _get_placeholder_mask(
         self,

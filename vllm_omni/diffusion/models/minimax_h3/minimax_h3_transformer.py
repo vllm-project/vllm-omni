@@ -47,7 +47,6 @@ from .adaln_cache import MiniMaxH3RuntimeAdalnCache
 from .controlnet import MiniMaxH3ControlNet
 from .fasth3 import _resolve_native_target
 from .minimax_h3_blocks import (
-    _BF16_DTYPE,
     _FP32_DTYPE,
     MINIMAX_H3_ADALN_MODALITY_NUM,
     MiniMaxH3AdalnProj,
@@ -59,6 +58,7 @@ from .minimax_h3_blocks import (
     _ring_sequence_parallel_is_active,
 )
 from .reference_isolation import reference_isolation_enabled
+from .runtime_dtype import residual_dtype, sequence_dtype
 from .vdnh3 import VDNConfig
 
 if TYPE_CHECKING:
@@ -401,7 +401,7 @@ def _build_rope_table(freqs: torch.Tensor) -> torch.Tensor:
     return torch.cat(
         (torch.cos(freqs[..., :half]), torch.sin(freqs[..., :half])),
         dim=-1,
-    ).to(_BF16_DTYPE)
+    ).to(sequence_dtype())
 
 
 class MiniMaxH3TimeEmbedder(nn.Module):
@@ -574,7 +574,9 @@ class MiniMaxH3FinalLayer(nn.Module):
     ) -> None:
         super().__init__()
         video_patch_dim = arch.latents_dim * arch.patch_size[0] * arch.patch_size[1] * arch.patch_size[2]
-        self.norm = _norm(arch.hidden_size, eps=arch.final_norm_eps)
+        # The output norm reads the residual stream, so it follows the stream
+        # dtype rather than the matmul dtype.
+        self.norm = _norm(arch.hidden_size, eps=arch.final_norm_eps, dtype=residual_dtype())
         self.adaln_proj = MiniMaxH3AdalnProj(
             arch,
             arch.final_adaln_out_features,
@@ -1017,7 +1019,7 @@ class MiniMaxH3DiTModel(nn.Module):
             arch.hidden_size,
             bias=True,
             gather_output=True,
-            params_dtype=_BF16_DTYPE,
+            params_dtype=sequence_dtype(),
             quant_config=quant_config,
             prefix="condition_proj",
         )
@@ -1184,8 +1186,8 @@ class MiniMaxH3DiTModel(nn.Module):
             )
         if rope_table.device != device:
             raise ValueError(f"rope_table device {rope_table.device} must match x device {device}.")
-        if rope_table.dtype != _BF16_DTYPE:
-            raise ValueError(f"rope_table must be {_BF16_DTYPE}, got {rope_table.dtype}.")
+        if rope_table.dtype != sequence_dtype():
+            raise ValueError(f"rope_table must be {sequence_dtype()}, got {rope_table.dtype}.")
 
     def _apply(self, fn, recurse=True):
         # Derived outputs must not keep the old device alive after offload/move.
@@ -1452,7 +1454,7 @@ class MiniMaxH3DiTModel(nn.Module):
 
         text_embed = None if refined_text is None else refined_text.rows
         if text_embed is None:
-            text_rows = text_embeddings_selected.to(device=device, dtype=_BF16_DTYPE)
+            text_rows = text_embeddings_selected.to(device=device, dtype=sequence_dtype())
             text_embed, _ = self.condition_proj(text_rows)
             text_embed = self.token_refiner(
                 text_embed,
@@ -1465,25 +1467,28 @@ class MiniMaxH3DiTModel(nn.Module):
         if text_local_indices is not None:
             text_embed = text_embed.index_select(0, text_local_indices)
 
+        # The block stack accumulates in the residual dtype, which is wider
+        # than the matmul dtype on an FP16 platform (see `runtime_dtype`).
+        stream_dtype = residual_dtype()
         embeddings = torch.zeros(
             (local_len, self.hidden_size),
             device=device,
-            dtype=_BF16_DTYPE,
+            dtype=stream_dtype,
         )
         embeddings.index_copy_(
             0,
             text_local_pos,
-            text_embed.to(_BF16_DTYPE)[: text_local_pos.shape[0]],
+            text_embed.to(stream_dtype)[: text_local_pos.shape[0]],
         )
         embeddings.index_copy_(
             0,
             img_local_pos,
-            video_embed.to(_BF16_DTYPE)[: img_local_pos.shape[0]],
+            video_embed.to(stream_dtype)[: img_local_pos.shape[0]],
         )
         embeddings.index_copy_(
             0,
             audio_local_pos,
-            audio_embed.to(_BF16_DTYPE)[: audio_local_pos.shape[0]],
+            audio_embed.to(stream_dtype)[: audio_local_pos.shape[0]],
         )
 
         t_emb = self.time_embedder(unique_timesteps)

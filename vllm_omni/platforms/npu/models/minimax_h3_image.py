@@ -221,7 +221,7 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
                 outputs.extend(decoded.split(1, dim=0))
             return outputs
         if streams_runner is None:
-            streams_runner = _NPUTileGraphs(original_tile, autocast_dtype=torch.bfloat16)
+            streams_runner = _NPUTileGraphs(original_tile, autocast_dtype=vae.decode_dtype)
             streams_runner.replicas = stream_count
         return streams_runner.map(tiles)
 
