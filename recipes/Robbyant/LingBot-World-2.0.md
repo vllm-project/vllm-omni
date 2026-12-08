@@ -357,6 +357,38 @@ Official `generate.py` accuracy and performance numbers, together with
 generation artifacts, are recorded in the PR validation section for the exact
 tested commit.
 
+### Multi-card realtime perf-test deployments (not yet measured)
+
+Two DFX realtime perf cases cover the larger topologies. Neither has a recorded
+measurement yet and both ship without a baseline, so the nightly
+`--assert-baseline` run records metrics without a regression gate. This
+section makes no performance claim.
+
+| Case | Hardware | Deploy config | Key settings |
+| --- | --- | --- | --- |
+| `test_lingbot_world_realtime_cuda_usp4` | 4x H100 | `benchmarks/lingbot_world/configs/usp4_compiled.yaml` | Ulysses SP=4, TP=1, compiled (`enforce_eager: false`), `lingbot_vae_spatial_sharding: true`, BF16, resident weights |
+| `test_lingbot_world_realtime_npu_a2_usp8` | 8x Ascend 910B (A2) | `benchmarks/lingbot_world/configs/npu_usp8_resident.yaml` | Ulysses SP=8, TP=1, eager (no inductor on NPU), `lingbot_vae_spatial_sharding: true`, BF16, resident weights |
+
+Both use the default checkpoint revision without quantization and the existing
+workload: 832x480, concurrency 1, three prompts of 40 measured chunks after an
+8-chunk session warmup, seed 42. `vae_patch_parallel_size` is not set because
+the pipeline rejects values above 1. If the resident 8x910B deployment runs out
+of memory, the config header documents the text-encoder offload fallback.
+
+Run a case on a host with the matching cards:
+
+```bash
+pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline \
+  --test-config-file tests/dfx/perf/tests/test_lingbot_world_realtime.json \
+  -m "full_model and diffusion and cuda and H100 and cards_4" --run-level full_model
+# 8x910B: -m "full_model and diffusion and npu and A2 and cards_8"
+```
+
+Each result record reports `dataset_name: test_lingbot_world_realtime.json`
+(the benchmark backend stays `realtime-video`, kept as `dataset_backend`) with
+the card count, platform, parallel sizes, dtype, step count, and VAE sharding
+flag as typed fields.
+
 ## Current limitations
 
 - Only the 14B causal-fast checkpoint is supported.

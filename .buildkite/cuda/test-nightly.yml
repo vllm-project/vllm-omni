@@ -492,6 +492,18 @@ steps:
         commands:
           - export BENCHMARK_DIR=tests/dfx/perf/results
           - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_lingbot_world_realtime.json -m "full_model and diffusion and cuda and H100 and cards_2" --run-level full_model
+      # USP4 + spatially sharded VAE decode on four H100s (issue #192 GPU row). The case has no
+      # baseline yet, so --assert-baseline records metrics and skips the regression gate.
+      - label: ":full_moon: Diffusion X2V · LingBot World Perf Test · 4-GPU"
+        key: lingbot-cuda-nightly-performance-4gpu
+        source_file_dependencies: lingbot_world_perf
+        timeout_in_minutes: 60
+        mirror_hardwares: h100_4
+        artifact_paths:
+          - "tests/dfx/perf/results/*.json"
+        commands:
+          - export BENCHMARK_DIR=tests/dfx/perf/results
+          - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_lingbot_world_realtime.json -m "full_model and diffusion and cuda and H100 and cards_4" --run-level full_model
       - label: ":full_moon: Diffusion X2V · LingBot World Accuracy Test"
         key: lingbot-cuda-nightly-accuracy
         source_file_dependencies: lingbot_world_accuracy

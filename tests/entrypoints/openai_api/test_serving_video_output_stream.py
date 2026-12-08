@@ -2007,3 +2007,1745 @@ async def test_video_abort_passes_deadline_to_rpc_waiter(mocker: MockerFixture):
     transport._router.unregister.assert_called_once()
     message = transport._request_queue.put.call_args.args[0]
     assert message.request_ids == ["internal"]
+
+
+def test_video_stream_perf_disabled_adds_no_perf_fields_or_clock_reads(mocker: MockerFixture):
+    import vllm_omni.entrypoints.openai.serving_video_output_stream as stream_mod
+
+    async def generate(**kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            stage_durations={"LingBot.diffuse": 0.1, "stage_0_gen_ms": 150.0},
+            peak_memory_mb=1024.0,
+            finished=True,
+        )
+
+    app, handler, _engine = _build_test_app(
+        mocker=mocker,
+        streaming_chunks=[(b"media0", True)],
+        mock_generate=generate,
+        final_chunk=b"trailer0",
+    )
+    assert handler._is_video_stream_perf_enabled() is False
+    perf_counter_spy = mocker.spy(stream_mod, "_perf_counter")
+
+    with TestClient(app).websocket_connect("/v1/realtime/video") as ws:
+        ws.send_json({"type": "session.start", "prompt": "a cat", "num_frames": 9})
+        start_msg = ws.receive_json()
+        assert start_msg["type"] == "video.start"
+        media_meta, media_bytes = _receive_video_chunk(ws)
+        assert media_bytes == b"media0"
+        assert "perf" not in media_meta
+        trailer_meta, trailer_bytes = _receive_video_chunk(ws)
+        assert trailer_bytes == b"trailer0"
+        assert trailer_meta["kind"] == "trailer"
+        assert "perf" not in trailer_meta
+        done_msg = ws.receive_json()
+        assert done_msg["type"] == "session.done"
+        assert "perf" not in done_msg
+
+    perf_counter_spy.assert_not_called()
+
+
+def test_video_stream_perf_enabled_emits_deltas_trailer_and_done_summary(mocker: MockerFixture):
+    async def generate(**kwargs):
+        out0 = OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            stage_durations={
+                "LingBot.text_encoder.forward": 0.05,
+                "LingBot.diffuse": 0.2,
+                "LingBot._streaming_decode_chunk": 0.04,
+                "stage_0_gen_ms": 290.0,
+                "ar_stage_0": 0.123,
+                "bad_nan": float("nan"),
+                "bad_bool": True,  # type: ignore[dict-item]
+            },
+            peak_memory_mb=1234.56789,
+            multimodal_output={"metadata": {"ar_diffusion": {"chunk_index": 0}}},
+            finished=False,
+        )
+        out0.chunk_index = 0  # type: ignore[attr-defined]
+        yield out0
+        out1 = OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            stage_durations={
+                "LingBot.text_encoder.forward": 0.05,
+                "LingBot.diffuse": 0.45,
+                "LingBot._streaming_decode_chunk": 0.09,
+                "stage_0_gen_ms": 590.0,
+                "ar_stage_0": 0.456,
+            },
+            peak_memory_mb=1500.25,
+            multimodal_output={"metadata": {"ar_diffusion": {"chunk_index": 1}}},
+            finished=True,
+        )
+        yield out1
+
+    stage_configs = [
+        SimpleNamespace(
+            stage_type="diffusion",
+            final_output=True,
+            final_output_type="video",
+            engine_args=SimpleNamespace(enable_diffusion_pipeline_profiler=True),
+        )
+    ]
+    app, handler, _engine = _build_test_app(
+        mocker=mocker,
+        streaming_chunks=[(b"media0", False), (b"media1", True)],
+        mock_generate=generate,
+        final_chunk=b"trailer",
+        stage_configs=stage_configs,
+    )
+    assert handler._is_video_stream_perf_enabled() is True
+
+    with TestClient(app).websocket_connect("/v1/realtime/video") as ws:
+        ws.send_json({"type": "session.start", "prompt": "a cat", "num_frames": 21})
+        assert ws.receive_json()["type"] == "video.start"
+        meta0, _ = _receive_video_chunk(ws)
+        meta1, _ = _receive_video_chunk(ws)
+        trailer_meta, _ = _receive_video_chunk(ws)
+        done_msg = ws.receive_json()
+
+    perf0 = meta0["perf"]
+    assert perf0["schema_version"] == 1
+    assert perf0["generation_chunk_index"] == 0
+    assert perf0["stage_durations_inclusive"] is True
+    assert perf0["stage_durations_ms"] == {
+        "LingBot.text_encoder.forward": 50.0,
+        "LingBot.diffuse": 200.0,
+        "LingBot._streaming_decode_chunk": 40.0,
+    }
+    assert "stage_0_gen_ms" not in perf0["stage_durations_ms"]
+    assert "ar_stage_0" not in perf0["stage_durations_ms"]
+    assert "bad_nan" not in perf0["stage_durations_ms"]
+    assert "bad_bool" not in perf0["stage_durations_ms"]
+    assert perf0["encode_queue_ms"] >= 0.0
+    assert perf0["media_encode_ms"] >= 0.0
+    assert perf0["peak_memory_mb"] == 1234.5679
+    assert perf0["memory_scope"] == "request_peak_reserved_mib"
+    assert perf0["memory_rank"] == 0
+
+    perf1 = meta1["perf"]
+    assert perf1["generation_chunk_index"] == 1
+    assert perf1["stage_durations_ms"] == {
+        "LingBot.text_encoder.forward": 0.0,
+        "LingBot.diffuse": 250.0,
+        "LingBot._streaming_decode_chunk": 50.0,
+    }
+    assert "ar_stage_0" not in perf1["stage_durations_ms"]
+    assert perf1["peak_memory_mb"] == 1500.25
+
+    tperf = trailer_meta["perf"]
+    assert tperf["schema_version"] == 1
+    assert tperf["encode_queue_ms"] >= 0.0
+    assert tperf["trailer_flush_ms"] >= 0.0
+
+    dperf = done_msg["perf"]
+    assert dperf["schema_version"] == 1
+    assert dperf["chunks_sent"] == 3
+    assert dperf["trailer_flush_ms"] == tperf["trailer_flush_ms"]
+    assert dperf["send_wait_ms_truncated"] is False
+    assert [entry["transport_chunk_index"] for entry in dperf["send_wait_ms"]] == [0, 1, 2]
+    assert dperf["send_wait_ms_summary"]["count"] == 3
+    assert dperf["send_wait_ms_summary"]["max"] >= dperf["send_wait_ms_summary"]["mean"] >= 0.0
+
+
+def test_video_stream_perf_enabled_from_typed_stage0_diffusion_config_out_of_process(mocker: MockerFixture):
+    """Out-of-process stage client exposes metadata-only od_config; gate must read stage0.diffusion_config."""
+    from vllm_omni.config.omni_config import VllmOmniDiffusionStageConfig
+    from vllm_omni.config.stage_config import StageExecutionType, StagePipelineConfig
+
+    async def generate(**kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            stage_durations={"LingBot.diffuse": 0.15},
+            peak_memory_mb=1024.0,
+            finished=True,
+        )
+
+    stage0_enabled = VllmOmniDiffusionStageConfig(
+        stage_pipeline_config=StagePipelineConfig(
+            stage_id=0,
+            model_stage="diffusion",
+            execution_type=StageExecutionType.DIFFUSION,
+            final_output=True,
+            final_output_type="video",
+        ),
+        diffusion_config={"enable_diffusion_pipeline_profiler": True},
+    )
+    stage0_disabled = VllmOmniDiffusionStageConfig(
+        stage_pipeline_config=StagePipelineConfig(
+            stage_id=0,
+            model_stage="diffusion",
+            execution_type=StageExecutionType.DIFFUSION,
+            final_output=True,
+            final_output_type="video",
+        ),
+        diffusion_config={"enable_diffusion_pipeline_profiler": False},
+    )
+
+    class _OutOfProcessClient:
+        def __init__(self, stage_configs: list[Any]) -> None:
+            self.stage_configs = stage_configs
+            self.default_sampling_params_list = [OmniDiffusionSamplingParams()]
+            self.abort = mocker.AsyncMock()
+            self.submit_interaction_async = mocker.AsyncMock()
+            self.generate = generate
+
+        def get_diffusion_od_config(self) -> Any:
+            # Matches OmniEngineBase.get_diffusion_od_config(): metadata-only view without profiler flag.
+            return SimpleNamespace(
+                model_class_name="LingBotWorldPipeline",
+                supports_multimodal_inputs=True,
+                max_multimodal_image_inputs=1,
+                supports_mixed_reference_inputs=False,
+            )
+
+    class _FakeEncoder:
+        def encode(self, video, audio=None, *, audio_sample_rate=None):
+            del video, audio, audio_sample_rate
+            return b"media0"
+
+        def close(self):
+            return b"trailer0"
+
+    mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video_output_stream.create_streaming_video_encoder",
+        return_value=_FakeEncoder(),
+    )
+    mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video_output_stream.build_stage_sampling_params_list",
+        return_value=[OmniDiffusionSamplingParams()],
+    )
+
+    disabled_client = _OutOfProcessClient([stage0_disabled])
+    disabled_handler = OmniStreamingVideoOutputHandler(
+        engine_client=disabled_client,  # type: ignore[arg-type]
+        model_name="test-model",
+        stage_configs=disabled_client.stage_configs,
+    )
+    assert disabled_handler._is_video_stream_perf_enabled() is False
+
+    enabled_client = _OutOfProcessClient([stage0_enabled])
+    enabled_handler = OmniStreamingVideoOutputHandler(
+        engine_client=enabled_client,  # type: ignore[arg-type]
+        model_name="test-model",
+        stage_configs=enabled_client.stage_configs,
+    )
+    assert enabled_handler._is_video_stream_perf_enabled() is True
+
+    app = FastAPI()
+
+    @app.websocket("/v1/realtime/video")
+    async def ws_endpoint(websocket: WebSocket):
+        await enabled_handler.handle_session(websocket)
+
+    with TestClient(app).websocket_connect("/v1/realtime/video") as ws:
+        ws.send_json({"type": "session.start", "prompt": "a cat", "num_frames": 9})
+        assert ws.receive_json()["type"] == "video.start"
+        media_meta, _ = _receive_video_chunk(ws)
+        trailer_meta, _ = _receive_video_chunk(ws)
+        done_msg = ws.receive_json()
+
+    assert media_meta["perf"]["stage_durations_ms"] == {"LingBot.diffuse": 150.0}
+    assert trailer_meta["perf"]["trailer_flush_ms"] >= 0.0
+    assert done_msg["perf"]["chunks_sent"] == 2
+
+
+def test_video_stream_perf_multi_packet_and_zero_packet_accounting(mocker: MockerFixture):
+    from vllm_omni.entrypoints.openai.serving_video_output_stream import _VideoStreamPerfState
+
+    state = _VideoStreamPerfState()
+    res0 = OmniRequestOutput.from_diffusion(
+        request_id="req",
+        images=[],
+        stage_durations={"LingBot.diffuse": 0.1},
+        peak_memory_mb=500.0,
+    )
+    res0.chunk_index = 5  # type: ignore[attr-defined]
+    # Zero packets emitted for res0 -> keep keyed by its own generation_chunk_index.
+    state.attach_media_perf(res0, [], encode_queue_ms=1.0, media_encode_ms=2.0)
+
+    res1 = OmniRequestOutput.from_diffusion(
+        request_id="req",
+        images=[],
+        stage_durations={"LingBot.diffuse": 0.25},
+        peak_memory_mb=600.0,
+    )
+    res1.chunk_index = 6  # type: ignore[attr-defined]
+    pkt_a: dict[str, Any] = {"kind": "media"}
+    pkt_b: dict[str, Any] = {"kind": "media"}
+    state.attach_media_perf(res1, [(b"a", pkt_a), (b"b", pkt_b)], encode_queue_ms=1.5, media_encode_ms=3.0)
+
+    assert pkt_a["perf"]["generation_chunk_index"] == 6
+    # Chunk 6 keeps ONLY its own delta (150ms); warmup chunk 5 stays separate in pending_samples.
+    assert pkt_a["perf"]["stage_durations_ms"] == {"LingBot.diffuse": 150.0}
+    assert pkt_a["perf"]["encode_queue_ms"] == 1.5
+    assert pkt_a["perf"]["media_encode_ms"] == 3.0
+    assert pkt_a["perf"]["peak_memory_mb"] == 600.0
+    assert pkt_a["perf"]["pending_samples"] == [
+        {
+            "generation_chunk_index": 5,
+            "stage_durations_ms": {"LingBot.diffuse": 100.0},
+            "stage_durations_inclusive": True,
+            "encode_queue_ms": 1.0,
+            "media_encode_ms": 2.0,
+            "peak_memory_mb": 500.0,
+            "memory_scope": "request_peak_reserved_mib",
+            "memory_rank": 0,
+        }
+    ]
+    # Second packet of same generation result must NOT double-count stage_durations_ms
+    assert pkt_b["perf"] == {
+        "schema_version": 1,
+        "generation_chunk_index": 6,
+        "worker_metrics_emitted": False,
+    }
+
+    # Trailing zero-packet results without trailer bytes are preserved in build_done_perf with indices.
+    res2 = OmniRequestOutput.from_diffusion(
+        request_id="req",
+        images=[],
+        stage_durations={"LingBot.diffuse": 0.45},
+        peak_memory_mb=650.0,
+    )
+    res2.chunk_index = 7  # type: ignore[attr-defined]
+    state.attach_media_perf(res2, [], encode_queue_ms=0.5, media_encode_ms=1.2)
+    done_perf = state.build_done_perf(chunks_sent=2)
+    assert done_perf["pending_samples"] == [
+        {
+            "generation_chunk_index": 7,
+            "stage_durations_ms": {"LingBot.diffuse": 200.0},
+            "stage_durations_inclusive": True,
+            "encode_queue_ms": 0.5,
+            "media_encode_ms": 1.2,
+            "peak_memory_mb": 650.0,
+            "memory_scope": "request_peak_reserved_mib",
+            "memory_rank": 0,
+        }
+    ]
+    # Flushing via trailer clears pending samples so done_perf does not duplicate them.
+    trailer_perf = state.build_trailer_perf()
+    assert len(trailer_perf["pending_samples"]) == 1
+    assert trailer_perf["pending_samples"][0]["generation_chunk_index"] == 7
+    assert "pending_samples" not in state.build_done_perf(chunks_sent=3)
+
+
+def test_video_stream_perf_truncates_send_wait_entries_at_512():
+    from vllm_omni.entrypoints.openai.serving_video_output_stream import _VideoStreamPerfState
+
+    state = _VideoStreamPerfState()
+    for i in range(600):
+        state.record_send_wait(i, float(i + 1))
+
+    # Server-side sample retention must stay bounded to 512 entries.
+    assert len(state.send_wait_retained_ms) == 512
+    assert len(state.send_wait_entries) == 512
+
+    done_perf = state.build_done_perf(chunks_sent=600)
+    assert done_perf["chunks_sent"] == 600
+    assert done_perf["send_wait_ms_truncated"] is True
+    assert len(done_perf["send_wait_ms"]) == 512
+    assert done_perf["send_wait_ms"][0] == {"transport_chunk_index": 0, "send_wait_ms": 1.0}
+    assert done_perf["send_wait_ms"][-1] == {"transport_chunk_index": 511, "send_wait_ms": 512.0}
+    summary = done_perf["send_wait_ms_summary"]
+    assert summary["count"] == 600
+    assert summary["mean"] == pytest.approx(300.5)
+    assert summary["max"] == 600.0
+    assert summary["truncated"] is True
+    assert summary["partial_percentiles"] is True
+    assert summary["percentiles_sample_count"] == 512
+
+
+def test_video_stream_perf_enabled_on_stopped_session_done(mocker: MockerFixture):
+    proceed = asyncio.Event()
+
+    async def generate(**kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            stage_durations={"LingBot.diffuse": 0.1},
+            finished=False,
+        )
+        await proceed.wait()
+        raise RuntimeError("aborted after stop")
+
+    stage_configs = [
+        {
+            "stage_type": "diffusion",
+            "final_output": True,
+            "final_output_type": "video",
+            "engine_args": {"enable_diffusion_pipeline_profiler": True},
+        }
+    ]
+    app, _handler, engine = _build_test_app(
+        mocker=mocker,
+        streaming_chunks=[(b"media0", False)],
+        mock_generate=generate,
+        stage_configs=stage_configs,
+    )
+
+    async def abort_side_effect(*_args, **_kwargs):
+        proceed.set()
+
+    engine.abort.side_effect = abort_side_effect
+
+    with TestClient(app).websocket_connect("/v1/realtime/video") as ws:
+        ws.send_json({"type": "session.start", "prompt": "stop test", "num_frames": 21})
+        assert ws.receive_json()["type"] == "video.start"
+        meta0, _ = _receive_video_chunk(ws)
+        assert "perf" in meta0
+        ws.send_json({"type": "session.stop"})
+        done_msg = ws.receive_json()
+
+    assert done_msg["type"] == "session.done"
+    assert done_msg["stopped"] is True
+    assert done_msg["perf"]["chunks_sent"] == 1
+    assert done_msg["perf"]["send_wait_ms_summary"]["count"] == 1
+    assert isinstance(done_msg["perf"]["trailer_flush_ms"], float)
+    assert done_msg["perf"]["trailer_flush_ms"] >= 0.0
+
+
+@pytest.mark.asyncio
+async def test_video_stream_perf_early_stop_break_records_timed_trailer_flush(mocker: MockerFixture):
+    """When stop breaks iteration before normal drain, timed encoder close records trailer_flush_ms."""
+    chunk0_sent = asyncio.Event()
+    proceed_chunk1 = asyncio.Event()
+
+    async def generate(**kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            stage_durations={"LingBot.diffuse": 0.1},
+            finished=False,
+        )
+        await proceed_chunk1.wait()
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            stage_durations={"LingBot.diffuse": 0.2},
+            finished=True,
+        )
+
+    handler, engine, ws = _build_handler_for_async_tests(
+        mocker,
+        mock_generate=generate,
+        streaming_chunks=[(b"media0", False), (b"media1", True)],
+    )
+    handler._stage_configs = [
+        SimpleNamespace(
+            stage_type="diffusion",
+            final_output=True,
+            final_output_type="video",
+            diffusion_config=SimpleNamespace(enable_diffusion_pipeline_profiler=True),
+        )
+    ]
+
+    orig_send_bytes = ws.send_bytes
+
+    async def tracking_send_bytes(data: bytes) -> None:
+        await orig_send_bytes(data)
+        chunk0_sent.set()
+
+    ws.send_bytes = tracking_send_bytes  # type: ignore[method-assign]
+
+    async def abort_side_effect(*_args, **_kwargs):
+        proceed_chunk1.set()
+
+    engine.abort.side_effect = abort_side_effect
+
+    session_task = asyncio.create_task(handler.handle_session(ws))  # type: ignore[arg-type]
+    await asyncio.wait_for(chunk0_sent.wait(), timeout=2.0)
+    ws.enqueue(json.dumps({"type": "session.stop"}))
+    await asyncio.wait_for(session_task, timeout=2.0)
+
+    done_msgs = [m for m in ws.sent_json if m.get("type") == "session.done"]
+    assert len(done_msgs) == 1
+    done_perf = done_msgs[0]["perf"]
+    assert done_msgs[0]["stopped"] is True
+    assert done_perf["chunks_sent"] == 1
+    assert isinstance(done_perf["trailer_flush_ms"], float)
+    assert done_perf["trailer_flush_ms"] >= 0.0
+
+
+@pytest.mark.asyncio
+async def test_video_stream_perf_early_stop_close_wait_is_bounded(mocker: MockerFixture):
+    """If encoder.close() stalls on early stop, bounded wait avoids hanging session.done."""
+    import threading
+
+    import vllm_omni.entrypoints.openai.serving_video_output_stream as stream_mod
+
+    mocker.patch.object(stream_mod, "_PERF_EARLY_CLOSE_WAIT_TIMEOUT", 0.05)
+    release_close = threading.Event()
+    chunk0_sent = asyncio.Event()
+    proceed_chunk1 = asyncio.Event()
+
+    async def generate(**kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            stage_durations={"LingBot.diffuse": 0.1},
+            finished=False,
+        )
+        await proceed_chunk1.wait()
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            stage_durations={"LingBot.diffuse": 0.2},
+            finished=True,
+        )
+
+    handler, engine, ws = _build_handler_for_async_tests(
+        mocker,
+        mock_generate=generate,
+        streaming_chunks=[(b"media0", False), (b"media1", True)],
+    )
+    handler._stage_configs = [
+        SimpleNamespace(
+            stage_type="diffusion",
+            final_output=True,
+            final_output_type="video",
+            diffusion_config=SimpleNamespace(enable_diffusion_pipeline_profiler=True),
+        )
+    ]
+
+    class _SlowCloseEncoder:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def encode(self, video, audio=None, *, audio_sample_rate=None):
+            del video, audio, audio_sample_rate
+            idx = self.calls
+            self.calls += 1
+            return b"media0" if idx == 0 else b"media1"
+
+        def close(self):
+            release_close.wait(timeout=2.0)
+            return b""
+
+    mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video_output_stream.create_streaming_video_encoder",
+        return_value=_SlowCloseEncoder(),
+    )
+
+    orig_send_bytes = ws.send_bytes
+
+    async def tracking_send_bytes(data: bytes) -> None:
+        await orig_send_bytes(data)
+        chunk0_sent.set()
+
+    ws.send_bytes = tracking_send_bytes  # type: ignore[method-assign]
+
+    async def abort_side_effect(*_args, **_kwargs):
+        proceed_chunk1.set()
+
+    engine.abort.side_effect = abort_side_effect
+
+    try:
+        session_task = asyncio.create_task(handler.handle_session(ws))  # type: ignore[arg-type]
+        await asyncio.wait_for(chunk0_sent.wait(), timeout=2.0)
+        ws.enqueue(json.dumps({"type": "session.stop"}))
+        # Must complete promptly even though encoder.close() is blocked.
+        await asyncio.wait_for(session_task, timeout=1.0)
+    finally:
+        release_close.set()
+
+    done_msgs = [m for m in ws.sent_json if m.get("type") == "session.done"]
+    assert len(done_msgs) == 1
+    assert done_msgs[0]["stopped"] is True
+    assert done_msgs[0]["perf"]["chunks_sent"] == 1
+    assert done_msgs[0]["perf"]["trailer_flush_ms"] is None
+
+
+@pytest.mark.asyncio
+async def test_video_stream_perf_preserved_on_paced_send_timeout_error(mocker: MockerFixture):
+    """Paced send timeout after earlier sends succeeded must include partial perf on error event."""
+
+    async def generate(**kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            stage_durations={"LingBot.diffuse": 0.1},
+            finished=False,
+        )
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            stage_durations={"LingBot.diffuse": 0.2},
+            finished=True,
+        )
+
+    handler, engine, ws = _build_handler_for_async_tests(
+        mocker,
+        mock_generate=generate,
+        streaming_chunks=[(b"media0", False), (b"media1", True)],
+    )
+    handler._stage_configs = [
+        SimpleNamespace(
+            stage_type="diffusion",
+            final_output=True,
+            final_output_type="video",
+            diffusion_config=SimpleNamespace(enable_diffusion_pipeline_profiler=True),
+        )
+    ]
+    engine.validate_streaming_playback_request = mocker.MagicMock()
+
+    # Replace initial session.start message with paced streaming_pacing idle_timeout_s.
+    ws._messages.get_nowait()
+    ws.enqueue(
+        json.dumps(
+            {
+                "type": "session.start",
+                "prompt": "paced timeout test",
+                "streaming_pacing": {"enabled": True, "idle_timeout_s": 0.05},
+            }
+        )
+    )
+
+    orig_send_bytes = ws.send_bytes
+    bytes_sent = 0
+
+    async def slow_second_send_bytes(data: bytes) -> None:
+        nonlocal bytes_sent
+        bytes_sent += 1
+        if bytes_sent == 2:
+            await asyncio.sleep(1.0)
+        await orig_send_bytes(data)
+
+    ws.send_bytes = slow_second_send_bytes  # type: ignore[method-assign]
+
+    await asyncio.wait_for(handler.handle_session(ws), timeout=2.0)  # type: ignore[arg-type]
+
+    error_msgs = [m for m in ws.sent_json if m.get("type") == "error"]
+    assert len(error_msgs) == 1
+    err_perf = error_msgs[0].get("perf")
+    assert isinstance(err_perf, dict)
+    assert err_perf["schema_version"] == 1
+    assert err_perf["chunks_sent"] == 1
+    assert err_perf["send_wait_ms_summary"]["count"] == 1
+    assert len(err_perf["send_wait_ms"]) == 1
+    assert err_perf["send_wait_ms"][0]["transport_chunk_index"] == 0
+    assert isinstance(err_perf["trailer_flush_ms"], float)
+    assert err_perf["trailer_flush_ms"] >= 0.0
+
+
+def test_video_stream_perf_typed_stage0_false_skips_get_diffusion_od_config(mocker: MockerFixture):
+    """Explicit False on typed stage0.diffusion_config must return immediately without calling get_diffusion_od_config."""
+    from vllm_omni.config.omni_config import VllmOmniDiffusionStageConfig
+    from vllm_omni.config.stage_config import StageExecutionType, StagePipelineConfig
+
+    stage0_disabled = VllmOmniDiffusionStageConfig(
+        stage_pipeline_config=StagePipelineConfig(
+            stage_id=0,
+            model_stage="diffusion",
+            execution_type=StageExecutionType.DIFFUSION,
+            final_output=True,
+            final_output_type="video",
+        ),
+        diffusion_config={"enable_diffusion_pipeline_profiler": False},
+    )
+
+    engine_client = SimpleNamespace(
+        stage_configs=[stage0_disabled],
+        get_diffusion_od_config=mocker.MagicMock(
+            side_effect=AssertionError(
+                "get_diffusion_od_config() must not be called when stage0 flag is explicit False"
+            )
+        ),
+    )
+    handler = OmniStreamingVideoOutputHandler(
+        engine_client=engine_client,  # type: ignore[arg-type]
+        model_name="test-model",
+        stage_configs=engine_client.stage_configs,
+    )
+
+    assert handler._is_video_stream_perf_enabled() is False
+    engine_client.get_diffusion_od_config.assert_not_called()
+
+    # Legacy stage config without the flag still falls back to get_diffusion_od_config().
+    legacy_client = SimpleNamespace(
+        stage_configs=[SimpleNamespace(stage_type="diffusion", final_output=True, final_output_type="video")],
+        get_diffusion_od_config=mocker.MagicMock(return_value=SimpleNamespace(enable_diffusion_pipeline_profiler=True)),
+    )
+    legacy_handler = OmniStreamingVideoOutputHandler(
+        engine_client=legacy_client,  # type: ignore[arg-type]
+        model_name="test-model",
+        stage_configs=legacy_client.stage_configs,
+    )
+    assert legacy_handler._is_video_stream_perf_enabled() is True
+    legacy_client.get_diffusion_od_config.assert_called_once()
+
+
+def test_video_stream_perf_preserved_on_generation_stall_after_media_send(mocker: MockerFixture):
+    """A generation stall after sending media must include accumulated perf summary in the stall error."""
+
+    async def generate(**kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            stage_durations={"LingBot.diffuse": 0.1},
+            peak_memory_mb=1024.0,
+            finished=False,
+        )
+        await asyncio.sleep(2.0)
+
+    stage_configs = [
+        SimpleNamespace(
+            stage_type="diffusion",
+            final_output=True,
+            final_output_type="video",
+            diffusion_config=SimpleNamespace(enable_diffusion_pipeline_profiler=True),
+        )
+    ]
+    app, handler, engine = _build_test_app(
+        mocker=mocker,
+        streaming_chunks=[(b"media0", False), (b"media1", True)],
+        mock_generate=generate,
+        stall_timeout=0.15,
+        stage_configs=stage_configs,
+    )
+    assert handler._is_video_stream_perf_enabled() is True
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/v1/realtime/video") as ws:
+            ws.send_json({"type": "session.start", "prompt": "stall after media", "num_frames": 21})
+            assert ws.receive_json()["type"] == "video.start"
+            meta0, chunk0 = _receive_video_chunk(ws)
+            assert chunk0 == b"media0"
+            assert "perf" in meta0
+            err = ws.receive_json()
+
+    assert err["type"] == "error"
+    assert "Stall timeout" in err["message"]
+    err_perf = err.get("perf")
+    assert isinstance(err_perf, dict)
+    assert err_perf["schema_version"] == 1
+    assert err_perf["chunks_sent"] == 1
+    assert err_perf["send_wait_ms_truncated"] is False
+    assert err_perf["send_wait_ms_summary"]["count"] == 1
+    assert len(err_perf["send_wait_ms"]) == 1
+    assert err_perf["send_wait_ms"][0]["transport_chunk_index"] == 0
+    assert err_perf["send_wait_ms"][0]["send_wait_ms"] >= 0.0
+    engine.abort.assert_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume_mode", ["yield_chunk", "finish", "raise_error"])
+async def test_stall_watchdog_publishes_error_before_delayed_abort_when_generation_resumes(
+    mocker: MockerFixture,
+    resume_mode: str,
+):
+    """Stall error (with perf) must remain the sole terminal event even if generation resumes during delayed abort."""
+    chunk0_sent = asyncio.Event()
+    resume_generation = asyncio.Event()
+    abort_started = asyncio.Event()
+    release_abort = asyncio.Event()
+
+    async def generate(**kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            stage_durations={"LingBot.diffuse": 0.1},
+            peak_memory_mb=1024.0,
+            finished=False,
+        )
+        await resume_generation.wait()
+        if resume_mode == "yield_chunk":
+            yield OmniRequestOutput.from_diffusion(
+                request_id=kwargs["request_id"],
+                images=[_fake_video_frames(2)],
+                stage_durations={"LingBot.diffuse": 0.25},
+                peak_memory_mb=1024.0,
+                finished=True,
+            )
+        elif resume_mode == "raise_error":
+            raise RuntimeError("engine resumed with error during abort")
+
+    handler, engine, ws = _build_handler_for_async_tests(
+        mocker,
+        mock_generate=generate,
+        streaming_chunks=[(b"media0", False), (b"media1", True)],
+        stall_timeout=0.05,
+    )
+    handler._stage_configs = [
+        SimpleNamespace(
+            stage_type="diffusion",
+            final_output=True,
+            final_output_type="video",
+            diffusion_config=SimpleNamespace(enable_diffusion_pipeline_profiler=True),
+        )
+    ]
+
+    orig_send_bytes = ws.send_bytes
+
+    async def tracking_send_bytes(data: bytes) -> None:
+        await orig_send_bytes(data)
+        chunk0_sent.set()
+
+    ws.send_bytes = tracking_send_bytes  # type: ignore[method-assign]
+
+    async def delayed_abort(request_id: str, *, timeout: float | None = None) -> None:
+        del request_id, timeout
+        abort_started.set()
+        await release_abort.wait()
+
+    engine.abort = mocker.AsyncMock(side_effect=delayed_abort)
+    tasks_before = asyncio.all_tasks()
+    session_task = asyncio.create_task(handler.handle_session(ws))  # type: ignore[arg-type]
+    try:
+        await asyncio.wait_for(chunk0_sent.wait(), timeout=2.0)
+        await asyncio.wait_for(abort_started.wait(), timeout=2.0)
+
+        # Stall error must already be published before abort acknowledgement returns.
+        pre_resume_errors = [m for m in ws.sent_json if m.get("type") == "error"]
+        assert len(pre_resume_errors) == 1
+        assert "Stall timeout" in pre_resume_errors[0]["message"]
+
+        # Resume generation while engine abort acknowledgement is still pending.
+        resume_generation.set()
+        await asyncio.sleep(0.05)
+
+        assert not any(m.get("type") == "session.done" for m in ws.sent_json)
+        assert b"media1" not in ws.sent
+
+        release_abort.set()
+        await asyncio.wait_for(session_task, timeout=2.0)
+    finally:
+        release_abort.set()
+        resume_generation.set()
+        if not session_task.done():
+            session_task.cancel()
+        await asyncio.gather(session_task, return_exceptions=True)
+
+    error_msgs = [m for m in ws.sent_json if m.get("type") == "error"]
+    done_msgs = [m for m in ws.sent_json if m.get("type") == "session.done"]
+    assert len(error_msgs) == 1
+    assert done_msgs == []
+    assert ws.sent_json[-1] is error_msgs[0]
+    assert "Stall timeout" in error_msgs[0]["message"]
+    assert b"media0" in ws.sent
+    assert b"media1" not in ws.sent
+
+    err_perf = error_msgs[0].get("perf")
+    assert isinstance(err_perf, dict)
+    assert err_perf["schema_version"] == 1
+    assert err_perf["chunks_sent"] == 1
+    assert err_perf["send_wait_ms_truncated"] is False
+    assert err_perf["send_wait_ms_summary"]["count"] == 1
+    assert len(err_perf["send_wait_ms"]) == 1
+    assert err_perf["send_wait_ms"][0]["transport_chunk_index"] == 0
+    assert err_perf["send_wait_ms"][0]["send_wait_ms"] >= 0.0
+    engine.abort.assert_awaited_once()
+    assert not (asyncio.all_tasks() - tasks_before)
+
+
+@pytest.mark.asyncio
+async def test_stall_watchdog_not_cancelled_while_publishing_error_on_resume(mocker: MockerFixture):
+    """Session teardown must wait for an in-flight stall error send instead of cancelling the watchdog."""
+    chunk0_sent = asyncio.Event()
+    resume_generation = asyncio.Event()
+    stall_send_entered = asyncio.Event()
+    release_stall_send = asyncio.Event()
+
+    async def generate(**kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            stage_durations={"LingBot.diffuse": 0.1},
+            finished=False,
+        )
+        await resume_generation.wait()
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            stage_durations={"LingBot.diffuse": 0.2},
+            finished=True,
+        )
+
+    handler, engine, ws = _build_handler_for_async_tests(
+        mocker,
+        mock_generate=generate,
+        streaming_chunks=[(b"media0", False), (b"media1", True)],
+        stall_timeout=0.05,
+    )
+    handler._stage_configs = [
+        SimpleNamespace(
+            stage_type="diffusion",
+            final_output=True,
+            final_output_type="video",
+            diffusion_config=SimpleNamespace(enable_diffusion_pipeline_profiler=True),
+        )
+    ]
+
+    orig_send_bytes = ws.send_bytes
+    orig_send_json = ws.send_json
+
+    async def tracking_send_bytes(data: bytes) -> None:
+        await orig_send_bytes(data)
+        chunk0_sent.set()
+
+    async def pausing_send_json(data: dict) -> None:
+        if data.get("type") == "error" and "Stall timeout" in data.get("message", ""):
+            stall_send_entered.set()
+            await release_stall_send.wait()
+        await orig_send_json(data)
+
+    ws.send_bytes = tracking_send_bytes  # type: ignore[method-assign]
+    ws.send_json = pausing_send_json  # type: ignore[method-assign]
+
+    tasks_before = asyncio.all_tasks()
+    session_task = asyncio.create_task(handler.handle_session(ws))  # type: ignore[arg-type]
+    try:
+        await asyncio.wait_for(chunk0_sent.wait(), timeout=2.0)
+        await asyncio.wait_for(stall_send_entered.wait(), timeout=2.0)
+
+        # Resume generation while the stall error send is still in flight.
+        resume_generation.set()
+        await asyncio.sleep(0.05)
+
+        assert not any(m.get("type") == "session.done" for m in ws.sent_json)
+        release_stall_send.set()
+        await asyncio.wait_for(session_task, timeout=2.0)
+    finally:
+        release_stall_send.set()
+        resume_generation.set()
+        if not session_task.done():
+            session_task.cancel()
+        await asyncio.gather(session_task, return_exceptions=True)
+
+    error_msgs = [m for m in ws.sent_json if m.get("type") == "error"]
+    assert len(error_msgs) == 1
+    assert not any(m.get("type") == "session.done" for m in ws.sent_json)
+    assert ws.sent_json[-1] is error_msgs[0]
+    assert error_msgs[0]["perf"]["chunks_sent"] == 1
+    assert error_msgs[0]["perf"]["send_wait_ms_summary"]["count"] == 1
+    assert b"media1" not in ws.sent
+    engine.abort.assert_awaited_once()
+    assert not (asyncio.all_tasks() - tasks_before)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("idle_timeout_s", [None, 3.0])
+async def test_stall_watchdog_preserves_error_across_send_lock_backpressure_past_one_second(
+    mocker: MockerFixture,
+    idle_timeout_s: float | None,
+):
+    """Recoverable media backpressure holding send_lock past 1s must not drop the stall error or perf."""
+
+    async def generate(**kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            stage_durations={"LingBot.diffuse": 0.1},
+            peak_memory_mb=1024.0,
+            finished=True,
+        )
+
+    handler, engine, ws = _build_handler_for_async_tests(
+        mocker,
+        mock_generate=generate,
+        streaming_chunks=[(b"media0", True)],
+        stall_timeout=0.05,
+    )
+    handler._stage_configs = [
+        SimpleNamespace(
+            stage_type="diffusion",
+            final_output=True,
+            final_output_type="video",
+            diffusion_config=SimpleNamespace(enable_diffusion_pipeline_profiler=True),
+        )
+    ]
+    if idle_timeout_s is not None:
+        ws._messages = asyncio.Queue()
+        ws._messages.put_nowait(
+            json.dumps(
+                {
+                    "type": "session.start",
+                    "prompt": "backpressure past 1s",
+                    "streaming_pacing": {"enabled": True, "idle_timeout_s": idle_timeout_s},
+                }
+            )
+        )
+
+    orig_send_bytes = ws.send_bytes
+    media_send_started = asyncio.Event()
+    release_media_send = asyncio.Event()
+
+    async def backpressured_send_bytes(data: bytes) -> None:
+        media_send_started.set()
+        await release_media_send.wait()
+        await orig_send_bytes(data)
+
+    ws.send_bytes = backpressured_send_bytes  # type: ignore[method-assign]
+
+    tasks_before = asyncio.all_tasks()
+    session_task = asyncio.create_task(handler.handle_session(ws))  # type: ignore[arg-type]
+    try:
+        await asyncio.wait_for(media_send_started.wait(), timeout=2.0)
+        # Hold send_lock past both stall_timeout (0.05s) and the 1.0s send deadline.
+        await asyncio.sleep(1.15)
+        release_media_send.set()
+        await asyncio.wait_for(session_task, timeout=3.0)
+    finally:
+        release_media_send.set()
+        if not session_task.done():
+            session_task.cancel()
+        await asyncio.gather(session_task, return_exceptions=True)
+
+    error_msgs = [m for m in ws.sent_json if m.get("type") == "error"]
+    done_msgs = [m for m in ws.sent_json if m.get("type") == "session.done"]
+    assert len(error_msgs) == 1
+    assert done_msgs == []
+    assert ws.sent_json[-1] is error_msgs[0]
+    assert "Stall timeout" in error_msgs[0]["message"]
+    assert b"media0" in ws.sent
+
+    err_perf = error_msgs[0].get("perf")
+    assert isinstance(err_perf, dict)
+    assert err_perf["schema_version"] == 1
+    assert err_perf["chunks_sent"] == 1
+    assert err_perf["send_wait_ms_truncated"] is False
+    assert err_perf["send_wait_ms_summary"]["count"] == 1
+    assert len(err_perf["send_wait_ms"]) == 1
+    assert err_perf["send_wait_ms"][0]["transport_chunk_index"] == 0
+    assert err_perf["send_wait_ms"][0]["send_wait_ms"] >= 1000.0
+    engine.abort.assert_awaited_once()
+    assert not (asyncio.all_tasks() - tasks_before)
+
+
+@pytest.mark.asyncio
+async def test_session_teardown_flushes_undelivered_stall_error_with_fresh_perf(mocker: MockerFixture):
+    """If the watchdog could not deliver the stall error before teardown, teardown flushes it with fresh perf."""
+
+    async def generate(**kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            stage_durations={"LingBot.diffuse": 0.1},
+            peak_memory_mb=1024.0,
+            finished=True,
+        )
+
+    handler, engine, ws = _build_handler_for_async_tests(
+        mocker,
+        mock_generate=generate,
+        streaming_chunks=[(b"media0", True)],
+        stall_timeout=0.05,
+    )
+    handler._stage_configs = [
+        SimpleNamespace(
+            stage_type="diffusion",
+            final_output=True,
+            final_output_type="video",
+            diffusion_config=SimpleNamespace(enable_diffusion_pipeline_profiler=True),
+        )
+    ]
+
+    orig_send_bytes = ws.send_bytes
+    orig_send_stall_error = handler._send_stall_error
+    media_send_started = asyncio.Event()
+    watchdog_attempt_failed = asyncio.Event()
+    release_media_send = asyncio.Event()
+    stall_send_attempts = 0
+
+    async def backpressured_send_bytes(data: bytes) -> None:
+        media_send_started.set()
+        await release_media_send.wait()
+        await orig_send_bytes(data)
+
+    async def fail_watchdog_first_attempt(*args, **kwargs) -> bool:
+        nonlocal stall_send_attempts
+        stall_send_attempts += 1
+        if stall_send_attempts == 1:
+            watchdog_attempt_failed.set()
+            return not kwargs["terminal_sent"].is_set()
+        return await orig_send_stall_error(*args, **kwargs)
+
+    ws.send_bytes = backpressured_send_bytes  # type: ignore[method-assign]
+    mocker.patch.object(handler, "_send_stall_error", side_effect=fail_watchdog_first_attempt)
+
+    tasks_before = asyncio.all_tasks()
+    session_task = asyncio.create_task(handler.handle_session(ws))  # type: ignore[arg-type]
+    try:
+        await asyncio.wait_for(media_send_started.wait(), timeout=2.0)
+        await asyncio.wait_for(watchdog_attempt_failed.wait(), timeout=2.0)
+        release_media_send.set()
+        await asyncio.wait_for(session_task, timeout=2.0)
+    finally:
+        release_media_send.set()
+        if not session_task.done():
+            session_task.cancel()
+        await asyncio.gather(session_task, return_exceptions=True)
+
+    assert stall_send_attempts == 2
+    error_msgs = [m for m in ws.sent_json if m.get("type") == "error"]
+    done_msgs = [m for m in ws.sent_json if m.get("type") == "session.done"]
+    assert len(error_msgs) == 1
+    assert done_msgs == []
+    assert ws.sent_json[-1] is error_msgs[0]
+    assert "Stall timeout" in error_msgs[0]["message"]
+    assert b"media0" in ws.sent
+
+    err_perf = error_msgs[0].get("perf")
+    assert isinstance(err_perf, dict)
+    assert err_perf["schema_version"] == 1
+    assert err_perf["chunks_sent"] == 1
+    assert err_perf["send_wait_ms_summary"]["count"] == 1
+    assert len(err_perf["send_wait_ms"]) == 1
+    assert err_perf["send_wait_ms"][0]["transport_chunk_index"] == 0
+    assert isinstance(err_perf["trailer_flush_ms"], float)
+    assert err_perf["trailer_flush_ms"] >= 0.0
+    engine.abort.assert_awaited_once()
+    assert not (asyncio.all_tasks() - tasks_before)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("socket_wedged", [False, True])
+async def test_unpaced_blocked_pong_does_not_block_stall_abort_or_teardown(
+    mocker: MockerFixture,
+    socket_wedged: bool,
+):
+    """A permanently blocked session.pong in an unpaced session must not block stall abort or teardown."""
+    chunk0_sent = asyncio.Event()
+    pong_blocked = asyncio.Event()
+    abort_called = asyncio.Event()
+
+    async def generate(**kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            stage_durations={"LingBot.diffuse": 0.1},
+            peak_memory_mb=1024.0,
+            finished=False,
+        )
+        await abort_called.wait()
+
+    handler, engine, ws = _build_handler_for_async_tests(
+        mocker,
+        mock_generate=generate,
+        streaming_chunks=[(b"media0", False), (b"media1", True)],
+        stall_timeout=0.05,
+    )
+    handler._stage_configs = [
+        SimpleNamespace(
+            stage_type="diffusion",
+            final_output=True,
+            final_output_type="video",
+            diffusion_config=SimpleNamespace(enable_diffusion_pipeline_profiler=True),
+        )
+    ]
+
+    async def abort_and_signal(request_id: str, *, timeout: float | None = None) -> None:
+        del request_id, timeout
+        abort_called.set()
+
+    engine.abort = mocker.AsyncMock(side_effect=abort_and_signal)
+
+    orig_send_bytes = ws.send_bytes
+    orig_send_json = ws.send_json
+
+    async def tracking_send_bytes(data: bytes) -> None:
+        await orig_send_bytes(data)
+        chunk0_sent.set()
+
+    async def blocking_send_json(data: dict) -> None:
+        if data.get("type") == "session.pong":
+            pong_blocked.set()
+            await asyncio.Future()
+        if socket_wedged and pong_blocked.is_set():
+            await asyncio.Future()
+        await orig_send_json(data)
+
+    ws.send_bytes = tracking_send_bytes  # type: ignore[method-assign]
+    ws.send_json = blocking_send_json  # type: ignore[method-assign]
+
+    tasks_before = asyncio.all_tasks()
+    session_task = asyncio.create_task(handler.handle_session(ws))  # type: ignore[arg-type]
+    try:
+        await asyncio.wait_for(chunk0_sent.wait(), timeout=2.0)
+        ws.enqueue(json.dumps({"type": "session.ping"}))
+        await asyncio.wait_for(pong_blocked.wait(), timeout=2.0)
+
+        # Engine abort must run promptly even though session.pong permanently holds send_lock.
+        await asyncio.wait_for(abort_called.wait(), timeout=1.0)
+        # Teardown must cancel the blocked pong writer and finish within bounded time.
+        await asyncio.wait_for(session_task, timeout=4.0)
+    finally:
+        abort_called.set()
+        if not session_task.done():
+            session_task.cancel()
+        await asyncio.gather(session_task, return_exceptions=True)
+
+    error_msgs = [m for m in ws.sent_json if m.get("type") == "error"]
+    done_msgs = [m for m in ws.sent_json if m.get("type") == "session.done"]
+    assert done_msgs == []
+    assert b"media0" in ws.sent
+    assert b"media1" not in ws.sent
+    engine.abort.assert_awaited_once()
+    assert not (asyncio.all_tasks() - tasks_before)
+
+    if socket_wedged:
+        assert error_msgs == []
+    else:
+        assert len(error_msgs) == 1
+        assert ws.sent_json[-1] is error_msgs[0]
+        assert "Stall timeout" in error_msgs[0]["message"]
+        err_perf = error_msgs[0].get("perf")
+        assert isinstance(err_perf, dict)
+        assert err_perf["schema_version"] == 1
+        assert err_perf["chunks_sent"] == 1
+        assert err_perf["send_wait_ms_summary"]["count"] == 1
+        assert len(err_perf["send_wait_ms"]) == 1
+        assert err_perf["send_wait_ms"][0]["transport_chunk_index"] == 0
+        assert isinstance(err_perf["trailer_flush_ms"], float)
+        assert err_perf["trailer_flush_ms"] >= 0.0
+
+
+@pytest.mark.asyncio
+async def test_unpaced_blocked_pong_unblocks_waiting_media_send_on_stall(mocker: MockerFixture):
+    """If send_chunk waits on send_lock held by a blocked pong, stall still aborts and tears down cleanly."""
+    chunk0_sent = asyncio.Event()
+    pong_blocked = asyncio.Event()
+    abort_called = asyncio.Event()
+
+    async def generate(**kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            stage_durations={"LingBot.diffuse": 0.1},
+            finished=False,
+        )
+        await pong_blocked.wait()
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            stage_durations={"LingBot.diffuse": 0.2},
+            finished=True,
+        )
+
+    handler, engine, ws = _build_handler_for_async_tests(
+        mocker,
+        mock_generate=generate,
+        streaming_chunks=[(b"media0", False), (b"media1", True)],
+        stall_timeout=0.05,
+    )
+    handler._stage_configs = [
+        SimpleNamespace(
+            stage_type="diffusion",
+            final_output=True,
+            final_output_type="video",
+            diffusion_config=SimpleNamespace(enable_diffusion_pipeline_profiler=True),
+        )
+    ]
+
+    async def abort_and_signal(request_id: str, *, timeout: float | None = None) -> None:
+        del request_id, timeout
+        abort_called.set()
+
+    engine.abort = mocker.AsyncMock(side_effect=abort_and_signal)
+
+    orig_send_bytes = ws.send_bytes
+    orig_send_json = ws.send_json
+
+    async def tracking_send_bytes(data: bytes) -> None:
+        await orig_send_bytes(data)
+        chunk0_sent.set()
+
+    async def blocking_send_json(data: dict) -> None:
+        if data.get("type") == "session.pong":
+            pong_blocked.set()
+            await asyncio.Future()
+        await orig_send_json(data)
+
+    ws.send_bytes = tracking_send_bytes  # type: ignore[method-assign]
+    ws.send_json = blocking_send_json  # type: ignore[method-assign]
+
+    tasks_before = asyncio.all_tasks()
+    session_task = asyncio.create_task(handler.handle_session(ws))  # type: ignore[arg-type]
+    try:
+        await asyncio.wait_for(chunk0_sent.wait(), timeout=2.0)
+        ws.enqueue(json.dumps({"type": "session.ping"}))
+        await asyncio.wait_for(pong_blocked.wait(), timeout=2.0)
+
+        await asyncio.wait_for(abort_called.wait(), timeout=1.0)
+        await asyncio.wait_for(session_task, timeout=2.0)
+    finally:
+        pong_blocked.set()
+        if not session_task.done():
+            session_task.cancel()
+        await asyncio.gather(session_task, return_exceptions=True)
+
+    error_msgs = [m for m in ws.sent_json if m.get("type") == "error"]
+    done_msgs = [m for m in ws.sent_json if m.get("type") == "session.done"]
+    assert len(error_msgs) == 1
+    assert done_msgs == []
+    assert ws.sent_json[-1] is error_msgs[0]
+    assert "Stall timeout" in error_msgs[0]["message"]
+    assert b"media0" in ws.sent
+    assert b"media1" not in ws.sent
+    assert error_msgs[0]["perf"]["chunks_sent"] == 1
+    engine.abort.assert_awaited_once()
+    assert not (asyncio.all_tasks() - tasks_before)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("socket_wedged", [False, True])
+async def test_unpaced_wedged_media_send_aborts_and_tears_down_promptly(
+    mocker: MockerFixture,
+    socket_wedged: bool,
+):
+    """A permanently wedged send_bytes() holding send_lock in an unpaced session must abort and tear down promptly."""
+    media_send_wedged = asyncio.Event()
+    abort_called = asyncio.Event()
+
+    async def generate(**kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            stage_durations={"LingBot.diffuse": 0.1},
+            peak_memory_mb=1024.0,
+            finished=False,
+        )
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            stage_durations={"LingBot.diffuse": 0.2},
+            peak_memory_mb=1024.0,
+            finished=False,
+        )
+        await abort_called.wait()
+
+    handler, engine, ws = _build_handler_for_async_tests(
+        mocker,
+        mock_generate=generate,
+        streaming_chunks=[(b"media0", False), (b"media1", False)],
+        stall_timeout=0.05,
+    )
+    handler._stage_configs = [
+        SimpleNamespace(
+            stage_type="diffusion",
+            final_output=True,
+            final_output_type="video",
+            diffusion_config=SimpleNamespace(enable_diffusion_pipeline_profiler=True),
+        )
+    ]
+
+    async def abort_and_signal(request_id: str, *, timeout: float | None = None) -> None:
+        del request_id, timeout
+        abort_called.set()
+
+    engine.abort = mocker.AsyncMock(side_effect=abort_and_signal)
+
+    orig_send_bytes = ws.send_bytes
+    orig_send_json = ws.send_json
+
+    async def wedging_send_bytes(data: bytes) -> None:
+        if data == b"media1":
+            media_send_wedged.set()
+            await asyncio.Future()
+        await orig_send_bytes(data)
+
+    async def maybe_wedging_send_json(data: dict) -> None:
+        if socket_wedged and media_send_wedged.is_set():
+            await asyncio.Future()
+        await orig_send_json(data)
+
+    ws.send_bytes = wedging_send_bytes  # type: ignore[method-assign]
+    ws.send_json = maybe_wedging_send_json  # type: ignore[method-assign]
+
+    tasks_before = asyncio.all_tasks()
+    session_task = asyncio.create_task(handler.handle_session(ws))  # type: ignore[arg-type]
+    try:
+        await asyncio.wait_for(media_send_wedged.wait(), timeout=2.0)
+        # Engine abort must run promptly even though send_bytes() permanently holds send_lock.
+        await asyncio.wait_for(abort_called.wait(), timeout=1.0)
+        # After the post-stall media grace window, send_chunk is cancelled and session tears down cleanly.
+        await asyncio.wait_for(session_task, timeout=6.0)
+    finally:
+        abort_called.set()
+        if not session_task.done():
+            session_task.cancel()
+        await asyncio.gather(session_task, return_exceptions=True)
+
+    error_msgs = [m for m in ws.sent_json if m.get("type") == "error"]
+    done_msgs = [m for m in ws.sent_json if m.get("type") == "session.done"]
+    assert done_msgs == []
+    assert b"media0" in ws.sent
+    assert b"media1" not in ws.sent
+    engine.abort.assert_awaited_once()
+    assert not (asyncio.all_tasks() - tasks_before)
+
+    if socket_wedged:
+        assert error_msgs == []
+    else:
+        assert len(error_msgs) == 1
+        assert ws.sent_json[-1] is error_msgs[0]
+        assert "Stall timeout" in error_msgs[0]["message"]
+        err_perf = error_msgs[0].get("perf")
+        assert isinstance(err_perf, dict)
+        assert err_perf["schema_version"] == 1
+        assert err_perf["chunks_sent"] == 1
+        assert err_perf["send_wait_ms_summary"]["count"] == 1
+        assert len(err_perf["send_wait_ms"]) == 1
+        assert err_perf["send_wait_ms"][0]["transport_chunk_index"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stopped", [False, True])
+async def test_unpaced_wedged_session_done_does_not_hang_teardown(
+    mocker: MockerFixture,
+    stopped: bool,
+):
+    """A wedged websocket.send_json() on session.done in an unpaced session must time out cleanly."""
+    chunk0_sent = asyncio.Event()
+    done_wedged = asyncio.Event()
+    stop_aborted = asyncio.Event()
+
+    async def generate(**kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            stage_durations={"LingBot.diffuse": 0.1},
+            finished=not stopped,
+        )
+        if stopped:
+            await stop_aborted.wait()
+
+    handler, engine, ws = _build_handler_for_async_tests(
+        mocker,
+        mock_generate=generate,
+        streaming_chunks=[(b"media0", not stopped)],
+        stall_timeout=60.0,
+    )
+    if stopped:
+        engine.abort = mocker.AsyncMock(side_effect=lambda *_, **__: stop_aborted.set())
+
+    orig_send_bytes = ws.send_bytes
+    orig_send_json = ws.send_json
+
+    async def tracking_send_bytes(data: bytes) -> None:
+        await orig_send_bytes(data)
+        chunk0_sent.set()
+
+    async def wedging_done_send_json(data: dict) -> None:
+        if data.get("type") == "session.done" or done_wedged.is_set():
+            done_wedged.set()
+            await asyncio.Future()
+        await orig_send_json(data)
+
+    ws.send_bytes = tracking_send_bytes  # type: ignore[method-assign]
+    ws.send_json = wedging_done_send_json  # type: ignore[method-assign]
+
+    tasks_before = asyncio.all_tasks()
+    session_task = asyncio.create_task(handler.handle_session(ws))  # type: ignore[arg-type]
+    try:
+        await asyncio.wait_for(chunk0_sent.wait(), timeout=2.0)
+        if stopped:
+            ws.enqueue(json.dumps({"type": "session.stop"}))
+        await asyncio.wait_for(done_wedged.wait(), timeout=2.0)
+        await asyncio.wait_for(session_task, timeout=4.0)
+    finally:
+        stop_aborted.set()
+        if not session_task.done():
+            session_task.cancel()
+        await asyncio.gather(session_task, return_exceptions=True)
+
+    assert b"media0" in ws.sent
+    assert not any(m.get("type") == "session.done" for m in ws.sent_json)
+    if stopped:
+        engine.abort.assert_awaited_once()
+    assert not (asyncio.all_tasks() - tasks_before)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profiler_enabled", [False, True])
+async def test_session_exception_delivers_error_frame_with_message_and_perf(
+    mocker: MockerFixture,
+    profiler_enabled: bool,
+):
+    """Unhandled exceptions during generation must deliver an error frame with captured message."""
+
+    async def generate(**kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            stage_durations={"LingBot.diffuse": 0.1},
+            finished=False,
+        )
+        raise RuntimeError("diffusion backend exploded")
+
+    handler, engine, ws = _build_handler_for_async_tests(
+        mocker,
+        mock_generate=generate,
+        streaming_chunks=[(b"media0", False)],
+        stall_timeout=60.0,
+    )
+    handler._stage_configs = [
+        SimpleNamespace(
+            stage_type="diffusion",
+            final_output=True,
+            final_output_type="video",
+            diffusion_config=SimpleNamespace(enable_diffusion_pipeline_profiler=profiler_enabled),
+        )
+    ]
+
+    tasks_before = asyncio.all_tasks()
+    await asyncio.wait_for(handler.handle_session(ws), timeout=2.0)  # type: ignore[arg-type]
+
+    error_msgs = [m for m in ws.sent_json if m.get("type") == "error"]
+    done_msgs = [m for m in ws.sent_json if m.get("type") == "session.done"]
+    assert done_msgs == []
+    assert b"media0" in ws.sent
+    assert len(error_msgs) == 1
+    assert error_msgs[0]["message"] == "diffusion backend exploded"
+    if profiler_enabled:
+        err_perf = error_msgs[0].get("perf")
+        assert isinstance(err_perf, dict)
+        assert err_perf["schema_version"] == 1
+        assert err_perf["chunks_sent"] == 1
+        assert err_perf["send_wait_ms_summary"]["count"] == 1
+        assert len(err_perf["send_wait_ms"]) == 1
+        assert err_perf["send_wait_ms"][0]["transport_chunk_index"] == 0
+    else:
+        assert "perf" not in error_msgs[0]
+    engine.abort.assert_awaited_once()
+    assert not (asyncio.all_tasks() - tasks_before)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["acquire_direct", "hold_context", "stall_aware_supervisor"])
+async def test_acquire_send_lock_unless_never_strands_lock_across_cancellation_ticks(mode: str):
+    """Cancelling a waiter or supervisor across 0..10 ticks after lock.release() must never strand send_lock."""
+    tasks_before = asyncio.all_tasks()
+
+    for ticks in range(0, 11):
+        send_lock = asyncio.Lock()
+        stop_event = asyncio.Event()
+        stall_triggered = asyncio.Event()
+        terminal_sent = asyncio.Event()
+        await send_lock.acquire()
+
+        async def worker() -> None:
+            if mode == "acquire_direct":
+                if not await OmniStreamingVideoOutputHandler._acquire_send_lock_unless(
+                    send_lock, stop_event, stall_triggered, terminal_sent
+                ):
+                    return
+                try:
+                    await asyncio.Future()
+                finally:
+                    send_lock.release()
+            else:
+                async with OmniStreamingVideoOutputHandler._hold_send_lock_unless(
+                    send_lock, stop_event, stall_triggered, terminal_sent
+                ) as acquired:
+                    if not acquired:
+                        return
+                    await asyncio.Future()
+
+        if mode == "stall_aware_supervisor":
+            supervisor_task = asyncio.create_task(
+                OmniStreamingVideoOutputHandler._await_stall_aware_send(
+                    worker(),
+                    stall_triggered=stall_triggered,
+                    idle_timeout=10.0,
+                    post_stall_grace_s=0.0,
+                )
+            )
+        else:
+            supervisor_task = asyncio.create_task(worker())
+
+        # Let acquire_task park on send_lock before releasing it.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        send_lock.release()
+
+        for _ in range(ticks):
+            await asyncio.sleep(0)
+        supervisor_task.cancel()
+        await asyncio.gather(supervisor_task, return_exceptions=True)
+        await asyncio.sleep(0)
+
+        assert not send_lock.locked(), f"send_lock stranded at mode={mode}, ticks={ticks}"
+        await asyncio.wait_for(send_lock.acquire(), timeout=0.1)
+        send_lock.release()
+
+    await asyncio.sleep(0)
+    assert not (asyncio.all_tasks() - tasks_before)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profiler_enabled", [False, True])
+async def test_paced_send_chunk_timeout_as_send_lock_frees_delivers_error_frame(
+    mocker: MockerFixture,
+    profiler_enabled: bool,
+):
+    """When send_lock frees right as paced idle_timeout expires on send_chunk(), send_lock must not strand."""
+    chunk0_sent = asyncio.Event()
+    pong_holding_lock = asyncio.Event()
+    release_pong = asyncio.Event()
+    chunk1_waiting_for_lock = asyncio.Event()
+
+    async def generate(**kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            stage_durations={"LingBot.diffuse": 0.1},
+            finished=False,
+        )
+        await pong_holding_lock.wait()
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"],
+            images=[_fake_video_frames(2)],
+            stage_durations={"LingBot.diffuse": 0.2},
+            finished=True,
+        )
+
+    handler, engine, ws = _build_handler_for_async_tests(
+        mocker,
+        mock_generate=generate,
+        streaming_chunks=[(b"media0", False), (b"media1", True)],
+        stall_timeout=60.0,
+    )
+    handler._stage_configs = [
+        SimpleNamespace(
+            stage_type="diffusion",
+            final_output=True,
+            final_output_type="video",
+            diffusion_config=SimpleNamespace(enable_diffusion_pipeline_profiler=profiler_enabled),
+        )
+    ]
+    engine.validate_streaming_playback_request = mocker.MagicMock()
+
+    idle_timeout_s = 0.05
+    ws._messages.get_nowait()
+    ws.enqueue(
+        json.dumps(
+            {
+                "type": "session.start",
+                "prompt": "paced lock race test",
+                "streaming_pacing": {"enabled": True, "idle_timeout_s": idle_timeout_s},
+            }
+        )
+    )
+
+    # Capture the session's real send_lock without altering asyncio.Lock semantics.
+    real_lock_cls = asyncio.Lock
+    captured_locks: list[asyncio.Lock] = []
+
+    def capture_lock() -> asyncio.Lock:
+        lock = real_lock_cls()
+        captured_locks.append(lock)
+        return lock
+
+    mocker.patch("vllm_omni.entrypoints.openai.serving_video_output_stream.asyncio.Lock", side_effect=capture_lock)
+
+    # Observe when send_chunk() actually parks waiting on the contended send_lock,
+    # without altering _acquire_send_lock_unless behavior.
+    orig_acquire_unless = OmniStreamingVideoOutputHandler._acquire_send_lock_unless
+
+    async def spy_acquire_unless(send_lock: asyncio.Lock, *abort_events: asyncio.Event) -> bool:
+        if send_lock.locked():
+            chunk1_waiting_for_lock.set()
+        return await orig_acquire_unless(send_lock, *abort_events)
+
+    mocker.patch.object(
+        OmniStreamingVideoOutputHandler,
+        "_acquire_send_lock_unless",
+        staticmethod(spy_acquire_unless),
+    )
+
+    # Keep control_response_loop from timing out session.pong before send_chunk's idle_timeout fires.
+    orig_control_response_loop = handler._control_response_loop
+
+    async def control_response_loop_with_headroom(
+        websocket,
+        response_queue,
+        send_lock,
+        stop_event,
+        request_id,
+        timeout=None,
+        *,
+        terminal_sent=None,
+    ) -> None:
+        del timeout
+        await orig_control_response_loop(
+            websocket,
+            response_queue,
+            send_lock,
+            stop_event,
+            request_id,
+            2.0,
+            terminal_sent=terminal_sent,
+        )
+
+    handler._control_response_loop = control_response_loop_with_headroom  # type: ignore[method-assign]
+
+    orig_send_bytes = ws.send_bytes
+    orig_send_json = ws.send_json
+
+    async def tracking_send_bytes(data: bytes) -> None:
+        await orig_send_bytes(data)
+        chunk0_sent.set()
+
+    async def racing_send_json(data: dict) -> None:
+        if data.get("type") == "session.pong":
+            pong_holding_lock.set()
+            await release_pong.wait()
+            await orig_send_json(data)
+            return
+        if data.get("type") == "video.chunk_metadata" and data.get("transport_chunk_index") == 1:
+            # If send_chunk acquires send_lock just before its idle_timeout expires,
+            # keep chunk 1 blocked so send_chunk still terminates via idle_timeout.
+            await asyncio.Future()
+        await orig_send_json(data)
+
+    ws.send_bytes = tracking_send_bytes  # type: ignore[method-assign]
+    ws.send_json = racing_send_json  # type: ignore[method-assign]
+
+    tasks_before = asyncio.all_tasks()
+    session_task = asyncio.create_task(handler.handle_session(ws))  # type: ignore[arg-type]
+    try:
+        await asyncio.wait_for(chunk0_sent.wait(), timeout=2.0)
+        ws.enqueue(json.dumps({"type": "session.ping"}))
+        await asyncio.wait_for(pong_holding_lock.wait(), timeout=2.0)
+        await asyncio.wait_for(chunk1_waiting_for_lock.wait(), timeout=2.0)
+        # Release send_lock right as send_chunk's idle_timeout expires.
+        await asyncio.sleep(idle_timeout_s)
+        release_pong.set()
+        await asyncio.wait_for(session_task, timeout=2.0)
+    finally:
+        release_pong.set()
+        if not session_task.done():
+            session_task.cancel()
+        await asyncio.gather(session_task, return_exceptions=True)
+
+    assert chunk1_waiting_for_lock.is_set()
+    assert len(captured_locks) == 1
+    assert not captured_locks[0].locked()
+
+    error_msgs = [m for m in ws.sent_json if m.get("type") == "error"]
+    done_msgs = [m for m in ws.sent_json if m.get("type") == "session.done"]
+    assert done_msgs == []
+    assert b"media0" in ws.sent
+    assert b"media1" not in ws.sent
+    assert len(error_msgs) == 1
+    assert "Timed out sending streaming video frame" in error_msgs[0]["message"]
+    if profiler_enabled:
+        err_perf = error_msgs[0].get("perf")
+        assert isinstance(err_perf, dict)
+        assert err_perf["schema_version"] == 1
+        assert err_perf["chunks_sent"] == 1
+        assert err_perf["send_wait_ms_summary"]["count"] == 1
+        assert len(err_perf["send_wait_ms"]) == 1
+        assert err_perf["send_wait_ms"][0]["transport_chunk_index"] == 0
+        assert isinstance(err_perf["trailer_flush_ms"], float)
+        assert err_perf["trailer_flush_ms"] >= 0.0
+    else:
+        assert "perf" not in error_msgs[0]
+    engine.abort.assert_awaited_once()
+    assert not (asyncio.all_tasks() - tasks_before)

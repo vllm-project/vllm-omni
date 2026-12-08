@@ -491,6 +491,7 @@ source_file_dependencies:
   lingbot_world_perf:
     - tests/dfx/perf/tests/test_lingbot_world_realtime.json
     - tests/e2e/accuracy/lingbot_world/configs/
+    - benchmarks/lingbot_world/configs/
     - tests/dfx/perf/scripts/run_benchmark.py
     - tests/dfx/conftest.py
     - vllm_omni/benchmarks/realtime_video/

@@ -22,6 +22,7 @@ from tests.dfx.conftest import (
     PerformanceBaselineRegressionError,
     annotate_dataset_result,
     assert_baseline_within_tolerance,
+    build_result_record_fields,
     create_paired_omni_benchmark_pytest_params,
     create_test_parameter_mapping,
     get_benchmark_params_for_server,
@@ -1349,6 +1350,7 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
         "dataset_source",
         "result_validation",
         "result_metadata",
+        "result_record",
         "benchmark_env",
         "request_rate",
         "baseline",
@@ -1409,12 +1411,14 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
         elif not isinstance(value, bool):
             args.extend([arg_name, str(value)])
 
+    record_fields: dict[str, Any] = {}
     for config in BENCHMARK_CONFIGS:
         if config.get("test_name") != test_name:
             continue
         server_params = config.get("server_params") or {}
         if server_params.get("trust_remote_code") or params.get("trust_remote_code"):
             args.append("--trust-remote-code")
+        record_fields = build_result_record_fields(config, params)
         break
 
     try:
@@ -1437,6 +1441,7 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
                 accuracy_baseline=accuracy_baseline,
                 check_duplex_eval_exit_code=bool(params.get("duplex_eval_accuracy_config")),
                 result_transform=result_transform,
+                record_fields=record_fields,
             )
             assert_params = {**params, "test_name": test_name, **_aggregate_accuracy_params_for_test(test_name)}
             try:
@@ -1471,6 +1476,7 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
                         accuracy_baseline=accuracy_baseline,
                         check_duplex_eval_exit_code=bool(params.get("duplex_eval_accuracy_config")),
                         result_transform=result_transform,
+                        record_fields=record_fields,
                     ),
                 )
             finally:
@@ -1507,6 +1513,7 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
                 accuracy_baseline=accuracy_baseline,
                 check_duplex_eval_exit_code=bool(params.get("duplex_eval_accuracy_config")),
                 result_transform=result_transform,
+                record_fields=record_fields,
             )
             assert_params = {**params, "test_name": test_name, **_aggregate_accuracy_params_for_test(test_name)}
             try:
@@ -1541,6 +1548,7 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
                         accuracy_baseline=accuracy_baseline,
                         check_duplex_eval_exit_code=bool(params.get("duplex_eval_accuracy_config")),
                         result_transform=result_transform,
+                        record_fields=record_fields,
                     ),
                 )
             finally:

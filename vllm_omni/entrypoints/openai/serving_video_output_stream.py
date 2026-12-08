@@ -34,9 +34,9 @@ import json
 import math
 import time
 import uuid
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import AsyncGenerator, Callable, Coroutine, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import aclosing, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, cast
@@ -86,6 +86,220 @@ _MAX_CONTROL_MESSAGE_SIZE = 128 * 1024
 _MAX_INTERACTION_QUEUE_SIZE = 64
 _MAX_INTERACTION_HISTORY_SIZE = 4096
 _MAX_CONTROL_RESPONSE_QUEUE_SIZE = 64
+_MAX_PERF_SEND_WAIT_ENTRIES = 512
+_PERF_EARLY_CLOSE_WAIT_TIMEOUT = 1.0
+_STALL_ERROR_SEND_TIMEOUT = 1.0
+_DONE_SEND_TIMEOUT = 1.0
+_STALL_LOCK_WAIT_FALLBACK = 5.0
+_STALL_MEDIA_SEND_GRACE_S = 2.0
+_STALL_WATCHDOG_DRAIN_TIMEOUT = 1.5
+_perf_counter = time.perf_counter
+
+
+def _resolve_stall_lock_timeout(idle_timeout: float | None) -> float:
+    if idle_timeout is not None and math.isfinite(idle_timeout) and idle_timeout > 0:
+        return idle_timeout
+    return _STALL_LOCK_WAIT_FALLBACK
+
+
+def _summarize_perf_ms(
+    values: list[float],
+    *,
+    total_count: int | None = None,
+    total_sum: float | None = None,
+    overall_max: float | None = None,
+) -> dict[str, Any]:
+    count = len(values) if total_count is None else total_count
+    if count <= 0 or not values:
+        return {"count": 0, "mean": None, "p50": None, "p95": None, "max": None}
+    ordered = sorted(values)
+    n = len(ordered)
+
+    def _pct(fraction: float) -> float:
+        if n == 1:
+            return ordered[0]
+        pos = fraction * (n - 1)
+        lo = int(pos)
+        hi = min(lo + 1, n - 1)
+        weight = pos - lo
+        return ordered[lo] * (1.0 - weight) + ordered[hi] * weight
+
+    mean_val = (sum(ordered) / n) if total_sum is None else (total_sum / count)
+    max_val = ordered[-1] if overall_max is None else overall_max
+    summary: dict[str, Any] = {
+        "count": count,
+        "mean": round(mean_val, 4),
+        "p50": round(_pct(0.5), 4),
+        "p95": round(_pct(0.95), 4),
+        "max": round(max_val, 4),
+    }
+    if count > n:
+        summary["truncated"] = True
+        summary["partial_percentiles"] = True
+        summary["percentiles_sample_count"] = n
+    return summary
+
+
+class _VideoStreamPerfState:
+    """Opt-in per-session performance diagnostic collector for `/v1/realtime/video`."""
+
+    __slots__ = (
+        "prev_stage_durations",
+        "pending_media_samples",
+        "next_result_index",
+        "trailer_queue_ms",
+        "trailer_flush_ms",
+        "send_wait_count",
+        "send_wait_sum_ms",
+        "send_wait_max_ms",
+        "send_wait_retained_ms",
+        "send_wait_entries",
+    )
+
+    def __init__(self) -> None:
+        self.prev_stage_durations: dict[str, float] = {}
+        self.pending_media_samples: list[dict[str, Any]] = []
+        self.next_result_index: int = 0
+        self.trailer_queue_ms: float | None = None
+        self.trailer_flush_ms: float | None = None
+        self.send_wait_count: int = 0
+        self.send_wait_sum_ms: float = 0.0
+        self.send_wait_max_ms: float = 0.0
+        self.send_wait_retained_ms: list[float] = []
+        self.send_wait_entries: list[dict[str, Any]] = []
+
+    def compute_stage_deltas_ms(self, raw_stage_durations: Any) -> dict[str, float]:
+        deltas: dict[str, float] = {}
+        if not isinstance(raw_stage_durations, dict):
+            return deltas
+        for key, value in raw_stage_durations.items():
+            if not isinstance(key, str) or key.endswith("_ms") or key.startswith("ar_stage_"):
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                continue
+            current_s = float(value)
+            prev_s = self.prev_stage_durations.get(key, 0.0)
+            deltas[key] = round(max(0.0, current_s - prev_s) * 1000.0, 4)
+            self.prev_stage_durations[key] = current_s
+        return deltas
+
+    def resolve_generation_chunk_index(self, result: OmniRequestOutput) -> int:
+        seq_idx = self.next_result_index
+        self.next_result_index += 1
+        chunk_index = getattr(result, "chunk_index", None)
+        if isinstance(chunk_index, int) and not isinstance(chunk_index, bool):
+            return chunk_index
+        multimodal_output = getattr(result, "multimodal_output", None)
+        if isinstance(multimodal_output, dict):
+            metadata = multimodal_output.get("metadata")
+            if isinstance(metadata, dict):
+                ar_diff = metadata.get("ar_diffusion")
+                if isinstance(ar_diff, dict):
+                    ar_idx = ar_diff.get("chunk_index")
+                    if isinstance(ar_idx, int) and not isinstance(ar_idx, bool):
+                        return ar_idx
+                stream_meta = metadata.get("stream")
+                if isinstance(stream_meta, dict):
+                    stream_idx = stream_meta.get("generation_chunk_index")
+                    if isinstance(stream_idx, int) and not isinstance(stream_idx, bool):
+                        return stream_idx
+        return seq_idx
+
+    @staticmethod
+    def extract_peak_memory_mb(result: OmniRequestOutput) -> float | None:
+        raw = getattr(result, "peak_memory_mb", None)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw) and raw > 0.0:
+            return float(raw)
+        return None
+
+    def attach_media_perf(
+        self,
+        result: OmniRequestOutput,
+        encoded_chunks: list[tuple[bytes, dict[str, Any]]],
+        encode_queue_ms: float,
+        media_encode_ms: float,
+    ) -> None:
+        gen_chunk_idx = self.resolve_generation_chunk_index(result)
+        stage_deltas_ms = self.compute_stage_deltas_ms(getattr(result, "stage_durations", None))
+        peak_mem = self.extract_peak_memory_mb(result)
+
+        sample: dict[str, Any] = {
+            "generation_chunk_index": gen_chunk_idx,
+            "stage_durations_ms": stage_deltas_ms,
+            "stage_durations_inclusive": True,
+            "encode_queue_ms": round(encode_queue_ms, 4),
+            "media_encode_ms": round(media_encode_ms, 4),
+            "peak_memory_mb": round(float(peak_mem), 4) if peak_mem is not None else None,
+            "memory_scope": "request_peak_reserved_mib",
+            "memory_rank": 0,
+        }
+
+        if not encoded_chunks:
+            self.pending_media_samples.append(sample)
+            return
+
+        for packet_idx, (_chunk, metadata) in enumerate(encoded_chunks):
+            if packet_idx == 0:
+                perf_payload: dict[str, Any] = {
+                    "schema_version": 1,
+                    **sample,
+                }
+                if self.pending_media_samples:
+                    perf_payload["pending_samples"] = list(self.pending_media_samples)
+                    self.pending_media_samples.clear()
+                metadata["perf"] = perf_payload
+            else:
+                metadata["perf"] = {
+                    "schema_version": 1,
+                    "generation_chunk_index": gen_chunk_idx,
+                    "worker_metrics_emitted": False,
+                }
+
+    def build_trailer_perf(self) -> dict[str, Any]:
+        perf: dict[str, Any] = {
+            "schema_version": 1,
+            "encode_queue_ms": round(self.trailer_queue_ms, 4) if self.trailer_queue_ms is not None else None,
+            "trailer_flush_ms": round(self.trailer_flush_ms, 4) if self.trailer_flush_ms is not None else None,
+        }
+        if self.pending_media_samples:
+            perf["pending_samples"] = list(self.pending_media_samples)
+            self.pending_media_samples.clear()
+        return perf
+
+    def record_send_wait(self, transport_chunk_index: int, send_wait_ms: float) -> None:
+        self.send_wait_count += 1
+        self.send_wait_sum_ms += send_wait_ms
+        if self.send_wait_count == 1 or send_wait_ms > self.send_wait_max_ms:
+            self.send_wait_max_ms = send_wait_ms
+        if len(self.send_wait_entries) < _MAX_PERF_SEND_WAIT_ENTRIES:
+            self.send_wait_retained_ms.append(send_wait_ms)
+            self.send_wait_entries.append(
+                {
+                    "transport_chunk_index": transport_chunk_index,
+                    "send_wait_ms": round(send_wait_ms, 4),
+                }
+            )
+
+    def build_done_perf(self, chunks_sent: int) -> dict[str, Any]:
+        done_perf: dict[str, Any] = {
+            "schema_version": 1,
+            "chunks_sent": chunks_sent,
+            "trailer_flush_ms": round(self.trailer_flush_ms, 4) if self.trailer_flush_ms is not None else None,
+            "send_wait_ms": list(self.send_wait_entries),
+            "send_wait_ms_truncated": self.send_wait_count > len(self.send_wait_entries),
+            "send_wait_ms_summary": _summarize_perf_ms(
+                self.send_wait_retained_ms,
+                total_count=self.send_wait_count,
+                total_sum=self.send_wait_sum_ms,
+                overall_max=self.send_wait_max_ms,
+            ),
+        }
+        if self.pending_media_samples:
+            done_perf["pending_samples"] = list(self.pending_media_samples)
+        return done_perf
+
+    def terminal_summary(self, chunks_sent: int | None = None) -> dict[str, Any]:
+        return self.build_done_perf(self.send_wait_count if chunks_sent is None else chunks_sent)
 
 
 class _SessionProgress:
@@ -111,12 +325,70 @@ class OmniStreamingVideoOutputHandler:
         stage_configs: list[Any] | None = None,
         stall_timeout: float = _DEFAULT_STALL_TIMEOUT,
         start_timeout: float = _DEFAULT_START_TIMEOUT,
+        stall_media_send_grace_s: float = _STALL_MEDIA_SEND_GRACE_S,
     ) -> None:
         self._engine_client = engine_client
         self._model_name = model_name
         self._stage_configs = stage_configs
         self._stall_timeout = stall_timeout
         self._start_timeout = start_timeout
+        self._stall_media_send_grace_s = stall_media_send_grace_s
+
+    @staticmethod
+    def _get_config_field(obj: Any, key: str) -> Any:
+        if obj is None:
+            return None
+        return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+
+    @classmethod
+    def _get_config_bool(cls, obj: Any, key: str) -> bool | None:
+        val = cls._get_config_field(obj, key)
+        return val if isinstance(val, bool) else None
+
+    def _is_video_stream_perf_enabled(self) -> bool:
+        """Resolve once per session whether stage 0 enables diffusion pipeline profiling."""
+        key = "enable_diffusion_pipeline_profiler"
+        stage_configs = self._stage_configs or getattr(self._engine_client, "stage_configs", None)
+        if isinstance(stage_configs, (list, tuple)) and stage_configs:
+            stage0 = stage_configs[0]
+            flag = self._get_config_bool(stage0, key)
+            if flag is not None:
+                return flag
+            for attr in ("diffusion_config", "engine_args", "od_config", "model_config"):
+                nested = self._get_config_field(stage0, attr)
+                flag = self._get_config_bool(nested, key)
+                if flag is not None:
+                    return flag
+                if attr == "engine_args" and nested is not None:
+                    for sub_attr in ("model_config", "engine_extras"):
+                        flag = self._get_config_bool(self._get_config_field(nested, sub_attr), key)
+                        if flag is not None:
+                            return flag
+
+        get_od_config = getattr(self._engine_client, "get_diffusion_od_config", None)
+        if callable(get_od_config):
+            try:
+                od_config = get_od_config()
+            except Exception:
+                od_config = None
+            flag = self._get_config_bool(od_config, key)
+            if flag is not None:
+                return flag
+            flag = self._get_config_bool(self._get_config_field(od_config, "model_config"), key)
+            if flag is not None:
+                return flag
+
+        for attr in ("od_config", "omni_config", "model_config"):
+            cfg = getattr(self._engine_client, attr, None)
+            flag = self._get_config_bool(cfg, key)
+            if flag is not None:
+                return flag
+            if attr == "od_config":
+                flag = self._get_config_bool(self._get_config_field(cfg, "model_config"), key)
+                if flag is not None:
+                    return flag
+
+        return False
 
     async def warmup(self, request_path: str, *, timeout: float = 180.0) -> None:
         """Drain a configured generation and its encoder before HTTP admission.
@@ -187,13 +459,19 @@ class OmniStreamingVideoOutputHandler:
 
         request_id: str | None = None
         stop_event = asyncio.Event()
+        stall_triggered = asyncio.Event()
+        stall_abort_done = asyncio.Event()
+        terminal_sent = asyncio.Event()
         send_lock = asyncio.Lock()
         control_task: asyncio.Task[None] | None = None
         interaction_delivery_task: asyncio.Task[None] | None = None
         response_task: asyncio.Task[None] | None = None
+        stall_abort_task: asyncio.Task[None] | None = None
         response_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=_MAX_CONTROL_RESPONSE_QUEUE_SIZE)
         interaction_queue: asyncio.Queue[OmniInteractionPrompt] = asyncio.Queue(maxsize=_MAX_INTERACTION_QUEUE_SIZE)
         stopped = False
+        disconnected = False
+        cancelled = False
         chunks_sent = 0
         generation_done = False
         interaction_event_ids: set[str] = set()
@@ -201,6 +479,7 @@ class OmniStreamingVideoOutputHandler:
         # Single-slot stamp shared with the control loop: when session.stop was
         # received, so session.done can report the cancellation response latency.
         stop_received_at: list[float] = []
+        perf_state = _VideoStreamPerfState() if self._is_video_stream_perf_enabled() else None
 
         try:
             start = await self._receive_start(websocket)
@@ -237,7 +516,15 @@ class OmniStreamingVideoOutputHandler:
             progress.touch()
 
             response_task = asyncio.create_task(
-                self._control_response_loop(websocket, response_queue, send_lock, stop_event, request_id, idle_timeout)
+                self._control_response_loop(
+                    websocket,
+                    response_queue,
+                    send_lock,
+                    stop_event,
+                    request_id,
+                    idle_timeout,
+                    terminal_sent=terminal_sent,
+                )
             )
             interaction_delivery_task = asyncio.create_task(
                 self._interaction_delivery_loop(
@@ -252,6 +539,14 @@ class OmniStreamingVideoOutputHandler:
                     track_playback=request.streaming_buffer_seconds is not None,
                 )
             )
+
+            def start_stall_abort() -> asyncio.Task[None]:
+                nonlocal stall_abort_task
+                if stall_abort_task is None:
+                    assert request_id is not None
+                    stall_abort_task = asyncio.create_task(self._run_stall_abort(request_id, stall_abort_done))
+                return stall_abort_task
+
             control_task = asyncio.create_task(
                 self._control_loop(
                     websocket,
@@ -264,24 +559,58 @@ class OmniStreamingVideoOutputHandler:
                     request.streaming_buffer_seconds is not None,
                     stop_received_at=stop_received_at,
                     response_queue=response_queue,
+                    perf_state=perf_state,
+                    idle_timeout=idle_timeout,
+                    stall_triggered=stall_triggered,
+                    stall_abort_done=stall_abort_done,
+                    terminal_sent=terminal_sent,
+                    start_stall_abort=start_stall_abort,
                 )
             )
-            async for chunk, metadata in self._stream_video_bytes(request, request_id, output_format, progress):
-                if stop_event.is_set():
-                    stopped = True
-                    break
+            async with aclosing(
+                self._stream_video_bytes(request, request_id, output_format, progress, perf_state=perf_state)
+            ) as stream:
+                async for chunk, metadata in stream:
+                    if stop_event.is_set() or stall_triggered.is_set():
+                        stopped = True
+                        break
 
-                async def send_chunk() -> None:
-                    async with send_lock:
-                        metadata["transport_chunk_index"] = chunks_sent
-                        await websocket.send_json(metadata)
-                        await websocket.send_bytes(chunk)
+                    chunk_sent = False
+                    send_started_at = _perf_counter() if perf_state is not None else 0.0
 
-                await asyncio.wait_for(send_chunk(), timeout=idle_timeout)
-                chunks_sent += 1
-                progress.touch()
+                    async def send_chunk() -> None:
+                        nonlocal chunk_sent, chunks_sent
+                        async with self._hold_send_lock_unless(
+                            send_lock, stop_event, stall_triggered, terminal_sent
+                        ) as acquired:
+                            if not acquired:
+                                return
+                            metadata["transport_chunk_index"] = chunks_sent
+                            await websocket.send_json(metadata)
+                            await websocket.send_bytes(chunk)
+                            chunk_sent = True
+                            if perf_state is not None:
+                                perf_state.record_send_wait(
+                                    chunks_sent,
+                                    max(0.0, (_perf_counter() - send_started_at) * 1000.0),
+                                )
+                            chunks_sent += 1
 
-            if not stop_event.is_set():
+                    await self._await_stall_aware_send(
+                        send_chunk(),
+                        stall_triggered=stall_triggered,
+                        idle_timeout=idle_timeout,
+                        post_stall_grace_s=self._stall_media_send_grace_s,
+                    )
+                    if not chunk_sent:
+                        stopped = True
+                        break
+                    if stop_event.is_set() or stall_triggered.is_set():
+                        stopped = True
+                        break
+                    progress.touch()
+
+            if not stop_event.is_set() and not stall_triggered.is_set():
 
                 async def drain_controls() -> None:
                     await interaction_queue.join()
@@ -289,9 +618,10 @@ class OmniStreamingVideoOutputHandler:
 
                 drain_task = asyncio.create_task(drain_controls())
                 stop_task = asyncio.create_task(stop_event.wait())
+                stall_task = asyncio.create_task(stall_triggered.wait())
                 try:
                     done, _ = await asyncio.wait(
-                        {drain_task, stop_task},
+                        {drain_task, stop_task, stall_task},
                         timeout=idle_timeout,
                         return_when=asyncio.FIRST_COMPLETED,
                     )
@@ -302,59 +632,108 @@ class OmniStreamingVideoOutputHandler:
                 finally:
                     drain_task.cancel()
                     stop_task.cancel()
-                    await asyncio.gather(drain_task, stop_task, return_exceptions=True)
-            generation_done = True
-            await asyncio.wait_for(
-                self._send_json(
-                    websocket,
-                    {
+                    stall_task.cancel()
+                    await asyncio.gather(drain_task, stop_task, stall_task, return_exceptions=True)
+            if stall_triggered.is_set():
+                return
+            done_payload: dict[str, Any] = {
+                "type": "session.done",
+                "request_id": request_id,
+                "chunks": chunks_sent,
+                "stopped": stopped or stop_event.is_set(),
+                **({"stop_latency_s": time.monotonic() - stop_received_at[0]} if stop_received_at else {}),
+            }
+            if perf_state is not None:
+                done_payload["perf"] = perf_state.build_done_perf(chunks_sent)
+
+            async def send_done() -> None:
+                nonlocal generation_done
+                async with self._hold_send_lock_unless(send_lock, stall_triggered, terminal_sent) as acquired:
+                    if not acquired:
+                        return
+                    generation_done = True
+                    await websocket.send_json(done_payload)
+                    terminal_sent.set()
+
+            if idle_timeout is None:
+                done_timeout = _DONE_SEND_TIMEOUT
+            elif stop_event.is_set():
+                done_timeout = min(idle_timeout, _DONE_SEND_TIMEOUT)
+            else:
+                done_timeout = idle_timeout
+            try:
+                await self._await_stall_aware_send(
+                    send_done(),
+                    stall_triggered=stall_triggered,
+                    idle_timeout=done_timeout,
+                    post_stall_grace_s=0.0,
+                )
+            except asyncio.TimeoutError:
+                if stall_triggered.is_set():
+                    return
+                if stop_event.is_set():
+                    logger.debug("Timed out sending stopped session.done")
+                    return
+                raise
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        except WebSocketDisconnect:
+            disconnected = True
+            logger.info("Streaming video output: client disconnected")
+        except Exception as e:
+            if stall_triggered.is_set():
+                return
+            if stop_event.is_set():
+                try:
+                    stopped_done_payload: dict[str, Any] = {
                         "type": "session.done",
                         "request_id": request_id,
                         "chunks": chunks_sent,
-                        "stopped": stopped or stop_event.is_set(),
+                        "stopped": True,
                         **({"stop_latency_s": time.monotonic() - stop_received_at[0]} if stop_received_at else {}),
-                    },
-                    send_lock,
-                ),
-                timeout=idle_timeout,
-            )
-        except WebSocketDisconnect:
-            logger.info("Streaming video output: client disconnected")
-        except Exception as e:
-            if stop_event.is_set():
-                try:
-                    await asyncio.wait_for(
-                        self._send_json(
-                            websocket,
-                            {
-                                "type": "session.done",
-                                "request_id": request_id,
-                                "chunks": chunks_sent,
-                                "stopped": True,
-                                **(
-                                    {"stop_latency_s": time.monotonic() - stop_received_at[0]}
-                                    if stop_received_at
-                                    else {}
-                                ),
-                            },
-                            send_lock,
-                        ),
-                        timeout=1.0,
-                    )
+                    }
+                    if perf_state is not None:
+                        stopped_done_payload["perf"] = perf_state.build_done_perf(chunks_sent)
+
+                    async def send_stopped_done() -> None:
+                        async with send_lock:
+                            if stall_triggered.is_set() or terminal_sent.is_set():
+                                return
+                            await websocket.send_json(stopped_done_payload)
+                            terminal_sent.set()
+
+                    await asyncio.wait_for(send_stopped_done(), timeout=1.0)
                 except Exception:
                     logger.debug("Failed to send stopped session.done", exc_info=True)
                 return
-            logger.exception("Streaming video output session error: %s", e)
-            await self._send_error(websocket, str(e))
+            err_msg = str(e)
+            logger.exception("Streaming video output session error: %s", err_msg)
+
+            async def send_session_error() -> None:
+                async with send_lock:
+                    if stall_triggered.is_set() or terminal_sent.is_set():
+                        return
+                    await self._send_error(
+                        websocket,
+                        err_msg,
+                        perf=perf_state.build_done_perf(chunks_sent) if perf_state is not None else None,
+                    )
+                    terminal_sent.set()
+
+            try:
+                await asyncio.wait_for(send_session_error(), timeout=1.0)
+            except Exception:
+                pass
         finally:
             # ASGI disconnect cancellation can arrive after session.done, while
             # we await a child. Finish reaping every task and aborting unfinished
             # generation before leaving the session's cancellation scope.
             with anyio.CancelScope(shield=True):
                 stop_event.set()
-                if control_task is not None:
+                should_drain_stall_watchdog = stall_triggered.is_set() and not disconnected and not cancelled
+                if control_task is not None and not should_drain_stall_watchdog:
                     control_task.cancel()
-                    await asyncio.gather(control_task, return_exceptions=True)
                 if interaction_delivery_task is not None and request_id is not None:
                     interaction_delivery_task.cancel()
                     await asyncio.gather(interaction_delivery_task, return_exceptions=True)
@@ -367,7 +746,31 @@ class OmniStreamingVideoOutputHandler:
                 if response_task is not None:
                     response_task.cancel()
                     await asyncio.gather(response_task, return_exceptions=True)
-                if request_id is not None and not generation_done:
+                if control_task is not None:
+                    if should_drain_stall_watchdog:
+                        # response_task has already been cancelled and reaped, freeing
+                        # send_lock if a blocked control writer (e.g. session.pong) held
+                        # it. Give the stall watchdog a bounded window to finish sending
+                        # the terminal stall error before cancelling it.
+                        _, pending = await asyncio.wait(
+                            {control_task},
+                            timeout=_STALL_WATCHDOG_DRAIN_TIMEOUT,
+                        )
+                        if pending:
+                            control_task.cancel()
+                    await asyncio.gather(control_task, return_exceptions=True)
+                if should_drain_stall_watchdog and not terminal_sent.is_set():
+                    await self._send_stall_error(
+                        websocket,
+                        send_lock=send_lock,
+                        terminal_sent=terminal_sent,
+                        perf_state=perf_state,
+                        lock_timeout=_STALL_ERROR_SEND_TIMEOUT,
+                        send_timeout=_STALL_ERROR_SEND_TIMEOUT,
+                    )
+                if stall_abort_task is not None:
+                    await asyncio.gather(stall_abort_task, return_exceptions=True)
+                if request_id is not None and not generation_done and not stall_abort_done.is_set():
                     await self._abort_request(request_id)
 
     async def _handle_timeline(self, websocket: WebSocket, request: VideoGenerationRequest) -> None:
@@ -532,17 +935,196 @@ class OmniStreamingVideoOutputHandler:
         stop_event: asyncio.Event,
         request_id: str,
         timeout: float | None,
+        *,
+        terminal_sent: asyncio.Event | None = None,
     ) -> None:
         try:
             while True:
                 payload = await response_queue.get()
                 try:
-                    await asyncio.wait_for(self._send_json(websocket, payload, send_lock), timeout=timeout)
+
+                    async def _send() -> None:
+                        async with send_lock:
+                            if terminal_sent is not None and terminal_sent.is_set():
+                                return
+                            await websocket.send_json(payload)
+
+                    await asyncio.wait_for(_send(), timeout=timeout)
                 finally:
                     response_queue.task_done()
         except Exception:
             stop_event.set()
             await self._abort_request(request_id)
+
+    @staticmethod
+    async def _await_stall_aware_send(
+        send_coro: Coroutine[Any, Any, None],
+        *,
+        stall_triggered: asyncio.Event,
+        idle_timeout: float | None,
+        post_stall_grace_s: float,
+    ) -> None:
+        """Await a websocket send while racing against stall_triggered and idle_timeout.
+
+        If stall_triggered fires while the send is still in flight, give it a bounded
+        post-stall grace window (capped by any remaining idle_timeout) so recoverable
+        slow sends can complete and record perf diagnostics before teardown, while
+        permanently wedged sends are cancelled and reaped so send_lock is released.
+        """
+        send_deadline = (time.monotonic() + idle_timeout) if idle_timeout is not None else None
+        send_task = asyncio.create_task(send_coro)
+        stall_task = asyncio.create_task(stall_triggered.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {send_task, stall_task},
+                timeout=idle_timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if send_task in done:
+                send_task.result()
+                return
+            if not done:
+                send_task.cancel()
+                await asyncio.gather(send_task, return_exceptions=True)
+                raise asyncio.TimeoutError("Timed out sending streaming video frame")
+
+            grace_timeout = max(0.0, post_stall_grace_s)
+            if send_deadline is not None:
+                grace_timeout = min(grace_timeout, max(0.0, send_deadline - time.monotonic()))
+            if grace_timeout > 0.0:
+                _, pending = await asyncio.wait({send_task}, timeout=grace_timeout)
+            else:
+                pending = {send_task}
+            if not pending:
+                send_task.result()
+                return
+            send_task.cancel()
+            result = (await asyncio.gather(send_task, return_exceptions=True))[0]
+            if isinstance(result, WebSocketDisconnect):
+                raise result
+        finally:
+            if not stall_task.done():
+                stall_task.cancel()
+            if not send_task.done():
+                send_task.cancel()
+            await asyncio.gather(send_task, stall_task, return_exceptions=True)
+
+    @staticmethod
+    async def _acquire_send_lock_unless(
+        send_lock: asyncio.Lock,
+        *abort_events: asyncio.Event,
+    ) -> bool:
+        """Acquire send_lock unless any abort event is or becomes set first.
+
+        Performs no awaits after acquiring ``send_lock`` so cancellation cannot
+        interrupt return before the caller's ``try/finally`` releases the lock.
+        """
+        if any(ev.is_set() for ev in abort_events):
+            return False
+        if not abort_events:
+            await send_lock.acquire()
+            return True
+
+        acquire_task = asyncio.create_task(send_lock.acquire())
+        wait_tasks = [asyncio.create_task(ev.wait()) for ev in abort_events]
+
+        def _release_if_acquired(task: asyncio.Task[bool]) -> None:
+            if not task.cancelled() and task.exception() is None and task.result() is True:
+                send_lock.release()
+
+        def _cancel_waiters() -> None:
+            for task in wait_tasks:
+                if not task.done():
+                    task.cancel()
+
+        def _cleanup_acquire() -> None:
+            if acquire_task.done():
+                _release_if_acquired(acquire_task)
+            else:
+                acquire_task.cancel()
+                acquire_task.add_done_callback(_release_if_acquired)
+
+        try:
+            done, _ = await asyncio.wait(
+                {acquire_task, *wait_tasks},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        except BaseException:
+            _cancel_waiters()
+            _cleanup_acquire()
+            raise
+
+        # Synchronous from here to return (zero awaits) so CancelledError cannot
+        # split lock acquisition from the caller's release block.
+        _cancel_waiters()
+
+        if acquire_task in done:
+            acquired = acquire_task.result() is True
+            if not acquired:
+                return False
+            if any(ev.is_set() for ev in abort_events):
+                send_lock.release()
+                return False
+            return True
+
+        _cleanup_acquire()
+        return False
+
+    @staticmethod
+    @asynccontextmanager
+    async def _hold_send_lock_unless(
+        send_lock: asyncio.Lock,
+        *abort_events: asyncio.Event,
+    ) -> AsyncGenerator[bool, None]:
+        """Context manager owning ``send_lock`` acquired via ``_acquire_send_lock_unless``."""
+        acquired = await OmniStreamingVideoOutputHandler._acquire_send_lock_unless(
+            send_lock,
+            *abort_events,
+        )
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                send_lock.release()
+
+    async def _run_stall_abort(self, request_id: str, stall_abort_done: asyncio.Event) -> None:
+        try:
+            await self._abort_request(request_id)
+        finally:
+            stall_abort_done.set()
+
+    @staticmethod
+    async def _send_stall_error(
+        websocket: WebSocket,
+        *,
+        send_lock: asyncio.Lock,
+        terminal_sent: asyncio.Event,
+        perf_state: _VideoStreamPerfState | None,
+        lock_timeout: float | None = None,
+        send_timeout: float = _STALL_ERROR_SEND_TIMEOUT,
+    ) -> bool:
+        effective_lock_timeout = _resolve_stall_lock_timeout(lock_timeout)
+        try:
+            await asyncio.wait_for(send_lock.acquire(), timeout=effective_lock_timeout)
+        except Exception:
+            return not terminal_sent.is_set()
+
+        try:
+            if terminal_sent.is_set():
+                return False
+            payload: dict[str, Any] = {
+                "type": "error",
+                "message": "Stall timeout: no generation progress",
+            }
+            if perf_state is not None:
+                payload["perf"] = perf_state.terminal_summary()
+            await asyncio.wait_for(websocket.send_json(payload), timeout=send_timeout)
+            terminal_sent.set()
+            return True
+        except Exception:
+            return not terminal_sent.is_set()
+        finally:
+            send_lock.release()
 
     @staticmethod
     async def _send_json(websocket: WebSocket, payload: dict[str, Any], send_lock: asyncio.Lock | None) -> None:
@@ -565,18 +1147,45 @@ class OmniStreamingVideoOutputHandler:
         *,
         stop_received_at: list[float],
         response_queue: asyncio.Queue[dict[str, Any]],
+        perf_state: _VideoStreamPerfState | None = None,
+        idle_timeout: float | None = None,
+        stall_triggered: asyncio.Event | None = None,
+        stall_abort_done: asyncio.Event | None = None,
+        terminal_sent: asyncio.Event | None = None,
+        start_stall_abort: Callable[[], asyncio.Task[None]] | None = None,
     ) -> None:
+        stall_triggered = stall_triggered or asyncio.Event()
+        stall_abort_done = stall_abort_done or asyncio.Event()
+        terminal_sent = terminal_sent or asyncio.Event()
         try:
             while not stop_event.is_set():
                 if progress.stalled_for(self._stall_timeout):
+                    if terminal_sent.is_set():
+                        return
+                    stall_triggered.set()
                     stop_event.set()
-                    await self._abort_request(request_id)
-                    await self._send_error(
-                        websocket,
-                        "Stall timeout: no generation progress",
-                        send_lock=send_lock,
-                        response_queue=response_queue,
+                    send_task = asyncio.create_task(
+                        self._send_stall_error(
+                            websocket,
+                            send_lock=send_lock,
+                            terminal_sent=terminal_sent,
+                            perf_state=perf_state,
+                            lock_timeout=_resolve_stall_lock_timeout(idle_timeout),
+                        )
                     )
+                    owned_abort_task: asyncio.Task[None] | None = None
+                    if start_stall_abort is not None:
+                        start_stall_abort()
+                    else:
+                        owned_abort_task = asyncio.create_task(self._run_stall_abort(request_id, stall_abort_done))
+                    try:
+                        await send_task
+                    finally:
+                        if not send_task.done():
+                            send_task.cancel()
+                            await asyncio.gather(send_task, return_exceptions=True)
+                        if owned_abort_task is not None:
+                            await asyncio.gather(owned_abort_task, return_exceptions=True)
                     return
 
                 poll_timeout = min(_CONTROL_POLL_INTERVAL, self._stall_timeout)
@@ -1007,6 +1616,8 @@ class OmniStreamingVideoOutputHandler:
         request_id: str,
         output_format: StreamingVideoFormat,
         progress: _SessionProgress,
+        *,
+        perf_state: _VideoStreamPerfState | None = None,
     ) -> AsyncGenerator[tuple[bytes, dict[str, Any]], None]:
         """Yield encoded video bytes from diffusion streaming outputs."""
         prompt, gen_params, vp = await self._build_prompt_and_sampling_params(request)
@@ -1036,19 +1647,52 @@ class OmniStreamingVideoOutputHandler:
                 logger.exception("Failed to close streaming video encoder for %s", request_id)
                 raise
 
+        def submit_close_encoder() -> Future[bytes]:
+            if perf_state is None:
+                return executor.submit(close_encoder)
+            trailer_submitted_at = _perf_counter()
+
+            def close_encoder_timed() -> bytes:
+                started_at = _perf_counter()
+                perf_state.trailer_queue_ms = max(0.0, (started_at - trailer_submitted_at) * 1000.0)
+                try:
+                    return close_encoder()
+                finally:
+                    perf_state.trailer_flush_ms = max(0.0, (_perf_counter() - started_at) * 1000.0)
+
+            return executor.submit(close_encoder_timed)
+
         try:
             async for result in self._iter_generation_outputs(prompt, gen_params, request_id, progress):
                 if result.error:
                     raise RuntimeError(str(result.error))
-                encoded_chunks = await loop.run_in_executor(
-                    executor, lambda: list(self._encode_generation_result(result, request_id, encoder))
-                )
+                if perf_state is not None:
+                    submitted_at = _perf_counter()
+
+                    def _encode_timed(
+                        _result: OmniRequestOutput = result,
+                        _submitted_at: float = submitted_at,
+                    ) -> tuple[list[tuple[bytes, dict[str, Any]]], float, float]:
+                        started_at = _perf_counter()
+                        queue_ms = max(0.0, (started_at - _submitted_at) * 1000.0)
+                        chunks = list(self._encode_generation_result(_result, request_id, encoder))
+                        encode_ms = max(0.0, (_perf_counter() - started_at) * 1000.0)
+                        return chunks, queue_ms, encode_ms
+
+                    encoded_chunks, encode_queue_ms, media_encode_ms = await loop.run_in_executor(
+                        executor, _encode_timed
+                    )
+                    perf_state.attach_media_perf(result, encoded_chunks, encode_queue_ms, media_encode_ms)
+                else:
+                    encoded_chunks = await loop.run_in_executor(
+                        executor, lambda: list(self._encode_generation_result(result, request_id, encoder))
+                    )
                 for chunk, metadata in encoded_chunks:
                     if max_output_bytes is not None and len(chunk) > max_output_bytes:
                         raise ValueError("encoded streaming chunk exceeds streaming_pacing.max_output_bytes")
                     yield (chunk, metadata)
 
-            close_future = executor.submit(close_encoder)
+            close_future = submit_close_encoder()
             # Shield the queued close: cancelling the session must not cancel
             # the cleanup operation before the encoder thread gets to it.
             close_waiter = asyncio.wrap_future(close_future)
@@ -1057,22 +1701,36 @@ class OmniStreamingVideoOutputHandler:
             if max_output_bytes is not None and len(final_chunk or b"") > max_output_bytes:
                 raise ValueError("encoded streaming trailer exceeds streaming_pacing.max_output_bytes")
             if final_chunk:
-                yield (
-                    final_chunk,
-                    self._build_chunk_metadata(
-                        request_id=request_id,
-                        kind="trailer",
-                        byte_length=len(final_chunk),
-                        num_frames=0,
-                        stream_metadata={},
-                    ),
+                trailer_metadata = self._build_chunk_metadata(
+                    request_id=request_id,
+                    kind="trailer",
+                    byte_length=len(final_chunk),
+                    num_frames=0,
+                    stream_metadata={},
                 )
+                if perf_state is not None:
+                    trailer_metadata["perf"] = perf_state.build_trailer_perf()
+                yield (final_chunk, trailer_metadata)
         finally:
-            if close_future is None:
-                executor.submit(close_encoder)
-            # Do not join a running encode on the event-loop thread. The
-            # executor drains its queued close and then releases its worker.
-            executor.shutdown(wait=False)
+            try:
+                if close_future is None:
+                    close_future = submit_close_encoder()
+                    if perf_state is not None:
+                        close_waiter = asyncio.wrap_future(close_future)
+                        close_waiter.add_done_callback(
+                            lambda future: None if future.cancelled() else future.exception()
+                        )
+                        try:
+                            await asyncio.wait_for(
+                                asyncio.shield(close_waiter),
+                                timeout=_PERF_EARLY_CLOSE_WAIT_TIMEOUT,
+                            )
+                        except Exception:
+                            pass
+            finally:
+                # Do not join a running encode on the event-loop thread. The
+                # executor drains its queued close and then releases its worker.
+                executor.shutdown(wait=False)
 
     def _encode_generation_result(
         self,
@@ -1379,6 +2037,7 @@ class OmniStreamingVideoOutputHandler:
         event_id: str | None = None,
         send_lock: asyncio.Lock | None = None,
         response_queue: asyncio.Queue[dict[str, Any]] | None = None,
+        perf: dict[str, Any] | None = None,
     ) -> None:
         try:
             payload: dict[str, Any] = {"type": "error", "message": message}
@@ -1388,6 +2047,8 @@ class OmniStreamingVideoOutputHandler:
                 payload["request_id"] = request_id
             if event_id is not None:
                 payload["event_id"] = event_id
+            if perf is not None:
+                payload["perf"] = perf
             if response_queue is not None:
                 response_queue.put_nowait(payload)
                 return

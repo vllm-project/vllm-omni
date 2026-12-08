@@ -638,6 +638,23 @@ steps:
           # Fetch the pinned snapshot like the accuracy-data capture; serving then resolves it offline.
           - HF_HUB_OFFLINE=0 hf download robbyant/lingbot-world-v2-14b-causal-fast-diffusers --revision 59cccf49f2d2dd27418ae7a04b82b10868d455c2 --quiet
           - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_lingbot_world_realtime.json -m "full_model and diffusion and npu and A2 and cards_4" --run-level full_model
+      # USP8 + spatially sharded VAE decode on eight Ascend 910B (A2) NPUs (issue #192 NPU row).
+      # The case has no baseline yet, so --assert-baseline records metrics and skips the gate.
+      # Env mirrors the A2 4-NPU step above so the two A2 topologies stay comparable.
+      - label: ":full_moon: Diffusion X2V · LingBot World Perf Test · A2 8-NPU"
+        key: lingbot-npu-nightly-performance-a2-8npu
+        if: build.pull_request.id == null || build.pull_request.labels includes "npu-test"
+        source_file_dependencies: lingbot_world_perf
+        timeout_in_minutes: 90
+        depends_on: image-build-a2
+        mirror_hardwares: a2b3_npu_8
+        artifact_paths:
+          - "tests/dfx/perf/results/*.json"
+        commands:
+          - export BENCHMARK_DIR=tests/dfx/perf/results
+          # Fetch the pinned snapshot like the accuracy-data capture; serving then resolves it offline.
+          - HF_HUB_OFFLINE=0 hf download robbyant/lingbot-world-v2-14b-causal-fast-diffusers --revision 59cccf49f2d2dd27418ae7a04b82b10868d455c2 --quiet
+          - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_lingbot_world_realtime.json -m "full_model and diffusion and npu and A2 and cards_8" --run-level full_model
       - label: "Build CUDA test image for LingBot NPU accuracy"
         key: lingbot-npu-accuracy-ci-image
         if: build.pull_request.id == null || build.pull_request.labels includes "npu-test"

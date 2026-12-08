@@ -1850,6 +1850,11 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                                             pipe = cast(SupportsInteractionApply, pipeline)
                                             pipe.apply_interaction_at_chunk_boundary(req)
                                             pipe.prepare_next_chunk(req)
+                                            if getattr(pipeline, "enable_diffusion_pipeline_profiler", False):
+                                                merge_stage_durations(
+                                                    req,
+                                                    consume_pipeline_stage_durations(pipeline),
+                                                )
                             else:
                                 result = None
                             # finished should be computed after post_decode() advanced chunk_index
