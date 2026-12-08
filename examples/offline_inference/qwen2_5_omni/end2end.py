@@ -7,7 +7,7 @@ with the correct prompt format on Qwen2.5-Omni
 
 import json
 import os
-import time
+from contextlib import closing
 from typing import NamedTuple
 
 import numpy as np
@@ -22,7 +22,7 @@ from vllm.sampling_params import SamplingParams
 
 from vllm_omni.entrypoints.omni import Omni
 from vllm_omni.utils.profiler import add_profiler_config_arg
-from vllm_omni.utils.tracking_parser import TrackingArgumentParser
+from vllm_omni.utils.tracking_parser import TrackingArgumentParser, TrackingNamespace
 
 SEED = 42
 
@@ -332,7 +332,11 @@ def main(args):
     omni_kwargs = vars(args).copy()
     # Override CLI --model with the derived model_name.
     omni_kwargs["model"] = model_name
-    omni = Omni(**omni_kwargs)
+    with closing(Omni(**omni_kwargs)) as omni:
+        _run_generation(omni, args, query_result)
+
+
+def _run_generation(omni: Omni, args: TrackingNamespace, query_result: QueryResult) -> None:
     thinker_sampling_params = SamplingParams(
         temperature=0.0,  # Deterministic - no randomness
         top_p=1.0,  # Disable nucleus sampling
@@ -392,8 +396,6 @@ def main(args):
     output_dir = args.output_dir if getattr(args, "output_dir", None) else args.output_wav
     os.makedirs(output_dir, exist_ok=True)
 
-    total_requests = len(prompts)
-    processed_count = 0
     for stage_outputs in omni_generator:
         output = stage_outputs
         if stage_outputs.final_output_type == "text":
@@ -420,17 +422,8 @@ def main(args):
             sf.write(output_wav, audio_tensor.detach().cpu().numpy(), samplerate=24000)
             print(f"Request ID: {request_id}, Saved audio to {output_wav}")
 
-        processed_count += 1
-        if profiler_enabled and processed_count >= total_requests:
-            print(f"[Info] Processed {processed_count}/{total_requests}. Stopping profiler inside active loop...")
-            # Stop the profiler while workers are still alive
-            omni.stop_profile()
-
-            print("[Info] Waiting 30s for workers to write massive trace files to disk...")
-            time.sleep(30)
-            print("[Info] Trace export wait finished.")
-
-    omni.close()
+    if profiler_enabled:
+        omni.stop_profile(stages=[0])
 
 
 def parse_args():

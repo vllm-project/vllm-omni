@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """
 This example shows how to use vLLM for running offline inference
 with the correct prompt format on Qwen3-Omni (thinker only).
 """
 
 import os
-import time
+from contextlib import closing
 from typing import NamedTuple
 
 import numpy as np
@@ -21,7 +21,7 @@ from vllm.multimodal.image import convert_image_mode
 from vllm.multimodal.media.audio import load_audio
 
 from vllm_omni.entrypoints.omni import Omni
-from vllm_omni.utils.tracking_parser import TrackingArgumentParser
+from vllm_omni.utils.tracking_parser import TrackingArgumentParser, TrackingNamespace
 
 SEED = 42
 
@@ -297,8 +297,11 @@ def main(args):
     omni_kwargs = vars(args).copy()
     # Override CLI --model with the derived model_name.
     omni_kwargs["model"] = model_name
-    omni = Omni(**omni_kwargs)
+    with closing(Omni(**omni_kwargs)) as omni:
+        _run_generation(omni, args, query_result)
 
+
+def _run_generation(omni: Omni, args: TrackingNamespace, query_result: QueryResult) -> None:
     thinker_sampling_params = SamplingParams(
         temperature=0.9,
         top_p=0.9,
@@ -361,9 +364,6 @@ def main(args):
     output_dir = args.output_dir if getattr(args, "output_dir", None) else args.output_wav
     os.makedirs(output_dir, exist_ok=True)
 
-    total_requests = len(prompts)
-    processed_count = 0
-
     print(f"query type: {args.query_type}")
 
     for stage_outputs in omni_generator:
@@ -408,16 +408,8 @@ def main(args):
             sf.write(output_wav, audio_numpy, samplerate=24000, format="WAV")
             print(f"Request ID: {request_id}, Saved audio to {output_wav}")
 
-        processed_count += 1
-        if profiler_enabled and processed_count >= total_requests:
-            print(f"[Info] Processed {processed_count}/{total_requests}. Stopping profiler inside active loop...")
-            # Stop the profiler while workers are still alive
-            omni.stop_profile(stages=args.profiler_stages)
-
-            print("[Info] Waiting 30s for workers to write trace files to disk...")
-            time.sleep(30)
-            print("[Info] Trace export wait time finished.")
-    omni.close()
+    if profiler_enabled:
+        omni.stop_profile(stages=args.profiler_stages)
 
 
 def parse_args():
