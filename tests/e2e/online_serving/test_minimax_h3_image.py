@@ -93,7 +93,11 @@ TP2_CASE = pytest.param(
     OmniServerParams(
         model=MODEL,
         server_args=["--num-gpus", "2", "--tensor-parallel-size", "2", "--text-encoder-tp-size", "2"],
-        startup_timeout=1200,
+        # MERGE CI build #21954 (#11829): downloading the MiniMax-H3
+        # text-encoder weights alone took 807 s, 15 s past the 900 s
+        # default --init-timeout. Same 1200 s headroom as DLO_NPU_SERVER.
+        init_timeout=1200,
+        startup_timeout=1500,
     ),
     id="two-h100-tp2",
     marks=[pytest.mark.advanced_model, *hardware_marks(res={"cuda": "H100"}, num_cards=2)],
