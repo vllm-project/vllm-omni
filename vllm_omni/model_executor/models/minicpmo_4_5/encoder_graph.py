@@ -78,6 +78,24 @@ class EncoderNPUGraph:
             disable_config_hint="set encoder_enable_npu_graph=false in stage-0 additional_config",
         )
 
+    def precapture_unmasked(self, weight: torch.Tensor, hidden_size: int, shapes: tuple[tuple[int, int], ...]) -> int:
+        """Spend existing graph slots on representative unmasked vision shapes."""
+        from vllm_omni.platforms.npu.graph_tools import NPUExactGraphRunner
+
+        if (
+            weight.device.type != "npu"
+            or not NPUExactGraphRunner.is_supported()
+            or not hasattr(torch.npu, "graph_pool_handle")
+            or torch.npu.is_current_stream_capturing()
+        ):
+            return 0
+        before = self._graph_runners.captures
+        for batch, patches in shapes:
+            if self._graph_runners.captures >= self.max_graphs:
+                break
+            self(weight.new_zeros((batch, patches, hidden_size)), None)
+        return self._graph_runners.captures - before
+
     def __call__(self, *inputs):
         tensors = tuple(x for x in inputs if x is not None)
         if (

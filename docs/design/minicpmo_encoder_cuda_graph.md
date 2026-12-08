@@ -68,3 +68,15 @@ device context unusable. `capture_failures` records this terminal state.
 streaming audio and the other model-specific eager fallbacks remain unchanged.
 The adapter clones graph outputs through upstream postprocessing so retained
 embeddings survive later replays.
+
+## Ascend MiniCPM-o duplex vision graphs
+
+On a supported single-device duplex deployment, Thinker gives the unmasked
+signatures with one or two 1032-patch slices priority in the existing vision
+graph cache, within the configured vision batch limit. The worker captures
+them before accepting requests, on the
+normal encoder stream, using the configured per-encoder graph limit.
+Other vision signatures can still occupy slots left in the cache.
+
+Disabling the NPU encoder graphs, setting their graph limit to zero, or
+enforcing eager execution bypasses this startup path.
