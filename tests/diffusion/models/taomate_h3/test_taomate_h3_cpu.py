@@ -1800,8 +1800,14 @@ def test_staged_condition_attention_matches_the_full_document():
     stored = tuple(view.clone() for view in segmented.condition_views(0))
     for view in segmented.condition_views(0):
         view.zero_()
-    for view, saved in zip(segmented.condition_views(0), stored):
-        view.copy_(saved)
+    restored = []
+
+    def restore(layer):
+        # The rows arrive only now, as from an asynchronous restore.
+        for view, saved in zip(segmented.condition_views(layer), stored):
+            view.copy_(saved)
+        restored.append(layer)
+
     media_only = slice(conditions, conditions + media + 1)
     staged = attention._streaming_attention(
         q[media_only],
@@ -1816,7 +1822,9 @@ def test_staged_condition_attention_matches_the_full_document():
             condition_span=(0, 0),
             media_span=(0, media),
             condition_staged=True,
+            before_condition_read=restore,
         ),
     )
+    assert restored == [0]
     torch.testing.assert_close(staged[:media], full[conditions : conditions + media], rtol=0, atol=0)
     assert torch.equal(staged[media:], torch.zeros_like(staged[media:]))

@@ -18,7 +18,8 @@ and ordered image references:
   chunk's video as sink plus the two latest chunks);
 * optionally (``taomate_r1_condition_kv_cache``), the first warm chunk stores
   the condition K/V of each forward phase and later warm chunks run the media
-  rows only (see ``condition_kv``).
+  rows only (see ``condition_kv``); ``--kv-offload-config`` keeps that cache in
+  pinned host memory and restores it layer by layer.
 
 The streaming attention, persistent KV policy and incremental decoders are
 TaoMate-H3's; this pipeline replaces the conditioning, chunk plan, adapters
@@ -28,7 +29,7 @@ and the denoise update (no audio teacher, no prompt interaction).
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
@@ -41,6 +42,7 @@ from vllm.logger import init_logger
 from vllm_omni.diffusion.cancellation import check_request_cancellation
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.interaction.types import ChunkMediaSpec
+from vllm_omni.diffusion.kv_offload_config import parse_reference_kv_config
 from vllm_omni.diffusion.models.minimax_h3.condition_noise import minimax_h3_imgvid_cond_noise_aug_rows
 from vllm_omni.diffusion.models.minimax_h3.denoise_loop import (
     MINIMAX_H3_AUDIO_REF_COND_TIMESTEP,
@@ -269,7 +271,13 @@ class _R1Session:
         )
         return video, audio
 
-    def stream_context(self, mode: StreamMode, *, condition_staged: bool = False) -> StreamContext:
+    def stream_context(
+        self,
+        mode: StreamMode,
+        *,
+        condition_staged: bool = False,
+        before_condition_read: Callable[[int], None] | None = None,
+    ) -> StreamContext:
         chunk = self.chunk
         assert chunk is not None
         if condition_staged:
@@ -283,6 +291,7 @@ class _R1Session:
                 condition_span=(0, 0),
                 media_span=(0, media_count),
                 condition_staged=True,
+                before_condition_read=before_condition_read,
             )
         return StreamContext(
             cache=self.cache,
@@ -301,6 +310,24 @@ class _R1Session:
         self.chunk = None
         self.audio_velocity = None
         self.layout_ahead = None
+
+
+def condition_kv_host_quantization(cache_enabled: bool, kv_offload_config: dict[str, Any] | None) -> str | None:
+    """Host storage format of the condition K/V cache; None keeps it on the device.
+
+    ``--kv-offload-config`` moves the cache to pinned host memory in its
+    ``kv_host_quantization`` format. ``kv_refresh_interval`` does not apply:
+    the condition K/V are exact per phase and never refresh.
+    """
+    offload = parse_reference_kv_config(kv_offload_config)
+    if offload is None:
+        return None
+    if not cache_enabled:
+        raise ValueError(
+            "TaoMate-R1 --kv-offload-config moves the condition K/V cache to host memory; "
+            "set taomate_r1_condition_kv_cache: true"
+        )
+    return offload.kv_host_quantization
 
 
 def _single_lora_path(od_config: OmniDiffusionConfig) -> str | None:
@@ -362,6 +389,9 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
         # warm chunks on their media rows only.
         self._r1_condition_kv_enabled = bool(model_config.get("taomate_r1_condition_kv_cache", False))
         self._r1_condition_kv: R1ConditionKVCache | None = None
+        self._r1_condition_kv_host = condition_kv_host_quantization(
+            self._r1_condition_kv_enabled, getattr(od_config, "kv_offload_config", None)
+        )
         self._r1_warmup_chunks = int(model_config.get("taomate_r1_warmup_chunks", 3))
         if self._r1_warmup_chunks < 1:
             raise ValueError("taomate_r1_warmup_chunks must be at least 1")
@@ -485,12 +515,13 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
             "heads": int(self.transformer.streaming_local_heads),
             "head_dim": int(self.transformer.arch.attention_head_dim),
             "dtype": torch.bfloat16,
+            "host_quantization": self._r1_condition_kv_host,
         }
 
     def _condition_kv_bytes(self) -> int:
         if not self._r1_condition_kv_enabled:
             return 0
-        return R1ConditionKVCache.nbytes(**self._condition_kv_shape())
+        return R1ConditionKVCache.device_bytes(**self._condition_kv_shape())
 
     def _claim_condition_kv(self, session_id: str, condition_rows: int) -> bool:
         if not self._r1_condition_kv_enabled:
@@ -777,7 +808,7 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
             assert condition_kv is not None
             branch = session.media_branch(device=self.device)
             visual_rows = video_rows
-            context = session.stream_context(mode, condition_staged=True)
+            context = session.stream_context(mode, condition_staged=True, before_condition_read=condition_kv.wait_layer)
             condition_kv.restore(session.session_id, phase, session.cache)
         else:
             branch = chunk_state.branch

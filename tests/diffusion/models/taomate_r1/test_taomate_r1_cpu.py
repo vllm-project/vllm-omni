@@ -158,7 +158,11 @@ def test_condition_kv_cache_refuses_sessions_past_its_capacity() -> None:
     from vllm_omni.diffusion.models.taomate_r1.condition_kv import R1ConditionKVCache
 
     shape = dict(phases=4, num_layers=2, capacity_rows=8, heads=1, head_dim=2, dtype=torch.bfloat16)
-    assert R1ConditionKVCache.nbytes(**shape) == 4 * 2 * 2 * 8 * 1 * 2 * 2
+    assert R1ConditionKVCache.device_bytes(**shape) == 4 * 2 * 2 * 8 * 1 * 2 * 2
+    # The host tier keeps only a restore ring and one layer's temporaries on the device.
+    assert R1ConditionKVCache.device_bytes(**shape, host_quantization="none") == 0
+    assert R1ConditionKVCache.device_bytes(**shape, host_quantization="fp8") == 2 * 2 * 8 * 2 + 2 * 2 * 8 * 2 * 2
+    assert R1ConditionKVCache.storage_bytes(**shape, host_quantization="int8") == 4 * 2 * 2 * 8 * 1 * 2
     cache = R1ConditionKVCache(**shape, device="cpu")
     assert cache.claim("a", 8) and cache.owns("a") and not cache.ready("a", 0)
     # A larger session takes the cache away from "a" but runs uncached.
@@ -168,6 +172,74 @@ def test_condition_kv_cache_refuses_sessions_past_its_capacity() -> None:
     assert cache.owns("c")
     cache.release("c")
     assert not cache.owns("c")
+
+
+class _ConditionStaging:
+    """Stands in for the segmented KV's staged condition rows: one K/V pair per layer."""
+
+    def __init__(self, layers, rows, heads, dim):
+        self.views = [
+            (torch.zeros(rows, heads, dim, dtype=torch.bfloat16), torch.zeros(rows, heads, dim, dtype=torch.bfloat16))
+            for _ in range(layers)
+        ]
+
+    def condition_views(self, layer):
+        return self.views[layer]
+
+
+@pytest.mark.parametrize(("host_quantization", "atol"), [(None, 0.0), ("none", 0.0), ("fp8", 0.13), ("int8", 0.02)])
+def test_condition_kv_cache_restores_each_phase_from_device_or_host(host_quantization, atol) -> None:
+    from vllm_omni.diffusion.models.taomate_r1.condition_kv import R1ConditionKVCache
+
+    layers, rows, heads, dim = 3, 5, 2, 4
+    cache = R1ConditionKVCache(
+        phases=2,
+        num_layers=layers,
+        capacity_rows=8,
+        heads=heads,
+        head_dim=dim,
+        dtype=torch.bfloat16,
+        device="cpu",
+        host_quantization=host_quantization,
+    )
+    assert cache.claim("s", rows)
+    staging = _ConditionStaging(layers, rows, heads, dim)
+    generator = torch.Generator().manual_seed(0)
+    phases = []
+    for phase in range(2):
+        written = [
+            tuple(torch.randn(rows, heads, dim, generator=generator).to(torch.bfloat16) for _ in range(2))
+            for _ in range(layers)
+        ]
+        for view, values in zip(staging.views, written):
+            for target, value in zip(view, values):
+                target.copy_(value)
+        cache.store("s", phase, staging)
+        phases.append(written)
+    for phase in (1, 0):
+        for view in staging.views:
+            for target in view:
+                target.zero_()
+        cache.restore("s", phase, staging)
+        for layer in range(layers):
+            cache.wait_layer(layer)
+            for got, want in zip(staging.views[layer], phases[phase][layer]):
+                torch.testing.assert_close(got, want, rtol=0.07, atol=atol)
+    if host_quantization is None:
+        assert cache._storage.device.type == "cpu" and cache._ring is None
+    else:
+        assert cache.offloaded and (cache._ring is None) == (host_quantization == "none")
+
+
+def test_kv_offload_config_moves_the_condition_kv_cache_to_the_host() -> None:
+    from vllm_omni.diffusion.models.taomate_r1.pipeline import condition_kv_host_quantization
+
+    assert condition_kv_host_quantization(True, None) is None
+    assert condition_kv_host_quantization(False, None) is None
+    assert condition_kv_host_quantization(True, {"mode": "on"}) == "none"
+    assert condition_kv_host_quantization(True, {"mode": "on", "kv_host_quantization": "fp8"}) == "fp8"
+    with pytest.raises(ValueError, match="taomate_r1_condition_kv_cache"):
+        condition_kv_host_quantization(False, {"mode": "on"})
 
 
 def test_compact_layout_rejects_a_mismatched_canvas() -> None:
@@ -595,7 +667,7 @@ class _FakeAudioDecoder:
         pass
 
 
-@pytest.mark.parametrize("condition_kv_cache", [False, True])
+@pytest.mark.parametrize("condition_kv_cache", ["off", "device", "host_fp8"])
 def test_three_chunk_session_runs_banks_commits_and_release_euler(tmp_path, condition_kv_cache) -> None:
     from vllm_omni.diffusion.models.taomate_r1 import pipeline as r1
     from vllm_omni.diffusion.models.taomate_r1.condition_kv import R1ConditionKVCache
@@ -631,9 +703,17 @@ def test_three_chunk_session_runs_banks_commits_and_release_euler(tmp_path, cond
         audio_decoder=audio_decoder,
     )
     pipeline._r1_sessions["test"] = session
-    if condition_kv_cache:
+    if condition_kv_cache != "off":
+        host_quantization = "fp8" if condition_kv_cache == "host_fp8" else None
         pipeline._r1_condition_kv = R1ConditionKVCache(
-            phases=4, num_layers=1, capacity_rows=64, heads=1, head_dim=2, dtype=torch.bfloat16, device="cpu"
+            phases=4,
+            num_layers=1,
+            capacity_rows=64,
+            heads=1,
+            head_dim=2,
+            dtype=torch.bfloat16,
+            device="cpu",
+            host_quantization=host_quantization,
         )
         session.condition_cached = pipeline._r1_condition_kv.claim("test", 5 + reference_rows)
         assert session.condition_cached
@@ -694,7 +774,7 @@ def test_three_chunk_session_runs_banks_commits_and_release_euler(tmp_path, cond
         + [("warm", "noisy")] * 3
     )
     assert set(manager.selected) == {"cold", "warm"}
-    if condition_kv_cache:
+    if condition_kv_cache != "off":
         # Chunk 1 (calls 4-7) stores the warm phases; chunk 2's student steps restore phases 0-2.
         assert transformer.staged == [4.0, 5.0, 6.0]
     else:
