@@ -181,16 +181,24 @@ Measure 1024² text-to-image (20 prompts, one warmup discarded):
 python benchmarks/diffusion/diffusion_benchmark_serving.py \
   --host 127.0.0.1 --port 8091 --model Qwen/Qwen-Image-2.1-Turbo \
   --endpoint /v1/images/generations --task t2i \
-  --dataset custom --dataset-path fixed_inputs.jsonl \
+  --dataset custom --dataset-path "tests/qwen2.1 temp/prompts/t2i.jsonl" \
   --num-prompts 20 --warmup-requests 1 \
   --width 1024 --height 1024 --num-inference-steps 8 --seed 42 \
   --output-file t2i_1024_metrics.json
 ```
 
+The exact replay inputs are in the evidence bundle:
+
+| Workload | Manifest | Condition images |
+| - | - | - |
+| Text-to-image | `replay/tests/qwen2.1 temp/prompts/t2i.jsonl` | — |
+| Teapot anchor | `replay/tests/qwen2.1 temp/prompts/anchor_teapot.jsonl` | — |
+| Multi-image edit 1–4 | `replay/tests/qwen2.1 temp/prompts/edit1.jsonl` … `edit4.jsonl` | `replay/tests/qwen2.1 temp/assets/ref1.png` … `ref4.png` |
+
+Copy `replay/tests/qwen2.1 temp/` into `<repo>/tests/` before running.
 `--dataset-path` is resolved from the repo root; `image_paths` rows are
-resolved from `<repo>/tests`. The full fixed corpus used here is an internal
-asset; any JSONL in this schema reproduces the method, but numbers are
-comparable only when the same inputs are used.
+resolved from `<repo>/tests`. Without these exact inputs, the commands
+reproduce the method but not the table numbers.
 
 ## Verification
 
