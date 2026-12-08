@@ -53,22 +53,28 @@ def _run(ns, input_batch, model_inputs, run_model=None):
 
 
 @pytest.mark.parametrize(
-    ("rows", "static_graph", "has_triton", "fused"),
+    ("rows", "static_graph", "has_triton", "fused_batch_decode", "fused"),
     [
-        (2, True, True, True),
-        (8, True, True, True),
-        (1, True, True, False),
-        (9, True, True, False),
-        (4, False, True, False),
-        (4, True, False, False),
+        (4, True, True, None, False),
+        (4, True, True, False, False),
+        (2, True, True, True, True),
+        (8, True, True, True, True),
+        (1, True, True, True, False),
+        (9, True, True, True, False),
+        (4, False, True, True, False),
+        (4, True, False, True, False),
     ],
 )
-def test_full_graph_dispatches_fused_batch_by_default(monkeypatch, rows, static_graph, has_triton, fused):
+def test_full_graph_dispatches_fused_batch_when_enabled(
+    monkeypatch, rows, static_graph, has_triton, fused_batch_decode, fused
+):
     descriptor = BatchDescriptor(num_tokens=rows * 16, num_reqs=rows)
     graph = Mock(spec=UpdatableGraph, tasks=[] if static_graph else [object()], provider_sizes={})
     spans = [(i * 16, (i + 1) * 16) for i in range(rows)]
     runner, batch, inputs = _make_runner(spans, [{"req_id": str(i)} for i in range(rows)])
     batch.num_reqs = rows
+    if fused_batch_decode is not None:
+        runner.vllm_config.additional_config = {"fused_batch_decode": fused_batch_decode}
     runner.vllm_config.speculative_config = {"method": "ngram", "num_speculative_tokens": 15}
     runner._kstep_active = types.MethodType(runner_mod.NPUOmniARModelRunner._kstep_active, runner)
     runner.cudagraph_manager = types.SimpleNamespace(graphs={descriptor: graph})

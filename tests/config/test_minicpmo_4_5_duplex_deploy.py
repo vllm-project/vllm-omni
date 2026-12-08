@@ -63,6 +63,12 @@ def test_duplex_rocm_profile_preserves_shared_contract(monkeypatch) -> None:
     assert structured.stage_by_id(2).model_config.enforce_eager is True
 
 
+@pytest.mark.parametrize("deploy_name", [_DEPLOY, "minicpmo_4_5_2gpu.yaml"])
+def test_npu_deploy_enables_fused_batch_decode(monkeypatch, deploy_name) -> None:
+    _, stages = _resolve_stages(monkeypatch, "npu", deploy_name)
+    assert stages[1].yaml_engine_args["additional_config"]["fused_batch_decode"] is True
+
+
 def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
     config, stages = _resolve_stages(monkeypatch, "npu", "minicpmo_4_5_2gpu.yaml")
     thinker, talker, vocoder = stages
