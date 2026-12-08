@@ -47,6 +47,9 @@ def test_h100_adapter_keeps_official_workload(workload):
     assert params["num_prompts"] == [20, 160]
     assert params["extra_body"] == {"width": 1024, "height": 1024, "true_cfg_scale": 1.0}
     assert "num_inference_steps" not in params["extra_body"]
+    assert params["result_metadata"]["resolution"] == "1024x1024"
+    assert params["result_metadata"]["num_inference_steps"] == 8
+    assert "num-inference-steps" not in case["server_params"]["serve_args"]
     assert "baseline" not in params
     assert "SEED_TTS_SIM_EVAL" not in json.dumps(case)
     assert "wer" not in json.dumps(params).lower()

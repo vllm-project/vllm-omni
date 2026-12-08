@@ -33,9 +33,11 @@
   },
   "result_metadata": {
     "comparison_status": "candidate",
+    "resolution": "1024x1024",
+    "num_inference_steps": 8,
     "comparison_gaps": [
       "Issue 192 H100 rows: one card, default Qwen-Image-2.1-Turbo weights, 1024x1024, native 8-step schedule, random text-to-image at concurrency 1 and 8. Source workload is 1024x1024_t2i.",
-      "SGLang serve uses one GPU, performance-mode speed, FlashAttention, and torch.compile off. Cache-DiT is left at the server default, which is off. The Turbo checkpoint supplies the 8 steps; this adapter does not set num-inference-steps.",
+      "SGLang serve uses one GPU, performance-mode speed, FlashAttention, and torch.compile off. Cache-DiT is left at the server default, which is off. The Turbo checkpoint supplies the 8 steps; this adapter does not set num-inference-steps. result_metadata.resolution and result_metadata.num_inference_steps label that schedule for reports. They are not request or serve arguments.",
       "Issue 192 NPU rows are not scheduled. The SGLang column is empty, and the public Ascend recipe serves this model with vLLM, not SGLang Diffusion."
     ]
   }
