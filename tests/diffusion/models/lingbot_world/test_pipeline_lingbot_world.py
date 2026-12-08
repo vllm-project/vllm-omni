@@ -22,7 +22,11 @@ import vllm_omni.diffusion.models.lingbot_world.pipeline as lingbot_pipeline
 from tests.diffusion.models.wan2_2.conftest import noop_progress_bar
 from vllm_omni.diffusion.attention.conditioning import ConditioningKVScope, TensorConditioningKVStorage
 from vllm_omni.diffusion.interaction.modality_handlers.camera import CameraSession
-from vllm_omni.diffusion.models.interface import SupportsStepExecution, supports_step_execution
+from vllm_omni.diffusion.models.interface import (
+    SupportsStepExecution,
+    supports_chunk_step_grouping,
+    supports_step_execution,
+)
 from vllm_omni.diffusion.models.lingbot_world.actions import (
     integrate_lingbot_camera_actions,
 )
@@ -32,7 +36,6 @@ from vllm_omni.diffusion.models.lingbot_world.camera import (
 )
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.utils import StepRequestState
-from vllm_omni.experimental.ar_diffusion.capability import supports_chunk_step_grouping
 from vllm_omni.experimental.ar_diffusion.tick_protocol import (
     ARDiffusionControlInput,
     ARDiffusionTickRequest,
@@ -892,7 +895,6 @@ def test_pure_ulysses_parallel_config_is_supported(monkeypatch) -> None:
         {"ring_degree": 2},  # Isolate each clause from the SP-size mismatch.
         {"allgather_degree": 2},
         {"ulysses_mode": "advanced_uaa"},
-        {"ulysses_a2a_permute": True},
         {"ulysses_degree": None},  # Missing degree must not imply pure Ulysses.
     ],
 )
@@ -908,6 +910,15 @@ def test_unsupported_sp_config_fails_before_component_loading(overrides):
     with pytest.raises(NotImplementedError, match="pure Ulysses"):
         module.LingBotWorldCausalDMDPipeline(od_config=_od_config(parallel_config=config))
     assert module._loader_state.prefetch_calls == []
+
+
+def test_copy_engine_ulysses_transport_is_rejected():
+    module = _load_pipeline_module()
+    config = _od_config().parallel_config
+    config.sequence_parallel_size = config.ulysses_degree = 2
+    config.ulysses_a2a_backend = "copy_engine"
+    with pytest.raises(NotImplementedError, match="ulysses_a2a_backend='nccl'"):
+        module.LingBotWorldCausalDMDPipeline(od_config=_od_config(parallel_config=config))
 
 
 def test_quantization_reaches_transformer_factory() -> None:
