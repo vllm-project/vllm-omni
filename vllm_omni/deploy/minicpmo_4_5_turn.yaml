@@ -14,6 +14,9 @@ platforms:
         # Keep the turn engine's upstream kernel and compilation defaults.
         kernel_config: {}
         compilation_config: {}
+      - stage_id: 2
+        num_replicas: 4
+        devices: "0,0,0,0"
   rocm:
     stages:
       - stage_id: 0

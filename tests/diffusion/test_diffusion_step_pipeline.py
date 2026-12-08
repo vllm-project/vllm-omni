@@ -1162,6 +1162,10 @@ class TestRunner:
         """The first step admits the new request; every further step of the chunk is a cached-request continuation."""
         runner = self._make_grouping_runner(_ThreeStepChunkPipeline(), grouping=True)
         monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+        received = []
+        runner.kv_transfer_manager = SimpleNamespace(
+            receive_multi_kv_cache_distributed=lambda req, **kwargs: received.append(req.request_id)
+        )
         seen = []
         original_core = DiffusionModelRunner._execute_stepwise_core
 
@@ -1171,10 +1175,16 @@ class TestRunner:
 
         monkeypatch.setattr(DiffusionModelRunner, "_execute_stepwise_core", recording_core)
 
-        first = runner.execute_stepwise(_make_scheduler_output(_make_step_request(4), finished_req_ids={"old"}))
+        wave = _make_scheduler_output(_make_step_request(4), finished_req_ids={"old"})
+        wave.kv_transfer_request_ids = {"req-1"}
+        wave.kv_required_request_ids = {"req-1"}
+        wave.kv_prefetch_request_ids = {"next"}
+        wave.kv_finished_request_ids = {"old"}
+        first = runner.execute_stepwise(wave)
 
         assert first.get_request_output("req-1").result is None
         assert runner.pipeline.prepare_calls == 1
+        assert received == ["req-1"]
         assert len(seen) == 2
         assert [n.request_id for n in seen[0].scheduled_new_reqs] == ["req-1"]
         continuation = seen[1]
@@ -1182,6 +1192,9 @@ class TestRunner:
         assert continuation.scheduled_cached_reqs.request_ids == ["req-1"]
         assert continuation.finished_req_ids == set()
         assert continuation.kv_prefetch_job is None and continuation.kv_connector_metadata is None
+        assert continuation.kv_transfer_request_ids == set() and continuation.kv_required_request_ids is None
+        assert continuation.kv_prefetch_request_ids == set() and continuation.kv_finished_request_ids == set()
+        assert continuation.step_resumes == {} and continuation.interaction_boundaries == {}
         assert continuation.step_id == seen[0].step_id
 
     def test_ar_runner_grouped_steps_see_the_same_inputs_as_per_step_calls(self, monkeypatch):
@@ -1246,6 +1259,23 @@ class TestRunner:
         assert ar._groups_chunk_steps(two) is False  # not for a batch
         ar.od_config.streaming_output = False
         assert ar._groups_chunk_steps(one) is False  # not without streaming output
+
+    def test_main_runner_groups_chunk_steps_for_a_subclass_that_opts_in(self, monkeypatch):
+        """The grouping loop lives in the main runner; a subclass only sets the opt-in flag."""
+
+        class _OptInRunner(DiffusionModelRunner):
+            _chunk_step_grouping = True
+
+        runner = _make_runner(runner_cls=_OptInRunner)
+        runner.od_config.streaming_output = True
+        runner.pipeline = _ThreeStepChunkPipeline()
+        runner.pipeline.supports_chunk_step_grouping = True
+        monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+
+        first = runner.execute_stepwise(_make_scheduler_output(_make_step_request(4)))
+
+        assert first.get_request_output("req-1").result is None
+        assert runner.pipeline.denoise_calls == 2
 
     def test_stepwise_output_includes_stage_and_peak_metrics(self, monkeypatch):
         runner = _make_runner()
