@@ -2933,11 +2933,26 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         # "hiss"/"background noise". Guard semantics live on the constants
         # above. Streaming responses are untouched: chunks may already have
         # been emitted, and a retroactive gain would break the loudness
-        # relationship between chunks. The peak ceiling applies before the
-        # encoder's optional speed/resample transforms; their measured
-        # overshoot (<= 0.002, see the review thread) fits inside the
-        # 0.05 headroom below full scale, so the encoded WAV cannot clip.
+        # relationship between chunks.
+        #
+        # Normalize on the delivered sample grid: when the request asks for
+        # a non-native rate, resample first so the peak cap holds on the
+        # encoded bytes. Post-cap sinc overshoot measured up to +0.09 at
+        # 48k→16k on real clips — enough to clip a capped 0.95 peak — so
+        # the cap must run after the resample, not before it. With the
+        # sample rate already matched, CreateAudio's own resample is a
+        # no-op; its optional speed transform (phase vocoder, overshoot
+        # <= 0.002) still runs after the cap and stays inside the 0.05
+        # headroom. Clips this function leaves untouched (already healthy,
+        # above the target) keep their pre-existing behavior: a hot clip
+        # near full scale can still overshoot into clipping at aggressive
+        # decimations regardless of this feature — that is the encoder's
+        # behavior for any model, not something the boost introduces.
         if self._tts_model_type == "voxcpm2":
+            target_rate = request.sample_rate
+            if target_rate is not None and int(target_rate) != int(sample_rate):
+                audio_tensor = self._resample_audio(audio_tensor, sample_rate, int(target_rate))
+                sample_rate = int(target_rate)
             audio_tensor = _voxcpm2_loudness_normalize(audio_tensor)
 
         audio_obj = CreateAudio(
