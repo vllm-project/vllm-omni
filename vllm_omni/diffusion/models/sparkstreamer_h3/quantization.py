@@ -412,7 +412,6 @@ def _pick_bk(k: int, choices=(256, 128, 64, 32)) -> int:
 
 
 def mxfp8_codes_to_fp8(codes: torch.Tensor, scales: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-
     values = decode_mxfp8(codes, scales)
     scale = (values.abs().amax().clamp(min=1e-12) / 448.0).to(torch.float32)
     fp8 = (values / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
@@ -500,7 +499,6 @@ def quantize_fp8_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
 def prepare_fp8_weight(
     w_codes: torch.Tensor, w_scales: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-
     values = decode_mxfp8(w_codes, w_scales)
     row_scale = (values.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12) / 448.0).to(torch.float32)
     w_row_fp8 = (values / row_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
@@ -1062,7 +1060,6 @@ def quantize_projection(
     keep_bf16: bool = True,
     weight_amax: torch.Tensor | float | None = None,
 ) -> None:
-
     weight = getattr(layer, "weight", None)
     if not isinstance(weight, torch.Tensor):
         raise ValueError(f"{type(layer).__name__} has no weight to quantize")

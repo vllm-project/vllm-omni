@@ -1156,7 +1156,6 @@ def install_writer_correction(
     *,
     host_blocks: int = 0,
 ) -> int:
-
     rank = int(manifest["rank"])
     alpha = int(manifest.get("alpha", rank))
     scale = alpha / rank
@@ -2318,7 +2317,6 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
         return tensor.contiguous()
 
     def _report_memory(self) -> None:
-
         def mib(t: torch.Tensor) -> float:
             return t.numel() * t.element_size() / 2**20
 

@@ -226,7 +226,6 @@ class GraphTiles:
     def prewarm(
         self, decoder, latent_height: int, latent_width: int, replicas=(), replica_copies: int = 4, always=()
     ) -> None:
-
         model = decoder.vae.model
         layerwise = bool(getattr(getattr(model, "decoder", None), "_sparkar_layerwise_hooks", None))
         shape = self.tile_shape(decoder, latent_height, latent_width)

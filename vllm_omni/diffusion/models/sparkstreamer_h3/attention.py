@@ -1666,7 +1666,6 @@ def chunk_tables(fast: FastState, layout, index: int, rope) -> SimpleNamespace:
 
 
 def window_kv(fast: FastState, tables: SimpleNamespace, layer: int, cache) -> tuple[torch.Tensor, torch.Tensor]:
-
     key = (role(fast), layer)
     entry = fast.windows.get(key)
     raw_k, raw_v = fast.prefix_kv[key]
@@ -1736,7 +1735,6 @@ def raw_window_keys(fast: FastState, tables: SimpleNamespace, layer: int, cache,
 
 
 def rola_low_rank(rola, fast: FastState, tables: SimpleNamespace, layer: int, cache, q, k, value, sparse):
-
     if rola.config.rank != rola.head_dim:
         raise ValueError("SparkStreamer fast path RoLA low-rank branch needs rank == head_dim (128)")
     query = q.unsqueeze(0).transpose(1, 2)
@@ -1750,7 +1748,6 @@ def rola_low_rank(rola, fast: FastState, tables: SimpleNamespace, layer: int, ca
 
 
 def attention_fast(attn, x: torch.Tensor, run: SimpleNamespace) -> torch.Tensor:
-
     fast, tables, layer = run.fast, run.tables, attn.layer
     world, dim = fast.world, attn.head_dim
     rows, local = x.shape[0], attn.num_heads // world
