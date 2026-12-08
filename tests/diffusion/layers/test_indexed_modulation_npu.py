@@ -22,13 +22,21 @@ Inputs = tuple[torch.Tensor, ...]
 _TILED_HIDDEN = 3 * im._NPU_TILED_BLOCK
 
 
-def _inputs(rows: int, hidden: int) -> Inputs:
+@pytest.fixture(autouse=True)
+def _clear_soc_cache():
+    """Every test resolves the part again; the gate caches it per device."""
+    im._NPU_TILED_SOC_VERIFIED.clear()
+    yield
+    im._NPU_TILED_SOC_VERIFIED.clear()
+
+
+def _inputs(rows: int, hidden: int, dtype: torch.dtype = torch.bfloat16) -> Inputs:
     torch.manual_seed(0)
-    residual = torch.randn(rows, hidden, device="npu", dtype=torch.bfloat16)
-    branch = torch.randn(rows, hidden, device="npu", dtype=torch.bfloat16)
-    tables = (0.3 * torch.randn(6, 3 * hidden, device="npu")).to(torch.bfloat16)
+    residual = torch.randn(rows, hidden, device="npu", dtype=dtype)
+    branch = torch.randn(rows, hidden, device="npu", dtype=dtype)
+    tables = (0.3 * torch.randn(6, 3 * hidden, device="npu")).to(dtype)
     gate, shift, scale = tables[:, :hidden], tables[:, hidden : 2 * hidden], tables[:, 2 * hidden :]
-    weight = (1 + 0.1 * torch.randn(hidden, device="npu")).to(torch.bfloat16)
+    weight = (1 + 0.1 * torch.randn(hidden, device="npu")).to(dtype)
     indices = torch.randint(0, 6, (rows,), device="npu")
     return residual, branch, gate, shift, scale, weight, indices
 
@@ -97,6 +105,8 @@ def test_tiled_kernel_matches_the_whole_row_kernel(rows: int) -> None:
 def test_op_matches_the_whole_row_kernel_for_the_tiled_hidden_size() -> None:
     """The op runs the tiled kernel with its production launch arguments."""
     inputs = _inputs(777, _TILED_HIDDEN)
+    if not im._npu_tiled_soc_verified(inputs[0].device):
+        pytest.skip("this part is not one the tiled kernel was measured on")
     expected_residual, expected_modulated = _whole_row(inputs)
     residual_out, modulated_out = _op(inputs)
     torch_npu.npu.synchronize()
@@ -108,6 +118,8 @@ def test_op_matches_the_whole_row_kernel_across_row_chunks(monkeypatch) -> None:
     """Rows past the first launch chunk keep the whole-row result."""
     monkeypatch.setattr(im, "_MAX_1D_GRID_SIZE", 4)
     inputs = _inputs(10, _TILED_HIDDEN)
+    if not im._npu_tiled_soc_verified(inputs[0].device):
+        pytest.skip("this part is not one the tiled kernel was measured on")
     expected_residual, expected_modulated = _whole_row(inputs)
     residual_out, modulated_out = _op(inputs)
     torch_npu.npu.synchronize()
@@ -122,7 +134,8 @@ def test_op_matches_the_whole_row_kernel_across_row_chunks(monkeypatch) -> None:
 def test_op_dispatches_the_tiled_kernel_only_for_three_tiles(
     mocker, hidden: int, tiled_calls: int, whole_row_calls: int
 ) -> None:
-    """Only a hidden size of three tiles launches the tiled kernel, whose tile loads carry no mask."""
+    """Only a hidden size of three tiles on a measured part launches the tiled kernel."""
+    mocker.patch.object(torch.npu, "get_device_name", return_value="Ascend910_9382")
     whole_row = mocker.patch.object(im, "_indexed_gate_rms_norm_scale_shift_kernel")
     tiled = mocker.patch.object(im, "_indexed_gate_rms_norm_scale_shift_npu_kernel")
     _op(_inputs(37, hidden))
@@ -138,3 +151,61 @@ def test_other_hidden_sizes_match_the_whole_row_kernel() -> None:
     torch_npu.npu.synchronize()
     assert torch.equal(residual_out, expected_residual)
     assert torch.equal(modulated_out, expected_modulated)
+
+
+def test_soc_gate_selects_only_the_measured_part(mocker) -> None:
+    """The tiled kernel is allowed on the measured part and on no other part."""
+    device = torch.device("npu:0")
+    im._NPU_TILED_SOC_VERIFIED.clear()
+    mocker.patch.object(torch.npu, "get_device_name", return_value="Ascend910_9382")
+    assert im._npu_tiled_soc_verified(device)
+    for name in ("Ascend910C", "Ascend910_93", "Ascend910B3", "Ascend310P3", ""):
+        im._NPU_TILED_SOC_VERIFIED.clear()
+        mocker.patch.object(torch.npu, "get_device_name", return_value=name)
+        assert not im._npu_tiled_soc_verified(device)
+
+
+def test_soc_gate_reads_the_part_once(mocker) -> None:
+    """The part is resolved once per device and reused."""
+    reads = []
+
+    def name(index):
+        reads.append(index)
+        return "Ascend910_9382"
+
+    mocker.patch.object(torch.npu, "get_device_name", side_effect=name)
+    device = torch.device("npu:0")
+    assert im._npu_tiled_soc_verified(device)
+    assert im._npu_tiled_soc_verified(device)
+    assert reads == [0]
+
+
+def test_soc_gate_resolves_a_part_that_becomes_readable(mocker) -> None:
+    """A read that fails keeps the whole-row kernel and is not cached."""
+    read = mocker.patch.object(torch.npu, "get_device_name", side_effect=RuntimeError("no device"))
+    device = torch.device("npu:0")
+    assert not im._npu_tiled_soc_verified(device)
+    read.side_effect = None
+    read.return_value = "Ascend910_9382"
+    assert im._npu_tiled_soc_verified(device)
+
+
+def test_op_keeps_the_whole_row_kernel_on_an_unmeasured_part(mocker) -> None:
+    """A part whose parity was not measured keeps the whole-row kernel at three tiles."""
+    mocker.patch.object(torch.npu, "get_device_name", return_value="Ascend910B3")
+    whole_row = mocker.patch.object(im, "_indexed_gate_rms_norm_scale_shift_kernel")
+    tiled = mocker.patch.object(im, "_indexed_gate_rms_norm_scale_shift_npu_kernel")
+    _op(_inputs(37, _TILED_HIDDEN))
+    assert tiled.__getitem__.call_count == 0
+    assert whole_row.__getitem__.call_count == 1
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_op_keeps_the_whole_row_kernel_for_other_dtypes(mocker, dtype: torch.dtype) -> None:
+    """Only bfloat16 uses the tiled kernel; its variance re-reads the stored row."""
+    mocker.patch.object(torch.npu, "get_device_name", return_value="Ascend910_9382")
+    whole_row = mocker.patch.object(im, "_indexed_gate_rms_norm_scale_shift_kernel")
+    tiled = mocker.patch.object(im, "_indexed_gate_rms_norm_scale_shift_npu_kernel")
+    _op(_inputs(37, _TILED_HIDDEN, dtype))
+    assert tiled.__getitem__.call_count == 0
+    assert whole_row.__getitem__.call_count == 1

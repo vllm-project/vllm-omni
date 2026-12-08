@@ -6,8 +6,11 @@ from __future__ import annotations
 
 import torch
 from torch.library import Library
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
+
+logger = init_logger(__name__)
 
 # Ascend CANN limits the launch coreDim to uint16.
 _MAX_1D_GRID_SIZE = 65535
@@ -285,7 +288,9 @@ def _indexed_gate_rms_norm_scale_shift_npu_kernel(
     the affine on ``tile`` columns at a time. The variance is taken over the whole stored
     row with the same reduction as the whole-row kernel, so both kernels return the same
     tensors. The three gated residual tiles stay live from the first pass, so the affine
-    needs no second read of the row; the variance still re-reads the stored row.
+    needs no second read of the row; the variance still re-reads the stored row. The op
+    selects this kernel only on the Ascend parts whose parity was measured, see
+    ``_NPU_TILED_VERIFIED_SOC_PREFIXES``.
     """
     row = tl.program_id(0) + row_offset
     index = tl.load(indices_ptr + row * stride_indices)
@@ -379,6 +384,33 @@ def _indexed_gate_rms_norm_scale_shift_npu_kernel(
 
 
 _NPU_TILED_BLOCK = 1792
+
+_NPU_TILED_VERIFIED_SOC_PREFIXES = ("ascend910_9382",)
+_NPU_TILED_SOC_VERIFIED: dict[int, bool] = {}
+
+
+def _npu_tiled_soc_verified(device: torch.device) -> bool:
+    """Whether the tiled kernel's parity with the whole-row kernel was measured on ``device``'s part.
+
+    The part is read once per device and then cached. A read that fails keeps the whole-row
+    kernel and is not cached, so a part that becomes readable later is still resolved.
+    """
+    index = device.index if device.index is not None else torch.npu.current_device()
+    verified = _NPU_TILED_SOC_VERIFIED.get(index)
+    if verified is not None:
+        return verified
+    try:
+        name = str(torch.npu.get_device_name(index)).lower()
+    except Exception:
+        return False
+    verified = name.startswith(_NPU_TILED_VERIFIED_SOC_PREFIXES)
+    _NPU_TILED_SOC_VERIFIED[index] = verified
+    logger.info(
+        "NPU modulation kernel: part '%s' uses the %s kernel",
+        name,
+        "tiled" if verified else "whole-row",
+    )
+    return verified
 
 
 def indexed_scale_shift_(
@@ -552,7 +584,12 @@ def _indexed_gate_rms_norm_scale_shift_impl(
         indices.stride(0),
     )
     if rows:
-        if hidden_size == 3 * _NPU_TILED_BLOCK and residual.device.type == "npu":
+        if (
+            hidden_size == 3 * _NPU_TILED_BLOCK
+            and residual.device.type == "npu"
+            and residual.dtype == torch.bfloat16
+            and _npu_tiled_soc_verified(residual.device)
+        ):
             _launch_row_chunks(
                 _indexed_gate_rms_norm_scale_shift_npu_kernel,
                 rows,
