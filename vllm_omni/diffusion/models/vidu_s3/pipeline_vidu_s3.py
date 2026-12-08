@@ -42,12 +42,14 @@ Registry (vllm_omni/diffusion/registry.py)::
 from __future__ import annotations
 
 import gc
+import hashlib
 import json
 import os
 import queue
 import subprocess
 import threading
-from collections.abc import Iterable
+from collections import OrderedDict
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import ClassVar
 
@@ -221,6 +223,7 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         self.keep_models_resident: bool | None = resident
         # Plain dict: resident stage models are not parameters of the pipeline.
         self.resident_models: dict[str, nn.Module] = {}
+        self.conditioning = ConditioningCache()
 
         # Component holders; populated by ensure_loaded().
         self.backbone: nn.Module | None = None
@@ -424,8 +427,12 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
             # Every TP rank runs its shard and receives the full embeddings.
             prompt_embeds, prompt_masks = encode_prompts(self.tokenizer, self.text_encoder, prompts)
         else:
+            # Rank 0 keeps recent prompts encoded: a request that repeats them skips T5Gemma.
             prompt_embeds, prompt_masks = run_on_rank_zero(
-                group, lambda: encode_prompts(self.tokenizer, self.text_encoder, prompts)
+                group,
+                lambda: self.conditioning.get(
+                    ("text", *prompts), lambda: encode_prompts(self.tokenizer, self.text_encoder, prompts)
+                ),
             )
         intervals = [(s.start, s.end) for s in segments]
 
@@ -452,11 +459,16 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
                 if wave.size(-1) < samples:
                     raise ValueError("Audio shorter than requested video duration")
                 wave = wave[..., :samples]
+                # The DAC encoder runs on the host and takes seconds, so rank 0
+                # keeps the conditioning of recent soundtracks.
                 audio_cond = run_on_rank_zero(
                     group,
-                    lambda: build_avatar_audio(
-                        wave, duration, self.audio_vae, self.speech_encoder, device=self.device
-                    ).cpu(),
+                    lambda: self.conditioning.get(
+                        ("audio", duration, hashlib.sha256(wave.numpy().tobytes()).hexdigest()),
+                        lambda: build_avatar_audio(
+                            wave, duration, self.audio_vae, self.speech_encoder, device=self.device
+                        ).cpu(),
+                    ),
                 ).to(self.device)
                 audio_ref = audio_cond[:, :64]
                 speech_cond = audio_cond[:, 64:]
@@ -916,6 +928,27 @@ def encode_prompts(
     embeds = [hidden[i : i + 1, :n].contiguous() for i, n in enumerate(lengths)]
     masks = [tokens["attention_mask"][i : i + 1, :n].cpu() for i, n in enumerate(lengths)]
     return embeds, masks
+
+
+class ConditioningCache:
+    """Recent conditioning results, keyed by the inputs that determine them.
+
+    Entries are host tensors that the pipeline copies to the device and never
+    modifies; the least recently used entry is dropped beyond *capacity*.
+    """
+
+    def __init__(self, capacity: int = 4) -> None:
+        self.capacity = capacity
+        self.entries: OrderedDict[tuple, object] = OrderedDict()
+
+    def get(self, key: tuple, compute: Callable[[], object]):
+        if key in self.entries:
+            self.entries.move_to_end(key)
+            return self.entries[key]
+        value = self.entries[key] = compute()
+        while len(self.entries) > self.capacity:
+            self.entries.popitem(last=False)
+        return value
 
 
 def rgb24_frames(video: torch.Tensor) -> torch.Tensor:

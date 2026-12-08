@@ -753,3 +753,19 @@ def test_mp4_encoder_reports_a_failed_window():
     with pytest.raises(Exception):
         encoder.finish()
     encoder.close()
+
+
+def test_conditioning_cache_reuses_recent_results_and_drops_the_oldest():
+    cache = pipeline_vidu_s3.ConditioningCache(capacity=2)
+    calls: list[str] = []
+
+    def compute(name):
+        calls.append(name)
+        return name.upper()
+
+    assert cache.get(("a",), lambda: compute("a")) == "A"
+    assert cache.get(("b",), lambda: compute("b")) == "B"
+    assert cache.get(("a",), lambda: compute("a")) == "A"
+    assert cache.get(("c",), lambda: compute("c")) == "C"
+    assert cache.get(("b",), lambda: compute("b")) == "B"
+    assert calls == ["a", "b", "c", "b"]
