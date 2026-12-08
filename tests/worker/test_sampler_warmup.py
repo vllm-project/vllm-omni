@@ -97,6 +97,7 @@ def test_changed_upstream_helper_signature_skips_warmup_instead_of_failing(fake_
 
 
 def test_ar_worker_registers_sampler_warmup_before_upstream_kernel_warmup(monkeypatch):
+    monkeypatch.delenv("VLLM_OMNI_REPLICA_ID", raising=False)
     calls = []
     monkeypatch.setattr(gpu_ar_worker, "warm_up_moe_prefill_kernels", lambda worker: calls.append("moe_prefill"))
     monkeypatch.setattr(
@@ -108,3 +109,59 @@ def test_ar_worker_registers_sampler_warmup_before_upstream_kernel_warmup(monkey
     GPUARWorker.compile_or_warm_up_model(object.__new__(GPUARWorker))
 
     assert calls == ["moe_prefill", "triton_attention", "sampler", "upstream"]
+
+
+@pytest.mark.parametrize(
+    ("replica_id", "override", "expected_index"),
+    [
+        pytest.param(None, None, None, id="no-omni-replica"),
+        pytest.param("0", None, None, id="primary"),
+        pytest.param("1", None, 1, id="secondary"),
+        pytest.param("3", None, 3, id="higher-ordinal"),
+        pytest.param("1", ("device_config", "device_type", "musa"), None, id="non-cuda"),
+        pytest.param("1", ("model_config", "model_stage", "thinker"), None, id="another-model"),
+        pytest.param("1", ("model_config", "stage_id", 1), None, id="another-stage"),
+        pytest.param("1", ("model_config", "engine_output_type", "latent"), None, id="separate-decoder"),
+        pytest.param("1", ("model_config", "final_output", False), None, id="nonfinal-stage"),
+        pytest.param("1", ("parallel_config", "distributed_executor_backend", "mp"), None, id="parallel-executor"),
+        pytest.param("1", ("parallel_config", "world_size", 2), None, id="partitioned-model"),
+        pytest.param("1", ("parallel_config", "data_parallel_size", 2), None, id="upstream-dp"),
+    ],
+)
+def test_fused_qwen3_tts_replica_uses_its_ordinal_seed_after_warmup(monkeypatch, replica_id, override, expected_index):
+    if replica_id is None:
+        monkeypatch.delenv("VLLM_OMNI_REPLICA_ID", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_OMNI_REPLICA_ID", replica_id)
+    worker = object.__new__(GPUARWorker)
+    worker.device_config = SimpleNamespace(device_type="cuda")
+    worker.model_config = SimpleNamespace(
+        model_stage="qwen3_tts", stage_id=0, engine_output_type="audio", final_output=True, seed=17
+    )
+    worker.parallel_config = SimpleNamespace(distributed_executor_backend="uni", world_size=1, data_parallel_size=1)
+    if override is not None:
+        config, field, value = override
+        setattr(getattr(worker, config), field, value)
+
+    calls: list[str | tuple[int, int]] = []
+    compilation_times = object()
+
+    def upstream_warmup(_worker):
+        calls.append("warmup")
+        return compilation_times
+
+    def set_random_seed(seed, *, data_parallel_index):
+        calls.append((seed, data_parallel_index))
+
+    monkeypatch.setattr(gpu_ar_worker, "warm_up_moe_prefill_kernels", lambda _worker: None)
+    monkeypatch.setattr(gpu_ar_worker, "warm_up_triton_attention_prefill", lambda _worker: None)
+    monkeypatch.setattr(gpu_ar_worker, "register_top_k_top_p_warmup", lambda _worker: None)
+    monkeypatch.setattr(OmniGPUWorkerBase, "compile_or_warm_up_model", upstream_warmup)
+    monkeypatch.setattr(gpu_ar_worker, "set_random_seed", set_random_seed)
+
+    assert worker.compile_or_warm_up_model() is compilation_times
+    assert worker.model_config.seed == 17
+    expected: list[str | tuple[int, int]] = ["warmup"]
+    if expected_index is not None:
+        expected.append((17, expected_index))
+    assert calls == expected

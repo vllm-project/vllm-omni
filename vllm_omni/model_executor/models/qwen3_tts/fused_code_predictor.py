@@ -218,6 +218,7 @@ def _cp_sample_kernel(
     HAS_NEXT: tl.constexpr,
     ss_ptr=None,  # [B] fp32: sum of squares of the next-step input row (PDL chain only)
     PDL: tl.constexpr = False,
+    FP32_TEMPERATURE: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     idx = tl.arange(0, V)
@@ -227,10 +228,15 @@ def _cp_sample_kernel(
         tl.extra.cuda.gdc_wait()
         tl.extra.cuda.gdc_launch_dependents()
     value = tl.load(logits_ptr + row * V + idx)
-    scaled = (value.to(tl.float32) * inv_temperature).to(value.dtype)
+    scaled = value.to(tl.float32) * inv_temperature
+    if FP32_TEMPERATURE:
+        rank_value = value
+    else:
+        rank_value = scaled.to(value.dtype)
+        scaled = rank_value.to(tl.float32)
     if TOPK > 0:
         # order-preserving 16-bit keys of the BF16 values
-        bits = scaled.to(tl.int16, bitcast=True).to(tl.int32) & 0xFFFF
+        bits = rank_value.to(tl.int16, bitcast=True).to(tl.int32) & 0xFFFF
         # Top-k keeps all numeric ties at the cutoff, including both zeros.
         bits = tl.where((bits & 0x7FFF) == 0, 0, bits)
         key = tl.where(bits >= 0x8000, 0xFFFF - bits, bits | 0x8000)
@@ -239,9 +245,14 @@ def _cp_sample_kernel(
             cand = the | (1 << bit)
             cnt = tl.sum((key >= cand).to(tl.int32), axis=0)
             the = tl.where(cnt >= TOPK, cand, the)
-        sf = tl.where(key >= the, scaled.to(tl.float32), -float("inf"))
+        if FP32_TEMPERATURE:
+            cutoff_bits = tl.where(the >= 0x8000, the & 0x7FFF, 0xFFFF - the)
+            cutoff = cutoff_bits.to(tl.int16).to(value.dtype, bitcast=True)
+            sf = tl.where(scaled >= cutoff.to(tl.float32) * inv_temperature, scaled, -float("inf"))
+        else:
+            sf = tl.where(key >= the, scaled, -float("inf"))
     else:
-        sf = scaled.to(tl.float32)
+        sf = scaled
     score = sf - tldevice.log(-tldevice.log(u))
     max_score = tl.max(score, 0)
     chosen = tl.min(tl.where(score == max_score, idx, V), 0)
@@ -499,6 +510,8 @@ class FusedCodePredictor:
     """Execution object built from a loaded ``Qwen3TTSTalkerCodePredictorForConditionalGenerationVLLM``."""
 
     def __init__(self, predictor, max_batch: int) -> None:
+        from vllm_omni.platforms import current_omni_platform
+
         model = predictor.model
         weight = next(model.parameters())
         dev, dt = weight.device, weight.dtype
@@ -560,6 +573,9 @@ class FusedCodePredictor:
         self.cache = torch.zeros(kv, device=dev, dtype=dt)
         self._dummy = torch.zeros(1, device=dev, dtype=dt)
         self._pdl_configs = _PDL_CONFIGS if _pdl_supported(dev) and self._pdl_shapes_fit() else ()
+        self._fp32_temperature = current_omni_platform.is_cuda() and current_omni_platform.is_device_capability(
+            80, dev.index or 0
+        )
         if self._pdl_configs:
             self._init_pdl(max_batch)
         if self.layers[0]["qkv"] is not None:
@@ -759,6 +775,7 @@ class FusedCodePredictor:
         codes = torch.empty(B, self.groups, device=dev, dtype=torch.int64)
         codes[:, 0] = layer0_code.reshape(B)
         u = sample_uniforms
+        fp32_temperature = self._fp32_temperature and 0.0 < inv_temperature < float("inf")
         nq, first = 2, 0
         for step in range(1, self.groups):
             for li in range(len(self.layers)):
@@ -773,7 +790,8 @@ class FusedCodePredictor:
             _cp_sample_kernel[(B,)](
                 logits, us, us.stride(0), codes, step, self.groups,
                 self.tables[step - 1] if has_next else self._dummy, nxt, inv_temperature,
-                V=self.vocab, TOPK=top_k, HID=self.hidden, HAS_NEXT=has_next, num_warps=4,
+                V=self.vocab, TOPK=top_k, HID=self.hidden, HAS_NEXT=has_next,
+                FP32_TEMPERATURE=fp32_temperature, num_warps=4,
             )  # fmt: skip
             x = nxt
             first = step + 1

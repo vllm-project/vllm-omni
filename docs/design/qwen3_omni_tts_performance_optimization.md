@@ -344,6 +344,20 @@ above 64 retains the cuBLAS weights and selects that path for batches above
 the default attention backend. Reference encoding uses the main BF16 path;
 backend-specific throughput measurements should use explicit overrides.
 
+The opt-in `qwen3_tts_fused_single_gpu_replicas.yaml` overlay runs two
+single-stage replicas on one CUDA GPU using NVIDIA MPS. Each replica uses a
+0.25 GPU memory fraction and 64 sequence slots. The overlay enables first-frame
+delivery. Keep headroom for both replicas' weights, graph buffers and codec
+state. Use `--omni-lb-policy round-robin` to reproduce the C64 screening setup.
+This profile targets CUDA/BF16 serving on A100 and leaves the existing profile
+defaults intact.
+
+Local singleton fused Qwen3-TTS replicas use separate startup random streams
+for unseeded sampling. Each replica has DP index zero, so its startup seed
+is diversified by its replica ordinal after the upstream warmup resets the
+worker seed. Explicit request seeds still use request-local generators. On SM80, the fused residual sampler retains temperature-scaled
+logits and cutoff ties in FP32 before selecting a token.
+
 ### Experimental Qwen3-TTS single-GPU throughput profile
 
 The opt-in `qwen3_tts_high_concurrency_single_gpu.yaml` profile uses a
