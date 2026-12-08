@@ -246,7 +246,7 @@ platforms:
           generation_min_batch_size: auto
           generation_max_wait_ms: 25
           # Only stateless reference-audio requests are eligible. Sessions keep their worker.
-          minicpmo_vocoder_replica_route: reference
+          vocoder_replica_route: reference
 
   npu:
     stages:

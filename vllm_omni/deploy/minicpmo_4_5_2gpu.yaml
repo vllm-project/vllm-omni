@@ -69,7 +69,7 @@ platforms:
           code2wav_enable_npu_graph: true
           cfm_graph_batch_buckets: [1, 2, 4, 8]
           code2wav_max_npu_graphs: 96
-          minicpmo_vocoder_replica_route: adaptive_secondary
+          vocoder_replica_route: adaptive_secondary
           # Scope generation coalescing to Code2Wav so Talker can use refill coalescing.
           generation_max_regular_batch: 16
           generation_min_batch_size: 4

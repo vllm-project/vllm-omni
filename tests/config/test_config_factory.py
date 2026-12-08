@@ -1730,7 +1730,7 @@ class TestDeployConfigLoading:
         assert stages[2].yaml_engine_args["additional_config"] == {
             "generation_min_batch_size": "auto",
             "generation_max_wait_ms": 25,
-            "minicpmo_vocoder_replica_route": "reference",
+            "vocoder_replica_route": "reference",
         }
 
     @pytest.mark.parametrize(
