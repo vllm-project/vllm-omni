@@ -183,9 +183,6 @@ def test_temporal_merge_materializes_contiguous_kernel_input(monkeypatch):
 
     def noncontiguous_merge(x):
         merged = original_merge(x)
-        # Same values, deliberately non-contiguous layout (a strided view), so
-        # the fused stub sees a non-contiguous buffer unless the production path
-        # materialises it.
         padded = torch.zeros(*merged.shape[:-1], merged.shape[-1] * 2, dtype=merged.dtype)
         padded[..., ::2] = merged
         view = padded[..., ::2]
@@ -212,24 +209,16 @@ def test_temporal_merge_materializes_contiguous_kernel_input(monkeypatch):
     with torch.inference_mode(), ops.video_encode_context():
         actual = model.encoder(x)
 
-    # Hard layout assertions: the merge view is non-contiguous, but the fused
-    # stub must receive a materialised contiguous buffer.
     assert merged_layouts == [False]
     assert len(fused_inputs) == 1
     assert fused_inputs[0].is_contiguous()
 
-    # Bitwise batched control: the same fused op on the materialised merged
-    # view, split back to NCTHW and added to the residual, must match exactly.
     batched = F.silu(
         F.group_norm(merged_views[0].contiguous(), norm.num_groups, norm.weight, norm.bias, norm.eps)
     )
     batched_actual = _split_time_from_batch(batched, x.shape[0]) + x
     assert torch.equal(actual, batched_actual)
 
-    # Per-frame mathematical reference: the batched reduction order can differ
-    # from a per-frame reduction by 1 ULP (observed max_abs 1.19e-7, 1/720
-    # elements, in the project CPU environment), so compare with a tight FP32
-    # tolerance; the bitwise batched control above pins the layout path.
     torch.testing.assert_close(actual, per_frame + x, rtol=0, atol=1e-6)
 
 
