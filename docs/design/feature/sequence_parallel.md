@@ -95,7 +95,7 @@ shapes on the standard exchange. CUDA-graph capture also disables it.
 
 ### MiniMax-H3 dense attention on Ascend
 
-For a single BF16 request with standard Ulysses,
+For a single BF16 request with standard Ulysses or Ulysses × AllGather-KV,
 the DiT stage can delegate dense FlashAttention and its collective schedule to
 MindIE-SD. Install a MindIE-SD build exporting `mindiesd.parallel.distributed_attention`.
 Set the following in the DiT stage's `additional_config` on all workers:
@@ -110,9 +110,10 @@ Widths count heads per Ulysses rank. For example, 56 heads on Ulysses 8
 give seven local heads. With `overlap_comm: false` the same groups execute
 serially. Omit the configuration to use the existing attention path.
 LaserAttention is sensitive to head computation order. Changing group widths
-can affect numerical rounding and generated audio or video. Ulysses ×
-AllGather-KV, reference-K/V reuse, custom masks, packed multi-request
-execution and paged K/V use their existing routes.
+can affect numerical rounding and generated audio or video. With Ulysses ×
+AllGather-KV, MindIE-SD gathers K/V before trimming the global padding suffix.
+Reference-K/V reuse, custom masks, packed multi-request execution and paged
+K/V use their existing routes.
 
 ## Packed QKV exchanges
 

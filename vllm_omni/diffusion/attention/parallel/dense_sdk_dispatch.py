@@ -49,6 +49,7 @@ def distributed_dense_attention(
     if state is None or (state.head_splits, state.overlap_comm) != config:
         state = ParallelState(
             group=group.ulysses_group,
+            cp_group=group.allgather_group if group.allgather_world_size > 1 else None,
             head_splits=splits,
             overlap_comm=overlap,
         )
