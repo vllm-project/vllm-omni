@@ -1828,7 +1828,61 @@ can expose function tokens. Model-local postprocess feedback alone does not
 expose a client tool call. Forced feedback remains queued until an eligible
 frame's postprocess consumes it once.
 
-Inside a call, Nemotron decodes back to back. The thinker publishes
+Nemotron's Realtime E2E follow-up check waits for the matching tool-result
+acceptance item, then requires audio, the configured expected text and a
+successful completion on the same response. An unrelated response or an
+`incomplete` continuation-limit ending cannot satisfy the check. Checking the
+returned value is stronger than checking a generic phrase such as "random
+number"; event correlation alone still does not establish semantic correctness
+when later user questions overlap the pending result.
+
+Nemotron can leave its text channel on PAD after a spoken answer without
+emitting EOS. Its data plane therefore also ends an automatic response when a
+sentence has finished, rendered speech has been observed, audio has covered
+the text, and both text PAD and near-silent codec output persist for 20 native
+80 ms frames (1.6 seconds). Near-silence means frame RMS at most `1e-4`;
+PAD alone never ends speech. Pending native EOS and active function calls
+exclude this fallback. Native EOS keeps its existing audio-coverage ordering.
+After a silence-derived end, idle codec frames are suppressed until native
+BOS or new text resumes speech. Suppression preserves frame accounting and
+does not release the resident model request. Audio-only clients use the same
+boundary policy without receiving text deltas. This policy can divide a
+  multi-sentence answer at a sustained near-silent sentence pause. Speech-end
+  detection does not guarantee that the model uses a delayed tool result in
+  its answer.
+Nemotron permits up to 128 automatic silence units (10.24 seconds) so codec
+backlog after burst input can drain before this boundary is tested. A plugin
+may size this budget with `auto_response_max_continuation_units`; `None` keeps
+the shared 64-unit default. Explicit response budgets are unchanged. Exhausting
+the model-sized budget without an end signal still reports `incomplete` with
+reason `continuation_limit`.
+
+Nemotron sessions declaring tools default to `tool_input_policy: buffer`
+on the server-owned clock. Sessions using the explicit input clock retain
+client-clocked scheduling; this queue does not override that clock contract.
+`NativeToolInput` retains audio/commit commands in wire order with their
+existing admission charges. A model-owned mode selects ordinary input,
+back-to-back silent call generation, a frozen timeline awaiting a result, or
+80 ms silent reply draining. Only one eligible Stage-0 frame is in flight.
+Tool results and control commands bypass the retained audio queue. EOTR alone
+does not release it: a speech boundary must cover content produced after that
+result, so an older acknowledgement finishing in the codec cannot release
+later microphone audio. Cancellation and teardown release retained charges;
+input-buffer clear discards queued input without cancelling the tool.
+The existing input-byte/commit limits bound retained commands. Call/reply
+decoding is bounded at 512 units; failure to finish closes with
+`tool_reply_stalled`. Idle draining keeps the model's existing continuation
+allowance and incomplete status. The model clock pauses during external tool
+execution, matching the reference's two-phase call policy; queued speech adds
+latency. No packet is dropped or compressed in this mode.
+
+`tool_input_policy: realtime` retains the previous streaming policy below.
+An explicit `silence_continuation: false` defaults to this client-only policy;
+requesting buffered tool input with it is refused. Tool input policy is fixed
+when a tool-enabled session opens. Models that do not opt in keep their
+existing scheduling and input handling.
+
+Inside a call in realtime mode, Nemotron decodes back to back. The thinker publishes
 `nvc_function_fast_path` on frames decoded while its function head is inside a
 tool call, using the current frame's function decision before MRv2 sampling
 commits the call state. The session's plugin reports `fast_path_active` only

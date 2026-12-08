@@ -803,6 +803,52 @@ def test_build_async_chunk_outputs_slices_padded_axis_and_splits_channels() -> N
 
 
 @pytest.mark.cpu
+def test_async_output_preserves_declared_client_side_channel(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    function_tokens = [torch.tensor([20]), torch.tensor([21])]
+    acknowledgements = [torch.tensor([3]), torch.tensor([5])]
+    fast_paths = [torch.tensor([1]), torch.tensor([0])]
+    output = _async_output(
+        req_ids=("one", "other"),
+        sampler_output=SamplerOutput(
+            torch.tensor([[1], [2]]), None, None, torch.ones(2, dtype=torch.int32), torch.zeros(2, dtype=torch.int32)
+        ),
+        input_batch=SimpleNamespace(
+            num_reqs=2,
+            query_start_loc_np=np.array([0, 2, 3]),
+            num_scheduled_tokens=np.array([2, 1]),
+            num_tokens_after_padding=4,
+        ),
+        multimodal_outputs={
+            "nvc_function_token": function_tokens,
+            "nvc_function_response_consumed_generation": acknowledgements,
+            "nvc_function_fast_path": fast_paths,
+            "codes": {"audio": torch.arange(4).reshape(4, 1)},
+        },
+        async_chunk=True,
+        client_multimodal_output_keys=(
+            "nvc_function_token",
+            "nvc_function_response_consumed_generation",
+            "nvc_function_fast_path",
+        ),
+    ).get_output()
+
+    for index in range(2):
+        client = output.multimodal_outputs[index]
+        inter = output.inter_stage_outputs[index]
+        assert set(client) == {
+            "nvc_function_token",
+            "nvc_function_response_consumed_generation",
+            "nvc_function_fast_path",
+        }
+        torch.testing.assert_close(client["nvc_function_token"], function_tokens[index])
+        torch.testing.assert_close(client["nvc_function_response_consumed_generation"], acknowledgements[index])
+        torch.testing.assert_close(client["nvc_function_fast_path"], fast_paths[index])
+        torch.testing.assert_close(inter["nvc_function_token"], function_tokens[index])
+        assert "codes.audio" in inter
+
+
+@pytest.mark.cpu
 def test_scheduler_dflash_payload_preserves_prefill_and_committed_decode_rows(monkeypatch):
     from vllm_omni.model_executor.models.qwen3_omni.speculative_payload import (
         apply_speculative_payload,

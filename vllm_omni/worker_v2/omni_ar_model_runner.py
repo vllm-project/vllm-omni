@@ -511,6 +511,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
             num_rejected_tokens=num_rejected if draft_inputs is not None else None,
             extra_multimodal_outputs=extra_outputs,
             hidden_state_slices=hidden_state_slices,
+            client_multimodal_output_keys=getattr(self.model, "omni_client_multimodal_output_keys", ()),
         )
         self._release_multimodal_snapshot(snapshot_slot, async_output.copy_event)
         _guard_graph_replay_for_pooler_copy(
@@ -826,6 +827,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
         req_ids: list[str] | None = None,
         engine_output_type: str = "audio",
         finalize_pooler_payload: Any | None = None,
+        client_multimodal_output_keys: tuple[str, ...] = (),
     ) -> tuple[list[dict[str, Any] | None] | None, list[dict[str, Any] | None] | None]:
         """Build async-chunk payloads without materializing hidden on CPU."""
         if not mm_outputs:
@@ -864,6 +866,13 @@ class OmniARModelRunner(OmniGPUModelRunner):
             if finalize_pooler_payload is not None:
                 flat = flatten_payload(finalize_pooler_payload(flat, multimodal_outputs=mm_outputs, idx=i))
             inter_stage, client_mm = partition_flat_payload(flat)
+            # Models may expose a small side channel beside their downstream
+            # payload (for example duplex tool decisions). Keep connector
+            # ownership intact while publishing only the declared fields.
+            if client_multimodal_output_keys:
+                client_mm.update(
+                    (key, value) for key, value in flat.items() if key.split(".", 1)[0] in client_multimodal_output_keys
+                )
             inter_stage_list.append(inter_stage or None)
             client_mm_list.append(client_mm or None)
 
@@ -1197,6 +1206,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         request_errors: tuple[torch.Tensor, str] | None = None,
         num_rejected_tokens: torch.Tensor | None = None,
         hidden_state_slices: dict[str, torch.Tensor] | None = None,
+        client_multimodal_output_keys: tuple[str, ...] = (),
     ):
         self.model_runner_output = model_runner_output
         self.sampler_output = sampler_output
@@ -1205,6 +1215,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         self.copy_event = copy_event if copy_event is not None else torch.cuda.Event(blocking=True)
         self._async_chunk = bool(async_chunk)
         self._engine_output_type = engine_output_type
+        self._client_multimodal_output_keys = client_multimodal_output_keys
         # None preserves the historical split whenever async_chunk is on.
         # Callers that keep an orchestrator bridge pass False.
         self._partition_async_payload = (
@@ -1469,6 +1480,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                     self._req_ids,
                     self._engine_output_type,
                     self._finalize_pooler_payload,
+                    self._client_multimodal_output_keys,
                 )
             if self._streaming_audio is not None:
                 pooler_inter, pooler_client = None, self._streaming_audio.get_output()

@@ -114,6 +114,55 @@ async def _return_function_output_when_ready(
     return call_id, event_count_before_output
 
 
+def _completed_tool_followup(
+    collector: EventCollector,
+    *,
+    after_event: int,
+    call_id: str,
+    output: str,
+    expected_text: str | None,
+) -> str | None:
+    """Require acceptance, text, audio and successful completion for one response."""
+    later = collector.events[after_event:]
+    for index, event in enumerate(later):
+        item = event.get("item")
+        if (
+            event.get("type") == "conversation.item.created"
+            and isinstance(item, dict)
+            and item.get("type") == "function_call_output"
+            and item.get("call_id") == call_id
+            and item.get("output") == output
+        ):
+            later = later[index + 1 :]
+            break
+    else:
+        return None
+    transcripts: dict[str, str] = {}
+    audio_responses: set[str] = set()
+    completed_responses: list[str] = []
+    for event in later:
+        response_id = collector.response_id(event)
+        if response_id is None:
+            continue
+        if event.get("type") == "response.output_audio_transcript.delta":
+            transcripts[response_id] = transcripts.get(response_id, "") + str(event.get("delta", ""))
+        elif event.get("type") == "response.output_audio.delta" and event.get("delta"):
+            audio_responses.add(response_id)
+        elif event.get("type") == "response.done":
+            response = event.get("response")
+            if isinstance(response, dict) and response.get("status") == "completed":
+                completed_responses.append(response_id)
+    # Later answers may repeat a tool value (e.g. clothing advice repeats the
+    # weather). Preserve completion order when identifying the tool follow-up.
+    for response_id in completed_responses:
+        if response_id not in audio_responses:
+            continue
+        transcript = transcripts.get(response_id, "").lower()
+        if expected_text is None or expected_text.lower() in transcript:
+            return response_id
+    return None
+
+
 def _write_events(path: Path, collector: EventCollector) -> None:
     path.write_text(
         "".join(json.dumps(event, ensure_ascii=False) + "\n" for event in collector.events),
@@ -251,16 +300,15 @@ async def run(args: argparse.Namespace) -> dict[str, object]:
                 assert returned_call_id == call_id
 
                 def tool_result_completed() -> bool:
-                    later = collector.events[event_count_before_output:]
-                    transcript = "".join(
-                        str(event.get("delta", ""))
-                        for event in later
-                        if event.get("type") == "response.output_audio_transcript.delta"
-                    ).lower()
                     return (
-                        any(event.get("type") == "response.output_audio.delta" for event in later)
-                        and any(event.get("type") == "response.done" for event in later)
-                        and (args.expected_post_tool_text is None or args.expected_post_tool_text.lower() in transcript)
+                        _completed_tool_followup(
+                            collector,
+                            after_event=event_count_before_output,
+                            call_id=call_id,
+                            output=args.function_output,
+                            expected_text=args.expected_post_tool_text,
+                        )
+                        is not None
                     )
 
                 await wait_for_condition(

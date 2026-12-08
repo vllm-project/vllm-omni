@@ -590,6 +590,9 @@ class DuplexModelPlugin(ABC):
     #: Sample rate of that unit: the runner submits it through ``plan_append``
     #: exactly like client audio, so it must be a unit the model accepts.
     silence_continuation_sample_rate_hz: int = 16000
+    #: Optional model-sized automatic-response budget, in native silence units.
+    #: None retains the runtime default; explicit response.create is unaffected.
+    auto_response_max_continuation_units: int | None = None
     data_plane: DuplexDataPlane
     _pipeline_config: PipelineConfig | None = None
 
@@ -674,6 +677,23 @@ class DuplexModelPlugin(ABC):
         cancellation. This hook is used only for automatic resumable sessions.
         """
         return None
+
+    def buffers_native_tool_input(self, config: DuplexSessionConfig) -> bool:
+        """Opt into ordered audio replay around a native tool's completed reply."""
+        del config
+        return False
+
+    def native_tool_input_mode(
+        self, request_id: str | None, runtime_config: Mapping[str, object], *, pending_calls: bool
+    ) -> str:
+        """Input-clock policy: input, call JSON, wait for result, or drain reply."""
+        del request_id, runtime_config, pending_calls
+        return "input"
+
+    def native_tool_input_step_finished(self, metadata: Mapping[str, object]) -> bool:
+        """Whether this Stage-0 output acknowledges an eligible native frame."""
+        del metadata
+        return False
 
     def fast_path_active(self, request_id: str, output_metadata: Mapping[str, object]) -> bool:
         """Whether this decoded Stage-0 frame opens a back-to-back stretch.

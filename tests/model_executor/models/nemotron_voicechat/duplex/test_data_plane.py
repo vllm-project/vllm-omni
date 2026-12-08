@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 
 from vllm_omni.engine.duplex.contracts import DuplexFence, duplex_resource_request_id
 from vllm_omni.model_executor.models.nemotron_voicechat.duplex.data_plane import (
@@ -23,6 +24,7 @@ _RUNTIME = {
     "nvc_text_pad_id": 12,
     "nvc_function_sotc_id": 20,
     "nvc_function_eotc_id": 21,
+    "nvc_function_eotr_id": 22,
     "nvc_tokenizer_ref": "test-tokenizer",
 }
 
@@ -157,3 +159,147 @@ def test_delayed_tool_audio_counts_coverage_without_swallowing_speech_across_res
     text(1)
     assert audio([6, 7, 8])[-1]["end_of_turn"] is True
     assert encoded[-1].tolist() == [6] * 1764 + [8] * 1764
+
+
+def _audio_output(values, request_id="req-0"):
+    return SimpleNamespace(
+        stage_id=2,
+        request_id=request_id,
+        outputs=[
+            SimpleNamespace(
+                multimodal_output={"audio": np.repeat(np.asarray(values, dtype=np.float32), 1764), "sr": 22050}
+            )
+        ],
+    )
+
+
+def test_finished_sentence_completes_after_rendered_silence_without_text_eos():
+    projector = _projector(lambda *_: "audio")
+    projector._decode = lambda _: "Your random number is twenty."
+    list(projector.project_output(_stage0_output(text_token=42)))
+    assert not any(e.get("end_of_turn") for e in projector.project_output(_audio_output([0.05])))
+    for _ in range(19):
+        list(projector.project_output(_stage0_output()))
+        assert not any(e.get("end_of_turn") for e in projector.project_output(_audio_output([0.000025])))
+    list(projector.project_output(_stage0_output()))
+    events = list(projector.project_output(_audio_output([0.000025])))
+    assert sum(e.get("end_of_turn") is True for e in events) == 1
+    assert list(projector.project_output(_stage0_output(text_token=1))) == []
+    assert list(projector.project_output(_audio_output([0.000025]))) == []
+    # The resident request stays alive; its silent PAD tail must not reopen a reply.
+    for _ in range(30):
+        list(projector.project_output(_stage0_output()))
+        assert list(projector.project_output(_audio_output([0.000025]))) == []
+    # New native content resumes speech on that same request.
+    list(projector.project_output(_stage0_output(text_token=43)))
+    assert list(projector.project_output(_audio_output([0.06])))[0]["audio_data"] == "audio"
+
+
+@pytest.mark.parametrize(
+    "text,voice,tail",
+    [("not finished", 0.05, 0.0), ("Finished.", 0.0, 0.0), ("Finished.", 0.05, 0.05)],
+)
+def test_silence_completion_requires_sentence_speech_and_quiet_audio(text, voice, tail):
+    projector = _projector(lambda *_: "audio")
+    projector._decode = lambda _: text
+    list(projector.project_output(_stage0_output(text_token=42)))
+    list(projector.project_output(_audio_output([voice])))
+    events = []
+    for _ in range(40):
+        events.extend(projector.project_output(_stage0_output()))
+        events.extend(projector.project_output(_audio_output([tail])))
+    assert not any(e.get("end_of_turn") for e in events)
+
+
+def test_silence_completion_also_works_when_the_client_does_not_request_text():
+    projector = _projector(lambda *_: "audio")
+    projector._decode = lambda _: "Finished."
+    context = NemotronVoiceChatDataPlaneContext(modalities=("audio",))
+    assert list(projector.project_output(_stage0_output(text_token=42), context=context)) == []
+    list(projector.project_output(_audio_output([0.05]), context=context))
+    for _ in range(20):
+        list(projector.project_output(_stage0_output(), context=context))
+    events = list(projector.project_output(_audio_output([0.0] * 20), context=context))
+    assert sum(e.get("end_of_turn") is True for e in events) == 1
+
+
+def test_silence_completion_waits_for_text_audio_coverage_and_is_request_local():
+    projector = _projector(lambda *_: "audio")
+    projector._decode = lambda _: "Finished."
+    for _ in range(30):
+        list(projector.project_output(_stage0_output()))
+    list(projector.project_output(_stage0_output(text_token=42)))
+    for _ in range(20):
+        list(projector.project_output(_stage0_output()))
+    # Quiet codec frames cannot end a sentence whose acoustic timeline is still ahead.
+    events = list(projector.project_output(_audio_output([0.0] * 21)))
+    assert not any(e.get("end_of_turn") for e in events)
+    assert not any(e.get("end_of_turn") for e in projector.project_output(_audio_output([0.0] * 40, "other")))
+    events = list(projector.project_output(_audio_output([0.0] * 9 + [0.05] + [0.0] * 20)))
+    assert sum(e.get("end_of_turn") is True for e in events) == 1
+
+
+def test_silence_completion_does_not_finish_an_active_function_call():
+    projector = _projector(lambda *_: "audio")
+    projector._decode = lambda _: "Finished."
+    list(projector.project_output(_stage0_output(text_token=42)))
+    list(projector.project_output(_audio_output([0.05])))
+    list(projector.project_output(_stage0_output(function_token=20)))
+    for _ in range(20):
+        list(projector.project_output(_stage0_output()))
+    events = list(projector.project_output(_audio_output([0.0] * 21)))
+    assert not any(e.get("end_of_turn") for e in events)
+
+
+def test_coalesced_tensor_audio_can_finish_once_and_new_text_still_needs_speech():
+    projector = _projector(lambda *_: "audio")
+    projector._decode = lambda _: "Finished."
+    list(projector.project_output(_stage0_output(text_token=42)))
+    list(projector.project_output(_audio_output([0.05])))
+    # Further content must be rendered, rather than borrowing the first word's audio.
+    list(projector.project_output(_stage0_output(text_token=43)))
+    for _ in range(20):
+        list(projector.project_output(_stage0_output()))
+    assert not any(e.get("end_of_turn") for e in projector.project_output(_audio_output([0.0] * 21)))
+    output = _audio_output([0.05] + [0.000025] * 20)
+    output.outputs[0].multimodal_output["audio"] = torch.from_numpy(output.outputs[0].multimodal_output["audio"])
+    events = list(projector.project_output(output))
+    assert sum(e.get("end_of_turn") is True for e in events) == 1
+
+
+def test_tool_barrier_ignores_an_older_ack_boundary_and_waits_for_the_result_reply():
+    plane = _projector(lambda *_: "audio")
+    plane._decode = lambda ids: '[{"name":"lookup","arguments":{}}]' if ids == [99] else "answer."
+    for token in (42, 1):
+        list(plane.project_output(_stage0_output(text_token=token)))
+    for token in (20, 99, 21):
+        list(plane.project_output(_stage0_output(function_token=token)))
+    assert plane.tool_input_mode("req-0", {}, pending_calls=True) == "wait"
+    runtime = {"nvc_function_response_generation": 1}
+    assert plane.tool_input_mode("req-0", runtime, pending_calls=True) == "reply"
+    assert plane.tool_input_mode("req-0", runtime, pending_calls=False) == "reply"
+    list(plane.project_output(_stage0_output(function_token=22)))
+    list(plane.project_output(_audio_output([0.2] * 2)))
+    assert plane.tool_input_mode("req-0", runtime, pending_calls=False) == "reply"
+    for token in (42, 1):
+        list(plane.project_output(_stage0_output(text_token=token)))
+    list(plane.project_output(_audio_output([0.2] * 6)))
+    assert plane.tool_input_mode("req-0", runtime, pending_calls=False) == "input"
+
+
+def test_parallel_results_drain_without_releasing_input_before_all_calls_settle():
+    plane = _projector(lambda *_: "audio")
+    plane._decode = lambda ids: '[{"name":"lookup","arguments":{}}]' if ids == [99] else "answer."
+    for token in (20, 99, 21):
+        list(plane.project_output(_stage0_output(function_token=token)))
+    runtime = {"nvc_function_response_generation": 1}
+    assert plane.tool_input_mode("req-0", runtime, pending_calls=True) == "reply"
+    eotr = _stage0_output(function_token=22)
+    eotr.request_output.outputs[0].multimodal_output["nvc_function_response_consumed_generation"] = [1]
+    list(plane.project_output(eotr))
+    assert plane.tool_input_mode("req-0", runtime, pending_calls=True) == "wait"
+    assert plane.tool_input_mode("req-0", runtime, pending_calls=False) == "reply"
+    for token in (42, 1):
+        list(plane.project_output(_stage0_output(text_token=token)))
+    list(plane.project_output(_audio_output([0.2] * 6)))
+    assert plane.tool_input_mode("req-0", runtime, pending_calls=False) == "input"

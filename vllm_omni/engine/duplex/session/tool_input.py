@@ -1,0 +1,217 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+"""Ordered, admission-charged audio while a native model awaits a tool reply."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections import deque
+from typing import TYPE_CHECKING
+
+from vllm.logger import init_logger
+
+from vllm_omni.engine.duplex.commands import AppendAudio, Commit, CreateResponse, DuplexCommand
+from vllm_omni.engine.duplex.config import DuplexSessionState
+
+if TYPE_CHECKING:
+    from vllm_omni.engine.duplex.session.context import StageOutput
+    from vllm_omni.engine.duplex.session.runner import DuplexSessionRunner
+
+logger = init_logger(__name__)
+
+
+class NativeToolInput:
+    """Keep client audio in wire order; only the mailbox advances the model.
+
+    The admission charge stays with each queued command until ordinary command
+    dispatch transfers it to PCM. Tool results and cancellation bypass this
+    queue. No task waits for a result while owning the session mailbox.
+    """
+
+    def __init__(self, runner: DuplexSessionRunner) -> None:
+        self.runner = runner
+        self.commands: deque[DuplexCommand] = deque()
+        self.inflight = False
+        self.started = False
+        self.generation = 0
+        self.wake_pending = False
+        self.timer: asyncio.Task | None = None
+        self.deadline = 0.0
+        self.idle_units = 0
+        self.tool_units = 0
+        self.previous_mode = "input"
+        self.last_input_at = 0.0
+        self.failed = False
+        self.units_started = 0
+
+    @property
+    def enabled(self) -> bool:
+        hook = getattr(self.runner.plugin, "buffers_native_tool_input", None)
+        return self.runner._input_clock is None and callable(hook) and hook(self.runner.session.config)
+
+    def enqueue(self, command: DuplexCommand) -> bool:
+        if not self.enabled or not isinstance(command, (AppendAudio, Commit, CreateResponse)):
+            return False
+        self.commands.append(command)
+        self.failed = False  # fresh client input can retry a refused append
+        if isinstance(command, AppendAudio):
+            self.runner.session.mark_user_input_activity()
+            self.last_input_at = time.monotonic()
+        self.started = True
+        if self.timer is None or self.timer.done():
+            self.timer = asyncio.create_task(self._timer(), name="duplex-tool-input-clock")
+            self.runner._background_tasks.add(self.timer)
+            self.timer.add_done_callback(self.runner._background_tasks.discard)
+        self.wake()
+        return True
+
+    def wake(self) -> None:
+        if not self.wake_pending:
+            self.wake_pending = True
+            self.runner._enqueue_tool_input_tick(self.generation)
+
+    async def _timer(self) -> None:
+        try:
+            while self.started:
+                await asyncio.sleep(0.02)
+                self.wake()
+        except asyncio.CancelledError:
+            pass
+
+    def clear(self) -> None:
+        self.generation += 1
+        self.started = False
+        self.inflight = False
+        self.wake_pending = False
+        self.deadline = 0.0
+        self.idle_units = self.tool_units = 0
+        self.failed = False
+        self.previous_mode = "input"
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+        self.discard()
+
+    def discard(self) -> None:
+        while self.commands:
+            self.runner._release_admission(self.commands.popleft())
+
+    def output(self, item: StageOutput) -> None:
+        if not self.enabled:
+            return
+        session = self.runner.session
+        if item.context.identity.fence.epoch != session.epoch:
+            return
+        metadata = dict(item.context.segment_output_metadata)
+        if item.decision is not None:
+            metadata.update(item.decision.metadata)
+        if item.stage_id == 0 and self.runner.plugin.native_tool_input_step_finished(metadata):
+            self.inflight = False
+        if self.started:
+            self.wake()
+
+    def _watch_append(self, task: asyncio.Task[bool]) -> None:
+        self.units_started += 1
+        self.inflight = True
+        generation = self.generation
+
+        def done(result: asyncio.Task[bool]) -> None:
+            if result.cancelled() or result.exception() is not None or result.result() is False:
+                self.runner._enqueue_tool_input_tick(generation, failed=True)
+
+        task.add_done_callback(done)
+
+    async def tick(self, generation: int, *, failed: bool = False) -> None:
+        if generation != self.generation:
+            return
+        self.wake_pending = False
+        if failed:
+            self.inflight = False
+            self.failed = True
+            return
+        runner = self.runner
+        session = runner.session
+        if not self.started or runner.run.closing or session.state != DuplexSessionState.OPEN:
+            return
+        if self.failed or self.inflight or time.monotonic() < self.deadline:
+            return
+        pending = any(
+            (call := runner.tool_calls.record(origin.call_id)) is not None and call.is_pending
+            for origin in runner.tool_calls.origins()
+        )
+        mode = runner.plugin.native_tool_input_mode(
+            session.active_request_id, session.runtime_config, pending_calls=pending
+        )
+        if mode != self.previous_mode:
+            logger.info(
+                "Duplex session %s: native tool input %s -> %s; queued_commands=%d pending_input_bytes=%d",
+                session.session_id,
+                self.previous_mode,
+                mode,
+                len(self.commands),
+                session.pending_input_bytes,
+            )
+            if mode == "call":
+                self.tool_units = 0
+            self.previous_mode = mode
+        # Freeze the native timeline at EOTC, like the reference's two-phase
+        # tool path. Later microphone frames stay admitted but unheard.
+        if mode == "wait":
+            return
+        if mode == "input" and self.commands:
+            before = self.units_started
+            try:
+                await runner._on_command(self.commands.popleft(), tool_input_replay=True)
+            except BaseException:
+                self.inflight = False
+                raise
+            if self.units_started == before:
+                self.inflight = False  # partial PCM or an empty commit
+                if self.commands:
+                    self.wake()
+                return
+            self.idle_units = 0
+        else:
+            if mode == "input" and time.monotonic() - self.last_input_at < 0.16:
+                # A continuously captured microphone is its own clock. Allow
+                # transport jitter instead of inserting silence into speech.
+                return
+            if session.active_request_id is None or (mode == "input" and runner.model_state.audio_buffer.has_pending()):
+                return
+            if mode in {"call", "reply"}:
+                # A malformed call or a model that never finishes its reply
+                # must not hold admitted input indefinitely while decoding.
+                if self.tool_units >= 512:
+                    runner._emit_error(
+                        "tool_reply_stalled", "The native tool reply did not finish within its frame budget"
+                    )
+                    runner._begin_close("tool_reply_stalled")
+                    runner.manager.close_from_runner(runner, "tool_reply_stalled")
+                    return
+                self.tool_units += 1
+            else:
+                limit = runner.plugin.auto_response_max_continuation_units or 64
+                if self.idle_units >= limit:
+                    if session.active_response_id is not None:
+                        await runner.model._finish_response_at_continuation_limit(
+                            expected_epoch=session.epoch, model_turn_id=session.turn_id
+                        )
+                    return
+                self.idle_units += 1
+            payload = runner.model.silence_unit_payload()
+            payload["duplex_turn_id"] = session.turn_id
+            if mode == "call":
+                payload["fast_path"] = True
+            self.inflight = True
+            await runner._start_append(payload, final=False, silence_continuation=True)
+        now = time.monotonic()
+        # Call JSON may decode back-to-back. Speech and microphone replay keep
+        # the native clock; the buffered audio is never compressed or dropped.
+        if mode == "call":
+            self.deadline = now
+        elif self.deadline == 0 or now - self.deadline > 0.16:
+            self.deadline = now + 0.08
+        else:
+            self.deadline += 0.08

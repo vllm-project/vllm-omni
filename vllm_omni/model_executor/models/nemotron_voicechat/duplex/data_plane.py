@@ -25,6 +25,11 @@ from vllm_omni.outputs.duplex import (
 
 logger = init_logger(__name__)
 
+# The codec's idle noise is about 2.5e-5 RMS. Require both a finished sentence
+# and 1.6 s of near-silent rendered audio; PAD alone can occur during speech.
+_SPEECH_END_SILENCE_FRAMES = 20
+_SPEECH_END_RMS = 1e-4
+
 
 @dataclass(frozen=True, slots=True)
 class NemotronVoiceChatDataPlaneContext:
@@ -46,6 +51,19 @@ class _RequestState:
     function_tokens: list[int] = field(default_factory=list)
     function_call_id: str | None = None
     terminal: bool = False
+    last_content_frame: int = 0
+    completed_through_frame: int = 0
+    pad_frames: int = 0
+    sentence_finished: bool = False
+    quiet_audio_frames: int = 0
+    last_voice_frame: int = 0
+    silence_completed: bool = False
+    function_response_generation: int = 0
+    tool_pending: bool = False
+    tool_drained_generation: int = 0
+    tool_calls_pending: bool = False
+    tool_response_frame: int | None = None
+    tool_reply_content_frame: int | None = None
 
 
 def _coerce_ints(value: object) -> list[int]:
@@ -137,6 +155,31 @@ def _speech_end_event(request_id: str) -> dict[str, object]:
     }
 
 
+def _observe_speech_audio(
+    state: _RequestState, audio: object, sample_rate: int, first_frame: int, frame_count: int
+) -> None:
+    """Measure complete codec frames before filtering their timeline positions."""
+    samples_per_frame = max(1, round(sample_rate * 0.08))
+    if _audio_samples(audio) != frame_count * samples_per_frame:
+        state.quiet_audio_frames = 0
+        return
+    if isinstance(audio, torch.Tensor):
+        frames = audio.detach().float().reshape(frame_count, samples_per_frame)
+        quiet = (frames.square().mean(dim=1) <= _SPEECH_END_RMS**2).tolist()
+    else:
+        frames = np.asarray(audio, dtype=np.float32).reshape(frame_count, samples_per_frame)
+        quiet = (np.mean(np.square(frames), axis=1) <= _SPEECH_END_RMS**2).tolist()
+    for offset, is_quiet in enumerate(quiet):
+        frame = first_frame + offset
+        if frame in state.suppressed_audio_frames:
+            state.quiet_audio_frames = 0
+        elif is_quiet:
+            state.quiet_audio_frames += 1
+        else:
+            state.quiet_audio_frames = 0
+            state.last_voice_frame = frame
+
+
 class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
     """Join frame-locked text/function outputs with Stage-2 audio."""
 
@@ -164,6 +207,8 @@ class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
                 "sotc": int(runtime_config["nvc_function_sotc_id"]),
                 "eotc": int(runtime_config["nvc_function_eotc_id"]),
             }
+            if "nvc_function_eotr_id" in runtime_config:
+                special_ids["eotr"] = int(runtime_config["nvc_function_eotr_id"])
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError("Nemotron VoiceChat data plane requires resolved special-token ids") from exc
         tokenizer_ref = runtime_config.get("nvc_tokenizer_ref")
@@ -184,6 +229,32 @@ class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
 
     def is_terminal(self, request_id: str | None) -> bool:
         return bool(request_id and self._requests.get(request_id) and self._requests[request_id].terminal)
+
+    def tool_input_mode(
+        self, request_id: str | None, runtime_config: Mapping[str, object], *, pending_calls: bool
+    ) -> str:
+        state = self._requests.get(request_id or "")
+        if state is None:
+            return "input"
+        state.tool_calls_pending = pending_calls
+        if state.function_active:
+            return "call"
+        if not state.tool_pending:
+            return "input"
+        generation = int(runtime_config.get("nvc_function_response_generation", 0))
+        if generation <= state.tool_drained_generation and (pending_calls or state.tool_response_frame is None):
+            return "wait"
+        return "reply"
+
+    @staticmethod
+    def _finish_tool_reply(state: _RequestState, completed_frame: int) -> None:
+        # An earlier acknowledgement can finish draining after EOTR. Only a
+        # boundary covering content produced after this result releases input.
+        content = state.tool_reply_content_frame
+        if not state.tool_calls_pending and content is not None and completed_frame >= content:
+            state.tool_pending = False
+            state.tool_response_frame = None
+            state.tool_reply_content_frame = None
 
     def mark_terminal(self, request_id: str) -> None:
         self._requests.setdefault(request_id, _RequestState()).terminal = True
@@ -248,6 +319,9 @@ class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
         wants_audio = "audio" in modalities
         if stage_id == 0 or "nvc_text_token_ids" in metadata:
             ids = self._ids()
+            generations = _coerce_ints(metadata.get("nvc_function_response_consumed_generation"))
+            if generations:
+                state.function_response_generation = max(state.function_response_generation, generations[-1])
             text_ids = _coerce_ints(metadata.get("nvc_text_token_ids"))
             if not text_ids and completion is not None:
                 text_ids = _coerce_ints(
@@ -255,16 +329,25 @@ class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
                 )
             for token_id in text_ids[-1:]:
                 state.text_frames += 1
+                state.pad_frames = state.pad_frames + 1 if token_id == ids["pad"] else 0
                 # Bind suppression to the originating acoustic frame, not to
                 # the session's current call state when the codec catches up.
                 if _coerce_ints(metadata.get("nvc_function_fast_path"))[-1:] == [1]:
                     state.suppressed_audio_frames.add(state.text_frames)
                 if token_id == ids["eos"]:
-                    if state.audio_frames >= state.text_frames:
+                    if state.silence_completed:
+                        # A late native EOS must not finish the same speech
+                        # twice or reopen it with the codec's idle frame.
+                        state.suppressed_audio_frames.add(state.text_frames)
+                    elif state.audio_frames >= state.text_frames:
+                        state.completed_through_frame = state.text_frames
+                        self._finish_tool_reply(state, state.text_frames)
                         yield _speech_end_event(request_id)
                     else:
                         state.pending_speech_end_frames.append(state.text_frames)
                 elif token_id == ids["pad"]:
+                    if state.silence_completed:
+                        state.suppressed_audio_frames.add(state.text_frames)
                     yield {
                         "stage_role": "llm",
                         "is_listen": True,
@@ -273,9 +356,22 @@ class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
                         "data_plane_request_id": request_id,
                         "end_of_turn": False,
                     }
-                elif token_id != ids["bos"] and wants_text:
+                elif token_id == ids["bos"]:
+                    state.silence_completed = False
+                    state.sentence_finished = False
+                else:
                     text = self._decode([token_id])
-                    if text:
+                    if text.strip():
+                        state.silence_completed = False
+                        state.last_content_frame = state.text_frames
+                        state.sentence_finished = text.rstrip().endswith((".", "!", "?"))
+                        if (
+                            state.tool_response_frame is not None
+                            and state.text_frames > state.tool_response_frame
+                            and state.tool_reply_content_frame is None
+                        ):
+                            state.tool_reply_content_frame = state.text_frames
+                    if text and wants_text:
                         yield {
                             "stage_role": "llm",
                             "is_listen": False,
@@ -309,6 +405,7 @@ class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
             # and Stage 2 can be arbitrarily far apart on that same timeline.
             first_frame = state.audio_frames + 1
             state.audio_frames += frame_count
+            _observe_speech_audio(state, audio, sample_rate, first_frame, frame_count)
             suppressed = state.suppressed_audio_frames.intersection(range(first_frame, state.audio_frames + 1))
             if suppressed:
                 audio = audio.reshape(-1) if isinstance(audio, torch.Tensor) else np.asarray(audio).reshape(-1)
@@ -332,6 +429,29 @@ class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
             else None
         )
         end_of_turn = bool(state.pending_speech_end_frames) and state.audio_frames >= state.pending_speech_end_frames[0]
+        if end_of_turn:
+            state.completed_through_frame = state.pending_speech_end_frames.pop(0)
+        elif (
+            audio_chunk_complete
+            and context.auto_responds
+            and not state.pending_speech_end_frames
+            and not state.function_active
+            and state.sentence_finished
+            and state.last_content_frame > state.completed_through_frame
+            and state.last_voice_frame >= state.last_content_frame
+            and state.audio_frames >= state.last_content_frame
+            and state.pad_frames >= _SPEECH_END_SILENCE_FRAMES
+            and state.quiet_audio_frames >= _SPEECH_END_SILENCE_FRAMES
+        ):
+            end_of_turn = True
+            state.completed_through_frame = state.text_frames
+            state.silence_completed = True
+            # Stage 0 can already be ahead of this codec frame. Retire that
+            # known PAD tail as well as future idle frames, without losing the
+            # frame accounting used by the next utterance or native EOS.
+            state.suppressed_audio_frames.update(range(state.audio_frames + 1, state.text_frames + 1))
+        if end_of_turn:
+            self._finish_tool_reply(state, state.completed_through_frame)
         if encoded:
             yield {
                 "stage_role": "tts",
@@ -347,8 +467,6 @@ class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
             }
         elif end_of_turn:
             yield _speech_end_event(request_id)
-        if end_of_turn:
-            state.pending_speech_end_frames.pop(0)
 
     def _project_function_token(
         self,
@@ -358,6 +476,11 @@ class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
         request_id: str,
         ids: Mapping[str, int],
     ) -> Iterator[dict[str, object]]:
+        if token_id == ids.get("eotr") and state.tool_pending:
+            state.tool_drained_generation = state.function_response_generation
+            state.tool_response_frame = state.text_frames
+            state.tool_reply_content_frame = None
+            return
         if token_id == ids["sotc"]:
             state.function_active = True
             state.function_tokens.clear()
@@ -378,6 +501,11 @@ class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
                     "error": str(exc),
                 }
                 return
+            if calls:
+                state.tool_pending = True
+                state.tool_drained_generation = state.function_response_generation
+                state.tool_response_frame = None
+                state.tool_reply_content_frame = None
             for index, call in enumerate(calls):
                 yield {
                     "stage_role": "function",

@@ -80,6 +80,13 @@ for stateless prompt chunks and the startup sampler profiling pass. The runner
 otherwise falls back to `compute_logits`; real sampling keeps the model's normal
 request-state validation and updates.
 
+An async stage may declare `omni_client_multimodal_output_keys` for small
+client-visible side channels, such as Nemotron's function tokens, tool-result
+ownership acknowledgements and fast-path state. MRv2 preserves request alignment
+when publishing these fields alongside the normal client outputs, while keeping
+the complete inter-stage payload available to the connector. Undeclared latent
+fields remain off the client channel.
+
 Request-batched MTP uses its own FULL graph wrapper. Capture and replay select
 the same FULL descriptor from the MTP capture sizes, bounded by
 `max_num_seqs`, independently of the backbone's graph mode. A backbone that

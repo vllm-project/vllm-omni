@@ -86,6 +86,7 @@ PRIVATE_RUNTIME_CONFIG_KEYS = frozenset(
         "nvc_function_response_generation",
         "nvc_function_response_batches",
         "nvc_function_response_floor_generation",
+        "nvc_tool_input_policy",
     }
 )
 
@@ -94,6 +95,19 @@ logger = init_logger(__name__)
 
 class NemotronVoiceChatClientRuntimeConfigError(DuplexRuntimeConfigError):
     pass
+
+
+def _tool_input_policy(config: DuplexSessionConfig) -> str:
+    extra = config.extra_body
+    # Preserve the explicit client-only clock contract. Buffered tool input
+    # needs server-owned silent frames to inject and drain the result.
+    default = "realtime" if extra.get("silence_continuation") is False else "buffer"
+    policy = extra.get("tool_input_policy", default)
+    if not isinstance(policy, str) or policy not in {"buffer", "realtime"}:
+        raise NemotronVoiceChatClientRuntimeConfigError("tool_input_policy must be buffer or realtime")
+    if policy == "buffer" and extra.get("silence_continuation") is False:
+        raise NemotronVoiceChatClientRuntimeConfigError("buffered tool input requires silence_continuation")
+    return str(policy)
 
 
 #: Bound batches awaiting worker ownership so per-append runtime snapshots
@@ -256,6 +270,10 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
     private_runtime_config_keys = PRIVATE_RUNTIME_CONFIG_KEYS
     #: One silence continuation unit is one 80 ms acoustic frame at 16 kHz.
     silence_continuation_samples = NEMOTRON_VOICECHAT_FRAME_SAMPLES
+    # 128 native frames are 10.24 s. Allow the codec to drain and observe the
+    # rendered-silence boundary after burst input, while still bounding a model
+    # that neither finishes speaking nor produces a valid speech-end signal.
+    auto_response_max_continuation_units = 128
 
     def __init__(self, encode_audio: EncodeAudio) -> None:
         super().__init__(encode_audio)
@@ -412,6 +430,17 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
     def create_session_state(self) -> DefaultDuplexModelSessionState:
         return DefaultDuplexModelSessionState(audio_buffer=NemotronVoiceChatPcmAppendBuffer())
 
+    def buffers_native_tool_input(self, config: DuplexSessionConfig) -> bool:
+        return bool(config.extra_body.get("realtime_tools")) and _tool_input_policy(config) == "buffer"
+
+    def native_tool_input_mode(
+        self, request_id: str | None, runtime_config: Mapping[str, object], *, pending_calls: bool
+    ) -> str:
+        return self.data_plane.tool_input_mode(request_id, runtime_config, pending_calls=pending_calls)
+
+    def native_tool_input_step_finished(self, metadata: Mapping[str, object]) -> bool:
+        return metadata.get("nvc_function_token") is not None
+
     def capabilities(self, *, max_sessions: int) -> DuplexCapabilities:
         return nemotron_voicechat_capabilities(max_sessions=max_sessions)
 
@@ -454,6 +483,7 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         # the rendered prompt token ids enter Stage-0 KV.
         runtime["instructions"] = instructions
         runtime["nvc_tools_signature"] = tools_signature
+        runtime["nvc_tool_input_policy"] = _tool_input_policy(config)
         self.data_plane.configure_runtime(runtime, tokenizer=tokenizer)
         return runtime
 
@@ -484,6 +514,13 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         runtime = deepcopy(dict(current))
         instructions = str(config.instructions or _DEFAULT_SYSTEM_PROMPT)
         _, tools_signature = _normalized_tools(config)
+        if tools_signature != "[]" and current.get(
+            "nvc_tool_input_policy", _tool_input_policy(config)
+        ) != _tool_input_policy(config):
+            raise NemotronVoiceChatClientRuntimeConfigError(
+                "Nemotron VoiceChat tool_input_policy cannot change in a session"
+            )
+        runtime["nvc_tool_input_policy"] = _tool_input_policy(config)
         # The system/tool prompt is already resident in Stage-0 KV. Updating it
         # without a new epoch would make the advertised config disagree with
         # model state, so reject such updates explicitly.

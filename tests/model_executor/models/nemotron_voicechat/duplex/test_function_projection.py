@@ -5,6 +5,7 @@
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -15,6 +16,7 @@ from vllm_omni.model_executor.models.nemotron_voicechat.nemotron_voicechat_think
 from vllm_omni.utils.mm_outputs import build_mm_cpu
 from vllm_omni.worker.output.payload_build import build_omni_mm_payload
 from vllm_omni.worker.sparse_audio import resolve_sparse_mm_routing
+from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -127,9 +129,23 @@ def test_single_row_legacy_projection_is_unambiguous():
     assert int(envelope.multimodal_outputs["nvc_function_token"]) == 0
 
 
-def request_payload(envelope, request_ids, spans, index, *, combined=False):
+def request_payload(envelope, request_ids, spans, index, *, combined=False, native=False):
     start, end = spans[index]
     mm_cpu = build_mm_cpu(envelope.multimodal_outputs)
+    if native:
+        _, client = OmniARModelRunner._build_async_chunk_outputs_from_mm(
+            mm_cpu,
+            np.array([span[0] for span in spans] + [spans[-1][1]]),
+            np.array([span[1] - span[0] for span in spans]),
+            len(request_ids),
+            spans[-1][1],
+            len(envelope.text_hidden_states),
+            req_ids=request_ids,
+            engine_output_type="latent",
+            client_multimodal_output_keys=Thinker.omni_client_multimodal_output_keys,
+        )
+        assert client is not None
+        return client[index]
     _, sparse_index, sparse_audio = resolve_sparse_mm_routing(
         engine_output_type="audio",
         req_ids_output_copy=list(request_ids),
@@ -163,8 +179,8 @@ def client_events(projector, request_id, payload):
 
 @pytest.mark.parametrize("first_rows", [1, 3])
 @pytest.mark.parametrize("request_ids", [("one", "other"), ("other", "one")])
-@pytest.mark.parametrize("combined", [False, True])
-def test_batched_function_boundaries_reach_each_data_plane(first_rows, request_ids, combined):
+@pytest.mark.parametrize("payload_path", ["legacy", "combined", "native_mrv2"])
+def test_batched_function_boundaries_reach_each_data_plane(first_rows, request_ids, payload_path):
     thinker = thinker_shell()
     spans = [(0, first_rows), (first_rows, first_rows + 1)]
     projectors = {request_id: NemotronVoiceChatDataPlaneSession(lambda *_: None) for request_id in request_ids}
@@ -194,7 +210,14 @@ def test_batched_function_boundaries_reach_each_data_plane(first_rows, request_i
             hidden, model_intermediate_buffer=[{"request_id": rid} for rid in request_ids], request_token_spans=spans
         )
         for index, request_id in enumerate(request_ids):
-            payload = request_payload(envelope, request_ids, spans, index, combined=combined)
+            payload = request_payload(
+                envelope,
+                request_ids,
+                spans,
+                index,
+                combined=payload_path == "combined",
+                native=payload_path == "native_mrv2",
+            )
             update = thinker.postprocess(
                 hidden[slice(*spans[index])], request_id=request_id, multimodal_outputs=envelope.multimodal_outputs
             )
