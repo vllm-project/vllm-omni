@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import torch
@@ -119,18 +119,23 @@ class FastVideoVSABackend(AttentionBackend):
         # FastVideo accepts variable-sized edge blocks. This lets packed
         # [real, pad] inputs run on their valid prefix without materializing an
         # attention mask; the implementation restores the ignored pad rows.
-        # CUDA FastVideo, the XPU ARK path, and the XPU SDPA fallback honour
-        # packed_padding. NPU/MUSA still hand the tensors straight to SDPA,
-        # which reads attn_mask and nothing else, so pad rows would be attended
-        # as real keys there.
+        # CUDA FastVideo, the XPU ARK path, the XPU SDPA fallback and the Ascend
+        # NPU route honour packed_padding. The remaining platforms still hand the
+        # tensors straight to SDPA, which reads attn_mask and nothing else, so pad
+        # rows would be attended as real keys there.
         if current_omni_platform.is_xpu():
             from vllm_omni.diffusion.attention.ops.ark_block_sparse import supports_ark_sparse
 
             return supports_ark_sparse()
-        return current_omni_platform.is_cuda()
+        return current_omni_platform.is_cuda() or current_omni_platform.is_npu()
 
     @classmethod
     def validate_available(cls) -> None:
+        if current_omni_platform.is_npu():
+            from vllm_omni.diffusion.attention.ops.npu_tile64_block_sparse import require_npu_tile64_sparse
+
+            require_npu_tile64_sparse()
+            return
         if all(
             importlib.util.find_spec(name) is None
             for name in ("fastvideo_kernel", "flashinfer", "cudnn", "auto_round_kernel")
@@ -182,16 +187,26 @@ class FastVideoVSAImpl(AttentionImpl):
 
         self.provider = backend_kwargs.get("provider", "auto")
         self.precision = backend_kwargs.get("precision", "bf16")
-        if self.provider not in ("auto", "fastvideo", "flashinfer", "cudnn", "triton", "xpu") or self.precision not in (
+        if self.provider not in (
+            "auto",
+            "fastvideo",
+            "flashinfer",
+            "cudnn",
+            "triton",
+            "xpu",
+            "npu",
+        ) or self.precision not in (
             "bf16",
             "sage",
         ):
-            raise ValueError("VSA requires provider auto/fastvideo/flashinfer/cudnn/triton/xpu and precision bf16/sage")
-        if self.provider in ("cudnn", "triton", "xpu") and not self._supports_tile64_provider:
+            raise ValueError(
+                "VSA requires provider auto/fastvideo/flashinfer/cudnn/triton/xpu/npu and precision bf16/sage"
+            )
+        if self.provider in ("cudnn", "triton", "xpu", "npu") and not self._supports_tile64_provider:
             raise ValueError(f"{self.provider} VSA requires an implementation with explicit block routing")
         if self.provider == "auto" and not self._supports_tile64_provider:
             self.provider = "fastvideo"
-        if self.precision == "sage" and self.provider in ("fastvideo", "cudnn", "triton", "xpu"):
+        if self.precision == "sage" and self.provider in ("fastvideo", "cudnn", "triton", "xpu", "npu"):
             raise ValueError("Sage VSA requires the FlashInfer provider")
         if self.provider == "flashinfer":
             from vllm_omni.diffusion.attention.ops.flashinfer_block_sparse import require_flashinfer_sparse
@@ -239,6 +254,7 @@ class FastVideoVSAImpl(AttentionImpl):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None,
         reason: str,
+        dense: Callable[..., torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Run dense SDPA, honouring the mask-free packed contract this backend claims.
 
@@ -246,16 +262,19 @@ class FastVideoVSAImpl(AttentionImpl):
         padding mask, so on this path there is nothing to stop SDPA attending
         the structural pad rows as real keys. Slice to the valid prefix instead
         and leave the pad rows zeroed, exactly as the VSA path does.
+
+        ``dense`` is the SDPA entry point to run; it defaults to the platform
+        dispatch.
         """
         logger.warning_once("FASTVIDEO_VSA falling back to SDPA: %s", reason)
+        if dense is None:
+            dense = self.sdpa_fallback.forward
         packed = attn_metadata.packed_padding if attn_metadata is not None else None
         if attn_metadata is None or packed is None or attn_metadata.attn_mask is not None:
-            return self.sdpa_fallback.forward(query, key, value, attn_metadata)
+            return dense(query, key, value, attn_metadata)
         q_length = min(int(packed.q_length), query.shape[1])
         kv_length = min(int(packed.kv_length), key.shape[1])
-        output = self.sdpa_fallback.forward(
-            query[:, :q_length], key[:, :kv_length], value[:, :kv_length], attn_metadata
-        )
+        output = dense(query[:, :q_length], key[:, :kv_length], value[:, :kv_length], attn_metadata)
         if q_length == query.shape[1]:
             return output
         restored = torch.zeros(
@@ -444,7 +463,16 @@ class FastVideoVSAImpl(AttentionImpl):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
-        return self.sdpa_fallback.forward_npu(query, key, value, attn_metadata)
+        # Dense, but through the helper that drops the structural pad rows this
+        # backend told the model not to mask.
+        return self._fallback(
+            query,
+            key,
+            value,
+            attn_metadata,
+            "no NPU sparse kernel for this layout",
+            dense=self.sdpa_fallback.forward_npu,
+        )
 
     def forward_xpu(
         self,

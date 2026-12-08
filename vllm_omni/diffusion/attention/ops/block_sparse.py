@@ -189,6 +189,19 @@ def resolve_block_sparse_provider(
             raise ValueError("XPU VSA requires BF16 precision")
         require_ark_sparse(device, dtype, head_size, block_size)
         return provider
+    if provider == "npu":
+        from .npu_tile64_block_sparse import require_npu_tile64_sparse
+
+        if block_size != 64:
+            raise ValueError("NPU VSA runs 64-token tiles only")
+        if precision != "bf16" or dtype != torch.bfloat16 or head_size != 128:
+            raise ValueError("NPU VSA requires BF16 with head dimension 128")
+        require_npu_tile64_sparse()
+        return provider
+    if device.type == "npu" and provider != "auto":
+        # Every remaining named provider is a CUDA kernel. Refuse instead of
+        # returning one and running the sparse student on dense fallback attention.
+        raise ValueError(f"the {provider} VSA provider is CUDA-only; leave fastvideo_vsa_provider=auto on Ascend")
     if provider == "triton":
         from .triton_block_sparse import require_triton_sparse
 
@@ -210,6 +223,8 @@ def resolve_block_sparse_provider(
             if provider == "auto":
                 return resolve_block_sparse_provider("xpu", precision, device, dtype, head_size, block_size)
             raise ValueError(f"tile128 provider {provider!r} is unavailable on XPU; use provider='xpu'")
+        if device.type == "npu":
+            raise ValueError("NPU VSA runs 64-token tiles only")
         if device.type != "cuda":
             raise ValueError("tile128 VSA requires CUDA")
         capability = current_omni_platform.get_device_capability(device.index)
@@ -257,6 +272,8 @@ def resolve_block_sparse_provider(
             raise ValueError(reason)
         if device.type == "xpu":
             return resolve_block_sparse_provider("xpu", precision, device, dtype, head_size, block_size)
+        if device.type == "npu":
+            return resolve_block_sparse_provider("npu", precision, device, dtype, head_size, block_size)
         # Non-CUDA dispatch belongs to the existing backend fallback; do not
         # import accelerator kernels while resolving its host-side metadata.
         return "fastvideo"
@@ -328,6 +345,12 @@ def block_sparse_attn_bshd(
         if precision != "bf16":
             raise ValueError("XPU VSA requires BF16 precision")
         return ark_block_sparse_attention(query, key, value, block_map, block_sizes, softmax_scale, block_size)
+    if provider == "npu":
+        from .npu_tile64_block_sparse import npu_tile64_block_sparse_attention
+
+        if precision != "bf16" or block_size != 64:
+            raise ValueError("NPU VSA requires BF16 precision and 64-token tiles")
+        return npu_tile64_block_sparse_attention(query, key, value, block_map, block_sizes, softmax_scale)
     if provider == "triton":
         from .triton_block_sparse import triton_block_sparse_attention
 
@@ -347,7 +370,9 @@ def block_sparse_attn_bshd(
             query, key, value, block_map, block_sizes, softmax_scale, precision=precision
         )
     if provider not in ("fastvideo", "flashinfer") or precision != "bf16":
-        raise ValueError("block-sparse attention requires xpu/bf16, fastvideo/bf16, cudnn/bf16 or flashinfer/bf16|sage")
+        raise ValueError(
+            "block-sparse attention requires xpu/bf16, npu/bf16, fastvideo/bf16, cudnn/bf16 or flashinfer/bf16|sage"
+        )
     if query.ndim != 4 or query.shape != key.shape or query.shape != value.shape or min(query.shape) < 1:
         raise ValueError("FastVideo block-sparse requires matching nonempty BSHD inputs")
     if query.shape[1] % block_size:
