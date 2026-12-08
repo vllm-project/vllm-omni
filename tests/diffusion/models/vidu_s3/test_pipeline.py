@@ -14,6 +14,7 @@ import json
 import shutil
 import subprocess
 import wave
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -549,6 +550,18 @@ def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
     assert encoded["reference"] == [(1, 3, 1, 448, 336)]
 
 
+@dataclass(frozen=True)
+class _DeviceDouble:
+    type: str
+    index: int | None = None
+
+
+@dataclass(frozen=True)
+class _TensorDouble:
+    device: _DeviceDouble
+    is_cuda: bool = False
+
+
 def test_gpu_device_and_collective_helpers_support_cuda_and_musa(monkeypatch):
     from vllm_omni.diffusion.models.vidu_s3.utils import (
         is_gpu_collective_backend,
@@ -557,9 +570,10 @@ def test_gpu_device_and_collective_helpers_support_cuda_and_musa(monkeypatch):
         resolve_gpu_device,
     )
 
-    assert is_gpu_device(torch.device("cuda"))
-    assert is_gpu_device(torch.device("musa"))
+    assert is_gpu_device(_DeviceDouble("cuda"))
+    assert is_gpu_device(_DeviceDouble("musa"))
     assert not is_gpu_device(torch.device("cpu"))
+    assert is_gpu_tensor(_TensorDouble(_DeviceDouble("musa", 0)))
     assert not is_gpu_tensor(torch.zeros(2, 2, device="cpu"))
 
     assert is_gpu_collective_backend("nccl")
@@ -568,14 +582,14 @@ def test_gpu_device_and_collective_helpers_support_cuda_and_musa(monkeypatch):
 
     class _FakeMusaPlatform:
         @staticmethod
-        def get_torch_device(index: int | None = None) -> torch.device:
-            return torch.device("musa") if index is None else torch.device("musa", index)
+        def get_torch_device(index: int | None = None) -> _DeviceDouble:
+            return _DeviceDouble("musa", index)
 
     monkeypatch.setattr("vllm_omni.diffusion.models.vidu_s3.utils.current_omni_platform", _FakeMusaPlatform())
-    assert resolve_gpu_device(2) == torch.device("musa", 2)
-    assert resolve_gpu_device(None) == torch.device("musa")
+    assert resolve_gpu_device(2) == _DeviceDouble("musa", 2)
+    assert resolve_gpu_device(None) == _DeviceDouble("musa")
     assert resolve_gpu_device(None, default="cpu") == torch.device("cpu")
-    assert resolve_gpu_device(torch.device("musa", 1)) == torch.device("musa", 1)
+    assert resolve_gpu_device(torch.device("cuda", 1)) == torch.device("cuda", 1)
 
 
 def test_rope_accepts_musa_device_and_rejects_cpu():
@@ -586,7 +600,7 @@ def test_rope_accepts_musa_device_and_rejects_cpu():
         video_rotary([(1, 2, 2)], 0, 64, torch.device("cpu"), mode="exp2")
     with pytest.raises(ValueError, match="GPU device"):
         temporal_rotary(0, 4, 16, torch.device("cpu"), mode="exp2")
-    assert is_gpu_device(torch.device("musa", 0))
+    assert is_gpu_device(_DeviceDouble("musa", 0))
 
 
 def test_editing_probe_and_load_video_fallback_to_pyav_without_ffmpeg(tmp_path, monkeypatch):
