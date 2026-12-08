@@ -1,0 +1,159 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Shared CLI and generation loop for offline multimodal chat examples."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from contextlib import closing
+from pathlib import Path
+
+import soundfile as sf
+from vllm import SamplingParams
+
+from vllm_omni.entrypoints.omni import Omni
+from vllm_omni.inputs.data import OmniTextPrompt
+from vllm_omni.model_extras.multimodal_chat import build_multimodal_prompt
+from vllm_omni.outputs import OmniRequestOutput
+from vllm_omni.outputs.utils import audio_to_waveform
+from vllm_omni.utils.profiler import add_profiler_config_arg, profile_generation
+from vllm_omni.utils.tracking_parser import TrackingArgumentParser, TrackingNamespace
+
+_ENGINE_OPTIONS = (
+    "deploy_config",
+    "dtype",
+    "log_stats",
+    "profiler_config",
+    "quantization_config",
+    "worker_backend",
+    "ray_address",
+    "strategy_config",
+    "stage_overrides",
+    "omni_lb_policy",
+)
+
+
+def make_parser(
+    default_model: str,
+    query_types: Sequence[str],
+    *,
+    default_query: str,
+    default_profile_stages: list[int] | None = None,
+) -> TrackingArgumentParser:
+    parser = TrackingArgumentParser(description=f"Offline multimodal chat with {default_model}.")
+    parser.add_argument("--model", default=default_model, help="Model ID or local checkpoint path.")
+    parser.add_argument("--query-type", "-q", choices=query_types, default=default_query)
+    parser.add_argument("--audio-path", "-a", help="Local audio file to use in place of the demo clip.")
+    parser.add_argument("--image-path", "-i", help="Local image to use in place of the demo image.")
+    parser.add_argument("--video-path", "-v", help="Local video to use in place of the demo video.")
+    parser.add_argument("--num-frames", type=int, default=16, help="Number of video frames to sample.")
+    parser.add_argument("--sampling-rate", type=int, default=16000, help="Audio loading sample rate in Hz.")
+    parser.add_argument("--num-prompts", type=int, default=1, help="Number of copies of the input prompt.")
+    parser.add_argument("--txt-prompts", help="Text file containing one prompt per line (text queries only).")
+    parser.add_argument("--modalities", help="Comma-separated output modalities, e.g. text,audio.")
+    parser.add_argument("--output-dir", help="Directory for text and WAV files (default: output_audio).")
+    parser.add_argument(
+        "--output-wav", default="output_audio", help="Legacy output directory used if --output-dir is omitted."
+    )
+    parser.add_argument("--py-generator", action="store_true", help="Consume the results as a Python generator.")
+    parser.add_argument("--deploy-config", help="Path to a deploy YAML. Defaults to the model's bundled config.")
+    parser.add_argument("--init-timeout", type=int, default=300, help="Total initialization timeout in seconds.")
+    parser.add_argument(
+        "--stage-init-timeout", type=int, default=300, help="Per-stage initialization timeout in seconds."
+    )
+    parser.add_argument("--batch-timeout", type=int, default=5, help="Batch timeout in seconds.")
+    parser.add_argument("--log-stats", action="store_true", help="Enable detailed engine statistics.")
+    add_profiler_config_arg(parser)
+    parser.add_argument(
+        "--enable-profiler", action="store_true", help="Start the profiler configured in the deployment."
+    )
+    parser.add_argument(
+        "--profiler-stages", type=int, nargs="*", default=default_profile_stages, help="Stage IDs to profile."
+    )
+    return parser
+
+
+def build_prompts(args: TrackingNamespace, model_type: str) -> list[OmniTextPrompt]:
+    modalities = [m.strip() for m in args.modalities.split(",")] if args.modalities is not None else None
+    use_tts = modalities is None or "audio" in modalities
+    if args.txt_prompts is not None:
+        if args.query_type != "text":
+            raise ValueError("--txt-prompts requires --query-type text")
+        with open(args.txt_prompts, encoding="utf-8") as prompt_file:
+            prompts = [
+                build_multimodal_prompt(model_type, "text", question=line.strip(), use_tts=use_tts)
+                for line in prompt_file
+                if line.strip()
+            ]
+        print(f"Loaded {len(prompts)} prompts from {args.txt_prompts}")
+    else:
+        template = build_multimodal_prompt(
+            model_type,
+            args.query_type,
+            audio_path=args.audio_path,
+            image_path=args.image_path,
+            video_path=args.video_path,
+            num_frames=args.num_frames,
+            sampling_rate=args.sampling_rate,
+            use_tts=use_tts,
+        )
+        prompts = []
+        for _ in range(args.num_prompts):
+            prompt = template.copy()
+            if (media := template.get("multi_modal_data")) is not None:
+                prompt["multi_modal_data"] = dict(media)
+            if (processor_kwargs := template.get("mm_processor_kwargs")) is not None:
+                prompt["mm_processor_kwargs"] = processor_kwargs.copy()
+            prompts.append(prompt)
+    if modalities is not None:
+        for prompt in prompts:
+            prompt["modalities"] = modalities.copy()
+    return prompts
+
+
+def _save_output(output: OmniRequestOutput, directory: Path) -> None:
+    if output.final_output_type == "text":
+        path = directory / f"{output.request_id}.txt"
+        text = output.outputs[0].text.strip()
+        try:
+            path.write_text(f"Prompt:\n{output.prompt}\nvllm_text_output:\n{text}\n", encoding="utf-8")
+        except OSError as error:
+            print(f"Failed writing text file {path}: {error}")
+            return
+    elif output.final_output_type == "audio":
+        path = directory / f"output_{output.request_id}.wav"
+        audio = output.multimodal_output["audio"]
+        sf.write(path, audio_to_waveform(audio).detach().numpy(), samplerate=24000)
+    else:
+        return
+    print(f"Request ID: {output.request_id}, saved {output.final_output_type} to {path}")
+
+
+def run_multimodal(
+    args: TrackingNamespace,
+    model_type: str,
+    sampling_params: list[SamplingParams],
+    *,
+    trust_remote_code: bool = False,
+) -> None:
+    prompts = build_prompts(args, model_type)
+    directory = Path(args.output_dir or args.output_wav)
+    directory.mkdir(parents=True, exist_ok=True)
+    explicit = args.get_explicit_kwargs_dict()
+    engine_args = {key: explicit[key] for key in _ENGINE_OPTIONS if key in explicit}
+    if trust_remote_code:
+        engine_args["trust_remote_code"] = True
+    with closing(
+        Omni(
+            model=args.model,
+            init_timeout=args.init_timeout,
+            stage_init_timeout=args.stage_init_timeout,
+            batch_timeout=args.batch_timeout,
+            **engine_args,
+        )
+    ) as omni:
+        with profile_generation(
+            omni, enabled=args.profiler_config is not None or args.enable_profiler, stages=args.profiler_stages
+        ):
+            for output in omni.generate(prompts, sampling_params[: omni.num_stages], py_generator=args.py_generator):
+                _save_output(output, directory)

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Offline higgs-audio v2 inference example.
 
 Runs Stage 0 (DualFFN talker) + Stage 1 (HiggsAudio codec) end-to-end
@@ -32,6 +32,7 @@ import soundfile as sf
 import torch
 
 from vllm_omni import Omni
+from vllm_omni.outputs.utils import audio_to_waveform
 from vllm_omni.utils.tracking_parser import TrackingArgumentParser
 
 SAMPLE_RATE = 24_000
@@ -105,12 +106,9 @@ def _extract_pcm(multimodal_output: dict) -> torch.Tensor:
         audio = multimodal_output.get("audio")
     if audio is None:
         raise ValueError(f"no audio key in multimodal_output: {list(multimodal_output.keys())}")
-    if isinstance(audio, list):
-        valid = [torch.as_tensor(a).float().cpu().reshape(-1) for a in audio if a is not None]
-        if not valid:
-            raise ValueError("audio list is empty")
-        return torch.cat(valid, dim=0) if len(valid) > 1 else valid[0]
-    return torch.as_tensor(audio).float().cpu().reshape(-1)
+    if isinstance(audio, list) and all(chunk is None for chunk in audio):
+        raise ValueError("audio list is empty")
+    return audio_to_waveform(audio)
 
 
 def _pcm_to_int16(pcm: torch.Tensor) -> np.ndarray:
