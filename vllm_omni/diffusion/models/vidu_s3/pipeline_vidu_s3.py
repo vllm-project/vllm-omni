@@ -62,7 +62,6 @@ from vllm_omni.diffusion.models.interface import SupportAudioInput, SupportAudio
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
-from vllm_omni.platforms import current_omni_platform
 
 from .conditioning import (
     DacAudioVAE,
@@ -184,8 +183,6 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         variant_str = str(cfg.get("model_variant", "avatar-pro"))
         if variant_str not in MODEL_VARIANTS:
             raise ValueError(f"model_variant must be one of {', '.join(MODEL_VARIANTS)}")
-        if current_omni_platform.is_npu() and variant_str.endswith("-pro"):
-            raise ValueError("Ascend Vidu S3 supports the Mini INT8 backbone; Pro requires W4A8 MoE kernels")
         expected_task = variant_str.split("-", 1)[0]
         if od_config.task_type is not None and od_config.task_type != expected_task:
             raise ValueError(f"task_type={od_config.task_type!r} does not match model_variant={variant_str!r}")
@@ -677,8 +674,8 @@ def validate_parallelism(od_config: OmniDiffusionConfig, variant: str) -> None:
         if parallel.tensor_parallel_size != 4 or parallel.world_size != 4:
             raise ValueError(
                 "Vidu S3 Pro shards a request over its tensor-parallel group: run it with "
-                f"tensor_parallel_size=4 on 4 GPUs, got tensor_parallel_size="
-                f"{parallel.tensor_parallel_size} over {parallel.world_size} GPUs"
+                f"tensor_parallel_size=4 on 4 devices, got tensor_parallel_size="
+                f"{parallel.tensor_parallel_size} over {parallel.world_size} devices"
             )
         return
     if parallel.world_size != parallel.sequence_parallel_size:
@@ -686,7 +683,7 @@ def validate_parallelism(od_config: OmniDiffusionConfig, variant: str) -> None:
             "Vidu S3 Mini shards a request over its sequence-parallel group: keep tensor_parallel_size, "
             "pipeline_parallel_size, cfg_parallel_size and data_parallel_size at 1 and pass every GPU "
             f"to ulysses_degree, got a sequence group of {parallel.sequence_parallel_size} over "
-            f"{parallel.world_size} GPUs"
+            f"{parallel.world_size} devices"
         )
     if parallel.ring_degree != 1 or parallel.allgather_degree != 1:
         raise ValueError("Vidu S3 Mini supports ulysses_degree only: leave ring_degree and allgather_degree at 1")

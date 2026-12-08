@@ -307,8 +307,8 @@ def w4a8_linear(
     inv_smooth: Tensor,
 ) -> Tensor:
     """Apply the inverse-smoothed W4A8 projection with rowwise A8 quantization."""
-    if not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        raise ValueError("W4A8 requires CUDA FP16, BF16 or FP32 activations")
+    if x.device.type not in ("cuda", "npu") or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError("W4A8 requires CUDA or NPU FP16, BF16 or FP32 activations")
     if x.ndim < 1 or x.shape[-1] < 1 or weight.ndim != 2 or weight.shape[0] < 1:
         raise ValueError("W4A8 requires a nonempty input dimension and a two-dimensional weight")
     k, n = x.shape[-1], weight.shape[0]
@@ -332,6 +332,10 @@ def w4a8_linear(
             )
     flat = x.reshape(-1, k).contiguous()
     m = flat.shape[0]
+    if x.device.type == "npu" and m:
+        from vllm_omni.platforms.npu.models.vidu_s3 import w4a8_linear as npu_w4a8_linear
+
+        return npu_w4a8_linear(flat, weight, group_scale, channel_scale, inv_smooth).reshape(*x.shape[:-1], n)
     output = torch.empty((m, n), device=x.device, dtype=x.dtype)
     if m:
         with current_omni_platform.device(x.device):

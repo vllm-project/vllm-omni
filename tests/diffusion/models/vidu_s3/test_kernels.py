@@ -119,3 +119,72 @@ def test_vidu_rotary_tables(device: torch.device) -> None:
     assert phases.widths == widths
     torch.testing.assert_close(phases.cos.cpu(), angles.cos(), atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(phases.sin.cpu(), angles.sin(), atol=1e-5, rtol=1e-5)
+
+
+def _pro_weights(columns: int, width: int, generator: torch.Generator) -> tuple[torch.Tensor, ...]:
+    padded = (width + 127) // 128 * 128
+    signed = torch.randint(-7, 8, (columns, padded), generator=generator, dtype=torch.int32)
+    groups = torch.randint(1, 19, (columns, padded // 16), generator=generator, dtype=torch.uint8)
+    nibbles = (signed.abs() + 8 * (signed < 0)).reshape(columns, -1, 128)
+    packed = (nibbles[..., :64] + 16 * nibbles[..., 64:]).reshape(columns, -1).to(torch.uint8)
+    channel = torch.rand(columns, generator=generator) * 0.02
+    smooth = torch.rand(padded, generator=generator) + 0.25
+    expanded = signed[:, :width] * groups.repeat_interleave(16, dim=1)[:, :width]
+    return packed, groups, channel, smooth, expanded
+
+
+def _pro_reference(x: torch.Tensor, weight: torch.Tensor, channel: torch.Tensor, smooth: torch.Tensor) -> torch.Tensor:
+    values = x.float() * smooth[: x.shape[-1]]
+    scale = values.abs().amax(dim=-1, keepdim=True).clamp_min(1.0e-8) * (1.0 / 127.0)
+    quantized = (values / scale).round().clamp(-127, 127).int()
+    return ((quantized @ weight.T).float() * scale * channel).to(x.dtype)
+
+
+@pytest.mark.parametrize(("width", "columns"), [(128, 128), (153, 29)])
+@pytest.mark.parametrize("device", [_ASCEND], indirect=True)
+def test_vidu_pro_w4a8_linear(device: torch.device, width: int, columns: int) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import w4a8_linear
+
+    generator = torch.Generator().manual_seed(42)
+    x = torch.randn(19, width, generator=generator)
+    x[0].zero_()
+    packed, groups, channel, smooth, expanded = _pro_weights(columns, width, generator)
+    expected = _pro_reference(x, expanded, channel, smooth)
+
+    actual = w4a8_linear(*(value.to(device) for value in (x, packed, groups, channel, smooth)))
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("device", [_ASCEND], indirect=True)
+def test_vidu_pro_routed_w4a8(device: torch.device) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import dispatch, grouped_w4a8_linear
+    from vllm_omni.diffusion.models.vidu_s3.kernels.shuffle_weighted_sum import shuffle_weighted_sum
+
+    generator = torch.Generator().manual_seed(17)
+    x = torch.randn(9, 135, generator=generator, dtype=torch.bfloat16)
+    packed, groups, channel, smooth, expanded = (
+        torch.stack(parts) for parts in zip(*[_pro_weights(128, x.shape[-1], generator) for _ in range(12)])
+    )
+    indices = torch.tensor([[3, 1], [0, -1], [1, 0], [2**32, -1], [3, 3], [4, 5], [6, 7], [8, 8], [9, 10]])
+    weights = torch.rand(indices.shape, generator=generator)
+    expected = torch.zeros(x.shape[0], packed.shape[1])
+    for token, experts in enumerate(indices.tolist()):
+        for slot, expert in enumerate(experts):
+            if 0 <= expert < len(packed):
+                values = _pro_reference(x[token : token + 1], expanded[expert], channel[expert], smooth[expert])
+                expected[token] += values[0].float() * weights[token, slot]
+
+    routing = dispatch(indices.to(device), len(packed))
+    assert routing.row_offsets.cpu().tolist() == [0, 5, 7, 7, 10, 11, 12, 13, 14, 16, 17, 18, 18]
+    assert routing.reverse_indices[3].cpu().tolist() == [-1, -1]
+    x_npu, packed_npu, groups_npu, channel_npu, smooth_npu = (
+        value.to(device) for value in (x, packed, groups, channel, smooth)
+    )
+    routed = grouped_w4a8_linear(x_npu, packed_npu, groups_npu, channel_npu, smooth_npu, routing, gather=True)
+    gathered = x_npu.index_select(0, routing.token_indices.long())
+    already_routed = grouped_w4a8_linear(gathered, packed_npu, groups_npu, channel_npu, smooth_npu, routing)
+    torch.testing.assert_close(already_routed.cpu(), routed.cpu(), rtol=0, atol=0)
+
+    actual = torch.empty(expected.shape, dtype=x.dtype, device=device)
+    shuffle_weighted_sum(routed, actual, routing.reverse_indices, weights.to(device))
+    torch.testing.assert_close(actual.cpu(), expected.to(x.dtype), rtol=0.008, atol=0.004)

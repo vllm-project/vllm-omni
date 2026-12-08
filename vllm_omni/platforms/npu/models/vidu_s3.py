@@ -1,9 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Ascend kernel and layout adapters for Vidu S3 Mini."""
+"""Ascend kernel and layout adapters for Vidu S3."""
 
 import torch
+import torch.nn.functional as F
 from torch import Tensor
+
+
+def _quantize_int8(values: Tensor, scales: Tensor) -> Tensor:
+    """Round using a split-scale residual at the last finite INT8 boundary."""
+    midpoint = (values / scales).abs_().floor_().clamp_max_(126).add_(0.5).mul_(values.sign())
+    scale_hi = scales.bfloat16().float()
+    residual = values - midpoint * scale_hi
+    residual.sub_(midpoint * (scales - scale_hi)).div_(scales)
+    return midpoint.add_(residual).round_().clamp_(-127, 127).to(torch.int8)
 
 
 def groupwise_int8_linear(
@@ -25,12 +35,8 @@ def groupwise_int8_linear(
     rows = flat.reshape(m, groups, group_width).float()
     activation_scale = rows.abs().amax(dim=-1).clamp_min(min_amax) * (1.0 / 127.0)
     row_scales = activation_scale.unsqueeze(-1)
-    midpoint = (rows / row_scales).abs_().floor_().clamp_max_(126).add_(0.5).mul_(rows.sign())
-    scale_hi = row_scales.bfloat16().float()
-    residual = rows - midpoint * scale_hi
-    residual.sub_(midpoint * (row_scales - scale_hi)).div_(row_scales)
-    quantized = midpoint.add_(residual).round_().clamp_(-127, 127).to(torch.int8)
-    del rows, midpoint, residual
+    quantized = _quantize_int8(rows, row_scales)
+    del rows
 
     result = torch.zeros((m, n), dtype=torch.float32, device=flat.device)
     group_tile = min(8, groups)
@@ -99,3 +105,118 @@ def apply_grouped_rotary(
         channel += width
     rotated.append(x[..., channel:])
     return torch.cat([part.to(dtype) for part in rotated], dim=-1)
+
+
+def w4a8_linear(
+    flat: Tensor,
+    weight: Tensor,
+    group_scale: Tensor,
+    channel_scale: Tensor,
+    inv_smooth: Tensor,
+) -> Tensor:
+    """Unpack K128/G16 weights and apply row and channel scales on Ascend.
+
+    In each 64-byte block, the low and high nibbles hold separate halves of
+    the 128 input channels. Four group scales apply to each half.
+    """
+    import torch_npu
+
+    padded_k = inv_smooth.shape[-1]
+    blocks = (*weight.shape[:-1], padded_k // 128)
+    packed = weight.view(*blocks, 4, 16)
+    scales = group_scale.view(*blocks, 2, 4, 1)
+    low = ((packed & 7) * scales.select(-3, 0)).to(torch.int8)
+    high = (((packed >> 4) & 7) * scales.select(-3, 1)).to(torch.int8)
+    low = torch.where((packed & 8) != 0, -low, low)
+    high = torch.where((packed & 128) != 0, -high, high)
+    unpacked = torch.stack((low, high), dim=-3).view(*weight.shape[:-1], padded_k)
+    del low, high
+
+    values = flat.float() * inv_smooth[..., None, : flat.shape[-1]]
+    row_scale = values.abs().amax(dim=-1, keepdim=True).clamp_min_(1.0e-8) * (1.0 / 127.0)
+    quantized = _quantize_int8(values, row_scale)
+    del values
+    if padded_k != flat.shape[-1]:
+        quantized = F.pad(quantized, (0, padded_k - flat.shape[-1]))
+
+    unit_scale = torch.ones(weight.shape[-2], dtype=torch.float32, device=flat.device)
+    dot = torch_npu.npu_quant_matmul(quantized, unpacked.transpose(-1, -2), unit_scale, output_dtype=torch.int32)
+    return dot.float().mul_(row_scale).mul_(channel_scale.unsqueeze(-2)).to(flat.dtype)
+
+
+def dispatch_expert_routes(
+    indices: Tensor, num_experts: int, block_rows: int
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Build the expert-major routing buffers used by the Ascend projections."""
+    selected = indices.flatten()
+    valid = (selected >= 0) & (selected < num_experts)
+    buckets = selected.masked_fill(~valid, 0).int()
+    experts, order = buckets.sort()
+    routes = torch.arange(selected.numel(), device=indices.device, dtype=torch.int32)
+    reverse = torch.empty_like(routes).scatter_(0, order, routes)
+    reverse.masked_fill_(~valid, -1)
+    counts = routes.new_zeros(num_experts)
+    counts.scatter_add_(0, buckets.long(), torch.ones_like(routes))
+    tiles = (counts + block_rows - 1) // block_rows
+    start = counts.new_zeros(1)
+    token_indices = (order // max(indices.shape[1], 1)).int()
+    return (
+        token_indices,
+        experts,
+        reverse.view_as(indices),
+        torch.cat((start, counts.cumsum(0, dtype=torch.int32))),
+        torch.cat((start, tiles.cumsum(0, dtype=torch.int32))),
+    )
+
+
+def grouped_w4a8_into(
+    x: Tensor,
+    weight: Tensor,
+    group_scale: Tensor,
+    channel_scale: Tensor,
+    inv_smooth: Tensor,
+    row_offsets: Tensor,
+    token_indices: Tensor | None,
+    output: Tensor,
+) -> None:
+    """Unpack bounded batches of experts with similar token counts."""
+    offsets = row_offsets.cpu().tolist()
+    active = [(expert, lo, hi) for expert, (lo, hi) in enumerate(zip(offsets, offsets[1:])) if lo < hi]
+    active.sort(key=lambda entry: entry[2] - entry[1])
+    expert_batch_size = 8
+    for start in range(0, len(active), expert_batch_size):
+        batch = active[start : start + expert_batch_size]
+        expert_ids = torch.tensor([expert for expert, _, _ in batch], device=x.device)
+        first_rows = row_offsets.index_select(0, expert_ids)
+        last_rows = row_offsets.index_select(0, expert_ids + 1) - 1
+        max_rows = batch[-1][2] - batch[-1][1]
+        lanes = torch.arange(max_rows, device=x.device)
+        rows = torch.minimum(first_rows[:, None] + lanes, last_rows[:, None]).flatten()
+        if token_indices is not None:
+            rows = token_indices.index_select(0, rows).long()
+        values = x.index_select(0, rows).reshape(len(batch), max_rows, x.shape[-1])
+        results = w4a8_linear(
+            values,
+            weight.index_select(0, expert_ids),
+            group_scale.index_select(0, expert_ids),
+            channel_scale.index_select(0, expert_ids),
+            inv_smooth.index_select(0, expert_ids),
+        )
+        for index, (_, lo, hi) in enumerate(batch):
+            output[lo:hi] = results[index, : hi - lo]
+
+
+def shuffle_weighted_sum(
+    inputs: torch.Tensor, output: torch.Tensor, permutation: torch.Tensor, weights: torch.Tensor
+) -> None:
+    """Combine routed expert outputs in FP32 while ignoring invalid routes."""
+    rows = inputs.shape[0]
+    if rows == 0:
+        output.zero_()
+        return
+    total = torch.zeros_like(output, dtype=torch.float32)
+    for indices, factors in zip(permutation.unbind(1), weights.unbind(1)):
+        active = (indices >= 0) & (indices < rows)
+        values = inputs.index_select(0, indices.clamp(0, rows - 1).long()).float()
+        total.add_(values.mul_(factors[:, None]).masked_fill_(~active[:, None], 0))
+    output.copy_(total)

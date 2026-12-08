@@ -1,12 +1,16 @@
-# Vidu S3 Mini on Ascend 910B4
+# Vidu S3 on Ascend 910B4
 
 ## Summary
 
 [`GensPI/Vidu-S3`](https://modelscope.cn/models/GensPI/Vidu-S3) provides
-`avatar-mini` and `editing-mini` with INT8 backbones and refiners. Both run
-offline through `Omni`, one request at a time. The validated profile uses four
-Ascend 910B4 devices with 32 GiB each, Ulysses degree 4, and the T5Gemma text
-encoder on CPU.
+Avatar for audio-driven character video and Editing for reference-guided
+editing of a source video. The profiles below use four Ascend 910B4 devices
+with 32 GiB each and run one offline request at a time through `Omni`.
+
+| Variants | Backbone | Parallelism | T5Gemma text encoder |
+| --- | --- | --- | --- |
+| `avatar-mini`, `editing-mini` | Dense INT8 | `ulysses_degree=4` | CPU |
+| `avatar-pro`, `editing-pro` | MoE W4A8 | `tensor_parallel_size=4` | Sharded across the four TP ranks |
 
 ## Environment
 
@@ -18,8 +22,8 @@ also requires `ffmpeg` on `PATH`.
 
 ## Prepare a local snapshot
 
-Use the INT8 Mini weights from the [ModelScope repository](https://modelscope.cn/models/GensPI/Vidu-S3).
-The smoke tests used revision `595ba31bc58e21a986de7093737e90f0488a8b99`.
+Use the quantized weights from the [ModelScope repository](https://modelscope.cn/models/GensPI/Vidu-S3).
+The Mini smoke tests used revision `595ba31bc58e21a986de7093737e90f0488a8b99`.
 Review the [Vidu S3 Community Model License](../../vllm_omni/diffusion/models/vidu_s3/LICENSE.model.txt)
 before downloading.
 
@@ -28,8 +32,11 @@ Assemble the snapshot with the shared files and the paths for your task.
 | Scope | Required paths |
 | --- | --- |
 | Both tasks | `model_index.json`, `lightvae/decoder.safetensors`, `local/video_vae/Wan2.2_VAE.pth`, `local/text_encoder/` |
-| Avatar | `avatar-mini/backbone/quantized/`, `refiner/avatar/quantized/`, `audio_vae/`, `local/wav2vec/` |
-| Editing | `editing-mini/backbone/quantized/`, `refiner/editing/quantized/` |
+| Avatar | `avatar-<size>/backbone/quantized/`, `refiner/avatar/quantized/`, `audio_vae/`, `local/wav2vec/` |
+| Editing | `editing-<size>/backbone/quantized/`, `refiner/editing/quantized/` |
+
+Replace `<size>` with `mini` or `pro` and include all shards for the selected
+backbone. Each Pro export contains the weights for all four TP ranks.
 
 For an offline run, use the Wan2.2 VAE from
 [`Wan-AI/Wan2.2-TI2V-5B`](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B),
@@ -38,17 +45,18 @@ and, for Avatar, [`facebook/wav2vec2-base-960h`](https://huggingface.co/facebook
 Place them under the `local/` paths in the table. Before downloading T5Gemma,
 accept the Gemma terms on its model page and authenticate with `hf auth login`.
 
-For each Mini backbone or refiner export, check `config.json` and
-`export_manifest.json`. In a local export file with `"gemm_backend": "int8"`
-and no `precision` field, add `"precision": "int8"` to that file before loading
-the snapshot.
+Check `config.json` and `export_manifest.json` for both the backbone and
+refiner. If either local file declares `gemm_backend` and omits `precision`,
+copy that value into `precision`. The expected values are `int8` for Mini
+backbones and both refiners, and `w4a8` for Pro backbones.
 
 ## Generate a video
 
-Set `model` to the local snapshot directory. Choose a task and replace its
-media paths in the example. For a 25-frame smoke test, supply driving audio
-of at least one second for Avatar or a source with at least 25 frames at 24
-fps for Editing. The Editing reference images follow their order in the prompt.
+Set `model` to the local snapshot directory. Choose the task and size and
+replace the media paths in the example. For a 25-frame smoke test, supply
+driving audio of at least one second for Avatar or a source with at least 25
+frames at 24 fps for Editing. The Editing reference images follow their order
+in the prompt.
 
 ```python
 from pathlib import Path
@@ -59,22 +67,43 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 if __name__ == "__main__":
     task = "editing"  # Use "avatar" for audio-driven video.
+    size = "pro"  # Use "mini" for the INT8 backbone.
     if task == "avatar":
-        prompt = "The presenter looks toward the camera and speaks naturally."
+        prompt = "The person looks toward the camera and speaks naturally with small head movements."
         media = {"image_path": "portrait.png", "audio_path": "speech.wav"}
     else:
-        prompt = "In <Video1>, replace the subject with <Image1> and the background with <Image2>."
+        prompt = (
+            "# Multimodal Input Description\n"
+            "<Video1>: Source performance and camera movement.\n"
+            "<Image1>: Appearance reference for <Subject1>, a stylized 3D woman "
+            "with a chin-length black bob, dark eyes, and a black crew-neck shirt.\n"
+            "<Image2>: Background reference for <Scene1>, a sunny sandy beach "
+            "with turquoise water, white foam, and a clear blue sky.\n\n"
+            "# Shot Overview\n"
+            "Replace the main person in <Video1> with <Subject1> from <Image1>. "
+            "Replace the garden background across the shot with <Scene1> from <Image2>. "
+            "Keep the source person's movement, pose, timing, position, and framing. "
+            "Match the beach lighting to the character and blend the edges naturally."
+        )
         media = {
             "video_path": "source.mp4",
             "reference_image_paths": ["subject.png", "background.png"],
         }
 
+    model_config = {"model_variant": f"{task}-{size}"}
+    if size == "mini":
+        model_config["text_encoder_device"] = "cpu"
+        parallelism = {"ulysses_degree": 4}
+    else:
+        parallelism = {"tensor_parallel_size": 4}
+
     omni = Omni(
         model="/path/to/Vidu-S3",
-        model_config={"model_variant": f"{task}-mini", "text_encoder_device": "cpu"},
-        ulysses_degree=4,
+        model_config=model_config,
         task_type=task,
         enforce_eager=True,
+        init_timeout=1800,
+        **parallelism,
     )
     try:
         params = OmniDiffusionSamplingParams(num_frames=25, seed=42)
@@ -93,20 +122,19 @@ Run `ffprobe` on the resulting MP4. Use `avatar.mp4` for an Avatar run.
 ffprobe -v error -count_frames \
   -show_entries stream=codec_type,codec_name,avg_frame_rate,nb_read_frames,sample_rate \
   -of json editing.mp4
+ffmpeg -v error -xerror -i editing.mp4 -f null -
 ```
 
-The smoke tests generated 25 H.264 frames at 24 fps for each task. The Avatar
-output also contains a 48 kHz AAC audio track. Editing exports video only.
+## Validated output
 
-## Pro smoke test results
+The Mini and Pro smoke tests used real quantized checkpoints, the `384`
+backbone preset, and seed `42`. Each run produced a decodable MP4 with 25
+H.264 frames at 24 fps, or about 1.04 seconds of video.
 
-Test revision `70cad1af221e` used real W4A8 checkpoints on four Ascend 910B4
-devices with `tensor_parallel_size=4`, T5Gemma sharded across the four ranks,
-the `384` backbone preset, and seed `42`.
+| Task | Output size | Audio | Pro output inspection |
+| --- | --- | --- | --- |
+| Avatar | 576 × 1024 | 48 kHz AAC | The portrait keeps its appearance and background while the mouth moves and the head shifts slightly. |
+| Editing | 640 × 928 | Video only | The reference character and beach appear in the sampled frames. The hands-in-pockets pose, framing, and closing eye movement follow the source. |
 
-| Variant | Decodable output | Sampled frames |
-| --- | --- | --- |
-| `avatar-pro` | 576 × 1024 H.264 and 48 kHz AAC | The portrait retains its appearance and background, with visible speech motion, blinking, and slight head movement. |
-| `editing-pro` | 640 × 928 H.264 | The reference character and beach replace the original subject and garden while retaining the hands-in-pockets pose, framing, and eye closure near the end. |
-
-Both offline runs produced 25 frames at 24 fps, about 1.04 seconds per clip.
+These runs cover short offline generation. Longer clips and real-time
+interaction require separate validation.
