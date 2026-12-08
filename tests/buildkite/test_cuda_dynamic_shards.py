@@ -1031,6 +1031,36 @@ def test_discover_test_files_preserves_explicit_ignore_glob_targets(tmp_path: Pa
     assert discover_test_files(command, tmp_path) == ["tests/ignored/test_kept.py"]
 
 
+@pytest.mark.parametrize("prefix", ["", "timeout\t60\t"], ids=["pytest", "timeout"])
+def test_single_job_preserves_explicit_shell_glob_targets(tmp_path: Path, prefix: str) -> None:
+    label = "Diffusion shell glob"
+    test_dir = tmp_path / "tests"
+    test_dir.mkdir()
+    files = ["tests/test_ignored.py", "tests/test_kept.py"]
+    for name in files:
+        (tmp_path / name).write_text("def test_example(): pass\n", encoding="utf-8")
+
+    args = "tests/test_*.py --ignore=tests/test_ignored.py --ignore-glob='tests/test_ignor*.py'"
+    command = f"{prefix}pytest {args}"
+    # Shell-expanded file paths reach pytest as explicit collection targets.
+    assert discover_test_files(command, tmp_path) == files
+
+    step = apply_automatic_shard(
+        {
+            "label": label,
+            "automatic_shard": True,
+            "timeout_in_minutes": 1,
+            "commands": [command],
+        },
+        timings={label: dict.fromkeys(files, 1)},
+        root=tmp_path,
+        log=lambda _message: None,
+    )
+
+    assert "parallelism" not in step
+    assert f"{prefix}pytest -p {PLUGIN_MODULE} {args}" in step["commands"]
+
+
 def test_marker_match_follows_each_item(tmp_path: Path) -> None:
     mixed = tmp_path / "test_mixed.py"
     mixed.write_text(

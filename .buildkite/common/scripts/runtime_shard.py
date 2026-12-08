@@ -57,6 +57,7 @@ PYTHONPATH_EXPORT = f'export PYTHONPATH="{SCRIPTS_DIR}$${{PYTHONPATH:+:$$PYTHONP
 ARTIFACT_PATHS = ["timings/jobs/*.json"]
 _SHARD_SUFFIX = re.compile(r" · Shard(?: %N/%t| \d+/\d+)$")
 _SHELL_EXPAND_ARG = re.compile(r"^(?:--(?:num-shards|shard-id)=)?\${1,2}[A-Za-z_][A-Za-z0-9_]*$")
+_SHELL_PYTEST_PREFIX = re.compile(r"""^[ \t]*(?:timeout[ \t]+[^\r\n]*?[ \t]+)?(?:pytest|"pytest"|'pytest')(?=[ \t])""")
 FILE_SHARD_ENV = "VLLM_OMNI_FILE_SHARD_LIST"
 FILE_SHARD_ROOT = Path("timings/file-shards")
 _VALUE_OPTIONS = {
@@ -735,6 +736,12 @@ def _inject_plugin(command: str) -> str:
         return command
     plain = _pytest_argv(command)
     if plain is not None and command.lstrip().startswith(("pytest", "timeout")):
+        targets, _, _ = _collection_paths(plain)
+        if any(_has_path_glob(target.split("::", 1)[0]) for target in targets):
+            # Keep the original quoting so the shell can expand target globs.
+            rewritten, substitutions = _SHELL_PYTEST_PREFIX.subn(rf"\g<0> {PLUGIN_FLAG}", command, count=1)
+            if substitutions:
+                return rewritten
         # Keep a single-line pytest / timeout pytest command as one argv list.
         argv = shlex.split(command)
         try:
@@ -884,9 +891,13 @@ def _is_ignored(path: Path, ignored: set[Path], patterns: list[str]) -> bool:
     return path in ignored or any(fnmatch(str(path), pattern) for pattern in patterns)
 
 
+def _has_path_glob(path: str) -> bool:
+    return any(char in path for char in "*?[")
+
+
 def _files_for_target(target: str, root: Path, ignored: set[Path], patterns: list[str]) -> list[str]:
     # pytest applies collection exclusions below an explicit target, including shell-expanded paths.
-    if any(char in target for char in "*?["):
+    if _has_path_glob(target):
         matches = [path for path in root.glob(target) if path.is_file() and _is_test_module(path)]
         return [_relative(path, root) for path in matches]
     path = (root / target).resolve()
