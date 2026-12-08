@@ -22,7 +22,7 @@ from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 
-def _prepare(monkeypatch):
+def _prepare(monkeypatch, tp_size, tp_rank):
     if not current_omni_platform.is_npu():
         pytest.skip("requires an NPU")
     device = current_omni_platform.get_torch_device()
@@ -31,19 +31,23 @@ def _prepare(monkeypatch):
     current_omni_platform.set_device(device)
     device = torch.empty(0, device=device).device
     for module in (linear, parameter):
-        monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 1)
-        monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: tp_size)
+        monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: tp_rank)
     config = VllmConfig()
     current_omni_platform.init_diffusion_worker_vllm_config(config)
     return device, config
 
 
 @pytest.mark.parametrize("checkpoint_format", ["native", "diffusers"])
+@pytest.mark.parametrize("adapter_layout", ["fused", "split"])
+@pytest.mark.parametrize(("tp_size", "tp_rank"), [(1, 0), (2, 0), (2, 1)])
 @hardware_test(res={"npu": "A5"}, num_cards=1)
-def test_startup_merge_npu_quantizes_original_qkv_once(monkeypatch, checkpoint_format):
+def test_startup_merge_npu_quantizes_original_qkv_once(
+    monkeypatch, checkpoint_format, adapter_layout, tp_size, tp_rank
+):
     import torch_npu
 
-    device, config = _prepare(monkeypatch)
+    device, config = _prepare(monkeypatch, tp_size, tp_rank)
     with set_current_vllm_config(config), torch.device(device):
         transformer = MiniMaxH3DiTModel.__new__(MiniMaxH3DiTModel)
         torch.nn.Module.__init__(transformer)
@@ -57,11 +61,19 @@ def test_startup_merge_npu_quantizes_original_qkv_once(monkeypatch, checkpoint_f
         transformer.blocks = torch.nn.ModuleList([block])
         generator = torch.Generator(device="cpu").manual_seed(781)
         source = torch.randn(384, 128, generator=generator, device="cpu", dtype=torch.bfloat16)
-        a = torch.randn(4, 128, generator=generator, device="cpu") * 0.02
-        b = torch.randn(384, 4, generator=generator, device="cpu") * 0.02
-        name = "transformer.blocks.0.attn.qkv_proj"
-        adapter = LoRAModel(1, 4, {name: LoRALayerWeights(name, 4, 4, a, b)})
-        fusion = MiniMaxH3StartupLoRA(adapter, 0.7)
+        a = torch.randint(-4, 5, (4, 128), generator=generator, device="cpu").float() / 8
+        b_rows = torch.randint(-4, 5, (128, 4), generator=generator, device="cpu").float() / 8
+        b = torch.cat((b_rows - 2, b_rows, b_rows + 2))
+        if adapter_layout == "fused":
+            name = "transformer.blocks.0.attn.qkv_proj"
+            loras = {name: LoRALayerWeights(name, 4, 4, a, b)}
+        else:
+            loras = {}
+            for label, projection_b in zip(("q", "k", "v"), b.chunk(3), strict=True):
+                name = f"transformer_blocks.0.attn.to_{label}"
+                loras[name] = LoRALayerWeights(name, 4, 4, a, projection_b)
+        scale = 0.75
+        fusion = MiniMaxH3StartupLoRA(LoRAModel(1, 4, loras), scale)
         original_quant = torch_npu.npu_dynamic_mx_quant
         calls = []
 
@@ -105,11 +117,12 @@ def test_startup_merge_npu_quantizes_original_qkv_once(monkeypatch, checkpoint_f
         fusion.validate()
         assert len(calls) == 1
         canonical = source.view(4, 3, 32, 128).permute(1, 0, 2, 3).reshape(384, 128)
-        expected = torch.addmm(canonical.float(), b, a, alpha=0.7).bfloat16()
+        full_weight = torch.addmm(canonical.float(), b, a, alpha=scale).bfloat16()
+        expected = torch.cat([projection.chunk(tp_size)[tp_rank] for projection in full_weight.chunk(3)])
         torch.testing.assert_close(calls[0].cpu(), expected, rtol=0, atol=0)
         values, scales = original_quant(expected.to(device), dst_type=torch_npu.float8_e4m3fn)
         assert torch.equal(layer.weight.cpu().view(torch.uint8), values.t().contiguous().cpu().view(torch.uint8))
-        expected_scales = scales.reshape(384, -1, 2).transpose(0, 1).contiguous()
+        expected_scales = scales.reshape(expected.shape[0], -1, 2).transpose(0, 1).contiguous()
         assert torch.equal(layer.weight_scale.cpu().view(torch.uint8), expected_scales.cpu().view(torch.uint8))
         assert block.attn.qkv_proj is layer
 
