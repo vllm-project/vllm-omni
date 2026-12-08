@@ -280,6 +280,25 @@ class TestEndToEnd:
             p.close()
             c.close()
 
+    def test_xpu_tensor_e2e(self):
+        if not current_omni_platform.is_xpu():
+            pytest.skip("Requires XPU device")
+        p, c = self._pair()
+        try:
+            orig = torch.randn(1024, 1024, dtype=torch.float32, device="xpu")
+            ok, _, meta = p.put("s0", "s1", "xpu_t1", orig)
+            assert ok
+            result = c.get("s0", "s1", "xpu_t1", meta)
+            assert result is not None
+            buf, _ = result
+            assert isinstance(buf, ManagedBuffer)
+            recon = buf.as_tensor(dtype=orig.dtype, shape=orig.shape)
+            assert torch.equal(recon, orig.cpu())
+            buf.release()
+        finally:
+            p.close()
+            c.close()
+
     def test_bytes_e2e(self):
         p, c = self._pair()
         try:

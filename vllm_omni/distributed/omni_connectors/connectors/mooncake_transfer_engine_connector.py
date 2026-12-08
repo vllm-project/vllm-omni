@@ -204,7 +204,7 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
             if self.pool_device == "cpu":
                 from vllm_omni.platforms import current_omni_platform
 
-                self.pool = torch.empty(self.pool_size, dtype=torch.uint8)
+                self.pool = torch.empty(self.pool_size, dtype=torch.uint8, device="cpu")
                 if not current_omni_platform.is_xpu():
                     self.pool = self.pool.pin_memory()
                 self.base_ptr = self.pool.data_ptr()
@@ -478,7 +478,8 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
                         # View as flat uint8
                         src_view = data.view(torch.uint8).flatten()
                         if src_view.device != dst_tensor.device:
-                            dst_tensor.copy_(src_view, non_blocking=True)
+                            non_blocking = src_view.is_cuda or dst_tensor.is_cuda
+                            dst_tensor.copy_(src_view, non_blocking=non_blocking)
                             # Ensure copy is complete before exposing buffer to RDMA
                             # Must sync on SOURCE device for D2H copies, or DST for H2D
                             if src_view.is_cuda:
