@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Measure list-backed chunk queue processing without a model or GPU.
+"""Measure the native coordinator's list-backed chunk queue processing on CPU.
 
 To compare revisions, run this script with PYTHONPATH pointing to each checkout.
 """
@@ -46,10 +46,13 @@ def parse_args() -> argparse.Namespace:
 
 
 def cpu_model() -> str:
-    with open("/proc/cpuinfo", encoding="utf-8") as cpuinfo:
-        for line in cpuinfo:
-            if line.startswith("model name"):
-                return line.partition(":")[2].strip()
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8") as cpuinfo:
+            for line in cpuinfo:
+                if line.startswith("model name"):
+                    return line.partition(":")[2].strip()
+    except OSError:
+        pass
     return platform.processor() or "unknown"
 
 
@@ -62,8 +65,7 @@ def prepare_run(size: int, ready_fraction: float) -> tuple[OmniSchedulingCoordin
         for index in range(size)
     ]
     ready_count = round(size * ready_fraction)
-    # Distribute the ready requests across the queue so retained requests
-    # sit ahead of requests that need to be removed.
+    # Space the selected ready requests evenly across the queue.
     ready_ids = {
         request.request_id
         for index, request in enumerate(requests)
@@ -78,7 +80,7 @@ def run(
     running: list[BenchmarkRequest],
     ready_ids: set[str],
 ) -> None:
-    coordinator._process_chunk_queue(running, deque(), RequestStatus.RUNNING, ready_ids)
+    coordinator.process_pending_chunks(deque(), running, ready_ids, set())
 
 
 def main() -> None:

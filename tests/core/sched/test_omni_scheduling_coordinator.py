@@ -244,7 +244,6 @@ def test_chunk_waiting_partitions_running_list_without_remove_scans(monkeypatch)
         coord._waiting_since[request.request_id] = 90.0
     ready_ids = {request.request_id for request in groups[1] + groups[4]}
     running = CountingList(requests)
-    running_alias = running
     waiting = MockQueue()
 
     coord.process_pending_chunks(waiting, running, ready_ids, set())
@@ -252,7 +251,6 @@ def test_chunk_waiting_partitions_running_list_without_remove_scans(monkeypatch)
     retained = [request for i, request in enumerate(requests) if i % 6 in (1, 2, 4)]
     parked = [request for i, request in enumerate(requests) if i % 6 in (0, 3, 5)]
     newly_registered = [request for i, request in enumerate(requests) if i % 6 in (0, 5)]
-    assert running is running_alias
     assert running == retained
     assert list(coord._waiting_for_chunk_running) == parked
     assert list(waiting) == []
@@ -272,6 +270,21 @@ def test_chunk_waiting_partitions_running_list_without_remove_scans(monkeypatch)
     assert coord._waiting_since == {
         request.request_id: 100.0 if i % 6 == 0 else 90.0 for i, request in enumerate(requests) if i % 6 in (0, 2, 3, 5)
     }
+
+
+def test_chunk_waiting_overflow_requeues_retained_requests_in_order():
+    coord = OmniSchedulingCoordinator(scheduler_max_num_seqs=2, stage_id=1, async_chunk=True)
+    requests = [_make_request(f"request-{i}", status=RequestStatus.RUNNING) for i in range(4)]
+    running = list(requests)
+    waiting = MockQueue()
+    ready_ids = {request.request_id for request in requests}
+
+    coord.process_pending_chunks(waiting, running, ready_ids, set())
+
+    assert running == requests[:2]
+    assert list(waiting) == requests[2:]
+    assert [request.status for request in running] == [RequestStatus.RUNNING] * 2
+    assert [request.status for request in waiting] == [RequestStatus.WAITING] * 2
 
 
 class TestChunkCoordinatorUpdateRequestMetadata(unittest.TestCase):
