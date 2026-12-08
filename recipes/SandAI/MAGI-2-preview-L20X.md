@@ -5,6 +5,8 @@
 ## CUDA routed experts
 
 The CUDA MAGI-2 layer uses FlashInfer's BF16 `multi_head_latent_moe` operator.
+See the [four-GPU CUDA recipe](MAGI-2-preview-CUDA.md) to serve the released
+Preview checkpoint on H200, B200, or RTX PRO 6000.
 For CUDA 13 workers, install the tested revision and its matching CuTe DSL dependency.
 
 ```bash
