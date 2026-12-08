@@ -85,6 +85,7 @@ repos:
         require_serial: true
         additional_dependencies:
           - mypy==1.11.1
+          - msgspec
           - regex
           - types-cachetools
           - types-setuptools
@@ -140,6 +141,7 @@ repos:
       language: python
       types_or: [python, pyi, rust, proto, shell]
       files: \.(py|pyi|rs|proto|sh)$
+      exclude: ^vllm_omni/diffusion/models/sam3d_body/sam_licensed/
 
     - id: check-forbidden-imports
       name: Check forbidden imports
