@@ -25,6 +25,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.delegation import (
     delegate_speech_boundary,
     filter_delegate_condition,
 )
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.duplex_prompt_snapshot import unpack_duplex_prompt_ids
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import MiniCPMO45DuplexPolicy
 from vllm_omni.model_executor.models.minicpmo_4_5.handoff import (
     SPEECH_FLUSH_KEY,
@@ -1039,7 +1040,7 @@ def llm2tts(
             mm_output = {}
         special_token_ids = _special_token_ids_from_mm_output(mm_output)
         prompt_token_ids = (
-            _coerce_token_id_list(mm_output.get("duplex_prompt_token_ids"))
+            _coerce_token_id_list(unpack_duplex_prompt_ids(mm_output.get("duplex_prompt_token_ids")))
             or _coerce_token_id_list(mm_output.get("ids.prompt"))
             or list(llm_output.prompt_token_ids)
         )

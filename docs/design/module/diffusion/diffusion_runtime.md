@@ -261,6 +261,14 @@ computing different requests.
 `step_scheduler()`; completed requests run `post_decode()`. The scheduler keeps
 only lifecycle and progress metadata—it does not hold model tensors.
 
+By default each runner call advances one denoise step. A runner subclass may
+opt in to chunk-step grouping; the AR runner does. It then advances a lone
+streaming request whose pipeline declares `supports_chunk_step_grouping`
+through the penultimate step of its chunk in one call. Later steps reuse the
+cached request without admission or connector work. The final step runs in
+the next call, so the scheduler can process interactions before the chunk
+boundary. A one-step chunk finishes in its first call.
+
 **Step mode is also the path for streaming diffusion output**. Enabling
 `streaming_output` turns on step execution if needed. Chunk-capable pipelines
 can emit intermediate outputs through the same request stream; final-only step

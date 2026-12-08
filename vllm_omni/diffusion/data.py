@@ -417,6 +417,9 @@ class DiffusionParallelConfig:
     hsdp_replicate_size: int = 1
     """Number of replica groups for HSDP. Each replica holds a full sharded copy."""
 
+    hsdp_shard_layers: int = -1
+    """Number of leading DiT blocks to shard under HSDP. -1 shards every block."""
+
     @model_validator(mode="after")
     def _validate_parallel_config(self) -> Self:
         """Validates the config relationships among the parallel strategies."""
@@ -429,6 +432,13 @@ class DiffusionParallelConfig:
         assert self.ring_degree > 0, "Ring degree must be > 0"
         assert self.allgather_degree > 0, "AllGather degree must be > 0"
         assert self.cfg_parallel_size > 0, "CFG parallel size must be > 0"
+        if self.hsdp_shard_layers == 0 or self.hsdp_shard_layers < -1:
+            raise ValueError(
+                "hsdp_shard_layers must be -1 (shard every block) or a positive layer count, "
+                f"got {self.hsdp_shard_layers}"
+            )
+        if self.hsdp_shard_layers > 0 and not self.use_hsdp:
+            raise ValueError("hsdp_shard_layers requires use_hsdp")
         assert self.vae_patch_parallel_size > 0, "VAE patch parallel size must be > 0"
         if self.ulysses_a2a_backend not in ULYSSES_A2A_BACKENDS:
             raise ValueError(
@@ -1021,6 +1031,7 @@ class OmniDiffusionConfig:
     cache_config: DiffusionCacheConfig | dict[str, Any] = field(default_factory=dict)
     video_output_transport: VideoOutputTransportConfig = field(default_factory=VideoOutputTransportConfig)
     enable_cache_dit_summary: bool = False
+    enable_execution_summary: bool = False
 
     # Prompt-embedding cache. When enabled, ``DiffusionModelRunner`` wraps the
     # pipeline's ``encode_prompt`` so repeated calls with identical prompt
@@ -2244,6 +2255,11 @@ class DiffusionOutput:
     # Host-side playback diagnostics; carried through the existing output metadata.
     streaming_metrics: dict[str, float | int] = field(default_factory=dict)
 
+    num_completed_steps: int | None = None
+    num_cached_steps: int | None = None
+    execution_facts: dict[str, Any] | None = None
+    execution_runtime: dict[str, Any] | None = None
+
     peak_memory_allocated_mb: float = 0.0
 
     # In-process ownership only; never part of the pipeline constructor contract.
@@ -2598,11 +2614,16 @@ class AttentionSpec:
                 f"quant is only supported by the TRTLLM_ATTN and FLASHINFER_ATTN backends, but "
                 f"backend={self.backend!r}. Remove quant or set a supported backend."
             )
-        if self.fastvideo_vsa_provider not in ("auto", "fastvideo", "flashinfer", "cudnn", "triton"):
-            raise ValueError("fastvideo_vsa_provider must be auto, fastvideo, flashinfer, cudnn or triton")
+        if self.fastvideo_vsa_provider not in ("auto", "fastvideo", "flashinfer", "cudnn", "triton", "xpu"):
+            raise ValueError("fastvideo_vsa_provider must be auto, fastvideo, flashinfer, cudnn, triton or xpu")
         if self.fastvideo_vsa_precision not in ("bf16", "sage"):
             raise ValueError("fastvideo_vsa_precision must be bf16 or sage")
-        if self.fastvideo_vsa_precision == "sage" and self.fastvideo_vsa_provider in ("fastvideo", "cudnn", "triton"):
+        if self.fastvideo_vsa_precision == "sage" and self.fastvideo_vsa_provider in (
+            "fastvideo",
+            "cudnn",
+            "triton",
+            "xpu",
+        ):
             raise ValueError("Sage VSA precision requires the FlashInfer provider")
         if self.backend.upper() != "FASTVIDEO_VSA" and (
             self.fastvideo_vsa_provider not in ("auto", "fastvideo") or self.fastvideo_vsa_precision != "bf16"

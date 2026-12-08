@@ -11,6 +11,7 @@ import torch
 
 import vllm_omni.diffusion.worker.diffusion_model_runner as model_runner_module
 from tests.helpers.mark import hardware_test
+from vllm_omni.diffusion.cache.prompt_embed_cache import install_prompt_embed_cache
 from vllm_omni.diffusion.data import (
     AttentionConfig,
     AttentionScheduleConfig,
@@ -31,6 +32,7 @@ from vllm_omni.diffusion.media import (
     VideoValueRange,
 )
 from vllm_omni.diffusion.mixfusion.scheduling import MixFusionRequestInfo
+from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput, NewRequestData
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
@@ -146,6 +148,21 @@ class _FinalOnlyStepPipeline:
 
     def post_decode(self, state):
         return DiffusionOutput(output=state.latents.clone())
+
+
+class _CachedPromptPipeline(_FinalOnlyStepPipeline):
+    supports_request_batch = True
+
+    def encode_prompt(self, prompt):
+        return torch.zeros(1, 1, 1)
+
+    def forward(self, batch):
+        return [DiffusionOutput(output=self.encode_prompt(prompt)) for prompt in batch.prompts]
+
+    def prepare_encode(self, state):
+        super().prepare_encode(state)
+        state.prompt_embeds = self.encode_prompt(state.prompt)
+        return state
 
 
 class _CompileTrackingModel(torch.nn.Module):
@@ -369,6 +386,116 @@ def test_request_batch_binds_whether_its_requests_sent_their_schedule(explicit, 
     schedule, from_request = runner.pipeline.bound
     assert schedule == runner.od_config.diffusion_attention_schedule.default
     assert from_request is explicit
+
+
+class _ProgressBarPipeline(ProgressBarMixin):
+    """Runs a 3-of-4 step denoising loop for every request in the batch."""
+
+    supports_request_batch = True
+
+    def forward(self, batch):
+        self.set_progress_bar_config(disable=True)
+        with self.progress_bar(total=4) as bar:
+            for _ in range(3):
+                bar.update()
+        return [DiffusionOutput(output=prompt) for prompt in batch.prompts]
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize("requested_steps", [4, None])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_request_forward_attaches_counted_denoise_steps(enabled, requested_steps, monkeypatch):
+    runner = _make_runner(cache_backend=None, cache_backend_name="none")
+    runner.od_config.enable_execution_summary = enabled
+    runner.pipeline = _ProgressBarPipeline()
+    request = _make_request()
+    request.sampling_params.num_inference_steps = requested_steps
+    monkeypatch.setattr(model_runner_module, "set_forward_context", lambda **kwargs: real_set_forward_context())
+
+    result = runner._execute_request_list(
+        [request],
+        od_config=runner.od_config,
+        allow_single_output=True,
+        require_request_batch_support=False,
+        record_name="test_denoise_progress",
+        record_output_peak_memory=False,
+    )
+
+    output = result.get_request_output(request.request_id).result
+    assert output.num_completed_steps == (3 if enabled else None)
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize("stepwise", [False, True])
+@pytest.mark.parametrize("cache_enabled", [False, True])
+def test_execution_summary_counts_prompt_cache_calls_per_request(stepwise, cache_enabled, monkeypatch):
+    runner = _make_runner(cache_backend=None, cache_backend_name="none")
+    runner.od_config.enable_execution_summary = True
+    runner.od_config.step_execution = stepwise
+    runner.pipeline = _CachedPromptPipeline()
+    if cache_enabled:
+        runner.prompt_embed_cache = install_prompt_embed_cache(runner.pipeline)
+    monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+    monkeypatch.setattr(model_runner_module.current_omni_platform, "reset_peak_memory_stats", lambda: None)
+    monkeypatch.setattr(model_runner_module.current_omni_platform, "max_memory_reserved", lambda: 0)
+    monkeypatch.setattr(model_runner_module.current_omni_platform, "max_memory_allocated", lambda: 0)
+
+    prompts = ["same prompt"] * 3 + [{"prompt": "same prompt", "image": torch.zeros(1)}]
+    expected_calls = ("misses", "hits", "hits", "bypassed")
+    outputs = []
+    for index, prompt in enumerate(prompts):
+        request = _make_request()
+        request.request_id = f"cache-{index}"
+        request.prompt = prompt
+        request.sampling_params.num_inference_steps = 1
+        if stepwise:
+            schedule = DiffusionSchedulerOutput(
+                step_id=index,
+                scheduled_new_reqs=[NewRequestData(request_id=request.request_id, req=request)],
+                scheduled_cached_reqs=CachedRequestData.make_empty(),
+                finished_req_ids=set(),
+                num_running_reqs=1,
+                num_waiting_reqs=0,
+            )
+            outputs.append(runner.execute_stepwise(schedule).get_request_output(request.request_id).result)
+        else:
+            outputs.append(runner.execute_model(request))
+
+    for output, expected_call in zip(outputs, expected_calls, strict=True):
+        assert output.execution_runtime["prompt_embed_cache"] is cache_enabled
+        assert output.execution_runtime["prompt_embed_cache_stats"] == {
+            call: int(cache_enabled and call == expected_call) for call in ("hits", "misses", "bypassed")
+        }
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_execution_summary_does_not_assign_unattributed_batch_cache_calls(monkeypatch):
+    runner = _make_runner(cache_backend=None, cache_backend_name="none")
+    runner.od_config.enable_execution_summary = True
+    runner.pipeline = _CachedPromptPipeline()
+    runner.prompt_embed_cache = install_prompt_embed_cache(runner.pipeline)
+    monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+    requests = [_make_request(), _make_request()]
+    requests[1].request_id = "second"
+
+    batch = runner._execute_request_list(
+        requests,
+        od_config=runner.od_config,
+        allow_single_output=False,
+        require_request_batch_support=True,
+        record_name="test_prompt_cache_stats",
+        record_output_peak_memory=False,
+    )
+
+    for request in requests:
+        output = batch.get_request_output(request.request_id).result
+        assert output.execution_runtime["prompt_embed_cache"] is True
+        assert output.execution_runtime["prompt_embed_cache_stats"] is None
+    assert runner.prompt_embed_cache.stats()["hits"] == 1
+    assert runner.prompt_embed_cache.stats()["misses"] == 1
 
 
 def _make_compile_runner(
@@ -906,7 +1033,8 @@ def test_compile_transformer_falls_back_after_synchronous_setup_failure(monkeypa
 
 @pytest.mark.core_model
 @pytest.mark.cpu
-def test_execute_stepwise_streaming_returns_chunks_at_boundaries(monkeypatch):
+@pytest.mark.parametrize("summary_enabled", [False, True])
+def test_execute_stepwise_streaming_returns_chunks_at_boundaries(monkeypatch, summary_enabled):
     """Step streaming returns empty step results until a chunk decode boundary."""
     chunks = [
         DiffusionOutput(output="chunk-0", finished=False, chunk_index=0, total_chunks=2),
@@ -916,6 +1044,7 @@ def test_execute_stepwise_streaming_returns_chunks_at_boundaries(monkeypatch):
     runner.pipeline = _ChunkStepPipeline(chunks)
     runner.od_config.streaming_output = True
     runner.od_config.step_execution = True
+    runner.od_config.enable_execution_summary = summary_enabled
     req = _make_request()
     req.request_id = "req"
     req.external_req_id = "external-req"
@@ -950,12 +1079,14 @@ def test_execute_stepwise_streaming_returns_chunks_at_boundaries(monkeypatch):
     second = DiffusionModelRunner.execute_stepwise(runner, scheduler_output)
     assert second.get_request_output("req").result == chunks[0]
     assert second.get_request_output("req").finished is False
+    assert chunks[0].num_completed_steps == (2 if summary_enabled else None)
     assert sent == []
 
     DiffusionModelRunner.execute_stepwise(runner, scheduler_output)
     fourth = DiffusionModelRunner.execute_stepwise(runner, scheduler_output)
     assert fourth.get_request_output("req").result == chunks[1]
     assert fourth.get_request_output("req").finished is True
+    assert chunks[1].num_completed_steps == (4 if summary_enabled else None)
     assert sent == [("external-req", [chunks[1]])]
 
 
