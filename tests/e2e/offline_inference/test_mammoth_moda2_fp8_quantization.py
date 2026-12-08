@@ -11,7 +11,7 @@ checkpoints and compare BF16 vs FP8 generation, scoped to the AR stage:
 * ``test_bf16_vs_fp8_t2i_image_consistency`` — t2i (AR→DiT): drives the AR
   stage to emit visual tokens, which exercises the generation experts
   (``gen_mlp``) and the extra vocabulary/head (``gen_embed_tokens`` /
-  ``gen_head``) under FP8, and compares the decoded image.
+  ``gen_head``) under FP8. The decoded-image quality gate uses LPIPS.
 """
 
 from __future__ import annotations
@@ -218,6 +218,7 @@ def test_bf16_vs_fp8_generation_consistency(model_path: str):
 
 _T2I_IMAGE_SIZE = (256, 256)  # PIL (width, height)
 _T2I_IMAGE_COUNT = 1
+MAX_IMAGE_LPIPS = 0.15  # Match the MammothModa2 DiT-only FP8 quality gate.
 
 # Dev (Qwen3-VL) and Preview (Qwen2.5-VL) share the same vision token ids.
 _IMAGE_TOKEN_ID = 151655
@@ -497,7 +498,11 @@ def _image_metrics(a: torch.Tensor, b: torch.Tensor) -> dict[str, float]:
 @pytest.mark.diffusion
 @hardware_test(res={"cuda": "H100"})
 def test_bf16_vs_fp8_t2i_image_consistency(model_path: str):
-    """A/B: BF16 vs FP8 t2i — decoded image must match (gen experts + head OK)."""
+    """Gate decoded-image LPIPS for the AR generation experts and head under FP8."""
+    from torchvision.transforms.functional import to_pil_image
+
+    from tests.diffusion.quantization.test_quantization_quality import _compute_lpips
+
     bf16_img = _generate_t2i_image(model_path, None)
     fp8_img = _generate_t2i_image(model_path, "fp8")
 
@@ -512,7 +517,9 @@ def test_bf16_vs_fp8_t2i_image_consistency(model_path: str):
     for name in ("psnr_db", "mae", "max_abs", "cosine", "rel_l2", "pixel_match"):
         print(f"  {name:12s} = {metrics[name]:.6f}")
 
-    # FP8 can flip greedy visual tokens even with fixed seeds; these decoded-
-    # image gates are sensitive to those flips and do not require token identity.
-    assert metrics["cosine"] >= 0.99, f"BF16/FP8 t2i images diverge too much: cosine={metrics['cosine']:.6f} < 0.99"
-    assert metrics["rel_l2"] < 0.05, f"BF16/FP8 t2i images diverge too much: rel_l2={metrics['rel_l2']:.6f} >= 0.05"
+    # Recover the decoded uint8 pixels before applying the shared LPIPS preprocessing.
+    bf16_pil = to_pil_image((bf16_img * 255.0).round().to(torch.uint8))
+    fp8_pil = to_pil_image((fp8_img * 255.0).round().to(torch.uint8))
+    lpips_score = _compute_lpips(bf16_pil, fp8_pil, "t2i")
+    print(f"  lpips        = {lpips_score:.6f} (threshold: {MAX_IMAGE_LPIPS})")
+    assert lpips_score <= MAX_IMAGE_LPIPS, f"BF16/FP8 t2i LPIPS {lpips_score:.4f} exceeds {MAX_IMAGE_LPIPS}"
