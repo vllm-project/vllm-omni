@@ -32,12 +32,12 @@ STOP_TOKEN_ID = 1
 STOP_ROW_WIDTH = 2
 
 
-# Hard ceiling on K codec frames per Talker decode step. Same TND ceiling as
-# stage 0: at most 16 query positions per sequence.
+# TND supports at most 16 query positions per sequence. CUDA MRv2 turn
+# replay issues one query per frame and can fill a 25-frame audio chunk.
 MINICPMO_TALKER_FRAMES_MAX = 16
 
 
-def talker_kstep_frames(model_stage: Any, speculative_config: Any) -> int:
+def talker_kstep_frames(model_stage: Any, speculative_config: Any, *, model_config: Any = None) -> int:
     """K codec frames per Talker step, or 0 when the loop must not engage.
 
     ``method`` must be present and equal to ``"ngram"``: the engine injects it
@@ -60,6 +60,16 @@ def talker_kstep_frames(model_stage: Any, speculative_config: Any) -> int:
     frames = int(num_spec) + 1
     if frames < 2:
         return 0
-    if frames > MINICPMO_TALKER_FRAMES_MAX:
-        raise ValueError(f"K-step frame count is capped at {MINICPMO_TALKER_FRAMES_MAX}, got {frames}")
+    limit = MINICPMO_TALKER_FRAMES_MAX
+    if (
+        frames > limit
+        and getattr(model_config, "use_v2_model_runner", False)
+        and getattr(model_config, "session_mode", None) == "turn"
+    ):
+        from vllm_omni.platforms import current_omni_platform
+
+        if current_omni_platform.is_cuda():
+            limit = 25
+    if frames > limit:
+        raise ValueError(f"K-step frame count is capped at {limit}, got {frames}")
     return frames

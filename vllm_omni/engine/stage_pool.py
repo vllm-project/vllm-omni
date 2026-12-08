@@ -6,14 +6,16 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import math
 import time as _time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from copy import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
+import torch
 from vllm.logger import init_logger
 from vllm.outputs import PoolingRequestOutput
 from vllm.pooling_params import PoolingParams
@@ -310,6 +312,8 @@ class StagePool:
         self._route_code2wav_by_load = (
             stage_id == 2 and options.get("minicpmo_vocoder_replica_route") == "adaptive_secondary"
         )
+        self.route_by_reference = stage_id == 2 and options.get("minicpmo_vocoder_replica_route") == "reference"
+        self._reference_replicas: OrderedDict[bytes, int] = OrderedDict()
         self._code2wav_primary_weight = 2.5
         self._code2wav_secondary_limit = 16
         if self._route_code2wav_by_load:
@@ -1116,15 +1120,41 @@ class StagePool:
         self._code2wav_route_cursor = (self._code2wav_route_cursor + 1) % 4
         return int(self._prefer_secondary_code2wav())
 
+    def _replica_load(self) -> Counter:
+        # The same turn can appear in several routing ledgers.
+        return Counter(
+            {
+                **self._requested_replica_ids,
+                **{req: self._addr_to_replica_id.get(addr) for req, addr in self._affinity.items()},
+                **self._request_bindings,
+            }.values()
+        )
+
+    def select_reference_replica(self, request_id: str, ref: torch.Tensor) -> int | None:
+        """Prefer the last worker for this reference when its queue is comparable."""
+        if self.is_distributed:
+            return None
+        if request_id in self._requested_replica_ids or self.get_bound_replica_id(request_id) is not None:
+            return None
+        live = self.available_replica_ids()
+        if len(live) < 2:
+            return None
+        # This digest only guides placement. The worker validates its own cache key.
+        key = hashlib.blake2b(ref.detach().contiguous().view(torch.uint8).numpy(), digest_size=16).digest()
+        load = self._replica_load()
+        chosen = min(live, key=load.__getitem__)
+        previous = self._reference_replicas.pop(key, None)
+        if previous in live and load[previous] <= load[chosen] + 2:
+            chosen = previous
+        self._reference_replicas[key] = chosen
+        if len(self._reference_replicas) > 64:
+            self._reference_replicas.popitem(last=False)
+        return chosen
+
     def _prefer_secondary_code2wav(self) -> bool:
         """Compare live and reserved turns against each replica's capacity."""
-        bindings = {
-            **self._requested_replica_ids,
-            **{req: self._addr_to_replica_id.get(addr) for req, addr in self._affinity.items()},
-            **self._request_bindings,
-        }
-        primary = sum(replica == 0 for replica in bindings.values())
-        secondary = sum(replica == 1 for replica in bindings.values())
+        load = self._replica_load()
+        primary, secondary = load[0], load[1]
         # The secondary shares its device with Thinker and Talker. Include
         # prewarm reservations and keep headroom for their shared allocations.
         if secondary >= self._code2wav_secondary_limit:

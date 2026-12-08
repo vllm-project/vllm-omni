@@ -69,7 +69,6 @@ def test_single_frame_request_stays_disabled():
 def test_valid_ngram_config_arms_both_sides():
     assert _assert_agree({"method": "ngram", "num_speculative_tokens": 3}) == 4
     assert _assert_agree(SimpleNamespace(method="ngram", num_speculative_tokens=3)) == 4
-    # The deploy YAML pins K=8 (num_speculative_tokens=7).
     assert _assert_agree({"method": "ngram", "num_speculative_tokens": 7}) == 8
 
 
@@ -93,3 +92,19 @@ def test_scheduler_reads_vllm_config_when_own_attr_is_absent():
     sched = _scheduler({"method": "ngram", "num_speculative_tokens": 7})
     sched.speculative_config = None
     assert sched._talker_kstep_armed() is True
+
+
+@pytest.mark.parametrize(
+    "cuda,v2,mode", [(True, True, "turn"), (False, True, "turn"), (True, False, "turn"), (True, True, "duplex")]
+)
+def test_framewise_limit(monkeypatch, cuda, v2, mode):
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: cuda)
+    cfg = SimpleNamespace(use_v2_model_runner=v2, session_mode=mode)
+    limit = 25 if cuda and v2 and mode == "turn" else 16
+    spec = {"method": "ngram", "num_speculative_tokens": limit - 1}
+    assert talker_kstep_frames("tts", spec, model_config=cfg) == limit
+    spec["num_speculative_tokens"] = limit
+    with pytest.raises(ValueError, match="capped at"):
+        talker_kstep_frames("tts", spec, model_config=cfg)

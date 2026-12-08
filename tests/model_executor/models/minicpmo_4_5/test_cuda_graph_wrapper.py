@@ -259,6 +259,23 @@ def test_lazy_capture_limit_falls_back_to_eager(monkeypatch: pytest.MonkeyPatch)
     assert wrapper._eager_fallbacks == {(1, 9, 0): 1}
 
 
+@pytest.mark.parametrize("batch,tail", [(19, 4), (32, 16)])
+def test_hift_burst_reuses_captured_batches(monkeypatch, batch, tail):
+    monkeypatch.setattr(torch.version, "hip", None)
+    wrapper = _fake_wrapper(monkeypatch)
+    wrapper.device = torch.device("cuda")
+    wrapper.capture_batch_sizes = [1, 2, 4, 8, 16]
+    wrapper.graph = {(b, 7, 0): _FakeGraph() for b in wrapper.capture_batch_sizes}
+    rows = torch.arange(batch).reshape(batch, 1, 1)
+    replay = Mock(side_effect=lambda key, mel, src: (mel, src))
+    wrapper._replay_key = replay
+    speech, source = wrapper._replay_frames(rows, rows + 1, 7, 0, batch)
+    assert [call.args[0][0] for call in replay.call_args_list] == [16, tail]
+    torch.testing.assert_close(speech, rows)
+    torch.testing.assert_close(source, rows + 1)
+    wrapper.decode_fn.assert_not_called()
+
+
 def test_eager_fallbacks_are_counted_by_shape(monkeypatch: pytest.MonkeyPatch) -> None:
     """Bucket-miss and unsupported-batch eager fallbacks are counted per shape.
 

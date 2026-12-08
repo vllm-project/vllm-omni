@@ -11,8 +11,14 @@ platforms:
           token2wav_runtime_prompt_cache_size: 4
     stages:
       - stage_id: 0
+        enable_prefix_caching: false
         max_num_seqs: 16
       - stage_id: 1
+        speculative_config:
+          method: ngram
+          num_speculative_tokens: 15
+          prompt_lookup_min: 1
+          prompt_lookup_max: 1
         max_num_seqs: 16
         additional_config: {}
       - stage_id: 2

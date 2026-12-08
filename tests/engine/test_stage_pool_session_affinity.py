@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+import torch
 
 from vllm_omni.distributed.omni_coordinator import ReplicaInfo, ReplicaList, ReplicaStatus
 from vllm_omni.engine.stage_pool import StagePool, session_id_of, session_reset_requested
@@ -480,5 +481,20 @@ def test_distributed_session_lookup_refuses_an_attached_but_down_holder(mocker):
     with pytest.raises(StageUnavailableError, match="cannot be served from its history"):
         pool.session_replica_id("s1", allow_cold=False)
 
+    assert pool.select_reference_replica("new", torch.zeros(1)) is None
     assert pool.session_replica_id("s1", allow_cold=True) is None
     assert pool.is_session_stale("s1") is True
+
+
+def test_reference_route_respects_load_and_explicit_placement(mocker):
+    pool = _pool(mocker)
+    ref = torch.arange(12, dtype=torch.float32)
+    assert pool.select_reference_replica("first", ref) == 0
+    pool.bind_requested_replica("first", 0)
+    assert pool.select_reference_replica("repeat", ref.clone()) == 0
+    assert pool.select_reference_replica("different", ref + 1) == 1
+    pool.reserve_requested_replica("reserved", 0)
+    pool.bind_requested_replica("another", 0)
+    assert pool.select_reference_replica("spill", ref) == 1
+    assert pool.select_reference_replica("reserved", ref) is None
+    assert pool.select_reference_replica("first", ref) is None

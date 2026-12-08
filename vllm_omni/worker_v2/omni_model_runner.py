@@ -862,7 +862,9 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
             return 0
         from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import talker_kstep_frames
 
-        frames = talker_kstep_frames(self.model_config.model_stage, self.vllm_config.speculative_config)
+        frames = talker_kstep_frames(
+            self.model_config.model_stage, self.vllm_config.speculative_config, model_config=self.model_config
+        )
         supports_multi_frame_decode(self.model, mrv2=frames > 1)
         return frames
 

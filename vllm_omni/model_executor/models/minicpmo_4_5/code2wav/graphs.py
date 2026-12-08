@@ -416,6 +416,17 @@ class HiFTGraphWrapper:
         target_b = next((b for b in sorted(self.capture_batch_sizes) if b >= batch_size), None)
 
         if target_b is None:
+            # A burst just above the largest bucket can otherwise trigger
+            # first-use eager convolution tuning while audio is playing.
+            largest = max(self.capture_batch_sizes, default=0)
+            if self.device.type == "cuda" and torch.version.hip is None and largest < batch_size <= 2 * largest:
+                tail = min(b for b in self.capture_batch_sizes if b >= batch_size - largest)
+                head_key = (largest, num_frames, cache_source_len)
+                tail_key = (tail, num_frames, cache_source_len)
+                if head_key in self.graph and tail_key in self.graph:
+                    first = self._replay_key(head_key, speech_feat[:largest], cache_source[:largest])
+                    last = self._replay_key(tail_key, speech_feat[largest:], cache_source[largest:])
+                    return torch.cat((first[0], last[0])), torch.cat((first[1], last[1]))
             if 1 in self.capture_batch_sizes and 1 < batch_size <= self.max_serial_batch:
                 speeches = []
                 sources = []
