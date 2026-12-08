@@ -92,9 +92,10 @@ def test_native_manifest_and_installed_source(builder, upstream, tmp_path, monke
 
 def test_checkout_root_is_resolved_only_for_the_host_build(builder):
     assert builder.vllm_omni_root() == ROOT
-    assert "VLLM_OMNI_ROOT = Path(__file__).resolve().parents[3]" not in (
-        ROOT / ".buildkite/npu/scripts/comparison_image.py"
-    ).read_text()
+    assert (
+        "VLLM_OMNI_ROOT = Path(__file__).resolve().parents[3]"
+        not in (ROOT / ".buildkite/npu/scripts/comparison_image.py").read_text()
+    )
 
 
 def test_installed_entrypoint_imports_from_a_short_mount_path():
@@ -137,6 +138,27 @@ def test_frontend_syntax_directives_are_removed(builder):
     assert "PIP_DEFAULT_TIMEOUT=60" in text
     assert text.index("FROM ${SGLANG_IMAGE}\n") < text.index("PIP_EXTRA_INDEX_URL=")
     assert text.index("PIP_DEFAULT_TIMEOUT=60") < text.index("RUN echo kept\n")
+    assert text.index("PIP_DEFAULT_TIMEOUT=60") < text.index("ENV LIBSNDFILE_VERSION=")
+    assert text.index("ENV LIBSNDFILE_VERSION=") < text.index("RUN echo kept\n")
+
+
+def test_assembled_dockerfile_overrides_libsndfile_before_install(builder):
+    upstream = (
+        b"ARG SGLANG_IMAGE\n"
+        b"FROM ${SGLANG_IMAGE}\n"
+        b"ARG PIP_INDEX_URL=https://pypi.org/simple\n"
+        b"RUN bash scripts/npu/install_npu.sh \\\n"
+        b"        --install-system-deps --with-qwen-tts --no-editable --skip-device-check\n"
+    )
+    text = builder.assemble_dockerfile(upstream, b"RUN echo client\n").decode()
+    pin = f"ENV LIBSNDFILE_VERSION={builder.LIBSNDFILE_VERSION}"
+    assert builder.LIBSNDFILE_VERSION == "1.0.31-2ubuntu0.4"
+    assert "1.0.31-2ubuntu0.3" not in text
+    install = text.index("bash scripts/npu/install_npu.sh")
+    assert text.index("FROM ${SGLANG_IMAGE}\n") < text.index(pin) < install
+    assert install < text.index("RUN echo client\n")
+    injected = builder.with_comparison_pypi_env(upstream).decode()
+    assert injected.index(pin) < injected.index("bash scripts/npu/install_npu.sh")
 
 
 def test_append_layer_installs_formal_client_packages():
@@ -299,6 +321,8 @@ def test_image_build_freezes_main_in_process_and_writes_json(builder, upstream, 
             assert "ARG SGLANG_IMAGE" in recipe_text and "FROM ${SGLANG_IMAGE}" in recipe_text
             assert builder.PYPI_EXTRA_INDEX_URL in recipe_text
             assert "PIP_DEFAULT_TIMEOUT=60" in recipe_text
+            assert f"ENV LIBSNDFILE_VERSION={builder.LIBSNDFILE_VERSION}" in recipe_text
+            assert recipe_text.index("FROM ${SGLANG_IMAGE}") < recipe_text.index("ENV LIBSNDFILE_VERSION=")
             assert "python -I /run/comparison/comparison_image.py --installed" in recipe_text
             evidence = Path(next(a.removeprefix("evidence=") for a in args if a.startswith("evidence=")))
             recorded = json.loads((evidence / "source.json").read_text())
