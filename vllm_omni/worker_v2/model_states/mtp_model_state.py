@@ -1164,6 +1164,19 @@ class MTPState:
 
         active = sample_uniforms[:bsz]
         if bool(getattr(self.owner.model, "mtp_sample_uniforms_preserve_eager_stream", False)):
+            if (
+                bool(getattr(self.owner.model, "mtp_fused_seeded_uniforms", False))
+                and sample_uniforms.is_cuda
+                and torch.version.hip is None
+            ):
+                from vllm_omni.worker_v2.model_states.seeded_mtp_uniforms import SeededMTPUniforms
+
+                fuser = getattr(self, "_seeded_uniform_fuser", None)
+                if fuser is None:
+                    fuser = self._seeded_uniform_fuser = SeededMTPUniforms()
+                if fuser.draw(sample_uniforms[:num_tokens], generators):
+                    logger.info_once("Talker MTP exact seeded uniforms: fused CUDA path")
+                    return sample_uniforms[:num_tokens]
             # Qwen3-Omni's eager predictor draws once per residual step. With
             # per-row generators it then draws each row separately; without
             # them it draws one contiguous [batch, vocab] tensor. Keep those

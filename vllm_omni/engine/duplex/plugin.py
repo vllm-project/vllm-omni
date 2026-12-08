@@ -419,6 +419,10 @@ class DuplexUnitOutputs:
 class DuplexDataPlane(ABC):
     """Projects raw stage outputs of one model into internal duplex events."""
 
+    def final_stage0_is_listen(self, output: object) -> bool:
+        """Read a final Stage0 unit's listen outcome before projecting it on the session mailbox."""
+        return False
+
     @abstractmethod
     def begin_request(self, request_id: str) -> None: ...
 

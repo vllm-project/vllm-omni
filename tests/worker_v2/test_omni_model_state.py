@@ -1411,20 +1411,52 @@ def test_first_audio_requirement_survives_eos_only_if_audio_was_queued(first_was
     assert outputs["meta"]["first_audio"].tolist() == [first_was_valid]
 
 
-@pytest.mark.parametrize("accepted", [[], ["r1"], ["r0", "r1"]])
-def test_first_audio_marker_requires_accepted_delivery(monkeypatch, accepted):
+@pytest.mark.parametrize("accepted, reloaded", [([], False), (["r1"], False), (["r0", "r1"], False), ([], True)])
+def test_first_audio_marker_requires_accepted_delivery(monkeypatch, accepted, reloaded):
     from contextlib import nullcontext
+
+    from vllm_omni.worker.mixins import OmniWorkerMixin
 
     state = _make_mtp_state()
     _fill_buffers(state, "r0", "r1")
-    state.model.first_frame_decoder = SimpleNamespace(
-        sample_rate=24000, decode=lambda codes: torch.ones(codes.shape[0], 2)
+    decoder = state.model.first_frame_decoder = SimpleNamespace(
+        sample_rate=24000,
+        named_parameters=lambda: (),
+        decode=lambda codes: torch.ones(codes.shape[0], 2),
+        release=MagicMock(),
     )
-    state._mtp_state.first_audio_stream = SimpleNamespace(wait_stream=lambda stream: None)
-    state._mtp_state.first_audio_sender = SimpleNamespace(submit=lambda ids, pcm, sr, valid: accepted)
+    stream = state._mtp_state.first_audio_stream = MagicMock()
+    sender = state._mtp_state.first_audio_sender = MagicMock()
+    sender.submit.return_value = accepted
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device: None)
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda tensor, stream: None)
+    if reloaded:
+        sender.submit.return_value = ["previous"]
+        state._mtp_state._publish_first_audio(
+            _EagerBatch([1]), [(0, 0, "previous", True)], torch.zeros(1, 1), torch.tensor([True])
+        )
+        assert state._mtp_state.first_audio_requests == {"previous"}
+        assert state._mtp_state._first_audio_valid is not None
+        worker = SimpleNamespace(
+            model_runner=SimpleNamespace(get_model=lambda: state.model, model_state=state),
+            parallel_config=SimpleNamespace(_api_process_count=1),
+        )
+        with pytest.raises(RuntimeError, match="Drain active requests"):
+            OmniWorkerMixin.prepare_first_frame_weight_change(worker, True)
+        assert state.model.first_frame_decoder is decoder
+        stream.synchronize.assert_not_called()
+        sender.close.assert_not_called()
+        decoder.release.assert_not_called()
+        state._mtp_state.release_request("previous", 0)
+        assert OmniWorkerMixin.prepare_first_frame_weight_change(worker, False)
+        assert OmniWorkerMixin.prepare_first_frame_weight_change(worker, True)
+        state.close_first_audio_sender()
+        stream.synchronize.assert_called_once_with()
+        sender.close.assert_called_once_with()
+        decoder.release.assert_called_once_with()
+        assert state.model.first_frame_decoder is None
+        assert state._mtp_state._first_audio_valid is None
     batch = _EagerBatch([1, 1])
     state._mtp_state.recorded = (
         batch,
