@@ -17,7 +17,9 @@ list of supported architectures across all modalities, see
 | AuK | `tencent/AuK`, `tencent/AuK-Flash` (assembled with `tools/prepare_auk_checkpoint.py`) | 2 (thinker encoder + DiT) | ✓ | — | instruction-driven editing, enhancement, separation; no example script (use `vllm_omni.model_extras.auk`) | 24 kHz |
 | Audio8 TTS Preview | `Audio8/Audio8-TTS-Preview-0.6b` | dual-AR | ✓ | ✓ | 11 languages | 44.1 kHz |
 | Breeze-TTS-2 | `BreezeBlue/Breeze-TTS-2` | 2 (talker + codec) | ✓ | ✓ (async chunk) | voice design / voice direction (`--instruction`) | 24 kHz |
+| Chatterbox Turbo / Original | `ResembleAI/chatterbox-turbo`, `ResembleAI/chatterbox` | 2 (AR + S3Gen/HiFT) | ✓ (no transcript) | ✓ (async chunk) | English; Original CFG / exaggeration | 24 kHz |
 | CosyVoice3 | `FunAudioLLM/Fun-CosyVoice3-0.5B-2512` | 2 (talker + code2wav) | ✓ | ✓ | — | 24 kHz |
+| Confucius4-TTS | `netease-youdao/Confucius4-TTS` | 2 (talker + S2A diffusion/BigVGAN) | ✓ (required) | — | 14 languages (`--lang`) | 22.05 kHz |
 | Fish Speech S2 Pro | `fishaudio/s2-pro` | dual-AR | ✓ | ✓ | — | 44.1 kHz |
 | Gepard-1.0 | `nineninesix/gepard-1.0` | single (native AR + NanoCodec) | — (zero-shot; cloning later) | ✓ (online) | zero-shot | 22.05 kHz |
 | GLM-TTS | `zai-org/GLM-TTS` | 2 (AR + DiT) | ✓ (required) | ✓ | — | 24 kHz |
@@ -26,10 +28,30 @@ list of supported architectures across all modalities, see
 | MOSS-TTS-Nano | `OpenMOSS-Team/MOSS-TTS-Nano` | single (AR + codec) | ✓ (required) | ✓ | voice_clone, continuation | 48 kHz |
 | OmniVoice | `k2-fsa/OmniVoice` | 2 (gen + dec) | ✓ | — | voice design, language hint | 24 kHz |
 | Qwen3-TTS | `Qwen/Qwen3-TTS-12Hz-1.7B-{CustomVoice,VoiceDesign,Base}` | 2 (talker + code2wav) | ✓ (Base) | ✓ | 3 task variants | 24 kHz |
+| VibeVoice-1.5B | `vibevoice/VibeVoice-1.5B-hf` | 1 (LLM_AR, eager) | ✓ (optional) | — | requires the retired V1 runner | 24 kHz |
 | VoxCPM2 | `openbmb/VoxCPM2` | single (native AR) | ✓ | ✓ (online) | continuation | 48 kHz |
 | IndexTTS-2 | `IndexTeam/IndexTTS-2` | 2 (AR talker + S2Mel DiT + BigVGAN) | ✓ (required) | — | emotion control (`--emo-audio`, `--emo-text`, `--emo-vector`) | 22.05 kHz |
 | IndexTTS-2.5 | native `checkpoints/` bundle | 2 (AR talker + EnhancedCodec + S2Mel DiT + BigVGAN) | ✓ (required) | — | multilingual (`--lang`) + emotion control | 22.05 kHz |
 | Voxtral TTS | `mistralai/Voxtral-4B-TTS-2603` | varies | ✓ | ✓ | voice presets | 24 kHz |
+
+For the earlier Fish Audio deployment, see [Drama 3](#fish-audio-drama-3).
+
+## Chatterbox Turbo and Original
+
+Two-stage English speech synthesis at 24 kHz, with a built-in voice or a single
+reference recording. No reference transcript is needed. Install the conditioning
+extra with `uv pip install -e '.[chatterbox]'`.
+
+Use the production `load_text_tokenizer`, `tokenize_text`, `build_prompt`, and
+`VoiceConditioning` helpers with `Omni.generate`; Original's `build_prompt` takes
+`exaggeration` and `cfg_weight` (upstream's defaults are 0.5 each). The [offline command in the
+H100 recipe](../../../recipes/ResembleAI/Chatterbox-H100.md#command)
+saves a complete mono 24 kHz WAV and uses the same preparation as serving.
+
+See the [H100 recipe](../../../recipes/ResembleAI/Chatterbox-H100.md) for
+profiles, qualification scope and concurrency limitations.
+
+---
 
 ## Common Quick Start
 
@@ -42,7 +64,7 @@ python examples/offline_inference/text_to_speech/<model>/end2end.py \
     --ref-text  "Transcript of the reference audio."
 ```
 
-`--ref-audio` and `--ref-text` are optional (text-only synthesis works without them) and must be provided together for voice cloning. The exotic scripts — Qwen3-TTS, Voxtral TTS, CosyVoice3 — accept additional model-specific flags documented in their per-model section below. Qwen3-TTS in particular uses its own argparse surface (`--query-type`, `--audio-path`, etc.) and does not follow the common shape; see its section.
+For most models, `--ref-audio` and `--ref-text` are optional for text-only synthesis but must be provided together for voice cloning. OmniVoice also accepts `--ref-audio` without `--ref-text` and transcribes the reference lazily with Whisper. Qwen3-TTS, Voxtral TTS, and CosyVoice3 accept additional model-specific flags documented in their sections below. Qwen3-TTS uses its own argparse surface with options such as `--query-type` and `--audio-path`, so it does not follow the common command shape.
 
 ---
 
@@ -104,6 +126,77 @@ smoke-test magnitudes, not a benchmark.
 
 ---
 
+## Confucius4-TTS
+
+Confucius4-TTS uses a native vLLM GPT-2 talker followed by an S2A diffusion
+decoder and BigVGAN. Reference audio is required, and inference is currently
+non-streaming.
+
+On the first connected run, vLLM-Omni downloads the model plus
+`facebook/w2v-bert-2.0`, `funasr/campplus`, and
+`nvidia/bigvgan_v2_22khz_80band_256x` as needed. For a fully offline host,
+prepare one self-contained directory:
+
+```bash
+MODEL_DIR=/models/Confucius4-TTS
+hf download netease-youdao/Confucius4-TTS --local-dir "$MODEL_DIR"
+hf download facebook/w2v-bert-2.0 \
+    --local-dir "$MODEL_DIR/pretrained/w2v-bert-2.0"
+hf download funasr/campplus campplus_cn_common.bin \
+    --local-dir "$MODEL_DIR/pretrained/campplus"
+hf download nvidia/bigvgan_v2_22khz_80band_256x \
+    --local-dir "$MODEL_DIR/bigvgan"
+```
+
+Use the packaged request helpers with either the Hugging Face model ID or
+`MODEL_DIR`. The same self-contained directory works for OpenAI Speech API
+serving.
+
+```python
+import soundfile as sf
+
+from vllm_omni import Omni
+from vllm_omni.model_extras.confucius4_tts import (
+    SAMPLE_RATE,
+    confucius4_tts_audio,
+    confucius4_tts_prompt,
+    confucius4_tts_sampling_params,
+)
+
+model = "netease-youdao/Confucius4-TTS"
+omni = Omni(model=model)
+try:
+    output = omni.generate(
+        confucius4_tts_prompt(
+            model,
+            "你好，这是一个语音合成测试。",
+            "/path/to/reference.wav",
+            lang="zh",
+        ),
+        sampling_params_list=confucius4_tts_sampling_params(),
+        use_tqdm=False,
+    )[0]
+finally:
+    omni.shutdown()
+
+sf.write("output.wav", confucius4_tts_audio(output).numpy(), SAMPLE_RATE)
+```
+
+Supported language codes are `zh`, `en`, `ja`, `ko`, `de`, `fr`, `es`, `id`,
+`it`, `th`, `pt`, `ru`, `ms`, and `vi`. The formatted prompt, including the
+language instruction, is limited to 520 tokens. The integration does not add
+text normalization or automatic long-text segmentation, so callers should
+split longer input into suitable utterances.
+
+Stage 0 generates at most 1518 semantic tokens; Stage 1 recomputes the
+matching latent rows from the finished sequence. At about 50 semantic tokens
+per second, one request yields at most about 30 seconds of audio; longer text
+is cut off without an error, and a truncation warning is logged.
+`confucius4_tts_sampling_params(max_new_tokens=...)` sets that budget and
+configures token 8193 as the stop token. Output is 22.05 kHz mono audio.
+
+---
+
 ## CosyVoice3
 
 2-stage TTS pipeline (`talker` + `code2wav`) at 24 kHz.
@@ -160,6 +253,21 @@ python examples/offline_inference/text_to_speech/cosyvoice3/end2end.py \
 
 Streaming is enabled by default via `async_chunk: true` in `vllm_omni/deploy/cosyvoice3.yaml`. Pass `--no-async-chunk` on `vllm serve` to switch to the legacy synchronous path.
 
+### Packed Flow precision
+
+The opt-in packed profiles (`cosyvoice3_full_response.yaml` and
+`cosyvoice3_packed_streaming.yaml`) disable BF16 reduced-precision GEMM
+reductions during each packed Flow solve, including eager solves, graph warmup,
+capture and replay. The previous setting is restored after every solve, so other
+models in the worker keep their own. Batch composition and graph padding can
+otherwise select a different GEMM with larger intermediate rounding errors.
+
+FlashInfer graph plans can choose different attention tiles from eager plans,
+so bitwise graph/eager equivalence is not guaranteed. Validate audio quality
+and performance using the same hardware, software and final deployment settings.
+This precision setting does not change streaming position noise or chunk-causal
+attention semantics.
+
 ### Notes
 
 - Stage 0 (`talker`) emits speech tokens; stage 1 (`code2wav`) runs flow matching + HiFiGAN to synthesize waveform.
@@ -196,6 +304,54 @@ Text → [Stage 0: AR] → Speech Tokens → [Stage 1: DiT + HiFT] → Audio (24
 - First run may be slow due to lazy loading of WhisperVQ tokenizer and CampPlus ONNX speaker embedder.
 - Default sampling: temperature=1.0, top_k=25, top_p=0.8 (RAS method).
 - The `--model` path should point to the repository root (not `llm/` subdirectory).
+
+---
+
+## Fish Audio Drama 3
+
+On vLLM 0.34, the default profile resolves both the AR and DAC stages to Model
+Runner V2. End-to-end speech generation with this profile is unvalidated.
+The following example documents the earlier deployment.
+
+35B-total / 3B-active MoE TTS at 44.1 kHz with the same DAC codec stage as
+Fish Speech S2 Pro. There is no separate example script: build the request
+with `additional_information` and size the placeholder prompt with
+`estimate_prompt_len_from_additional_information`, which returns the exact
+prompt row count. See the [Drama 3 recipe](../../../recipes/fishaudio/Drama-3.md) for details.
+
+```python
+import soundfile as sf
+import torch
+from transformers import AutoTokenizer
+
+from vllm_omni import Omni
+from vllm_omni.model_executor.models.fish_omni.fish_omni_model import FishOmniForConditionalGeneration
+
+
+def main() -> None:
+    model = "fishaudio/drama-3"
+    wav, sample_rate = sf.read("reference.wav", dtype="float32")
+    info = {
+        "text": "The quarterly report is due on Thursday, so please finish it by noon.",
+        "ref_text": "Transcript of the reference audio.",
+        "ref_audio_wav": torch.from_numpy(wav),
+        "ref_audio_sr": sample_rate,
+    }
+    prompt_len = FishOmniForConditionalGeneration.estimate_prompt_len_from_additional_information(
+        info, tokenizer=AutoTokenizer.from_pretrained(model)
+    )
+    omni = Omni(model=model)
+    for output in omni.generate([{"prompt_token_ids": [1] * prompt_len, "additional_information": info}]):
+        audio = output.outputs[0].multimodal_output["audio"]
+        audio = torch.cat(audio, dim=-1) if isinstance(audio, list) else audio
+        sf.write("output.wav", audio.float().cpu().numpy().reshape(-1), samplerate=44100)
+
+
+if __name__ == "__main__":  # Omni starts its stages in subprocesses.
+    main()
+```
+
+Leave out `ref_text`, `ref_audio_wav` and `ref_audio_sr` for synthesis without a reference voice.
 
 ---
 
@@ -312,7 +468,7 @@ Override the default text per case with `--text`, write to a custom path with `-
 
 ### Notes
 
-- Talker-only deployment — for the multimodal Ming-flash-omni example, see [`examples/offline_inference/ming_flash_omni/`](../../ming_flash_omni/).
+- Talker-only deployment — for the multimodal Ming-flash-omni example, see [`examples/offline_inference/ming_flash_omni/`](../ming_flash_omni/).
 - Deploy config: `vllm_omni/deploy/ming_flash_omni_tts.yaml` (single GPU, `enforce_eager`, `max_num_seqs: 1`).
 - Decode defaults from the Ming cookbook: `max_decode_steps=200`, `cfg=2.0`, `sigma=0.25`, `temperature=0.0`, `use_zero_spk_emb=True`.
 
@@ -361,7 +517,7 @@ python examples/offline_inference/text_to_speech/moss_tts_nano/end2end.py \
 
 ## OmniVoice
 
-Zero-shot multilingual TTS supporting 600+ languages, with three modes (auto / clone / design).
+OmniVoice creates speech in more than 600 languages. It supports text-to-speech without a reference clip, voice cloning, and voice design.
 
 ### Prerequisites
 
@@ -369,7 +525,7 @@ Zero-shot multilingual TTS supporting 600+ languages, with three modes (auto / c
 huggingface-cli download k2-fsa/OmniVoice
 ```
 
-Voice cloning requires `transformers>=5.3.0`. Auto and design modes work with `transformers>=4.57.0`.
+Voice cloning requires `transformers>=5.3.0`. Automatic voice and voice design use `transformers>=4.57.0`.
 
 ### Quick start (auto voice)
 
@@ -381,6 +537,8 @@ python examples/offline_inference/text_to_speech/omnivoice/end2end.py \
 
 ### Voice cloning
 
+With an explicit transcript, voice cloning does not load Whisper:
+
 ```bash
 python examples/offline_inference/text_to_speech/omnivoice/end2end.py \
     --model k2-fsa/OmniVoice \
@@ -388,6 +546,30 @@ python examples/offline_inference/text_to_speech/omnivoice/end2end.py \
     --ref-audio ref.wav \
     --ref-text  "This is the reference transcription."
 ```
+
+Omit `--ref-text` to use automatic transcription. The default OmniVoice deploy config loads Whisper on the worker device when the first request needs it. Set `load_asr_on_startup: true` in `additional_config.omnivoice_asr` to load it during worker startup. Set `asr_device: "cuda:0"` or `asr_device: "cpu"` in the same block to override the worker device:
+
+```bash
+python examples/offline_inference/text_to_speech/omnivoice/end2end.py \
+    --model k2-fsa/OmniVoice \
+    --text "hello" \
+    --ref-audio trump_ref.wav
+```
+
+### Reference audio processing
+
+OmniVoice prepares the reference clip before it transcribes the clip or builds the voice cloning input. It performs these steps:
+
+- It converts the clip to mono and resamples it to 24 kHz.
+- It measures the original root mean square (RMS) level. When the RMS is greater than zero and below `0.1`, it raises the waveform level to `0.1` and keeps the original RMS for output volume control.
+- When `--ref-text` is omitted, it trims a clip longer than 20 seconds at a detected silence.
+- It removes middle silence and trims silence at both edges whether the transcript is automatic or supplied by the caller.
+- It aligns the sample count down to the audio tokenizer hop size.
+- When `--ref-text` is omitted, it sends the prepared waveform to Whisper.
+- It adds a final period for English text or a Chinese full stop for Chinese text when the reference text has no ending punctuation.
+- It sends the same prepared waveform to the audio tokenizer.
+
+After decoding, OmniVoice applies silence removal, RMS scaling, fades, and padding only to voice-cloning output. Text-only output returns the decoder tensor unchanged. Output audio is mono at 24 kHz.
 
 ### Voice design
 
@@ -420,6 +602,11 @@ python examples/offline_inference/text_to_speech/omnivoice/end2end.py \
 
 - Stage 0 (Generator): Qwen3-0.6B with 32-step iterative unmasking.
 - Stage 1 (Decoder): HiggsAudioV2 RVQ + DAC at 24 kHz.
+- The default deploy config uses `openai/whisper-large-v3-turbo` for lazy ASR on
+  the worker device. Set `load_asr_on_startup: true` in `additional_config.omnivoice_asr`
+  to load it during worker startup. Set `asr_device` in the same block to use a
+  different GPU or the CPU. Supplying `--ref-text` avoids ASR.
+- Generated audio remains mono at 24 kHz.
 
 ---
 
@@ -560,11 +747,22 @@ Single-stage native AR TTS at 48 kHz. Pipeline: `feat_encoder → MiniCPM4 → F
 
 ### Prerequisites
 
+The native model requires `voxcpm==2.0.3`, including its Gradio dependency.
+After the matching vLLM and Omni source installation, run from the repository
+root using the [source dependency instructions](https://docs.vllm.ai/projects/vllm-omni/en/latest/getting_started/installation/#source-development-and-demo-dependencies):
+
 ```bash
-pip install voxcpm
-# or, for a local source checkout:
-pip install -e /path/to/voxcpm
+python tools/build_gradio_pillow13.py --output-dir /tmp/gradio-pillow13
+uv pip install 'voxcpm==2.0.3' \
+  /tmp/gradio-pillow13/gradio-6.31.0+omni.pillow13-py3-none-any.whl
+# Alternatively, add an editable VoxCPM checkout with matching 2.0.3 metadata:
+uv pip install 'voxcpm==2.0.3' -e /path/to/voxcpm \
+  /tmp/gradio-pillow13/gradio-6.31.0+omni.pillow13-py3-none-any.whl
+uv pip check
 ```
+
+The selected CPU dependency/serialization checks do not establish native
+VoxCPM inference or output acceptance.
 
 ### Quick start
 
@@ -626,7 +824,6 @@ python examples/offline_inference/text_to_speech/indextts2/end2end.py \
     --lang ja \
     --text "こんにちは、音声合成のテストです。" \
     --ref-audio /path/to/reference.wav
-
 ```
 
 ### Emotion control
@@ -743,3 +940,48 @@ python examples/offline_inference/text_to_speech/breeze_tts_2/end2end.py \
 - Output: 24 kHz mono WAV; `--max-new-tokens` caps generated frames (80 ms each).
 - Speaker tags `--voice S0`..`S9` (default `S0`) select the timbre in non-reference modes; with `--ref-audio` the timbre comes from the reference clip.
 - Deploy config: `vllm_omni/deploy/breeze_tts_2.yaml` (auto-loaded by HF `model_type`); see [`recipes/BreezeBlue/Breeze-TTS-2.md`](../../../recipes/BreezeBlue/Breeze-TTS-2.md) for the online-serving recipe.
+
+## VibeVoice
+
+This example requires Model Runner V1. VibeVoice offline TTS is unavailable with vLLM 0.34. The historical example uses the native Transformers checkpoint `vibevoice/VibeVoice-1.5B-hf` (single speaker, 24 kHz mono).
+
+```python
+import soundfile as sf
+import torch
+from vllm import SamplingParams
+
+from vllm_omni.entrypoints.omni import Omni
+from vllm_omni.model_executor.models.vibevoice.prompt import render_vibevoice_prompt
+
+text = "Hello from VibeVoice."
+cloned = {
+    "prompt": render_vibevoice_prompt(text),
+    "multi_modal_data": {"audio": sf.read("reference.wav", dtype="float32")},  # (waveform, sample_rate)
+}
+no_reference = {"prompt": render_vibevoice_prompt(text, reference=False)}
+omni = Omni(model="vibevoice/VibeVoice-1.5B-hf")  # loads vllm_omni/deploy/vibevoice.yaml
+try:
+    for name, prompt in (("cloned", cloned), ("no_reference", no_reference)):
+        output = omni.generate([prompt], [SamplingParams(max_tokens=2048)])[0].outputs[0]
+        mm = output.multimodal_output
+        audio = mm.get("audio")
+        if audio is None:
+            audio = mm.get("model_outputs")
+        if audio is None:
+            raise RuntimeError("VibeVoice returned no audio.")
+        if isinstance(audio, list):
+            if not audio:
+                raise RuntimeError("VibeVoice returned empty audio.")
+            audio = torch.cat([torch.as_tensor(chunk).reshape(-1) for chunk in audio])
+        else:
+            audio = torch.as_tensor(audio).reshape(-1)
+        sf.write(f"{name}.wav", audio.detach().cpu().numpy(), 24000)
+finally:
+    omni.close()
+```
+
+### Notes
+
+- Reference audio: at most one clip, any channel layout and sample rate (mixed to mono, resampled to 24 kHz), up to 60 s. A reference prompt without audio is rejected.
+- Without a reference there is no default voice, as in Transformers: the voice is sampled per request from the diffusion noise, so it changes between requests. Pass a reference for a stable voice.
+- Limits: offline `Omni` only, eager, single speaker, no streaming and no `/v1/audio/speech`. See [`recipes/Microsoft/VibeVoice-1.5B-H100.md`](../../../recipes/Microsoft/VibeVoice-1.5B-H100.md).

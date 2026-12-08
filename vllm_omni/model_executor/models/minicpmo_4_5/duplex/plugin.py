@@ -14,14 +14,20 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
+import math
 from base64 import b64decode
 from binascii import Error as BinasciiError
 from collections.abc import Mapping
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any, cast
+from dataclasses import dataclass, field
+from functools import lru_cache
+from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import NDArray
+from tokenizers import Tokenizer
+from vllm.multimodal.image import open_image
 from vllm.multimodal.media import MediaConnector
 from vllm.sampling_params import SamplingParams
 
@@ -32,31 +38,57 @@ from vllm_omni.engine.duplex.contracts import (
     DuplexOutputAction,
     DuplexOutputDecision,
 )
+from vllm_omni.engine.duplex.intermediate import build_duplex_append_prompt
 from vllm_omni.engine.duplex.plugin import (
+    DefaultDuplexModelSessionState,
     DuplexModelPlugin,
     DuplexRuntimeConfigError,
+    DuplexUnitOutputs,
     EncodeAudio,
     reject_changed_runtime_value,
+    reject_private_runtime_keys,
 )
+from vllm_omni.model_executor.common.duplex.payload import payload_audio
+from vllm_omni.model_executor.common.duplex.payload import payload_sample_count as _duplex_pcm_sample_count
+from vllm_omni.model_executor.common.request_outputs import coerce_int as _coerce_int
+from vllm_omni.model_executor.common.request_outputs import coerce_int_list as _coerce_int_list
+from vllm_omni.model_executor.common.request_outputs import first_completion as _first_completion
+from vllm_omni.model_executor.common.request_outputs import multimodal_output as _multimodal_output
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.capabilities import (
     minicpmo45_native_capabilities,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.data_plane import (
-    MiniCPMO45DataPlaneContext,
     MiniCPMO45DataPlaneSession,
+    is_last_tts_chunk,
 )
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.input import MiniCPMO45PcmAppendBuffer
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
+    APPEND_TEXT_TOKEN_IDS_KEY,
+    INTERRUPTION_KEY,
     MiniCPMO45DuplexPolicy,
     MiniCPMO45DuplexWindowConfig,
 )
-from vllm_omni.model_executor.models.minicpmo_4_5.duplex.session import (
-    MiniCPMO45ServingSessionState,
+from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import (
+    load_default_prompt_audio,
 )
 
 if TYPE_CHECKING:
-    import torch
     from transformers import PreTrainedTokenizerBase
     from vllm.config import ModelConfig
+
+    from vllm_omni.config.stage_config import PipelineConfig
+
+
+@dataclass(slots=True)
+class MiniCPMO45ServingSessionState(DefaultDuplexModelSessionState):
+    """Mutable model-owned state of one MiniCPM duplex session (owned by the session runner).
+
+    The runner-facing flag contract lives on ``DefaultDuplexModelSessionState``;
+    MiniCPM-o only binds its ~1 s PCM unit buffer.
+    """
+
+    audio_buffer: MiniCPMO45PcmAppendBuffer = field(default_factory=MiniCPMO45PcmAppendBuffer)
+
 
 _DUPLEX_CHUNK_SAMPLES = 16000
 _DUPLEX_SAMPLES_PER_AUDIO_TOKEN = 1600
@@ -76,23 +108,32 @@ _DUPLEX_HD_SLICES_PER_BASE_FRAME = 3
 # checkpoint's, not a constant, so it is read from the model rather than
 # assumed.
 
+#: Identifies the cached tokenizer for one deployment. Subclasses that reuse
+#: ``_tokenizers`` must look it up under this key, not a path of their own.
+TOKENIZER_KEY = "duplex_tokenizer_key"
+
 PRIVATE_RUNTIME_CONFIG_KEYS = frozenset(
     {
         "duplex_stage_sampling_params",
         "duplex_stage_max_tokens",
         "duplex_stage0_max_tokens",
         "duplex_scheduler_token_id",
+        "duplex_listen_prob_scale",
+        "duplex_listen_top_k",
+        TOKENIZER_KEY,
         "duplex_vision_tile_pixels",
         "duplex_first_append_context_tokens",
         "ref_audio_data",
         "ref_audio_format",
         "ref_audio_sample_rate_hz",
         "initial_user_text",
+        APPEND_TEXT_TOKEN_IDS_KEY,
         "duplex_window_config",
         "duplex_window_prefix_tokens",
         "duplex_window_suffix_token_ids",
         "duplex_window_previous_marker_token_ids",
         "duplex_window_special_token_ids",
+        "duplex_boundary_token_ids",
     }
 )
 
@@ -134,7 +175,7 @@ def _duplex_base_frame_blocks(frame: str, tile_pixels: int | None) -> int:
 
     try:
         raw = b64decode(frame, validate=True)
-        with Image.open(BytesIO(raw)) as image:
+        with open_image(BytesIO(raw)) as image:
             width, height = image.size
     except (BinasciiError, ValueError, OSError, Image.DecompressionBombError):
         return _DUPLEX_HD_SLICES_PER_BASE_FRAME
@@ -168,22 +209,13 @@ def _duplex_vision_tokens(payload: object, *, tile_pixels: int | None = None) ->
     return blocks * _DUPLEX_VISION_TOKENS_PER_FRAME
 
 
-def _duplex_pcm_sample_count(payload: object) -> int | None:
-    if not isinstance(payload, dict):
-        return None
-    audio = payload.get("audio") or payload.get("data")
-    if payload.get("format") != "pcm_f32le" or not isinstance(audio, str):
-        return None
-    try:
-        raw = b64decode(audio, validate=True)
-    except (BinasciiError, ValueError):
-        return None
-    return len(raw) // 4
-
-
 def duplex_payload_is_exact_chunks(payload: object) -> bool:
     sample_count = _duplex_pcm_sample_count(payload)
     return sample_count is not None and sample_count != 0 and sample_count % _DUPLEX_CHUNK_SAMPLES == 0
+
+
+def _duplex_payload_is_vision_only(payload: object) -> bool:
+    return bool(_duplex_frames(payload)) and payload_audio(payload) is None
 
 
 def duplex_first_append_unit_count(payload: object) -> int | None:
@@ -193,16 +225,21 @@ def duplex_first_append_unit_count(payload: object) -> int | None:
     return max(1, sample_count // _DUPLEX_CHUNK_SAMPLES - 1)
 
 
-def duplex_scheduler_token_budget(payload: object, *, default: int = 64, tile_pixels: int | None = None) -> int:
-    vision_tokens = _duplex_vision_tokens(payload, tile_pixels=tile_pixels)
+def _duplex_audio_token_budget(payload: object, *, default: int = 64) -> int:
     sample_count = _duplex_pcm_sample_count(payload)
     if sample_count is None:
-        return max(1, int(default)) + vision_tokens
+        return max(1, int(default))
     sample_count = max(1, sample_count)
     if sample_count % _DUPLEX_CHUNK_SAMPLES == 0:
         units = sample_count // _DUPLEX_CHUNK_SAMPLES
-        return units * (2 + _DUPLEX_CHUNK_SAMPLES // _DUPLEX_SAMPLES_PER_AUDIO_TOKEN) + vision_tokens
-    return max(16, min(768, sample_count // _DUPLEX_SAMPLES_PER_AUDIO_TOKEN + 8)) + vision_tokens
+        return units * (2 + _DUPLEX_CHUNK_SAMPLES // _DUPLEX_SAMPLES_PER_AUDIO_TOKEN)
+    return max(16, min(768, sample_count // _DUPLEX_SAMPLES_PER_AUDIO_TOKEN + 8))
+
+
+def duplex_scheduler_token_budget(payload: object, *, default: int = 64, tile_pixels: int | None = None) -> int:
+    return _duplex_audio_token_budget(payload, default=default) + _duplex_vision_tokens(
+        payload, tile_pixels=tile_pixels
+    )
 
 
 def duplex_first_append_context_reserve(runtime_config: object) -> int:
@@ -231,6 +268,41 @@ def _duplex_force_listen_count(extra_body: object) -> int:
         return 0
 
 
+def _duplex_listen_knobs(extra_body: object) -> tuple[float, int | None]:
+    """``listen_prob_scale`` / ``listen_top_k`` from the session's ``extra_body``.
+
+    The released ``streaming_generate`` takes both per call; serving keeps
+    them constant per session, and the neutral defaults (``1.0`` / ``None``)
+    leave the listen decision exactly as it stands. Invalid values fail at
+    session creation instead of silently neutralizing the request.
+    """
+    if not isinstance(extra_body, dict):
+        return 1.0, None
+    scale_raw = extra_body.get("listen_prob_scale")
+    scale = 1.0
+    if scale_raw is not None:
+        if isinstance(scale_raw, bool) or not isinstance(scale_raw, (int, float)):
+            raise MiniCPMO45ClientRuntimeConfigError(
+                "listen_prob_scale must be a number", code="invalid_listen_prob_scale"
+            )
+        scale = float(scale_raw)
+        if not math.isfinite(scale) or scale <= 0:
+            raise MiniCPMO45ClientRuntimeConfigError(
+                "listen_prob_scale must be a finite positive number", code="invalid_listen_prob_scale"
+            )
+    top_k_raw = extra_body.get("listen_top_k")
+    top_k = None
+    if top_k_raw is not None:
+        if isinstance(top_k_raw, bool) or not isinstance(top_k_raw, int):
+            raise MiniCPMO45ClientRuntimeConfigError("listen_top_k must be an integer", code="invalid_listen_top_k")
+        if top_k_raw <= 0:
+            raise MiniCPMO45ClientRuntimeConfigError(
+                "listen_top_k must be greater than zero", code="invalid_listen_top_k"
+            )
+        top_k = int(top_k_raw)
+    return scale, top_k
+
+
 def build_duplex_data_plane_prompt(
     *,
     request_id: str,
@@ -242,19 +314,51 @@ def build_duplex_data_plane_prompt(
     payload: object,
     final: bool,
 ) -> dict[str, object]:
-    tile_pixels = _duplex_vision_tile_pixels(runtime_config)
-    token_budget = duplex_scheduler_token_budget(payload, tile_pixels=tile_pixels)
-    if seq <= 1:
-        context_reserve = duplex_first_append_context_reserve(runtime_config)
-        token_budget += context_reserve
+    # Computed once: with a known tile this decodes the stacked pair's first frame.
+    # The buffer marks the first payload that actually carries PCM. A VISION
+    # unit advances the append sequence without opening the mel window, so
+    # ``seq`` alone cannot tell that the following speech is still the first
+    # audio window.
+    first_audio_window = isinstance(payload, dict) and payload.get("first_audio_window") is True
+    if first_audio_window:
+        payload = {key: value for key, value in payload.items() if key != "first_audio_window"}
+    vision_tokens = _duplex_vision_tokens(payload, tile_pixels=_duplex_vision_tile_pixels(runtime_config))
+    token_budget = _duplex_audio_token_budget(payload) + vision_tokens
+    if isinstance(payload, dict) and payload.get("type") == "text":
+        if payload.get(INTERRUPTION_KEY) is True:
+            text_tokens = 1  # Reserve a turn EOS until the scheduler knows the previous unit's accepted tail.
+        else:
+            text_ids = payload.get("text_token_ids")
+            if not isinstance(text_ids, list) or not text_ids:
+                raise ValueError("Text append requires encoded text tokens")
+            text_tokens = len(text_ids)
+        lead_tokens = duplex_first_append_context_reserve(runtime_config) if seq <= 1 else 2
+        token_budget = lead_tokens + 1 + text_tokens
+    elif _duplex_payload_is_vision_only(payload):
+        # Surplus slots are filled with </unit> pad embeddings that stay in the KV.
+        # A VISION unit is <unit> + frame blocks; later units first close the
+        # previous one with its sampled terminator + </unit>.
+        lead_tokens = duplex_first_append_context_reserve(runtime_config) if seq <= 1 else 2
+        token_budget = lead_tokens + 1 + vision_tokens
+    elif seq <= 1 or first_audio_window:
+        # After a VISION unit the session context is already in the KV. The
+        # first audio window still closes that unit (terminator + </unit>)
+        # and then builds fewer units than one per buffered second.
+        lead_tokens = 2 if seq > 1 else duplex_first_append_context_reserve(runtime_config)
         first_units = duplex_first_append_unit_count(payload)
         if first_units is not None:
-            vision_tokens = _duplex_vision_tokens(payload, tile_pixels=tile_pixels)
-            token_budget = context_reserve + first_units * 12 - 1 + vision_tokens
-    if seq > 1 and duplex_payload_is_exact_chunks(payload):
+            token_budget = lead_tokens + first_units * 12 - 1 + vision_tokens
+        else:
+            token_budget += lead_tokens
+    if seq > 1 and not first_audio_window and duplex_payload_is_exact_chunks(payload):
         token_budget += 1
         # Serving already pads the final residual audio. Stage0 does not
         # append another silent unit, so final must not reserve extra slots.
+    # Server-owned text (for example a delegated result) follows this unit's
+    # media embeddings. Reserve every token or the worker would truncate it.
+    append_text_ids = runtime_config.get(APPEND_TEXT_TOKEN_IDS_KEY)
+    if isinstance(append_text_ids, list):
+        token_budget += len(append_text_ids)
     extra_body = session_config.get("extra_body")
     raw_token_id = runtime_config.get("duplex_scheduler_token_id")
     try:
@@ -269,74 +373,36 @@ def build_duplex_data_plane_prompt(
         and payload.get("force_listen") is not True
     ):
         payload = {**payload, "force_listen": True}
-    return {
-        "prompt_token_ids": [token_id] * token_budget,
-        "model_intermediate_buffer": {
-            "request_id": request_id,
-            "global_request_id": [fence.session_id],
-            "duplex": {
-                "fence": fence,
-                "session_id": fence.session_id,
-                "epoch": fence.epoch,
-                "seq": seq,
-                "turn_id": fence.turn_id,
-                "turn_seq": turn_seq,
-                "mode": "append_audio_chunk",
-                "payload": payload,
-                "final": final,
-                "data_plane": True,
-                "session_config": dict(session_config),
-                "runtime_config": dict(runtime_config),
-                "scheduler_token_budget": token_budget,
-                "scheduler_token_id": token_id,
-            },
-        },
-    }
+    raw_listen_scale = runtime_config.get("duplex_listen_prob_scale")
+    try:
+        listen_scale = 1.0 if raw_listen_scale is None else float(raw_listen_scale)
+    except (TypeError, ValueError):
+        listen_scale = 1.0
+    raw_listen_top_k = runtime_config.get("duplex_listen_top_k")
+    try:
+        listen_top_k = max(0, int(raw_listen_top_k)) if raw_listen_top_k is not None else 0
+    except (TypeError, ValueError):
+        listen_top_k = 0
+    if isinstance(payload, dict) and (listen_scale != 1.0 or listen_top_k > 0):
+        # The released decoder's listen knobs, carried on the payload like
+        # force_listen. A session that did not ask for them samples exactly
+        # as before: neutral values never touch the payload.
+        payload = {**payload, "listen_prob_scale": listen_scale, "listen_top_k": listen_top_k}
+    return build_duplex_append_prompt(
+        request_id=request_id,
+        fence=fence,
+        session_config=session_config,
+        runtime_config=runtime_config,
+        seq=seq,
+        turn_seq=turn_seq,
+        payload=payload,
+        final=final,
+        prompt_token_ids=[token_id] * token_budget,
+        model_fields={"scheduler_token_id": token_id},
+    )
 
 
 # ---- engine policy helpers: listen decision ----
-
-
-def _coerce_int(value: object) -> int | None:
-    detach = getattr(value, "detach", None)
-    if callable(detach):
-        try:
-            flat: torch.Tensor = detach().cpu().reshape(-1)
-            if flat.numel() == 0:
-                return None
-            value = flat[0].item()
-        except Exception:
-            return None
-    try:
-        return int(cast(Any, value))  # Any: duck-typed scalar (int/float/str/tensor item)
-    except (TypeError, ValueError):
-        return None
-
-
-def _coerce_int_list(value: object) -> list[int]:
-    if value is None:
-        return []
-    if hasattr(value, "detach"):
-        try:
-            value = value.detach().cpu().reshape(-1).tolist()
-        except Exception:
-            return []
-    if not isinstance(value, (list, tuple)):
-        return []
-    return [token_id for item in value if (token_id := _coerce_int(item)) is not None]
-
-
-def _first_completion(output: object) -> object | None:
-    outputs = getattr(output, "outputs", None)
-    return outputs[0] if isinstance(outputs, list) and outputs else None
-
-
-def _multimodal_output(output: object, completion: object | None) -> dict[str, object]:
-    metadata = getattr(output, "multimodal_output", None)
-    if isinstance(metadata, dict):
-        return metadata
-    metadata = getattr(completion, "multimodal_output", None) if completion is not None else None
-    return metadata if isinstance(metadata, dict) else {}
 
 
 def _special_token_ids(metadata: dict[str, object]) -> dict[str, int]:
@@ -382,15 +448,26 @@ def _stage_config_value(runtime_config: dict[str, object], key: str, stage_id: i
 # ---- session policy helpers: tokenizer / reference audio ----
 
 
+def _tokenizer_ref(model_config: ModelConfig | None) -> tuple[str, str | None]:
+    path = getattr(model_config, "tokenizer", None) or getattr(model_config, "model", None)
+    revision = getattr(model_config, "tokenizer_revision", None) or getattr(model_config, "revision", None)
+    return (path if isinstance(path, str) else "", revision if isinstance(revision, str) else None)
+
+
+def _tokenizer_key(model_config: ModelConfig | None) -> str:
+    return json.dumps(_tokenizer_ref(model_config))
+
+
 def _load_tokenizer(model_config: ModelConfig | None) -> PreTrainedTokenizerBase | None:
-    model_path = getattr(model_config, "model", None)
-    if not isinstance(model_path, str) or not model_path:
+    tokenizer_path, revision = _tokenizer_ref(model_config)
+    if not tokenizer_path:
         return None
     try:
         from transformers import AutoTokenizer
 
         return AutoTokenizer.from_pretrained(
-            model_path,
+            tokenizer_path,
+            revision=revision,
             trust_remote_code=True,
             local_files_only=True,
         )
@@ -444,8 +521,8 @@ def _stage0_stop_token_ids(tokenizer: PreTrainedTokenizerBase | None) -> list[in
         "chunk_tts_eos_token_id",
         "listen_token_id",
     )
-    for field in stop_token_fields:
-        token = MiniCPMO45DuplexPolicy.SPECIAL_TOKEN_FIELDS[field]
+    for field_name in stop_token_fields:
+        token = MiniCPMO45DuplexPolicy.SPECIAL_TOKEN_FIELDS[field_name]
         token_id = _convert_token_to_id(tokenizer, token)
         if token_id is not None and token_id not in out:
             out.append(token_id)
@@ -479,6 +556,45 @@ async def resolve_ref_audio(ref_audio: str, *, model_config: ModelConfig | None)
     )
     wav_np, sr = await connector.fetch_audio_async(ref_audio)
     return np.asarray(wav_np, dtype=np.float32), int(sr)
+
+
+class _DefaultRefAudioMissingError(Exception):
+    """Signal an absent bundle asset without caching the miss."""
+
+
+@lru_cache(maxsize=8)
+def _load_default_ref_audio(model_ref: str, revision: str | None = None) -> tuple[NDArray[np.float32], int]:
+    """Load the prompt WAV shipped in the MiniCPM-o model snapshot.
+
+    Code2Wav already resolves the model reference and uses the same bundled
+    ``assets/HT_ref_audio.wav`` as its fallback prompt. Reuse those helpers so
+    native duplex and Code2Wav condition on the same model-owned asset. Cache
+    successful loads for each model revision so sessions reuse the same prompt
+    audio. Raise on a missing asset because lru_cache also stores ``None``.
+    """
+    loaded = load_default_prompt_audio(model_ref, revision=revision)
+    if loaded is None:
+        raise _DefaultRefAudioMissingError
+    waveform, sample_rate = loaded
+    wav_np = np.asarray(waveform, dtype=np.float32)
+    if wav_np.ndim > 1:
+        # Code2Wav's WAV reader returns (channels, samples); native duplex
+        # normalizes request references as samples-first audio.
+        wav_np = wav_np.mean(axis=0)
+    return wav_np, int(sample_rate)
+
+
+async def resolve_default_ref_audio(model_config: ModelConfig | None) -> tuple[NDArray[np.float32], int] | None:
+    """Resolve the model-bundled prompt without blocking the session loop."""
+    model_ref = getattr(model_config, "model", None)
+    if not isinstance(model_ref, str) or not model_ref:
+        return None
+    raw_revision = getattr(model_config, "revision", None)
+    revision = raw_revision if isinstance(raw_revision, str) else None
+    try:
+        return await asyncio.to_thread(_load_default_ref_audio, model_ref, revision)
+    except (_DefaultRefAudioMissingError, OSError):
+        return None
 
 
 def normalize_ref_audio(wav_np: NDArray[np.float32], sample_rate: int, *, target_sr: int) -> NDArray[np.float32]:
@@ -530,32 +646,41 @@ def _apply_first_append_context_tokens(
     runtime_config["duplex_window_suffix_token_ids"] = [int(token_id) for token_id in suffix_ids]
     marker_ids = tokenizer.encode("\n\nprevious: ", add_special_tokens=False)
     runtime_config["duplex_window_previous_marker_token_ids"] = [int(token_id) for token_id in marker_ids]
+    runtime_config["duplex_boundary_token_ids"] = MiniCPMO45DuplexPolicy.token_ids_from_tokenizer(tokenizer)
     runtime_config["duplex_window_special_token_ids"] = sorted(
         MiniCPMO45DuplexPolicy.native_special_token_ids(
-            MiniCPMO45DuplexPolicy.token_ids_from_tokenizer(tokenizer),
+            runtime_config["duplex_boundary_token_ids"],
             tokenizer_special_ids=list(getattr(tokenizer, "all_special_ids", ()) or ()),
         )
     )
 
 
 def _model_vision_tile_pixels(model_config: ModelConfig | None) -> int | None:
-    """Area of one normalization tile, from the checkpoint that will do the slicing.
+    """Area of one normalization tile, as the processor that does the slicing sees it.
 
-    ``MiniCPMVImageProcessor`` is built with ``scale_resolution=config.image_size``
-    and Stage0 loads the checkpoint's own processor, so this is per-checkpoint
-    configuration. ``None`` when it cannot be read, which keeps the reservation
-    at the sliced count.
+    Stage0 slices with the checkpoint's own processor
+    (``MiniCPMO45Stage0DuplexRuntime._load_processor_from_path``), whose
+    ``MiniCPMVImageProcessor`` takes ``scale_resolution`` from the checkpoint's
+    image-processor config: a nested ``image_processor`` entry in
+    ``processor_config.json`` if there is one, else ``preprocessor_config.json``.
+    ``get_image_processor_dict`` is that lookup. ``hf_config`` has its own
+    ``slice_config.scale_resolution`` and ``image_size``; they agree on the
+    released checkpoint, but reading them here would under-reserve as soon as
+    one side changes alone (``--hf-overrides`` reaches only ``hf_config``).
+    Local files only, like ``_load_tokenizer``. ``None`` when it cannot be
+    read, which keeps the reservation at the sliced count.
     """
-    hf_config = getattr(model_config, "hf_config", None)
-    if hf_config is None:
+    model_path = getattr(model_config, "model", None)
+    if not isinstance(model_path, str) or not model_path:
         return None
-    slice_config = getattr(hf_config, "slice_config", None)
-    side = getattr(slice_config, "scale_resolution", None)
-    if not isinstance(side, int):
-        side = slice_config.get("scale_resolution") if isinstance(slice_config, dict) else None
-    if not isinstance(side, int):
-        side = getattr(hf_config, "image_size", None)
-    if not isinstance(side, int) or side <= 0:
+    try:
+        from transformers.image_processing_base import ImageProcessingMixin
+
+        processor_dict, _ = ImageProcessingMixin.get_image_processor_dict(model_path, local_files_only=True)
+        side = processor_dict.get("scale_resolution")
+    except Exception:
+        return None
+    if not isinstance(side, int) or isinstance(side, bool) or side <= 0:
         return None
     return side * side
 
@@ -591,25 +716,43 @@ def _apply_default_scheduler_policy(
         runtime_config["duplex_vision_tile_pixels"] = tile_pixels
 
 
+def _count(state: dict[str, object], key: str) -> int:
+    """A counter kept in the input clock's per-session plugin ``state`` (fresh after every cancel)."""
+    value = state.get(key, 0)
+    return value if isinstance(value, int) else 0
+
+
 class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
     """MiniCPM-owned sampling policy, append planning, session state and output projection."""
 
     plugin_id = "minicpmo45"
     private_runtime_config_keys = PRIVATE_RUNTIME_CONFIG_KEYS
+    #: Input-clocked sessions: a unit is one 1 s chunk Stage 0 decides;
+    #: ``unit_output_complete`` below finds where Code2Wav's audio for a
+    #: speaking unit ends. Audio only: a committed turn with video frames is
+    #: split into separate VISION units (``prepare_commit_prefix``), which
+    #: the clock does not account for when the commit is deferred behind a
+    #: response.
+    supports_input_clock = True
+    input_clock_input_modalities = frozenset({"audio"})
     silence_continuation_samples = 16000
+
+    def interruption_payload(self) -> dict[str, object] | None:
+        # Stage0 places EOS before the previous unit's deferred closure, then
+        # opens a LISTEN control unit without advancing the audio encoder or
+        # replaying history. The worker owns the EOS token ID.
+        return {"type": "text", "force_listen": True, INTERRUPTION_KEY: True}
 
     def __init__(self, encode_audio: EncodeAudio) -> None:
         super().__init__(encode_audio)
         self.data_plane = MiniCPMO45DataPlaneSession(encode_audio)
-        # The tokenizer is only needed for special-token ids and the session
-        # context token count; it is the same for every session, so load it
-        # once per model path, off the orchestrator loop.
+        # Tokenization and Stage0 text decoding share a tokenizer across sessions; load it
+        # once per tokenizer path and revision, off the orchestrator loop.
         self._tokenizers: dict[str, PreTrainedTokenizerBase | None] = {}
         self._tokenizer_lock = asyncio.Lock()
 
     async def _tokenizer_for(self, model_config: ModelConfig | None) -> PreTrainedTokenizerBase | None:
-        model_path = getattr(model_config, "model", None)
-        key = model_path if isinstance(model_path, str) else ""
+        key = _tokenizer_key(model_config)
         if key in self._tokenizers:
             return self._tokenizers[key]
         async with self._tokenizer_lock:
@@ -647,6 +790,46 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             configured.append(params)
         return tuple(configured)
 
+    async def prepare_append_plan(
+        self,
+        *,
+        request_id: str,
+        fence: DuplexFence,
+        session_config: dict[str, object],
+        runtime_config: dict[str, object],
+        seq: int,
+        turn_seq: int,
+        payload: object,
+        final: bool,
+        sampling_params: object,
+    ) -> DuplexAppendPlan:
+        if isinstance(payload, dict) and payload.get("type") == "text" and payload.get(INTERRUPTION_KEY) is not True:
+            key = runtime_config.get(TOKENIZER_KEY, "")
+            tokenizer = self._tokenizers.get(key) if isinstance(key, str) else None
+            if tokenizer is None:
+                raise ValueError("MiniCPM-o text append requires the model tokenizer")
+            text = payload.get("text")
+            if not isinstance(text, str) or not text:
+                raise ValueError("Text append requires non-empty text")
+            if payload.get("opens_after_interruption") is True:
+                # After multiple speech units BOS alone can continue the cancelled answer.
+                # Use the same user/assistant boundary as a seeded text turn in resident KV.
+                text = MiniCPMO45DuplexPolicy.user_turn_text(text)
+                payload = {**payload, "text_before_unit": True}
+            text_ids = await asyncio.to_thread(tokenizer.encode, text, add_special_tokens=False)
+            payload = {**payload, "text_token_ids": text_ids}
+        return self.plan_append(
+            request_id=request_id,
+            fence=fence,
+            session_config=session_config,
+            runtime_config=runtime_config,
+            seq=seq,
+            turn_seq=turn_seq,
+            payload=payload,
+            final=final,
+            sampling_params=sampling_params,
+        )
+
     def plan_append(
         self,
         *,
@@ -674,6 +857,52 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             )
         )
 
+    def unit_output_complete(
+        self,
+        *,
+        unit: DuplexUnitOutputs | None,
+        final_stage_id: int,
+        new_output: object | None,
+        new_context: object | None,
+        state: dict[str, object],
+        runtime_config: Mapping[str, object],
+    ) -> bool:
+        """Code2Wav streams across unit boundaries without marking a segment end per unit.
+
+        The Talker->Code2Wav connector forwards whole codec windows as they
+        fill and, at every Talker segment end (one per unit), flushes the rest
+        as one chunk flagged ``tts_is_last_chunk`` (an empty marker when
+        nothing is left). Code2Wav echoes the flag on its output. A speaking
+        unit is therefore complete once its Talker segment has ended and a
+        flagged Code2Wav output was credited to it. The orchestrator reads
+        each stage's stream independently, so the two may arrive in either
+        order, and the flushes of several queued units may all arrive before
+        the first Talker segment end; the engine hands every final-stage
+        output to the oldest speaking unit. The flags are therefore counted in
+        ``state`` and consumed in unit order, one per completed unit: the
+        n-th flagged output belongs to the n-th speaking unit of the epoch.
+        (Output that overtakes the unit's Stage-0 segment end is held by the
+        engine and handed over once the unit speaks.) A Code2Wav segment end
+        alone does not complete a unit: the flag is per unit, while a segment
+        end can also be a trailing control-only snapshot of the previous unit
+        (a repeated turn end), which the engine would otherwise credit to the
+        next unit.
+        """
+        del final_stage_id, new_context, runtime_config
+        if unit is None:
+            return False
+        flushes = _count(state, "code2wav_flushes")
+        if new_output is not None and is_last_tts_chunk(_multimodal_output(new_output, _first_completion(new_output))):
+            flushes += 1
+            state["code2wav_flushes"] = flushes
+        if not unit.upstream_segment_finished:
+            return False
+        completed = _count(state, "completed_units")
+        if flushes <= completed:
+            return False
+        state["completed_units"] = completed + 1
+        return True
+
     def decide_output(
         self,
         *,
@@ -683,12 +912,16 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         segment_token_ids: tuple[int, ...],
         segment_output_metadata: dict[str, object],
         output: object,
+        streaming_context: object | None = None,
     ) -> DuplexOutputDecision | None:
-        if stage_id >= final_stage_id or not segment_finished:
+        if not segment_finished:
             return None
 
         completion = _first_completion(output)
         output_metadata = _multimodal_output(output, completion)
+        interruption = stage_id == 0 and _coerce_int(output_metadata.get(INTERRUPTION_KEY)) == 1
+        if stage_id >= final_stage_id and not interruption:
+            return None
         special_token_ids = _special_token_ids(segment_output_metadata)
         special_token_ids.update(_special_token_ids(output_metadata))
         listen_id = special_token_ids.get("listen_token_id")
@@ -697,23 +930,69 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
 
         stop_reason = getattr(completion, "stop_reason", None) if completion is not None else None
         token_ids = _completion_token_ids(completion) or list(segment_token_ids)
-        if _coerce_int(stop_reason) != listen_id and (not token_ids or token_ids[-1] != listen_id):
+        unit_ids = max(
+            (token_ids, _coerce_int_list(getattr(completion, "cumulative_token_ids", None)), list(segment_token_ids)),
+            key=len,
+        )
+        # A length-capped unit can leave TURN_EOS immediately before a later
+        # standalone LISTEN. Bound the processed snapshot by the raw unit size.
+        count = segment_output_metadata.get("segment_output_token_count")
+        if stage_id == 0 and isinstance(count, int) and count > 0:
+            unit_ids = unit_ids[-count:]
+        # Text can end its first generation unit before producing content.
+        # There is nothing for the Talker; notify the session so an opened
+        # response can advance through the normal continuation clock.
+        # The raw boundary can contain only the final token, while cumulative
+        # output also contains earlier units. The preceding unit terminator
+        # distinguishes an empty unit from speech ending on the same marker.
+        chunk_eos_id = special_token_ids.get("chunk_eos_token_id")
+        unit_terminators = {listen_id, chunk_eos_id, special_token_ids.get("chunk_tts_eos_token_id")}
+        empty_unit = (
+            not interruption
+            and _coerce_int(output_metadata.get("duplex_text_input")) == 1
+            and bool(unit_ids)
+            and unit_ids[-1] == chunk_eos_id
+            and (len(unit_ids) == 1 or unit_ids[-2] in unit_terminators)
+        )
+        if not empty_unit and _coerce_int(stop_reason) != listen_id and (not token_ids or token_ids[-1] != listen_id):
+            return None
+        # A marked control is its own append. A length-capped predecessor can
+        # leave TURN_EOS immediately before this LISTEN in cumulative output.
+        if not interruption and MiniCPMO45DuplexPolicy.speech_unit_closed_by_listen(unit_ids, special_token_ids):
+            # The unit's final speech and <|turn_eos|> must reach the Talker,
+            # or the response never ends.
             return None
 
         metadata = dict(output_metadata)
+        if interruption:
+            # Advance at the control unit's output, never when its append is
+            # queued: older units can still be running then. Downstream chunks
+            # already carry the old turn and the next Talker handoff resets it.
+            bridges = getattr(streaming_context, "bridge_states", None)
+            bridge = bridges.get("duplex") if isinstance(bridges, dict) else None
+            if isinstance(bridge, dict) and isinstance(bridge.get("model_turn_id"), int):
+                bridge["model_turn_id"] += 1
         for key, value in special_token_ids.items():
             metadata.setdefault(f"meta.{key}", value)
         metadata.update(
             {
                 "duplex_direct_response": True,
                 "duplex_native_decision": "listen",
-                "model_listen": True,
-                "listen_source": "model_listen",
+                "model_listen": not empty_unit,
+                "listen_source": "empty_input_unit" if empty_unit else "model_listen",
             }
         )
         return DuplexOutputDecision(
             action=DuplexOutputAction.DIRECT_RESPONSE,
             metadata=metadata,
+        )
+
+    def project_intermediate_output(self, *, stage_id: int, output: object, context: object) -> bool:
+        # Observe the text unit's actual model turn without consuming the
+        # Thinker output: speech still needs its normal Talker handoff.
+        return (
+            stage_id == 0
+            and _coerce_int(_multimodal_output(output, _first_completion(output)).get("duplex_text_input")) == 1
         )
 
     # ---- session policy ----
@@ -724,14 +1003,17 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
     def capabilities(self, *, max_sessions: int) -> DuplexCapabilities:
         return minicpmo45_native_capabilities(max_sessions=max_sessions)
 
+    def configure_pipeline(self, pipeline_config: PipelineConfig) -> None:
+        super().configure_pipeline(pipeline_config)
+        self.data_plane.thinker_only = not self.deployment_capabilities(max_sessions=1).emits_audio
+
     def validate_client_extra_body(self, extra_body: object) -> None:
-        if not isinstance(extra_body, dict):
-            return
-        private_keys = sorted(PRIVATE_RUNTIME_CONFIG_KEYS.intersection(extra_body))
-        if private_keys:
-            raise MiniCPMO45ClientRuntimeConfigError(
-                "duplex runtime configuration is server-owned: " + ", ".join(private_keys)
-            )
+        reject_private_runtime_keys(
+            extra_body,
+            self.private_runtime_config_keys,
+            message="duplex runtime configuration is server-owned: ",
+            error_cls=MiniCPMO45ClientRuntimeConfigError,
+        )
 
     async def prepare_runtime_config(
         self, config: DuplexSessionConfig, *, model_config: ModelConfig | None
@@ -753,7 +1035,18 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         if isinstance(initial_user_text, str) and initial_user_text:
             runtime_config["initial_user_text"] = initial_user_text
         tokenizer = await self._tokenizer_for(model_config)
+        runtime_config[TOKENIZER_KEY] = _tokenizer_key(model_config)
+        if self.data_plane.thinker_only:
+            backend = getattr(tokenizer, "backend_tokenizer", None)
+            if not isinstance(backend, Tokenizer):
+                raise DuplexRuntimeConfigError("MiniCPM-o Thinker-only output requires a fast tokenizer.")
+            self.data_plane.tokenizer = backend
         _apply_default_scheduler_policy(runtime_config, config=config, tokenizer=tokenizer, model_config=model_config)
+        listen_scale, listen_top_k = _duplex_listen_knobs(extra_body)
+        runtime_config["duplex_listen_prob_scale"] = listen_scale
+        # 0 spells "absent" so the prompt builder's tolerant read maps it back
+        # to the disabled knob.
+        runtime_config["duplex_listen_top_k"] = listen_top_k if listen_top_k is not None else 0
 
         ref_audio = config.ref_audio
         extra_ref_audio = extra_body.get("ref_audio")
@@ -765,10 +1058,16 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             extra_body.pop("tts_ref_audio")
             ref_audio = extra_tts_ref_audio
 
-        if ref_audio is None:
-            if any(str(modality).lower() == "audio" for modality in config.modalities):
+        capabilities = self.deployment_capabilities(max_sessions=1)
+        requests_audio = "audio" in capabilities.resolve_output_modalities(config.modalities)
+        default_ref_audio = None
+        if ref_audio is None and requests_audio:
+            default_ref_audio = await resolve_default_ref_audio(model_config)
+
+        if ref_audio is None and default_ref_audio is None:
+            if requests_audio:
                 raise MiniCPMO45ClientRuntimeConfigError(
-                    "MiniCPM-o duplex audio output requires ref_audio",
+                    "MiniCPM-o duplex audio output requires ref_audio or the model-bundled assets/HT_ref_audio.wav",
                     code="ref_audio_required",
                 )
             _apply_first_append_context_tokens(
@@ -781,15 +1080,15 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             config.extra_body = extra_body
             return runtime_config
 
-        wav_np, sr = await resolve_ref_audio(ref_audio, model_config=model_config)
+        if default_ref_audio is None:
+            wav_np, sr = await resolve_ref_audio(ref_audio, model_config=model_config)
+        else:
+            wav_np, sr = default_ref_audio
         # torchaudio resampling is CPU work: keep it off the orchestrator loop.
         wav_np = await asyncio.to_thread(normalize_ref_audio, wav_np, int(sr), target_sr=16000)
-        # Trim to a whole number of pooled audio embeddings (100 ms frames) so
-        # the first-append scheduler reserve can count them exactly.
-        usable = (len(wav_np) // MiniCPMO45DuplexPolicy.SAMPLES_PER_AUDIO_TOKEN) * (
-            MiniCPMO45DuplexPolicy.SAMPLES_PER_AUDIO_TOKEN
-        )
-        wav_np = wav_np[:usable]
+        # Preserve the reference waveform used by the checkpoint's prepare().
+        # Its final samples still condition the encoder even when pooling does
+        # not produce another token. Budget the actual encoder output below.
         ref_audio_bytes = np.ascontiguousarray(wav_np, dtype=np.float32).tobytes()
         runtime_config["ref_audio_data"] = base64.b64encode(ref_audio_bytes).decode("ascii")
         runtime_config["ref_audio_format"] = "pcm_f32le"
@@ -829,6 +1128,21 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             code="instructions_update_unsupported",
             error_cls=MiniCPMO45ClientRuntimeConfigError,
         )
+        listen_scale, listen_top_k = _duplex_listen_knobs(extra_body)
+        reject_changed_runtime_value(
+            listen_scale,
+            runtime_config.get("duplex_listen_prob_scale"),
+            message="listen decision knobs cannot be changed after the session is created",
+            code="listen_knobs_update_unsupported",
+            error_cls=MiniCPMO45ClientRuntimeConfigError,
+        )
+        reject_changed_runtime_value(
+            listen_top_k if listen_top_k is not None else 0,
+            runtime_config.get("duplex_listen_top_k"),
+            message="listen decision knobs cannot be changed after the session is created",
+            code="listen_knobs_update_unsupported",
+            error_cls=MiniCPMO45ClientRuntimeConfigError,
+        )
         stage_max_tokens = runtime_config.get("duplex_stage_max_tokens")
         stage_max_tokens = deepcopy(stage_max_tokens) if isinstance(stage_max_tokens, dict) else {}
         stage_max_tokens["0"] = (
@@ -863,32 +1177,10 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         except ValueError as exc:
             raise MiniCPMO45ClientRuntimeConfigError(str(exc), code="invalid_sliding_window_config") from exc
 
-    def data_plane_context(
-        self,
-        *,
-        epoch: int,
-        turn_id: int,
-        active_response_turn_id: int | None,
-        active_response_id: str | None,
-        auto_responds: bool,
-        response_format: str,
-        speed: float | None,
-        modalities: tuple[str, ...],
-    ) -> MiniCPMO45DataPlaneContext:
-        return MiniCPMO45DataPlaneContext(
-            epoch=epoch,
-            turn_id=turn_id,
-            active_response_turn_id=active_response_turn_id,
-            active_response_id=active_response_id,
-            auto_responds=auto_responds,
-            response_format=response_format,
-            speed=speed,
-            modalities=modalities,
-        )
-
 
 __all__ = [
     "PRIVATE_RUNTIME_CONFIG_KEYS",
+    "TOKENIZER_KEY",
     "MiniCPMO45ClientRuntimeConfigError",
     "MiniCPMO45DuplexPlugin",
     "build_duplex_data_plane_prompt",

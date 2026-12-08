@@ -40,9 +40,11 @@ import random
 import time
 import wave
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from bisect import bisect_left, bisect_right, insort
+from collections.abc import AsyncIterator, Awaitable, Callable, Container, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TypedDict
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -58,6 +60,12 @@ from vllm_omni.clients.utils import (
     distribution_summary,
     metric_mean,
     summarize_stage_metrics,
+)
+
+#: Errors about one tool call. The session carries on, so a consumer waiting on
+#: the response path must not fail; they stay visible through ``events()``.
+_TOOL_CALL_ERROR_CODES = frozenset(
+    {"tool_result_timeout", "invalid_function_call_output", "invalid_function_call_cancel"}
 )
 
 __all__ = [
@@ -231,7 +239,7 @@ class SessionConfig:
     model-neutral.
     """
 
-    modalities: tuple[str, ...] = ("audio", "text")
+    modalities: tuple[str, ...] | None = ("audio", "text")
     input_audio: AudioFormat = AudioFormat("pcm16", 16_000)
     output_audio: AudioFormat = AudioFormat("pcm16", 24_000)
     instructions: str | None = None
@@ -243,12 +251,14 @@ class SessionConfig:
     playback_commit_policy: str | None = None
     turn_detection: dict[str, object] | None = None
     idle_timeout_s: float | None = None
+    #: Caps the response length for every turn in the session. Left unset the
+    #: server decides, so existing callers send exactly what they sent before.
+    max_output_tokens: int | None = None
     extra_body: dict[str, object] = field(default_factory=dict)
 
     def to_session_payload(self, *, model: str) -> dict[str, object]:
         payload: dict[str, object] = {
             "model": model,
-            "modalities": list(self.modalities),
             "input_audio_format": self.input_audio.encoding,
             "output_audio_format": self.output_audio.encoding,
             # The encodings alone do not pin the rates (presets differ from the
@@ -262,6 +272,8 @@ class SessionConfig:
             },
             "turn_detection": self.turn_detection,
         }
+        if self.modalities is not None:
+            payload["modalities"] = list(self.modalities)
         if self.instructions is not None:
             payload["instructions"] = self.instructions
         if self.ref_audio is not None:
@@ -276,6 +288,8 @@ class SessionConfig:
             payload["playback_commit_policy"] = self.playback_commit_policy
         if self.idle_timeout_s is not None:
             payload["idle_timeout_s"] = self.idle_timeout_s
+        if self.max_output_tokens is not None:
+            payload["max_output_tokens"] = self.max_output_tokens
         extra_body: dict[str, object] = {"auto_response": self.auto_response}
         extra_body.update(self.extra_body)
         payload["extra_body"] = extra_body
@@ -503,6 +517,13 @@ _FATAL_RESUME_CODES = frozenset(
     }
 )
 
+#: Error codes a duplex server uses to refuse a ``response.create``: the
+#: committed turn holds nothing the model can answer, so no response will ever
+#: be produced for that ask. A caller waiting on such a request should treat
+#: these as a definitive answer rather than as a failure -- and, symmetrically,
+#: must not read them as a health signal about the session.
+DEFINITIVE_REFUSAL_CODES = frozenset({"response_create_without_input", "text_only_turn_unsupported"})
+
 
 def wrap_event(raw: dict[str, object]) -> DuplexEvent:
     event_type = raw.get("type")
@@ -667,6 +688,11 @@ class DuplexClientBase(ABC):
         self._closed = asyncio.Event()
         self._closed_marker: _ClosedMarker | None = None
         self._last_error_reason: str | None = None
+        self._event_collector: EventCollector | None = None
+
+    def attach_event_collector(self, collector: EventCollector) -> None:
+        """Record successful append sends on ``collector`` (probe / bench)."""
+        self._event_collector = collector
 
     # -- transport hooks ------------------------------------------------------
 
@@ -754,6 +780,16 @@ class DuplexClientBase(ABC):
 
     # -- input ----------------------------------------------------------------
 
+    async def append_text(self, text: str, *, force_listen: bool = False) -> None:
+        """Prefill a text fragment; force listening while more input is arriving.
+
+        Requires ``text`` in the session's input modalities. Like audio units,
+        fragments may elicit a model-native response before the next append.
+        """
+        if not text:
+            raise ValueError("append_text requires non-empty text")
+        await self.send({"type": "input.text.append", "text": text, "force_listen": force_listen})
+
     async def append_audio(
         self,
         pcm: bytes,
@@ -795,6 +831,8 @@ class DuplexClientBase(ABC):
         is_speech: bool | None = None,
         video_frames: Sequence[str] | None = None,
         stacked_video_frames: Sequence[str | None] | None = None,
+        media_origin_ms: float = 0.0,
+        unit_index: int = 0,
     ) -> int:
         """Slice ``pcm`` into ``chunk_ms`` chunks, pace, append; interleave frames.
 
@@ -808,13 +846,17 @@ class DuplexClientBase(ABC):
         close the unit yet.
 
         ``stacked_video_frames`` is the optional parallel track of composites
-        (see ``vllm_omni.experimental.fullduplex.video_stacking``): entry ``k``
+        (see ``vllm_omni.clients.video_stacking``): entry ``k``
         tiles the sub-frames captured *inside* unit ``k`` and rides the same
         append right after the base frame. ``None`` entries send the base
         frame alone.
 
         Returns the number of base frames actually sent (a clip shorter than
         the frame list leaves the tail unsent).
+
+        ``media_origin_ms`` and ``unit_index`` continue a previous call's
+        media clock. A tail streamed on its own otherwise restarts at unit 0,
+        so the append that closes the next whole second carries no frame.
         """
         input_format = self.config.input_audio
         chunk_bytes = max(input_format.byte_count(chunk_ms), input_format.bytes_per_sample)
@@ -822,8 +864,8 @@ class DuplexClientBase(ABC):
         stacked = list(stacked_video_frames or [])
 
         def units() -> Iterator[tuple[bytes, list[str] | None]]:
-            audio_end_ms = 0.0
-            frames_sent = 0
+            audio_end_ms = media_origin_ms
+            frames_sent = unit_index
             for offset in range(0, len(pcm), chunk_bytes):
                 chunk = pcm[offset : offset + chunk_bytes]
                 audio_end_ms += input_format.duration_ms(len(chunk))
@@ -839,6 +881,8 @@ class DuplexClientBase(ABC):
                 yield chunk, [frames[index]] if composite is None else [frames[index], composite]
 
         frames_sent = 0
+        stream_started_at = time.monotonic()
+        sent_duration_s = 0.0
         for chunk, unit_frames in units():
             if not chunk:
                 continue
@@ -846,7 +890,11 @@ class DuplexClientBase(ABC):
             if unit_frames:
                 frames_sent += 1
             if realtime:
-                await asyncio.sleep(input_format.duration_ms(len(chunk)) / 1000.0)
+                # Relative sleeps accumulate encoding, send, and scheduling
+                # overhead, progressively slowing the input media clock.
+                sent_duration_s += input_format.duration_ms(len(chunk)) / 1000.0
+                delay_s = stream_started_at + sent_duration_s - time.monotonic()
+                await asyncio.sleep(max(0.0, delay_s))
         return frames_sent
 
     async def commit(self, *, final: bool = True, create_response: bool | None = None) -> None:
@@ -873,6 +921,21 @@ class DuplexClientBase(ABC):
     async def clear_input(self) -> None:
         await self.send({"type": "input_audio_buffer.clear"})
 
+    # -- tool calls -------------------------------------------------------------
+
+    async def send_function_call_output(self, call_id: str, output: str) -> None:
+        """Return one function call's result to the model."""
+        await self.send(
+            {
+                "type": "conversation.item.create",
+                "item": {"type": "function_call_output", "call_id": call_id, "output": output},
+            }
+        )
+
+    async def cancel_function_call(self, call_id: str, reason: str = "cancelled") -> None:
+        """End one pending function call; ``reason="failed"`` reports a failed tool."""
+        await self.send({"type": "function_call.cancel", "call_id": call_id, "reason": reason})
+
     # -- playback contract ------------------------------------------------------
 
     async def ack_playback(
@@ -894,6 +957,47 @@ class DuplexClientBase(ABC):
         if item_id is not None:
             event["item_id"] = item_id
         await self.send(event)
+
+    # -- server-side stats -----------------------------------------------------
+
+    async def get_session_stats(
+        self,
+        *,
+        timeout_s: float = 10.0,
+        event_id: str | None = None,
+    ) -> dict[str, object]:
+        """Fetch the server's per-turn stage work and audio (``session.stats``, RFC #8325).
+
+        Needs ``capabilities.supports_session_stats`` (``duplex_session.collect_stats``
+        on the server). Busy RTF and stall ratio are derived from the returned raw
+        document by ``vllm_omni.benchmarks.duplex_session_metrics``.
+        """
+        request_id = event_id or f"evt_{uuid4().hex}"
+        # Subscribe before sending: the reply can arrive before send() returns.
+        queue = self._add_subscriber()
+        try:
+            deadline = time.monotonic() + timeout_s
+            try:
+                await asyncio.wait_for(
+                    self.send({"type": "session.stats.get", "event_id": request_id}),
+                    timeout=timeout_s,
+                )
+            except TimeoutError as exc:
+                raise asyncio.TimeoutError("timed out sending session.stats.get") from exc
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError("timed out waiting for session.stats")
+                item = await asyncio.wait_for(queue.get(), remaining)
+                if isinstance(item, _ClosedMarker):
+                    raise DuplexSessionClosedError(item.reason)
+                if isinstance(item, ErrorEvent) and item.related_event_id == request_id:
+                    raise item.to_exception()
+                if item.type == "session.stats" and item.raw.get("request_event_id") == request_id:
+                    stats = item.raw.get("stats")
+                    return stats if isinstance(stats, dict) else {}
+        finally:
+            self._remove_subscriber(queue)
 
     # -- output ----------------------------------------------------------------
 
@@ -951,7 +1055,8 @@ class DuplexClientBase(ABC):
             marker = self._closed_marker
             raise DuplexSessionClosedError(marker.reason if marker else "closed")
         payload = dict(event)
-        payload.setdefault("event_id", f"evt_{uuid4().hex}")
+        # setdefault returns the caller's id when it supplied one, ours otherwise.
+        event_id = str(payload.setdefault("event_id", f"evt_{uuid4().hex}"))
         try:
             await self._send_command(payload)
         except asyncio.CancelledError:
@@ -960,7 +1065,10 @@ class DuplexClientBase(ABC):
             raise
         except Exception as exc:
             raise DuplexConnectionError(f"send failed: {exc}") from exc
-        return payload["event_id"]
+        collector = self._event_collector
+        if collector is not None and payload.get("type") == "input_audio_buffer.append":
+            collector.note_client_append({"sent_at_s": time.monotonic(), "event_id": event_id})
+        return event_id
 
     # -- internals ---------------------------------------------------------------
 
@@ -1008,7 +1116,7 @@ class DuplexClientBase(ABC):
             item = await asyncio.wait_for(queue.get(), remaining)
             if isinstance(item, _ClosedMarker):
                 raise DuplexSessionClosedError(item.reason)
-            if isinstance(item, ErrorEvent) and item.type not in types:
+            if isinstance(item, ErrorEvent) and item.type not in types and item.code not in _TOOL_CALL_ERROR_CODES:
                 raise item.to_exception()
             if item.type in types:
                 return item
@@ -1026,6 +1134,9 @@ class DuplexClientBase(ABC):
         if not self._accept_event(data):
             return
         event = wrap_event(data)
+        # Shared across the branches below: created makes one, the rest look an
+        # existing one up and may not find it.
+        handle: ResponseHandle | None
 
         if isinstance(event, SessionResumed):
             self._adopt_session(event)
@@ -1084,7 +1195,8 @@ class DuplexClientBase(ABC):
             # A rejected request produces no response; surface the rejection
             # on the response path too so a consumer waiting in responses()
             # is not left waiting forever (see the responses() docstring).
-            _put_drop_oldest(self._response_queue, _ErrorMarker(event))
+            if event.code not in _TOOL_CALL_ERROR_CODES:
+                _put_drop_oldest(self._response_queue, _ErrorMarker(event))
             # Keep the text for the close that usually follows: a client that
             # is streaming input is inside send(), not draining responses(),
             # and would otherwise only ever see "closed".
@@ -1110,12 +1222,20 @@ class DuplexClientBase(ABC):
         for handle in self._responses.values():
             handle._finish(None)
         self._responses.clear()
-        for queue in (*self._subscribers, self._response_queue):
+        # Subscriber and response queues carry different item types; the marker
+        # goes to both, so widen to the common Queue rather than to object.
+        queues: tuple[asyncio.Queue, ...] = (*self._subscribers, self._response_queue)
+        for queue in queues:
             _put_drop_oldest(queue, marker)
 
 
 class DuplexClient(DuplexClientBase):
-    """Async client for one duplex session over ``/v1/realtime?duplex=1``."""
+    """Async client for one duplex session over ``/v1/realtime?duplex=1``.
+
+    ``extra_headers`` are sent on initial and resumed WebSocket handshakes by
+    the built-in transport. A custom ``connect`` callback owns its connection
+    options, including headers.
+    """
 
     def __init__(
         self,
@@ -1123,6 +1243,7 @@ class DuplexClient(DuplexClientBase):
         *,
         model: str,
         config: SessionConfig | None = None,
+        extra_headers: Mapping[str, str] | None = None,
         reconnect: ReconnectPolicy | None = ReconnectPolicy(),
         heartbeat_interval_s: float | None = 30.0,
         handshake_timeout_s: float = 30.0,
@@ -1130,6 +1251,7 @@ class DuplexClient(DuplexClientBase):
     ) -> None:
         super().__init__(model=model, config=config, handshake_timeout_s=handshake_timeout_s)
         self.url = url
+        self._extra_headers = dict(extra_headers) if extra_headers is not None else None
         self.resume_token: str | None = None
         self._reconnect = reconnect
         self._heartbeat_interval_s = heartbeat_interval_s
@@ -1193,7 +1315,14 @@ class DuplexClient(DuplexClientBase):
         except ImportError as exc:  # pragma: no cover - websockets is a pinned dep
             raise DuplexConnectionError("The duplex client requires the 'websockets' package") from exc
         try:
-            return await websockets.connect(url, max_size=_MAX_FRAME_BYTES)
+            # Startup warmup can hold the HTTP upgrade before session.created.
+            # Use the caller's handshake budget for this transport phase too.
+            return await websockets.connect(
+                url,
+                additional_headers=self._extra_headers,
+                max_size=_MAX_FRAME_BYTES,
+                open_timeout=self._handshake_timeout_s,
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -1233,7 +1362,13 @@ class DuplexClient(DuplexClientBase):
         while True:
             try:
                 while True:
-                    raw = await self._ws.recv()
+                    # Re-read per message: _attempt_resume swaps the transport.
+                    # Raising here lands in the same handler an AttributeError
+                    # on a missing transport used to.
+                    ws = self._ws
+                    if ws is None:
+                        raise DuplexConnectionError("transport is not connected")
+                    raw = await ws.recv()
                     if isinstance(raw, (bytes, bytearray)):
                         continue
                     try:
@@ -1348,6 +1483,17 @@ class DuplexClient(DuplexClientBase):
 # Test/benchmark collector
 
 
+def _response_created_modalities(event: dict[str, object]) -> frozenset[str] | None:
+    response = event.get("response")
+    if not isinstance(response, dict):
+        return None
+    for key in ("output_modalities", "modalities"):
+        value = response.get(key)
+        if isinstance(value, list) and value:
+            return frozenset(map(str, value))
+    return None
+
+
 def _event_stage_metrics(event: dict[str, object]) -> dict[str, object] | None:
     candidates: list[object] = [event.get("vllm_omni")]
     metadata = event.get("metadata")
@@ -1395,6 +1541,24 @@ def _event_response_request_metrics(event: dict[str, object]) -> dict[str, objec
     return None
 
 
+class ClientAppendStamp(TypedDict):
+    """One successful ``input_audio_buffer.append`` send on the client clock."""
+
+    sent_at_s: float
+    event_id: str
+
+
+_CLIENT_APPEND_TTFP_ORIGIN = (
+    "last input_audio_buffer.append client send before this response.created receive "
+    "(after the previous response.created receive or after_s) to first audio packet"
+)
+_CLIENT_APPEND_RTF_ORIGIN = (
+    "last input_audio_buffer.append client send before this response.created receive "
+    "(after the previous response.created receive or after_s) to last audio packet "
+    "divided by emitted audio duration"
+)
+
+
 class EventCollector:
     """Accumulate events for assertions and latency summaries (tests/benchmarks).
 
@@ -1408,6 +1572,38 @@ class EventCollector:
         self.response_audio: dict[str, list[bytes]] = {}
         self.response_ids: list[str] = []
         self.output_sample_rate_hz = 24_000
+        self.client_appends: list[ClientAppendStamp] = []
+        self._append_sent_at_s: list[float] = []
+        self._response_created_at_s: dict[str, float] = {}
+
+    def note_client_append(self, record: ClientAppendStamp) -> None:
+        """Record one successful append send (same monotonic clock as ``add``)."""
+        sent_at_s = float(record["sent_at_s"])
+        self.client_appends.append(record)
+        insort(self._append_sent_at_s, sent_at_s)
+
+    def _client_append_origin_s(
+        self,
+        *,
+        after_s: float,
+        response_created_at_s: float | None,
+        response_id: str | None,
+    ) -> float | None:
+        if response_created_at_s is None:
+            return None
+        prev_created_at_s = after_s
+        if response_id is not None:
+            try:
+                previous_index = self.response_ids.index(response_id) - 1
+            except ValueError:
+                previous_index = -1
+            if previous_index >= 0:
+                prev_created_at_s = self._response_created_at_s.get(self.response_ids[previous_index], after_s)
+        lo = bisect_left(self._append_sent_at_s, prev_created_at_s)
+        hi = bisect_right(self._append_sent_at_s, response_created_at_s)
+        if lo >= hi:
+            return None
+        return self._append_sent_at_s[hi - 1]
 
     async def consume(self, client: DuplexClientBase) -> None:
         """Subscribe to ``client`` and collect until the session ends."""
@@ -1433,6 +1629,7 @@ class EventCollector:
         response_id = wrapped.response_id
         if stored_event.get("type") == "response.created" and response_id and response_id not in self.response_ids:
             self.response_ids.append(response_id)
+            self._response_created_at_s[response_id] = received_at
         if stored_event.get("type") in _AUDIO_DELTA_TYPES:
             chunk = wrapped.audio
             if chunk and response_id:
@@ -1451,8 +1648,18 @@ class EventCollector:
             chunk for response_id in self.response_ids for chunk in self.response_audio.get(response_id, ())
         )
 
-    def errors(self) -> list[dict[str, object]]:
-        return [event for event in self.events if event.get("type") == "error"]
+    def errors(self, exclude_indexes: Container[int] = frozenset()) -> list[dict[str, object]]:
+        """Collected ``error`` events, optionally skipping forgive-list indexes.
+
+        ``exclude_indexes`` refers to positions in :attr:`events`, so callers
+        that forgive specific errors keep a single definition of what an error
+        is instead of re-filtering ``events`` themselves.
+        """
+        return [
+            event
+            for index, event in enumerate(self.events)
+            if event.get("type") == "error" and index not in exclude_indexes
+        ]
 
     def response_is_done(self, response_id: str) -> bool:
         return any(
@@ -1583,6 +1790,7 @@ class EventCollector:
         first_text_received_at_s: float | None = None
         audio_received_at_s: list[float] = []
         cumulative_audio_ms: list[float] = []
+        created_modalities: frozenset[str] | None = None
         for event, received_at_s in zip(self.events, self.event_received_at_s, strict=True):
             if received_at_s < after_s:
                 continue
@@ -1591,6 +1799,7 @@ class EventCollector:
                 continue
             if event.get("type") == "response.created" and response_created_at_s is None:
                 response_created_at_s = received_at_s
+                created_modalities = _response_created_modalities(event)
             if (
                 event.get("type")
                 in {
@@ -1608,7 +1817,7 @@ class EventCollector:
             if isinstance(stage_metrics, dict):
                 for stage_id, stage_snapshot in stage_metrics.items():
                     if isinstance(stage_snapshot, dict):
-                        observed_stage_metrics[str(stage_id)] = stage_snapshot
+                        observed_stage_metrics[str(stage_id)] = dict(stage_snapshot)
 
             event_request_metrics = _event_response_request_metrics(event)
             if event_request_metrics is not None:
@@ -1626,8 +1835,16 @@ class EventCollector:
                 cumulative_audio_ms.append(max(0.0, float(duration_ms)))
 
         result: dict[str, object] = {}
+        if not audio_received_at_s and (
+            first_text_received_at_s is not None
+            or (created_modalities is not None and "audio" not in created_modalities)
+        ):
+            # Still a text turn if it ended before its first text delta.
+            result["output_modality"] = "text"
         stage0_metrics = observed_stage_metrics.get("0")
         if observed_stage_metrics:
+            # Preserve raw cumulative snapshots for the shared benchmark aggregator.
+            result["stage_metrics"] = observed_stage_metrics
             stages = {
                 stage_id: _stage_engine_metrics_block(stage_snapshot)
                 for stage_id, stage_snapshot in sorted(
@@ -1639,6 +1856,16 @@ class EventCollector:
             if "0" in stages:
                 result["stage0_tokens"] = stages["0"]
 
+        if not audio_received_at_s and first_text_received_at_s is not None:
+            result["request_metrics"] = self._text_only_request_metrics(
+                response_request_metrics,
+                stage0_metrics=stage0_metrics,
+                request_started_at_s=(
+                    input_committed_at_s if input_committed_at_s is not None else response_created_at_s
+                ),
+                committed=input_committed_at_s is not None,
+                first_text_received_at_s=first_text_received_at_s,
+            )
         if audio_received_at_s:
             intervals_ms = [
                 (current - previous) * 1000.0 for previous, current in zip(audio_received_at_s, audio_received_at_s[1:])
@@ -1753,7 +1980,66 @@ class EventCollector:
                         stage0_metrics.get("vllm_tpot_ms"),
                         nonnegative=True,
                     )
+                client_started_at_s = self._client_append_origin_s(
+                    after_s=after_s,
+                    response_created_at_s=response_created_at_s,
+                    response_id=response_id,
+                )
+                if client_started_at_s is not None:
+                    request_metrics = result["request_metrics"]
+                    assert isinstance(request_metrics, dict)
+                    request_metrics["client_ttfp_ms"] = _rounded_ms(
+                        (audio_received_at_s[0] - client_started_at_s) * 1000.0
+                    )
+                    request_metrics["client_audio_generation_ms"] = _rounded_ms(
+                        max(0.0, (audio_received_at_s[-1] - client_started_at_s) * 1000.0)
+                    )
+                    request_metrics["client_measurement_origin"] = {
+                        "ttfp": _CLIENT_APPEND_TTFP_ORIGIN,
+                        "rtf": _CLIENT_APPEND_RTF_ORIGIN,
+                    }
         return result
+
+    @staticmethod
+    def _text_only_request_metrics(
+        response_request_metrics: dict[str, object],
+        *,
+        stage0_metrics: dict[str, object] | None,
+        request_started_at_s: float | None,
+        committed: bool,
+        first_text_received_at_s: float,
+    ) -> dict[str, object]:
+        server_ttft_ms = _finite_number(response_request_metrics.get("ttft_ms"), nonnegative=True)
+        if server_ttft_ms is not None:
+            origin = "native request start to first text output"
+            server_origins = response_request_metrics.get("measurement_origin")
+            if isinstance(server_origins, dict) and isinstance(server_origins.get("ttft"), str):
+                origin = server_origins["ttft"]
+            ttft_ms: float | None = server_ttft_ms
+        else:
+            origin = (
+                "input_audio_buffer.commit client send to first non-empty text delta"
+                if committed
+                else "response.created client receive to first non-empty text delta"
+            )
+            ttft_ms = (
+                _rounded_ms((first_text_received_at_s - request_started_at_s) * 1000.0)
+                if request_started_at_s is not None
+                else None
+            )
+        resolved_origin = {"ttft": origin}
+        metrics: dict[str, object] = {
+            "source": (
+                "server_request_start_and_client_receive" if server_ttft_ms is not None else "client_monotonic_receive"
+            ),
+            "output_modality": "text",
+            "measurement_origin": resolved_origin,
+            "ttft_ms": ttft_ms,
+        }
+        if stage0_metrics is not None:
+            resolved_origin["tpot"] = "Stage-0 engine mean time per output token"
+            metrics["tpot_ms"] = _finite_number(stage0_metrics.get("vllm_tpot_ms"), nonnegative=True)
+        return metrics
 
     def _format_for_bytes(self) -> AudioFormat:
         return AudioFormat("pcm16", self.output_sample_rate_hz)
@@ -1889,13 +2175,29 @@ def summarize_session_request_metrics(
 
     Aggregatable fields are nested as ``{count, mean, p50, p99}``.
     """
+    text_turn_count = sum(1 for metrics in request_metrics if metrics.get("output_modality") == "text")
     summary: dict[str, object] = {
         "session_id": session_id,
-        "audio_turn_count": len(request_metrics),
+        "audio_turn_count": len(request_metrics) - text_turn_count,
         "ttft_ms": distribution_summary(_finite_metric_values(request_metrics, "ttft_ms")),
         "ttfp_ms": distribution_summary(_finite_metric_values(request_metrics, "ttfp_ms")),
         "rtf": distribution_summary(_finite_metric_values(request_metrics, "rtf"), digits=6),
     }
+    if text_turn_count:
+        summary["text_turn_count"] = text_turn_count
+    if (client_ttfp := distribution_summary(_finite_metric_values(request_metrics, "client_ttfp_ms"))) is not None:
+        summary["client_ttfp_ms"] = client_ttfp
+    if (client_rtf := distribution_summary(_finite_metric_values(request_metrics, "client_rtf"), digits=6)) is not None:
+        summary["client_rtf"] = client_rtf
+    # Server-side session stats (RFC #8325), present when the server collects them.
+    for name in ("busy_rtf", "stall_ratio"):
+        if (distribution := distribution_summary(_finite_metric_values(request_metrics, name), digits=6)) is not None:
+            summary[name] = distribution
+    if any("server_stats_final" in metrics for metrics in request_metrics):
+        # Those means cover final turns only; report how many of the audio turns that is.
+        summary["server_stats_final_count"] = sum(
+            1 for metrics in request_metrics if metrics.get("server_stats_final") is True
+        )
     if (tpot := distribution_summary(_finite_metric_values(request_metrics, "tpot_ms", positive=True))) is not None:
         summary["tpot_ms"] = tpot
     if (stages := summarize_stage_metrics(request_metrics)) is not None:
@@ -1909,7 +2211,12 @@ async def acknowledge_collected_playback(client: DuplexClientBase, collector: Ev
     A response that has produced no audio yet is still acked (0 ms) unless it
     already finished: the ack checkpoints the response's history position on
     the server, so a user input committed later cannot displace it.
+
+    A deployment with ``supports_playback_ack=False`` rejects ACKs, so none is sent.
     """
+    capabilities = getattr(client, "session_info", {}).get("capabilities")
+    if isinstance(capabilities, dict) and capabilities.get("supports_playback_ack") is False:
+        return
     output_format = AudioFormat("pcm16", collector.output_sample_rate_hz)
     for response_id in collector.response_ids:
         pcm16 = collector.audio_bytes(response_id)

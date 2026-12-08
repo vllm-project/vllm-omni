@@ -12,24 +12,18 @@ This guide will help you quickly get started with vLLM-Omni to perform:
 
 ## Installation
 
-For installation on GPU from source:
+Install the matching v0.34.0 packages in a fresh CUDA environment (Linux, CUDA 13.0):
 
 ```bash
 uv venv --python 3.12 --seed
 source .venv/bin/activate
-
-# On CUDA
-uv pip install vllm==0.30.0 --torch-backend=auto
-
-# On ROCm
-uv pip install vllm==0.30.0+rocm723 --extra-index-url https://wheels.vllm.ai/rocm/0.30.0/rocm723
-
-git clone https://github.com/vllm-project/vllm-omni.git
-cd vllm-omni
-uv pip install -e .
+uv pip install vllm==0.34.0 --torch-backend=cu130
+uv pip install vllm-omni==0.34.0
+uv pip check
 ```
 
-For additional installation methods — please see the [installation guide](installation/README.md).
+For Docker, source builds, other platforms, or upgrades from older releases,
+see the [installation guide](installation/README.md).
 
 !!! note
     It is important to install the same major & minor version of vLLM and vLLM Omni, otherwise things may not work as expected. If the versions are misaligned, you will see a warning when you import vLLM Omni.

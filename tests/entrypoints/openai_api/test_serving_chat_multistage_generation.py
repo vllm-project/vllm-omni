@@ -41,6 +41,7 @@ def test_build_multistage_generation_inputs_applies_stage_specific_overrides(ser
     reference_image = Image.new("RGB", (24, 24), color="green")
     extra_body = {
         "negative_prompt": "blurry",
+        "num_outputs_per_prompt": 2,
         "num_inference_steps": 28,
         "guidance_scale": 7.5,
         "true_cfg_scale": 5.0,
@@ -63,7 +64,12 @@ def test_build_multistage_generation_inputs_applies_stage_specific_overrides(ser
     assert engine_prompt["prompt"] == "draw a robot"
     assert engine_prompt["modalities"] == ["img2img"]
     assert engine_prompt["negative_prompt"] == "blurry"
-    assert engine_prompt["mm_processor_kwargs"] == {"target_h": 768, "target_w": 1024, "vae_generator_seed": 0}
+    assert engine_prompt["mm_processor_kwargs"] == {
+        "target_h": 768,
+        "target_w": 1024,
+        "vae_generator_seed": 0,
+        "modalities": ["img2img"],
+    }
     assert engine_prompt["multi_modal_data"]["img2img"].size == (24, 24)
 
     assert len(sampling_params_list) == 3
@@ -93,6 +99,73 @@ def test_build_multistage_generation_inputs_applies_stage_specific_overrides(ser
     assert engine.default_sampling_params_list[1].lora_request is None
     assert engine.default_sampling_params_list[2].resolution == 640
     assert engine.default_sampling_params_list[2].lora_request is None
+
+
+@pytest.mark.parametrize(
+    ("gen_params", "expected"),
+    [
+        (
+            OmniDiffusionSamplingParams(height=1024, width=1024),
+            {"target_h": 1024, "target_w": 1024, "modalities": ["image"]},
+        ),
+        # /v1/images/generations without ``size``: no height/width/seed.
+        (OmniDiffusionSamplingParams(), {"modalities": ["image"]}),
+    ],
+)
+def test_build_multistage_generation_inputs_forwards_modalities_to_mm_processor(serving_chat, gen_params, expected):
+    """MM processors such as Ming-Image read ``modalities`` from mm_processor_kwargs.
+
+    The chat image-generation path already forwards them; /v1/images/generations
+    must too, with or without ``size``, or Ming-Image skips its image-generation
+    template and the thinker2image bridge rejects the prompt.
+    """
+    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+
+    engine = SimpleNamespace(
+        stage_configs=[
+            SimpleNamespace(stage_type="llm", is_comprehension=True),
+            SimpleNamespace(stage_type="diffusion", is_comprehension=False),
+        ],
+        default_sampling_params_list=[SamplingParams(temperature=0.0), OmniDiffusionSamplingParams()],
+    )
+
+    engine_prompt, _ = OmniOpenAIServingChat._build_multistage_generation_inputs(
+        serving_chat,
+        engine=engine,
+        prompt="a red apple",
+        extra_body={},
+        reference_images=[],
+        gen_params=gen_params,
+    )
+
+    assert engine_prompt["modalities"] == ["image"]
+    assert engine_prompt["mm_processor_kwargs"] == expected
+
+
+def test_build_multistage_generation_inputs_forwards_img2img_modalities_without_size(serving_chat):
+    """/v1/images/edits with the default ``size=auto`` and no seed sends no height/width/seed."""
+    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+
+    engine = SimpleNamespace(
+        stage_configs=[
+            SimpleNamespace(stage_type="llm", is_comprehension=True),
+            SimpleNamespace(stage_type="diffusion", is_comprehension=False),
+        ],
+        default_sampling_params_list=[SamplingParams(temperature=0.0), OmniDiffusionSamplingParams()],
+    )
+    reference = Image.new("RGB", (24, 24))
+
+    engine_prompt, _ = OmniOpenAIServingChat._build_multistage_generation_inputs(
+        serving_chat,
+        engine=engine,
+        prompt="make the apple green",
+        extra_body={},
+        reference_images=[reference],
+        gen_params=OmniDiffusionSamplingParams(),
+    )
+
+    assert engine_prompt["mm_processor_kwargs"] == {"modalities": ["img2img"]}
+    assert engine_prompt["multi_modal_data"] == {"img2img": reference}
 
 
 @pytest.mark.parametrize("extra_body", [{}, {"bot_task": "think"}])
@@ -194,6 +267,28 @@ def test_needs_multistage_multimodal_split_detects_aura_handoff(serving_chat):
     )
 
     assert serving_chat._needs_multistage_multimodal_split() is True
+
+
+def test_joyai_asr_profile_bypasses_asr_without_audio(serving_chat):
+    from vllm_omni.entrypoints.async_omni import AsyncOmni
+    from vllm_omni.model_executor.models.joyai_vl_interaction.pipeline import JOYAI_VL_INTERACTION_ASR_PIPELINE
+
+    engine_client = object.__new__(AsyncOmni)
+    engine_client.engine = SimpleNamespace(stage_configs=list(JOYAI_VL_INTERACTION_ASR_PIPELINE.stages))
+    serving_chat.engine_client = engine_client
+    image = {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,abc"}}
+    audio = {"type": "input_audio", "input_audio": {"data": "abc", "format": "wav"}}
+
+    def entry_stage_id(content):
+        modalities = serving_chat._input_modalities([{"role": "user", "content": content}])
+        return engine_client.resolve_entry_stage_id(modalities)
+
+    # Audio enters at Qwen3-ASR, which defers the image/video parts to JoyAI.
+    assert entry_stage_id([audio, image]) == 0
+    assert serving_chat._deferred_multimodal_modalities() == {"image", "video"}
+    # Without audio the request enters at JoyAI directly.
+    assert entry_stage_id([image]) == 1
+    assert entry_stage_id("What happened?") == 1
 
 
 def test_build_multistage_generation_inputs_multi_image_emits_n_img_placeholders(serving_chat):

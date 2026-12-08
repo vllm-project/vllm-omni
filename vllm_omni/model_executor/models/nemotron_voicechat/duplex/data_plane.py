@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
@@ -18,13 +18,12 @@ from vllm.logger import init_logger
 from vllm_omni.engine.duplex.contracts import (
     duplex_resource_request_belongs_to_session,
 )
+from vllm_omni.engine.duplex.plugin import DuplexDataPlane, EncodeAudio
 from vllm_omni.outputs.duplex import (
     get_duplex_output_decision,
 )
 
 logger = init_logger(__name__)
-
-EncodeAudio = Callable[[object, int, str, float | None], str | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +40,7 @@ class NemotronVoiceChatDataPlaneContext:
 class _RequestState:
     text_frames: int = 0
     audio_frames: int = 0
+    suppressed_audio_frames: set[int] = field(default_factory=set)
     pending_speech_end_frames: list[int] = field(default_factory=list)
     function_active: bool = False
     function_tokens: list[int] = field(default_factory=list)
@@ -137,7 +137,7 @@ def _speech_end_event(request_id: str) -> dict[str, object]:
     }
 
 
-class NemotronVoiceChatDataPlaneSession:
+class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
     """Join frame-locked text/function outputs with Stage-2 audio."""
 
     def __init__(self, encode_audio: EncodeAudio) -> None:
@@ -148,7 +148,14 @@ class NemotronVoiceChatDataPlaneSession:
         self._special_ids: dict[str, int] | None = None
 
     def configure_runtime(self, runtime_config: Mapping[str, object], *, tokenizer: Any | None = None) -> None:
-        """Install the serving-resolved tokenizer contract as the sole truth."""
+        """Install the serving-resolved tokenizer contract as the sole truth.
+
+        The data plane instance is engine-scoped (one per loaded plugin) while
+        :meth:`configure_runtime` runs once per session open. The contract is a
+        function of the checkpoint, so reconfiguration must be idempotent — a
+        second session that resolves a *different* contract indicates a server
+        bug or a mixed deployment and is rejected in the open path.
+        """
         try:
             special_ids = {
                 "bos": int(runtime_config["nvc_text_bos_id"]),
@@ -162,9 +169,15 @@ class NemotronVoiceChatDataPlaneSession:
         tokenizer_ref = runtime_config.get("nvc_tokenizer_ref")
         if not isinstance(tokenizer_ref, str) or not tokenizer_ref:
             raise ValueError("Nemotron VoiceChat data plane requires nvc_tokenizer_ref")
+        if self._special_ids is not None and (self._special_ids != special_ids or self._tokenizer_ref != tokenizer_ref):
+            raise ValueError(
+                "Nemotron VoiceChat data plane is engine-scoped: a later session resolved a "
+                f"different token contract ({self._tokenizer_ref!r} -> {tokenizer_ref!r})"
+            )
         self._special_ids = special_ids
         self._tokenizer_ref = tokenizer_ref
-        self._tokenizer = tokenizer
+        if tokenizer is not None:
+            self._tokenizer = tokenizer
 
     def begin_request(self, request_id: str) -> None:
         self._requests.setdefault(request_id, _RequestState()).terminal = False
@@ -185,24 +198,23 @@ class NemotronVoiceChatDataPlaneSession:
             if duplex_resource_request_belongs_to_session(request_id, session_id):
                 self._requests.pop(request_id, None)
 
-    def _load_tokenizer(self):
-        if self._tokenizer is None:
-            from transformers import AutoTokenizer
-
-            if self._tokenizer_ref is None:
-                raise RuntimeError("Nemotron VoiceChat data plane was used before runtime configuration")
-            self._tokenizer = AutoTokenizer.from_pretrained(self._tokenizer_ref, trust_remote_code=False)
-        return self._tokenizer
-
     def _ids(self) -> dict[str, int]:
         if self._special_ids is None:
             raise RuntimeError("Nemotron VoiceChat data plane was used before runtime configuration")
         return self._special_ids
 
     def _decode(self, token_ids: list[int]) -> str:
+        """Decode token ids on the projection path; the tokenizer must already be installed.
+
+        ``configure_runtime`` (called from the plugin's ``prepare_runtime_config`` during
+        session open, off the event loop) is the only place a tokenizer is loaded.
+        """
         if not token_ids:
             return ""
-        return str(self._load_tokenizer().decode(token_ids, skip_special_tokens=True))
+        tokenizer = self._tokenizer
+        if tokenizer is None:
+            raise RuntimeError("Nemotron VoiceChat data plane was used before runtime configuration")
+        return str(tokenizer.decode(token_ids, skip_special_tokens=True))
 
     def project(
         self,
@@ -243,6 +255,10 @@ class NemotronVoiceChatDataPlaneSession:
                 )
             for token_id in text_ids[-1:]:
                 state.text_frames += 1
+                # Bind suppression to the originating acoustic frame, not to
+                # the session's current call state when the codec catches up.
+                if _coerce_ints(metadata.get("nvc_function_fast_path"))[-1:] == [1]:
+                    state.suppressed_audio_frames.add(state.text_frames)
                 if token_id == ids["eos"]:
                     if state.audio_frames >= state.text_frames:
                         yield _speech_end_event(request_id)
@@ -280,11 +296,6 @@ class NemotronVoiceChatDataPlaneSession:
         audio = _audio_value(metadata)
         sample_rate = _sample_rate(metadata)
         sample_count = _audio_samples(audio)
-        encoded = (
-            self._encode_audio(audio, sample_rate, context.response_format, context.speed)
-            if wants_audio and audio is not None
-            else None
-        )
         audio_chunk_complete = sample_count > 0
         if audio_chunk_complete:
             # A native-duplex Stage-2 segment can contain one or more 80 ms
@@ -293,7 +304,33 @@ class NemotronVoiceChatDataPlaneSession:
             # ``finished=False`` across scheduler wakes; a non-empty decoded
             # chunk, not request lifetime, is the audio-coverage signal.
             duration_ms = sample_count * 1000 / max(1, sample_rate)
-            state.audio_frames += max(1, round(duration_ms / 80))
+            frame_count = max(1, round(duration_ms / 80))
+            # The causal codec preserves per-request acoustic order; Stage 0
+            # and Stage 2 can be arbitrarily far apart on that same timeline.
+            first_frame = state.audio_frames + 1
+            state.audio_frames += frame_count
+            suppressed = state.suppressed_audio_frames.intersection(range(first_frame, state.audio_frames + 1))
+            if suppressed:
+                audio = audio.reshape(-1) if isinstance(audio, torch.Tensor) else np.asarray(audio).reshape(-1)
+                samples_per_frame = max(1, round(sample_rate * 0.08))
+                kept = [
+                    audio[offset * samples_per_frame : (offset + 1) * samples_per_frame]
+                    for offset in range(frame_count)
+                    if first_frame + offset not in suppressed
+                ]
+                if not kept:
+                    audio = None
+                elif isinstance(audio, torch.Tensor):
+                    audio = torch.cat(kept)
+                else:
+                    audio = np.concatenate(kept)
+                state.suppressed_audio_frames.difference_update(suppressed)
+                sample_count = _audio_samples(audio)
+        encoded = (
+            self._encode_audio(audio, sample_rate, context.response_format, context.speed)
+            if wants_audio and audio is not None
+            else None
+        )
         end_of_turn = bool(state.pending_speech_end_frames) and state.audio_frames >= state.pending_speech_end_frames[0]
         if encoded:
             yield {

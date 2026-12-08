@@ -2,20 +2,33 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import functools
-import inspect
 import math
 from dataclasses import dataclass, replace
 from typing import NamedTuple, cast
 
 import torch
+from packaging.version import InvalidVersion, Version
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionBackend,
     AttentionImpl,
     AttentionMetadata,
+    BlockSparseAdapter,
     PackedPaddingMetadata,
 )
+from vllm_omni.diffusion.attention.block_selection.abstract import BlockSelection
+from vllm_omni.diffusion.attention.capabilities import (
+    CapabilityResult,
+    CompilationMode,
+    ExecutionContext,
+    ExecutionPathResult,
+    MaskMode,
+    PackingMode,
+    ParallelStrategy,
+)
+from vllm_omni.diffusion.attention.contracts import MethodCapabilities
+from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
 
@@ -44,10 +57,10 @@ class SkipSoftmaxConfig:
         return cls(
             threshold=_validate_control(bk.get("skip_softmax_threshold"), "skip_softmax_threshold", 0.0, None),
             target_sparsity=_validate_control(bk.get("target_sparsity"), "target_sparsity", 0.0, 1.0),
-            disabled_until_timestep=cast(
-                float,
-                _validate_control(bk.get("disabled_until_timestep", 0.0), "disabled_until_timestep", 0.0, 1.0),
-            ),
+            disabled_until_timestep=_validate_control(
+                bk.get("disabled_until_timestep", 0.0), "disabled_until_timestep", 0.0, 1.0
+            )
+            or 0.0,
         )
 
     @property
@@ -77,6 +90,7 @@ class SkipSoftmaxConfig:
 
 
 try:
+    import flashinfer
     from flashinfer.prefill import trtllm_ragged_attention_deepseek
 
     HAS_FLASHINFER = True
@@ -88,24 +102,94 @@ except Exception as e:  # pragma: no cover - import guard
     )
 
 
-@functools.lru_cache(maxsize=1)
-def _sage_kernel_available() -> bool:
-    if not HAS_FLASHINFER:
-        return False
-    try:
-        return "sage_attn_sfs" in inspect.signature(trtllm_ragged_attention_deepseek).parameters
-    except (TypeError, ValueError):
-        return False
+if not hasattr(torch.ops.vllm_omni, "trtllm_ragged_attention"):
+
+    @torch.library.custom_op(
+        "vllm_omni::trtllm_ragged_attention",
+        mutates_args=("workspace_buffer",),
+    )
+    def _trtllm_ragged_attention_op(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        workspace_buffer: torch.Tensor,
+        seq_lens: torch.Tensor,
+        cum_seq_lens_q: torch.Tensor,
+        cum_seq_lens_kv: torch.Tensor,
+        sage_q_sf: torch.Tensor | None,
+        sage_k_sf: torch.Tensor | None,
+        sage_v_sf: torch.Tensor | None,
+        max_q_len: int,
+        max_kv_len: int,
+        batch_size: int,
+        bmm1_scale: float,
+        bmm2_scale: float,
+        skip_softmax_threshold_scale_factor: float,
+        sage_q_block_size: int,
+        sage_k_block_size: int,
+        is_causal: bool,
+    ) -> torch.Tensor:
+        sage_kwargs = {}
+        if sage_q_sf is not None:
+            sage_kwargs = {
+                "sage_attn_sfs": (sage_q_sf, sage_k_sf, None, sage_v_sf),
+                "num_elts_per_sage_attn_blk": (sage_q_block_size, sage_k_block_size, 0, 1),
+            }
+        return trtllm_ragged_attention_deepseek(
+            query=query,
+            key=key,
+            value=value,
+            workspace_buffer=workspace_buffer,
+            seq_lens=seq_lens,
+            max_q_len=max_q_len,
+            max_kv_len=max_kv_len,
+            bmm1_scale=bmm1_scale,
+            bmm2_scale=bmm2_scale,
+            o_sf_scale=-1.0,
+            batch_size=batch_size,
+            window_left=-1,
+            cum_seq_lens_q=cum_seq_lens_q,
+            cum_seq_lens_kv=cum_seq_lens_kv,
+            enable_pdl=False,
+            is_causal=is_causal,
+            return_lse=False,
+            skip_softmax_threshold_scale_factor=(
+                None if skip_softmax_threshold_scale_factor < 0.0 else skip_softmax_threshold_scale_factor
+            ),
+            skip_all_rows_active_check=True,
+            **sage_kwargs,
+        )
+
+    @_trtllm_ragged_attention_op.register_fake
+    def _trtllm_ragged_attention_fake(
+        query,
+        key,
+        value,
+        workspace_buffer,
+        seq_lens,
+        cum_seq_lens_q,
+        cum_seq_lens_kv,
+        sage_q_sf,
+        sage_k_sf,
+        sage_v_sf,
+        max_q_len,
+        max_kv_len,
+        batch_size,
+        bmm1_scale,
+        bmm2_scale,
+        skip_softmax_threshold_scale_factor,
+        sage_q_block_size,
+        sage_k_block_size,
+        is_causal,
+    ):
+        # Match FlashInfer's default output dtype for quantized queries.
+        out_dtype = (
+            torch.bfloat16 if query.dtype in (torch.float8_e4m3fn, torch.float8_e5m2, torch.int8) else query.dtype
+        )
+        return torch.empty((*query.shape[:-1], value.shape[-1]), dtype=out_dtype, device=query.device)
 
 
-@functools.lru_cache(maxsize=1)
-def _sage_quantize_fn():
-    try:
-        from flashinfer import trtllm_sage_attention_quantize
-
-        return trtllm_sage_attention_quantize
-    except Exception:  # pragma: no cover
-        return None
+_trtllm_ragged_attention_op = torch.ops.vllm_omni.trtllm_ragged_attention
 
 
 _QK_QUANT_DTYPES = {
@@ -133,15 +217,26 @@ class QuantConfig:
     def enabled(self) -> bool:
         return self.dtype_qk is not None
 
-    def quantize(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, quantize_fn):
+    def quantize(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        quantize_fn,
+        cu_seq_lens_q: torch.Tensor,
+        cu_seq_lens_kv: torch.Tensor,
+    ):
         qk_quant_dtype = _QK_QUANT_DTYPES[cast(str, self.dtype_qk)]
-        q_q, k_q, v_q, q_sfs, k_sfs, v_sfs = quantize_fn(
+        q_q, k_q, v_q, q_sfs, k_sfs, v_sfs, _ = quantize_fn(
             q,
             k,
             v,
             q_block_size=self.q_block_size,
             k_block_size=self.k_block_size,
             qk_quant_dtype=qk_quant_dtype,
+            smooth_k=True,
+            cum_seq_lens_q=cu_seq_lens_q,
+            cum_seq_lens_kv=cu_seq_lens_kv,
         )
         sage_attn_sfs = (q_sfs, k_sfs, None, v_sfs)
         num_elts_per_sage_attn_blk = (self.q_block_size, self.k_block_size, 0, 1)
@@ -157,7 +252,6 @@ class _PackedLayout(NamedTuple):
     cu_seqlens_kv: torch.Tensor
     batch_size: int
     seq_lens: torch.Tensor
-    known_min_kv_length: int | None = None
 
 
 def _workspace_bytes() -> int:
@@ -166,15 +260,206 @@ def _workspace_bytes() -> int:
     return getattr(envs, "VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE", 394 * 1024 * 1024)
 
 
+def _is_trtllm_blackwell_device(query: torch.Tensor) -> bool:
+    # Capability inspection is eager; leave device queries outside forward.
+    if query.device.type != "cuda" or not current_omni_platform.is_cuda():
+        return False
+    capability = current_omni_platform.get_device_capability(query.device.index)
+    return capability is not None and tuple(capability) in ((10, 0), (10, 3))
+
+
+def _normalize_trtllm_metadata(
+    attn_metadata: AttentionMetadata | None,
+) -> tuple[dict, bool, PackedPaddingMetadata | None]:
+    """Inspect host metadata only; never read device tensor values."""
+    extra = getattr(attn_metadata, "extra", {}) if attn_metadata is not None else {}
+    packed_keys = ("cu_seqlens_q", "cu_seqlens_k", "max_seqlen_q", "max_seqlen_k")
+    present_packed_keys = [key for key in packed_keys if key in extra]
+    if present_packed_keys and len(present_packed_keys) != len(packed_keys):
+        missing = sorted(set(packed_keys) - set(present_packed_keys))
+        raise ValueError(f"Incomplete packed TRTLLM attention metadata; missing {missing}")
+    has_packed_metadata = len(present_packed_keys) == len(packed_keys)
+
+    attn_mask = getattr(attn_metadata, "attn_mask", None) if attn_metadata is not None else None
+    packed_padding = getattr(attn_metadata, "packed_padding", None) if attn_metadata is not None else None
+    if packed_padding is not None and not isinstance(packed_padding, PackedPaddingMetadata):
+        raise ValueError("packed_padding must be PackedPaddingMetadata")
+    if packed_padding is not None and not has_packed_metadata:
+        raise ValueError("PackedPaddingMetadata requires complete packed TRTLLM attention metadata")
+    if attn_mask is not None:
+        raise ValueError(
+            "TRTLLM_ATTN does not support attn_mask. Represent structural suffix padding "
+            "with packed-padding metadata, or select a mask-capable backend such as "
+            "CUDNN_ATTN or TORCH_SDPA."
+        )
+
+    return extra, has_packed_metadata, packed_padding
+
+
+def _selected_block_bits(selection: BlockSelection, key_blocks: int) -> torch.Tensor:
+    """Convert per-head indices/counts to PrimTS exact-route UInt32 words.
+
+    Active IDs are sorted, unique and in range by the shared selector contract.
+    Inactive storage may contain arbitrary values and must never become a route.
+    """
+    indices, counts = selection
+    active = torch.arange(indices.shape[-1], device=indices.device) < counts[..., None]
+    safe = torch.where(active, indices, 0).long()
+    words = torch.zeros(*counts.shape, (key_blocks + 31) // 32, device=indices.device, dtype=torch.int64)
+    bits = torch.bitwise_left_shift(torch.ones_like(safe), safe % 32) * active
+    words.scatter_add_(-1, safe // 32, bits)
+    return words.to(torch.uint32)
+
+
+if not hasattr(torch.ops.vllm_omni, "trtllm_selected_attention"):
+
+    @torch.library.custom_op("vllm_omni::trtllm_selected_attention", mutates_args=())
+    def _trtllm_selected_attention_op(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        indices: torch.Tensor,
+        counts: torch.Tensor,
+        scale: float,
+        block_q: int,
+        block_kv: int,
+    ) -> torch.Tensor:
+        return TrtllmSparseAdapter._run(query, key, value, BlockSelection(indices, counts), scale, (block_q, block_kv))
+
+    @_trtllm_selected_attention_op.register_fake
+    def _trtllm_selected_attention_fake(query, key, value, indices, counts, scale, block_q, block_kv):
+        return query.new_empty((*query.shape[:-1], value.shape[-1]))
+
+
+_trtllm_selected_attention_op = torch.ops.vllm_omni.trtllm_selected_attention
+
+
+class TrtllmSparseAdapter(BlockSparseAdapter):
+    """Execute selected blocks through PrimTS on datacenter Blackwell GPUs.
+
+    Uses FlashInfer's public task-scheduled API, separate from the dense
+    TRTLLM-GEN and skip-softmax paths below. Plans/workspaces stay invocation-local.
+    """
+
+    provider = "TRTLLM_ATTN"
+    kernel_variant = "prims_ts_block_sparse"
+    compilation_mode = CompilationMode.CUSTOM_OP
+
+    @staticmethod
+    @functools.cache
+    def _load_api():
+        import flashinfer
+        from flashinfer.attention.prims_ts import BlockSparseTSWrapper
+
+        return BlockSparseTSWrapper, flashinfer.__version__
+
+    @staticmethod
+    def validate_selection(implementation: str, head_size: int) -> None:
+        if implementation != "auto":
+            raise ValueError("PrimTS BlockSparseTSWrapper has no kernel-ID interface; use implementation='auto'")
+
+    def prepare(
+        self,
+        implementation: str,
+        head_size: int,
+        num_heads: int,
+        num_kv_heads: int,
+        device: torch.device,
+        block_size: tuple[int, int],
+    ) -> None:
+        self.validate_selection(implementation, head_size)
+        if num_heads != num_kv_heads:
+            raise ValueError("TRT-LLM block-sparse adapter requires MHA; per-query-head GQA/MQA is unsupported")
+        if device.type != "cuda":
+            raise ValueError("TRT-LLM block-sparse adapter requires CUDA")
+        capability = current_omni_platform.get_device_capability(device.index)
+        if capability is None or capability.major != 10:
+            raise ValueError(
+                "TRTLLM_ATTN diffusion attention backend requires a datacenter "
+                "Blackwell GPU (SM100 / SM103, compute capability 10.x). Select a "
+                "different --diffusion-attention-backend."
+            )
+        _, self.dependency_version = self._load_api()
+
+    def validate_inputs(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> None:
+        if query.shape[2] != key.shape[2]:
+            raise ValueError("TRT-LLM block-sparse adapter requires MHA; per-query-head GQA/MQA is unsupported")
+        if value.shape[-1] != query.shape[-1]:
+            raise ValueError("PrimTS planning accepts one Q/K/V head dimension")
+
+    @classmethod
+    def _run(cls, query, key, value, selection, scale, block_size):
+        wrapper_cls, _ = cls._load_api()
+        bq, bkv = block_size
+        bits = _selected_block_bits(selection, (key.shape[1] + bkv - 1) // bkv)
+        wrapper = wrapper_cls()
+        wrapper.plan(
+            batch_size=query.shape[0],
+            seq_len_q=query.shape[1],
+            seq_len_kv=key.shape[1],
+            num_qo_heads=query.shape[2],
+            num_kv_heads=key.shape[2],
+            head_dim=query.shape[-1],
+            q_block_size=bq,
+            kv_block_size=bkv,
+            device=query.device,
+            max_blocks_per_row=selection.indices.shape[-1],
+            use_kv_valid_bits=False,
+            sparse_format="bitmask",
+            use_proxy_routes=False,
+            mask_type="dense",
+            q_data_type=query.dtype,
+            kv_data_type=key.dtype,
+            o_data_type=query.dtype,
+        )
+        return wrapper.run(
+            query.contiguous(), key.contiguous(), value.contiguous(), exact_block_bits=bits, sm_scale=scale
+        ).contiguous()
+
+    def execute(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        selection: BlockSelection,
+        scale: float,
+        block_size: tuple[int, int],
+    ) -> torch.Tensor:
+        self.validate_inputs(query, key, value)
+        return _trtllm_selected_attention_op(query, key, value, selection.indices, selection.counts, scale, *block_size)
+
+
 class TrtllmAttentionBackend(AttentionBackend):
+    strategy_capabilities = MethodCapabilities(local_execution=True)
+
+    @classmethod
+    def validate_strategy_preset(cls, spec) -> None:
+        if spec.quant is not None or spec.skip_softmax is not None:
+            raise ValueError(f"{cls.get_name()} strategy presets support only plain dense attention")
+
     accept_output_buffer: bool = True
+
+    @classmethod
+    def get_block_sparse_adapter(cls) -> type[TrtllmSparseAdapter]:
+        return TrtllmSparseAdapter
+
+    @classmethod
+    def resolve_capabilities(cls, context: ExecutionContext) -> ExecutionPathResult:
+        # Construction decides SAGE/skip settings; caller-provided kernel identity
+        # cannot establish the initialized path or a fullgraph guarantee.
+        return ExecutionPathResult.unmigrated(
+            cls.get_name(), replace(context, kernel_variant=None), path="uninitialized"
+        )
 
     @classmethod
     def supports_packed_mask_free(cls) -> bool:
         return True
 
     @classmethod
-    def supports_multi_doc_packed_varlen(cls) -> bool:
+    def supports_multi_doc_packed_varlen(cls, kv_cache_dtype: str | None = None) -> bool:
+        # kv_cache_dtype is accepted for signature parity: this backend
+        # declares no supported quantization dtypes, so an effective non-float
+        # policy is rejected at init and never reaches the packed dispatch.
         return True
 
     @staticmethod
@@ -216,9 +501,13 @@ class TrtllmAttentionImpl(AttentionImpl):
         self.skip = SkipSoftmaxConfig.from_backend_kwargs(backend_kwargs)
         self._warned_missing_timestep = False
 
-        self.quant = QuantConfig.from_backend_kwargs(backend_kwargs)
-        # Resolve the SAGE quantize fn once at init so the compiled forward path never calls the
-        # lru_cache-wrapped getter (which triggers a Dynamo graph break every step).
+        # Override: SageAttention does not support causal attention
+        if causal:
+            self.quant = QuantConfig(dtype_qk=None, q_block_size=0, k_block_size=0)
+        else:
+            self.quant = QuantConfig.from_backend_kwargs(backend_kwargs)
+        # Resolve the SAGE quantize fn once at init so the compiled forward path
+        # does not import it every step.
         self._sage_quantize_fn = None
         if self.quant.enabled:
             if self.quant.dtype_qk not in _QK_QUANT_DTYPES:
@@ -226,19 +515,106 @@ class TrtllmAttentionImpl(AttentionImpl):
                     f"TRTLLM_ATTN quant (SAGE) supports dtype_qk in {sorted(_QK_QUANT_DTYPES)}, got "
                     f"{self.quant.dtype_qk!r}. FLASHINFER_ATTN dtypes (float16/bfloat16) are not SAGE."
                 )
-            if not _sage_kernel_available():
+            try:
+                flashinfer_version = Version(flashinfer.__version__)
+            except (AttributeError, InvalidVersion):
+                flashinfer_version = None
+            if flashinfer_version is not None and flashinfer_version < Version("0.6.18rc10"):
                 raise RuntimeError(
-                    "TRTLLM_ATTN quant (SAGE) was requested but this FlashInfer build does not "
-                    "expose the trtllm-gen sage_attn_sfs kernel path. Install a FlashInfer build "
-                    "that provides it, or remove the quant config."
+                    f"FlashInfer {flashinfer_version} is too old for TRTLLM_ATTN quant (SAGE); "
+                    "install flashinfer >= 0.6.18rc10."
                 )
-            self._sage_quantize_fn = _sage_quantize_fn()
-            if self._sage_quantize_fn is None:
-                raise RuntimeError(
-                    "TRTLLM_ATTN quant (SAGE) was requested but this FlashInfer build lacks "
-                    "trtllm_sage_attention_quantize (added in flashinfer >= 0.6.16rc1). Upgrade "
-                    "FlashInfer, or remove the quant config."
-                )
+            self._sage_quantize_fn = flashinfer.trtllm_sage_attention_quantize
+
+    def resolve_execution_path(
+        self,
+        context: ExecutionContext,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: AttentionMetadata | None,
+    ) -> ExecutionPathResult:
+        extra, packed, packed_padding = _normalize_trtllm_metadata(attn_metadata)
+        packing_mode = PackingMode.NONE
+        if packed_padding is not None:
+            packing_mode = PackingMode.PACKED_PADDING
+        elif packed:
+            packing_mode = PackingMode.MULTI_DOCUMENT
+        context = replace(
+            context,
+            kernel_variant="trtllm_sage" if self.quant.enabled else "trtllm",
+            dtype=str(query.dtype).removeprefix("torch."),
+            causal=self.causal,
+            mask_mode=MaskMode.NONE,
+            packing_mode=packing_mode,
+            piecewise=attn_metadata is not None and attn_metadata.full_attn_spans is not None,
+            kv_cache_dtype=extra.get("kv_cache_dtype"),
+        )
+        if self.quant.enabled:
+            path = "sage"
+        elif self.skip.configured:
+            path = "skip_softmax"
+        elif packed_padding is not None:
+            path = "packed_padding"
+        elif packed:
+            path = "packed_varlen"
+        else:
+            path = "dense"
+        result = ExecutionPathResult.unmigrated("TRTLLM_ATTN", context, path="trtllm_" + path)
+        if not HAS_FLASHINFER:
+            return replace(
+                result,
+                support=CapabilityResult.unsupported(
+                    "TRTLLM_ATTN requires FlashInfer; install it or select another backend."
+                ),
+            )
+        if (
+            context.platform != "cuda"
+            or not _is_trtllm_blackwell_device(query)
+            or path != "dense"
+            or self.causal
+            or context.dtype != "bfloat16"
+            or context.piecewise
+            or context.paged_kv
+            or context.kv_cache_dtype not in (None, "auto", "float")
+            or context.parallel_strategy is not ParallelStrategy.NONE
+            or context.outer_boundaries
+        ):
+            return replace(
+                result,
+                support=CapabilityResult.unmigrated(
+                    "Only dense noncausal BF16 TRTLLM on Blackwell SM100/SM103 "
+                    "without parallel or outer boundaries is migrated."
+                ),
+            )
+        if any(t.ndim != 4 for t in (query, key, value)):
+            reason = "Q, K, and V must have rank 4 (batch, sequence, heads, head dimension)."
+        elif query.dtype != key.dtype or query.dtype != value.dtype:
+            reason = "Q, K, and V dtypes must match."
+        elif query.device != key.device or query.device != value.device:
+            reason = "Q, K, and V devices must match."
+        elif key.shape != value.shape or query.shape[0] != key.shape[0] or query.shape[-1] != key.shape[-1]:
+            reason = "K/V shapes, Q/K batch sizes, and Q/K head dimensions must match."
+        elif any(size == 0 for t in (query, key, value) for size in t.shape):
+            reason = "Q, K, and V dimensions must be nonzero."
+        else:
+            reason = None
+        if reason:
+            return replace(
+                result,
+                support=CapabilityResult.unsupported(
+                    "TRTLLM_ATTN: " + reason + " Select compatible inputs or another backend."
+                ),
+            )
+        # This is a verified geometry, not an exhaustive list of kernel limits.
+        if query.shape[-1] != 128 or query.shape[2] != key.shape[2]:
+            return replace(
+                result,
+                support=CapabilityResult.unmigrated(
+                    "TRTLLM fullgraph validation covers head dimension 128 with equal Q/K/V head counts."
+                ),
+            )
+        return replace(result, support=CapabilityResult.supported(), compilation_mode=CompilationMode.CUSTOM_OP)
 
     def set_layer_calibration(self, a: float, b: float) -> None:
         self.skip = replace(self.skip, a=a, b=b)
@@ -330,7 +706,6 @@ class TrtllmAttentionImpl(AttentionImpl):
             # Canonical packed-padding metadata is [0, valid_kv_tokens], so this slice
             # is the one-element sequence-length view expected by the kernel.
             seq_lens=cu_seq_lens_kv[1:],
-            known_min_kv_length=valid_kv_tokens,
         )
 
     @staticmethod
@@ -371,26 +746,7 @@ class TrtllmAttentionImpl(AttentionImpl):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
-        extra = getattr(attn_metadata, "extra", {}) if attn_metadata is not None else {}
-        packed_keys = ("cu_seqlens_q", "cu_seqlens_k", "max_seqlen_q", "max_seqlen_k")
-        present_packed_keys = [key for key in packed_keys if key in extra]
-        if present_packed_keys and len(present_packed_keys) != len(packed_keys):
-            missing = sorted(set(packed_keys) - set(present_packed_keys))
-            raise ValueError(f"Incomplete packed TRTLLM attention metadata; missing {missing}")
-        has_packed_metadata = len(present_packed_keys) == len(packed_keys)
-
-        attn_mask = getattr(attn_metadata, "attn_mask", None) if attn_metadata is not None else None
-        packed_padding = getattr(attn_metadata, "packed_padding", None) if attn_metadata is not None else None
-        if packed_padding is not None and not isinstance(packed_padding, PackedPaddingMetadata):
-            raise ValueError("packed_padding must be PackedPaddingMetadata")
-        if packed_padding is not None and not has_packed_metadata:
-            raise ValueError("PackedPaddingMetadata requires complete packed TRTLLM attention metadata")
-        if attn_mask is not None:
-            raise ValueError(
-                "TRTLLM_ATTN does not support attn_mask. Represent structural suffix padding "
-                "with packed-padding metadata, or select a mask-capable backend such as "
-                "CUDNN_ATTN or TORCH_SDPA."
-            )
+        extra, has_packed_metadata, packed_padding = _normalize_trtllm_metadata(attn_metadata)
 
         if not HAS_FLASHINFER:
             raise ImportError(
@@ -407,7 +763,6 @@ class TrtllmAttentionImpl(AttentionImpl):
         v = value.reshape(physical_batch * kv_len, num_kv_heads, head_dim).contiguous()
         output_tokens = q.shape[0]
 
-        known_min_kv_length: int | None = kv_len
         if has_packed_metadata:
             cu_seq_lens_q = extra["cu_seqlens_q"]
             cu_seq_lens_kv = extra["cu_seqlens_k"]
@@ -444,7 +799,6 @@ class TrtllmAttentionImpl(AttentionImpl):
             cu_seq_lens_kv = packed_layout.cu_seqlens_kv
             batch = packed_layout.batch_size
             seq_lens = packed_layout.seq_lens
-            known_min_kv_length = packed_layout.known_min_kv_length
             max_q_len = int(extra["max_seqlen_q"])
             max_kv_len = int(extra["max_seqlen_k"])
         else:
@@ -461,51 +815,40 @@ class TrtllmAttentionImpl(AttentionImpl):
 
         _skip_factor = self._resolve_skip_factor(max_kv_len)
 
-        # SAGE kwargs are only understood by newer FlashInfer builds; pass them exclusively when
-        # SAGE quant is active (which already requires the kernel, checked at init) so the dense
-        # path stays compatible with older builds that lack these parameters.
-        sage_kwargs: dict = {}
-        # The SAGE kernel requires every KV sequence to contain at least one full
-        # quantization block. Small auxiliary attention sites use the dense kernel.
-        use_sage = False
+        sage_q_sf = sage_k_sf = sage_v_sf = None
+        sage_q_block_size = sage_k_block_size = 0
         if self.quant.enabled:
-            if known_min_kv_length is not None:
-                sage_lengths_supported = known_min_kv_length >= self.quant.k_block_size
-            else:
-                sage_lengths_supported = bool(torch.all(seq_lens >= self.quant.k_block_size).item())
-            use_sage = sage_lengths_supported
-        if self.quant.enabled and not use_sage:
-            message = (
-                f"TRTLLM_ATTN SAGE quantization is configured for attention role {self.role!r}, but at least one "
-                f"KV sequence is shorter than k_block_size={self.quant.k_block_size}. Falling back to dense "
-                "attention for this input."
+            q, k, v, sage_attn_sfs, sage_block_sizes = self.quant.quantize(
+                q,
+                k,
+                v,
+                self._sage_quantize_fn,
+                cu_seq_lens_q,
+                cu_seq_lens_kv,
             )
-            logger.warning_once(message)
-        if use_sage:
-            q, k, v, sage_attn_sfs, sage_block_sizes = self.quant.quantize(q, k, v, self._sage_quantize_fn)
-            sage_kwargs["sage_attn_sfs"] = sage_attn_sfs
-            sage_kwargs["num_elts_per_sage_attn_blk"] = sage_block_sizes
+            sage_q_sf, sage_k_sf, _, sage_v_sf = sage_attn_sfs
+            sage_q_block_size, sage_k_block_size, _, _ = sage_block_sizes
 
-        out = trtllm_ragged_attention_deepseek(
-            query=q,
-            key=k,
-            value=v,
-            workspace_buffer=workspace,
-            seq_lens=seq_lens,
-            max_q_len=max_q_len,
-            max_kv_len=max_kv_len,
-            bmm1_scale=bmm1_scale,
-            bmm2_scale=bmm2_scale,
-            o_sf_scale=-1.0,
-            batch_size=batch,
-            window_left=-1,
-            cum_seq_lens_q=cu_seq_lens_q,
-            cum_seq_lens_kv=cu_seq_lens_kv,
-            enable_pdl=False,
-            is_causal=self.causal,
-            return_lse=False,
-            skip_softmax_threshold_scale_factor=_skip_factor,
-            **sage_kwargs,
+        out = _trtllm_ragged_attention_op(
+            q,
+            k,
+            v,
+            workspace,
+            seq_lens,
+            cu_seq_lens_q,
+            cu_seq_lens_kv,
+            sage_q_sf,
+            sage_k_sf,
+            sage_v_sf,
+            max_q_len,
+            max_kv_len,
+            batch,
+            bmm1_scale,
+            bmm2_scale,
+            -1.0 if _skip_factor is None else _skip_factor,
+            sage_q_block_size,
+            sage_k_block_size,
+            self.causal,
         )
         if out.shape[0] != output_tokens:
             padded_out = torch.zeros(
