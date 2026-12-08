@@ -337,8 +337,10 @@ stages. Inactive prefill admission settings do not conflict.
 The legacy admission-only policy retains its existing behavior when execution
 coalescing is disabled.
 
-For both AR and generation schedulers, `generation_min_batch_size` must be in
-`[1, max_num_seqs]`, including when batch waiting is disabled.
+For both AR and generation schedulers, a numeric `generation_min_batch_size`
+must be in `[1, max_num_seqs]`, including when batch waiting is disabled.
+Use `auto` to target up to four requests, bounded by the effective
+`max_num_seqs`. Omitting the setting keeps the target at one.
 
 The AR gate counts distinct input-ready streams, runnable waiting requests,
 and running requests with outstanding token work. In-flight execution alone
