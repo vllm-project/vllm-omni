@@ -39,6 +39,20 @@ NEGATIVE_PROMPT = "low quality, blurry, distorted"
 MODEL = "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v"
 DEPLOY_CONFIG = get_deploy_config_path("hunyuan_video_15.yaml")
 
+
+@pytest.fixture(scope="module", autouse=True)
+def _isolated_server_storage(tmp_path_factory):
+    # Generated videos are saved through ``STORAGE_MANAGER``. The default
+    # /tmp/storage may belong to another user on shared hosts, turning every
+    # /v1/videos status poll into a 500. Set this before the module-scoped
+    # ``omni_server`` subprocess starts (autouse fixtures of the same scope
+    # instantiate first); mirrors tests/dfx/reliability/invalid_param_test/conftest.py.
+    directory = tmp_path_factory.mktemp("hunyuan-video-storage")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("VLLM_OMNI_SERVER_STORAGE__PATH", str(directory))
+        yield directory
+
+
 DEFAULT_TEST_PARAMS = [
     pytest.param(
         OmniServerParams(model=MODEL, stage_config_path=DEPLOY_CONFIG),
