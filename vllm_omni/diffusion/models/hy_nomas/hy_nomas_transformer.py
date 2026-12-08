@@ -413,9 +413,15 @@ class HyNomasTransformer(nn.Module):
         axes, theta = self.config.rope_axes_dim, self.config.rope_theta
         token_range = None
         if self.sp_size > 1:
-            # The pipeline requires the per-frame token count to divide by the Ulysses degree, so each rank owns an
-            # equal contiguous slice; build only that slice instead of the whole table on every rank.
-            local = frames * height * width // self.sp_size
+            # Ulysses all-to-all needs equal per-rank lengths, so each rank owns an equal contiguous slice; build
+            # only that slice instead of the whole table on every rank. Requests are checked per frame in the
+            # pipeline; this guards direct callers whose tokens would otherwise misalign with their RoPE rows.
+            total = frames * height * width
+            if total % self.sp_size:
+                raise ValueError(
+                    f"Hy-Nomas image tokens ({total}) must divide evenly across {self.sp_size} Ulysses ranks."
+                )
+            local = total // self.sp_size
             token_range = (rank * local, (rank + 1) * local)
         if compute_device is None:
             # Every Ulysses worker inherits an intra-op pool sized for the whole machine, so this small CPU table

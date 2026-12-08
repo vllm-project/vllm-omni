@@ -1006,6 +1006,14 @@ def test_cpu_rotary_tables_use_one_thread_and_restore_the_pool(mocker):
     assert cos.shape[0] == 3 * 4 * 6 // 2
 
 
+def test_rank_rotary_rows_reject_uneven_token_split():
+    transformer = _small_transformer(sp_size=4)
+    # 3 * 1 * 2 = 6 tokens cannot be split evenly across 4 Ulysses ranks.
+    with pytest.raises(ValueError, match="divide evenly"):
+        transformer._resolve_step_rope_tables(3, 1, 2, 0, 0, None, torch.device("cpu"))
+    assert not transformer._step_rope_cache
+
+
 def test_sp_local_patch_embed_matches_full_projection(monkeypatch):
     torch.manual_seed(0)
     sp1 = _small_transformer(sp_size=1)
