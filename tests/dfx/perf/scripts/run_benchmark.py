@@ -1501,6 +1501,12 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
             args.append("--trust-remote-code")
         record_fields = build_result_record_fields(config, params)
         break
+    if record_fields.get("framework") == "sglang" and provenance is not None:
+        # The running server's own version and the pinned image, next to the
+        # record fields a dashboard joins on; full provenance stays in experiment_metadata.
+        record_fields["framework_version"] = provenance["server_revision"]
+        if provenance.get("image_digest"):
+            record_fields["framework_image_digest"] = provenance["image_digest"]
 
     try:
         # QPS / request-rate sweep

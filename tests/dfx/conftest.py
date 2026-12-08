@@ -963,13 +963,30 @@ def annotate_dataset_result(
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_RESULT_RECORD_KEYS = frozenset({"dataset_name", "model_config_fields"})
+_RESULT_RECORD_KEYS = frozenset({"dataset_name", "model_config_fields", "declared_fields"})
+_SGLANG_RECORD_SERVER_TYPES = frozenset({"sglang-omni", "sglang-diffusion"})
 
 
 def _positive_int(value: Any, name: str) -> int:
     if not isinstance(value, int) or isinstance(value, bool) or value < 1:
         raise ValueError(f"{name} must be a positive int, got {value!r}")
     return value
+
+
+def _sglang_diffusion_topology(serve_args: Mapping[str, Any]) -> dict[str, int]:
+    """Parallel layout of an SGLang Diffusion server from its CLI flag mapping."""
+    ulysses = _positive_int(serve_args.get("ulysses-degree", 1), "serve_args.ulysses-degree")
+    ring = _positive_int(serve_args.get("ring-degree", 1), "serve_args.ring-degree")
+    sequence = _positive_int(serve_args.get("sp-degree", ulysses * ring), "serve_args.sp-degree")
+    if sequence != ulysses * ring:
+        raise ValueError(f"serve_args sp-degree {sequence} != ulysses-degree {ulysses} x ring-degree {ring}")
+    return {
+        "tensor_parallel_size": _positive_int(serve_args.get("tp-size", 1), "serve_args.tp-size"),
+        "sequence_parallel_size": sequence,
+        "ulysses_degree": ulysses,
+        "ring_degree": ring,
+        "usp": sequence,
+    }
 
 
 def build_result_record_fields(case_config: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
@@ -989,6 +1006,12 @@ def build_result_record_fields(case_config: Mapping[str, Any], params: Mapping[s
       when the stage sets it, ``default_sampling_params.num_inference_steps``.
     * ``result_record.model_config_fields`` maps stage ``model_config`` keys to the
       pipeline default used when the YAML omits the key; the effective value is recorded.
+    * For an SGLang comparison case (``server_type`` ``sglang-*``): ``framework`` is
+      ``"sglang"``; an ``sglang-diffusion`` case derives ``tensor_parallel_size``,
+      ``sequence_parallel_size``/``usp``, ``ulysses_degree`` and ``ring_degree`` from its
+      resolved ``serve_args`` flags. ``result_record.declared_fields`` adds reviewed
+      values the server flags cannot express (e.g. dtype); it may not overwrite a
+      derived field and is rejected for vLLM-Omni cases, whose deploy YAML is the source.
     """
     record = params.get("result_record")
     if record is None:
@@ -1019,9 +1042,22 @@ def build_result_record_fields(case_config: Mapping[str, Any], params: Mapping[s
     model_config_fields = record.get("model_config_fields", {})
     if not isinstance(model_config_fields, Mapping):
         raise ValueError("result_record.model_config_fields must be an object")
+    server_type = case_config.get("server_type", "vllm-omni")
+    declared = record.get("declared_fields", {})
+    if not isinstance(declared, Mapping):
+        raise ValueError("result_record.declared_fields must be an object")
+    if declared and server_type not in _SGLANG_RECORD_SERVER_TYPES:
+        raise ValueError("result_record.declared_fields is only for SGLang comparison cases")
     if deploy_path is None:
         if model_config_fields:
             raise ValueError("result_record.model_config_fields requires a deploy-config server argument")
+        if server_type in _SGLANG_RECORD_SERVER_TYPES:
+            fields["framework"] = "sglang"
+        if server_type == "sglang-diffusion" and isinstance(serve_args, Mapping):
+            fields.update(_sglang_diffusion_topology(serve_args))
+        if collision := sorted(set(declared) & set(fields)):
+            raise ValueError(f"result_record.declared_fields cannot overwrite derived fields: {collision}")
+        fields.update(declared)
         return fields
 
     import yaml

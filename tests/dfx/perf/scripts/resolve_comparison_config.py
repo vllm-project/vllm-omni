@@ -605,6 +605,7 @@ DIFFUSION_PROFILES = {
     "qwen-image-21-turbo",
     "minimax-h3-image",
     "minimax-h3-t2va",
+    "lingbot-world-realtime",
 }
 
 

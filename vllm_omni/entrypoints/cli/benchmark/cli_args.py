@@ -663,6 +663,28 @@ def add_realtime_video_cli_args(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--realtime-video-evaluator-root", type=Path)
     group.add_argument("--realtime-video-evaluator-python", type=Path)
     group.add_argument("--realtime-video-evaluator-requirements", type=Path)
+    group.add_argument(
+        "--realtime-video-protocol",
+        choices=("vllm-omni", "sglang"),
+        default="vllm-omni",
+        help="Server wire protocol: vLLM-Omni /v1/realtime/video, or SGLang Diffusion "
+        "/v1/realtime_video/generate. The workload and metrics are the same for both.",
+    )
+    group.add_argument(
+        "--realtime-video-sglang-init",
+        type=_json_object,
+        help="JSON object of extra SGLang init fields, e.g. num_inference_steps or quality. "
+        "It cannot redefine fields derived from the shared workload.",
+    )
+
+
+def _json_object(value: str) -> dict:
+    import json
+
+    parsed = json.loads(value)
+    if not isinstance(parsed, dict):
+        raise argparse.ArgumentTypeError("expected a JSON object")
+    return parsed
 
 
 def _preprocess_realtime_video_args(args: argparse.Namespace) -> None:
@@ -714,6 +736,11 @@ def _preprocess_realtime_video_args(args: argparse.Namespace) -> None:
         raise ValueError("--realtime-video-warmup-chunks must be non-negative")
     if not math.isfinite(args.realtime_video_ping_interval) or args.realtime_video_ping_interval < 0:
         raise ValueError("--realtime-video-ping-interval must be finite and non-negative")
+    if args.realtime_video_protocol != "sglang" and args.realtime_video_sglang_init is not None:
+        raise ValueError("--realtime-video-sglang-init requires --realtime-video-protocol sglang")
+    if args.realtime_video_protocol == "sglang" and args.realtime_video_save_video:
+        # SGLang streams raw RGB, not the fMP4 fragments save_video muxes.
+        raise ValueError("--realtime-video-save-video is not supported with --realtime-video-protocol sglang")
     args.skip_tokenizer_init = True
     args.ready_check_timeout_sec = 0
     if args.model is None:

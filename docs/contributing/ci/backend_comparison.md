@@ -146,9 +146,23 @@ unset. The NPU row is not scheduled. Issue 192 names 910C with laser attention,
 a resident DiT, and text-encoder layerwise offload, but this pipeline's A3
 image is sglang-omni 0.5.23 rather than SGLang Diffusion 1.0.0.
 
+LingBot-World realtime uses the same diffusion image on `h100_4`. The job
+resolves `test_lingbot_world_realtime_cuda_usp4` (boardwalk-42, 832×480, seed
+42, one 8-chunk warmup session and three 40-chunk measured sessions at
+concurrency 1) and drives SGLang's `/v1/realtime_video/generate` WebSocket with
+`--realtime-video-protocol sglang`. Workload construction and metric math are
+the shared realtime-video code, so the record carries the same fields as the
+vLLM-Omni row plus `framework: sglang`, `framework_version` and
+`framework_image_digest`. SGLang follows its LingBot World 2.0 cookbook on four
+GPUs: Ulysses 4, resident DiT and text encoder, spatial VAE parallel decode,
+torch.compile off, and init settings of 4 steps, guidance 1, `quality: high`,
+and a 9-sink, 18-frame KV window. The interactive KV window stays off. SGLang
+streams raw RGB24 frames, and vLLM-Omni streams H.264 fMP4. In both, a chunk
+arrives with its last media byte. SGLang has no Ascend LingBot support, so no
+NPU row is scheduled.
+
 Rows without a matching source stay off this schedule: Qwen3-TTS 1-card C1,
-the older Qwen-Image rows, Wan2.2, and lingbot
-4-card USP4. `qwen3_omni_seed_tts_replica2.json` is not a job. The old weekly
+the older Qwen-Image rows, and Wan2.2. `qwen3_omni_seed_tts_replica2.json` is not a job. The old weekly
 SGLang JSON files for Qwen3-Omni QPS, Qwen3-TTS
 20-prompt C1, Qwen-Image, MiniCPM, MiniMax, and Wan are deleted.
 

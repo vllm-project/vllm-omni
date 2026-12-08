@@ -1,0 +1,117 @@
+{
+  "source": {
+    "file": "tests/dfx/perf/tests/test_lingbot_world_realtime.json",
+    "test_name": "test_lingbot_world_realtime_cuda_usp4",
+    "benchmark_name": "boardwalk42_832x480_chunks40",
+    "model": "robbyant/lingbot-world-v2-14b-causal-fast-diffusers",
+    "hardware": {"resource": "H100", "num_cards": 4},
+    "backend": "realtime-video",
+    "endpoint": "/v1/realtime/video"
+  },
+  "test_name": "test_sglang_lingbot_world_realtime_h100_usp4",
+  "server_type": "sglang-diffusion",
+  "server_params": {
+    "serve_args": {"config": "tests/dfx/perf/deploy/sgl_lingbot_world_h100_usp4.yaml"}
+  },
+  "source_deploy": {
+    "profile": "lingbot-world-realtime",
+    "expected_pipeline": "lingbot_world",
+    "expected": {
+      "serve_args": {
+        "deploy-config": "benchmarks/lingbot_world/configs/usp4_compiled.yaml",
+        "revision": "59cccf49f2d2dd27418ae7a04b82b10868d455c2"
+      }
+    },
+    "target_serve_args": {
+      "backend": "sglang",
+      "revision": "59cccf49f2d2dd27418ae7a04b82b10868d455c2",
+      "pipeline-class-name": "LingBotWorldCausalDMDPipeline",
+      "num-gpus": 4,
+      "tp-size": 1,
+      "sp-degree": 4,
+      "ulysses-degree": 4,
+      "ring-degree": 1,
+      "dit-cpu-offload": false,
+      "text-encoder-cpu-offload": false,
+      "vae-config.use-parallel-decode": true,
+      "vae-config.parallel-decode-mode": "spatial",
+      "enable-torch-compile": false
+    }
+  },
+  "benchmark_overrides": {
+    "metadata": {
+      "reason": "The source metadata names the vLLM-Omni deploy config. The SGLang record names its own server config and protocol; the workload entries are unchanged.",
+      "expected": [
+        "recipe=boardwalk42_832x480_chunks40",
+        "model_revision=59cccf49f2d2dd27418ae7a04b82b10868d455c2",
+        "deploy_config=benchmarks/lingbot_world/configs/usp4_compiled.yaml",
+        "workload_image=https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/2560px-Gfp-wisconsin-madison-the-nature-boardwalk.jpg",
+        "workload_seed=42",
+        "workload_geometry=832x480",
+        "measured_chunks=40",
+        "session_warmup_chunks=8",
+        "attention_warmup_chunks=6",
+        "sequence_parallel_size=4"
+      ],
+      "value": [
+        "recipe=boardwalk42_832x480_chunks40",
+        "model_revision=59cccf49f2d2dd27418ae7a04b82b10868d455c2",
+        "deploy_config=tests/dfx/perf/deploy/sgl_lingbot_world_h100_usp4.yaml",
+        "workload_image=https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/2560px-Gfp-wisconsin-madison-the-nature-boardwalk.jpg",
+        "workload_seed=42",
+        "workload_geometry=832x480",
+        "measured_chunks=40",
+        "session_warmup_chunks=8",
+        "attention_warmup_chunks=6",
+        "sequence_parallel_size=4",
+        "framework=sglang",
+        "protocol=sglang-realtime-video-raw-rgb"
+      ]
+    },
+    "result_record": {
+      "reason": "Same dataset label as the vLLM-Omni record so the dashboard pairs them. SGLang has no deploy-config YAML, so topology comes from the server flags and the remaining fields are declared: BF16 DiT (SGLang dit_precision default) with quality high BF16 VAE decode, one diffusion server, 4 steps sent in init, spatial-shard VAE decode from vae-config.parallel-decode-mode.",
+      "expected": {
+        "dataset_name": "test_lingbot_world_realtime.json",
+        "model_config_fields": {"lingbot_vae_spatial_sharding": true}
+      },
+      "value": {
+        "dataset_name": "test_lingbot_world_realtime.json",
+        "declared_fields": {
+          "dtype": "bfloat16",
+          "stage_count": 1,
+          "num_inference_steps": 4,
+          "lingbot_vae_spatial_sharding": true
+        }
+      }
+    }
+  },
+  "benchmark_additions": {
+    "realtime_video_protocol": {
+      "reason": "Drive SGLang's /v1/realtime_video/generate msgpack protocol; workload construction and metrics are the shared realtime-video code.",
+      "value": "sglang"
+    },
+    "realtime_video_sglang_init": {
+      "reason": "Per-session fast settings that SGLang takes in init rather than as server flags. num_inference_steps 4 and guidance_scale 1 match the vLLM-Omni deploy defaults. quality high is SGLang's fastest tier without quantization (BF16 VAE decode, vae_decode_precision_high, matching vLLM-Omni's BF16 VAE). Sink 9 and window 18 latent frames pin the checkpoint KV window that vLLM-Omni reads from transformer/config.json.",
+      "value": {
+        "num_inference_steps": 4,
+        "guidance_scale": 1.0,
+        "quality": "high",
+        "realtime_causal_sink_size": 9,
+        "realtime_causal_kv_cache_num_frames": 18
+      }
+    }
+  },
+  "result_metadata": {
+    "comparison_status": "candidate",
+    "framework": "sglang",
+    "resolution": "832x480",
+    "num_inference_steps": 4,
+    "comparison_gaps": [
+      "Issue 192 H100 LingBot-World realtime row: both engines at their fastest default-weight BF16 settings on 4 H100s, Ulysses SP4, concurrency 1, boardwalk-42, 8-chunk warmup session, 3 x 40 measured chunks. Source case is test_lingbot_world_realtime_cuda_usp4 (vLLM-Omni compiled, usp4_compiled.yaml).",
+      "SGLang Diffusion v1.0.0 flags follow its LingBot World 2.0 cookbook scaled to 4 GPUs: ulysses-degree 4, DiT and text encoder resident, spatial VAE parallel decode, torch.compile off. SGLANG_LINGBOT_ENABLE_INTERACTIVE_KV_WINDOW stays off so both engines attend over 9 sink + 9 recent latent frames; SGLANG_LINGBOT_LAZY_VAE_ENCODE_BLACK_FRAMES is a no-op for this 21-frame condition clip.",
+      "Transport differs by design: vLLM-Omni streams H.264 fMP4 fragments; SGLang streams lossless raw RGB24 (about 14.4 MB per 12-frame chunk). Chunk arrival is the last media byte in both, so SGLang TTFC and intervals include raw-RGB transfer and vLLM-Omni's include H.264 encode.",
+      "Session end: vLLM-Omni session.done versus SGLang close 1000 'generation complete' after the final chunk_stats; both close the RTF/FPS wall clock. e2el and request_throughput use the shared request wrapper in both.",
+      "Not verified on hardware: frames per chunk (9 then 12), camera action w semantics, and quality high fusions for LingBot have only been read from SGLang source; the shared finalizer rejects any chunk whose frame count differs."
+    ]
+  }
+}

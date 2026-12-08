@@ -86,8 +86,9 @@ steps:
   # jobs are off again: https://github.com/JiusiServe/omni-reviewbot/issues/403
   # records the Distil deploy/load-shape gap (no --stages split, AR always
   # loads, shared YAML does not place AR and DiT on separate devices). NPU
-  # Hunyuan stays unscheduled. Wan2.2 TI2V-5B and lingbot world still have
-  # no comparison adapter. MiniMax H3 T2VA is the 4-H100 diffusion job below.
+  # Hunyuan stays unscheduled. Wan2.2 TI2V-5B still has no comparison
+  # adapter. MiniMax H3 T2VA and LingBot-World realtime are the 4-H100
+  # diffusion jobs below.
   # Its NPU row is not scheduled: the A3 image is sglang-omni 0.5.23, not
   # SGLang Diffusion. MiniMax-H3-Image NPU rows stay off: issue 192 leaves
   # that SGLang column empty. Qwen-Image-2.1-Turbo has no public SGLang NPU
@@ -146,6 +147,20 @@ steps:
       - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/minimax_h3_t2va_h100_4.json --output-dir tests/dfx/perf/results/generated/minimax-h3-t2va-h100-4
       - export BENCHMARK_DIR=tests/dfx/perf/results
       - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minimax-h3-t2va-h100-4/resolved.json --run-level full_model
+
+  # LingBot-World realtime: SGLang Diffusion's /v1/realtime_video/generate driven
+  # by the shared realtime-video client. Source case is the vLLM-Omni 4-H100 USP4
+  # compiled row; no baseline is asserted. No NPU row: SGLang has no Ascend
+  # LingBot-World realtime support.
+  - <<: *diffusion_case
+    label: ":frame_with_picture: SGLang Diffusion · LingBot-World realtime · 4 H100 · USP4"
+    key: perf-sglang-lingbot-world-realtime-h100-4
+    mirror_hardwares: h100_4
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/lingbot_world_realtime_h100_usp4.json --output-dir tests/dfx/perf/results/generated/lingbot-world-realtime-h100-4
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/lingbot-world-realtime-h100-4/resolved.json --run-level full_model
 
   # MiniCPM and Qwen3-Omni duplexEval C1 adapters stay in the tree. Their CUDA
   # and NPU jobs are not scheduled: SGLang-Omni does not implement playback.ack
