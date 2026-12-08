@@ -26,8 +26,9 @@ def make_prefix_impl(precision, protect):
 
 
 @pytest.mark.parametrize("precision", ["bf16", "fp8"])
+@pytest.mark.parametrize("length", [255, 257], ids=["before-block-boundary", "after-block-boundary"])
 @torch.inference_mode()
-def test_prefix_protection_passes_mask_to_real_kernel(monkeypatch, precision):
+def test_prefix_protection_isolates_suffix_padding_at_block_boundary(monkeypatch, record_property, precision, length):
     if not current_omni_platform.is_npu():
         pytest.skip("Ascend NPU is required")
     impl = make_prefix_impl(precision, True)
@@ -44,17 +45,27 @@ def test_prefix_protection_passes_mask_to_real_kernel(monkeypatch, precision):
     monkeypatch.setattr(provider, "_sparse_attention", record_sparse)
     rng = torch.Generator().manual_seed(42)
     q, k, v = (torch.randn(1, 320, 2, 64, generator=rng).to(device="npu", dtype=torch.bfloat16) for _ in range(3))
-    lengths = torch.tensor([0, 259], dtype=torch.int32, device="npu")
+    prefix_length = 65
+    lengths = torch.tensor([0, length], dtype=torch.int32, device="npu")
     metadata = AttentionMetadata(
-        packed_padding=PackedPaddingMetadata(259, 259, lengths, lengths),
-        video_layout=VideoTokenLayout(prefix_len=65, latent_grid=(1, 1, 194)),
+        packed_padding=PackedPaddingMetadata(length, length, lengths, lengths),
+        video_layout=VideoTokenLayout(prefix_len=prefix_length, latent_grid=(1, 1, length - prefix_length)),
     )
-    output = impl.forward(q, k, v, metadata)
-    assert len(masks) == 1 and masks[0].shape == (1, 2, 5, 5)
+    baseline = impl.forward(q, k, v, metadata)
+    k[:, length:] = 512
+    v[:, length:] = -512
+    changed = impl.forward(q, k, v, metadata)
+
+    blocks = (length + 63) // 64
+    assert len(masks) == 2 and masks[0].shape == (1, 2, blocks, blocks)
+    torch.testing.assert_close(masks[0], masks[1], atol=0, rtol=0)
     assert torch.all(masks[0][..., :2] == 1)
     assert torch.all(masks[0][..., 2:].sum(-1) == 1)
-    assert torch.isfinite(output).all()
-    assert torch.count_nonzero(output[:, 259:]) == 0
+    assert torch.isfinite(baseline).all()
+    torch.testing.assert_close(baseline[:, :length], changed[:, :length], atol=0, rtol=0)
+    assert torch.count_nonzero(baseline[:, length:]) == 0
+    assert torch.count_nonzero(changed[:, length:]) == 0
+    record_property("valid_output_max_abs_diff", (baseline[:, :length] - changed[:, :length]).abs().max().item())
 
 
 @torch.inference_mode()

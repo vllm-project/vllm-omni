@@ -15,6 +15,7 @@ quantization is configured independently.
 Use compatible Ascend hardware, vLLM-Ascend, torch-npu, CANN and MindIE-SD.
 MindIE-SD must export `mindiesd.layers.SparseLinearAttention` and include its
 SLA dependencies, including triton-ascend.
+The Ascend A5 regression suite has run on MindIE-SD 3.3.3 and 3.3.1.
 
 FP8 additionally requires torch-npu E4M3 dynamic quantization and MindIE-SD
 BlockSparseAttention with FP8 operands and dequantization-scale support.
@@ -161,8 +162,7 @@ least one video block selected when any remain. Report the total retained
 fraction using both the protected prefix and selected video blocks.
 
 BF16 prefix protection requires Ascend A5 and head dimension 64 or 128.
-FP8 prefix protection uses the same block selection and retains the FP8
-prerequisites listed above.
+FP8 uses head dimension 64 or 128 with or without prefix protection.
 
 ## Verify execution
 
@@ -233,6 +233,9 @@ python -m pytest -q tests/diffusion/attention/test_sla_attn_npu.py \
 
 The module exercises the real BF16/FP8 provider, projection loading through
 H3's normal attention dispatch, nonzero projection effects and padding.
+For each precision, the prefix-protected path runs with valid lengths just
+below and just above a block boundary. Changing only the padded K/V values
+must preserve every valid output exactly and leave the padded outputs zero.
 Numerical cases use nonconstant Q/K/V, head dimensions 64/128, block sizes
 64/128 and partial final blocks. Independent per-head/block quantization
 checks encoded Q/K/V and scales exactly, then compares the sparse and final

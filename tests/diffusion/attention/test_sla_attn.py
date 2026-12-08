@@ -12,8 +12,8 @@ from vllm_omni.diffusion.attention.backends.abstract import (
     VideoTokenLayout,
     VideoTokenSpan,
 )
-from vllm_omni.diffusion.attention.backends.sla_block_map import _prefix_block_mask
-from vllm_omni.diffusion.attention.backends.sla_config import SLASpec
+from vllm_omni.diffusion.attention.backends.sla_attention.block_map import _prefix_block_mask
+from vllm_omni.diffusion.attention.backends.sla_attention.config import SLASpec
 from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]

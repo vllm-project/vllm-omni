@@ -6,7 +6,7 @@ import torch
 from torch import nn
 from vllm.logger import init_logger
 
-from .sla_block_map import protected_block_mask
+from .block_map import protected_block_mask
 
 logger = init_logger(__name__)
 

@@ -27,7 +27,7 @@ from vllm.model_executor.layers.quantization.base_config import (
 )
 from vllm.transformers_utils.repo_utils import get_model_path
 
-from vllm_omni.diffusion.attention.backends.sla_config import SLASpec
+from vllm_omni.diffusion.attention.backends.sla_attention.config import SLASpec
 from vllm_omni.diffusion.attention.backends.trtllm_calibration import (
     collect_calibration_specs,
     propagate_skip_softmax_calibration,

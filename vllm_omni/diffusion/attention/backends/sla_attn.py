@@ -16,7 +16,7 @@ from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionMetadata,
     VideoTokenLayout,
 )
-from vllm_omni.diffusion.attention.backends.sla_config import SLASpec
+from vllm_omni.diffusion.attention.backends.sla_attention.config import SLASpec
 
 logger = init_logger(__name__)
 
@@ -113,11 +113,11 @@ class SLAAttentionImpl(AttentionImpl):
             use_bf16=True,
         )
         if self.config.precision == "fp8":
-            from .sla_fp8 import MindIESDFP8SLA
+            from .sla_attention.fp8 import MindIESDFP8SLA
 
             self.sla_module = MindIESDFP8SLA(self.sla_module)
         elif self.config.protect_prefix_kv:
-            from .sla_bf16 import MindIESDBF16SLA
+            from .sla_attention.bf16 import MindIESDBF16SLA
 
             self.sla_module = MindIESDBF16SLA(self.sla_module)
 
