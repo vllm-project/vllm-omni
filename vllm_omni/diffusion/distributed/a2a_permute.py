@@ -201,6 +201,7 @@ def _get_symm_buffer(
             # Growth is rare and must not release the previous allocation while
             # an earlier kernel is still consuming it.
             torch.accelerator.synchronize(device)
+            torch.accelerator.empty_cache()
             # Peer pointers must identify this allocation, not the base of
             # an implicit pool containing it at a nonzero offset.
             allocation = symm_mem._SymmetricMemory.empty_strided_p2p((required_bytes,), (1,), torch.uint8, device)
