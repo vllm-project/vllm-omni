@@ -194,7 +194,7 @@ def test_transformer_component_quant_reaches_real_linear(monkeypatch: pytest.Mon
             del args, kwargs
             super().__init__()
 
-    monkeypatch.setattr(transformer_cosmos3, "FrameworkAttention", _StubFrameworkAttention)
+    monkeypatch.setattr(transformer_cosmos3, "build_attention", _StubFrameworkAttention)
 
     leaf = _LeafQuantConfig()
     router = ComponentQuantizationConfig({"transformer": leaf})
@@ -1005,6 +1005,10 @@ def test_sp_attention_masks_padded_gen_and_joint_und_keys() -> None:
             super().__init__()
             self.metadata: Any | None = None
 
+        def for_layout(self, layout=None):
+            assert layout is None
+            return self
+
         def forward(self, query, key, value, metadata):
             del key, value
             self.metadata = metadata
@@ -1523,6 +1527,10 @@ def test_multi_control_attention_weights_target_outputs() -> None:
     from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 import Cosmos3CrossAttention
 
     class ControlValueAttention:
+        def for_layout(self, layout=None):
+            assert layout is None
+            return self
+
         def __call__(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, metadata) -> torch.Tensor:
             assert metadata.extra["protected_kv_prefix"] == 1
             del k
@@ -2140,7 +2148,7 @@ def test_gen_attention_qkv_layout(monkeypatch: pytest.MonkeyPatch, is_npu: bool,
     from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3 as model
 
     attention = Mock(side_effect=lambda **kwargs: nn.Identity())
-    monkeypatch.setattr(model, "FrameworkAttention", attention)
+    monkeypatch.setattr(model, "build_attention", attention)
     monkeypatch.setattr(model, "current_omni_platform", SimpleNamespace(is_npu=lambda: is_npu))
     options = dict(hidden_size=8, num_attention_heads=2, num_key_value_heads=1, head_dim=4, rms_norm_eps=1e-5)
 
@@ -2162,7 +2170,7 @@ def test_attention_constructs_and_calls_qk_norm(monkeypatch: pytest.MonkeyPatch,
     from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3_edge as edge
     from vllm_omni.diffusion.models.cosmos3.norm import QKRMSNorm
 
-    monkeypatch.setattr(model, "FrameworkAttention", lambda **kwargs: nn.Identity())
+    monkeypatch.setattr(model, "build_attention", lambda **kwargs: nn.Identity())
     monkeypatch.setattr(edge, "FrameworkAttention", lambda **kwargs: nn.Identity())
     monkeypatch.setattr(model, "_is_sp_active", lambda: False)
     options = dict(hidden_size=8, num_attention_heads=2, num_key_value_heads=1, head_dim=4, rms_norm_eps=1e-5)
@@ -2174,6 +2182,10 @@ def test_attention_constructs_and_calls_qk_norm(monkeypatch: pytest.MonkeyPatch,
         attn = model.Cosmos3CrossAttention(**options, qk_norm=path == "gen")
 
     class QueryAttention(nn.Module):
+        def for_layout(self, layout=None):
+            assert layout is None
+            return self
+
         def forward(self, q, k, v, attn_metadata=None):
             return q
 
@@ -2240,8 +2252,19 @@ def test_decoder_residual_norm_handoff_matches_unfused(path: str, dtype: torch.d
 
     class CrossAttention(nn.Module):
         def forward(
-            self, x, *, k_und, v_und, freqs_cos, freqs_sin, control_token_sizes, control_weights, multiview_layout
+            self,
+            x,
+            *,
+            k_und,
+            v_und,
+            freqs_cos,
+            freqs_sin,
+            control_token_sizes,
+            control_weights,
+            multiview_layout,
+            attention_layout,
         ):
+            assert attention_layout is None
             assert k_und is k and v_und is v
             return x * 0.5 + 0.125
 

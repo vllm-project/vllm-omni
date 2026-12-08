@@ -1,3 +1,21 @@
 # Realtime-Venus Omni using the turn-based engine and ordinary HTTP serving.
 base_config: minicpmo_4_5_turn.yaml
 pipeline: realtime_venus_omni
+
+platforms:
+  cuda:
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          token2wav_runtime_prompt_cache_size: 4
+    stages:
+      - stage_id: 0
+        max_num_seqs: 16
+      - stage_id: 1
+        max_num_seqs: 16
+        additional_config: {}
+      - stage_id: 2
+        num_replicas: 2
+        devices: "0,0"
+        max_num_seqs: 8
+        additional_config: {}

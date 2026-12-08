@@ -934,6 +934,11 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             (token_ids, _coerce_int_list(getattr(completion, "cumulative_token_ids", None)), list(segment_token_ids)),
             key=len,
         )
+        # A length-capped unit can leave TURN_EOS immediately before a later
+        # standalone LISTEN. Bound the processed snapshot by the raw unit size.
+        count = segment_output_metadata.get("segment_output_token_count")
+        if stage_id == 0 and isinstance(count, int) and count > 0:
+            unit_ids = unit_ids[-count:]
         # Text can end its first generation unit before producing content.
         # There is nothing for the Talker; notify the session so an opened
         # response can advance through the normal continuation clock.
