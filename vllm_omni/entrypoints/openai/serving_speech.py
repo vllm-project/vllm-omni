@@ -211,16 +211,6 @@ def _loudness_normalize_audio(audio: np.ndarray) -> tuple[np.ndarray, float]:
     return audio * gain, gain
 
 
-def _voxcpm2_loudness_normalize(audio_tensor: np.ndarray) -> np.ndarray:
-    """Normalize a VoxCPM2 non-streaming clip when ``VLLM_OMNI_SPEECH_LOUDNESS_NORM`` allows."""
-    if not _loudness_norm_enabled_from_env():
-        return audio_tensor
-    audio, gain = _loudness_normalize_audio(audio_tensor)
-    if gain > 1.0:
-        logger.info("VoxCPM2 loudness normalized: gain %.2f", gain)
-    return audio
-
-
 def _voxcpm2_finalize_encoder_inputs(
     audio: np.ndarray,
     sample_rate: int,
@@ -230,16 +220,11 @@ def _voxcpm2_finalize_encoder_inputs(
 ) -> tuple[np.ndarray, int, float]:
     """Finalize the encoder inputs for a VoxCPM2 non-streaming clip.
 
-    Disabled: everything passes through untouched, so the encoder applies
-    its own speed-then-resample order exactly as before this feature —
-    the switch stays a pure opt-in (byte parity with the pre-feature path).
-
-    Enabled: replicate the encoder's transform order here (speed first,
-    then resample to the requested rate) and run the boost last, so the
-    peak cap holds on the delivered sample grid — post-cap sinc overshoot
-    measured up to +0.09 at 48k→16k on real clips would otherwise clip a
-    capped 0.95 peak. The encoder then receives matched rates and speed
-    pinned to ``1.0`` and has nothing left to apply.
+    Disabled: pass-through, so the encoder keeps its pre-feature
+    speed-then-resample order (the switch stays a pure opt-in). Enabled:
+    replicate that order here (speed, then resample to the requested rate)
+    and run the boost last, so the cap holds on the delivered sample grid;
+    the encoder receives matched rates and speed ``1.0``.
     """
     if not enabled:
         return audio, sample_rate, speed
@@ -247,7 +232,9 @@ def _voxcpm2_finalize_encoder_inputs(
     if target_rate is not None and int(target_rate) != int(sample_rate):
         audio = AudioMixin._resample_audio(audio, sample_rate, int(target_rate))
         sample_rate = int(target_rate)
-    audio, _gain = _loudness_normalize_audio(audio)
+    audio, gain = _loudness_normalize_audio(audio)
+    if gain > 1.0:
+        logger.info("VoxCPM2 loudness normalized: gain %.2f", gain)
     return audio, sample_rate, 1.0
 
 

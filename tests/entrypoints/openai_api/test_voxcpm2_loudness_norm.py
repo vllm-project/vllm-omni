@@ -25,7 +25,6 @@ from vllm_omni.entrypoints.openai.serving_speech import (
     _loudness_norm_enabled_from_env,
     _loudness_normalize_audio,
     _voxcpm2_finalize_encoder_inputs,
-    _voxcpm2_loudness_normalize,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -150,11 +149,15 @@ def test_non_float_input_is_converted_and_boosted():
 
 
 @pytest.mark.parametrize("falsy", ["0", "false", "no", "off", "FALSE", " No ", "OFF"])
-def test_falsy_spellings_disable_the_wrapper(monkeypatch, falsy):
+def test_falsy_spellings_keep_the_encoder_inputs_untouched(monkeypatch, falsy, caplog):
     monkeypatch.setenv("VLLM_OMNI_SPEECH_LOUDNESS_NORM", falsy)
     assert _loudness_norm_enabled_from_env() is False
     audio = _sine(0.028)
-    np.testing.assert_array_equal(_voxcpm2_loudness_normalize(audio), audio)
+    out, rate, speed = _voxcpm2_finalize_encoder_inputs(audio, 48000, None, 1.0, enabled=False)
+    np.testing.assert_array_equal(out, audio)
+    assert rate == 48000 and speed == 1.0
+    # Flag off: no gain log, ever.
+    assert not any("loudness normalized" in r.message for r in caplog.records)
 
 
 def test_default_unset_keeps_the_wrapper_off(monkeypatch):
@@ -163,16 +166,19 @@ def test_default_unset_keeps_the_wrapper_off(monkeypatch):
     monkeypatch.delenv("VLLM_OMNI_SPEECH_LOUDNESS_NORM", raising=False)
     assert _loudness_norm_enabled_from_env() is False
     audio = _sine(0.028)
-    np.testing.assert_array_equal(_voxcpm2_loudness_normalize(audio), audio)
+    out, rate, speed = _voxcpm2_finalize_encoder_inputs(audio, 48000, None, 1.0, enabled=False)
+    np.testing.assert_array_equal(out, audio)
+    assert rate == 48000 and speed == 1.0
 
 
 @pytest.mark.parametrize("truthy", ["1", "true", "yes", "on", "TRUE", " yes "])
-def test_truthy_spellings_turn_the_wrapper_on(monkeypatch, truthy):
+def test_truthy_spellings_turn_the_finalize_on(monkeypatch, truthy):
     monkeypatch.setenv("VLLM_OMNI_SPEECH_LOUDNESS_NORM", truthy)
     assert _loudness_norm_enabled_from_env() is True
     audio = _sine(0.028)
-    normalized = _voxcpm2_loudness_normalize(audio)
+    normalized, rate, speed = _voxcpm2_finalize_encoder_inputs(audio, 48000, None, 1.0, enabled=True)
     assert _rms(normalized) == pytest.approx(_LOUDNESS_TARGET_RMS, abs=2e-3)
+    assert rate == 48000 and speed == 1.0
 
 
 class _EncoderHarness(AudioMixin):
@@ -191,6 +197,32 @@ def _encode_via_mixin(audio, sample_rate, speed, output_sample_rate):
         base64_encode=False,
     )
     return harness.create_audio(audio_obj).audio_data
+
+
+def test_boosted_request_emits_the_gain_log(monkeypatch, caplog):
+    """One production normalization path: the finalize logs the applied gain.
+
+    The serving hook calls this same function, so a boosted request emits
+    the INFO line the smoke evidence quotes — not just the tests.
+    """
+    monkeypatch.setenv("VLLM_OMNI_SPEECH_LOUDNESS_NORM", "1")
+    audio = _sine(0.03)
+    with caplog.at_level("INFO"):
+        out, rate, speed = _voxcpm2_finalize_encoder_inputs(audio, 48000, None, 1.0, enabled=True)
+    gain_lines = [r for r in caplog.records if "loudness normalized" in r.message]
+    assert len(gain_lines) == 1, [r.message for r in caplog.records]
+    gain = float(gain_lines[0].getMessage().split("gain ")[1])
+    assert gain > 1.0
+    assert _rms(out) == pytest.approx(_LOUDNESS_TARGET_RMS, abs=2e-3)
+    assert rate == 48000 and speed == 1.0
+
+
+def test_flag_off_stays_silent(monkeypatch, caplog):
+    monkeypatch.delenv("VLLM_OMNI_SPEECH_LOUDNESS_NORM", raising=False)
+    audio = _sine(0.03)
+    with caplog.at_level("INFO"):
+        _voxcpm2_finalize_encoder_inputs(audio, 48000, None, 1.0, enabled=False)
+    assert not any("loudness normalized" in r.message for r in caplog.records)
 
 
 def test_flag_off_encoder_inputs_are_byte_parity_with_the_legacy_path(monkeypatch):
