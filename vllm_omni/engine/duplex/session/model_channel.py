@@ -2278,16 +2278,21 @@ class ModelChannel:
         """One silence unit in the model's own format: the plugin defines it (rate and length)."""
         return dict(self._ctx.plugin.silence_unit_payload())
 
+    def _response_continuation_limit(self, *, auto_response: bool) -> int:
+        if not auto_response:
+            return self._RESPONSE_MAX_CONTINUATION_UNITS
+        override = self._ctx.plugin.auto_response_max_continuation_units
+        if override is None:
+            return self._AUTO_RESPONSE_MAX_CONTINUATION_UNITS
+        if override <= 0:
+            raise ValueError("auto_response_max_continuation_units must be positive")
+        return override
+
     def response_continuations_remaining(self, response_id: str) -> bool:
         model_state = self._ctx.model_state
         owner_id = f"response:{response_id}"
         count = model_state.continuation_units if model_state.continuation_owner_id == owner_id else 0
-        limit = (
-            self._AUTO_RESPONSE_MAX_CONTINUATION_UNITS
-            if self._out.auto_responds()
-            else self._RESPONSE_MAX_CONTINUATION_UNITS
-        )
-        return count < limit
+        return count < self._response_continuation_limit(auto_response=self._out.auto_responds())
 
     async def _finish_response_at_continuation_limit(
         self,
@@ -2565,9 +2570,7 @@ class ModelChannel:
             owner_id = f"model-turn:{expected_model_turn_id}"
             payload_turn_id_value = expected_model_turn_id
         count = model_state.continuation_units if model_state.continuation_owner_id == owner_id else 0
-        continuation_limit = (
-            self._AUTO_RESPONSE_MAX_CONTINUATION_UNITS if auto_response else self._RESPONSE_MAX_CONTINUATION_UNITS
-        )
+        continuation_limit = self._response_continuation_limit(auto_response=auto_response)
         if count >= continuation_limit:
             if auto_response or (finished_segment and response_owned):
                 await self._finish_response_at_continuation_limit(
