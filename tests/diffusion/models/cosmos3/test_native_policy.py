@@ -175,3 +175,21 @@ def test_native_profile_rejects_batch_before_preparing_latents(monkeypatch, cons
             outputs=2 if batch_kind == "outputs" else 1,
             image_batch=2 if batch_kind == "image" else 1,
         )
+
+
+@pytest.mark.parametrize("constant", [False, True])
+def test_native_profile_rejects_unexpected_batched_latents(monkeypatch, constant):
+    def duplicate_batch(function):
+        def prepare(*args, **kwargs):
+            return tuple(
+                value.repeat(2, *([1] * (value.ndim - 1))) if isinstance(value, torch.Tensor) else value
+                for value in function(*args, **kwargs)
+            )
+        return prepare
+
+    for name in ("_prepare_action_latents", "_prepare_latents_action_video"):
+        monkeypatch.setattr(
+            Cosmos3OmniDiffusersPipeline, name, duplicate_batch(getattr(Cosmos3OmniDiffusersPipeline, name))
+        )
+    with pytest.raises(ValueError, match="native LIBERO profile requires batch size 1"):
+        run_policy(constant=constant, return_video=False)
