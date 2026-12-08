@@ -10,7 +10,7 @@ platforms:
         kv_cache_memory_bytes: 12884901888  # 12 GiB
         engine_extras:
           additional_config:
-            minicpmo_request_rope: false
+            enable_per_request_rope: false
       - stage_id: 2
         engine_extras:
           additional_config:

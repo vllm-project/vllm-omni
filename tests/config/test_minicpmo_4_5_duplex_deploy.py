@@ -256,7 +256,7 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch, deploy_name, 
     assert config.session_mode == mode
     thinker, talker, vocoder = stages
     assert thinker.yaml_engine_args["enable_prefix_caching"] is (mode == "turn")
-    assert thinker.yaml_engine_args["additional_config"]["minicpmo_request_rope"] is (mode == "duplex")
+    assert thinker.yaml_engine_args["additional_config"]["enable_per_request_rope"] is (mode == "duplex")
     assert thinker.yaml_engine_args["additional_config"]["minicpmo_prefill_precapture"] is True
     assert thinker.yaml_engine_args["max_model_len"] == 40960
     assert thinker.yaml_runtime["env"]["MINICPMO_NPU_DSPARK_NATIVE_GATHER"] == "1"
