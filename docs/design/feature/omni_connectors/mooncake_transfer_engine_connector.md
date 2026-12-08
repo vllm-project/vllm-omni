@@ -64,7 +64,7 @@ stages:
 | Parameter | Default | Description |
 |---|---|---|
 | `memory_pool_size` | 4 GB (CPU) / 2 GB (GPU) | Total size of the RDMA-registered memory pool in bytes. Recommended 4 GB for CPU pinned memory; 2 GB for GPU VRAM to conserve device memory. |
-| `memory_pool_device` | `"cpu"` | `"cpu"`: pinned host memory (recommended, works on all topologies; on Intel XPU the host pool is not pinned by PyTorch, see [Memory Pool Modes](#memory-pool-modes)). `"cuda"`: GPU VRAM for GPUDirect RDMA (requires NIC-GPU direct PCIe connectivity, PIX topology). |
+| `memory_pool_device` | `"cpu"` | `"cpu"`: pinned host memory (recommended across accelerator topologies; requires accelerator pinning support unless running on Intel XPU, where the host pool is not pinned by PyTorch—see [Memory Pool Modes](#memory-pool-modes)). `"cuda"`: GPU VRAM for GPUDirect RDMA (requires NIC-GPU direct PCIe connectivity, PIX topology). |
 
 ### Networking
 
