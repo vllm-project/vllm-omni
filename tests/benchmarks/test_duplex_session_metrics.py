@@ -574,6 +574,33 @@ def test_stats_ttfp_is_withheld_when_the_candidate_also_worked_for_the_previous_
     assert [row["stats_ttfp_ms"] for row in rows] == [300.0, None]
 
 
+def test_stats_ttfp_looks_only_at_the_response_epoch() -> None:
+    """A barge-in starts epoch 1: the cancelled epoch-0 turn's audio and Code2Wav work are not r_new's."""
+    cancelled = {
+        "epoch": 0,
+        "turn_id": 0,
+        "status": "cancelled",
+        "final": False,
+        "response_ids": ["r_old"],
+        "chunks": [_stats_chunk(1, 0, 280, {2: [(230, 40)]}), _stats_chunk(2, 1000, 1500, {2: [(1450, 40)]})],
+        "audio": [{"response_id": "r_old", "emitted_ns": 400 * _MS, "duration_ms": 100.0}],
+    }
+    spoken = {
+        "epoch": 1,
+        "turn_id": 0,
+        "status": "done",
+        "final": True,
+        "response_ids": ["r_new"],
+        "chunks": [_stats_chunk(3, 3000, 3550, {2: [(3500, 40)]})],
+        "audio": [{"response_id": "r_new", "emitted_ns": 3600 * _MS, "duration_ms": 100.0}],
+    }
+    rows: list[dict[str, object]] = [{"response_id": "r_old"}, {"response_id": "r_new"}]
+    apply_session_stats_to_request_metrics(
+        rows, {"stages": [{"stage_id": 0}, {"stage_id": 2}], "turns": [cancelled, spoken]}
+    )
+    assert [row["stats_ttfp_ms"] for row in rows] == [None, 600.0]
+
+
 def test_stats_ttfp_keeps_a_previous_turn_whose_late_spans_follow_its_audio_work() -> None:
     """Every speaking turn usually reports a late span for its last step: that alone withholds nothing."""
     first = _speaking_turn(response_ids=["r0"], late_spans=1)
