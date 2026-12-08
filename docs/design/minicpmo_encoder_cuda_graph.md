@@ -10,7 +10,9 @@ On CUDA the native duplex profile also enables packed SigLIP and resampler
 graphs via `hf_overrides.vision_cuda_graph`. That path retains up to 16 graph
 managers and does not consult `encoder_cuda_graph_max_graphs` or
 `encoder_cuda_graph_min_free_bytes`. Set `vision_cuda_graph: false` in the
-stage 0 HF overrides to disable packed capture.
+stage 0 HF overrides to disable packed capture. The MiniCPM-o, Realtime-Venus
+and Sage-Interaction turn profiles use the checkpoint's vision settings unless
+the deployment supplies its own stage 0 HF overrides.
 
 The default MiniCPM-o, Realtime-Venus and Sage-Interaction deployments each
 admit up to 16 live sessions and use two Code2Wav replicas on CUDA. The

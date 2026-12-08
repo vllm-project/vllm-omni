@@ -11,14 +11,13 @@ platforms:
   cuda:
     stages:
       - stage_id: 0
+        hf_overrides_defaults: {}
+        additional_config_defaults: {}
         # Keep the turn engine's upstream kernel and compilation defaults.
-        hf_overrides:
-          vision_cuda_graph: false
         kernel_config: {}
         compilation_config: {}
-        additional_config: {}
       - stage_id: 1
-        hf_overrides: {}
+        hf_overrides_defaults: {}
       - stage_id: 2
         num_replicas: 4
         devices: "0,0,0,0"

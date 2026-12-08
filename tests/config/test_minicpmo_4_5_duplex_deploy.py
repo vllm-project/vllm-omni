@@ -10,6 +10,7 @@ import yaml
 
 from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.config.omni_config import VllmOmniConfig
+from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
 from vllm_omni.config.stage_config import (
     _apply_platform_overrides,
     load_deploy_config,
@@ -114,6 +115,29 @@ def test_custom_duplex_cuda_encoder_settings(tmp_path, monkeypatch, shared, plat
     monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
     config = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, deploy_config_path=str(path))
     assert config.stage_by_id(0).model_config.hf_overrides == expected
+
+
+@pytest.mark.parametrize("pipeline", ["minicpmo_4_5", "realtime_venus_omni", "sage_interaction"])
+@pytest.mark.parametrize("custom", [False, True], ids=["stock", "custom"])
+def test_turn_cuda_stage_settings(tmp_path, monkeypatch, pipeline, custom):
+    path = Path(get_deploy_config_path(f"{pipeline}_turn.yaml"))
+    thinker_hf = {"vision_cuda_graph": True} if custom else {}
+    scheduling = {"generation_min_batch_size": 1, "generation_max_wait_ms": 0} if custom else {}
+    talker_hf = {"duplex_talker_backbone_graph": False} if custom else {}
+    if custom:
+        stages = [
+            {"stage_id": 0, "hf_overrides": thinker_hf, "additional_config": scheduling},
+            {"stage_id": 1, "hf_overrides": talker_hf},
+        ]
+        profile = {"base_config": str(path), "stages": stages}
+        path = tmp_path / "turn.yaml"
+        path.write_text(yaml.safe_dump(profile))
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    config = VllmOmniConfig.from_pipeline_config(OMNI_PIPELINES[pipeline], deploy_config_path=str(path))
+    thinker = config.stage_by_id(0)
+    assert thinker.model_config.hf_overrides == thinker_hf
+    assert thinker.runtime_config.additional_config == scheduling
+    assert config.stage_by_id(1).model_config.hf_overrides == talker_hf
 
 
 def test_duplex_rocm_profile_preserves_shared_contract(monkeypatch) -> None:

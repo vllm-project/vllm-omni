@@ -116,6 +116,7 @@ def test_graph_build_honors_eager_without_engine_config() -> None:
         (None, [1, 2], [1, 2]),
         (2, None, [1, 2]),
         (3, None, [1, 2, 3]),
+        (16, None, [1, 2, 4, 8, 16]),
         (64, None, [1, 2, 4, 8, 16, 32]),
         (3, [1, 2], [1, 2]),
     ],
