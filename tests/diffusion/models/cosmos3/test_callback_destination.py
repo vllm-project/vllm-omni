@@ -177,3 +177,29 @@ def test_missing_worker_origin_fails_before_http(monkeypatch):
 def test_server_config_supports_https_and_ipv6(monkeypatch):
     monkeypatch.setenv(CALLBACK_BASE_URL_ENV, "https://[::1]:8443/")
     assert action_callback_url(TOKEN) == f"https://[::1]:8443/internal/action_events/{TOKEN}"
+
+
+@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize("rank", [0, 1])
+def test_distributed_streaming_is_rejected_on_every_rank_before_publication(monkeypatch, world_size, rank):
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: world_size)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: rank)
+
+    def unexpected_publisher(*args, **kwargs):
+        pytest.fail("Multi-rank streaming must fail before constructing a publisher")
+
+    monkeypatch.setattr(ActionReadyPublisher, "__init__", unexpected_publisher)
+    harness = Harness()
+    with pytest.raises(ValueError, match="single distributed rank"):
+        denoise(harness, stream={"version": 1, "token": TOKEN})
+    assert not harness.calls
+
+
+def test_distributed_callback_guard_does_not_restrict_nonstreaming(monkeypatch):
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 1)
+    harness = Harness()
+    _, actions = denoise(harness)
+    assert len(harness.calls) == 10 and actions.shape == (1, 16, 64)

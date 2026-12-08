@@ -3354,6 +3354,8 @@ class Cosmos3OmniDiffusersPipeline(
         publisher = None
         ready_schedule = None
         if action_stream is not None:
+            if torch.distributed.is_initialized() and torch.distributed.get_world_size() != 1:
+                raise ValueError("Cosmos3 action streaming requires a single distributed rank")
             if action_times is None:
                 raise ValueError("Action readiness requires an Euler action schedule")
             ready_schedule = (action_times <= 1e-6).detach().cpu()

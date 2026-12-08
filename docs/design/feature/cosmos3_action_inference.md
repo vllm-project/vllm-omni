@@ -23,7 +23,10 @@ NumPy noise sequence is unchanged for synchronous and streaming calls.
 
 The core has no dependency on the policy HTTP frontend, client plugin or LIBERO
 installation. A separate frontend may create channels and consume these callbacks.
-Non-streaming inference does not require callback configuration.
+Non-streaming inference does not require callback configuration. Callback
+streaming requires a single distributed rank. Multi-rank requests fail before
+publisher construction on every rank, so a failed rank-zero HTTP callback cannot
+leave peers waiting in the next model collective.
 
 The platform initialization hook accepts optional `od_config`, including the ROCm
 override. Existing one-argument calls remain valid. Strict FP32 is opt-in and
