@@ -433,7 +433,7 @@ class RealtimeDuplexClient:
     async def acknowledge_playback(self) -> None:
         session = next((e.get("session") for e in self.events.events if e.get("type") == "session.created"), None)
         capabilities = session.get("capabilities") if isinstance(session, dict) else None
-        if isinstance(capabilities, dict) and capabilities.get("supports_playback_ack") is False:
+        if not isinstance(capabilities, dict) or capabilities.get("supports_playback_ack") is not True:
             return
         for response_id in self.events.response_ids:
             pcm16 = self.events.audio_bytes(response_id)
