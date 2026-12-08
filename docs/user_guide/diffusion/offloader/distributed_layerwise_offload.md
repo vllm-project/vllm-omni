@@ -426,6 +426,8 @@ modes can resolve the same `None` value to different schedules.
   unquantized and load straight into host memory under offload-after-quant —
   their runtime layout is a plain contiguous bf16 weight, the same layout DLO
   shards on the ordinary path, so they are allowed under `allgather` too.
+  On Ascend A5, [MiniMax H3 offline native MX](../../quantization/mxfp8.md#minimax-h3-offline-mx-checkpoints)
+  also supports DiT AllGather with plain-byte weights and group scales.
   Other online quantization methods require rank-local transfer for the
   affected component until their runtime layouts are validated.
 - Resident leading layers require DiT `rank-local` transfer and a model

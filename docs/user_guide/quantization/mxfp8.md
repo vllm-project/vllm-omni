@@ -266,12 +266,31 @@ omni = Omni(model="<autoround-mxfp8-model>")
    platform's implementation (`npu_dynamic_mx_quant` on NPU, vLLM's online
    MXFP8 path on CUDA/XPU). This adds a one-time loading overhead but requires
    no checkpoint preparation.
-2. Offline mode loads FP8 weights directly from the checkpoint. Scales are
-   stored as `uint8` bytes in safetensors (same bit layout as
-   `float8_e8m0fnu`) and are reinterpreted at load time without a dtype
-   conversion.
+2. Offline mode loads preprocessed native MXFP8 or AutoRound FP8 weights directly from the checkpoint (scales are
+   stored as `uint8` bytes in safetensors with the same bit layout as `float8_e8m0fnu` and are reinterpreted at load time without a dtype conversion). MiniMax H3 offline `native_mx` instead stages and encodes once at load time as described below.
 3. If the offline checkpoint was produced with the old `merge_mxfp8_checkpoint.py`
    interface (arguments `--quant-dir`, `--orig-dir`, `--meta-json`,
    `--output-dir`), regenerate it with the current script. The old script
    wrote a separate `quantization_config.json` that is not read by vLLM-Omni;
    the current script injects the config directly into `transformer/config.json`.
+
+## MiniMax H3 offline MX checkpoints
+
+On Ascend A5 (`Ascend950*`), MiniMax H3 can override transformer weights with ModelSlim `W8A8_MXFP8` and `W4A4_MXFP4` / `W4A4_MXFP4_DUALSCALE` deliveries while keeping `model` at the original partition:
+
+```python
+omni = Omni(
+    model="/path/to/original/FL2VA",
+    trust_remote_code=True,
+    quantization_config=None,
+    additional_config={
+        "offline_quantization": {"components": {"transformer": "/path/to/mx/transformer"}, "execution_mode": "native_mx"},
+    },
+)
+```
+
+- Pass `path` or `components={"transformer": ...}` with transformer `quantization_config=None` (other component configs allowed); `execution_mode` defaults to `native_auto` (`native_mx` on A5), or `dequantize` on CPU.
+- Per-layer precision follows `quant_model_description.json`; fused QKV projections must share one scheme in `native_mx`. Identical `*.safetensors.index.json` aliases coexist; conflicting maps fail.
+- Dual-scale FP4 reconstructs with both scales (omitted `weight_dual_scale` warns and falls back to single-scale), stages in BF16, and encodes once into MX groups of 32.
+- Requires a standalone H3 partition without HSDP, HWR, file-backed offload, ControlNet, LoRA/fused adapters, or combined FL2VA/Ref2VA (standalone `W4A4_MXFP4` Ref2VA is not yet E2E validated on A5).
+- Manual A5 test: `pytest -s -v tests/platforms/npu/quant/test_h3_native_mx.py -m 'advanced_model and npu and A5' --run-level advanced_model`.
