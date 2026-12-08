@@ -490,6 +490,7 @@ class OmniEngineArgs(EngineArgs):
     use_hsdp: bool | None = None
     hsdp_shard_size: int | None = None
     hsdp_replicate_size: int | None = None
+    hsdp_shard_layers: int | None = None
     cfg_parallel_size: int | None = None
     vae_patch_parallel_size: int | None = None
     vae_parallel_mode: str | None = None
@@ -522,7 +523,7 @@ class OmniEngineArgs(EngineArgs):
 
     def __post_init__(self) -> None:
         if not self.use_v2_model_runner:
-            raise ValueError("Model Runner V1 is not supported with vLLM 0.34; select model_runner: v2")
+            raise ValueError("Model Runner V1 is not supported with vLLM 0.34")
         if self.worker_cls in (None, "auto"):
             if self.worker_type == "ar":
                 self.worker_cls = current_omni_platform.get_omni_ar_worker_cls()
@@ -866,6 +867,7 @@ class OrchestratorArgs:
     hsdp_data_parallel: bool = False
     hsdp_shard_size: int = -1
     hsdp_replicate_size: int = 1
+    hsdp_shard_layers: int = -1
     diffusion_attention_backend: str | None = None
     fastvideo_vsa_topk: int | None = None
     diffusion_attention_config: str | None = None
@@ -1015,6 +1017,7 @@ SHARED_FIELDS: frozenset[str] = frozenset(
         "use_hsdp",
         "hsdp_shard_size",
         "hsdp_replicate_size",
+        "hsdp_shard_layers",
         "cfg_parallel_size",
         "vae_patch_parallel_size",
         "vae_parallel_mode",
