@@ -1990,12 +1990,12 @@ class WorkerProc:
         Uses a side stream so the D2H transfer does not block the default
         stream where the next forward runs.
         """
+        # init_device() already selected the worker's device. gpu_id is the
+        # worker rank, which need not be the device index on every platform.
+        # Platforms whose get_torch_device() omits the index (e.g. TPU) use
+        # the index that set_device() selected.
         d2h_stream = None
         if self.execution_device != "cpu":
-            # init_device() already selected the worker's device. gpu_id is the
-            # worker rank, which need not be the device index on every platform.
-            # Platforms whose get_torch_device() omits the index (e.g. TPU) use
-            # the index that set_device() selected.
             device = self.worker.device
             if device.index is None and device.type != "cpu":
                 device = torch.device(device.type, torch.accelerator.current_device_index())
