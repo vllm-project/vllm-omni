@@ -30,3 +30,4 @@ platforms:
           code_predictor_short_kv: false
           code_predictor_fused_sampling: false
           codec_cudnn_benchmark: false
+          codec_time_major_conv: false
