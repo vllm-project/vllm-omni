@@ -4,10 +4,20 @@ Serve the SandAI Preview checkpoint on four RTX PRO 6000 Blackwell Server Editio
 with vLLM-Omni and the FlashInfer BF16 routed MoE. This profile covers
 one text-to-audio-video request at a time. Maintainer: Community.
 
-For the current CUDA implementation, follow [Serve MAGI-2 Preview with FlashInfer](CUDA.md).
-The timings and reproduction commands below use the pinned experimental adapter.
+## Deploy on four RTX PRO 6000 Blackwell Server Edition GPUs
 
-## Measured latency
+1. [Prepare the checkpoint and FlashInfer sources](CUDA.md#prepare-the-checkpoint-and-sources)
+   on the host. Use the upstream FlashInfer pin for the released Preview checkpoint.
+2. [Start the four-GPU service](CUDA.md#start-the-service) with TP1 and Ulysses SP4.
+   Keep that terminal open and wait for the health endpoint on port 8091.
+3. In a second terminal, [generate and check a clip](#generate-and-check-a-clip).
+   Verify 125 frames at 12.5 fps and 44.1 kHz stereo audio.
+
+On this four-GPU configuration, one 100-step 540p request took **716.08 s**
+after a one-step warm-up. The measurements and launch commands for the earlier
+pinned adapter are recorded below.
+
+## Pinned adapter measurements
 
 After a 540p warm-up, the fastest 100-step request on four GPUs took **601.52 s** end to end,
 using FlashInfer BF16 MoE with NCCL exchange.
@@ -35,7 +45,7 @@ with `num_inference_steps=1` at the same resolution, then run it twice with
 | Parallelism | BF16, TP1, [Ulysses SP4](../../../docs/user_guide/diffusion/parallelism/sequence_parallel.md), three MoE heads per rank |
 | Attention and MoE | Auto selected NCCL for attention. Local FlashInfer MoE used NCCL for head dispatch and return. |
 
-## Prepare the model and runtime
+## Reproduce the pinned adapter environment
 
 The commands fetch the [tested vLLM-Omni adapter](https://github.com/lishunyang12/vllm-omni/commit/82d95493c73b066e495c3ad5ee3e07d552056cc7)
 and FlashInfer sources into a separate directory. The adapter is based on upstream
@@ -71,7 +81,7 @@ git -C "$MAGI2_FI" fetch --depth 1 https://github.com/lishunyang12/flashinfer.gi
 git -C "$MAGI2_FI" checkout --detach FETCH_HEAD
 ```
 
-## Start the four-GPU server
+## Start the pinned adapter server
 
 Confirm the checkout implements `MAGI2_MOE_BACKEND` before launching.
 Set the device list to the four GPUs assigned to the service. The DiT stays

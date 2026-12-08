@@ -12,9 +12,8 @@
 
 ## Supported model contract
 
-This recipe covers the released Preview stage and the bounded NPU profile
-below. It does not expand the qualification scope of the separate
-[CUDA recipe](L20X.md).
+This recipe covers the released Preview stage on four NPUs. See the
+[model recipe index](README.md) for NVIDIA deployments.
 
 | Contract | Provided profile |
 | --- | --- |

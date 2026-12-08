@@ -1,12 +1,14 @@
 # SandAI MAGI-2 Preview
 
-For NVIDIA GPUs, start with the [four-GPU FlashInfer setup](CUDA.md), then use
-the guide for your hardware to generate and verify a video with audio.
+Choose the guide for your four-GPU NVIDIA deployment. Each guide covers the
+FlashInfer setup, how to start the TP1/SP4 service, and how to generate and
+verify a 10-second video with stereo audio.
 
-| Hardware | Deployment guide |
+| GPUs on one host | Four-GPU deployment guide |
 | --- | --- |
-| 4× NVIDIA H200 (SM90) | [H200](H200.md) |
-| 4× NVIDIA B200 (SM100) | [B200](B200.md) |
-| 4× NVIDIA RTX PRO 6000 Blackwell Server Edition (SM120) | [RTX PRO 6000](RTX-PRO-6000.md) |
-| 4× NPU, 112 GiB per device | [NPU serving at 272p](NPU.md) |
-| NVIDIA L20X (SM89) | [Historical L20X deployment on a pinned revision](L20X.md) |
+| 4× NVIDIA B200 (SM100) | [Deploy on B200](B200.md) |
+| 4× NVIDIA H200 (SM90) | [Deploy on H200](H200.md) |
+| 4× NVIDIA RTX PRO 6000 Blackwell Server Edition (SM120) | [Deploy on RTX PRO 6000](RTX-PRO-6000.md) |
+
+All three guides use the [shared CUDA and FlashInfer setup](CUDA.md).
+For Ascend hardware, see the [four-NPU serving guide](NPU.md).
