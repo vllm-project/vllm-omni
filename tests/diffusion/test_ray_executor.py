@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """CPU tests of Ray placement, rank assignment, RPC output, and cleanup."""
 
+import gc
 import threading
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -764,6 +766,56 @@ def test_ray_executor_chunk_pump_caches_for_wait_output_ready():
     media = executor.wait_output_ready("ray-chunk").result(timeout=1)
     assert media.async_output_id == "ray-chunk"
     torch.testing.assert_close(media.output, torch.zeros(3))
+
+
+def test_ray_executor_chunk_pump_releases_delivered_chunk_while_idle():
+    from collections import OrderedDict
+
+    from vllm_omni.diffusion.data import AsyncDiffusionOutput, AsyncOutputKind
+
+    executor = object.__new__(ray_module.RayDiffusionExecutor)
+    executor._closed = False
+    executor._chunk_ready_handler = None
+    executor._futures_lock = threading.RLock()
+    executor._output_futures = {}
+    executor._completed_outputs = {}
+    executor._dropped_output_ids = OrderedDict()
+    executor._chunk_pump_stop = threading.Event()
+    payload = torch.zeros(3)
+    payload_ref = weakref.ref(payload)
+    pending = [
+        AsyncDiffusionOutput(
+            kind=AsyncOutputKind.CHUNK_READY,
+            async_output_id="ray-chunk",
+            output=DiffusionOutput(finished=False, chunk_index=0, output=payload, async_output_id="ray-chunk"),
+            request_id="req",
+            chunk_index=0,
+        )
+    ]
+    del payload
+    idle = threading.Event()
+    empty_exc = ray_module.RayQueueEmpty or TimeoutError
+
+    def get(block=True, timeout=None):
+        if pending:
+            return pending.pop()
+        idle.set()
+        executor._chunk_pump_stop.wait(0.01)
+        raise empty_exc
+
+    executor._chunk_queue = SimpleNamespace(get=get)
+    pump = threading.Thread(target=executor._chunk_pump, daemon=True)
+    pump.start()
+    try:
+        assert idle.wait(timeout=2.0)
+        ready = executor.wait_output_ready("ray-chunk")
+        assert ready.result(timeout=2.0).output is payload_ref()
+        del ready
+        gc.collect()
+        assert payload_ref() is None
+    finally:
+        executor._chunk_pump_stop.set()
+        pump.join(timeout=2.0)
 
 
 def test_collective_rpc_waits_for_chunk_barrier_before_returning(monkeypatch):

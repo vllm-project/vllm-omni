@@ -422,6 +422,7 @@ class AsyncOmniBase(OmniBase):
             try:
                 last_yield = time.monotonic()
                 while True:
+                    msg = None
                     msgs: list[EngineQueueMessage] = await engine.get_outputs_async(timeout=_FINAL_OUTPUT_WAIT_S)
                     if not msgs:
                         # Timed out with the orchestrator alive; loop for the
