@@ -181,25 +181,17 @@ def _check_ref_audio_duration(duration: float) -> None:
 
 
 def _loudness_norm_enabled_from_env() -> bool:
-    """Resolve ``VLLM_OMNI_SPEECH_LOUDNESS_NORM`` (opt-in: default off).
-
-    Opt-in until quiet valid speech can be reliably distinguished from
-    non-speech (noise-floor) clips; the enabled path still carries a
-    low-level bypass and a gain ceiling as defense in depth.
-    """
+    """Resolve ``VLLM_OMNI_SPEECH_LOUDNESS_NORM`` (opt-in: default off)."""
     return os.environ.get("VLLM_OMNI_SPEECH_LOUDNESS_NORM", "0").strip().lower() not in {"", "0", "false", "no", "off"}
 
 
 def _loudness_normalize_audio(audio: np.ndarray) -> tuple[np.ndarray, float]:
-    """Boost-only RMS normalization for a quiet clip; returns ``(audio, gain)``.
+    """Boost-only RMS normalization; returns ``(audio, gain)``.
 
-    ``gain = min(target_rms / rms, peak_ceil / peak, max_gain)`` — the peak
-    term caps the boost so the normalized clip never clips on the downstream
-    int16 conversion, and the max-gain ceiling bounds amplification of
-    borderline clips. Empty input, silence, clips below the non-speech floor
-    (``rms < _LOUDNESS_MIN_INPUT_RMS``), clips already at healthy loudness
-    (``rms >= target``), and boosts below the 1.01 threshold are returned
-    untouched with gain ``1.0``. Loud clips are never attenuated.
+    Guards are documented once, on the constants above: gain is
+    ``min(target_rms / rms, peak_ceil / peak, max_gain)``, applied only
+    between the non-speech floor and the target, above the min-gain
+    threshold. Empty input and loud clips pass through with gain 1.0.
     """
     audio = np.asarray(audio, dtype=np.float32)
     flat = audio.reshape(-1)
@@ -209,9 +201,8 @@ def _loudness_normalize_audio(audio: np.ndarray) -> tuple[np.ndarray, float]:
     if rms <= 0.0 or rms >= _LOUDNESS_TARGET_RMS:
         return audio, 1.0
     if rms < _LOUDNESS_MIN_INPUT_RMS:
-        # Non-speech territory (silence / noise floor): scalar gain does not
-        # improve the speech-to-noise ratio, so leave the clip untouched
-        # instead of amplifying hiss toward the target.
+        # Scalar gain cannot improve the speech-to-noise ratio below the
+        # floor; boosting would only make hiss louder.
         return audio, 1.0
     peak = float(np.abs(flat).max()) or 1.0
     gain = min(_LOUDNESS_TARGET_RMS / rms, _LOUDNESS_PEAK_CEIL / peak, _LOUDNESS_MAX_GAIN)
@@ -2937,13 +2928,15 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             raise ValueError("Audex produced no audio (the thinker emitted zero or invalid codec tokens)")
 
         # VoxCPM2 loudness normalization (non-streaming only): generated
-        # clip-to-clip loudness varies up to ~17x (RMS 0.006-0.10 across a
-        # bench run), which collapses perceived SNR — quiet-but-valid clips
-        # sound like "hiss"/"background noise". Boost-only gain toward a
-        # uniform target RMS, capped so the boosted peak stays below full
-        # scale. Streaming responses are untouched: chunks may already have
+        # clip-to-clip loudness varies up to ~17x (RMS 0.006-0.10), which
+        # collapses perceived SNR — quiet-but-valid clips sound like
+        # "hiss"/"background noise". Guard semantics live on the constants
+        # above. Streaming responses are untouched: chunks may already have
         # been emitted, and a retroactive gain would break the loudness
-        # relationship between chunks.
+        # relationship between chunks. The peak ceiling applies before the
+        # encoder's optional speed/resample transforms; their measured
+        # overshoot (<= 0.002, see the review thread) fits inside the
+        # 0.05 headroom below full scale, so the encoded WAV cannot clip.
         if self._tts_model_type == "voxcpm2":
             audio_tensor = _voxcpm2_loudness_normalize(audio_tensor)
 
