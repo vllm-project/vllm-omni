@@ -275,6 +275,9 @@ def _r1_pipeline(**attributes):
     pipeline._r1_prepared = {}
     pipeline._r1_sessions = {}
     pipeline._r1_dump_latents_dir = None
+    pipeline._tm_decode_overlap = False
+    pipeline._tm_profile_chunk = None
+    pipeline._tm_profiler = None
     pipeline._turbo_lora_specs = {}
     pipeline._native_lora_specs = {}
     for name, value in attributes.items():
@@ -579,6 +582,14 @@ def test_three_chunk_session_runs_banks_commits_and_release_euler(tmp_path) -> N
         audio_decoder=audio_decoder,
     )
     pipeline._r1_sessions["test"] = session
+    built_layouts = []
+    build_layout = session._chunk_layout
+
+    def counting_layout(chunk):
+        built_layouts.append(chunk.index)
+        return build_layout(chunk)
+
+    session._chunk_layout = counting_layout
     state = StepRequestState(request_id="req", sampling=OmniDiffusionSamplingParams(num_frames=107), prompt="p")
     state.chunk_num_steps, state.total_chunks, state.chunk_index = 3, plan.total_chunks, 0
     state.step_index = state.step_in_chunk = 0
@@ -586,8 +597,11 @@ def test_three_chunk_session_runs_banks_commits_and_release_euler(tmp_path) -> N
 
     sigmas_video, sigmas_audio = student_sigmas()
     outputs = []
+    layouts_ahead = []
     while not state.request_denoise_completed:
+        ahead = session.layout_ahead
         pipeline.prepare_next_chunk(state)
+        layouts_ahead.append(None if ahead is None else ahead[0])
         chunk = plan.chunks[state.chunk_index]
         generator = torch.Generator().manual_seed(9111 + chunk.index * 97)
         noise_video = torch.randn(state.latents.shape, generator=generator)
@@ -629,6 +643,9 @@ def test_three_chunk_session_runs_banks_commits_and_release_euler(tmp_path) -> N
     committed = [m_len for _, mode, m_len in transformer.calls if mode == "clean_commit"]
     assert bound.segmented("main").history_tokens == sum(committed)
     assert [output.finished for output in outputs] == [False, False, True]
+    # Chunks 1 and 2 reuse the layout prepared during the previous chunk's decode; nothing follows chunk 2.
+    assert layouts_ahead == [None, 1, 2] and session.layout_ahead is None
+    assert built_layouts == [0, 1, 2]
     assert video_decoder.flushed == 1 and len(audio_decoder.appended) == 3
     assert [tuple(latent.shape[2:3]) for latent in video_decoder.pushed] == [(12,), (10,), (10,)]
     assert sum(item.shape[-1] for item in audio_decoder.appended) == plan.audio_latent_t

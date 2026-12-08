@@ -169,20 +169,38 @@ class _R1Session:
         self.chunk: _ChunkState | None = None
         self.audio_velocity: torch.Tensor | None = None
         self.last_chunk_end: float | None = None
+        # (chunk index, layout) built on the host while the previous chunk decodes.
+        self.layout_ahead: tuple[int, dict[str, Any]] | None = None
 
     @property
     def cache(self) -> ARDiffusionSegmentedKVState:
         return self._cache()
 
-    def begin_chunk(self, index: int, *, device: torch.device) -> _ChunkState:
-        chunk = self.plan.chunks[index]
-        layout = compact_chunk_layout(
+    def _chunk_layout(self, chunk: R1Chunk) -> dict[str, Any]:
+        return compact_chunk_layout(
             self.packed,
             reference_rows=self.reference_rows,
             chunk=chunk,
             frame_rows=self.canvas.frame_rows,
             audio_latent_t=self.plan.audio_latent_t,
         )
+
+    def prepare_ahead(self, *, completed_index: int) -> None:
+        """Build the next chunk's layout on the host, to overlap the device's decode."""
+        next_index = completed_index + 1
+        if next_index >= self.plan.total_chunks:
+            self.layout_ahead = None
+            return
+        self.layout_ahead = (next_index, self._chunk_layout(self.plan.chunks[next_index]))
+
+    def begin_chunk(self, index: int, *, device: torch.device) -> _ChunkState:
+        chunk = self.plan.chunks[index]
+        ahead = self.layout_ahead
+        self.layout_ahead = None
+        if ahead is not None and ahead[0] == index:
+            layout = ahead[1]
+        else:
+            layout = self._chunk_layout(chunk)
         branch = MiniMaxH3DenoiseBranch(
             packed=layout,
             text_embeddings=self.text_embeddings,
@@ -237,6 +255,7 @@ class _R1Session:
         self.audio_decoder.reset()
         self.chunk = None
         self.audio_velocity = None
+        self.layout_ahead = None
 
 
 def _single_lora_path(od_config: OmniDiffusionConfig) -> str | None:
@@ -706,6 +725,13 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
         step = state.step_in_chunk
         if step >= STUDENT_STEPS:
             raise RuntimeError(f"TaoMate-R1 chunks have {STUDENT_STEPS} denoise steps, got step {step}")
+        if (
+            self._tm_profile_chunk is not None
+            and state.chunk_index == self._tm_profile_chunk
+            and step == 0
+            and self._tm_profiler is None
+        ):
+            self._tm_profiler = self._start_profiler()
         started = time.perf_counter()
         velocity_video, velocity_audio = self._forward(
             session,
@@ -757,6 +783,54 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
         audio_rows = state.extra["audio_rows"]
         clean_commit = session.plan.commits_clean_history(chunk.index)
         cache = session.cache
+        final_chunk = chunk.index + 1 >= state.total_chunks
+        latent = minimax_h3_unpatchify_video_tokens(
+            video_rows,
+            latent_shape=(chunk.video_latent_count, session.canvas.latent_h // 2, session.canvas.latent_w // 2, 24),
+            patch_size=(1, 2, 2),
+        )
+        # The chunk's clean audio is final now; append it before any decode reads it.
+        session.audio_decoder.append(
+            minimax_h3_unpack_audio_tokens(audio_rows, audio_t=int(audio_rows.shape[0]), audio_channel=2)
+        )
+        decode_stream = self._decode_stream()
+        decode_started = time.perf_counter()
+        frames_device: Any = None
+        frame_start = 0
+        audio_stream: Any = None
+        audio_device: torch.Tensor | None = None
+        audio_started = 0.0
+        if decode_stream is not None:
+            # Queue the decode first, on its own stream: it waits for the clean
+            # latents and then runs alongside the launch-bound commit forward.
+            decode_stream.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(decode_stream):
+                latent.record_stream(decode_stream)
+                frame_start, frames_device = session.video_decoder.push_device(latent)
+                if final_chunk:
+                    flush_start, flushed = session.video_decoder.flush_device()
+                    if flushed is not None:
+                        if frames_device is None:
+                            frames_device = flushed
+                            frame_start = flush_start
+                        elif isinstance(frames_device, torch.Tensor):
+                            frames_device = torch.cat((frames_device, flushed), dim=0)
+                        else:
+                            frames_device = np.concatenate((frames_device, flushed), axis=0)
+            if self._tm_output_rank:
+                frame_count = 0 if frames_device is None else int(frames_device.shape[0])
+                audio_stream = self._audio_decode_stream()
+                audio_stream.wait_stream(torch.cuda.current_stream(self.device))
+                audio_started = time.perf_counter()
+                # decode_range_device may rebind audio_decoder.latents to a copy
+                # allocated on this stream; the next append (main stream) stays
+                # behind the wait_stream after the fetch below.
+                with torch.cuda.stream(audio_stream):
+                    session.audio_decoder.latents.record_stream(audio_stream)
+                    audio_device = session.audio_decoder.decode_range_device(
+                        samples_at_frame(frame_start), samples_at_frame(frame_start + frame_count)
+                    )
+
         commit_started = time.perf_counter()
         if clean_commit:
             # Sigma-zero forward with this chunk's bank: its clean K/V become history.
@@ -775,36 +849,51 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
             except BaseException:
                 session.history.rollback()
                 raise
+            if self._tm_log_timings and video_rows.is_cuda:
+                # Main stream only: the overlapped decode keeps running.
+                torch.cuda.current_stream(self.device).synchronize()
         chunk_state.timings["commit"] = time.perf_counter() - commit_started
 
-        decode_started = time.perf_counter()
-        latent = minimax_h3_unpatchify_video_tokens(
-            video_rows,
-            latent_shape=(chunk.video_latent_count, session.canvas.latent_h // 2, session.canvas.latent_w // 2, 24),
-            patch_size=(1, 2, 2),
-        )
-        frame_start, frames_device = session.video_decoder.push_device(latent)
-        frames = session.video_decoder.to_host(frames_device)
-        final_chunk = chunk.index + 1 >= state.total_chunks
-        if final_chunk:
-            flush_start, flushed = session.video_decoder.flush()
-            if flushed is not None:
-                if frames is None:
-                    frames, frame_start = flushed, flush_start
-                else:
-                    frames = np.concatenate((frames, flushed), axis=0)
-        num_frames = 0 if frames is None else int(frames.shape[0])
-        session.audio_decoder.append(
-            minimax_h3_unpack_audio_tokens(audio_rows, audio_t=int(audio_rows.shape[0]), audio_channel=2)
-        )
-        if self._tm_output_rank:
-            audio = session.audio_decoder.decode_range(
-                samples_at_frame(frame_start), samples_at_frame(frame_start + num_frames)
-            )
+        if decode_stream is None:
+            decode_started = time.perf_counter()
+            frame_start, frames_device = session.video_decoder.push_device(latent)
+        # The decode runs on the device; build the next chunk's layout on the host meanwhile.
+        ahead_started = time.perf_counter()
+        session.prepare_ahead(completed_index=chunk.index)
+        chunk_state.timings["prepare_ahead"] = time.perf_counter() - ahead_started
+        if decode_stream is not None:
+            with torch.cuda.stream(decode_stream):
+                frames = session.video_decoder.to_host(frames_device)
+            # Later work on the main stream may reuse the decoder's buffers.
+            torch.cuda.current_stream(self.device).wait_stream(decode_stream)
         else:
+            frames = session.video_decoder.to_host(frames_device)
+            if final_chunk:
+                flush_start, flushed = session.video_decoder.flush()
+                if flushed is not None:
+                    if frames is None:
+                        frames, frame_start = flushed, flush_start
+                    else:
+                        frames = np.concatenate((frames, flushed), axis=0)
+        chunk_state.timings["video_decode"] = time.perf_counter() - decode_started
+        num_frames = 0 if frames is None else int(frames.shape[0])
+        if audio_stream is None:
+            audio_started = time.perf_counter()
+        if self._tm_output_rank:
+            if audio_stream is None:
+                audio = session.audio_decoder.decode_range(
+                    samples_at_frame(frame_start), samples_at_frame(frame_start + num_frames)
+                )
+            else:
+                assert audio_device is not None
+                with torch.cuda.stream(audio_stream):
+                    audio = audio_device.cpu().numpy()
+                torch.cuda.current_stream(self.device).wait_stream(audio_stream)
+        else:
+            # The executor returns rank 0's output; peers keep the timeline but skip the waveform decode.
             session.audio_decoder.skip_range(samples_at_frame(frame_start + num_frames))
             audio = np.zeros((0, 2), dtype=np.float32)
-        chunk_state.timings["decode"] = time.perf_counter() - decode_started
+        chunk_state.timings["audio_decode"] = time.perf_counter() - audio_started
         if self._r1_dump_latents_dir is not None and self._tm_output_rank:
             target = self._r1_dump_latents_dir / session.session_id
             target.mkdir(parents=True, exist_ok=True)
@@ -825,12 +914,14 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
 
         completed_chunk_index = state.chunk_index
         state.chunk_index += 1
+        if self._tm_profiler is not None and completed_chunk_index == self._tm_profile_chunk:
+            self._stop_profiler(session.session_id, completed_chunk_index)
         chunk_end = time.perf_counter()
         chunk_seconds = chunk_end - chunk_state.started_at
         if self._tm_log_timings:
             logger.info(
-                "TaoMate-R1 %s chunk %d/%d (%s): %.3f s (denoise x3 %.3f, commit %.3f, decode %.3f), "
-                "%d frames, history %d rows",
+                "TaoMate-R1 %s chunk %d/%d (%s): %.3f s (denoise x3 %.3f, commit %.3f, video decode %.3f, "
+                "audio decode %.3f, prepare %.3f), %d frames, history %d rows",
                 session.session_id,
                 chunk.index + 1,
                 session.plan.total_chunks,
@@ -838,7 +929,9 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
                 chunk_seconds,
                 chunk_state.timings.get("denoise", 0.0),
                 chunk_state.timings.get("commit", 0.0),
-                chunk_state.timings.get("decode", 0.0),
+                chunk_state.timings.get("video_decode", 0.0),
+                chunk_state.timings.get("audio_decode", 0.0),
+                chunk_state.timings.get("prepare_ahead", 0.0),
                 num_frames,
                 cache.history_tokens,
             )

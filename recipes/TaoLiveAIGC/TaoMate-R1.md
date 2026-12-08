@@ -113,8 +113,10 @@ These keys live under the stage's `model_config`.
 The TaoMate decoder and logging controls keep their TaoMate-H3 names because the
 mechanisms are shared: `taomate_h3_vae_decoder_tile_size`,
 `taomate_h3_vae_decoder_tile_overlap_min`, `taomate_h3_vae_stack_tiling`,
-`taomate_h3_cudnn_benchmark`, `taomate_h3_fp8_quant_cuda_op`, `taomate_h3_adaln_cache`
-and `taomate_h3_log_timings`. TaoMate-H3's audio teacher, prompt hold and merged-LoRA
+`taomate_h3_cudnn_benchmark`, `taomate_h3_fp8_quant_cuda_op`, `taomate_h3_adaln_cache`,
+`taomate_h3_vae_cuda_graph`, `taomate_h3_decode_overlap` and `taomate_h3_log_timings`.
+With `taomate_h3_decode_overlap`, each chunk's video and audio decode run on side CUDA
+streams alongside the clean-commit forward. TaoMate-H3's audio teacher, prompt hold and merged-LoRA
 options do not apply.
 
 ## Validation and limits
