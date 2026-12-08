@@ -26,33 +26,28 @@ class WatermarkStatus(Enum):
     NO_MEDIA = "no_media"
 
 
-def count_finished_requests_watermark_status(
+def count_watermark_status(
+    request_ids: Iterable[str],
+    *,
     prom_metrics: OmniPrometheusMetrics | None,
     modalities: Collection[str],
     request_watermarking: Mapping[str, bool],
-    finished_request_ids: Iterable[str],
-    watermarked_request_ids: Collection[str],
-    failed_request_ids: Collection[str],
+    watermark_results: Mapping[str, WatermarkStatus],
 ) -> None:
-    """Count the watermark status of each request in a batch that finished, once per modality."""
+    """Count each request's watermark status once per applicable modality."""
     if prom_metrics is None:
         logger.warning_once("No Prometheus metrics instance available; watermarking metrics won't be updated.")
         return
-
-    status: WatermarkStatus
-    for request_id in finished_request_ids:
+    for request_id in request_ids:
         should_watermark = request_watermarking.get(request_id)
-        # Released requests (e.g. client aborts) can still have late outputs; never count them.
+        # Released requests (e.g. client aborts) can still have late outputs, so we never count them.
         if should_watermark is not None:
-            if not should_watermark:
-                status = WatermarkStatus.NOT_WATERMARKED
-            elif request_id in failed_request_ids:
-                status = WatermarkStatus.SKIPPED
-            elif request_id in watermarked_request_ids:
-                status = WatermarkStatus.WATERMARKED
+            if should_watermark:
+                # If we have no result, it's because we had no media to watermark
+                # TODO: Make this settable per modality after refactoring watermark_outputs
+                status = watermark_results.get(request_id, WatermarkStatus.NO_MEDIA)
             else:
-                # The watermarker didn't run because no media was provided
-                status = WatermarkStatus.NO_MEDIA
+                status = WatermarkStatus.NOT_WATERMARKED
             # Update the applicable modalities
             for modality in modalities:
                 prom_metrics.count_request_watermark_status(modality, status.value)
