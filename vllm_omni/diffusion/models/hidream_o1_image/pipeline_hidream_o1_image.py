@@ -342,9 +342,10 @@ def build_hidream_o1_scheduler(
 
     if timesteps_list is not None:
         scheduler.timesteps = torch.tensor(timesteps_list, device=device, dtype=torch.long)
-        sigmas = [t.item() / 1000.0 for t in scheduler.timesteps]
+        sigmas = [int(t) / 1000.0 for t in timesteps_list]
         sigmas.append(0.0)
-        scheduler.sigmas = torch.tensor(sigmas, device=device)
+        # Keep sigmas on the CPU like set_timesteps does: the UniPC step coefficients come from them.
+        scheduler.sigmas = torch.tensor(sigmas, dtype=torch.float32)
 
     return scheduler
 
