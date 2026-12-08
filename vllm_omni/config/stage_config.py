@@ -1382,6 +1382,14 @@ def _apply_platform_overrides(
         if base is None:
             continue
         po = _extract_platform_overrides(ps)
+        defaults = po.overrides.pop("additional_config_defaults", None)
+        if defaults is not None:
+            if not isinstance(defaults, dict):
+                raise ValueError("additional_config_defaults must be a mapping")
+            explicit = po.overrides.get("additional_config")
+            if "additional_config" not in po.overrides or explicit:
+                settings = _get_recursively_merged_dict(defaults, base.engine_extras.get("additional_config") or {})
+                po.overrides["additional_config"] = _get_recursively_merged_dict(settings, explicit or {})
         if po.devices is not None:
             base.devices = po.devices
         if po.env is not None:

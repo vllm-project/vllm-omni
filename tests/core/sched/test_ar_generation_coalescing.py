@@ -5,6 +5,7 @@
 from types import SimpleNamespace
 
 import pytest
+import yaml
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.sched.interface import PauseState
@@ -14,6 +15,8 @@ from vllm.v1.request import RequestStatus
 
 from tests.core.sched.test_generation_scheduler_atomic_chunk import FakeAdapter, _make_request
 from tests.core.sched.test_generation_scheduler_init import _config
+from tests.helpers.stage_config import get_deploy_config_path
+from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARAsyncScheduler, OmniARScheduler, VLLMScheduler
 from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
 from vllm_omni.core.sched.output import OmniChunkCommit
@@ -582,3 +585,36 @@ def test_real_upstream_empty_step_preserves_tokens_and_emits_finished_ids(
     assert request.num_in_flight_tokens == 1
     assert request.num_output_placeholders == int(async_scheduling)
     cache.allocate_slots.assert_called_once()
+
+
+def test_turn_cuda_profile_clears_inherited_thinker_wait():
+    path = get_deploy_config_path("minicpmo_4_5_turn.yaml")
+    deploy = _apply_platform_overrides(load_deploy_config(path), "cuda")
+    settings = deploy.stages[0].engine_extras["additional_config"]
+    assert settings == {}
+    s = scheduler(extras=settings, population=2)
+    assert not s._should_defer_ar_generation({"0"})
+
+
+@pytest.mark.parametrize("cuda_override", [False, True])
+def test_derived_cuda_profile_preserves_explicit_thinker_scheduling(tmp_path, monkeypatch, cuda_override):
+    explicit = {"generation_min_batch_size": 1, "generation_max_wait_ms": 0}
+    profile: dict[str, object] = {
+        "base_config": str(get_deploy_config_path("minicpmo_4_5.yaml")),
+        "stages": [{"stage_id": 0, "additional_config": explicit}],
+    }
+    if cuda_override:
+        profile["platforms"] = {
+            "cuda": {"stages": [{"stage_id": 0, "additional_config": {"generation_max_wait_ms": 3}}]}
+        }
+    path = tmp_path / "custom.yaml"
+    path.write_text(yaml.safe_dump(profile))
+    deploy = _apply_platform_overrides(load_deploy_config(path), "cuda")
+    settings = deploy.stages[0].engine_extras["additional_config"]
+    assert settings["generation_min_batch_size"] == 1
+    assert settings["generation_max_wait_ms"] == (3 if cuda_override else 0)
+    assert settings["generation_always_wait_target_batch"] is True
+    s = scheduler(extras=settings, population=2)
+    for elapsed in (0, 0.007, 0.009):
+        monkeypatch.setattr("vllm_omni.core.sched.omni_ar_scheduler.time.monotonic", lambda: elapsed)
+        assert not s._should_defer_ar_generation({"0"})

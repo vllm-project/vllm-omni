@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -71,6 +72,49 @@ def test_decoder_graph_snapshot_oom_disables_only_the_bound_view(monkeypatch, mo
     assert owner.forward(model, positions, inputs) is None
     snapshot.assert_called_once_with()
     model.assert_not_called()
+
+
+@pytest.mark.parametrize("fail_call", [1, 2], ids=["warmup", "capture"])
+def test_decoder_graph_failure_restores_written_kv_and_preserves_other_views(monkeypatch, mocker, fail_call):
+    owner = talker_backbone.NativeTalkerGraphs()
+    inputs, positions = torch.ones(1, 3), torch.zeros(1)
+    cache = torch.arange(8, dtype=torch.float32).reshape(1, 1, 2, 4)
+    original = cache.clone()
+    context = SimpleNamespace(attn_metadata={})
+    monkeypatch.setattr(talker_backbone, "get_forward_context", lambda: context)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "Stream", mocker.Mock())
+    monkeypatch.setattr(torch.cuda, "current_stream", mocker.Mock())
+    monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
+    monkeypatch.setattr(torch.cuda, "graph", lambda _: nullcontext())
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", mocker.Mock())
+
+    def view(embeddings, slot):
+        transaction = talker_backbone.FlashAttentionKVTransaction({"layer": cache}, {"layer": torch.tensor([slot])})
+        return talker_backbone._BackboneBucket(embeddings, context.attn_metadata, transaction)
+
+    bucket = owner.current = view(inputs, 0)
+    calls = 0
+
+    def failing_forward(**kwargs):
+        nonlocal calls
+        calls += 1
+        torch.testing.assert_close(cache, original)
+        cache[:, :, 0].fill_(42)
+        if calls == fail_call:
+            raise RuntimeError("injected forward failure")
+        return inputs
+
+    assert owner.forward(failing_forward, positions, inputs) is None
+    assert bucket.failed and calls == fail_call
+    torch.testing.assert_close(cache, original)
+    assert owner.forward(failing_forward, positions, inputs) is None
+    assert calls == fail_call
+
+    other = owner.current = view(inputs.clone(), 1)
+    assert owner.forward(lambda **kwargs: other.embeddings, positions, other.embeddings) is other.embeddings
+    assert not other.failed
+    other.graph.replay.assert_called_once_with()
 
 
 def test_decoder_graph_replay_keeps_previous_frame_hidden_and_checks_bound_view(monkeypatch):

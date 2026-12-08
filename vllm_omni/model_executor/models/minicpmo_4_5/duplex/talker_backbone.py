@@ -11,7 +11,7 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
 
-from vllm_omni.worker.talker_cuda_graph import FlashAttentionKVTransaction
+from vllm_omni.worker.talker_cuda_graph import FlashAttentionKVTransaction, capture_after_warmup
 
 logger = init_logger(__name__)
 
@@ -96,18 +96,7 @@ class NativeTalkerGraphs:
             bucket.failed = True
             return None
         try:
-            stream = torch.cuda.Stream(device=embeddings.device)
-            current = torch.cuda.current_stream(embeddings.device)
-            stream.wait_stream(current)
-            try:
-                with torch.cuda.stream(stream):
-                    backbone()
-            finally:
-                current.wait_stream(stream)
-            bucket.transaction.restore(saved)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                output = backbone()
+            graph, output = capture_after_warmup(embeddings.device, backbone, bucket.transaction.restore, saved)
         except (RuntimeError, ValueError):
             bucket.failed = True
             logger.warning(
