@@ -17,7 +17,10 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
     MiniCPMWhisperEncoder,
     MultiModalProjector,
 )
-from vllm_omni.model_executor.models.minicpmo_4_5.streaming_audio_encoder import StreamingAudioChunk
+from vllm_omni.model_executor.models.minicpmo_4_5.streaming_audio_encoder import (
+    StreamingAudioChunk,
+    StreamingAudioGraphEncoder,
+)
 
 pytestmark = [pytest.mark.core_model]
 
@@ -32,6 +35,17 @@ _SCHEDULE: list[list[int | None]] = [
     [24, 24, 24, None],
     [25, 24, 23, 24],
 ]
+
+
+def test_streaming_graph_unit_must_fit_position_table(mocker):
+    encoder = mocker.Mock()
+    encoder.conv1.weight = SimpleNamespace(device=torch.device("cuda"), dtype=torch.float32)
+    encoder.config = SimpleNamespace(d_model=32, encoder_attention_heads=2)
+    encoder.embed_positions.weight = torch.empty(9, 32)
+    graph = StreamingAudioGraphEncoder(encoder, nn.Identity(), nn.Identity(), unit_frames=22, pool_step=1)
+    assert graph.unit_length == graph.max_positions == 9
+    with pytest.raises(ValueError, match="unit needs 10 positions, encoder has 9"):
+        StreamingAudioGraphEncoder(encoder, nn.Identity(), nn.Identity(), unit_frames=24, pool_step=1)
 
 
 def _thinker() -> Any:

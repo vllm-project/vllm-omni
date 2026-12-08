@@ -402,6 +402,10 @@ class StreamingAudioGraphEncoder:
         self.pooled_length = min(nominal_pooled, self.unit_length // self.pool_step)
         if self.unit_length <= 0 or self.pooled_length <= 0:
             raise ValueError(f"unit_frames={unit_frames} pool_step={pool_step} leaves no steady unit output")
+        if self.unit_length > self.max_positions:
+            raise ValueError(
+                f"streaming audio unit needs {self.unit_length} positions, encoder has {self.max_positions}"
+            )
         self.batch_sizes = normalize_buckets(batch_sizes or DEFAULT_GRAPH_BATCH_SIZES)
         self.cache_buckets = normalize_buckets(cache_buckets or DEFAULT_GRAPH_CACHE_BUCKETS)
         if not self.batch_sizes or not self.cache_buckets:
@@ -430,7 +434,7 @@ class StreamingAudioGraphEncoder:
         self._cache = zeros((len(self.encoder.layers), 2, batch, total, self.embed_dim))
         self._mask = zeros((batch, 1, self.unit_length, total))
         self._position_ids = torch.zeros((batch, self.unit_length), dtype=torch.long, device=self.device)
-        self._positions = torch.arange(max(self.max_positions, self.unit_length), device=self.device)
+        self._positions = torch.arange(self.max_positions, device=self.device)
         # Overlapping Whisper and SigLIP replays must not alias graph intermediates.
         pool = None if self.isolated_pool else current_platform.get_global_graph_pool()
         current_stream = torch.cuda.current_stream(self.device)

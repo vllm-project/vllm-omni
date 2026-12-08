@@ -902,7 +902,7 @@ async def _admitted_session(
                         break
                     await session.aclose()
                     await asyncio.sleep(1.0)
-                    logger.warning("DuplexEval session admission is at capacity; retrying before sending input")
+                    logger.debug("DuplexEval session admission is at capacity; retrying before sending input")
                     if admission is not None:
                         admission.retry_count += 1
         finally:

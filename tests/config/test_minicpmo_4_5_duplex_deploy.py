@@ -63,15 +63,13 @@ def test_duplex_cuda_profile(monkeypatch, deploy_name) -> None:
     assert stages[1].yaml_engine_args["kv_cache_memory_bytes"] == 4 * 1024**3
     options = stages[0].yaml_engine_args.get("hf_overrides", {})
     if deploy_name == "minicpmo_4_5_duplex_h200.yaml":
-        for flag in (
-            "duplex_incremental_fbank",
-            "vision_fused_layers",
-            "vision_cuda_graph",
-            "duplex_audio_encoder_cuda_graph",
-            "duplex_audio_encoder_pinned_h2d",
-        ):
-            assert options[flag] is True
-        assert "duplex_audio_encoder_cuda_graph_batch_sizes_from_sessions" not in options
+        assert options == {
+            "duplex_incremental_fbank": True,
+            "vision_fused_layers": True,
+            "vision_cuda_graph": True,
+            "duplex_audio_encoder_cuda_graph": True,
+            "duplex_audio_encoder_pinned_h2d": True,
+        }
     else:
         assert options == {
             "vision_fused_layers": False,
@@ -79,6 +77,20 @@ def test_duplex_cuda_profile(monkeypatch, deploy_name) -> None:
             "duplex_overlap_encoders": True,
             "duplex_audio_encoder_cuda_graph_batch_sizes_from_sessions": True,
         }
+
+
+@pytest.mark.parametrize("platform", ["cpu", "cuda", "npu", "rocm", "xpu", "musa"])
+@pytest.mark.parametrize("path", sorted(Path(get_deploy_config_path(_DEPLOY)).parent.glob("minicpmo_4_5*.yaml")))
+def test_platform_hf_overrides_replace_the_shared_map(path, platform):
+    raw = resolve_deploy_yaml(path)
+    shared = {stage["stage_id"]: stage for stage in raw["stages"]}
+    platform_stages = raw.get("platforms", {}).get(platform, {}).get("stages", ())
+    overlays = {stage["stage_id"]: stage for stage in platform_stages}
+    resolved = _apply_platform_overrides(load_deploy_config(path), platform)
+    for stage in resolved.stages:
+        overlay = overlays.get(stage.stage_id, {})
+        expected = overlay.get("hf_overrides", shared[stage.stage_id].get("hf_overrides"))
+        assert stage.engine_extras.get("hf_overrides") == expected
 
 
 def test_duplex_rocm_profile_preserves_shared_contract(monkeypatch) -> None:

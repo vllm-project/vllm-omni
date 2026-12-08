@@ -20,7 +20,7 @@ connectors:
 stages:
   - stage_id: 0
     enforce_eager: false
-    hf_overrides:
+    hf_overrides: &h200_encoder_options
       # Stage 0: Incremental sliding window Fbank feature extraction
       duplex_incremental_fbank: true
       # Stage 0: Fused packed SigLIP encoder layers
@@ -38,8 +38,7 @@ platforms:
   cuda:
     stages:
       - stage_id: 0
-        # Use the H200 encoder flags above and the model's reference vision attention.
-        hf_overrides: {}
+        hf_overrides: *h200_encoder_options
       - stage_id: 2
         num_replicas: 4
         devices: "0,0,0,0"
