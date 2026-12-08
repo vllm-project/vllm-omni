@@ -53,7 +53,7 @@ from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineL
 from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComponentDiscovery
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
 from vllm_omni.diffusion.offloader import OffloadPlan
-from vllm_omni.diffusion.offloader.config import TEXT_ENCODER_COMPONENT
+from vllm_omni.diffusion.offloader.config import TEXT_ENCODER_COMPONENT, offload_enabled
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
@@ -320,6 +320,31 @@ def get_minimax_h3_image_post_process_func(od_config: OmniDiffusionConfig):
 # ---------------------------------------------------------------------------
 
 
+def _can_use_ascend_image_fast_paths(device: torch.device, od_config: OmniDiffusionConfig, *, quantized: bool) -> bool:
+    parallel = od_config.parallel_config
+    additional = od_config.additional_config or {}
+    if (
+        device.type != "npu"
+        or od_config.dtype != torch.bfloat16
+        or quantized
+        or od_config.enable_sleep_mode
+        or parallel.ulysses_degree != 4
+        or parallel.ulysses_mode != "strict"
+        or parallel.sequence_parallel_size != 4
+        or parallel.tensor_parallel_size != 1
+        or parallel.data_parallel_size != 1
+        or parallel.pipeline_parallel_size != 1
+        or additional.get("npu_disable_internal_format", False)
+        or offload_enabled(od_config)
+    ):
+        return False
+
+    from vllm.triton_utils import HAS_TRITON
+
+    # The captured workload and fused kernels were validated on Ascend 910B.
+    return HAS_TRITON and torch.npu.get_device_name(device).startswith("Ascend910B")
+
+
 class MiniMaxH3ImagePipeline(
     nn.Module, SupportImageInput, SupportsComponentDiscovery, ProgressBarMixin, DiffusionPipelineProfilerMixin
 ):
@@ -338,7 +363,7 @@ class MiniMaxH3ImagePipeline(
         encoder_block_attrs={"text_encoder": ("vision.blocks", "text_model.layers")},
         on_demand_component_paths=frozenset({"text_encoder"}),
     )
-    _npu_image_optimizations = False
+    _use_ascend_image_fast_paths = False
     _PROFILER_TARGETS: ClassVar[list[str]] = ["_encode_text", "_encode_references", "_denoise", "vae.decode_latent"]
 
     # The text-encoder TP group helpers are shared with the video pipeline.
@@ -360,9 +385,6 @@ class MiniMaxH3ImagePipeline(
             raise ValueError("MiniMax-H3-Image does not support HSDP")
 
         additional = od_config.additional_config or {}
-        self._npu_image_optimizations = additional.get("npu_image_optimizations", False)
-        if type(self._npu_image_optimizations) is not bool:
-            raise ValueError("npu_image_optimizations must be a bool")
         retain = additional.get("minimax_h3_retain_resident_cores", False)
         if type(retain) is not bool:
             raise ValueError("minimax_h3_retain_resident_cores must be a bool")
@@ -408,20 +430,12 @@ class MiniMaxH3ImagePipeline(
         from vllm_omni.quantization import resolve_component_quant_config
 
         transformer_quant_config = resolve_component_quant_config(od_config.quantization_config, "transformer")
-        if self._npu_image_optimizations:
-            from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload_strategy
+        self._use_ascend_image_fast_paths = _can_use_ascend_image_fast_paths(
+            self.device, od_config, quantized=transformer_quant_config is not None
+        )
+        if self._use_ascend_image_fast_paths:
             from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import MiniMaxH3ImageNPUAttention
 
-            if (
-                self.device.type != "npu"
-                or transformer_quant_config is not None
-                or resolve_offload_strategy(od_config) is not OffloadStrategy.NONE
-                or parallel.ulysses_degree != 4
-                or parallel.sequence_parallel_size != 4
-                or parallel.tensor_parallel_size != 1
-                or parallel.data_parallel_size != 1
-            ):
-                raise ValueError("npu_image_optimizations requires resident unquantized Ascend Ulysses4/TP1/DP1")
             self.transformer = MiniMaxH3DiTModel(
                 od_config, quant_config=transformer_quant_config, attention_cls=MiniMaxH3ImageNPUAttention
             )
@@ -431,11 +445,11 @@ class MiniMaxH3ImagePipeline(
             raise ValueError("MiniMax-H3-Image requires an audio-free DiT (audio_enabled: false)")
         self._reuse_refined_text = additional.get(
             "minimax_h3_reuse_refined_text",
-            False,
+            self._use_ascend_image_fast_paths,
         )
         if type(self._reuse_refined_text) is not bool:
             raise ValueError("minimax_h3_reuse_refined_text must be a bool")
-        if self._reuse_refined_text:
+        if self._reuse_refined_text and not self._use_ascend_image_fast_paths:
             from vllm_omni.diffusion.attention.backends.flash_attn import (
                 FlashAttentionBackend,
             )
@@ -531,7 +545,7 @@ class MiniMaxH3ImagePipeline(
         # agreement with the reference (MiniMaxH3Qwen3VLEncoder.cudnn_sdp).
         self.text_encoder.cudnn_sdp = cudnn_sdp
         self.vae = MiniMaxH3ImageVAE.from_pretrained(root / "vae").to(self.device)
-        if self._npu_image_optimizations:
+        if self._use_ascend_image_fast_paths:
             from vllm_omni.platforms.npu.models.minimax_h3_image_vae import assemble_image_vae_tiles
 
             self.vae.assemble_tiles = assemble_image_vae_tiles
@@ -609,7 +623,7 @@ class MiniMaxH3ImagePipeline(
             )
             loaded.update(f"{component}.{name}" for name in names)
         self.transformer.post_load_weights()
-        if self._npu_image_optimizations:
+        if self._use_ascend_image_fast_paths:
             from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import prepare_image_dit_weights
 
             prepare_image_dit_weights(self.transformer.blocks)
@@ -740,7 +754,7 @@ class MiniMaxH3ImagePipeline(
         ids, tags, text_len, vision = self._prepare_text_inputs(prompt, references) if prepared is None else prepared
         hidden = None
         if self._dit_rank < self.text_encoder_tp_size:
-            if self._npu_image_optimizations and self.text_encoder_tp_size == self._dit_world:
+            if self._use_ascend_image_fast_paths and self.text_encoder_tp_size == self._dit_world:
                 # The full TP group has the same hidden states after its
                 # row-parallel reductions, so each rank retains its local result.
                 self.text_encoder.load_to_device()
@@ -756,7 +770,7 @@ class MiniMaxH3ImagePipeline(
                 hidden = self.text_encoder.encode_ids(ids, **vision)
             hidden = hidden[:text_len]
         hidden = _broadcast_tensor(hidden, dtype=torch.bfloat16, device=self.device)
-        if self._npu_image_optimizations:
+        if self._use_ascend_image_fast_paths:
             return hidden, tags
         return hidden.cpu(), tags
 
@@ -809,7 +823,7 @@ class MiniMaxH3ImagePipeline(
         deltas = sigma_values[:-1] - sigma_values[1:]
         refined_text = None
         reuse_refined_text = self._reuse_refined_text and not grids
-        if self._npu_image_optimizations:
+        if self._reuse_refined_text and self._use_ascend_image_fast_paths:
             context = get_forward_context() if is_forward_context_available() else None
             reuse_refined_text = context is None or not (context.attention_schedule or context.attention_sigma_schedule)
         if reuse_refined_text:
@@ -859,7 +873,7 @@ class MiniMaxH3ImagePipeline(
         grids = [minimax_h3_image_reference_grid(*image.size) for image in vae_refs]
         anchor_noise = [self._noise_rows(generator, h, w) for h, w in grids]
         prepared_text = None
-        if references and self._npu_image_optimizations:
+        if references and self._use_ascend_image_fast_paths:
             # Vision preprocessing is CPU-only and does not use the request RNG.
             with ThreadPoolExecutor(max_workers=1) as executor:
                 pending_text = executor.submit(self._prepare_text_inputs, parsed["prompt"], references)
@@ -903,9 +917,9 @@ class MiniMaxH3ImagePipeline(
         pixels = minimax_h3_quantize_image(pixels)
         if (canvas_w, canvas_h) != (parsed["width"], parsed["height"]):
             pixels = minimax_h3_resize_image_output(
-                pixels, parsed["width"], parsed["height"], resize_on_npu=self._npu_image_optimizations
+                pixels, parsed["width"], parsed["height"], resize_on_npu=self._use_ascend_image_fast_paths
             )
-        if self._npu_image_optimizations:
+        if self._use_ascend_image_fast_paths:
             pixels = pixels.permute(0, 2, 3, 1).contiguous().cpu()
         else:
             # Device-side packing can stall repeated native-4K requests on Rubin.
