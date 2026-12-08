@@ -62,6 +62,7 @@ from vllm_omni.diffusion.models.interface import SupportAudioInput, SupportAudio
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
+from vllm_omni.platforms import current_omni_platform
 
 from .conditioning import (
     DacAudioVAE,
@@ -202,6 +203,8 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         self.checkpoint = ViduS3Checkpoint.from_snapshot(self.model_root, variant_str, validate=False)
         self.task = self.checkpoint.task  # "avatar" | "editing"
         self.variant = self.checkpoint.variant  # "pro" | "mini"
+        if current_omni_platform.is_npu() and self.variant != "mini":
+            raise ValueError("Ascend Vidu S3 supports the Mini INT8 backbone; Pro requires W4A8 MoE kernels")
         validate_parallelism(od_config, self.variant)
 
         self.device = get_local_device()
@@ -304,7 +307,7 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         )
 
     def load_backbone(self) -> nn.Module:
-        device = self.device.index or 0
+        device = self.device
         if self.variant == "pro":
             from .moe_backbone import ViduS3MoEBackbone
 
@@ -333,7 +336,7 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         # over the whole world.
         return ViduS3DenseRefiner(
             path=self.checkpoint.refiner,
-            device=self.device.index or 0,
+            device=self.device,
             task=self.task,
             cp_group=get_world_group().device_group,
         )

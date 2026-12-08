@@ -11,7 +11,6 @@ from typing import NamedTuple
 import torch
 import torch.distributed as dist
 from torch import Tensor, nn
-from torch.nn import functional as F
 
 from .kernels.rope import RotaryPhases, apply_rotary, temporal_rotary, video_rotary
 from .layers import (
@@ -22,6 +21,7 @@ from .layers import (
     RMSNorm,
     TimestepEmbedding,
     ViduS3BackboneBlock,
+    vidu_attention,
 )
 from .utils import (
     ViduS3AvatarBackboneRequest,
@@ -620,7 +620,7 @@ class DenseAttention(nn.Module):
         ``[batch, heads, tokens, head_dim]``, so the two middle axes are
         swapped here and swapped back on the result.
         """
-        out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
+        out = vidu_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
         return out.transpose(1, 2)
 
     def prepare_conditions(

@@ -18,7 +18,7 @@ from .kernels.rope import (
     temporal_rotary,
     video_rotary,
 )
-from .layers import GatedMLP, Int8Linear, RMSNorm, TimestepEmbedding
+from .layers import GatedMLP, Int8Linear, RMSNorm, TimestepEmbedding, vidu_attention
 from .utils import (
     ViduS3AvatarRefinerRequest,
     ViduS3EditingRefinerRequest,
@@ -62,8 +62,8 @@ class ViduS3DenseRefiner(nn.Module):
         if device is None:
             device = "cuda"
         self.device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
-        if self.device.type != "cuda":
-            raise ValueError("Refiner requires a CUDA device")
+        if self.device.type not in ("cuda", "npu"):
+            raise ValueError("Refiner requires a CUDA or Ascend NPU device")
         self.task, self.gemm_backend, self.dtype = task, gemm_backend, torch.bfloat16
         self.cp_group = cp_group
 
@@ -83,8 +83,8 @@ class ViduS3DenseRefiner(nn.Module):
             raise ValueError("Attention heads must be divisible by the CP group size")
         if cp_size == 1:
             self.cp_group = cp_group = None
-        elif dist.get_backend(cp_group) != dist.Backend.NCCL:
-            raise ValueError("Refiner requires an NCCL CP group")
+        elif dist.get_backend(cp_group) != ("hccl" if self.device.type == "npu" else "nccl"):
+            raise ValueError("Refiner requires an HCCL group on NPU or an NCCL group on CUDA")
         self.rope_interpolate_factor = config["rope_interpolate_factor"] if avatar else 1.0
         if not math.isfinite(self.rope_interpolate_factor) or self.rope_interpolate_factor <= 0:
             raise ValueError("rope_interpolate_factor must be positive and finite")
@@ -170,6 +170,7 @@ class ViduS3DenseRefiner(nn.Module):
         video = video.to(self.device, torch.float32)
         window = video if first else torch.cat((previous, video), dim=2)
         first_new = start + int(avatar and first)
+        noise_device = torch.device("cpu") if self.device.type == "npu" else self.device
         with torch.autocast(self.device.type, enabled=False):
             state = self.upscaler(window)
             if reference is not None:
@@ -179,14 +180,14 @@ class ViduS3DenseRefiner(nn.Module):
                 # Keep the existing per-frame seed convention independent of chunk boundaries.
                 key = f"astra-windowed-refiner-v1:{seed}:{first_new + offset}".encode("ascii")
                 noise_seed = int.from_bytes(hashlib.sha256(key).digest()[:8], "little") % 2**63
-                generator = torch.Generator(device=self.device).manual_seed(noise_seed)
+                generator = torch.Generator(device=noise_device).manual_seed(noise_seed)
                 frame = new[0, :, offset]
                 noise = torch.randn(
                     frame.shape,
                     generator=generator,
-                    device=self.device,
+                    device=noise_device,
                     dtype=torch.float32,
-                )
+                ).to(frame.device)
                 frame.copy_(0.5 * frame + 0.5 * noise)
             velocity = self.forward_with_positions(state, audio, self.prepare_positions(state, audio))
             new.sub_(0.5 * velocity[:, :, prefix:])
@@ -310,7 +311,7 @@ class RefinerAttention(nn.Module):
         # q, k and v are [batch, heads, tokens, head_dim], the layout SDPA
         # attends over; the backbones transpose because they hold [batch,
         # tokens, heads, head_dim]. The result returns as [tokens, heads, batch, head_dim].
-        out = F.scaled_dot_product_attention(q, k, v).permute(2, 1, 0, 3)
+        out = vidu_attention(q, k, v).permute(2, 1, 0, 3)
         if audio is None:
             return self.project_output(out, self.x_proj, video_counts), None
         x_out, a_out = out.split((sum(video_counts), sum(audio_counts)))

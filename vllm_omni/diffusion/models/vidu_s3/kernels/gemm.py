@@ -141,8 +141,8 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output):
 
 def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
     """Apply [N,K] INT8 weights with FP32 [N,K/G] scales; keep x's dtype and leading shape."""
-    if not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        raise ValueError("INT8 linear requires CUDA FP16, BF16 or FP32 activations")
+    if x.device.type not in ("cuda", "npu") or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError("INT8 linear requires accelerator FP16, BF16 or FP32 activations")
     k = x.shape[-1]
     if weight.ndim != 2 or weight_scale.ndim != 2:
         raise ValueError("INT8 weights and scales must be two-dimensional")
@@ -161,12 +161,44 @@ def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
         raise ValueError("INT8 weight/scale shapes, dtypes and contiguity must match the input")
     flat = x.reshape(-1, k).contiguous()
     m = flat.shape[0]
+    if x.device.type == "npu" and m:
+        return _ascend_int8_linear(flat, weight, weight_scale).reshape(*x.shape[:-1], n)
     output = torch.empty((m, n), device=x.device, dtype=x.dtype)
     if m:
         with current_omni_platform.device(x.device):
             quantized, scales = _quantize_rows(flat, k // groups)
             _int8_matmul(quantized, scales, weight, weight_scale, output)
     return output.reshape(*x.shape[:-1], n)
+
+
+def _ascend_int8_linear(flat: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
+    """Accumulate INT8 dot products with FP32 scales in bounded group and row tiles."""
+    import torch_npu
+
+    m, k = flat.shape
+    n, groups = weight_scale.shape
+    group_width = k // groups
+    rows = flat.reshape(m, groups, group_width).float()
+    activation_scale = rows.abs().amax(dim=-1).clamp_min(1.0e-6) * (1.0 / 127.0)
+    quantized = (rows / activation_scale.unsqueeze(-1)).round().clamp(-127, 127).to(torch.int8)
+    del rows
+
+    result = torch.zeros((m, n), dtype=torch.float32, device=flat.device)
+    grouped_weights = weight.view(n, groups, group_width)
+    group_tile = min(8, groups)
+    row_tile = max(16, min(m, (4 << 20) // (group_tile * n)))
+    unit_scale = torch.ones(n, dtype=torch.float32, device=flat.device)
+    for start in range(0, groups, group_tile):
+        stop = start + group_tile
+        right = grouped_weights[:, start:stop, :].permute(1, 0, 2).contiguous().transpose(-1, -2)
+        scale = weight_scale[:, start:stop].transpose(0, 1).unsqueeze(1)
+        for row in range(0, m, row_tile):
+            end = row + row_tile
+            left = quantized[row:end, start:stop, :].transpose(0, 1).contiguous()
+            dot = torch_npu.npu_quant_matmul(left, right, unit_scale, output_dtype=torch.int32)
+            row_scale = activation_scale[row:end, start:stop].transpose(0, 1).unsqueeze(-1)
+            result[row:end].add_((dot.float() * (row_scale * scale)).sum(dim=0))
+    return result.to(flat.dtype)
 
 
 @triton.jit
