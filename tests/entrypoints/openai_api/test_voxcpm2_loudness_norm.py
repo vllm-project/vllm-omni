@@ -8,9 +8,14 @@ module-level ``_loudness_normalize_audio`` in ``serving_speech.py`` and its
 ``VLLM_OMNI_SPEECH_LOUDNESS_NORM``-gated wrapper.
 """
 
+import io
+
 import numpy as np
 import pytest
+import soundfile as sf
 
+from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin
+from vllm_omni.entrypoints.openai.protocol.audio import CreateAudio
 from vllm_omni.entrypoints.openai.serving_speech import (
     _LOUDNESS_MAX_GAIN,
     _LOUDNESS_MIN_GAIN,
@@ -19,6 +24,7 @@ from vllm_omni.entrypoints.openai.serving_speech import (
     _LOUDNESS_TARGET_RMS,
     _loudness_norm_enabled_from_env,
     _loudness_normalize_audio,
+    _voxcpm2_finalize_encoder_inputs,
     _voxcpm2_loudness_normalize,
 )
 
@@ -167,3 +173,59 @@ def test_truthy_spellings_turn_the_wrapper_on(monkeypatch, truthy):
     audio = _sine(0.028)
     normalized = _voxcpm2_loudness_normalize(audio)
     assert _rms(normalized) == pytest.approx(_LOUDNESS_TARGET_RMS, abs=2e-3)
+
+
+class _EncoderHarness(AudioMixin):
+    """The real encoder path (create_audio) with no engine dependencies."""
+
+
+def _encode_via_mixin(audio, sample_rate, speed, output_sample_rate):
+    """One pass through the real ``AudioMixin.create_audio``."""
+    harness = _EncoderHarness()
+    audio_obj = CreateAudio(
+        audio_tensor=audio,
+        sample_rate=sample_rate,
+        output_sample_rate=output_sample_rate,
+        response_format="wav",
+        speed=speed,
+        base64_encode=False,
+    )
+    return harness.create_audio(audio_obj).audio_data
+
+
+def test_flag_off_encoder_inputs_are_byte_parity_with_the_legacy_path(monkeypatch):
+    """Flag off: the finalize step must not touch audio, rate, or speed.
+
+    The disabled path hands the encoder exactly the pre-feature inputs, so
+    the encoded WAV is byte-identical with what the legacy order (speed,
+    then resample) always produced — the switch stays a pure opt-in.
+    """
+    monkeypatch.delenv("VLLM_OMNI_SPEECH_LOUDNESS_NORM", raising=False)
+    audio = _sine(0.5)
+    out, rate, speed = _voxcpm2_finalize_encoder_inputs(audio, 48000, 16000, 1.5, enabled=False)
+    assert rate == 48000 and speed == 1.5
+    np.testing.assert_array_equal(out, audio)
+    # The encoder then runs its own legacy order — byte-identical WAV.
+    wav_ours = _encode_via_mixin(out, rate, speed, 16000)
+    wav_legacy = _encode_via_mixin(audio, 48000, 1.5, 16000)
+    assert wav_ours == wav_legacy
+
+
+def test_flag_on_boost_runs_last_on_the_delivered_grid(monkeypatch):
+    """Flag on: speed then resample replicate the legacy order, boost last.
+
+    The encoder receives matched rates and speed pinned to 1.0 (nothing
+    left to apply), so the peak cap computed here holds on the encoded
+    bytes even though real-clip sinc overshoot reaches +0.09 at 48k→16k.
+    """
+    monkeypatch.setenv("VLLM_OMNI_SPEECH_LOUDNESS_NORM", "1")
+    audio = _sine(0.03)  # rms ~0.021, a quiet-but-valid clip
+    out, rate, speed = _voxcpm2_finalize_encoder_inputs(audio, 48000, 16000, 1.5, enabled=True)
+    assert rate == 16000 and speed == 1.0
+    wav = _encode_via_mixin(out, rate, speed, None)
+    samples, sr = sf.read(io.BytesIO(wav), dtype="float32")
+    assert sr == 16000
+    rms = float(np.sqrt(np.mean(samples.astype(np.float64) ** 2)))
+    assert rms == pytest.approx(_LOUDNESS_TARGET_RMS, abs=2e-3)
+    assert float(np.abs(samples).max()) < 1.0
+    assert int((np.abs(samples) >= 1.0).sum()) == 0

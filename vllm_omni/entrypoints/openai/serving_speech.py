@@ -221,6 +221,36 @@ def _voxcpm2_loudness_normalize(audio_tensor: np.ndarray) -> np.ndarray:
     return audio
 
 
+def _voxcpm2_finalize_encoder_inputs(
+    audio: np.ndarray,
+    sample_rate: int,
+    target_rate: int | None,
+    speed: float,
+    enabled: bool,
+) -> tuple[np.ndarray, int, float]:
+    """Finalize the encoder inputs for a VoxCPM2 non-streaming clip.
+
+    Disabled: everything passes through untouched, so the encoder applies
+    its own speed-then-resample order exactly as before this feature —
+    the switch stays a pure opt-in (byte parity with the pre-feature path).
+
+    Enabled: replicate the encoder's transform order here (speed first,
+    then resample to the requested rate) and run the boost last, so the
+    peak cap holds on the delivered sample grid — post-cap sinc overshoot
+    measured up to +0.09 at 48k→16k on real clips would otherwise clip a
+    capped 0.95 peak. The encoder then receives matched rates and speed
+    pinned to ``1.0`` and has nothing left to apply.
+    """
+    if not enabled:
+        return audio, sample_rate, speed
+    audio = AudioMixin.apply_speed_adjustment(audio, speed)
+    if target_rate is not None and int(target_rate) != int(sample_rate):
+        audio = AudioMixin._resample_audio(audio, sample_rate, int(target_rate))
+        sample_rate = int(target_rate)
+    audio, _gain = _loudness_normalize_audio(audio)
+    return audio, sample_rate, 1.0
+
+
 _REF_AUDIO_METADATA_FETCH_ATTEMPTS = 3
 _REMOTE_REF_AUDIO_SCHEMES = frozenset({"http", "https", "data"})
 _TTS_MAX_INSTRUCTIONS_LENGTH = 500
@@ -2931,38 +2961,34 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         # clip-to-clip loudness varies up to ~17x (RMS 0.006-0.10), which
         # collapses perceived SNR — quiet-but-valid clips sound like
         # "hiss"/"background noise". Guard semantics live on the constants
-        # above. Streaming responses are untouched: chunks may already have
-        # been emitted, and a retroactive gain would break the loudness
-        # relationship between chunks.
-        #
-        # Normalize on the delivered sample grid: when the request asks for
-        # a non-native rate, resample first so the peak cap holds on the
-        # encoded bytes. Post-cap sinc overshoot measured up to +0.09 at
-        # 48k→16k on real clips — enough to clip a capped 0.95 peak — so
-        # the cap must run after the resample, not before it. With the
-        # sample rate already matched, CreateAudio's own resample is a
-        # no-op; its optional speed transform (phase vocoder, overshoot
-        # <= 0.002) still runs after the cap and stays inside the 0.05
-        # headroom. Clips this function leaves untouched (already healthy,
-        # above the target) keep their pre-existing behavior: a hot clip
-        # near full scale can still overshoot into clipping at aggressive
-        # decimations regardless of this feature — that is the encoder's
-        # behavior for any model, not something the boost introduces.
+        # above; flag-off must reach the encoder untouched (byte parity
+        # with the pre-feature path, speed-then-resample order included).
         if self._tts_model_type == "voxcpm2":
-            target_rate = request.sample_rate
-            if target_rate is not None and int(target_rate) != int(sample_rate):
-                audio_tensor = self._resample_audio(audio_tensor, sample_rate, int(target_rate))
-                sample_rate = int(target_rate)
-            audio_tensor = _voxcpm2_loudness_normalize(audio_tensor)
-
-        audio_obj = CreateAudio(
-            audio_tensor=audio_tensor,
-            sample_rate=sample_rate,
-            output_sample_rate=request.sample_rate,
-            response_format=request.response_format or "wav",
-            speed=self._audio_encode_speed(request),
-            base64_encode=base64_encode,
-        )
+            enabled = _loudness_norm_enabled_from_env()
+            audio_tensor, sample_rate, encoder_speed = _voxcpm2_finalize_encoder_inputs(
+                audio_tensor,
+                sample_rate,
+                request.sample_rate,
+                self._audio_encode_speed(request),
+                enabled,
+            )
+            audio_obj = CreateAudio(
+                audio_tensor=audio_tensor,
+                sample_rate=sample_rate,
+                output_sample_rate=None if enabled else request.sample_rate,
+                response_format=request.response_format or "wav",
+                speed=encoder_speed,
+                base64_encode=base64_encode,
+            )
+        else:
+            audio_obj = CreateAudio(
+                audio_tensor=audio_tensor,
+                sample_rate=sample_rate,
+                output_sample_rate=request.sample_rate,
+                response_format=request.response_format or "wav",
+                speed=self._audio_encode_speed(request),
+                base64_encode=base64_encode,
+            )
         audio_response: AudioResponse = self.create_audio(audio_obj)
         if collect is not None:
             collect["audio_format"] = _encoded_audio_format(
