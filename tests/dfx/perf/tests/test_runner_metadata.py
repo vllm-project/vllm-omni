@@ -2710,7 +2710,7 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_service():
 
     config = cuda_seed_tts["test_minicpmo_4_5_cuda_async_seed_tts"]
     c1, mid, c64 = config["benchmark_params"]
-    assert (c1["max_concurrency"], c1["num_prompts"], c1["num_warmups"]) == ([1], [32], 2)
+    assert (c1["max_concurrency"], c1["num_prompts"], c1["num_warmups"]) == ([1], [32], 4)
     assert (c64["max_concurrency"], c64["num_prompts"], c64["num_warmups"]) == ([64], [1088], 0)
     assert (mid["max_concurrency"], mid["num_prompts"]) == ([16, 32], [256, 512])
     assert "seed_tts_wer_eval" not in c1 and "seed_tts_wer_eval" not in mid
@@ -2733,7 +2733,7 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_service():
     cuda_stages = {stage["stage_id"]: stage for stage in deploy["platforms"]["cuda"]["stages"]}
     assert cuda_stages[0]["enable_prefix_caching"] is False
     assert cuda_stages[0]["kernel_config"] == {}
-    assert cuda_stages[0]["compilation_config"] == {}
+    assert cuda_stages[0]["compilation_config"] == {"cudagraph_mode": "FULL"}
     assert cuda_stages[0]["speculative_config"]["method"] == "ngram"
     assert cuda_stages[0]["speculative_config"]["num_speculative_tokens"] == 7
     assert cuda_stages[1]["speculative_config"]["num_speculative_tokens"] == 15

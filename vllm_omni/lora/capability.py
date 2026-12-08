@@ -530,6 +530,9 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "StableAudioPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "StableDiffusionXLPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "VideoDepthAnythingPipeline": _not_capable("depth estimator pipeline; no merged-LoRA contract"),
+    "ViduS3Pipeline": _not_capable(
+        "pre-quantized INT8/W4A8 checkpoints on native Triton GEMM kernels; LoRA is rejected at construction"
+    ),
     "WanDMDPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "WanI2VDMD2Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "WanImageToVideoPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
