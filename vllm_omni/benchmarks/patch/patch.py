@@ -1150,6 +1150,7 @@ class AudioStreamDetails(TypedDict):
 
 @dataclass
 class MixRequestFuncOutput(RequestFuncOutput):
+    cached_tokens: int | None = None
     timed_out: bool = False
     cancelled_after_timeout: bool = False
     audio_ttfp: float = 0.0
@@ -1412,6 +1413,11 @@ def _extract_output_tokens_from_metrics(metrics: dict[str, Any]) -> int | None:
 
 def _apply_usage_to_output(output: MixRequestFuncOutput, usage: dict[str, Any]) -> int | None:
     """Apply OpenAI ``usage`` fields to the benchmark output."""
+    prompt_details = usage.get("prompt_tokens_details")
+    if isinstance(prompt_details, dict):
+        cached_tokens = prompt_details.get("cached_tokens")
+        if isinstance(cached_tokens, int) and cached_tokens >= 0:
+            output.cached_tokens = cached_tokens
     if (pt := coerce_positive_int_scalar(usage.get("prompt_tokens"))) is not None:
         output.prompt_len = pt
     completion_tokens = coerce_positive_int_scalar(usage.get("completion_tokens"))
@@ -2212,6 +2218,11 @@ async def async_request_openai_chat_omni_completions(
         # For wav responses, accumulate decoded PCM bytes per chunk
         # to avoid repeated decode/concat.
         wav_pcm_buffer = bytearray()
+        capture_packets = CAPTURE_AUDIO_STREAM_DETAILS.get()
+        packet_times: list[float] = []
+        packet_sizes: list[int] = []
+        output.audio_stream_details = None
+        output.cached_tokens = None
         wav_audio_params: tuple[int, int, int] | None = None
         wav_inconsistent_chunk_count = 0
         first_inconsistent_wav_params: tuple[int, int, int] | None = None
@@ -2261,6 +2272,7 @@ async def async_request_openai_chat_omni_completions(
                         if not chunk_bytes:
                             continue
 
+                        chunk_received_at = time.perf_counter()
                         messages = handler.add_chunk(chunk_bytes)
                         for message in messages:
                             if type(message) is bytes:
@@ -2307,8 +2319,16 @@ async def async_request_openai_chat_omni_completions(
                                     choice = choices[0]
                                     delta = choice.get("delta") or {}
                                     content = delta.get("content")
-                                    if not content and isinstance(delta.get("audio"), dict):
-                                        content = delta["audio"].get("data")
+                                    audio = delta.get("audio")
+                                    audio_data = audio.get("data") if isinstance(audio, dict) else None
+                                    if modality is None:
+                                        # Untagged SSE events need a nonempty payload.
+                                        if isinstance(content, str) and content:
+                                            modality = "text"
+                                        elif isinstance(audio_data, str) and audio_data:
+                                            modality = "audio"
+                                        elif choice.get("token_ids"):
+                                            modality = "text"
                                     if modality == "text":
                                         token_delta, completion_tokens_seen = _resolve_token_delta_from_usage(
                                             completion_tokens,
@@ -2336,18 +2356,20 @@ async def async_request_openai_chat_omni_completions(
                                         if has_text_content:
                                             generated_text += content
                                     elif modality == "audio":
-                                        if content:
-                                            audio_elapsed = timestamp - st
+                                        audio_payload = audio_data or content
+                                        if audio_payload:
+                                            # Events delivered in one read share an arrival time.
+                                            audio_arrival = chunk_received_at - st
                                             if output.audio_latency is not None:
                                                 if output.audio_chunk_intervals_s is None:
                                                     output.audio_chunk_intervals_s = []
                                                 output.audio_chunk_intervals_s.append(
-                                                    audio_elapsed - output.audio_latency
+                                                    audio_arrival - output.audio_latency
                                                 )
                                             if output.audio_ttfp == 0.0:
-                                                output.audio_ttfp = audio_elapsed
-                                            output.audio_latency = audio_elapsed
-                                            audio_bytes = base64.b64decode(content)
+                                                output.audio_ttfp = audio_arrival
+                                            output.audio_latency = audio_arrival
+                                            audio_bytes = base64.b64decode(audio_payload)
                                             if response_format == "wav":
                                                 try:
                                                     with wave.open(io.BytesIO(audio_bytes), "rb") as wav_reader:
@@ -2363,9 +2385,11 @@ async def async_request_openai_chat_omni_completions(
                                                             if first_inconsistent_wav_params is None:
                                                                 first_inconsistent_wav_params = params
                                                             continue
-                                                        wav_pcm_buffer.extend(
-                                                            wav_reader.readframes(wav_reader.getnframes())
-                                                        )
+                                                        chunk_pcm = wav_reader.readframes(wav_reader.getnframes())
+                                                        wav_pcm_buffer.extend(chunk_pcm)
+                                                        if capture_packets and chunk_pcm:
+                                                            packet_times.append(audio_arrival)
+                                                            packet_sizes.append(len(chunk_pcm))
                                                 except Exception as ex:
                                                     logger.warning("Failed to parse wav audio chunk: %s", ex)
                                             else:
@@ -2420,6 +2444,16 @@ async def async_request_openai_chat_omni_completions(
                     audio_duration_sec = 0.0
                     audio_frames = 0
                     if response_format == "wav" and wav_pcm_buffer and wav_audio_params is not None:
+                        if capture_packets:
+                            channels, width, rate = wav_audio_params
+                            output.audio_stream_details = AudioStreamDetails(
+                                sample_rate=rate,
+                                channels=channels,
+                                sample_width=width,
+                                chunk_arrival_times_s=packet_times,
+                                chunk_sizes_bytes=packet_sizes,
+                                response_end_s=time.perf_counter() - st,
+                            )
                         channels, sample_width, frame_rate = wav_audio_params
                         audio_frames = defs.compute_audio_frames(
                             len(wav_pcm_buffer),
@@ -4187,6 +4221,7 @@ from vllm_omni.benchmarks.metrics.metrics import (
     MultiModalsBenchmarkMetrics,
     calculate_metrics,
     has_metric_samples,
+    measured_audio_ttfp,
     metric_result_fields,
     validate_goodput_config,
 )
@@ -4780,11 +4815,16 @@ async def benchmark(
             "errors": [output.error for output in outputs],
         }
     result["benchmark_end_time"] = benchmark_end_time
+    result["request_cached_tokens"] = [getattr(output, "cached_tokens", None) for output in outputs]
+    result["request_latencies_s"] = [output.latency for output in outputs]
+    result["request_audio_ttfp_s"] = [measured_audio_ttfp(output) for output in outputs]
     result["timed_out_requests"] = sum(bool(getattr(output, "timed_out", False)) for output in outputs)
     result["cancelled_after_timeout_requests"] = sum(
         bool(getattr(output, "cancelled_after_timeout", False)) for output in outputs
     )
-    if CAPTURE_AUDIO_STREAM_DETAILS.get() and endpoint_type == "openai-audio-speech":
+    if CAPTURE_AUDIO_STREAM_DETAILS.get() and (
+        endpoint_type == "openai-audio-speech" or any(getattr(o, "audio_stream_details", None) for o in outputs)
+    ):
         result["audio_stream_details"] = [getattr(output, "audio_stream_details", None) for output in outputs]
     # Preserve request order, including missing snapshots, so CI can verify
     # fixed stage workloads without parsing logs or storing audio payloads.
