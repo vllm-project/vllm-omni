@@ -467,11 +467,20 @@ class OmniBase(PDDisaggregationMixin):
                 request_id,
             )
         finally:
-            self.request_states.pop(request_id, None)
+            self._drop_request_state(request_id)
             # Republish gauges so any stale value left by the per-stage
             # publish in _process_single_result (which runs while the request
             # is still in self.request_states) is corrected after the pop.
             self._publish_request_gauges(len(self.request_states))
+
+    def _drop_request_state(self, request_id: str) -> None:
+        """Remove a request before releasing its optional diagnostics."""
+        req_state = self.request_states.pop(request_id, None)
+        if isinstance(req_state, ClientRequestState):
+            try:
+                req_state.release_stream_edge_metrics()
+            except Exception:
+                logger.warning("Failed to release stream-edge metrics for req=%s", request_id, exc_info=True)
 
     def _compute_final_stage_id(self, output_modalities: list[str] | None) -> int:
         return get_final_stage_id_for_e2e(
@@ -752,6 +761,11 @@ class OmniBase(PDDisaggregationMixin):
         self._publish_request_gauges(max(0, len(self.request_states) - (1 if is_finalizing else 0)))
 
         response_metrics: dict[str, Any] = {}
+        req_state = self.request_states.get(req_id)
+        if isinstance(req_state, ClientRequestState) and req_state.stream_edge_events is not None:
+            edge_snapshot = req_state.stream_edge_events.snapshot()
+            if edge_snapshot:
+                response_metrics["stream_edge_metrics"] = edge_snapshot
         stage_metrics: dict[str, dict[str, Any]] = {}
         rid_key = str(req_id)
         for evt in metrics.stage_events.get(rid_key, [])[stage_event_cursor:]:

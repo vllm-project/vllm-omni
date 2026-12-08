@@ -5,6 +5,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 
 from vllm_omni.metrics import OrchestratorAggregator
+from vllm_omni.metrics.stream_edge import RequestStreamEdgeEvents
 
 
 class ClientRequestState:
@@ -61,3 +62,19 @@ class ClientRequestState:
         # Set once request cleanup starts draining those tasks; a rejection
         # that arrives afterwards is logged instead of starting a new one.
         self.interaction_errors_closed = False
+        self.stream_edge_events: RequestStreamEdgeEvents | None = None
+        self._stream_edge_metrics_closed = False
+
+    def enable_stream_edge_metrics(self) -> RequestStreamEdgeEvents | None:
+        """Enable collection for a live request, or decline after cleanup."""
+        if self._stream_edge_metrics_closed:
+            return None
+        if self.stream_edge_events is None:
+            self.stream_edge_events = RequestStreamEdgeEvents()
+        return self.stream_edge_events
+
+    def release_stream_edge_metrics(self) -> None:
+        self._stream_edge_metrics_closed = True
+        if self.stream_edge_events is not None:
+            self.stream_edge_events.close()
+            self.stream_edge_events = None

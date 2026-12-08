@@ -987,7 +987,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                     await self._abort_internal_requests(request_id, timeout=ABORT_TIMEOUT_S)
             raise
         finally:
-            self.request_states.pop(request_id, None)
+            self._drop_request_state(request_id)
 
     async def _stage_response(self, req_state: ClientRequestState) -> NextStageInputMessage | OutputMessage:
         """Wait for a stage call's response: the next stage input, or the finished output.
