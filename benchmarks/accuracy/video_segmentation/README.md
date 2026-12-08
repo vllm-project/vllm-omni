@@ -30,7 +30,8 @@ The default sequence-to-prompt mapping is `DEFAULT_SEQUENCES` in the script
 - DAVIS 2017 (480p), downloaded by you from <https://davischallenge.org/davis2017/code.html>.
   No data is checked in. The script needs `JPEGImages/480p` and
   `Annotations/480p` under the root passed with `--davis`.
-- `ffmpeg`, `numpy`, `Pillow`, `requests`.
+- `ffmpeg` with the `libx264rgb` encoder (lossless RGB H.264), `numpy`,
+  `Pillow`, `requests`.
 - A served model. `facebook/sam3` is gated: accept its terms on Hugging Face
   and export `HF_TOKEN`.
 
@@ -61,6 +62,10 @@ not have the documented shape raises instead of being skipped, so schema drift
 cannot hide inside the mean. An overlay that cannot be written only prints a
 warning; the score still counts. The script exits with 2 if `ffmpeg` is not on
 `PATH`.
+
+`--api-key` sends a bearer token to a server started with `--api-key`.
+`--timeout` (seconds, default 1800) bounds both the ffmpeg packing and the
+HTTP request of each sequence.
 
 `--url` accepts the base URL with or without `/v1`. `--sequences` selects a
 subset of the default mapping. The script prints a Markdown table.

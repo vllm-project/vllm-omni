@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import subprocess
+
 import numpy as np
 import pytest
 import requests
@@ -12,6 +14,7 @@ from benchmarks.accuracy.video_segmentation.davis_foreground_j import (
     frame_instances,
     main,
     mask_iou,
+    request_segmentation,
     save_overlay,
     score_sequence,
     select_top_objects,
@@ -188,7 +191,7 @@ def test_main_reports_failed_sequence_and_keeps_going(tmp_path, monkeypatch, cap
     root = _davis_tree(tmp_path, ["blackswan", "camel"])
     monkeypatch.setattr(module.shutil, "which", lambda name: "/usr/bin/ffmpeg")
 
-    def fake_request(base_url, frames_dir, prompt, fps, timeout):
+    def fake_request(base_url, frames_dir, prompt, timeout, api_key=None):
         if frames_dir.name == "blackswan":
             raise requests.ConnectionError("server down")
         return _two_object_case(tmp_path / "unused_dir")
@@ -308,3 +311,82 @@ def test_documented_http_response_shape_is_parsed(tmp_path):
     truth[:, :2] = 1
     Image.fromarray(truth).save(tmp_path / "00000.png")
     assert score_sequence(DOCUMENTED_RESPONSE, tmp_path) == [1.0]
+
+
+class _StubResponse:
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return {"ok": True}
+
+
+def _stub_transport(monkeypatch):
+    from benchmarks.accuracy.video_segmentation import davis_foreground_j as module
+
+    calls = {}
+
+    def fake_run(argv, **kwargs):
+        calls["argv"] = argv
+        calls["run_kwargs"] = kwargs
+        open(argv[-1], "wb").write(b"video-bytes")
+
+    def fake_post(url, **kwargs):
+        calls["url"] = url
+        calls["post_kwargs"] = kwargs
+        return _StubResponse()
+
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+    monkeypatch.setattr(module.requests, "post", fake_post)
+    return calls
+
+
+def test_request_segmentation_packs_lossless_video_and_posts_documented_fields(tmp_path, monkeypatch):
+    calls = _stub_transport(monkeypatch)
+    frames = tmp_path / "frames"
+    result = request_segmentation("http://host:8091", frames, "swan", 77, api_key="TOKEN")
+    assert result == {"ok": True}
+    assert calls["argv"][:-1] == [
+        "ffmpeg",
+        "-loglevel",
+        "error",
+        "-framerate",
+        "24",
+        "-i",
+        str(frames / "%05d.jpg"),
+        "-c:v",
+        "libx264rgb",
+        "-crf",
+        "0",
+    ]
+    assert calls["argv"][-1].endswith("video.mp4")
+    assert calls["run_kwargs"] == {"check": True, "timeout": 77}
+    assert calls["url"] == "http://host:8091/v1/videos/segmentations"
+    post = calls["post_kwargs"]
+    assert set(post["files"]) == {"video"}
+    assert post["data"] == {"prompt": "swan"}
+    assert post["headers"] == {"Authorization": "Bearer TOKEN"}
+    assert post["timeout"] == 77
+
+
+def test_request_segmentation_sends_no_auth_header_without_api_key(tmp_path, monkeypatch):
+    calls = _stub_transport(monkeypatch)
+    request_segmentation("http://host:8091/v1", tmp_path, "swan", 5)
+    assert calls["post_kwargs"]["headers"] is None
+    assert calls["url"] == "http://host:8091/v1/videos/segmentations"
+
+
+def test_main_reports_ffmpeg_timeout_as_failed(tmp_path, monkeypatch, capsys):
+    from benchmarks.accuracy.video_segmentation import davis_foreground_j as module
+
+    root = _davis_tree(tmp_path, ["blackswan"])
+    monkeypatch.setattr(module.shutil, "which", lambda name: "/usr/bin/ffmpeg")
+
+    def hung(*args, **kwargs):
+        raise subprocess.TimeoutExpired("ffmpeg", 1)
+
+    monkeypatch.setattr(module, "request_segmentation", hung)
+    assert main(["--davis", str(root), "--sequences", "blackswan"]) == 1
+    captured = capsys.readouterr()
+    assert "| blackswan (swan) | failed | |" in captured.out
+    assert "TimeoutExpired" in captured.err

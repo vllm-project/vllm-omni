@@ -114,7 +114,9 @@ def save_overlay(
     Image.fromarray(np.concatenate(rows, axis=0)).save(output, quality=90)
 
 
-def request_segmentation(base_url: str, frames_dir: Path, prompt: str, fps: int, timeout: int) -> dict[str, Any]:
+def request_segmentation(
+    base_url: str, frames_dir: Path, prompt: str, timeout: int, api_key: str | None = None
+) -> dict[str, Any]:
     with tempfile.TemporaryDirectory() as tmp:
         video = Path(tmp) / "video.mp4"
         subprocess.run(
@@ -123,7 +125,7 @@ def request_segmentation(base_url: str, frames_dir: Path, prompt: str, fps: int,
                 "-loglevel",
                 "error",
                 "-framerate",
-                str(fps),
+                "24",
                 "-i",
                 str(frames_dir / "%05d.jpg"),
                 "-c:v",
@@ -133,12 +135,14 @@ def request_segmentation(base_url: str, frames_dir: Path, prompt: str, fps: int,
                 str(video),
             ],
             check=True,
+            timeout=timeout,
         )
         with video.open("rb") as handle:
             response = requests.post(
                 build_openai_url(base_url, "/videos/segmentations"),
                 files={"video": handle},
                 data={"prompt": prompt},
+                headers={"Authorization": f"Bearer {api_key}"} if api_key else None,
                 timeout=timeout,
             )
     response.raise_for_status()
@@ -167,19 +171,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--save-overlays", type=Path, help="Directory for GT (green) vs predicted (red) overlays")
     parser.add_argument("--overlay-threshold", type=float, default=0.5, help="Save overlays for sequences below this J")
-    parser.add_argument("--fps", type=int, default=24)
+    parser.add_argument("--api-key", help="Bearer token for a server started with --api-key")
     parser.add_argument("--timeout", type=int, default=1800)
     return parser.parse_args(argv)
 
 
-FAILURES = (subprocess.CalledProcessError, requests.RequestException, OSError)
+FAILURES = (subprocess.SubprocessError, requests.RequestException, OSError)
 
 
 def evaluate_sequence(args: argparse.Namespace, name: str) -> tuple[str, float, float | None, list[str]]:
     prompt = DEFAULT_SEQUENCES[name]
     frames_dir = args.davis / "JPEGImages" / "480p" / name
     annotations_dir = args.davis / "Annotations" / "480p" / name
-    result = request_segmentation(args.url, frames_dir, prompt, args.fps, args.timeout)
+    result = request_segmentation(args.url, frames_dir, prompt, args.timeout, args.api_key)
     sent = len(list(frames_dir.glob("*.jpg")))
     indices = sorted(frame["frame_index"] for frame in result["frames"])
     if indices != list(range(sent)):
