@@ -101,9 +101,19 @@ In one profiled pair, the decode stage took 5.77 s per request single-tile and
 0.663 s at a batch of 32, within a request latency of 27.52 s and 21.33 s. The
 denoising stage, which batching does not touch, still moved by about 1.1 s
 between those two runs, so treat roughly a second as this host's run-to-run
-noise and the decode stage as the attributable part. Peak device memory did
-not move: the denoising transformer sets it, and the batched decoder stays
-below that mark.
+noise and the decode stage as the attributable part. Peak memory by torch
+accounting did not move: the denoising transformer sets it and the batched
+decoder stays under that mark. That accounting covers torch-allocated memory,
+not workspaces a kernel may take outside the allocator.
+
+The knob saturates early. A later comparison on the same host could not
+separate a batch of 8 from a batch of 32: 22.409 s and 22.751 s per request,
+against 27.572 s single-tile, with the 0.34 s between the two batched arms
+inside the run-to-run spread noted above. That is the shape to expect when 441
+small decoder calls are dominated by launch overhead, since one batch is enough
+to amortize it and a wider one has nothing left to amortize. Prefer the
+smallest batch that reaches the plateau: it holds a quarter of the intermediate
+tensor per call compared with 32, for the same latency.
 
 A batch of one reproduces single-tile decoding exactly. Over two images the
 batched and the single-tile run agreed on every RGB byte and wrote identical
