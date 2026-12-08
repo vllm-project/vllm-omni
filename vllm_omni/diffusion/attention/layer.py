@@ -1519,6 +1519,38 @@ class Attention(nn.Module):
             if not isinstance(isolation, tuple) or len(isolation) != 2:
                 raise TypeError("reference isolation metadata must be a (state, compact) tuple")
             isolated_dense = self._reference_isolation_dense_impl()
+        if (
+            attn_metadata is not None
+            and "mindiesd_dense_attention" in attn_metadata.extra
+            and query.device.type == "npu"
+            and query.dtype == torch.bfloat16
+            and query.shape == key.shape == value.shape
+            and strategy.name in {"ulysses", "ulysses_allgather_kv"}
+            and strategy.enabled
+            and not (
+                self._scheduler_paged_kv or self.use_ring or self.causal or self.attention_execution.strategy_enabled
+            )
+            and self._effective_kv_cache_dtype() in (None, "float")
+            and (
+                get_ulysses_mode(default="strict") == "strict"
+                or (is_forward_context_available() and get_forward_context().sp_rank_local_seq_lens_equal)
+            )
+            and not _stream_capture_active("npu")
+        ):
+            from vllm_omni.diffusion.attention.parallel.dense_sdk_dispatch import distributed_dense_attention
+            from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+
+            extra = attn_metadata.extra
+            return distributed_dense_attention(
+                query,
+                key,
+                value,
+                group=get_sp_group(),
+                config=extra["mindiesd_dense_attention"],
+                used_len=extra["valid_kv_length"],
+                scale=self.softmax_scale,
+                laser_input_scale=extra["laser_input_scale"],
+            )
         chunks = self._ulysses_ce_overlap_chunks(strategy, query, key, value, attn_metadata, use_paged_attention)
         if chunks:
             output = self._ulysses_ce_overlap_or_none(strategy, query, key, value, attn_metadata, chunks)

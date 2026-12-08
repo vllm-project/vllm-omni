@@ -29,6 +29,8 @@ from vllm_omni.diffusion.attention.backends.abstract import (
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
 from vllm_omni.diffusion.attention.layer import Attention, ScheduleCandidate
+from vllm_omni.diffusion.attention.parallel.dense_sdk_dispatch import dense_head_config
+from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION
 from vllm_omni.diffusion.layers.activation import SiluAndMul
@@ -200,6 +202,7 @@ def _norm(size: int, *, eps: float, dtype: torch.dtype = _BF16_DTYPE) -> RMSNorm
 
 
 class MiniMaxH3Attention(nn.Module):
+    dense_head_config: tuple[tuple[int, ...], bool] | None = None
     # Full sparse checkpoints pin a ratio; legacy adapters use backend top-k.
     vsa_sparsity: float | None = None
     vsa_tile_size: int = 64
@@ -218,6 +221,8 @@ class MiniMaxH3Attention(nn.Module):
     ) -> None:
         super().__init__()
         self.total_num_heads = arch.num_attention_heads
+        diffusion_config = get_current_diffusion_config_or_none()
+        self.dense_head_config = dense_head_config(getattr(diffusion_config, "additional_config", None) or {})
         self.head_dim = arch.attention_head_dim
         inner_dim = self.total_num_heads * self.head_dim
         self.softmax_scale = self.head_dim**-0.5
@@ -443,6 +448,18 @@ class MiniMaxH3Attention(nn.Module):
             "vsa_h3_ref_policy": self.vsa_ref_policy,
             "vsa_h3_ref_keep_rate": self.vsa_ref_keep_rate,
         }
+        if (
+            self.dense_head_config is not None
+            and backend.get_name() == "FLASH_ATTN"
+            and num_requests == 1
+            and reference_kv_state is None
+            and not reference_kv_compact
+            and reference_isolation is None
+            and gate_compress is None
+            and vdn_window is None
+            and attn_mask is None
+        ):
+            extra["mindiesd_dense_attention"] = self.dense_head_config
         if gate_compress is not None:
             extra["gate_compress"] = gate_compress.unsqueeze(0)
             if video_layout is not None and video_layout.video_spans:
