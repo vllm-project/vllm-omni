@@ -839,26 +839,6 @@ steps:
             --run-level 'full_model'
         mirror_hardwares: h100_1
 
-      # Two-rank Cosmos3 strategy parity on a tiny config (no checkpoint).
-      # CUDA and CPU params both live in
-      # tests/diffusion/models/cosmos3/test_cosmos3_strategy_ulysses.py.
-      # CUDA params are slow; this command selects only those. --run-level
-      # stays core_model because this command does not load real weights.
-      # 45 min / timeout 30m is the Ready budget. The CPU param stays
-      # core_model for Ready/nightly CPU sweeps. Trigger paths match the
-      # Ready Sparse Models jobs via diffusion_sparse_models.
-      - label: "Diffusion · cosmos3 Strategy · 2-GPU"
-        timeout_in_minutes: 45
-        source_file_dependencies: diffusion_sparse_models
-        commands:
-          - "python -c \"from importlib.metadata import version; print(chr(10).join(f'{p}=={version(p)}' for p in ('torch', 'triton', 'vllm')))\" > /tmp/sparse-ci-constraints.txt"
-          - "uv pip install --system --constraint /tmp/sparse-ci-constraints.txt -e '.[fa4]'"
-          - "python -c \"from flash_attn.cute.interface import flash_attn_func; assert callable(flash_attn_func)\""
-          - "python -c \"import torch; assert torch.cuda.device_count() >= 2; assert torch.cuda.get_device_capability() == (9, 0)\""
-          - "python .buildkite/cuda/scripts/check_vllm_runtime.py"
-          - "timeout 30m pytest -sv tests/diffusion/models/cosmos3/test_cosmos3_strategy_ulysses.py -m 'slow and cuda and H100 and cards_2' --run-level=core_model"
-        mirror_hardwares: h100_2
-
       - label: ":full_moon: Diffusion X2I(&A&T) · Function Test with H100 · Single-GPU"
         timeout_in_minutes: 120
         commands:
