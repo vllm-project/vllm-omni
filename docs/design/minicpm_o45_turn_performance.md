@@ -270,8 +270,10 @@ For a single-frame control, override CUDA stage 1 with
 
 Mixed prefill and decode steps use the single-frame codec path. A K-step batch
 replays a CUDA graph when its sampling settings are supported, and falls back
-to the same per-frame attention view for other settings. The connector receives
-only valid codec frames, including the final short batch at EOS.
+to the same per-frame attention view for other settings. Native duplex decode
+steps take the graph too and report their duplex step metadata from the
+commit; a duplex turn-end condition drains on the per-frame path. The connector
+receives only valid codec frames, including the final short batch at EOS.
 
 For the batched-noise CUDA sampler, the Talker captures one frame and replays
 it sequentially K times after one graph-cache lookup. A device cursor selects

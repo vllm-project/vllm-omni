@@ -4,6 +4,7 @@
 import pytest
 import torch
 
+from vllm_omni.model_executor.models.minicpmo_4_5.handoff import SPEECH_FLUSH_KEY, TEXT_WITHOUT_AUDIO_KEY
 from vllm_omni.model_executor.models.minicpmo_4_5.talker_codec_sample import (
     HISTORY_WINDOW,
     VOCAB_SIZE,
@@ -480,6 +481,219 @@ def test_model_binding_commit_and_batch_compaction():
     assert not refreshed.emits[0, 0]
     assert refreshed.history[0, -2:].tolist() == [4, 5]
     assert [flag.item() for flag in output.multimodal_outputs["meta"]["finished"]] == [True, False]
+
+
+def _binding_model():
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        _request_audio_states={},
+        _request_codec_history={},
+        _request_generators={},
+        _codec_min_tokens=0,
+        _codec_max_tokens=10,
+        _codec_temperature=0,
+        _codec_repetition_penalty=1,
+        _codec_top_k=0,
+        _codec_top_p=1,
+        _codec_seed=7,
+        _codec_eos_id=VOCAB_SIZE - 1,
+        _codec_fused_prelude=True,
+        _codec_fused_tail=True,
+        _merge_request_codec_params=lambda *args, **kwargs: None,
+    )
+
+
+def _duplex_info(request_id, *, epoch, turn_id, condition_seq, text, **meta):
+    return {
+        "request_id": request_id,
+        "native_duplex": True,
+        "duplex": {"epoch": epoch, "turn_id": turn_id},
+        "meta": {"streaming_condition_seq": condition_seq, "native_duplex_segment_text": text, **meta},
+    }
+
+
+def test_model_binding_fuses_native_duplex_rows_with_step_metadata():
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
+        MiniCPMO45OmniTTSForConditionalGeneration,
+    )
+
+    model = _binding_model()
+    hidden = torch.zeros(2, 4)
+    infos = [
+        _duplex_info("a", epoch=1, turn_id=3, condition_seq=5, text="hi", **{SPEECH_FLUSH_KEY: True}),
+        _duplex_info("b", epoch=0, turn_id=0, condition_seq=2, text="\u4f60\u597d", text_without_audio=True),
+    ]
+    kwargs = {"model_intermediate_buffer": infos, "request_token_spans": [(0, 1), (1, 2)]}
+    state = MiniCPMO45OmniTTSForConditionalGeneration.prepare_cuda_kstep(model, hidden, 2, **kwargs)
+    assert state is not None
+    state.sample(logits([3, 4]), 0, VOCAB_SIZE - 1)
+    state.sample(logits([5, 6]), 1, VOCAB_SIZE - 1)
+    output = MiniCPMO45OmniTTSForConditionalGeneration.commit_cuda_kstep(model, hidden)
+
+    meta = output.multimodal_outputs["meta"]
+    assert [v.item() for v in meta["native_duplex"]] == [True, True]
+    assert [v.item() for v in meta["duplex_epoch"]] == [1, 0]
+    assert [v.item() for v in meta["duplex_turn_id"]] == [3, 0]
+    assert [v.item() for v in meta["streaming_condition_seq"]] == [5, 2]
+    assert [bytes(v.tolist()).decode("utf-8") for v in meta["llm_output_text_utf8"]] == ["hi", "\u4f60\u597d"]
+    assert [v.item() for v in meta["turn_end"]] == [False, False]
+    assert [v.item() for v in meta[SPEECH_FLUSH_KEY]] == [True, False]
+    assert [v.item() for v in meta[TEXT_WITHOUT_AUDIO_KEY]] == [False, True]
+    assert [d.flatten().tolist() for d in output.multimodal_outputs["codes"]["audio"]] == [[3, 5], [4, 6]]
+
+
+def test_model_binding_rebinds_a_new_duplex_condition_for_the_same_request():
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
+        MiniCPMO45OmniTTSForConditionalGeneration,
+    )
+
+    model = _binding_model()
+    hidden = torch.zeros(1, 4)
+    first = [_duplex_info("a", epoch=0, turn_id=1, condition_seq=3, text="one")]
+    state = MiniCPMO45OmniTTSForConditionalGeneration.prepare_cuda_kstep(
+        model, hidden, 2, model_intermediate_buffer=first, request_token_spans=[(0, 1)]
+    )
+    state.sample(logits([3]), 0, VOCAB_SIZE - 1)
+    state.sample(logits([VOCAB_SIZE - 1]), 1, VOCAB_SIZE - 1)
+    MiniCPMO45OmniTTSForConditionalGeneration.commit_cuda_kstep(model, hidden)
+    assert model._request_audio_states["a"]["finished"]
+    model._request_codec_history["a"] = [3]
+
+    model._request_audio_states["a"] = {"step": 0, "finished": False, "max_tokens": 10}
+    second = [_duplex_info("a", epoch=0, turn_id=1, condition_seq=4, text="two")]
+    rebound = MiniCPMO45OmniTTSForConditionalGeneration.prepare_cuda_kstep(
+        model, hidden, 2, model_intermediate_buffer=second, request_token_spans=[(0, 1)]
+    )
+    assert rebound is state
+    assert rebound.steps.tolist() == [0]
+    assert not rebound.finished.any()
+    assert rebound.history[0, -1].item() == 3
+    rebound.sample(logits([5]), 0, VOCAB_SIZE - 1)
+    rebound.sample(logits([6]), 1, VOCAB_SIZE - 1)
+    output = MiniCPMO45OmniTTSForConditionalGeneration.commit_cuda_kstep(model, hidden)
+    meta = output.multimodal_outputs["meta"]
+    assert [v.item() for v in meta["streaming_condition_seq"]] == [4]
+    assert bytes(meta["llm_output_text_utf8"][0].tolist()).decode("utf-8") == "two"
+    assert output.multimodal_outputs["codes"]["audio"][0].flatten().tolist() == [5, 6]
+    assert model._request_audio_states["a"]["step"] == 2
+
+
+def test_model_binding_starts_a_later_duplex_turn_with_an_empty_penalty_window():
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
+        MiniCPMO45OmniTTSForConditionalGeneration,
+    )
+
+    model = _binding_model()
+    model._request_codec_history["a"] = [3, 4]
+    model._request_turn_codec_starts = {"a": 2}
+    model._request_audio_states["a"] = {"step": 0, "finished": False, "max_tokens": 10}
+    hidden = torch.zeros(1, 4)
+    infos = [_duplex_info("a", epoch=0, turn_id=2, condition_seq=5, text="two", turn_start=True)]
+    kwargs = {"model_intermediate_buffer": infos, "request_token_spans": [(0, 1)]}
+    state = MiniCPMO45OmniTTSForConditionalGeneration.prepare_cuda_kstep(model, hidden, 2, **kwargs)
+    assert state.history[0].tolist() == [-1] * HISTORY_WINDOW
+    assert state.last_tokens.tolist() == [0]
+    state.sample(logits([5]), 0, VOCAB_SIZE - 1)
+    state.sample(logits([6]), 1, VOCAB_SIZE - 1)
+    MiniCPMO45OmniTTSForConditionalGeneration.commit_cuda_kstep(model, hidden)
+    assert model._request_codec_history["a"] == [3, 4, 5, 6]
+
+    state = MiniCPMO45OmniTTSForConditionalGeneration.prepare_cuda_kstep(model, hidden, 2, **kwargs)
+    assert state.history[0].tolist() == [-1] * (HISTORY_WINDOW - 2) + [5, 6]
+    assert state.last_tokens.tolist() == [6]
+
+
+def test_fused_ledger_trim_keeps_the_current_turn_window():
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
+        _CONFIRMED_CODEC_LEDGER_FRAMES,
+        _apply_cuda_kstep_host_frames,
+        _cuda_kstep_host_signature,
+    )
+
+    model = _binding_model()
+    ledger = [1 + index % (VOCAB_SIZE - 2) for index in range(_CONFIRMED_CODEC_LEDGER_FRAMES)]
+    model._request_codec_history["a"] = list(ledger)
+    model._request_turn_codec_starts = {"a": len(ledger) - 2}
+    state = model._request_audio_states["a"] = {"step": 2, "finished": False}
+    emitted = [VOCAB_SIZE - 2 - index for index in range(6)]
+    host = [[[code, 1, 0]] for code in emitted]
+    _apply_cuda_kstep_host_frames(model, host, len(emitted), [state], ["a"], [None], [None], [None])
+    assert model._request_codec_history["a"] == [*ledger[len(emitted) :], *emitted]
+    assert _cuda_kstep_host_signature(model, "a", state)[2] == (*ledger[-2:], *emitted)
+
+
+def test_fused_duplex_steps_keep_every_frame_a_prompt_recompute_reads():
+    from torch import nn
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
+        _CONFIRMED_CODEC_LEDGER_FRAMES,
+        _DUPLEX_TURN_END_CODEC_TOKENS,
+        MiniCPMO45OmniTTSForConditionalGeneration,
+    )
+
+    assert _CONFIRMED_CODEC_LEDGER_FRAMES >= _DUPLEX_TURN_END_CODEC_TOKENS - 1
+    model = _binding_model()
+    model._request_audio_states["a"] = {"step": 0, "finished": False, "max_tokens": 40}
+    hidden = torch.zeros(1, 4)
+    infos = [_duplex_info("a", epoch=0, turn_id=1, condition_seq=3, text="one")]
+    frames, confirmed = 8, 25
+    sampled = [1 + index % (VOCAB_SIZE - 2) for index in range(frames * 4)]
+    for start in range(0, len(sampled), frames):
+        state = MiniCPMO45OmniTTSForConditionalGeneration.prepare_cuda_kstep(
+            model, hidden, frames, model_intermediate_buffer=infos, request_token_spans=[(0, 1)]
+        )
+        assert state is not None
+        for frame, token in enumerate(sampled[start : start + frames]):
+            state.sample(logits([token]), frame, VOCAB_SIZE - 1)
+        MiniCPMO45OmniTTSForConditionalGeneration.commit_cuda_kstep(model, hidden)
+    assert model._request_codec_history["a"][-confirmed:] == sampled[-confirmed:]
+
+    model._request_condition_states = {
+        "a": {"condition_seq": 3, "condition": torch.zeros(2, 4), "base_recent_codes": ()}
+    }
+    model._k_step_frames = frames
+    model.emb_code = nn.ModuleList([nn.Embedding(VOCAB_SIZE, 4)])
+    with torch.no_grad():
+        model.emb_code[0].weight.copy_(torch.arange(VOCAB_SIZE, dtype=torch.float).unsqueeze(1).expand(-1, 4))
+    embeds = MiniCPMO45OmniTTSForConditionalGeneration._build_streaming_recompute_embeddings(
+        model,
+        torch.ones(3, 4),
+        request_id="a",
+        info_dict={"ids": {"streaming_prompt_previous_codes": [0] * confirmed}},
+        meta={"streaming_condition_seq": 4, "streaming_prompt_recompute": True},
+    )
+    assert embeds.shape == (2 + confirmed + 3, 4)
+    assert embeds[2 : 2 + confirmed, 0].long().tolist() == sampled[-confirmed:]
+
+
+def test_model_binding_turn_mode_commit_carries_no_duplex_metadata():
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
+        MiniCPMO45OmniTTSForConditionalGeneration,
+    )
+
+    model = _binding_model()
+    hidden = torch.zeros(1, 4)
+    kwargs = {"model_intermediate_buffer": [{"request_id": "a"}], "request_token_spans": [(0, 1)]}
+    state = MiniCPMO45OmniTTSForConditionalGeneration.prepare_cuda_kstep(model, hidden, 1, **kwargs)
+    state.sample(logits([3]), 0, VOCAB_SIZE - 1)
+    output = MiniCPMO45OmniTTSForConditionalGeneration.commit_cuda_kstep(model, hidden)
+    assert set(output.multimodal_outputs["meta"]) == {"finished", "codec_frame_valid"}
+
+
+def test_model_binding_keeps_duplex_turn_end_drain_on_the_frame_loop():
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
+        MiniCPMO45OmniTTSForConditionalGeneration,
+    )
+
+    model = _binding_model()
+    model._request_audio_states["a"] = {"step": 3, "turn_end_drain": 1}
+    infos = [_duplex_info("a", epoch=0, turn_id=1, condition_seq=4, text="")]
+    result = MiniCPMO45OmniTTSForConditionalGeneration.prepare_cuda_kstep(
+        model, torch.zeros(1, 4), 2, model_intermediate_buffer=infos, request_token_spans=[(0, 1)]
+    )
+    assert result is None
+    assert not hasattr(model, "_cuda_kstep_workspaces")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")

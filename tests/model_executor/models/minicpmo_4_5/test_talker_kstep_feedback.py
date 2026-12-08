@@ -137,6 +137,62 @@ def test_kstep_frame_sample_is_recorded_for_next_frame():
     assert model._request_codec_history["r1"] == [42, 43]
 
 
+@pytest.mark.parametrize("turn_start", [1, 3])
+def test_native_duplex_frame_loop_starts_from_the_turn_window(turn_start):
+    model = _make_talker(k_step_frames=8, scripted_samples=[42, 43])
+    windows = []
+    greedy = model._sample_audio_code_greedy
+
+    def record(hidden, codes, *args, **kwargs):
+        windows.append(codes.reshape(-1).tolist())
+        return greedy(hidden, codes, *args, **kwargs)
+
+    model._sample_audio_code_greedy = record
+    model._request_codec_history["r1"] = [7, 8, 9]
+    model._request_turn_codec_starts = {"r1": turn_start}
+    state: dict = {"step": 0}
+    model._request_audio_states["r1"] = state
+    hidden = torch.randn(1, 8)
+    for _ in range(2):
+        model.make_omni_output(
+            hidden,
+            model_intermediate_buffer=[
+                {
+                    "request_id": "r1",
+                    "native_duplex": True,
+                    "duplex": {"epoch": 0, "turn_id": 1},
+                    "meta": {"streaming_condition_seq": 4},
+                }
+            ],
+            request_token_spans=[(0, 1)],
+            request_sample_eligible=[True],
+        )
+    turn_codes = [7, 8, 9][turn_start:]
+    assert windows == [turn_codes, [*turn_codes, 42]]
+    assert state["codes"].tolist() == [*turn_codes, 42, 43]
+
+
+def test_turn_serving_frame_loop_keeps_the_handoff_window():
+    model = _make_talker(k_step_frames=8, scripted_samples=[42])
+    windows = []
+    greedy = model._sample_audio_code_greedy
+
+    def record(hidden, codes, *args, **kwargs):
+        windows.append(codes.reshape(-1).tolist())
+        return greedy(hidden, codes, *args, **kwargs)
+
+    model._sample_audio_code_greedy = record
+    model._request_codec_history["r1"] = [7, 8, 9]
+    model._request_audio_states["r1"] = {"step": 0}
+    model.make_omni_output(
+        torch.randn(1, 8),
+        model_intermediate_buffer=[{"request_id": "r1", "audio_codes": {"accumulated": torch.tensor([5, 6])}}],
+        request_token_spans=[(0, 1)],
+        request_sample_eligible=[True],
+    )
+    assert windows == [[5, 6]]
+
+
 def test_kstep_lazy_projection_skips_finished_and_ineligible_rows():
     model = _make_talker(k_step_frames=8, scripted_samples=[42])
 
