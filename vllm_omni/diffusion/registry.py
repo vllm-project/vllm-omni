@@ -508,6 +508,11 @@ _DIFFUSION_MODELS = {
         "pipeline_kandinsky6",
         "Kandinsky6TI2VAPipeline",
     ),
+    "KandinskyImageSRPipeline": (
+        "kandinsky_imagesr",
+        "pipeline_kandinsky_imagesr",
+        "KandinskyImageSRPipeline",
+    ),
     "MOSSImagePipeline": (
         "mossimage",
         "pipeline_mossimage",
@@ -576,6 +581,7 @@ _NO_CACHE_ACCELERATION = {
     "NextStep11Pipeline",
     "AnimaPipeline",
     "LTX2TextToAudioPipeline",
+    "KandinskyImageSRPipeline",
     # π0 is a flow-matching VLA with a self-contained sample_actions loop and no
     # DiT-style ``.transformer`` block list, so cache_dit / tea_cache cannot apply
     # to it; list it here so a stray cache_backend override disables gracefully
