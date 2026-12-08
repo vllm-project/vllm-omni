@@ -198,6 +198,15 @@ def supports_step_execution(pipeline: object) -> bool:
     )
 
 
+def supports_chunk_step_grouping(pipeline: object) -> bool:
+    """Whether a step-execution ``pipeline`` declares that one chunk's steps may run without scheduler cycles.
+
+    A runner policy input, consulted only after the pipeline has already been admitted to step
+    execution; pipelines declare it as a class attribute.
+    """
+    return bool(getattr(pipeline, "supports_chunk_step_grouping", False))
+
+
 # --- Generic role-based component loading for diffusion disaggregation ---------
 
 # Which component groups (as declared by ``SupportsComponentDiscovery``) each

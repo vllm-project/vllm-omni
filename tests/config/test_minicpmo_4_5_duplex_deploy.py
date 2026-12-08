@@ -3,6 +3,7 @@
 """Resolve the MiniCPM-o default duplex deployment's CUDA and non-CUDA runners."""
 
 import os
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -16,9 +17,25 @@ from vllm_omni.config.stage_config import (
     resolve_deploy_yaml,
 )
 from vllm_omni.distributed.omni_connectors.utils.initialization import load_omni_transfer_config
-from vllm_omni.engine.stage_init_utils import get_stage_connector_spec
-from vllm_omni.model_executor.models.minicpmo_4_5.config import npu_prefill_startup_environment
-from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE
+from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
+from vllm_omni.engine.duplex_omni_engine import DuplexOmniEngine
+from vllm_omni.engine.stage_init_utils import (
+    _project_omni_stage_engine_args,
+    build_engine_args_dict_from_omni_stage_config,
+    get_stage_connector_spec,
+)
+from vllm_omni.model_executor.models.minicpmo_4_5.config import (
+    COLOCATED_NPU_DUPLEX_KEY,
+    COLOCATED_NPU_DUPLEX_PLACEMENT_KEY,
+    MiniCPMODuplexPlacement,
+    has_colocated_npu_duplex_placement,
+    npu_prefill_startup_environment,
+)
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import MiniCPMO45DuplexPlugin
+from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import (
+    MINICPMO_4_5_PIPELINE,
+    MINICPMO_4_5_THINKER_ONLY_PIPELINE,
+)
 from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -33,8 +50,9 @@ def _resolve_stages(monkeypatch, platform: str, deploy_name: str = _DEPLOY):
     return config, merge_pipeline_deploy(MINICPMO_4_5_PIPELINE, config)
 
 
-def test_duplex_cuda_profile(monkeypatch) -> None:
-    config, stages = _resolve_stages(monkeypatch, "cuda")
+@pytest.mark.parametrize("deploy_name", [_DEPLOY, "minicpmo_4_5_duplex_h200.yaml"])
+def test_duplex_cuda_profile(monkeypatch, deploy_name) -> None:
+    config, stages = _resolve_stages(monkeypatch, "cuda", deploy_name)
     assert config.session_mode == "duplex"
     assert [s.yaml_engine_args["use_v2_model_runner"] for s in stages] == [True, True, True]
     assert stages[1].yaml_engine_args["attention_backend"] == "FLASH_ATTN"
@@ -44,9 +62,19 @@ def test_duplex_cuda_profile(monkeypatch) -> None:
     assert stages[1].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 15
     assert stages[1].yaml_engine_args["async_scheduling"] is False
     assert stages[2].yaml_engine_args.get("async_scheduling") is not False
-    # Retain the base profile capacity and Talker KV budget.
-    assert [s.yaml_engine_args["max_num_seqs"] for s in stages] == [16, 16, 8]
+    assert [s.yaml_engine_args["max_num_seqs"] for s in stages] == [64, 64, 64]
+    assert config.duplex_session.max_sessions == 16
     assert stages[1].yaml_engine_args["kv_cache_memory_bytes"] == 4 * 1024**3
+    options = stages[0].yaml_engine_args.get("hf_overrides", {})
+    if deploy_name == "minicpmo_4_5_duplex_h200.yaml":
+        for flag in (
+            "duplex_incremental_fbank",
+            "vision_fused_layers",
+            "vision_cuda_graph",
+            "duplex_audio_encoder_cuda_graph",
+            "duplex_audio_encoder_pinned_h2d",
+        ):
+            assert options[flag] is True
 
 
 def test_duplex_rocm_profile_preserves_shared_contract(monkeypatch) -> None:
@@ -125,7 +153,7 @@ def test_multigpu_deploy_inherits_cuda_serving_defaults(monkeypatch, cards, code
     config, stages = _resolve_stages(monkeypatch, "cuda", f"minicpmo_4_5_{cards}gpu.yaml")
     thinker, talker, vocoder = stages
     assert config.duplex_session.max_sessions == 16
-    assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [16, 16, 16]
+    assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [64, 64, 16]
     assert all(stage.yaml_engine_args["use_v2_model_runner"] for stage in stages)
     assert thinker.yaml_engine_args["limit_mm_per_prompt"] == {"image": 64, "audio": 64, "video": 1}
     assert thinker.yaml_engine_args["media_io_kwargs"]["video"] == {"fps": 1, "num_frames": 128}
@@ -134,7 +162,7 @@ def test_multigpu_deploy_inherits_cuda_serving_defaults(monkeypatch, cards, code
     assert (vocoder.yaml_runtime["devices"], vocoder.yaml_runtime["num_replicas"]) == (code2wav_device, 1)
     assert talker.yaml_engine_args["attention_backend"] == "FLASH_ATTN"
     assert talker.yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 15
-    assert not vocoder.yaml_engine_args.get("additional_config")
+    assert vocoder.yaml_engine_args["additional_config"]["generation_min_batch_size"] == "auto"
     extra = config.connectors["connector_of_shared_memory"]["extra"]
     assert extra["token2wav_float16"] is True
     assert extra["token2wav_n_timesteps"] == 5
@@ -210,3 +238,72 @@ def test_platform_connector_overlay_preserves_inherited_options(tmp_path, monkey
     # Worker resolution also adds transport-owned role/wakeup metadata.
     for key, value in expected["connector_of_shared_memory"]["extra"].items():
         assert stage_extra[key] == value
+
+
+@pytest.mark.parametrize(
+    ("platform", "deploy_name", "cli_overrides", "deployment", "prepared"),
+    [
+        ("npu", _DEPLOY, {}, "default", True),
+        ("npu", _DEPLOY, {}, "filtered", False),
+        ("npu", _DEPLOY, {}, "replicated", False),
+        ("npu", _DEPLOY, {}, "mr1", False),
+        ("npu", _DEPLOY, {"stage_0_additional_config": {COLOCATED_NPU_DUPLEX_KEY: False}}, "default", False),
+        ("npu", _DEPLOY, {"stage_2_devices": "1"}, "default", False),
+        ("npu", "minicpmo_4_5_2gpu.yaml", {}, "default", False),
+        ("cuda", _DEPLOY, {}, "default", False),
+    ],
+)
+def test_duplex_preparation_defaults_follow_resolved_placement(
+    monkeypatch, platform, deploy_name, cli_overrides, deployment, prepared
+) -> None:
+    monkeypatch.setattr(current_omni_platform, "device_name", platform)
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: platform == "npu")
+    monkeypatch.setattr(AsyncOmniEngine, "_initialize_stages", lambda self, stage_init_timeout: None)
+    deploy = load_deploy_config(get_deploy_config_path(deploy_name))
+    config = VllmOmniConfig.from_pipeline_config(
+        MINICPMO_4_5_PIPELINE, user_deploy_config=deploy, cli_overrides=cli_overrides
+    )
+    engine = DuplexOmniEngine.__new__(DuplexOmniEngine)
+    engine.pipeline_config = config.pipeline_config
+    engine.plugin = MiniCPMO45DuplexPlugin(lambda *_: None)
+    engine.plugin.configure_pipeline(config.pipeline_config)
+    engine.stage_configs = list(reversed(config.stage_configs))
+    engine.single_stage_mode = False
+    engine._single_stage_id_filter = 0 if deployment == "filtered" else None
+    thinker = next(stage for stage in engine.stage_configs if stage.model_stage == "llm")
+    code2wav = next(stage for stage in engine.stage_configs if stage.model_stage == "code2wav")
+    if deployment == "replicated":
+        code2wav.runtime_config.num_replicas = 2
+        thinker.runtime_config.additional_config = {COLOCATED_NPU_DUPLEX_KEY: True}
+    if deployment == "mr1":
+        code2wav.model_config.use_v2_model_runner = False
+    engine._initialize_stages(stage_init_timeout=1)
+
+    engine_args = _project_omni_stage_engine_args(thinker)
+    assert deploy.duplex_session.max_sessions == 16
+    worker_config = deepcopy(engine_args.get("additional_config") or {})
+    assert has_colocated_npu_duplex_placement(worker_config) is prepared
+    if prepared:
+        assert not engine_args.get("hf_overrides")
+
+
+@pytest.mark.parametrize("headless", [False, True], ids=["thinker-only", "headless-stage-0"])
+def test_explicit_duplex_flag_cannot_enable_single_stage_preparation(monkeypatch, headless):
+    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setattr(current_omni_platform, "get_omni_ar_worker_cls", lambda: "npu.Worker")
+    pipeline = MINICPMO_4_5_PIPELINE if headless else MINICPMO_4_5_THINKER_ONLY_PIPELINE
+    config = VllmOmniConfig.from_pipeline_config(pipeline)
+    thinker = config.stage_by_id(0)
+    thinker.runtime_config.additional_config = {
+        COLOCATED_NPU_DUPLEX_KEY: True,
+        COLOCATED_NPU_DUPLEX_PLACEMENT_KEY: MiniCPMODuplexPlacement.COLOCATED_SINGLE_NPU.value,
+    }
+    if not headless:
+        plugin = MiniCPMO45DuplexPlugin(lambda *_: None)
+        plugin.configure_pipeline(config.pipeline_config)
+        plugin.configure_resolved_stages(config.stage_configs, local_full_pipeline=True)
+    engine_args = build_engine_args_dict_from_omni_stage_config(thinker, "minicpm")
+    worker_config = engine_args["additional_config"]
+    assert worker_config[COLOCATED_NPU_DUPLEX_KEY] is True
+    assert not has_colocated_npu_duplex_placement(worker_config)
