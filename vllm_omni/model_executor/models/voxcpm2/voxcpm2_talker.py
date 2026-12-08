@@ -1163,14 +1163,19 @@ def _resolve_cfg_value(config_value: float) -> float:
 def _soft_limit_audio(audio: torch.Tensor) -> torch.Tensor:
     """Asymptotic soft clip for VAE decoder output near full scale.
 
-    The downstream int16 conversion hard-clips any sample beyond ±1.0, which
-    renders hot onsets as harsh distortion ("pops"). Normal speech peaks sit
-    at 0.5-0.85 and pass through untouched; above the 0.90 knee, tanh
-    compresses the signal toward a 0.97 ceiling, so the conversion can never
-    hard-clip. Disable with ``VLLM_OMNI_SPEECH_SOFT_LIMIT=0``.
+    The reported defect is playback-side: renders peaking at 0.98-0.996
+    carry enough high-frequency energy that the DAC's reconstructed
+    waveform exceeds full scale between samples (inter-sample peaks), and
+    the user hears harsh broken syllables even though no digital sample
+    saturates — none of the preserved renders contains a single saturated
+    int16 sample. Pulling the ceiling to 0.89 (−1 dBTP, the broadcast
+    loudness standard) restores that headroom. Normal speech peaks sit at
+    0.5-0.85 and pass through untouched; above the 0.85 knee, tanh
+    compresses toward the 0.89 ceiling. Disable with
+    ``VLLM_OMNI_SPEECH_SOFT_LIMIT=0``.
     """
-    knee = 0.90
-    ceiling = 0.97
+    knee = 0.85
+    ceiling = 0.89
     abs_audio = audio.abs()
     return torch.where(
         abs_audio > knee,

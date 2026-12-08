@@ -24,18 +24,18 @@ def test_samples_below_knee_pass_through_unchanged():
 def test_samples_above_knee_are_compressed_toward_ceiling():
     audio = torch.tensor([0.95, -0.95, 1.2, -1.2, 2.0, -2.0])
     limited = _soft_limit_audio(audio)
-    # The signal never exceeds the 0.97 ceiling, so downstream int16
-    # conversion cannot hard-clip.
-    assert limited.abs().max().item() <= 0.97
+    # The signal never exceeds the 0.89 ceiling (-1 dBTP), so playback-side
+    # inter-sample peaks keep their headroom.
+    assert limited.abs().max().item() <= 0.89 + 1e-6
     # Compression is monotonic and sign-preserving: larger inputs never map
     # to smaller outputs (values become nearly equal once the ceiling is
-    # reached: 0.95 -> ~0.943, 1.2 -> ~0.970, 2.0 -> ~0.970).
+    # reached: 0.95 -> ~0.8895, 1.2 -> ~0.8900, 2.0 -> ~0.8900).
     assert torch.equal(torch.sign(limited), torch.sign(audio))
     assert (limited[0] < limited[2]).item()
     assert (limited[2] <= limited[4]).item()
     assert limited[4].item() == pytest.approx(limited[2].item(), abs=1e-3)
     # Extreme values asymptote just under the ceiling rather than to it.
-    assert limited[4].item() == pytest.approx(0.97, abs=1e-3)
+    assert limited[4].item() == pytest.approx(0.89, abs=1e-3)
 
 
 def test_onset_spikes_near_full_scale_never_hard_clip():
@@ -128,7 +128,7 @@ def test_mrv2_decode_patch_respects_the_soft_limit_switch(monkeypatch, soft_limi
 
     assert pcm.shape == (1, model._patch_size * 8)
     if soft_limit:
-        assert pcm.abs().max().item() <= 0.97
+        assert pcm.abs().max().item() <= 0.89
     else:
         assert torch.equal(pcm, torch.full_like(pcm, hot))
 
@@ -149,6 +149,6 @@ def test_mrv2_decode_ready_slots_respects_the_soft_limit_switch(monkeypatch, sof
     emitted = state.audio_buffer[0, : state.audio_output_lengths[0]]
     assert emitted.numel() == model._patch_size * 8
     if soft_limit:
-        assert emitted.abs().max().item() <= 0.97
+        assert emitted.abs().max().item() <= 0.89
     else:
         assert torch.equal(emitted, torch.full_like(emitted, hot))
