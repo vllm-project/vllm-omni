@@ -22,7 +22,7 @@ def _stub_pipeline(monkeypatch, events, *, patch_release=True):
             events.append(("load", self.name))
             self.active = True
 
-        def offload(self):
+        def offload(self, *, release_cache=True):
             events.append(("offload", self.name))
             self.active = False
 
