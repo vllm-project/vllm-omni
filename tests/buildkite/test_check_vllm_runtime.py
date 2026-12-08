@@ -109,12 +109,23 @@ def test_benchmark_client_checks_identity_and_imports_without_cuda(monkeypatch, 
     monkeypatch.setitem(sys.modules, "torch", ModuleType("torch"))
     monkeypatch.setattr(sys, "path", sys.path.copy())
     imported = []
-    expected_modules = ["vllm_omni.benchmarks.patch.patch", "tests.dfx.perf.scripts.run_benchmark"]
+    expected_modules = [
+        "vllm_omni.benchmarks.patch.patch",
+        "tests.dfx.perf.scripts.run_benchmark",
+        "pandas",
+        "vllm.benchmarks.datasets",
+    ]
 
     def import_module(name):
         assert name in expected_modules
         imported.append(name)
-        return ModuleType(name)
+        module = ModuleType(name)
+        if name == "pandas":
+            module.read_json = lambda *_args, **_kwargs: None
+        if name == "vllm.benchmarks.datasets":
+            module.CustomDataset = type("CustomDataset", (), {})
+            module.pd = SimpleNamespace(read_json=lambda *_args, **_kwargs: None)
+        return module
 
     monkeypatch.setattr(importlib, "import_module", import_module)
     main = runpy.run_path(str(SCRIPT))["main"]
@@ -142,4 +153,50 @@ def test_benchmark_client_fails_when_client_import_is_incompatible(monkeypatch):
     monkeypatch.setattr(importlib, "import_module", import_module)
     main = runpy.run_path(str(SCRIPT))["main"]
     with pytest.raises(ImportError, match="benchmark API unavailable"):
+        main(benchmark_client=True)
+
+
+def _install_benchmark_client_identity(monkeypatch) -> None:
+    fake_vllm = ModuleType("vllm")
+    vars(fake_vllm)["__version__"] = "0.34.0"
+    fake_version = ModuleType("vllm._version")
+    vars(fake_version)["__commit_id__"] = "g62d4bc3c7"
+    monkeypatch.setitem(sys.modules, "vllm", fake_vllm)
+    monkeypatch.setitem(sys.modules, "vllm._version", fake_version)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+
+
+def test_benchmark_client_fails_when_pandas_is_missing(monkeypatch):
+    _install_benchmark_client_identity(monkeypatch)
+
+    def import_module(name):
+        if name == "pandas":
+            raise ModuleNotFoundError("No module named 'pandas'")
+        return ModuleType(name)
+
+    monkeypatch.setattr(importlib, "import_module", import_module)
+    main = runpy.run_path(str(SCRIPT))["main"]
+    with pytest.raises(ImportError, match=r"Please install vllm\[bench\] for bench support"):
+        main(benchmark_client=True)
+
+
+def test_benchmark_client_fails_when_custom_dataset_pandas_is_a_placeholder(monkeypatch):
+    _install_benchmark_client_identity(monkeypatch)
+
+    class _Placeholder:
+        def __getattr__(self, key):
+            raise ImportError("Please install vllm[bench] for bench support")
+
+    def import_module(name):
+        module = ModuleType(name)
+        if name == "pandas":
+            module.read_json = lambda *_args, **_kwargs: None
+        if name == "vllm.benchmarks.datasets":
+            module.CustomDataset = type("CustomDataset", (), {})
+            module.pd = _Placeholder()
+        return module
+
+    monkeypatch.setattr(importlib, "import_module", import_module)
+    main = runpy.run_path(str(SCRIPT))["main"]
+    with pytest.raises(ImportError, match=r"Please install vllm\[bench\] for bench support"):
         main(benchmark_client=True)

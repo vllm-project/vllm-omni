@@ -293,6 +293,14 @@ continues to check cuDNN and LMCache for ordinary vLLM jobs. The client sends
 requests to the independently installed SGLang runtime. The vLLM comparison
 data continues to come from existing nightly artifacts.
 
+The SGLang Diffusion image keeps that client in its own venv and installs
+`vllm[bench]` at the same version pin. Upstream `CustomDataset` reads custom
+JSONL, including MiniMax-H3 T2VA, through pandas from that extra. The
+diffusion image build runs `check_vllm_runtime.py --benchmark-client`, and
+that check imports pandas and `CustomDataset`, so a missing extra fails on
+the CPU image build before a GPU job starts. The SGLang server interpreter
+does not receive this vLLM install.
+
 Manual diagnostic selections retain explicit historical inputs for replay
 (SGLang-Omni `137eaa97b`, SGLang `0.5.22`, or the previously validated native
 image digest). These fixed diagnostics do not control the weekly image.
