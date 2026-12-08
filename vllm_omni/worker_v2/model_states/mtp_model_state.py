@@ -171,8 +171,16 @@ class MTPState:
                         from vllm_omni.worker_v2.model_states.seeded_mtp_uniforms import SeededMTPUniforms
 
                         fuser = SeededMTPUniforms()
-                        if fuser.draw(self._mtp_sample_uniforms[:1], [torch.Generator(device=device)]):
+                        warmup_uniforms = self._mtp_sample_uniforms[:1]
+                        if fuser.draw(warmup_uniforms, [torch.Generator(device=device)]):
                             self._seeded_uniform_fuser = fuser
+                        else:
+                            logger.warning_once(
+                                "Talker MTP skipped fused warmup despite code_predictor_fused_seeded_uniforms=True "
+                                "(shape=%s, device=%s). Using native random draws.",
+                                tuple(warmup_uniforms.shape),
+                                warmup_uniforms.device,
+                            )
             self._mtp_runner = self._init_mtp_runner(model)
             if getattr(model, "has_talker_mtp", False):
                 self.embeds = torch.zeros((max_bs, self.owner._embed_dim), dtype=self.owner.dtype, device=device)
