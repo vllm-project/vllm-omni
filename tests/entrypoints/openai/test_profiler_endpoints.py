@@ -41,8 +41,8 @@ def test_profiler_endpoint_forwards_selected_stages(path: str, engine_method: st
 @pytest.mark.parametrize("fail", [False, True])
 def test_profiler_endpoint_reports_replica_failure_for_configured_stages(endpoint, fail):
     """Only configured stages receive default requests, and replica failures reach HTTP."""
-    result = {"supported": False, "error": "injected replica failure"} if fail else [None]
-    rpc = AsyncMock(return_value=[result])
+    worker_results = [None, {"supported": False, "error": "injected replica failure"}] if fail else [None]
+    rpc = AsyncMock(return_value=[worker_results])
     app = FastAPI()
     app.include_router(api_server.profiler_router)
     app.state.engine_client = SimpleNamespace(

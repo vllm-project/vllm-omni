@@ -4,6 +4,8 @@
 
 from collections.abc import Sequence
 
+from vllm_omni.engine.messages import raise_for_collective_rpc_failure
+
 
 def _should_enable_profiler_endpoints(stage_configs: list | None) -> bool:
     """Check whether any typed or legacy stage enables a profiler."""
@@ -42,10 +44,4 @@ def resolve_profile_stage_ids(stage_configs: list | None, requested: list[int] |
 
 def raise_for_profile_rpc_failures(results: Sequence[object]) -> None:
     """Raise when a stage or worker reports a failed profiling RPC."""
-    for result in results:
-        if isinstance(result, (list, tuple)):
-            raise_for_profile_rpc_failures(result)
-        elif isinstance(result, dict) and (
-            result.get("supported") is False or result.get("error") or result.get("todo")
-        ):
-            raise RuntimeError(str(result.get("error") or result))
+    raise_for_collective_rpc_failure(results, lambda failure: str(failure.get("error") or failure))

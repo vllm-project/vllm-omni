@@ -278,7 +278,8 @@ def test_overlapped_audio_append_joins_before_first_consumer(fail):
     state = SimpleNamespace(audio_past_key_values=None)
     first, second = (SimpleNamespace(state=state, unit=name) for name in ("first", "second"))
 
-    def prepare(request):
+    def prepare(request, *, native_cache):
+        assert not native_cache
         events.append(("prepare", request.unit))
         return SimpleNamespace(features=torch.zeros(1), unit=request.unit)
 
