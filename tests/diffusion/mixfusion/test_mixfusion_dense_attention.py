@@ -57,6 +57,7 @@ class _DenseAttention:
         return _sdpa(q, k, v, None if mask is None else mask[:, None, None, :])
 
     def forward_packed(self, q, k, v, *, cu_seqlens, max_seqlen):
+        self.inputs.append((q, k, v))
         bounds = cu_seqlens.tolist()
         return torch.cat(
             [
@@ -66,30 +67,34 @@ class _DenseAttention:
         )
 
 
-def _two_row_attention_case():
+def _two_row_attention_case(image_lens=(1, 1)):
     plan = build_execution_plan(
         layout=AttentionLayout((StreamSpec("text", "request"), StreamSpec("image", "chunked"))),
         chunk_size=1,
-        request_chunk_ranges=[(0, 1), (1, 2)],
+        request_chunk_ranges=[(0, image_lens[0]), (image_lens[0], sum(image_lens))],
         image_row_counts=(1, 1),
-        request_stream_lens={"text": (1, 2), "image": (1, 1)},
+        request_stream_lens={"text": (1, 2), "image": image_lens},
         stream_padded_lens={"text": 2},
-        chunk_to_request=torch.tensor([0, 1]),
+        chunk_to_request=torch.arange(2).repeat_interleave(torch.tensor(image_lens)),
         device=torch.device("cpu"),
     )
     text = tuple(torch.ones(2, 2, 1, 4) for _ in range(3))
-    image = tuple(torch.ones(2, 1, 1, 4) for _ in range(3))
+    image = tuple(torch.ones(sum(image_lens), 1, 1, 4) for _ in range(3))
     metadata = AttentionMetadata(extra={MIXFUSION_PLAN_KEY: plan, MIXFUSION_STREAMS_KEY: {"text": text}})
     return plan, text, image, metadata
 
 
 @pytest.mark.parametrize("component", [0, 1, 2])
 @pytest.mark.parametrize("padding_value", [float("nan"), float("inf"), float("-inf")])
-def test_nonfinite_padding_is_removed_before_attention_without_mutating_inputs(component, padding_value):
-    plan, text, image, metadata = _two_row_attention_case()
+@pytest.mark.parametrize("image_lens", [(1, 1), (1, 2)])
+@pytest.mark.parametrize("varlen", [False, True])
+def test_nonfinite_padding_is_removed_before_attention_without_mutating_inputs(
+    component, padding_value, image_lens, varlen
+):
+    plan, text, image, metadata = _two_row_attention_case(image_lens)
     text[component][0, 1] = padding_value
     original = tuple(tensor.clone() for tensor in text)
-    attn = _DenseAttention()
+    attn = _DenseAttention(varlen=varlen)
     actual = run_mixfusion_packed_attention(attn, *image, metadata)
     torch.testing.assert_close(actual["image"], torch.ones_like(actual["image"]))
     torch.testing.assert_close(actual["text"][0, 0], torch.ones_like(actual["text"][0, 0]))
@@ -97,7 +102,7 @@ def test_nonfinite_padding_is_removed_before_attention_without_mutating_inputs(c
     assert all(torch.isfinite(tensor).all() for tensor in attn.inputs[0])
     for tensor, saved in zip(text, original):
         torch.testing.assert_close(tensor, saved, equal_nan=True)
-    assert plan.dense_attention_mask is not None
+    assert (plan.dense_attention_mask is not None) == (not varlen and len(set(image_lens)) == 1)
 
 
 @pytest.mark.parametrize("varlen,mask_capable", [(True, True), (False, False)])
