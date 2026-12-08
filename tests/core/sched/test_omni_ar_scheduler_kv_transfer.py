@@ -4,36 +4,22 @@
 from types import SimpleNamespace
 
 import pytest
-from vllm import SamplingParams
-from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.request import RequestStatus
 
+from tests.core.sched.conftest import make_engine_core_request
 from tests.helpers.omni_scheduler import bind_omits_transfer_helpers
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
 from vllm_omni.core.sched.omni_scheduler_mixin import OmniSchedulerMixin
 from vllm_omni.engine.async_engine_utils import apply_omni_final_stage_metadata
 from vllm_omni.engine.serialization import deserialize_additional_information
+from vllm_omni.outputs import OmniModelRunnerOutput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def _make_engine_request() -> EngineCoreRequest:
-    return EngineCoreRequest(
-        request_id="req",
-        prompt_token_ids=[1],
-        mm_features=None,
-        sampling_params=SamplingParams(max_tokens=1),
-        pooling_params=None,
-        arrival_time=0.0,
-        lora_request=None,
-        cache_salt=None,
-        data_parallel_rank=None,
-    )
-
-
 def _omit_flags(*, force_kv_transfer: bool) -> tuple[bool, bool, dict]:
     tagged = apply_omni_final_stage_metadata(
-        _make_engine_request(),
+        make_engine_core_request(),
         final_stage_id=0,
         force_kv_transfer=force_kv_transfer,
     )
@@ -67,7 +53,8 @@ def test_cfg_companion_forces_kv_transfer_without_downstream_payload():
 
 
 class _ChunkRequest(SimpleNamespace):
-    def __hash__(self):
+    # Scheduler sets require hashable requests; the request ID stays fixed.
+    def __hash__(self) -> int:  # type: ignore[override]
         return hash(self.request_id)
 
     def __eq__(self, other):
@@ -76,7 +63,7 @@ class _ChunkRequest(SimpleNamespace):
 
 def _make_chunk_request(final_stage_id: int, *, force_kv_transfer: bool = False):
     tagged = apply_omni_final_stage_metadata(
-        _make_engine_request(),
+        make_engine_core_request(request_id="req-shm-leak"),
         final_stage_id=final_stage_id,
         force_kv_transfer=force_kv_transfer,
     )
@@ -111,6 +98,7 @@ def _run_finished_save_step(mocker, request, *, inter_stage_outputs=None):
     adapter._confirmed_num_computed_tokens.return_value = 1
 
     sched = mocker.MagicMock()
+    sched.grammar_compile_error_reqs = {}
     sched.requests = {request.request_id: request}
     sched.perf_metrics = None
     sched.defer_block_free = False
@@ -143,19 +131,17 @@ def _run_finished_save_step(mocker, request, *, inter_stage_outputs=None):
     scheduler_output.scheduled_spec_decode_tokens = {}
     scheduler_output.num_invalid_spec_tokens = 0
 
-    model_runner_output = mocker.MagicMock()
-    model_runner_output.sampled_token_ids = [[42]]
-    model_runner_output.logprobs = None
-    model_runner_output.prompt_logprobs_dict = {}
-    model_runner_output.pooler_output = None
-    model_runner_output.num_nans_in_logits = None
-    model_runner_output.kv_connector_output = None
-    model_runner_output.cudagraph_stats = None
-    model_runner_output.req_id_to_index = {request.request_id: 0}
-    model_runner_output.routed_experts = None
-    model_runner_output.inter_stage_outputs = inter_stage_outputs
+    model_runner_output = OmniModelRunnerOutput(
+        req_ids=[request.request_id],
+        sampled_token_ids=[[42]],
+        logprobs=None,
+        prompt_logprobs_dict={},
+        pooler_output=None,
+        inter_stage_outputs=inter_stage_outputs,
+    )
 
     OmniARScheduler.update_from_output(sched, scheduler_output, model_runner_output)
+    sched._update_request_with_output.assert_called_once_with(request, [42])
     return adapter
 
 
@@ -188,10 +174,10 @@ def test_streaming_session_update_invalidates_omits_kv_transfer_cache():
     scheduler.deferred_waiting = set()
     scheduler.kv_holding_waiting = []
     scheduler.log_stats = False
-    tagged = apply_omni_final_stage_metadata(_make_engine_request(), final_stage_id=0)
+    tagged = apply_omni_final_stage_metadata(make_engine_core_request(), final_stage_id=0)
 
     class Session(SimpleNamespace):
-        __hash__ = object.__hash__
+        __hash__ = object.__hash__  # type: ignore[assignment]
 
     session = Session(
         request_id="req",
@@ -218,7 +204,7 @@ def test_streaming_session_update_invalidates_omits_kv_transfer_cache():
 def test_omits_cache_misses_when_payload_object_is_replaced():
     scheduler = OmniARScheduler.__new__(OmniARScheduler)
     scheduler._omits_kv_transfer_cache = {}
-    tagged = apply_omni_final_stage_metadata(_make_engine_request(), final_stage_id=0)
+    tagged = apply_omni_final_stage_metadata(make_engine_core_request(), final_stage_id=0)
     request = SimpleNamespace(
         request_id="req",
         additional_information=tagged.additional_information,
