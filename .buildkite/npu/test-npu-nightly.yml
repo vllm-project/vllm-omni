@@ -66,7 +66,7 @@ steps:
         commands:
           - export BENCHMARK_DIR=tests/dfx/perf/results
           - >-
-            pytest -s -v tests/dfx/perf/scripts/run_benchmark.py
+            pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline
             --test-config-file tests/dfx/perf/tests/test_qwen3_omni_non_full_duplex.json
             -k test_qwen3_omni_datasets_npu_async_prefix
             -m "full_model and npu and A3 and omni and cards_4" --run-level full_model

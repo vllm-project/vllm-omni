@@ -250,6 +250,8 @@ def test_a3_nightly_runs_qwen3_accuracy_and_perf_jobs():
     assert seed_tts["mirror_hardwares"] == "a3_npu_4"
     assert seed_tts["env"]["SEED_TTS_EVAL_DEVICE"] == "npu:3"
     args = shlex.split(next(command for command in seed_tts["commands"] if command.startswith("pytest ")))
+    assert "--assert-baseline" in args
+    assert "--require-baseline" not in args
     assert args[args.index("-k") + 1] == "test_qwen3_omni_datasets_npu_async_prefix"
     assert args[args.index("--test-config-file") + 1] == "tests/dfx/perf/tests/test_qwen3_omni_non_full_duplex.json"
     assert seed_tts["artifact_paths"] == [

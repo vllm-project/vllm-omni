@@ -102,11 +102,11 @@ the expected number of samples. The H100 references in
 [build 20463](https://buildkite.com/vllm/vllm-omni/builds/20463), running
 [commit `9d86d17f12`](https://github.com/vllm-project/vllm-omni/commit/9d86d17f1223f77c713b04dd398c24257b6c53e5).
 Each async-prefix scenario uses two runs.
-The CUDA nightly job passes `--assert-baseline` and fails if a calibrated
-H100 metric exceeds its reference by more than 10%. B200 has no calibrated
-reference and continues to collect measurements. The A3 Seed-TTS nightly
-collects performance measurements for calibration. The c32 accuracy checks
-apply during collection.
+The CUDA and A3 async-prefix Seed-TTS nightly jobs pass `--assert-baseline`.
+A metric fails the baseline check if it regresses by more than 10% against
+its calibrated hardware reference. B200 and A3 collect performance
+measurements until their references are available. The A3 C32 accuracy
+checks apply during collection.
 
 The H100 full-duplex reference is the arithmetic mean of each day's
 response-level `mean_duplex_busy_rtf` on November 17, 18 and 20, 2026, after
