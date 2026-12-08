@@ -262,6 +262,10 @@ def _merge_profile(
     primary: H3LiteDecodeProfile,
     fallback: H3LiteDecodeProfile | None,
 ) -> H3LiteDecodeProfile:
+    if primary.short_axis_overlap is None and primary.tile_overlap is not None:
+        primary = replace(primary, short_axis_overlap=primary.tile_overlap)
+    if primary.long_axis_overlap is None and primary.tile_overlap is not None:
+        primary = replace(primary, long_axis_overlap=primary.tile_overlap)
     if fallback is None:
         return primary
     values = {

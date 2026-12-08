@@ -517,6 +517,22 @@ def test_diffusers_directory_uses_official_vae_config_as_fallback(lite_directory
     assert profile.image_long_axis_tile == 256
 
 
+def test_diffusers_directory_partial_overlap_uses_student_base(lite_directory_factory):
+    path = lite_directory_factory(
+        decode_config={"student_tile_size": 272, "student_tile_overlap": 0},
+        config_changes={"vae_tile_size": 256, "vae_tile_overlap_min": 64},
+    )
+    checkpoint = _api().read_h3_lite_decoder_checkpoint(path, teacher_num_layers=36)
+    profile = checkpoint.decode_profile
+    assert profile.tile_size == 272
+    assert profile.tile_overlap == 0
+    assert profile.short_axis_overlap == 0
+    assert profile.long_axis_overlap == 0
+    assert profile.long_axis_tile == 256
+    assert profile.image_tile_size == 256
+    assert profile.image_long_axis_tile == 256
+
+
 def test_lightvae_geometry_is_anisotropic_and_frame_aware():
     class _Model(torch.nn.Module):
         def __init__(self):

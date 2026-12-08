@@ -134,13 +134,9 @@ def install_h3_lite_decoder(
             raise ValueError(
                 f"H3 Lite tensor shape mismatch for {name}: {tuple(tensor.shape)} != {expected_shapes[name]}"
             )
-    # The official VAE config is the fallback for fields the release profile
-    # does not override (and for a 26-layer directory with no decode_config).
     profile = checkpoint.decode_profile
     if profile is not None:
         profile = _merge_profile_fallback(profile, _official_profile_from_native_config(native_config))
-    # Validate the profile before mutating the model. The actual commit happens
-    # only after the strict weight load succeeds.
     _decode_profile_updates(model, profile)
     original_blocks = decoder.transformer_blocks
     try:
@@ -491,7 +487,6 @@ def apply_h3_lite_decode_profile(model: nn.Module, profile: H3LiteDecodeProfile 
     updates = _decode_profile_updates(model, profile)
     if profile is None:
         return
-    # Commit only after every field has passed validation.
     for name, value in updates.items():
         setattr(model, name, value)
     model._h3_lite_decode_profile = profile
