@@ -21,6 +21,7 @@ import statistics
 from collections.abc import Callable
 
 import torch
+from packaging.version import Version
 
 from vllm_omni.diffusion.models.magi2.layers.native.mh_moe import (
     _reference_topk_probs_and_indices,
@@ -185,9 +186,12 @@ def benchmark_expert_share(
     w_down = torch.randn(flat_experts, args.expert_dim, args.head_dim, device=device, dtype=torch.bfloat16) * 0.02
     probs, indices = compute_topk_probs_and_indices(logits, args.top_k, expert_bias=bias)
     gather_ids, sorted_probs, offsets = global_sort_routes(probs, indices, experts)
+    deterministic = Version(triton.__version__).release[:2] < (3, 6)
 
     def run_experts() -> torch.Tensor:
-        return triton_mh_moe_forward(hidden, gather_ids, sorted_probs, offsets, w_gate, w_up, w_down)
+        return triton_mh_moe_forward(
+            hidden, gather_ids, sorted_probs, offsets, w_gate, w_up, w_down, deterministic=deterministic
+        )
 
     try:
         expert_us = statistics.median(measure_latency_us(run_experts, args.warmup, max(args.iterations // 5, 5)))
@@ -198,8 +202,9 @@ def benchmark_expert_share(
         print(f"        experts: skipped, {error.__class__.__name__}: {str(error).splitlines()[0]}")
         torch.accelerator.empty_cache()
         return
+    reduction = "deterministic" if deterministic else "atomic"
     print(
-        f"        experts: {expert_us:.1f} us -> routing share "
+        f"        experts ({reduction} reduction): {expert_us:.1f} us -> routing share "
         f"{reference_total / (reference_total + expert_us) * 100:.1f}% (reference) "
         f"-> {fused_total / (fused_total + expert_us) * 100:.1f}% (fused); "
         f"MoE-layer speedup {(reference_total + expert_us) / (fused_total + expert_us):.2f}x"
