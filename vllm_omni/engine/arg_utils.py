@@ -444,6 +444,7 @@ class OmniEngineArgs(EngineArgs):
     cache_config: str | None = None
     video_output_transport: dict[str, object] | None = None
     enable_cache_dit_summary: bool | None = None
+    enable_execution_summary: bool | None = None
     step_execution: bool | None = None
     vae_use_slicing: bool | None = None
     vae_use_tiling: bool | None = None
@@ -491,6 +492,7 @@ class OmniEngineArgs(EngineArgs):
     use_hsdp: bool | None = None
     hsdp_shard_size: int | None = None
     hsdp_replicate_size: int | None = None
+    hsdp_shard_layers: int | None = None
     cfg_parallel_size: int | None = None
     vae_patch_parallel_size: int | None = None
     vae_parallel_mode: str | None = None
@@ -867,6 +869,7 @@ class OrchestratorArgs:
     hsdp_data_parallel: bool = False
     hsdp_shard_size: int = -1
     hsdp_replicate_size: int = 1
+    hsdp_shard_layers: int = -1
     diffusion_attention_backend: str | None = None
     fastvideo_vsa_topk: int | None = None
     diffusion_attention_config: str | None = None
@@ -890,6 +893,7 @@ class OrchestratorArgs:
     cache_config: str | None = None
     video_output_transport: dict[str, object] | None = None
     enable_cache_dit_summary: bool = False
+    enable_execution_summary: bool = False
     step_execution: bool = False
     vae_use_slicing: bool = False
     vae_use_tiling: bool = False
@@ -977,6 +981,7 @@ SHARED_FIELDS: frozenset[str] = frozenset(
         "cache_config",
         "video_output_transport",
         "enable_cache_dit_summary",
+        "enable_execution_summary",
         "step_execution",
         "vae_use_slicing",
         "vae_use_tiling",
@@ -1016,6 +1021,7 @@ SHARED_FIELDS: frozenset[str] = frozenset(
         "use_hsdp",
         "hsdp_shard_size",
         "hsdp_replicate_size",
+        "hsdp_shard_layers",
         "cfg_parallel_size",
         "vae_patch_parallel_size",
         "vae_parallel_mode",
