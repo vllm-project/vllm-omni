@@ -499,7 +499,6 @@ def test_stats_ttfp_with_the_speak_open_span_reaching_a_finalized_previous_turn(
     apply_session_stats_to_request_metrics(rows, stats)
 
     assert [row["stats_ttfp_ms"] for row in rows] == [300.0, None if late else 1400.0]
-    # A withheld row leaves the stats key's sample count, not its value at zero.
     report = build_duplex_metrics_report(request_metrics=rows, session_metrics=[])
     assert report["num_duplex_response_ttfp_ms_samples"] == 2
     assert report["num_duplex_stats_ttfp_ms_samples"] == (1 if late else 2)
@@ -540,6 +539,39 @@ def test_stats_ttfp_withholds_only_the_response_a_dropped_span_could_open() -> N
     rows: list[dict[str, object]] = [{"response_id": rid} for rid in ("r0", "r1", "r2")]
     apply_session_stats_to_request_metrics(rows, {"stages": [{"stage_id": 0}, {"stage_id": 2}], "turns": turns})
     assert [row["stats_ttfp_ms"] for row in rows] == [300.0, None, 400.0]
+
+
+def test_stats_ttfp_is_withheld_when_the_candidate_also_worked_for_the_previous_audio() -> None:
+    """r0's draining chunk 2 has Code2Wav work on both sides of r0's last audio: it is not r1's speak-open chunk."""
+    first = {
+        "epoch": 0,
+        "turn_id": 0,
+        "status": "done",
+        "final": True,
+        "response_ids": ["r0"],
+        "chunks": [
+            _stats_chunk(1, 0, 280, {2: [(230, 40)]}),
+            _stats_chunk(2, 1000, 1600, {2: [(1230, 40), (1550, 40)]}),
+        ],
+        "audio": [
+            {"response_id": "r0", "emitted_ns": 300 * _MS, "duration_ms": 100.0},
+            {"response_id": "r0", "emitted_ns": 1300 * _MS, "duration_ms": 100.0},
+        ],
+    }
+    second = {
+        "epoch": 0,
+        "turn_id": 1,
+        "status": "done",
+        "final": True,
+        "response_ids": ["r1"],
+        "chunks": [_stats_chunk(3, 2000, 2350, {2: [(2300, 40)]})],
+        "audio": [{"response_id": "r1", "emitted_ns": 1600 * _MS, "duration_ms": 100.0}],
+    }
+    rows: list[dict[str, object]] = [{"response_id": "r0"}, {"response_id": "r1"}]
+    apply_session_stats_to_request_metrics(
+        rows, {"stages": [{"stage_id": 0}, {"stage_id": 2}], "turns": [first, second]}
+    )
+    assert [row["stats_ttfp_ms"] for row in rows] == [300.0, None]
 
 
 def test_stats_ttfp_keeps_a_previous_turn_whose_late_spans_follow_its_audio_work() -> None:

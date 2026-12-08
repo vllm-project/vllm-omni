@@ -176,8 +176,10 @@ def session_stats_speak_open_ttfp_ms(
 
     The speak-open chunk is the epoch's earliest chunk whose work on ``audio_stage_id`` starts after
     the previous response's audio and before this response's first audio piece. None unless the
-    response's turn is final and bound to it alone, or when the real speak-open chunk's work may have
-    been dropped as a late span (see ``_late_spans_may_hold``).
+    response's turn is final and bound to it alone. Chunks are handled in order, so a chunk submitted
+    before the last one that worked for earlier audio cannot open this response: the key is also None
+    when the candidate itself worked for earlier audio, or when the real speak-open chunk's work may
+    have been dropped as a late span (see ``_late_spans_may_hold``).
     """
     turn = next(
         (t for t in turns if isinstance(t, Mapping) and response_id in (t.get("response_ids") or ())),
@@ -207,20 +209,22 @@ def session_stats_speak_open_ttfp_ms(
         for submitted, starts in chunks
         if any((previous is None or start > previous) and start < first for start in starts)
     ]
-    if not opened:
-        return None
-    # Chunks are handled in order, so one submitted before the last chunk that worked for earlier
-    # audio cannot open this response.
-    after = max(
+    last_earlier_audio_chunk_ns = max(
         (submitted for submitted, starts in chunks if previous is not None and any(s <= previous for s in starts)),
         default=None,
     )
-    if any(_late_spans_may_hold(t, audio_stage_id, after_ns=after, before_ns=min(opened)) for t in epoch_turns):
+    if not opened or (last_earlier_audio_chunk_ns is not None and min(opened) <= last_earlier_audio_chunk_ns):
+        return None
+    if any(
+        _late_spans_may_hold(t, audio_stage_id, after_ns=last_earlier_audio_chunk_ns, before_ns=min(opened))
+        for t in epoch_turns
+    ):
         return None
     return round((first - min(opened)) / 1e6, 3)
 
 
 def _stage_work_starts(chunk: Mapping[str, Any], stage_id: int) -> list[int]:
+    """Start times of ``chunk``'s spans on ``stage_id``."""
     return [
         int(span[0])
         for work in chunk.get("stage_work") or ()
@@ -256,6 +260,8 @@ def apply_session_stats_to_request_metrics(
     session_stats: Mapping[str, object] | None,
 ) -> None:
     """Copy RFC #8325 turn fields onto request rows that share a ``response_id``.
+
+    ``stats_ttfp_ms`` is derived from every turn of the response's epoch.
 
     No-op when ``session_stats`` is omitted (server did not collect, or the
     client never asked).
