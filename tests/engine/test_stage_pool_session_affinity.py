@@ -45,7 +45,7 @@ def _pool(mocker, replicas: int = 2) -> StagePool:
 def test_code2wav_adaptive_route_uses_live_and_reserved_turns(mocker, primary, secondary, tuned, expected):
     options: dict[str, object] = {"minicpmo_vocoder_replica_route": "adaptive_secondary"}
     if tuned:
-        options.update(minicpmo_vocoder_primary_weight=1.8, minicpmo_vocoder_secondary_limit=22)
+        options.update(minicpmo_code2wav_primary_weight=1.8, minicpmo_code2wav_secondary_max_inflight=22)
     config = mocker.Mock(
         model_config=mocker.Mock(async_chunk=True),
         additional_config=options,
