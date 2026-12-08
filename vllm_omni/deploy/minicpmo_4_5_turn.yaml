@@ -18,12 +18,6 @@ platforms:
         compilation_config: {}
       - stage_id: 1
         hf_overrides_defaults: {}
-        # Align each framewise decode step with one Code2Wav chunk.
-        speculative_config:
-          method: ngram
-          num_speculative_tokens: 24
-          prompt_lookup_min: 1
-          prompt_lookup_max: 1
       - stage_id: 2
         num_replicas: 4
         devices: "0,0,0,0"

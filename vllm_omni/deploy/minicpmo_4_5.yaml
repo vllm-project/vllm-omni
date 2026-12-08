@@ -225,11 +225,10 @@ platforms:
         # Automatic KV sizing must not request generic prompt logprobs.
         max_logprobs: 0
         kv_cache_memory_bytes: 4294967296  # 4 GiB
-        # Fifteen continuation drafts reserve sixteen codec positions per step.
         # K-step requires synchronous scheduling and the control stop ID.
         speculative_config:
           method: ngram
-          num_speculative_tokens: 15
+          num_speculative_tokens: 24
           prompt_lookup_min: 1
           prompt_lookup_max: 1
         async_scheduling: false

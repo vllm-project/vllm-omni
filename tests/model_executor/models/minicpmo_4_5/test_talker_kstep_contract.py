@@ -102,7 +102,7 @@ def test_framewise_limit(monkeypatch, cuda, v2, mode):
 
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: cuda)
     cfg = SimpleNamespace(use_v2_model_runner=v2, session_mode=mode)
-    limit = 25 if cuda and v2 and mode == "turn" else 16
+    limit = 25 if cuda and v2 else 16
     spec = {"method": "ngram", "num_speculative_tokens": limit - 1}
     assert talker_kstep_frames("tts", spec, model_config=cfg) == limit
     spec["num_speculative_tokens"] = limit

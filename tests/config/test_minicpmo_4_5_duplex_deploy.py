@@ -75,7 +75,7 @@ def test_duplex_cuda_profile(monkeypatch, deploy_name) -> None:
     assert [s.yaml_engine_args["async_chunk"] for s in stages] == [True, True, True]
     assert stages[0].yaml_engine_args["async_scheduling"] is True
     # K-step books its span with the synchronous runner contract.
-    assert stages[1].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 15
+    assert stages[1].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 24
     assert stages[1].yaml_engine_args["async_scheduling"] is False
     assert stages[2].yaml_engine_args.get("async_scheduling") is not False
     assert [s.yaml_engine_args["max_num_seqs"] for s in stages] == [64, 64, 64]
@@ -318,7 +318,7 @@ def test_multigpu_deploy_inherits_cuda_serving_defaults(monkeypatch, cards, code
     assert thinker.yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 7
     assert (vocoder.yaml_runtime["devices"], vocoder.yaml_runtime["num_replicas"]) == (code2wav_device, 1)
     assert talker.yaml_engine_args["attention_backend"] == "FLASH_ATTN"
-    assert talker.yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 15
+    assert talker.yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 24
     assert vocoder.yaml_engine_args["additional_config"]["generation_min_batch_size"] == "auto"
     extra = config.connectors["connector_of_shared_memory"]["extra"]
     assert extra["token2wav_float16"] is True

@@ -1637,7 +1637,7 @@ class TestDeployConfigLoading:
         assert stages[1].yaml_engine_args["async_scheduling"] is False
         assert "Async" in (stages[0].scheduler_cls or "")
         assert "Async" not in (stages[1].scheduler_cls or "")
-        assert stages[1].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 15
+        assert stages[1].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 24
         assert [stage.devices for stage in deploy.stages] == ["0", "0", "0,0"]
         assert deploy.stages[2].num_replicas == 2
         assert deploy.stages[1].enforce_eager is False
@@ -1674,7 +1674,7 @@ class TestDeployConfigLoading:
         assert stages[0].yaml_engine_args.get("enable_prefix_caching") is not True
         assert stages[1].yaml_engine_args["speculative_config"] == {
             "method": "ngram",
-            "num_speculative_tokens": 15,
+            "num_speculative_tokens": 24 if platform == "cuda" else 15,
             "prompt_lookup_min": 1,
             "prompt_lookup_max": 1,
         }
