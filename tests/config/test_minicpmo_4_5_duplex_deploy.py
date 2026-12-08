@@ -234,6 +234,13 @@ def test_turn_cuda_stage_settings(tmp_path, monkeypatch, pipeline, custom):
     assert config.stage_by_id(1).model_config.hf_overrides == talker_hf
 
 
+@pytest.mark.parametrize("suffix", ["", "_turn"])
+def test_sage_keeps_cuda_speech_defaults(monkeypatch, suffix):
+    _, stages = _resolve_stages(monkeypatch, "cuda", f"sage_interaction{suffix}.yaml")
+    assert stages[0].yaml_engine_args["enable_prefix_caching"] is False
+    assert stages[1].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 15
+
+
 def test_duplex_rocm_profile_preserves_shared_contract(monkeypatch) -> None:
     config, stages = _resolve_stages(monkeypatch, "rocm")
     assert config.session_mode == "duplex"

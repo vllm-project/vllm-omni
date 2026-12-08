@@ -680,6 +680,8 @@ digest only affects placement. Each worker still validates its own cache.
 CUDA MRv2 advances one codec frame per attention query. Turn inherits the
 25-frame Talker step from the shared CUDA profile. The audio chunk size and
 CFM step count are unchanged. NPU retains its 16-frame Talker step.
+Realtime-Venus inherits the CUDA step size. Sage-Interaction keeps K16 and
+prefix caching disabled after repeated speech in a K25 quality screen.
 The H200 profile selects four Code2Wav replicas.
 The shared duplex deployment admits 16 live sessions and uses two replicas
 to reduce replicated weights, graphs and runtime allocations. This capacity split is not a hardware qualification or a
