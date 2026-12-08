@@ -254,30 +254,31 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
         return super()._call_model(model_inputs, input_batch=input_batch, batch_desc=batch_desc)
 
     def _call_talker_prefill(self, model_inputs, input_batch, batch_desc):
-        use_eager = False
+        short_turn = False
         if (
             is_minicpmo_talker(self.vllm_config)
             and not input_batch.is_dummy
             and input_batch.num_reqs == 1
-            and 2 <= input_batch.num_tokens <= 32
+            and 2 <= input_batch.num_tokens <= (32 if self._prefill_startup_path else 64)
         ):
             infos = model_inputs.get("model_intermediate_buffer")
             if infos and len(infos) == 1 and isinstance(infos[0], dict):
                 duplex = infos[0].get("duplex")
-                use_eager = not infos[0].get("native_duplex") and not (
+                short_turn = not infos[0].get("native_duplex") and not (
                     isinstance(duplex, dict) and duplex.get("data_plane") is True
                 )
-                if use_eager:
-                    logger.info_once("MiniCPM-o Talker uses eager prefill for short single-request turns")
+        use_eager = short_turn and input_batch.num_tokens <= 32
+        if use_eager:
+            logger.info_once("MiniCPM-o Talker uses eager prefill for short single-request turns")
         context = get_forward_context() if use_eager else None
         if context is not None:
             # Avoid blocking the Talker worker on first-use static kernel
-            # compilation. Exact prefill graphs qualify against eager.
+            # compilation. Prefill graphs qualify against eager.
             previous = context.skip_compiled
             context.skip_compiled = True
         try:
             startup_path = self._prefill_startup_path
-            qualify_on_request = not startup_path and use_eager and not self.model_config.enforce_eager
+            qualify_on_request = not startup_path and short_turn and not self.model_config.enforce_eager
             if startup_path or qualify_on_request:
                 from vllm_omni.platforms.npu.worker.prefill_graph import run_prefill
 

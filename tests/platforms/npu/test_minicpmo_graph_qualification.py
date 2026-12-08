@@ -76,11 +76,15 @@ def test_prefill_qualifies_before_replay(tmp_path, monkeypatch, mismatch, thinke
         req_ids=["ordinary-request" if on_request else f"{prefix}0"],
     )
 
+    captures = []
+
     class Graph:
         skip_compiled = False
 
         def __init__(self, *args, **kwargs):
-            self.hidden = output + (1 if mismatch == "hidden" else 0)
+            bucket = kwargs["bucket"]
+            captures.append(bucket)
+            self.hidden = torch.ones(bucket or length, 4, dtype=output.dtype) + (1 if mismatch == "hidden" else 0)
             self.kv = [("layer", cache)]
             self.metadata = {"layer": metadata}
             self.graph = Mock()
@@ -91,6 +95,7 @@ def test_prefill_qualifies_before_replay(tmp_path, monkeypatch, mismatch, thinke
             pass
 
     monkeypatch.setattr(prefill_graph, "PrefillGraph", Graph)
+    monkeypatch.setattr(prefill_graph, "_talker_bucket_fits_kv", lambda *_: True)
     context = Mock(slot_mapping={}, attn_metadata={"layer": metadata}, skip_compiled=False)
     monkeypatch.setattr(prefill_graph, "get_forward_context", lambda: context)
     monkeypatch.setattr(torch.npu, "Stream", lambda: None)
@@ -105,16 +110,49 @@ def test_prefill_qualifies_before_replay(tmp_path, monkeypatch, mismatch, thinke
     options = {"startup_path": None if on_request else marker, "thinker": thinker, "qualify_on_request": on_request}
     first = prefill_graph.run_prefill(runner, inputs, batch, descriptor, **options)
     assert first is output and model.call_count == 1
+    assert captures == [32 if on_request and not thinker else None]
     if not on_request:
         marker.unlink()
     second = prefill_graph.run_prefill(runner, inputs, batch, descriptor, **options)
     if mismatch:
-        assert runner._exact_prefill_disabled and second is None
+        if on_request and not thinker:
+            assert runner._disabled_prefill_buckets == {32}
+        else:
+            assert runner._exact_prefill_disabled
+        assert second is None
         assert not runner._exact_prefill_passed
     else:
         assert runner._exact_prefill_passed == {length}
         assert torch.equal(second, output) and second.data_ptr() != output.data_ptr()
         assert model.call_count == 1
+        if on_request and not thinker:
+            # A different exact length qualifies against eager but uses the same captured graph.
+            next_length = length + 1
+            metadata.actual_seq_lengths_q = [next_length]
+            metadata.num_actual_tokens = next_length
+            metadata.slot_mapping = torch.arange(next_length)
+            batch.num_tokens = next_length
+            batch.num_tokens_after_padding = next_length
+            output = torch.ones(next_length, 4, dtype=torch.bfloat16)
+            cache = torch.zeros_like(output)
+            runner._exact_prefill_graphs[32].kv = [("layer", cache)]
+            inputs.update(inputs_embeds=output, positions=torch.arange(next_length))
+            assert prefill_graph.run_prefill(runner, inputs, batch, descriptor, **options) is output
+            assert captures == [32]
+            assert runner._exact_prefill_passed == {length, next_length}
+            assert model.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("size", "bucket", "page_size", "sequence_length", "fits"),
+    [(7, 32, 128, 7, True), (33, 64, 32, 33, True), (7, 32, 16, 7, False), (7, 32, 128, 8, False)],
+)
+def test_talker_bucket_padding_requires_owned_kv_page(size, bucket, page_size, sequence_length, fits):
+    cache = torch.empty(2, page_size, 1, 4)
+    impl = Mock(spec=prefill_graph.OmniStaticShapeAttentionBackendImpl, key_cache=cache)
+    metadata = {"layer": Mock(seq_lens_list=[sequence_length])}
+    layers = {"layer": Mock(impl=impl)}
+    assert prefill_graph._talker_bucket_fits_kv(metadata, layers, size, bucket) is fits
 
 
 def test_thinker_prefill_shapes_share_the_worker_pool(monkeypatch):
