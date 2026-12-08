@@ -34,7 +34,7 @@ WebSocket (/v1/realtime?duplex=1, alias /v1/duplex) or Python (DuplexClient / In
 | Pattern | When to use | In-tree references | Request lifecycle & hooks | Turn & output policy |
 |---------|-------------|--------------------|---------------------------|----------------------|
 | **A: Autonomous Listen/Speak** (Resumable multi-stage) | Model samples control tokens (`<\|listen\|>` / `<\|speak\|>` / `<\|turn_eos\|>`) at unit boundaries | `minicpmo_4_5/duplex/` (`Thinker -> Talker -> Code2Wav`) | Resumable Stage 0 (`resumable=True`); `has_preprocess=True` + `preprocess_batch_mrv2`; `mrv2_custom_sampler` for logits masking | `decide_output()` returns `DIRECT_RESPONSE` on listen; `supports_model_native_turn_policy=True`, `supports_barge_in=True` |
-| **B1: Frame-Locked Single-Stage** (In-step audio feedback) | Frame `t` audio latents/codes feed directly into frame `t+1` of the LM backbone | `haru/duplex/` (plugin/data-plane ref; ignore legacy V1 hooks in `haru/haru.py`) | Single AR stage (`async_chunk: false`, `recompute_preemption="fail"`, `supports_native_mrv2_data_plane=True`, `resume_streaming_rows_in_place=True`); `RequestOutputKind.DELTA`; `create_mrv2_model_state` + `mrv2_custom_sampler` (`sparse_audio`) | `decide_output()` returns `None`; `FixedFramePcmAppendBuffer` + `CumulativeAudioTextDataPlane(audio_output_is_delta=True)` |
+| **B1: Frame-Locked Single-Stage** (In-step audio feedback) | Frame `t` audio latents/codes feed directly into frame `t+1` of the LM backbone | `haru/duplex/` (plugin and data plane), `haru/model_state.py` (MRv2 worker hooks) | Single AR stage (`async_chunk: false`, `recompute_preemption="fail"`); `RequestOutputKind.DELTA`; `create_mrv2_model_state` + `OmniSampler.sample_step` (`sparse_audio`) | `decide_output()` returns `None`; `FixedFramePcmAppendBuffer` + `CumulativeAudioTextDataPlane(audio_output_is_delta=True)` |
 | **B2: Frame-Locked Multi-Stage** (Resumable LM -> Codec/TTS) | Fixed-frame temporal LM/Thinker feeds downstream Talker/Code2Wav via `async_chunk` | `personaplex/duplex/`, `nemotron_voicechat/duplex/` | Resumable Stage 0 (`max_tokens=1`, `ignore_eos=True`); `create_mrv2_model_state` + `post_sample` (or `has_postprocess=True`); downstream MRv2 stages set `supports_duplex_mrv2=True` | `decide_output()` returns `None` (or `DIRECT_RESPONSE` on stage-0 decisions); `FixedFramePcmAppendBuffer` + `CumulativeAudioTextDataPlane` |
 | **C: Turn-Commit Ephemeral Duplex** (VAD / Smart Turn + interruptible output) | Turn-oriented / multimodal model with concurrent user input, server VAD, barge-in, tools, or memory | `qwen3_omni/duplex/`, `aura_omni/duplex/`, `joyai_vl_interaction/duplex/` | Fresh turn-scoped request per commit (`resumable=False`, `supports_core_resumable_request=False`); base MRv2 stages | `supports_model_native_turn_policy=False`, `supports_barge_in=True` (Qwen3/AURA) |
 
@@ -111,7 +111,7 @@ Complete skeletons, startup validators, and capability matrix: [references/plugi
    - Implement `on_requests_finished(self, finished_req_ids)` on every stateful stage model and custom `OmniModelState` (pass `set(finished_req_ids)` to `super()`).
 2. **Stage 1/2 codec isolation** (Patterns A, B2): set `supports_duplex_mrv2=True` on native MRv2 downstream stages, keep one independent streaming codec per `request_id`, preserve acoustic de-delay across chunks, and free finished IDs in `on_requests_finished()`.
 
-Hook signatures, `sparse_audio` contract, CUDA Graph rules, and deploy reference: [references/worker-v2-and-deploy.md](references/worker-v2-and-deploy.md).
+Hook signatures, `sparse_audio` contract, CUDA Graph rules, and deploy reference: [references/worker-and-deploy.md](references/worker-and-deploy.md).
 
 ## Phase 5: Deploy YAML, Warmup & Import Guard
 
@@ -164,7 +164,7 @@ Phases
 ## References
 
 - [references/plugin-and-contracts.md](references/plugin-and-contracts.md) — `DuplexModelPlugin` skeletons, validators, `common/duplex/` helpers, tool hooks, capability matrix
-- [references/worker-v2-and-deploy.md](references/worker-v2-and-deploy.md) — MRv2 hooks, `sparse_audio`, `OmniModelState`, `recompute_preemption`, `DuplexSessionRuntimeConfig` table
+- [references/worker-and-deploy.md](references/worker-and-deploy.md) — MRv2 hooks, `sparse_audio`, `OmniModelState`, `recompute_preemption`, `DuplexSessionRuntimeConfig` table
 - [references/realtime-testing-and-eval.md](references/realtime-testing-and-eval.md) — 3-tier wire contract, WS handshake pitfalls, L1–L4 tests, 9-point GPU bar, `omni_duplex_eval`, troubleshooting
 - `docs/design/fullduplex.md`, `docs/serving/full_duplex_api.md`, `docs/serving/realtime_duplex_api.md`
 - Sibling skills: [add-omni-model](../add-omni-model/SKILL.md), [omni-perf-opt](../omni-perf-opt/SKILL.md), [vllm-omni-test](../vllm-omni-test/SKILL.md), [add-recipe](../add-recipe/SKILL.md), [precheck-pr](../precheck-pr/SKILL.md)
