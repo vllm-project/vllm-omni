@@ -5,15 +5,12 @@ from __future__ import annotations
 
 import base64
 import copy
-import os
 import time
 from collections.abc import Callable, Generator
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
-from pathlib import Path, PurePosixPath
-from threading import BoundedSemaphore, Event, Lock
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -23,6 +20,7 @@ from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
 
 from vllm_omni.core.sched.window_policy import WindowOperation
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex import vision_preprocess
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
     INTERRUPTION_KEY,
     MiniCPMO45DuplexPolicy,
@@ -38,10 +36,6 @@ logger = init_logger(__name__)
 
 _MINICPMO45_SPECIAL_TOKEN_FIELDS = MiniCPMO45DuplexPolicy.SPECIAL_TOKEN_FIELDS
 _MINICPMO45_OPTIONAL_TOKEN_FIELDS = MiniCPMO45DuplexPolicy.OPTIONAL_TOKEN_FIELDS
-_MINICPMO45_FRAME_POOL_LOCK = Lock()
-_MINICPMO45_FRAME_POOLS: dict[tuple[int, bool], ThreadPoolExecutor] = {}
-_MAX_EARLY_FRAME_BATCHES = 32
-_MAX_VISION_CPU_WORKERS = 8
 
 
 def _optional_int(value: Any) -> int | None:
@@ -49,96 +43,6 @@ def _optional_int(value: Any) -> int | None:
         return int(value) if value is not None else None
     except (TypeError, ValueError):
         return None
-
-
-def _vision_cpu_budget() -> int:
-    """Bound both pools by process affinity and the visible Linux CPU quota."""
-    available = os.cpu_count() or 1
-    if hasattr(os, "sched_getaffinity"):
-        with suppress(OSError):
-            available = len(os.sched_getaffinity(0))
-    workers = min(_MAX_VISION_CPU_WORKERS, available)
-    with suppress(OSError, ValueError):
-        groups = Path("/proc/self/cgroup").read_text(encoding="utf-8")
-        mounts = Path("/proc/self/mountinfo").read_text(encoding="utf-8")
-        quota = _cgroup_cpu_budget(groups, mounts)
-        if quota is not None:
-            workers = min(workers, quota)
-    return workers
-
-
-def _unescape_mountinfo_path(path: str) -> str:
-    return path.replace(r"\040", " ").replace(r"\011", "\t").replace(r"\012", "\n").replace(r"\134", "\\")
-
-
-def _cgroup_cpu_budget(groups: str, mounts: str) -> int | None:
-    memberships: dict[str, PurePosixPath] = {}
-    for entry in groups.splitlines():
-        _, controllers, membership = entry.split(":", 2)
-        if not controllers or "cpu" in controllers.split(","):
-            memberships["cgroup" if controllers else "cgroup2"] = PurePosixPath(membership)
-
-    direct_mounts: dict[str, list[tuple[Path, Path]]] = {}
-    relative_mounts: dict[str, list[tuple[Path, Path]]] = {}
-    for entry in mounts.splitlines():
-        mount, _, fs = entry.partition(" - ")
-        kind, _, options = fs.split(maxsplit=2)
-        if kind not in memberships or (kind == "cgroup" and "cpu" not in options.split(",")):
-            continue
-        mount_root, mount_point = mount.split()[3:5]
-        root = PurePosixPath(_unescape_mountinfo_path(mount_root))
-        group_path = memberships[kind]
-        if not group_path.is_absolute() or ".." in group_path.parts:
-            continue
-        direct = group_path.is_relative_to(root)
-        relative = group_path.relative_to(root if direct else "/")
-        directory = Path(_unescape_mountinfo_path(mount_point))
-        group = directory.joinpath(*relative.parts)
-        if group.is_dir():
-            resolved = direct_mounts if direct else relative_mounts
-            resolved.setdefault(kind, []).append((directory, group))
-
-    limits = []
-    for kind in memberships:
-        resolved_mounts = direct_mounts.get(kind, [])
-        if not resolved_mounts and len(relative_mounts.get(kind, [])) == 1:
-            resolved_mounts = relative_mounts[kind]
-        for directory, group in resolved_mounts:
-            limits.extend(_cgroup_mount_cpu_limits(kind, directory, group))
-    return min(limits, default=None)
-
-
-def _cgroup_mount_cpu_limits(kind: str, directory: Path, group: Path) -> Generator[int, None, None]:
-    for path in (group, *group.parents):
-        if not path.is_relative_to(directory):
-            break
-        with suppress(OSError, ValueError):
-            if kind == "cgroup2":
-                quota, period = (path / "cpu.max").read_text(encoding="utf-8").split()
-                if quota == "max":
-                    continue
-            else:
-                quota = (path / "cpu.cfs_quota_us").read_text(encoding="utf-8")
-                period = (path / "cpu.cfs_period_us").read_text(encoding="utf-8")
-            quota_us, period_us = int(quota), int(period)
-            if quota_us > 0 and period_us > 0:
-                yield max(1, quota_us // period_us)
-
-
-def _frame_preprocess_pool(max_workers: int | None, *, prefetch: bool = False) -> ThreadPoolExecutor | None:
-    """Keep incoming prefetch work separate from scheduled frame preparation."""
-    available = os.cpu_count() or 1
-    workers = min(4 if max_workers is None else max_workers, available)
-    if workers <= 1:
-        return None
-    key = workers, prefetch
-    with _MINICPMO45_FRAME_POOL_LOCK:
-        pool = _MINICPMO45_FRAME_POOLS.get(key)
-        if pool is None:
-            name = "minicpmo45-prefetch" if prefetch else "minicpmo45-frames"
-            pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=name)
-            _MINICPMO45_FRAME_POOLS[key] = pool
-    return pool
 
 
 class _UnrecoverableWindowError(RuntimeError):
@@ -294,6 +198,7 @@ _PrefillSteps = Generator[_MiniCPMO45AudioEncodeRequest, "torch.Tensor | None", 
 class MiniCPMO45Stage0DuplexRuntime:
     """Build scheduler-owned MiniCPM-o 4.5 Stage0 duplex inputs."""
 
+    _frame_prefetch: vision_preprocess.FramePrefetch | None = None
     unit_token_id: int = -1
     unit_end_token_id: int = -1
     listen_token_id: int = -1
@@ -345,20 +250,16 @@ class MiniCPMO45Stage0DuplexRuntime:
             getattr(getattr(stage_model, "config", None), "duplex_incremental_fbank", False) is True
         )
         self._vision_cpu_workers = None
-        self._vision_prefetch_workers = 0
         self._bf16_vision_processor = None
         if colocated_npu_duplex:
             from .vision_bf16 import BF16VisionFrameProcessor
 
             self._bf16_vision_processor = BF16VisionFrameProcessor.try_create(self.processor)
-            total_workers = _vision_cpu_budget()
-            self._vision_prefetch_workers = total_workers // 2 if total_workers >= 4 else 0
-            self._vision_cpu_workers = total_workers - self._vision_prefetch_workers
-        self._early_vision_slots = BoundedSemaphore(_MAX_EARLY_FRAME_BATCHES)
-        self._early_vision_frames_lock = Lock()
-        self._early_vision_frames: dict[
-            tuple[str, int | None, int], tuple[tuple[object, ...], Future[list[Any] | None], Event]
-        ] = {}
+            total_workers = vision_preprocess.vision_cpu_budget()
+            prefetch_workers = total_workers // 2 if total_workers >= 4 else 0
+            self._vision_cpu_workers = total_workers - prefetch_workers
+            if prefetch_workers:
+                self._frame_prefetch = vision_preprocess.FramePrefetch(prefetch_workers)
         # Built with the model, before its weights load and it switches to eval mode:
         # the streaming encoder's CUDA graphs are captured later, by build_audio_cuda_graph().
         self._audio_graph_attempted = False
@@ -474,12 +375,8 @@ class MiniCPMO45Stage0DuplexRuntime:
         self._carried_window_units.pop(session_id, None)
         self._handed_window_units.pop(session_id, None)
         self._replay_sources.pop(session_id, None)
-        pending = getattr(self, "_early_vision_frames", None)
-        if pending:
-            with self._early_vision_frames_lock:
-                for key in [key for key in pending if key[0] == session_id]:
-                    _, _, discarded = pending.pop(key)
-                    discarded.set()
+        if self._frame_prefetch is not None:
+            self._frame_prefetch.discard_session(session_id)
         for rid in list(self._replay_windows):
             if duplex_stage0_session_id(rid) == session_id:
                 self._replay_windows.pop(rid, None)
@@ -952,88 +849,46 @@ class MiniCPMO45Stage0DuplexRuntime:
                     # terminator has not reached KV and must yield to LISTEN.
                     # EOS in the next unit leaves old speech as a continuation.
                     if not interruption_turn_closed:
-                        embed_parts.append(self._embed_token(self.turn_eos_token_id))
-                        token_ids.append(self.turn_eos_token_id)
                         closure_token_ids.append(self.turn_eos_token_id)
                     pending_terminator = self.listen_token_id
                 if pending_terminator is not None and units_built == 0:
                     state.pending_terminator_token = None
-                    embed_parts.append(self._embed_token(pending_terminator))
-                    token_ids.append(int(pending_terminator))
                     closure_token_ids.append(int(pending_terminator))
-                embed_parts.append(self._embed_token(self.unit_end_token_id))
-                token_ids.append(self.unit_end_token_id)
                 closure_token_ids.append(self.unit_end_token_id)
+                closure_embeds = [self._embed_token(token_id) for token_id in closure_token_ids]
+                embed_parts.extend(closure_embeds)
+                token_ids.extend(closure_token_ids)
                 if units_built == 0:
-                    self._finalize_window_unit(state, closure_token_ids)
+                    self._finalize_window_unit(state, closure_token_ids, closure_embeds)
                 elif state.pending_window_unit is not None:
                     # Internal processor chunks belong to this same append.
-                    state.pending_window_unit.embeds.extend(
-                        self._embed_token(token_id) for token_id in closure_token_ids
-                    )
+                    state.pending_window_unit.embeds.extend(closure_embeds)
                     state.pending_window_unit.token_ids.extend(closure_token_ids)
-            unit_embed_start = len(embed_parts)
-            unit_token_start = len(token_ids)
-            if units_built == 0 and prepend_text_token_ids:
-                for prepend_token_id in prepend_text_token_ids:
-                    embed_parts.append(self._embed_token(prepend_token_id))
-                    token_ids.append(int(prepend_token_id))
-            if not text_before_unit:
-                embed_parts.append(self._embed_token(self.unit_token_id))
-                token_ids.append(self.unit_token_id)
+            unit = self._build_prefill_unit(
+                frame_blocks,
+                audio_embeds,
+                wrap_audio=state.wrap_unit_audio_markers,
+                include_unit_start=not text_before_unit,
+                prepend_token_ids=prepend_text_token_ids if units_built == 0 else None,
+                input_text_token_ids=input_text_token_ids if units_built == 0 and not close_interrupted_unit else None,
+            )
+            embed_parts.extend(unit.embeds)
+            token_ids.extend(unit.token_ids)
             if frame_blocks:
-                # Official order inside a unit: every frame_list entry as
-                # <image> + 64 embeds + </image>, then any HD patches as
-                # <slice> + 64 embeds + </slice>, all ahead of this unit's
-                # *one* second of audio. stack_frames never stacks audio.
-                vision_placeholder = self._vision_embedding_placeholder_token_id()
-                for frame_slices in frame_blocks:
-                    for slice_index, frame_block in enumerate(frame_slices):
-                        vision_block = self._as_2d_tensor(frame_block)
-                        start_id, end_id = self._vision_slice_token_ids(is_source=slice_index == 0)
-                        embed_parts.append(self._embed_token(start_id))
-                        token_ids.append(int(start_id))
-                        embed_parts.append(vision_block)
-                        token_ids.extend([vision_placeholder] * int(vision_block.shape[0]))
-                        embed_parts.append(self._embed_token(end_id))
-                        token_ids.append(int(end_id))
                 frame_blocks = []
-            if audio_embeds is not None:
-                if state.wrap_unit_audio_markers:
-                    audio_start_id = self._required_optional_token_id("audio_start_token_id")
-                    audio_end_id = self._required_optional_token_id("audio_end_token_id")
-                    embed_parts.append(self._embed_token(audio_start_id))
-                    token_ids.append(int(audio_start_id))
-                    embed_parts.append(audio_embeds)
-                    token_ids.extend(
-                        [self._audio_embedding_placeholder_token_id()] * int(self._as_2d_tensor(audio_embeds).shape[0])
-                    )
-                    embed_parts.append(self._embed_token(audio_end_id))
-                    token_ids.append(int(audio_end_id))
-                else:
-                    embed_parts.append(audio_embeds)
-                    token_ids.extend(
-                        [self._audio_embedding_placeholder_token_id()] * int(self._as_2d_tensor(audio_embeds).shape[0])
-                    )
-            if input_text_token_ids and units_built == 0 and not close_interrupted_unit:
-                # Ordinary text appends follow the unit's media in native streaming_prefill order.
-                text_ids = torch.tensor(input_text_token_ids, dtype=torch.long, device=self._model_device())
-                embed_parts.append(self._token_embedder()(text_ids))
-                token_ids.extend(input_text_token_ids)
             state.audio_buffer = state.audio_buffer[consumed_samples:]
             state.audio_chunk_idx += 1
             units_built += 1
             if state.window_enabled:
                 if state.pending_window_unit is None:
-                    state.pending_window_unit = _MiniCPMO45WindowUnit()
-                state.pending_window_unit.embeds.extend(embed_parts[unit_embed_start:])
-                state.pending_window_unit.token_ids.extend(token_ids[unit_token_start:])
+                    state.pending_window_unit = unit
+                else:
+                    state.pending_window_unit.embeds.extend(unit.embeds)
+                    state.pending_window_unit.token_ids.extend(unit.token_ids)
             chunk_size = self._streaming_chunk_size(processor)
         if text_token_ids and units_built:
             # Official mixed-mode prefill puts <backend> text after the media
             # and samples from its final token, in the same resident KV.
-            import torch
-
             ids = torch.tensor(text_token_ids, dtype=torch.long, device=self._model_device())
             text_embeds = self._as_2d_tensor(self._token_embedder()(ids))
             embed_parts.append(text_embeds)
@@ -1104,10 +959,55 @@ class MiniCPMO45Stage0DuplexRuntime:
             state.prepared_result = {k: v for k, v in result.items() if k not in {"inputs_embeds", "input_token_ids"}}
         return result
 
+    def _build_prefill_unit(
+        self,
+        frame_blocks: list[list[torch.Tensor]],
+        audio_embeds: torch.Tensor | None,
+        *,
+        wrap_audio: bool,
+        include_unit_start: bool,
+        prepend_token_ids: list[int] | None,
+        input_text_token_ids: list[int] | None,
+    ) -> _MiniCPMO45WindowUnit:
+        """Assemble one unit's token IDs and embeddings in the model's input order."""
+        import torch
+
+        token_ids = list(prepend_token_ids or ())
+        if include_unit_start:
+            token_ids.append(self.unit_token_id)
+        embeds = [self._embed_token(token_id) for token_id in token_ids]
+        if frame_blocks:
+            placeholder = self._vision_embedding_placeholder_token_id()
+            for frame_slices in frame_blocks:
+                for index, block in enumerate(frame_slices):
+                    block = self._as_2d_tensor(block)
+                    start, end = self._vision_slice_token_ids(is_source=index == 0)
+                    embeds.extend((self._embed_token(start), block, self._embed_token(end)))
+                    token_ids.append(start)
+                    token_ids.extend([placeholder] * block.shape[0])
+                    token_ids.append(end)
+        if audio_embeds is not None:
+            if wrap_audio:
+                start = self._required_optional_token_id("audio_start_token_id")
+                token_ids.append(start)
+                embeds.append(self._embed_token(start))
+            embeds.append(audio_embeds)
+            token_ids.extend([self._audio_embedding_placeholder_token_id()] * self._as_2d_tensor(audio_embeds).shape[0])
+            if wrap_audio:
+                end = self._required_optional_token_id("audio_end_token_id")
+                token_ids.append(end)
+                embeds.append(self._embed_token(end))
+        if input_text_token_ids:
+            ids = torch.tensor(input_text_token_ids, dtype=torch.long, device=self._model_device())
+            embeds.append(self._token_embedder()(ids))
+            token_ids.extend(input_text_token_ids)
+        return _MiniCPMO45WindowUnit(embeds, token_ids)
+
     def _finalize_window_unit(
         self,
         state: _MiniCPMO45Stage0SessionState,
         closure_token_ids: list[int],
+        closure_embeds: list[torch.Tensor],
     ) -> None:
         pending = state.pending_window_unit
         if not state.window_enabled or pending is None:
@@ -1118,7 +1018,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         token_ids = [*pending.token_ids, *generated, *closure_token_ids]
         embeds = list(pending.embeds)
         embeds.extend(self._embed_token(token_id) for token_id in generated)
-        embeds.extend(self._embed_token(token_id) for token_id in closure_token_ids)
+        embeds.extend(closure_embeds)
         state.window_units.append(_MiniCPMO45WindowUnit(embeds=embeds, token_ids=token_ids))
         state.pending_window_unit = None
         state.pending_window_generated_tokens.clear()
@@ -1579,20 +1479,16 @@ class MiniCPMO45Stage0DuplexRuntime:
                                 suffix_extra_frames=2,
                             )
                         )
-                        if has_audio_cache and state is not None:
-                            state.audio_past_key_values = getattr(self.thinker, "audio_past_key_values", None)
-                        return result
                     except TypeError:
                         result = self._cat_nested_tensors(get_streaming(batch_feature))
-                        if has_audio_cache and state is not None:
-                            state.audio_past_key_values = getattr(self.thinker, "audio_past_key_values", None)
-                        return result
-                get_hidden = getattr(target, "get_audio_hidden_states", None)
-                if callable(get_hidden):
+                else:
+                    get_hidden = getattr(target, "get_audio_hidden_states", None)
+                    if not callable(get_hidden):
+                        continue
                     result = self._cat_nested_tensors(get_hidden(batch_feature))
-                    if has_audio_cache and state is not None:
-                        state.audio_past_key_values = getattr(self.thinker, "audio_past_key_values", None)
-                    return result
+                if has_audio_cache and state is not None:
+                    state.audio_past_key_values = getattr(self.thinker, "audio_past_key_values", None)
+                return result
             return None
         finally:
             if has_audio_cache:
@@ -2102,8 +1998,8 @@ class MiniCPMO45Stage0DuplexRuntime:
         if encoded is not None:
             return {"encoded_frames": encoded}
         frames = payload.get("video_frames")
-        if isinstance(frames, list) and frames:
-            ready = self._take_early_vision_frames(self._vision_prefetch_key(duplex), tuple(frames))
+        if self._frame_prefetch is not None and isinstance(frames, list) and frames:
+            ready = self._frame_prefetch.take(self._vision_prefetch_key(duplex), tuple(frames))
             if ready is not None:
                 processed = ready.result()
                 if processed is not None:
@@ -2118,68 +2014,16 @@ class MiniCPMO45Stage0DuplexRuntime:
 
     def prefetch_vision_cpu(self, buffer: dict[str, Any]) -> None:
         """Queue only CPU frame work when a native append reaches the stage socket."""
+        if self._frame_prefetch is None:
+            return
         duplex = buffer.get("duplex")
         if not isinstance(duplex, dict) or duplex.get("data_plane") is not True:
             return
         key = self._vision_prefetch_key(duplex)
         payload = duplex.get("payload")
         frames = payload.get("video_frames") if isinstance(payload, dict) else None
-        if key is None or not isinstance(frames, list) or not frames:
-            return
-        pool = _frame_preprocess_pool(self._vision_prefetch_workers, prefetch=True)
-        if pool is None:
-            return
-        with self._early_vision_frames_lock:
-            pending = self._early_vision_frames
-            if self._vision_prefetch_workers == 0 or key in pending:
-                return
-            if len(pending) >= _MAX_EARLY_FRAME_BATCHES:
-                completed = next((old for old, (_, work, _) in pending.items() if work.done()), None)
-                if completed is None:
-                    return
-                del pending[completed]
-            if not self._early_vision_slots.acquire(blocking=False):
-                return
-            inputs = tuple(frames)
-            discarded = Event()
-            try:
-                future = pool.submit(self._prepare_early_vision_payload, inputs, discarded)
-            except (OSError, RuntimeError):
-                discarded.set()
-                self._early_vision_slots.release()
-                self._vision_prefetch_workers = 0
-                logger.warning_once("MiniCPM-o early frame prefetch disabled after worker startup failure")
-                return
-            pending[key] = (inputs, future, discarded)
-        future.add_done_callback(lambda _: self._early_vision_slots.release())
-
-    def _take_early_vision_frames(
-        self, key: tuple[str, int | None, int] | None, frames: tuple[object, ...]
-    ) -> Future[list[Any] | None] | None:
-        if key is None or not getattr(self, "_early_vision_frames", None):
-            return None
-        with self._early_vision_frames_lock:
-            pending = self._early_vision_frames.get(key)
-            if pending is None or pending[0] != frames:
-                return None
-            del self._early_vision_frames[key]
-        _, future, discarded = pending
-        if not future.done():
-            discarded.set()
-            return None
-        if future.cancelled():
-            return None
-        logger.info_once("MiniCPM-o early CPU frame preprocessing used")
-        return future
-
-    def _prepare_early_vision_payload(self, frames: tuple[object, ...], discarded: Event) -> list[Any] | None:
-        if discarded.is_set():
-            return None
-        try:
-            return self._prepare_vision_payload(frames)
-        except Exception:  # noqa: BLE001
-            logger.debug("MiniCPM-o early CPU frame preprocessing failed", exc_info=True)
-            return None
+        if key is not None and isinstance(frames, list) and frames:
+            self._frame_prefetch.submit(key, tuple(frames), self._prepare_vision_payload)
 
     def _prepare_vision_payload(self, frames: tuple[object, ...]) -> list[Any] | None:
         try:
@@ -2208,12 +2052,16 @@ class MiniCPMO45Stage0DuplexRuntime:
         if not jobs or not callable(getattr(self.processor, "process_image", None)):
             return
 
-        pool = _frame_preprocess_pool(getattr(self, "_vision_cpu_workers", None)) if len(jobs) > 1 else None
+        pool = (
+            vision_preprocess.frame_preprocess_pool(getattr(self, "_vision_cpu_workers", None))
+            if len(jobs) > 1
+            else None
+        )
 
         def start(chunk: list[tuple[Any, tuple[object, ...]]]) -> list[Any]:
             out = []
             for key, frames in chunk:
-                early = self._take_early_vision_frames(key, frames)
+                early = self._frame_prefetch.take(key, frames) if self._frame_prefetch is not None else None
                 out.append(early or (pool.submit(self._prepare_vision_payload, frames) if pool is not None else frames))
             return out
 

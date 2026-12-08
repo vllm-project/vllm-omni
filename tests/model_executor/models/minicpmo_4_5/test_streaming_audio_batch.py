@@ -79,6 +79,40 @@ def _thinker() -> Any:
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize("method", ["streaming", "legacy_streaming", "hidden_states", "error"])
+def test_per_session_encoder_commits_only_successful_cache_updates(method):
+    runtime = stage0_vision_runtime()
+    thinker = runtime.thinker
+    original, previous, updated = object(), object(), object()
+    thinker.audio_past_key_values = original
+    state = _MiniCPMO45Stage0SessionState(session_id="s", audio_past_key_values=previous)
+    encoded = torch.ones(1, 2)
+
+    def encode(features):
+        assert thinker.audio_past_key_values is previous
+        thinker.audio_past_key_values = updated
+        if method == "error":
+            raise RuntimeError("encoder failed")
+        return encoded
+
+    if method == "hidden_states":
+        thinker.get_audio_hidden_states = encode
+    elif method == "legacy_streaming":
+        thinker.get_audio_embedding_streaming = encode
+    else:
+        thinker.get_audio_embedding_streaming = lambda features, **kwargs: encode(features)
+
+    if method == "error":
+        with pytest.raises(RuntimeError, match="encoder failed"):
+            runtime._stage_audio_embeddings({}, state=state)
+        assert state.audio_past_key_values is previous
+    else:
+        torch.testing.assert_close(runtime._stage_audio_embeddings({}, state=state), encoded)
+        assert state.audio_past_key_values is updated
+    assert thinker.audio_past_key_values is original
+
+
+@pytest.mark.cpu
 def test_batched_rounds_match_sequential_sessions() -> None:
     thinker = _thinker()
     legacy: list[Any] = [None] * 4

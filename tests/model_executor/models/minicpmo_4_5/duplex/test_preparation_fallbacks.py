@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from concurrent.futures import Future
-from threading import BoundedSemaphore, Event, Lock
+from threading import BoundedSemaphore, Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from vllm_omni.model_executor.models.minicpmo_4_5.config import supports_colocated_npu_duplex_preparation
-from vllm_omni.model_executor.models.minicpmo_4_5.duplex import stage0
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex import vision_preprocess
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.duplex_zero_fbank import enable_zero_fbank
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import MiniCPMO45Stage0DuplexRuntime
 from vllm_omni.platforms.npu import ascend_warmup_patch
@@ -20,41 +20,39 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 def test_unfinished_prefetch_is_discarded_and_falls_back():
-    runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
-    runtime._early_vision_frames_lock = Lock()
+    prefetch = vision_preprocess.FramePrefetch(2)
     key = ("session", 1, 2)
     future: Future[list[str] | None] = Future()
     another: Future[list[str] | None] = Future()
     discarded = Event()
-    runtime._early_vision_frames = {
+    prefetch._pending = {
         key: (("frame",), future, discarded),
         ("other", 0, 0): (("other frame",), another, Event()),
     }
 
-    assert runtime._take_early_vision_frames(key, ("different retry frame",)) is None
+    assert prefetch.take(key, ("different retry frame",)) is None
     assert not future.done()
-    assert runtime._take_early_vision_frames(key, ("frame",)) is None
+    assert prefetch.take(key, ("frame",)) is None
     assert discarded.is_set()
     assert not future.done()
     assert not another.done()
-    assert key not in runtime._early_vision_frames
+    assert key not in prefetch._pending
 
 
 def test_running_prefetch_is_not_waited_on_and_ready_retry_is_reused():
-    runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
-    runtime._early_vision_frames_lock = Lock()
+    prefetch = vision_preprocess.FramePrefetch(2)
     key = ("session", 1, 2)
     slow: Future[list[str] | None] = Future()
     assert slow.set_running_or_notify_cancel()
-    runtime._early_vision_frames = {key: (("frame",), slow, Event())}
+    prefetch._pending = {key: (("frame",), slow, Event())}
 
-    assert runtime._take_early_vision_frames(key, ("frame",)) is None
+    assert prefetch.take(key, ("frame",)) is None
     assert not slow.done()
     ready: Future[list[str] | None] = Future()
     ready.set_result(["prepared"])
-    runtime._early_vision_frames[key] = (("frame",), ready, Event())
+    prefetch._pending[key] = (("frame",), ready, Event())
     slow.set_result(["discarded"])
-    assert runtime._take_early_vision_frames(key, ("frame",)) is ready
+    assert prefetch.take(key, ("frame",)) is ready
     assert ready.result() == ["prepared"]
 
 
@@ -132,10 +130,8 @@ def test_zero_fbank_rechecks_layout_after_qualification(target, field, value):
 
 def test_discarded_queue_entries_hold_prefetch_capacity(monkeypatch):
     runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
-    runtime._early_vision_frames_lock = Lock()
-    runtime._early_vision_frames = {}
-    runtime._early_vision_slots = BoundedSemaphore(2)
-    runtime._vision_prefetch_workers = 2
+    prefetch = runtime._frame_prefetch = vision_preprocess.FramePrefetch(2)
+    prefetch._slots = BoundedSemaphore(2)
     queued = []
 
     def submit(function, *args):
@@ -143,7 +139,9 @@ def test_discarded_queue_entries_hold_prefetch_capacity(monkeypatch):
         queued.append((function, args, pending))
         return pending
 
-    monkeypatch.setattr(stage0, "_frame_preprocess_pool", lambda *args, **kwargs: SimpleNamespace(submit=submit))
+    monkeypatch.setattr(
+        vision_preprocess, "frame_preprocess_pool", lambda *args, **kwargs: SimpleNamespace(submit=submit)
+    )
     prep = Mock()
     runtime._prepare_vision_payload = prep
 
@@ -154,7 +152,7 @@ def test_discarded_queue_entries_hold_prefetch_capacity(monkeypatch):
 
     for seq in range(4):
         append(seq)
-        assert runtime._take_early_vision_frames(("s", None, seq), ("frame",)) is None
+        assert prefetch.take(("s", None, seq), ("frame",)) is None
     assert len(queued) == 2
     function, args, pending = queued[0]
     assert all(not item[2].done() for item in queued)
@@ -172,7 +170,7 @@ def test_cpu_budget_reads_v2_quota_in_subtree_mount(tmp_path, group):
     (child / "cpu.max").write_text("200000 100000", encoding="utf-8")
     mount = f"31 18 0:29 /projects/vision {tmp_path.as_posix()} rw - cgroup2 cgroup rw"
 
-    assert stage0._cgroup_cpu_budget(f"0::{group}", mount) == 2
+    assert vision_preprocess._cgroup_cpu_budget(f"0::{group}", mount) == 2
 
 
 def test_cpu_budget_respects_v1_parent_quota(tmp_path):
@@ -184,7 +182,7 @@ def test_cpu_budget_respects_v1_parent_quota(tmp_path):
     (child / "cpu.cfs_period_us").write_text("100000", encoding="utf-8")
     mount = f"31 18 0:29 / {tmp_path.as_posix()} rw - cgroup cgroup rw,cpu,cpuacct"
 
-    assert stage0._cgroup_cpu_budget("3:cpu,cpuacct:/service", mount) == 3
+    assert vision_preprocess._cgroup_cpu_budget("3:cpu,cpuacct:/service", mount) == 3
 
 
 def test_cpu_budget_decodes_escaped_mount_paths(tmp_path):
@@ -195,7 +193,7 @@ def test_cpu_budget_decodes_escaped_mount_paths(tmp_path):
     mount_point = directory.as_posix().replace(" ", r"\040")
     mount = rf"31 18 0:29 /projects/vision\040cpu {mount_point} rw - cgroup2 cgroup rw"
 
-    assert stage0._cgroup_cpu_budget("0::/projects/vision cpu/service", mount) == 1
+    assert vision_preprocess._cgroup_cpu_budget("0::/projects/vision cpu/service", mount) == 1
 
 
 @pytest.mark.parametrize(
@@ -209,10 +207,8 @@ def test_colocated_preparation_checks_worker_device(monkeypatch, device, support
 
 def test_clearing_session_preserves_neighbor_and_returns_slots(monkeypatch):
     runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
-    runtime._early_vision_frames_lock = Lock()
-    runtime._early_vision_frames = {}
-    runtime._early_vision_slots = BoundedSemaphore(2)
-    runtime._vision_prefetch_workers = 2
+    prefetch = runtime._frame_prefetch = vision_preprocess.FramePrefetch(2)
+    prefetch._slots = BoundedSemaphore(2)
     runtime._carried_window_units = {}
     runtime._handed_window_units = {}
     runtime._replay_sources = {}
@@ -242,22 +238,24 @@ def test_clearing_session_preserves_neighbor_and_returns_slots(monkeypatch):
         function, args, future = queued[index]
         future.set_result(function(*args))
 
-    monkeypatch.setattr(stage0, "_frame_preprocess_pool", lambda *args, **kwargs: SimpleNamespace(submit=submit))
+    monkeypatch.setattr(
+        vision_preprocess, "frame_preprocess_pool", lambda *args, **kwargs: SimpleNamespace(submit=submit)
+    )
     append("s", 0, "old")
     append("neighbor", 0, "neighbor-frame")
     runtime.release_session_window("s")
     append("s", 1, "new")
     assert len(queued) == 2
     finish(0)
-    assert runtime._take_early_vision_frames(("s", 0, 0), ("old",)) is None
+    assert prefetch.take(("s", 0, 0), ("old",)) is None
     append("s", 1, "new")
     assert len(queued) == 3
     finish(1)
     finish(2)
-    assert runtime._take_early_vision_frames(("neighbor", 0, 0), ("neighbor-frame",)).result() == ["neighbor-frame"]
-    assert runtime._take_early_vision_frames(("s", 1, 0), ("new",)).result() == ["new"]
-    assert runtime._early_vision_slots.acquire(blocking=False)
-    assert runtime._early_vision_slots.acquire(blocking=False)
+    assert prefetch.take(("neighbor", 0, 0), ("neighbor-frame",)).result() == ["neighbor-frame"]
+    assert prefetch.take(("s", 1, 0), ("new",)).result() == ["new"]
+    assert prefetch._slots.acquire(blocking=False)
+    assert prefetch._slots.acquire(blocking=False)
 
 
 @pytest.mark.parametrize("membership", ["/", "/actual/service"])
@@ -275,15 +273,13 @@ def test_cpu_budget_prefers_direct_cgroup_mount(tmp_path, membership):
         f"32 18 0:29 /other {other.as_posix()} rw - cgroup2 cgroup rw"
     )
 
-    assert stage0._cgroup_cpu_budget(f"0::{membership}", mounts) == 8
+    assert vision_preprocess._cgroup_cpu_budget(f"0::{membership}", mounts) == 8
 
 
 def test_thread_start_failure_disables_prefetch_and_discards_queued_work(monkeypatch):
     runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
-    runtime._early_vision_frames_lock = Lock()
-    runtime._early_vision_frames = {}
-    runtime._early_vision_slots = BoundedSemaphore(1)
-    runtime._vision_prefetch_workers = 2
+    prefetch = runtime._frame_prefetch = vision_preprocess.FramePrefetch(2)
+    prefetch._slots = BoundedSemaphore(1)
     runtime._prepare_vision_payload = Mock()
     queued = []
 
@@ -291,16 +287,18 @@ def test_thread_start_failure_disables_prefetch_and_discards_queued_work(monkeyp
         queued.append((function, args))
         raise RuntimeError("can't start new thread")
 
-    monkeypatch.setattr(stage0, "_frame_preprocess_pool", lambda *args, **kwargs: SimpleNamespace(submit=submit))
+    monkeypatch.setattr(
+        vision_preprocess, "frame_preprocess_pool", lambda *args, **kwargs: SimpleNamespace(submit=submit)
+    )
     for seq in range(3):
         runtime.prefetch_vision_cpu(
             {"duplex": {"data_plane": True, "session_id": "s", "seq": seq, "payload": {"video_frames": ["frame"]}}}
         )
 
-    assert runtime._vision_prefetch_workers == 0
+    assert prefetch.workers == 0
     assert len(queued) == 1
-    assert runtime._early_vision_slots.acquire(blocking=False)
-    assert not runtime._early_vision_slots.acquire(blocking=False)
+    assert prefetch._slots.acquire(blocking=False)
+    assert not prefetch._slots.acquire(blocking=False)
     function, args = queued[0]
     assert function(*args) is None
     runtime._prepare_vision_payload.assert_not_called()
