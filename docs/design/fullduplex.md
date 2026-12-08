@@ -2248,10 +2248,17 @@ Summary prompts use the checkpoint's ordinary assistant prefix and separate the
 extraction task from quoted conversation instructions. Empty, truncated,
 acknowledgment-only and explicit no-memory results cannot replace a valid
 summary. These checks reject known degenerate outputs; source validity alone
-does not establish the factual accuracy of model-generated memory.
+does not establish the factual accuracy of model-generated memory. In
+particular, summarizing a truncated or partially played assistant reply can
+introduce fabricated facts that are carried forward by subsequent cumulative
+summaries.
 
 Summary nodes use flat source references instead of an ever-growing parent
 chain. Publication admits the replacement before retiring its predecessor.
+Because a single cumulative summary depends on every summarized source,
+selectively deleting or editing one covered source invalidates the whole
+summary and drops unrelated summarized facts until background summarization
+rebuilds from the remaining committed history.
 `DuplexContextLedger.remove` removes a derived node and its descendants, without
 changing authoritative history or reusing node IDs. The active summary and one
 attempted-work identity live in Qwen's session state, so unrelated history

@@ -2984,3 +2984,18 @@ history, source references and other session bookkeeping still grow with the
 session; token budgeting is not a bound on total host memory. Larger prompts
 and summary forwards can increase latency and GPU work. Measure recall and
 latency on the target deployment before enabling this policy in production.
+
+Known limitations of `budget_summary`:
+
+- **Selective deletion or editing drops unrelated summarized facts:**
+  `budget_summary` keeps a single cumulative summary whose source list combines
+  all summarized turns. Deleting or editing any covered source invalidates the
+  entire summary, so unrelated older facts that are outside the verbatim budget
+  window are also unavailable until background summarization rebuilds memory
+  from the remaining committed history.
+- **Partial playback can introduce and persist fabricated facts:**
+  Summary acceptance checks that covered sources are unchanged and the summary
+  output is complete, not that the generated text is factually supported by the
+  sources. Summarizing an interrupted or partially played assistant reply can
+  hallucinate content that was never spoken, and later cumulative summaries can
+  carry that fabricated fact forward.

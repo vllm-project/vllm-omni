@@ -14,7 +14,7 @@ import hashlib
 import io
 import json
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -235,18 +235,22 @@ def _current_turns_by_call_id(runtime_config: Mapping[str, object]) -> dict[str,
     return found
 
 
-def _prune_tool_sources(runtime: dict[str, object]) -> bool:
-    """Keep sources while an anchor or a waiting/inflight result still owns the call."""
+def _drop_tool_sources(runtime: dict[str, object], call_ids: Iterable[str]) -> bool:
+    """Drop stored origins for finished or retired calls no longer live in runtime."""
     origins = runtime.get(CONTEXT_TOOL_SOURCES)
     if not isinstance(origins, Mapping) or not origins:
+        return False
+    drop = {call_id for call_id in call_ids if isinstance(call_id, str) and call_id}
+    if not drop:
         return False
     live = set(_current_turns_by_call_id(runtime))
     anchors = runtime.get("qwen_call_anchors")
     if isinstance(anchors, Mapping):
         live.update(anchors)
-    if origins.keys() <= live:
+    drop -= live
+    if not (drop & origins.keys()):
         return False
-    kept = {call_id: refs for call_id, refs in origins.items() if call_id in live}
+    kept = {call_id: refs for call_id, refs in origins.items() if call_id not in drop}
     if kept:
         runtime[CONTEXT_TOOL_SOURCES] = kept
     else:
@@ -751,7 +755,7 @@ class Qwen3OmniDuplexPlugin(QwenContextMemoryMixin, DuplexModelPlugin):
                 updated[key] = [turn for turn in _tool_turns(updated, key) if _tool_call_id(turn) not in stale]
         if updated.get("qwen_tool_response_id") not in _live_tool_response_ids(updated):
             updated.pop("qwen_tool_response_id", None)
-        _prune_tool_sources(updated)
+        _drop_tool_sources(updated, stale)
         return updated
 
     def has_pending_tool_followup(self, runtime_config: Mapping[str, object]) -> bool:
@@ -814,6 +818,7 @@ class Qwen3OmniDuplexPlugin(QwenContextMemoryMixin, DuplexModelPlugin):
             {item for item in dropped_raw if isinstance(item, str)} if isinstance(dropped_raw, list) else set()
         )
         seen_call_ids: set[str] = set()
+        ack_dropped_ids: set[str] = set()
         for key in ("qwen_tool_turns", "qwen_tool_turns_inflight"):
             raw = result.get(key)
             if not isinstance(raw, list):
@@ -830,6 +835,7 @@ class Qwen3OmniDuplexPlugin(QwenContextMemoryMixin, DuplexModelPlugin):
                     seen_call_ids.add(call_id)
                     current_turn = current_by_call.get(call_id)
                     if current_turn is None and isinstance(owner, str) and owner:
+                        ack_dropped_ids.add(call_id)
                         key_changed = True
                         continue
                     if current_turn is not None:
@@ -908,7 +914,7 @@ class Qwen3OmniDuplexPlugin(QwenContextMemoryMixin, DuplexModelPlugin):
                     result["qwen_expired_call_ids"] = after
                 else:
                     result.pop("qwen_expired_call_ids", None)
-        if _prune_tool_sources(result):
+        if _drop_tool_sources(result, dropped_ids | ack_dropped_ids):
             changed = True
         if changed:
             owner = result.get("qwen_tool_response_id")
@@ -996,7 +1002,7 @@ class Qwen3OmniDuplexPlugin(QwenContextMemoryMixin, DuplexModelPlugin):
             updated.pop("qwen_tool_response_id", None)
         if committed:
             updated["qwen_tool_turns"] = [turn for turn in waiting if turn not in tagged_waiting]
-            _prune_tool_sources(updated)
+            _drop_tool_sources(updated, [*_call_ids_of(owned), *_call_ids_of(tagged_waiting)])
         elif owned:
             restored = []
             for turn in owned:

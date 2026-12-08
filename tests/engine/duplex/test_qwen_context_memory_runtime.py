@@ -446,10 +446,24 @@ async def _seed_public_history(h: Harness) -> None:
 
 
 @pytest.mark.asyncio
-async def test_budget_overflow_retries_committed_audio_with_lower_output_limit() -> None:
+@pytest.mark.parametrize("input_type", ["audio", "text"])
+async def test_budget_overflow_retries_same_input_with_lower_output_limit(input_type) -> None:
     h = await _open()
+    question = "Retry this input."
     try:
-        await _commit_audio(h, "Retry this input.")
+        if input_type == "audio":
+            await _commit_audio(h, question)
+        else:
+            await h.run(
+                CreateItem(
+                    item={
+                        "id": "text-question",
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": question}],
+                    }
+                )
+            )
         sources = h.session.history_snapshot().source_ids
         assert len(sources) == 1
 
@@ -470,9 +484,12 @@ async def test_budget_overflow_retries_committed_audio_with_lower_output_limit()
         assert not [event for event in events if event.type == "error"]
         await _respond(h)
         (submission,) = _submissions(h, auxiliary=False)
-        ((audio, sample_rate),) = submission.prompt["multi_modal_data"]["audio"]
-        assert sample_rate == 16000
-        np.testing.assert_array_equal(audio, np.linspace(0.05, 0.1, 16000, dtype=np.float32))
+        if input_type == "audio":
+            ((audio, sample_rate),) = submission.prompt["multi_modal_data"]["audio"]
+            assert sample_rate == 16000
+            np.testing.assert_array_equal(audio, np.linspace(0.05, 0.1, 16000, dtype=np.float32))
+        else:
+            assert question in submission.prompt["prompt"]
     finally:
         await close_harness(h)
 

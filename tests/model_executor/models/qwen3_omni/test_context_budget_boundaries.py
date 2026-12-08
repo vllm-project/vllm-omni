@@ -176,3 +176,59 @@ def test_retire_stale_result_keeps_other_waiting_and_inflight_calls():
         "qwen_tool_turns": [pair("waiting")],
     }
     assert plugin.retire_stale_tool_results(updated, snapshot) is None
+
+
+def test_late_tool_result_after_expired_list_rollover_still_retires_on_source_deletion():
+    from vllm_omni.engine.duplex.config import DuplexSessionConfig
+    from vllm_omni.engine.duplex.session.history_snapshot import DuplexHistorySnapshot
+    from vllm_omni.model_executor.models.qwen3_omni.duplex.context_budget import (
+        CONTEXT_TOOL_INPUT,
+        CONTEXT_TOOL_SOURCES,
+    )
+
+    plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
+    plugin.configure_server(DuplexSessionRuntimeConfig(qwen_context_policy="budget"))
+    config = DuplexSessionConfig(model="qwen")
+    refs = (DuplexSourceRef(10, 0),)
+    runtime: dict[str, object] = {CONTEXT_TOOL_INPUT: refs}
+    for index in range(70):
+        runtime = plugin.note_published_function_call(runtime, call_id=f"old-{index}", history_len=1)
+    runtime = plugin.note_published_function_call(runtime, call_id="dropped", history_len=1)
+    runtime = plugin.runtime_config_for_function_output(
+        config,
+        runtime,
+        {"call_id": "dropped", "name": "lookup", "arguments": "{}", "output": "gone"},
+    )
+    expired_ids = [f"old-{index}" for index in range(70)]
+    updated = {
+        **runtime,
+        "qwen_call_anchors": {},
+        "qwen_tool_turns": [],
+        "qwen_expired_call_ids": expired_ids[-64:],
+        "_qwen_newly_expired_call_ids": expired_ids,
+        "_qwen_dropped_tool_call_ids": ["dropped"],
+    }
+    reconciled = plugin.reconcile_submitted_runtime(runtime, updated) or updated
+    assert not reconciled.get("qwen_call_anchors")
+    assert "old-0" not in reconciled["qwen_expired_call_ids"]
+    assert "dropped" not in reconciled[CONTEXT_TOOL_SOURCES]
+    assert reconciled[CONTEXT_TOOL_SOURCES]["old-0"] == refs
+
+    late = plugin.runtime_config_for_function_output(
+        config,
+        reconciled,
+        {"call_id": "old-0", "name": "lookup", "arguments": "{}", "output": "late"},
+        history_len=5,
+    )
+    deleted_snapshot = DuplexHistorySnapshot(
+        messages=({"role": "user", "content": "later"},),
+        item_ids=("later",),
+        source_ids=(99,),
+        source_revisions=(0,),
+        history_revision=2,
+    )
+    retired = plugin.retire_stale_tool_results(late, deleted_snapshot)
+    assert retired is not None
+    assert retired["qwen_tool_turns"] == []
+    assert "old-0" not in retired[CONTEXT_TOOL_SOURCES]
+    assert plugin.retire_stale_tool_results(retired, deleted_snapshot) is None
