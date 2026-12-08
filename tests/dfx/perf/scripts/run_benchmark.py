@@ -448,7 +448,7 @@ def _assert_chat_accuracy(result: Mapping[str, object], params: Mapping[str, obj
         assert _is_finite_number(min_accuracy), "min_daily_omni_accuracy must be a finite number"
         errs = validate_daily_omni(dict(result), min_accuracy=float(min_accuracy))
         assert not errs, "; ".join(errs)
-    if not params.get(_SEED_TTS_WER_EVAL):
+    if not params.get(_WER_EVAL):
         return
     from tests.e2e.accuracy.helpers import validate_seed_tts
 
@@ -480,7 +480,7 @@ _MIN_DAILY_OMNI_ACCURACY = "min_daily_omni_accuracy"
 _MAX_SEED_TTS_MEAN_WER = "max_seed_tts_mean_wer"
 _MIN_SEED_TTS_MEAN_SIM = "min_seed_tts_mean_sim"
 _MIN_SEED_TTS_MEAN_UTMOS = "min_seed_tts_mean_utmos"
-_SEED_TTS_WER_EVAL = "seed_tts_wer_eval"
+_WER_EVAL = "wer_eval"
 
 
 class _OmniInteractSubsetCounts(NamedTuple):
@@ -1293,7 +1293,7 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
         accuracy_baseline = _pr_correction_accuracy_baseline(params, resource_label)
     elif params.get("omniinteract_evaluate"):
         accuracy_baseline = _omniinteract_accuracy_baseline(params, test_name)
-    elif params.get(_MIN_DAILY_OMNI_ACCURACY) is not None or params.get(_SEED_TTS_WER_EVAL):
+    elif params.get(_MIN_DAILY_OMNI_ACCURACY) is not None or params.get(_WER_EVAL):
         accuracy_baseline = {
             key: value
             for key, value in (

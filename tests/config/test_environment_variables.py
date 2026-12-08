@@ -130,12 +130,13 @@ def _environment_wrapper_parameters(
         parameter_indexes.update({parameter.arg: None for parameter in function.args.kwonlyargs})
         if function.args.vararg is not None:
             parameter_indexes[function.args.vararg.arg] = -(len(positional) + _VARARG_OFFSET)
-        # A comprehension target iterating a parameter aliases that parameter
-        # (e.g. the ``v`` in ``any(os.environ.get(v, ...) for v in names)``).
+        # A comprehension or loop target iterating a parameter aliases that
+        # parameter (e.g. the ``v`` in ``any(os.environ.get(v, ...) for v in
+        # names)`` or the ``name`` in ``for name in names:``).
         loop_aliases: dict[str, tuple[str, int | None]] = {}
         for node in ast.walk(function):
             if (
-                isinstance(node, ast.comprehension)
+                isinstance(node, (ast.comprehension, ast.For, ast.AsyncFor))
                 and isinstance(node.iter, ast.Name)
                 and node.iter.id in parameter_indexes
                 and isinstance(node.target, ast.Name)

@@ -727,3 +727,20 @@ def test_failed_extraction_does_not_publish_partial_video(tmp_path: Path, monkey
         ensure_videomme_videos_extracted(tmp_path)
     assert list((tmp_path / "video").iterdir()) == []
     assert not (tmp_path / ".videomme_videos_extracted").exists()
+
+
+def test_canonical_env_name_overrides_stale_legacy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An explicit canonical ``WER_EVAL=0`` must win over a stale legacy
+    ``SEED_TTS_WER_EVAL=1`` inherited from the environment."""
+    from vllm_omni.benchmarks.patch.patch import _env_flag
+
+    monkeypatch.setenv("WER_EVAL", "0")
+    monkeypatch.setenv("SEED_TTS_WER_EVAL", "1")
+    assert _env_flag("WER_EVAL", "SEED_TTS_WER_EVAL") is False
+
+    monkeypatch.setenv("WER_EVAL", "1")
+    assert _env_flag("WER_EVAL", "SEED_TTS_WER_EVAL") is True
+
+    # Legacy-only still works (backwards compatibility).
+    monkeypatch.delenv("WER_EVAL")
+    assert _env_flag("WER_EVAL", "SEED_TTS_WER_EVAL") is True

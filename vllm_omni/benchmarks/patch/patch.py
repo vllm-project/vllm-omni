@@ -275,7 +275,13 @@ _DEFAULT_DAILY_OMNI_REPO = "liarliar/Daily-Omni"
 
 
 def _env_flag(*names: str) -> bool:
-    return any(os.environ.get(v, "").lower() in ("1", "true", "yes") for v in names)
+    """First set name wins, so an explicit canonical ``WER_EVAL=0`` is not
+    overridden by a stale legacy ``SEED_TTS_WER_EVAL=1``."""
+    for name in names:
+        value = os.environ.get(name)
+        if value is not None and value.strip():
+            return value.lower() in ("1", "true", "yes")
+    return False
 
 
 def _seed_tts_capture_pcm_for_wer() -> bool:

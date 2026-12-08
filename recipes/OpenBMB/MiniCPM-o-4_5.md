@@ -135,7 +135,7 @@ dependencies and set the evaluation devices to match your GPU visibility.
   export SEED_TTS_UTMOS_EVAL=1 SEED_TTS_UTMOS_DEVICE=cuda:0
   export SEED_TTS_WER_SAVE_AUDIO_DIR="$RESULTS/c64-audio"
   bench_seed_tts 64 1088 0 quality-n1088.json \
-    --seed-tts-wer-eval --seed-tts-wer-save-items
+    --wer-eval --save-eval-items
 )
 ```
 
