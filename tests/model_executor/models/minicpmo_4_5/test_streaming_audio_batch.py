@@ -4,6 +4,7 @@
 
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -11,6 +12,7 @@ from torch import nn
 from transformers.models.whisper.modeling_whisper import WhisperConfig
 
 from tests.helpers.mark import hardware_test
+from vllm_omni.model_executor.models.minicpmo_4_5 import streaming_audio_encoder
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
     MiniCPMO45OmniLLMForConditionalGeneration,
@@ -87,6 +89,64 @@ def test_batched_rounds_match_sequential_sessions() -> None:
 
 
 @pytest.mark.cpu
+def test_native_cache_can_switch_between_batched_and_single_units(monkeypatch) -> None:
+    thinker = _thinker()
+    reference: list[Any] = [None, None]
+    current: list[Any] = [None, None]
+    concatenations: list[int] = []
+    attend = streaming_audio_encoder._attend_native_cache
+
+    def count_concatenations(row, *args):
+        with patch.object(torch, "cat", wraps=torch.cat) as concatenate:
+            output = attend(row, *args)
+        if row.past:
+            concatenations.append(concatenate.call_count)
+        return output
+
+    monkeypatch.setattr(streaming_audio_encoder, "_attend_native_cache", count_concatenations)
+
+    def encode_one(chunk):
+        thinker.audio_past_key_values = chunk.cache
+        data = {"audio_features": chunk.features, "audio_feature_lens": [torch.tensor([24])]}
+        output = thinker.get_audio_embedding_streaming(
+            data, use_extra_context=True, prefix_extra_frames=2, suffix_extra_frames=2
+        )
+        return output[0][0], thinker.audio_past_key_values
+
+    with torch.inference_mode():
+        for active in ((0, 1), (0,), (0, 1), (1,), (0, 1), (0, 1)):
+            features = [torch.randn(1, N_MELS, 24) for _ in active]
+            expected = []
+            for index, feat in zip(active, features, strict=True):
+                output, reference[index] = encode_one(StreamingAudioChunk(feat, reference[index], 2, 2))
+                expected.append(output)
+            chunks = [StreamingAudioChunk(feat, current[index], 2, 2) for index, feat in zip(active, features)]
+            if len(chunks) == 1:
+                output, cache = encode_one(chunks[0])
+                outputs, caches = [output], [cache]
+            else:
+                original_layers = [
+                    [(layer.keys.clone(), layer.values.clone()) for layer in chunk.cache.self_attention_cache.layers]
+                    if chunk.cache is not None
+                    else []
+                    for chunk in chunks
+                ]
+                outputs, caches = thinker.get_audio_embedding_streaming_batch(chunks, native_cache=True)
+                for chunk, saved in zip(chunks, original_layers, strict=True):
+                    if chunk.cache is not None:
+                        for layer, want in zip(chunk.cache.self_attention_cache.layers, saved, strict=True):
+                            torch.testing.assert_close((layer.keys, layer.values), want, rtol=0, atol=0)
+            for index, output, cache, want in zip(active, outputs, caches, expected, strict=True):
+                torch.testing.assert_close(output, want)
+                for actual, original in zip(
+                    cache.self_attention_cache.layers, reference[index].self_attention_cache.layers, strict=True
+                ):
+                    torch.testing.assert_close((actual.keys, actual.values), (original.keys, original.values))
+                current[index] = cache
+    assert concatenations and set(concatenations) == {2}
+
+
+@pytest.mark.cpu
 def test_graph_build_honors_eager_without_engine_config() -> None:
     # The thinker keeps no vllm_config: the gate reads the flag __init__ stored.
     thinker = _thinker()
@@ -95,16 +155,48 @@ def test_graph_build_honors_eager_without_engine_config() -> None:
     assert thinker._duplex_audio_cuda_graph_encoder is None
 
 
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("session_cap", "explicit_batches", "expected_batches"),
+    [
+        (None, [1, 2], [1, 2]),
+        (2, None, [1, 2]),
+        (3, None, [1, 2, 3]),
+        (64, None, [1, 2, 4, 8, 16, 32]),
+        (3, [1, 2], [1, 2]),
+    ],
+)
+def test_graph_batch_selection_honors_session_capacity_and_explicit_override(
+    mocker, session_cap, explicit_batches, expected_batches
+) -> None:
+    module = "vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm"
+    wrapper = mocker.patch(f"{module}.streaming_audio.StreamingAudioGraphEncoder")
+    mocker.patch("torch.accelerator.memory_allocated", return_value=0)
+    thinker = SimpleNamespace(
+        _enforce_eager=False,
+        _duplex_max_sessions=session_cap,
+        config=SimpleNamespace(audio_pool_step=POOL, duplex_audio_encoder_cuda_graph_batch_sizes=explicit_batches),
+        apm=SimpleNamespace(conv1=SimpleNamespace(weight=SimpleNamespace(device=torch.device("cuda")))),
+        audio_projection_layer=None,
+        audio_avg_pooler=None,
+        supports_streaming_audio_batch=lambda: True,
+        _duplex_audio_kv_page_positions=lambda: 16,
+    )
+    assert MiniCPMO45OmniLLMForConditionalGeneration.build_streaming_audio_graph_encoder(thinker, unit_frames=24)
+    assert list(wrapper.call_args.kwargs["batch_sizes"]) == expected_batches
+    wrapper.return_value.capture.assert_called_once_with()
+
+
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_graph_build_captures_on_cuda(mocker) -> None:
     thinker = _thinker().cuda()
     reference = _thinker().cuda()
     thinker._enforce_eager = False
-    thinker.config.duplex_audio_encoder_cuda_graph_batch_sizes = [1, 2]
+    thinker._duplex_max_sessions = 3
     thinker.config.duplex_audio_encoder_cuda_graph_cache_buckets = [8, 24]
     assert thinker.build_streaming_audio_graph_encoder(unit_frames=24) is True
-    assert thinker._duplex_audio_cuda_graph_encoder is not None
+    assert thinker._duplex_audio_cuda_graph_encoder.max_batch == 3
     replay = mocker.spy(thinker._duplex_audio_cuda_graph_encoder, "_replay")
 
     graph_caches, eager_caches = [None] * 4, [None] * 4

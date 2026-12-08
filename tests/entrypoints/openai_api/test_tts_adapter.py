@@ -10,7 +10,7 @@ import base64
 import json
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, call
 
 import numpy as np
 import pytest
@@ -21,6 +21,7 @@ from transformers import PreTrainedTokenizerFast
 from transformers.models.qwen2.tokenization_qwen2 import PRETOKENIZE_REGEX
 from vllm.sampling_params import SamplingParams
 
+from tests.helpers.stage_metadata import make_stage_metadata
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.stage_diffusion_client import StageDiffusionClient
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
@@ -110,6 +111,7 @@ EXPECTED_MODEL_TYPES = {
     "indextts2_5",
     "auk",
     "gepard",
+    "kimi_audio",
 }
 
 
@@ -357,6 +359,16 @@ def test_auk_sampling_overrides_reach_stage1_pipeline(auk_adapter, mocker):
     diffusion_stage = RecordingDiffusionStage()
     orchestrator = object.__new__(Orchestrator)
     orchestrator.stage_pools = [StagePool(0, source_stage), StagePool(1, diffusion_stage)]
+    orchestrator.stage_metadata = [
+        make_stage_metadata(),
+        make_stage_metadata(
+            stage_id=1,
+            stage_type="diffusion",
+            final_output=True,
+            engine_input_source=diffusion_stage.engine_input_source,
+            custom_process_input_func=diffusion_stage.custom_process_input_func,
+        ),
+    ]
     orchestrator._cfg_tracker = CfgCompanionTracker()
     orchestrator.duplex_control_plane = None
     orchestrator._running_counter = None
@@ -1208,6 +1220,33 @@ def test_step_audio2_request_budget_reaches_engine(limit):
     assert observed[1].max_tokens == 1
     assert default.max_tokens == 256
     assert decoder_default.max_tokens == 1
+
+
+def _step_audio2_engine(variant, encode=None):
+    return SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(step_audio2_variant=variant)),
+        get_tokenizer=AsyncMock(return_value=SimpleNamespace(encode=encode)),
+    )
+
+
+def test_step_audio2_base_encodes_upstream_segments():
+    encode = Mock(side_effect=[[11], [22, 33]])
+    adapter = StepAudio2Adapter(SimpleNamespace(engine_client=_step_audio2_engine("base", encode)))
+
+    prepared = asyncio.run(adapter.build(OpenAICreateSpeechRequest(input="hello", instructions="Read."), [], False))
+
+    assert prepared.prompt == {"prompt_token_ids": [11, 22, 33]}
+    assert encode.call_args_list == [
+        call("Read.\n", add_special_tokens=False),
+        call("hello<tts_start>", add_special_tokens=False),
+    ]
+    assert prepared.model_type == "step_audio2"
+
+
+def test_step_audio2_rejects_unknown_variant():
+    adapter = StepAudio2Adapter(SimpleNamespace(engine_client=_step_audio2_engine("unknown")))
+    with pytest.raises(ValueError, match="unknown"):
+        asyncio.run(adapter.build(OpenAICreateSpeechRequest(input="hello"), [], False))
 
 
 def test_voxtral_prompt_builder_is_sync():

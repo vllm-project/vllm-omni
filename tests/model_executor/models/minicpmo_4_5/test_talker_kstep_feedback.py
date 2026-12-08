@@ -1439,6 +1439,14 @@ def test_cuda_kstep_parameters_reuse_staging_and_refresh_changes(monkeypatch):
     states["a"]["codec_top_k"] = 7
     prepare()
     assert workspace.top_k.tolist() == [7, 0]
+    states["a"]["codec_stop_token_ids"] = [3, 9]
+    prepare()
+    assert workspace.stop_mask[0].nonzero().flatten().tolist() == [3, 9]
+    assert not workspace.stop_mask[1].any()
+    states["a"]["codec_stop_token_ids"] = [7]
+    prepare(("b", "a"))
+    assert not workspace.stop_mask[0].any()
+    assert workspace.stop_mask[1].nonzero().flatten().tolist() == [7]
     assert pointers == {key: value.data_ptr() for key, value in model._cuda_kstep_host_staging.items()}
 
 
@@ -1552,6 +1560,28 @@ def test_mid_block_stop_keeps_late_frames_as_stop_rows():
     assert state["finished"] is True
 
 
+def test_terminal_kstep_tail_preserves_stop_rows_without_emitting_audio():
+    model = _make_talker(k_step_frames=8, scripted_samples=[])
+    model._host_sample_empty_delta = torch.empty((0, 1), dtype=torch.long)
+    model._request_audio_states["finished"] = {"finished": True}
+    model._request_audio_states["running"] = {"finished": False}
+    hidden = torch.zeros((16, 8))
+    finished = {"req_id": "finished"}
+    running = {"req_id": "running"}
+
+    assert model.terminal_kstep_tail(hidden, [finished, running]) is None
+    assert model.terminal_kstep_tail(hidden, [{**finished, "native_duplex": True}]) is None
+
+    tail = model.terminal_kstep_tail(hidden, [finished])
+    assert tail is not None
+    out, stops = tail
+    assert out.text_hidden_states is hidden
+    assert out.multimodal_outputs["codes"]["audio"][0].shape == (0, 1)
+    assert out.multimodal_outputs["meta"]["codec_frame_valid"][0].numel() == 0
+    assert bool(out.multimodal_outputs["meta"]["finished"][0])
+    assert stops.argmax(dim=1).tolist() == [1]
+
+
 def test_stop_id_finishes_request_through_device_state_greedy():
     """A codec stop id finishes the request via the device state alone.
 
@@ -1660,7 +1690,7 @@ def _single_frame_eos(drain: int, previous: list[int], current: list[int]) -> tu
     Retained codes belong to the prompt's conditioning prefix; only this
     condition's decode frames advance the silent and quiet run counters.
     """
-    from tests.model_executor.models.minicpmo_4_5.test_talker_mrv2 import _batch, _req_states, _talker
+    from tests.model_executor.models.minicpmo_4_5.test_minicpmo_talker_output import _batch, _req_states, _talker
 
     talker = _talker()
     prefix = [0] * 4 + previous
