@@ -19,9 +19,6 @@ from vllm_omni.diffusion.models.minimax_h3.lora import (
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
-# The ten Diffusers-layout artifacts published at lightx2v/Minimax-h3-Turbo,
-# with the contract each one implies. The ComfyUI export of an artifact is a
-# fused-QKV re-packing of the same weights and is not served.
 ARTIFACTS = [
     ("minimax_h3_fl2v_turbo_4step_v0.1.safetensors", "fl2v", 4, _TURBO_VIDEO_SHIFT_544P),
     ("minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors", "fl2v", 4, _TURBO_VIDEO_SHIFT_768P),
