@@ -1,9 +1,10 @@
-# Target vLLM release: v0.35.0rc2 at commit
-# c16520179720fa8b49a6c0af2333fee21c33bafc, the same identity the CUDA and ROCm
+# Target vLLM release: v0.35.0 at commit
+# 4cc0dd4cb95e7cbe783e2532778520cfda95b914, the same identity the CUDA and ROCm
 # builds use. Keep VLLM_VERSION and VLLM_COMMIT aligned with the target vLLM
 # release on every rebase, here and in .buildkite/intel/pipeline-intel.yml.
 #
-# No vllm/vllm-openai-xpu image is published for that tag, so the base stays
+# The published vllm/vllm-openai-xpu:v0.35.0 image ships Python 3.14, which
+# vLLM-Omni (requires-python <3.14) does not support yet, so the base stays
 # the published v0.34.0 image (VLLM_BASE_TAG). It supplies the XPU runtime:
 # Python 3.12, torch-xpu, Triton, oneCCL/UCX+NIXL and the pinned
 # UMD/compute-runtime stack. The Omni layer then replaces the base's vLLM with
@@ -42,9 +43,9 @@ COPY . .
 
 ENV VLLM_OMNI_TARGET_DEVICE=xpu
 
-ARG VLLM_VERSION=v0.35.0rc2
-ARG VLLM_COMMIT=c16520179720fa8b49a6c0af2333fee21c33bafc
-ARG VLLM_XPU_WHEEL_SHA256=27f53f4befb6c5342412a337708209fd81c87ea680991df50e7cc059f6b8c6a2
+ARG VLLM_VERSION=v0.35.0
+ARG VLLM_COMMIT=4cc0dd4cb95e7cbe783e2532778520cfda95b914
+ARG VLLM_XPU_WHEEL_SHA256=21ad49f366907eeaa604ba81659b8bcf21ee4c7a725c0e2399d04fdce002488b
 
 # Install the target vLLM and keep the base's matching XPU Torch and Triton.
 # Exclude the separate triton-xpu package, which would overwrite Triton.

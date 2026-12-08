@@ -1,7 +1,8 @@
-# Docker Hub has no vllm/vllm-openai image for v0.35.0rc2. Keep the
-# digest-pinned v0.34.0 image as the builder/runtime base and replace its vLLM
-# with the exact rc2 wheel below. Replace the base once a matching image is
-# published.
+# The published vllm/vllm-openai:v0.35.0 image ships Python 3.14, which
+# vLLM-Omni (requires-python <3.14) does not support yet. Keep the
+# digest-pinned v0.34.0 image (Python 3.12) as the builder/runtime base and
+# replace its vLLM with the exact release wheel below. Move the base once Omni
+# supports Python 3.14.
 ARG BASE_IMAGE=vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
 FROM ${BASE_IMAGE}
 # The base's optional EFA NCCL override conflicts with Torch 2.14 metadata.
@@ -9,9 +10,9 @@ FROM ${BASE_IMAGE}
 ENV UV_OVERRIDE=""
 
 # Install and verify the same vLLM source and package identity as CUDA CI:
-# v0.35.0rc2, release branch and tag at this commit.
-ARG VLLM_PRECOMPILED_WHEEL_COMMIT=c16520179720fa8b49a6c0af2333fee21c33bafc
-ARG VLLM_VERSION=0.35.0rc2
+# v0.35.0, release tag at this commit.
+ARG VLLM_PRECOMPILED_WHEEL_COMMIT=4cc0dd4cb95e7cbe783e2532778520cfda95b914
+ARG VLLM_VERSION=0.35.0
 # CUDA variant directory of https://wheels.vllm.ai/<commit>/. It selects which
 # build of vLLM's compiled extensions is installed; the commit publishes cu132
 # for x86_64 and aarch64 and no cu130 index.

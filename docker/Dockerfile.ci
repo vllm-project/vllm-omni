@@ -1,10 +1,11 @@
-# Target vLLM v0.35.0rc2 (release branch and tag at the commit below).
-# Docker Hub has no vllm/vllm-openai image for v0.35.0rc2, so the digest-pinned
-# v0.34.0 image stays as the builder/runtime base and its vLLM is replaced by
-# the exact rc2 wheel from the commit-scoped index. Package identity is
-# verified below. Replace the base once a matching image is published.
-ARG VLLM_PRECOMPILED_WHEEL_COMMIT=c16520179720fa8b49a6c0af2333fee21c33bafc
-ARG VLLM_VERSION=0.35.0rc2
+# Target vLLM v0.35.0 (release tag at the commit below).
+# The published vllm/vllm-openai:v0.35.0 image ships Python 3.14, which
+# vLLM-Omni (requires-python <3.14) does not support yet, so the digest-pinned
+# v0.34.0 image (Python 3.12) stays as the builder/runtime base and its vLLM is
+# replaced by the exact release wheel from the commit-scoped index. Package
+# identity is verified below. Move the base once Omni supports Python 3.14.
+ARG VLLM_PRECOMPILED_WHEEL_COMMIT=4cc0dd4cb95e7cbe783e2532778520cfda95b914
+ARG VLLM_VERSION=0.35.0
 # CUDA variant directory of https://wheels.vllm.ai/<commit>/. It selects which
 # build of vLLM's compiled extensions is installed; the commit publishes cu132
 # for x86_64 and aarch64 and no cu130 index.
