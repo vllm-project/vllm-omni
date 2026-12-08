@@ -202,9 +202,12 @@ def benchmark_expert_share(
         print(f"        experts: skipped, {error.__class__.__name__}: {str(error).splitlines()[0]}")
         torch.accelerator.empty_cache()
         return
-    reduction = "deterministic" if deterministic else "atomic"
+    if args.head_dim % 64 or args.expert_dim % 32:
+        expert_path = "PyTorch fallback"
+    else:
+        expert_path = "deterministic reduction" if deterministic else "atomic reduction"
     print(
-        f"        experts ({reduction} reduction): {expert_us:.1f} us -> routing share "
+        f"        experts ({expert_path}): {expert_us:.1f} us -> routing share "
         f"{reference_total / (reference_total + expert_us) * 100:.1f}% (reference) "
         f"-> {fused_total / (fused_total + expert_us) * 100:.1f}% (fused); "
         f"MoE-layer speedup {(reference_total + expert_us) / (fused_total + expert_us):.2f}x"

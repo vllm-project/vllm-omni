@@ -329,11 +329,16 @@ def main():
         return
     from vllm_omni.platforms import current_omni_platform
 
-    platform = "musa" if current_omni_platform.is_musa() else "cuda"
-    if platform == "cuda" and args.mode == "routed":
-        raise ValueError("CUDA FlashInfer includes routing. Use --mode dispatch. Pre-routed inputs require MUSA.")
-    if platform == "musa":
+    if current_omni_platform.is_musa():
+        platform = "musa"
         from vllm_omni.diffusion.models.magi2.layers.musa import fused_moe_kernels as kernels
+    elif current_omni_platform.is_cuda():
+        platform = "cuda"
+        if args.mode == "routed":
+            raise ValueError("CUDA FlashInfer includes routing. Use --mode dispatch. Pre-routed inputs require MUSA.")
+    else:
+        print(json.dumps({"status": "skip", "reason": "Benchmark requires NVIDIA CUDA or MUSA"}))
+        return
     moe = importlib.import_module(f"vllm_omni.diffusion.models.magi2.layers.{platform}.mh_moe")
 
     root = Path(__file__).resolve().parents[2]

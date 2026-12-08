@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """CPU contracts for the benchmark, independent of GPU availability."""
 
+import json
 import os
 import sys
 from types import SimpleNamespace
@@ -18,6 +19,18 @@ def test_shape_sweep_and_cli_validation():
     for args in (["--iters", "0"], ["--warmup", "-1"], ["--top-k", "257"], ["--tokens", "0"]):
         with pytest.raises(SystemExit):
             bench.parse_args(args)
+
+
+def test_rocm_device_skips_nvidia_dispatch(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["benchmark"])
+    torch = SimpleNamespace(version=SimpleNamespace(hip="6.4"), cuda=SimpleNamespace(is_available=lambda: True))
+    platform = SimpleNamespace(is_musa=lambda: False, is_cuda=lambda: False)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "vllm_omni.platforms", SimpleNamespace(current_omni_platform=platform))
+
+    bench.main()
+
+    assert json.loads(capsys.readouterr().out)["status"] == "skip"
 
 
 @pytest.mark.parametrize("values", [[], [0], [-1], [float("nan")], [float("inf")]])
