@@ -761,8 +761,9 @@ class MiniMaxH3ImagePipeline(
         sigmas = minimax_h3_image_run_sigmas(self.pdd_sigmas)
         sigma_values = torch.tensor(sigmas, dtype=torch.float32, device=self.device)
         deltas = sigma_values[:-1] - sigma_values[1:]
+        adaln_steps = ()
         if self._prefill_adaln and not reference_isolation_enabled(self.od_config):
-            self.transformer.prefill_adaln_projections(
+            adaln_steps = self.transformer.prefill_adaln_projections(
                 branch.unique_step_timesteps(
                     t_video=1.0 - sigma,
                     t_audio=1.0 - sigma,
@@ -795,6 +796,7 @@ class MiniMaxH3ImagePipeline(
                 velocity, _ = self.transformer(
                     pdd_step=step,
                     refined_text=refined_text,
+                    adaln_step=adaln_steps[step] if adaln_steps else None,
                     **kwargs,
                 )
                 _euler_target_step(video_rows, velocity, n_cond, deltas[step])

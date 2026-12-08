@@ -366,6 +366,40 @@ def test_image_adaln_prefill_stages_only_missing_projections_once(mocker):
         assert cache._bytes == cache.max_bytes
 
 
+@torch.no_grad()
+def test_image_adaln_reuses_prepared_embeddings_and_exact_digests(mocker):
+    model = h3.MiniMaxH3DiTModel.__new__(h3.MiniMaxH3DiTModel)
+    torch.nn.Module.__init__(model)
+    model.adaln_cache = MiniMaxH3RuntimeAdalnCache()
+    model.time_embedder = torch.nn.Identity()
+    model.blocks = torch.nn.ModuleList()
+    projection = mocker.Mock()
+    model.final_layer = SimpleNamespace(adaln_proj=projection)
+    model.eval()
+
+    short = torch.arange(4.0).reshape(1, 4)
+    long = torch.arange(8.0).reshape(2, 4)
+    embeddings = (short, long, short)
+    steps = model.prefill_adaln_projections(embeddings)
+    expected = [tensor_digest(embedding) for embedding in embeddings]
+    assert [step.digest for step in steps] == expected
+    assert all(step.embedding is embedding for step, embedding in zip(steps, embeddings, strict=True))
+    projection.prefill_projections.assert_called_once_with({expected[0]: short, expected[1]: long})
+
+    rehash = mocker.patch("vllm_omni.diffusion.cache.exact_projection_cache.tensor_digest")
+    for step in steps:
+        model.adaln_cache.prepare(step.embedding, digest=step.digest)
+        assert model.adaln_cache._key == step.digest
+        assert model.adaln_cache._input() is step.embedding
+    rehash.assert_not_called()
+
+    handle = model.time_embedder.register_forward_pre_hook(lambda *_: None)
+    try:
+        assert model.prefill_adaln_projections(embeddings) == ()
+    finally:
+        handle.remove()
+
+
 @pytest.mark.parametrize(("tp_size", "compiling"), [(1, True), (2, False)], ids=["compiling", "tp2"])
 def test_image_adaln_prefill_skips_unsupported_execution(mocker, tp_size, compiling):
     mocker.patch("vllm.distributed.get_tensor_model_parallel_world_size", return_value=tp_size)

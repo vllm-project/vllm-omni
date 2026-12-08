@@ -81,6 +81,14 @@ class MiniMaxH3RefinedText:
     rows: torch.Tensor | None = field(default=None, init=False)
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class MiniMaxH3AdalnStep:
+    """One step's immutable timestep embedding and its exact cache digest."""
+
+    embedding: torch.Tensor
+    digest: str
+
+
 # Packed multi-request forwards require the attention backend to actually
 # consume cu_seqlens as a block-diagonal plan (not a padding-mask rebuild that
 # spans the full packed row). The pipeline gates on this capability before
@@ -1060,15 +1068,31 @@ class MiniMaxH3DiTModel(nn.Module):
                     parameter.missing_param_init = "error"
         self.vsa_gates_enabled = True
 
-    def prefill_adaln_projections(self, timestep_groups: Iterable[torch.Tensor]) -> None:
-        """Prepare all missing AdaLN outputs with one upload per projection."""
-        embeddings = {}
-        for timesteps in timestep_groups:
-            embedding = self.time_embedder(timesteps)
-            embeddings[tensor_digest(embedding)] = embedding
+    def prefill_adaln_projections(self, timestep_groups: Iterable[torch.Tensor]) -> tuple[MiniMaxH3AdalnStep, ...]:
+        """Fill missing projections and prepare exact cache inputs for an image request."""
+        if (
+            self.training
+            or not self.adaln_cache.max_bytes
+            or torch.is_grad_enabled()
+            or torch.compiler.is_compiling()
+            or self.adaln_cache._has_forward_hooks(self.time_embedder)
+        ):
+            return ()
+
+        step_embeddings = [self.time_embedder(timesteps) for timesteps in timestep_groups]
+        if not step_embeddings:
+            return ()
+        host_values = torch.cat([embedding.flatten() for embedding in step_embeddings]).cpu()
+        host_embeddings = host_values.split([embedding.numel() for embedding in step_embeddings])
+        steps = tuple(
+            MiniMaxH3AdalnStep(embedding, tensor_digest(host.reshape(embedding.shape)))
+            for embedding, host in zip(step_embeddings, host_embeddings, strict=True)
+        )
+        embeddings = {step.digest: step.embedding for step in steps}
         for layer in (*self.blocks, self.final_layer):
             check_request_cancellation()
             layer.adaln_proj.prefill_projections(embeddings)
+        return steps
 
     def independently_managed_offload_paths(self) -> frozenset[str]:
         """Declare CPU projections that retain their own staging under DLO."""
@@ -1366,6 +1390,7 @@ class MiniMaxH3DiTModel(nn.Module):
         num_requests: int = 1,
         global_positions: torch.Tensor | None = None,
         refined_text: MiniMaxH3RefinedText | None = None,
+        timestep_embedding: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Build this rank's packed multimodal embedding rows.
 
@@ -1458,7 +1483,7 @@ class MiniMaxH3DiTModel(nn.Module):
             audio_embed.to(_BF16_DTYPE)[: audio_local_pos.shape[0]],
         )
 
-        t_emb = self.time_embedder(unique_timesteps)
+        t_emb = self.time_embedder(unique_timesteps) if timestep_embedding is None else timestep_embedding
         return embeddings, t_emb
 
     def create_reference_kv_state(
@@ -1507,6 +1532,7 @@ class MiniMaxH3DiTModel(nn.Module):
         *,
         pdd_step: int | None = None,
         refined_text: MiniMaxH3RefinedText | None = None,
+        adaln_step: MiniMaxH3AdalnStep | None = None,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Packed inference forward.
@@ -1534,6 +1560,9 @@ class MiniMaxH3DiTModel(nn.Module):
         token_tags = _required_kwarg(kwargs, "token_tags").view(-1).to(torch.long)
         skip_mask_out_condition = bool(kwargs.get("skip_mask_out_condition", False))
         text_selected = _required_kwarg(kwargs, "prompt_embeds")
+        control_rows = kwargs.get("control_rows")
+        if control_rows is not None:
+            adaln_step = None
 
         img_pos = self._pos_ids(_required_kwarg(kwargs, "img_pos_info"), "img_pos_info")
         audio_pos = self._pos_ids(_required_kwarg(kwargs, "audio_pos_info"), "audio_pos_info")
@@ -1702,6 +1731,7 @@ class MiniMaxH3DiTModel(nn.Module):
             local_span=local_span,
             global_positions=(compact_local_positions if compact_reference and local_len != seq_len else None),
             refined_text=refined_text,
+            timestep_embedding=adaln_step.embedding if adaln_step is not None else None,
         )
 
         combined_indices = (inverse_indices * MINIMAX_H3_ADALN_MODALITY_NUM + token_tags.clamp(min=0)).to(device)
@@ -1765,7 +1795,6 @@ class MiniMaxH3DiTModel(nn.Module):
                     )
                 block_video_layout = reference_kv_state._compact_video_layout
 
-        control_rows = kwargs.get("control_rows")
         control_scale = float(kwargs.get("control_context_scale", 1.0))
         if not math.isfinite(control_scale) or control_scale < 0:
             raise ValueError("control_context_scale must be finite and nonnegative")
@@ -1802,7 +1831,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 num_requests=num_requests,
             )
         if getattr(self, "adaln_cache", None) is not None:
-            self.adaln_cache.prepare(t_emb)
+            self.adaln_cache.prepare(t_emb, digest=adaln_step.digest if adaln_step is not None else None)
 
         last_block = len(self.blocks) - 1
         handover = {}
