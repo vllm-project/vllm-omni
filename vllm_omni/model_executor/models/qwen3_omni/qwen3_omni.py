@@ -2175,6 +2175,7 @@ class Qwen3OmniMoeForConditionalGeneration(
             return
         # Release graphs that read the old Snake buffers before allocating replacements.
         self.code2wav.release_cudagraph()
+        self.code2wav.disable_time_major_conv()
         if (stream := getattr(self, "codec_stream", None)) is not None:
             stream.reset()
         self._code2wav_capture_pending = False

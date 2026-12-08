@@ -292,6 +292,10 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
 
     _time_major_stack = None
 
+    def disable_time_major_conv(self) -> None:
+        """Drop the time-major stack and its GEMM-layout weight copies."""
+        self._time_major_stack = None
+
     def enable_time_major_conv(self) -> None:
         """Run the upsample + decoder convs time-major: one tensor-core GEMM per conv.
 
@@ -299,7 +303,13 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
         precompute_snake_caches() and before CUDA graph capture. The stack keeps
         GEMM-layout weight copies, so call it again after every weight reload.
         """
+        self._time_major_stack = None
         if not self._time_major_conv:
+            return
+        from vllm.triton_utils import HAS_TRITON
+
+        if not HAS_TRITON and next(self.parameters()).is_cuda:
+            logger.warning("codec_time_major_conv requires Triton on CUDA; keeping the reference Code2Wav decoder")
             return
         from vllm_omni.model_executor.models.qwen3_tts.tokenizer_12hz.time_major_stack import (
             TimeMajorConvStack,
@@ -473,6 +483,7 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
             )
             if (
                 self._cudnn_benchmark
+                and self._time_major_stack is None
                 and hidden.is_cuda
                 and torch.version.hip is None
                 and not torch.cuda.is_current_stream_capturing()

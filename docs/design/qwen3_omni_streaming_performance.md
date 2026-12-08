@@ -140,7 +140,10 @@ time-major conv stack (`tokenizer_12hz/time_major_stack.py`): one tensor-core
 GEMM per convolution on `[batch, time, channels]` activations. Decoding
 semantics are unchanged; the stack applies Code2Wav's two-sided transposed-conv
 trim, and arithmetic is not bitwise-equivalent to the NCT path. It keeps
-GEMM-layout weight copies built after weight loading. Like the other codec
+GEMM-layout weight copies outside `state_dict()` (~108 MiB in BF16, ~216 MiB
+in FP32; doubled when `talker_first_audio` is enabled). The copies survive
+`release_cudagraph()` and are dropped and rebuilt on weight reload. Like the
+other codec
 kernel options, the Talker's first-frame decoder must use the same setting as
 Code2Wav, so set it in the shared connector extra. Streaming requests admitted
 to a `codec_state_slots` slot are decoded by the stateful `CodecStream` and do

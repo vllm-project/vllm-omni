@@ -107,7 +107,39 @@ def test_weight_reload_rebuilds_the_stack_after_the_snake_caches():
     model.process_weights_after_loading()
 
     calls = [name for name, _, _ in model.code2wav.method_calls]
-    assert calls == ["release_cudagraph", "precompute_snake_caches", "enable_time_major_conv"]
+    assert calls == [
+        "release_cudagraph",
+        "disable_time_major_conv",
+        "precompute_snake_caches",
+        "enable_time_major_conv",
+    ]
+
+
+@torch.inference_mode()
+def test_weight_reload_clears_stale_stack_when_snake_precompute_fails(monkeypatch):
+    from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
+
+    code2wav = make_code2wav(monkeypatch, {"codec_fused_snake": True, "codec_time_major_conv": True})
+    model = object.__new__(Qwen3OmniMoeForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    model.code2wav = code2wav
+    model._code2wav_warmup_done = False
+
+    model.process_weights_after_loading()
+    assert code2wav._time_major_stack is not None
+
+    hidden = torch.randn(1, 2, code2wav.config.hidden_size)
+    before = code2wav._decode_waveform(hidden)
+    with torch.no_grad():
+        code2wav.decoder[-1].conv.bias.add_(0.25)
+
+    monkeypatch.setattr(code2wav, "precompute_snake_caches", MagicMock(side_effect=RuntimeError("boom")))
+    model.process_weights_after_loading()
+
+    assert code2wav._time_major_stack is None
+    after = code2wav._decode_waveform(hidden)
+    assert not torch.allclose(before, after)
+    torch.testing.assert_close(after, reference_waveform(code2wav, hidden), rtol=0, atol=0)
 
 
 def test_first_frame_decoder_builds_the_stack_after_loading():
@@ -121,4 +153,21 @@ def test_first_frame_decoder_builds_the_stack_after_loading():
     decoder.load_weights(iter(()))
 
     calls = [name for name, _, _ in code2wav.method_calls]
-    assert calls == ["load_weights", "precompute_snake_caches", "enable_time_major_conv"]
+    assert calls == ["disable_time_major_conv", "load_weights", "precompute_snake_caches", "enable_time_major_conv"]
+
+
+def test_first_frame_reload_clears_stale_stack_on_failure(monkeypatch):
+    from vllm_omni.model_executor.models.qwen3_omni.first_frame_decoder import Qwen3OmniFirstFrameDecoder
+
+    code2wav = make_code2wav(monkeypatch, {"codec_fused_snake": True, "codec_time_major_conv": True})
+    code2wav.precompute_snake_caches()
+    code2wav.enable_time_major_conv()
+    assert code2wav._time_major_stack is not None
+
+    decoder = Qwen3OmniFirstFrameDecoder(code2wav, sample_rate=24000)
+    monkeypatch.setattr(code2wav, "load_weights", lambda _w: set())
+    monkeypatch.setattr(code2wav, "precompute_snake_caches", MagicMock(side_effect=RuntimeError("boom")))
+
+    with pytest.raises(RuntimeError, match="boom"):
+        decoder.load_weights(iter(()))
+    assert code2wav._time_major_stack is None

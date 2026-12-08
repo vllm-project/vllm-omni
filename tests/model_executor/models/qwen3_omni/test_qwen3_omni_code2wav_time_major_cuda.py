@@ -50,3 +50,12 @@ def test_time_major_stack_replays_in_cuda_graph(monkeypatch):
     torch.accelerator.synchronize()
 
     torch.testing.assert_close(captured, eager, rtol=0, atol=0)
+
+
+def test_time_major_stack_falls_back_without_triton_on_cuda(monkeypatch):
+    import vllm.triton_utils as triton_utils
+
+    model = _cuda_code2wav(monkeypatch, torch.bfloat16)
+    monkeypatch.setattr(triton_utils, "HAS_TRITON", False)
+    model.enable_time_major_conv()
+    assert model._time_major_stack is None

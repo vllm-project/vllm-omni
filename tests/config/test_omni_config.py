@@ -2040,6 +2040,7 @@ async def test_first_audio_uses_resolved_worker_checkpoints(
         ({"codec_cudnn_fp32_fallback": False}, False),
         ({"codec_cudnn_benchmark": True}, False),
         ({"codec_fused_snake": False}, False),
+        ({"codec_time_major_conv": True}, False),
         ({"codec_cudnn_fp32_fallback": True, "codec_graph_batch_sizes": [4]}, True),
     ],
 )
