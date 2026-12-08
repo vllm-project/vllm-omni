@@ -1090,26 +1090,29 @@ class OpenAIFullDuplexConnection:
             async for output in gen:
                 outputs = getattr(output, "outputs", None) or ()
                 delta = (outputs[0].text or "") if outputs else ""
+                finished = bool(outputs) and getattr(outputs[0], "finish_reason", None) is not None
+                if streaming_cleaner is not None:
+                    # Same convention as /v1/audio/transcriptions streaming:
+                    # the cleaner consumes raw model deltas and returns only
+                    # the cleaned increments, so the model's raw framing never
+                    # reaches the client. The terminal completion is forwarded
+                    # even when its text is empty: delimiter-free text stays
+                    # buffered inside the cleaner until ``finished=True``, so
+                    # skipping a textless terminal chunk would complete the
+                    # turn with an empty transcript.
+                    if delta or finished:
+                        delta = streaming_cleaner.process_delta(delta, finished)
                 if delta:
-                    if streaming_cleaner is not None:
-                        # Same convention as /v1/audio/transcriptions
-                        # streaming: the cleaner consumes raw model deltas
-                        # and returns only the cleaned increments, so the
-                        # model's raw framing never reaches the client.
-                        delta = streaming_cleaner.process_delta(
-                            delta, getattr(outputs[0], "finish_reason", None) is not None
-                        )
-                    if delta:
-                        full_transcript += delta
-                        await self._send_event(
-                            {
-                                "type": "conversation.item.input_audio_transcription.delta",
-                                "event_id": _gen_id("evt"),
-                                "item_id": item_id,
-                                "content_index": 0,
-                                "delta": delta,
-                            }
-                        )
+                    full_transcript += delta
+                    await self._send_event(
+                        {
+                            "type": "conversation.item.input_audio_transcription.delta",
+                            "event_id": _gen_id("evt"),
+                            "item_id": item_id,
+                            "content_index": 0,
+                            "delta": delta,
+                        }
+                    )
         except Exception as exc:
             logger.warning("[realtime] transcription failed for %s: %s", item_id, exc, exc_info=True)
             await self._send_event(

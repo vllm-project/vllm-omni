@@ -206,6 +206,101 @@ async def test_transcription_session_over_wire() -> None:
     assert transcription.prompt == "board meeting"
 
 
+class _TerminalStopEngine(SimpleNamespace):
+    """``engine.generate`` ends with a textless ``finish_reason="stop"`` completion."""
+
+    def __init__(self, text_chunks: list[str]) -> None:
+        super().__init__(
+            model_config=SimpleNamespace(max_model_len=100),
+            default_sampling_params_list=[SamplingParams()],
+        )
+        self.text_chunks = list(text_chunks)
+
+    def generate(self, *, prompt, request_id, sampling_params_list, output_modalities):
+        chunks = self.text_chunks
+
+        async def _stream():
+            for chunk in chunks:
+                yield SimpleNamespace(outputs=[SimpleNamespace(text=chunk)])
+            # The terminal completion carries no text of its own — the model
+            # finished without another increment.
+            yield SimpleNamespace(outputs=[SimpleNamespace(text="", finish_reason="stop")])
+
+        return _stream()
+
+
+class _BufferingCleaner:
+    """The Ming3 streaming cleaner's delimiter-free buffering, in miniature.
+
+    Text without a framing tab stays buffered until ``finished=True`` — the
+    exact behavior that loses the whole transcript when the terminal chunk is
+    dropped from the cleaner's input.
+    """
+
+    def __init__(self) -> None:
+        self.raw_text = ""
+        self.emitted_text = ""
+
+    def process_delta(self, text_delta: str, finished: bool) -> str:
+        self.raw_text += text_delta
+        if "\t" not in self.raw_text:
+            if not finished:
+                return ""
+            processed = self.raw_text
+        else:
+            processed = self.raw_text.split("\t", 1)[1]
+        delta = processed[len(self.emitted_text) :]
+        self.emitted_text = processed
+        return delta
+
+
+@pytest.mark.asyncio
+async def test_model_interface_textless_terminal_completion_flushes_cleaner(monkeypatch) -> None:
+    """A textless terminal completion still flushes the streaming cleaner.
+
+    The model-interface path buffers delimiter-free text inside the streaming
+    cleaner until ``finished=True``; the terminal completion may carry no text
+    of its own, and skipping it would complete the turn with an empty
+    transcript while the buffered recognition text is silently dropped. Only
+    nonempty cleaned deltas may reach the client.
+    """
+
+    def _stub_resolve(self):
+        return object()
+
+    def _stub_build(self, model_cls, audio_b64, language, prompt):
+        return {"prompt": "model-interface"}, _BufferingCleaner()
+
+    monkeypatch.setattr(_TranscriptionConnection, "_resolve_transcription_model", _stub_resolve)
+    monkeypatch.setattr(_TranscriptionConnection, "_build_model_transcription_request", _stub_build)
+
+    hold = asyncio.Event()
+    websocket = _InboundFakeWebSocket(
+        [
+            _transcription_update(),
+            _audio_append(b"\x01\x02" * 100),
+            json.dumps({"type": "input_audio_buffer.commit"}),
+        ],
+        disconnect_event=hold,
+    )
+    connection = _make_connection(websocket, _TerminalStopEngine(["hello world"]))
+    conn_task = asyncio.create_task(connection.handle_connection())
+
+    assert await _wait_for(
+        lambda: bool(_events_of_type(websocket, "conversation.item.input_audio_transcription.completed"))
+    ), f"transcription never completed; got: {[e.get('type') for e in _sent_events(websocket)]}"
+    hold.set()
+    await asyncio.wait_for(conn_task, timeout=5.0)
+
+    events = _sent_events(websocket)
+    assert "error" not in [e["type"] for e in events]
+    completed = _events_of_type(websocket, "conversation.item.input_audio_transcription.completed")
+    assert len(completed) == 1
+    assert completed[0]["transcript"] == "hello world"
+    deltas = _events_of_type(websocket, "conversation.item.input_audio_transcription.delta")
+    assert [d["delta"] for d in deltas] == ["hello world"]
+
+
 @pytest.mark.asyncio
 async def test_transcription_session_turn_detection_null_disables_vad() -> None:
     """An explicit ``turn_detection: null`` update disables server VAD."""
