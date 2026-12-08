@@ -38,7 +38,6 @@ def _collective_worker(rank, rendezvous, backend):
 
             @property
             def encoder_component(self):
-                # The resident VAE exposes an encoder proxy; the stub encodes itself.
                 return self
 
             def is_distributed_enabled(self):
