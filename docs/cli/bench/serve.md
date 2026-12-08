@@ -769,8 +769,8 @@ response. The speak-open chunk may sit in an earlier turn of the stats: a chunk 
 its append arrived, which under backlog is the previous one. So the key can be present on a row whose
 `duplex_busy_rtf` is withheld for missing stage work. A turn drops spans that arrive after it is final and counts
 them in `late_spans`; when such a turn has chunks after its last last-stage work that were submitted before the
-candidate chunk, the speak-open chunk's work may be among the dropped spans, so the key is withheld rather than
-started later. `num_duplex_stats_ttfp_ms_samples` against `num_duplex_response_ttfp_ms_samples` shows how many
+candidate chunk and after the last chunk that worked for earlier audio, the speak-open chunk's work may be among
+the dropped spans, so the key is withheld rather than started later. `num_duplex_stats_ttfp_ms_samples` against `num_duplex_response_ttfp_ms_samples` shows how many
 responses were withheld. It assumes the last stage works only while the model speaks,
 as on MiniCPM-o 4.5; on a pipeline whose last stage runs on every chunk it would count listening time. OmniInteract
 and Omni-DuplexEval report it; the Seed-TTS per-turn stats do not.

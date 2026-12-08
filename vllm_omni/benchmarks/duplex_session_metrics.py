@@ -16,7 +16,7 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from vllm_omni.metrics.definitions import compute_audio_rtf
 
@@ -176,8 +176,8 @@ def session_stats_speak_open_ttfp_ms(
 
     The speak-open chunk is the epoch's earliest chunk whose work on ``audio_stage_id`` starts after
     the previous response's audio and before this response's first audio piece. None unless the
-    response's turn is final and bound to it alone, or when an earlier chunk's work may have been
-    dropped as a late span (see ``_late_spans_may_hold``).
+    response's turn is final and bound to it alone, or when the real speak-open chunk's work may have
+    been dropped as a late span (see ``_late_spans_may_hold``).
     """
     turn = next(
         (t for t in turns if isinstance(t, Mapping) and response_id in (t.get("response_ids") or ())),
@@ -196,30 +196,45 @@ def session_stats_speak_open_ttfp_ms(
     if first is None:
         return None
     previous = max((ns for rid, ns in pieces if rid != response_id and ns < first), default=None)
-    opened = [
-        int(chunk["submitted_ns"])
+    chunks = [
+        (int(chunk["submitted_ns"]), _stage_work_starts(chunk, audio_stage_id))
         for t in epoch_turns
         for chunk in t.get("chunks") or ()
-        if isinstance(chunk, Mapping)
-        and isinstance(chunk.get("submitted_ns"), int)
-        and any(
-            (previous is None or int(span[0]) > previous) and int(span[0]) < first
-            for work in chunk.get("stage_work") or ()
-            if isinstance(work, Mapping) and work.get("stage_id") == audio_stage_id
-            for span in work.get("spans") or ()
-        )
+        if isinstance(chunk, Mapping) and isinstance(chunk.get("submitted_ns"), int)
     ]
-    if not opened or any(_late_spans_may_hold(t, audio_stage_id, min(opened)) for t in epoch_turns):
+    opened = [
+        submitted
+        for submitted, starts in chunks
+        if any((previous is None or start > previous) and start < first for start in starts)
+    ]
+    if not opened:
+        return None
+    # Chunks are handled in order, so one submitted before the last chunk that worked for earlier
+    # audio cannot open this response.
+    after = max(
+        (submitted for submitted, starts in chunks if previous is not None and any(s <= previous for s in starts)),
+        default=None,
+    )
+    if any(_late_spans_may_hold(t, audio_stage_id, after_ns=after, before_ns=min(opened)) for t in epoch_turns):
         return None
     return round((first - min(opened)) / 1e6, 3)
 
 
-def _late_spans_may_hold(turn: Mapping[str, object], audio_stage_id: int, before_ns: int) -> bool:
-    """Whether ``turn`` dropped spans that could be the work of a chunk submitted before ``before_ns``.
+def _stage_work_starts(chunk: Mapping[str, Any], stage_id: int) -> list[int]:
+    return [
+        int(span[0])
+        for work in chunk.get("stage_work") or ()
+        if isinstance(work, Mapping) and work.get("stage_id") == stage_id
+        for span in work.get("spans") or ()
+    ]
+
+
+def _late_spans_may_hold(turn: Mapping[str, Any], audio_stage_id: int, *, after_ns: int | None, before_ns: int) -> bool:
+    """Whether ``turn`` dropped spans that could be the speak-open work of a chunk submitted in between.
 
     A final turn counts spans that arrive after it became final in ``late_spans`` instead of keeping
-    them. Its chunks after the last one with ``audio_stage_id`` work show no such work; if one was
-    submitted before the candidate, it may be the real speak-open chunk.
+    them. Its chunks after the last one with ``audio_stage_id`` work show no such work; one submitted
+    after ``after_ns`` and before the candidate (``before_ns``) may be the real speak-open chunk.
     """
     late = turn.get("late_spans")
     if not turn.get("final") or not isinstance(late, int) or late <= 0:
@@ -228,16 +243,12 @@ def _late_spans_may_hold(turn: Mapping[str, object], audio_stage_id: int, before
         (c for c in turn.get("chunks") or () if isinstance(c, Mapping) and isinstance(c.get("submitted_ns"), int)),
         key=lambda c: int(c["submitted_ns"]),
     )
-    worked = [
-        index
-        for index, chunk in enumerate(chunks)
-        if any(
-            isinstance(work, Mapping) and work.get("stage_id") == audio_stage_id and work.get("spans")
-            for work in chunk.get("stage_work") or ()
-        )
-    ]
+    worked = [index for index, chunk in enumerate(chunks) if _stage_work_starts(chunk, audio_stage_id)]
     trailing = chunks[worked[-1] + 1 :] if worked else chunks
-    return any(int(chunk["submitted_ns"]) < before_ns for chunk in trailing)
+    return any(
+        (after_ns is None or int(chunk["submitted_ns"]) > after_ns) and int(chunk["submitted_ns"]) < before_ns
+        for chunk in trailing
+    )
 
 
 def apply_session_stats_to_request_metrics(

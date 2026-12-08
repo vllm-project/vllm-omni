@@ -506,6 +506,42 @@ def test_stats_ttfp_with_the_speak_open_span_reaching_a_finalized_previous_turn(
     assert report["mean_duplex_stats_ttfp_ms"] == (300.0 if late else 850.0)
 
 
+def test_stats_ttfp_withholds_only_the_response_a_dropped_span_could_open() -> None:
+    """Turn 0 ends with a listening chunk and has a late span: only r1 could have opened there.
+
+    r2's speak-open work starts after r1's audio, and chunks are handled in order, so a chunk submitted
+    before r1's Code2Wav work cannot open r2.
+    """
+
+    def spoken(turn_id, rid, chunks, audio_ms):
+        return {
+            "epoch": 0,
+            "turn_id": turn_id,
+            "status": "done",
+            "final": True,
+            "late_spans": 1,
+            "response_ids": [rid],
+            "chunks": chunks,
+            "audio": [{"response_id": rid, "emitted_ns": ms * _MS, "duration_ms": 100.0} for ms in audio_ms],
+        }
+
+    turns = [
+        spoken(
+            0, "r0", [_stats_chunk(1, 0, 280, {2: [(230, 40)]}), _stats_chunk(2, 1000, 1100, {0: [(1010, 90)]})], [300]
+        ),
+        spoken(1, "r1", [_stats_chunk(3, 2000, 2350, {2: [(2300, 40)]})], [2400, 2500]),
+        spoken(
+            2,
+            "r2",
+            [_stats_chunk(4, 3000, 3100, {0: [(3010, 90)]}), _stats_chunk(5, 4000, 4350, {2: [(4300, 40)]})],
+            [4400],
+        ),
+    ]
+    rows: list[dict[str, object]] = [{"response_id": rid} for rid in ("r0", "r1", "r2")]
+    apply_session_stats_to_request_metrics(rows, {"stages": [{"stage_id": 0}, {"stage_id": 2}], "turns": turns})
+    assert [row["stats_ttfp_ms"] for row in rows] == [300.0, None, 400.0]
+
+
 def test_stats_ttfp_keeps_a_previous_turn_whose_late_spans_follow_its_audio_work() -> None:
     """Every speaking turn usually reports a late span for its last step: that alone withholds nothing."""
     first = _speaking_turn(response_ids=["r0"], late_spans=1)
