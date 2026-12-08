@@ -357,12 +357,18 @@ Official `generate.py` accuracy and performance numbers, together with
 generation artifacts, are recorded in the PR validation section for the exact
 tested commit.
 
-### Multi-card realtime perf-test deployments (not yet measured)
+### Multi-card realtime perf-test deployments
 
-Two DFX realtime perf cases cover the larger topologies. Neither has a recorded
-measurement yet and both ship without a baseline, so the nightly
-`--assert-baseline` run records metrics without a regression gate. This
-section makes no performance claim.
+Two DFX realtime perf cases cover the larger topologies. Each has one recorded
+Buildkite measurement at commit `90551671b` (three 40-chunk sessions at
+concurrency 1 after an 8-chunk warmup session), and the case baselines derive
+from these single runs. Treat them as reference measurements for that commit
+and hardware, not as a guarantee for later revisions.
+
+| Case | Build | Mean TTFC | Mean video RTF | Mean steady chunk interval | Mean e2e |
+| --- | --- | --- | --- | --- | --- |
+| `test_lingbot_world_realtime_cuda_usp4` (4x H100) | `vllm-omni` 21993 | 2339 ms | 0.838 | 776 ms | 33.3 s |
+| `test_lingbot_world_realtime_npu_a2_usp8` (8x Ascend 910B3) | `vllm-omni-npu-ci` 13872 | 4646 ms | 1.855 | 1754 ms | 73.7 s |
 
 | Case | Hardware | Deploy config | Key settings |
 | --- | --- | --- | --- |

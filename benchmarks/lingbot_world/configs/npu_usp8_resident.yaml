@@ -1,9 +1,10 @@
 # Benchmark deploy config: LingBot-World 2.0 on eight Ascend 910B (CI "A2",
 # 64GB) NPUs, Ulysses SP-8, eager, all weights resident, BF16, no quantization.
 #
-# Status: UNMEASURED. No run of this config has been recorded yet. The first
-# nightly CI run of test_lingbot_world_realtime_npu_a2_usp8 is its first
-# measurement; that DFX case carries no baseline until the run is reviewed.
+# Status: measured once. vllm-omni-npu-ci Buildkite build 13872 (8x Ascend
+# 910B3, commit 90551671b) recorded a mean steady chunk interval of 1754 ms,
+# mean TTFC 4646 ms and mean video RTF 1.855 with all weights resident. The DFX
+# case test_lingbot_world_realtime_npu_a2_usp8 carries a baseline from that run.
 #
 # Derived from tests/e2e/accuracy/lingbot_world/configs/npu_usp4_offload.yaml
 # (4x A2, Ulysses SP-4) for the 8-card topology:
