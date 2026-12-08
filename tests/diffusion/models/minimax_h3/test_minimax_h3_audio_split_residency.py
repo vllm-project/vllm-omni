@@ -159,6 +159,42 @@ def test_empty_buffers_only_fall_back_when_shared(storage):
         assert vae._encoder_stager is vae._decoder_stager is None
 
 
+@pytest.mark.parametrize(
+    ("encoder_group_name", "decoder_group_name"),
+    [
+        ("encoder", "decoder"),
+        ("pre_block", "dec_in_proj"),
+        ("mean_proj", "logs_proj"),
+        ("preprocess_proj", "dec_in_proj"),
+    ],
+)
+def test_dual_registered_module_falls_back_to_whole_staging(encoder_group_name, decoder_group_name):
+    """One module registered under both an encoder-group and a decoder-group name.
+
+    ``named_children`` deduplicates, so the repeated object disappears from one
+    side of the partition while the remaining stager still drives the same
+    parameters. Whole staging must own the shared module exactly once.
+    """
+    vae = _vae()
+    shared = getattr(vae.model, encoder_group_name)
+    assert shared is not getattr(vae.model, decoder_group_name)
+    setattr(vae.model, decoder_group_name, shared)
+
+    vae._stager = vae._encoder_stager = vae._decoder_stager = None
+    vae._build_residency_stagers(torch.device("cpu"))
+
+    assert vae._stager is not None
+    assert vae._encoder_stager is vae._decoder_stager is None
+
+    expected = {name: tensor.clone() for name, tensor in vae.model.state_dict().items()}
+    vae.load_to_device()
+    assert vae._stager.loaded
+    vae.offload_to_cpu()
+    assert not vae._stager.loaded
+    for name, tensor in vae.model.state_dict().items():
+        torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0)
+
+
 def _pipeline(vae):
     pipeline = object.__new__(MiniMaxH3Pipeline)
     nn.Module.__init__(pipeline)

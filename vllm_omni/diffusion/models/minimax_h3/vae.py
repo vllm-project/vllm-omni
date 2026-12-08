@@ -1467,13 +1467,20 @@ class MiniMaxH3AudioVAE(nn.Module):
     def _build_residency_stagers(self, device: torch.device) -> None:
         """Stage the same encoding children retained by the encode-only loader.
 
-        Partial adapters and checkpoints with root state retain whole staging.
+        Partial adapters, aliased modules, and checkpoints with root state
+        retain whole staging.
         """
         children = dict(self.model.named_children())
+        registered = [module for module in self.model._modules.values() if module is not None]
         roots = (self.remote, self.model)
         root_state = any(list(root.parameters(recurse=False)) or list(root.buffers(recurse=False)) for root in roots)
         if not {"encoder", "mean_proj", "decoder"}.issubset(children):
             reason = "missing encoder, mean_proj, or decoder child"
+        elif len(children) != len(registered):
+            # ``named_children`` deduplicates, so a module registered under two
+            # names disappears from one side of the partition while the
+            # remaining stager still drives the same parameters.
+            reason = "module registered under multiple names"
         elif {name for name, _ in self.remote.named_children()} != {"model"}:
             reason = "unexpected remote child layout"
         elif root_state:
