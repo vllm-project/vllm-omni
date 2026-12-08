@@ -3121,6 +3121,7 @@ class TestTTSMethods:
             pytest.param("num_inference_steps", None, id="steps-null"),
             pytest.param("num_inference_steps", [], id="steps-list"),
             pytest.param("num_inference_steps", {}, id="steps-object"),
+            pytest.param("num_inference_steps", 10**400, id="steps-overflow"),
             pytest.param("guidance_scale", None, id="guidance-null"),
             pytest.param("guidance_scale", [], id="guidance-list"),
             pytest.param("guidance_scale", {}, id="guidance-object"),
@@ -3130,9 +3131,15 @@ class TestTTSMethods:
             pytest.param("guidance_scale", 10**400, id="guidance-overflow"),
             pytest.param("sway", 10**400, id="sway-overflow"),
             pytest.param("t_grid", [0, 10**400], id="grid-overflow"),
+            pytest.param("vae_sample", None, id="vae-null"),
+            pytest.param("vae_sample", "false", id="vae-string"),
+            pytest.param("vae_sample", 0, id="vae-zero"),
+            pytest.param("vae_sample", 1, id="vae-one"),
+            pytest.param("vae_sample", [], id="vae-list"),
+            pytest.param("vae_sample", {}, id="vae-object"),
         ],
     )
-    def test_auk_invalid_numeric_parameters_return_bad_request(self, speech_server, mocker, name, value):
+    def test_auk_invalid_parameters_return_bad_request(self, speech_server, mocker, name, value):
         from vllm_omni.entrypoints.openai.tts_adapters.auk import AuKAdapter
 
         server = speech_server
