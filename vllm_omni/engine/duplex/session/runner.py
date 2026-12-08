@@ -146,6 +146,7 @@ from vllm_omni.engine.duplex.session.tool_calls import (
     ToolCallSettlement,
     ToolCallState,
 )
+from vllm_omni.engine.duplex.session.tool_input import NativeToolInput
 from vllm_omni.engine.duplex.turn_detection import (
     TurnDetectionResult,
 )
@@ -425,6 +426,7 @@ class DuplexSessionRunner:
         self._input_clock_timer: asyncio.TimerHandle | None = None
         self._input_clock_expire_queued = False
         self._input_clock_config: tuple[int, Mapping[str, object]] | None = None
+        self.tool_input = NativeToolInput(self)
 
     # ------------------------------------------------------------------ #
     # Public interface                                                   #
@@ -1186,6 +1188,7 @@ class DuplexSessionRunner:
                 await self.model.finish_input_transcription(item, abandon=True)
                 return
             remaining_input = await self.model.on_stage_output_item(item)
+            self.tool_input.output(item)
             if remaining_input is not None:
                 await self._start_append(
                     remaining_input.payload,
@@ -1235,6 +1238,9 @@ class DuplexSessionRunner:
             self._on_get_session_stats(command)
 
     async def _on_internal(self, item: _Internal) -> None:
+        if item.kind == "native_tool_input_tick":
+            await self.tool_input.tick(cast(int, item.payload["generation"]), failed=item.payload.get("failed") is True)
+            return
         if item.kind == "interruption_submit_failed":
             # A rejected predecessor can prevent the control from reaching
             # Stage 0. Its LISTEN will never arrive; retire the stream before
@@ -1409,7 +1415,12 @@ class DuplexSessionRunner:
     # Commands                                                           #
     # ------------------------------------------------------------------ #
 
-    async def _on_command(self, command: DuplexCommand) -> None:
+    def _enqueue_tool_input_tick(self, generation: int, *, failed: bool = False) -> None:
+        self._mailbox.put_nowait(_Internal("native_tool_input_tick", {"generation": generation, "failed": failed}))
+
+    async def _on_command(self, command: DuplexCommand, *, tool_input_replay: bool = False) -> None:
+        if not tool_input_replay and self.tool_input.enqueue(command):
+            return
         session = self.session
         projector = self._require_projector()
         playback_signal = isinstance(command, SignalTurn) and command.event == "playback_ack"
@@ -1629,6 +1640,7 @@ class DuplexSessionRunner:
         self._emit_events([SessionHeartbeatAck()])
 
     def _on_clear_input(self) -> None:
+        self.tool_input.discard()
         session = self.session
         model_state = self.model_state
         model_state.audio_buffer.clear()
@@ -1903,6 +1915,7 @@ class DuplexSessionRunner:
     # ------------------------------------------------------------------ #
 
     def _begin_close(self, reason: str) -> None:
+        self.tool_input.clear()
         first_close = not self.run.closing
         if self.ctx.history_calibration is not None:
             self.ctx.history_calibration.close()
@@ -2492,7 +2505,7 @@ class DuplexSessionRunner:
         ``extra_body.silence_continuation: false``, so the model only ever
         hears audio the client actually sent.
         """
-        if self._input_clock is not None:
+        if self._input_clock is not None or self.tool_input.enabled:
             # Input-clocked sessions: the model hears only what the client sends.
             return False
         return self.session.config.extra_body.get("silence_continuation") is not False
@@ -2679,6 +2692,8 @@ class DuplexSessionRunner:
             response_bound=final or precreate_response,
         )
         task.add_done_callback(self._wake_memory)
+        if self.tool_input.enabled and self.tool_input.started:
+            self.tool_input._watch_append(task)
         if silence_continuation:
             model_state.pending_silence_task = task
             task.add_done_callback(attempt.clear_pending_silence)
@@ -3168,6 +3183,7 @@ class DuplexSessionRunner:
         # Set only once the cancel is accepted: a rejected cancel seals nothing.
         if event_type == "response.cancel":
             session.capture_epoch_cause = "truncated_cancel"
+        self.tool_input.clear()
         if event_type != "input.cancel" and await self._interrupt_resident_response(reason=cancel_reason):
             return
         had_unbuffered_append = model_state.input_since_commit and not model_state.audio_buffer.has_pending()
