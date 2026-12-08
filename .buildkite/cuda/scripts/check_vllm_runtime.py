@@ -16,8 +16,10 @@ _BENCH_EXTRA_ERROR = "Please install vllm[bench] for bench support"
 def _require_custom_jsonl_support() -> None:
     """Custom JSONL uses upstream CustomDataset, which reads rows with pandas.
 
-    Importing the benchmark package is not enough: a missing bench extra binds
-    ``pd`` to PlaceholderModule and only fails when CustomDataset calls
+    On vLLM 0.34, ``vllm.benchmarks.datasets`` is a package. It re-exports
+    ``CustomDataset`` and leaves ``pd`` bound only in
+    ``vllm.benchmarks.datasets.datasets``. A missing bench extra sets that
+    name to PlaceholderModule, which fails when CustomDataset calls
     ``read_json``.
     """
     try:
@@ -27,7 +29,9 @@ def _require_custom_jsonl_support() -> None:
     datasets_mod = importlib.import_module("vllm.benchmarks.datasets")
     if getattr(datasets_mod, "CustomDataset", None) is None:
         raise ImportError(_BENCH_EXTRA_ERROR)
-    bound = getattr(datasets_mod, "pd", None)
+    # The public package does not re-export pd. Read the module that binds it.
+    datasets_impl = importlib.import_module("vllm.benchmarks.datasets.datasets")
+    bound = getattr(datasets_impl, "pd", None)
     try:
         read_json = None if bound is None else getattr(bound, "read_json", None)
     except ImportError as exc:

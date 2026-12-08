@@ -109,11 +109,13 @@ def test_benchmark_client_checks_identity_and_imports_without_cuda(monkeypatch, 
     monkeypatch.setitem(sys.modules, "torch", ModuleType("torch"))
     monkeypatch.setattr(sys, "path", sys.path.copy())
     imported = []
+    # vLLM 0.34: public package re-exports CustomDataset; pd lives on the submodule.
     expected_modules = [
         "vllm_omni.benchmarks.patch.patch",
         "tests.dfx.perf.scripts.run_benchmark",
         "pandas",
         "vllm.benchmarks.datasets",
+        "vllm.benchmarks.datasets.datasets",
     ]
 
     def import_module(name):
@@ -124,6 +126,7 @@ def test_benchmark_client_checks_identity_and_imports_without_cuda(monkeypatch, 
             module.read_json = lambda *_args, **_kwargs: None
         if name == "vllm.benchmarks.datasets":
             module.CustomDataset = type("CustomDataset", (), {})
+        if name == "vllm.benchmarks.datasets.datasets":
             module.pd = SimpleNamespace(read_json=lambda *_args, **_kwargs: None)
         return module
 
@@ -193,6 +196,10 @@ def test_benchmark_client_fails_when_custom_dataset_pandas_is_a_placeholder(monk
             module.read_json = lambda *_args, **_kwargs: None
         if name == "vllm.benchmarks.datasets":
             module.CustomDataset = type("CustomDataset", (), {})
+            # A usable binding on the public package still leaves the
+            # implementation module's placeholder as the bench failure.
+            module.pd = SimpleNamespace(read_json=lambda *_args, **_kwargs: None)
+        if name == "vllm.benchmarks.datasets.datasets":
             module.pd = _Placeholder()
         return module
 
