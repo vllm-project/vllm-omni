@@ -236,19 +236,24 @@ the API returns `200` with `data[0].b64_json`.
   separately and never mixed with the client basis. Only fully successful
   (`failed=0`) records are used.
 - **Evidence bundle**: the PR attaches a tar archive with:
-    - `per_request_<profile>_<workload>.jsonl` — one line per measured request,
-    `{"i": 0, "status": 200, "latency_s": 1.23}`; every line has `status=200`;
-    - `npu_mem_<profile>_<workload>.json` — per-device `baseline_mb`, `peak_mb`,
-    and `delta_mb`;
-    - `omni_timing_<profile>_<workload>.txt` — server-side `OmniTiming` lines;
-    - `sample_<profile>_<workload>.png` — a representative output image;
-    - `image_digest.txt`, `model_base.txt`, `model_turbo.txt`, and `SHA256SUMS`.
+    - `raw/*.json` — benchmark-client records behind the latency, speedup, and
+      detail tables (N=20/10/5);
+    - `evidence/per_request_*.jsonl` — a 5-request probe per profile/workload,
+      with `i`, `status`, and `latency_s`;
+    - `evidence/npu_mem_*.json` — per-device `baseline_mb`, `peak_mb`, and
+      `delta_mb`;
+    - `evidence/omni_timing_*.txt` — server-side `OmniTiming` lines;
+    - `evidence/sample_*.jpg` — output previews at the original dimensions;
+    - `environment.json`, `image_digest.txt`, `model_base.txt`,
+      `model_turbo.txt`, and `SHA256SUMS`.
 
-- **How to check**: compare `image_digest.txt` and the model revisions with the
-  measured-environment table; confirm each JSONL has N `status=200` rows and
-  recompute the median from `latency_s`; confirm `delta_mb = peak_mb -
-  baseline_mb` for every device; open the sample PNG and confirm its dimensions
-  match the workload; verify the archive with `sha256sum -c SHA256SUMS`.
+- **How to check**: verify `sha256sum -c SHA256SUMS`; compare `image_digest.txt`
+  and the model revisions with the measured-environment table; for each table
+  cell, pick the newest `raw/*.json` entry with `failed_requests == 0` and compare
+  `result.latency_median`; for the probe, confirm each JSONL has five
+  `status=200` rows (its median is a spot check, not the table N); confirm
+  `delta_mb = peak_mb - baseline_mb`; and check that sample dimensions match the
+  workload resolution.
 - **Without the bundle**: rerun the Command and Benchmark client with the same
   image digest and inputs. Table values are comparable within the limits above.
 - **Scope**: only A3 was remeasured on v0.34.0; A2/A5 and the 910B1 numbers are
