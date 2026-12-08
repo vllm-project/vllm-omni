@@ -11,6 +11,7 @@ import json
 import math
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from itertools import groupby
 from pathlib import Path
@@ -822,64 +823,6 @@ def _amax(values, dim=None):
     return torch.linalg.vector_norm(values, float("inf"), dim=dim).float()
 
 
-_FUSED_CHECKED: dict[tuple[Any, str], bool] = {}
-
-
-def _fused_matches_reference(device, fmt: str) -> bool:
-    import warnings
-
-    try:
-        from . import quantization as qat_triton
-    except Exception as exc:
-        warnings.warn(f"SparkStreamer fake quant: fused {fmt} unavailable ({exc}); using the PyTorch reference")
-        return False
-    width = 32 if fmt == "mxfp8" else 16
-    generator = torch.Generator().manual_seed(0)
-    patterns = torch.arange(-32768, 32768, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
-    values = patterns[torch.isfinite(patterns.float())]
-    values = values[torch.randperm(values.numel(), generator=generator)]
-    body = values[: values.numel() // (width - 1) // 8 * 8 * (width - 1)].reshape(-1, width - 1)
-    cases = []
-    for anchor in (0.0, 1e-30, 1e-3, 1.0, 448.0, 1e30):
-        head = torch.full((body.shape[0], 1), anchor, dtype=torch.bfloat16)
-        cases.append(torch.cat((head, body), 1).reshape(-1, width * 8))
-    ratios = (
-        torch.randint(1, 256, (4096, 128), generator=generator).to(torch.bfloat16)
-        * torch.logspace(-8, 8, 4096)[:, None]
-    )
-    ratios[0] = -0.0
-    ratios[1, :width] = 0.0
-    cases.append(ratios.to(torch.bfloat16))
-    try:
-        for case in cases:
-            case = case.to(device)
-            if fmt == "mxfp8":
-                pairs = [
-                    (qat_triton.mxfp8_rows(case), _by_rows(case, lambda r, _: _quantize_mxfp8_rows(r), torch.bfloat16))
-                ]
-            else:
-                tensor_amax = _amax(case)
-                row_amax = _amax(case, -1)
-                pairs = [
-                    (
-                        qat_triton.nvfp4_rows(case, tensor_amax),
-                        _by_rows(case, lambda r, _: _quantize_nvfp4_rows(r, tensor_amax), torch.bfloat16),
-                    ),
-                    (
-                        qat_triton.nvfp4_rows(case, row_amax),
-                        _by_rows(case, lambda r, _: _quantize_nvfp4_rows(r, _absmax(r, -1)), torch.bfloat16),
-                    ),
-                ]
-            for fused, reference in pairs:
-                if not torch.equal(fused.view(torch.int16), reference.view(torch.int16)):
-                    warnings.warn(f"SparkStreamer fake quant: fused {fmt} differs from the reference on {device}")
-                    return False
-    except Exception as exc:
-        warnings.warn(f"SparkStreamer fake quant: fused {fmt} failed on {device} ({type(exc).__name__}: {exc})")
-        return False
-    return True
-
-
 def _fused(values, fmt: str, amax=None):
     if (
         values.dtype != torch.bfloat16
@@ -887,11 +830,6 @@ def _fused(values, fmt: str, amax=None):
         or values.shape[-1] % (_MX_BLOCK if fmt == "mxfp8" else _NVFP4_BLOCK)
         or not _QAT_TRITON_ENABLED
     ):
-        return None
-    key = (values.device, fmt)
-    if key not in _FUSED_CHECKED:
-        _FUSED_CHECKED[key] = _fused_matches_reference(values.device, fmt)
-    if not _FUSED_CHECKED[key]:
         return None
     from . import quantization as qat_triton
 
@@ -1031,22 +969,20 @@ def install_merged_fake_quant(
 
 SGF_PLUS_WRITER_SCHEMA = "sparkstreamer.sgfplus-writer.v1"
 
-_WRITING = False
+_WRITING: ContextVar[bool] = ContextVar("sparkstreamer_writing", default=False)
 
 
 def is_writing() -> bool:
-    return _WRITING
+    return _WRITING.get()
 
 
 @contextlib.contextmanager
 def writing(enabled: bool) -> Iterator[None]:
-    global _WRITING
-    previous = _WRITING
-    _WRITING = bool(enabled)
+    token = _WRITING.set(bool(enabled))
     try:
         yield
     finally:
-        _WRITING = previous
+        _WRITING.reset(token)
 
 
 def build_correction(
@@ -3407,7 +3343,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
         session = self._session(session_id, inputs)
         if session.next_chunk != 0:
             raise ValueError("SparkStreamer stepwise rollout requires a new or reset session")
-        state.extra["solar_session_id"] = session_id
+        state.extra["sparkstreamer_session_id"] = session_id
         state.total_chunks = inputs.camera.geometry.rollout_latents // 5
         state.chunk_index = state.step_index = 0
         state.chunk_num_steps = 4
@@ -3421,12 +3357,12 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
         if len(states) != 1:
             raise ValueError("SparkStreamer step execution requires one active request")
         state = states[0]
-        session = self._sessions[state.extra["solar_session_id"]]
+        session = self._sessions[state.extra["sparkstreamer_session_id"]]
         return self._predict(session, state.latents, state.current_timestep, cache=self._cache(session))
 
     def step_scheduler(self, state: StepRequestState, noise_pred: torch.Tensor, **kwargs: Any) -> None:
         del kwargs
-        session = self._sessions[state.extra["solar_session_id"]]
+        session = self._sessions[state.extra["sparkstreamer_session_id"]]
         clean = state.latents + (1.0 - state.current_timestep) * noise_pred.float()
         if not bool(torch.isfinite(clean).all()):
             raise FloatingPointError("non-finite SparkStreamer stepwise clean sample")
@@ -3440,7 +3376,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
     @torch.inference_mode()
     def post_decode(self, state: StepRequestState, **kwargs: Any) -> DiffusionOutput:
         del kwargs
-        session_id = state.extra["solar_session_id"]
+        session_id = state.extra["sparkstreamer_session_id"]
         session = self._sessions[session_id]
         self._commit(session, state.latents)
         output = self._chunk_output(session_id, session, state.latents, request_id=state.request_id)
@@ -3449,12 +3385,12 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
 
     def prepare_next_chunk(self, state: StepRequestState) -> None:
         if not state.request_denoise_completed:
-            session = self._sessions[state.extra["solar_session_id"]]
+            session = self._sessions[state.extra["sparkstreamer_session_id"]]
             state.latents = self._initial_noise(session)
             state.step_in_chunk = 0
 
     def peek_chunk_media(self, state: StepRequestState) -> ChunkMediaSpec:
-        session = self._sessions[state.extra["solar_session_id"]]
+        session = self._sessions[state.extra["sparkstreamer_session_id"]]
         return ChunkMediaSpec(num_media_frames=17, fps=session.inputs.fps, num_latent_frames=5)
 
     def apply_interaction_at_chunk_boundary(self, state: StepRequestState) -> None:

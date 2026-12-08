@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-import atexit as _atexit
 import contextlib
 from collections.abc import Callable, Sequence
 from contextvars import ContextVar
@@ -190,181 +189,6 @@ def visible_window_bytes() -> int:
 
 _BS: int = 8
 _WARPS: int = 4
-
-
-@triton.jit
-def _transform(
-    X,
-    C,
-    S,
-    M,
-    Y,
-    N: tl.constexpr,
-    H: tl.constexpr,
-    R: tl.constexpr,
-    XB: tl.constexpr,
-    XH: tl.constexpr,
-    XS: tl.constexpr,
-    CB: tl.constexpr,
-    CI: tl.constexpr,
-    CJ: tl.constexpr,
-    SILU: tl.constexpr,
-    ROPE: tl.constexpr,
-    BS: tl.constexpr,
-):
-    row = tl.program_id(0) * BS + tl.arange(0, BS)
-    bh = tl.program_id(1)
-    b = bh // H
-    h = bh % H
-    c = tl.arange(0, 128)
-    valid = row < N
-    base = b * XB + h * XH + row[:, None] * XS
-    x = tl.load(X + base + c[None, :], valid[:, None], 0).to(tl.float32)
-    if SILU:
-        x = (x * tl.sigmoid(x)).to(Y.dtype.element_ty).to(tl.float32)
-    if ROPE:
-        partner = tl.where(c < R // 2, c + R // 2, c - R // 2)
-        z = tl.load(X + base + partner[None, :], valid[:, None] & (c[None, :] < R), 0).to(tl.float32)
-        if SILU:
-            z = (z * tl.sigmoid(z)).to(Y.dtype.element_ty).to(tl.float32)
-        co = (
-            tl.load(C + row[:, None] * R + c[None, :], valid[:, None] & (c[None, :] < R), 0)
-            .to(Y.dtype.element_ty)
-            .to(tl.float32)
-        )
-        si = (
-            tl.load(S + row[:, None] * R + c[None, :], valid[:, None] & (c[None, :] < R), 0)
-            .to(Y.dtype.element_ty)
-            .to(tl.float32)
-        )
-        z = tl.where(c[None, :] < R // 2, -z, z)
-        a = (x * co).to(Y.dtype.element_ty).to(tl.float32)
-        d = (z * si).to(Y.dtype.element_ty).to(tl.float32)
-        x = tl.where(c[None, :] < R, (a + d).to(Y.dtype.element_ty).to(tl.float32), x)
-    group = 96 + ((c - 96) // 4) * 4
-    acc = tl.full((BS, 128), 0, tl.float32)
-    for j in tl.static_range(4):
-        z = tl.load(X + base + group[None, :] + j, valid[:, None] & (c[None, :] >= 96), 0).to(tl.float32)
-        if SILU:
-            z = (z * tl.sigmoid(z)).to(Y.dtype.element_ty).to(tl.float32)
-        m = tl.load(
-            M + b * CB + row[:, None] * 16 + (c[None, :] % 4) * CI + j * CJ, valid[:, None] & (c[None, :] >= 96), 0
-        ).to(tl.float32)
-        acc = acc + z * m
-    x = tl.where(c[None, :] >= 96, acc, x)
-    tl.store(Y + (bh * N + row[:, None]) * 128 + c[None, :], x, valid[:, None])
-
-
-_CALLS = 0
-
-
-@_atexit.register
-def _report_fused_calls():
-    if _CALLS:
-        logger.info(f"[fused-transform] calls={_CALLS}")
-
-
-def fused_rope_prope(x, cos, sin, cam, *, rot=96, silu=False, out=None, rope=True):
-    global _CALLS
-    _CALLS += 1
-    if x.shape[-1] != 128 or cam is None:
-        raise ValueError("H3 fused transform requires width128 and camera matrix")
-    if x.requires_grad and torch.is_grad_enabled():
-        raise RuntimeError("H3 fused transform is inference-only")
-    b, h, n, d = x.shape
-    if out is None:
-        out = torch.empty((b, h, n, d), device=x.device, dtype=x.dtype)
-    if cam.stride(1) != 16:
-        raise ValueError("camera row stride must be 16")
-    _transform[(triton.cdiv(n, _BS), b * h)](
-        x,
-        cos,
-        sin,
-        cam,
-        out,
-        n,
-        h,
-        rot,
-        *x.stride()[:3],
-        cam.stride(0),
-        cam.stride(2),
-        cam.stride(3),
-        silu,
-        rope,
-        _BS,
-        num_warps=_WARPS,
-        enable_fp_fusion=False,
-    )
-    return out
-
-
-def can_fuse(query, rotary, matrix) -> bool:
-    if torch.is_grad_enabled() or query.dtype != torch.bfloat16:
-        return False
-    if query.ndim != 4 or query.shape[-1] != 128:
-        return False
-    if rotary is None or len(rotary) != 2:
-        return False
-    cos = rotary[0]
-    if cos.shape[-1] != 96 or cos.shape[0] != query.shape[2]:
-        return False
-    if matrix is None or matrix.stride(1) != 16:
-        return False
-    return True
-
-
-@triton.jit
-def _gate_fusion(
-    S,
-    L,
-    G,
-    B,
-    OUT,
-    N: tl.constexpr,
-    H: tl.constexpr,
-    HO: tl.constexpr,
-    SB: tl.constexpr,
-    SH: tl.constexpr,
-    SS: tl.constexpr,
-    LB: tl.constexpr,
-    LH: tl.constexpr,
-    LS: tl.constexpr,
-):
-    row = tl.program_id(0)
-    bh = tl.program_id(1)
-    d = tl.arange(0, 128)
-    s = tl.load(S + (bh // H) * SB + (bh % H) * SH + row * SS + d).to(tl.float32)
-    lr = tl.load(L + (bh // H) * LB + (bh % H) * LH + row * LS + d).to(tl.float32)
-    g = tl.load(G + bh * N + row).to(tl.float32)
-    bias = tl.load(B + HO + bh % H).to(tl.float32)
-    g = (g + bias).to(OUT.dtype.element_ty).to(tl.float32)
-    g = tl.sigmoid(g).to(OUT.dtype.element_ty).to(tl.float32)
-    sq = (s * s).to(OUT.dtype.element_ty).to(tl.float32)
-    mean = (tl.sum(sq, 0) / 128).to(OUT.dtype.element_ty).to(tl.float32)
-    scale = tl.sqrt((mean + 1e-5).to(OUT.dtype.element_ty).to(tl.float32)).to(OUT.dtype.element_ty).to(tl.float32)
-    z = ((s / scale) + g * lr) * scale
-    tl.store(OUT + (bh * N + row) * 128 + d, z)
-
-
-def fused_gate(sparse, lowrank, logits, bias, head_offset):
-    b, h, n, d = sparse.shape
-    out = torch.empty_like(sparse)
-    _gate_fusion[(n, b * h)](
-        sparse,
-        lowrank,
-        logits,
-        bias,
-        out,
-        n,
-        h,
-        head_offset,
-        *sparse.stride()[:3],
-        *lowrank.stride()[:3],
-        enable_fp_fusion=False,
-    )
-    return out
-
-
 _FAST_BS = 8
 _FAST_WARPS = 4
 
@@ -433,6 +257,112 @@ def _transform2(
         acc = acc + z * m
     x = tl.where(c[None, :] >= 96, acc, x)
     tl.store(Y + b * YB + h * YH + row[:, None] * YS + c[None, :], x, valid[:, None])
+
+
+def fused_rope_prope(x, cos, sin, cam, *, rot=96, silu=False, out=None, rope=True):
+    if x.shape[-1] != 128 or cam is None:
+        raise ValueError("H3 fused transform requires width128 and camera matrix")
+    if x.requires_grad and torch.is_grad_enabled():
+        raise RuntimeError("H3 fused transform is inference-only")
+    b, h, n, d = x.shape
+    if out is None:
+        out = torch.empty((b, h, n, d), device=x.device, dtype=x.dtype)
+    if n == 0:
+        return out
+    if cam.stride(1) != 16:
+        raise ValueError("camera row stride must be 16")
+    _transform2[(b * h, triton.cdiv(n, _BS))](
+        x,
+        cos,
+        sin,
+        cam,
+        out,
+        n,
+        x.stride(0),
+        x.stride(1),
+        x.stride(2),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        cam.stride(0),
+        cam.stride(2),
+        cam.stride(3),
+        H=h,
+        R=rot,
+        SILU=silu,
+        ROPE=rope,
+        BS=_BS,
+        num_warps=_WARPS,
+        enable_fp_fusion=False,
+    )
+    return out
+
+
+def can_fuse(query, rotary, matrix) -> bool:
+    if torch.is_grad_enabled() or query.dtype != torch.bfloat16:
+        return False
+    if query.ndim != 4 or query.shape[-1] != 128:
+        return False
+    if rotary is None or len(rotary) != 2:
+        return False
+    cos = rotary[0]
+    if cos.shape[-1] != 96 or cos.shape[0] != query.shape[2]:
+        return False
+    if matrix is None or matrix.stride(1) != 16:
+        return False
+    return True
+
+
+@triton.jit(do_not_specialize=["N"])
+def _gate_fusion(
+    S,
+    L,
+    G,
+    B,
+    OUT,
+    N,
+    HO,
+    SB,
+    SH,
+    SS,
+    LB,
+    LH,
+    LS,
+    H: tl.constexpr,
+):
+    row = tl.program_id(0)
+    bh = tl.program_id(1)
+    d = tl.arange(0, 128)
+    s = tl.load(S + (bh // H) * SB + (bh % H) * SH + row * SS + d).to(tl.float32)
+    lr = tl.load(L + (bh // H) * LB + (bh % H) * LH + row * LS + d).to(tl.float32)
+    g = tl.load(G + bh * N + row).to(tl.float32)
+    bias = tl.load(B + HO + bh % H).to(tl.float32)
+    g = (g + bias).to(OUT.dtype.element_ty).to(tl.float32)
+    g = tl.sigmoid(g).to(OUT.dtype.element_ty).to(tl.float32)
+    sq = (s * s).to(OUT.dtype.element_ty).to(tl.float32)
+    mean = (tl.sum(sq, 0) / 128).to(OUT.dtype.element_ty).to(tl.float32)
+    scale = tl.sqrt((mean + 1e-5).to(OUT.dtype.element_ty).to(tl.float32)).to(OUT.dtype.element_ty).to(tl.float32)
+    z = ((s / scale) + g * lr) * scale
+    tl.store(OUT + (bh * N + row) * 128 + d, z)
+
+
+def fused_gate(sparse, lowrank, logits, bias, head_offset):
+    b, h, n, d = sparse.shape
+    out = torch.empty_like(sparse)
+    _gate_fusion[(n, b * h)](
+        sparse,
+        lowrank,
+        logits,
+        bias,
+        out,
+        n,
+        head_offset,
+        *sparse.stride()[:3],
+        *lowrank.stride()[:3],
+        H=h,
+        enable_fp_fusion=False,
+    )
+    return out
 
 
 def transform_into(

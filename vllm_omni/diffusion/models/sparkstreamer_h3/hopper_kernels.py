@@ -43,29 +43,36 @@ def _bsa_fwd_tma(
     offs_b = tl.arange(0, BLOCK)
     for i in tl.range(MAXK, num_stages=STAGES, warp_specialize=WS):
         blk = tl.load(lut_row + i)
-        valid = blk >= 0
-        start = tl.where(valid, blk, 0) * BLOCK
-        nmask = ((start + offs_b) < SK) & valid
-        k = k_desc.load([pid_bh, start, 0]).reshape(BLOCK, D)
-        qk = tl.dot(q, k.T) * QK_SCALE
-        qk = tl.where(nmask[None, :], qk, -float("inf"))
-        m_new = tl.maximum(m_i, tl.max(qk, 1))
-        p = tl.math.exp2(qk - m_new[:, None])
-        alpha = tl.math.exp2(m_i - m_new)
-        l_i = l_i * alpha + tl.sum(p, 1)
-        acc = acc * alpha[:, None]
-        v = v_desc.load([pid_bh, start, 0]).reshape(BLOCK, D)
-        acc += tl.dot(p.to(v.dtype), v)
-        m_i = m_new
-    acc = acc / l_i[:, None]
+        if blk >= 0:
+            start = blk * BLOCK
+            nmask = (start + offs_b) < SK
+            k = k_desc.load([pid_bh, start, 0]).reshape(BLOCK, D)
+            qk = tl.dot(q, k.T) * QK_SCALE
+            qk = tl.where(nmask[None, :], qk, -float("inf"))
+            m_new = tl.maximum(m_i, tl.max(qk, 1))
+            no_valid = m_new == -float("inf")
+            safe_m = tl.where(no_valid, 0.0, m_new)
+            p = tl.where(no_valid[:, None], 0.0, tl.math.exp2(qk - safe_m[:, None]))
+            alpha = tl.where(no_valid, 1.0, tl.math.exp2(m_i - safe_m))
+            l_i = l_i * alpha + tl.sum(p, 1)
+            acc = acc * alpha[:, None]
+            v = v_desc.load([pid_bh, start, 0]).reshape(BLOCK, D)
+            acc += tl.dot(p.to(v.dtype), v)
+            m_i = m_new
+    safe_l = tl.where(l_i > 0.0, l_i, 1.0)
+    acc = tl.where(l_i[:, None] > 0.0, acc / safe_l[:, None], 0.0)
     o_desc.store([pid_bh, pid_m * BLOCK, 0], acc.to(OUT.dtype.element_ty).reshape(1, BLOCK, D))
 
 
-def _ensure_allocator(device: torch.device) -> None:
+def _ensure_allocator() -> None:
     global _ALLOCATOR_SET
     if not _ALLOCATOR_SET:
         triton.set_allocator(
-            lambda size, alignment, stream, _dev=device: torch.empty(size, device=_dev, dtype=torch.int8)
+            lambda size, alignment, stream: torch.empty(
+                size,
+                device=torch.device("cuda", torch.accelerator.current_device_index()),
+                dtype=torch.int8,
+            )
         )
         _ALLOCATOR_SET = True
 
@@ -82,7 +89,7 @@ def block_sparse_attention_tma(
     num_stages: int = 2,
     warp_specialize: bool = False,
 ) -> torch.Tensor:
-    _ensure_allocator(q_flat.device)
+    _ensure_allocator()
     bh, sq, d = q_flat.shape
     sk = k_flat.shape[1]
     nq = lut_flat.shape[1]

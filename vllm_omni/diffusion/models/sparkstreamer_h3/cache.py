@@ -97,15 +97,21 @@ class StreamingBlockStager:
         slot = index % self.slots
         start = time.perf_counter()
         self._copy_stream.wait_event(self._slot_free[slot])
-        span_start = torch.cuda.Event(enable_timing=True)
-        span_end = torch.cuda.Event(enable_timing=True)
-        with torch.cuda.stream(self._copy_stream):
-            span_start.record()
-            for dst, group in zip(self._slot_storages[slot], self._stagers[index]._groups):
-                dst.copy_(group.master, non_blocking=group.master.is_pinned())
-            span_end.record()
-            self._slot_ready[slot].record(self._copy_stream)
-        self._copy_spans.append((span_start, span_end))
+        if self.profile:
+            span_start = torch.cuda.Event(enable_timing=True)
+            span_end = torch.cuda.Event(enable_timing=True)
+            with torch.cuda.stream(self._copy_stream):
+                span_start.record()
+                for dst, group in zip(self._slot_storages[slot], self._stagers[index]._groups):
+                    dst.copy_(group.master, non_blocking=group.master.is_pinned())
+                span_end.record()
+                self._slot_ready[slot].record(self._copy_stream)
+            self._copy_spans.append((span_start, span_end))
+        else:
+            with torch.cuda.stream(self._copy_stream):
+                for dst, group in zip(self._slot_storages[slot], self._stagers[index]._groups):
+                    dst.copy_(group.master, non_blocking=group.master.is_pinned())
+                self._slot_ready[slot].record(self._copy_stream)
         self._stats["copy_s"] += time.perf_counter() - start
         self._stats["copies"] += 1
         self._stats["gib"] += (
@@ -252,7 +258,7 @@ class _HostWindowStager:
         slot = layer % 2
         if self.layer_of[slot] != layer:
             self.prefetch(layer, entries, compute_stream)
-        self.ready[slot].synchronize()
+        compute_stream.wait_event(self.ready[slot])
         staged, offset = [], 0
         for chunk, key, _ in entries:
             width = key.shape[1]

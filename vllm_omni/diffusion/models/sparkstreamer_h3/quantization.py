@@ -555,7 +555,9 @@ def mxfp8_gemm(a_codes, a_scales, w_codes, w_scales, *, out_dtype=torch.bfloat16
     if w_codes.shape[1] != K or a_scales.shape != (M, K // 32) or w_scales.shape != (N, K // 32):
         raise ValueError("MXFP8 GEMM operand shapes disagree")
     if K % bk:
-        raise ValueError(f"MXFP8 GEMM needs K % {bk} == 0, got K={K}")
+        if config is not None:
+            raise ValueError(f"MXFP8 GEMM needs K % {bk} == 0, got K={K}")
+        bk = _pick_bk(K)
     c = torch.empty((M, N), device=a_codes.device, dtype=out_dtype)
     _mxfp8_gemm_kernel[(triton.cdiv(M, bm) * triton.cdiv(N, bn),)](
         a_codes,
@@ -836,6 +838,11 @@ class _QATPackedLinearMethod(LinearMethodBase):
 
     def process_weights_after_loading(self, layer: Module) -> None:
         layer._qat_backend = _select_backend(layer.weight_codes.device)
+        if layer._qat_backend == "fp8" and isinstance(self, QATNVFP4LinearMethod):
+            raise ValueError(
+                "NVFP4 codes cannot run on the SM90 FP8 path: re-export the checkpoint "
+                "with MXFP8 weights (the deployed format)."
+            )
         _announce_backend(f"{type(self).__name__}:{layer._qat_backend}")
         if layer._qat_backend == "fp8" and isinstance(self, QATMXFP8LinearMethod):
             layer._qat_weight_cache = prepare_fp8_weight(layer.weight_codes, layer.weight_scales)
@@ -901,6 +908,11 @@ class QATNVFP4LinearMethod(_QATPackedLinearMethod):
         layer.register_parameter("weight_global_scale", gs)
 
     def _kernel_apply(self, layer: Module, x: torch.Tensor, backend: str) -> torch.Tensor:
+        if backend == "fp8":
+            raise ValueError(
+                "NVFP4 codes cannot run on the SM90 FP8 path: re-export the checkpoint "
+                "with MXFP8 weights (the deployed format)."
+            )
         row_amax = None
         if getattr(layer, "input_is_parallel", False) and layer.tp_size > 1:
             from vllm.distributed import get_tp_group
@@ -912,11 +924,6 @@ class QATNVFP4LinearMethod(_QATPackedLinearMethod):
                 group=get_tp_group().device_group,
             )
         codes, scales, gs = quantize_nvfp4(x, row_amax)
-        if backend == "fp8":
-            raise ValueError(
-                "NVFP4 codes cannot run on the SM90 FP8 path: re-export the checkpoint "
-                "with MXFP8 weights (the deployed format)."
-            )
         return nvfp4_gemm(
             codes,
             scales,
@@ -1100,3 +1107,18 @@ def quantize_projection(
     layer._packed_weight_shape = (out_features, in_features)
     if not keep_bf16:
         layer.weight = nn.Parameter(torch.empty(0, dtype=torch.bfloat16), requires_grad=False)
+
+
+_QUANTIZATION_REGISTERED: bool = False
+
+
+def register_sparkstreamer_quantization() -> None:
+    """Register SparkStreamer packed QAT configs via the public factory hook."""
+    global _QUANTIZATION_REGISTERED
+    if _QUANTIZATION_REGISTERED:
+        return
+    from vllm_omni.quantization.factory import register_quantization_override
+
+    register_quantization_override("sparkstreamer_qat", lambda **kw: QATMixedConfig(**kw))
+    register_quantization_override("sparkstreamer_qat_noop", lambda **kw: QATNoOpConfig(**kw))
+    _QUANTIZATION_REGISTERED = True
