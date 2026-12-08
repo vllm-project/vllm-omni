@@ -35,7 +35,12 @@ from vllm.tasks import SupportedTask
 
 from vllm_omni.diffusion.data import CuMemTag, OmniACK, OmniSleepTask, OmniWakeTask
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
-from vllm_omni.engine.messages import ErrorMessage, NextStageInputMessage, OutputMessage
+from vllm_omni.engine.messages import (
+    ErrorMessage,
+    NextStageInputMessage,
+    OutputMessage,
+    raise_for_collective_rpc_failure,
+)
 from vllm_omni.engine.stage_init_utils import validate_diffusion_stage_sleep
 from vllm_omni.entrypoints.async_omni_base import ABORT_TIMEOUT_S, AsyncOmniBase
 from vllm_omni.entrypoints.client_request_state import ClientRequestState
@@ -1090,16 +1095,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             **timeout_kwargs,
         )
 
-        def check_result(result: Any) -> None:
-            if isinstance(result, (list, tuple)):
-                for item in result:
-                    check_result(item)
-            elif isinstance(result, dict):
-                if result.get("error") or result.get("todo") or result.get("supported") is False:
-                    raise RuntimeError(f"{method} failed: {result}")
-
-        for result in results:
-            check_result(result)
+        raise_for_collective_rpc_failure(results, lambda failure: f"{method} failed: {failure}")
         return results
 
     @staticmethod

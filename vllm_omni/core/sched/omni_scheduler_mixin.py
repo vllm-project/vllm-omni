@@ -539,7 +539,8 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
 
         Runner, topology and scheduling-policy checks belong to each scheduler.
         """
-        self._generation_min_batch_size = int(extra.get("generation_min_batch_size", 1))
+        target = extra.get("generation_min_batch_size", 1)
+        self._generation_min_batch_size = min(4, self.max_num_running_reqs) if target == "auto" else int(target)
         self._generation_max_wait_s = float(extra.get("generation_max_wait_ms", 0)) / 1000
         self._generation_always_wait_target_batch = extra.get("generation_always_wait_target_batch", False)
         self._generation_batch_deadline: float | None = None
