@@ -4872,6 +4872,48 @@ class TestStreamingResponse:
         # request omits stream, so the E2E log must see "false".
         assert captured["stream_flag"] == "false"
 
+    def test_sse_route_passes_stream_flag_to_common_guard(self, streaming_app, monkeypatch):
+        """The SSE route also wires stream_flag from request.stream.
+
+        stream=false with stream_format=sse routes here as SSE delivery, and
+        the E2E log must not label it true.
+        """
+        speech_server = streaming_app.state.speech_server
+        captured: dict = {}
+
+        async def prepare(_request, request_id=None, arrival_time=None):
+            return request_id, object(), {"task_type": ["Base"]}
+
+        async def generate_chunks(
+            _generator,
+            _request_id,
+            _response_format="pcm",
+            raw_request=None,
+            request_start_s=None,
+            request_arrival_ts=None,
+            include_sample_rate=False,
+            usage_acc=None,
+            tts_params=None,
+            collect=None,
+            target_sample_rate=None,
+            audio_format=None,
+            stream_flag=None,
+        ):
+            captured["stream_flag"] = stream_flag
+            yield b"\x00\x00"
+
+        monkeypatch.setattr(speech_server, "_prepare_speech_generation", prepare)
+        monkeypatch.setattr(speech_server, "_generate_audio_chunks", generate_chunks)
+
+        response = TestClient(streaming_app).post(
+            "/v1/audio/speech",
+            json={"input": "Hello", "stream_format": "sse", "response_format": "pcm"},
+        )
+
+        assert response.status_code == 200
+        assert "text/event-stream" in response.headers["content-type"]
+        assert captured["stream_flag"] == "false"
+
     def test_sse_streaming(self, streaming_app):
         """stream_format=sse without stream=True returns audio deltas as SSE."""
         client = TestClient(streaming_app)
