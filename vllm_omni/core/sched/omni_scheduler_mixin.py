@@ -385,22 +385,13 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
 
     def _init_omni_io_scheduling_state(self) -> None:
         """Initialize scheduler state shared by AR and generation stages."""
-        # The scheduler must agree with the stage's worker about which runner
-        # consumes its SchedulerOutput: vLLM's own default (v2 since 0.29) would
-        # take the v2 fast path, which omits resumed-request token ids, while a
-        # v1 omni runner still reads them (``KeyError: <req_id>`` in
-        # ``_update_states``). The stage's model config carries the choice
-        # (deploy ``model_runner``, optionally per stage).
+        # Use the same SchedulerOutput layout as the stage worker.
         model_config = self.vllm_config.model_config
-        self.use_v2_model_runner = bool(getattr(model_config, "use_v2_model_runner", False))
         # Native-AR stages whose decode step feeds more than the sampled token
         # into the model declare "fail": a recompute preemption replays the
         # prompt from the token stream, which cannot rebuild that state.
         self.recompute_preemption_fails = getattr(model_config, "recompute_preemption", "allow") == "fail"
-        self._native_data_plane = uses_native_mrv2_data_plane(
-            model_config,
-            use_v2_model_runner=self.use_v2_model_runner,
-        )
+        self._native_data_plane = uses_native_mrv2_data_plane(model_config)
         self._native_resumable = uses_native_qwen3_omni_resumable(model_config)
         self._pending_chunk_commits: list[OmniChunkCommit] = []
         self._resume_chunk_receivers: set[str] = set()
@@ -548,7 +539,8 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
 
         Runner, topology and scheduling-policy checks belong to each scheduler.
         """
-        self._generation_min_batch_size = int(extra.get("generation_min_batch_size", 1))
+        target = extra.get("generation_min_batch_size", 1)
+        self._generation_min_batch_size = min(4, self.max_num_running_reqs) if target == "auto" else int(target)
         self._generation_max_wait_s = float(extra.get("generation_max_wait_ms", 0)) / 1000
         self._generation_always_wait_target_batch = extra.get("generation_always_wait_target_batch", False)
         self._generation_batch_deadline: float | None = None
@@ -1200,10 +1192,6 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             if request_id in self.requests
         ]
         pending_prewarms.clear()
-        pending_output_ids: dict[str, list[int]] = getattr(self, "_finished_req_output_token_ids", {})
-        finished_output_ids = {
-            req_id: pending_output_ids.pop(req_id) for req_id in base.finished_req_ids if req_id in pending_output_ids
-        }
         discarded_req_ids: set[str] | None = getattr(self, "_discarded_req_ids", None)
         if discarded_req_ids is None:
             finished_discarded_req_ids: set[str] = set()
@@ -1213,7 +1201,6 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         scheduler_output = OmniSchedulerOutput(
             **base_data,
             finished_requests_needing_kv_transfer=finished_requests_needing_kv_transfer or {},
-            finished_req_output_token_ids=finished_output_ids,
             pending_input_registrations=pending_input_registrations,
             data_plane_terminal_req_ids=data_plane_terminal_req_ids,
             input_terminal_req_ids=input_terminal_req_ids or set(),
