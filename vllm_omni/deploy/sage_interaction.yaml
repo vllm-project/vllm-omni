@@ -15,6 +15,8 @@ platforms:
           token2wav_runtime_prompt_cache_size: 4
     stages:
       - stage_id: 0
+        additional_config:
+          minicpmo_duplex_split_prefill_decode: false
         max_num_seqs: 16
       - stage_id: 1
         max_num_seqs: 16

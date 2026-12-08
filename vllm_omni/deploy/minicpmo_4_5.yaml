@@ -213,6 +213,7 @@ platforms:
           generation_max_wait_ms: 8
           generation_always_wait_target_batch: true
           minicpmo_duplex_encoder_staging: true
+          minicpmo_duplex_split_prefill_decode: true
         compilation_config:
           cudagraph_mode: FULL
         # Match the CUDA Thinker backend used for Transformers accuracy validation.
