@@ -16,6 +16,7 @@ from vllm_omni.benchmarks.duplex_session_metrics import (
     union_ns,
 )
 from vllm_omni.clients.duplex import EventCollector
+from vllm_omni.engine.duplex.session.perf_ledger import SessionPerfLedger
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.benchmark]
 
@@ -442,6 +443,91 @@ def test_stats_ttfp_is_absent_without_the_snapshot_stages() -> None:
     apply_session_stats_to_request_metrics(rows, {"turns": [_speaking_turn()]})
     assert rows[0]["stats_ttfp_ms"] is None
     assert "mean_duplex_stats_ttfp_ms" not in duplex_response_latency_metrics(rows)
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["before_final", "after_final"])
+def test_stats_ttfp_with_the_speak_open_span_reaching_a_finalized_previous_turn(late) -> None:
+    """Backlog through the real ledger: chunk 2 joins turn 0, and its Code2Wav work opens r1.
+
+    If that span arrives after turn 0 became final, the ledger drops it into ``late_spans`` and the
+    next chunk with Code2Wav work (chunk 3) would read 1000 ms short, so r1 is withheld instead.
+    """
+    now = [0]
+
+    def at(ms):
+        now[0] = ms * _MS
+
+    ledger = SessionPerfLedger(stages=[(0, "llm"), (1, "tts"), (2, "code2wav")], opened_at_ns=0, clock=lambda: now[0])
+    ledger.bind_response(epoch=0, turn_id=0, response_id="r0")
+    c1 = ledger.open_chunk(epoch=0, seq=1, turn_id=0, turn_seq=0, submitted_ns=0)
+    ledger.record_stage_work(
+        [(0, *c1, 10 * _MS, 100 * _MS), (1, *c1, 120 * _MS, 100 * _MS), (2, *c1, 230 * _MS, 40 * _MS)]
+    )
+    at(280)
+    ledger.mark_handled([c1])
+    at(300)
+    ledger.record_audio(response_id="r0", duration_ms=1000.0)
+    c2 = ledger.open_chunk(epoch=0, seq=2, turn_id=0, turn_seq=1, submitted_ns=1000 * _MS)
+    ledger.record_stage_work([(0, *c2, 1010 * _MS, 100 * _MS)])
+    at(1110)
+    ledger.mark_handled([c2])
+    r1_open = [(1, *c2, 1300 * _MS, 150 * _MS), (2, *c2, 1500 * _MS, 50 * _MS)]
+    if not late:
+        ledger.record_stage_work(r1_open)
+    ledger.close_turns(epoch=0, up_to_turn_id=0)
+    ledger.end_response("r0")
+    if late:
+        ledger.record_stage_work(r1_open)
+    ledger.bind_response(epoch=0, turn_id=1, response_id="r1")
+    c3 = ledger.open_chunk(epoch=0, seq=3, turn_id=1, turn_seq=0, submitted_ns=2000 * _MS)
+    ledger.record_stage_work(
+        [(0, *c3, 2010 * _MS, 100 * _MS), (1, *c3, 2120 * _MS, 150 * _MS), (2, *c3, 2300 * _MS, 50 * _MS)]
+    )
+    at(2360)
+    ledger.mark_handled([c3])
+    at(2400)
+    ledger.record_audio(response_id="r1", duration_ms=1000.0)
+    ledger.close_turns(epoch=0, up_to_turn_id=1)
+    ledger.end_response("r1")
+    stats = ledger.snapshot()
+    assert [(t["final"], t["late_spans"]) for t in stats["turns"]] == [(True, 2 if late else 0), (True, 0)]
+
+    rows: list[dict[str, object]] = [
+        {"response_id": "r0", "ttfp_ms": 300.0},
+        {"response_id": "r1", "ttfp_ms": 400.0},
+    ]
+    apply_session_stats_to_request_metrics(rows, stats)
+
+    assert [row["stats_ttfp_ms"] for row in rows] == [300.0, None if late else 1400.0]
+    # A withheld row leaves the stats key's sample count, not its value at zero.
+    report = build_duplex_metrics_report(request_metrics=rows, session_metrics=[])
+    assert report["num_duplex_response_ttfp_ms_samples"] == 2
+    assert report["num_duplex_stats_ttfp_ms_samples"] == (1 if late else 2)
+    assert report["mean_duplex_stats_ttfp_ms"] == (300.0 if late else 850.0)
+
+
+def test_stats_ttfp_keeps_a_previous_turn_whose_late_spans_follow_its_audio_work() -> None:
+    """Every speaking turn usually reports a late span for its last step: that alone withholds nothing."""
+    first = _speaking_turn(response_ids=["r0"], late_spans=1)
+    first["audio"] = [{**piece, "response_id": "r0"} for piece in first["audio"]]
+    second = {
+        "epoch": 0,
+        "turn_id": 1,
+        "status": "done",
+        "final": True,
+        "late_spans": 1,
+        "response_ids": ["r1"],
+        "chunks": [
+            _stats_chunk(6, 5000, 5150, {0: [(5010, 140)]}),
+            _stats_chunk(7, 6000, 6500, {0: [(6010, 150)], 1: [(6170, 150)], 2: [(6330, 40)]}),
+        ],
+        "audio": [{"response_id": "r1", "emitted_ns": 6400 * _MS, "duration_ms": 1000.0}],
+    }
+    rows: list[dict[str, object]] = [{"response_id": "r0"}, {"response_id": "r1"}]
+    apply_session_stats_to_request_metrics(
+        rows, {"stages": [{"stage_id": 0}, {"stage_id": 1}, {"stage_id": 2}], "turns": [first, second]}
+    )
+    assert [row["stats_ttfp_ms"] for row in rows] == [2300.0, 400.0]
 
 
 def _cancelled_before_output(*, modalities: list[str] | None) -> EventCollector:

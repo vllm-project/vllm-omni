@@ -176,7 +176,8 @@ def session_stats_speak_open_ttfp_ms(
 
     The speak-open chunk is the epoch's earliest chunk whose work on ``audio_stage_id`` starts after
     the previous response's audio and before this response's first audio piece. None unless the
-    response's turn is final and bound to it alone.
+    response's turn is final and bound to it alone, or when an earlier chunk's work may have been
+    dropped as a late span (see ``_late_spans_may_hold``).
     """
     turn = next(
         (t for t in turns if isinstance(t, Mapping) and response_id in (t.get("response_ids") or ())),
@@ -208,7 +209,35 @@ def session_stats_speak_open_ttfp_ms(
             for span in work.get("spans") or ()
         )
     ]
-    return round((first - min(opened)) / 1e6, 3) if opened else None
+    if not opened or any(_late_spans_may_hold(t, audio_stage_id, min(opened)) for t in epoch_turns):
+        return None
+    return round((first - min(opened)) / 1e6, 3)
+
+
+def _late_spans_may_hold(turn: Mapping[str, object], audio_stage_id: int, before_ns: int) -> bool:
+    """Whether ``turn`` dropped spans that could be the work of a chunk submitted before ``before_ns``.
+
+    A final turn counts spans that arrive after it became final in ``late_spans`` instead of keeping
+    them. Its chunks after the last one with ``audio_stage_id`` work show no such work; if one was
+    submitted before the candidate, it may be the real speak-open chunk.
+    """
+    late = turn.get("late_spans")
+    if not turn.get("final") or not isinstance(late, int) or late <= 0:
+        return False
+    chunks = sorted(
+        (c for c in turn.get("chunks") or () if isinstance(c, Mapping) and isinstance(c.get("submitted_ns"), int)),
+        key=lambda c: int(c["submitted_ns"]),
+    )
+    worked = [
+        index
+        for index, chunk in enumerate(chunks)
+        if any(
+            isinstance(work, Mapping) and work.get("stage_id") == audio_stage_id and work.get("spans")
+            for work in chunk.get("stage_work") or ()
+        )
+    ]
+    trailing = chunks[worked[-1] + 1 :] if worked else chunks
+    return any(int(chunk["submitted_ns"]) < before_ns for chunk in trailing)
 
 
 def apply_session_stats_to_request_metrics(
