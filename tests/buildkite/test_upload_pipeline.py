@@ -13,6 +13,8 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / ".buildkite" / "common" / "scripts"))
 
+import runtime_shard  # noqa: E402
+import upload_pipeline  # noqa: E402
 from ci_conditions import NIGHTLY_LABEL_IF, RELEASE_LINE_BUILDKITE_PATTERN  # noqa: E402
 from skip_ci import resolve_ci_decision  # noqa: E402
 from upload_pipeline import (  # noqa: E402
@@ -31,6 +33,7 @@ from upload_pipeline import (  # noqa: E402
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 CUDA_BOOTSTRAP_STEPS = Path(".buildkite/cuda/bootstrap-upload-steps.yml")
+NPU_BOOTSTRAP_STEPS = Path(".buildkite/npu/bootstrap-upload-steps.yml")
 CUDA_READY_YAML = Path(".buildkite/cuda/test-ready.yml")
 NIGHTLY_YAML = Path(".buildkite/cuda/test-nightly.yml")
 BOOTSTRAP_STEPS_TEMPLATE = """steps:
@@ -49,6 +52,149 @@ def _render(changed_files: list[str]) -> str:
         decision=decision,
         path=CUDA_BOOTSTRAP_STEPS,
     )
+
+
+@pytest.mark.parametrize(
+    ("bootstrap", "body", "expected", "image_key"),
+    [
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple Test", "Simple Test", "image-build"),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Entrypoints Test", "Entrypoints Test", "image-build"),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Distributed Test", "Distributed Test", "image-build"),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda :email: Nightly Collection & Email", None, None),
+        (
+            CUDA_BOOTSTRAP_STEPS,
+            "/ci-cuda nightly-omni-minicpmo-4-5-default-seed-tts",
+            "nightly-omni-minicpmo-4-5-default-seed-tts",
+            "image-build",
+        ),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda unknown-job", None, None),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Omni · Qwen3-Omni Test", None, None),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda ready/Omni · Qwen3-Omni Test", "Omni · Qwen3-Omni Test", "image-build"),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple Test\n/ci-npu ready-platforms-test", None, None),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-npu Simple Test", None, None),
+        (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-platforms-test", "ready-platforms-test", "image-build-a3"),
+        (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-npu-ipc-weight-sharing", "ready-npu-ipc-weight-sharing", "image-build-a2"),
+        (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-platforms-test-310p", "ready-platforms-test-310p", "image-build-310p"),
+        (
+            NPU_BOOTSTRAP_STEPS,
+            "/ci-npu nightly-omni-performance-async-chunk",
+            "nightly-omni-performance-async-chunk",
+            "image-build-a3",
+        ),
+        (NPU_BOOTSTRAP_STEPS, "/ci-npu lingbot-npu-nightly-accuracy", None, None),
+        (NPU_BOOTSTRAP_STEPS, "/ci-cuda ready-platforms-test", None, None),
+        (
+            CUDA_BOOTSTRAP_STEPS,
+            "/ci-cuda perf-sglang-qwen3-omni-seed-tts",
+            "perf-sglang-qwen3-omni-seed-tts",
+            "image-build-sglang-omni",
+        ),
+        (
+            CUDA_BOOTSTRAP_STEPS,
+            "/ci-cuda perf-sglang-qwen-image-21-turbo-t2i",
+            "perf-sglang-qwen-image-21-turbo-t2i",
+            "image-build-sglang-diffusion",
+        ),
+        (
+            CUDA_BOOTSTRAP_STEPS,
+            "/ci-cuda perf-sglang-minimax-h3-t2va-h100-4",
+            "perf-sglang-minimax-h3-t2va-h100-4",
+            "image-build-sglang-diffusion",
+        ),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda perf-sglang-npu-minicpm-o-seed-tts", None, None),
+        (
+            NPU_BOOTSTRAP_STEPS,
+            "/ci-npu perf-sglang-npu-minicpm-o-seed-tts",
+            "perf-sglang-npu-minicpm-o-seed-tts",
+            "image-build-sglang-omni-npu",
+        ),
+        (NPU_BOOTSTRAP_STEPS, "/ci-npu perf-sglang-qwen3-omni-seed-tts", None, None),
+    ],
+)
+def test_comment_job_upload(monkeypatch, capsys, bootstrap, body, expected, image_key):
+    monkeypatch.setenv("BUILDKITE_GITHUB_EVENT", "issue_comment")
+    monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "123")
+    monkeypatch.delenv("BUILDKITE_PULL_REQUEST_LABELS", raising=False)
+    monkeypatch.delenv("MIRROR_HW", raising=False)
+    monkeypatch.setattr(sys, "argv", ["upload_pipeline.py", "--upload", str(bootstrap)])
+
+    def read_webhook(args, **kwargs):
+        assert args == ["buildkite-agent", "meta-data", "get", "buildkite:webhook"]
+        return json.dumps({"action": "created", "comment": {"body": body}})
+
+    uploads = []
+    artifact_uploads = []
+    monkeypatch.setattr(upload_pipeline, "_upload_shard_file_lists", lambda: artifact_uploads.append(len(uploads)))
+    monkeypatch.setattr(runtime_shard, "_write_file_shards", lambda root, slug, bins: None)
+    timings = None
+    if expected == "Simple Test":
+        files = ["tests/test_first.py", "tests/test_second.py"]
+        monkeypatch.setattr(runtime_shard, "discover_test_files", lambda command, root: files)
+        monkeypatch.setattr(runtime_shard, "load_step_queues", dict)
+        timings = {"Simple Test": dict.fromkeys(files, 900.0)}
+    monkeypatch.setattr(upload_pipeline, "_shard_timings", lambda: timings)
+    monkeypatch.setattr(upload_pipeline.subprocess, "check_output", read_webhook)
+    monkeypatch.setattr(upload_pipeline, "_upload_to_buildkite", uploads.append)
+
+    assert upload_pipeline.main() == (1 if expected is None else 0)
+    if expected is None:
+        assert not uploads
+        assert not artifact_uploads
+        assert capsys.readouterr().err
+        return
+
+    assert len(uploads) == 1
+    assert artifact_uploads == [0]
+    uploaded = yaml.safe_load(uploads[0])
+    image, job = uploaded["steps"]
+    assert expected in (job.get("key"), job["label"].removesuffix(" · Shard %N/%t"))
+    assert image["key"] == job["depends_on"] == image_key
+    assert "if" not in job and "if" not in image
+    assert "automatic_shard" not in job
+    if str(expected).startswith("perf-sglang-"):
+        assert uploaded["env"]["BACKEND_COMPARISON_COMMIT"] == "${BUILDKITE_COMMIT}"
+        command = str(job.get("command", ""))
+        assert "BACKEND_COMPARISON_COMMIT" in command
+        if image_key == "image-build-sglang-omni-npu":
+            assert job["image"] == (
+                "swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/"
+                "sglang-omni-comparison-npu:${BUILDKITE_COMMIT}-a3"
+            )
+            assert "build-comparison-image.sh --image-only" in image["command"]
+        else:
+            plugin = next(iter(job["plugins"][0].values()))
+            container_image = plugin["podSpec"]["containers"][0]["image"]
+            suffix = "-sglang-diffusion" if image_key == "image-build-sglang-diffusion" else "-sglang-omni"
+            assert container_image.endswith(f"$BUILDKITE_COMMIT{suffix}")
+            recipe = "docker/Dockerfile.sglang-diffusion" if suffix == "-sglang-diffusion" else "docker/Dockerfile.other"
+            assert recipe in image["command"]
+            assert "check_vllm_runtime.py --benchmark-client" in command
+    if expected == "Simple Test":
+        ready = yaml.safe_load(CUDA_READY_YAML.read_text(encoding="utf-8"))
+        source = next(step for step in _leaf_steps(ready["steps"]) if step.get("label") == expected)
+        ordinary = _render_test_pipeline({"steps": [source]}, None, pipeline_path=CUDA_READY_YAML)["steps"][0]
+        assert job == {**ordinary, "depends_on": image_key}
+        assert job["parallelism"] == 2
+        assert job["timeout_in_minutes"] == source["timeout_in_minutes"]
+
+
+@pytest.mark.parametrize("bootstrap", [CUDA_BOOTSTRAP_STEPS, NPU_BOOTSTRAP_STEPS])
+def test_label_event_uses_regular_bootstrap(monkeypatch, bootstrap):
+    monkeypatch.setenv("BUILDKITE_GITHUB_EVENT", "pull_request")
+    monkeypatch.setenv("BUILDKITE_GITHUB_ACTION", "labeled")
+    monkeypatch.setenv("BUILDKITE_PULL_REQUEST_LABELS", "ready")
+    monkeypatch.setattr(sys, "argv", ["upload_pipeline.py", "--upload", str(bootstrap)])
+    uploads = []
+
+    def render_pipeline(path, *, force_all, e2e_only):
+        assert path == upload_pipeline.ROOT / bootstrap
+        assert not force_all and not e2e_only
+        return "regular bootstrap"
+
+    monkeypatch.setattr(upload_pipeline, "_render_pipeline", render_pipeline)
+    monkeypatch.setattr(upload_pipeline, "_upload_to_buildkite", uploads.append)
+    assert upload_pipeline.main() == 0
+    assert uploads == ["regular bootstrap"]
 
 
 @pytest.mark.parametrize("pytest_exit", [0, 1, 124])
@@ -118,13 +264,16 @@ def test_backend_comparison_entry_excludes_regular_cuda_pipeline() -> None:
     # Both routes exclude/include explicit schedule requests symmetrically;
     # the execution/condition matrix is in test_backend_comparison_schedule.py.
     assert regular["if"] == (
-        '(build.env("BACKEND_COMPARISON_PLATFORM") == null || build.env("BACKEND_COMPARISON_PLATFORM") == "") && '
+        'build.source_event == "issue_comment" || '
+        '((build.env("BACKEND_COMPARISON_PLATFORM") == null || build.env("BACKEND_COMPARISON_PLATFORM") == "") && '
         '(build.env("BACKEND_COMPARISON_ONLY") == null || build.env("BACKEND_COMPARISON_ONLY") == "") && '
         'build.branch != "refs/pull/1994/head" && '
-        '(build.branch == "main" || !(build.pull_request.labels includes "backend-comparison-test"))'
+        '(build.branch == "main" || !(build.pull_request.labels includes "backend-comparison-test")))'
     )
     assert comparison["if"] == (
-        '!(build.pull_request.labels includes "backend-comparison-test" && build.pull_request.labels includes "npu-test") && '
+        'build.source_event != "issue_comment" && '
+        '!(build.pull_request.labels includes "backend-comparison-test" && '
+        'build.pull_request.labels includes "npu-test") && '
         '((build.env("BACKEND_COMPARISON_PLATFORM") != null && build.env("BACKEND_COMPARISON_PLATFORM") != "") || '
         '(build.env("BACKEND_COMPARISON_ONLY") != null && build.env("BACKEND_COMPARISON_ONLY") != "") || '
         'build.branch == "refs/pull/1994/head" || '
@@ -362,11 +511,12 @@ def test_qwen3_omni_comparison_matches_seed_tts_source() -> None:
 def test_backend_comparison_labels_skip_npu_entry_only_for_prs() -> None:
     entry = yaml.safe_load(Path(".buildkite/npu/pipeline-npu.yml").read_text())["steps"][0]
     assert entry["if"] == (
-        '(build.env("BACKEND_COMPARISON_PLATFORM") == null || build.env("BACKEND_COMPARISON_PLATFORM") == "") && '
+        'build.source_event == "issue_comment" || '
+        '((build.env("BACKEND_COMPARISON_PLATFORM") == null || build.env("BACKEND_COMPARISON_PLATFORM") == "") && '
         '(build.env("BACKEND_COMPARISON_ONLY") == null || build.env("BACKEND_COMPARISON_ONLY") == "") && '
         'build.branch != "refs/pull/1994/head" && '
         '(build.branch == "main" || !(build.pull_request.labels includes "backend-comparison-test" || '
-        'build.pull_request.labels includes "sglang-omni-test"))'
+        'build.pull_request.labels includes "sglang-omni-test")))'
     )
     rendered = _render_bootstrap_pipeline(
         BOOTSTRAP_STEPS_TEMPLATE,

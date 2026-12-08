@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
 import os
 import re
 import subprocess
@@ -955,6 +956,186 @@ def _upload_to_buildkite(content: str) -> None:
     )
 
 
+SGLANG_COMPARISON_PIPELINE = ROOT / ".buildkite" / "cuda" / "test-sglang-omni.yml"
+SGLANG_IMAGE_KEYS = frozenset(
+    {
+        "image-build-sglang-omni",
+        "image-build-sglang-diffusion",
+        "image-build-sglang-omni-npu",
+    }
+)
+
+
+def _comment_job_selector(platform: str) -> str:
+    if not os.environ.get("BUILDKITE_PULL_REQUEST", "").isdigit():
+        raise ValueError("single-job builds require a GitHub PR conversation comment")
+    webhook = subprocess.check_output(
+        ["buildkite-agent", "meta-data", "get", "buildkite:webhook"], text=True, encoding="utf-8"
+    )
+    payload = json.loads(webhook)
+    body = payload["comment"]["body"].strip()
+    command = f"/ci-{platform}"
+    match = re.fullmatch(rf"{command}[ \t]+([^\r\n]+)", body)
+    if payload.get("action") != "created" or not match:
+        raise ValueError(f"expected a new PR comment of the form {command} <step key or exact YAML label>")
+    return match[1]
+
+
+def _comparison_step_platform(step: dict[str, Any]) -> str:
+    """NPU comparison steps name only the npu platform. CUDA steps also allow an empty platform."""
+    condition = str(step.get("if") or "")
+    if '== "npu"' in condition and "== null" not in condition:
+        return "npu"
+    return "cuda"
+
+
+def _tier_comment_matches(platform: str, selector: str, bootstrap_path: Path) -> list[tuple[dict, Path, dict]]:
+    test_prefix = "test-npu" if platform == "npu" else "test"
+    tiers = ("ready", "nightly") if platform == "npu" else ("ready", "merge", "nightly", "weekly")
+    prefix, separator, name = selector.partition("/")
+    if separator and prefix in tiers:
+        tiers = (prefix,)
+        selector = name
+    matches = []
+    for tier in tiers:
+        path = bootstrap_path.with_name(f"{test_prefix}-{tier}.yml")
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        group_dependency = None if platform == "npu" else f"upload-{tier}-pipeline"
+        for entry in doc["steps"]:
+            if not isinstance(entry, dict) or entry.get("depends_on") != group_dependency:
+                continue
+            if "group" not in entry:
+                # A standalone CUDA test can omit its usual tier uploader edge.
+                # The selected step will instead depend on the image build.
+                if platform == "cuda" and selector in (entry.get("key"), entry.get("label")):
+                    step = dict(entry)
+                    step.pop("depends_on", None)
+                    matches.append((doc, path, step))
+                continue
+            condition = entry.get("if")
+            if condition and condition.rsplit(" || ", 1)[-1] != f'build.pull_request.labels includes "{tier}-test"':
+                continue
+            for step in entry.get("steps", []):
+                if isinstance(step, dict) and selector in (step.get("key"), step.get("label")):
+                    matches.append((doc, path, step))
+    return matches
+
+
+def _sglang_comment_matches(platform: str, selector: str) -> tuple[dict, list[dict]]:
+    if not SGLANG_COMPARISON_PIPELINE.is_file():
+        return {}, []
+    doc = yaml.safe_load(SGLANG_COMPARISON_PIPELINE.read_text(encoding="utf-8"))
+    matches = [
+        step
+        for step in doc["steps"]
+        if isinstance(step, dict)
+        and _comparison_step_platform(step) == platform
+        and selector in (step.get("key"), step.get("label"))
+    ]
+    return doc, matches
+
+
+def _render_tier_comment_job(selector: str, bootstrap_path: Path, doc: dict, path: Path, step: dict) -> str:
+    platform = _get_bootstrap_platform(bootstrap_path)
+    dependency = step.get("depends_on")
+    if (
+        not (step.get("command") or step.get("commands"))
+        or {"if", "skip"}.intersection(step)
+        or (
+            dependency is not None
+            and (platform != "npu" or not isinstance(dependency, str) or dependency not in BOOTSTRAP_IMAGE_BUILD_KEYS)
+        )
+        or step.get("parallelism", 1) != 1
+    ):
+        raise ValueError(f"step {selector!r} cannot run as an independent job")
+
+    selected = _render_test_pipeline({**doc, "steps": [step]}, None, pipeline_path=path)
+    if not selected["steps"]:
+        raise ValueError(f"step {selector!r} is unavailable with the configured CUDA hardware selector")
+    job = selected["steps"][0]
+    bootstrap = yaml.safe_load(_load_bootstrap_steps(bootstrap_path))
+    image_steps = [item for item in bootstrap["steps"] if item.get("key") in BOOTSTRAP_IMAGE_BUILD_KEYS]
+    if platform == "npu":
+        # Match the rendered preset's image to the image actually published by
+        # each bootstrap step. This also covers A2/B3, whose tag has no suffix.
+        image_steps = [
+            item
+            for item in image_steps
+            if "{IMAGE_REGISTRY}/{IMAGE_NAME}:{VLLM_IMAGE_TAG}".format_map(item["env"]) == job.get("image")
+        ]
+    if len(image_steps) != 1:
+        raise ValueError(f"could not identify a unique CI image build for step {selector!r}")
+    (image,) = image_steps
+    if dependency is not None and dependency != image["key"]:
+        raise ValueError(f"step {selector!r} declares a dependency that does not match its CI image")
+    job["depends_on"] = image["key"]
+    selected["steps"].insert(0, image)
+    return yaml.safe_dump(selected, sort_keys=False, width=4096)
+
+
+def _render_sglang_comment_job(selector: str, doc: dict, step: dict) -> str:
+    """Upload one comparison case and the image build that case already names."""
+    if not (step.get("command") or step.get("commands")) or step.get("skip") or step.get("parallelism", 1) != 1:
+        raise ValueError(f"step {selector!r} cannot run as an independent comparison job")
+    scripts = ROOT / ".buildkite" / "cuda" / "scripts"
+    if str(scripts) not in sys.path:
+        sys.path.insert(0, str(scripts))
+    import comparison_smoke_pipeline as comparison
+
+    def prepare_image(image_step: dict) -> dict:
+        image = copy.deepcopy(image_step)
+        image.pop("if", None)
+        comparison._normalize_step(image)
+        return image
+
+    dependency = step.get("depends_on")
+    if step.get("key") in SGLANG_IMAGE_KEYS:
+        if dependency is not None:
+            raise ValueError(f"comparison image step {selector!r} must not depend on another step")
+        selected: dict[str, Any] = {"steps": [prepare_image(step)]}
+    else:
+        images = [item for item in doc["steps"] if isinstance(item, dict) and item.get("key") == dependency]
+        if len(images) != 1 or dependency not in SGLANG_IMAGE_KEYS:
+            raise ValueError(f"step {selector!r} does not depend on a comparison image build")
+        preset = step.get("mirror_hardwares")
+        if not isinstance(preset, str):
+            raise ValueError(f"step {selector!r} has no hardware preset")
+        expanded = _expand_mirror_hardwares(copy.deepcopy(step))
+        if expanded is None:
+            raise ValueError(f"step {selector!r} is unavailable with the configured CUDA hardware selector")
+        comparison._retarget_comparison_image(expanded, preset)
+        if preset.startswith("h100_"):
+            comparison._use_benchmark_client_check(expanded)
+        expanded.pop("if", None)
+        expanded["depends_on"] = dependency
+        comparison._normalize_step(expanded)
+        selected = {"steps": [prepare_image(images[0]), expanded]}
+    if isinstance(doc.get("env"), dict):
+        selected["env"] = copy.deepcopy(doc["env"])
+    return yaml.safe_dump(selected, sort_keys=False, width=4096)
+
+
+def _render_comment_job(selector: str, bootstrap_path: Path) -> str:
+    """Upload one command step plus its image prerequisite, independent of PR labels."""
+    platform = _get_bootstrap_platform(bootstrap_path)
+    prefix, separator, name = selector.partition("/")
+    tiers = ("ready", "nightly") if platform == "npu" else ("ready", "merge", "nightly", "weekly")
+    tier_selector = name if separator and prefix in tiers else selector
+    matches = _tier_comment_matches(platform, selector, bootstrap_path)
+    doc, sglang_matches = _sglang_comment_matches(platform, tier_selector)
+    if len(matches) + len(sglang_matches) == 0:
+        raise ValueError(f"no {platform.upper()} PR step matches {selector!r}")
+    if len(matches) + len(sglang_matches) > 1:
+        raise ValueError(
+            f"multiple {platform.upper()} PR steps match {selector!r}; "
+            "use a unique step key or prefix the label with its tier/"
+        )
+    if sglang_matches:
+        return _render_sglang_comment_job(selector, doc, sglang_matches[0])
+    source_doc, path, step = matches[0]
+    return _render_tier_comment_job(selector, bootstrap_path, source_doc, path, step)
+
+
 # --- CLI ---
 
 
@@ -991,7 +1172,18 @@ def main() -> int:
         _log(f"missing pipeline file: {path}")
         return 1
 
-    rendered = _render_pipeline(path, force_all=args.all, e2e_only=args.e2e)
+    if (
+        os.environ.get("BUILDKITE_GITHUB_EVENT") == "issue_comment"
+        and path.resolve().parent in (ROOT / ".buildkite/cuda", ROOT / ".buildkite/npu")
+        and path.name == BOOTSTRAP_STEPS_FILENAME
+    ):
+        try:
+            rendered = _render_comment_job(_comment_job_selector(_get_bootstrap_platform(path)), path)
+        except (ValueError, KeyError, subprocess.CalledProcessError) as exc:
+            _log(str(exc))
+            return 1
+    else:
+        rendered = _render_pipeline(path, force_all=args.all, e2e_only=args.e2e)
     if args.upload:
         _upload_shard_file_lists()
         _upload_to_buildkite(rendered)

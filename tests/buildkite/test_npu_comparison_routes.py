@@ -70,7 +70,9 @@ def test_minimal_uploader_bootstraps_yaml(monkeypatch, api):
 def entry_keys(file: str, branch: str, labels: tuple[str, ...], env: dict[str, str]) -> list[str]:
     selected = []
     for step in yaml.safe_load((ROOT / ".buildkite" / file).read_text())["steps"]:
-        expr = re.sub(r'build.env\("([A-Z_]+)"\)', lambda match: repr(env.get(match[1])), step["if"])
+        expr = step["if"].replace('build.source_event == "issue_comment"', "False")
+        expr = expr.replace('build.source_event != "issue_comment"', "True")
+        expr = re.sub(r'build.env\("([A-Z_]+)"\)', lambda match: repr(env.get(match[1])), expr)
         expr = re.sub(r'build.pull_request.labels includes "([^"]+)"', lambda match: repr(match[1] in labels), expr)
         expr = expr.replace("build.branch", repr(branch)).replace("null", "None")
         expr = expr.replace("&&", "and").replace("||", "or").replace("!(", "not (")
