@@ -11,13 +11,17 @@ import time
 import weakref
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import aiohttp
+import httpx
 import pybase64 as base64
 import pytest
 import websockets
 from aiohttp import web
 from aiohttp.test_utils import TestServer as AiohttpTestServer
+from fastapi import FastAPI
 from vllm.benchmarks.lib.endpoint_request_func import RequestFuncInput
 
 from tests.helpers.assertions import assert_duplex_artifact_publication
@@ -1679,14 +1683,28 @@ async def test_rejected_profile_start_fails_before_replay(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stop_status", [200, 404, 503])
+@pytest.mark.parametrize("stop_status", [200, 404, 500, 503])
 async def test_profile_stop_preserves_completed_benchmark(tmp_path, monkeypatch, stop_status):
     from vllm_omni.benchmarks.serve import main_async
+    from vllm_omni.entrypoints.openai.api_server import profiler_router
 
     events = []
+    profiling_api = FastAPI()
+    profiling_api.include_router(profiler_router)
+    profiling_api.state.engine_client = SimpleNamespace(
+        stage_configs=[{"stage_id": 0, "profiler_config": {"profiler": "torch"}}],
+        start_profile=AsyncMock(return_value=[[None]]),
+        stop_profile=AsyncMock(return_value=[{"supported": False, "error": "injected replica failure"}]),
+    )
 
     async def profile(request):
         events.append(request.path)
+        if stop_status == 500:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=profiling_api), base_url="http://profiling-server"
+            ) as client:
+                response = await client.post(request.path)
+            return web.Response(status=response.status_code)
         return web.Response(status=stop_status if request.path == "/stop_profile" else 200)
 
     async def measured(request_func_input, session, pbar=None):

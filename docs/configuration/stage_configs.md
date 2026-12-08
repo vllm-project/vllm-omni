@@ -119,6 +119,10 @@ The new deploy schema lives under `vllm_omni/deploy/` and is paired with a froze
 | `custom_voice_dir` | str \| null | optional | `null` | **Pipeline-wide.** Directory containing custom voice profiles for supported TTS models. |
 | `weight_transfer_config` | dict \| null | optional | `null` | **Pipeline-wide.** Weight transfer configuration for RL training. Enables dynamic model weight updates without engine restart. See [Weight Transfer](../user_guide/weight_transfer.md). |
 
+Within a platform stage, an explicit empty `engine_extras.hf_overrides` or
+`engine_extras.additional_config` map clears the corresponding inherited map
+across `base_config` layers. Sibling engine extras continue to merge normally.
+
 ### Duplex replica placement
 
 The following fields belong under `duplex_session` and apply when

@@ -109,6 +109,22 @@ def test_platform_stage_engine_extras_merge_recursively():
     }
 
 
+def test_empty_nested_platform_configs_clear_shared_settings_without_defaults():
+    fields = {
+        "hf_overrides": {"vision_cuda_graph": True},
+        "additional_config": {"generation_min_batch_size": 2},
+    }
+    cleared: dict[str, dict[str, object]] = {key: {} for key in fields}
+    deploy = DeployConfig(
+        stages=[StageDeployConfig(stage_id=0, engine_extras=fields)],
+        platforms={"cuda": {"stages": [{"stage_id": 0, "engine_extras": cleared}]}},
+    )
+
+    resolved = _apply_platform_overrides(deploy, platform="cuda").stages[0]
+
+    assert resolved.engine_extras == cleared
+
+
 @pytest.mark.parametrize("nested_first", [True, False])
 def test_platform_defaults_use_flat_settings_after_nested_extras(nested_first):
     nested: dict[str, object] = {
