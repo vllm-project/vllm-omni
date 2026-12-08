@@ -16,6 +16,8 @@ from vllm_omni.diffusion.attention.capabilities import (
 from vllm_omni.diffusion.attention.contracts import MethodCapabilities
 from vllm_omni.platforms import current_omni_platform
 
+PACKED_CAUSAL_KEY = "packed_causal"
+
 
 class BlockSparseAdapter(ABC):
     """Provider contract for execution over a shared selected-block pattern.
@@ -139,6 +141,11 @@ class AttentionBackend(ABC):
         entirely. Backends whose mask-free behavior is platform-dependent must
         check current_omni_platform.
         """
+        return False
+
+    @classmethod
+    def supports_packed_prefix_kv(cls, kv_cache_dtype: str | None = None) -> bool:
+        """Support independent Q/K lengths and per-call bottom-right causality."""
         return False
 
     @classmethod

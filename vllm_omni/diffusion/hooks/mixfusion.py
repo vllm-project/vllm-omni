@@ -8,9 +8,8 @@ a ``_mixfusion_plan`` and the MixFusionDriver arms a
 step. The hooks execute the chunk-stacked layout at those boundaries, so
 transformer and block ``forward`` code stays free of MixFusion branching.
 The root hook delegates packing and output restoration to the resolved
-adapter (the framework's chunked adapter for a declarative plan); the
-chunk-outputs hook runs a declared module once per request. All hooks are
-inert unless a ``mixfusion_step`` is armed.
+adapter. The chunk-outputs hook runs a declared module once per request.
+All hooks are inert unless a ``mixfusion_step`` is armed.
 """
 
 from __future__ import annotations
@@ -35,6 +34,7 @@ from vllm_omni.diffusion.mixfusion.plan import (
     MixFusionExpandRows,
     MixFusionReplaceOutput,
     MixFusionRoot,
+    MixFusionSequenceRequest,
 )
 
 # Fixed hook names, one per plan spec type (each target module owns its own
@@ -70,8 +70,7 @@ class MixFusionRootHook(ModelHook):
     """Root (``""``) boundary: pack before forward, reassemble after it.
 
     The driver only arms a step for a scheduler-approved batch,
-    so ``pre_forward`` packs unconditionally. ``adapter`` is the model's
-    explicit ``mixfusion_adapter`` or the framework's chunked one.
+    so ``pre_forward`` packs unconditionally through the resolved adapter.
     """
 
     def __init__(self, adapter) -> None:
@@ -247,7 +246,7 @@ def _chunk_stack(values, seq_dim: int, plan) -> torch.Tensor:
             rows = value.reshape(-1, *value.shape[2:])
         else:
             rows = torch.cat([value] * count, dim=0) if count > 1 else value
-        pieces.append(rows.reshape(-1, plan.chunk_size, *rows.shape[1:]))
+        pieces.append(plan.image_chunk_rows(rows))
     stacked = torch.cat(pieces, dim=0)
     if stacked.shape[0] != plan.num_chunks:
         raise ValueError(
@@ -314,12 +313,21 @@ def plan_foreign_hooks(module: nn.Module, plan: dict | None) -> list[str]:
         for hook_name in getattr(registry, "_hooks", None) or {}:
             if hook_name not in MIXFUSION_HOOK_NAMES:
                 foreign.add(f"{name or '<root>'}:{hook_name}")
-        if getattr(module, "_forward_pre_hooks", None) or getattr(module, "_forward_hooks", None):
+        if any(
+            not getattr(hook, "_mixfusion_compatible", False)
+            for hooks in (getattr(module, "_forward_pre_hooks", {}), getattr(module, "_forward_hooks", {}))
+            for hook in hooks.values()
+        ):
             foreign.add(f"{name or '<root>'}:torch-native")
 
     # The root always sees the swapped-in packed batch, whether or not the
     # plan declares it explicitly.
     scan(module, "")
+    root = (plan or {}).get("")
+    if isinstance(root, MixFusionRoot) and isinstance(root.request, MixFusionSequenceRequest):
+        for name, child in module.named_modules():
+            if name:
+                scan(child, name)
     for name in plan or {}:
         for submodule in _iter_module_path(module, name):
             if submodule is module:
@@ -358,15 +366,14 @@ def _plan_modules(module: nn.Module, name: str) -> list[nn.Module]:
 def apply_mixfusion(module: nn.Module, plan: dict, adapter=None) -> None:
     """Register MixFusion boundary hooks on ``module`` per its plan.
 
-    ``adapter`` packs and restores the root call; ``None`` resolves it from
-    the module (an explicit ``mixfusion_adapter``, else the framework's
-    chunked adapter for a declarative ``MixFusionRoot``). Idempotent; stamps
-    ``_mixfusion_hooks_applied`` on the model for pipeline gating.
+    ``adapter`` packs and restores the root call. Passing ``None`` resolves
+    the adapter from the module and its plan. Registration is idempotent and
+    stamps ``_mixfusion_hooks_applied`` on the model for pipeline gating.
     """
     if getattr(module, "_mixfusion_hooks_applied", False):
         return
     if adapter is None:
-        from vllm_omni.diffusion.mixfusion.chunked import resolve_mixfusion_adapter
+        from vllm_omni.diffusion.mixfusion.adapter import resolve_mixfusion_adapter
 
         adapter = resolve_mixfusion_adapter(module, plan)
     if adapter is None and "" in plan:

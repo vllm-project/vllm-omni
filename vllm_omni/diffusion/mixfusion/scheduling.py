@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Host-only MixFusion eligibility and chunk-budget admission.
+"""Host-only MixFusion request metadata and chunk-budget admission.
 
 Attention backend selection is deliberately absent: dense attention buckets
 can execute the same heterogeneous batch as a native varlen kernel.
@@ -12,14 +12,19 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from vllm_omni.diffusion.mixfusion.request import MixFusionImageRequestConfig
+from vllm_omni.diffusion.mixfusion.plan import MixFusionSequenceRequest
+from vllm_omni.diffusion.mixfusion.request import (
+    DEFAULT_MAX_CHUNKS,
+    DEFAULT_MIN_CHUNK_TOKENS,
+    MixFusionImageRequestConfig,
+)
 
 
 @dataclass(frozen=True)
 class MixFusionCapability:
     """Loaded model's request-preparation configuration, or an unavailable reason."""
 
-    request_config: MixFusionImageRequestConfig | None = None
+    request_config: MixFusionImageRequestConfig | MixFusionSequenceRequest | None = None
     reason: str = "MixFusion is unavailable"
 
 
@@ -34,7 +39,48 @@ class MixFusionRequestInfo:
     condition_key: tuple = ()
 
 
-def fits_chunk_budget(requests: Sequence[MixFusionRequestInfo]) -> bool:
+@dataclass(frozen=True)
+class MixFusionSequenceInfo:
+    """Host-only spatial and document geometry for prefix-KV attention.
+
+    Sequence lengths describe the logical first step, before any imported
+    prefix is removed from the worker's queries. Only image tokens count
+    toward the shared chunk budget.
+    """
+
+    latent_shape: tuple[int, int, int, int]
+    image_tokens: int
+    prefix_lengths: tuple[int, ...]
+    query_lengths: tuple[int, ...]
+    special_tokens: int
+    min_chunk_tokens: int = DEFAULT_MIN_CHUNK_TOKENS
+    max_chunks: int = DEFAULT_MAX_CHUNKS
+
+    @property
+    def num_images(self) -> int:
+        return len(self.prefix_lengths)
+
+    @property
+    def condition_key(self) -> tuple[str, int]:
+        return ("prefix_kv", self.num_images)
+
+    def has_valid_geometry(self) -> bool:
+        """Check the prepared sequence summary before admitting this request."""
+        return (
+            len(self.latent_shape) == 4
+            and min(self.latent_shape) > 0
+            and self.image_tokens > 0
+            and self.special_tokens > 0
+            and bool(self.prefix_lengths)
+            and len(self.prefix_lengths) == len(self.query_lengths)
+            and all(
+                0 <= prefix and prefix + self.special_tokens + self.image_tokens <= query
+                for prefix, query in zip(self.prefix_lengths, self.query_lengths, strict=True)
+            )
+        )
+
+
+def fits_chunk_budget(requests: Sequence[MixFusionRequestInfo | MixFusionSequenceInfo]) -> bool:
     """Whether the complete candidate batch fits every request's limits.
 
     GCD is a cost estimate here, not an execution plan. The adapter chooses
