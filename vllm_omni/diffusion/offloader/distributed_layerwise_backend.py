@@ -182,6 +182,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         shared_buffers: list[dict[torch.dtype, torch.Tensor] | None] | None = None,
         rank_local_mmap: bool = False,
         tensor_transforms: dict[int, Any] | None = None,
+        tensor_expected_metadata: dict[int, tuple[torch.dtype, tuple[int, ...]]] | None = None,
         materialization_probe_tensor: torch.Tensor | None = None,
         chunk_size_bytes: int = 64 * 1024 * 1024,
         tensor_inventory: OffloadTensorInventory = OffloadTensorInventory(),
@@ -205,6 +206,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         self.rank_local_mmap = rank_local_mmap
         self.registered_mmap = False
         self.tensor_transforms = tensor_transforms or {}
+        self.tensor_expected_metadata = tensor_expected_metadata or {}
 
         self._materialization_probe = materialization_probe_tensor
         self._tensor_inventory = tensor_inventory
@@ -442,12 +444,14 @@ class DistributedLayerwiseOffloadHook(ModelHook):
             local = target.to_local() if hasattr(target, "to_local") else target
             transform = self.tensor_transforms.get(id(target))
             if callable(transform):
-                dtype, shape = local.dtype, tuple(local.shape)
+                expected_dtype, expected_shape = self.tensor_expected_metadata.get(
+                    id(target), (local.dtype, tuple(local.shape))
+                )
                 local = transform(local)
-                if local.dtype != dtype or tuple(local.shape) != shape:
+                if local.dtype != expected_dtype or tuple(local.shape) != expected_shape:
                     raise ValueError(
                         "chunked weight transform changed tensor metadata for "
-                        f"{name!r}: expected dtype={dtype}, shape={shape}, "
+                        f"{name!r}: expected dtype={expected_dtype}, shape={expected_shape}, "
                         f"got dtype={local.dtype}, shape={tuple(local.shape)}"
                     )
             specs.append((name, local, name in bufs))
@@ -916,6 +920,7 @@ def apply_distributed_block_hook(
     shared_buffers: list[dict[torch.dtype, torch.Tensor] | None] | None = None,
     rank_local_mmap: bool = False,
     tensor_transforms: dict[int, Any] | None = None,
+    tensor_expected_metadata: dict[int, tuple[torch.dtype, tuple[int, ...]]] | None = None,
     materialization_probe_tensor: torch.Tensor | None = None,
     chunk_size_bytes: int = 64 * 1024 * 1024,
     tensor_inventory: OffloadTensorInventory = OffloadTensorInventory(),
@@ -934,6 +939,7 @@ def apply_distributed_block_hook(
         shared_buffers=shared_buffers,
         rank_local_mmap=rank_local_mmap,
         tensor_transforms=tensor_transforms,
+        tensor_expected_metadata=tensor_expected_metadata,
         materialization_probe_tensor=materialization_probe_tensor,
         chunk_size_bytes=chunk_size_bytes,
         tensor_inventory=tensor_inventory,
@@ -1247,6 +1253,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         self._host_weight_lease: HostWeightLease | None = None
         self._host_registration: HostRegistration | None = None
         self._mmap_transforms_by_tensor_id: dict[int, Any] = {}
+        self._mmap_expected_metadata_by_tensor_id: dict[int, tuple[torch.dtype, tuple[int, ...]]] = {}
         self._poisoned_reason: str | None = None
 
     def load_resident_layers(self) -> None:
@@ -1496,6 +1503,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         # Cache open file handles
         file_cache: dict[str, Any] = {}
         loaded_names: set[str] = set()
+        expected_runtime_metadata: dict[str, tuple[torch.dtype, tuple[int, ...]]] = {}
 
         # Realize the loader's exact runtime-name bindings.  In particular,
         # do not reconstruct names from DLO block discovery: storage planning
@@ -1513,6 +1521,8 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 target = parent._buffers.get(leaf_name)
             if target is None:
                 raise RuntimeError(f"Host-weight plan target tensor {runtime_name!r} no longer exists")
+            if binding.transform is not None:
+                expected_runtime_metadata[runtime_name] = (target.dtype, tuple(target.shape))
 
             if binding.file_path not in file_cache:
                 file_cache[binding.file_path] = safe_open(
@@ -1569,6 +1579,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         # submodule), so associate deferred bounded transforms with the final
         # runtime tensor objects rather than the initial mmap replacements.
         self._mmap_transforms_by_tensor_id.clear()
+        self._mmap_expected_metadata_by_tensor_id = {}
         for runtime_name, binding in plan.bindings.items():
             if binding.transform is None:
                 continue
@@ -1582,6 +1593,8 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                     f"Host-weight transform target {runtime_name!r} no longer exists after post-load processing"
                 )
             self._mmap_transforms_by_tensor_id[id(target)] = binding.transform
+            if runtime_name in expected_runtime_metadata:
+                self._mmap_expected_metadata_by_tensor_id[id(target)] = expected_runtime_metadata[runtime_name]
 
         remaining_meta: list[str] = []
         for dit_name, dit_module in ((component.path, component.module) for component in dits):
@@ -1704,6 +1717,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                     shared_buffers=[None, None],
                     rank_local_mmap=self._using_rank_local_mmap if use_dit_mmap else False,
                     tensor_transforms=self._mmap_transforms_by_tensor_id if use_dit_mmap else None,
+                    tensor_expected_metadata=self._mmap_expected_metadata_by_tensor_id if use_dit_mmap else None,
                     materialization_probe_tensor=probes[id(block)],
                     chunk_size_bytes=self.config.chunk_size_bytes,
                     tensor_inventory=self._tensor_inventory,
@@ -2094,6 +2108,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         if self._host_registration is not None:
             raise HostRegistrationCleanupError("cannot close HWR mappings while host registration is still active")
         self._mmap_transforms_by_tensor_id.clear()
+        self._mmap_expected_metadata_by_tensor_id.clear()
         if hasattr(self, "_mmap_file_cache"):
             self._mmap_file_cache.clear()
             del self._mmap_file_cache
