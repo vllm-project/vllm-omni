@@ -301,8 +301,6 @@ class SessionMemoryRuntime:
             and self._task is not None
             and not self._task.done()
         ):
-            # Session has already retained the input. Plugins opting out of
-            # per-event refresh rebind it before preparation/source checks.
             if self._ctx.session.epoch != self._epoch:
                 self._task.cancel()
             return

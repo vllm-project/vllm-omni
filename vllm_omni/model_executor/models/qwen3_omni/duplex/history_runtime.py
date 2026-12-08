@@ -378,8 +378,6 @@ class QwenHistoryRuntime:
             or getattr(image_processor, "do_resize", None) is not True
         ):
             return None
-        # Leave unusual markers to the processor, including its validation and
-        # literal-placeholder handling. Ordinary image prompts expand identically.
         other_tokens = (
             getattr(self.processor, "audio_token", None),
             getattr(self.processor, "video_token", None),
@@ -462,9 +460,6 @@ class QwenHistoryRuntime:
             prompt, count = render(groups, summary, visual)
         if count + output_tokens > self.max_model_len:
             raise DuplexInputCapacityError("Current input and reserved output exceed Qwen context capacity")
-        # Qwen's complete chat groups add both template tokens and media. Fit
-        # their contiguous suffix without preprocessing the same images once
-        # for every possible preceding observation group.
         if len(context.groups) > 1:
             candidate, count = render(context.groups, summary, visual)
             if count + output_tokens <= self.max_model_len:
@@ -638,8 +633,6 @@ class QwenHistoryRuntime:
         """
         if work.previous_partial is not None:
             return work
-        # New observations may append during counting. Reject edits/removals
-        # of the captured sources, preserving useful work on a stable prefix.
         sources = state.sources
         media_revision = state.media_revision
         costs = []

@@ -778,8 +778,6 @@ class IncrementalHistoryPolicy(QwenHistoryPolicy):
         self, batch: tuple[CompressionMessage, ...], previous_memory: str, limits: HistoryLimits
     ) -> CompressionPrompt:
         """Merge previous memory and new quoted dialogue in one Thinker request."""
-        # Leave room for the model to finish normally. The runtime still uses
-        # the configured hard generation/storage limit and rejects truncation.
         target_tokens = limits.summary_target_tokens or max(1, limits.summary_tokens * 3 // 4)
         parts: list[str | CompressionAudioRef | CompressionImageRef] = [
             f"{_PREVIOUS_MEMORY}\n{previous_memory}\n{_END_PREVIOUS_MEMORY}\n{_NEW_DIALOGUE}\n"

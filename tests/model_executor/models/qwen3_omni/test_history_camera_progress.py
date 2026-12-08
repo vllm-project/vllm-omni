@@ -16,8 +16,6 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 async def open_history():
-    # The transport harness has no model config. Bind the real history runtime
-    # to its CPU processor after opening, before admitting any source items.
     h = await open_qwen()
     h.runner.plugin._history_runtime = runtime(recent_messages=2)
     h.runner.plugin.supports_auxiliary_requests = True
@@ -40,7 +38,6 @@ async def append_camera(h, index):
             }
         )
     )
-    # Admission, rather than private-task completion, is the frame boundary.
     await wait_until(lambda: h.session.history_revision != previous)
 
 
@@ -73,7 +70,7 @@ async def test_running_camera_summary_does_not_copy_history_for_each_observation
         await h.deliver_and_settle(output, stage_id=0, segment_finished=True)
         await wait_until(lambda: h.runner.model_state.history_policy_state.visual.covered > 0)
         assert len(h.runner.model_state.history_policy_state.visual.inputs) == 20
-        assert snapshots  # Submission/application still bind a fresh Session view.
+        assert snapshots
     finally:
         await h.manager.shutdown()
 
@@ -141,8 +138,6 @@ async def test_deferred_camera_summary_is_cancelled_at_session_boundary(boundary
             assert (0, first.context.request_id) not in h.session.request_resources
             assert ([first.context.request_id], True) in h.port.cleanups
         else:
-            # The Session owns epoch changes. Its next mailbox event must
-            # cancel private work even when per-frame refresh is deferred.
             h.session.barge_in()
             await h.run(Heartbeat())
             await wait_until(lambda: ([first.context.request_id], True) in h.port.cleanups)
@@ -177,8 +172,6 @@ def test_many_camera_groups_fit_without_preprocessing_every_prefix(monkeypatch, 
     assert f"<{100 - retained} seconds>" in prompt["prompt"]
     if retained < 100:
         assert f"<{99 - retained} seconds>" not in prompt["prompt"]
-    # A hundred image groups must not cause 1 + 2 + ... + 100 image
-    # preprocessings. Include both an all-fitting and a media-limited case.
     assert sum(counts) <= 2 * 100
 
 
@@ -237,7 +230,6 @@ async def test_camera_items_allow_completed_history_to_make_progress(timestamped
                     }
                 )
             )
-        # Camera items have really passed Session admission, not a mocked hook.
         assert len(h.session.history) == 7
         await wait_until(lambda: bool(auxiliary_submissions(h)))
         first = auxiliary_submissions(h)[0]

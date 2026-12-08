@@ -393,7 +393,6 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
     )
     plugin_id = "qwen3-omni"
     projects_intermediate_outputs = True
-    # Foreground preparation and private source checks reconcile fresh history.
     refresh_auxiliary_policy_while_running = False
 
     def __init__(self, encode_audio):

@@ -49,8 +49,6 @@ class Processor:
 
 
 def runtime(name="incremental", *, model_context_tokens=4096, **limits):
-    # Small fake contexts use an explicit visual budget; production defaults
-    # reserve 4096 tokens independently of the dialogue summary limit.
     limits.setdefault("visual_summary_tokens", limits.get("summary_tokens", 512))
     result = QwenHistoryRuntime(name, limits)
     media = MultiModalConfig(limit_per_prompt={"audio": 4, "image": 8})

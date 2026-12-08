@@ -46,7 +46,6 @@ class GeometryProcessor:
         )
 
     def tokenizer(self, text, **kwargs):
-        # The special image marker is one token, including adjacent markers.
         return {"input_ids": [list(range(len(text[0].replace(self.image_token, "i"))))]}
 
     def __call__(self, **kwargs):

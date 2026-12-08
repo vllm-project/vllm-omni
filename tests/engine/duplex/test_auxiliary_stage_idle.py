@@ -54,7 +54,6 @@ async def test_stage_idle_work_progresses_while_audio_response_remains_open(mock
             stage_id=0,
             segment_finished=True,
         )
-        # The first stage is done; the speech stages still own the response.
         await wait_until(lambda: len(auxiliary_submissions(h)) == 1)
         assert h.session.active_response_id == response_id
         assert h.runner.run.stream_request_id == request_id

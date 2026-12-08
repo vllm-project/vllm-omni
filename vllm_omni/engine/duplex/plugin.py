@@ -552,9 +552,6 @@ class DuplexModelPlugin(ABC):
 
     projects_intermediate_outputs: bool = False
     supports_auxiliary_requests: bool = False
-    #: Refresh derived policy on incoming events even while private work runs.
-    #: A plugin may defer this only if preparation and source validation bind
-    #: current history independently of the per-event policy hook.
     refresh_auxiliary_policy_while_running: bool = True
     #: Whether sessions of this model may set ``extra_body.clock == "input"``;
     #: otherwise such a session is refused (``input_clock_unsupported``).
