@@ -52,7 +52,7 @@ from vllm_omni.worker.runner_assisted_metadata import RunnerAssistedFullAttentio
 
 from .lora import merge_voxcpm2_lora
 from .minicpm4_paged import MiniCPM4PagedForVoxCPM2, MiniCPM4PagedResidualLM
-from .runtime_config import _VoxCPM2RuntimeConfig, reject_outer_full_cudagraph
+from .runtime_config import _VoxCPM2RuntimeConfig
 from .voxcpm2_import_utils import import_voxcpm2_core
 
 if TYPE_CHECKING:
@@ -1192,8 +1192,6 @@ def _soft_limit_enabled_from_env() -> bool:
 class VoxCPM2TalkerForConditionalGeneration(nn.Module):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
-        # Fail before any weight loading.
-        reject_outer_full_cudagraph(vllm_config)
         self.vllm_config = vllm_config
         self.config = vllm_config.model_config.hf_config
         self._runtime_config = _VoxCPM2RuntimeConfig.from_vllm_config(vllm_config)
@@ -1376,7 +1374,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         if not custom_voice_dir:
             return
 
-        work_device = self._device if self.vllm_config.model_config.use_v2_model_runner else torch.device("cpu")
+        work_device = self._device
         loaded = 0
         for profile in iter_custom_voice_profiles(custom_voice_dir, expected_model_type="voxcpm2"):
             tensors = load_validated_profile_tensors(

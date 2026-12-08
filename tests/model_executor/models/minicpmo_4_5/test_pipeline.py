@@ -192,10 +192,6 @@ class TestDeployTopology:
         monkeypatch.setattr(current_omni_platform, "device_name", platform)
         deploy = load_deploy_config(_DEPLOY_DIR / filename)
         pipeline = OMNI_PIPELINES[deploy.pipeline]
-        if platform == "cpu" and deploy.model_runner == "v1":
-            with pytest.raises(ValueError, match="Model Runner V1 is not supported"):
-                merge_pipeline_deploy(pipeline, deploy)
-            return
         stages = merge_pipeline_deploy(pipeline, deploy)
 
         cuda_replicas = platform == "cuda" and filename == "minicpmo_4_5.yaml"
@@ -207,7 +203,13 @@ class TestDeployTopology:
         assert deploy.async_chunk is True
         assert [stage.stage_id for stage in stages] == [0, 1, 2]
         assert [stage.yaml_runtime["devices"] for stage in stages] == expected_devices
-        assert ("additional_config" in stages[1].yaml_engine_args) is npu_replicas
+        if platform == "cuda" and filename != "minicpmo_4_5_8x4090.yaml":
+            assert stages[1].yaml_engine_args["additional_config"] == {
+                "ar_prefill_admission_min_batch": 4,
+                "ar_prefill_admission_max_wait_ms": 100,
+            }
+        else:
+            assert ("additional_config" in stages[1].yaml_engine_args) is npu_replicas
         assert "skip_mm_profiling" not in stages[0].yaml_engine_args
         assert stages[1].yaml_engine_args["skip_mm_profiling"] is True
         assert stages[2].yaml_engine_args["skip_mm_profiling"] is True
@@ -226,9 +228,7 @@ class TestDeployTopology:
         assert stages[1].yaml_engine_args["custom_process_next_stage_input_func"].endswith(expected_processor)
         assert "hf_overrides" not in stages[1].yaml_engine_args
         if filename == "minicpmo_4_5.yaml":
-            # CUDA uses two Code2Wav replicas with eight sequences each;
-            # NPU caps all stages at eight and CPU retains the base layout.
-            expected_seqs = {"cuda": [16, 16, 8], "npu": [8, 8, 8], "cpu": [16, 16, 16]}[platform]
+            expected_seqs = {"cuda": [64, 64, 64], "npu": [8, 8, 8], "cpu": [16, 16, 16]}[platform]
             assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == expected_seqs
             assert stages[2].yaml_runtime["num_replicas"] == (2 if platform == "cuda" else 1)
             memory_utilizations = [stage.yaml_engine_args["gpu_memory_utilization"] for stage in stages]
@@ -307,8 +307,6 @@ class TestDeployTopology:
         assert stages[1].yaml_engine_args["speculative_config"]["method"] == "ngram"
 
     def test_no_async_chunk_selects_full_payload_processor(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # Resolve on a platform that runs this deploy (MRv2). XPU and MUSA are
-        # deferred and must raise; test_minicpmo_4_5_duplex_mrv2_deploy covers that.
         monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
         deploy = load_deploy_config(_DEPLOY_DIR / "minicpmo_4_5.yaml")
         deploy.async_chunk = False
