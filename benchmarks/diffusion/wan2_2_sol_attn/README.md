@@ -1,44 +1,40 @@
 # Wan2.2 TI2V-5B Sol-Attn on Ascend 910B3
 
-On a 50-step text-to-video request, Sol-Attn reduced DiT time from 385.05 s to 218.04 s (1.77× speedup) and generation request time from 419.22 s to 251.83 s (1.66×). Relative to FlashAttention, mean per-frame PSNR was 21.38 dB and SSIM was 0.8207.
+On a 50-step text-to-video request, default Sol reduced generation latency from 439.30 s to 266.90 s (1.65×) and DiT time from 401.60 s to 230.65 s (1.74×). Relative to FlashAttention, mean per-frame PSNR was 21.37 dB and SSIM was 0.8200.
 
-## Integration
+## Configuration
 
-Wan uses the existing per-role attention configuration to opt video self-attention into `SOL_ATTN`. The NPU backend routes dense steps and layers to FlashAttention and calls `mindiesd.sol_attn` for the remaining layers. The tested provider implements diagonal thresholding. Set `tau` to adjust the threshold. [MindIE-SD PR 929](https://gitcode.com/Ascend/MindIE-SD/pull/929)
+The benchmark used vLLM-Omni `5cdb2dd42`, vLLM 0.34.0, torch-npu 2.10.0.post7 and CANN 9.3.0. The MindIE-SD wheel was built from the merged [PR 929](https://gitcode.com/Ascend/MindIE-SD/pull/929) at `3ec1e2ba`. The tested PyPI 3.3.3 aarch64 wheel lacks the Python entry point, so a worker with that wheel uses the Flash fallback. [Usage, build requirements and reproduction commands](../../../docs/user_guide/diffusion/attention_backends/sol_attn.md)
 
-The Sol backend caches Morton indices by video grid and device. When a forward uses Sol, Wan reorders the video tokens, rotary embeddings and per-token timestep conditioning together before the DiT block stack, then restores the original token order after the stack. Each block gets its own attention metadata.
+Every timed run used the same 910B3, BF16 weights, text prompt, 1280 × 704 resolution, 121 frames at 24 fps, UniPC, CFG 5, flow shift 5 and seed 1024. Each configuration was timed once after engine warm-up. Sol applies only to video self-attention. The default uses diagonal thresholding, `tau=1.0`, four initial dense steps and one initial dense layer. [Full prompt and wheel checksum](https://github.com/Ea510chan/vllm-omni/blob/934307bbf06ee7f8eae154ba036cec2931598f5b/review/wan2.2-sol-attn/merged-929/environment.json)
 
 ## 50-step comparison
 
-These timings and quality measurements used MindIE-SD revision `69852419`, before the merged single-kernel implementation. Both runs used one Ascend 910B3, identical BF16 weights and prompt, 1280 × 704 resolution, 121 frames, 24 fps, UniPC, CFG 5, flow shift 5 and seed 1024. With `tau=1.0`, `dense_steps=4` and `dense_layers=1`, steps 1–4 used FlashAttention throughout. On steps 5–50, layer 1 used FlashAttention and layers 2–30 used Sol. Each timing is one observation on a shared host. [Reproduction commands](../../../docs/user_guide/diffusion/attention_backends/sol_attn.md)
+| Stage | Flash (s) | Default Sol (s) | Full dense (s) |
+| --- | ---: | ---: | ---: |
+| Weight loading | 41.540 | 42.906 | 36.795 |
+| Prompt and negative prompt | 0.139 | 0.139 | 0.138 |
+| DiT (100 forwards) | 401.603 | 230.654 | 403.304 |
+| Denoising loop, including DiT | 401.969 | 231.045 | 403.715 |
+| VAE decode | 30.083 | 30.194 | 30.199 |
+| Warmed generation request | 439.299 | 266.900 | 442.164 |
+| MP4 export | 6.488 | 6.058 | 6.082 |
+| Launch through MP4, including warm-up | 573.428 | 403.429 | 572.149 |
 
-| Stage | FlashAttention | Sol diag |
-| --- | ---: | ---: |
-| Load weights | 19.68 s | 22.87 s |
-| Encode prompt and negative prompt | 0.137 s | 0.138 s |
-| DiT (100 forwards) | 385.05 s | 218.04 s |
-| Denoising loop including DiT | 385.47 s | 218.43 s |
-| VAE decode | 30.22 s | 30.07 s |
-| Generation request after warm-up | 419.22 s | 251.83 s |
-| MP4 export | 6.06 s | 6.61 s |
-| Launch through MP4 export, including engine warm-up | 528.06 s | 371.79 s |
+The intervals overlap. Generation request time excludes weight loading, warm-up and media export. Quality metrics use the 121 uncompressed FP32 frames. The full-dense control produced exactly the same frames as explicit Flash, with zero Sol calls and zero Morton reorders.
 
-PSNR and SSIM use the 121 uncompressed RGB frames. A separate run collected routing counts so device synchronization for those counters did not affect the reported timings. Of 3,000 self-attention calls, 2,668 used Sol and 332 used FlashAttention. The fraction of query/key block pairs using the pooled approximation was **68.98% within Sol calls** and **61.34% across all calls**. [Full prompt, timings, quality metrics and routing counts](https://github.com/Ea510chan/vllm-omni/blob/500b0c5a9b01b0bc12653f29793bedbcd5812147/review/wan2.2-sol-attn/morton-50step/summary.json) · [Generated video comparison (dense left, Sol right)](https://github.com/Ea510chan/vllm-omni/blob/500b0c5a9b01b0bc12653f29793bedbcd5812147/review/wan2.2-sol-attn/dense-vs-diag.mp4)
+In the default Sol run, 2,668 of 3,000 self-attention calls reached the sparse kernel. The pooled approximation covered 68.97% of block pairs inside Sol calls and 61.34% across all calls. Routing was measured independently on another 910B3 with the same fused device binary. Each routing video's decoded RGB matched its timed counterpart. [Stage timings and routing evidence](https://github.com/Ea510chan/vllm-omni/blob/934307bbf06ee7f8eae154ba036cec2931598f5b/review/wan2.2-sol-attn/merged-929/README.md)
 
-### Generated output comparison
+![Model-generated Flash and default Sol outputs at frames 1, 61 and 121](https://raw.githubusercontent.com/Ea510chan/vllm-omni/934307bbf06ee7f8eae154ba036cec2931598f5b/review/wan2.2-sol-attn/merged-929/frame-comparison.png)
 
-![FlashAttention and default Sol diag at frames 1, 61 and 121](https://raw.githubusercontent.com/Ea510chan/vllm-omni/500b0c5a9b01b0bc12653f29793bedbcd5812147/review/wan2.2-sol-attn/dense-step-sweep/flash-vs-sol-frames.png)
+The top row shows Flash; the bottom row shows default Sol. [Side-by-side generated video, Flash on the left](https://github.com/Ea510chan/vllm-omni/blob/934307bbf06ee7f8eae154ba036cec2931598f5b/review/wan2.2-sol-attn/merged-929/flash-vs-sol.mp4)
 
-The top row shows FlashAttention and the bottom row shows Sol diag with four initial dense steps. Both rows use the same prompt and seed. The frames come from the archived MP4s. Quality metrics use the uncompressed frames.
+## Dense-step sweep
 
-## Dense-step sweep and full dense fallback
+The sweep varies the dense prefix from 0 to 50 in five-step increments. At 30 initial dense steps, the request took 366.04 s (1.20×) with 37.32 dB PSNR and 0.9819 SSIM. Two attempts each at 20 and 25 steps encountered co-tenancy. The reported replacements had no observed co-tenancy. [Results for every configuration](https://github.com/Ea510chan/vllm-omni/blob/934307bbf06ee7f8eae154ba036cec2931598f5b/review/wan2.2-sol-attn/merged-929/results.csv)
 
-The 11-point sweep varied the dense prefix from 0 to 50 in five-step increments. With 30 dense steps, the measured request took 365.23 s with mean PSNR 37.32 dB and SSIM 0.9822 against the sweep's 414.77 s Flash reference. With all 50 steps dense, the request took 415.15 s and the uncompressed frames matched Flash exactly. The 10-, 30- and 45-step timings were repeated on card 6 after other NPU processes were observed during the original runs. The default four-step measurement above used its own 419.22 s Flash reference.
-
-![Request latency and mean PSNR across the 11 dense-step settings](https://raw.githubusercontent.com/Ea510chan/vllm-omni/500b0c5a9b01b0bc12653f29793bedbcd5812147/review/wan2.2-sol-attn/dense-step-sweep/dense-steps-latency-psnr-lines.png)
-
-[Complete results, stage timings, occupancy samples, plots and generated videos](https://github.com/Ea510chan/vllm-omni/tree/500b0c5a9b01b0bc12653f29793bedbcd5812147/review/wan2.2-sol-attn/dense-step-sweep)
+![Generation request latency and mean frame PSNR versus initial dense steps](https://raw.githubusercontent.com/Ea510chan/vllm-omni/934307bbf06ee7f8eae154ba036cec2931598f5b/review/wan2.2-sol-attn/merged-929/dense-steps.png)
 
 ## Validation
 
-The focused suite passed 168 tests at feature revision `758442d34` with MindIE-SD revision `69852419`. Unit tests cover opt-in configuration, step and layer boundaries, provider arguments, Morton cache reuse, the inverse permutation and per-token alignment. The two-step offline NPU case crosses the dense-to-Sol boundary and checks the shape, finite values and pixel variation of the generated 17-frame video. [Unit tests](../../../tests/diffusion/models/wan2_2/test_wan22_sol_attn.py) · [Offline NPU test](../../../tests/e2e/offline_inference/test_wan22_t2v.py) · [Test results](https://github.com/Ea510chan/vllm-omni/blob/500b0c5a9b01b0bc12653f29793bedbcd5812147/review/wan2.2-sol-attn/morton-move-tests.log)
+The measured integration passed 277 Omni unit tests, five upstream operator reference cases and two offline NPU tests. The sparse smoke test crosses the dense-to-Sol boundary. The fallback test compares a worker missing Sol capability with explicit Flash. [Unit tests](../../../tests/diffusion/models/wan2_2/test_wan22_sol_attn.py) · [Offline tests](../../../tests/e2e/offline_inference/test_wan22_t2v.py)
