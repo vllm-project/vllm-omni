@@ -1782,6 +1782,26 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         components = self.config.components or frozenset({DIT_COMPONENT})
         return self.dp_size > 1 and any(self.config.uses_allgather(component) for component in components)
 
+    @staticmethod
+    def _planned_dits(
+        dits: tuple[ResolvedComponent, ...],
+        plan: HostWeightPlan,
+    ) -> tuple[ResolvedComponent, ...]:
+        """DiTs whose checkpoint tensors the loader-owned plan actually realizes.
+
+        The plan can cover only some DiTs when another DiT resolves to
+        ``PINNED`` and keeps the ordinary loader. Converting every resolved
+        DiT to ``meta`` would discard that DiT's ordinary weights before the
+        plan replaces them.
+        """
+        return tuple(
+            component
+            for component in dits
+            if component.selected
+            and component.backing is BackingKind.CHECKPOINT_MMAP
+            and any(name.startswith(f"{component.path}.") for name in plan.bindings)
+        )
+
     def _component_mmap_eligible(self, component: ResolvedComponent) -> bool:
         """Whether a resolved component streams its checkpoint-mmap source rank-locally.
 
@@ -2113,12 +2133,22 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 self._reject_fused_bindings_on_collective_transport(
                     resolved.encoders, TEXT_ENCODER_COMPONENT, host_weight_plan
                 )
-                self._load_weights_via_mmap(
-                    pipeline,
-                    tuple(resolved.dits)
-                    + tuple(component for component in resolved.encoders if self._component_mmap_eligible(component)),
-                    host_weight_plan,
+                planned_dits = self._planned_dits(resolved.dits, host_weight_plan)
+                planned_encoders = tuple(
+                    component for component in resolved.encoders if self._component_mmap_eligible(component)
                 )
+                if planned_dits or planned_encoders:
+                    self._load_weights_via_mmap(
+                        pipeline,
+                        planned_dits + planned_encoders,
+                        host_weight_plan,
+                    )
+                pinned_dits = [component.path for component in resolved.dits if component not in planned_dits]
+                if pinned_dits:
+                    logger.info(
+                        "Leaving %s on the ordinary loader; the checkpoint-mmap plan does not own their sources",
+                        pinned_dits,
+                    )
             else:
                 raise ValueError(f"Unsupported DLO host-weight backing: {host_weight_plan.backing_kind}")
             if self._using_rank_local_mmap:
