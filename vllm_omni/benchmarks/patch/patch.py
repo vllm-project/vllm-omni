@@ -3325,6 +3325,7 @@ async def _async_request_duplex_eval(request: RequestFuncInput, *, pbar: tqdm | 
                         mix=sample.mix,
                         prepared=prepared,
                         defer_artifacts=True,
+                        protocol=sample.protocol,
                         turn_detection=sample.turn_detection,
                         instructions=sample.instructions,
                         additional_headers=headers or None,

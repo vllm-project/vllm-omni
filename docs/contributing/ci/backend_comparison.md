@@ -83,9 +83,16 @@ draft, and async_chunk unset. CI still uses `a3_npu_2`; the recipe does not
 use the second card. The earlier two-card replica layout is not supported,
 because that speech process group cannot span GPUs.
 
-MiniCPM and Qwen3-Omni duplexEval C1 adapters stay in the tree, but their CUDA
-and NPU jobs are not scheduled. SGLang-Omni does not implement the vLLM-Omni
-`playback.ack` event and closes that official runner's session.
+The H100 MiniCPM and Qwen3-Omni DuplexEval C1 adapters use
+`--duplex-eval-protocol sglang-session` with an audiovisual Session server.
+The Session accepts separate timestamped video frames and PCM and confirms input
+drain. Frame receipts measure transport delivery. The Qwen Session retains up to
+four recent frames per VAD utterance. Compare client TTFT, TTFP and RTF across
+backends. SGLang does not expose stage spans for busy RTF or stall ratio.
+
+These adapters are manual candidates. The transport was exercised with weekly
+SGLang revision `de9722c40626` on H800. The historical manual image pin
+`137eaa97` still needs a run. CUDA and NPU DuplexEval jobs remain unscheduled.
 
 The NPU Qwen3-Omni Seed-TTS adapter stays in the tree, but
 `perf-sglang-npu-qwen3-omni-seed-tts-c64` is not scheduled. talker decode
@@ -97,8 +104,8 @@ deploy `tests/dfx/perf/deploy/sgl_qwen3_omni.yaml`
 (`Qwen3OmniSpeechPipelineConfig`): image encoder, audio encoder, and Thinker
 on GPU 0, Talker and Code2Wav on GPU 1, with radix cache disabled. Official
 `examples/qwen3_omni/session_h100.yaml`
-(`tests/dfx/perf/deploy/sgl_qwen3_omni_session_h100.yaml`) stays in the tree
-and is not this job. Session stages have no `compute_fn` for ordinary chat.
+(`tests/dfx/perf/deploy/sgl_qwen3_omni_session_h100.yaml`) serves the manual H100
+DuplexEval adapter. Session stages have no `compute_fn` for ordinary chat.
 The workloads are the official `async-prefix-seed-tts-c1` (32 prompts,
 concurrency 1) and `async-prefix-seed-tts-c64` (1088 prompts, concurrency 64)
 points. WER and SIM stay off. DuplexEval stays unscheduled.

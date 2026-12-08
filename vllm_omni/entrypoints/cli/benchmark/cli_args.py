@@ -198,6 +198,12 @@ def add_duplex_eval_cli_args(parser: argparse.ArgumentParser) -> None:
         type=_existing_file,
         help="Reference WAV for models that clone it (MiniCPM-o). Omit for Qwen3-Omni.",
     )
+    group.add_argument(
+        "--duplex-eval-protocol",
+        choices=("vllm-omni", "sglang-session"),
+        default="vllm-omni",
+        help="Realtime wire protocol. sglang-session requires an audiovisual SGLang Session deployment.",
+    )
     group.add_argument("--duplex-eval-turn-detection", choices=TURN_DETECTION_MODES, default=TURN_DETECTION_NONE)
     group.add_argument(
         "--duplex-eval-instructions",

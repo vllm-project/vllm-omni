@@ -147,9 +147,8 @@ steps:
       - export BENCHMARK_DIR=tests/dfx/perf/results
       - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minimax-h3-t2va-h100-4/resolved.json --run-level full_model
 
-  # MiniCPM and Qwen3-Omni duplexEval C1 adapters stay in the tree. Their CUDA
-  # and NPU jobs are not scheduled: SGLang-Omni does not implement playback.ack
-  # and closes the official Omni duplexEval session.
+  # DuplexEval C1 stays unscheduled. The CUDA adapters can be run manually
+  # with an audiovisual Session image; NPU keeps the existing speech adapters.
 
   # A3 comparison image. The builder is comparison_image.py; its recipe stays
   # the digest-pinned lmsysorg/sglang:v0.5.23-cann9.1.0-a3 base. --image-only

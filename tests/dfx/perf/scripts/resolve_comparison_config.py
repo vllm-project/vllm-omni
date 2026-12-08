@@ -135,6 +135,15 @@ def _qwen_speech_projection(
     if actual != expected:
         raise ValueError(f"Source deployment changed; review the adapter: {actual}")
     target_stages = target["stages"]
+    if layout == "h100-session":
+        if (
+            target.get("config_cls") != "Qwen3OmniSessionPipelineConfig"
+            or target.get("max_sessions") != 4
+            or [target_stages[name].get("gpu") for name in ("thinker", "talker_ar", "code2wav")] != [0, 1, 1]
+            or "input:image_frame" not in target["session_nodes"]["dialog"]["inputs"]
+        ):
+            raise ValueError("Qwen audiovisual Session deployment changed")
+        return _talker_sampling(stages)
     if target.get("config_cls") != "Qwen3OmniSpeechPipelineConfig":
         raise ValueError("SGLang pipeline class changed; review the adapter")
     if layout == "h100-replica2":
@@ -296,7 +305,10 @@ def _minicpm_direct_projection(source: dict, deploy: dict, target: dict, expecte
         raise ValueError(
             f"MiniCPM source stage topology changed: devices={devices} replicas={replicas} speculation={speculation}"
         )
-    if layout == "h100-replica2":
+    if layout == "h100-session":
+        if target != {"config_cls": "MiniCPMODuplexPipelineConfig", "model_path": server["model"]}:
+            raise ValueError("MiniCPM native Session deployment changed")
+    elif layout == "h100-replica2":
         if (
             target.get("config_cls") != "MiniCPMOSpeechPipelineConfig"
             or target.get("processes") != {"code2wav": {"num_replicas": 2, "replica_devices": [0, 0]}}
@@ -536,7 +548,7 @@ def _speech_projection(source: dict, spec: dict, target: dict, root: Path) -> tu
         raise ValueError("Unsupported source server fields; review the adapter")
     if profile in {"qwen3-omni-duplex-h100", "qwen3-omni-duplex-npu"}:
         chain, evidence = _deploy_chain(deploy_path, root)
-        layout = "npu-a3-main" if profile == "qwen3-omni-duplex-npu" else "h100-one-replica"
+        layout = "npu-a3-main" if profile == "qwen3-omni-duplex-npu" else "h100-session"
         return _qwen_duplex_projection(source, chain, target, spec["expected"], layout=layout), evidence
     deploy_chain, evidence = _deploy_chain(deploy_path, root)
     deploy = deploy_chain[0]
@@ -556,10 +568,13 @@ def _speech_projection(source: dict, spec: dict, target: dict, root: Path) -> tu
         "minicpm-o-direct",
         "minicpm-o-direct-npu",
         "minicpm-o-direct-npu-replica2",
+        "minicpm-o-direct-session",
     }:
         if len(deploy_chain) != 1:
             raise ValueError("MiniCPM direct deploy inheritance needs adapter review")
-        if profile == "minicpm-o-direct-npu-replica2":
+        if profile == "minicpm-o-direct-session":
+            direct_layout = "h100-session"
+        elif profile == "minicpm-o-direct-npu-replica2":
             direct_layout = "npu-replica2"
         elif profile.endswith("-npu"):
             direct_layout = "npu-one-card"
@@ -739,6 +754,7 @@ def resolve_comparison_config(adapter_path: str | Path, *, repo_root: Path = ROO
         "minicpm-o-direct",
         "minicpm-o-direct-npu",
         "minicpm-o-direct-npu-replica2",
+        "minicpm-o-direct-session",
     }:
         sampling, deploy_evidence = _speech_projection(source, deploy_spec, target, root)
     elif profile in {"qwen3-tts", "qwen3-tts-cuda"}:

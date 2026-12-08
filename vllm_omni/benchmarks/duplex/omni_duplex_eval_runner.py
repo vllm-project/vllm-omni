@@ -186,10 +186,10 @@ def prepare_sample(
     )
 
 
-def _cached_response_mix(output: Path) -> str:
+def _cached_response_mix(output: Path, *, protocol: str) -> str:
     """Return the mix recorded for an existing sample; missing metadata is ``question``."""
     meta_path = output.with_name(output.stem + ".meta.json")
-    if not meta_path.exists():
+    if not meta_path.exists() and protocol == "vllm-omni":
         return MIX_QUESTION
     try:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -197,6 +197,8 @@ def _cached_response_mix(output: Path) -> str:
         raise ValueError(f"cannot read mix from {meta_path}: {exc}") from exc
     if not isinstance(meta, dict):
         raise ValueError(f"cannot read mix from {meta_path}: metadata must be a JSON object")
+    if meta.get("protocol", "vllm-omni") != protocol:
+        raise ValueError(f"existing response {output} uses a different protocol; pass --overwrite")
     mix = meta.get("mix", MIX_QUESTION)
     if mix not in MIX_MODES:
         raise ValueError(f"{meta_path} records unsupported mix={mix!r}")
@@ -744,6 +746,7 @@ async def generate_sample(
     additional_headers: dict[str, str] | None = None,
     extra_body: dict[str, object] | None = None,
     instructions: str | None = DEFAULT_INSTRUCTIONS,
+    protocol: str = "vllm-omni",
     turn_detection: str = TURN_DETECTION_NONE,
 ) -> GenerateSampleResult:
     """Generate one sample's timed sentences and collect duplex session metrics.
@@ -774,7 +777,7 @@ async def generate_sample(
         raise ValueError("server_vad requires pace='realtime' to preserve turn and playback timing")
     output = Path(output_root) / sample.split / f"{sample.id}.json"
     if not defer_artifacts and output.exists() and not overwrite:
-        cached_mix = _cached_response_mix(output)
+        cached_mix = _cached_response_mix(output, protocol=protocol)
         if cached_mix != mix:
             raise ValueError(
                 f"existing response {output} was generated with mix={cached_mix!r}, not {mix!r}; "
@@ -805,7 +808,18 @@ async def generate_sample(
         # No final commit: trailing silence lets the VAD close the last turn.
         pcm += bytes(round(SERVER_VAD_TAIL_S * PCM16_SAMPLE_RATE) * PCM16_BYTES_PER_SAMPLE)
     realtime = pace == "realtime"
-    client = RealtimeDuplexClient(
+    session_client = None
+    if protocol == "sglang-session":
+        from .sglang_session import SGLangEvalClient
+
+        session_client = SGLangEvalClient(
+            build_realtime_url(url, model, autostart=False),
+            additional_headers=additional_headers,
+            frame_times=[timestamp * 1000 for timestamp, _ in prepared.frames],
+        )
+    elif protocol != "vllm-omni":
+        raise ValueError(f"Unknown DuplexEval protocol {protocol}")
+    client = session_client or RealtimeDuplexClient(
         build_realtime_url(url, model, autostart=False), additional_headers=additional_headers
     )
     response_done = False
@@ -836,7 +850,7 @@ async def generate_sample(
             modalities=None,
         )
         frame_transport = select_frame_transport(_session_capabilities(client))
-        if not server_turns:
+        if not server_turns and session_client is None:
             from vllm_omni.clients.duplex import chunk_period_ms, has_residual_model_unit
 
             # Keep a residual model unit for the commit to flush, so the
@@ -909,7 +923,11 @@ async def generate_sample(
             silence_task: asyncio.Task[None] | None = None
 
             try:
-                if server_turns:
+                if session_client is not None:
+                    await session_client.finish_input(timeout_s=_drain_timeout_s(prepared.duration))
+                    await _wait_for_server_turns(client, timeout_s=_drain_timeout_s(prepared.duration))
+                    response_done = bool(session_client.native_unit_samples) or client.events.count("response.done") > 0
+                elif server_turns:
                     await _wait_for_server_turns(client, timeout_s=_drain_timeout_s(prepared.duration))
                     response_done = client.events.count("response.done") > 0
                 else:
@@ -927,7 +945,7 @@ async def generate_sample(
                 # window has elapsed, accept settled terminal silence only when
                 # every created response is done and the usual quiet window
                 # still holds.
-                if not server_turns and responses_finished(settled_silence_is_terminal=True):
+                if session_client is None and not server_turns and responses_finished(settled_silence_is_terminal=True):
                     response_done = True
                 else:
                     drain_timeout = str(exc)
@@ -1023,6 +1041,8 @@ async def generate_sample(
         "session_stats_errors": session_stats_errors,
         "ref_audio_sha256": prepared.ref_audio_sha256,
     }
+    if session_client is not None:
+        meta.update(protocol=protocol, frame_transport="sglang.input_image.append", **session_client.delivery)
     from vllm_omni.benchmarks.duplex_session_metrics import collect_duplex_session_metrics
 
     bundle = collect_duplex_session_metrics(
@@ -1052,7 +1072,7 @@ async def generate_sample(
     # ``close_timeout`` is advisory there (like ``ack_timeout``) and only
     # names the transport that died when it is the session that did not finish.
     errors.extend(str(error) for error in (input_timeout, commit_timeout, drain_timeout) if error)
-    if close_timeout and not response_done:
+    if close_timeout and (session_client is not None or not response_done):
         errors.append(close_timeout)
     finished = set()
     for event in events:

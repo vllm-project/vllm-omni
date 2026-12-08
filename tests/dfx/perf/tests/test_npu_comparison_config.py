@@ -192,11 +192,17 @@ def test_h100_adapter_keeps_cuda_mark(name):
     if name == "qwen3-omni":
         by_name = {item["name"]: item for item in case["benchmark_params"]}
         assert list(by_name) == ["async-prefix-seed-tts-c1", "async-prefix-seed-tts-c64"]
-        assert (by_name["async-prefix-seed-tts-c1"]["num_prompts"], by_name["async-prefix-seed-tts-c1"]["max_concurrency"]) == (
+        assert (
+            by_name["async-prefix-seed-tts-c1"]["num_prompts"],
+            by_name["async-prefix-seed-tts-c1"]["max_concurrency"],
+        ) == (
             [32],
             [1],
         )
-        assert (by_name["async-prefix-seed-tts-c64"]["num_prompts"], by_name["async-prefix-seed-tts-c64"]["max_concurrency"]) == (
+        assert (
+            by_name["async-prefix-seed-tts-c64"]["num_prompts"],
+            by_name["async-prefix-seed-tts-c64"]["max_concurrency"],
+        ) == (
             [1088],
             [64],
         )
@@ -222,12 +228,17 @@ def test_h100_adapter_keeps_cuda_mark(name):
             [1],
             [16],
         )
-        assert "duplex_busy_rtf" in params["required_duplex_metrics"]
+        assert params["required_duplex_metrics"] == [
+            "duplex_client_rtf",
+            "duplex_client_ttfp_ms",
+            "duplex_client_ttft_ms",
+        ]
+        assert params["duplex_eval_protocol"] == "sglang-session"
         assert mark["num_cards"] == 3
         assert case["server_params"]["serve_args"]["enable-realtime"] is True
-        assert case["server_params"]["serve_args"]["config"].endswith("sgl_qwen3_omni.yaml")
+        assert case["server_params"]["serve_args"]["config"].endswith("sgl_qwen3_omni_session_h100.yaml")
         deploy = yaml.safe_load(
-            (resolver.ROOT / "tests/dfx/perf/deploy/sgl_qwen3_omni.yaml").read_text(encoding="utf-8")
+            (resolver.ROOT / "tests/dfx/perf/deploy/sgl_qwen3_omni_session_h100.yaml").read_text(encoding="utf-8")
         )
         assert [deploy["stages"][stage]["gpu"] for stage in ("thinker", "talker_ar", "code2wav")] == [0, 1, 1]
         assert "processes" not in deploy
@@ -253,6 +264,12 @@ def test_duplex_realtime_flag_is_bare():
     from tests.dfx.perf.scripts.sglang_omni_server import _serve_args
 
     case = resolve(Path("tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_h100.json"))
+    assert case["benchmark_params"][0]["required_duplex_metrics"] == [
+        "duplex_client_rtf",
+        "duplex_client_ttfp_ms",
+        "duplex_client_ttft_ms",
+    ]
+    assert case["benchmark_params"][0]["duplex_eval_protocol"] == "sglang-session"
     rendered = _serve_args(case["server_params"]["serve_args"])
     assert case["server_params"]["serve_args"]["enable-realtime"] is True
     assert "--enable-realtime" in rendered
