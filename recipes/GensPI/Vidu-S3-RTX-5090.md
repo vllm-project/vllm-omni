@@ -1,4 +1,4 @@
-# Vidu S3 — NVIDIA RTX 5090 and Ascend 910B4
+# Vidu S3 — NVIDIA RTX 5090
 
 > Audio-driven avatar video and reference-guided video editing at 24 fps
 
@@ -9,8 +9,8 @@
 - Runtime: Native vLLM-Omni pipeline; no Vidu runtime import
 - Modes: Offline inference through `Omni`; one request at a time
 - Online serving: Not supported. The pipeline expects local media paths in request `extra_args`.
-- Hardware: NVIDIA GeForce RTX 5090 32 GiB and Ascend 910B4 32 GiB (Mini)
-- Recommended RTX 5090 deployment: Mini on one GPU with the text encoder on a second GPU or the host; Pro on four GPUs with `tensor_parallel_size=4`
+- Hardware: NVIDIA GeForce RTX 5090 32 GiB
+- Recommended deployment: Mini on one GPU with the text encoder on a second GPU or the host; Pro on four GPUs with `tensor_parallel_size=4`
 - Maintainer: Community
 
 Vidu S3 is a two-task diffusion video model. Each task ships a dense INT8
@@ -163,22 +163,6 @@ which is why the single-GPU profile places it on a second GPU or the host.
 | PyTorch | 2.14.0+cu130 |
 | Precision | Mini INT8 backbone, Pro W4A8 backbone, BF16 activations and VAE |
 | Extra packages | `av`, `soundfile` |
-
-### Ascend 910B4
-
-Use the [Ascend A2 container](../../docs/getting_started/installation/npu.md)
-with vLLM 0.34.0, CANN 9.3, and this vLLM-Omni checkout. Expose four 910B4
-devices and use `ulysses_degree=4` with `text_encoder_device="cpu"`.
-The [offline examples below](#mini-cp2--cp4) use the same interface on Ascend.
-Pass the prepared local snapshot directory as `model`. Select `avatar-mini`
-or `editing-mini` and supply that task's media inputs.
-The W4A8 MoE Pro variants require CUDA.
-For Editing, make sure `ffmpeg` is available on `PATH` inside the container.
-
-The Ascend smoke tests use local INT8 weights from ModelScope. If the local
-export's backbone or refiner JSON declares `"gemm_backend": "int8"` and omits
-`precision`, set `"precision": "int8"` in both `config.json` and
-`export_manifest.json` for that export before loading the snapshot.
 
 ## Offline generation
 
