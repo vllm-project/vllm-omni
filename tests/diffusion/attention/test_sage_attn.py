@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import importlib
 import sys
 import types
 from dataclasses import replace
+from importlib.machinery import ModuleSpec
 
 import pytest
 import torch
@@ -31,6 +32,7 @@ def isolated_compiler_cache():
 @pytest.fixture
 def sage_backend(monkeypatch):
     package = types.ModuleType("sageattention")
+    package.__spec__ = ModuleSpec("sageattention", loader=None)
     setattr(package, "sageattn", lambda *args, **kwargs: pytest.fail("unexpected Sage kernel call"))
     monkeypatch.setitem(sys.modules, "sageattention", package)
     module_name = "vllm_omni.diffusion.attention.backends.sage_attn"
@@ -225,3 +227,167 @@ def test_sage_rejects_dropout_during_inspection_and_forward(sage_contract, platf
     for forward in (impl.forward_cuda, impl.forward_xpu):
         with pytest.raises(ValueError, match="does not support dropout"):
             forward(*inputs)
+
+
+def _reference_attention_nhd(q, k, v, *, is_causal, scale, attn_mask=None):
+    out = torch.nn.functional.scaled_dot_product_attention(
+        q.transpose(1, 2),
+        k.transpose(1, 2),
+        v.transpose(1, 2),
+        attn_mask=attn_mask,
+        is_causal=is_causal,
+        scale=scale,
+    )
+    return out.transpose(1, 2)
+
+
+def _install_reference_kernels(backend, package, monkeypatch, seen):
+    """Route the CUDA and XPU Sage entry points to SDPA and record K/V lengths."""
+
+    def cuda_kernel(q, k, v, *, tensor_layout, is_causal, sm_scale):
+        assert tensor_layout == "NHD"
+        seen.append(("cuda", k.shape[1], v.shape[1]))
+        return _reference_attention_nhd(q, k, v, is_causal=is_causal, scale=sm_scale)
+
+    def xpu_kernel(q, k, v, *, tensor_layout, is_causal, sm_scale):
+        assert tensor_layout == "NHD"
+        seen.append(("xpu", k.shape[1], v.shape[1]))
+        return _reference_attention_nhd(q, k, v, is_causal=is_causal, scale=sm_scale)
+
+    package.sageattn = cuda_kernel
+    monkeypatch.setattr(backend, "xpu_sageattn", xpu_kernel, raising=False)
+    monkeypatch.setattr(backend, "_sagev1_has_tensor_layout", True, raising=False)
+    monkeypatch.setattr(backend, "_SAGE_ATTN_TENSOR_LAYOUT", "NHD")
+    monkeypatch.setattr(backend, "_sagev1_scale_param", "sm_scale", raising=False)
+
+
+def test_sage_backend_advertises_prefix_kv_slicing(sage_backend):
+    backend, _ = sage_backend
+    # Models such as MiniMax-H3 skip building a tail-padding attn_mask only for
+    # backends that advertise this; Sage cannot consume a mask at all.
+    assert backend.SageAttentionBackend.supports_prefix_kv_slicing is True
+
+
+@pytest.mark.parametrize("path", ["cuda", "xpu"])
+def test_sage_valid_kv_prefix_matches_key_padding_mask(sage_backend, monkeypatch, path):
+    backend, package = sage_backend
+    seen: list[tuple[str, int, int]] = []
+    _install_reference_kernels(backend, package, monkeypatch, seen)
+    torch.manual_seed(0)
+    q, k, v = [torch.randn(1, 12, 4, 64) for _ in range(3)]
+    scale = 0.125
+    impl = backend.SageAttentionImpl(4, 64, scale)
+    forward = impl.forward_cuda if path == "cuda" else impl.forward_xpu
+
+    output = forward(q, k, v, AttentionMetadata(extra={"valid_kv_length": 9}))
+
+    assert seen == [(path, 9, 9)]
+    assert output.shape == q.shape
+    key_padding_mask = (torch.arange(12) < 9)[None, None, None, :]
+    expected = _reference_attention_nhd(q, k, v, is_causal=False, scale=scale, attn_mask=key_padding_mask)
+    # The XPU path runs the kernel in FP16.
+    tolerance = {"atol": 2e-3, "rtol": 2e-3} if path == "xpu" else {}
+    torch.testing.assert_close(output, expected, **tolerance)
+
+
+def test_sage_valid_kv_prefix_under_fullgraph_compile(sage_backend, monkeypatch):
+    backend, package = sage_backend
+    seen: list[tuple[str, int, int]] = []
+    _install_reference_kernels(backend, package, monkeypatch, seen)
+    q, k, v = [torch.randn(1, 12, 4, 64) for _ in range(3)]
+    impl = backend.SageAttentionImpl(4, 64, 0.125)
+    metadata = AttentionMetadata(extra={"valid_kv_length": 9})
+
+    expected = impl.forward_cuda(q, k, v, metadata)
+    actual = torch.compile(impl.forward_cuda, fullgraph=True)(q, k, v, metadata)
+
+    torch.testing.assert_close(actual, expected)
+    assert seen == [("cuda", 9, 9)] * 2
+
+
+@pytest.mark.parametrize("causal", [False, True])
+def test_sage_keeps_full_kv_without_tail_padding(sage_backend, monkeypatch, causal):
+    backend, package = sage_backend
+    seen: list[tuple[str, int, int]] = []
+    _install_reference_kernels(backend, package, monkeypatch, seen)
+    q, k, v = [torch.randn(1, 12, 4, 64) for _ in range(3)]
+    impl = backend.SageAttentionImpl(4, 64, 0.125, causal=causal)
+
+    impl.forward_cuda(q, k, v, AttentionMetadata(extra={"valid_kv_length": 12}))
+
+    assert seen == [("cuda", 12, 12)]
+
+
+@pytest.mark.parametrize(
+    ("valid_kv_length", "causal", "match"),
+    [
+        (0, False, "within the K/V sequence"),
+        (13, False, "within the K/V sequence"),
+        (True, False, "Python integer"),
+        (torch.tensor(9), False, "Python integer"),
+        (9, True, "causal"),
+    ],
+    ids=["zero", "too_long", "bool", "tensor", "causal_padding"],
+)
+def test_sage_rejects_unusable_valid_kv_length(sage_contract, monkeypatch, valid_kv_length, causal, match):
+    monkeypatch.setattr(
+        sage_contract,
+        "xpu_sageattn",
+        lambda *args, **kwargs: pytest.fail("unexpected XPU Sage kernel call"),
+        raising=False,
+    )
+    impl = sage_contract.SageAttentionImpl(4, 64, 0.125, causal=causal)
+    inputs = _contract_inputs()
+    metadata = AttentionMetadata(extra={"valid_kv_length": valid_kv_length})
+
+    # Planning reports the path as unsupported instead of failing in forward.
+    result = impl.resolve_execution_path(ExecutionContext(platform="cuda"), *inputs, metadata)
+    assert result.support.status is SupportStatus.UNSUPPORTED
+    assert match in result.support.reason
+    for forward in (impl.forward_cuda, impl.forward_xpu):
+        with pytest.raises(ValueError, match=match):
+            forward(*inputs, metadata)
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_sage_strategy_constructs_and_preserves_mask_rejection(sage_backend, monkeypatch, masked):
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.attention import layer as layer_mod
+    from vllm_omni.diffusion.attention.parallel.base import NoParallelAttention
+    from vllm_omni.diffusion.attention.strategy import AttentionOperation
+    from vllm_omni.diffusion.config import set_current_diffusion_config
+    from vllm_omni.diffusion.data import AttentionConfig
+
+    backend, package = sage_backend
+    monkeypatch.setattr(layer_mod, "build_parallel_attention_strategy", lambda **kw: NoParallelAttention())
+    monkeypatch.setattr(
+        layer_mod,
+        "get_attn_backend_for_role",
+        lambda **kw: (backend.SageAttentionBackend, kw["attention_config"].default),
+    )
+    config = SimpleNamespace(
+        diffusion_attention_config=AttentionConfig(presets={"sage": "SAGE_ATTN"}, layout={"default": "sage"}),
+        parallel_config=SimpleNamespace(ring_degree=1),
+        diffusion_kv_cache_dtype=None,
+    )
+    with set_current_diffusion_config(config):
+        attention = layer_mod.build_attention(
+            num_heads=4,
+            num_kv_heads=4,
+            head_size=64,
+            causal=False,
+            softmax_scale=0.125,
+            role="cosmos3.gen",
+            role_category="self",
+            operation=AttentionOperation("gen.0", 0, "cosmos3.gen", "self", component="transformer"),
+        )
+    impl = attention.for_layout(0).attention
+    assert isinstance(impl, backend.SageAttentionImpl)
+    q = torch.randn(1, 2, 4, 64)
+    if masked:
+        with pytest.raises(ValueError, match="does not support attn_mask"):
+            impl.forward_cuda(q, q, q, AttentionMetadata(attn_mask=torch.ones(1, 2, dtype=torch.bool)))
+    else:
+        package.sageattn = lambda q, k, v, **kwargs: q + k + v
+        torch.testing.assert_close(impl.forward_cuda(q, q, q), 3 * q)
