@@ -142,7 +142,7 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output):
 def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
     """Apply [N,K] INT8 weights with FP32 [N,K/G] scales; keep x's dtype and leading shape."""
     if x.device.type not in ("cuda", "npu", "cpu") or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        raise ValueError("INT8 linear requires CUDA FP16, BF16 or FP32 activations")
+        raise ValueError("INT8 linear requires FP16, BF16 or FP32 activations on CPU, CUDA or NPU")
     k = x.shape[-1]
     if weight.ndim != 2 or weight_scale.ndim != 2:
         raise ValueError("INT8 weights and scales must be two-dimensional")
@@ -168,7 +168,7 @@ def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
             rows = flat[start : start + 1024].float().reshape(-1, groups, group_size)
             scales = rows.abs().amax(-1).clamp_min(1e-6) * (1.0 / 127.0)
             values = (rows / scales.unsqueeze(-1)).round().clamp(-127, 127)
-            result = torch.zeros((rows.shape[0], n), device=x.device)
+            result = torch.zeros((rows.shape[0], n), device=x.device, dtype=torch.float32)
             for group in range(groups):
                 columns = slice(group * group_size, (group + 1) * group_size)
                 dot = values[:, group] @ weight[:, columns].float().T
@@ -334,7 +334,7 @@ def w4a8_linear(
 ) -> Tensor:
     """Apply the inverse-smoothed W4A8 projection with rowwise A8 quantization."""
     if x.device.type not in ("cuda", "npu") or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        raise ValueError("W4A8 requires CUDA FP16, BF16 or FP32 activations")
+        raise ValueError("W4A8 requires FP16, BF16 or FP32 activations on CUDA or NPU")
     if x.ndim < 1 or x.shape[-1] < 1 or weight.ndim != 2 or weight.shape[0] < 1:
         raise ValueError("W4A8 requires a nonempty input dimension and a two-dimensional weight")
     k, n = x.shape[-1], weight.shape[0]

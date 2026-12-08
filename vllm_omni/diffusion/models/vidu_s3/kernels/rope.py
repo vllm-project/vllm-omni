@@ -195,7 +195,7 @@ def video_rotary(
 ) -> RotaryPhases:
     """Build all T/H/W tables in one launch, in frame/row/column raster order."""
     if device.type not in ("cuda", "npu", "cpu"):
-        raise ValueError("RoPE requires a CUDA device")
+        raise ValueError("RoPE requires a CPU, CUDA or NPU device")
     if head_dim <= 0 or head_dim % 16:
         raise ValueError("Video RoPE requires a positive head dimension divisible by 16")
     grids = tuple(tuple(g) for g in grids)
@@ -245,7 +245,7 @@ def temporal_rotary(
 ) -> RotaryPhases:
     """Build an audio interval or a one-row full-head segment table."""
     if device.type not in ("cuda", "npu", "cpu"):
-        raise ValueError("RoPE requires a CUDA device")
+        raise ValueError("RoPE requires a CPU, CUDA or NPU device")
     if dim <= 0 or dim % 2:
         raise ValueError("Temporal RoPE requires a positive even width")
     if device.type != "cuda":
@@ -283,7 +283,7 @@ def apply_rotary(
 ) -> Tensor:
     """Rotate [T,H,D] or [B,H,T,D], retaining arbitrary input strides and tail channels."""
     if x.device.type not in ("cuda", "npu", "cpu") or x.ndim not in (3, 4):
-        raise ValueError("RoPE requires a CUDA tensor shaped [T,H,D] or [B,H,T,D]")
+        raise ValueError("RoPE requires a CPU, CUDA or NPU tensor shaped [T,H,D] or [B,H,T,D]")
     tokens = x.shape[0] if x.ndim == 3 else x.shape[2]
     cosine, sine, widths = phases
     if (

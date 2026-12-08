@@ -112,7 +112,7 @@ def dispatch(indices: Tensor, num_experts: int) -> ExpertRouting:
         or indices.device.type not in ("cuda", "npu")
         or indices.dtype not in (torch.int32, torch.int64)
     ):
-        raise ValueError("dispatch requires a CUDA int32 or int64 [tokens, top_k] tensor")
+        raise ValueError("dispatch requires a CUDA or NPU int32 or int64 [tokens, top_k] tensor")
     if num_experts <= 0:
         raise ValueError("num_experts must be positive")
     if indices.numel() > torch.iinfo(torch.int32).max:
@@ -121,9 +121,9 @@ def dispatch(indices: Tensor, num_experts: int) -> ExpertRouting:
     tokens, top_k = indices.shape
     routes = tokens * top_k
     if indices.device.type == "npu":
-        ids = indices.flatten().to(torch.int32)
+        ids = indices.flatten()
         active = (ids >= 0) & (ids < num_experts)
-        ids = torch.where(active, ids, 0)
+        ids = torch.where(active, ids, 0).to(torch.int32)
         order = torch.argsort(ids, stable=True)
         expert_ids = ids[order]
         counts = torch.bincount(ids.cpu().long(), minlength=num_experts).to(indices.device)
@@ -308,7 +308,7 @@ def grouped_w4a8_linear(
         or x.device.type not in ("cuda", "npu")
         or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
     ):
-        raise ValueError("Grouped W4A8 requires a CUDA floating-point activation matrix")
+        raise ValueError("Grouped W4A8 requires a CUDA or NPU floating-point activation matrix")
     if weight.ndim != 3 or min(weight.shape) < 1 or x.shape[1] < 1:
         raise ValueError("Grouped W4A8 requires nonempty [experts, N, packed K] weights")
     experts, n, _ = weight.shape
