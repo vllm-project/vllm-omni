@@ -135,8 +135,6 @@ class FA4SparseAdapter(BlockSparseAdapter):
     provider = "FLASH_ATTN"
     kernel_variant = "fa4"
     compilation_mode = CompilationMode.CUSTOM_OP
-    # flash-attn-4 releases before 4.0.0b42 route SM 8.x and SM 12.x through
-    # FlashAttentionForwardSm80, which ignores block_sparse_tensors and runs dense attention.
     _MIN_SM80_SM120_SPARSE_VERSION = Version("4.0.0b42")
     _SM80_SPARSE_AFFECTED_MAJORS = (8, 12)
 
@@ -149,18 +147,34 @@ class FA4SparseAdapter(BlockSparseAdapter):
 
         return flash_attn_func, BlockSparseTensorsTorch, version("flash-attn-4")
 
-    @classmethod
-    def _version_ignores_sm80_block_sparsity(cls, dependency_version: str) -> bool:
+    @staticmethod
+    @cache
+    def _version_ignores_sm80_block_sparsity(dependency_version: str) -> bool:
+        """Return whether a flash-attn-4 version silently ignores block sparsity on SM 8.x and SM 12.x.
+
+        Non-PEP 440 version strings return False so custom or test versions are not falsely rejected.
+        """
         try:
-            return Version(dependency_version) < cls._MIN_SM80_SM120_SPARSE_VERSION
+            return Version(dependency_version) < FA4SparseAdapter._MIN_SM80_SM120_SPARSE_VERSION
         except InvalidVersion:
             return False
 
     @classmethod
     def _validate_device_support(cls, device: torch.device, dependency_version: str) -> None:
+        """Reject CUDA SM 8.x and SM 12.x devices on flash-attn-4 releases earlier than 4.0.0b42.
+
+        Those releases route both architectures through FlashAttentionForwardSm80, which ignores
+        block_sparse_tensors and computes dense attention instead. Raises ValueError when an
+        affected device and version combination is detected.
+        """
         if device.type != "cuda" or not cls._version_ignores_sm80_block_sparsity(dependency_version):
             return
-        capability = current_omni_platform.get_device_capability(device.index)
+        device_id = (
+            device.index
+            if device.index is not None
+            else (torch.accelerator.current_device_index() if torch.cuda.is_available() else 0)
+        )
+        capability = current_omni_platform.get_device_capability(device_id)
         if capability is not None and capability.major in cls._SM80_SPARSE_AFFECTED_MAJORS:
             raise ValueError(
                 f"FA4 block-sparse attention is unsupported with flash-attn-4=={dependency_version} "
