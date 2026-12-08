@@ -90,13 +90,15 @@ vllm serve /path/to/MiniMax-H3/FL2VA --omni --trust-remote-code \
   --stage-init-timeout 1800 --init-timeout 2100
 ```
 
-Connect through the WebSocket endpoint at `/v1/realtime/video`. Streaming
-attention uses the Ascend fusion operator for BF16 and FP16. Its TND layout
-uses token, head and head-dimension axes and supplies query and KV lengths
-separately for one document. The BSND layout also has a batch axis. SDPA
-covers other dtypes or an unavailable fusion operator. Leave
-`MINDIE_SD_FA_TYPE` unset to use the default attention for the shared
-MiniMax-H3 components on A5.
+Connect through the WebSocket endpoint at `/v1/realtime/video`. For BF16 and
+FP16, streaming attention runs through the shared attention layer under the
+`taomate_h3.stream` role. With MindIE-SD installed the platform default is
+`FLASH_ATTN`, whose packed route calls the Ascend fusion operator. Its TND
+layout uses token, head and head-dimension axes and supplies query and KV
+lengths separately for one document. The layer receives BSND tensors, which
+also have a batch axis. Without MindIE-SD the platform selects SDPA, and SDPA
+also covers other dtypes. Leave `MINDIE_SD_FA_TYPE` unset so that streaming
+and the shared MiniMax-H3 components keep the default attention on A5.
 
 The engine performs a throwaway rollout before serving, including in eager mode when
 `ar_diffusion_kv_config.warmup_cudagraph: true`. Four windows cover the teacher's initial
