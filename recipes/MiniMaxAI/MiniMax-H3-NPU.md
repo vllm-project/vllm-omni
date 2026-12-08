@@ -650,34 +650,23 @@ ordinary preparation.
 `VLLM_OMNI_VAE_ENCODE_LEGACY_PREP=1` takes precedence. Workers log the reason
 when they skip the streamed path or fall back after a local encoding failure.
 
-On one Ascend 950PR card (256x448, 33 frames, real weights) the streamed path
-produced bit-identical encoder rows and lowered peak allocated device memory
-by about 40 MiB, with latency within 1% of the ordinary path.
+The streamed path also falls back when a tile crosses the aligned crop.
+All participating ranks agree before entering the next gather and after
+sampling. On fallback, the ordinary path samples from the original seeded
+state. Collective communication errors propagate.
 
-On eight Ascend 950PR cards (public Ref2VA fixture, 1344x768, 124 frames,
-seed 0), encoder rows stayed bit-identical across all ranks and the video VAE
-encode's allocator peak fell by 1.6 GiB allocated and 2.2 GiB reserved
-(31.8%/32.4%) against baseline `085d7dba3` for candidate `5e4f260d`. These are
-PyTorch/NPU allocator high-water marks for the encode stage, not device HBM
-peaks. VAE latency stayed inside the 3% gate with a 95% confidence interval
-that included zero.
+On one Ascend 950DT, reference encoding for 124 frames at 1344×768 used
+4.99 GiB peak allocated with ordinary preparation and 3.40 GiB with tile
+streaming. Both runs peaked at 5.16 GiB reserved. Across four measured
+encodes per arm, average latency was 24.137 s and 24.298 s, respectively.
+Encoder rows matched bit for bit. A 37-frame, two-rank center-crop comparison
+also produced identical rows and lowered peak allocation by 125.35 MiB per
+rank. The 124-frame multi-rank case remains unverified.
 
-The eight-rank run used one public Ref2VA request at a time, the FP32 video
-encoder with FP16 latent output, and the checkpoint's native spatial tile
-geometry with VAE patch parallel size 8. Both arms used USP 8, ring 1,
-text-encoder TP 8, eager execution, and layer offload. The baseline used
-ordinary preparation and the candidate set `VLLM_OMNI_H3_VAE_STREAM_TILE=1`.
-The ABBA run collected ten formal VAE encode samples and six formal HTTP
-requests at 50 inference steps per arm after block warm-ups. VAE device-event
-time and allocator peaks were taken as the maximum across the eight ranks per
-request. The median paired device-event change was -1.29% (95% percentile
-bootstrap CI -1.46% to +0.56%, 10,000 resamples).
-
-The [validation archive](https://github.com/cflin27/iskill-archive/blob/cc5f986ec608dbecd85743acbac95567d9cd43d4/materials/prs/vllm-omni-11003-h3-stream-tile/validation-and-benefit.md)
-links the pinned serving recipe and public fixture and gives the request
-parameters and measurement boundaries. The experimental timing harness was
-unpublished. These measurements predate the per-clip fallback coordination
-collective and apply to the commit pair above.
+The [validation archive](https://github.com/cflin27/ai-infra-skills/tree/d3024fd6f2473458a06715c9d4b6a60f76c9cd30/materials/prs/vllm-omni-11003-h3-stream-tile/review-2026-12-08-de416328)
+records both comparisons at tested revision `de416328` and includes the
+byte-identical output MP4s from one matched single-card Ref2VA request per
+arm at 1 NFE.
 
 ## Known limitations
 

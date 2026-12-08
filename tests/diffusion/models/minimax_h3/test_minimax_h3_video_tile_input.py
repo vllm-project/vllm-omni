@@ -80,8 +80,6 @@ class _Checkpoint(nn.Module):
         return self.encoder(value)
 
     def blend(self, a, b, extent, dim):
-        # Corresponding synthetic overlaps are identical. Returning b leaves
-        # a closed-form full-video reference independent of the merge loop.
         self.blends.append((extent, dim))
         return b
 
@@ -101,7 +99,6 @@ def _vae(crop_mode="top_left"):
 
 
 def _frames(length=7, *, size=(9, 11)):
-    # Deterministic synthetic RGB frames generated here without media files.
     return np.random.default_rng(123).integers(0, 256, (length, *size, 3), dtype=np.uint8)
 
 
@@ -119,7 +116,6 @@ def test_tile_input_preserves_pixels_padding_and_one_posterior(crop_mode, offset
     vae, frames = _vae(crop_mode), _frames(length, size=(11, 15))
     vae.model.processor.patch_size = 4
     prepared = vae._stream_prepare_video_tensor(frames, torch.device("cpu"))
-    # Alignment trims three pixels on each axis, shifting both center offsets by one.
     expected = prepared[:, :, offset : offset + 8, offset : offset + 12].unsqueeze(0)
     latent = vae._stream_encode_video_tiles(frames, torch.device("cpu"))
     assert latent is not None
@@ -281,8 +277,6 @@ def test_tile_crossing_crop_boundary_falls_back(monkeypatch):
     vae, frames = _vae("center"), _frames(size=(11, 11))
     vae.model.processor.patch_size = 4
     vae.model.vae_ratio = 2
-    # The native path slices an already cropped tensor and truncates the edge tile.
-    # Seven-pixel tiles with five pixels of overlap leave the last tile ending at 9.
     monkeypatch.setattr(vae.model, "split_tiles", lambda *_: ([0, 2], [7, 7], [5]))
     assert vae._stream_encode_video_tiles(frames, torch.device("cpu")) is None
     assert vae.model.inputs == []
@@ -325,9 +319,6 @@ def test_distinct_tile_outputs_preserve_native_weighted_blend_neighbors():
     vae.model.encode = encode
     vae.model.blend = blend
     result = vae._stream_encode_video_tiles(frames, torch.device("cpu"))
-    # Closed-form native 2x2 result for tiles 0/10/20/30 and overlap 2.
-    # In particular, horizontal blending reads the original left tile after
-    # vertical blending, rather than the already blended/cropped output.
     expected = torch.tensor(
         [
             [0, 0, 0, 5, 10, 10],

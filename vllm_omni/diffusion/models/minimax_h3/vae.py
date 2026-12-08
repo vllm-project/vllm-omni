@@ -44,7 +44,6 @@ MINIMAX_H3_AUDIO_CHANNELS = 2
 
 # Escape hatch back to the checkpoint's whole-video numpy preparation path.
 _VAE_ENCODE_LEGACY_PREP_ENV = "VLLM_OMNI_VAE_ENCODE_LEGACY_PREP"
-# Opt-in for rank-local reference-video tile uploads.
 _VAE_STREAM_TILE_ENV = "VLLM_OMNI_H3_VAE_STREAM_TILE"
 
 
@@ -1178,8 +1177,6 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         if len(set(y_len)) != 1 or len(set(x_len)) != 1:
             logger.info_once("MiniMax H3 video tile streaming skipped: expected nonempty uniform spatial tiles.")
             return None
-        # Native tiling slices an already cropped tensor. Leave any tile that
-        # needs edge truncation to that path to preserve the encoded pixels.
         if y_idx[-1] + y_len[-1] > aligned_h or x_idx[-1] + x_len[-1] > aligned_w:
             logger.info_once("MiniMax H3 video tile streaming skipped: spatial tile crosses the aligned crop.")
             return None
@@ -1203,8 +1200,6 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                 local_error = f"{type(exc).__name__}: {exc}"
 
         def should_fall_back() -> bool:
-            # Make the same fallback decision on every rank before entering
-            # another collective. Communication errors propagate to the caller.
             if failed is not None:
                 if local_error is not None:
                     failed.fill_(1)
@@ -1304,8 +1299,6 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                 stream_tile = _env_flag_enabled(_VAE_STREAM_TILE_ENV)
                 if isinstance(frames, np.ndarray) and not legacy_prep:
                     if stream_tile:
-                        # Restore the seeded state if a streamed posterior was
-                        # sampled on some ranks before the group chose fallback.
                         with torch.random.fork_rng(devices=devices, device_type=parameter.device.type):
                             latent = self._stream_encode_video_tiles(frames, parameter.device)
                     if latent is None:
@@ -1315,7 +1308,6 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                     logger.info_once("MiniMax H3 video tile streaming skipped: %s.", reason)
                 if latent is None:
                     if prepared is not None:
-                        # Preserve the normalized-FP32 checkpoint input contract.
                         frames = [prepared]
                     latent = self.model.encode_videos(
                         frames,
