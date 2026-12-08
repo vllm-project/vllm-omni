@@ -267,7 +267,7 @@ The following tables show which models support each feature:
 > GPUs, and any other parallel axis is rejected at construction. Both variants
 > ship pre-quantized checkpoints (Mini INT8 W8A8, Pro W4A8), so the Quantization
 > column is ❌: vLLM-Omni's online quantization knobs do not apply. See the
-> [recipe](../../recipes/GensPI/Vidu-S3-RTX-5090.md) for deployment detail.
+> [recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-RTX-5090.md) for deployment detail.
 
 > **Step execution note:** Helios supports single-request step execution only;
 > use `max_num_seqs=1`.

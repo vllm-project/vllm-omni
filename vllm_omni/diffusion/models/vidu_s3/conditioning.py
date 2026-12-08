@@ -232,7 +232,7 @@ def fit_audio(audio: torch.Tensor, duration: float) -> torch.Tensor:
 
 
 def encode_audio_chunks(
-    audio_vae,
+    audio_vae: DacAudioVAE,
     waveform: torch.Tensor,
     token_boundaries: Sequence[int],
     *,
@@ -253,8 +253,8 @@ def encode_audio_chunks(
 def build_avatar_audio(
     audio: torch.Tensor,
     duration: float,
-    audio_vae,
-    wav2vec,
+    audio_vae: DacAudioVAE,
+    wav2vec: Wav2Vec2Encoder,
     device: torch.device,
 ) -> torch.Tensor:
     """Build ``[1, 832, 8 + 25*N_chunks]`` avatar audio conditioning (fp32).
