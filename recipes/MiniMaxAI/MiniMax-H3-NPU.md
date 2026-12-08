@@ -133,7 +133,8 @@ pip3 install . --no-build-isolation
 T2VA and FL2VA share one set of weights; the Ref2VA weights differ. Select
 the task partition at startup with **`--task-type`** (`fl2va` or `ref2va`).
 When unset, only the T2VA/FL2VA weights are loaded. All remaining flags are
-task-agnostic.
+task-agnostic; the [Ref2VA variant](#ref2va-variant) below shows the launch
+command used for the Ref2VA rows in the A3 benchmark table.
 
 ### Recommended lossless configuration (Atlas 800I A2 / A3)
 
@@ -223,6 +224,41 @@ vllm serve "${MODEL}" \
 Online INT8 quantization can be combined with distributed layerwise offload
 while AllGather is enabled. Keep AllGather enabled for SP>1; use
 `--dlo-no-use-allgather` only when collective communication is unavailable.
+
+### Ref2VA variant
+
+The examples above select the T2VA/FL2VA partition. The Ref2VA rows in the
+A3 benchmark table need the Ref2VA partition and a longer wave timeout: export
+`VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=7200` in the **server** environment before
+launching, because the 600 s default times out on the 15 s Ref2VA case. The
+flag set is otherwise the same as the recommended lossless/lossy
+configurations; only `--task-type` changes to `ref2va`:
+
+```bash
+export VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=7200
+
+vllm serve "${MODEL}" \
+  --omni \
+  --host 0.0.0.0 \
+  --port "${PORT}" \
+  --trust-remote-code \
+  --task-type ref2va \
+  --num-gpus 8 \
+  --usp 8 \
+  --ring 1 \
+  --text-encoder-tp-size 8 \
+  --vae-parallel-mode tile \
+  --vae-use-tiling \
+  --vae-patch-parallel-size 8 \
+  --enable-distributed-layerwise-offload \
+  --enable-diffusion-pipeline-profiler \
+  --diffusion-attention-backend FLASH_ATTN
+```
+
+Add the lossy flags from the recommended lossy configuration for the lossy
+Ref2VA rows. The Ref2VA request reuses the T2VA/FL2VA contract plus repeated
+`input_references` fields (reference video and audio); see the
+[HTTP API examples](#http-api-examples) and the GPU recipe.
 
 ### Optional optimizations
 
