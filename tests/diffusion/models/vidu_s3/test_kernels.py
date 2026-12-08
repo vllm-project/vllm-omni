@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from itertools import accumulate
+
 import pytest
 import torch
 
@@ -119,6 +121,39 @@ def test_vidu_rotary_tables(device: torch.device) -> None:
     assert phases.widths == widths
     torch.testing.assert_close(phases.cos.cpu(), angles.cos(), atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(phases.sin.cpu(), angles.sin(), atol=1e-5, rtol=1e-5)
+
+
+@_shared_devices
+def test_vidu_fused_rotary_rounds_the_sine_term_before_fma(device: torch.device) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases, apply_rotary
+
+    x = torch.tensor([[[1.6328125, 0.83203125]], [[2.03125, 0.8203125]]], dtype=torch.bfloat16)
+    cos = torch.tensor([[0.317528635263443], [0.9272468686103821]])
+    sin = torch.tensor([[0.9482486844062805], [-0.37445056438446045]])
+    partner = torch.cat((-x[..., 1:], x[..., :1]), dim=-1).float()
+    sine_term = (partner * sin[:, None]).double()
+    expected = (x.double() * cos[:, None].double() + sine_term).float().bfloat16()
+
+    phases = RotaryPhases(cos.to(device), sin.to(device), (2,))
+    actual = apply_rotary(x.to(device), phases, fused=True)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.cpu
+def test_vidu_ascend_expert_batches_bound_padding_for_skewed_routes() -> None:
+    from vllm_omni.platforms.npu.models.vidu_s3 import _expert_row_batches
+
+    num_rows = (0, 3, 3, 3, 3, 3, 3, 2200, 0, 2000, 1800, 1600, 1200, 8192, 3, 3, 3, 3)
+    offsets = list(accumulate(num_rows, initial=0))
+    seen = []
+    for batch, max_rows in _expert_row_batches(offsets):
+        assert len(batch) <= 8
+        assert len(batch) * max_rows <= max(4096, max_rows)
+        assert max_rows <= 2 * min(hi - lo for _, lo, hi in batch)
+        seen.extend(batch)
+    assert sorted(seen) == [
+        (expert, offsets[expert], offsets[expert + 1]) for expert, rows in enumerate(num_rows) if rows
+    ]
 
 
 def _pro_weights(columns: int, width: int, generator: torch.Generator) -> tuple[torch.Tensor, ...]:

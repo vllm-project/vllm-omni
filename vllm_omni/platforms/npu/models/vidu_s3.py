@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Ascend kernel and layout adapters for Vidu S3."""
 
+from collections.abc import Iterator
+
 import torch
 import torch.nn.functional as F
 from torch import Tensor
@@ -71,6 +73,25 @@ def fused_attention_bnsd(query: Tensor, key: Tensor, value: Tensor) -> Tensor:
     )[0]
 
 
+def _fused_multiply_add(left: Tensor, right: Tensor, addend: Tensor) -> Tensor:
+    """Recover FP32 product and sum rounding errors before rounding the result.
+
+    The Ascend addcmul path rounds the product before adding. Splitting each
+    input into high and low significand parts preserves the missing residual.
+    """
+    left_high = left.view(torch.int32).bitwise_and(~0xFFF).view(torch.float32)
+    right_high = right.view(torch.int32).bitwise_and(~0xFFF).view(torch.float32)
+    left_low, right_low = left - left_high, right - right_high
+    product = left * right
+    product_error = (((left_high * right_high - product) + left_high * right_low) + left_low * right_high) + (
+        left_low * right_low
+    )
+    total = product + addend
+    recovered_addend = total - product
+    sum_error = (product - (total - recovered_addend)) + (addend - recovered_addend)
+    return total + (product_error + sum_error)
+
+
 def apply_grouped_rotary(
     x: Tensor,
     cosine: Tensor,
@@ -99,7 +120,7 @@ def apply_grouped_rotary(
                 )
             )
         elif fused:
-            rotated.extend((torch.addcmul(left * cos, -right, sin), torch.addcmul(right * cos, left, sin)))
+            rotated.extend((_fused_multiply_add(left, cos, -right * sin), _fused_multiply_add(right, cos, left * sin)))
         else:
             rotated.extend((left * cos - right * sin, right * cos + left * sin))
         channel += width
@@ -169,6 +190,28 @@ def dispatch_expert_routes(
     )
 
 
+def _expert_row_batches(row_offsets: list[int]) -> Iterator[tuple[list[tuple[int, int, int]], int]]:
+    """Bound each batch to eight experts and 4096 padded rows.
+
+    An expert with more than 4096 rows runs alone. Within a batch the
+    largest expert can have at most twice as many rows as the smallest.
+    """
+    active = [(expert, lo, hi) for expert, (lo, hi) in enumerate(zip(row_offsets, row_offsets[1:])) if lo < hi]
+    active.sort(key=lambda entry: entry[2] - entry[1], reverse=True)
+    batch: list[tuple[int, int, int]] = []
+    max_rows = 0
+    for entry in active:
+        rows = entry[2] - entry[1]
+        if batch and (len(batch) == 8 or (len(batch) + 1) * max_rows > 4096 or max_rows > 2 * rows):
+            yield batch, max_rows
+            batch = []
+        if not batch:
+            max_rows = rows
+        batch.append(entry)
+    if batch:
+        yield batch, max_rows
+
+
 def grouped_w4a8_into(
     x: Tensor,
     weight: Tensor,
@@ -180,16 +223,10 @@ def grouped_w4a8_into(
     output: Tensor,
 ) -> None:
     """Unpack bounded batches of experts with similar token counts."""
-    offsets = row_offsets.cpu().tolist()
-    active = [(expert, lo, hi) for expert, (lo, hi) in enumerate(zip(offsets, offsets[1:])) if lo < hi]
-    active.sort(key=lambda entry: entry[2] - entry[1])
-    expert_batch_size = 8
-    for start in range(0, len(active), expert_batch_size):
-        batch = active[start : start + expert_batch_size]
+    for batch, max_rows in _expert_row_batches(row_offsets.cpu().tolist()):
         expert_ids = torch.tensor([expert for expert, _, _ in batch], device=x.device)
         first_rows = row_offsets.index_select(0, expert_ids)
         last_rows = row_offsets.index_select(0, expert_ids + 1) - 1
-        max_rows = batch[-1][2] - batch[-1][1]
         lanes = torch.arange(max_rows, device=x.device)
         rows = torch.minimum(first_rows[:, None] + lanes, last_rows[:, None]).flatten()
         if token_indices is not None:
