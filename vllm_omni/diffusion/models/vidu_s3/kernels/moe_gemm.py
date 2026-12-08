@@ -200,7 +200,7 @@ def _grouped_matmul(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
-    BF16_DOT: tl.constexpr = False,
+    FP16_DOT: tl.constexpr = False,
 ):
     tile = tl.program_id(1 if BLOCK_M == 64 else 0)
     if tile < tl.load(TILE_OFFSETS + EXPERTS):
@@ -218,8 +218,8 @@ def _grouped_matmul(
         rows = first_row + local_tile * BLOCK_M + tl.arange(0, BLOCK_M)
         columns = tl.program_id(0 if BLOCK_M == 64 else 1) * BLOCK_N + tl.arange(0, BLOCK_N)
         lanes = tl.arange(0, BLOCK_K)
-        acc_dtype: tl.constexpr = tl.float32 if BF16_DOT else tl.int32
-        accumulator = tl.full((BLOCK_M, BLOCK_N), 0.0 if BF16_DOT else 0, acc_dtype)
+        acc_dtype: tl.constexpr = tl.float32 if FP16_DOT else tl.int32
+        accumulator = tl.full((BLOCK_M, BLOCK_N), 0.0 if FP16_DOT else 0, acc_dtype)
         for start in range(0, PADDED_K, BLOCK_K):
             k = start + lanes
             a = tl.load(
@@ -240,11 +240,10 @@ def _grouped_matmul(
                 other=0,
             ).to(tl.int32)
             magnitude = (nibble & 7) * scale
-            if BF16_DOT:
-                b = tl.where((nibble & 8) != 0, -magnitude, magnitude).to(tl.bfloat16)
-                accumulator = tl.dot(a.to(tl.bfloat16), b, accumulator)
+            b = tl.where((nibble & 8) != 0, -magnitude, magnitude).to(tl.int8)
+            if FP16_DOT:
+                accumulator = tl.dot(a.to(tl.float16), b.to(tl.float16), accumulator)
             else:
-                b = tl.where((nibble & 8) != 0, -magnitude, magnitude).to(tl.int8)
                 accumulator = tl.dot(a, b, accumulator, out_dtype=tl.int32)
         row_scale = tl.load(ROW_SCALE + rows, rows < last_row, other=0)
         channel_scale = tl.load(CHANNEL_SCALE + expert * N + columns, columns < N, other=0)

@@ -11,6 +11,7 @@ from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear, w4a8_linear
 from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import dispatch, grouped_w4a8_linear
 from vllm_omni.diffusion.models.vidu_s3.kernels.rope import apply_rotary, temporal_rotary, video_rotary
+from vllm_omni.diffusion.models.vidu_s3.kernels.shuffle_weighted_sum import shuffle_weighted_sum
 from vllm_omni.diffusion.models.vidu_s3.utils import is_gpu_device, is_gpu_tensor, resolve_gpu_device
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
@@ -20,6 +21,55 @@ def _require_musa() -> torch.device:
     if not hasattr(torch, "musa") or not torch.musa.is_available():
         pytest.skip("requires a MUSA device")
     return torch.device("musa", 0)
+
+
+def _ref_int8_linear(x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor) -> torch.Tensor:
+    k = x.shape[-1]
+    n, groups = weight_scale.shape
+    group_size = k // groups
+    flat = x.reshape(-1, groups, group_size).float()
+    act_scale = flat.abs().amax(dim=-1).clamp_min(1.0e-6) / 127.0
+    q_x = torch.round(flat / act_scale.unsqueeze(-1)).clamp(-127.0, 127.0)
+    w_groups = weight.float().reshape(n, groups, group_size)
+    dots = torch.einsum("mgd,ngd->mng", q_x, w_groups)
+    out = (dots * (act_scale[:, None, :] * weight_scale[None, :, :])).sum(dim=-1)
+    return out.to(x.dtype).reshape(*x.shape[:-1], n)
+
+
+def _ref_w4a8_unpack(weight: torch.Tensor, group_scale: torch.Tensor) -> torch.Tensor:
+    padded_k = weight.shape[1] * 2
+    cols = torch.arange(padded_k, device=weight.device)
+    byte_offset = (cols // 128) * 64 + (cols % 64)
+    shift = ((cols % 128) // 64) * 4
+    packed = weight[:, byte_offset].to(torch.int32)
+    nibble = (packed >> shift[None, :]) & 15
+    gscale = group_scale[:, cols // 16].to(torch.int32)
+    magnitude = (nibble & 7) * gscale
+    return torch.where((nibble & 8) != 0, -magnitude, magnitude).to(torch.int8)
+
+
+def _ref_w4a8_quantize(x_2d: torch.Tensor, inv_smooth: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x_2d.shape
+    padded_k = inv_smooth.shape[0]
+    padded = torch.zeros((m, padded_k), device=x_2d.device, dtype=torch.float32)
+    padded[:, :k] = x_2d.float() * inv_smooth[:k]
+    row_scale = padded.abs().amax(dim=1).clamp_min(1.0e-8) / 127.0
+    q_x = torch.round(padded / row_scale[:, None]).clamp(-127.0, 127.0)
+    return q_x, row_scale
+
+
+def _ref_w4a8_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    group_scale: torch.Tensor,
+    channel_scale: torch.Tensor,
+    inv_smooth: torch.Tensor,
+) -> torch.Tensor:
+    flat = x.reshape(-1, x.shape[-1])
+    q_x, row_scale = _ref_w4a8_quantize(flat, inv_smooth)
+    w_int = _ref_w4a8_unpack(weight, group_scale).float()
+    out = (q_x @ w_int.T) * row_scale[:, None] * channel_scale[None, :]
+    return out.to(x.dtype).reshape(*x.shape[:-1], weight.shape[0])
 
 
 @hardware_test(res={"musa": "S5000"}, num_cards=1)
@@ -53,33 +103,97 @@ def test_musa_rope_kernels(mode: str) -> None:
 
 
 @hardware_test(res={"musa": "S5000"}, num_cards=1)
-def test_musa_quantized_linear_and_moe_kernels() -> None:
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("group_size", [32, 64, 128])
+def test_musa_int8_linear_reference_parity(dtype: torch.dtype, group_size: int) -> None:
     dev = _require_musa()
     torch.manual_seed(0)
 
-    m, k, n, g = 37, 256, 128, 64
-    x = torch.randn((2, m, k), device=dev, dtype=torch.bfloat16)
+    m, k, n = 37, 256, 128
+    x = torch.randn((2, m, k), device=dev, dtype=dtype)
     w = torch.randint(-64, 64, (n, k), device=dev, dtype=torch.int8)
-    s = torch.rand((n, k // g), device=dev, dtype=torch.float32) * 0.02 + 1e-4
+    s = torch.rand((n, k // group_size), device=dev, dtype=torch.float32) * 0.02 + 1e-3
     out = int8_linear(x, w, s)
-    ref = (x.float() @ (w.float() * s.repeat_interleave(g, dim=1)).T).to(torch.bfloat16)
-    cos = torch.nn.functional.cosine_similarity(out.float().flatten(), ref.float().flatten(), dim=0).item()
-    assert out.device == dev and out.shape == (2, m, n) and cos > 0.995
+    ref = _ref_int8_linear(x, w, s)
 
-    flat_x = x[0]
-    weight = torch.randint(0, 256, (n, k // 2), device=dev, dtype=torch.uint8)
-    group_scale = torch.randint(1, 8, (n, k // 16), device=dev, dtype=torch.uint8)
-    channel_scale = torch.rand((n,), device=dev, dtype=torch.float32) * 0.01 + 1e-4
-    inv_smooth = torch.ones((k,), device=dev, dtype=torch.float32)
-    w4_out = w4a8_linear(flat_x, weight, group_scale, channel_scale, inv_smooth)
-    assert w4_out.device == dev and w4_out.shape == (m, n) and torch.isfinite(w4_out).all()
+    assert out.device == dev and out.shape == (2, m, n)
+    assert ref.float().abs().mean().item() > 0.05
+    tol = (1e-4, 1e-4) if dtype == torch.float32 else (1.6e-2, 1e-2)
+    torch.testing.assert_close(out, ref, rtol=tol[0], atol=tol[1])
 
-    experts, top_k = 4, 2
-    indices = torch.randint(0, experts, (m, top_k), device=dev, dtype=torch.int32)
+
+@hardware_test(res={"musa": "S5000"}, num_cards=1)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_musa_dense_w4a8_linear_reference_parity(dtype: torch.dtype) -> None:
+    dev = _require_musa()
+    torch.manual_seed(1)
+
+    m, k, padded_k, n = 37, 192, 256, 128
+    x = torch.randn((2, m, k), device=dev, dtype=dtype)
+    weight = torch.randint(0, 256, (n, padded_k // 2), device=dev, dtype=torch.uint8)
+    group_scale = torch.randint(1, 16, (n, padded_k // 16), device=dev, dtype=torch.uint8)
+    channel_scale = torch.rand((n,), device=dev, dtype=torch.float32) * 0.02 + 1e-3
+    inv_smooth = torch.rand((padded_k,), device=dev, dtype=torch.float32) * 1.5 + 0.5
+
+    out = w4a8_linear(x, weight, group_scale, channel_scale, inv_smooth)
+    ref = _ref_w4a8_linear(x, weight, group_scale, channel_scale, inv_smooth)
+
+    assert out.device == dev and out.shape == (2, m, n)
+    assert ref.float().abs().mean().item() > 0.05
+    tol = (1e-4, 1e-4) if dtype == torch.float32 else (1.6e-2, 1e-2)
+    torch.testing.assert_close(out, ref, rtol=tol[0], atol=tol[1])
+
+
+@hardware_test(res={"musa": "S5000"}, num_cards=1)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("gather", [True, False])
+def test_musa_grouped_w4a8_linear_reference_parity(dtype: torch.dtype, gather: bool) -> None:
+    dev = _require_musa()
+    torch.manual_seed(2)
+
+    tokens, top_k, experts = 35, 2, 4
+    k, padded_k, n = 192, 256, 128
+    indices = torch.randint(0, experts, (tokens, top_k), device=dev, dtype=torch.int32)
+    indices[0, 1] = -1
+    indices[5, 0] = experts
     routing = dispatch(indices, experts)
-    g_weight = torch.randint(0, 256, (experts, n, k // 2), device=dev, dtype=torch.uint8)
-    g_gscale = torch.randint(1, 8, (experts, n, k // 16), device=dev, dtype=torch.uint8)
-    g_cscale = torch.rand((experts, n), device=dev, dtype=torch.float32) * 0.01 + 1e-4
-    g_smooth = torch.ones((experts, k), device=dev, dtype=torch.float32)
-    moe_out = grouped_w4a8_linear(flat_x, g_weight, g_gscale, g_cscale, g_smooth, routing, gather=True)
-    assert moe_out.device == dev and moe_out.shape == (m * top_k, n) and torch.isfinite(moe_out).all()
+
+    rows = tokens * top_k
+    x = torch.randn((tokens if gather else rows, k), device=dev, dtype=dtype)
+    g_weight = torch.randint(0, 256, (experts, n, padded_k // 2), device=dev, dtype=torch.uint8)
+    g_gscale = torch.randint(1, 16, (experts, n, padded_k // 16), device=dev, dtype=torch.uint8)
+    g_cscale = torch.rand((experts, n), device=dev, dtype=torch.float32) * 0.02 + 1e-3
+    g_smooth = torch.rand((experts, padded_k), device=dev, dtype=torch.float32) * 1.5 + 0.5
+
+    moe_out = grouped_w4a8_linear(x, g_weight, g_gscale, g_cscale, g_smooth, routing, gather=gather)
+
+    expected_rows = []
+    for row in range(rows):
+        src = int(routing.token_indices[row].item()) if gather else row
+        exp = int(routing.expert_indices[row].item())
+        expected_rows.append(
+            _ref_w4a8_linear(x[src : src + 1], g_weight[exp], g_gscale[exp], g_cscale[exp], g_smooth[exp])[0]
+        )
+    ref_rows = torch.stack(expected_rows, dim=0)
+
+    assert moe_out.device == dev and moe_out.shape == (rows, n)
+    assert ref_rows.float().abs().mean().item() > 0.05
+    tol = (1e-4, 1e-4) if dtype == torch.float32 else (1.6e-2, 1e-2)
+    torch.testing.assert_close(moe_out, ref_rows, rtol=tol[0], atol=tol[1])
+
+    if gather:
+        gate_weights = torch.rand((tokens, top_k), device=dev, dtype=torch.float32) + 0.1
+        reduced = torch.empty((tokens, n), device=dev, dtype=dtype)
+        shuffle_weighted_sum(moe_out, reduced, routing.reverse_indices, gate_weights)
+
+        token_ref = torch.zeros((tokens, n), device=dev, dtype=torch.float32)
+        for tok in range(tokens):
+            for slot in range(top_k):
+                raw_exp = int(indices[tok, slot].item())
+                if 0 <= raw_exp < experts:
+                    expert_out = _ref_w4a8_linear(
+                        x[tok : tok + 1], g_weight[raw_exp], g_gscale[raw_exp], g_cscale[raw_exp], g_smooth[raw_exp]
+                    )[0].float()
+                    token_ref[tok] += gate_weights[tok, slot] * expert_out
+        assert token_ref.abs().mean().item() > 0.05
+        torch.testing.assert_close(reduced, token_ref.to(dtype), rtol=tol[0], atol=tol[1])

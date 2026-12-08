@@ -698,3 +698,20 @@ def test_t5_gemma_attention_cpu_falls_back_to_forward_native(monkeypatch):
     out = attn(pos, x)
     assert out.shape == (1, 5, 32)
     assert called == {"native": 1, "oot": 0}
+
+
+def test_validate_export_accepts_gemm_backend_metadata(tmp_path):
+    from vllm_omni.diffusion.models.vidu_s3.weights import validate_export
+
+    directory = tmp_path / "editing-mini" / "backbone" / "quantized"
+    directory.mkdir(parents=True)
+    (directory / "model.safetensors").write_bytes(b"weights")
+    (directory / "config.json").write_text('{"task": "editing", "gemm_backend": "int8"}')
+    (directory / "export_manifest.json").write_text(
+        '{"task": "editing", "kind": "mini", "gemm_backend": "int8", "shards": ["model.safetensors"]}'
+    )
+    validate_export(directory, "editing", "mini")
+
+    (directory / "config.json").write_text('{"task": "editing", "gemm_backend": "w4a8"}')
+    with pytest.raises(ValueError, match="expected editing mini int8 weights"):
+        validate_export(directory, "editing", "mini")
