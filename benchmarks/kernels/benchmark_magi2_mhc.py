@@ -72,9 +72,6 @@ def benchmark_shape(torch: Any, mhc: Any, args: argparse.Namespace, tokens: int)
     for name, (reference, fused, kernels) in cases.items():
         if args.op != "all" and args.op != name:
             continue
-        # BF16 custom ops can quantize values near zero to the adjacent
-        # representable value; retain the strict relative gate while allowing
-        # one BF16 ulp in the absolute comparison.
         atol = (
             (1e-2 if dtype == torch.bfloat16 else 1e-6)
             if name == "post_residual"
