@@ -36,6 +36,12 @@ implementations and their exclusive helpers are removed. Shared utilities under
 `worker/` remain in use by `worker_v2/`. The upstream `vllm.v1` package name
 does not select Model Runner V1.
 
+Cross-stage KV export consumes one bound cache per logical attention layer.
+Ascend MRv2's flat page-copy buffer list contains K and V as separate entries;
+the NPU runner retains the attention bindings for export instead, including
+the logical positions of layers that share KV. Reinitializing KV allocation
+refreshes this view before it is used by the transfer manager.
+
 The experimental Mooncake KV/HS backend uses the existing MRv2 external-load
 state transitions for Qwen3-Omni turn requests and duplex utterances, which
 are also ordinary requests. Its connector must withhold
@@ -79,13 +85,6 @@ state or full-batch row spans can expose `compute_prompt_logits(hidden_states)`
 for stateless prompt chunks and the startup sampler profiling pass. The runner
 otherwise falls back to `compute_logits`; real sampling keeps the model's normal
 request-state validation and updates.
-
-An async stage may declare `omni_client_multimodal_output_keys` for small
-client-visible side channels, such as Nemotron's function tokens, tool-result
-ownership acknowledgements and fast-path state. MRv2 preserves request alignment
-when publishing these fields alongside the normal client outputs, while keeping
-the complete inter-stage payload available to the connector. Undeclared latent
-fields remain off the client channel.
 
 Request-batched MTP uses its own FULL graph wrapper. Capture and replay select
 the same FULL descriptor from the MTP capture sizes, bounded by
