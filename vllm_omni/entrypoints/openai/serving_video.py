@@ -251,8 +251,8 @@ class OmniOpenAIServingVideo:
             return get_video_generation_defaults(
                 model_class_name,
                 request.extra_params,
-                model=None if od_config is None else od_config.model,
-                revision=None if od_config is None else od_config.revision,
+                model=getattr(od_config, "model", None),
+                revision=getattr(od_config, "revision", None),
             )
         except (TypeError, ValueError) as exc:
             raise HTTPException(
