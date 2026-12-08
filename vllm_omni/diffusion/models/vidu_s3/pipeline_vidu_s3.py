@@ -42,6 +42,7 @@ Registry (vllm_omni/diffusion/registry.py)::
 from __future__ import annotations
 
 import gc
+import json
 import os
 import subprocess
 from collections.abc import Iterable
@@ -82,7 +83,7 @@ from .utils import (
     watermark_frames,
 )
 from .vae import ViduS3VideoCodec
-from .weights import ViduS3Checkpoint
+from .weights import ViduS3Checkpoint, export_shards
 
 logger = init_logger(__name__)
 
@@ -143,8 +144,10 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
     constructed from a local snapshot without tensor files. A Hub model resolves
     its selected partition during construction. :meth:`ensure_loaded` builds the
     text encoder and the Avatar audio stack.  The VAE, backbone and refiner
-    load inside each request one stage at a time and are released after their
-    stage, so only the largest stage is resident (see :meth:`release`).
+    load inside a request one stage at a time.  On a card that cannot hold them
+    together each is released after its stage, so only the largest stage is
+    resident; on a card that can, they stay loaded for later requests (see
+    :meth:`stage_model`).
 
     **Weight loading.**  Every component reads its own checkpoint and every
     parameter is marked ``is_checkpoint_optional = True``, so the loader's
@@ -162,6 +165,10 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
             tensor_parallel_size=1; defaults to rank 0's device. "cpu", or a GPU
             that no rank uses, keeps it off the video GPUs. With TP every rank
             keeps its shard on its own device, so the option is rejected.
+        keep_models_resident (bool):
+            Keep the VAE, backbone and refiner loaded between stages and
+            requests. Defaults to whether this rank's device has room for all
+            three beside the conditioning encoders.
     """
 
     supports_request_batch: ClassVar[bool] = False
@@ -206,6 +213,12 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
 
         self.device = get_local_device()
         self.loaded = False
+        resident = cfg.get("keep_models_resident")
+        if resident is not None and not isinstance(resident, bool):
+            raise ValueError("keep_models_resident must be a boolean")
+        self.keep_models_resident: bool | None = resident
+        # Plain dict: resident stage models are not parameters of the pipeline.
+        self.resident_models: dict[str, nn.Module] = {}
 
         # Component holders; populated by ensure_loaded().
         self.backbone: nn.Module | None = None
@@ -239,13 +252,31 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         )
         return Path(folder) / VIDEO_VAE_FILE
 
+    def stage_model(self, name: str) -> nn.Module:
+        """Return the ``vae``, ``backbone`` or ``refiner``, loading it when it is not resident.
+
+        A resident model serves every later stage and request and is reset to
+        the state of a freshly built one, so results do not depend on residency.
+        """
+        model = self.resident_models.get(name)
+        if model is not None:
+            model.reset()
+            return model
+        model = {"vae": self.load_vae, "backbone": self.load_backbone, "refiner": self.load_refiner}[name]()
+        if self.keep_models_resident:
+            self.resident_models[name] = model
+        return model
+
     def release(self) -> None:
         """Return a stage's memory to the driver.
 
-        Requests run one stage at a time (encode, backbone, refine) and release
-        each model before loading the next, so two stages never share a card.
-        Only the largest single stage stays resident.
+        Without resident models, requests run one stage at a time (encode,
+        backbone, refine) and release each model before loading the next, so
+        two stages never share a card and only the largest stage is loaded.
+        Resident models keep their memory, so there is nothing to return.
         """
+        if self.resident_models:
+            return
         gc.collect()
         if torch.accelerator.is_available():
             torch.accelerator.synchronize()
@@ -293,6 +324,8 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         for param in self.parameters():
             param.is_checkpoint_optional = True
 
+        if self.keep_models_resident is None:
+            self.keep_models_resident = models_fit_resident(self.checkpoint, self.device, self.wan_vae_path())
         self.loaded = True
 
     def load_vae(self) -> ViduS3VideoCodec:
@@ -360,6 +393,9 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         try:
             result = self.run(payload, group)
         except Exception as exc:
+            # A failed stage may leave a resident model half-updated or the card full.
+            self.resident_models.clear()
+            self.release()
             raise RuntimeError(f"Vidu S3 inference failed: {exc}") from exc
 
         return DiffusionOutput(output=result, post_process_func=vidu_s3_post_process)
@@ -392,9 +428,9 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         intervals = [(s.start, s.end) for s in segments]
 
         # ── stage: media encode (VAE only) ────────────────────────────────────
-        # One stage at a time: the VAE is released before the backbone loads,
-        # so the two never share a card.
-        vae = self.load_vae()
+        # One stage at a time: unless the models are resident, the VAE is
+        # released before the backbone loads, so the two never share a card.
+        vae = self.stage_model("vae")
         try:
             if task == "avatar":
                 img_lr = load_image(payload["image_path"], size=(w, h)).to(self.device)
@@ -457,7 +493,7 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         # chains the previous decoded frame, so its reference comes from decode.
         if task == "avatar":
             reference = ref_latent
-        self.backbone = self.load_backbone()
+        self.backbone = self.stage_model("backbone")
         try:
             windows = self.run_backbone(
                 task=task,
@@ -522,8 +558,8 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         start = 0
         remaining = num_frames
         try:
-            self.refiner = self.load_refiner()
-            self.vae = self.load_vae()
+            self.refiner = self.stage_model("refiner")
+            self.vae = self.stage_model("vae")
             for i, lr in enumerate(windows):
                 lr = lr.to(self.device)
                 if task == "avatar":
@@ -632,6 +668,29 @@ def validate_configuration(od_config: OmniDiffusionConfig) -> None:
     }
     if bad := [k for k, v in unsupported.items() if v]:
         raise ValueError(f"Vidu S3 does not support: {', '.join(bad)}")
+
+
+# Activations, KV windows and allocator slack a request needs beside the weights.
+RESIDENT_WORKING_BYTES = 16 << 30
+
+
+def models_fit_resident(checkpoint: ViduS3Checkpoint, device: torch.device, wan_vae: Path) -> bool:
+    """Whether *device* can hold this rank's VAE, backbone and refiner at once.
+
+    Measured after the conditioning encoders are loaded, so their share of the
+    card is already taken. Pro stores one backbone slice per TP rank.
+    """
+    if device.type != "cuda":
+        return False
+    weights = wan_vae.stat().st_size
+    for directory in (checkpoint.backbone, checkpoint.refiner):
+        manifest = json.loads((directory / "export_manifest.json").read_text())
+        size = sum((directory / name).stat().st_size for name in export_shards(directory, manifest))
+        if directory == checkpoint.backbone and checkpoint.variant == "pro":
+            size //= get_world_group().world_size
+        weights += size
+    free, _ = torch.cuda.mem_get_info(device)
+    return free >= weights + RESIDENT_WORKING_BYTES
 
 
 def resolve_model_root(model: str, revision: str | None, model_variant: str) -> Path:
