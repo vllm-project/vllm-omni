@@ -403,12 +403,14 @@ def test_bagel_bf16_generates_image():
 
 
 @hardware_test(res={"cuda": ["L4", "B200"], "rocm": "MI325"})
-def test_quantization_key_maps_to_quantization_config():
+def test_quantization_key_maps_to_quantization_config(tmp_path):
     """The old 'quantization' kwarg should map to 'quantization_config'
     in OmniDiffusionConfig.from_kwargs for backwards compatibility."""
     from vllm_omni.diffusion.data import OmniDiffusionConfig
 
-    config = OmniDiffusionConfig.from_kwargs(model="test", quantization="fp8")
+    # A local directory, not a fake repo id: with HF_HUB_OFFLINE=1 the config
+    # resolves repo ids through the Hugging Face cache, where "test" is absent.
+    config = OmniDiffusionConfig.from_kwargs(model=str(tmp_path), quantization="fp8")
     assert config.quantization_config is not None
     assert config.quantization_config.get_name() == "fp8"
 
