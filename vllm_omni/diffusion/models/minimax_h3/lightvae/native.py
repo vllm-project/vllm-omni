@@ -102,9 +102,6 @@ def install_h3_lite_decoder(
         ):
             raise ValueError("unsupported H3 attention structure or head dimensions")
     converted = convert_h3_lite_decoder_state_dict(checkpoint.state_dict, num_heads=heads)
-    # Keep only shapes here. Retaining a second full state-dict reference while
-    # the checkpoint tensors and converted tensors are alive increases the
-    # install-time CPU peak for the 26-layer decoder.
     expected_shapes: dict[str, tuple[int, ...]] = {}
     for name, tensor in decoder.state_dict().items():
         if name.startswith("transformer_blocks."):

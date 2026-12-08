@@ -377,15 +377,17 @@ def test_quantized_weights_are_rejected(lite_checkpoint_factory):
         _api().read_h3_lite_decoder_checkpoint(path)
 
 
-def test_unknown_compact_checkpoint_tensor_is_rejected(lite_checkpoint_factory):
+def test_unknown_compact_checkpoint_tensor_is_ignored(lite_checkpoint_factory):
     path = lite_checkpoint_factory(
         state={
             "decoder.transformer_blocks.0.scale1": torch.ones(4),
+            "decoder.transformer_blocks.1.scale1": torch.full((4,), 2.0),
             "encoder.conv_in.weight": torch.ones(1, 1, 1, 1, 1),
         }
     )
-    with pytest.raises(ValueError, match="unsupported checkpoint tensor"):
-        _api().read_h3_lite_decoder_checkpoint(path)
+    checkpoint = _api().read_h3_lite_decoder_checkpoint(path)
+    assert not any(name.startswith("encoder.") for name in checkpoint.state_dict)
+    assert checkpoint.state_dict["decoder.transformer_blocks.0.scale1"].tolist() == [1.0] * 4
 
 
 def test_qkv_shape_and_missing_projection_are_rejected():

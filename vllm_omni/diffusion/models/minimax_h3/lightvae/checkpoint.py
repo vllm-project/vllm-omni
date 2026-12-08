@@ -166,10 +166,8 @@ def _read_compact_file(path: Path) -> tuple[dict[str, object], tuple[int, ...], 
         kept = _validate_config(config)
         state = {}
         for name in handle.keys():
-            if name in ("latents_mean", "latents_std"):
-                continue
             if not name.startswith(("decoder.", "post_quant_conv.")):
-                raise ValueError(f"{path}: unsupported checkpoint tensor {name}")
+                continue
             tensor = handle.get_tensor(name)
             if tensor.dtype not in (torch.float16, torch.bfloat16, torch.float32):
                 raise ValueError(f"{path}: unsupported or quantized tensor {name}")
