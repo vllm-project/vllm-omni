@@ -106,6 +106,10 @@ def expect_collective_error(call, match):
     dist.barrier()
 
 
+def fail_window_noise(*args, **kwargs):
+    raise RuntimeError("injected window preparation failure")
+
+
 def _window_worker(rank, world_size, rendezvous):
     dist.init_process_group(
         "gloo", init_method=rendezvous, rank=rank, world_size=world_size, timeout=timedelta(seconds=120)
@@ -137,6 +141,18 @@ def _window_worker(rank, world_size, rendezvous):
         fast_session = fast_parallel.create_streaming_decode_session()
         expect_collective_error(lambda: fast_session.push(chunks[2]), "injected window failure|another decode rank")
         fast_parallel.decoder.fail = False
+        # Window inputs are prepared inside the synchronized guard, so a rank-local preparation failure must
+        # also reach every rank in fast-path mode instead of stranding peers in the next collective.
+        if rank == world_size - 1:
+            fast_parallel._make_noise = fail_window_noise
+        fast_session = fast_parallel.create_streaming_decode_session()
+        expect_collective_error(
+            lambda: fast_session.push(chunks[2]), "injected window preparation failure|another decode rank"
+        )
+        if rank == world_size - 1:
+            del fast_parallel._make_noise
+        fast_actual, fast_positions = run_stream(fast_parallel, chunks)
+        assert_output_matches(rank, fast_actual, expected)
 
         for steps in (1, 2):
             baseline = make_decoder(num_steps=steps)
@@ -418,6 +434,16 @@ def _halo_and_hybrid_worker(rank, world_size, rendezvous):
                             lambda: parallel.decode(latent), "injected halo failure|another decode rank"
                         )
                         mlp.forward = original_mlp
+
+                        # A rank-local failure while preparing window inputs must surface on every
+                        # rank, whether the window runs as a halo task or a hybrid window round.
+                        if rank == world_size - 1:
+                            parallel._make_noise = fail_window_noise
+                        expect_collective_error(
+                            lambda: parallel.decode(latent), "injected window preparation failure|another decode rank"
+                        )
+                        if rank == world_size - 1:
+                            del parallel._make_noise
 
                         # A merge failure on the output rank must not strand peers in
                         # the next window or halo collective.
