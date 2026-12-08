@@ -168,49 +168,47 @@ def test_nested_cuda_engine_extras_override_duplex_defaults(tmp_path, monkeypatc
     )
 
 
-def test_inherited_nested_cuda_engine_extras_accept_explicit_empty_maps(tmp_path, monkeypatch):
+@pytest.mark.parametrize("parent_nested", [False, True], ids=["flat-parent", "nested-parent"])
+@pytest.mark.parametrize("clear", [False, True], ids=["override", "clear"])
+def test_inherited_cuda_engine_extras(tmp_path, monkeypatch, parent_nested, clear):
+    parent_settings = {
+        "hf_overrides": {"vision_cuda_graph": True},
+        "additional_config": {"generation_min_batch_size": 4, "generation_max_wait_ms": 8},
+    }
+    parent_stage: dict = {"stage_id": 0, "engine_extras": {"max_model_len": 4096}}
+    if parent_nested:
+        parent_stage["engine_extras"].update(parent_settings)
+    else:
+        parent_stage.update(parent_settings)
     parent = tmp_path / "parent.yaml"
     parent.write_text(
         yaml.safe_dump(
             {
                 "base_config": str(get_deploy_config_path(_DEPLOY)),
-                "platforms": {
-                    "cuda": {
-                        "stages": [
-                            {
-                                "stage_id": 0,
-                                "engine_extras": {
-                                    "hf_overrides": {"vision_cuda_graph": True},
-                                    "additional_config": {"generation_min_batch_size": 2},
-                                    "max_model_len": 4096,
-                                },
-                            }
-                        ]
-                    }
-                },
+                "platforms": {"cuda": {"stages": [parent_stage]}},
             }
         )
     )
+    hf = {} if clear else {"vision_cuda_graph": False}
+    scheduling = {} if clear else {"generation_max_wait_ms": 0}
+    child_stage = {"stage_id": 0, "engine_extras": {"hf_overrides": hf, "additional_config": scheduling}}
     child = tmp_path / "child.yaml"
-    child.write_text(
-        """\
-base_config: parent.yaml
-platforms:
-  cuda:
-    stages:
-      - stage_id: 0
-        engine_extras:
-          hf_overrides: {}
-          additional_config: {}
-"""
-    )
+    child.write_text(yaml.safe_dump({"base_config": parent.name, "platforms": {"cuda": {"stages": [child_stage]}}}))
     monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
     child_config = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, deploy_config_path=str(child))
     thinker = child_config.stage_by_id(0)
-    assert thinker.model_config.hf_overrides == {}
-    assert thinker.runtime_config.additional_config == {}
-    resolved = _apply_platform_overrides(load_deploy_config(child), platform="cuda")
-    assert resolved.stages[0].engine_extras["max_model_len"] == 4096
+    assert thinker.model_config.hf_overrides == hf
+    assert thinker.runtime_config.additional_config == (
+        {}
+        if clear
+        else {
+            "ar_default_generation_min_batch_size": 4,
+            "generation_always_wait_target_batch": True,
+            "generation_min_batch_size": 4,
+            "generation_max_wait_ms": 0,
+        }
+    )
+    assert thinker.scheduler_config.max_model_len == 4096
 
 
 @pytest.mark.parametrize("pipeline", ["minicpmo_4_5", "realtime_venus_omni", "sage_interaction"])

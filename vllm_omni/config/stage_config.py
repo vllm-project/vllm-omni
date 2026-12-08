@@ -1137,14 +1137,24 @@ def _deep_merge_stage(base: dict, overlay: dict) -> dict:
 
 
 def _merge_platform_stage(base: dict, overlay: dict) -> dict:
-    """Preserve explicit clears when merging inherited platform-stage engine extras."""
-    merged = _deep_merge_stage(base, overlay)
-    extras = overlay.get("engine_extras")
-    if isinstance(extras, dict):
-        cleared = {key: extras[key] for key in ("hf_overrides", "additional_config") if extras.get(key) == {}}
-        if cleared:
-            merged["engine_extras"] = {**merged["engine_extras"], **cleared}
-    return merged
+    """Apply child engine extras after both spellings of the parent's settings."""
+    extras = overlay.get("engine_extras") or {}
+    if not isinstance(extras, dict):
+        return _deep_merge_stage(base, overlay)
+
+    base = base.copy()
+    inherited = dict(base.get("engine_extras") or {})
+    for key in ("hf_overrides", "additional_config"):
+        if key in base and (key in extras or (key in overlay and key in inherited)):
+            flat = base.pop(key)
+            if key == "additional_config":
+                flat = _overlay_platform_settings(inherited.get(key), flat)
+            inherited[key] = flat
+        if extras.get(key) == {} or overlay.get(key) == {}:
+            inherited.pop(key, None)
+    if inherited or isinstance(base.get("engine_extras"), dict):
+        base["engine_extras"] = inherited
+    return _deep_merge_stage(base, overlay)
 
 
 def _get_recursively_merged_dict(original: dict, update: dict) -> dict:
@@ -1361,6 +1371,13 @@ def get_unsupported_mrv2_sampling_params(
     return tuple(sorted(set(bad)))
 
 
+def _overlay_platform_settings(inherited: dict | None, explicit: dict | None) -> dict | None:
+    """A populated scheduler map overrides individual settings. An empty map clears them."""
+    if isinstance(inherited, dict) and explicit:
+        return _get_recursively_merged_dict(inherited, explicit)
+    return explicit
+
+
 def _resolve_platform_engine_defaults(shared: dict, overrides: dict) -> dict:
     """Consume the defaults and resolve their fields in shared, nested, then flat precedence order."""
     resolved = {}
@@ -1369,19 +1386,27 @@ def _resolve_platform_engine_defaults(shared: dict, overrides: dict) -> dict:
     hf_defaults = overrides.pop("hf_overrides_defaults", None)
     if hf_defaults is not None and not isinstance(hf_defaults, dict):
         raise ValueError("hf_overrides_defaults must be a mapping")
-    if hf_defaults is not None or any(layer.get("hf_overrides") == {} for layer in layers):
+    duplicate_keys = nested.keys() & overrides.keys()
+    if (
+        hf_defaults is not None
+        or "hf_overrides" in duplicate_keys
+        or any(layer.get("hf_overrides") == {} for layer in layers)
+    ):
         # Each explicit HF map selects the entire overlay, including an empty map.
         hf = shared.get("hf_overrides", hf_defaults)
         resolved["hf_overrides"] = overrides.get("hf_overrides", nested.get("hf_overrides", hf))
     defaults = overrides.pop("additional_config_defaults", None)
     if defaults is not None and not isinstance(defaults, dict):
         raise ValueError("additional_config_defaults must be a mapping")
-    if defaults is not None or any(layer.get("additional_config") == {} for layer in layers):
-        settings = _get_recursively_merged_dict(defaults or {}, shared.get("additional_config") or {})
+    if (
+        defaults is not None
+        or "additional_config" in duplicate_keys
+        or any(layer.get("additional_config") == {} for layer in layers)
+    ):
+        settings: dict | None = _get_recursively_merged_dict(defaults or {}, shared.get("additional_config") or {})
         for layer in layers:
             if "additional_config" in layer:
-                explicit = layer["additional_config"]
-                settings = _get_recursively_merged_dict(settings or {}, explicit) if explicit else explicit
+                settings = _overlay_platform_settings(settings, layer["additional_config"])
         resolved["additional_config"] = settings
     return resolved
 

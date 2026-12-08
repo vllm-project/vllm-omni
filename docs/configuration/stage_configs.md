@@ -119,9 +119,11 @@ The new deploy schema lives under `vllm_omni/deploy/` and is paired with a froze
 | `custom_voice_dir` | str \| null | optional | `null` | **Pipeline-wide.** Directory containing custom voice profiles for supported TTS models. |
 | `weight_transfer_config` | dict \| null | optional | `null` | **Pipeline-wide.** Weight transfer configuration for RL training. Enables dynamic model weight updates without engine restart. See [Weight Transfer](../user_guide/weight_transfer.md). |
 
-Within a platform stage, an explicit empty `engine_extras.hf_overrides` or
-`engine_extras.additional_config` map clears the corresponding inherited map
-across `base_config` layers. Sibling engine extras continue to merge normally.
+Within a platform stage, a child can clear inherited `hf_overrides` or
+`additional_config` with `{}`, whether the parent or child writes the option
+directly on the stage or under `engine_extras`. If one stage entry uses both
+forms, the direct HF map wins. For scheduler settings, the direct form wins
+on overlapping keys and an empty direct map clears all settings.
 
 ### Duplex replica placement
 
