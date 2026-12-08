@@ -117,7 +117,9 @@ def install_npu_group_norm_silu(model: nn.Module, *, device: torch.device) -> in
             if not callable(merge_time) or not callable(split_time):
                 return original(original_x, norm, cond)
             batch = x.shape[0]
-            x = merge_time(x)
+            # ``_eligible`` checks the pre-merge tensor. Materialise the layout
+            # actually handed to the fused op so the guard and the kernel agree.
+            x = merge_time(x).contiguous()
         output = fused(x, norm.weight, norm.bias, norm.num_groups, norm.eps)[0]
         if type(norm) is temporal_norm:
             output = split_time(output, batch)

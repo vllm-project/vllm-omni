@@ -168,6 +168,55 @@ def test_video_temporal_isolation_and_independent_scope(monkeypatch):
     assert calls == [(6, 8, 1, 3, 5)]
 
 
+def test_temporal_merge_materializes_contiguous_kernel_input(monkeypatch):
+    merged_layouts = []
+    fused_inputs = []
+
+    def fused(x, weight, bias, groups, eps):
+        fused_inputs.append(x)
+        return (F.silu(F.group_norm(x, groups, weight, bias, eps)),)
+
+    _backend(monkeypatch, fused)
+
+    original_merge = _merge_time_to_batch
+
+    def noncontiguous_merge(x):
+        merged = original_merge(x)
+        # Same values, deliberately non-contiguous layout (a strided view), so
+        # the fused stub sees a non-contiguous buffer unless the production path
+        # materialises it.
+        padded = torch.zeros(*merged.shape[:-1], merged.shape[-1] * 2, dtype=merged.dtype)
+        padded[..., ::2] = merged
+        view = padded[..., ::2]
+        merged_layouts.append(view.is_contiguous())
+        return view
+
+    monkeypatch.setitem(get_group_norm_3d.__globals__, "_merge_time_to_batch", noncontiguous_merge)
+    model = nn.Module()
+    model.encoder = EncoderFCN3D().eval()
+    model.encoder.norm = TemporalIsolatedSpatialParallelGroupNorm(4, 8).eval()
+    assert ops.install_npu_group_norm_silu(model, device=Device()) == 1
+    monkeypatch.setattr(ops, "_eligible", lambda *_: ops._VIDEO_ENCODE.get())
+
+    x = torch.randn(2, 8, 3, 3, 5)
+    norm = model.encoder.norm
+    per_frame = torch.stack(
+        [
+            F.silu(F.group_norm(x[:, :, t], norm.num_groups, norm.weight, norm.bias, norm.eps))
+            for t in range(x.shape[2])
+        ],
+        dim=2,
+    )
+    expected = per_frame + x
+    with torch.inference_mode(), ops.video_encode_context():
+        actual = model.encoder(x)
+
+    assert merged_layouts == [False]
+    assert len(fused_inputs) == 1
+    assert fused_inputs[0].is_contiguous()
+    assert torch.equal(actual, expected)
+
+
 def test_missing_backend_does_not_install(monkeypatch):
     _backend(monkeypatch)
     model = nn.Module()
