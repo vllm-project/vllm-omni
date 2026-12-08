@@ -292,6 +292,8 @@ python examples/offline_inference/qwen3_omni/end2end.py \
   --output-wav qwen3omni_output
 ```
 
+With current vLLM-Omni source, use `--output-dir qwen3omni_output` in this command.
+
 #### Verification
 
 `qwen3omni_output/` holds one `.txt` answer and the matching `.wav`. Confirm

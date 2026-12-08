@@ -52,7 +52,7 @@ bash run_single_prompt_tp.sh
 If you want to control output modalities, e.g. only output text, you can run the command below:
 
 ```bash
-python end2end.py --output-wav output_audio \
+python end2end.py --output-dir output_audio \
                   --query-type use_audio \
                   --modalities text
 ```
