@@ -168,11 +168,7 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
         return talker_kstep_frames(stage, getattr(cfg, "speculative_config", None)) > 0
 
     def _dummy_sampler_run(self, hidden_states: Any) -> None:
-        # K-step control rows are two-wide (continue/stop). The upstream
-        # profile warmup asks the sampler for 20 logprobs, which makes
-        # aclnnTopkV2 fail with "Selected index k out of range" on NPU. The
-        # real talker step goes through the model's MRv2 sampler (no logprobs),
-        # so skipping this warmup pass only costs first-step kernel compilation.
+        # The upstream warmup asks for 20 logprobs; K-step control rows contain two logits.
         if self._kstep_active():
             return
         return super()._dummy_sampler_run(hidden_states)
@@ -343,15 +339,11 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             return None
         spans = self.model_state._request_token_spans(input_batch)
         infos = model_inputs.get("model_intermediate_buffer") or []
-        # Each booked row is one codec frame; replay the booked width to keep
-        # stop rows in request-major order.
         widths = [int(e) - int(s) for s, e in spans]
         uniform = bool(widths) and len(set(widths)) == 1
         width = widths[0] if uniform else 0
         prefill = bool(getattr(input_batch, "has_prefill", False))
         if prefill:
-            # Single forward is the correct path for prefill steps (the frame
-            # loop only replays booked decode rows).
             self._kstep_decline_logs = getattr(self, "_kstep_decline_logs", 0) + 1
             if self._kstep_decline_logs <= 5:
                 logger.warning(
@@ -360,8 +352,6 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
                     len(spans),
                     width,
                 )
-            # Disarm the per-step K-step state: this step falls back to the
-            # plain forward, so drafts and postprocess must follow suit.
             self._kstep_ran_last = False
             return None
         if not uniform or len(infos) != len(spans):
@@ -370,19 +360,12 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
                 # requests. Uneven spans still need a full-sized forward.
                 self._kstep_ran_last = False
                 return None
-            # K-step-armed decode step the frame loop cannot run. Falling back
-            # to a single forward would sample one frame from the last row of
-            # each span and report one stop row for K booked positions,
-            # silently corrupting both the codec stream and the scheduler's
-            # accounting; V1 raises in the same situation.
+            # Plain forward would sample one frame per span and desync codec and scheduler rows.
             raise RuntimeError(
                 "[kstep] multi-token decode step cannot run through the frame "
                 f"loop: uniform={uniform} infos={len(infos)} spans={len(spans)} width={width}"
             )
         if width < 2 or width > MINICPMO_TALKER_FRAMES_MAX:
-            # Uniform spans outside the K-step window: one-token decode rows or
-            # warmup/sizing batches booked at prompt length. A single forward
-            # is the correct (and only) path here.
             self._kstep_decline_logs = getattr(self, "_kstep_decline_logs", 0) + 1
             if self._kstep_decline_logs <= 5:
                 logger.warning(
@@ -390,12 +373,8 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
                     width,
                     MINICPMO_TALKER_FRAMES_MAX,
                 )
-            # Same as the prefill decline: disarm per-step K-step state.
             self._kstep_ran_last = False
             return None
-        # One replay per booked row. A width below the configured K would leave
-        # rows unsampled; a width above it would write past the request's span.
-        frames = width
         using_full_graph = run_model is not None
         if run_model is None:
 
@@ -407,19 +386,6 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
                     return out[0]
                 return out
 
-        # No vocab sync is needed on this runner. The MRv2 step's input_batch
-        # carries no vocab_size field (the sampling vocab lives on
-        # model_config) and nothing on this path reads it: the two-wide
-        # control logits are consumed by the talker's device-side sampler
-        # stages, the duplex K-step dispatch installs no rejection speculator
-        # (minicpmo_4_5_omni_tts.py:2041 returns no speculator for K > 0), and
-        # the only consumer that needs a wider row, ``ensure_stop_token_vocab``
-        # is called only from the V1 NPU runner
-        # (npu_model_runner.py:566) and the GPU runner (gpu_model_runner.py:2444)
-        # -- never from this runner or from multiframe.run.
-        # Setting the field here would only create an attribute no one reads,
-        # and raising on its absence killed every real MRv2 deployment at the
-        # first decode step (observed on the 910B3 bench).
         # make_omni_output reads its per-request info from the extra kwargs;
         # forwarding the whole forward-input dict duplicates that key.
         model_kwargs = {
@@ -430,9 +396,7 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             "request_token_spans": spans,
             "model_intermediate_buffer": infos,
         }
-        # The MRv2 stage loads the outer omni wrapper; the codec frame hooks
-        # (preprocess/make_omni_output/take_batch_stop_logits/merge_frame_outputs)
-        # live on the inner talker, which the wrapper only partially forwards.
+        # The frame loop uses hooks on the inner Talker.
         codec_model = getattr(self.model, "talker", self.model)
         frame_forward = None
         if using_full_graph and is_minicpmo_talker(self.vllm_config):
@@ -445,29 +409,22 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             after_forward=lambda: None,
             inputs_embeds=model_inputs.get("inputs_embeds"),
             input_ids=model_inputs.get("input_ids"),
-            frames=frames,
+            frames=width,
             model_kwargs=model_kwargs,
             model_kwargs_extra=model_kwargs_extra,
             narrow=None,
             frame_forward=frame_forward,
             skip_terminal_tail=is_minicpmo_talker(cfg),
         )
-        # Arm the per-step K-step state only after a successful frame loop:
-        # drafts and postprocess now follow the frame-loop semantics until
-        # the next decline re-disarms them.
         self._kstep_ran_last = True
         return out
 
     def _propose_draft_tokens(self, input_batch, draft, num_sampled, num_rejected, mm_inputs):
-        # K-step drafts are not predictions: they reserve the K-1 extra KV
-        # rows of the next step. V1 feeds CONTINUE_TOKEN_ID (0) for every row;
-        # MRv2's speculator (if any) would propose real token ids instead.
         if self._scheduler_ngram or not getattr(self, "_kstep_ran_last", False):
-            # A declined step fell back to the plain forward: leave no
-            # speculative CONTINUE rows behind and defer to the base flow.
             return super()._propose_draft_tokens(input_batch, draft, num_sampled, num_rejected, mm_inputs)
         n = int(draft.num_spec_tokens or 0)
         if n > 0:
+            # CONTINUE tokens reserve the next step's extra codec rows.
             self.req_states.draft_tokens[input_batch.idx_mapping, :n] = 0
         self.draft_tokens_handler.set_draft_tokens(
             input_batch,

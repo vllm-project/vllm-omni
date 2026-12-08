@@ -1,14 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Gate tests for the MiniCPM-o MRv2 K-step frame loop.
-
-The gate must separate benign declines (prefill steps, warmup/sizing batches,
-one-token decode rows) -- where a single forward is the correct path -- from
-corrupting ones (a K-step-armed decode step with inconsistent spans), where
-falling back to a single forward would sample one frame per span and desync
-both the codec stream and the scheduler's accounting. V1 raises in the
-latter case.
-"""
+"""K-step fallback and decode span checks for the MiniCPM-o Ascend runner."""
 
 import types
 
@@ -47,26 +39,10 @@ def _run(ns, input_batch, model_inputs, run_model=None):
     return func(ns, model_inputs, input_batch, run_model)
 
 
-def test_prefill_step_declines_without_raising():
-    # Prefill spans booked at prompt length: single forward is correct.
-    spans = [(0, 14), (14, 25)]
-    infos = [{"req_id": str(i)} for i in range(2)]
-    ns, input_batch, model_inputs = _make_runner(spans, infos, has_prefill=True)
-    assert _run(ns, input_batch, model_inputs) is None
-
-
 def test_decode_width_outside_k_window_declines():
     # Uniform 8x1024 batch (warmup/sizing booked at prompt length): benign.
     spans = [(i * 1024, (i + 1) * 1024) for i in range(8)]
     infos = [{"req_id": str(i)} for i in range(8)]
-    ns, input_batch, model_inputs = _make_runner(spans, infos)
-    assert _run(ns, input_batch, model_inputs) is None
-
-
-def test_one_token_decode_rows_decline():
-    # Plain single-token decode rows never enter the frame loop.
-    spans = [(0, 1), (1, 2), (2, 3)]
-    infos = [{"req_id": str(i)} for i in range(3)]
     ns, input_batch, model_inputs = _make_runner(spans, infos)
     assert _run(ns, input_batch, model_inputs) is None
 

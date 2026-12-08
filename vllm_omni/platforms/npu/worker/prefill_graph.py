@@ -186,7 +186,7 @@ def _talker_bucket_fits_kv(metadata, layers, size, bucket):
 
 
 def talker_prefill_bucket(size: int) -> int | None:
-    """Use the smallest validated bucket size that holds the request."""
+    """Select the smallest supported bucket that holds the request."""
     if 7 <= size <= TALKER_MAX_PREFILL_TOKENS:
         return ((size + 31) // 32) * 32
     return None
@@ -310,8 +310,7 @@ def run_prefill(runner, model_inputs, batch, desc, *, thinker=False):
         graph.replays += 1
         if graph.replays == 1:
             logger.info("[%s-prefill-graph] active replay tokens=%d", stage, size)
-        # A later request can replay the same exact-length graph while
-        # output materialization still owns this step's hidden tensor.
+        # Later replays overwrite the graph buffer while callers can still hold this output.
         return tree_map(torch.clone, live_hidden)
     slot_indices = _read_indices(metadata)
     captured_kv = _kv_rows(graph.kv, slot_indices)

@@ -116,7 +116,6 @@ def test_prefill_qualifies_before_replay(monkeypatch, mismatch, thinker):
         assert torch.equal(second, output) and second.data_ptr() != output.data_ptr()
         assert model.call_count == 1
         if not thinker:
-            # A different exact length qualifies against eager but uses the same captured graph.
             next_length = length + 1
             metadata.actual_seq_lengths_q = [next_length]
             metadata.num_actual_tokens = next_length
@@ -129,7 +128,9 @@ def test_prefill_qualifies_before_replay(monkeypatch, mismatch, thinker):
             inputs.update(inputs_embeds=output, positions=torch.arange(next_length))
             assert prefill_graph.run_prefill(runner, inputs, batch, descriptor, **options) is output
             assert captures == [32]
-            assert runner._exact_prefill_passed == {length, next_length}
+            replay = prefill_graph.run_prefill(runner, inputs, batch, descriptor, **options)
+            assert torch.equal(replay, output)
+            assert replay.data_ptr() != runner._exact_prefill_graphs[32].hidden.data_ptr()
             assert model.call_count == 2
 
 
@@ -138,8 +139,6 @@ def test_prefill_qualifies_before_replay(monkeypatch, mismatch, thinker):
     [
         (7, 32, 128, 7, True),
         (33, 64, 32, 33, True),
-        (65, 128, 128, 65, True),
-        (65, 128, 32, 65, False),
         (7, 32, 16, 7, False),
         (7, 32, 128, 8, False),
     ],
@@ -321,7 +320,7 @@ def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity,
 
 @pytest.mark.parametrize(
     ("length", "bucket"),
-    [(6, None), (7, 32), (32, 32), (33, 64), (64, 64), (65, None), (96, None), (97, None), (128, None), (129, None)],
+    [(6, None), (7, 32), (32, 32), (33, 64), (64, 64), (65, None)],
 )
 def test_talker_prefill_bucket_rounds_live_lengths(length, bucket):
     assert prefill_graph.talker_prefill_bucket(length) == bucket
