@@ -136,22 +136,17 @@ def test_voice_clone_003(omni_server, openai_client) -> None:
 def test_voice_clone_requires_ref_text_004(omni_server, openai_client) -> None:
     """``ref_audio`` without ``ref_text`` must be rejected, not silently
     synthesized with an untethered voice."""
-    # Negative check: the OpenAI SDK path raises on 4xx, so assert the server's
-    # rejection through the raw-HTTP helper instead (same codes/messages).
-    openai_client.send_audio_speech_http_request(
-        {
-            "json": {
-                "model": omni_server.model,
-                "input": get_prompt(),
-                "ref_audio": REF_AUDIO_URL,
-                "stream": False,
-                "response_format": "wav",
-            },
-            "timeout": DEFAULT_AUDIO_SPEECH_TIMEOUT_S,
-        },
-        err_code=(400, 422),
-        err_message="ref_text",
-    )
+    request_config = {
+        "model": omni_server.model,
+        "input": get_prompt(),
+        "ref_audio": REF_AUDIO_URL,
+        "stream": False,
+        "timeout": DEFAULT_AUDIO_SPEECH_TIMEOUT_S,
+        "response_format": "wav",
+        "status_code": (400, 422),
+        "err_message": "ref_text",
+    }
+    openai_client.send_audio_speech_request(request_config)
 
 
 @pytest.mark.advanced_model
@@ -159,16 +154,13 @@ def test_voice_clone_requires_ref_text_004(omni_server, openai_client) -> None:
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
 def test_empty_input_is_rejected_005(omni_server, openai_client) -> None:
-    openai_client.send_audio_speech_http_request(
-        {
-            "json": {
-                "model": omni_server.model,
-                "input": "   ",
-                "stream": False,
-                "response_format": "wav",
-            },
-            "timeout": DEFAULT_AUDIO_SPEECH_TIMEOUT_S,
-        },
-        err_code=(400, 422),
-        err_message="Input text cannot be empty",
-    )
+    request_config = {
+        "model": omni_server.model,
+        "input": "   ",
+        "stream": False,
+        "timeout": DEFAULT_AUDIO_SPEECH_TIMEOUT_S,
+        "response_format": "wav",
+        "status_code": (400, 422),
+        "err_message": "Input text cannot be empty",
+    }
+    openai_client.send_audio_speech_request(request_config)
