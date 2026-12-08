@@ -265,8 +265,6 @@ def test_quant_packed_padding_matches_masked_attention(runtime, method, quant, q
             .to(q.dtype)
         )
 
-    # Exercise prefix isolation with real floating attention; vendor quantization
-    # accuracy requires separate NPU validation.
     runtime.quant_attention.side_effect = dense_attention
     expected = (
         torch.nn.functional.scaled_dot_product_attention(
@@ -284,7 +282,6 @@ def test_quant_packed_padding_matches_masked_attention(runtime, method, quant, q
     torch.testing.assert_close(output[:, :q_length], expected[:, :q_length])
     torch.testing.assert_close(output[:, q_length:], query[:, q_length:])
 
-    # Padding must never affect valid attention outputs or quantization scales.
     query[:, q_length:] = 1000
     key[:, kv_length:] = -1000
     value[:, kv_length:] = 1000
@@ -492,7 +489,6 @@ def test_spec_precision_rejected_on_scheduler_paged_layers(runtime, source, prec
 def test_packed_capability_uses_spec_precision(runtime, monkeypatch, mocker, precision, skip_quant):
     layer = make_layer(runtime, monkeypatch, method=None, skip_steps=None, quant={"precision": precision})
     layer._disable_kv_quant = skip_quant
-    # Model a backend that supports packed varlen only for floating-point attention.
     capability = mocker.patch.object(
         layer, "supports_multi_doc_packed_varlen", side_effect=lambda kv_cache_dtype: kv_cache_dtype in (None, "float")
     )

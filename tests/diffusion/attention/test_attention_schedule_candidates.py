@@ -538,14 +538,12 @@ def test_startup_ring_precision_check_applies_only_to_explicit_spec(
     layer.skip_sequence_parallel = skip_sequence_parallel
     layer._explicit_cross_contract = explicit_cross
 
-    # Matching identities pass the existing ring identity check, so precision must be checked too.
     assert layer._schedule_candidates["quant"].impl is layer.attention
     config = _ring_config(schedule, baseline=baseline, kv_dtype=global_dtype)
     if spec_precision and not skip_sequence_parallel and not explicit_cross:
         with pytest.raises(ValueError, match=r"profile 'quant'.*KV quantization is not compatible with ring attention"):
             layer_mod.validate_attention_schedule_candidates(_pipeline(layer), config)
     else:
-        # Non-ring layers accept spec precision; global policy remains checked at construction.
         assert layer_mod.validate_attention_schedule_candidates(_pipeline(layer), config) == 1
 
 

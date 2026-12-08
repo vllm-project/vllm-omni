@@ -1336,7 +1336,6 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             or any(name in extra for name in ("cu_seqlens_q", "cu_seqlens_k"))
             or extra.get("npu_attn_varlen")
         )
-        # Only producer-validated [real, pad] inputs can become dense.
         supports_packed_padding = packed is not None and method in ("fp8", "mxfp8", "mxfp4")
 
         reason = None
@@ -1384,8 +1383,6 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             q_length, kv_length = packed.q_length, packed.kv_length
             if not (0 < q_length <= query.shape[1] and 0 < kv_length <= key.shape[1]):
                 raise ValueError("NPU quantized attention packed padding lengths must be within the Q/KV sequences.")
-            # Ulysses and reference-KV restoration have already run. Trim before
-            # quantization so padding cannot affect either scales or softmax.
             if q_length < query.shape[1]:
                 query_padding = query[:, q_length:]
             query, key, value = query[:, :q_length], key[:, :kv_length], value[:, :kv_length]
@@ -1421,8 +1418,6 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
                 f"Expected length={query.shape[1]}, dtype={query.dtype}; "
                 f"got length={out.shape[1]}, dtype={out.dtype}."
             )
-        # Restore the Q shape before the reverse Ulysses exchange by reusing the
-        # query suffix; pad rows are outside the real document and are not consumed.
         return torch.cat((out, query_padding), dim=1) if query_padding is not None else out
 
     @staticmethod

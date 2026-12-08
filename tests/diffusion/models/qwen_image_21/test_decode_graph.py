@@ -329,7 +329,6 @@ def test_attention_quantization_disables_decode_graphs(monkeypatch, global_dtype
         _kv_cache_skip_steps={0, 1},
     )
     model.transformer_blocks = [SimpleNamespace(attn=SimpleNamespace(attn=attn_layer))]
-    # Exercise eligibility on CPU without allocating CUDA tensors or capturing a graph.
     monkeypatch.setattr(model, "parameters", lambda: iter([SimpleNamespace(device=torch.device("cuda"))]))
     monkeypatch.setattr("vllm.distributed.get_tensor_model_parallel_world_size", lambda: 1)
     manager = decode_graph.QwenImage21DecodeGraphManager(model)

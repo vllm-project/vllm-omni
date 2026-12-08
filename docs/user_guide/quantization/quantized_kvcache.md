@@ -46,7 +46,10 @@ is not guaranteed.
 
 On Ascend, FP8/MXFP8/MXFP4 also accept the single-document suffix-padding metadata
 emitted by MiniMax-H3. The backend trims the valid Q and K/V prefixes
-independently before quantization and restores the padded query shape afterwards.
+independently before quantization, so padding does not participate in scale
+calculation or attention. It restores the padded query shape by appending the
+original query suffix unchanged; the suffix is not replaced with zeros and lies
+outside the valid output rows.
 MXFP4 requires MindIE-SD to preserve the original sequence lengths when adding
 internal alignment padding, as in the revision specified under
 [Requirement and interface test](#requirement-and-interface-test).
