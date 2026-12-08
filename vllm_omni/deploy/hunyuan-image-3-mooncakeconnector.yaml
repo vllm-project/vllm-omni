@@ -11,7 +11,8 @@ stages:
     max_num_batched_tokens: 32768
     kv_cache_memory_bytes: 2147483648
     gpu_memory_utilization: 0.95
-    enforce_eager: true
+    # Opt into FULL decode capture for sizes 1/2/4/8 (filled by stage_init).
+    enforce_eager: false
     moe_backend: triton
     env:
       MC_TCP_ENABLE_CONNECTION_POOL: "1"

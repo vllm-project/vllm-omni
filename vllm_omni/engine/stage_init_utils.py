@@ -1341,7 +1341,7 @@ def _apply_hunyuan_ar_decode_compile_defaults(engine_args_dict: dict[str, Any]) 
         engine_args_dict["compilation_config"] = {**defaults, **dict(existing or {})}
         return
 
-    from vllm.config import CUDAGraphMode, CompilationMode
+    from vllm.config import CompilationMode, CUDAGraphMode
 
     object_defaults = {
         "mode": CompilationMode.VLLM_COMPILE,
@@ -1351,6 +1351,30 @@ def _apply_hunyuan_ar_decode_compile_defaults(engine_args_dict: dict[str, Any]) 
     for key, value in object_defaults.items():
         if getattr(existing, key, None) is None:
             setattr(existing, key, list(value) if isinstance(value, list) else value)
+
+
+def _hunyuan_ar_ascend_compile_defaults() -> dict[str, Any]:
+    """Keep captured Ascend kernels on the batch-invariant eager ops."""
+    return {
+        "enable_npugraph_ex": False,
+        "enable_static_kernel": False,
+        "enable_super_kernel": False,
+        "fuse_norm_quant": False,
+        "fuse_qknorm_rope": False,
+        "fuse_muls_add": False,
+    }
+
+
+def _apply_hunyuan_ar_ascend_compile_defaults(engine_args_dict: dict[str, Any]) -> None:
+    """Fill missing Ascend compile keys without dropping caller settings."""
+    extra = dict(engine_args_dict.get("additional_config") or {})
+    existing = dict(extra.get("ascend_compilation_config") or {})
+    # Caller keys win, including values the caller explicitly left null.
+    extra["ascend_compilation_config"] = {
+        **_hunyuan_ar_ascend_compile_defaults(),
+        **existing,
+    }
+    engine_args_dict["additional_config"] = extra
 
 
 def _finalize_engine_args_dict(
@@ -1385,10 +1409,10 @@ def _finalize_engine_args_dict(
     )
     model = _resolve_model_path(model, engine_args_dict)
     # Capture the HunyuanImage AR decode forward and replay it when the stage
-    # has not opted into eager execution. Fusion stays off so the captured
-    # kernels remain the batch-invariant eager ops. Prefill token counts above
-    # 8 stay eager. An explicit enforce_eager opt-in is preserved, and only
-    # compilation_config keys the user left unset are filled.
+    # has not opted into eager execution. Ascend fusion defaults stay off so
+    # captured kernels remain the batch-invariant eager ops; caller keys win.
+    # Prefill token counts above 8 stay eager. An explicit enforce_eager opt-in
+    # is preserved, and only unset compilation / Ascend keys are filled.
     if (
         "diffusion" not in str(stage_type).lower()
         and "HunyuanImage-3" in str(model)
@@ -1396,21 +1420,8 @@ def _finalize_engine_args_dict(
     ):
         engine_args_dict["enforce_eager"] = False
         _apply_hunyuan_ar_decode_compile_defaults(engine_args_dict)
-        extra = dict(engine_args_dict.get("additional_config") or {})
-        ascend_compile = dict(extra.get("ascend_compilation_config") or {})
-        ascend_compile.update(
-            {
-                "enable_npugraph_ex": False,
-                "enable_static_kernel": False,
-                "enable_super_kernel": False,
-                "fuse_norm_quant": False,
-                "fuse_qknorm_rope": False,
-                "fuse_muls_add": False,
-            }
-        )
-        extra["ascend_compilation_config"] = ascend_compile
-        engine_args_dict["additional_config"] = extra
-        logger.info("[stage_init] HunyuanImage AR full ACL graph enabled for decode sizes <= 8")
+        _apply_hunyuan_ar_ascend_compile_defaults(engine_args_dict)
+        logger.info("[stage_init] HunyuanImage AR FULL decode cudagraph defaults enabled for capture sizes <= 8")
     audex_stage = str(engine_args_dict.get("model_stage") or "")
     if audex_stage == "audex_xcodec":
         # TTA stage 1 decodes with the external XCodec1 checkpoint, not a

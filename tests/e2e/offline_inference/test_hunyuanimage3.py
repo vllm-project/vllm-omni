@@ -339,7 +339,7 @@ def test_structured_mixed_pipeline_config_reaches_runtime(omni: Omni) -> None:
     ar_vllm_config, diffusion_vllm_config = engine.stage_vllm_configs
     assert ar_vllm_config is not None
     assert diffusion_vllm_config is None
-    assert ar_vllm_config.model_config.enforce_eager is True
+    assert ar_vllm_config.model_config.enforce_eager is False
     assert ar_vllm_config.model_config.trust_remote_code is True
     assert ar_vllm_config.parallel_config.tensor_parallel_size == 2
     assert ar_vllm_config.scheduler_config.max_num_seqs == 1

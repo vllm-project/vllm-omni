@@ -929,7 +929,9 @@ def test_hunyuan_ar_decode_graph_respects_explicit_engine_args():
     }
     assert merged["additional_config"]["other"] == 2
     assert merged["additional_config"]["ascend_compilation_config"]["keep_me"] == 1
-    assert merged["additional_config"]["ascend_compilation_config"]["fuse_muls_add"] is False
+    # Explicit Ascend keys survive; only unset fusion flags get the defaults.
+    assert merged["additional_config"]["ascend_compilation_config"]["fuse_muls_add"] is True
+    assert merged["additional_config"]["ascend_compilation_config"]["enable_npugraph_ex"] is False
 
     class _CompileConfig:
         def __init__(self):
