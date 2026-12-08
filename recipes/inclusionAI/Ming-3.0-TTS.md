@@ -133,11 +133,15 @@ maximum but cannot increase it, so setting it to 800 does not permit 64 seconds
 of Podcast audio. A request limit below the text-derived minimum is rejected;
 the single-speaker 13-step minimum does not apply to Podcast.
 
-Reaching the decode limit can cut off speech mid-sentence. An HTTP 200 response
-or a normal SSE `speech.audio.done` event does not guarantee that the entire
-input was spoken. Check the returned duration and listen to or transcribe the
-audio when completeness matters; increasing the limit is not a guarantee of
-complete speech.
+Reaching the decode limit can cut off speech mid-sentence. The default
+single-stage pipeline returns an HTTP 500 JSON error or a terminal SSE
+`speech.audio.error` explaining the effective limit. Increase `max_new_tokens`
+for single-speaker speech, or split the input for Podcast and requests already
+at 800. Without the model decode-limit marker, the cutoff reason is unknown.
+See [Truncated audio](../../docs/serving/speech_api.md#truncated-audio)
+for raw-stream and custom two-stage limitations. A natural model ending still
+does not guarantee that the entire input was spoken; listen to or transcribe
+the audio when completeness matters.
 
 Keep an explicit `seed` when comparing decode limits or debugging short
 outputs, as in the examples below. The flow head samples noise separately

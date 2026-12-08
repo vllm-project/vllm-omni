@@ -263,6 +263,22 @@ Raw audio streams (`stream_format="audio"`) send their headers before
 generation ends, and the batch endpoint and WebSocket streaming do not carry the
 flag; use a non-streaming request or the SSE stream to detect truncation.
 
+Ming3's default single-stage pipeline reports reaching its model decode limit
+through the existing error response instead of returning the partial audio as a
+successful synthesis. A non-streaming request returns HTTP 500 with a JSON
+`error.message` naming the effective limit. An SSE stream ends with
+`speech.audio.error`; if audio has already been sent, its error includes
+`partial_audio: true` and `action: "discard"`. Increase `max_new_tokens` up to
+800 for single-speaker requests, or split the input into shorter requests.
+Podcast's text-derived limit cannot be increased; split its input. At 800,
+split the input rather than increasing the limit further. Without the model
+decode-limit marker, Ming3 does not report a cutoff reason or truncation flag.
+These errors are not
+automatically retried with a different seed. Raw audio streams can terminate
+after partial bytes but cannot carry a terminal JSON error; use SSE when the
+client needs the reason. Custom two-stage Ming3 deployments do not carry the
+model decode-limit marker.
+
 **Raw audio stream** (`stream_format="audio"`). Streams raw audio bytes (PCM or
 WAV) as they are decoded.
 

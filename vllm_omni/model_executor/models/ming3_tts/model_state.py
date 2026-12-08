@@ -55,6 +55,7 @@ from vllm_omni.utils.device_copy import index_to_device
 from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
 
 from .config_ming3_tts import resolve_latent_chunk_sizes
+from .constants import KEY_DECODE_LIMIT_REACHED
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -147,6 +148,7 @@ class _StepAudioOutput:
     num_reqs: int
     sample_rate: torch.Tensor
     event: torch.cuda.Event | None = None
+    decode_limit: torch.Tensor | None = None
 
     def to_cpu(
         self, copy_stream: torch.cuda.Stream, copy_tensor: Callable[[torch.Tensor], torch.Tensor]
@@ -156,7 +158,10 @@ class _StepAudioOutput:
         audio, start, end, last = (
             copy_tensor(value) if value is not None else None for value in (self.audio, self.start, self.end, self.last)
         )
-        return _StepAudioOutput(audio, start, end, last, self.rows, self.num_reqs, self.sample_rate)
+        decode_limit = copy_tensor(self.decode_limit) if self.decode_limit is not None else None
+        return _StepAudioOutput(
+            audio, start, end, last, self.rows, self.num_reqs, self.sample_rate, decode_limit=decode_limit
+        )
 
     def get_output(self) -> list[dict[str, torch.Tensor] | None]:
         output: list[dict[str, torch.Tensor] | None] = [None] * self.num_reqs
@@ -169,6 +174,8 @@ class _StepAudioOutput:
             chunk = chunks.push(pcm, bool(last))
             if chunk is not None and chunk.numel():
                 output[request] = {"model_outputs": chunk, "sr": self.sample_rate}
+                if last and self.decode_limit is not None:
+                    output[request][KEY_DECODE_LIMIT_REACHED] = self.decode_limit[row : row + 1]
         return output
 
 
@@ -221,6 +228,7 @@ class Ming3ModelState(OmniModelState, MambaHybridModelState):
         # the flush runs, and stops there; async scheduling runs that step anyway.
         self._step_vae = getattr(model, "step_vae", None)
         self.draining = torch.zeros(slots, dtype=torch.bool, device=device)
+        self.decode_limit = torch.zeros(slots, dtype=torch.long, device=device)
         self._vae_positions = torch.zeros(slots, dtype=torch.long, device=device)
         self._sample_rate = torch.tensor(int(cfg.sample_rate), dtype=torch.int32)
         self._step_audio: _StepAudioOutput | None = None
@@ -305,6 +313,7 @@ class Ming3ModelState(OmniModelState, MambaHybridModelState):
         self.max_steps.index_copy_(0, slots, packed[:, 2])
         self.active.index_fill_(0, slots, True)
         self.draining.index_fill_(0, slots, False)
+        self.decode_limit.index_fill_(0, slots, 0)
 
     # ------------------------------------------------------------------
     # Step inputs
@@ -472,12 +481,18 @@ class Ming3ModelState(OmniModelState, MambaHybridModelState):
             failed = active & ~finite
             failed_out = failed if whole else failed_out.index_copy(0, group_rows, failed)
             live = active & finite
+            maximum = self.max_steps.index_select(0, slots)
             halt = (
-                (count >= self.max_steps.index_select(0, slots))
+                (count >= maximum)
                 | ((count >= self.min_steps.index_select(0, slots)) & (stop_probs > self._threshold))
                 | ~finite
             )
             if self._step_vae is not None:
+                self.decode_limit.index_copy_(
+                    0,
+                    slots,
+                    torch.where(live & (count >= maximum), maximum, self.decode_limit.index_select(0, slots)),
+                )
                 # Halting rows continue for their flush step and stop there.
                 drain = self.draining.index_select(0, slots)
                 self.draining.index_copy_(0, slots, live & halt)
@@ -548,6 +563,7 @@ class Ming3ModelState(OmniModelState, MambaHybridModelState):
         # Host indices for both groups in one upload.
         index = index_to_device(np.concatenate([slots_np[first_latent], first_latent, slots, decode]).tolist(), device)
         primed = len(first_latent)
+        decode_limit = self.decode_limit.index_select(0, index[2 * primed :].view(2, len(decode))[0])
         side = vae.stream
         if side is not None:
             side.wait_stream(torch.cuda.current_stream(device))
@@ -586,7 +602,9 @@ class Ming3ModelState(OmniModelState, MambaHybridModelState):
             if chunks is None:
                 chunks = self._audio_chunks[req_id] = _AudioChunks(self._samples_per_latent, self._chunk_latents)
             audio_rows.append((row, chunks))
-        self._step_audio = _StepAudioOutput(audio, start, end, flush, audio_rows, num_reqs, self._sample_rate, event)
+        self._step_audio = _StepAudioOutput(
+            audio, start, end, flush, audio_rows, num_reqs, self._sample_rate, event, decode_limit
+        )
 
     def get_request_errors(self) -> tuple[torch.Tensor, str] | None:
         return self._request_errors

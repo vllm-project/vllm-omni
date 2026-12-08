@@ -10,6 +10,7 @@ import json
 import math
 import threading
 from collections import OrderedDict
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 import regex as re
@@ -20,10 +21,11 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 from vllm_omni.entrypoints.openai.tts_adapters import register_tts_adapter
-from vllm_omni.entrypoints.openai.tts_adapters.base import ARTTSAdapter, PreparedRequest
+from vllm_omni.entrypoints.openai.tts_adapters.base import ARTTSAdapter, PreparedRequest, TTSGenerationError
 from vllm_omni.model_executor.models.ming3_tts.constants import (
     AUDIO_END_TOKEN_ID,
     KEY_CFG,
+    KEY_DECODE_LIMIT_REACHED,
     KEY_MAX_DECODE_STEPS,
     KEY_REQUEST_ID,
     KEY_TEMPERATURE,
@@ -97,6 +99,25 @@ class Ming3TTSAdapter(ARTTSAdapter):
     arch_identifies_entry_stage = True
     detect_priority = 190
     max_new_tokens_max = MAX_DECODE_STEPS
+
+    def collect_response_metadata(self, audio_output: Mapping[str, Any], collect: dict) -> None:
+        limit = audio_output.get(KEY_DECODE_LIMIT_REACHED)
+        if isinstance(limit, (list, tuple)):
+            limit = limit[-1] if limit else None
+        if isinstance(limit, torch.Tensor):
+            limit = int(limit.reshape(-1)[-1]) if limit.numel() else None
+        if limit is None or limit <= 0:
+            return
+        action = (
+            f"For single-speaker requests, increase max_new_tokens (up to {MAX_DECODE_STEPS}), "
+            "or split the input into shorter requests. "
+            "Podcast's text-derived limit cannot be increased; split the input."
+            if limit < MAX_DECODE_STEPS
+            else f"Split the input into shorter requests; max_new_tokens cannot exceed {MAX_DECODE_STEPS}."
+        )
+        raise TTSGenerationError(
+            f"Ming3 speech generation reached its decode limit of {limit} steps; audio may be incomplete. {action}"
+        )
 
     @property
     def tts_config(self) -> dict[str, Any]:

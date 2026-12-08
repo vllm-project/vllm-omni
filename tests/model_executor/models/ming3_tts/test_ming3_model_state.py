@@ -76,6 +76,7 @@ def _state(slots: int, stop_probs: dict[float, float], *, max_steps=5, min_steps
     state._partitioned = True
     state._step_vae = None
     state.draining = torch.zeros(slots, dtype=torch.bool)
+    state.decode_limit = torch.zeros(slots, dtype=torch.long)
     return state
 
 
@@ -230,6 +231,60 @@ def test_single_stage_rows_drain_one_step_before_stopping():
     # Both rows release their audio: slot 0 its final chunk, slot 1 its first.
     output = state.prepare_streaming_audio_output(batch, None, {}).get_output()
     assert [item["model_outputs"].tolist() for item in output] == [[0.0, 1.0, 2.0], [5.0, 6.0, 7.0]]
+
+
+@pytest.mark.parametrize("maximum", [250, 800])
+@pytest.mark.parametrize("limited", [False, True])
+def test_final_audio_distinguishes_stop_head_from_decode_limit(maximum, limited):
+    from vllm_omni.model_executor.models.ming3_tts.constants import KEY_DECODE_LIMIT_REACHED
+
+    state = _state(1, {1.0: 0.1 if limited else 0.9}, max_steps=maximum)
+    state._step_vae = _FakeStepVAE()
+    state._audio_chunks = {}
+    state._chunk_latents = (4, 25)
+    state._samples_per_latent = 8
+    state._vae_positions = torch.zeros(1, dtype=torch.long)
+    state._sample_rate = torch.tensor(44100)
+    final_latent = maximum if limited else maximum - 1
+    for step in (final_latent, final_latent + 1):
+        batch = _batch([0], computed=[step + 8], scheduled=[1], prompt_len=[10], seq_lens=[step + 9])
+        tokens, _ = _run(state, batch, _hidden([1.0]), [10])
+        snapshot = state.prepare_streaming_audio_output(batch, None, {})
+        snapshot = snapshot.to_cpu(None, lambda tensor: tensor.clone())
+        output = snapshot.get_output()[0]
+        if step == final_latent:
+            assert tokens.tolist() == [CONTINUE]
+            assert KEY_DECODE_LIMIT_REACHED not in output
+        else:
+            assert tokens.tolist() == [STOP]
+            assert output[KEY_DECODE_LIMIT_REACHED].item() == (maximum if limited else 0)
+
+    state.device = torch.device("cpu")
+    state._pending = {0: (2, maximum)}
+    state._flush_pending()
+    assert state.decode_limit.tolist() == [0]
+    assert snapshot.decode_limit.item() == (maximum if limited else 0)
+
+
+def test_decode_limit_follows_request_slots_when_flush_rows_are_reordered():
+    from vllm_omni.model_executor.models.ming3_tts.constants import KEY_DECODE_LIMIT_REACHED
+
+    state = _state(3, {1.0: 0.9, 2.0: 0.1})
+    state._step_vae = _FakeStepVAE()
+    state._audio_chunks = {}
+    state._chunk_latents = (4, 25)
+    state._samples_per_latent = 8
+    state._vae_positions = torch.zeros(3, dtype=torch.long)
+    state._sample_rate = torch.tensor(44100)
+    batch = _batch([2, 0], computed=[11, 13], scheduled=[1, 1], prompt_len=[10, 10], seq_lens=[12, 14])
+    _run(state, batch, _hidden([1.0, 2.0]), [10, 10, 10])
+    state.prepare_streaming_audio_output(batch, None, {}).get_output()
+    assert state.decode_limit.tolist() == [5, 0, 0]
+
+    batch = _batch([0, 2], computed=[14, 12], scheduled=[1, 1], prompt_len=[10, 10], seq_lens=[15, 13])
+    _run(state, batch, _hidden([2.0, 1.0]), [10, 10, 10])
+    outputs = state.prepare_streaming_audio_output(batch, None, {}).get_output()
+    assert [output[KEY_DECODE_LIMIT_REACHED].item() for output in outputs] == [5, 0]
 
 
 def test_single_stage_audio_is_released_in_growing_chunks():
