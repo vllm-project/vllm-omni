@@ -194,11 +194,9 @@ platforms:
       - stage_id: 0
         max_num_seqs: 64
         kv_cache_memory_bytes: 8589934592
-        hf_overrides:
-          vision_fused_layers: false
+        hf_overrides_defaults:
           vision_cuda_graph: true
           duplex_overlap_encoders: true
-          duplex_audio_encoder_cuda_graph_batch_sizes_from_sessions: true
         enable_prefix_caching: false
         speculative_config:
           method: ngram
@@ -217,7 +215,7 @@ platforms:
         # Keep this scoped to stage 0; Talker retains its own backend selection.
         attention_backend: TRITON_ATTN
       - stage_id: 1
-        hf_overrides:
+        hf_overrides_defaults:
           duplex_talker_nonterminal_graph: true
           duplex_talker_backbone_graph: true
         max_num_seqs: 64

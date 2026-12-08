@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 import pytest
+import yaml
 
 from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.config.omni_config import VllmOmniConfig
@@ -72,10 +73,8 @@ def test_duplex_cuda_profile(monkeypatch, deploy_name) -> None:
         }
     else:
         assert options == {
-            "vision_fused_layers": False,
             "vision_cuda_graph": True,
             "duplex_overlap_encoders": True,
-            "duplex_audio_encoder_cuda_graph_batch_sizes_from_sessions": True,
         }
 
 
@@ -89,8 +88,32 @@ def test_platform_hf_overrides_replace_the_shared_map(path, platform):
     resolved = _apply_platform_overrides(load_deploy_config(path), platform)
     for stage in resolved.stages:
         overlay = overlays.get(stage.stage_id, {})
-        expected = overlay.get("hf_overrides", shared[stage.stage_id].get("hf_overrides"))
+        expected = shared[stage.stage_id].get("hf_overrides", overlay.get("hf_overrides_defaults"))
+        expected = overlay.get("hf_overrides", expected)
         assert stage.engine_extras.get("hf_overrides") == expected
+
+
+@pytest.mark.parametrize(
+    ("shared", "platform", "expected"),
+    [
+        ({}, None, {}),
+        ({"vision_cuda_graph": False}, None, {"vision_cuda_graph": False}),
+        ({"vision_cuda_graph": True}, {}, {}),
+        ({"vision_cuda_graph": True}, {"encoder_cuda_graph": False}, {"encoder_cuda_graph": False}),
+    ],
+)
+def test_custom_duplex_cuda_encoder_settings(tmp_path, monkeypatch, shared, platform, expected):
+    profile: dict[str, object] = {
+        "base_config": str(get_deploy_config_path(_DEPLOY)),
+        "stages": [{"stage_id": 0, "hf_overrides": shared}],
+    }
+    if platform is not None:
+        profile["platforms"] = {"cuda": {"stages": [{"stage_id": 0, "hf_overrides": platform}]}}
+    path = tmp_path / "derived.yaml"
+    path.write_text(yaml.safe_dump(profile))
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    config = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, deploy_config_path=str(path))
+    assert config.stage_by_id(0).model_config.hf_overrides == expected
 
 
 def test_duplex_rocm_profile_preserves_shared_contract(monkeypatch) -> None:

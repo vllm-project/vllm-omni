@@ -1382,6 +1382,13 @@ def _apply_platform_overrides(
         if base is None:
             continue
         po = _extract_platform_overrides(ps)
+        hf_defaults = po.overrides.pop("hf_overrides_defaults", None)
+        if hf_defaults is not None:
+            if not isinstance(hf_defaults, dict):
+                raise ValueError("hf_overrides_defaults must be a mapping")
+            # HF overrides select a complete model configuration overlay, including an explicit empty map.
+            if "hf_overrides" not in base.engine_extras and "hf_overrides" not in po.overrides:
+                po.overrides["hf_overrides"] = hf_defaults
         defaults = po.overrides.pop("additional_config_defaults", None)
         if defaults is not None:
             if not isinstance(defaults, dict):
