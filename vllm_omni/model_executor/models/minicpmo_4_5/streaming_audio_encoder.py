@@ -329,8 +329,8 @@ DEFAULT_GRAPH_CACHE_BUCKETS: tuple[int, ...] = (250, 500, 750, 900)
 
 
 def batch_sizes_for_sessions(max_sessions: int) -> tuple[int, ...]:
-    """Powers of two below ``max_sessions``, plus ``max_sessions`` itself."""
-    top = max(1, int(max_sessions))
+    """Session-sized graph buckets bounded by the default capture capacity."""
+    top = min(max(1, int(max_sessions)), max(DEFAULT_GRAPH_BATCH_SIZES))
     sizes = [1 << i for i in range(top.bit_length()) if (1 << i) < top]
     return normalize_buckets([*sizes, top])
 
