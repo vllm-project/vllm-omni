@@ -37,13 +37,17 @@ import argparse
 import asyncio
 import json
 import os
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import aiohttp
 
-from vllm_omni.benchmarks.data_modules.seed_tts_dataset import SeedTTSDataset
+from vllm_omni.benchmarks.data_modules.seed_tts_dataset import (
+    SeedTTSDataset,
+    SeedTTSSampleRequest,
+)
 
 # Import from seed_tts_eval for reusable logic
 from vllm_omni.benchmarks.data_modules.seed_tts_eval import (
@@ -51,6 +55,15 @@ from vllm_omni.benchmarks.data_modules.seed_tts_eval import (
     pcm_s16le_mono_to_wav_bytes,
     print_seed_tts_wer_summary,
 )
+
+
+@dataclass
+class TTSBenchOutput:
+    """One generation result in the shape ``compute_seed_tts_wer_metrics`` expects."""
+
+    success: bool
+    error: str = ""
+    tts_output_pcm_bytes: bytes | None = None
 
 
 def _utc_timestamp() -> str:
@@ -64,145 +77,112 @@ def _ensure_output_dir(output_dir: Path) -> Path:
 
 async def generate_tts_outputs(
     model_id: str,
-    prompts: list[str],
+    requests: list[SeedTTSSampleRequest],
     base_url: str = "http://localhost:8000",
-    locale: str = "en",
-) -> dict[str, Any]:
-    """Generate TTS outputs for prompts via vLLM API.
+) -> list[TTSBenchOutput]:
+    """Generate TTS outputs for dataset requests via vLLM API.
 
     Args:
         model_id: Model identifier
-        prompts: List of text prompts to synthesize
+        requests: Typed dataset requests to synthesize
         base_url: vLLM server base URL
-        locale: Language locale (en or zh)
 
     Returns:
-        dict with generated audio data per prompt
+        One :class:`TTSBenchOutput` per request, aligned by index with
+        *requests* — the shape ``compute_seed_tts_wer_metrics`` expects.
     """
     endpoint = f"{base_url}/v1/audio/speech"
-    results = {"generated": [], "failed": []}
 
     async with aiohttp.ClientSession() as session:
-        for i, prompt in enumerate(prompts):
+        results: list[TTSBenchOutput] = []
+        for request in requests:
             try:
                 payload = {
                     "model": model_id,
-                    "input": prompt,
+                    "input": request.prompt,
                     "voice": "default",
                     "response_format": "pcm",
                 }
 
                 async with session.post(endpoint, json=payload, timeout=aiohttp.ClientTimeout(total=300)) as resp:
                     if resp.status != 200:
-                        results["failed"].append(
-                            {
-                                "index": i,
-                                "prompt": prompt,
-                                "error": f"HTTP {resp.status}",
-                            }
-                        )
+                        results.append(TTSBenchOutput(success=False, error=f"HTTP {resp.status}"))
                         continue
 
                     audio_bytes = await resp.read()
-                    results["generated"].append(
-                        {
-                            "index": i,
-                            "prompt": prompt,
-                            "audio_bytes": audio_bytes,
-                            "audio_path": None,  # Will be set when saved
-                        }
-                    )
+                    results.append(TTSBenchOutput(success=True, tts_output_pcm_bytes=audio_bytes))
             except Exception as e:
-                results["failed"].append(
-                    {
-                        "index": i,
-                        "prompt": prompt,
-                        "error": str(e),
-                    }
-                )
+                results.append(TTSBenchOutput(success=False, error=str(e)))
 
     return results
 
 
 def save_generated_audio(
-    outputs: dict[str, Any],
+    requests: list[SeedTTSSampleRequest],
+    outputs: list[TTSBenchOutput],
     output_dir: Path,
-) -> dict[str, Any]:
+) -> None:
     """Save generated audio files to disk.
 
     Args:
-        outputs: Dict from generate_tts_outputs()
+        requests: Typed dataset requests (for stable file names)
+        outputs: Outputs from generate_tts_outputs()
         output_dir: Directory to save audio files
-
-    Returns:
-        Updated outputs dict with audio_path filled in
     """
     audio_dir = output_dir / "audio"
     audio_dir.mkdir(parents=True, exist_ok=True)
 
-    for item in outputs.get("generated", []):
-        audio_path = audio_dir / f"prompt_{item['index']:03d}.wav"
-        wav_bytes = pcm_s16le_mono_to_wav_bytes(item["audio_bytes"])
+    for request, output in zip(requests, outputs, strict=True):
+        if not output.success or not output.tts_output_pcm_bytes:
+            continue
+        utterance_id = request.seed_tts_utterance_id or request.request_id or "prompt"
+        audio_path = audio_dir / f"{utterance_id}.wav"
+        wav_bytes = pcm_s16le_mono_to_wav_bytes(output.tts_output_pcm_bytes)
         audio_path.write_bytes(wav_bytes)
-        item["audio_path"] = str(audio_path)
-
-    return outputs
 
 
 def evaluate_generated_audio(
-    outputs: dict[str, Any],
-    locale: str = "en",
-) -> dict[str, Any]:
+    requests: list[SeedTTSSampleRequest],
+    outputs: list[TTSBenchOutput],
+) -> dict[str, Any] | None:
     """Evaluate generated audio using WER/SIM/UTMOS.
 
     Args:
-        outputs: Dict from save_generated_audio()
-        locale: Language locale (en or zh)
+        requests: Typed dataset requests sampled from the dataset
+        outputs: Outputs from generate_tts_outputs()
 
     Returns:
-        Dict with evaluation results per item
+        Metrics dict from ``compute_seed_tts_wer_metrics`` — the same
+        evaluator the inline ``--wer-eval`` path uses — or ``None`` when
+        the evaluator rejects the input shape.
     """
-    # Create SampleRequest-like objects for compute_seed_tts_wer_metrics
-    eval_items = []
-    reference_paths = {}  # Would come from dataset in real scenario
-
-    for item in outputs.get("generated", []):
-        # In standalone script, we only have synthesized audio
-        # In real scenario, would have reference_audio_path from dataset
-        eval_items.append(
-            {
-                "prompt": item["prompt"],
-                "audio_path": item["audio_path"],
-                "reference_audio_path": reference_paths.get(item["index"]),
-            }
-        )
-
-    # Call core evaluation logic from seed_tts_eval.py
-    metrics = compute_seed_tts_wer_metrics(
-        eval_items,
-        [{"audio_data": Path(item["audio_path"]).read_bytes()} for item in eval_items],
-    )
-
-    return metrics
+    return compute_seed_tts_wer_metrics(requests, outputs, include_per_item=True)
 
 
 def summarize_results(
-    metrics: dict[str, Any],
+    metrics: dict[str, Any] | None,
     output_dir: Path,
 ) -> dict[str, Any]:
     """Summarize evaluation results.
 
     Args:
-        metrics: Dict from evaluate_generated_audio()
+        metrics: Dict from evaluate_generated_audio() (may be ``None`` when
+            the evaluator could not run)
         output_dir: Directory to save summary
 
     Returns:
         Summary statistics
     """
+    if metrics is None:
+        return {
+            "timestamp": _utc_timestamp(),
+            "error": "evaluation produced no metrics (input shape rejected)",
+        }
+
     summary = {
         "timestamp": _utc_timestamp(),
-        "num_evaluated": metrics.get("num_evaluated", 0),
-        "num_failed": metrics.get("num_failed", 0),
+        "num_evaluated": metrics.get("seed_tts_content_evaluated", 0),
+        "num_failed": metrics.get("seed_tts_request_failed", 0),
     }
 
     # Extract aggregate metrics
@@ -255,7 +235,7 @@ async def main() -> None:
     print(f"  Locale: {args.locale}")
     print(f"  Output: {output_dir}")
 
-    # Load prompts from dataset
+    # Load typed requests from the dataset and carry them through generation
     try:
         from vllm_omni.benchmarks.data_modules.seed_tts_dataset import resolve_seed_tts_root
 
@@ -265,37 +245,51 @@ async def main() -> None:
             locale=args.locale,
             num_requests=args.num_prompts,
         )
-        prompts = [req.prompt for req in dataset.sample(None, num_requests=args.num_prompts or 10)]
+        requests = list(dataset.sample(None, num_requests=args.num_prompts or 10))
     except Exception as e:
         print(f"  Warning: Could not load real Seed-TTS dataset: {e}")
-        print("  Using random prompts instead")
+        print("  Using standalone prompts instead")
+        count = args.num_prompts or 10
         prompts = [
             "Hello, this is a test sentence.",
             "The quick brown fox jumps over the lazy dog.",
             "Please tell me a story about a magical forest.",
-        ] * ((args.num_prompts or 10) // 3 + 1)
-        prompts = prompts[: args.num_prompts or 10]
+        ] * (count // 3 + 1)
+        requests = [
+            SeedTTSSampleRequest(
+                prompt=prompt,
+                prompt_len=0,
+                expected_output_len=0,
+                seed_tts_utterance_id=f"standalone-{i:03d}",
+                seed_tts_locale=args.locale,
+            )
+            for i, prompt in enumerate(prompts[:count])
+        ]
 
-    print(f"  Prompts: {len(prompts)}")
+    print(f"  Prompts: {len(requests)}")
 
     # Generate outputs
-    outputs = await generate_tts_outputs(args.model, prompts, base_url, args.locale)
-    print(f"  Generated: {len(outputs['generated'])}, Failed: {len(outputs['failed'])}")
+    outputs = await generate_tts_outputs(args.model, requests, base_url)
+    succeeded = sum(1 for out in outputs if out.success)
+    print(f"  Generated: {succeeded}, Failed: {len(outputs) - succeeded}")
 
     # Save to disk
-    outputs = save_generated_audio(outputs, output_dir)
+    save_generated_audio(requests, outputs, output_dir)
     print(f"  Saved audio to {output_dir / 'audio'}")
 
     # Evaluate
     print("Evaluating with WER/SIM/UTMOS...")
-    metrics = evaluate_generated_audio(outputs, args.locale)
+    metrics = evaluate_generated_audio(requests, outputs)
 
     # Summarize
     summary = summarize_results(metrics, output_dir)
 
     # Print results
     print("\nResults:")
-    print_seed_tts_wer_summary(metrics)
+    if metrics is not None:
+        print_seed_tts_wer_summary(metrics)
+    else:
+        print("  Warning: evaluation produced no metrics")
 
     # Save summary
     summary_path = output_dir / f"summary_{_utc_timestamp()}.json"

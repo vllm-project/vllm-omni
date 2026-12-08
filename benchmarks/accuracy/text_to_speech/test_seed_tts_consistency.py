@@ -129,3 +129,49 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def test_standalone_eval_path_with_one_successful_sample(tmp_path):
+    """Typed requests must flow through generation outputs to the evaluator.
+
+    One successful sample must produce a metrics dict — never the ``None``
+    that crashed ``summarize_results`` when plain dicts were passed to
+    ``compute_seed_tts_wer_metrics``.  With the WER dependencies missing the
+    evaluator returns its setup-error payload, which is still a dict with
+    the protocol marker.
+    """
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("seed_tts_bench", Path(__file__).parent / "seed_tts_bench.py")
+    bench = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = bench
+    spec.loader.exec_module(bench)
+
+    from vllm_omni.benchmarks.data_modules.seed_tts_dataset import SeedTTSSampleRequest
+
+    request = SeedTTSSampleRequest(
+        prompt="Hello, this is a test sentence.",
+        prompt_len=0,
+        expected_output_len=0,
+        seed_tts_utterance_id="standalone-test-000",
+        seed_tts_locale="en",
+    )
+    # Tiny valid PCM: 24 kHz mono int16 silence.
+    output = bench.TTSBenchOutput(success=True, tts_output_pcm_bytes=b"\x00\x00" * 2400)
+
+    metrics = bench.evaluate_generated_audio([request], [output])
+    assert metrics is not None
+    assert metrics["seed_tts_eval_protocol"] == "seed-tts-eval"
+
+    summary = bench.summarize_results(metrics, tmp_path)
+    assert "error" not in summary
+
+    bench.save_generated_audio([request], [output], tmp_path)
+    assert (tmp_path / "audio" / "standalone-test-000.wav").exists()
+
+    # A failed output must also flow through without crashing the summary.
+    failed = bench.TTSBenchOutput(success=False, error="HTTP 500")
+    metrics = bench.evaluate_generated_audio([request], [failed])
+    assert metrics is not None
+    summary = bench.summarize_results(metrics, tmp_path)
+    assert "error" not in summary
