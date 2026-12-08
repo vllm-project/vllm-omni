@@ -98,18 +98,15 @@ ffprobe -v error -count_frames \
 The smoke tests generated 25 H.264 frames at 24 fps for each task. The Avatar
 output also contains a 48 kHz AAC audio track. Editing exports video only.
 
-## Pro follow-up validation
+## Pro smoke test results
 
-A separate Pro implementation (`70cad1af221e`) ran `avatar-pro` and
-`editing-pro` with real W4A8 checkpoints on four Ascend 910B4 devices using
-`tensor_parallel_size=4`. It sharded T5Gemma across the four ranks and used
-the `384` backbone preset and seed `42`.
+Test revision `70cad1af221e` used real W4A8 checkpoints on four Ascend 910B4
+devices with `tensor_parallel_size=4`, T5Gemma sharded across the four ranks,
+the `384` backbone preset, and seed `42`.
 
 | Variant | Decodable output | Sampled frames |
 | --- | --- | --- |
 | `avatar-pro` | 576 × 1024 H.264 and 48 kHz AAC | The portrait retains its appearance and background, with visible speech motion, blinking, and slight head movement. |
 | `editing-pro` | 640 × 928 H.264 | The reference character and beach replace the original subject and garden while retaining the hands-in-pockets pose, framing, and eye closure near the end. |
 
-Both clips contain 25 frames at 24 fps, about 1.04 seconds. These results
-cover short offline generation on the Pro implementation. This revision's
-Ascend deployment supports the Mini variants described above.
+Both offline runs produced 25 frames at 24 fps, about 1.04 seconds per clip.
