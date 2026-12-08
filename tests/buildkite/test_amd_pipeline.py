@@ -29,7 +29,7 @@ AMD_WEEKLY_PIPELINE = Path(".buildkite/amd/test-amd-weekly.yml")
 AMD_READY_PIPELINE = Path(".buildkite/amd/test-amd-ready.yml")
 AMD_BOOTSTRAP = Path(".buildkite/amd/scripts/bootstrap-amd-omni.sh")
 AMD_COLLECTION_GUARD = Path(".buildkite/amd/scripts/assert-pytest-collection.sh")
-R2_01_EXPECTED_COUNT = 1465
+R2_01_EXPECTED_COUNT = 1471
 AMD_SOURCE_DEPENDENCIES = Path(".buildkite/common/ci_source_file_dependencies.yml")
 AMD_SUITE_COMBINER = Path(__file__).resolve().parents[2] / ".buildkite/amd/scripts/combine_test_suites.py"
 AMD_RUNNER = Path(".buildkite/amd/scripts/run-amd-test.sh")
@@ -2996,7 +2996,9 @@ def test_longcat_boogu_flux_krea2_weekly_jobs_are_exact_blocking_rocm_owners() -
         assert step["mirror_hardwares"] == ["amdproduction"]
         assert step["timeout_in_minutes"] == 300
         assert step["source_file_dependencies"] == [dependency_key, runner_dependency]
-        assert step["env"] == {
+        # test_prewarm_hf_weights.py owns the weight prewarm list.
+        env = {k: v for k, v in step["env"].items() if k != "VLLM_CI_PREWARM_HF_MODELS"}
+        assert env == {
             "VLLM_ROCM_USE_AITER": "0",
             "DIFFUSION_ATTENTION_BACKEND": "TORCH_SDPA",
         }
@@ -4740,7 +4742,8 @@ def test_minicpmo_accuracy_nightly_jobs_block_on_one_gpu() -> None:
             assert 'rm -f "$${ACC_BENCH_RESULT_DIR:?}"/result_acc_*_daily_omni_*.json' in commands
         else:
             runner_command = commands.split("; then", 1)[0].removeprefix("if ")
-            assert step["env"] == {
+            # test_prewarm_hf_weights.py owns the weight prewarm list.
+            assert {k: v for k, v in step["env"].items() if k != "VLLM_CI_PREWARM_HF_MODELS"} == {
                 "ROCM_E2E_TIMEOUT_MINUTES": "165",
                 "SEED_TTS_WER_EVAL": "1",
                 "SEED_TTS_SIM_EVAL": "1",
