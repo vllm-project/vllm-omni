@@ -672,7 +672,7 @@ The measured CUDA Seed-TTS configuration used Thinker ngram speculation, 16-fram
 Talker K-step, two Code2Wav replicas on one GPU, grouped reference setup of
 four, HiFT continuation shapes 3/43, speaker/S3 graph replay, and Flow FP16.
 
-The CUDA turn profile uses three Code2Wav replicas. It prefers the worker
+The CUDA turn profile keeps four Code2Wav replicas. It prefers the worker
 that last received the same reference waveform when that worker has at
 most two more outstanding requests than the least loaded worker. The
 digest only affects placement. Each worker still validates its own cache.

@@ -25,8 +25,8 @@ platforms:
           prompt_lookup_min: 1
           prompt_lookup_max: 1
       - stage_id: 2
-        num_replicas: 3
-        devices: "0,0,0"
+        num_replicas: 4
+        devices: "0,0,0,0"
   rocm:
     stages:
       - stage_id: 0
