@@ -159,6 +159,10 @@ EXCLUDED_MODELS = [
     # Modular Diffusers checkpoint; covered by tests/e2e/offline_inference/test_pan2.py
     # with a tiny modular checkpoint. Real-checkpoint parity is checked after merge.
     "PAN2ModularPipeline",
+    # Ships only pre-quantized INT8/W4A8 checkpoints that run on CUDA Triton
+    # kernels, so there is no tiny builder; covered by the CPU contract tests
+    # in tests/diffusion/models/vidu_s3.
+    "ViduS3Pipeline",
 ]
 
 
