@@ -169,9 +169,6 @@ def moe_block_cls():
             "torch": torch,
             "ReplicatedLinear": Router,
             "FusedMoE": Experts,
-            "current_omni_platform": SimpleNamespace(
-                resolve_expert_quant_config=lambda quant_config, prefix: quant_config
-            ),
             "get_tensor_model_parallel_world_size": lambda: 1,
             "get_current_vllm_config": lambda: SimpleNamespace(
                 parallel_config=SimpleNamespace(enable_expert_parallel=False)

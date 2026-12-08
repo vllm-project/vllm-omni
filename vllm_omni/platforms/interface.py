@@ -101,10 +101,6 @@ class OmniPlatform(Platform):
         return quant_config
 
     @classmethod
-    def resolve_expert_quant_config(cls, quant_config, prefix: str):
-        return quant_config
-
-    @classmethod
     def prepare_stage_engine(cls) -> None:
         """Install platform runtime compatibility before constructing a stage engine."""
         return None
@@ -127,6 +123,11 @@ class OmniPlatform(Platform):
         from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
 
         return SharedMemoryConnector
+
+    @classmethod
+    def create_diffusion_fused_moe(cls, **kwargs: Any) -> nn.Module | None:
+        """Return a platform runner, or use the upstream diffusion adapter."""
+        return None
 
     @classmethod
     def prepare_diffusion_op_runtime(cls, op_name: str, **kwargs: Any) -> None:

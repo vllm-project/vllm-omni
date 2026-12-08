@@ -1754,14 +1754,15 @@ class HunYuanSparseMoeBlock(nn.Module):
             hidden_size=config.hidden_size,
             intermediate_size=intermediate_size,
             renormalize=top_k > 1,
-            quant_config=current_omni_platform.resolve_expert_quant_config(quant_config, f"{prefix}.experts"),
+            quant_config=quant_config,
             prefix=f"{prefix}.experts",
             enable_eplb=self.enable_eplb,
             num_redundant_experts=self.n_redundant_experts,
             pcp_size=None if enable_expert_parallel else 1,
         )
+        self.make_token_layout = getattr(self.experts, "make_token_layout", None)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, *, layout: object | None = None) -> torch.Tensor:
         # NOTE: hidden_states can have either 1D or 2D shape.
         orig_shape = hidden_states.shape
         hidden_dim = hidden_states.shape[-1]
@@ -1774,7 +1775,10 @@ class HunYuanSparseMoeBlock(nn.Module):
                 router_logits, _ = self.gate(hidden_states.to(dtype=self._shared_router_dtype))
         else:
             router_logits, _ = self.gate(hidden_states)
-        final_hidden_states = self.experts(hidden_states=hidden_states, router_logits=router_logits)
+        if layout is not None and self.make_token_layout is not None:
+            final_hidden_states = self.experts(hidden_states=hidden_states, router_logits=router_logits, layout=layout)
+        else:
+            final_hidden_states = self.experts(hidden_states=hidden_states, router_logits=router_logits)
 
         return final_hidden_states.view(orig_shape)
 
@@ -2071,7 +2075,25 @@ class HunyuanImage3DecoderLayer(nn.Module):
         # Fully Connected
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = self.mlp(hidden_states)
+        if (
+            isinstance(self.mlp, HunYuanSparseMoeBlock)
+            and self.mlp.make_token_layout is not None
+            and (sp_world_size := get_sequence_parallel_world_size()) > 1
+        ):
+            shard_image_size = kwargs.get("shard_image_size", 0)
+            padded_tokens = hidden_states.shape[1]
+            prefix_tokens = padded_tokens - shard_image_size
+            image_rows = shard_image_size * sp_world_size - kwargs.get("shard_padding_size", 0)
+            shard_start = get_sequence_parallel_rank() * shard_image_size
+            valid_image_rows = max(0, min(shard_image_size, image_rows - shard_start))
+            layout = self.mlp.make_token_layout(
+                prefix_tokens=prefix_tokens,
+                valid_tokens=prefix_tokens + valid_image_rows,
+                padded_tokens=padded_tokens,
+            )
+            hidden_states = self.mlp(hidden_states, layout=layout)
+        else:
+            hidden_states = self.mlp(hidden_states)
 
         hidden_states = residual + hidden_states
 
@@ -2243,6 +2265,10 @@ class HunyuanImage3Model(nn.Module):
         else:
             self.norm = PPMissingLayer()
 
+        self.has_native_moe = any(
+            isinstance(module, HunYuanSparseMoeBlock) and module.make_token_layout is None
+            for module in self.layers.modules()
+        )
         self.pre_processor = HunyuanImagePreprocessor()
         self.unifiled_cat = UnifiledCat()
         self.post_processor = HunyuanImagePostprocessor()
@@ -2560,7 +2586,8 @@ class HunyuanImage3Model(nn.Module):
         paged_kv_cached_prefix_len: int = 0,
         full_attn_spans: list[list[tuple[int, int]]] | None = None,
     ) -> tuple | BaseModelOutputWithPast:
-        current_omni_platform.reset_diffusion_fused_moe_forward_context()
+        if self.has_native_moe:
+            current_omni_platform.reset_diffusion_fused_moe_forward_context()
 
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
         output_hidden_states = (
@@ -2623,7 +2650,6 @@ class HunyuanImage3Model(nn.Module):
                 seq_lens = [x - y for x, y in zip(seq_lens, query_lens)]
                 seq_lens = [seq_len + shard_image_size for seq_len in seq_lens]
             query_lens = [prompt_size + shard_image_size for _ in query_lens]
-
             if prompt_size > 0:
                 hidden_states = self.unifiled_cat(text_hidden_states, image_hidden_states, dim=1)
                 position_ids = self.unifiled_cat(text_position_ids, image_position_ids, dim=1)
