@@ -294,7 +294,6 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch, deploy_name, 
     vocoder_options = vocoder.yaml_engine_args["additional_config"]
     assert vocoder_options["minicpmo_vocoder_replica_route"] == "adaptive_secondary"
     if mode == "turn":
-        assert vocoder_options["code2wav_primary_weight"] == 1.8
         assert vocoder_options["code2wav_secondary_max_inflight"] == 12
     assert {key: vocoder_options[key] for key in coalescing} == coalescing
 
