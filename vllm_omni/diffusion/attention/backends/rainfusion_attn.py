@@ -686,7 +686,10 @@ class RainFusionAttentionImpl(AttentionImpl):
         # empty tail when the sequence needs no padding.
         q, q_pad = torch.split(query, [used, query.shape[1] - used], dim=1)
         k, v = key[:, :used], value[:, :used]
-        if precision in ("fp16", "bf16"):
+        cast_bf16 = precision == "bf16" and (
+            self.rainfusion.parallel is not None or extra.get("kv_cache_dtype") == "bf16"
+        )
+        if precision == "fp16" or cast_bf16:
             dtype = torch.float16 if precision == "fp16" else torch.bfloat16
             q, k, v = q.to(dtype), k.to(dtype), v.to(dtype)
         # Ulysses has already gathered the full sequence onto this rank and split
