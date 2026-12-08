@@ -212,6 +212,9 @@ class ViduS3DenseBackbone(nn.Module):
                 raise RuntimeError("Mini Avatar requires a prefill before decode")
             chunk, frames, cache = self.chunk_index, BODY_FRAMES, self.cache
 
+        # The caption stream attends only to itself, so its keys and values in
+        # every block depend on the prompt alone and serve each chunk that keeps it.
+        caption_kv = self.caption_kv if request.prompt is None else None
         caption = self.prepare_caption(request, prefill)
         dac, audio = self.prepare_audio(request, chunk)
         if len(request.references) > 3:
@@ -258,7 +261,7 @@ class ViduS3DenseBackbone(nn.Module):
         )
 
         caption_counts = sequence_counts(len(caption), self.cp_group)
-        caption_tokens = self.c_embed(split_sequence(caption, self.cp_group))
+        caption_tokens = None if caption_kv else self.c_embed(split_sequence(caption, self.cp_group))
         audio_tokens = self.a_embed(split_sequence(audio, self.cp_group))
         reference_tokens = self.patch_embed(split_sequence(torch.cat(refs), self.cp_group)) if refs else None
         conditions, new_audio = [], []
@@ -274,9 +277,11 @@ class ViduS3DenseBackbone(nn.Module):
                 ref_rope,
                 reference_ids,
                 caption_counts,
+                caption_kv=caption_kv[i] if caption_kv else None,
             )
             conditions.append(condition)
             new_audio.append(raw_audio)
+        self.caption_kv = tuple(condition.caption for condition in conditions)
 
         # Sink KV is clean (t=0). Rolling KV comes from the last noisy evaluation.
         if prefill:
@@ -489,6 +494,7 @@ class ViduS3DenseBackbone(nn.Module):
         self.static_conditions: tuple[EditingConditions, ...] = ()
         self.chunk_index = 0
         self.grid = self.prompt = self.generator = None
+        self.caption_kv: tuple[KV, ...] = ()
 
     def prepare_caption(
         self,
@@ -638,15 +644,19 @@ class DenseAttention(nn.Module):
         ref_rope,
         reference_ids,
         caption_counts,
+        caption_kv: KV | None = None,
     ):
         shape = (self.heads, 3, self.head_dim)
-        cqkv = sequence_to_heads(self.c_qkv(caption).unflatten(-1, shape), caption_counts, self.cp_group)
-        cq, ck, cv = cqkv.unbind(-2)
-        cq, ck, cv = self.c_q_layernorm(cq), self.c_k_layernorm(ck), cv.contiguous()
         caption_out = None
-        if self.c_proj is not None:
-            out = self.attend(cq[None], ck[None], cv[None])[0]
-            caption_out = self.c_proj(heads_to_sequence(out, caption_counts, self.cp_group).flatten(1))
+        if caption_kv is not None:
+            ck, cv = caption_kv
+        else:
+            cqkv = sequence_to_heads(self.c_qkv(caption).unflatten(-1, shape), caption_counts, self.cp_group)
+            cq, ck, cv = cqkv.unbind(-2)
+            cq, ck, cv = self.c_q_layernorm(cq), self.c_k_layernorm(ck), cv.contiguous()
+            if self.c_proj is not None:
+                out = self.attend(cq[None], ck[None], cv[None])[0]
+                caption_out = self.c_proj(heads_to_sequence(out, caption_counts, self.cp_group).flatten(1))
 
         audio_counts = sequence_counts(audio_rope.cos.shape[0], self.cp_group)
         aqkv = sequence_to_heads(self.a_qkv(audio).unflatten(-1, shape), audio_counts, self.cp_group)
@@ -844,7 +854,14 @@ class DenseBlock(ViduS3BackboneBlock):
         ref_rope,
         reference_ids,
         caption_counts,
+        caption_kv: KV | None = None,
     ):
+        """Advance the caption, audio and reference streams by one block.
+
+        With *caption_kv*, this block's caption keys and values from an earlier
+        chunk with the same prompt, the caption stream is not recomputed and
+        ``caption`` is returned as it came.
+        """
         cs, cg, cms, cmg = self.c_modulation.unbind(0)
         audio_attn_scale, ag, ams, amg = self.a_modulation.unbind(0)
         reference_input = None
@@ -852,7 +869,7 @@ class DenseBlock(ViduS3BackboneBlock):
             rs, rg, rms, rmg = self.x_modulation[0].unbind(0)
             reference_input = self.norm(reference) * rs
         cx, ax, rx, conditions, raw_audio = self.self_attention.prepare_conditions(
-            self.norm(caption) * cs,
+            None if caption_kv is not None else self.norm(caption) * cs,
             self.norm(audio) * audio_attn_scale,
             reference_input,
             history,
@@ -861,8 +878,9 @@ class DenseBlock(ViduS3BackboneBlock):
             ref_rope,
             reference_ids,
             caption_counts,
+            caption_kv=caption_kv,
         )
-        if self.c_mlp is not None:
+        if self.c_mlp is not None and caption_kv is None:
             caption = caption + self.norm(cx) * cg
             caption = caption + self.norm(self.c_mlp(self.norm(caption) * cms)) * cmg
         audio = audio + self.norm(ax) * ag

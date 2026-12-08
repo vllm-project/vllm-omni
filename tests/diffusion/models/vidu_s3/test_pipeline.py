@@ -755,17 +755,18 @@ def test_mp4_encoder_reports_a_failed_window():
     encoder.close()
 
 
-def test_conditioning_cache_reuses_recent_results_and_drops_the_oldest():
+def test_conditioning_cache_keeps_recent_results_per_kind():
     cache = pipeline_vidu_s3.ConditioningCache(capacity=2)
-    calls: list[str] = []
+    calls: list[tuple] = []
 
-    def compute(name):
-        calls.append(name)
-        return name.upper()
+    def get(*key):
+        return cache.get(key, lambda: calls.append(key) or "/".join(key))
 
-    assert cache.get(("a",), lambda: compute("a")) == "A"
-    assert cache.get(("b",), lambda: compute("b")) == "B"
-    assert cache.get(("a",), lambda: compute("a")) == "A"
-    assert cache.get(("c",), lambda: compute("c")) == "C"
-    assert cache.get(("b",), lambda: compute("b")) == "B"
-    assert calls == ["a", "b", "c", "b"]
+    assert get("text", "a") == "text/a"
+    assert get("text", "b") == "text/b"
+    assert get("audio", "a") == "audio/a"
+    assert get("audio", "b") == "audio/b"
+    assert get("text", "a") == "text/a"  # other kinds did not push it out
+    assert get("text", "c") == "text/c"  # drops "b", the least recently used text
+    assert get("text", "b") == "text/b"
+    assert calls == [("text", "a"), ("text", "b"), ("audio", "a"), ("audio", "b"), ("text", "c"), ("text", "b")]

@@ -142,14 +142,19 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output):
     else:
         block_k = max(32, triton.next_power_of_2(group_size))
         block_m, block_n, warps, stages = 16, 64, 4, 2
+        hopper = quantized.is_cuda and torch.cuda.get_device_capability(quantized.device) == (9, 0)
+        if hopper:
+            # Hopper: a three-stage pipeline is faster for every projection shape.
+            # Neither the pipeline depth nor the tile shape changes the per-group
+            # INT32 dots or the order of the FP32 accumulation, so the output is
+            # unchanged.
+            stages = 3
         if min(m, n) >= 128 and block_k <= 128:
             block_m, block_n, warps = (128, 128, 8) if m * n >= (1 << 24) else (64, 128, 4)
-            if quantized.is_cuda and torch.cuda.get_device_capability(quantized.device) == (9, 0):
-                # Hopper: the 64x128 tile with a three-stage pipeline is the fastest for
-                # every backbone and refiner projection, 1.2-2.2x over the tiles above.
-                # The tile shape changes neither the per-group INT32 dots nor the order
-                # of the FP32 accumulation, so the output is unchanged.
-                block_m, block_n, warps, stages = 64, 128, 4, 3
+            if hopper:
+                # The 64x128 tile is the fastest for every backbone and refiner
+                # projection, 1.2-2.2x over the tiles above.
+                block_m, block_n, warps = 64, 128, 4
     _grouped_matmul[(triton.cdiv(m, block_m), triton.cdiv(n, block_n))](
         quantized,
         scales,

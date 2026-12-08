@@ -442,10 +442,13 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         vae = self.stage_model("vae")
         try:
             if task == "avatar":
-                img_lr = load_image(payload["image_path"], size=(w, h)).to(self.device)
-                img_hr = load_image(payload["image_path"], size=(2 * w, 2 * h)).to(self.device)
-                cond_latent = vae.encode(img_lr, image=True)
-                ref_latent = vae.encode(img_hr, image=True)
+                # Every rank sees the same requests, so all of them reuse a recent
+                # portrait's latents together or encode it together.
+                portrait = hashlib.sha256(Path(payload["image_path"]).read_bytes()).hexdigest()
+                cond_latent, ref_latent = self.conditioning.get(
+                    ("portrait", portrait, w, h),
+                    lambda codec=vae: encode_portrait(codec, payload["image_path"], (w, h), self.device),
+                )
 
                 import soundfile as sf
 
@@ -930,30 +933,42 @@ def encode_prompts(
     return embeds, masks
 
 
-class ConditioningCache:
-    """Recent conditioning results, keyed by the inputs that determine them.
+def encode_portrait(
+    vae: ViduS3VideoCodec, path: str, size: tuple[int, int], device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Encode the Avatar portrait at the backbone canvas *size* and at the refiner's doubled canvas."""
+    width, height = size
+    low = load_image(path, size=(width, height)).to(device)
+    high = load_image(path, size=(2 * width, 2 * height)).to(device)
+    return vae.encode(low, image=True), vae.encode(high, image=True)
 
-    Entries are host tensors that the pipeline copies to the device and never
-    modifies; the least recently used entry is dropped beyond *capacity*.
+
+class ConditioningCache:
+    """Recent conditioning results, keyed by their kind and the inputs that determine them.
+
+    Entries are tensors the pipeline reads and never modifies. Each kind (the
+    first element of the key) keeps its *capacity* most recently used entries,
+    so a prompt does not push out a soundtrack.
     """
 
     def __init__(self, capacity: int = 4) -> None:
         self.capacity = capacity
-        self.entries: OrderedDict[tuple, object] = OrderedDict()
+        self.entries: dict[object, OrderedDict[tuple, object]] = {}
 
     def get(self, key: tuple, compute: Callable[[], object]):
-        if key in self.entries:
-            self.entries.move_to_end(key)
-            return self.entries[key]
-        value = self.entries[key] = compute()
-        while len(self.entries) > self.capacity:
-            self.entries.popitem(last=False)
+        entries = self.entries.setdefault(key[0], OrderedDict())
+        if key in entries:
+            entries.move_to_end(key)
+            return entries[key]
+        value = entries[key] = compute()
+        while len(entries) > self.capacity:
+            entries.popitem(last=False)
         return value
 
 
 def rgb24_frames(video: torch.Tensor) -> torch.Tensor:
-    """Convert ``[1, 3, F, H, W]`` float32 ``[-1, 1]`` video to host ``[F, H, W, 3]`` uint8."""
-    return video[0].permute(1, 2, 3, 0).clamp(-1.0, 1.0).mul(127.5).add(127.5).byte().cpu()
+    """Convert ``[1, 3, F, H, W]`` float32 ``[-1, 1]`` video to ``[F, H, W, 3]`` uint8 on its device."""
+    return video[0].permute(1, 2, 3, 0).clamp(-1.0, 1.0).mul(127.5).add(127.5).byte()
 
 
 class Mp4Encoder:
@@ -974,7 +989,7 @@ class Mp4Encoder:
         }
         self.writer = None
         self.error: Exception | None = None
-        self.frames: queue.Queue[torch.Tensor | None] = queue.Queue()
+        self.frames: queue.Queue[tuple[torch.Tensor, torch.cuda.Event | None] | None] = queue.Queue()
         self.thread = threading.Thread(target=self.encode_queued, name="vidu-s3-mp4", daemon=True)
         self.thread.start()
 
@@ -982,10 +997,13 @@ class Mp4Encoder:
         from vllm_omni.diffusion.utils.media_utils import Mp4StreamWriter
 
         # Keep draining after a failure so put() never blocks the pipeline.
-        while (frames := self.frames.get()) is not None:
+        while (item := self.frames.get()) is not None:
             if self.error is not None:
                 continue
+            frames, copied = item
             try:
+                if copied is not None:
+                    copied.synchronize()
                 if self.writer is None:
                     self.writer = Mp4StreamWriter(frames.size(2), frames.size(1), **self.settings)
                 self.writer.write(frames.numpy())
@@ -993,8 +1011,19 @@ class Mp4Encoder:
                 self.error = exc
 
     def put(self, frames: torch.Tensor) -> None:
-        """Queue host ``[F, H, W, 3]`` uint8 frames."""
-        self.frames.put(frames)
+        """Queue ``[F, H, W, 3]`` uint8 frames.
+
+        Device frames are copied to pinned host memory without waiting for the
+        copy; the worker waits for it, so the caller can launch the next window.
+        """
+        copied = None
+        if frames.is_cuda:
+            host = torch.empty(frames.shape, dtype=frames.dtype, pin_memory=True)
+            host.copy_(frames, non_blocking=True)
+            copied = torch.cuda.Event()
+            copied.record(torch.cuda.current_stream(frames.device))
+            frames = host
+        self.frames.put((frames, copied))
 
     def stop(self) -> None:
         if self.thread.is_alive():
