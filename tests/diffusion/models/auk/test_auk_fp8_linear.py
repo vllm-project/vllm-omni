@@ -23,7 +23,7 @@ pytestmark = [pytest.mark.core_model]
 
 _needs_fp8 = pytest.mark.skipif(
     not (torch.cuda.is_available() and fp8_supported(torch.device("cuda"))),
-    reason="FP8 GEMMs need an NVIDIA Ada or Hopper CUDA device",
+    reason="FP8 GEMMs need an NVIDIA Ada, Hopper, or SM120 Blackwell CUDA device",
 )
 
 
@@ -68,8 +68,15 @@ def test_fp8_is_unsupported_on_hip(monkeypatch: pytest.MonkeyPatch, mocker: Mock
 @pytest.mark.cpu
 @pytest.mark.parametrize(
     ("capability", "supported"),
-    [((8, 0), False), ((8, 9), True), ((9, 0), True), ((10, 0), False)],
-    ids=["ampere", "ada", "hopper", "blackwell"],
+    [
+        ((8, 0), False),
+        ((8, 9), True),
+        ((9, 0), True),
+        ((10, 0), False),
+        ((12, 0), True),
+        ((12, 1), False),
+    ],
+    ids=["ampere", "ada", "hopper", "blackwell-sm100", "blackwell-sm120", "blackwell-sm121"],
 )
 def test_fp8_support_matches_validated_nvidia_capabilities(
     monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture, capability: tuple[int, int], supported: bool

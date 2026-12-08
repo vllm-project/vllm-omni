@@ -128,7 +128,7 @@ class TestAttentionSpec:
         spec = AttentionSpec(backend="FASTVIDEO_VSA", fastvideo_vsa_topk=96)
         assert spec.backend_kwargs() == {"topk": 96}
 
-    @pytest.mark.parametrize("provider", ["auto", "fastvideo", "flashinfer"])
+    @pytest.mark.parametrize("provider", ["auto", "fastvideo", "flashinfer", "xpu"])
     def test_vsa_provider_round_trip_preserves_explicit_selection(self, provider):
         spec = AttentionSpec(backend="FASTVIDEO_VSA", fastvideo_vsa_provider=provider)
         assert spec.backend_kwargs() == (None if provider == "auto" else {"provider": provider})
@@ -326,6 +326,25 @@ class TestAttentionScheduleConfig:
     def test_invalid_server_schedules_fail_during_config_creation(self, raw):
         with pytest.raises((TypeError, ValueError)):
             OmniDiffusionConfig(diffusion_attention_schedule=raw)
+
+    @pytest.mark.parametrize(
+        ("baseline", "profile", "source"),
+        [
+            (
+                {"per_role": {"cosmos3.gen": {"name": "block_sparse"}}},
+                {"default": "TORCH_SDPA"},
+                "baseline (cosmos3.gen)",
+            ),
+            ({"default": "TORCH_SDPA"}, {"default": {"name": "block_sparse"}}, "profile 'candidate' (default)"),
+        ],
+    )
+    def test_schedule_rejects_block_sparse(self, baseline, profile, source):
+        with pytest.raises(ValueError, match="diffusion_attention_schedule does not support block_sparse") as exc:
+            OmniDiffusionConfig(
+                diffusion_attention_config=baseline,
+                diffusion_attention_schedule={"profiles": {"candidate": profile}},
+            )
+        assert source in str(exc.value)
 
     def test_unused_profiles_still_validate_backend_parameters(self):
         with pytest.raises(ValueError, match="skip_softmax"):
@@ -1095,6 +1114,7 @@ class TestAttentionInitUsesCurrentDiffusionConfig:
             return sentinel
 
         fake_attention = SimpleNamespace(
+            attention_execution=layer_mod.DEFAULT_ATTENTION_EXECUTION,
             allow_fp32_fallback=False,
             attention=SimpleNamespace(
                 forward=_selected_forward,
@@ -1183,6 +1203,9 @@ class TestOptInFloat32Fallback:
                 return _SelectedImpl
 
         class _Strategy:
+            name = "none"
+            enabled = False
+
             def pre_attention(self, query, key, value, metadata):
                 events.append("pre")
                 state["prepared"] = (
@@ -1615,6 +1638,15 @@ class TestDense4DMaskRouting:
         # above cannot become dead code after a platform check regresses.
         monkeypatch.setattr(flash_attn_mod.current_omni_platform, "is_npu", lambda: is_npu)
         assert FlashAttentionBackend.supports_dense_4d_mask() is is_npu
+
+
+@pytest.mark.parametrize("per_role", [False, True])
+def test_quant_conflict_validation_accepts_sparse_specs(per_role):
+    from vllm_omni.diffusion.data import BlockSparseAttentionSpec, validate_kv_cache_dtype_vs_attention_specs
+
+    sparse = BlockSparseAttentionSpec(name="block_sparse")
+    config = AttentionConfig(per_role={"self": sparse}) if per_role else AttentionConfig(default=sparse)
+    validate_kv_cache_dtype_vs_attention_specs("fp8", config)
 
 
 class TestScheduledDense4DMaskRouting:

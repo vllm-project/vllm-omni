@@ -40,9 +40,11 @@ from vllm.v1.outputs import SamplerOutput
 from vllm_omni.model_executor.duplex_sampling import DuplexSamplingRow
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
     APPEND_TEXT_TOKEN_IDS_KEY,
+    INTERRUPTION_KEY,
     MiniCPMO45DuplexPolicy,
     record_turn_sample,
 )
+from vllm_omni.model_executor.models.minicpmo_4_5.handoff import caches_turn_outputs
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
     MiniCPMO45OmniLLMDummyInputsBuilder,
     MiniCPMO45OmniLLMForConditionalGeneration,
@@ -55,10 +57,14 @@ from vllm_omni.model_executor.models.utils import add_prefix_to_loaded_weights
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.utils.device_copy import index_to_device, to_device_nonblocking
 
+from .duplex.duplex_prompt_snapshot import pack_duplex_prompt_ids
+
 logger = init_logger(__name__)
 
 
-def _duplex_row_outputs(request_infos: list[Any]) -> dict[str, Any]:
+def _duplex_row_outputs(
+    request_infos: list[Any], *, completes_prefill: Iterable[bool], pack_prompt_ids: bool = False
+) -> dict[str, Any]:
     """Build the per-row duplex handoff metadata for Thinker outputs."""
     duplex_rows = []
     for req_info in request_infos:
@@ -70,6 +76,21 @@ def _duplex_row_outputs(request_infos: list[Any]) -> dict[str, Any]:
     # audio follows text on the same resumable scheduler request.
     outputs["duplex_text_input"] = [info.get("text_input") is True for info in duplex_rows]
     outputs["duplex_explicit_reply"] = [info.get("duplex_explicit_reply") is True for info in duplex_rows]
+    outputs[INTERRUPTION_KEY] = [info.get(INTERRUPTION_KEY) is True for info in duplex_rows]
+    # Wire multimodal metadata accepts tensors only. Publish the host identity
+    # with prefill; the orchestrator retains it until this unit finishes.
+    if any(info.get("data_plane") is True for info in duplex_rows):
+        outputs["meta"] = {
+            "duplex_input_item_id_utf8": [
+                torch.tensor(
+                    list(str(payload.get("realtime_item_id") or "").encode("utf-8"))
+                    if row_finished_prefill and isinstance(payload := duplex_info.get("payload"), dict)
+                    else [],
+                    dtype=torch.uint8,
+                )
+                for duplex_info, row_finished_prefill in zip(duplex_rows, completes_prefill, strict=True)
+            ]
+        }
     prompt_rows = []
     for duplex_info in duplex_rows:
         prompt_token_ids = duplex_info.get("duplex_prompt_token_ids")
@@ -77,7 +98,11 @@ def _duplex_row_outputs(request_infos: list[Any]) -> dict[str, Any]:
         # tensor delta. Keep it as row-local metadata so output
         # accumulation replaces the previous value instead of
         # attempting to concatenate variable-length prompts.
-        prompt_rows.append(list(prompt_token_ids) if isinstance(prompt_token_ids, list) else None)
+        if isinstance(prompt_token_ids, list):
+            snapshot = pack_duplex_prompt_ids(prompt_token_ids) if pack_prompt_ids else list(prompt_token_ids)
+        else:
+            snapshot = None
+        prompt_rows.append(snapshot)
     if any(row is not None for row in prompt_rows):
         outputs["duplex_prompt_token_ids"] = prompt_rows
 
@@ -95,13 +120,15 @@ def _duplex_row_outputs(request_infos: list[Any]) -> dict[str, Any]:
         # accumulated metadata over the values later appends publish.
         # Host tensors: every consumer reads them on the host, and a pageable
         # host->device copy per row and key would wait for the whole forward.
-        outputs["meta"] = {
-            key: [
-                torch.tensor([value if isinstance(value, int) and value >= 0 else constant], dtype=torch.long)
-                for value in (special.get(key) for special in special_rows)
-            ]
-            for key, constant in sorted(special_values.items())
-        }
+        outputs.setdefault("meta", {}).update(
+            {
+                key: [
+                    torch.tensor([value if isinstance(value, int) and value >= 0 else constant], dtype=torch.long)
+                    for value in (special.get(key) for special in special_rows)
+                ]
+                for key, constant in sorted(special_values.items())
+            }
+        )
     return outputs
 
 
@@ -165,12 +192,21 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         self.config = config
         self.multimodal_config = multimodal_config
         from vllm_omni.model_executor.models.minicpmo_4_5.config import (
+            has_colocated_npu_duplex_placement,
             patch_minicpmo_remote_config,
+            supports_colocated_npu_duplex_preparation,
         )
 
         patch_minicpmo_remote_config(config)
-
+        additional_config = getattr(vllm_config, "additional_config", None) or {}
         self.model_stage = vllm_config.model_config.model_stage
+        is_duplex = getattr(vllm_config.model_config, "session_mode", "turn") == "duplex"
+        self._colocated_npu_duplex = False
+        if self.model_stage == "llm" and is_duplex and current_omni_platform.is_npu():
+            if has_colocated_npu_duplex_placement(additional_config):
+                self._colocated_npu_duplex = supports_colocated_npu_duplex_preparation()
+            else:
+                logger.info("MiniCPM-o Thinker duplex preparation disabled by the resolved deployment")
         # Turn-mode Thinker outputs (latent, token ids and positions) are all
         # token-aligned, so MRv2 can restore them together on prefix hits.
         # Duplex uses a mutable KV window; Talker owns sampled codec outputs.
@@ -179,11 +215,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         # Thinker reuses native KV only. The Talker reads reply rows, which a
         # new request's hit never covers, and llm2tts takes them from the row
         # ledger.
-        self.supports_mrv2_prefix_cache_outputs = (
-            self.model_stage == "llm"
-            and getattr(vllm_config.model_config, "session_mode", None) == "turn"
-            and getattr(vllm_config, "speculative_config", None) is None
-        )
+        self.supports_mrv2_prefix_cache_outputs = caches_turn_outputs(vllm_config)
         # The Thinker's row ledger needs real token identities even when
         # embeddings are supplied, including during CUDA graph capture/replay.
         self.requires_raw_input_tokens = self.model_stage == "llm"
@@ -298,7 +330,6 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         # preprocess for duplex audio, while the Talker converts the
         # tts_token_ids/tts_hidden_states handoff into its conditioning
         # embeddings and initializes request-local codec generation state.
-        is_duplex = getattr(vllm_config.model_config, "session_mode", "turn") == "duplex"
         self.has_preprocess = self.model_stage == "tts" or (self.model_stage == "llm" and is_duplex)
         # The duplex Thinker also serves media chat requests, whose image,
         # audio and video features come from the native MRv2 encoder.
@@ -323,7 +354,9 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             # constructs the model under the target-device context; the
             # processor is CPU preprocessing, so keep its tensors on the CPU.
             with torch.device("cpu"):
-                self._duplex_data_plane_helper()
+                helper = self._duplex_data_plane_helper()
+            if self._colocated_npu_duplex:
+                self.early_input_prefetch = helper.prefetch_vision_cpu
 
     @property
     def tts_model(self) -> nn.Module | None:
@@ -400,6 +433,17 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 pending_speech_context = (
                     bool(getattr(state, "pending_speech_context", False)) if state is not None else False
                 )
+                if payload.get("type") == "text" and not force_listen and getattr(state, "interrupted_turn", False):
+                    # An unforced text append explicitly requests a new answer.
+                    # After interruption, sampling a continuation marker or EOS
+                    # here can resume the old answer or finish without content.
+                    # Frame this reply with BOS; recording that sample consumes
+                    # the latch. Audio keeps its native listen/speak decision.
+                    bos_id = token_ids.get("tts_bos_token_id", -1)
+                    if 0 <= bos_id < logits.shape[-1]:
+                        logits[row_idx].fill_(float("-inf"))
+                        logits[row_idx].narrow(0, bos_id, 1).fill_(0.0)
+                        continue
                 if is_speech is True:
                     if state is not None:
                         with suppress(Exception):
@@ -844,7 +888,10 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             "seq": _optional_int(duplex.get("seq")),
             "is_speech": bool(payload.get("is_speech", False)),
             "input_text_token_ids": payload.get("text_token_ids"),
+            "text_before_unit": payload.get("text_before_unit") is True,
             "force_listen": payload.get("force_listen") is True,
+            "interruption": payload.get(INTERRUPTION_KEY) is True,
+            "interruption_turn_closed": duplex.get("interruption_turn_closed") is True,
             "stage0_window": window if isinstance(window, dict) else None,
             "text_token_ids": text_token_ids if isinstance(text_token_ids, list) else None,
             "prepend_text_token_ids": prepend_ids,
@@ -858,7 +905,12 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
 
         model_path = getattr(getattr(self.vllm_config, "model_config", None), "model", None)
         device = str(self._module_device(self.thinker if self.thinker is not None else self))
-        helper = MiniCPMO45Stage0DuplexRuntime(self, model_path=model_path, device=device)
+        helper = MiniCPMO45Stage0DuplexRuntime(
+            self,
+            model_path=model_path,
+            device=device,
+            colocated_npu_duplex=getattr(self, "_colocated_npu_duplex", False),
+        )
         self._minicpmo45_duplex_data_plane_helper = helper
         return helper
 
@@ -879,7 +931,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         if self.model_stage != "llm":
             raise NotImplementedError(
                 "MiniCPM-o 4.5 drafters that read target hidden layers (EAGLE-3, DFlash, DSpark) "
-                "need the Thinker stage on model_runner: v2"
+                "need the native Thinker runner"
             )
         super().set_aux_hidden_state_layers(layers)
         language_model = self.get_language_model()
@@ -1048,7 +1100,18 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 >= input_batch.prefill_len_np[:num_reqs]
             )
             if completes_prefill.any():
-                multimodal_outputs.update(_duplex_row_outputs(model_intermediate_buffer))
+                packed = getattr(self, "_colocated_npu_duplex", False)
+                handoff = _duplex_row_outputs(
+                    model_intermediate_buffer,
+                    completes_prefill=completes_prefill,
+                    pack_prompt_ids=packed,
+                )
+                if packed and not getattr(self, "_duplex_packed_prompt_logged", False):
+                    prompts = handoff.get("duplex_prompt_token_ids", ())
+                    if any(isinstance(prompt, bytes) for prompt in prompts):
+                        self._duplex_packed_prompt_logged = True
+                        logger.info("[duplex-packed-prompt] emitted native prompt metadata as bytes")
+                multimodal_outputs.update(handoff)
 
         return OmniOutput(
             text_hidden_states=model_outputs,
@@ -1064,7 +1127,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         if self.model_stage == "tts":
             return self.talker.mrv2_custom_sampler(sampler)
         if self.model_stage == "llm" and getattr(self.vllm_config.model_config, "session_mode", "turn") == "duplex":
-            from vllm_omni.model_executor.models.minicpmo_4_5.duplex.mrv2_sampling import (
+            from vllm_omni.model_executor.models.minicpmo_4_5.duplex.sampling import (
                 MiniCPMO45DuplexSampler,
             )
 

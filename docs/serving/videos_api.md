@@ -221,6 +221,16 @@ corresponding addition. `negative_metadata_mode` accepts `same`, `inverse`, or
 `none` and defaults to `same` for transfer. See the Cosmos3 recipe for complete
 examples.
 
+Set `extra_params.video_encoder_backend` to `"ffmpeg"` to encode non-streaming
+VAE output with the `ffmpeg` executable instead of PyAV. The default is
+`"pyav"`; streaming responses continue to use PyAV fragmented MP4. The ffmpeg
+backend uses MPEG-4 Part 2 (`mpeg4`) by default rather than PyAV's H.264, so
+clients must support that codec. The server rejects combining this backend
+with `preencode_mp4=true`, including when that flag comes from deployment
+sampling defaults, with HTTP 400 before generation. Set
+`extra_params.preencode_mp4` to `false` to override that default when selecting
+ffmpeg.
+
 A client that cannot place the control on the server filesystem can upload one
 control with `control_reference` and identify it with `control_type`. The API
 streams the upload to request-scoped storage, supplies its path to the model,
@@ -240,11 +250,24 @@ curl -s http://localhost:8091/v1/videos/sync \
 
 HTTP redirects for `image_reference.image_url` follow vLLM's
 `VLLM_MEDIA_URL_ALLOW_REDIRECTS` setting. Before starting the server, set it to
-`1` (the default) to allow redirects or `0` to reject them. A redirect target
-can differ from the original host, and vLLM-Omni does not yet fully implement
-upstream vLLM's media URL allowlist protection. Deployments should therefore
-treat remote media URLs as untrusted and choose this setting as part of their
-URL access policy.
+`1` (the default) to allow redirects or `0` to reject them. Each remote media
+URL must resolve to a public IP address, including every redirect target.
+Downloads connect directly to a checked address. Redirect cookies stay within
+the origin that set them. For private media, use an upload where supported or a
+data URL.
+
+Remote and base64 data-URL references are bounded before decoding. Images and
+videos use vLLM's `VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB` limit (256 MiB by default),
+while audio uses `VLLM_MAX_AUDIO_CLIP_FILESIZE_MB` (25 MiB by default). Set
+these environment variables before starting the server to change the limits. A
+non-positive general media limit disables that ceiling. When enabled, the
+general ceiling can further lower the audio limit. An audio limit of zero or
+less rejects non-empty HTTP and data URL audio references.
+HTTP responses are read incrementally and rejected when they exceed the
+applicable limit, including responses without `Content-Length`. The same
+limits apply to the URL fields in `image_reference`, `video_reference`, and
+`audio_reference`. Each remote download also has a 60-second total time limit.
+Responses with non-identity `Content-Encoding` are rejected before decoding.
 
 ### MiniMax H3 Samplers
 
