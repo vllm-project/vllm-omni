@@ -24,7 +24,7 @@ def _flashinfer_ops():
     except ImportError as exc:
         raise RuntimeError(
             "MAGI-2 CUDA routed MoE requires FlashInfer with multi_head_latent_moe and the CuTe DSL backend. "
-            "See recipes/SandAI/MAGI-2-preview-CUDA.md for the tested revision and installation."
+            "See recipes/SandAI/MAGI-2-preview/CUDA.md for the tested revision and installation."
         ) from exc
     return prepare_multi_head_latent_moe_weights, multi_head_latent_moe
 
@@ -36,7 +36,7 @@ def require_flashinfer_moe(device_id: int) -> None:
         sm = "unknown" if capability is None else f"SM{capability.major}{capability.minor}"
         raise RuntimeError(
             f"MAGI-2 CUDA routed MoE requires FlashInfer on SM90, SM100 or SM120/121; got {sm}. "
-            "See recipes/SandAI/MAGI-2-preview-CUDA.md for supported GPUs."
+            "See recipes/SandAI/MAGI-2-preview/CUDA.md for supported GPUs."
         )
     _flashinfer_ops()
 

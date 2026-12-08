@@ -71,9 +71,9 @@ Once `/health` returns HTTP 200, use the generation and `ffprobe` commands for
 your system. Each profile also identifies the pinned experimental adapter used
 for its recorded 540p timings and videos.
 
-- [H200 requests and output checks](MAGI-2-preview-H200.md#generate-and-check-a-clip)
-- [B200 requests and output checks](MAGI-2-preview-B200.md#generate-and-check-a-clip)
-- [RTX PRO 6000 requests and output checks](MAGI-2-preview-RTX-PRO-6000.md#generate-and-check-a-clip)
+- [H200 requests and output checks](H200.md#generate-and-check-a-clip)
+- [B200 requests and output checks](B200.md#generate-and-check-a-clip)
+- [RTX PRO 6000 requests and output checks](RTX-PRO-6000.md#generate-and-check-a-clip)
 
-The [B200 direct head-EP experiment](MAGI-2-preview-B200.md#replay-the-paired-requests)
+The [B200 direct head-EP experiment](B200.md#replay-the-paired-requests)
 has a separate instrumented server and replay procedure.

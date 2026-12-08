@@ -44,7 +44,7 @@ def test_missing_flashinfer_exports_report_installation(monkeypatch):
     monkeypatch.setattr(mh_moe.current_omni_platform, "get_device_capability", lambda _: DeviceCapability(9, 0))
     monkeypatch.setitem(sys.modules, "flashinfer.fused_moe", ModuleType("flashinfer.fused_moe"))
     mh_moe._flashinfer_ops.cache_clear()
-    with pytest.raises(RuntimeError, match="MAGI-2-preview-CUDA.md"):
+    with pytest.raises(RuntimeError, match="MAGI-2-preview/CUDA.md"):
         mh_moe.require_flashinfer_moe(0)
 
 
