@@ -686,7 +686,26 @@ class MiniCPMO45Stage0DuplexRuntime:
 
     def _stage_prefill_embeddings_only(self, state, audio_waveform, **kwargs: Any) -> dict[str, object]:
         """Run :meth:`_stage_prefill_steps` for one append, encoding its units one at a time."""
-        return self._run_prefill_steps([self._stage_prefill_steps(state, audio_waveform, **kwargs)])[0]
+        steps = [self._stage_prefill_steps(state, audio_waveform, **kwargs)]
+        graphs = getattr(getattr(self, "thinker", None), "_duplex_audio_cuda_graph_encoder", None)
+        if (
+            getattr(graphs, "isolated_pool", False) is True
+            and kwargs.get("video_frames")
+            and kwargs.get("encoded_frames") is None
+            and audio_waveform is not None
+            and len(audio_waveform)
+        ):
+            import torch
+
+            stream = getattr(self, "_audio_side_stream", None)
+            if stream is None:
+                self._audio_side_stream = stream = torch.Stream(device=graphs.device)
+            # At this point no camera work for this append has been launched.
+            # Prior audio caches or weights used by the singleton can come from the main stream.
+            owner = torch.accelerator.current_stream(graphs.device)
+            stream.wait_stream(owner)
+            return self._run_prefill_steps(steps, streams=(stream, owner))[0]
+        return self._run_prefill_steps(steps)[0]
 
     @staticmethod
     def take_staged_prefill(
@@ -726,7 +745,9 @@ class MiniCPMO45Stage0DuplexRuntime:
         for (state, _, kwargs), result in zip(appends, self._run_prefill_steps(steps), strict=True):
             state.staged_prefill = ((kwargs.get("epoch"), kwargs["seq"]), result)
 
-    def _run_prefill_steps(self, steps: list[_PrefillSteps]) -> list[dict[str, object]]:
+    def _run_prefill_steps(
+        self, steps: list[_PrefillSteps], *, streams: tuple[torch.Stream, torch.Stream] | None = None
+    ) -> list[dict[str, object]]:
         """Drive prefills to completion, encoding each round's pending units together."""
         results: list[dict[str, object] | None] = [None] * len(steps)
         pending: list[tuple[int, _MiniCPMO45AudioEncodeRequest]] = []
@@ -743,7 +764,10 @@ class MiniCPMO45Stage0DuplexRuntime:
             advance(index, None, first=True)
         while pending:
             round_, pending = pending, []
-            embeds = self._stage_audio_embeddings_batch([request for _, request in round_])
+            requests = [request for _, request in round_]
+            embeds = self._stage_audio_embeddings_batch(requests, streams=streams)
+            # Only the first unit in an append carries the camera frames.
+            streams = None
             for (index, _), embed in zip(round_, embeds, strict=True):
                 advance(index, embed)
         return cast("list[dict[str, object]]", results)
@@ -1571,6 +1595,8 @@ class MiniCPMO45Stage0DuplexRuntime:
     def _stage_audio_embeddings_batch(
         self,
         requests: list[_MiniCPMO45AudioEncodeRequest],
+        *,
+        streams: tuple[torch.Stream, torch.Stream] | None = None,
     ) -> list[torch.Tensor | None]:
         """Encode one unit per request (distinct sessions); those the batched encoder takes share one pass."""
         results: list[torch.Tensor | None] = [None] * len(requests)
@@ -1587,35 +1613,46 @@ class MiniCPMO45Stage0DuplexRuntime:
                 results[index] = self._stage_audio_embeddings(request.batch_feature, state=request.state)
             else:
                 batched.append((index, request, chunk))
-        if batched:
-            groups = [batched]
-            if native_cache:
-                compatible: dict[tuple[object, ...], list[tuple[int, _MiniCPMO45AudioEncodeRequest, Any]]] = {}
-                for item in batched:
-                    _, _, chunk = item
-                    key = (chunk.features.shape, chunk.features.dtype, chunk.features.device, chunk.prefix_extra_frames)
-                    compatible.setdefault(key, []).append(item)
-                # Packing more than two units can select a different BF16 linear kernel on Ascend.
-                groups = [group[i : i + 2] for group in compatible.values() for i in range(0, len(group), 2)]
-            for group in groups:
-                if encoder is not None and (not native_cache or len(group) == 2):
-                    try:
-                        embeds, caches = encoder([chunk for _, _, chunk in group])
-                    except (RuntimeError, NotImplementedError):
-                        if not native_cache:
-                            raise
-                        self._batched_audio_encoder_fn = encoder = None
-                        logger.warning(
-                            "MiniCPM-o Ascend streaming audio batch failed; encoding per session", exc_info=True
-                        )
+        if not batched:
+            return results
+        groups = [batched]
+        if native_cache:
+            compatible: dict[tuple[object, ...], list[tuple[int, _MiniCPMO45AudioEncodeRequest, Any]]] = {}
+            for item in batched:
+                _, _, chunk = item
+                key = (chunk.features.shape, chunk.features.dtype, chunk.features.device, chunk.prefix_extra_frames)
+                compatible.setdefault(key, []).append(item)
+            # Packing more than two units can select a different BF16 linear kernel on Ascend.
+            groups = [group[i : i + 2] for group in compatible.values() for i in range(0, len(group), 2)]
+        for group in groups:
+            if encoder is not None and (not native_cache or len(group) == 2):
+                chunks = [chunk for _, _, chunk in group]
+                try:
+                    if streams is not None and len(requests) == 1 and chunks[0].features.device.type == "cpu":
+                        audio_stream, owner = streams
+                        try:
+                            with audio_stream:
+                                embeds, caches = encoder(chunks)
+                        finally:
+                            owner.wait_stream(audio_stream)
+                        for embed in embeds:
+                            if embed is not None:
+                                embed.record_stream(owner)
                     else:
-                        for (index, request, _), embed, cache in zip(group, embeds, caches, strict=True):
-                            assert request.state is not None
-                            request.state.audio_past_key_values = cache
-                            results[index] = embed
-                        continue
-                for index, request, _ in group:
-                    results[index] = self._stage_audio_embeddings(request.batch_feature, state=request.state)
+                        embeds, caches = encoder(chunks)
+                except (RuntimeError, NotImplementedError):
+                    if not native_cache:
+                        raise
+                    self._batched_audio_encoder_fn = encoder = None
+                    logger.warning("MiniCPM-o Ascend streaming audio batch failed; encoding per session", exc_info=True)
+                else:
+                    for (index, request, _), embed, cache in zip(group, embeds, caches, strict=True):
+                        assert request.state is not None
+                        request.state.audio_past_key_values = cache
+                        results[index] = embed
+                    continue
+            for index, request, _ in group:
+                results[index] = self._stage_audio_embeddings(request.batch_feature, state=request.state)
         return results
 
     def _batched_audio_encoder(self) -> Callable[[list[Any]], tuple[list[Any], list[Any]]] | None:

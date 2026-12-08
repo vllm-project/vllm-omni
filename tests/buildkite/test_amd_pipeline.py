@@ -5035,7 +5035,7 @@ def test_hunyuanvideo15_nightly_feature_allocation(label: str, gpus: int, nodes:
     assert int(timeout.removesuffix("m")) < step["timeout_in_minutes"]
     assert step["artifact_paths"] == [f"artifacts/{artifact}/**/*"]
     assert args[:-2] == [f"tests/e2e/online_serving/test_hunyuan_video_15_expansion.py::{node}" for node in nodes]
-    assert args[-2:] == ["-m", f"full_model and diffusion and rocm and MI325 and cards_{gpus}"]
+    assert args[-2:] == ["-m", f"slow and diffusion and rocm and MI325 and cards_{gpus}"]
 
 
 _NIGHTLY_SMOKES_PROMOTIONS = (
@@ -5244,7 +5244,7 @@ _LINGBOT_EXPANSION_NIGHTLY_JOBS = (
         "LingBot-Video Dense Batch CFG",
         1,
         "rocm-lingbot-dense-batch-cfg",
-        ("tests/e2e/online_serving/test_lingbot_video_expansion.py::test_batch_cfg_extra_params",),
+        ("tests/e2e/online_serving/test_lingbot_video.py::test_batch_cfg_extra_params",),
     ),
     (
         "LingBot-Video MoE Image and Video Modes",
@@ -5293,7 +5293,7 @@ def test_lingbot_expansion_has_separate_blocking_nightly_jobs(
         artifact_slug,
         *nodes,
         "-m",
-        "full_model and diffusion and rocm and MI325 and cards_1",
+        "slow and diffusion and rocm and MI325 and cards_1",
     ]
 
     for pipeline_path in (AMD_READY_PIPELINE, AMD_MERGE_PIPELINE):

@@ -168,14 +168,6 @@ def _coerce_token_id_list(value):
     return out
 
 
-def _to_transport_list(value):
-    if hasattr(value, "detach"):
-        value = value.detach().cpu()
-    if isinstance(value, torch.Tensor):
-        return value.tolist()
-    return value
-
-
 def _coerce_int(value):
     # Output accumulation can concatenate repeated scalar metadata snapshots.
     while isinstance(value, (list, tuple)):
@@ -1346,12 +1338,7 @@ def llm2tts(
             )
         if ref_audio is not None:
             ref_waveform, ref_sr = ref_audio
-            set_ref_audio(
-                model_intermediate_buffer,
-                _to_transport_list(ref_waveform) if is_native_duplex_handoff else pack_handoff_tensor(ref_waveform),
-                ref_sr,
-            )
-        handoff_hidden = _to_transport_list(tts_hidden_slice) if is_native_duplex_handoff else tts_hidden_slice
+            set_ref_audio(model_intermediate_buffer, pack_handoff_tensor(ref_waveform), ref_sr)
         turn_text_ends_sentence = False
         if is_native_duplex_handoff:
             if handoff_ids is None:
@@ -1359,7 +1346,7 @@ def llm2tts(
         set_tts_handoff(
             model_intermediate_buffer,
             handoff_ids,
-            pack_handoff_tensor(handoff_hidden) if isinstance(handoff_hidden, torch.Tensor) else handoff_hidden,
+            pack_handoff_tensor(tts_hidden_slice) if isinstance(tts_hidden_slice, torch.Tensor) else tts_hidden_slice,
         )
         if is_native_duplex_handoff:
             # Always write the flag: the connector merges per-request meta across
@@ -1377,7 +1364,7 @@ def llm2tts(
 
         condition_sequence_state = None
         condition_sequence_value = None
-        if handoff_ids is not None and handoff_hidden is not None:
+        if handoff_ids is not None and tts_hidden_slice is not None:
             # The condition ends with <audio_bos>; offline and closed turn-end
             # conditions put <text_eos> before it.
             if speech_flush:
@@ -1388,7 +1375,7 @@ def llm2tts(
             else:
                 # Empty conditions use Talker's two boundary embeddings.
                 condition_suffix_length = 2
-            condition_length = max(len(handoff_ids), len(handoff_hidden)) + condition_suffix_length
+            condition_length = max(len(handoff_ids), len(tts_hidden_slice)) + condition_suffix_length
             # Dummy ids only reserve scheduler slots; prefill overwrites the
             # embeddings. Talker.sample() blanks the whole prompt out of the
             # repetition penalty, so codec id 0 is not taxed from step one.
