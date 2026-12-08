@@ -11,6 +11,8 @@ from vllm.triton_utils import tldevice as libdevice
 
 from vllm_omni.platforms import current_omni_platform
 
+from ..utils import is_gpu_tensor
+
 
 @triton.jit
 def _maximum_with_nan(left, right):
@@ -111,7 +113,60 @@ def _quantize_rows(flat: Tensor, group_size: int) -> tuple[Tensor, Tensor]:
     return quantized, scales
 
 
+@triton.jit
+def _dequantize_groups(
+    QUANTIZED,
+    SCALES,
+    OUTPUT,
+    ROWS: tl.constexpr,
+    K: tl.constexpr,
+    GROUPS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    rows = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    group = tl.program_id(1).to(tl.int64)
+    lanes = tl.arange(0, BLOCK_K)
+    columns = group * GROUP_SIZE + lanes
+    valid = (rows[:, None] < ROWS) & (lanes[None, :] < GROUP_SIZE)
+    offsets = rows[:, None] * K + columns[None, :]
+    values = tl.load(QUANTIZED + offsets, valid, other=0).to(tl.float32)
+    scale = tl.load(SCALES + rows * GROUPS + group, rows < ROWS, other=0)
+    tl.store(OUTPUT + offsets, values * scale[:, None], valid)
+
+
+def _dequantize_rows_bf16(quantized: Tensor, scales: Tensor) -> Tensor:
+    rows, k = quantized.shape
+    groups = scales.shape[1]
+    group_size = k // groups
+    block_k = max(32, triton.next_power_of_2(group_size))
+    out = torch.empty((rows, k), device=quantized.device, dtype=torch.bfloat16)
+    if rows:
+        _dequantize_groups[(triton.cdiv(rows, 16), groups)](
+            quantized,
+            scales,
+            out,
+            rows,
+            k,
+            groups,
+            group_size,
+            16,
+            block_k,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+    return out
+
+
 def _int8_matmul(quantized, scales, weight, weight_scale, output):
+    if quantized.device.type == "musa":
+        act_bf16 = _dequantize_rows_bf16(quantized, scales)
+        weight_bf16 = _dequantize_rows_bf16(weight, weight_scale)
+        mm_out = torch.mm(act_bf16, weight_bf16.T, out=output if output.dtype == torch.bfloat16 else None)
+        if output.dtype != torch.bfloat16:
+            output.copy_(mm_out)
+        return
     m, k = quantized.shape
     n, groups = weight_scale.shape
     group_size = k // groups
@@ -141,8 +196,8 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output):
 
 def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
     """Apply [N,K] INT8 weights with FP32 [N,K/G] scales; keep x's dtype and leading shape."""
-    if not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        raise ValueError("INT8 linear requires CUDA FP16, BF16 or FP32 activations")
+    if not is_gpu_tensor(x) or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError("INT8 linear requires GPU FP16, BF16 or FP32 activations")
     k = x.shape[-1]
     if weight.ndim != 2 or weight_scale.ndim != 2:
         raise ValueError("INT8 weights and scales must be two-dimensional")
@@ -265,6 +320,43 @@ def _w4a8_quantize_rows(flat: Tensor, inv_smooth: Tensor) -> tuple[Tensor, Tenso
     return quantized, row_scale
 
 
+@triton.jit
+def _unpack_w4a8_weight_bf16(
+    WEIGHT,
+    GROUP_SCALE,
+    CHANNEL_SCALE,
+    OUT,
+    N: tl.constexpr,
+    PADDED_K: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    rows = tl.program_id(0).to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
+    k = tl.program_id(1).to(tl.int64) * BLOCK_K + tl.arange(0, BLOCK_K)
+    valid_n = rows < N
+    valid_k = k < PADDED_K
+    byte_offset = (k // 128) * 64 + (k % 64)
+    packed = tl.load(
+        WEIGHT + rows[:, None] * (PADDED_K // 2) + byte_offset[None, :],
+        valid_n[:, None] & valid_k[None, :],
+        other=0,
+    ).to(tl.int32)
+    nibble = (packed >> (((k % 128) // 64) * 4)[None, :]) & 15
+    gscale = tl.load(
+        GROUP_SCALE + rows[:, None] * (PADDED_K // 16) + (k // 16)[None, :],
+        valid_n[:, None] & valid_k[None, :],
+        other=0,
+    ).to(tl.int32)
+    magnitude = (nibble & 7) * gscale
+    signed_w = tl.where((nibble & 8) != 0, -magnitude, magnitude).to(tl.float32)
+    cscale = tl.load(CHANNEL_SCALE + rows, valid_n, other=0)
+    tl.store(
+        OUT + rows[:, None] * PADDED_K + k[None, :],
+        signed_w * cscale[:, None],
+        valid_n[:, None] & valid_k[None, :],
+    )
+
+
 def _packed_matmul_into(
     quantized: Tensor,
     row_scale: Tensor,
@@ -274,6 +366,26 @@ def _packed_matmul_into(
     output: Tensor,
 ) -> None:
     m, n = output.shape
+    if quantized.device.type == "musa":
+        padded_k = quantized.shape[1]
+        weight_bf16 = torch.empty((n, padded_k), device=quantized.device, dtype=torch.bfloat16)
+        _unpack_w4a8_weight_bf16[(triton.cdiv(n, 16), triton.cdiv(padded_k, 128))](
+            weight,
+            group_scale,
+            channel_scale,
+            weight_bf16,
+            n,
+            padded_k,
+            16,
+            128,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+        act_bf16 = (quantized.float() * row_scale.unsqueeze(1)).to(torch.bfloat16)
+        mm_out = torch.mm(act_bf16, weight_bf16.T, out=output if output.dtype == torch.bfloat16 else None)
+        if output.dtype != torch.bfloat16:
+            output.copy_(mm_out)
+        return
     _packed_matmul[(triton.cdiv(m, 16), triton.cdiv(n, 64))](
         quantized,
         row_scale,
@@ -301,8 +413,8 @@ def w4a8_linear(
     inv_smooth: Tensor,
 ) -> Tensor:
     """Apply the inverse-smoothed W4A8 projection with rowwise A8 quantization."""
-    if not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        raise ValueError("W4A8 requires CUDA FP16, BF16 or FP32 activations")
+    if not is_gpu_tensor(x) or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError("W4A8 requires GPU FP16, BF16 or FP32 activations")
     if x.ndim < 1 or x.shape[-1] < 1 or weight.ndim != 2 or weight.shape[0] < 1:
         raise ValueError("W4A8 requires a nonempty input dimension and a two-dimensional weight")
     k, n = x.shape[-1], weight.shape[0]
