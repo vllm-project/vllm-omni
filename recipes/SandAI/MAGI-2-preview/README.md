@@ -1,8 +1,6 @@
 # SandAI MAGI-2 Preview
 
-Choose the guide for your four-GPU NVIDIA deployment. Each guide covers the
-checkpoint download, how to start the TP1/SP4 service, and how to generate and
-verify a 10-second video with stereo audio.
+Choose the serving command for the four GPUs on your host.
 
 | GPUs on one host | Four-GPU deployment guide |
 | --- | --- |
