@@ -194,11 +194,12 @@ def _one(
     return member.forward(batch, [member], member_inputs=[member_input])
 
 
-def test_request_and_cell_use_the_causvid_sampler():
+def test_request_cell_and_legacy_import_use_the_causvid_sampler():
     from vllm_omni.diffusion.models.causvid_wan.pipeline_causvid_wan import FlowEuler as RequestFlowEuler
     from vllm_omni.diffusion.models.causvid_wan.wan_cell import FlowEuler as CellFlowEuler
+    from vllm_omni.experimental.ar_diffusion.flow_euler import FlowEuler as LegacyFlowEuler
 
-    assert RequestFlowEuler is CellFlowEuler is FlowEuler
+    assert RequestFlowEuler is CellFlowEuler is LegacyFlowEuler is FlowEuler
 
 
 @pytest.mark.parametrize(
