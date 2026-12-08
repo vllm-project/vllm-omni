@@ -30,8 +30,9 @@ the Snake activation buffers.
 
 The fused RNG kernel preserves native FP32 Philox values and generator offsets
 for independent seeded rows with vocabulary 2048, including reordered requests
-and graph padding. Unsupported layouts and shared or unseeded generators use
-the native draws. Changes to ATen’s uniform draw mapping require checking the
+and graph padding. When fusion is enabled on CUDA, the Talker warms the kernel
+at startup using one row and a private generator. Unsupported layouts and shared
+or unseeded generators use the native draws. Changes to ATen’s uniform draw mapping require checking the
 CUDA value and generator-state parity again.
 
 One English SeedTTS C64 run per setting on the same two L20X GPUs at
