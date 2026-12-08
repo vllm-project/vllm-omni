@@ -1213,7 +1213,10 @@ class DuplexEngineSession:
                 if self.actions.open_scope_response_id != response_id:
                     self.ensure_capture_retention_room()
                 self.actions.bind_response(
-                    response_id, epoch=self.epoch, turn_id=self._response.active_response_turn_id
+                    response_id,
+                    epoch=self.epoch,
+                    turn_id=self._response.active_response_turn_id,
+                    response_index=self.capture_response_count,
                 )
             except ActionLedgerError as exc:
                 self._defer_capture_failure(exc)
@@ -1226,13 +1229,18 @@ class DuplexEngineSession:
         response is bound belong to one listening scope, from the first of them
         until a response binds or the epoch advances; they carry ``-(scope + 1)``
         for the session's ``scope``-th listening scope, so no two scopes of a
-        session share a derived seed.
+        session share a derived seed. The first of them opens the scope in the
+        ledger, so a bind that precedes its payload seals it with its index.
         """
         if self.active_response_id is not None:
             return self.capture_response_count
         if not self.capture_listening_scope_open:
             self.capture_listening_scope_count += 1
             self.capture_listening_scope_open = True
+            if self.actions is not None:
+                self.actions.open_listening_scope(
+                    -self.capture_listening_scope_count, epoch=self.epoch, turn_id=self.turn_id
+                )
         return -self.capture_listening_scope_count
 
     def pop_ended_response_stage_metrics(self, response_id: object) -> dict[str, dict[str, object]] | None:

@@ -11,7 +11,8 @@ including forced kinds; a unit's per-step deliveries fold into one record;
 each forced action drains with its own per-action provenance; capture off
 stamps nothing; each scope's appends carry their own index and each set
 derives its own seed, a unit in flight when its scope seals folding back into
-that set; validation failure closes the session; retention
+that set, a response cancelled before its first payload still claiming that
+payload; validation failure closes the session; retention
 spills into the terminal cache so a multi-turn episode never overflows; the
 terminating funnel owns the seal status; close mid-response returns the partial
 set sealed.
@@ -325,6 +326,103 @@ async def test_cancelled_response_unit_in_flight_folds_into_its_sealed_set() -> 
             (response_id, "truncated_cancel", (20, 21), capture_seed(7, 0, 1)),
             (None, "completed", (11, LISTEN_TOKEN_ID), capture_seed(7, 0, -1)),
         ]
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_listen_payload_landing_after_a_bind_folds_into_its_sealed_listening_set() -> None:
+    """A response bound between a listening append's submission and its payload.
+
+    The cancel's control append opened the listening scope when it was submitted,
+    so the next bind seals that scope with its index; the late payload folds back
+    into it instead of seeding the response scope, and the response's own payload
+    contradicts nothing.
+    """
+    h = await open_capture_harness()
+    try:
+        first_response = h.session.begin_response(turn_id=h.session.turn_id)
+        await h.run(append_audio())
+        request_id = h.stage0_request_id()
+        events = await h.deliver_and_settle(
+            _speak_output(request_id, token_id=20),
+            stage_id=0,
+            segment_finished=False,
+            capture_payload=_drawn_payload(h, seq=1, token_ids=(20,)),
+        )
+        events += await h.run(commands.CancelResponse(event_id="evt_cancel"))
+        second_response = h.session.begin_response(turn_id=h.session.turn_id)
+        await h.run(append_audio())
+        events += await h.deliver_and_settle(
+            listen_output(request_id),
+            stage_id=0,
+            segment_finished=True,
+            capture_payload=_drawn_payload(h, seq=2, submission=1, unit_index=2),
+        )
+        events += await h.deliver_and_settle(
+            _speak_output(request_id, token_id=21),
+            stage_id=0,
+            segment_finished=False,
+            capture_payload=_drawn_payload(h, seq=3, submission=2, unit_index=3, token_ids=(21,)),
+        )
+        assert "error" not in types(events), events
+        assert [_stamped_scope(h, i) for i in range(len(h.port.submissions))] == [1, -1, 2]
+        sets = await drain_after_close(h)
+        assert [(set_.response_id, set_.status, set_.token_ids, set_.effective_seed) for set_ in sets] == [
+            (second_response, "truncated_close", (21,), capture_seed(7, 0, 2)),
+            (None, "completed", (11, LISTEN_TOKEN_ID), capture_seed(7, 0, -1)),
+            (first_response, "truncated_cancel", (20,), capture_seed(7, 0, 1)),
+        ]
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_cancel_before_the_first_response_payload_folds_that_payload_into_its_sealed_set() -> None:
+    """A response cancelled after its append was submitted but before any payload landed.
+
+    Its scope index is recorded at the bind, so the sealed empty set still claims
+    the unit drawn under it. Opened as listening instead, that unit would seed
+    the scope the cancel's control opened, and the next listening unit would
+    contradict it.
+    """
+    h = await open_capture_harness()
+    try:
+        await h.run(append_audio())
+        request_id = h.stage0_request_id()
+        events = await h.deliver_and_settle(
+            listen_output(request_id),
+            stage_id=0,
+            segment_finished=True,
+            capture_payload=_drawn_payload(h, seq=1),
+        )
+        response_id = h.session.begin_response(turn_id=h.session.turn_id)
+        await h.run(append_audio())
+        events += await h.run(commands.CancelResponse(event_id="evt_cancel"))
+        events += await h.deliver_and_settle(
+            _speak_output(request_id, token_id=20),
+            stage_id=0,
+            segment_finished=False,
+            capture_payload=_drawn_payload(h, seq=2, submission=1, unit_index=2, token_ids=(20,)),
+        )
+        events += await h.deliver_and_settle(
+            listen_output(request_id),
+            stage_id=0,
+            segment_finished=True,
+            capture_payload=_drawn_payload(h, seq=3, unit_index=3),
+        )
+        assert "error" not in types(events), events
+        assert [_stamped_scope(h, i) for i in range(len(h.port.submissions))] == [-1, 1, -2]
+        sets = await drain_after_close(h)
+        assert [(set_.response_id, set_.status, set_.token_ids, set_.effective_seed) for set_ in sets] == [
+            (None, "truncated_close", (11, LISTEN_TOKEN_ID), capture_seed(7, 0, -2)),
+            (response_id, "truncated_cancel", (20,), capture_seed(7, 0, 1)),
+            (None, "completed", (11, LISTEN_TOKEN_ID), capture_seed(7, 0, -1)),
+        ]
+        cancelled = next(set_ for set_ in sets if set_.response_id == response_id)
+        assert cancelled.num_units() == 1
+        assert cancelled.unit_offsets == (0, 1)
+        assert cancelled.input_origins == ("client",)
     finally:
         await close_harness(h)
 

@@ -132,8 +132,12 @@ producer derives one seed and generator per `(session_id, epoch, scope index)`.
 A unit still in flight when its scope seals folds back into that sealed set
 while it is inside the retention window — the listening unit in flight at a
 response bind, the response unit drawn before a cancel sealed its response. It
-is recognized by the scope index it was drawn under and by continuing that
-scope's last unit, with or without a seed.
+is recognized by the scope index it was drawn under, with or without a seed: a
+response scope carries its index from its bind, so a response cancelled before
+its first payload still claims its late unit; a listening scope is opened in the
+ledger when its first append is submitted, so a bind that lands before that
+append's payload still seals it with its index and the late payload folds back.
+Beyond a set's first unit the straggler must continue that set's last unit.
 
 Each record set carries flat token-level arrays (`token_ids`, `logprobs`,
 `action_kinds`, `reason_codes`, `stream_names`), per-unit columns
@@ -310,8 +314,10 @@ generator map is the sampling metadata's own.
 - `tests/engine/duplex/test_action_ledger.py`: schema strictness and the
   universal/namespaced split, ordering and stale-seq rejection, unit folding,
   per-action provenance kept per action, a unit in flight when its scope seals
-  folding back into that set (listening at a bind, response at a cancel), the
-  four seal statuses, retention overflow without a sink, the wire roundtrip.
+  folding back into that set (listening at a bind, response at a cancel, a
+  response cancelled before its first payload, a listening payload landing after
+  a bind), the four seal statuses,
+  retention overflow without a sink, the wire roundtrip.
 - `tests/engine/duplex/test_action_capture_session.py`: the real manager,
   runner and model channel against scripted stage outputs — capture off
   stamps nothing, the scope index each append's envelope carries (a

@@ -168,12 +168,30 @@ class SessionActionLedger:
 
     # ---- scope lifecycle ----
 
-    def bind_response(self, response_id: str, *, epoch: int, turn_id: int) -> None:
-        """Open a response scope, sealing any open scope as completed."""
+    def bind_response(self, response_id: str, *, epoch: int, turn_id: int, response_index: int) -> None:
+        """Open a response scope, sealing any open scope as completed.
+
+        ``response_index`` is the scope index the response's appends carry. It is
+        recorded here, not on the first payload, so a scope sealed before any
+        payload landed still recognizes its late payloads.
+        """
         if self._open is not None and self._open.response_id == response_id:
             return
         self._seal_open(STATUS_COMPLETED)
-        self._open = _OpenScope(response_id=response_id, epoch=epoch, turn_id=turn_id)
+        self._open = _OpenScope(response_id=response_id, epoch=epoch, turn_id=turn_id, response_index=response_index)
+
+    def open_listening_scope(self, response_index: int, *, epoch: int, turn_id: int) -> None:
+        """Open the listening scope when its first append is submitted, if none is open.
+
+        A response can bind before that append's first payload lands (an explicit
+        ``response.create`` or a commit fence adopted in between). Opening the
+        scope here lets the bind seal it with its index, so the late payload
+        folds back instead of seeding the response scope.
+        """
+        if self._open is None:
+            self._open = _OpenScope(response_id=None, epoch=epoch, turn_id=turn_id, response_index=response_index)
+        elif self._open.is_listening and self._open.response_index is None:
+            self._open.response_index = response_index
 
     def _require_open(self, *, epoch: int, response_id: str | None, turn_id: int) -> _OpenScope:
         if self._open is None:
@@ -322,8 +340,9 @@ class SessionActionLedger:
         before it lands: the listening unit in flight when a response bind
         seals listening, or the response unit in flight when a cancel seals its
         response. Such a payload carries the scope index it was drawn under,
-        not that of any scope now open, and continues the sealed scope's last
-        unit. ``None`` means this payload is not that straggler. Only a sealed
+        not that of any scope now open. It continues the sealed scope's last
+        unit, or opens the first unit of a scope that sealed before any payload
+        landed. ``None`` means this payload is not that straggler. Only a sealed
         set still in the retention window can be reached.
         """
         payload_index = record.get("response_index")
@@ -349,7 +368,7 @@ class SessionActionLedger:
                 raise ActionLedgerError(
                     f"capture payload seed {seed} contradicts sealed scope {key} seed {sealed.effective_seed}"
                 )
-            if last_seq is None or last_unit is None or seq <= last_seq or unit_index < last_unit:
+            if last_seq is not None and last_unit is not None and (seq <= last_seq or unit_index < last_unit):
                 raise ActionLedgerError(
                     f"capture payload seq {seq} unit_index {unit_index} is not a monotone continuation "
                     f"of sealed scope {key}"
@@ -377,13 +396,14 @@ class SessionActionLedger:
         seq: int,
         unit_index: int,
         stage_id: int,
-        last_unit: int,
+        last_unit: int | None,
         seed: int | None,
     ) -> DuplexActionRecordSet:
         """Append one payload's columns onto a sealed set, folding a repeated unit index.
 
-        A seed the sealed scope never had is recorded from the first late step that
-        carries one; later late steps must agree with it.
+        ``last_unit`` is ``None`` for a set that sealed before its first payload;
+        the payload opens that unit. A seed the sealed scope never had is recorded
+        from the first late step that carries one; later late steps must agree with it.
         """
         effective_seed = sealed.effective_seed if sealed.effective_seed is not None else seed
         count = len(record["token_ids"])
@@ -406,7 +426,7 @@ class SessionActionLedger:
         model = dict(sealed.model)
         _merge_model_extension(model, record.get("model") or {})
         stream_values = tuple(streams.values())
-        if unit_index == last_unit:
+        if last_unit is not None and unit_index == last_unit:
             offsets = sealed.unit_offsets[:-1] + (sealed.unit_offsets[-1] + count,)
             unit_terminators = sealed.terminators[:-1] + (sealed.terminators[-1] + terminators,)
             unit_model_actions = sealed.model_actions[:-1] + (sealed.model_actions[-1] + model_actions,)

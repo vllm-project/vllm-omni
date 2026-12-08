@@ -145,7 +145,7 @@ def test_ingest_orders_units_and_derives_records() -> None:
     ledger.ingest(_payload(seq=1), epoch=0, turn_id=1, response_id=None, stage_id=0, input_modality="")
     ledger.ingest(_payload(seq=2), epoch=0, turn_id=1, response_id=None, stage_id=0, input_modality="")
     # A new response beginning seals the listening period as completed.
-    ledger.bind_response("r1", epoch=0, turn_id=2)
+    ledger.bind_response("r1", epoch=0, turn_id=2, response_index=1)
 
     [set_] = ledger.take_terminal_sets()
     assert set_.status == "completed"
@@ -167,7 +167,7 @@ def test_failed_submit_annotation_does_not_label_the_next_unit() -> None:
     ledger.discard_input_annotation(0, failed)
     ledger.discard_input_annotation(0, failed)
     ledger.ingest(_payload(seq=4, unit_index=0), epoch=0, turn_id=1, response_id=None, stage_id=0, input_modality="")
-    ledger.bind_response("r1", epoch=0, turn_id=2)
+    ledger.bind_response("r1", epoch=0, turn_id=2, response_index=1)
     [set_] = ledger.take_terminal_sets()
     assert set_.input_origins == ("client",)
     assert set_.input_commit_ns == (2,)
@@ -201,7 +201,7 @@ def test_input_origin_follows_submit_order_not_the_capture_seq() -> None:
     ledger.ingest(_payload(seq=9, unit_index=1), epoch=0, turn_id=1, response_id=None, stage_id=0, input_modality="")
     # A continuation the model minted has no append behind it.
     ledger.ingest(_payload(seq=10, unit_index=2), epoch=0, turn_id=1, response_id=None, stage_id=0, input_modality="")
-    ledger.bind_response("r1", epoch=0, turn_id=2)
+    ledger.bind_response("r1", epoch=0, turn_id=2, response_index=1)
     [set_] = ledger.take_terminal_sets()
     assert set_.input_origins == ("client", "client", "engine")
     assert set_.input_commit_ns == (1, 2, None)
@@ -219,7 +219,7 @@ def test_reordering_and_stale_seq_are_session_fatal() -> None:
 def test_decode_steps_of_one_unit_fold_into_a_single_record() -> None:
     """A model unit arrives as one payload per decode step, all stamped with the unit's counter."""
     ledger = SessionActionLedger(session_id="s1")
-    ledger.bind_response("r1", epoch=0, turn_id=1)
+    ledger.bind_response("r1", epoch=0, turn_id=1, response_index=1)
     ledger.note_input_unit(0, 1, modality="audio", origin="engine", commit_ns=101)
     boundary = {"token_id": 5, "kind": "chunk_eos"}
     restated = {"token_id": 5, "kind": "chunk_eos"}
@@ -257,7 +257,7 @@ def test_decode_steps_of_one_unit_fold_into_a_single_record() -> None:
 
 def test_a_new_unit_counter_opens_a_record_and_a_behind_one_is_fatal() -> None:
     ledger = SessionActionLedger(session_id="s1")
-    ledger.bind_response("r1", epoch=0, turn_id=1)
+    ledger.bind_response("r1", epoch=0, turn_id=1, response_index=1)
     assert _ingest_r1(ledger, _payload(seq=1, unit_index=7)) == 0
     assert _ingest_r1(ledger, _payload(seq=2, unit_index=7)) == 0
     assert _ingest_r1(ledger, _payload(seq=3, unit_index=8, token_ids=(13,), logprobs=(-0.5,))) == 1
@@ -285,7 +285,7 @@ def test_response_binding_promotes_listening_scope() -> None:
     # The response binding trails the speaking unit; the listening scope is
     # promoted in place so ordering holds.
     ledger.ingest(_payload(seq=2), epoch=0, turn_id=1, response_id="r1", stage_id=0, input_modality="")
-    ledger.bind_response("r1", epoch=0, turn_id=1)
+    ledger.bind_response("r1", epoch=0, turn_id=1, response_index=1)
 
     # Promoted in place: the scope keeps its units and now answers to r1.
     assert ledger.open_scope_response_id == "r1"
@@ -300,7 +300,7 @@ def test_bind_response_seals_a_pure_listening_scope() -> None:
     ledger.ingest(_payload(seq=1), epoch=0, turn_id=1, response_id=None, stage_id=0, input_modality="")
     # No promotion ever happened (the response's first payload has not
     # arrived); the engine opening the response seals the listening period.
-    ledger.bind_response("r1", epoch=0, turn_id=2)
+    ledger.bind_response("r1", epoch=0, turn_id=2, response_index=1)
     [listening] = ledger.take_terminal_sets()
     assert listening.response_id is None
     assert listening.status == "completed"
@@ -310,10 +310,10 @@ def test_bind_response_seals_a_pure_listening_scope() -> None:
 def test_retention_window_is_bounded_and_overflow_is_loud() -> None:
     assert RETAINED_SEALED_SETS == 1
     ledger = SessionActionLedger(session_id="s1")
-    ledger.bind_response("r1", epoch=0, turn_id=1)
+    ledger.bind_response("r1", epoch=0, turn_id=1, response_index=1)
     ledger.ingest(_payload(seq=1), epoch=0, turn_id=1, response_id="r1", stage_id=0, input_modality="")
     ledger.seal_active_response("r1")  # sealed slot now holds r1
-    ledger.bind_response("r2", epoch=0, turn_id=2)
+    ledger.bind_response("r2", epoch=0, turn_id=2, response_index=2)
     ledger.ingest(_payload(seq=2), epoch=0, turn_id=2, response_id="r2", stage_id=0, input_modality="")
     with pytest.raises(ActionLedgerError, match="not spilled") as exc_info:
         ledger.seal_active_response("r2")  # overflow: r1 uncollected
@@ -330,7 +330,7 @@ def test_seal_statuses_for_close_interruption_and_cancel() -> None:
         (lambda ledger: ledger.seal_for_cancel(), "truncated_cancel"),
     ):
         ledger = SessionActionLedger(session_id="s1")
-        ledger.bind_response("r1", epoch=0, turn_id=1)
+        ledger.bind_response("r1", epoch=0, turn_id=1, response_index=1)
         ledger.ingest(_payload(seq=1), epoch=0, turn_id=1, response_id="r1", stage_id=0, input_modality="")
         seal(ledger)
         set_ = ledger.take_terminal_sets()[0]
@@ -347,7 +347,7 @@ def test_seed_contradiction_within_scope_is_invalid() -> None:
 
 def test_record_set_wire_roundtrip() -> None:
     ledger = SessionActionLedger(session_id="s1")
-    ledger.bind_response("r1", epoch=0, turn_id=1)
+    ledger.bind_response("r1", epoch=0, turn_id=1, response_index=1)
     provenance = {"minicpmo_duplex": {"sampled_token": 4}}
     ledger.ingest(
         _payload(
@@ -390,7 +390,7 @@ def test_pop_oldest_sealed_spills_in_seal_order_until_the_window_has_room() -> N
     ledger = SessionActionLedger(session_id="s1")
     assert ledger.pop_oldest_sealed() is None
     ledger.ingest(_payload(seq=1), epoch=0, turn_id=1, response_id=None, stage_id=0, input_modality="")
-    ledger.bind_response("r1", epoch=0, turn_id=2)  # seals the listening period: window full
+    ledger.bind_response("r1", epoch=0, turn_id=2, response_index=1)  # seals the listening period: window full
     spilled = ledger.pop_oldest_sealed()
     assert (spilled.response_id, spilled.num_units()) == (None, 1)
     ledger.ingest(_payload(seq=2), epoch=0, turn_id=2, response_id="r1", stage_id=0, input_modality="")
@@ -418,7 +418,7 @@ def test_in_flight_listening_unit_joins_the_sealed_scope() -> None:
         stage_id=0,
         input_modality="",
     )
-    ledger.bind_response("r1", epoch=0, turn_id=1)
+    ledger.bind_response("r1", epoch=0, turn_id=1, response_index=1)
     # The step still in flight shares the listening unit's counter, then one more unit of that draw.
     ledger.ingest(
         _payload(seq=2, unit_index=3, seed=listen_seed, response_index=-1, token_ids=(12,), logprobs=(-0.5,)),
@@ -473,7 +473,7 @@ def test_unit_in_flight_when_cancel_seals_its_response_joins_the_sealed_response
         stage_id=0,
         input_modality="",
     )
-    ledger.bind_response("r1", epoch=0, turn_id=1)
+    ledger.bind_response("r1", epoch=0, turn_id=1, response_index=1)
     ledger.ingest(
         _payload(seq=2, seed=response_seed, response_index=1, token_ids=(12,)),
         epoch=0,
@@ -516,6 +516,91 @@ def test_unit_in_flight_when_cancel_seals_its_response_joins_the_sealed_response
     )
 
 
+def test_listen_payload_after_a_bind_joins_the_listening_set_opened_at_submission() -> None:
+    """The listening scope opened at submission seals with its index at the bind and takes its first late unit."""
+    ledger = SessionActionLedger(session_id="s1")
+    ledger.open_listening_scope(-2, epoch=0, turn_id=1)
+    ledger.note_input_unit(0, 2, modality="audio", origin="client", commit_ns=5)
+    ledger.bind_response("r2", epoch=0, turn_id=1, response_index=2)
+    assert ledger.has_open_scope is True
+    late = _payload(seq=2, seed=capture_seed(7, 0, -2), response_index=-2, token_ids=(11,), unit_index=2)
+    assert ledger.ingest(late, epoch=0, turn_id=1, response_id="r2", stage_id=0, input_modality="") == 0
+    sealed = ledger.pop_oldest_sealed()
+    assert sealed.response_id is None and sealed.token_ids == (11,)
+    assert sealed.effective_seed == capture_seed(7, 0, -2) and sealed.unit_offsets == (0, 1)
+    assert ledger.open_scope_response_id == "r2"
+
+
+def test_first_payload_of_a_response_cancelled_before_any_payload_joins_its_sealed_set() -> None:
+    """The bind records the response's scope index, so a set sealed empty still takes its first late unit.
+
+    Left to the listening scope the cancel opened, that unit would hand it the
+    response's seed, and the next listening unit would contradict it.
+    """
+    response_seed, second_listen_seed = capture_seed(7, 0, 1), capture_seed(7, 0, -2)
+    ledger = SessionActionLedger(session_id="s1")
+    ledger.ingest(
+        _payload(seq=1, seed=capture_seed(7, 0, -1), response_index=-1),
+        epoch=0,
+        turn_id=1,
+        response_id=None,
+        stage_id=0,
+        input_modality="",
+    )
+    ledger.note_input_unit(0, 1, modality="audio", origin="client", commit_ns=5)
+    ledger.bind_response("r1", epoch=0, turn_id=1, response_index=1)
+    spilled = ledger.pop_oldest_sealed()
+    ledger.seal_for_cancel()
+    late = _payload(seq=2, seed=response_seed, response_index=1, token_ids=(12,), model_actions=({"draw": 1},))
+    assert ledger.ingest(late, epoch=0, turn_id=1, response_id=None, stage_id=0, input_modality="") == 0
+    assert ledger.has_open_scope is False
+    with pytest.raises(ActionLedgerError, match="not a monotone continuation"):
+        ledger.ingest(
+            _payload(seq=2, seed=response_seed, response_index=1, token_ids=(13,), logprobs=(-0.5,)),
+            epoch=0,
+            turn_id=1,
+            response_id=None,
+            stage_id=0,
+            input_modality="",
+        )
+    ledger.ingest(
+        _payload(seq=3, seed=second_listen_seed, response_index=-2, token_ids=(14,)),
+        epoch=0,
+        turn_id=1,
+        response_id=None,
+        stage_id=0,
+        input_modality="",
+    )
+    ledger.seal_for_close()
+    [response, second_listen] = ledger.take_terminal_sets()
+    assert (spilled.response_id, spilled.token_ids, spilled.effective_seed) == (None, (11,), capture_seed(7, 0, -1))
+    assert (response.response_id, response.status, response.token_ids, response.effective_seed) == (
+        "r1",
+        "truncated_cancel",
+        (12,),
+        response_seed,
+    )
+    assert response.num_units() == 1
+    assert response.unit_offsets == (0, 1)
+    assert response.stage_ids == (0,)
+    assert response.input_modalities == ("audio",)
+    assert response.input_origins == ("client",)
+    assert response.input_commit_ns == (5,)
+    assert len(response.emission_ns) == 1
+    assert response.sampling_params == ({"temperature": 0.7, "top_p": 0.8, "top_k": 20},)
+    assert response.terminators == ((),)
+    assert response.model_actions == (({"draw": 1},),)
+    assert [(stream.name, stream.stage, stream.modality) for stream in response.streams] == [("content", 0, "audio")]
+    assert response.model == {"rep_penalty": 1.05}
+    assert [record.effective_seed for record in response.records()] == [response_seed]
+    assert (second_listen.response_id, second_listen.status, second_listen.token_ids, second_listen.effective_seed) == (
+        None,
+        "truncated_close",
+        (14,),
+        second_listen_seed,
+    )
+
+
 def test_late_listening_steps_keep_their_per_action_provenance() -> None:
     """A straggler folds into the sealed set's last unit or opens a new one; either way its entry lands on its own action."""
     ledger = SessionActionLedger(session_id="s1")
@@ -527,7 +612,7 @@ def test_late_listening_steps_keep_their_per_action_provenance() -> None:
         stage_id=0,
         input_modality="",
     )
-    ledger.bind_response("r1", epoch=0, turn_id=1)
+    ledger.bind_response("r1", epoch=0, turn_id=1, response_index=1)
     for seq, unit_index, token_id, entry in ((2, 3, 12, {"draw": 2}), (3, 4, 13, {"draw": 3})):
         ledger.ingest(
             _payload(
@@ -559,7 +644,7 @@ def test_non_monotone_listening_straggler_does_not_enter_the_response_scope() ->
         stage_id=0,
         input_modality="",
     )
-    ledger.bind_response("r1", epoch=0, turn_id=1)
+    ledger.bind_response("r1", epoch=0, turn_id=1, response_index=1)
     with pytest.raises(ActionLedgerError, match="not a monotone continuation"):
         ledger.ingest(
             _payload(seq=1, unit_index=3, seed=11, response_index=0, token_ids=(12,), logprobs=(-0.5,)),
@@ -582,7 +667,7 @@ def test_response_seeded_payload_does_not_join_the_listening_scope() -> None:
         stage_id=0,
         input_modality="",
     )
-    ledger.bind_response("r1", epoch=0, turn_id=1)
+    ledger.bind_response("r1", epoch=0, turn_id=1, response_index=1)
     ledger.ingest(
         _payload(seq=2, unit_index=2, seed=22, token_ids=(9,), logprobs=(-0.2,)),
         epoch=0,
@@ -604,7 +689,7 @@ def test_response_seeded_payload_does_not_join_the_listening_scope() -> None:
 def test_unreserved_capture_seq_is_engine_origin() -> None:
     """A later unit of one append consumes no new client chunk."""
     ledger = SessionActionLedger(session_id="s1")
-    ledger.bind_response("r1", epoch=0, turn_id=1)
+    ledger.bind_response("r1", epoch=0, turn_id=1, response_index=1)
     ledger.note_input_unit(0, 1, modality="audio", origin="client", commit_ns=9)
     _ingest_r1(ledger, _payload(seq=1, unit_index=1))
     _ingest_r1(ledger, _payload(seq=2, unit_index=2, token_ids=(12,), logprobs=(-0.5,)))
@@ -617,7 +702,7 @@ def test_unreserved_capture_seq_is_engine_origin() -> None:
 def test_take_terminal_sets_drains_everything() -> None:
     ledger = SessionActionLedger(session_id="s1")
     ledger.ingest(_payload(seq=1), epoch=0, turn_id=1, response_id=None, stage_id=0, input_modality="")
-    ledger.bind_response("r1", epoch=0, turn_id=2)
+    ledger.bind_response("r1", epoch=0, turn_id=2, response_index=1)
     ledger.ingest(_payload(seq=2), epoch=0, turn_id=2, response_id="r1", stage_id=0, input_modality="")
     ledger.seal_for_close()
     sets = ledger.take_terminal_sets()
@@ -627,7 +712,7 @@ def test_take_terminal_sets_drains_everything() -> None:
 
 def test_empty_model_namespace_keeps_an_earlier_entry() -> None:
     ledger = SessionActionLedger(session_id="s1")
-    ledger.bind_response("r1", epoch=0, turn_id=1)
+    ledger.bind_response("r1", epoch=0, turn_id=1, response_index=1)
     ledger.note_input_unit(0, 1, modality="audio", origin="client", commit_ns=1)
     _ingest_r1(ledger, _payload(seq=1, unit_index=1, model={"producer": {"raw_draw": 7}}))
     ledger.note_input_unit(0, 2, modality="audio", origin="client", commit_ns=2)
@@ -651,7 +736,7 @@ def test_per_action_provenance_stays_with_its_action_across_the_scope() -> None:
     second = {"minicpmo_duplex": {"sampled_token": 23}}
     third = {"minicpmo_duplex": {"sampled_token": 29}}
     ledger = SessionActionLedger(session_id="s1")
-    ledger.bind_response("r1", epoch=0, turn_id=1)
+    ledger.bind_response("r1", epoch=0, turn_id=1, response_index=1)
     assert (
         _ingest_r1(
             ledger,
@@ -720,7 +805,7 @@ def test_records_tolerate_a_missing_or_partial_model_actions_column(model_action
 def test_rejected_seed_mismatch_leaves_the_scope_unchanged() -> None:
     """A step whose seed contradicts its scope is rejected whole, tokens included."""
     ledger = SessionActionLedger(session_id="s1")
-    ledger.bind_response("r1", epoch=0, turn_id=1)
+    ledger.bind_response("r1", epoch=0, turn_id=1, response_index=1)
     ledger.ingest(_payload(seq=1), epoch=0, turn_id=1, response_id="r1", stage_id=0, input_modality="")
     with pytest.raises(ActionLedgerError, match="contradicts scope seed"):
         ledger.ingest(
@@ -757,7 +842,7 @@ def test_straggler_without_a_seed_folds_into_the_sealed_listening_scope() -> Non
         stage_id=0,
         input_modality="",
     )
-    ledger.bind_response("r1", epoch=0, turn_id=2)
+    ledger.bind_response("r1", epoch=0, turn_id=2, response_index=1)
     ledger.ingest(
         _payload(seq=2, unit_index=1, seed=None, response_index=0),
         epoch=0,
@@ -778,7 +863,7 @@ def test_straggler_with_a_contradicting_seed_is_invalid() -> None:
     ledger.ingest(
         _payload(seq=1, seed=42, response_index=0), epoch=0, turn_id=1, response_id=None, stage_id=0, input_modality=""
     )
-    ledger.bind_response("r1", epoch=0, turn_id=2)
+    ledger.bind_response("r1", epoch=0, turn_id=2, response_index=1)
     with pytest.raises(ActionLedgerError, match="contradicts sealed scope"):
         ledger.ingest(
             _payload(seq=2, unit_index=1, seed=43, response_index=0),
@@ -832,7 +917,7 @@ def test_late_listening_step_seed_is_recorded_and_later_steps_must_agree() -> No
         stage_id=0,
         input_modality="",
     )
-    ledger.bind_response("r1", epoch=0, turn_id=2)
+    ledger.bind_response("r1", epoch=0, turn_id=2, response_index=1)
     ledger.ingest(
         _payload(seq=2, unit_index=1, seed=42, response_index=0),
         epoch=0,
@@ -856,7 +941,7 @@ def test_late_listening_step_with_another_seed_is_rejected_once_the_scope_has_on
         stage_id=0,
         input_modality="",
     )
-    ledger.bind_response("r1", epoch=0, turn_id=2)
+    ledger.bind_response("r1", epoch=0, turn_id=2, response_index=1)
     ledger.ingest(
         _payload(seq=2, unit_index=1, seed=42, response_index=0),
         epoch=0,
