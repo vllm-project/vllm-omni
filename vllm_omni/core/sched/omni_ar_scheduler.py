@@ -591,22 +591,33 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 self._prefill_admission_min_running,
             )
 
+    def _generation_coalescing_incompatibility(self, extra: Mapping[str, Any]) -> str | None:
+        if self._prefill_admission_min_batch > 1:
+            return "generation coalescing and ar_prefill_admission_* cannot be enabled together"
+        if self._talker_refill_coalesce:
+            return (
+                "generation coalescing and minicpmo_talker_refill_coalesce cannot be enabled together; "
+                "disable one of these policies"
+            )
+        parallel = self.vllm_config.parallel_config
+        if parallel.tensor_parallel_size != 1 or parallel.pipeline_parallel_size != 1:
+            return "AR generation batch waiting requires TP1/PP1"
+        if extra.get("generation_coalescing_policy", "fixed") != "fixed":
+            return "AR generation batch waiting supports only the fixed coalescing policy"
+        return None
+
     def _init_generation_coalescing(self, extra: Mapping[str, Any]) -> None:
         """Initialize AR execution batching after admission policy setup."""
+        if "generation_min_batch_size" not in extra and "ar_default_generation_min_batch_size" in extra:
+            target = int(extra["ar_default_generation_min_batch_size"])
+            if target > self.max_num_running_reqs or self._generation_coalescing_incompatibility(extra):
+                target = 1
+            extra = {**extra, "generation_min_batch_size": target}
         super()._init_generation_coalescing(extra)
         if self._generation_min_batch_size > 1 and self._generation_max_wait_s:
-            if self._prefill_admission_min_batch > 1:
-                raise ValueError("generation coalescing and ar_prefill_admission_* cannot be enabled together")
-            if self._talker_refill_coalesce:
-                raise ValueError(
-                    "generation coalescing and minicpmo_talker_refill_coalesce cannot be enabled together; "
-                    "disable one of these policies"
-                )
-            parallel = self.vllm_config.parallel_config
-            if parallel.tensor_parallel_size != 1 or parallel.pipeline_parallel_size != 1:
-                raise ValueError("AR generation batch waiting requires TP1/PP1")
-            if extra.get("generation_coalescing_policy", "fixed") != "fixed":
-                raise ValueError("AR generation batch waiting supports only the fixed coalescing policy")
+            reason = self._generation_coalescing_incompatibility(extra)
+            if reason:
+                raise ValueError(reason)
             if self._get_coalescing_ready_request_ids() is None:
                 logger.warning("AR generation batch waiting ignored: requires input readiness support")
                 self._generation_max_wait_s = 0.0
