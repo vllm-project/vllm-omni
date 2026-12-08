@@ -13,7 +13,7 @@
 | DiT resident + text-encoder offload | 47.95 GiB | 7.66 s | 11.51 s |
 | Layerwise offload (DiT + text encoder) | 10.77 GiB | 8.21 s | 11.65 s |
 
-Offloading both components saved 37.18 GiB and added 0.54 s to generation and 0.14 s to editing in these runs.
+Offloading both components reduced peak GPU memory by 37.18 GiB. The unrounded client-side medians give a 0.54 s increase for generation (8.205474 s vs. 7.663204 s) and a 0.14 s increase for editing.
 
 ## Supported model contract
 
