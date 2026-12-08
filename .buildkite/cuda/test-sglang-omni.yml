@@ -191,7 +191,7 @@ steps:
                         path: token
 
   - &npu_case
-    label: ":speaker: SGLang-Omni · MiniCPM Seed-TTS · 2 A3 · C1/C64"
+    label: ":speaker: SGLang-Omni · MiniCPM Seed-TTS · 1-card recipe · 2 A3 · C1/C64"
     key: perf-sglang-npu-minicpm-o-seed-tts
     if: build.env("BACKEND_COMPARISON_PLATFORM") == "npu"
     mirror_hardwares: a3_npu_2

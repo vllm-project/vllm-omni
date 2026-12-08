@@ -323,28 +323,25 @@ def _minicpm_direct_projection(source: dict, deploy: dict, target: dict, expecte
                 or talker.get("disable_speculative_decoding")
             ):
                 raise ValueError("MiniCPM GPU speculation no longer matches the official Thinker DSpark recipe")
-    elif layout == "npu-two-card":
+    elif layout == "npu-one-card":
         stages_t = target["stages"]
+        names = ("thinker", "talker", "code2wav", "image_encoder", "audio_encoder")
+        engines = {name: stages_t[name].get("engine", {}) for name in ("thinker", "talker")}
         if (
             target.get("config_cls") != "MiniCPMOSpeechPipelineConfig"
-            or target.get("processes")
-            != {
-                "talker": {"num_replicas": 2, "replica_devices": [1, 0]},
-                "code2wav": {"num_replicas": 2, "replica_devices": [0, 1]},
-            }
-            or stages_t["thinker"].get("gpu") != 1
-            or stages_t["talker"].get("process") != "talker"
-            or stages_t["code2wav"].get("process") != "code2wav"
-            or stages_t["thinker"]["engine"].get("disable_radix_cache") is not False
-            or stages_t["talker"]["engine"].get("disable_radix_cache") is not False
-            or stages_t["thinker"]["engine"].get("speculative_algorithm")
-            or stages_t["talker"]["engine"].get("speculative_algorithm")
-            or stages_t["thinker"]["engine"].get("disable_speculative_decoding")
-            or stages_t["talker"]["engine"].get("disable_speculative_decoding")
-            or stages_t["thinker"]["engine"].get("attention_backend") != "ascend"
-            or stages_t["talker"]["engine"].get("attention_backend") != "ascend"
-            or stages_t["thinker"]["engine"].get("max_running_requests") != 64
-            or stages_t["talker"]["engine"].get("max_running_requests") != 32
+            or "processes" in target
+            or [stages_t[name].get("gpu") for name in names] != [0, 0, 0, 0, 0]
+            or any("process" in stages_t[name] for name in stages_t)
+            or "async_chunk" in target
+            or engines["thinker"].get("attention_backend") != "ascend"
+            or engines["talker"].get("attention_backend") != "ascend"
+            or engines["thinker"].get("speculative_algorithm")
+            or engines["talker"].get("speculative_algorithm")
+            or engines["thinker"].get("disable_radix_cache") is True
+            or engines["talker"].get("disable_radix_cache") is True
+            or engines["thinker"].get("max_running_requests") != 64
+            or engines["talker"].get("max_running_requests") != 32
+            or any("async_chunk" in stages_t[name] or "async_chunk" in engines[name] for name in engines)
         ):
             raise ValueError("NPU MiniCPM placement or engine policy changed; review the adapter")
     elif layout == "npu-replica2":
@@ -565,7 +562,7 @@ def _speech_projection(source: dict, spec: dict, target: dict, root: Path) -> tu
         if profile == "minicpm-o-direct-npu-replica2":
             direct_layout = "npu-replica2"
         elif profile.endswith("-npu"):
-            direct_layout = "npu-two-card"
+            direct_layout = "npu-one-card"
         else:
             direct_layout = "h100-replica2"
         sampling = _minicpm_direct_projection(source, deploy, target, spec["expected"], layout=direct_layout)

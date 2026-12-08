@@ -57,9 +57,13 @@ def test_adapter_keeps_source_workload(name):
         deploy = yaml.safe_load(
             (resolver.ROOT / case["server_params"]["serve_args"]["config"]).read_text(encoding="utf-8")
         )
-        assert deploy["processes"]["talker"]["num_replicas"] == 2
-        assert deploy["processes"]["code2wav"]["num_replicas"] == 2
+        assert "processes" not in deploy
+        assert "async_chunk" not in deploy
+        assert [deploy["stages"][stage].get("gpu") for stage in ("thinker", "talker", "code2wav")] == [0, 0, 0]
         assert "speculative_algorithm" not in deploy["stages"]["thinker"]["engine"]
+        assert deploy["stages"]["talker"]["engine"]["max_running_requests"] == 32
+        assert deploy["stages"]["thinker"]["engine"]["max_running_requests"] == 64
+        assert params["result_metadata"]["inference_devices"] == 1
         assert mark["num_cards"] == 2
     elif name == "minicpm-duplex":
         assert (params["name"], params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == (

@@ -77,8 +77,11 @@ MiniCPM Seed-TTS runs `seed-tts-c1` (32 prompts, concurrency 1) and
 one GPU, three stages, two Code2Wav replicas. Thinker uses the cookbook DSpark
 draft. Prefix cache stays on and async_chunk is unset. WER and SIM are off.
 C16/C32 is not a job. The NPU job `perf-sglang-npu-minicpm-o-seed-tts` uses the
-same two benches. Its flags follow `examples/configs/minicpm_o_npu.yaml`
-(no speculative draft) and its placement follows `minicpmo_4_5_2gpu.yaml`.
+same two benches. Flags and placement follow official
+`examples/configs/minicpm_o_npu.yaml`: every stage on gpu 0, no speculative
+draft, and async_chunk unset. CI still uses `a3_npu_2`; the recipe does not
+use the second card. The earlier two-card replica layout is not supported,
+because that speech process group cannot span GPUs.
 
 MiniCPM and Qwen3-Omni duplexEval C1 adapters stay in the tree, but their CUDA
 and NPU jobs are not scheduled. SGLang-Omni does not implement the vLLM-Omni

@@ -33,7 +33,7 @@
       "resource": "A3",
       "num_cards": 2
     },
-    "reason": "Issue 192 runs this Seed-TTS C64 workload on 910C. A3 is the in-repo NPU resource name. Card count stays 2."
+    "reason": "Issue 192 runs this Seed-TTS workload on 910C. A3 is the in-repo NPU resource name. The recipe uses only gpu 0. CI still schedules a3_npu_2, so the mark stays 2 cards."
   },
   "source_deploy": {
     "file": "vllm_omni/deploy/minicpmo_4_5.yaml",
@@ -58,7 +58,7 @@
       "benchmarks": ["seed-tts-c64"],
       "expected": true,
       "value": false,
-      "reason": "Official NPU comparison does not score Seed-TTS. Card 1 hosts Code2Wav, and the CPU client cannot run Whisper or SIM."
+      "reason": "Official NPU comparison does not score Seed-TTS. The CPU client cannot run Whisper or SIM."
     },
     "max_seed_tts_mean_wer": {
       "benchmarks": ["seed-tts-c64"],
@@ -82,18 +82,18 @@
   },
   "result_metadata": {
     "benchmark_suite": "minicpmo-seed-tts",
-    "configuration": "sglang-npu-two-card-code2wav-card1",
+    "configuration": "sglang-npu-one-card-official",
     "comparison_status": "candidate",
     "comparison_gaps": [
       "Source benches are seed-tts-c1 (32 prompts, concurrency 1) and seed-tts-c64 (1088 prompts, concurrency 64) on one server. C16/C32 is not a 192 row.",
-      "Placement follows minicpmo_4_5_2gpu.yaml platforms.npu: Thinker on device 1, two Talker replicas on devices 1 and 0, two Code2Wav replicas on devices 0 and 1.",
-      "Issue 192 seed-tts traffic says chunk + speculation, but examples/configs/minicpm_o_npu.yaml does not set speculative_algorithm. This job does not add an NPU draft. Prefix stays on and async_chunk stays unset. Talker max_running_requests stays 32, the official yaml value.",
-      "WER and SIM are off. The source C64 point still gates them; this adapter does not. SEED_TTS_SIM_EVAL is not set. Card 1 hosts Code2Wav.",
-      "Talker max_running_requests is 64. The smoke YAML's limit of 32 is a different run.",
+      "Placement follows official examples/configs/minicpm_o_npu.yaml: every stage on gpu 0, with no processes or replica_devices. Issue 192's earlier 2-card layout put Thinker on device 1 and Talker and Code2Wav replicas across devices 0 and 1. That layout is not used. MiniCPMOSpeechPipelineConfig keeps preprocessing, reference, thinker, the encoders, and decode in one process group, and SGLang-Omni rejects a process group that spans GPUs.",
+      "CI still schedules a3_npu_2. The recipe uses only gpu 0.",
+      "Issue 192 seed-tts traffic says chunk + speculation, but examples/configs/minicpm_o_npu.yaml does not set speculative_algorithm or async_chunk. This job adds neither. Prefix stays at the radix default. Talker max_running_requests is 32 and Thinker max_running_requests is 64, matching that file.",
+      "WER and SIM are off. The source C64 point still gates them; this adapter does not. SEED_TTS_SIM_EVAL is not set.",
       "Physical 910C card/die mapping and audio quality are not validated by this config."
     ],
     "speaker_source": "dataset_reference_audio",
-    "inference_devices": 2,
+    "inference_devices": 1,
     "stage2_replicas": 1
   }
 }

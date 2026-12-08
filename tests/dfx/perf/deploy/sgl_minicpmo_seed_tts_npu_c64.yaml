@@ -1,30 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
-# Issue 192 NPU MiniCPM Seed-TTS. Engine flags follow examples/configs/minicpm_o_npu.yaml
-# (prefix on via radix default, no speculative_algorithm, async_chunk unset).
-# Placement follows minicpmo_4_5_2gpu.yaml platforms.npu: Thinker on device 1,
-# Talker replicas on devices 1 and 0, Code2Wav replicas on devices 0 and 1.
-# The seed-tts traffic cell says chunk + speculation. This file does not add
-# NPU speculation because the official yaml leaves it unset.
+# Official NPU MiniCPM speech placement from examples/configs/minicpm_o_npu.yaml.
+# Every stage stays on gpu 0. MiniCPMOSpeechPipelineConfig puts preprocessing,
+# reference, thinker, the encoders, and decode in one process group, so that
+# group cannot span devices. No speculative_algorithm and no async_chunk.
+# Radix cache stays at the pipeline default. CI may still allocate a3_npu_2;
+# this recipe does not use the second card.
 config_cls: MiniCPMOSpeechPipelineConfig
 model_path: openbmb/MiniCPM-o-4_5
-processes:
-  talker:
-    num_replicas: 2
-    replica_devices: [1, 0]
-  code2wav:
-    num_replicas: 2
-    replica_devices: [0, 1]
+
 stages:
-  preprocessing:
-    gpu_memory_fraction: 0.01
-  image_encoder:
-    gpu: 1
-  audio_encoder:
-    gpu: 1
   thinker:
-    gpu: 1
+    gpu: 0
     tp_size: 1
-    gpu_memory_fraction: 0.70
     factory:
       max_seq_len: 8192
       enable_async_decode: true
@@ -36,12 +23,9 @@ stages:
       max_running_requests: 64
       mem_fraction_static: 0.70
       sampling_backend: pytorch
-      disable_radix_cache: false
   talker:
-    process: talker
-    gpu: 1
+    gpu: 0
     tp_size: 1
-    gpu_memory_fraction: 0.15
     factory:
       max_seq_len: 4096
     engine:
@@ -51,9 +35,11 @@ stages:
       max_running_requests: 32
       mem_fraction_static: 0.15
       sampling_backend: pytorch
-      disable_radix_cache: false
+  image_encoder:
+    gpu: 0
+  audio_encoder:
+    gpu: 0
   code2wav:
-    process: code2wav
     gpu: 0
     factory:
       enable_dit_torch_compile: false
