@@ -670,17 +670,6 @@ def test_run_multi_api_server_omni_starts_workers_after_shared_engine_launch(
         resources=[StageReplicaResources(addresses=primary_addresses)],
     )
     runtime = mocker.MagicMock()
-    inherited_markers: dict[int, str] = {}
-
-    def launch_engines(_count):
-        startup = args._omni_prefill_startup
-        inherited_markers.update(startup.markers)
-        assert set(inherited_markers) == {0, 1}
-        for stage_id, marker in inherited_markers.items():
-            assert startup.stage_overrides[str(stage_id)]["additional_config"]["_prefill_startup"]["marker"] == marker
-        return runtime.launch_stage_engines.return_value
-
-    runtime.launch_stage_engines.side_effect = launch_engines
     runtime.launch_stage_engines.return_value.__enter__.return_value = engine_launch
     runtime.launch_stage_engines.return_value.__exit__.return_value = False
 
@@ -693,11 +682,7 @@ def test_run_multi_api_server_omni_starts_workers_after_shared_engine_launch(
     mocker.patch("vllm.entrypoints.launchers.launcher.setup_server", return_value=("127.0.0.1:8000", socket))
     mocker.patch("vllm.v1.metrics.prometheus.setup_multiprocess_prometheus")
 
-    def start_frontends(**kwargs):
-        assert inherited_markers == kwargs["args"]._omni_prefill_startup.markers
-        return manager
-
-    start_manager = mocker.patch.object(serve_module, "_start_api_server_process_manager", side_effect=start_frontends)
+    start_manager = mocker.patch.object(serve_module, "_start_api_server_process_manager", return_value=manager)
 
     serve_module.run_multi_api_server_omni(args)
 
@@ -711,7 +696,6 @@ def test_run_multi_api_server_omni_starts_workers_after_shared_engine_launch(
     assert engine_launch.watched_frontend_processes == manager.processes
     runtime.shutdown.assert_called_once_with()
     socket.close.assert_called_once_with()
-    assert args._omni_prefill_startup is None
 
 
 def test_start_api_server_process_manager_cleans_up_partial_start(mocker: MockerFixture) -> None:

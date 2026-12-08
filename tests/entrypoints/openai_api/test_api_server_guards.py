@@ -1107,7 +1107,6 @@ async def test_session_only_frontend_starts_without_prefill_generation(monkeypat
     monkeypatch.setattr(api_server.STORAGE_MANAGER, "start", lambda **_kwargs: asyncio.sleep(0))
 
     args = _minimal_args()
-    args._omni_prefill_startup = SimpleNamespace(markers={0: "thinker", 1: "talker"})
     await api_server.omni_run_server_worker("127.0.0.1:8000", _FakeSocket(), args)
 
 

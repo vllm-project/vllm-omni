@@ -1611,13 +1611,6 @@ def build_vllm_config(
         )
 
     filtered_engine_args_dict = filter_dataclass_kwargs(OmniEngineArgs, engine_args_dict)
-    # Temporary paths must stay out of vLLM's additional_config compile factors.
-    prefill_startup = None
-    additional_config = filtered_engine_args_dict.get("additional_config")
-    if isinstance(additional_config, dict) and "_prefill_startup" in additional_config:
-        additional_config = dict(additional_config)
-        prefill_startup = additional_config.pop("_prefill_startup")
-        filtered_engine_args_dict["additional_config"] = additional_config
     if api_process_count != 1 or api_process_rank != 0:
         filtered_engine_args_dict["_api_process_count"] = api_process_count
         filtered_engine_args_dict["_api_process_rank"] = api_process_rank
@@ -1673,8 +1666,6 @@ def build_vllm_config(
         usage_context=UsageContext.LLM_CLASS,
         headless=headless,
     )
-    if prefill_startup is not None:
-        vllm_config.model_config.prefill_startup = prefill_startup
     executor_class = Executor.get_class(vllm_config)
 
     # Upgrade vanilla INCConfig to OmniINCConfig for multi-stage models.

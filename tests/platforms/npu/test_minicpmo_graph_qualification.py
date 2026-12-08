@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Prefill and decode graphs must qualify against the reference path."""
 
-import asyncio
 from contextlib import nullcontext
 from unittest.mock import Mock
 
@@ -21,19 +20,15 @@ from vllm_omni.platforms.npu.models import (
 from vllm_omni.platforms.npu.models import (
     minicpmo_talker_fused_decode as talker_fused_decode,
 )
-from vllm_omni.platforms.npu.worker import prefill_graph, prefill_startup
+from vllm_omni.platforms.npu.worker import prefill_graph
 
 pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"npu": "A3"}, num_cards=1)]
 
 
 @pytest.mark.parametrize("mismatch", [None, "hidden", "kv"])
 @pytest.mark.parametrize("thinker", [False, True], ids=["talker", "thinker-ngram"])
-@pytest.mark.parametrize("on_request", [False, True], ids=["startup", "on-request"])
-def test_prefill_qualifies_before_replay(tmp_path, monkeypatch, mismatch, thinker, on_request):
-    marker = tmp_path / "prefill"
-    lengths = prefill_graph.THINKER_STARTUP_LENGTHS if thinker else prefill_graph.TALKER_STARTUP_LENGTHS
-    prefix = prefill_graph.THINKER_STARTUP_PREFIX if thinker else prefill_graph.TALKER_STARTUP_PREFIX
-    length = lengths.start
+def test_prefill_qualifies_before_replay(monkeypatch, mismatch, thinker):
+    length = prefill_graph.THINKER_PREFILL_LENGTHS.start if thinker else 7
     output = torch.ones(length, 4, dtype=torch.bfloat16)
     cache = torch.zeros_like(output)
     metadata = Mock(
@@ -73,7 +68,7 @@ def test_prefill_qualifies_before_replay(tmp_path, monkeypatch, mismatch, thinke
         is_dummy=False,
         num_tokens=length,
         num_tokens_after_padding=length,
-        req_ids=["ordinary-request" if on_request else f"{prefix}0"],
+        req_ids=["ordinary-request"],
     )
 
     captures = []
@@ -104,18 +99,13 @@ def test_prefill_qualifies_before_replay(tmp_path, monkeypatch, mismatch, thinke
     if thinker:
         inputs["input_ids"] = torch.arange(length)
     descriptor = Mock(cg_mode=CUDAGraphMode.NONE)
-    assert prefill_graph.run_prefill(runner, inputs, batch, descriptor, startup_path=marker, thinker=thinker) is None
-    if not on_request:
-        marker.touch()
-    options = {"startup_path": None if on_request else marker, "thinker": thinker, "qualify_on_request": on_request}
+    options = {"thinker": thinker}
     first = prefill_graph.run_prefill(runner, inputs, batch, descriptor, **options)
     assert first is output and model.call_count == 1
-    assert captures == [32 if on_request and not thinker else None]
-    if not on_request:
-        marker.unlink()
+    assert captures == [32 if not thinker else None]
     second = prefill_graph.run_prefill(runner, inputs, batch, descriptor, **options)
     if mismatch:
-        if on_request and not thinker:
+        if not thinker:
             assert runner._disabled_prefill_buckets == {32}
         else:
             assert runner._exact_prefill_disabled
@@ -125,7 +115,7 @@ def test_prefill_qualifies_before_replay(tmp_path, monkeypatch, mismatch, thinke
         assert runner._exact_prefill_passed == {length}
         assert torch.equal(second, output) and second.data_ptr() != output.data_ptr()
         assert model.call_count == 1
-        if on_request and not thinker:
+        if not thinker:
             # A different exact length qualifies against eager but uses the same captured graph.
             next_length = length + 1
             metadata.actual_seq_lengths_q = [next_length]
@@ -145,7 +135,14 @@ def test_prefill_qualifies_before_replay(tmp_path, monkeypatch, mismatch, thinke
 
 @pytest.mark.parametrize(
     ("size", "bucket", "page_size", "sequence_length", "fits"),
-    [(7, 32, 128, 7, True), (33, 64, 32, 33, True), (7, 32, 16, 7, False), (7, 32, 128, 8, False)],
+    [
+        (7, 32, 128, 7, True),
+        (33, 64, 32, 33, True),
+        (65, 128, 128, 65, True),
+        (65, 128, 32, 65, False),
+        (7, 32, 16, 7, False),
+        (7, 32, 128, 8, False),
+    ],
 )
 def test_talker_bucket_padding_requires_owned_kv_page(size, bucket, page_size, sequence_length, fits):
     cache = torch.empty(2, page_size, 1, 4)
@@ -175,30 +172,6 @@ def test_thinker_prefill_shapes_share_the_worker_pool(monkeypatch):
 
     pool_handle.assert_called_once_with()
     assert [call.kwargs for call in capture.call_args_list] == [{"pool": pool, "stream": warmup}] * 2
-
-
-@pytest.mark.asyncio
-async def test_shared_prefill_startup_runs_once_and_waits_for_completion(tmp_path, monkeypatch):
-    entered = asyncio.Event()
-    finish = asyncio.Event()
-    calls = []
-
-    async def warmup(engine, markers):
-        assert markers == {0: "thinker", 1: "talker"}
-        calls.append(engine)
-        entered.set()
-        await finish.wait()
-
-    monkeypatch.setattr(prefill_startup, "_run_prefill_precapture", warmup)
-    markers = {0: "thinker", 1: "talker"}
-    first = asyncio.create_task(prefill_startup.precapture_prefill("first", markers, shared_dir=str(tmp_path)))
-    await asyncio.wait_for(entered.wait(), timeout=5)
-    second = asyncio.create_task(prefill_startup.precapture_prefill("second", markers, shared_dir=str(tmp_path)))
-    await asyncio.sleep(0)
-    assert not second.done()
-    finish.set()
-    await asyncio.wait_for(asyncio.gather(first, second), timeout=5)
-    assert calls == ["first"]
 
 
 @pytest.mark.parametrize("matches", [False, True])
@@ -344,3 +317,11 @@ def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity,
         assert reference.call_count == 16
     else:
         assert not runner._talker_compact_ready and runner._talker_compact_rejected
+
+
+@pytest.mark.parametrize(
+    ("length", "bucket"),
+    [(6, None), (7, 32), (32, 32), (33, 64), (64, 64), (65, None), (96, None), (97, None), (128, None), (129, None)],
+)
+def test_talker_prefill_bucket_rounds_live_lengths(length, bucket):
+    assert prefill_graph.talker_prefill_bucket(length) == bucket

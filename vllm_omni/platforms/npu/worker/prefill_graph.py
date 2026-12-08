@@ -3,7 +3,6 @@
 """Raw NPU graphs for single-request MiniCPM-o prefill."""
 
 from copy import copy
-from pathlib import Path
 
 import torch
 from torch.utils._pytree import tree_leaves, tree_map
@@ -12,13 +11,11 @@ from vllm.forward_context import BatchDescriptor, get_forward_context, override_
 from vllm.logger import init_logger
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 
-from vllm_omni.model_executor.models.minicpmo_4_5.config import TALKER_STARTUP_PREFIX, THINKER_STARTUP_PREFIX
 from vllm_omni.platforms.npu.attention.static_shape_backend import OmniStaticShapeAttentionBackendImpl
 
 logger = init_logger(__name__)
-THINKER_STARTUP_LENGTHS = range(128, 161)
-TALKER_STARTUP_LENGTHS = range(7, 24)
-TALKER_LIVE_BUCKETS = (32, 64)
+THINKER_PREFILL_LENGTHS = range(128, 161)
+TALKER_MAX_PREFILL_TOKENS = 64
 PREFILL_CAPTURE_FREE_BYTES = 6 * 1024**3
 
 
@@ -188,23 +185,21 @@ def _talker_bucket_fits_kv(metadata, layers, size, bucket):
     return True
 
 
-def run_prefill(runner, model_inputs, batch, desc, *, startup_path, thinker=False, qualify_on_request=False):
+def talker_prefill_bucket(size: int) -> int | None:
+    """Use the smallest validated bucket size that holds the request."""
+    if 7 <= size <= TALKER_MAX_PREFILL_TOKENS:
+        return ((size + 31) // 32) * 32
+    return None
+
+
+def run_prefill(runner, model_inputs, batch, desc, *, thinker=False):
     size = batch.num_tokens
-    bucket = None
-    lengths = THINKER_STARTUP_LENGTHS if thinker else TALKER_STARTUP_LENGTHS
-    if not thinker and qualify_on_request and not startup_path and 7 <= size <= TALKER_LIVE_BUCKETS[-1]:
-        bucket = TALKER_LIVE_BUCKETS[0] if size <= TALKER_LIVE_BUCKETS[0] else TALKER_LIVE_BUCKETS[1]
-    if batch.num_reqs != 1 or (bucket is None and size not in lengths):
+    bucket = None if thinker else talker_prefill_bucket(size)
+    if batch.num_reqs != 1 or (size not in THINKER_PREFILL_LENGTHS if thinker else bucket is None):
         return None
-    disabled_buckets = getattr(runner, "_disabled_prefill_buckets", ())
-    if bucket is not None and bucket in disabled_buckets:
+    if bucket is not None and bucket in getattr(runner, "_disabled_prefill_buckets", ()):
         return None
-    prefix = THINKER_STARTUP_PREFIX if thinker else TALKER_STARTUP_PREFIX
-    startup = bool(startup_path and batch.req_ids[0].startswith(prefix) and Path(startup_path).is_file())
-    qualified = batch.num_tokens in getattr(runner, "_exact_prefill_passed", ())
-    live_qualification = qualify_on_request and not qualified
-    if not (startup or qualified or live_qualification):
-        return None
+    qualified = size in getattr(runner, "_exact_prefill_passed", ())
     if (
         not batch.has_prefill
         or batch.is_dummy
@@ -283,7 +278,7 @@ def run_prefill(runner, model_inputs, batch, desc, *, startup_path, thinker=Fals
         graph = graphs.get(graph_size)
         if graph is None:
             if torch.npu.mem_get_info()[0] < PREFILL_CAPTURE_FREE_BYTES:
-                logger.info_once("[%s-prefill-startup] remaining device memory below capture budget", stage)
+                logger.info_once("[%s-prefill-graph] remaining device memory below capture budget", stage)
                 return None
             graph = graphs[graph_size] = PrefillGraph(
                 runner,
@@ -311,7 +306,7 @@ def run_prefill(runner, model_inputs, batch, desc, *, startup_path, thinker=Fals
         logger.exception("[%s-prefill-graph] capture or replay failed", stage)
         return None
     live_hidden = graph.hidden if bucket is None else tree_map(lambda tensor: tensor[:size], graph.hidden)
-    if not (startup or live_qualification):
+    if qualified:
         graph.replays += 1
         if graph.replays == 1:
             logger.info("[%s-prefill-graph] active replay tokens=%d", stage, size)
@@ -339,12 +334,11 @@ def run_prefill(runner, model_inputs, batch, desc, *, startup_path, thinker=Fals
     )
     if hidden_match and kv_match:
         runner._exact_prefill_passed.add(size)
-        if live_qualification:
-            logger.info("[%s-prefill-graph] qualified live req=%s tokens=%d", stage, batch.req_ids[0], size)
+        logger.info("[%s-prefill-graph] qualified live req=%s tokens=%d", stage, batch.req_ids[0], size)
     else:
         if bucket is None:
             runner._exact_prefill_disabled = True
         else:
             runner._disabled_prefill_buckets.add(bucket)
-        logger.warning("[%s-prefill-graph] shadow discrepancy", stage)
+        logger.warning("[%s-prefill-graph] shadow discrepancy for %d tokens", stage, size)
     return expected

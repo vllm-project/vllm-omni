@@ -35,14 +35,10 @@ platforms:
             rope_theta: 1000000.0
             factor: 4.0
             original_max_position_embeddings: 10240
-        additional_config:
-          minicpmo_prefill_precapture: true
       - stage_id: 1
         devices: "1,0"
         num_replicas: 2
         max_num_seqs: 16
-        additional_config:
-          minicpmo_prefill_precapture: true
         engine_extras:
           additional_config:
             wide_decode_graph_max_context: 256

@@ -311,32 +311,6 @@ def test_compute_hash_is_stable_across_launches(stage_id):
     assert first_hash == second_hash
 
 
-def test_prefill_startup_marker_preserves_compile_key(tmp_path):
-    from transformers import LlamaConfig
-
-    LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
-    stage = SimpleNamespace(stage_id=0, final_output_type=None)
-    additional_config = {"example_option": 4}
-    args = {
-        "model": str(tmp_path),
-        "worker_cls": AR_WORKER_CLS,
-        "skip_tokenizer_init": True,
-        "enforce_eager": True,
-        "additional_config": additional_config,
-    }
-    baseline, _ = build_vllm_config(stage, str(tmp_path), engine_args_dict=args)
-    marker = {"marker": "/tmp/server-a/thinker", "request_prefix": "startup-"}
-    with_marker, _ = build_vllm_config(
-        stage,
-        str(tmp_path),
-        engine_args_dict={**args, "additional_config": {**additional_config, "_prefill_startup": marker}},
-    )
-
-    assert with_marker.model_config.prefill_startup == marker
-    assert with_marker.additional_config == baseline.additional_config
-    assert hash_config(with_marker) == hash_config(baseline)
-
-
 def test_scheduler_window_policy_preserves_the_model_compile_key():
     config = OmniEngineArgs(worker_cls=AR_WORKER_CLS).create_engine_config()
     assert "scheduler_window_policy" not in config.model_config.compile_factors()

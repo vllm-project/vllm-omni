@@ -499,16 +499,6 @@ async def omni_run_server_worker(
 
         await omni_init_app_state(engine_client, app.state, args)
 
-        if startup := getattr(args, "_omni_prefill_startup", None):
-            if getattr(engine_client, "session_only", False):
-                logger.info("Skipping prefill precapture on the session-only frontend")
-            else:
-                from vllm_omni.platforms.npu.worker.prefill_startup import precapture_prefill
-
-                await precapture_prefill(
-                    engine_client, startup.markers, shared_dir=getattr(args, "_omni_api_server_shared_dir", None)
-                )
-
         # Complete the configured video request before serve_http can expose
         # /health or admit user traffic. Failure unwinds the engine context.
         video_warmup_request = getattr(args, "video_output_warmup", None)
@@ -720,17 +710,6 @@ async def build_async_omni(
         logger.debug("Forkserver setup complete!")
 
     async with AsyncExitStack() as stack:
-        deploy_config = getattr(args, "deploy_config", None)
-        if deploy_config and not getattr(args, "_omni_api_server_shared_dir", None):
-            from vllm_omni.platforms import current_omni_platform
-
-            if current_omni_platform.is_npu():
-                from vllm_omni.model_executor.models.minicpmo_4_5.config import npu_prefill_startup_config
-
-                args._omni_prefill_startup = stack.enter_context(
-                    npu_prefill_startup_config(deploy_config, args.get_explicit_kwargs_dict())
-                )
-                stack.callback(setattr, args, "_omni_prefill_startup", None)
         async_omni = await stack.enter_async_context(
             build_async_omni_from_stage_config(
                 args,
@@ -832,8 +811,6 @@ async def build_async_omni_from_stage_config(
 
     try:
         kwargs = args.get_explicit_kwargs_dict()
-        if startup := getattr(args, "_omni_prefill_startup", None):
-            kwargs["stage_overrides"] = startup.stage_overrides
         # This controls only the API-process WebSocket and is not an AsyncOmni option.
         kwargs.pop("robot_openpi_idle_timeout", None)
         kwargs.pop("idle_sleep_timeout", None)

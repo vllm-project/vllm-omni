@@ -31,12 +31,11 @@ The NPU K-step fallback skips the remaining slots after every request in an
 HTTP batch has stopped.
 The MiniCPM-o Talker excludes `ScatterPaKvCache` from the static attention backend.
 
-On Ascend, without a startup prefill marker, Thinker validates exact-length
-prefill graphs against the reference forward. Talker groups eligible single-request
+On Ascend, Thinker validates exact-length prefill graphs on real requests.
+On both one-card and two-card deployments, Talker groups eligible single-request
 prefills of 7–64 tokens into 32- and 64-token graphs and validates each live length
 before direct replay. Padding stays inside the request's own KV pages, and the
-runner returns only the live hidden rows. A failed Talker bucket falls back to the
-reference path. Startup-precaptured graphs keep exact lengths.
+runner returns only the live hidden rows. If a bucket fails validation, requests in that bucket use the reference path. The bucket must fit within the request's last KV page.
 
 The one-card profile provides the shared Code2Wav tail graph settings. Its
 Code2Wav stage defaults to `async_scheduling: false` and accepts a stage

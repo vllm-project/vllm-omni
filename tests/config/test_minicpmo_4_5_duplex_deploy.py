@@ -21,7 +21,6 @@ from vllm_omni.engine.stage_init_utils import get_stage_connector_spec
 from vllm_omni.model_executor.models.minicpmo_4_5.config import (
     MINICPMO_NATIVE_ROPE_CONTEXT,
     MINICPMO_NPU_AR_WORKER,
-    npu_prefill_startup_config,
     resolve_vision_resampler_max_frames,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE
@@ -246,34 +245,6 @@ def test_legacy_global_routing_options_keep_stage_ownership() -> None:
     )
     assert overrides["stage_1_additional_config"]["replica_routing_policy"] == "half"
     assert overrides["stage_2_additional_config"]["replica_routing_policy"] == "default"
-
-
-def test_two_card_prefill_startup_uses_private_markers(monkeypatch) -> None:
-    with npu_prefill_startup_config(get_deploy_config_path(_DEPLOY), {}) as startup:
-        assert startup is None
-
-    dual_deploy = "minicpmo_4_5_2gpu.yaml"
-    with npu_prefill_startup_config(get_deploy_config_path(dual_deploy), {}) as startup:
-        assert startup is not None
-        thinker, talker = (Path(startup.markers[stage_id]) for stage_id in (0, 1))
-        assert thinker.parent == talker.parent and thinker != talker
-        assert not thinker.exists() and not talker.exists()
-        _, stages = _resolve_stages(monkeypatch, "npu", dual_deploy)
-        for stage, marker in zip(stages[:2], (thinker, talker), strict=True):
-            stage.runtime_overrides.update(startup.stage_overrides[str(stage.stage_id)])
-            options = stage.to_omegaconf().engine_args.additional_config
-            assert options["_prefill_startup"]["marker"] == str(marker)
-            assert options["minicpmo_prefill_precapture"] is True
-        assert stages[0].to_omegaconf().engine_args.additional_config["vision_resampler_max_frames"] == 16
-        talker.touch()
-
-    assert not talker.parent.exists()
-
-    overrides = {"0": {"additional_config": {"minicpmo_prefill_precapture": False, "keep": 2}}}
-    with npu_prefill_startup_config(get_deploy_config_path(dual_deploy), {"stage_overrides": overrides}) as startup:
-        assert startup is not None
-        assert set(startup.markers) == {1}
-        assert startup.stage_overrides["0"] == overrides["0"]
 
 
 @pytest.mark.parametrize(("cards", "code2wav_device"), [(2, "1"), (3, "2")])

@@ -3074,24 +3074,6 @@ class OrchestratorBase:
     ) -> Any:
         """Process a bypassing request's raw prompt with the input processor that also prepares the
         prompts forwarded to this stage, so the stage keeps a single multimodal cache sender."""
-        stage_config = self.stage_pools[stage_id].stage_vllm_config
-        startup = getattr(getattr(stage_config, "model_config", None), "prefill_startup", None)
-        if (
-            startup
-            and req_id.startswith(startup["request_prefix"])
-            and os.path.isfile(startup["marker"])
-            and self._next_stage_input_is_tokens(prompt)
-        ):
-            # The startup handoff is already tokenized. Use the same
-            # constructor as an inter-stage transfer.
-            request = await self._build_next_stage_request(
-                req_id,
-                stage_id,
-                prompt,
-                req_state.sampling_params_list[stage_id],
-                replica_id=replica_id,
-            )
-            return apply_omni_final_stage_metadata(request, req_state.final_stage_id)
         if replica_id is not None:
             prompt = await asyncio.to_thread(self._scope_stage_mm_cache_to_replica, stage_id, prompt, replica_id)
         request = await self._process_stage_inputs(

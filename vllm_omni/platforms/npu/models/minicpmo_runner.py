@@ -96,8 +96,6 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             and (self.vllm_config.additional_config or {}).get("minicpmo_visual_a16_prefill") is True
         )
         self._visual_a16_reqs: set[str] = set()
-        startup = self.model_config.prefill_startup
-        self._prefill_startup_path = startup["marker"] if startup else None
 
     def _minicpmo_rope_model(self):
         thinker = getattr(self.model, "thinker", None)
@@ -207,17 +205,12 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             finally:
                 minicpmo_visual_precision.visual_prefill_active = False
                 context.skip_compiled = previous
-        startup_path = self._prefill_startup_path if self.model_config.model_stage == "llm" else None
-        qualify_on_request = not startup_path and not self.model_config.enforce_eager
         if (
-            (startup_path or qualify_on_request)
+            self.model_config.model_stage == "llm"
+            and not self.model_config.enforce_eager
             and input_batch.has_prefill
             and input_batch.num_reqs == 1
-            and (
-                self._thinker_can_replay_prefill_rope(input_batch.req_ids[0])
-                if qualify_on_request
-                else input_batch.req_ids[0] in self._minicpmo_native_rope_reqs
-            )
+            and self._thinker_can_replay_prefill_rope(input_batch.req_ids[0])
         ):
             from vllm_omni.platforms.npu.worker.prefill_graph import run_prefill
 
@@ -227,8 +220,6 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
                 input_batch,
                 batch_desc,
                 thinker=True,
-                startup_path=startup_path,
-                qualify_on_request=qualify_on_request,
             )
             if output is not None:
                 return output
@@ -259,7 +250,7 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             is_minicpmo_talker(self.vllm_config)
             and not input_batch.is_dummy
             and input_batch.num_reqs == 1
-            and 2 <= input_batch.num_tokens <= (32 if self._prefill_startup_path else 64)
+            and input_batch.num_tokens >= 2
         ):
             infos = model_inputs.get("model_intermediate_buffer")
             if infos and len(infos) == 1 and isinstance(infos[0], dict):
@@ -277,9 +268,7 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             previous = context.skip_compiled
             context.skip_compiled = True
         try:
-            startup_path = self._prefill_startup_path
-            qualify_on_request = not startup_path and short_turn and not self.model_config.enforce_eager
-            if startup_path or qualify_on_request:
+            if short_turn and not self.model_config.enforce_eager:
                 from vllm_omni.platforms.npu.worker.prefill_graph import run_prefill
 
                 output = run_prefill(
@@ -287,8 +276,6 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
                     model_inputs,
                     input_batch,
                     batch_desc,
-                    startup_path=startup_path,
-                    qualify_on_request=qualify_on_request,
                 )
                 if output is not None:
                     self._kstep_ran_last = False

@@ -43,33 +43,28 @@ def test_only_active_long_prefill_with_a_decode_peer_uses_eager(lengths, prefill
 
 
 @pytest.mark.parametrize(
-    ("startup_marker", "enforce_eager", "native_duplex", "graph_hit", "expected"),
+    ("enforce_eager", "native_duplex", "graph_hit", "expected"),
     [
-        (True, False, False, False, "eager"),
-        (True, False, False, True, "graph"),
-        (True, False, True, False, None),
-        (False, False, False, True, "graph"),
-        (False, False, True, False, None),
-        (False, True, False, False, "eager"),
+        (False, False, False, "eager"),
+        (False, False, True, "graph"),
+        (False, True, False, None),
+        (True, False, False, "eager"),
     ],
 )
 def test_kstep_talker_prefill_skips_compile_for_graph_reference_and_fallback(
-    monkeypatch, startup_marker, enforce_eager, native_duplex, graph_hit, expected
+    monkeypatch, enforce_eager, native_duplex, graph_hit, expected
 ):
     runner = object.__new__(MiniCPMONPUARModelRunner)
     runner.model_config = SimpleNamespace(
         model_stage="tts", architectures=["MiniCPMO45OmniForConditionalGeneration"], enforce_eager=enforce_eager
     )
     runner.vllm_config = SimpleNamespace(model_config=runner.model_config)
-    runner._prefill_startup_path = "startup-marker" if startup_marker else None
     runner._kstep_ran_last = True
     context = SimpleNamespace(skip_compiled=False)
     monkeypatch.setattr(minicpmo_runner, "get_forward_context", lambda: context)
 
-    def replay(*args, startup_path, qualify_on_request):
+    def replay(*args):
         assert context.skip_compiled is (not native_duplex)
-        assert startup_path == ("startup-marker" if startup_marker else None)
-        assert qualify_on_request is (not startup_marker and not native_duplex and not enforce_eager)
         return "graph" if graph_hit else None
 
     def eager(*args, **kwargs):
@@ -83,6 +78,6 @@ def test_kstep_talker_prefill_skips_compile_for_graph_reference_and_fallback(
     batch = SimpleNamespace(is_dummy=False, num_reqs=1, num_tokens=12)
     inputs: dict[str, list[dict[str, object]]] = {"model_intermediate_buffer": [{"native_duplex": native_duplex}]}
     assert runner._call_talker_prefill(inputs, batch, None) == expected
-    assert replay_graph.called is (startup_marker or (not native_duplex and not enforce_eager))
+    assert replay_graph.called is (not native_duplex and not enforce_eager)
     assert runner._kstep_ran_last is (expected is None)
     assert not context.skip_compiled
