@@ -50,7 +50,11 @@ def test_projection_precision_does_not_change_latent_or_timestep_dtype(monkeypat
     expected = model._embed_timestep(timestep, torch.float32)
     with torch.autocast("cpu", dtype=dtype) if dtype != torch.float32 else nullcontext():
         prep = model._gen_preprocess(
-            latents, timestep, torch.tensor([[1, 2]]), torch.ones(1, 2, dtype=torch.long), (1, 2, 2),
+            latents,
+            timestep,
+            torch.tensor([[1, 2]]),
+            torch.ones(1, 2, dtype=torch.long),
+            (1, 2, 2),
             action_latents=torch.randn(1, 16, 4) if modality == "action" else None,
             sound_latents=torch.randn(1, 3, 4) if modality == "sound" else None,
         )
@@ -67,9 +71,13 @@ def test_forward_preserves_action_timesteps_after_request_preparation_refactor(m
     times = torch.linspace(0, 1000, 16).reshape(1, 16)
     with torch.inference_mode():
         result = model(
-            hidden_states=torch.randn(1, 2, 1, 2, 2), timestep=torch.tensor([500.0]),
-            text_ids=torch.tensor([[1, 2]]), text_mask=torch.ones(1, 2, dtype=torch.long),
-            video_shape=(1, 2, 2), action_latents=torch.randn(1, 16, 4), action_timesteps=times,
+            hidden_states=torch.randn(1, 2, 1, 2, 2),
+            timestep=torch.tensor([500.0]),
+            text_ids=torch.tensor([[1, 2]]),
+            text_mask=torch.ones(1, 2, dtype=torch.long),
+            video_shape=(1, 2, 2),
+            action_latents=torch.randn(1, 16, 4),
+            action_timesteps=times,
         )
     assert len(seen) == 2
     torch.testing.assert_close(seen[1], times.flatten() * model.timestep_scale, rtol=0, atol=0)

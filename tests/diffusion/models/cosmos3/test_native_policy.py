@@ -23,7 +23,17 @@ from vllm_omni.entrypoints.openai.protocol.videos import VideoGenerationRequest
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def run_policy(*, return_video=None, seed=0, constant=False, stream=None, raw_action_dim=10, profiling=False, outputs=1, image_batch=1):
+def run_policy(
+    *,
+    return_video=None,
+    seed=0,
+    constant=False,
+    stream=None,
+    raw_action_dim=10,
+    profiling=False,
+    outputs=1,
+    image_batch=1,
+):
     pipeline = _make_cosmos3_pipeline()
     pipeline.transformer = pipeline.transformer.__class__(latent_channel_size=2, action_gen=True, action_dim=64)
     ForwardRouting()._install_forward_stubs(pipeline)
@@ -171,7 +181,8 @@ def test_native_profile_rejects_batch_before_preparing_latents(monkeypatch, cons
     monkeypatch.setattr(Cosmos3OmniDiffusersPipeline, "_prepare_action_latents", unexpected_preparation)
     with pytest.raises(ValueError, match="native LIBERO profile requires batch size 1"):
         run_policy(
-            constant=constant, return_video=return_video,
+            constant=constant,
+            return_video=return_video,
             outputs=2 if batch_kind == "outputs" else 1,
             image_batch=2 if batch_kind == "image" else 1,
         )
@@ -185,6 +196,7 @@ def test_native_profile_rejects_unexpected_batched_latents(monkeypatch, constant
                 value.repeat(2, *([1] * (value.ndim - 1))) if isinstance(value, torch.Tensor) else value
                 for value in function(*args, **kwargs)
             )
+
         return prepare
 
     for name in ("_prepare_action_latents", "_prepare_latents_action_video"):

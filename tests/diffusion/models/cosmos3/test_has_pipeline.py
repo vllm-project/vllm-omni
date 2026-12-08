@@ -19,6 +19,7 @@ from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3 import (
 
 class Harness:
     _begin_cache_evaluation = Cosmos3OmniDiffusersPipeline._begin_cache_evaluation
+    _set_generation_tokens = Cosmos3OmniDiffusersPipeline._set_generation_tokens
 
     def __init__(self):
         self.scheduler = object()
