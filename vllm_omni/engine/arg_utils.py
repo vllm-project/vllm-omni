@@ -491,6 +491,7 @@ class OmniEngineArgs(EngineArgs):
     use_hsdp: bool | None = None
     hsdp_shard_size: int | None = None
     hsdp_replicate_size: int | None = None
+    hsdp_shard_layers: int | None = None
     cfg_parallel_size: int | None = None
     vae_patch_parallel_size: int | None = None
     vae_parallel_mode: str | None = None
@@ -867,6 +868,7 @@ class OrchestratorArgs:
     hsdp_data_parallel: bool = False
     hsdp_shard_size: int = -1
     hsdp_replicate_size: int = 1
+    hsdp_shard_layers: int = -1
     diffusion_attention_backend: str | None = None
     fastvideo_vsa_topk: int | None = None
     diffusion_attention_config: str | None = None
@@ -1018,6 +1020,7 @@ SHARED_FIELDS: frozenset[str] = frozenset(
         "use_hsdp",
         "hsdp_shard_size",
         "hsdp_replicate_size",
+        "hsdp_shard_layers",
         "cfg_parallel_size",
         "vae_patch_parallel_size",
         "vae_parallel_mode",

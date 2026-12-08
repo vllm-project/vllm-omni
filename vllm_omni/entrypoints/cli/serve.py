@@ -946,6 +946,12 @@ class OmniServeCommand(CLISubcommand):
             help="Number of GPUs to shard weights across. -1 = auto (world_size / replicate_size).",
         )
         omni_config_group.add_argument(
+            "--hsdp-shard-layers",
+            type=int,
+            default=-1,
+            help=("Shard only the first N DiT blocks under HSDP and keep the rest resident. -1 = shard every block."),
+        )
+        omni_config_group.add_argument(
             "--hsdp-data-parallel",
             action="store_true",
             help=(
