@@ -409,6 +409,50 @@ def test_streaming_attention_rejects_reference_kv_reuse(kwargs):
         )
 
 
+def test_dit_block_without_reference_kv_runs_streaming_attention():
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3DiTBlock
+    from vllm_omni.diffusion.models.taomate_h3.attention import (
+        StreamContext,
+        TaoMateH3StreamingAttention,
+        stream_context,
+    )
+
+    # Exercise both forward methods without model weights or accelerator kernels.
+    hidden = torch.ones(2, 4)
+    block = object.__new__(MiniMaxH3DiTBlock)
+    nn.Module.__init__(block)
+    block.layer_index = 3
+    block.adaln_proj = Mock(return_value=(torch.zeros(1, 4),) * 6)
+    block.norm1 = block.norm2 = Mock(weight=torch.ones(4), variance_epsilon=1e-6)
+    block.mlp = nn.Identity()
+    attn = object.__new__(TaoMateH3StreamingAttention)
+    nn.Module.__init__(attn)
+    block.attn = attn
+    attn.layer_name = "blocks.3.attn"
+    attn.ulysses_world_size = attn.num_heads = 1
+    attn.head_dim = 4
+    qkv = hidden.unsqueeze(1)
+    attn._project_qkv = Mock(return_value=(qkv, qkv, qkv, None, None))
+    attn._streaming_attention = Mock(return_value=qkv)
+    attn.out_proj = Mock(return_value=(hidden, None))
+
+    context = Mock(spec=StreamContext)
+    with stream_context(context):
+        result = block(
+            hidden,
+            t_emb=torch.zeros(1, 4),
+            combined_indices=torch.zeros(2, dtype=torch.long),
+            rope_table=torch.ones(2, 4),
+            cu_seqlens=torch.tensor([0, 2]),
+            max_seqlen=2,
+            packed_total=2,
+        )
+    attn._streaming_attention.assert_called_once_with(qkv, qkv, qkv, context)
+    torch.testing.assert_close(result, hidden)
+
+
 def test_streaming_attention_forwards_reference_kv_kwargs_on_base_path(monkeypatch):
     """Outside a streaming context (refiner / teacher path) the three
     reference-KV kwargs reach ``MiniMaxH3Attention.forward`` unchanged."""
@@ -589,7 +633,7 @@ def _native_manager_case(tmp_path, monkeypatch, *, merge, scale, device="cpu"):
         pipeline._tm_teacher_graph = pipeline._tm_text_graph = None
         pipeline._tm_teacher = TaoMateAudioTeacher(transformer, manager=None, device=device)
         pipeline._turbo_lora_specs = {}
-        pipeline._native_distilled_lora_adapter_ids = set()
+        pipeline._native_lora_specs = {}
         base = {name: layer.weight for name, layer in originals.items()}
         manager = DiffusionLoRAManager(pipeline, device, torch.bfloat16, lora_path=adapter_dir, lora_scale=0.0)
         try:
@@ -614,6 +658,7 @@ def test_native_artifact_uses_real_manager_and_preserves_teacher(tmp_path, monke
 
     with _native_manager_case(tmp_path, monkeypatch, merge=merge, scale=scale) as case:
         pipeline, manager, prepared, base, originals = case
+        assert pipeline._lora_manager_ref() is manager
         assert pipeline._tm_teacher.manager is manager and pipeline._tm_prepared_lora is None
 
         def unexpected_reload(*args, **kwargs):
@@ -648,6 +693,7 @@ def test_native_artifact_uses_real_manager_and_preserves_teacher(tmp_path, monke
                 torch.testing.assert_close(layer(x)[0], expected, rtol=0, atol=0)
                 assert pointers == (layer.lora_a_stacked[0].data_ptr(), layer.lora_b_stacked[0].data_ptr())
         manager.close()
+        assert pipeline._lora_manager_ref is None
         assert pipeline._tm_teacher.manager is None
         assert all(pipeline.get_submodule(name) is original for name, original in originals.items())
         assert all(original.weight is base[name] for name, original in originals.items())

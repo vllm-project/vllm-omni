@@ -294,7 +294,7 @@ def test_save_eval_items_cli_sets_env(
 
     # Seed a value so teardown removes the variable serve.main writes.
     monkeypatch.setenv("SAVE_EVAL_ITEMS", "0")
-    monkeypatch.setattr(serve, "main_async", fake_main_async)
+    monkeypatch.setattr(serve, "vllm_main_async", fake_main_async)
 
     parser = ArgumentParser()
     add_videomme_cli_args(parser)
@@ -347,7 +347,7 @@ def test_wer_eval_cli_sets_env(
 
     # Seed a value so teardown removes the variable serve.main writes.
     monkeypatch.setenv("WER_EVAL", "0")
-    monkeypatch.setattr(serve, "main_async", fake_main_async)
+    monkeypatch.setattr(serve, "vllm_main_async", fake_main_async)
 
     parser = ArgumentParser()
     add_eval_output_cli_args(parser)
