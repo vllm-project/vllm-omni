@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # SPDX-FileCopyrightText: Copyright (c) 2026 Alibaba Group Holding Limited.
-# Chunk-causal attention, camera and layout arithmetic adapted from SolarWM, Copyright 2026 SolarWM Contributors (Apache-2.0).
+# Chunk-causal attention, camera and layout arithmetic adapted from SolarWM,
+# Copyright 2026 SolarWM Contributors (Apache-2.0).
 # Camera projective arithmetic also derives from PRoPE, Copyright (c) Authors of
 # "PRoPE: Projective Positional Encoding for Multiview Transformers" (MIT; text in NOTICE).
+# ruff: noqa: N803
 
 from __future__ import annotations
 
@@ -13,7 +15,7 @@ from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
-from typing import Any, Protocol, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Protocol
 
 import torch
 import torch.distributed as dist
@@ -68,12 +70,7 @@ def install_prefix_mlp_cache(transformer: nn.Module) -> dict[str, Any]:
                 return _original(x)
             key = (prefix, is_writing())
             cached = _store.get(key)
-            if (
-                cached is None
-                or cached.shape[1] != x.shape[1]
-                or cached.dtype != x.dtype
-                or cached.device != x.device
-            ):
+            if cached is None or cached.shape[1] != x.shape[1] or cached.dtype != x.dtype or cached.device != x.device:
                 out = _original(x)
                 _store[key] = out[:prefix].clone()
                 return out
@@ -185,7 +182,10 @@ def reset_visible_window() -> None:
 
 
 def visible_window_bytes() -> int:
-    return sum(e["key"].numel() * e["key"].element_size() + e["value"].numel() * e["value"].element_size() for e in _VISIBLE.values())
+    return sum(
+        e["key"].numel() * e["key"].element_size() + e["value"].numel() * e["value"].element_size()
+        for e in _VISIBLE.values()
+    )
 
 
 _BS: int = 8
@@ -193,10 +193,25 @@ _WARPS: int = 4
 
 
 @triton.jit
-def _transform(X, C, S, M, Y, N: tl.constexpr, H: tl.constexpr, R: tl.constexpr,
-               XB: tl.constexpr, XH: tl.constexpr, XS: tl.constexpr,
-               CB: tl.constexpr, CI: tl.constexpr, CJ: tl.constexpr,
-               SILU: tl.constexpr, ROPE: tl.constexpr, BS: tl.constexpr):
+def _transform(
+    X,
+    C,
+    S,
+    M,
+    Y,
+    N: tl.constexpr,
+    H: tl.constexpr,
+    R: tl.constexpr,
+    XB: tl.constexpr,
+    XH: tl.constexpr,
+    XS: tl.constexpr,
+    CB: tl.constexpr,
+    CI: tl.constexpr,
+    CJ: tl.constexpr,
+    SILU: tl.constexpr,
+    ROPE: tl.constexpr,
+    BS: tl.constexpr,
+):
     row = tl.program_id(0) * BS + tl.arange(0, BS)
     bh = tl.program_id(1)
     b = bh // H
@@ -212,8 +227,16 @@ def _transform(X, C, S, M, Y, N: tl.constexpr, H: tl.constexpr, R: tl.constexpr,
         z = tl.load(X + base + partner[None, :], valid[:, None] & (c[None, :] < R), 0).to(tl.float32)
         if SILU:
             z = (z * tl.sigmoid(z)).to(Y.dtype.element_ty).to(tl.float32)
-        co = tl.load(C + row[:, None] * R + c[None, :], valid[:, None] & (c[None, :] < R), 0).to(Y.dtype.element_ty).to(tl.float32)
-        si = tl.load(S + row[:, None] * R + c[None, :], valid[:, None] & (c[None, :] < R), 0).to(Y.dtype.element_ty).to(tl.float32)
+        co = (
+            tl.load(C + row[:, None] * R + c[None, :], valid[:, None] & (c[None, :] < R), 0)
+            .to(Y.dtype.element_ty)
+            .to(tl.float32)
+        )
+        si = (
+            tl.load(S + row[:, None] * R + c[None, :], valid[:, None] & (c[None, :] < R), 0)
+            .to(Y.dtype.element_ty)
+            .to(tl.float32)
+        )
         z = tl.where(c[None, :] < R // 2, -z, z)
         a = (x * co).to(Y.dtype.element_ty).to(tl.float32)
         d = (z * si).to(Y.dtype.element_ty).to(tl.float32)
@@ -224,8 +247,9 @@ def _transform(X, C, S, M, Y, N: tl.constexpr, H: tl.constexpr, R: tl.constexpr,
         z = tl.load(X + base + group[None, :] + j, valid[:, None] & (c[None, :] >= 96), 0).to(tl.float32)
         if SILU:
             z = (z * tl.sigmoid(z)).to(Y.dtype.element_ty).to(tl.float32)
-        m = tl.load(M + b * CB + row[:, None] * 16 + (c[None, :] % 4) * CI + j * CJ,
-                    valid[:, None] & (c[None, :] >= 96), 0).to(tl.float32)
+        m = tl.load(
+            M + b * CB + row[:, None] * 16 + (c[None, :] % 4) * CI + j * CJ, valid[:, None] & (c[None, :] >= 96), 0
+        ).to(tl.float32)
         acc = acc + z * m
     x = tl.where(c[None, :] >= 96, acc, x)
     tl.store(Y + (bh * N + row[:, None]) * 128 + c[None, :], x, valid[:, None])
@@ -253,9 +277,23 @@ def fused_rope_prope(x, cos, sin, cam, *, rot=96, silu=False, out=None, rope=Tru
     if cam.stride(1) != 16:
         raise ValueError("camera row stride must be 16")
     _transform[(triton.cdiv(n, _BS), b * h)](
-        x, cos, sin, cam, out, n, h, rot,
-        *x.stride()[:3], cam.stride(0), cam.stride(2), cam.stride(3),
-        silu, rope, _BS, num_warps=_WARPS, enable_fp_fusion=False,
+        x,
+        cos,
+        sin,
+        cam,
+        out,
+        n,
+        h,
+        rot,
+        *x.stride()[:3],
+        cam.stride(0),
+        cam.stride(2),
+        cam.stride(3),
+        silu,
+        rope,
+        _BS,
+        num_warps=_WARPS,
+        enable_fp_fusion=False,
     )
     return out
 
@@ -274,32 +312,56 @@ def can_fuse(query, rotary, matrix) -> bool:
         return False
     return True
 
+
 @triton.jit
-def _gate_fusion(S, L, G, B, O, N: tl.constexpr, H: tl.constexpr, HO: tl.constexpr,
-                 SB: tl.constexpr, SH: tl.constexpr, SS: tl.constexpr,
-                 LB: tl.constexpr, LH: tl.constexpr, LS: tl.constexpr):
+def _gate_fusion(
+    S,
+    L,
+    G,
+    B,
+    OUT,
+    N: tl.constexpr,
+    H: tl.constexpr,
+    HO: tl.constexpr,
+    SB: tl.constexpr,
+    SH: tl.constexpr,
+    SS: tl.constexpr,
+    LB: tl.constexpr,
+    LH: tl.constexpr,
+    LS: tl.constexpr,
+):
     row = tl.program_id(0)
     bh = tl.program_id(1)
     d = tl.arange(0, 128)
     s = tl.load(S + (bh // H) * SB + (bh % H) * SH + row * SS + d).to(tl.float32)
-    l = tl.load(L + (bh // H) * LB + (bh % H) * LH + row * LS + d).to(tl.float32)
+    lr = tl.load(L + (bh // H) * LB + (bh % H) * LH + row * LS + d).to(tl.float32)
     g = tl.load(G + bh * N + row).to(tl.float32)
     bias = tl.load(B + HO + bh % H).to(tl.float32)
-    g = (g + bias).to(O.dtype.element_ty).to(tl.float32)
-    g = tl.sigmoid(g).to(O.dtype.element_ty).to(tl.float32)
-    sq = (s * s).to(O.dtype.element_ty).to(tl.float32)
-    mean = (tl.sum(sq, 0) / 128).to(O.dtype.element_ty).to(tl.float32)
-    scale = tl.sqrt((mean + 1e-5).to(O.dtype.element_ty).to(tl.float32)).to(O.dtype.element_ty).to(tl.float32)
-    z = ((s / scale) + g * l) * scale
-    tl.store(O + (bh * N + row) * 128 + d, z)
+    g = (g + bias).to(OUT.dtype.element_ty).to(tl.float32)
+    g = tl.sigmoid(g).to(OUT.dtype.element_ty).to(tl.float32)
+    sq = (s * s).to(OUT.dtype.element_ty).to(tl.float32)
+    mean = (tl.sum(sq, 0) / 128).to(OUT.dtype.element_ty).to(tl.float32)
+    scale = tl.sqrt((mean + 1e-5).to(OUT.dtype.element_ty).to(tl.float32)).to(OUT.dtype.element_ty).to(tl.float32)
+    z = ((s / scale) + g * lr) * scale
+    tl.store(OUT + (bh * N + row) * 128 + d, z)
 
 
 def fused_gate(sparse, lowrank, logits, bias, head_offset):
     b, h, n, d = sparse.shape
     out = torch.empty_like(sparse)
-    _gate_fusion[(n, b * h)](sparse, lowrank, logits, bias, out, n, h, head_offset,
-                             *sparse.stride()[:3], *lowrank.stride()[:3],
-                             enable_fp_fusion=False)
+    _gate_fusion[(n, b * h)](
+        sparse,
+        lowrank,
+        logits,
+        bias,
+        out,
+        n,
+        h,
+        head_offset,
+        *sparse.stride()[:3],
+        *lowrank.stride()[:3],
+        enable_fp_fusion=False,
+    )
     return out
 
 
@@ -308,8 +370,28 @@ _FAST_WARPS = 4
 
 
 @triton.jit(do_not_specialize=["N"])
-def _transform2(X, C, S, M, Y, N, XB, XH, XS, YB, YH, YS, CB, CI, CJ,
-                H: tl.constexpr, R: tl.constexpr, SILU: tl.constexpr, ROPE: tl.constexpr, BS: tl.constexpr):
+def _transform2(
+    X,
+    C,
+    S,
+    M,
+    Y,
+    N,
+    XB,
+    XH,
+    XS,
+    YB,
+    YH,
+    YS,
+    CB,
+    CI,
+    CJ,
+    H: tl.constexpr,
+    R: tl.constexpr,
+    SILU: tl.constexpr,
+    ROPE: tl.constexpr,
+    BS: tl.constexpr,
+):
     bh = tl.program_id(0)
     row = tl.program_id(1) * BS + tl.arange(0, BS)
     b = bh // H
@@ -325,8 +407,16 @@ def _transform2(X, C, S, M, Y, N, XB, XH, XS, YB, YH, YS, CB, CI, CJ,
         z = tl.load(X + base + partner[None, :], valid[:, None] & (c[None, :] < R), 0).to(tl.float32)
         if SILU:
             z = (z * tl.sigmoid(z)).to(Y.dtype.element_ty).to(tl.float32)
-        co = tl.load(C + row[:, None] * R + c[None, :], valid[:, None] & (c[None, :] < R), 0).to(Y.dtype.element_ty).to(tl.float32)
-        si = tl.load(S + row[:, None] * R + c[None, :], valid[:, None] & (c[None, :] < R), 0).to(Y.dtype.element_ty).to(tl.float32)
+        co = (
+            tl.load(C + row[:, None] * R + c[None, :], valid[:, None] & (c[None, :] < R), 0)
+            .to(Y.dtype.element_ty)
+            .to(tl.float32)
+        )
+        si = (
+            tl.load(S + row[:, None] * R + c[None, :], valid[:, None] & (c[None, :] < R), 0)
+            .to(Y.dtype.element_ty)
+            .to(tl.float32)
+        )
         z = tl.where(c[None, :] < R // 2, -z, z)
         a = (x * co).to(Y.dtype.element_ty).to(tl.float32)
         d = (z * si).to(Y.dtype.element_ty).to(tl.float32)
@@ -337,15 +427,24 @@ def _transform2(X, C, S, M, Y, N, XB, XH, XS, YB, YH, YS, CB, CI, CJ,
         z = tl.load(X + base + group[None, :] + j, valid[:, None] & (c[None, :] >= 96), 0).to(tl.float32)
         if SILU:
             z = (z * tl.sigmoid(z)).to(Y.dtype.element_ty).to(tl.float32)
-        m = tl.load(M + b * CB + row[:, None] * 16 + (c[None, :] % 4) * CI + j * CJ,
-                    valid[:, None] & (c[None, :] >= 96), 0).to(tl.float32)
+        m = tl.load(
+            M + b * CB + row[:, None] * 16 + (c[None, :] % 4) * CI + j * CJ, valid[:, None] & (c[None, :] >= 96), 0
+        ).to(tl.float32)
         acc = acc + z * m
     x = tl.where(c[None, :] >= 96, acc, x)
     tl.store(Y + b * YB + h * YH + row[:, None] * YS + c[None, :], x, valid[:, None])
 
 
-def transform_into(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, cam: torch.Tensor,
-                   out: torch.Tensor, *, rope: bool = True, silu: bool = False) -> torch.Tensor:
+def transform_into(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    cam: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    rope: bool = True,
+    silu: bool = False,
+) -> torch.Tensor:
     b, h, n, d = x.shape
     if n == 0:
         return out
@@ -354,9 +453,28 @@ def transform_into(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, cam: t
     if cam.stride(1) != 16 or (rope and (cos.stride(0) != 96 or cos.stride(1) != 1 or sin.stride() != cos.stride())):
         raise ValueError("transform_into expects [N,96] row-major tables and a stride-16 camera matrix")
     _transform2[(b * h, triton.cdiv(n, _FAST_BS))](
-        x, cos, sin, cam, out, n, x.stride(0), x.stride(1), x.stride(2), out.stride(0), out.stride(1), out.stride(2),
-        cam.stride(0), cam.stride(2), cam.stride(3), H=h, R=96, SILU=silu, ROPE=rope, BS=_FAST_BS,
-        num_warps=_FAST_WARPS, enable_fp_fusion=False,
+        x,
+        cos,
+        sin,
+        cam,
+        out,
+        n,
+        x.stride(0),
+        x.stride(1),
+        x.stride(2),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        cam.stride(0),
+        cam.stride(2),
+        cam.stride(3),
+        H=h,
+        R=96,
+        SILU=silu,
+        ROPE=rope,
+        BS=_FAST_BS,
+        num_warps=_FAST_WARPS,
+        enable_fp_fusion=False,
     )
     return out
 
@@ -425,7 +543,6 @@ RawKVEntry = tuple[int, torch.Tensor, torch.Tensor]
 
 
 class SparkARServingKVCache(Protocol):
-
     def history(self, layer: int, chunk_index: int) -> Sequence[RawKVEntry]: ...
 
     def stage(self, layer: int, chunk_index: int, key: torch.Tensor, value: torch.Tensor) -> None: ...
@@ -433,7 +550,6 @@ class SparkARServingKVCache(Protocol):
 
 @dataclass(frozen=True)
 class SparkARAttentionContext:
-
     layout: SparkARPackedLayout
     viewmats: torch.Tensor
     intrinsics: torch.Tensor
@@ -548,7 +664,9 @@ def _prepare_av(
     rows_per_frame = int(layout.rows_per_video_frame)
     index = control.chunk_index
     if own_rows != 2 * int(plan.latents(index).numel()):
-        raise ValueError(f"SparkStreamer AV chunk {index} carries {own_rows} audio rows, its plan {2 * plan.latents(index).numel()}")
+        raise ValueError(
+            f"SparkStreamer AV chunk {index} carries {own_rows} audio rows, its plan {2 * plan.latents(index).numel()}"
+        )
 
     def rotary(positions: torch.Tensor) -> Rotary:
         frequencies = rope(positions.unsqueeze(0))
@@ -558,7 +676,12 @@ def _prepare_av(
     local_frames = (index - first + 1) * 5
     origin = float(layout.text_indices.numel())
     video_grid = native_video_position_grid(
-        local_frames, layout.latent_height, layout.latent_width, patch_size=layout.patch_size, origin=origin, device=device
+        local_frames,
+        layout.latent_height,
+        layout.latent_width,
+        patch_size=layout.patch_size,
+        origin=origin,
+        device=device,
     )
     width_grid = video_grid[:rows_per_frame, 2]
     window_rows = []
@@ -699,7 +822,12 @@ def _av_window_kv(
     heads = cond_k.shape[2]
     key_cos, key_sin = key_rotary[0], key_rotary[1]
     entry = fast.av_windows.get(layer)
-    if entry is None or entry["width"] != total_rows or entry["k"].dtype != cond_k.dtype or entry["k"].device != cond_k.device:
+    if (
+        entry is None
+        or entry["width"] != total_rows
+        or entry["k"].dtype != cond_k.dtype
+        or entry["k"].device != cond_k.device
+    ):
         shape = (1, heads, total_rows, 128)
         entry = {
             "k": torch.empty(shape, device=cond_k.device, dtype=cond_k.dtype),
@@ -716,8 +844,21 @@ def _av_window_kv(
     k_buf, v_buf = entry["k"], entry["v"]
     cond_sig = (cur_role, cond_k.data_ptr(), cond_v.data_ptr())
     if entry["cond_role"] != cond_sig:
-        transform_into(cond_k.transpose(1, 2), key_cos[:cond_rows], key_sin[:cond_rows], cam[:, :cond_rows], k_buf[:, :, :cond_rows])
-        transform_into(cond_v.transpose(1, 2), key_cos[:cond_rows], key_sin[:cond_rows], cam[:, :cond_rows], v_buf[:, :, :cond_rows], rope=False)
+        transform_into(
+            cond_k.transpose(1, 2),
+            key_cos[:cond_rows],
+            key_sin[:cond_rows],
+            cam[:, :cond_rows],
+            k_buf[:, :, :cond_rows],
+        )
+        transform_into(
+            cond_v.transpose(1, 2),
+            key_cos[:cond_rows],
+            key_sin[:cond_rows],
+            cam[:, :cond_rows],
+            v_buf[:, :, :cond_rows],
+            rope=False,
+        )
         entry["cond_role"] = cond_sig
 
     if entry["chunk"] != index:
@@ -725,15 +866,41 @@ def _av_window_kv(
         for ak, av in zip(audio_keys, audio_values):
             n = ak.shape[1]
             if n:
-                transform_into(ak.transpose(1, 2), key_cos[pos : pos + n], key_sin[pos : pos + n], cam[:, pos : pos + n], k_buf[:, :, pos : pos + n])
-                transform_into(av.transpose(1, 2), key_cos[pos : pos + n], key_sin[pos : pos + n], cam[:, pos : pos + n], v_buf[:, :, pos : pos + n], rope=False)
+                transform_into(
+                    ak.transpose(1, 2),
+                    key_cos[pos : pos + n],
+                    key_sin[pos : pos + n],
+                    cam[:, pos : pos + n],
+                    k_buf[:, :, pos : pos + n],
+                )
+                transform_into(
+                    av.transpose(1, 2),
+                    key_cos[pos : pos + n],
+                    key_sin[pos : pos + n],
+                    cam[:, pos : pos + n],
+                    v_buf[:, :, pos : pos + n],
+                    rope=False,
+                )
                 pos += n
         pos = prefix_rows
         for _, hk, hv in history:
             n = hk.shape[1]
             if n:
-                transform_into(hk.transpose(1, 2), key_cos[pos : pos + n], key_sin[pos : pos + n], cam[:, pos : pos + n], k_buf[:, :, pos : pos + n])
-                transform_into(hv.transpose(1, 2), key_cos[pos : pos + n], key_sin[pos : pos + n], cam[:, pos : pos + n], v_buf[:, :, pos : pos + n], rope=False)
+                transform_into(
+                    hk.transpose(1, 2),
+                    key_cos[pos : pos + n],
+                    key_sin[pos : pos + n],
+                    cam[:, pos : pos + n],
+                    k_buf[:, :, pos : pos + n],
+                )
+                transform_into(
+                    hv.transpose(1, 2),
+                    key_cos[pos : pos + n],
+                    key_sin[pos : pos + n],
+                    cam[:, pos : pos + n],
+                    v_buf[:, :, pos : pos + n],
+                    rope=False,
+                )
                 pos += n
         entry["chunk"] = index
 
@@ -923,11 +1090,7 @@ def _av_groups(
     own_rotary = _slice_rotary(control.av_audio_rotary, audio_rows - own_rows, audio_rows)
     current_rotary = _slice_rotary(window_rotary, (local_frames - 5) * rows_per_frame, local_frames * rows_per_frame)
 
-    use_rola = (
-        control.rola is not None
-        and control.rola.config.enabled
-        and index >= control.rola.config.dense_chunks
-    )
+    use_rola = control.rola is not None and control.rola.config.enabled and index >= control.rola.config.dense_chunks
     shared_kv: tuple[torch.Tensor, torch.Tensor] | None = None
     shared_k_lr: torch.Tensor | None = None
     shared_kv_lr_frozen: tuple[torch.Tensor, int, int, int, int] | None = None
@@ -970,9 +1133,7 @@ def _av_groups(
         if shared_k_lr is not None:
             shared_kv_lr_frozen = fast.av_windows[layer].get("kv_lr_frozen")
     else:
-        visible_key = torch.cat(
-            (cond_k, *audio_keys, own_key, *(entry[1] for entry in history), current_key), dim=1
-        )
+        visible_key = torch.cat((cond_k, *audio_keys, own_key, *(entry[1] for entry in history), current_key), dim=1)
         visible_value = torch.cat(
             (cond_v, *audio_values, own_value, *(entry[2] for entry in history), current_value), dim=1
         )
@@ -987,14 +1148,24 @@ def _av_groups(
 
     outputs.append(
         calculate(
-            own_query, visible_key, visible_value, own_rotary, key_rotary, segment_matrices[1],
+            own_query,
+            visible_key,
+            visible_value,
+            own_rotary,
+            key_rotary,
+            segment_matrices[1],
             pretransformed_kv=shared_kv,
         )
     )
     if not use_rola:
         outputs.append(
             calculate(
-                current_query, visible_key, visible_value, current_rotary, key_rotary, segment_matrices[2],
+                current_query,
+                visible_key,
+                visible_value,
+                current_rotary,
+                key_rotary,
+                segment_matrices[2],
                 pretransformed_kv=shared_kv,
             )
         )
@@ -1051,15 +1222,11 @@ def _calculator(control: SparkARAttentionContext, dtype: torch.dtype, attend=Non
                 kh = fused_rope_prope(kh, krotary[0], krotary[1], matrices[1], rot=96)
                 vh = fused_rope_prope(vh, krotary[0], krotary[1], matrices[1], rot=96, rope=False)
             output = attend(qh.transpose(1, 2), kh.transpose(1, 2), vh.transpose(1, 2))
-            fused = fused_rope_prope(
-                output.transpose(1, 2), qrotary[0], qrotary[1], matrices[2], rot=96, rope=False
-            )
+            fused = fused_rope_prope(output.transpose(1, 2), qrotary[0], qrotary[1], matrices[2], rot=96, rope=False)
             return fused.transpose(1, 2)
         q = apply_mm_rope(q, qrotary)
         k = apply_mm_rope(k, krotary)
-        q, k, v, output_basis = apply_prope_matrices(
-            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), matrices
-        )
+        q, k, v, output_basis = apply_prope_matrices(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), matrices)
         output = attend(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
         return output_basis(output.transpose(1, 2)).transpose(1, 2)
 
@@ -1144,14 +1311,16 @@ def sparkar_rollout_attention(
         with torch.no_grad():
             probe_k = key[:, :condition_rows].float()
             probe_v = value[:, :condition_rows].float()
-            _PREFIX_FINGERPRINTS.append((
-                layer,
-                control.chunk_index,
-                float(probe_k.abs().sum()),
-                float(probe_v.abs().sum()),
-                float(probe_k[0, 0].sum()),
-                float(probe_k[0, -1].sum()),
-            ))
+            _PREFIX_FINGERPRINTS.append(
+                (
+                    layer,
+                    control.chunk_index,
+                    float(probe_k.abs().sum()),
+                    float(probe_v.abs().sum()),
+                    float(probe_k[0, 0].sum()),
+                    float(probe_k[0, -1].sum()),
+                )
+            )
     condition_rotary = _slice_rotary(prefix_rotary, 0, condition_rows)
 
     outputs = [
@@ -1170,8 +1339,14 @@ def sparkar_rollout_attention(
     ]
     if control.av_plan is not None:
         return _av_groups(
-            query, key, value, control=control, layer=layer, calculate=calculate,
-            segment_matrices=segment_matrices, outputs=outputs,
+            query,
+            key,
+            value,
+            control=control,
+            layer=layer,
+            calculate=calculate,
+            segment_matrices=segment_matrices,
+            outputs=outputs,
         )
     if prefix > condition_rows:
         outputs.append(
@@ -1296,10 +1471,12 @@ def apply_runtime_config(cfg: SparkStreamerConfig) -> None:
     VAE_SPREAD = cfg.fast_vae_spread
     CAPTURE = cfg.fast_capture
 
+
 def writing(*args, **kwargs):
     from .pipeline import writing as _writing
 
     return _writing(*args, **kwargs)
+
 
 PLAN: ContextVar[Any] = ContextVar("sparkstreamer_fast_plan", default=None)
 RUN: ContextVar[Any] = ContextVar("sparkstreamer_fast_run", default=None)
@@ -1415,9 +1592,7 @@ def supported(pipeline) -> str | None:
         return "activations are not BF16"
     if getattr(pipeline, "_offload_blocks", 0):
         return "block offload"
-    if getattr(pipeline, "_adaln_offload", False) and not getattr(
-        transformer, "_adaln_precompute_caches", None
-    ):
+    if getattr(pipeline, "_adaln_offload", False) and not getattr(transformer, "_adaln_precompute_caches", None):
         return "AdaLN offload without its exact projection cache"
     attn = transformer.blocks[0].attn
     if attn.num_kv_heads != attn.num_heads or attn.head_dim != 128:
@@ -1474,10 +1649,18 @@ def chunk_tables(fast: FastState, layout, index: int, rope) -> SimpleNamespace:
     if key_cos.shape != (width, 96):
         raise ValueError("SparkStreamer fast path rotary window differs from the KV window")
     fast.tables = SimpleNamespace(
-        index=index, first=first, prefix=prefix, rows=rows, width=width,
-        key_cos=key_cos, key_sin=key_sin, kv_matrix=kv_matrix,
-        query_cos=key_cos[width - rows:], query_sin=key_sin[width - rows:],
-        query_matrix=query_matrix, output_matrix=output_matrix,
+        index=index,
+        first=first,
+        prefix=prefix,
+        rows=rows,
+        width=width,
+        key_cos=key_cos,
+        key_sin=key_sin,
+        kv_matrix=kv_matrix,
+        query_cos=key_cos[width - rows :],
+        query_sin=key_sin[width - rows :],
+        query_matrix=query_matrix,
+        output_matrix=output_matrix,
     )
     return fast.tables
 
@@ -1504,8 +1687,14 @@ def window_kv(fast: FastState, tables: SimpleNamespace, layer: int, cache) -> tu
         if [item[0] for item in history] != list(range(tables.first, tables.index)):
             raise RuntimeError(f"SparkStreamer raw KV history differs at layer={layer}, chunk={tables.index}")
         for position, (_, key, value) in enumerate(history):
-            if key.shape != (1, tables.rows, raw_k.shape[2], 128) or key.dtype != raw_k.dtype or key.device != raw_k.device:
-                raise ValueError("SparkStreamer raw KV history geometry, dtype or device differs from the current chunk")
+            if (
+                key.shape != (1, tables.rows, raw_k.shape[2], 128)
+                or key.dtype != raw_k.dtype
+                or key.device != raw_k.device
+            ):
+                raise ValueError(
+                    "SparkStreamer raw KV history geometry, dtype or device differs from the current chunk"
+                )
             pieces.append((tables.prefix + position * tables.rows, key, value))
         for start, key, value in pieces:
             stop = start + key.shape[1]
@@ -1540,7 +1729,9 @@ def raw_window_keys(fast: FastState, tables: SimpleNamespace, layer: int, cache,
     history = cache.history(layer, tables.index)
     window = torch.cat((raw_k, *(item[1] for item in history), k.unsqueeze(0)), dim=1)
     if window.shape[1] != tables.width:
-        raise RuntimeError(f"SparkStreamer fast path raw key window has {window.shape[1]} rows, expected {tables.width}")
+        raise RuntimeError(
+            f"SparkStreamer fast path raw key window has {window.shape[1]} rows, expected {tables.width}"
+        )
     return window.transpose(1, 2)
 
 
@@ -1550,7 +1741,9 @@ def rola_low_rank(rola, fast: FastState, tables: SimpleNamespace, layer: int, ca
         raise ValueError("SparkStreamer fast path RoLA low-rank branch needs rank == head_dim (128)")
     query = q.unsqueeze(0).transpose(1, 2)
     key = raw_window_keys(fast, tables, layer, cache, k)
-    q_lr = fused_rope_prope(rola.proj_q(query), tables.query_cos, tables.query_sin, tables.query_matrix, rot=96, silu=True)
+    q_lr = fused_rope_prope(
+        rola.proj_q(query), tables.query_cos, tables.query_sin, tables.query_matrix, rot=96, silu=True
+    )
     k_lr = fused_rope_prope(rola.proj_k(key), tables.key_cos, tables.key_sin, tables.kv_matrix, rot=96, silu=True)
     lowrank = F.rms_norm(torch.matmul(q_lr, torch.matmul(k_lr.transpose(-2, -1), value)), [rola.head_dim])
     return fused_gate(sparse, lowrank, rola.gate_proj(query), rola.gate_bias, fast.rank * query.shape[1])
@@ -1647,8 +1840,13 @@ def predict_video_fast(transformer, fast: FastState, session, latent, time, *, c
         with plan_key(key), writing(commit and fast.sgf_plus):
             for block in transformer.blocks:
                 hidden = block(
-                    hidden, t_emb=plan.t_emb, combined_indices=combined,
-                    rope_table=None, cu_seqlens=None, max_seqlen=0, packed_total=0,
+                    hidden,
+                    t_emb=plan.t_emb,
+                    combined_indices=combined,
+                    rope_table=None,
+                    cu_seqlens=None,
+                    max_seqlen=0,
+                    packed_total=0,
                 )
             final = transformer.final_layer
             shift, scale = final.adaln_proj(plan.t_emb)
@@ -1679,8 +1877,7 @@ def predict_av_fast(transformer, fast: FastState, layout, context, video, audio_
     from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
     from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MINIMAX_H3_ADALN_MODALITY_NUM
 
-    from .transformer import build_row_timesteps, patchify_video, unpatchify_video
-    from .transformer import _SPARKAR_ATTENTION
+    from .transformer import _SPARKAR_ATTENTION, build_row_timesteps, patchify_video, unpatchify_video
 
     if not condition_ready(fast):
         raise RuntimeError("SparkStreamer AV fast path needs the condition K/V of one full forward of this role")
@@ -1720,9 +1917,7 @@ def predict_av_fast(transformer, fast: FastState, layout, context, video, audio_
         combined = inverse_rows * MINIMAX_H3_ADALN_MODALITY_NUM + tag_rows
         combined_local = combined[rank * local : (rank + 1) * local]
         t_emb = transformer.time_embedder(times.to(device))
-        step_plan = SimpleNamespace(
-            t_emb=t_emb, inverse_rows=inverse_rows, combined_local=combined_local
-        )
+        step_plan = SimpleNamespace(t_emb=t_emb, inverse_rows=inverse_rows, combined_local=combined_local)
         fast.plans[av_step_key] = step_plan
     t_emb = step_plan.t_emb
     inverse_rows = step_plan.inverse_rows
@@ -1758,8 +1953,13 @@ def predict_av_fast(transformer, fast: FastState, layout, context, video, audio_
         with plan_key(av_step_key):
             for block in transformer.blocks:
                 hidden = block(
-                    hidden, t_emb=t_emb, combined_indices=combined_local,
-                    rope_table=None, cu_seqlens=None, max_seqlen=0, packed_total=padded,
+                    hidden,
+                    t_emb=t_emb,
+                    combined_indices=combined_local,
+                    rope_table=None,
+                    cu_seqlens=None,
+                    max_seqlen=0,
+                    packed_total=padded,
                 )
     finally:
         AV_RUN.reset(fast_token)

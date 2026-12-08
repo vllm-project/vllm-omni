@@ -38,7 +38,9 @@ _DEPLOY = _REPO_ROOT / "vllm_omni" / "deploy" / "sparkstreamer_h3.yaml"
 _DEPLOY_AR = _REPO_ROOT / "vllm_omni" / "deploy" / "sparkstreamer_h3_ar.yaml"
 
 
-@pytest.mark.parametrize("model", ["SparkStreamer/SparkStreamer-H3", "/models/SparkStreamer-H3", "/models/sparkstreamer_h3"])
+@pytest.mark.parametrize(
+    "model", ["SparkStreamer/SparkStreamer-H3", "/models/SparkStreamer-H3", "/models/sparkstreamer_h3"]
+)
 def test_name_discovery_selects_sparkstreamer_topology_without_hf_metadata(monkeypatch, model):
     monkeypatch.setattr(StageConfigFactory, "get_hf_config", classmethod(lambda cls, **kwargs: None))
     monkeypatch.setattr(factory_module, "get_hf_file_to_dict", lambda *args, **kwargs: None)

@@ -12,9 +12,15 @@ import torch
 
 from vllm_omni.diffusion.models.sparkstreamer_h3 import (
     attention,
-    cache as cache_module,
-    pipeline as fake_quant,
     rola,
+)
+from vllm_omni.diffusion.models.sparkstreamer_h3 import (
+    cache as cache_module,
+)
+from vllm_omni.diffusion.models.sparkstreamer_h3 import (
+    pipeline as fake_quant,
+)
+from vllm_omni.diffusion.models.sparkstreamer_h3 import (
     transformer as av,
 )
 from vllm_omni.diffusion.models.sparkstreamer_h3.quantization import QATMixedConfig
@@ -65,7 +71,9 @@ def test_audio_kv_stream_commits_with_the_video_and_keeps_five_chunks():
     for chunk in range(7):
         for layer in range(2):
             cache.stage(layer, chunk, torch.zeros(1, 4, 1, 2), torch.zeros(1, 4, 1, 2))
-            cache.stage_audio(layer, chunk, torch.full((1, 2 + chunk, 1, 2), float(chunk)), torch.zeros(1, 2 + chunk, 1, 2))
+            cache.stage_audio(
+                layer, chunk, torch.full((1, 2 + chunk, 1, 2), float(chunk)), torch.zeros(1, 2 + chunk, 1, 2)
+            )
         cache.commit_chunk(chunk)
     history = cache.audio_history(0, 7)
     assert [entry[0] for entry in history] == [2, 3, 4, 5, 6]
@@ -109,7 +117,9 @@ def test_fast_current_row_attention_equals_the_full_forward():
         )
         rows = int(layout.sequence_length)
         condition = int(layout.condition_indices.numel())
-        q, k, v = (torch.randn(1, rows, heads, 128, generator=torch.Generator().manual_seed(seed)) for seed in (1, 2, 3))
+        q, k, v = (
+            torch.randn(1, rows, heads, 128, generator=torch.Generator().manual_seed(seed)) for seed in (1, 2, 3)
+        )
         if fast:
             out = attention.av_current_attention(
                 q[:, condition:],

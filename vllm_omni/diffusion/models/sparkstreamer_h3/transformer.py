@@ -21,18 +21,18 @@ from torch import nn
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 
-from vllm_omni.diffusion.distributed.comm import all_to_all_5D, SeqAllToAll4D
+from vllm_omni.diffusion.distributed.comm import SeqAllToAll4D, all_to_all_5D
 from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3Attention, MiniMaxH3DiTModel
 
 from . import attention as fastpath
 from .attention import (
+    SparkARAttentionContext,
     av_current_attention,
     prepare_sparkar_rotaries,
     sparkar_rollout_attention,
-    SparkARAttentionContext,
 )
-from .rola import SparkARServingRoLa, SparkARServingRoLaConfig, SPARKSTREAMER_ROLA_VERSIONS
+from .rola import SPARKSTREAMER_ROLA_VERSIONS, SparkARServingRoLa, SparkARServingRoLaConfig
 
 CHUNK_AUDIO_NUMERATOR = 85
 CHUNK_AUDIO_DENOMINATOR = 3
@@ -65,7 +65,6 @@ def audio_time_shift(first_chunk: int) -> float:
 
 @dataclass(frozen=True)
 class SparkARAVPlan:
-
     num_chunks: int
     num_latents: int
     lag_latents: int
@@ -284,9 +283,9 @@ def prope_qkv_separate(
     v: torch.Tensor,
     *,
     query_viewmats: torch.Tensor,
-    query_K: torch.Tensor,
+    query_k: torch.Tensor,
     key_viewmats: torch.Tensor,
-    key_K: torch.Tensor,
+    key_k: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Callable[[torch.Tensor], torch.Tensor]]:
     if (
         q.ndim != 4
@@ -297,15 +296,15 @@ def prope_qkv_separate(
         or k.shape[-1] != 128
     ):
         raise ValueError("H3 PRoPE requires BHSD queries and matching BHSD keys/values, D=128")
-    for features, views, K in ((q, query_viewmats, query_K), (k, key_viewmats, key_K)):
-        if views.shape != (features.shape[0], features.shape[2], 4, 4) or K.shape != (
+    for features, views, intrinsics in ((q, query_viewmats, query_k), (k, key_viewmats, key_k)):
+        if views.shape != (features.shape[0], features.shape[2], 4, 4) or intrinsics.shape != (
             features.shape[0],
             features.shape[2],
             3,
             3,
         ):
             raise ValueError("H3 PRoPE cameras must have one matrix per attention row")
-        if views.device != features.device or K.device != features.device:
+        if views.device != features.device or intrinsics.device != features.device:
             raise ValueError("H3 PRoPE cameras and features must be on the same device")
     return apply_prope_matrices(q, k, v, prope_matrices(query_viewmats, key_viewmats, q.dtype))
 
@@ -315,21 +314,21 @@ def prope_rank_qk_separate(
     k: torch.Tensor,
     *,
     query_viewmats: torch.Tensor,
-    query_K: torch.Tensor,
+    query_k: torch.Tensor,
     key_viewmats: torch.Tensor,
-    key_K: torch.Tensor,
+    key_k: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if q.ndim != 4 or k.ndim != 4 or q.shape[-1] != k.shape[-1] or q.shape[-1] < 128:
         raise ValueError("Rank PRoPE requires BHSD Q/K tensors with matching rank >= 128")
-    for features, views, K in ((q, query_viewmats, query_K), (k, key_viewmats, key_K)):
-        if views.shape != (features.shape[0], features.shape[2], 4, 4) or K.shape != (
+    for features, views, intrinsics in ((q, query_viewmats, query_k), (k, key_viewmats, key_k)):
+        if views.shape != (features.shape[0], features.shape[2], 4, 4) or intrinsics.shape != (
             features.shape[0],
             features.shape[2],
             3,
             3,
         ):
             raise ValueError("Rank PRoPE cameras must have one matrix per attention row")
-        if views.device != features.device or K.device != features.device:
+        if views.device != features.device or intrinsics.device != features.device:
             raise ValueError("Rank PRoPE cameras and features must be on the same device")
 
     query_matrix, _, _ = _suffix_transforms(logd4_relative_viewmats(query_viewmats.to(q.dtype)))
@@ -569,7 +568,6 @@ def unpatchify_video(
 
 
 class _AdalnProjectionCache:
-
     def __init__(self, proj: nn.Module, device: torch.device, *, resident: bool = False) -> None:
         self.proj = proj
         self.device = device
@@ -622,6 +620,7 @@ class _AdalnProjectionCache:
         finally:
             weight.data = self._host_weight
             del device_weight
+
     def prime(self, pairs: list[tuple[str, torch.Tensor]]) -> None:
         missing = [(key, t) for key, t in pairs if key not in self.entries]
         if not missing:
@@ -663,10 +662,7 @@ class _AdalnProjectionCache:
         return value
 
     def report(self) -> str:
-        return (
-            f"entries={len(self.entries)} hits={self.hits} misses={self.misses} "
-            f"cached={self.bytes / 2**20:.1f} MiB"
-        )
+        return f"entries={len(self.entries)} hits={self.hits} misses={self.misses} cached={self.bytes / 2**20:.1f} MiB"
 
 
 def _is_resident(weight: torch.Tensor) -> bool:
@@ -743,10 +739,7 @@ def report_adaln_precompute(transformer: nn.Module) -> str:
     hits = sum(c.hits for c in caches)
     misses = sum(c.misses for c in caches)
     cached = sum(c.bytes for c in caches)
-    return (
-        f"[adaln-precompute] projections={len(caches)} hits={hits} misses={misses} "
-        f"cached={cached / 2**20:.1f} MiB"
-    )
+    return f"[adaln-precompute] projections={len(caches)} hits={hits} misses={misses} cached={cached / 2**20:.1f} MiB"
 
 
 def is_writing() -> bool:
@@ -754,13 +747,13 @@ def is_writing() -> bool:
 
     return _is_writing()
 
+
 _SPARKAR_ATTENTION: ContextVar[SparkARAttentionContext | None] = ContextVar("sparkstreamer_h3_attention", default=None)
 
 logger = init_logger(__name__)
 
 
 class SparkARAttention(MiniMaxH3Attention):
-
     def __init__(
         self,
         native: MiniMaxH3Attention,
@@ -850,7 +843,9 @@ class SparkARAttention(MiniMaxH3Attention):
             group = None
             if ulysses:
                 if strategy.name != "ulysses":
-                    raise NotImplementedError("SparkStreamer raw KV attention supports pure Ulysses sequence parallelism")
+                    raise NotImplementedError(
+                        "SparkStreamer raw KV attention supports pure Ulysses sequence parallelism"
+                    )
                 group = get_sp_group().ulysses_group
         if ulysses:
             exchanged = all_to_all_5D(torch.stack((query, key, value), dim=2), scatter_idx=3, gather_idx=1, group=group)
@@ -860,7 +855,8 @@ class SparkARAttention(MiniMaxH3Attention):
         if capture is not None:
             prefix = condition_rows + (0 if control.av_plan is not None else int(control.layout.audio_indices.numel()))
             capture.prefix_kv[(fastpath.role(capture), self.layer)] = (
-                key[:, :prefix].clone(), value[:, :prefix].clone()
+                key[:, :prefix].clone(),
+                value[:, :prefix].clone(),
             )
         global_rows = query.shape[1]
         if packed_total is not None and global_rows != packed_total:
@@ -878,8 +874,13 @@ class SparkARAttention(MiniMaxH3Attention):
         if av_fast is not None:
             condition_key, condition_value = av_fast.prefix_kv[(fastpath.role(av_fast), self.layer)]
             output = av_current_attention(
-                query[:, :valid_rows], key[:, :valid_rows], value[:, :valid_rows], control=control, layer=self.layer,
-                condition_key=condition_key, condition_value=condition_value,
+                query[:, :valid_rows],
+                key[:, :valid_rows],
+                value[:, :valid_rows],
+                control=control,
+                layer=self.layer,
+                condition_key=condition_key,
+                condition_value=condition_value,
             )
         else:
             output = sparkar_rollout_attention(
@@ -894,7 +895,6 @@ class SparkARAttention(MiniMaxH3Attention):
 
 
 class SparkARTransformer(MiniMaxH3DiTModel):
-
     _cache_dit_adapter_config = None
 
     def __init__(self, od_config: Any, quant_config: Any = None, *, diffusers_weights: bool | None = None) -> None:
@@ -966,16 +966,9 @@ class SparkARTransformer(MiniMaxH3DiTModel):
             raise ValueError(f"cannot offload {count} of {len(self.blocks)} blocks")
 
         blocks = list(self.blocks)[-count:]
-        staged_parts = [
-            [module for name, module in block.named_children() if name != "adaln_proj"]
-            for block in blocks
-        ]
-        staged_ids = {id(block) for block in blocks} | {
-            id(part) for parts in staged_parts for part in parts
-        }
-        self._staged_module_names = tuple(
-            name for name, module in self.named_modules() if id(module) in staged_ids
-        )
+        staged_parts = [[module for name, module in block.named_children() if name != "adaln_proj"] for block in blocks]
+        staged_ids = {id(block) for block in blocks} | {id(part) for parts in staged_parts for part in parts}
+        self._staged_module_names = tuple(name for name, module in self.named_modules() if id(module) in staged_ids)
         mode = str(self._model_config.get("sparkstreamer_offload_mode", "sync")).strip().lower()
         if mode == "streaming":
             from .cache import StreamingBlockStager
@@ -1024,11 +1017,7 @@ class SparkARTransformer(MiniMaxH3DiTModel):
         return len(blocks)
 
     def optional_rola_parameter_names(self) -> set[str]:
-        return {
-            name
-            for name, _ in self.named_parameters()
-            if ".attn.rola." in name or ".attn.rola_context." in name
-        }
+        return {name for name, _ in self.named_parameters() if ".attn.rola." in name or ".attn.rola_context." in name}
 
     def load_rola_weights(
         self, state: Mapping[str, torch.Tensor] | None = None, contract: Mapping[str, Any] | None = None
@@ -1102,8 +1091,7 @@ class SparkARTransformer(MiniMaxH3DiTModel):
 
         if not _LOWRANK_ENABLED:
             raise ValueError(
-                "trained SparkStreamer RoLa needs its low-rank branch; "
-                "set model_config.sparkstreamer_rola_lowrank=True"
+                "trained SparkStreamer RoLa needs its low-rank branch; set model_config.sparkstreamer_rola_lowrank=True"
             )
         if trained.get("dense_chunks", 1) != runtime.dense_chunks:
             raise ValueError(
@@ -1199,15 +1187,11 @@ class SparkARTransformer(MiniMaxH3DiTModel):
             raise TypeError("SparkStreamer forward requires SparkARAttentionContext")
         if _SPARKAR_ATTENTION.get() is not None:
             raise RuntimeError("SparkStreamer attention contexts cannot be nested")
-        context = prepare_sparkar_rotaries(
-            sparkar_context, self.rope, dtype=getattr(self, "_activation_dtype", None)
-        )
+        context = prepare_sparkar_rotaries(sparkar_context, self.rope, dtype=getattr(self, "_activation_dtype", None))
         from .attention import set_active_prefix_rows
 
         _sp = int(getattr(self.parallel_config, "sequence_parallel_size", 1) or 1)
-        set_active_prefix_rows(
-            0 if _sp > 1 else int(context.layout.condition_indices.numel())
-        )
+        set_active_prefix_rows(0 if _sp > 1 else int(context.layout.condition_indices.numel()))
         token = _SPARKAR_ATTENTION.set(context)
         try:
             return super().forward(**kwargs)

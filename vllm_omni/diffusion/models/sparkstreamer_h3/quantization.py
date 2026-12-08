@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # SPDX-FileCopyrightText: Copyright (c) 2026 Alibaba Group Holding Limited.
+# ruff: noqa: N803
 
 from __future__ import annotations
 
-from typing import Any, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import regex as re
 import torch
@@ -14,7 +15,8 @@ from vllm.model_executor.layers.linear import LinearBase, LinearMethodBase, Unqu
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig, QuantizeMethodBase
 from vllm.model_executor.parameter import ModelWeightParameter
 from vllm.model_executor.utils import set_weight_attrs
-from vllm.triton_utils import tl, tldevice as libdevice, triton
+from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tldevice as libdevice
 
 if TYPE_CHECKING:
     from torch.nn import Module
@@ -55,7 +57,9 @@ def _mxfp8_kernel(x_ptr, out_ptr, K, BLOCKS: tl.constexpr):
     bits = ratio.to(tl.int32, bitcast=True)
     field = (bits >> 23) & 0xFF
     mantissa = bits & 0x7FFFFF
-    exponent = tl.where(field > 0, field - 127 + (mantissa != 0).to(tl.int32), tl.where(mantissa > (1 << 22), -126, -127))
+    exponent = tl.where(
+        field > 0, field - 127 + (mantissa != 0).to(tl.int32), tl.where(mantissa > (1 << 22), -126, -127)
+    )
     exponent = tl.minimum(tl.maximum(exponent, -127), 127)
     scale = _pow2(exponent)
     scaled = tl.minimum(tl.maximum(libdevice.div_rn(x, scale), -448.0), 448.0)
@@ -190,8 +194,17 @@ def _e4m3_bits(a):
 
 @triton.jit
 def _e2m1_code(v):
-    c = tl.where(v < 0.25, 0, tl.where(v < 0.75, 1, tl.where(v < 1.25, 2, tl.where(
-        v < 1.75, 3, tl.where(v < 2.5, 4, tl.where(v < 3.5, 5, tl.where(v < 5.0, 6, 7)))))))
+    c = tl.where(
+        v < 0.25,
+        0,
+        tl.where(
+            v < 0.75,
+            1,
+            tl.where(
+                v < 1.25, 2, tl.where(v < 1.75, 3, tl.where(v < 2.5, 4, tl.where(v < 3.5, 5, tl.where(v < 5.0, 6, 7))))
+            ),
+        ),
+    )
     tie = (v == 0.25) | (v == 1.25) | (v == 2.5) | (v == 5.0)
     return tl.where(tie, c - 1, c)
 
@@ -236,11 +249,24 @@ def _tile_ids(M, N, BM: tl.constexpr, BN: tl.constexpr, GROUP_M: tl.constexpr):
 
 
 @triton.jit(do_not_specialize=["M"])
-def _mxfp8_gemm_kernel(A, AS, B, BS, C, M, N, K, BM: tl.constexpr, BN: tl.constexpr,
-                       BK: tl.constexpr, GROUP_M: tl.constexpr, NATIVE: tl.constexpr):
-    pm, pn = _tile_ids(M, N, BM, BN, GROUP_M)
-    rm = pm * BM + tl.arange(0, BM)
-    rn = pn * BN + tl.arange(0, BN)
+def _mxfp8_gemm_kernel(
+    A,
+    AS,
+    B,
+    BS,
+    C,
+    M,
+    N,
+    K,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    NATIVE: tl.constexpr,
+):
+    pid_m, pid_n = _tile_ids(M, N, BM, BN, GROUP_M)
+    rm = pid_m * BM + tl.arange(0, BM)
+    rn = pid_n * BN + tl.arange(0, BN)
     mm, nm = rm < M, rn < N
     acc = tl.zeros((BM, BN), tl.float32)
     for k0 in range(0, K, BK):
@@ -258,11 +284,26 @@ def _mxfp8_gemm_kernel(A, AS, B, BS, C, M, N, K, BM: tl.constexpr, BN: tl.conste
 
 
 @triton.jit(do_not_specialize=["M"])
-def _nvfp4_gemm_kernel(A, AS, AG, B, BS, BG, C, M, N, K, BM: tl.constexpr, BN: tl.constexpr,
-                       BK: tl.constexpr, GROUP_M: tl.constexpr, NATIVE: tl.constexpr):
-    pm, pn = _tile_ids(M, N, BM, BN, GROUP_M)
-    rm = pm * BM + tl.arange(0, BM)
-    rn = pn * BN + tl.arange(0, BN)
+def _nvfp4_gemm_kernel(
+    A,
+    AS,
+    AG,
+    B,
+    BS,
+    BG,
+    C,
+    M,
+    N,
+    K,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    NATIVE: tl.constexpr,
+):
+    pid_m, pid_n = _tile_ids(M, N, BM, BN, GROUP_M)
+    rm = pid_m * BM + tl.arange(0, BM)
+    rn = pid_n * BN + tl.arange(0, BN)
     mm, nm = rm < M, rn < N
     acc = tl.zeros((BM, BN), tl.float32)
     for k0 in range(0, K, BK):
@@ -273,8 +314,15 @@ def _nvfp4_gemm_kernel(A, AS, AG, B, BS, BG, C, M, N, K, BM: tl.constexpr, BN: t
         b = tl.load(B + rn[:, None] * (K // 2) + rh[None, :], mask=nm[:, None], other=0)
         b_s = tl.load(BS + rn[:, None] * (K // 16) + rs[None, :], mask=nm[:, None], other=0)
         if NATIVE:
-            acc = tl.dot_scaled(a, a_s.to(tl.float8e4nv, bitcast=True), "e2m1",
-                                tl.trans(b), b_s.to(tl.float8e4nv, bitcast=True), "e2m1", acc)
+            acc = tl.dot_scaled(
+                a,
+                a_s.to(tl.float8e4nv, bitcast=True),
+                "e2m1",
+                tl.trans(b),
+                b_s.to(tl.float8e4nv, bitcast=True),
+                "e2m1",
+                acc,
+            )
         else:
             acc = tl.dot(_nvfp4_tile(a, a_s, BM, BK), tl.trans(_nvfp4_tile(b, b_s, BN, BK)), acc)
     acc = acc * (tl.load(AG + rm, mask=mm, other=0.0) * tl.load(BG))[:, None]
@@ -413,14 +461,18 @@ def _fp8_per_token_quant_kernel(X, OUT, SCALE, M, K, BM: tl.constexpr, BK: tl.co
     amax = tl.zeros((BM,), tl.float32)
     for k0 in range(0, K, BK):
         rk = k0 + tl.arange(0, BK)
-        x = _scrub(tl.load(X + rm[:, None] * K + rk[None, :], mask=mm[:, None], other=0.0).to(tl.float32), _TRITON_E4M3_MAX)
+        x = _scrub(
+            tl.load(X + rm[:, None] * K + rk[None, :], mask=mm[:, None], other=0.0).to(tl.float32), _TRITON_E4M3_MAX
+        )
         amax = tl.maximum(amax, tl.max(tl.abs(x), axis=1))
     scale = tl.maximum(amax, 1e-12) * (1.0 / _TRITON_E4M3_MAX)
     inv = 1.0 / scale
     tl.store(SCALE + rm, scale, mask=mm)
     for k0 in range(0, K, BK):
         rk = k0 + tl.arange(0, BK)
-        x = _scrub(tl.load(X + rm[:, None] * K + rk[None, :], mask=mm[:, None], other=0.0).to(tl.float32), _TRITON_E4M3_MAX)
+        x = _scrub(
+            tl.load(X + rm[:, None] * K + rk[None, :], mask=mm[:, None], other=0.0).to(tl.float32), _TRITON_E4M3_MAX
+        )
         q = tl.minimum(tl.maximum(x * inv[:, None], -_TRITON_E4M3_MAX), _TRITON_E4M3_MAX)
         tl.store(OUT + rm[:, None] * K + rk[None, :], q.to(tl.float8e4nv), mask=mm[:, None])
 
@@ -434,14 +486,10 @@ def quantize_fp8_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
         if k <= 8192:
             block_k = triton.next_power_of_2(max(k, 32))
             warps = 8 if block_k >= 4096 else 4
-            _fp8_per_token_quant_1pass_kernel[(m,)](
-                x, out, scale, m, k, BLOCK_K=block_k, num_warps=warps
-            )
+            _fp8_per_token_quant_1pass_kernel[(m,)](x, out, scale, m, k, BLOCK_K=block_k, num_warps=warps)
             return out, scale
         bk = _pick_bk(k, (1024, 512, 256, 128, 64, 32))
-        _fp8_per_token_quant_kernel[(triton.cdiv(m, 8),)](
-            x, out, scale, m, k, BM=8, BK=bk, num_warps=4
-        )
+        _fp8_per_token_quant_kernel[(triton.cdiv(m, 8),)](x, out, scale, m, k, BM=8, BK=bk, num_warps=4)
         return out, scale
     xf = torch.nan_to_num(x.float(), nan=0.0, posinf=448.0, neginf=-448.0)
     scale = (xf.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12) / 448.0).to(torch.float32)
@@ -477,9 +525,7 @@ def fp8_linear_cached(
     if _FP8_MM_MODE in (None, "rowwise"):
         a_fp8, a_scale = quantize_fp8_per_token(x)
         try:
-            out = torch._scaled_mm(
-                a_fp8, w_row_t, scale_a=a_scale, scale_b=w_row_scale, out_dtype=out_dtype
-            )
+            out = torch._scaled_mm(a_fp8, w_row_t, scale_a=a_scale, scale_b=w_row_scale, out_dtype=out_dtype)
             _FP8_MM_MODE = "rowwise"
             return out
         except Exception:
@@ -492,9 +538,7 @@ def fp8_linear_cached(
     a_fp8 = (xf / a_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
     if _FP8_MM_MODE in ("tensor", None):
         try:
-            out = torch._scaled_mm(
-                a_fp8, w_t_t, scale_a=a_scale, scale_b=w_t_scale, out_dtype=out_dtype
-            )
+            out = torch._scaled_mm(a_fp8, w_t_t, scale_a=a_scale, scale_b=w_t_scale, out_dtype=out_dtype)
             _FP8_MM_MODE = "tensor"
             return out
         except Exception:
@@ -516,20 +560,38 @@ def mxfp8_gemm(a_codes, a_scales, w_codes, w_scales, *, out_dtype=torch.bfloat16
         raise ValueError(f"MXFP8 GEMM needs K % {bk} == 0, got K={K}")
     c = torch.empty((M, N), device=a_codes.device, dtype=out_dtype)
     _mxfp8_gemm_kernel[(triton.cdiv(M, bm) * triton.cdiv(N, bn),)](
-        a_codes, a_scales, w_codes, w_scales, c, M, N, K,
-        BM=bm, BN=bn, BK=bk, GROUP_M=8, NATIVE=native, num_warps=warps, num_stages=stages)
+        a_codes,
+        a_scales,
+        w_codes,
+        w_scales,
+        c,
+        M,
+        N,
+        K,
+        BM=bm,
+        BN=bn,
+        BK=bk,
+        GROUP_M=8,
+        NATIVE=native,
+        num_warps=warps,
+        num_stages=stages,
+    )
     return c
 
 
-def nvfp4_gemm(a_codes, a_scales, a_gs, w_codes, w_scales, w_gs, *, out_dtype=torch.bfloat16,
-               native=None, config=None):
+def nvfp4_gemm(a_codes, a_scales, a_gs, w_codes, w_scales, w_gs, *, out_dtype=torch.bfloat16, native=None, config=None):
     native = native_supported(a_codes.device) if native is None else native
     bm, bn, bk, warps, stages = config or GEMM_CONFIGS[("nvfp4", native)]
     a_codes, a_scales, w_codes, w_scales = (t.contiguous() for t in (a_codes, a_scales, w_codes, w_scales))
     a_gs, w_gs = a_gs.reshape(-1).float().contiguous(), w_gs.reshape(-1).float().contiguous()
     M, K, N = a_codes.shape[0], a_codes.shape[1] * 2, w_codes.shape[0]
-    if (w_codes.shape[1] * 2 != K or a_scales.shape != (M, K // 16) or w_scales.shape != (N, K // 16)
-            or a_gs.numel() != M or w_gs.numel() != 1):
+    if (
+        w_codes.shape[1] * 2 != K
+        or a_scales.shape != (M, K // 16)
+        or w_scales.shape != (N, K // 16)
+        or a_gs.numel() != M
+        or w_gs.numel() != 1
+    ):
         raise ValueError("NVFP4 GEMM operand shapes disagree")
     if K % bk:
         if config is not None:
@@ -537,8 +599,24 @@ def nvfp4_gemm(a_codes, a_scales, a_gs, w_codes, w_scales, w_gs, *, out_dtype=to
         bk = _pick_bk(K)
     c = torch.empty((M, N), device=a_codes.device, dtype=out_dtype)
     _nvfp4_gemm_kernel[(triton.cdiv(M, bm) * triton.cdiv(N, bn),)](
-        a_codes, a_scales, a_gs, w_codes, w_scales, w_gs, c, M, N, K,
-        BM=bm, BN=bn, BK=bk, GROUP_M=8, NATIVE=native, num_warps=warps, num_stages=stages)
+        a_codes,
+        a_scales,
+        a_gs,
+        w_codes,
+        w_scales,
+        w_gs,
+        c,
+        M,
+        N,
+        K,
+        BM=bm,
+        BN=bn,
+        BK=bk,
+        GROUP_M=8,
+        NATIVE=native,
+        num_warps=warps,
+        num_stages=stages,
+    )
     return c
 
 
@@ -568,8 +646,9 @@ def row_absmax(x: torch.Tensor, bound: float = 6.0) -> torch.Tensor:
     x = x.contiguous()
     M, K = x.shape
     out = torch.empty((M,), device=x.device, dtype=torch.float32)
-    _row_absmax_kernel[(triton.cdiv(M, 8),)](x, out, M, K, BOUND=bound, BM=8,
-                                             BK=_pick_bk(K, (1024, 512, 256, 128, 64, 32)), num_warps=4)
+    _row_absmax_kernel[(triton.cdiv(M, 8),)](
+        x, out, M, K, BOUND=bound, BM=8, BK=_pick_bk(K, (1024, 512, 256, 128, 64, 32)), num_warps=4
+    )
     return out
 
 
@@ -625,9 +704,7 @@ def _select_backend(device: torch.device, gemm_backend: str | None = None) -> st
             f"sm_{major} and has no packed kernel. Quantized weights cannot run here."
         )
     if choice == "fp8" and not fp8_hopper_supported(device):
-        raise ValueError(
-            f"sparkstreamer_qat_gemm='fp8' needs an FP8 tensor core (sm_89+); this card is sm_{major}."
-        )
+        raise ValueError(f"sparkstreamer_qat_gemm='fp8' needs an FP8 tensor core (sm_89+); this card is sm_{major}.")
     return choice
 
 
@@ -656,9 +733,7 @@ def decode_mxfp8(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
     return (blocks * scale.unsqueeze(-1)).reshape(codes.shape)
 
 
-def decode_nvfp4(
-    codes: torch.Tensor, block_scales: torch.Tensor, global_scale: torch.Tensor
-) -> torch.Tensor:
+def decode_nvfp4(codes: torch.Tensor, block_scales: torch.Tensor, global_scale: torch.Tensor) -> torch.Tensor:
     lead = codes.shape[:-1]
     low = (codes & 0xF).to(torch.long)
     high = ((codes >> 4) & 0xF).to(torch.long)
@@ -722,13 +797,12 @@ def _e2m1_rne(v: torch.Tensor) -> torch.Tensor:
 
 
 class _QATPackedLinearMethod(LinearMethodBase):
-
     codes_per_element: int = 1
     block: int = MX_BLOCK
 
     def create_weights(
         self,
-        layer: "Module",
+        layer: Module,
         input_size_per_partition: int,
         output_partition_sizes: list[int],
         input_size: int,
@@ -751,7 +825,9 @@ class _QATPackedLinearMethod(LinearMethodBase):
 
         def _add(name: str, shape: tuple[int, ...], dtype: torch.dtype) -> None:
             p = ModelWeightParameter(
-                data=torch.empty(shape, dtype=dtype), input_dim=1, output_dim=0,
+                data=torch.empty(shape, dtype=dtype),
+                input_dim=1,
+                output_dim=0,
                 weight_loader=loader,
             )
             set_weight_attrs(p, rest)
@@ -767,13 +843,13 @@ class _QATPackedLinearMethod(LinearMethodBase):
             layer._qat_weight_cache = prepare_fp8_weight(layer.weight_codes, layer.weight_scales)
         return None
 
-    def apply(self, layer: "Module", x: torch.Tensor, bias: torch.Tensor | None = None):
+    def apply(self, layer: Module, x: torch.Tensor, bias: torch.Tensor | None = None):
         backend = getattr(layer, "_qat_backend", None) or _select_backend(x.device)
         out = self._kernel_apply(layer, x.reshape(-1, x.shape[-1]), backend=backend)
         out = out.reshape(*x.shape[:-1], out.shape[-1])
         return out if bias is None else out + bias.to(out.dtype)
 
-    def _kernel_apply(self, layer: "Module", x: torch.Tensor, backend: str) -> torch.Tensor:
+    def _kernel_apply(self, layer: Module, x: torch.Tensor, backend: str) -> torch.Tensor:
         raise NotImplementedError
 
 
@@ -805,7 +881,7 @@ class QATNVFP4LinearMethod(_QATPackedLinearMethod):
 
     def create_weights(
         self,
-        layer: "Module",
+        layer: Module,
         input_size_per_partition: int,
         output_partition_sizes: list[int],
         input_size: int,
@@ -814,8 +890,13 @@ class QATNVFP4LinearMethod(_QATPackedLinearMethod):
         **extra_weight_attrs: Any,
     ) -> None:
         super().create_weights(
-            layer, input_size_per_partition, output_partition_sizes,
-            input_size, output_size, params_dtype, **extra_weight_attrs,
+            layer,
+            input_size_per_partition,
+            output_partition_sizes,
+            input_size,
+            output_size,
+            params_dtype,
+            **extra_weight_attrs,
         )
         gs = torch.nn.Parameter(torch.empty(1, dtype=torch.float32), requires_grad=False)
         set_weight_attrs(gs, {"weight_loader": extra_weight_attrs.get("weight_loader")})
@@ -855,8 +936,12 @@ class QATNoOpLinearMethod(UnquantizedLinearMethod):
 
 
 _ATTN_SUFFIXES = (
-    "attn.qkv_proj", "attn.out_proj",
-    "attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0",
+    "attn.qkv_proj",
+    "attn.out_proj",
+    "attn.to_q",
+    "attn.to_k",
+    "attn.to_v",
+    "attn.to_out.0",
 )
 _FFN_SUFFIXES = ("mlp.fc1", "mlp.fc2", "ff.net.0.proj", "ff.net.2")
 
@@ -870,7 +955,6 @@ _FORMAT_METHODS = {
 
 
 class QATMixedConfig(QuantizationConfig):
-
     def __init__(
         self,
         ignored_layers: list[str] | None = None,
@@ -903,7 +987,7 @@ class QATMixedConfig(QuantizationConfig):
         return []
 
     @classmethod
-    def from_config(cls, config: dict[str, Any]) -> "QATMixedConfig":
+    def from_config(cls, config: dict[str, Any]) -> QATMixedConfig:
         return cls(**config)
 
     def _format_for(self, prefix: str) -> str | None:
@@ -924,7 +1008,7 @@ class QATMixedConfig(QuantizationConfig):
         fmt = self._format_for(prefix)
         return fmt is not None and fmt != "bf16"
 
-    def get_quant_method(self, layer: "Module", prefix: str) -> "QuantizeMethodBase | None":
+    def get_quant_method(self, layer: Module, prefix: str) -> QuantizeMethodBase | None:
         if not isinstance(layer, LinearBase):
             return None
         fmt = self._format_for(prefix)
@@ -932,7 +1016,6 @@ class QATMixedConfig(QuantizationConfig):
 
 
 class QATNoOpConfig(QuantizationConfig):
-
     def __init__(self, ignored_layers: list[str] | None = None) -> None:
         super().__init__()
         self.ignored_layers = list(ignored_layers or [])
@@ -954,10 +1037,10 @@ class QATNoOpConfig(QuantizationConfig):
         return []
 
     @classmethod
-    def from_config(cls, config: dict[str, Any]) -> "QATNoOpConfig":
+    def from_config(cls, config: dict[str, Any]) -> QATNoOpConfig:
         return cls(**config)
 
-    def get_quant_method(self, layer: "Module", prefix: str) -> "QuantizeMethodBase | None":
+    def get_quant_method(self, layer: Module, prefix: str) -> QuantizeMethodBase | None:
         if not isinstance(layer, LinearBase):
             return None
         if prefix in self.ignored_layers:

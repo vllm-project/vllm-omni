@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # SPDX-FileCopyrightText: Copyright (c) 2026 Alibaba Group Holding Limited.
+# ruff: noqa: N803
 
 from __future__ import annotations
 
@@ -51,7 +52,7 @@ def _bsa_fwd_kernel(
     K,
     V,
     LUT,
-    O,
+    OUT,
     SQ,
     SK,
     NQ,
@@ -102,8 +103,8 @@ def _bsa_fwd_kernel(
         m_i = m_new
     acc = acc / l_i[:, None]
     tl.store(
-        O + pid_bh * SQ * D + offs_m[:, None] * D + offs_d[None, :],
-        acc.to(O.dtype.element_ty),
+        OUT + pid_bh * SQ * D + offs_m[:, None] * D + offs_d[None, :],
+        acc.to(OUT.dtype.element_ty),
         mask=mmask[:, None],
     )
 
@@ -194,7 +195,9 @@ def block_sparse_attention_lut(
     if _TMA and block_size in (64, 128) and torch.cuda.get_device_capability(query.device)[0] == 9:
         from .hopper_kernels import block_sparse_attention_tma
 
-        tma_warps = int(_WARPS_OVERRIDE) if _WARPS_OVERRIDE is not None else (num_warps or (8 if block_size >= 128 else 4))
+        tma_warps = (
+            int(_WARPS_OVERRIDE) if _WARPS_OVERRIDE is not None else (num_warps or (8 if block_size >= 128 else 4))
+        )
         tma_stages = int(_STAGES_ENV) if _STAGES_ENV is not None else (num_stages if num_stages != _STAGES else 3)
         out = block_sparse_attention_tma(
             q_flat,

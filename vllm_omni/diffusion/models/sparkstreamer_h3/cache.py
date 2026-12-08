@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterable
-from typing import Any, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
@@ -16,12 +16,13 @@ from vllm_omni.diffusion.offloader.module_residency import PinnedModuleStager
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
-    from .config import SparkStreamerConfig
     from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import ARDiffusionPagedLayerContext
     from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
 
-class ProfiledStager:
+    from .config import SparkStreamerConfig
 
+
+class ProfiledStager:
     def __init__(self, module: nn.Module, device: torch.device, *, cache_retention: Any = None) -> None:
         self.inner = PinnedModuleStager(module, device, cache_retention=cache_retention)
         self.stats = {
@@ -31,9 +32,7 @@ class ProfiledStager:
             "loads": 0,
             "gib": 0.0,
         }
-        self.stats["gib"] = sum(
-            g.master.numel() * g.master.element_size() for g in self.inner._groups
-        ) / 2**30
+        self.stats["gib"] = sum(g.master.numel() * g.master.element_size() for g in self.inner._groups) / 2**30
 
     def pre_forward(self, module: nn.Module) -> None:
         start = time.perf_counter()
@@ -51,7 +50,6 @@ class ProfiledStager:
 
 
 class StreamingBlockStager:
-
     def __init__(
         self,
         blocks: Iterable[nn.Module],
@@ -110,7 +108,9 @@ class StreamingBlockStager:
         self._copy_spans.append((span_start, span_end))
         self._stats["copy_s"] += time.perf_counter() - start
         self._stats["copies"] += 1
-        self._stats["gib"] += sum(g.master.numel() * g.master.element_size() for g in self._stagers[index]._groups) / 2**30
+        self._stats["gib"] += (
+            sum(g.master.numel() * g.master.element_size() for g in self._stagers[index]._groups) / 2**30
+        )
         self._prefetched.add(index)
         self._inflight[index] = slot
 
@@ -202,7 +202,6 @@ def _to_host(tensor: torch.Tensor) -> torch.Tensor:
 
 
 class _HostWindowStager:
-
     def __init__(self, device: torch.device, *, max_chunks: int, rows: int, heads: int, head_dim: int, dtype):
         self.device = device
         self.rows = rows
@@ -318,9 +317,7 @@ class SparkARServingKVCache:
             if self.offload:
                 resident = len(entries) - self.gpu_chunks
                 entries = [
-                    item
-                    if index >= resident or _is_host(item[1])
-                    else (item[0], _to_host(item[1]), _to_host(item[2]))
+                    item if index >= resident or _is_host(item[1]) else (item[0], _to_host(item[1]), _to_host(item[2]))
                     for index, item in enumerate(entries)
                 ]
             committed[layer] = entries
@@ -397,7 +394,6 @@ class SparkARServingKVCache:
 
 
 class RawKVWindow:
-
     def __init__(self, state: ARDiffusionKVState, branch: str, *, frames_per_chunk: int, history_chunks: int):
         if frames_per_chunk <= 0 or history_chunks <= 0:
             raise ValueError("Raw KV chunk and history sizes must be positive")

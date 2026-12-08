@@ -46,25 +46,26 @@ from vllm_omni.model_executor.model_loader.weight_utils import download_weights_
 from vllm_omni.model_executor.models.minimax_h3.preprocessing import minimax_h3_multi_image_presentation
 from vllm_omni.platforms import current_omni_platform
 
-from . import attention as fastpath, cache as _cache_mod
+from . import attention as fastpath
+from . import cache as _cache_mod
 from .attention import SparkARAttentionContext
-from .cache import kv_window_bytes, RawKVWindow, SparkARServingKVCache
+from .cache import RawKVWindow, SparkARServingKVCache, kv_window_bytes
 from .config import (
+    SparkStreamerConfig,
     apply_runtime_config,
     configure_single_card,
     reject_removed_switches,
     resolve_vae_two_phase,
-    SparkStreamerConfig,
 )
 from .transformer import (
-    build_layout,
     CameraCondition,
-    full_length_geometry,
-    patchify_video,
-    prepare_camera,
     SparkARAVPlan,
     SparkARPackedLayout,
     SparkARTransformer,
+    build_layout,
+    full_length_geometry,
+    patchify_video,
+    prepare_camera,
     unpatchify_video,
 )
 from .vae import SparkARDecodeState, SparkARStreamingDecoder, SparkARVideoVAE
@@ -81,7 +82,6 @@ SAMPLERS = ("euler", "sgf")
 
 @dataclass(frozen=True)
 class StageSpec:
-
     stage: str
     sampler: str
     steps: int
@@ -96,8 +96,7 @@ class StageSpec:
     def describe(self) -> str:
         return (
             f"stage {self.stage}: {self.sampler} sampler, {self.steps} steps, "
-            f"{'final' if self.final else 'course'} stage"
-            + (", SGF+ writer" if self.writer else "")
+            f"{'final' if self.final else 'course'} stage" + (", SGF+ writer" if self.writer else "")
         )
 
 
@@ -137,7 +136,9 @@ def _check_adapter(spec: StageSpec, adapter: Any) -> None:
     sgf_plus = getattr(adapter, "sgf_plus", None) is not None
     if spec.stage in ("2", "3", "1r"):
         if kind != "stage1r":
-            raise ValueError(f"sparkstreamer_stage={spec.stage} needs a teacher-forcing segmented checkpoint, got {kind}")
+            raise ValueError(
+                f"sparkstreamer_stage={spec.stage} needs a teacher-forcing segmented checkpoint, got {kind}"
+            )
     elif spec.stage == "4":
         if kind != "stage4":
             raise ValueError(f"sparkstreamer_stage=4 needs a causal-consistency checkpoint, got {kind}")
@@ -189,7 +190,6 @@ CONDITION_KEYS = ("prompt_embeds", "text_token_tags", "anchor_latents", "viewmat
 
 @dataclass(frozen=True)
 class PreparedCondition:
-
     prompt_embeds: torch.Tensor
     text_token_tags: torch.Tensor
     anchor_latents: torch.Tensor
@@ -220,13 +220,15 @@ def load_history(mode: str, path: object, *, height: int, width: int) -> Prepare
     video, audio = tensors.get("target_latents"), tensors.get("audio_latents")
     present = tensors.get("audio_present")
     if video is not None and (
-        video.ndim != 4 or video.shape[0] != 24 or video.shape[1] < 1
-        or tuple(video.shape[2:]) != (height // 16, width // 16) or not video.is_floating_point()
+        video.ndim != 4
+        or video.shape[0] != 24
+        or video.shape[1] < 1
+        or tuple(video.shape[2:]) != (height // 16, width // 16)
+        or not video.is_floating_point()
     ):
         raise ValueError("SparkStreamer target_latents must be floating [24,T,H/16,W/16]")
     if audio is not None and (
-        audio.ndim != 3 or tuple(audio.shape[:2]) != (2, 32) or audio.shape[-1] < 1
-        or not audio.is_floating_point()
+        audio.ndim != 3 or tuple(audio.shape[:2]) != (2, 32) or audio.shape[-1] < 1 or not audio.is_floating_point()
     ):
         raise ValueError("SparkStreamer audio_latents must be floating [2,32,A]")
     if present is not None and (present.ndim != 0 or present.dtype != torch.bool):
@@ -273,10 +275,18 @@ def _prepared_condition(value: object, *, num_frames: int, height: int, width: i
     geometry = full_length_geometry(num_frames)
     count = geometry.rollout_latents
     views, K = tensors["viewmats"].float(), tensors["K"].float()
-    if views.ndim != 3 or views.shape[1:] != (4, 4) or K.ndim != 3 or K.shape[1:] != (3, 3) or K.shape[0] != views.shape[0]:
+    if (
+        views.ndim != 3
+        or views.shape[1:] != (4, 4)
+        or K.ndim != 3
+        or K.shape[1:] != (3, 3)
+        or K.shape[0] != views.shape[0]
+    ):
         raise ValueError("SparkStreamer prepared cameras must be [R,4,4] viewmats and [R,3,3] normalized K")
     if views.shape[0] < count:
-        raise ValueError(f"SparkStreamer prepared condition has {views.shape[0]} cameras, {num_frames} frames need {count}")
+        raise ValueError(
+            f"SparkStreamer prepared condition has {views.shape[0]} cameras, {num_frames} frames need {count}"
+        )
     views, K = views[:count], K[:count]
     camera = CameraCondition(
         torch.cat((views[:1], views))[None].contiguous(), torch.cat((K[:1], K))[None].contiguous(), geometry
@@ -357,7 +367,9 @@ def parse_request(
     condition = None
     if "sparkstreamer_condition" in extra:
         if "camera" in extra:
-            raise ValueError("SparkStreamer prepared conditions carry their cameras; do not also pass extra_args.camera")
+            raise ValueError(
+                "SparkStreamer prepared conditions carry their cameras; do not also pass extra_args.camera"
+            )
         condition, prepared = _prepared_condition(
             extra["sparkstreamer_condition"], num_frames=num_frames, height=height, width=width
         )
@@ -407,8 +419,19 @@ def parse_request(
         raise ValueError(f"SparkStreamer history must be one of {HISTORY_MODES}, got {history_mode!r}")
     history = load_history(history_mode, extra.get("sparkstreamer_history_path"), height=height, width=width)
     return SparkARRequest(
-        text, image, image_digest, prepared, height, width, num_frames, float(fps), int(seed), output_type, condition,
-        history_mode, history,
+        text,
+        image,
+        image_digest,
+        prepared,
+        height,
+        width,
+        num_frames,
+        float(fps),
+        int(seed),
+        output_type,
+        condition,
+        history_mode,
+        history,
     )
 
 
@@ -602,7 +625,6 @@ def _default_granularity(weight_format: Any) -> str:
 
 @dataclass(frozen=True)
 class FakeQuantConfig:
-
     weight_format: str
     weight_granularity: str = "channel"
     weight_group_size: int = 128
@@ -626,12 +648,18 @@ class FakeQuantConfig:
         size = self.weight_group_size
         if isinstance(size, bool) or not isinstance(size, int) or size < 16 or size & (size - 1):
             raise ValueError("qat.weight_group_size must be a power of two >= 16")
-        if not self.modules or not set(self.modules) <= set(LORA_SUFFIXES) or len(set(self.modules)) != len(self.modules):
+        if (
+            not self.modules
+            or not set(self.modules) <= set(LORA_SUFFIXES)
+            or len(set(self.modules)) != len(self.modules)
+        ):
             raise ValueError(f"qat.modules must be distinct entries of {list(LORA_SUFFIXES)}")
         skip = self.skip_blocks
-        if any(isinstance(index, bool) or not isinstance(index, int) for index in skip) or not set(skip) <= set(
-            range(_MAIN_BLOCKS)
-        ) or len(set(skip)) != len(skip):
+        if (
+            any(isinstance(index, bool) or not isinstance(index, int) for index in skip)
+            or not set(skip) <= set(range(_MAIN_BLOCKS))
+            or len(set(skip)) != len(skip)
+        ):
             raise ValueError(f"qat.skip_blocks must be distinct block indices in [0, {_MAIN_BLOCKS})")
         if not isinstance(self.include_refiner, bool):
             raise ValueError("qat.include_refiner must be a boolean")
@@ -815,7 +843,10 @@ def _fused_matches_reference(device, fmt: str) -> bool:
     for anchor in (0.0, 1e-30, 1e-3, 1.0, 448.0, 1e30):
         head = torch.full((body.shape[0], 1), anchor, dtype=torch.bfloat16)
         cases.append(torch.cat((head, body), 1).reshape(-1, width * 8))
-    ratios = torch.randint(1, 256, (4096, 128), generator=generator).to(torch.bfloat16) * torch.logspace(-8, 8, 4096)[:, None]
+    ratios = (
+        torch.randint(1, 256, (4096, 128), generator=generator).to(torch.bfloat16)
+        * torch.logspace(-8, 8, 4096)[:, None]
+    )
     ratios[0] = -0.0
     ratios[1, :width] = 0.0
     cases.append(ratios.to(torch.bfloat16))
@@ -823,15 +854,21 @@ def _fused_matches_reference(device, fmt: str) -> bool:
         for case in cases:
             case = case.to(device)
             if fmt == "mxfp8":
-                pairs = [(qat_triton.mxfp8_rows(case), _by_rows(case, lambda r, _: _quantize_mxfp8_rows(r), torch.bfloat16))]
+                pairs = [
+                    (qat_triton.mxfp8_rows(case), _by_rows(case, lambda r, _: _quantize_mxfp8_rows(r), torch.bfloat16))
+                ]
             else:
                 tensor_amax = _amax(case)
                 row_amax = _amax(case, -1)
                 pairs = [
-                    (qat_triton.nvfp4_rows(case, tensor_amax),
-                     _by_rows(case, lambda r, _: _quantize_nvfp4_rows(r, tensor_amax), torch.bfloat16)),
-                    (qat_triton.nvfp4_rows(case, row_amax),
-                     _by_rows(case, lambda r, _: _quantize_nvfp4_rows(r, _absmax(r, -1)), torch.bfloat16)),
+                    (
+                        qat_triton.nvfp4_rows(case, tensor_amax),
+                        _by_rows(case, lambda r, _: _quantize_nvfp4_rows(r, tensor_amax), torch.bfloat16),
+                    ),
+                    (
+                        qat_triton.nvfp4_rows(case, row_amax),
+                        _by_rows(case, lambda r, _: _quantize_nvfp4_rows(r, _absmax(r, -1)), torch.bfloat16),
+                    ),
                 ]
             for fused, reference in pairs:
                 if not torch.equal(fused.view(torch.int16), reference.view(torch.int16)):
@@ -880,19 +917,25 @@ def quantize_weight_shard(weight: torch.Tensor, config: FakeQuantConfig, *, tp_s
     if fmt == "nvfp4":
         amax = _tp_max(_amax(weight), tp_size)
         fused = _fused(weight, fmt, amax)
-        return fused if fused is not None else _by_rows(
-            weight, lambda rows, _: _quantize_nvfp4_rows(rows, amax), torch.bfloat16
+        return (
+            fused
+            if fused is not None
+            else _by_rows(weight, lambda rows, _: _quantize_nvfp4_rows(rows, amax), torch.bfloat16)
         )
     if fmt == "mxfp8":
         fused = _fused(weight, fmt)
-        return fused if fused is not None else _by_rows(weight, lambda rows, _: _quantize_mxfp8_rows(rows), torch.bfloat16)
+        return (
+            fused if fused is not None else _by_rows(weight, lambda rows, _: _quantize_mxfp8_rows(rows), torch.bfloat16)
+        )
     if config.weight_granularity == "group":
         in_features, size = weight.shape[-1], config.weight_group_size
         if in_features % size:
             raise ValueError(f"weight shard input dim {in_features} is not a multiple of group size {size}")
         return _by_rows(
             weight,
-            lambda rows, _: _quantize_rows(rows.reshape(rows.shape[0], in_features // size, size), fmt).reshape(rows.shape),
+            lambda rows, _: _quantize_rows(rows.reshape(rows.shape[0], in_features // size, size), fmt).reshape(
+                rows.shape
+            ),
             torch.bfloat16,
         )
     row_amax = _tp_max(_amax(weight, -1), tp_size) if row_parallel and tp_size > 1 else None
@@ -978,7 +1021,11 @@ def install_merged_fake_quant(
         module.register_forward_pre_hook(_activation_hook(config, tp_size, row_parallel))
     module.sparkar_fake_quant = config
     module.sparkar_fake_quant_packed = bool(pack)
-    label = config.weight_format if config.activation_format is None else f"{config.weight_format}/{config.activation_format}"
+    label = (
+        config.weight_format
+        if config.activation_format is None
+        else f"{config.weight_format}/{config.activation_format}"
+    )
     return label
 
 
@@ -1002,7 +1049,9 @@ def writing(enabled: bool) -> Iterator[None]:
         _WRITING = previous
 
 
-def build_correction(denoiser: Mapping[str, torch.Tensor], writer: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+def build_correction(
+    denoiser: Mapping[str, torch.Tensor], writer: Mapping[str, torch.Tensor]
+) -> dict[str, torch.Tensor]:
     out: dict[str, torch.Tensor] = {}
     for key, A_c in writer.items():
         if not key.endswith(".lora_A.weight"):
@@ -1012,7 +1061,9 @@ def build_correction(denoiser: Mapping[str, torch.Tensor], writer: Mapping[str, 
         B_c = writer[f"{target}.lora_B.weight"]
         B_d = denoiser[f"{target}.lora_B.weight"]
         if A_c.shape != A_d.shape or B_c.shape != B_d.shape:
-            raise ValueError(f"SGF+ adapter shapes differ at {target}: writer {tuple(A_c.shape)} vs denoiser {tuple(A_d.shape)}")
+            raise ValueError(
+                f"SGF+ adapter shapes differ at {target}: writer {tuple(A_c.shape)} vs denoiser {tuple(A_d.shape)}"
+            )
         out[f"{target}.lora_A.weight"] = torch.cat((A_c, A_d), dim=0)
         out[f"{target}.lora_B.weight"] = torch.cat((B_c, -B_d), dim=1)
     return out
@@ -1032,7 +1083,6 @@ def load_writer_correction(path: str | Path) -> tuple[dict[str, torch.Tensor], d
 
 
 class _WriterSidecar(nn.Module):
-
     def __init__(self, factors: list[tuple[torch.Tensor, torch.Tensor]], scale: float, *, device: torch.device):
         super().__init__()
         self.count, self.scale = len(factors), scale
@@ -1071,22 +1121,28 @@ def _writer_hook(module: nn.Module, inputs: tuple[Any, ...], output: Any) -> Any
     return (result, *output[1:]) if isinstance(output, tuple) else result
 
 
-def _shard(A: torch.Tensor, B: torch.Tensor, weight: torch.Tensor, in_features: int,
-           blocks: list[int], aggregate_out: int, tp_rank: int, tp_size: int
-           ) -> tuple[torch.Tensor, torch.Tensor]:
-    out_full = sum(blocks)
+def _shard(
+    lora_a: torch.Tensor,
+    lora_b: torch.Tensor,
+    weight: torch.Tensor,
+    in_features: int,
+    blocks: list[int],
+    aggregate_out: int,
+    tp_rank: int,
+    tp_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
     out_local, in_local = int(weight.shape[0]), int(weight.shape[1])
     if (out_local, in_local) == (aggregate_out, in_features):
-        return A, B
+        return lora_a, lora_b
     if in_local == in_features and out_local * tp_size == aggregate_out:
         parts, offset = [], 0
         for width in blocks:
             local = width // tp_size
-            parts.append(B[offset + tp_rank * local : offset + (tp_rank + 1) * local])
+            parts.append(lora_b[offset + tp_rank * local : offset + (tp_rank + 1) * local])
             offset += width
-        return A, torch.cat(parts, 0).contiguous()
+        return lora_a, torch.cat(parts, 0).contiguous()
     if out_local == aggregate_out and in_local * tp_size == in_features:
-        return A[:, tp_rank * in_local : (tp_rank + 1) * in_local].contiguous(), B
+        return lora_a[:, tp_rank * in_local : (tp_rank + 1) * in_local].contiguous(), lora_b
     raise ValueError(
         f"SGF+ writer correction cannot shard a {tuple(weight.shape)} weight for a "
         f"{aggregate_out}x{in_features} module (blocks {blocks})"
@@ -1165,13 +1221,13 @@ def install_writer_correction(
         factors.sort(key=lambda item: {"to_q": 0, "to_k": 1, "to_v": 2, "plain": 0}[item[0]])
         in_features = factors[0][1].shape[1]
         aggregate_out = sum(out for _, _, _, out, _ in factors)
-        sharded = [_shard(A, B, weight, in_features, blocks, aggregate_out, tp_rank, tp_size)
-                   for _, A, B, _out, blocks in factors]
+        sharded = [
+            _shard(A, B, weight, in_features, blocks, aggregate_out, tp_rank, tp_size)
+            for _, A, B, _out, blocks in factors
+        ]
         width = sum(B.shape[0] for _, B in sharded)
         if width != int(weight.shape[0]):
-            raise ValueError(
-                f"SGF+ writer correction covers {width} of {int(weight.shape[0])} output rows at {name}"
-            )
+            raise ValueError(f"SGF+ writer correction covers {width} of {int(weight.shape[0])} output rows at {name}")
         device = torch.device("cpu") if host_blocks > 0 and name.startswith(host_prefixes) else weight.device
         installations.append((module, sharded, device))
     for module, factors, device in installations:
@@ -1229,7 +1285,6 @@ CHECKPOINT_KIND_NAMES = {
 
 @dataclass(frozen=True)
 class Stage2Adapter:
-
     tensors: Mapping[str, torch.Tensor]
     manifest: Mapping[str, Any]
     step: int
@@ -1330,7 +1385,10 @@ def _validate_manifest(
     kinds: tuple[str, ...] = ("stage2",),
     component: str = "ema.pt",
 ) -> tuple[int, str]:
-    if manifest.get("schema") != "sparkstreamer.checkpoint.v2" or complete.get("schema") != "sparkstreamer.checkpoint-complete.v2":
+    if (
+        manifest.get("schema") != "sparkstreamer.checkpoint.v2"
+        or complete.get("schema") != "sparkstreamer.checkpoint-complete.v2"
+    ):
         raise ValueError("unsupported SparkStreamer checkpoint manifest/COMPLETE schemas")
     if complete.get("manifest_digest") != hashlib.blake2s((root / "checkpoint-manifest.json").read_bytes()).hexdigest():
         raise ValueError("SparkStreamer checkpoint manifest digest differs from COMPLETE")
@@ -1375,18 +1433,12 @@ def _validate_manifest(
     return step, kind
 
 
-def load_stage2_adapter(
-    root: str | Path, *, expected_step: int | None = None, weights: str = "ema"
-) -> Stage2Adapter:
+def load_stage2_adapter(root: str | Path, *, expected_step: int | None = None, weights: str = "ema") -> Stage2Adapter:
     return _load_adapter(root, expected_step=expected_step, kinds=("stage2",), weights=weights)
 
 
-def load_sparkar_adapter(
-    root: str | Path, *, expected_step: int | None = None, weights: str = "ema"
-) -> Stage2Adapter:
-    return _load_adapter(
-        root, expected_step=expected_step, kinds=("stage2", "stage1r", "stage4"), weights=weights
-    )
+def load_sparkar_adapter(root: str | Path, *, expected_step: int | None = None, weights: str = "ema") -> Stage2Adapter:
+    return _load_adapter(root, expected_step=expected_step, kinds=("stage2", "stage1r", "stage4"), weights=weights)
 
 
 def _load_adapter(
@@ -1459,9 +1511,9 @@ def _load_adapter(
     writer_tensors = writer_rola = None
     if sgf_plus is not None:
         writer = {
-            canonical_lora_key(key).replace(".lora_A.context.weight", ".lora_A.weight").replace(
-                ".lora_B.context.weight", ".lora_B.weight"
-            ): value
+            canonical_lora_key(key)
+            .replace(".lora_A.context.weight", ".lora_A.weight")
+            .replace(".lora_B.context.weight", ".lora_B.weight"): value
             for key, value in shadow.items()
             if canonical_lora_key(key).endswith((".lora_A.context.weight", ".lora_B.context.weight"))
         }
@@ -1525,9 +1577,9 @@ def trained_rola_model_config(config: Mapping[str, Any], adapter: Stage2Adapter)
         return config
     trained = adapter.rola_contract["config"]
     config.setdefault("sparkstreamer_rola_enabled", True)
-    for field, name in _ROLA_MODEL_CONFIG:
-        if field in trained:
-            config.setdefault(name, trained[field])
+    for key, name in _ROLA_MODEL_CONFIG:
+        if key in trained:
+            config.setdefault(name, trained[key])
     config.setdefault("sparkstreamer_rola_fallback", "error")
     return config
 
@@ -1565,7 +1617,6 @@ def _rola_state(values: Mapping[str, Any]) -> dict[str, torch.Tensor]:
 
 
 class _StaticLoRASidecar(nn.Module):
-
     def __init__(
         self,
         factors: list[tuple[torch.Tensor, torch.Tensor]],
@@ -1639,7 +1690,9 @@ def install_static_adapter(
     installations = _sidecar_installations(transformer, adapter.tensors, adapter.rank, attribute="sparkstreamer_lora")
     writer = None
     if adapter.writer_tensors is not None:
-        writer = _sidecar_installations(transformer, adapter.writer_tensors, adapter.rank, attribute="sparkstreamer_lora_writer")
+        writer = _sidecar_installations(
+            transformer, adapter.writer_tensors, adapter.rank, attribute="sparkstreamer_lora_writer"
+        )
         if [entry[0] for entry in writer] != [entry[0] for entry in installations]:
             raise ValueError("SGF+ writer adapter targets differ from the denoiser's")
     scale = adapter.alpha / adapter.rank
@@ -1651,10 +1704,11 @@ def install_static_adapter(
             raise ValueError(f"quantization must select all or none of the fused projection's targets {targets}")
         selected.append(picks.pop())
     summary: dict[str, int] = {"sidecar": 0}
-    for index, ((module, factors, device, reduce_partial, targets), quantize) in enumerate(zip(installations, selected)):
+    for index, ((module, factors, device, reduce_partial, targets), quantize) in enumerate(
+        zip(installations, selected)
+    ):
         writer_factors = writer[index][1] if writer is not None else None
         if quantize:
-
             if writer_factors is not None:
                 correction = [
                     (torch.cat((A_w, A_d), 0), torch.cat((B_w, -B_d), 1))
@@ -1701,10 +1755,12 @@ def _shard_factors(
         return factors, False
     rank = int(module.tp_rank)
 
-    def rows(B: torch.Tensor, local: int) -> torch.Tensor:
-        if B.shape[0] != local * tp_size:
-            raise ValueError(f"SparkStreamer LoRA {name}: B has {B.shape[0]} rows, expected {local} x tp {tp_size}")
-        return B[rank * local : (rank + 1) * local]
+    def rows(b_factor: torch.Tensor, local: int) -> torch.Tensor:
+        if b_factor.shape[0] != local * tp_size:
+            raise ValueError(
+                f"SparkStreamer LoRA {name}: B has {b_factor.shape[0]} rows, expected {local} x tp {tp_size}"
+            )
+        return b_factor[rank * local : (rank + 1) * local]
 
     if isinstance(module, RowParallelLinear):
         if len(factors) != 1:
@@ -1714,8 +1770,11 @@ def _shard_factors(
             raise ValueError(f"SparkStreamer LoRA {name}: A has {A.shape[1]} columns, expected {width} x tp {tp_size}")
         return [(A[:, rank * width : (rank + 1) * width], B)], True
     if isinstance(module, QKVParallelLinear):
-        sizes = (module.num_heads * module.head_size, module.num_kv_heads * module.head_size,
-                 module.num_kv_heads * module.head_size)
+        sizes = (
+            module.num_heads * module.head_size,
+            module.num_kv_heads * module.head_size,
+            module.num_kv_heads * module.head_size,
+        )
         if len(factors) != 3:
             raise ValueError(f"SparkStreamer LoRA {name}: QKV needs Q, K and V factors")
         return [(A, rows(B, local)) for (A, B), local in zip(factors, sizes)], False
@@ -1783,10 +1842,7 @@ def _sidecar_installations(
 
 def _block_tensor_ids(block_groups: list[list[nn.Module]]) -> set[int]:
     return {
-        id(tensor)
-        for blocks in block_groups
-        for block in blocks
-        for tensor in (*block.parameters(), *block.buffers())
+        id(tensor) for blocks in block_groups for block in blocks for tensor in (*block.parameters(), *block.buffers())
     }
 
 
@@ -1817,11 +1873,7 @@ def install_encoder_layerwise(
     encoder._sparkar_layerwise_hooks = hooks
     encoder._sparkar_layerwise_groups = [layers]
 
-    resident = sum(
-        p.numel() * p.element_size()
-        for p in encoder.parameters()
-        if p.device.type == "cuda"
-    )
+    resident = sum(p.numel() * p.element_size() for p in encoder.parameters() if p.device.type == "cuda")
     streamed = sum(p.numel() * p.element_size() for block in layers for p in block.parameters())
     return {
         "layers": len(layers),
@@ -1878,7 +1930,6 @@ class _SparkARSession:
 
 
 class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDiscovery):
-
     supports_step_execution: ClassVar[bool] = True
     supports_chunk_step_grouping: ClassVar[bool] = True
     dummy_run_num_frames: ClassVar[int] = 0
@@ -1921,9 +1972,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
             "qat_noop",
             "qat",
         ):
-            raise ValueError(
-                f"SparkStreamer supports only QAT quantization, got {type(qc).__name__}"
-            )
+            raise ValueError(f"SparkStreamer supports only QAT quantization, got {type(qc).__name__}")
         if od_config.cache_backend not in (None, "none"):
             raise ValueError("SparkStreamer does not support approximate DiT caching")
         if not od_config.enforce_eager:
@@ -2058,9 +2107,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
             )
         od_config.cache_config.minimax_h3_adaln_offload = adaln_offload
         self._adaln_offload = adaln_offload
-        self.transformer = SparkARTransformer(
-            od_config, od_config.quantization_config, diffusers_weights=True
-        )
+        self.transformer = SparkARTransformer(od_config, od_config.quantization_config, diffusers_weights=True)
         self.weights_sources = [
             DiffusersPipelineLoader.ComponentSource(
                 model_or_path=str(Path(merged_transformer)) if merged_transformer else str(base),
@@ -2145,9 +2192,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
                 else:
                     self.video_vae = SparkARVideoVAE(vae.to(vae_device).eval())
                 self.decoder = SparkARStreamingDecoder(self.video_vae, device=vae_device)
-                self._decode_async = (
-                    not self._vae_two_phase and self._cfg.decode_async and vae_device.type == "cuda"
-                )
+                self._decode_async = not self._vae_two_phase and self._cfg.decode_async and vae_device.type == "cuda"
                 silence = self._load_silence(base, config.get("sparkstreamer_silence_path"))
                 self.weights_sources.append(
                     DiffusersPipelineLoader.ComponentSource(
@@ -2227,8 +2272,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
             else:
                 self._decode_async = True
                 logger.info(
-                    "[sparkstreamer] tile decode on its own communicator: chunk i decodes "
-                    "while chunk i+1 generates"
+                    "[sparkstreamer] tile decode on its own communicator: chunk i decodes while chunk i+1 generates"
                 )
             self.decoder._native_decode = self.video_vae.model._decode_clip
             logger.info("[sparkstreamer] VAE tiles split over %d ranks (rank %d)", info["world"], info["rank"])
@@ -2336,9 +2380,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
                 names = self.transformer.load_rola_weights()
             loaded.update(f"transformer.{name}" for name in names)
         if hasattr(self.transformer, "optional_rola_parameter_names"):
-            loaded.update(
-                f"transformer.{name}" for name in self.transformer.optional_rola_parameter_names()
-            )
+            loaded.update(f"transformer.{name}" for name in self.transformer.optional_rola_parameter_names())
         self.transformer.post_load_weights()
         cfg = getattr(self, "_cfg", None) or SparkStreamerConfig()
         if getattr(self, "_encoder_layerwise", False) and self._rank == 0:
@@ -2390,9 +2432,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
                 "checkpoint (sparkstreamer_quant='auto'/'on'), not a merged transformer"
             )
         if self._adapter is not None:
-            installed = install_static_adapter(
-                self.transformer, self._adapter, quant=self._quant, pack=_pack
-            )
+            installed = install_static_adapter(self.transformer, self._adapter, quant=self._quant, pack=_pack)
             self.quant_summary["projections"] = installed
             if self._quant is not None:
                 logger.info("[sparkstreamer] fake quantization %s: %s", self.quant_summary["config"], installed)
@@ -2507,9 +2547,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
             return False, 0
         if choice not in ("1", "true", "yes", "auto"):
             raise ValueError(f"sparkstreamer_kv_offload must be 0, 1 or auto, got {choice!r}")
-        if int(self.parallel_config.tensor_parallel_size or 1) * int(
-            self.parallel_config.ulysses_degree or 1
-        ) != 1:
+        if int(self.parallel_config.tensor_parallel_size or 1) * int(self.parallel_config.ulysses_degree or 1) != 1:
             if not (getattr(self, "_av", False) and choice != "auto"):
                 if choice == "auto":
                     return False, 0
@@ -2594,7 +2632,9 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
         av_plan = audio_noise_av = None
         if self._av:
             if self._ar_state is not None:
-                raise NotImplementedError("chunk-causal AV checkpoints run through the full rollout, not step execution")
+                raise NotImplementedError(
+                    "chunk-causal AV checkpoints run through the full rollout, not step execution"
+                )
             av_plan = SparkARAVPlan.build(
                 inputs.camera.geometry.rollout_latents // 5,
                 lag_latents=self._av_lag,
@@ -2617,13 +2657,10 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
             generator=generator,
         ).cpu()
         self._sync_packed_parameters()
-        kv_offload, kv_gpu_chunks = (
-            (False, 0) if self._ar_state is not None else self._kv_cache_plan()
-        )
+        kv_offload, kv_gpu_chunks = (False, 0) if self._ar_state is not None else self._kv_cache_plan()
         if kv_offload and (getattr(self, "_cfg", None) or SparkStreamerConfig()).visible_buffer:
             raise ValueError(
-                "sparkstreamer_visible_buffer keeps every layer's window resident and defeats "
-                "sparkstreamer_kv_offload"
+                "sparkstreamer_visible_buffer keeps every layer's window resident and defeats sparkstreamer_kv_offload"
             )
         self._kv_offload = kv_offload
         if kv_offload:
@@ -2648,9 +2685,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
             SparkARDecodeState(session_id, max_frames=inputs.num_frames),
             None
             if self._ar_state is not None
-            else SparkARServingKVCache(
-                self.transformer.arch.num_layers, offload=kv_offload, gpu_chunks=kv_gpu_chunks
-            ),
+            else SparkARServingKVCache(self.transformer.arch.num_layers, offload=kv_offload, gpu_chunks=kv_gpu_chunks),
             av_plan=av_plan,
             audio_noise=audio_noise_av,
         )
@@ -2671,11 +2706,9 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
                 previous.fps,
             ):
                 raise ValueError("SparkStreamer session prompt, anchor, horizon, seed and output settings are fixed")
-            if (
-                inputs.history_mode != previous.history_mode
-                or (inputs.history.digest if inputs.history is not None else None)
-                != (previous.history.digest if previous.history is not None else None)
-            ):
+            if inputs.history_mode != previous.history_mode or (
+                inputs.history.digest if inputs.history is not None else None
+            ) != (previous.history.digest if previous.history is not None else None):
                 raise ValueError("SparkStreamer session history mode and real latents are fixed")
             committed = 1 + session.next_chunk * 5
             if not torch.equal(inputs.camera.viewmats[:, :committed], previous.camera.viewmats[:, :committed]):
@@ -2690,9 +2723,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
             from concurrent.futures import ThreadPoolExecutor
 
             self._decode_stream = torch.cuda.Stream(device=self.device)
-            self._decode_executor = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="sparkstreamer-decode"
-            )
+            self._decode_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sparkstreamer-decode")
         return self._decode_executor
 
     def _on_decode_stream(self, fn, *args, **kwargs):
@@ -2796,10 +2827,19 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
             fast = session.fast
             if fast is not None:
                 if fastpath.condition_ready(fast):
-                    return fastpath.predict_av_fast(self.transformer, fast, layout, context, video, rows, video_t, audio_t)
+                    return fastpath.predict_av_fast(
+                        self.transformer, fast, layout, context, video, rows, video_t, audio_t
+                    )
                 with fastpath.capture_prefix(fast):
                     return self.transformer.predict_video(
-                        session.prompt, session.anchor, video, rows, layout, video_t, audio_t, context,
+                        session.prompt,
+                        session.anchor,
+                        video,
+                        rows,
+                        layout,
+                        video_t,
+                        audio_t,
+                        context,
                         return_audio=True,
                     )
             return self.transformer.predict_video(
@@ -2852,9 +2892,13 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
             if not bool(torch.isfinite(video_x0).all()) or not bool(torch.isfinite(audio_x0).all()):
                 raise FloatingPointError(f"non-finite SparkStreamer AV chunk={chunk}, denoise={step}")
             if step < len(video_ts) - 1:
-                fresh = torch.randn(video_x0.shape, device=self.device, dtype=video_x0.dtype, generator=session.generator)
+                fresh = torch.randn(
+                    video_x0.shape, device=self.device, dtype=video_x0.dtype, generator=session.generator
+                )
                 video = scale_noise(video_x0, fresh, video_ts[step + 1])
-                fresh = torch.randn(audio_x0.shape, device=self.device, dtype=audio_x0.dtype, generator=session.generator)
+                fresh = torch.randn(
+                    audio_x0.shape, device=self.device, dtype=audio_x0.dtype, generator=session.generator
+                )
                 audio = scale_noise(audio_x0, fresh, audio_ts[step + 1])
         commit(video_x0, audio_x0, video_ts.new_ones(()))
         return video_x0
@@ -2876,7 +2920,9 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
             mean = torch.tensor(audio_vae.config.latents_mean, device=device).view(1, -1, 1)
             std = torch.tensor(audio_vae.config.latents_std, device=device).view(1, -1, 1)
             with torch.inference_mode():
-                decoded = audio_vae.decode(latents.to(device=device, dtype=torch.float32) * std + mean, return_dict=False)[0]
+                decoded = audio_vae.decode(
+                    latents.to(device=device, dtype=torch.float32) * std + mean, return_dict=False
+                )[0]
             waveform = decoded.float().permute(1, 0, 2).reshape(2, -1)
             rate = int(getattr(audio_vae.config, "sampling_rate", 32000))
         finally:
@@ -2929,7 +2975,9 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
         start = session.next_chunk * 5
         return session.initial_noise[:, :, start : start + 5].to(self.device).contiguous()
 
-    def _predict_fast(self, session: _SparkARSession, latent: torch.Tensor, time: torch.Tensor, *, cache, key, commit=False):
+    def _predict_fast(
+        self, session: _SparkARSession, latent: torch.Tensor, time: torch.Tensor, *, cache, key, commit=False
+    ):
         return fastpath.predict_video_fast(
             self.transformer, session.fast, session, latent, time, cache=cache, key=key, commit=commit
         )
@@ -2957,9 +3005,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
         t_embs.append(warm.t_emb)
         info = adaln_precompute.prime(self.transformer, t_embs)
         if info["primed"]:
-            logger.info(
-                f"[sparkstreamer] adaln primed {info['primed']} projections for {info['plans']} plans"
-            )
+            logger.info(f"[sparkstreamer] adaln primed {info['primed']} projections for {info['plans']} plans")
 
     def _generate_fast(self, session: _SparkARSession) -> torch.Tensor:
         fast = session.fast
@@ -2972,16 +3018,13 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
         if not fast.warmed:
             fast.warmed = True
             if fastpath.CAPTURE == "warmup":
-                want_writer = getattr(self, "_sgf_plus", False) and (
-                    getattr(self, "_cfg", None) or SparkStreamerConfig()
-                ).sgf_plus_warmup
+                want_writer = (
+                    getattr(self, "_sgf_plus", False)
+                    and (getattr(self, "_cfg", None) or SparkStreamerConfig()).sgf_plus_warmup
+                )
                 roles = (False, True) if want_writer else (False,)
                 for role in roles:
-                    scratch = (
-                        cache
-                        if not role
-                        else SparkARServingKVCache(len(self.transformer.blocks), offload=False)
-                    )
+                    scratch = cache if not role else SparkARServingKVCache(len(self.transformer.blocks), offload=False)
                     with fastpath.writing(role), fastpath.capture_prefix(fast):
                         self._predict(session, noise, session.audio_t.new_tensor(0.5), cache=scratch, writes=role)
                 from .attention import reset_segment_cache
@@ -3198,8 +3241,10 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
         session = self._session(session_id, inputs)
         if fastpath.ENABLED and session.fast is None:
             reason = (
-                "GT history uses full commit forwards" if inputs.history_mode != "self"
-                else fastpath.supported(self) if self._stage_spec.final
+                "GT history uses full commit forwards"
+                if inputs.history_mode != "self"
+                else fastpath.supported(self)
+                if self._stage_spec.final
                 else f"stage {self._stage_spec.stage} samples without the fast path"
             )
             if reason is None:
@@ -3215,11 +3260,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
             _decode_pool = None
             _pending: list = []
             _ranks_decode = self._rank == 0 or self._vae_tile_parallel
-            if (
-                inputs.output_type != "latent"
-                and _ranks_decode
-                and getattr(self, "_decode_async", False)
-            ):
+            if inputs.output_type != "latent" and _ranks_decode and getattr(self, "_decode_async", False):
                 _decode_pool = self._decode_pool()
             _prewarm = None
             if _decode_pool is not None and session.fast is not None and fastpath.VAE_GRAPH:
@@ -3238,13 +3279,22 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
                             fastpath.kv_growth_bytes(session.fast, session.layout, heads),
                             tiles.weight_bytes() + (4 << 30),
                         )
-                    extra = [] if tiles.replicas else [
-                        torch.device(d) for d in (getattr(self, "_cfg", None) or SparkStreamerConfig()).fast_vae_devices
-                    ]
+                    extra = (
+                        []
+                        if tiles.replicas
+                        else [
+                            torch.device(d)
+                            for d in (getattr(self, "_cfg", None) or SparkStreamerConfig()).fast_vae_devices
+                        ]
+                    )
                     if not getattr(tiles, "captured_while_resident", False):
                         _prewarm = _decode_pool.submit(
-                            tiles.prewarm, self.decoder, session.layout.latent_height, session.layout.latent_width,
-                            replicas, always=extra,
+                            tiles.prewarm,
+                            self.decoder,
+                            session.layout.latent_height,
+                            session.layout.latent_width,
+                            replicas,
+                            always=extra,
                         )
             _fast_np = session.fast is not None and _decode_pool is not None and inputs.output_type == "np"
             _two_phase = getattr(self, "_vae_two_phase", False) and inputs.output_type != "latent"
@@ -3265,7 +3315,12 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
                     _pending.append(
                         _decode_pool.submit(
                             self._on_decode_stream,
-                            self._decode_fast, session, host, ready, final=final, index=index,
+                            self._decode_fast,
+                            session,
+                            host,
+                            ready,
+                            final=final,
+                            index=index,
                         )
                     )
                 elif _decode_pool is not None:
@@ -3284,6 +3339,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
                     if pixels is not None:
                         videos.append(self._frames(pixels, inputs.output_type))
                 if self._vae_tile_parallel and _pending:
+
                     def _take(pixels):
                         if pixels is None:
                             return

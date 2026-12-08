@@ -10,7 +10,7 @@ import itertools
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -23,10 +23,11 @@ from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
     from diffusers import AutoencoderKLMiniMaxH3
+
     from vllm_omni.diffusion.models.minimax_h3.vae import MiniMaxH3VideoVAE
 
-class SparkARVideoVAE(nn.Module):
 
+class SparkARVideoVAE(nn.Module):
     def __init__(self, model: AutoencoderKLMiniMaxH3) -> None:
         super().__init__()
         self.model = model
@@ -139,8 +140,9 @@ def capture_with_resident_blocks(decoder, latent_height: int, latent_width: int,
     return install(decoder, copies=copies)
 
 
-def replica_devices(media: torch.device, world: int, peak_growth: int, replica_bytes: int,
-                    margin: int = 2 << 30) -> list[torch.device]:
+def replica_devices(
+    media: torch.device, world: int, peak_growth: int, replica_bytes: int, margin: int = 2 << 30
+) -> list[torch.device]:
     free_by_index = _free_bytes_by_index()
     chosen = []
     for index in range(min(world, current_omni_platform.get_device_count())):
@@ -213,14 +215,17 @@ class GraphTiles:
     def tile_shape(self, decoder, latent_height: int, latent_width: int, frames: int = 7) -> tuple[int, ...]:
         model = self.model
         ratio = model.spatial_compression_ratio
-        _, yl, _ = model._split_tiles(latent_height * ratio, model.tile_sample_min_height,
-                                      model.tile_sample_min_overlap_height)
-        _, xl, _ = model._split_tiles(latent_width * ratio, model.tile_sample_min_width,
-                                      model.tile_sample_min_overlap_width)
+        _, yl, _ = model._split_tiles(
+            latent_height * ratio, model.tile_sample_min_height, model.tile_sample_min_overlap_height
+        )
+        _, xl, _ = model._split_tiles(
+            latent_width * ratio, model.tile_sample_min_width, model.tile_sample_min_overlap_width
+        )
         return 1, int(decoder.vae.config_dict["latent_channels"]), frames, yl[0] // ratio, xl[0] // ratio
 
-    def prewarm(self, decoder, latent_height: int, latent_width: int, replicas=(), replica_copies: int = 4,
-                always=()) -> None:
+    def prewarm(
+        self, decoder, latent_height: int, latent_width: int, replicas=(), replica_copies: int = 4, always=()
+    ) -> None:
 
         model = decoder.vae.model
         layerwise = bool(getattr(getattr(model, "decoder", None), "_sparkar_layerwise_hooks", None))
@@ -232,10 +237,14 @@ class GraphTiles:
                 if shape not in self.graphs:
                     self.graphs[shape] = [self._capture(shape, self.device) for _ in range(self.copies)]
                 for device, every in [*((d, False) for d in replicas), *((d, True) for d in always)]:
-                    tensors = {name: t.detach().to(device)
-                               for name, t in itertools.chain(self.tile.named_parameters(), self.tile.named_buffers())}
+                    tensors = {
+                        name: t.detach().to(device)
+                        for name, t in itertools.chain(self.tile.named_parameters(), self.tile.named_buffers())
+                    }
                     caps = [self._capture(shape, device, tensors) for _ in range(replica_copies)]
-                    self.replicas.append(SimpleNamespace(device=device, tensors=tensors, graphs={shape: caps}, always=every))
+                    self.replicas.append(
+                        SimpleNamespace(device=device, tensors=tensors, graphs={shape: caps}, always=every)
+                    )
         for device in [self.device, *replicas, *always]:
             torch.accelerator.synchronize(device)
 
@@ -281,8 +290,14 @@ class GraphTiles:
         for n, rep in enumerate(workers, 1):
             idx = list(range(n, len(tiles), len(workers) + 1))
             if idx:
-                lanes.append(SimpleNamespace(device=rep.device, copies=rep.graphs[shape], idx=idx,
-                                             batch=torch.cat([tiles[i] for i in idx]).to(rep.device)))
+                lanes.append(
+                    SimpleNamespace(
+                        device=rep.device,
+                        copies=rep.graphs[shape],
+                        idx=idx,
+                        batch=torch.cat([tiles[i] for i in idx]).to(rep.device),
+                    )
+                )
         for lane in lanes:
             with torch.accelerator.device_index(lane.device.index):
                 lane.main = self._begin(lane.copies, lane.device)
@@ -312,15 +327,20 @@ class GraphTiles:
         if not model.use_tiling:
             return self.tile(z)
         ratio = model.spatial_compression_ratio
-        ys, yl, yo = model._split_tiles(z.shape[-2] * ratio, model.tile_sample_min_height,
-                                        model.tile_sample_min_overlap_height)
-        xs, xl, xo = model._split_tiles(z.shape[-1] * ratio, model.tile_sample_min_width,
-                                        model.tile_sample_min_overlap_width)
+        ys, yl, yo = model._split_tiles(
+            z.shape[-2] * ratio, model.tile_sample_min_height, model.tile_sample_min_overlap_height
+        )
+        xs, xl, xo = model._split_tiles(
+            z.shape[-1] * ratio, model.tile_sample_min_width, model.tile_sample_min_overlap_width
+        )
         with torch.accelerator.device_index(self.device.index):
-            outs = self._run([
-                z[..., i // ratio : i // ratio + h // ratio, j // ratio : j // ratio + w // ratio]
-                for i, h in zip(ys, yl) for j, w in zip(xs, xl)
-            ])
+            outs = self._run(
+                [
+                    z[..., i // ratio : i // ratio + h // ratio, j // ratio : j // ratio + w // ratio]
+                    for i, h in zip(ys, yl)
+                    for j, w in zip(xs, xl)
+                ]
+            )
         cols = len(xs)
         return model._stitch_tiles([outs[r * cols : (r + 1) * cols] for r in range(len(ys))], yo, xo)
 
@@ -364,14 +384,13 @@ def report_vae_layerwise(model: nn.Module) -> str:
 
 
 class resident_for_capture:
-
     def __init__(self, model: nn.Module, device: torch.device) -> None:
         self.model = model
         self.device = device
         self._blocks: list[nn.Module] = []
         self._active = False
 
-    def __enter__(self) -> "resident_for_capture":
+    def __enter__(self) -> resident_for_capture:
         from vllm_omni.diffusion.offloader.layerwise_backend import remove_block_hook
 
         decoder = getattr(self.model, "decoder", None)
@@ -405,9 +424,7 @@ def decode_group(ranks: list[int]) -> dist.ProcessGroup | None:
     if not dist.is_initialized():
         return None
     try:
-        return dist.new_group(
-            ranks=ranks, backend="nccl", use_local_synchronization=True
-        )
+        return dist.new_group(ranks=ranks, backend="nccl", use_local_synchronization=True)
     except Exception:
         return None
 
@@ -492,7 +509,6 @@ def install_tile_parallel(
 
 @dataclass
 class SparkARDecodeState:
-
     session_id: str
     max_frames: int | None = None
     pending: torch.Tensor | None = None
@@ -526,7 +542,6 @@ class SparkARDecodeState:
 
 
 class SparkARStreamingDecoder:
-
     def __init__(self, vae: MiniMaxH3VideoVAE | SparkARVideoVAE, *, device: torch.device | str) -> None:
         self.vae = vae
         self.device = torch.device(device)
@@ -655,8 +670,7 @@ class SparkARStreamingDecoder:
                 latents = latents[:, :, 5:]
             if state.overlap is not None:
                 parts.append(state.overlap)
-            raw = torch.cat([p for p in parts if p is not None], dim=2) if any(
-                p is not None for p in parts) else None
+            raw = torch.cat([p for p in parts if p is not None], dim=2) if any(p is not None for p in parts) else None
             trim = sum(1 if (state.latent_frames + index) % 5 == 0 else 4 for index in range(padding))
             if raw is not None and trim:
                 raw = raw[:, :, :-trim]

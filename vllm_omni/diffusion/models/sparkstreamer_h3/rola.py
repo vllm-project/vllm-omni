@@ -7,7 +7,6 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 from math import ceil
-
 from typing import TYPE_CHECKING
 
 import torch
@@ -46,7 +45,6 @@ def rola_provider_calls() -> dict[str, int]:
 
 @dataclass(frozen=True)
 class SparkARServingRoLaConfig:
-
     enabled: bool = False
     topk_ratio: float = 0.1
     rank: int = 128
@@ -97,11 +95,13 @@ def _pool_blocks(hidden: torch.Tensor, block: int, blocks: int, sizes: torch.Ten
     full = rows // block
     parts = []
     if full:
-        parts.append(hidden[:, :, : full * block].view(
-            hidden.shape[0], hidden.shape[1], full, block, hidden.shape[-1]
-        ).sum(3, dtype=torch.float32))
+        parts.append(
+            hidden[:, :, : full * block]
+            .view(hidden.shape[0], hidden.shape[1], full, block, hidden.shape[-1])
+            .sum(3, dtype=torch.float32)
+        )
     if full < blocks:
-        parts.append(hidden[:, :, full * block:].sum(2, dtype=torch.float32).unsqueeze(2))
+        parts.append(hidden[:, :, full * block :].sum(2, dtype=torch.float32).unsqueeze(2))
     pooled = parts[0] if len(parts) == 1 else torch.cat(parts, dim=2)
     return pooled / sizes.view(1, 1, blocks, 1).clamp_min(1)
 
@@ -283,7 +283,9 @@ def sparse_attention(
         raise
     except (ImportError, RuntimeError, ValueError) as error:
         if config.fallback == "error":
-            raise RuntimeError(f"SparkStreamer RoLA sparse provider failed ({type(error).__name__}: {error})") from error
+            raise RuntimeError(
+                f"SparkStreamer RoLA sparse provider failed ({type(error).__name__}: {error})"
+            ) from error
         _provider_calls[f"{config.fallback}_fallback"] += 1
         if not _sparse_provider_warned:
             _sparse_provider_warned = True
@@ -364,8 +366,9 @@ def dispatch_sparse_attention(
 
 
 class SparkARServingRoLa(nn.Module):
-
-    def __init__(self, head_dim: int, num_heads: int, config: SparkARServingRoLaConfig, *, device=None, dtype=None) -> None:
+    def __init__(
+        self, head_dim: int, num_heads: int, config: SparkARServingRoLaConfig, *, device=None, dtype=None
+    ) -> None:
         super().__init__()
         self.config = config
         self.head_dim = head_dim
@@ -416,23 +419,15 @@ class SparkARServingRoLa(nn.Module):
         if query_rotary is None:
             sparse_query, sparse_key, sparse_value = query, key, value
         elif fused_ok:
-            sparse_query = fused_rope_prope(
-                query, query_rotary[0], query_rotary[1], matrices[0], rot=96
-            )
+            sparse_query = fused_rope_prope(query, query_rotary[0], query_rotary[1], matrices[0], rot=96)
             if pretransformed_kv is not None:
                 sparse_key, sparse_value = pretransformed_kv
             else:
-                sparse_key = fused_rope_prope(
-                    key, key_rotary[0], key_rotary[1], matrices[1], rot=96
-                )
-                sparse_value = fused_rope_prope(
-                    value, key_rotary[0], key_rotary[1], matrices[1], rot=96, rope=False
-                )
+                sparse_key = fused_rope_prope(key, key_rotary[0], key_rotary[1], matrices[1], rot=96)
+                sparse_value = fused_rope_prope(value, key_rotary[0], key_rotary[1], matrices[1], rot=96, rope=False)
 
             def output_basis(x):
-                return fused_rope_prope(
-                    x, query_rotary[0], query_rotary[1], matrices[2], rot=96, rope=False
-                )
+                return fused_rope_prope(x, query_rotary[0], query_rotary[1], matrices[2], rot=96, rope=False)
 
         else:
             from .transformer import prope_qkv_separate, prope_rank_qk_separate
@@ -444,18 +439,17 @@ class SparkARServingRoLa(nn.Module):
                 sparse_key,
                 value,
                 query_viewmats=query_viewmats,
-                query_K=query_k,
+                query_k=query_k,
                 key_viewmats=key_viewmats,
-                key_K=key_k,
+                key_k=key_k,
             )
-        triton_route = (
-            query.dtype == torch.bfloat16
-            and query.shape[-1] in (64, 128)
-            and config.provider == "triton"
-        )
+        triton_route = query.dtype == torch.bfloat16 and query.shape[-1] in (64, 128) and config.provider == "triton"
         block_map, query_padded, key_padded, key_sizes = build_rola_block_map(
-            sparse_query, sparse_key, prefix_rows=prefix_rows,
-            current_key_start=current_key_start, config=config,
+            sparse_query,
+            sparse_key,
+            prefix_rows=prefix_rows,
+            current_key_start=current_key_start,
+            config=config,
             pad=not triton_route,
         )
         sparse = dispatch_sparse_attention(
@@ -474,15 +468,23 @@ class SparkARServingRoLa(nn.Module):
             return output_basis(sparse) if output_basis is not None else sparse
         if fused_ok:
             q_lr = fused_rope_prope(
-                self.proj_q(query), query_rotary[0], query_rotary[1], matrices[0],
-                rot=96, silu=True,
+                self.proj_q(query),
+                query_rotary[0],
+                query_rotary[1],
+                matrices[0],
+                rot=96,
+                silu=True,
             )
             if pretransformed_k_lr is not None:
                 k_lr = pretransformed_k_lr
             else:
                 k_lr = fused_rope_prope(
-                    self.proj_k(key), key_rotary[0], key_rotary[1], matrices[1],
-                    rot=96, silu=True,
+                    self.proj_k(key),
+                    key_rotary[0],
+                    key_rotary[1],
+                    matrices[1],
+                    rot=96,
+                    silu=True,
                 )
         elif query_rotary is not None:
             q_lr = F.silu(self.proj_q(query))
@@ -493,9 +495,9 @@ class SparkARServingRoLa(nn.Module):
                 q_lr,
                 k_lr,
                 query_viewmats=query_viewmats,
-                query_K=query_k,
+                query_k=query_k,
                 key_viewmats=key_viewmats,
-                key_K=key_k,
+                key_k=key_k,
             )
         else:
             q_lr = F.silu(self.proj_q(query))
@@ -519,9 +521,7 @@ class SparkARServingRoLa(nn.Module):
             [self.head_dim],
         )
         if fused_ok:
-            fused = fused_gate(
-                sparse, lowrank, self.gate_proj(query), self.gate_bias, head_offset
-            )
+            fused = fused_gate(sparse, lowrank, self.gate_proj(query), self.gate_bias, head_offset)
             return output_basis(fused) if output_basis is not None else fused
         local_heads = sparse_query.shape[1]
         bias = self.gate_bias[head_offset : head_offset + local_heads].view(1, local_heads, 1, 1)

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # SPDX-FileCopyrightText: Copyright (c) 2026 Alibaba Group Holding Limited.
+# ruff: noqa: N803
 
 from __future__ import annotations
 
@@ -16,7 +17,7 @@ def _bsa_fwd_tma(
     K,
     V,
     LUT,
-    O,
+    OUT,
     BH,
     SQ,
     SK,
@@ -33,7 +34,7 @@ def _bsa_fwd_tma(
     q_desc = tl.make_tensor_descriptor(Q, shape=[BH, SQ, D], strides=[SQ * D, D, 1], block_shape=[1, BLOCK, D])
     k_desc = tl.make_tensor_descriptor(K, shape=[BH, SK, D], strides=[SK * D, D, 1], block_shape=[1, BLOCK, D])
     v_desc = tl.make_tensor_descriptor(V, shape=[BH, SK, D], strides=[SK * D, D, 1], block_shape=[1, BLOCK, D])
-    o_desc = tl.make_tensor_descriptor(O, shape=[BH, SQ, D], strides=[SQ * D, D, 1], block_shape=[1, BLOCK, D])
+    o_desc = tl.make_tensor_descriptor(OUT, shape=[BH, SQ, D], strides=[SQ * D, D, 1], block_shape=[1, BLOCK, D])
     q = q_desc.load([pid_bh, pid_m * BLOCK, 0]).reshape(BLOCK, D)
     m_i = tl.full((BLOCK,), -float("inf"), tl.float32)
     l_i = tl.zeros((BLOCK,), tl.float32)
@@ -57,13 +58,15 @@ def _bsa_fwd_tma(
         acc += tl.dot(p.to(v.dtype), v)
         m_i = m_new
     acc = acc / l_i[:, None]
-    o_desc.store([pid_bh, pid_m * BLOCK, 0], acc.to(O.dtype.element_ty).reshape(1, BLOCK, D))
+    o_desc.store([pid_bh, pid_m * BLOCK, 0], acc.to(OUT.dtype.element_ty).reshape(1, BLOCK, D))
 
 
 def _ensure_allocator(device: torch.device) -> None:
     global _ALLOCATOR_SET
     if not _ALLOCATOR_SET:
-        triton.set_allocator(lambda size, alignment, stream, _dev=device: torch.empty(size, device=_dev, dtype=torch.int8))
+        triton.set_allocator(
+            lambda size, alignment, stream, _dev=device: torch.empty(size, device=_dev, dtype=torch.int8)
+        )
         _ALLOCATOR_SET = True
 
 
