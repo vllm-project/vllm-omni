@@ -168,6 +168,11 @@ def _required_nbytes(shape: tuple[int, ...], dtype: torch.dtype) -> int:
     return math.prod(shape) * dtype.itemsize
 
 
+def ce_workspace_capacity(required_bytes: int) -> int:
+    """Leave up to 6.25% (16 MiB) spare to amortize collective growth for nearby sequence lengths."""
+    return required_bytes + min(required_bytes // 16, 16 << 20)
+
+
 def _get_symm_buffer(
     symm_shape: tuple[int, ...], dtype: torch.dtype, device: torch.device, group_name: str
 ) -> torch.Tensor:
@@ -203,12 +208,13 @@ def _get_symm_buffer(
             torch.accelerator.synchronize(device)
             # Peer pointers must identify this allocation, not the base of
             # an implicit pool containing it at a nonzero offset.
-            allocation = symm_mem._SymmetricMemory.empty_strided_p2p((required_bytes,), (1,), torch.uint8, device)
+            capacity_bytes = ce_workspace_capacity(required_bytes)
+            allocation = symm_mem._SymmetricMemory.empty_strided_p2p((capacity_bytes,), (1,), torch.uint8, device)
             handle = symm_mem.rendezvous(allocation, group_name)
             workspace = _SymmWorkspace(
                 allocation=allocation,
                 handle=handle,
-                capacity_bytes=required_bytes,
+                capacity_bytes=capacity_bytes,
                 stream_id=stream_id,
             )
             _SYMM_WORKSPACES[key] = workspace

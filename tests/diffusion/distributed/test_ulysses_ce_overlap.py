@@ -43,6 +43,7 @@ def _worker(rank, init_method, world_size=2):
     try:
         group = get_sp_group()
         strategy = UlyssesParallelAttention(group, 2, 1, False, ulysses_a2a_permute=True)
+        reference = UlyssesParallelAttention(group, 2, 1, False, ulysses_a2a_permute=False)
         torch.manual_seed(1234 + rank)
         checks = 0
         with torch.inference_mode():
@@ -51,9 +52,19 @@ def _worker(rank, init_method, world_size=2):
             shapes = ((384, 56, 1), (384, 56, 2), (384, 56, 7), (256, 56, 7), (384, 16, 4), (512, 56, 2))
             for seq, heads, chunks in shapes:
                 for step in range(3):
-                    q, k, v = (torch.randn(1, seq, heads, 128, device=device, dtype=torch.bfloat16) for _ in range(3))
+                    # Change row pitch and pointer alignment at the same logical shape.
+                    inputs = [torch.randn(1, seq, heads, 128, device=device, dtype=torch.bfloat16) for _ in range(3)]
+                    if step:
+                        data = torch.randn(seq * (heads + 1) * 128 + 1, device=device, dtype=torch.bfloat16)
+                        inputs[1] = data[step - 1 :].as_strided(
+                            (1, seq, heads, 128), (seq * (heads + 1) * 128, (heads + 1) * 128, 128, 1)
+                        )
+                    q, k, v = inputs
+                    gq, gk, gv, _, ctx = reference.pre_attention(q, k, v, None)
+                    expected = reference.post_attention(_attention(gq, gk, gv), ctx)
                     gq, gk, gv, _, ctx = strategy.pre_attention(q, k, v, None)
-                    expected = strategy.post_attention(_attention(gq, gk, gv), ctx).clone()
+                    native = strategy.post_attention(_attention(gq, gk, gv), ctx)
+                    torch.testing.assert_close(native, expected, rtol=0, atol=0)
                     actual = ulysses_ce_overlap.run_ulysses_ce_overlap(
                         group.ulysses_group, q, k, v, _attention, chunks=chunks
                     )

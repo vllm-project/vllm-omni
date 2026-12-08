@@ -67,6 +67,10 @@ def test_mixed_shapes_share_one_grow_only_workspace(fake_runtime):
     for shape in ((256, 56, 7), (384, 56, 2), (128, 16, 4), (384, 56, 7)):
         assert _configure(shape) is runner
         assert runner.alloc is first
+    # A nearby increase fits in the bounded spare capacity without another rendezvous.
+    events.clear()
+    assert _configure((400, 56, 7)).alloc is first
+    assert events == []
     assert len(allocations) == 1
     # A larger sequence grows it once, after synchronizing so nothing still reads the old allocation.
     events.clear()

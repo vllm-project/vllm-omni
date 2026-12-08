@@ -86,8 +86,9 @@ def test_workspace_reuses_peak_capacity_across_shapes(monkeypatch) -> None:
 
     assert first[0].size == 12
     assert smaller[0] is first[0]
-    assert larger[0].size == 24
-    assert [allocation.size for allocation in allocations] == [12, 24]
+    assert larger[0].size == 25
+    assert [allocation.size for allocation in allocations] == [12, 25]
+    assert a2a_permute._get_symm_buffer((25,), torch.uint8, device, "group")[0] is larger[0]
     assert len(a2a_permute._SYMM_WORKSPACES) == 1
     assert len(all_reduce_calls) == 1
     assert synchronize_calls == [device, device]

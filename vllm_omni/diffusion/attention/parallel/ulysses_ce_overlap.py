@@ -9,8 +9,8 @@ of kernels. Nothing in the exchange occupies an SM, so it hides behind attention
 chunk c+1's inputs arrive and chunk c-1's outputs leave while chunk c is computing.
 
 Copies that stay on one GPU (a rank's own rows) are SM work: the driver runs device-to-device memcpy as kernels, which
-cannot start while attention holds every SM, so they run on the compute stream (inputs once up front as one strided
-copy per tensor, each output chunk right after its attention). Only peer transfers go to copy engines, one stream per
+cannot start while attention holds every SM, so they run on the compute stream (inputs once up front in one
+launch for BF16, each output chunk right after its attention). Only peer transfers go to copy engines, one stream per
 peer so the engines' per-operation latency overlaps across peers.
 
 Each rank keeps the standard Ulysses head assignment (rank r owns heads [r*H/N, (r+1)*H/N)) and computes every head
@@ -35,7 +35,7 @@ import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 
-from vllm_omni.diffusion.distributed.a2a_permute import _ce_runtime
+from vllm_omni.diffusion.distributed.a2a_permute import _ce_runtime, ce_workspace_capacity
 
 _WAIT_GEQ = 0x0
 _COPY_DEFAULT = 4  # cudaMemcpyDefault: peer pointers come from the symmetric-memory mappings
@@ -72,6 +72,8 @@ class CEOverlapUlysses:
         self.capacity = 0
         self.max_chunks = 0
         self.layout: tuple | None = None
+        self.stage_qkv: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None] | None = None
+        self.staging_pitches: tuple[int, int, int] | None = None
         self.epoch = 0
         self.peers = [(self.rank + i) % self.n for i in range(1, self.n)]
         self.t_in = {p: torch.cuda.Stream(device=device) for p in self.peers}
@@ -108,6 +110,7 @@ class CEOverlapUlysses:
         self.data_off = self._flag_bytes(self.max_chunks)
         self.out_off = self.data_off + chunks * chunk_bytes
         alloc = self.alloc
+        assert alloc is not None
         self.inputs = [
             alloc[self.data_off + c * chunk_bytes : self.data_off + (c + 1) * chunk_bytes]
             .view(dtype)
@@ -122,7 +125,7 @@ class CEOverlapUlysses:
         )
         # This rank's own input rows of every chunk: [chunks, s, hc, D] strided workspace views, one per tensor.
         # as_strided takes an absolute storage offset, so it includes the flag region in front of the data.
-        elems = alloc.view(dtype)
+        elems = alloc[: self.out_off].view(dtype)
         self.self_inputs = [
             elems.as_strided(
                 (chunks, seq_local, hc, head_dim),
@@ -133,6 +136,8 @@ class CEOverlapUlysses:
         ]
         while len(self.ev_attn) < chunks:
             self.ev_attn.append(torch.cuda.Event())
+        self.stage_qkv = None
+        self.staging_pitches = None
         self.layout = layout
 
     def _grow(self, capacity: int, max_chunks: int) -> None:
@@ -143,6 +148,8 @@ class CEOverlapUlysses:
             )
         # Like a2a_permute's grow-only workspace: nothing may still use the previous allocation when it is released.
         torch.accelerator.synchronize(self.device)
+        if capacity > self.capacity:
+            capacity = ce_workspace_capacity(capacity)
         alloc = symm_mem._SymmetricMemory.empty_strided_p2p((capacity,), (1,), torch.uint8, self.device)
         alloc.zero_()  # flags start below every epoch
         handle = symm_mem.rendezvous(alloc, self.group.group_name)
@@ -191,7 +198,17 @@ class CEOverlapUlysses:
                 raise ValueError(
                     f"expected {expected} {self.dtype} with dense heads, got {tuple(x.shape)} {x.stride()}"
                 )
+        sources = [(x.data_ptr(), x.stride(1) * es) for x in (query, key, value)]
+        fused_staging = query.dtype == torch.bfloat16 and s and hc and d and all(ptr % 16 == 0 for ptr, _ in sources)
+        if fused_staging:
+            pitches = (query.stride(1), key.stride(1), value.stride(1))
+            if pitches != self.staging_pitches:
+                from vllm_omni.diffusion.distributed.ce_qkv_staging import prepare_ce_qkv_staging
+
+                self.stage_qkv = prepare_ce_qkv_staging(query, key, value, self.self_inputs[0], n, rank, k)
+                self.staging_pitches = pitches
         compute = torch.cuda.current_stream(self.device)
+        capturing = torch.cuda.is_current_stream_capturing()
         self.epoch += 1
         width, hpr = hc * d * es, h // n
 
@@ -201,7 +218,6 @@ class CEOverlapUlysses:
         self.ev_inputs.record(compute)
 
         # Peer inputs: each peer's stream pushes this rank's rows of every chunk, then raises IN for that chunk.
-        sources = [(x.data_ptr(), x.stride(1) * es) for x in (query, key, value)]
         for p in self.peers:
             stream = self.t_in[p]
             stream.wait_event(self.ev_inputs)
@@ -213,15 +229,15 @@ class CEOverlapUlysses:
                     dst = self.peer_base[p] + offset
                     self._copy(stream, dst, width, ptr + head0 * d * es, pitch, width, s)
                 self._signal(stream, p, "in", c)
-            self.ev_in_done[p].record(stream)
+            if capturing:
+                self.ev_in_done[p].record(stream)
 
-        # Own input rows: one strided SM copy per tensor while the first peer chunk is in flight.
-        for dst, x in zip(self.self_inputs, (query, key, value)):
-            dst.copy_(x[0, :, rank * hpr : (rank + 1) * hpr].view(s, k, hc, d).permute(1, 0, 2, 3))
+        if fused_staging and self.stage_qkv is not None:
+            self.stage_qkv(query, key, value)
+        else:
+            for dst, x in zip(self.self_inputs, (query, key, value)):
+                dst.copy_(x[0, :, rank * hpr : (rank + 1) * hpr].view(s, k, hc, d).permute(1, 0, 2, 3))
 
-        for p in self.peers:
-            self.t_out[p].wait_event(self.ev_inputs)
-            self._wait(self.t_out[p], p, "ready")
         pending = []
         for c in range(k):
             for p in self.peers:
@@ -235,6 +251,7 @@ class CEOverlapUlysses:
             col0 = rank * hpr + c * hc
             for p in self.peers:
                 stream = self.t_out[p]
+                # ev_attn follows all peer IN signals, and therefore their READY.
                 stream.wait_event(self.ev_attn[c])
                 dst = self.peer_base[p] + self.out_off + col0 * d * es
                 self._copy(stream, dst, h * d * es, out.data_ptr() + p * s * width, width, width, s)
@@ -245,7 +262,10 @@ class CEOverlapUlysses:
 
         # Every peer's output rows have landed; sources and chunk outputs may be released afterwards.
         for p in self.peers:
-            compute.wait_event(self.ev_in_done[p])
+            # Peer OUT follows its reads of every IN from this rank. Only capture
+            # also needs an explicit local edge joining the input stream.
+            if capturing:
+                compute.wait_event(self.ev_in_done[p])
             compute.wait_event(self.ev_out_done[p])
             self._wait(compute, p, "out")
         del pending

@@ -51,6 +51,16 @@ logical order.
 **Rule:** Distributed implementations SHOULD preserve a supported single-rank
 path without distributed initialization.
 
+## CUDA copy-engine workspace
+
+The fixed-chunk executor stages this rank's 16-byte-aligned batch-one BF16
+Q/K/V with one local kernel, including when a single group contains all local
+heads. The return stream waits on attention completion, which follows all peer
+input publications. In eager execution, receiving peer OUT also completes the
+outgoing inputs to that peer. Capture retains the explicit local input-stream
+join. Both the native and fixed-chunk symmetric workspaces reserve up to 6.25%
+extra when growing, capped at 16 MiB per workspace and rank.
+
 ## Safe-change guide
 
 Test topology validation, single-rank execution, affected parallel modes,
