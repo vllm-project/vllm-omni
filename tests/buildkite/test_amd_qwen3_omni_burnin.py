@@ -216,6 +216,8 @@ def test_qwen3_omni_accuracy_uses_the_rocm_cold_start_timeout() -> None:
 
 
 def test_qwen3_omni_perf_counts_and_existing_baselines_are_preserved() -> None:
+    nightly = _pipeline_steps(NIGHTLY_PIPELINE)
+    assert nightly["Qwen3-Omni Async-Chunk Perf"]["retry"]["automatic"] == [{"exit_status": 42, "limit": 2}]
     expected_resources = {
         "Qwen3-Omni No-Async-Chunk Perf": [{"cuda": ["H100", "B200"], "npu": "A3", "rocm": "MI325"}],
         "Qwen3-Omni Async-Chunk Perf": [

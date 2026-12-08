@@ -520,6 +520,10 @@ steps:
         grade: NonBlocking
         timeout_in_minutes: 180
         source_file_dependencies: [omni_qwen3_omni_perf, ci_rocm]
+        retry:
+          automatic:
+            - exit_status: 42
+              limit: 2
         env:
           VLLM_CI_PREWARM_HF_MODELS: "Qwen/Qwen3-Omni-30B-A3B-Instruct"
           MIOPEN_FIND_MODE: "FAST"
