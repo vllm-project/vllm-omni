@@ -46,9 +46,8 @@ resolution and the condition-image count.
 | Multi-image edit, 3 images | `edit3.jsonl` (3) | 2334–2336 | 10 | 1 |
 | Multi-image edit, 4 images | `edit4.jsonl` (3) | 2234–2236 | 10 | 1 |
 
-Test assets, prompts, and the automation harness are internal and are not synced to
-the repository; this document records the reproducible method and the evidence
-attached to the PR.
+The fixed prompts and condition images are included in the evidence bundle attached
+to the PR; the automation harness is internal.
 
 ## References
 
@@ -244,6 +243,8 @@ the API returns `200` with `data[0].b64_json`.
       `delta_mb`;
     - `evidence/omni_timing_*.txt` — server-side `OmniTiming` lines;
     - `evidence/sample_*.jpg` — output previews at the original dimensions;
+    - `replay/tests/qwen2.1 temp/` — fixed prompts and condition images
+      (`t2i`, anchor, `edit1`–`edit4`, `ref1`–`ref4`);
     - `environment.json`, `image_digest.txt`, `model_base.txt`,
       `model_turbo.txt`, and `SHA256SUMS`.
 
@@ -252,8 +253,9 @@ the API returns `200` with `data[0].b64_json`.
   cell, pick the newest `raw/*.json` entry with `failed_requests == 0` and compare
   `result.latency_median`; for the probe, confirm each JSONL has five
   `status=200` rows (its median is a spot check, not the table N); confirm
-  `delta_mb = peak_mb - baseline_mb`; and check that sample dimensions match the
-  workload resolution.
+  `delta_mb = peak_mb - baseline_mb`; check that sample dimensions match the
+  workload resolution; and copy `replay/tests/qwen2.1 temp/` into `<repo>/tests/`
+  to rerun any table cell with the exact prompts and condition images.
 - **Without the bundle**: rerun the Command and Benchmark client with the same
   image digest and inputs. Table values are comparable within the limits above.
 - **Scope**: only A3 was remeasured on v0.34.0; A2/A5 and the 910B1 numbers are
