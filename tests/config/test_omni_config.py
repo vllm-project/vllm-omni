@@ -688,9 +688,10 @@ def test_from_pipeline_config_preserves_current_pipeline_config_object():
     ],
 )
 @pytest.mark.parametrize("cli_prefix", [None, "", "stage_0_"], ids=["defaults", "global-cli", "stage-cli"])
-def test_minicpmo_cuda_profiles_use_engine_defaults_and_allow_cli_overrides(
+def test_minicpmo_cuda_profiles_resolve_compilation_defaults_and_allow_cli_overrides(
     filename, cli_prefix, monkeypatch, tmp_path
 ):
+    from vllm.config import CUDAGraphMode
     from vllm.platforms import current_platform as host_platform
 
     from vllm_omni import platforms
@@ -710,6 +711,7 @@ def test_minicpmo_cuda_profiles_use_engine_defaults_and_allow_cli_overrides(
                 "ir_op_priority": {"rms_norm": ["vllm_c", "native"], "fused_add_rms_norm": ["vllm_c", "native"]}
             },
             cli_prefix + "compilation_config": {
+                "cudagraph_mode": "NONE",
                 "custom_ops": ["none", "+rotary_embedding"],
                 "pass_config": {"enable_qk_norm_rope_fusion": True},
             },
@@ -728,6 +730,7 @@ def test_minicpmo_cuda_profiles_use_engine_defaults_and_allow_cli_overrides(
     if cli_prefix is not None:
         assert resolved.kernel_config.ir_op_priority.rms_norm == ["vllm_c", "native"]
         assert resolved.kernel_config.ir_op_priority.fused_add_rms_norm == ["vllm_c", "native"]
+        assert resolved.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
         assert resolved.compilation_config.custom_ops == ["none", "+rotary_embedding"]
         # All other CLI checks above must pass before marking this host limit.
         if host_is_npu and resolved.compilation_config.pass_config.enable_qk_norm_rope_fusion is not True:
@@ -739,7 +742,10 @@ def test_minicpmo_cuda_profiles_use_engine_defaults_and_allow_cli_overrides(
     else:
         defaults = OmniEngineArgs(model=str(tmp_path))
         assert asdict(resolved.kernel_config) == asdict(defaults.kernel_config)
-        assert asdict(resolved.compilation_config) == asdict(defaults.compilation_config)
+        expected = asdict(defaults.compilation_config)
+        if filename == "minicpmo_4_5.yaml":
+            expected["cudagraph_mode"] = CUDAGraphMode.FULL
+        assert asdict(resolved.compilation_config) == expected
 
 
 def test_from_pipeline_config_normalizes_stage_engine_extras_without_expanding_stage_deploy_config():
@@ -2294,6 +2300,7 @@ def test_sub_config_fields_match_structured_scopes():
         "mask_sp_padding",
         "hsdp_shard_size",
         "hsdp_replicate_size",
+        "hsdp_shard_layers",
     }
 
 
@@ -2490,6 +2497,18 @@ def test_diffusion_parallel_config_rejects_hsdp_with_tp_or_dp():
 
     with pytest.raises(ValueError, match="not compatible with DP"):
         OmniStageDiffusionParallelConfig(data_parallel_size=2, use_hsdp=True, hsdp_shard_size=2)
+
+
+@pytest.mark.parametrize("bad", [-2, 0])
+def test_diffusion_parallel_config_rejects_invalid_shard_layer_counts(bad):
+    """The stage config must not take a value DiffusionParallelConfig later rejects."""
+    with pytest.raises(ValueError, match="hsdp_shard_layers"):
+        OmniStageDiffusionParallelConfig(hsdp_shard_layers=bad)
+
+
+def test_diffusion_parallel_config_rejects_shard_layers_without_hsdp():
+    with pytest.raises(ValueError, match="requires use_hsdp"):
+        OmniStageDiffusionParallelConfig(hsdp_shard_layers=18)
 
 
 def test_from_pipeline_config_preserves_legacy_pp_dp_for_world_size():

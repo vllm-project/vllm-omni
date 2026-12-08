@@ -3958,7 +3958,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             final_audio_embeds.append(target_audio_embeds)
         return final_audio_embeds
 
-    def supports_streaming_audio_batch(self) -> bool:
+    def supports_streaming_audio_batch(self, *, native_cache: bool = False) -> bool:
         """Whether ``get_audio_embedding_streaming_batch`` can serve this encoder."""
         if self.apm is None or self.audio_projection_layer is None or self.audio_avg_pooler is None:
             return False
@@ -3969,6 +3969,13 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         if reason is not None:
             logger.info("MiniCPM-o streaming audio encoder stays per-session: %s", reason)
             return False
+        if native_cache:
+            weight = self.apm.conv1.weight
+            return (
+                weight.device.type == "npu"
+                and weight.dtype == torch.bfloat16
+                and self.apm.config._attn_implementation == "sdpa"
+            )
         return requested is not None or self.apm.conv1.weight.device.type in ("cuda", "cpu")
 
     def build_streaming_audio_graph_encoder(self, *, unit_frames: int) -> bool:
@@ -3997,6 +4004,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
                 cache_buckets=getattr(config, "duplex_audio_encoder_cuda_graph_cache_buckets", None),
                 page_positions=self._duplex_audio_kv_page_positions(),
                 pinned_h2d=getattr(config, "duplex_audio_encoder_pinned_h2d", False) is True,
+                isolated_pool=getattr(config, "duplex_overlap_encoders", False) is True,
             )
             wrapper.capture()
         except Exception:
@@ -4005,11 +4013,12 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         self._duplex_audio_cuda_graph_encoder = wrapper
         logger.info(
             "Captured MiniCPM-o streaming audio encoder CUDA graphs: unit_frames=%d batch_sizes=%s "
-            "cache_buckets=%s pinned_h2d=%s, took %.2f GiB",
+            "cache_buckets=%s pinned_h2d=%s isolated_pool=%s, took %.2f GiB",
             unit_frames,
             wrapper.batch_sizes,
             wrapper.cache_buckets,
             wrapper.pinned_h2d,
+            wrapper.isolated_pool,
             (torch.accelerator.memory_allocated(self.apm.conv1.weight.device) - allocated) / (1 << 30),
         )
         return True
@@ -4017,6 +4026,8 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
     def get_audio_embedding_streaming_batch(
         self,
         chunks: Sequence[Any],
+        *,
+        native_cache: bool = False,
     ) -> tuple[list[torch.Tensor | None], list[Any]]:
         """Batched ``get_audio_embedding_streaming`` (embeddings, updated caches); graphs take steady rows."""
         graph = getattr(self, "_duplex_audio_cuda_graph_encoder", None)
@@ -4029,6 +4040,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             chunks,
             pool_step=int(self.config.audio_pool_step),
             page_positions=self._duplex_audio_kv_page_positions(),
+            native_cache=native_cache,
         )
 
     def _duplex_audio_kv_page_positions(self) -> int:
