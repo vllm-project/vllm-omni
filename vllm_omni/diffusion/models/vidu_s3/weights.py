@@ -110,12 +110,20 @@ def validate_export(directory: Path, task: str, kind: str) -> None:
     manifest = json.loads((directory / "export_manifest.json").read_text())
     config = json.loads((directory / "config.json").read_text())
     precision = "w4a8" if kind == "pro" else "int8"
+    config_precision = config.get("precision")
+    manifest_precision = manifest.get("precision")
+    export_quantization = {"int8": "symmetric-groupwise-w8a8", "w4a8": "w4a8"}
+    if manifest.get("quantization") == export_quantization[precision]:
+        if config_precision is None:
+            config_precision = config.get("gemm_backend")
+        if manifest_precision is None:
+            manifest_precision = manifest.get("gemm_backend")
     if (
         manifest.get("task") != task
         or manifest.get("kind") != kind
         or config.get("task") != task
-        or config.get("precision") != precision
-        or manifest.get("precision") != precision
+        or config_precision != precision
+        or manifest_precision != precision
     ):
         raise ValueError(f"{directory}: expected {task} {kind} {precision} weights")
 

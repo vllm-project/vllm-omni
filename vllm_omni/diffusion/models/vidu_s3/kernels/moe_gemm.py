@@ -107,7 +107,11 @@ def _scatter_routes(
 
 def dispatch(indices: Tensor, num_experts: int) -> ExpertRouting:
     """Group CUDA int32/int64 top-k IDs into a fixed-size expert-major buffer."""
-    if indices.ndim != 2 or not indices.is_cuda or indices.dtype not in (torch.int32, torch.int64):
+    if (
+        indices.ndim != 2
+        or indices.device.type not in ("cuda", "npu")
+        or indices.dtype not in (torch.int32, torch.int64)
+    ):
         raise ValueError("dispatch requires a CUDA int32 or int64 [tokens, top_k] tensor")
     if num_experts <= 0:
         raise ValueError("num_experts must be positive")
@@ -116,6 +120,22 @@ def dispatch(indices: Tensor, num_experts: int) -> ExpertRouting:
     indices = indices.contiguous()
     tokens, top_k = indices.shape
     routes = tokens * top_k
+    if indices.device.type == "npu":
+        ids = indices.flatten().to(torch.int32)
+        active = (ids >= 0) & (ids < num_experts)
+        ids = torch.where(active, ids, 0)
+        order = torch.argsort(ids, stable=True)
+        expert_ids = ids[order]
+        counts = torch.bincount(ids.cpu().long(), minlength=num_experts).to(indices.device)
+        prefix = torch.nn.functional.pad(counts.cumsum(0), (1, 0)).to(torch.int32)
+        tile = expert_tile_rows(routes, num_experts)
+        tile_prefix = torch.nn.functional.pad(((counts + tile - 1) // tile).cumsum(0), (1, 0)).to(torch.int32)
+        reverse = torch.empty(routes, dtype=torch.int32, device=indices.device)
+        reverse.scatter_(0, order, torch.arange(routes, dtype=torch.int32, device=indices.device))
+        reverse.masked_fill_(~active, -1)
+        return ExpertRouting(
+            (order // top_k).to(torch.int32), expert_ids, reverse.view(tokens, top_k), prefix, tile_prefix
+        )
     counts = torch.zeros(num_experts, device=indices.device, dtype=torch.int32)
     cursors = torch.empty_like(counts)
     row_offsets = torch.empty(num_experts + 1, device=indices.device, dtype=torch.int32)
@@ -283,7 +303,11 @@ def grouped_w4a8_linear(
     gather: bool = False,
 ) -> Tensor:
     """Apply contiguous K128/G16 expert weights with routing returned by dispatch."""
-    if x.ndim != 2 or not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+    if (
+        x.ndim != 2
+        or x.device.type not in ("cuda", "npu")
+        or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+    ):
         raise ValueError("Grouped W4A8 requires a CUDA floating-point activation matrix")
     if weight.ndim != 3 or min(weight.shape) < 1 or x.shape[1] < 1:
         raise ValueError("Grouped W4A8 requires nonempty [experts, N, packed K] weights")
@@ -310,7 +334,18 @@ def grouped_w4a8_linear(
             raise ValueError(f"Grouped W4A8 {name} must be contiguous, shape {shape}, dtype {dtype}, device {x.device}")
     x = x.contiguous()
     output = torch.empty((rows, n), device=x.device, dtype=x.dtype)
-    if rows:
+    if rows and x.device.type == "npu":
+        from .gemm import _npu_w4a8_reference
+
+        offsets = routing.row_offsets.cpu().tolist()
+        for expert, (start, end) in enumerate(zip(offsets, offsets[1:])):
+            if start == end:
+                continue
+            values = x[routing.token_indices[start:end].long()] if gather else x[start:end]
+            output[start:end] = _npu_w4a8_reference(
+                values, weight[expert], group_scale[expert], channel_scale[expert], inv_smooth[expert]
+            )
+    elif rows:
         block_m = expert_tile_rows(rows, experts)
         row_tiles = min(rows, triton.cdiv(rows, block_m) + experts - 1)
         col_tiles = triton.cdiv(n, 64)

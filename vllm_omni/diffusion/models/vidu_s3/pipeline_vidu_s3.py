@@ -304,7 +304,7 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         )
 
     def load_backbone(self) -> nn.Module:
-        device = self.device.index or 0
+        device = self.device
         if self.variant == "pro":
             from .moe_backbone import ViduS3MoEBackbone
 
@@ -333,7 +333,7 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         # over the whole world.
         return ViduS3DenseRefiner(
             path=self.checkpoint.refiner,
-            device=self.device.index or 0,
+            device=self.device,
             task=self.task,
             cp_group=get_world_group().device_group,
         )

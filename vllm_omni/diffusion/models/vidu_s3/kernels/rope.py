@@ -166,6 +166,24 @@ def _rotate(
     tl.store(OUTPUT + offsets, tl.where(rotating, value, own), valid)
 
 
+def _torch_phases(positions, widths, mode, dtype):
+    angles = []
+    for position, width in zip(positions, widths, strict=True):
+        index = torch.arange(width // 2, dtype=torch.float32, device=position.device)
+        exponent = index * (2.0 / width)
+        if mode == "exp2":
+            frequency = torch.exp2(-8 * exponent)
+        elif mode == "pow":
+            frequency = torch.pow(256.0, exponent).reciprocal()
+        elif mode == "exp":
+            frequency = torch.exp(-math.log(256) * exponent)
+        else:
+            raise ValueError(f"Unsupported RoPE mode: {mode}")
+        angles.append(position.float()[:, None] * frequency)
+    angle = torch.cat(angles, dim=-1)
+    return RotaryPhases(angle.cos().to(dtype), angle.sin().to(dtype), widths)
+
+
 def video_rotary(
     grids: Sequence[tuple[int, int, int]],
     start: int,
@@ -176,13 +194,23 @@ def video_rotary(
     pinned: bool = False,
 ) -> RotaryPhases:
     """Build all T/H/W tables in one launch, in frame/row/column raster order."""
-    if device.type != "cuda":
+    if device.type not in ("cuda", "npu", "cpu"):
         raise ValueError("RoPE requires a CUDA device")
     if head_dim <= 0 or head_dim % 16:
         raise ValueError("Video RoPE requires a positive head dimension divisible by 16")
     grids = tuple(tuple(g) for g in grids)
     tokens = sum(f * h * w for f, h, w in grids)
     widths = (head_dim // 4, 3 * head_dim // 8, 3 * head_dim // 8)
+    if device.type != "cuda":
+        axes = ([], [], [])
+        for frames, height, width in grids:
+            token = torch.arange(frames * height * width, device=device)
+            frame = torch.zeros_like(token) if pinned else token // (height * width) + start
+            start += frames
+            for axis, value in zip(axes, (frame, token // width % height, token % width), strict=True):
+                axis.append(value)
+        empty = torch.empty(0, device=device)
+        return _torch_phases([torch.cat(axis) if axis else empty for axis in axes], widths, mode, torch.float32)
     cosine = torch.empty((tokens, head_dim // 2), device=device, dtype=torch.float32)
     sine = torch.empty_like(cosine)
     if tokens:
@@ -216,10 +244,13 @@ def temporal_rotary(
     dtype: torch.dtype = torch.float32,
 ) -> RotaryPhases:
     """Build an audio interval or a one-row full-head segment table."""
-    if device.type != "cuda":
+    if device.type not in ("cuda", "npu", "cpu"):
         raise ValueError("RoPE requires a CUDA device")
     if dim <= 0 or dim % 2:
         raise ValueError("Temporal RoPE requires a positive even width")
+    if device.type != "cuda":
+        positions = (torch.arange(length, device=device).float() + start) * (1 / interpolation)
+        return _torch_phases([positions], (dim,), mode, dtype)
     cosine = torch.empty((length, dim // 2), device=device, dtype=dtype)
     sine = torch.empty_like(cosine)
     if length:
@@ -251,7 +282,7 @@ def apply_rotary(
     output_dtype: torch.dtype | None = None,
 ) -> Tensor:
     """Rotate [T,H,D] or [B,H,T,D], retaining arbitrary input strides and tail channels."""
-    if not x.is_cuda or x.ndim not in (3, 4):
+    if x.device.type not in ("cuda", "npu", "cpu") or x.ndim not in (3, 4):
         raise ValueError("RoPE requires a CUDA tensor shaped [T,H,D] or [B,H,T,D]")
     tokens = x.shape[0] if x.ndim == 3 else x.shape[2]
     cosine, sine, widths = phases
@@ -265,6 +296,25 @@ def apply_rotary(
         raise ValueError("RoPE table shape does not match the token and head dimensions")
     if cosine.device != x.device or sine.device != x.device:
         raise ValueError("RoPE tables and input must share a device")
+    if x.device.type != "cuda":
+        c, s = (cosine[:, None], sine[:, None]) if x.ndim == 3 else (cosine, sine)
+        parts = []
+        offset = 0
+        for width in widths:
+            a, b = x[..., offset : offset + width].float().chunk(2, dim=-1)
+            cols = slice(offset // 2, (offset + width) // 2)
+            left, right = torch.cat((a, b), dim=-1), torch.cat((-b, a), dim=-1)
+            co, si = torch.cat((c[..., cols], c[..., cols]), -1), torch.cat((s[..., cols], s[..., cols]), -1)
+            cross = right * si
+            if low_precision:
+                result = (left * co).to(x.dtype) + cross.to(x.dtype)
+            elif fused:
+                result = torch.addcmul(cross, left, co)
+            else:
+                result = left * co + cross
+            parts.append(result.to(output_dtype or x.dtype))
+            offset += width
+        return torch.cat((*parts, x[..., offset:].to(output_dtype or x.dtype)), dim=-1)
     output = torch.empty(x.shape, device=x.device, dtype=output_dtype or x.dtype)
     if x.numel():
         with current_omni_platform.device(x.device):

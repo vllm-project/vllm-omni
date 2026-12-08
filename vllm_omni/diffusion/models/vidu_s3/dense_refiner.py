@@ -62,8 +62,8 @@ class ViduS3DenseRefiner(nn.Module):
         if device is None:
             device = "cuda"
         self.device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
-        if self.device.type != "cuda":
-            raise ValueError("Refiner requires a CUDA device")
+        if self.device.type not in ("cuda", "npu"):
+            raise ValueError("Refiner requires a CUDA or NPU device")
         self.task, self.gemm_backend, self.dtype = task, gemm_backend, torch.bfloat16
         self.cp_group = cp_group
 
@@ -83,8 +83,8 @@ class ViduS3DenseRefiner(nn.Module):
             raise ValueError("Attention heads must be divisible by the CP group size")
         if cp_size == 1:
             self.cp_group = cp_group = None
-        elif dist.get_backend(cp_group) != dist.Backend.NCCL:
-            raise ValueError("Refiner requires an NCCL CP group")
+        elif dist.get_backend(cp_group) != {"cuda": "nccl", "npu": "hccl"}[self.device.type]:
+            raise ValueError(f"Refiner CP group backend must match {self.device.type}")
         self.rope_interpolate_factor = config["rope_interpolate_factor"] if avatar else 1.0
         if not math.isfinite(self.rope_interpolate_factor) or self.rope_interpolate_factor <= 0:
             raise ValueError("rope_interpolate_factor must be positive and finite")

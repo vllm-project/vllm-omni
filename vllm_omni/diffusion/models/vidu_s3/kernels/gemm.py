@@ -141,7 +141,7 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output):
 
 def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
     """Apply [N,K] INT8 weights with FP32 [N,K/G] scales; keep x's dtype and leading shape."""
-    if not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+    if x.device.type not in ("cuda", "npu", "cpu") or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError("INT8 linear requires CUDA FP16, BF16 or FP32 activations")
     k = x.shape[-1]
     if weight.ndim != 2 or weight_scale.ndim != 2:
@@ -162,7 +162,19 @@ def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
     flat = x.reshape(-1, k).contiguous()
     m = flat.shape[0]
     output = torch.empty((m, n), device=x.device, dtype=x.dtype)
-    if m:
+    if m and x.device.type != "cuda":
+        group_size = k // groups
+        for start in range(0, m, 1024):
+            rows = flat[start : start + 1024].float().reshape(-1, groups, group_size)
+            scales = rows.abs().amax(-1).clamp_min(1e-6) * (1.0 / 127.0)
+            values = (rows / scales.unsqueeze(-1)).round().clamp(-127, 127)
+            result = torch.zeros((rows.shape[0], n), device=x.device)
+            for group in range(groups):
+                columns = slice(group * group_size, (group + 1) * group_size)
+                dot = values[:, group] @ weight[:, columns].float().T
+                result += dot * scales[:, group, None] * weight_scale[None, :, group]
+            output[start : start + rows.shape[0]] = result.to(x.dtype)
+    elif m:
         with current_omni_platform.device(x.device):
             quantized, scales = _quantize_rows(flat, k // groups)
             _int8_matmul(quantized, scales, weight, weight_scale, output)
@@ -293,6 +305,26 @@ def _packed_matmul_into(
     )
 
 
+def _npu_w4a8_reference(flat, weight, group_scale, channel_scale, inv_smooth):
+    """Unpack the Vidu K128/G16 export and preserve its integer dot semantics."""
+    import torch_npu
+
+    width = flat.shape[-1]
+    values = flat.float() * inv_smooth[:width]
+    row_scale = values.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) * (1.0 / 127.0)
+    quantized = (values / row_scale).round().clamp(-127, 127).to(torch.int8)
+    quantized = torch.nn.functional.pad(quantized, (0, inv_smooth.numel() - width))
+    packed = weight.to(torch.int32).reshape(weight.shape[0], -1, 64)
+    planes = torch.cat((packed & 15, packed >> 4), dim=-1).flatten(1)
+    magnitude = (planes & 7).reshape(weight.shape[0], -1, 16) * group_scale.to(torch.int32).unsqueeze(-1)
+    integer_weight = torch.where((planes & 8) != 0, -magnitude.flatten(1), magnitude.flatten(1)).to(torch.int8)
+    unit_scale = torch.ones(weight.shape[0], device=flat.device, dtype=torch.float32)
+    dot = torch_npu.npu_quant_matmul(
+        quantized.contiguous(), integer_weight.T.contiguous(), unit_scale, output_dtype=torch.int32
+    )
+    return ((dot.float() * row_scale) * channel_scale).to(flat.dtype)
+
+
 def w4a8_linear(
     x: Tensor,
     weight: Tensor,
@@ -301,7 +333,7 @@ def w4a8_linear(
     inv_smooth: Tensor,
 ) -> Tensor:
     """Apply the inverse-smoothed W4A8 projection with rowwise A8 quantization."""
-    if not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+    if x.device.type not in ("cuda", "npu") or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError("W4A8 requires CUDA FP16, BF16 or FP32 activations")
     if x.ndim < 1 or x.shape[-1] < 1 or weight.ndim != 2 or weight.shape[0] < 1:
         raise ValueError("W4A8 requires a nonempty input dimension and a two-dimensional weight")
@@ -327,7 +359,9 @@ def w4a8_linear(
     flat = x.reshape(-1, k).contiguous()
     m = flat.shape[0]
     output = torch.empty((m, n), device=x.device, dtype=x.dtype)
-    if m:
+    if m and x.device.type == "npu":
+        output = _npu_w4a8_reference(flat, weight, group_scale, channel_scale, inv_smooth)
+    elif m:
         with current_omni_platform.device(x.device):
             quantized, row_scale = _w4a8_quantize_rows(flat, inv_smooth)
             _packed_matmul_into(quantized, row_scale, weight, group_scale, channel_scale, output)

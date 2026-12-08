@@ -70,6 +70,19 @@ def shuffle_weighted_sum(
     assert permutation.shape[0] == output.shape[0]
     if output.numel() == 0:
         return
+    if inputs.device.type == "npu":
+        if inputs.shape[0] == 0:
+            output.zero_()
+            return
+        active = (permutation >= 0) & (permutation < inputs.shape[0])
+        indices = torch.where(active, permutation, 0).long()
+        result = output.new_zeros(output.shape, dtype=torch.float32)
+        for slot in range(permutation.shape[1]):
+            factor = torch.where(active[:, slot], weights[:, slot], 0)
+            values = torch.where(active[:, slot, None], inputs[indices[:, slot]].float(), 0)
+            result += values * factor[:, None]
+        output.copy_(result)
+        return
     tokens, hidden = output.shape
     topk = permutation.shape[1]
     rows = inputs.shape[0]
