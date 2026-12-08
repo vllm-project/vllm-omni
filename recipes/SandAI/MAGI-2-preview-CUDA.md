@@ -30,6 +30,17 @@ git -C "$MAGI2_FI" fetch --depth 1 https://github.com/flashinfer-ai/flashinfer.g
 git -C "$MAGI2_FI" checkout --detach FETCH_HEAD
 ```
 
+On RTX PRO 6000, the FlashInfer revision above supports the released
+checkpoint's 256-wide heads. The additional 512-wide SM120 test cases use
+the [extended FlashInfer revision](https://github.com/lishunyang12/flashinfer/commit/d32020a583a51c5a2ff03a624e8a6dfd813f98a5).
+To run those cases, select that revision in the source mount:
+
+```bash
+git -C "$MAGI2_FI" fetch --depth 1 https://github.com/lishunyang12/flashinfer.git \
+  d32020a583a51c5a2ff03a624e8a6dfd813f98a5
+git -C "$MAGI2_FI" checkout --detach FETCH_HEAD
+```
+
 ## Start the service
 
 Choose four GPUs on one node. The DiT stays resident while the text encoder
