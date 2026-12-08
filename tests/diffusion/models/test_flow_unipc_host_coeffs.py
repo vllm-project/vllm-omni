@@ -88,3 +88,14 @@ def test_weighted_sum_matches_einsum(num_terms: int, dtype: torch.dtype) -> None
         torch.testing.assert_close(out, expected, atol=0, rtol=0)
     else:
         torch.testing.assert_close(out, expected)
+
+
+def test_hidream_o1_timesteps_list_keeps_sigmas_on_the_host() -> None:
+    from vllm_omni.diffusion.models.hidream_o1_image.pipeline_hidream_o1_image import build_hidream_o1_scheduler
+
+    timesteps_list = [999, 875, 750, 500, 250]
+    scheduler = build_hidream_o1_scheduler(num_inference_steps=5, device="meta", timesteps_list=timesteps_list)
+    assert scheduler.timesteps.device.type == "meta"
+    assert (scheduler.sigmas.device.type, scheduler.sigmas.dtype) == ("cpu", torch.float32)
+    expected = torch.tensor([t / 1000.0 for t in timesteps_list] + [0.0], dtype=torch.float32)
+    assert torch.equal(scheduler.sigmas, expected)
