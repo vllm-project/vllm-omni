@@ -50,6 +50,10 @@ stages:
       extra_args:
         flow_shift: 5.0
     model_config:
+      # Shard the VAE decode spatially across the four SP ranks. This is the
+      # pipeline default, made explicit so perf records show it. It is the
+      # supported VAE-parallel path: vae_patch_parallel_size > 1 is rejected.
+      lingbot_vae_spatial_sharding: true
       ar_diffusion_height: 480
       ar_diffusion_width: 832
       ar_diffusion_kv_config:
