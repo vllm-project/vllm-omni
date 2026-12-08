@@ -40,5 +40,4 @@ platforms:
   cuda:
     stages:
       - stage_id: 1
-        # Flow/DiT runs in FP16 on CUDA (HiFT remains FP32).
         dtype: float16

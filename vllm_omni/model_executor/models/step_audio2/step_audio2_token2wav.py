@@ -267,13 +267,8 @@ class _TrtDiTEstimatorAdapter(nn.Module):
     ) -> torch.Tensor:
         batch = int(x.shape[0])
         chunk = int(x.shape[2])
-        # Non-streaming ``flow.inference`` uses a single unpadded sequence
-        # (mask is all-ones); run through the same TRT chunk engine with
-        # zero-length caches when inputs fit the profile.
         can_use_trt = spks is not None and cond is not None and self._within_profile(batch, chunk, 0)
         if can_use_trt and mask is not None:
-            # Fast check: for batch=2 (single request + CFG), flow.inference
-            # always passes an all-ones mask of shape (2, 1, T).
             can_use_trt = bool(mask.min().item() > 0)
         if not can_use_trt:
             self._warn_fallback_once(
@@ -317,7 +312,6 @@ class StepAudio2Token2WavCore(nn.Module):
         self._spk_model = None
         self._flow = None
         self._hift = None
-        # Optional TensorRT DiT configuration / stepper (see enable_trt_dit).
         self._trt_dit_config: dict[str, Any] | None = None
         self._trt_dit_stepper: Any = None
         # Private stream for the campplus forward (see _forward_spk_embedding).
@@ -993,9 +987,9 @@ class StepAudio2Token2WavCore(nn.Module):
         n_timesteps = self.n_timesteps
         cfg_rate = float(getattr(decoder, "inference_cfg_rate", 0.7))
 
-        mu = torch.cat([item["mu"] for item in items], dim=0)  # (B, mel, T)
-        spks = torch.cat([item["spk"] for item in items], dim=0)  # (B, spk)
-        cond = torch.cat([item["cond"] for item in items], dim=0)  # (B, mel, T)
+        mu = torch.cat([item["mu"] for item in items], dim=0)
+        spks = torch.cat([item["spk"] for item in items], dim=0)
+        cond = torch.cat([item["cond"] for item in items], dim=0)
         chunk_len = int(mu.shape[2])
 
         rand_noise = getattr(decoder, "rand_noise", None)
@@ -1023,7 +1017,6 @@ class StepAudio2Token2WavCore(nn.Module):
             att_slices = [item["est_att"][step_idx] for item in items if item["est_att"] is not None]
 
             if len(cnn_slices) == batch_size:
-                # Preserve CFG ordering: [cond_0..cond_{B-1}, uncond_0..uncond_{B-1}]
                 batched_cnn = torch.cat(
                     [c[:, 0:1] for c in cnn_slices] + [c[:, 1:2] for c in cnn_slices],
                     dim=1,
@@ -1077,8 +1070,9 @@ class StepAudio2Token2WavCore(nn.Module):
         """Process multiple concurrent streaming requests in one forward call.
 
         Compatible requests (matching mel chunk length and estimator attention
-        cache length) are grouped into buckets and solved in a single batched
-        CFM DiT pass; singleton buckets fall back to ``stream_chunk_for``.
+        cache length) are grouped into buckets and each bucket is solved via
+        ``_solve_batched_cfm_bucket`` (single-item calls skip this path via
+        ``stream_chunk_for``).
         """
         if not batch_items:
             return []
@@ -1088,8 +1082,6 @@ class StepAudio2Token2WavCore(nn.Module):
                 for tokens, prompt_wav, last_chunk, state in batch_items
             ]
 
-        # Run per-request lightweight flow encoder, then bucket compatible
-        # requests for batched CFM DiT denoising.
         prepared: list[dict[str, Any]] = []
         buckets: dict[tuple[int, int], list[dict[str, Any]]] = {}
 
@@ -1208,10 +1200,6 @@ class StepAudio2Token2WavForConditionalGeneration(nn.Module, SupportsPP):
         is_cuda = device.startswith("cuda") and current_omni_platform.is_cuda()
         is_npu = current_omni_platform.is_npu()
 
-        # P0-3: Token2Wav Flow FP16 (HiFT always remains FP32).
-        # Priority: explicit env override > explicit hf_config.token2wav_float16
-        # > Stage 1 model_config.dtype == torch.float16 on CUDA (matching Qwen3-TTS's
-        # deploy-config-driven stage dtype pattern).
         env_fp16 = _parse_bool_env("STEP_AUDIO2_TOKEN2WAV_FLOAT16")
         if env_fp16 is not None:
             float16 = env_fp16
@@ -1223,7 +1211,6 @@ class StepAudio2Token2WavForConditionalGeneration(nn.Module, SupportsPP):
 
         self.token2wav = StepAudio2Token2WavCore(model_path=model_path, float16=float16, device=device)
 
-        # P0-1: Optional TensorRT DiT acceleration (CUDA only).
         env_trt = _parse_bool_env("STEP_AUDIO2_TOKEN2WAV_TRT")
         use_trt = env_trt if env_trt is not None else bool(getattr(self.config, "token2wav_trt", False))
         if use_trt and is_cuda:
@@ -1231,7 +1218,7 @@ class StepAudio2Token2WavForConditionalGeneration(nn.Module, SupportsPP):
                 os.environ.get("STEP_AUDIO2_TOKEN2WAV_TRT_DTYPE")
                 or str(getattr(self.config, "token2wav_trt_dtype", "fp16"))
             ).lower()
-            trt_dtype = torch.float32 if dtype_name == "fp32" else torch.float16
+            trt_dtype = torch.float32 if dtype_name in ("fp32", "float32") else torch.float16
             trt_max_batch = int(
                 os.environ.get("STEP_AUDIO2_TOKEN2WAV_TRT_MAX_BATCH")
                 or getattr(self.config, "token2wav_trt_max_batch", 16)
@@ -1255,8 +1242,6 @@ class StepAudio2Token2WavForConditionalGeneration(nn.Module, SupportsPP):
                 cache_dir=trt_cache_dir,
             )
 
-        # P0-2: Run CAM++ speaker embedding on device (CUDA and NPU) instead of
-        # the per-request single-threaded CPU onnxruntime session (~120-155ms).
         env_device_spk = _parse_bool_env("STEP_AUDIO2_TOKEN2WAV_DEVICE_SPK")
         if env_device_spk is not None:
             use_device_spk = env_device_spk
@@ -1285,7 +1270,6 @@ class StepAudio2Token2WavForConditionalGeneration(nn.Module, SupportsPP):
                 self.token2wav.enable_device_spk_embedding(use_trt=False)
                 logger.info("Step-Audio2 Token2Wav: campplus speaker embedding running on CUDA (torch)")
 
-        # P0-4: Batched CFM denoising toggle for multi-request async_chunk.
         env_batched_cfm = _parse_bool_env("STEP_AUDIO2_TOKEN2WAV_BATCHED_CFM")
         self._use_batched_cfm = (
             env_batched_cfm
@@ -1298,7 +1282,6 @@ class StepAudio2Token2WavForConditionalGeneration(nn.Module, SupportsPP):
         # runtime_additional_information on every forward step.
         self.enable_update_additional_information = True
 
-        # Per-request streaming states keyed by request_id.
         self._stream_states_by_req: dict[str, _StreamState] = {}
 
         # Resolve default prompt wav path from model directory.
@@ -1470,7 +1453,6 @@ class StepAudio2Token2WavForConditionalGeneration(nn.Module, SupportsPP):
         seq_token_counts: list[int] | None,
     ) -> list[torch.Tensor]:
         """Extract audio token tensors for each active request in batch order."""
-        # Case 1: explicit per-request tokens inside runtime_additional_information
         explicit: list[torch.Tensor | None] = []
         for idx in active_indices:
             info = runtime_additional_information[idx]
@@ -1485,11 +1467,9 @@ class StepAudio2Token2WavForConditionalGeneration(nn.Module, SupportsPP):
         if all(t is not None for t in explicit):
             return [t.flatten() for t in explicit if t is not None]
 
-        # Case 2: single active request
         if len(active_indices) == 1 and seq_token_counts is None:
             return [input_ids.flatten()]
 
-        # Case 3: runner-provided seq_token_counts over concatenated 1D input_ids
         if seq_token_counts is not None and len(seq_token_counts) == len(runtime_additional_information):
             flat = input_ids.flatten()
             offsets: list[tuple[int, int]] = []
@@ -1500,7 +1480,6 @@ class StepAudio2Token2WavForConditionalGeneration(nn.Module, SupportsPP):
                 cursor += c
             return [flat[offsets[idx][0] : offsets[idx][1]] for idx in active_indices]
 
-        # Case 4: 2D batched input_ids [B, T]
         if input_ids.dim() == 2 and input_ids.shape[0] == len(runtime_additional_information):
             return [input_ids[idx].flatten() for idx in active_indices]
 
@@ -1553,7 +1532,6 @@ class StepAudio2Token2WavForConditionalGeneration(nn.Module, SupportsPP):
             seq_token_counts,
         )
 
-        # Prune old finished states if the map grows large.
         if len(self._stream_states_by_req) > 256:
             stale = [k for k, st in self._stream_states_by_req.items() if st.finished and k not in req_ids]
             for k in stale:

@@ -406,10 +406,6 @@ def build_dit_trt_stepper(
     major, minor = torch.cuda.get_device_capability(device)
     sm_tag = f"sm{major}{minor}"
     onnx_path = cache / f"dit_chunk.d{dims['depth']}.{dtype_tag}.onnx"
-    # Keep the default filename unchanged when max_len/max_cache_len match the
-    # historical defaults so existing cached plans remain valid; include explicit
-    # bounds when callers tighten the profile (e.g. streaming-only setups to
-    # reduce IExecutionContext activation memory).
     bounds_tag = "" if (max_len == 3000 and max_cache_len == 1000) else f".l{max_len}.c{max_cache_len}"
     plan_path = cache / (
         f"dit_chunk.d{dims['depth']}.{dtype_tag}.b{max_batch}{bounds_tag}.{sm_tag}.trt{trt.__version__}.plan"
