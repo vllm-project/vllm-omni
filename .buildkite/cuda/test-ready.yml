@@ -99,17 +99,7 @@ steps:
 
       - label: "Diffusion · cosmos3 Strategy · 2-GPU"
         timeout_in_minutes: 45
-        source_file_dependencies:
-          - .buildkite/
-          - requirements/
-          - pyproject.toml
-          - setup.py
-          - docker/Dockerfile.ci
-          - tests/conftest.py
-          - tests/helpers/
-          - tests/diffusion/attention/
-          - vllm_omni/diffusion/
-          - tests/diffusion/models/cosmos3/
+        source_file_dependencies: diffusion_sparse_models
         commands:
           - "python -c \"from importlib.metadata import version; print(chr(10).join(f'{p}=={version(p)}' for p in ('torch', 'triton', 'vllm')))\" > /tmp/sparse-ci-constraints.txt"
           - "uv pip install --system --constraint /tmp/sparse-ci-constraints.txt -e '.[fa4]'"
@@ -203,9 +193,9 @@ steps:
       - label: "Tiny Model Tests · Diffusion (base)"
         timeout_in_minutes: 15
         commands:
-          # All workers share one L4; four concurrent models can exhaust its VRAM.
+          # Workers share one L4; requeue a test once on CUDA OOM instead of lowering -n.
           # Capture worker output so server logs are attached to failed cases.
-          - pytest -v -n 2 tests/model_tests/diffusion -m 'core_model and cuda' --run-level "core_model"
+          - pytest -v -n 4 -o pythonpath=. -p tests.helpers.fixtures.cuda_oom_queue tests/model_tests/diffusion -m 'core_model and cuda' --run-level "core_model"
         mirror_hardwares: l4_1
 
   - group: ":card_index_dividers: Engine&Model Executor&Work Test"

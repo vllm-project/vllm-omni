@@ -409,6 +409,24 @@ def _native_handoff(source):
     return llm2tts([source], prompt=[{}], _streaming_context=context)[0]["model_intermediate_buffer"]
 
 
+def test_native_duplex_packs_condition_rows_and_voice_reference() -> None:
+    source, latent = _native_source(
+        prompt_ids=[101, 102],
+        output_ids=[9304, 21, 9310, 77, 9308],
+        row_ids=[101, 102, 9304, 21, 9310, 77],
+    )
+    waveform = torch.tensor([0.25, -0.5, 0.75])
+    context = SimpleNamespace(bridge_states={"duplex": {"epoch": 3, "model_turn_id": 7}})
+    prompt = {"multi_modal_data": {"audio": (waveform, 16000)}}
+    info = llm2tts([source], prompt=[prompt], _streaming_context=context)[0]["model_intermediate_buffer"]
+
+    assert isinstance(info["hidden_states"]["tts"], bytes)
+    assert isinstance(info["codes"]["ref"], bytes)
+    assert torch.equal(unpack_handoff_tensor(info["hidden_states"]["tts"]), latent[3:6])
+    assert torch.equal(unpack_handoff_tensor(info["codes"]["ref"]), waveform)
+    assert info["meta"]["ref_audio_sr"] == 16000
+
+
 def test_native_duplex_ledger_tolerates_async_lookahead_row_after_terminator() -> None:
     """An async scheduler forwards the sampled chunk terminator in one extra
     frame before the segment stop lands; its row trails the unit's rows and

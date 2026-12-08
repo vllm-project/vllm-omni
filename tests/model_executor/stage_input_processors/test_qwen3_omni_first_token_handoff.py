@@ -24,10 +24,13 @@ EOS = 151645
 
 
 class _Manager:
+    connector: SimpleNamespace | None = None
+
     def __init__(self) -> None:
         self.put_req_chunk: defaultdict[str, int] = defaultdict(int)
         self.request_payload: dict[str, dict] = {}
         self._pending_streaming_prefills: dict[str, dict] = {}
+        self.vllm_config = SimpleNamespace(weight_transfer_config=None, lora_config=None)
         self.config = SimpleNamespace(
             hf_config=SimpleNamespace(
                 im_start_token_id=151644,
@@ -130,6 +133,53 @@ def test_sampled_stream_sends_each_token_one_step_earlier():
 def test_chunked_prefill_uses_sample_of_final_chunk_only():
     early, chunks, _manager = _run_turn([11, 12, EOS], publish=True, prefill_chunks=(5, 3))
     assert early == [11, 12] and chunks == 2
+
+
+@pytest.mark.parametrize("ids,tagged", [([12], True), ([11], False), ([], False), ([11, 12], False)])
+def test_plain_sample_cache_id_agrees_with_published_row(ids, tagged):
+    manager = _Manager()
+    manager.connector = SimpleNamespace(config={"extra": {"talker_text_projection_cache": True}})
+    manager.process(_output(PROMPT, sampled=_embed(11)), _request([11]))
+    request = _request([11, 12], history=False)
+    request.sampled_token_ids = ids
+    chunk = manager.process(_output([11], sampled=_embed(12)), request)
+    assert torch.equal(chunk.embed.decode, _embed(12))
+    assert (chunk.embed.decode_projection_keys is not None) == tagged
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("transfer", [None, {"backend": "nccl"}], ids=["stage-local", "weight-transfer"])
+def test_stage_zero_weight_update_changes_projection_for_same_token(transfer):
+    from vllm.model_executor.model_loader.reload.inplace import reload_weights
+
+    from tests.model_executor.models.qwen3_omni.test_qwen3_omni_talker_frames import _talker
+
+    manager = _Manager()
+    manager.connector = SimpleNamespace(config={"extra": {"talker_text_projection_cache": True}})
+    manager.vllm_config.weight_transfer_config = transfer
+    thinker = torch.nn.Embedding(16, HIDDEN)
+    talker = _talker()
+    talker.talker.text_projection = torch.nn.Linear(HIDDEN, 1, bias=False)
+    talker.talker.text_projection.weight.fill_(1)
+    talker._projected_text = {}
+    talker._text_cache_hits = talker._text_cache_misses = talker._text_cache_bytes = 0
+    talker._text_cache_max_bytes = 1024
+    manager.process(_output(PROMPT, sampled=_embed(11)), _request([11]))
+
+    config = SimpleNamespace(model_config=SimpleNamespace(quantization=None), load_config=None, lora_config=None)
+    for weight in (1.0, 1.0, 3.0):
+        reload_weights(config, thinker, [("weight", torch.full_like(thinker.weight, weight))], None, False)
+        request = _request([11, 12], history=False)
+        request.sampled_token_ids = [12]
+        embedding = thinker(torch.tensor([12]))
+        chunk = manager.process(_output([11], sampled=embedding), request)
+        payload = {
+            "embed": {"decode": chunk.embed.decode, "decode_projection_keys": chunk.embed.decode_projection_keys}
+        }
+        actual = talker._thinker_decode_to_talker_decode(payload, embedding.device, {})
+        torch.testing.assert_close(actual, talker.talker.text_projection(embedding))
+    assert talker._text_cache_hits == (1 if transfer is None else 0)
+    assert talker._text_cache_misses == (2 if transfer is None else 0)
 
 
 def test_terminal_first_token_keeps_captured_stream():
