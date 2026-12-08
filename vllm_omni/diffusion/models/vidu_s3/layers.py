@@ -15,18 +15,9 @@ from torch.nn import functional as F
 def vidu_attention(query: Tensor, key: Tensor, value: Tensor) -> Tensor:
     """Unmasked, noncausal attention on [batch, head, token, channel] tensors."""
     if query.device.type == "npu":
-        import torch_npu
+        from vllm_omni.platforms.npu.models import vidu_s3
 
-        return torch_npu.npu_fusion_attention(
-            query.contiguous(),
-            key.contiguous(),
-            value.contiguous(),
-            query.shape[1],
-            "BNSD",
-            scale=query.shape[-1] ** -0.5,
-            pre_tockens=2147483647,
-            next_tockens=2147483647,
-        )[0]
+        return vidu_s3.attention(query, key, value)
     return F.scaled_dot_product_attention(query, key, value)
 
 

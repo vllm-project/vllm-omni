@@ -6,19 +6,27 @@ import torch
 
 from tests.helpers.mark import hardware_marks
 
-pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res={"npu": "A2"}, num_cards=1)]
+pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
+
+_ASCEND = pytest.param("npu", marks=hardware_marks(res={"npu": "A2"}, num_cards=1))
+_CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1))
+_shared_devices = pytest.mark.parametrize("device", [_ASCEND, _CUDA], indirect=True)
 
 
 @pytest.fixture
-def npu_device() -> torch.device:
-    pytest.importorskip("torch_npu")
-    if not torch.npu.is_available():
-        pytest.skip("Requires an Ascend NPU")
-    return torch.device("npu:0")
+def device(request: pytest.FixtureRequest) -> torch.device:
+    if request.param == "npu":
+        pytest.importorskip("torch_npu")
+        if not torch.npu.is_available():
+            pytest.skip("Requires an Ascend NPU")
+    elif torch.version.cuda is None or not torch.cuda.is_available():
+        pytest.skip("Requires NVIDIA CUDA")
+    return torch.device(request.param, 0)
 
 
 @pytest.mark.parametrize(("rows", "groups", "group_size"), [(17, 3, 64), (5, 9, 128), (1, 1, 128)])
-def test_vidu_int8_group_scales(npu_device: torch.device, rows: int, groups: int, group_size: int) -> None:
+@_shared_devices
+def test_vidu_int8_group_scales(device: torch.device, rows: int, groups: int, group_size: int) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear
 
     generator = torch.Generator().manual_seed(9)
@@ -32,11 +40,12 @@ def test_vidu_int8_group_scales(npu_device: torch.device, rows: int, groups: int
     dots = torch.einsum("mgk,ngk->mng", quantized, weights.view(columns, groups, group_size).float())
     expected = (dots * row_scales[:, None, :] * scales[None, :, :]).sum(-1).bfloat16()
 
-    actual = int8_linear(x.to(npu_device), weights.to(npu_device), scales.to(npu_device)).cpu()
+    actual = int8_linear(x.to(device), weights.to(device), scales.to(device)).cpu()
     torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.008)
 
 
-def test_vidu_attention_noncausal(npu_device: torch.device) -> None:
+@_shared_devices
+def test_vidu_attention_noncausal(device: torch.device) -> None:
     from vllm_omni.diffusion.models.vidu_s3.layers import vidu_attention
 
     generator = torch.Generator().manual_seed(9)
@@ -44,11 +53,12 @@ def test_vidu_attention_noncausal(npu_device: torch.device) -> None:
     k = torch.randn((1, 4, 23, 128), generator=generator, dtype=torch.bfloat16)
     v = torch.randn(k.shape, generator=generator, dtype=k.dtype)
     expected = torch.nn.functional.scaled_dot_product_attention(q, k, v)
-    actual = vidu_attention(q.to(npu_device), k.to(npu_device), v.to(npu_device)).cpu()
+    actual = vidu_attention(q.to(device), k.to(device), v.to(device)).cpu()
     torch.testing.assert_close(actual, expected, atol=0.005, rtol=0.02)
 
 
-def test_vidu_int8_rounds_values_next_to_half_integer(npu_device: torch.device) -> None:
+@pytest.mark.parametrize("device", [_ASCEND], indirect=True)
+def test_vidu_int8_rounds_values_next_to_half_integer(device: torch.device) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear
 
     x = torch.zeros(1, 128, dtype=torch.bfloat16)
@@ -57,11 +67,12 @@ def test_vidu_int8_rounds_values_next_to_half_integer(npu_device: torch.device) 
     weight[0, :3] = torch.tensor([-126, 127, -127], dtype=torch.int8)
     scales = torch.ones(16, 1)
 
-    output = int8_linear(x.to(npu_device), weight.to(npu_device), scales.to(npu_device))
+    output = int8_linear(x.to(device), weight.to(device), scales.to(device))
     torch.testing.assert_close(output.cpu(), torch.zeros_like(output, device="cpu"), rtol=0, atol=0)
 
 
-def test_vidu_int8_saturates_large_finite_activations(npu_device: torch.device) -> None:
+@pytest.mark.parametrize("device", [_ASCEND], indirect=True)
+def test_vidu_int8_saturates_large_finite_activations(device: torch.device) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear
 
     x = torch.zeros(2, 128, dtype=torch.float32)
@@ -73,23 +84,24 @@ def test_vidu_int8_saturates_large_finite_activations(npu_device: torch.device) 
     expected = torch.zeros(2, 16)
     expected[:, 0] = x[:, 0] * scales[0, 0]
 
-    output = int8_linear(x.to(npu_device), weight.to(npu_device), scales.to(npu_device))
+    output = int8_linear(x.to(device), weight.to(device), scales.to(device))
     torch.testing.assert_close(output.cpu(), expected, rtol=1e-6, atol=0)
 
 
-def test_vidu_rotary_tables(npu_device: torch.device) -> None:
+@_shared_devices
+def test_vidu_rotary_tables(device: torch.device) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.rope import apply_rotary, temporal_rotary, video_rotary
 
     generator = torch.Generator().manual_seed(9)
     data = torch.randn((6, 4, 128), generator=generator, dtype=torch.bfloat16)
-    rope = temporal_rotary(4, 6, 128, npu_device, mode="exp2", interpolation=2)
+    rope = temporal_rotary(4, 6, 128, device, mode="exp2", interpolation=2)
     frequency = torch.exp2(torch.arange(64).float() * (-16.0 / 128))
     angle = torch.arange(4, 10).float()[:, None, None] * frequency / 2
     left, right = data.float().chunk(2, dim=-1)
     expected = torch.cat((left * angle.cos() - right * angle.sin(), right * angle.cos() + left * angle.sin()), dim=-1)
-    actual = apply_rotary(data.to(npu_device), rope).cpu()
+    actual = apply_rotary(data.to(device), rope).cpu()
     torch.testing.assert_close(actual, expected.bfloat16(), atol=0.01, rtol=0.01)
 
-    phases = video_rotary([(1, 2, 3), (1, 2, 3)], 2, 128, npu_device, mode="pow", pinned=True)
+    phases = video_rotary([(1, 2, 3), (1, 2, 3)], 2, 128, device, mode="pow", pinned=True)
     assert phases.cos.shape == (12, 64)
     torch.testing.assert_close(phases.cos.cpu()[:6], phases.cos.cpu()[6:])

@@ -184,7 +184,10 @@ def video_rotary(
     tokens = sum(f * h * w for f, h, w in grids)
     widths = (head_dim // 4, 3 * head_dim // 8, 3 * head_dim // 8)
     if device.type == "npu":
-        return _ascend_video_rotary(grids, start, widths, device, mode=mode, pinned=pinned)
+        from vllm_omni.platforms.npu.models import vidu_s3
+
+        cosine, sine = vidu_s3.video_rotary(grids, start, widths, device, mode=mode, pinned=pinned)
+        return RotaryPhases(cosine, sine, widths)
     cosine = torch.empty((tokens, head_dim // 2), device=device, dtype=torch.float32)
     sine = torch.empty_like(cosine)
     if tokens:
@@ -223,9 +226,12 @@ def temporal_rotary(
     if dim <= 0 or dim % 2:
         raise ValueError("Temporal RoPE requires a positive even width")
     if device.type == "npu":
-        position = torch.arange(start, start + length, device=device, dtype=torch.float32) / interpolation
-        angle = position[:, None] * _frequency(dim, device, mode)[None, :]
-        return RotaryPhases(angle.cos().to(dtype), angle.sin().to(dtype), (dim,))
+        from vllm_omni.platforms.npu.models import vidu_s3
+
+        cosine, sine = vidu_s3.temporal_rotary(
+            start, length, dim, device, mode=mode, interpolation=interpolation, dtype=dtype
+        )
+        return RotaryPhases(cosine, sine, (dim,))
     cosine = torch.empty((length, dim // 2), device=device, dtype=dtype)
     sine = torch.empty_like(cosine)
     if length:
@@ -272,7 +278,11 @@ def apply_rotary(
     if cosine.device != x.device or sine.device != x.device:
         raise ValueError("RoPE tables and input must share a device")
     if x.device.type == "npu":
-        return _ascend_apply_rotary(x, phases, fused, low_precision, output_dtype or x.dtype)
+        from vllm_omni.platforms.npu.models import vidu_s3
+
+        return vidu_s3.apply_rotary(
+            x, cosine, sine, widths, fused=fused, low_precision=low_precision, dtype=output_dtype or x.dtype
+        )
     output = torch.empty(x.shape, device=x.device, dtype=output_dtype or x.dtype)
     if x.numel():
         with current_omni_platform.device(x.device):
@@ -298,74 +308,3 @@ def apply_rotary(
                 enable_fp_fusion=False,
             )
     return output
-
-
-def _frequency(width: int, device: torch.device, mode: str) -> Tensor:
-    exponent = torch.arange(width // 2, device=device, dtype=torch.float32) * (-2.0 / width)
-    if mode == "exp2":
-        return torch.exp2(exponent * 8.0)
-    if mode == "pow":
-        return torch.pow(256.0, -exponent).reciprocal()
-    if mode == "exp":
-        return torch.exp(exponent * math.log(256.0))
-    raise ValueError(f"Unknown rotary frequency mode: {mode}")
-
-
-def _ascend_video_rotary(
-    grids: Sequence[tuple[int, int, int]],
-    start: int,
-    widths: tuple[int, ...],
-    device: torch.device,
-    *,
-    mode: str,
-    pinned: bool,
-) -> RotaryPhases:
-    tables = []
-    frequencies = [_frequency(width, device, mode) for width in widths]
-    for frames, height, width in grids:
-        time = torch.arange(start, start + frames, dtype=torch.float32, device=device)
-        if pinned:
-            time.zero_()
-        y = torch.arange(height, dtype=torch.float32, device=device)
-        x = torch.arange(width, dtype=torch.float32, device=device)
-        time_angle = (time[:, None] * frequencies[0])[..., None, None, :]
-        y_angle = (y[:, None] * frequencies[1])[None, :, None, :]
-        x_angle = (x[:, None] * frequencies[2])[None, None, :, :]
-        axes = (time_angle, y_angle, x_angle)
-        tables.append(torch.cat([axis.expand(frames, height, width, -1) for axis in axes], dim=-1).flatten(0, 2))
-        start += frames
-    angle = torch.cat(tables) if tables else torch.empty((0, sum(widths) // 2), device=device)
-    return RotaryPhases(angle.cos(), angle.sin(), widths)
-
-
-def _ascend_apply_rotary(
-    x: Tensor,
-    phases: RotaryPhases,
-    fused: bool,
-    low_precision: bool,
-    dtype: torch.dtype,
-) -> Tensor:
-    cosine, sine, widths = phases
-    if x.ndim == 3:
-        cosine, sine = cosine[:, None, :], sine[:, None, :]
-    rotated = []
-    channel = 0
-    for width in widths:
-        half = width // 2
-        left, right = x[..., channel : channel + width].float().split(half, dim=-1)
-        cos = cosine[..., channel // 2 : channel // 2 + half].float()
-        sin = sine[..., channel // 2 : channel // 2 + half].float()
-        if low_precision:
-            rotated.extend(
-                (
-                    (left * cos).to(x.dtype) - (right * sin).to(x.dtype),
-                    (right * cos).to(x.dtype) + (left * sin).to(x.dtype),
-                )
-            )
-        elif fused:
-            rotated.extend((torch.addcmul(left * cos, -right, sin), torch.addcmul(right * cos, left, sin)))
-        else:
-            rotated.extend((left * cos - right * sin, right * cos + left * sin))
-        channel += width
-    rotated.append(x[..., channel:])
-    return torch.cat([part.to(dtype) for part in rotated], dim=-1)
