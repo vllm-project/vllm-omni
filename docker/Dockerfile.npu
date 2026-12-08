@@ -6,25 +6,37 @@ FROM ${VLLM_ASCEND_IMAGE}:${VLLM_ASCEND_VERSION}${VLLM_ASCEND_DEVICE_SUFFIX}
 ENV VLLM_OMNI_TARGET_DEVICE=npu
 ARG APP_DIR=/vllm-workspace/vllm-omni
 WORKDIR ${APP_DIR}
-COPY . .
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends libjemalloc2 && \
-    rm -rf /var/lib/apt/lists/*
+    apt-get install -y --no-install-recommends \
+        ffmpeg \
+        espeak-ng \
+        libglib2.0-0 \
+        libgomp1 \
+        libjemalloc2 && \
+    rm -rf /var/cache/apt/* /var/lib/apt/lists/*
 
 # Avoid glibc heap corruption at Python shutdown with the NPU runtime.
 ENV LD_PRELOAD=libjemalloc.so.2
+
+COPY requirements/npu.txt requirements/common.txt requirements/
 
 RUN export PIP_EXTRA_INDEX_URL="https://mirrors.huaweicloud.com/ascend/repos/pypi https://ascend.devcloud.huaweicloud.com/cann/pypi/simple" && \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     source /usr/local/Ascend/nnal/atb/set_env.sh && \
     export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/Ascend/ascend-toolkit/latest/`uname -i`-linux/devlib && \
-    python3 -m pip install -v "mindiesd==3.3.1" && \
-    python3 -m pip install -v -e /vllm-workspace/vllm-omni/ --no-build-isolation
+    python3 -m pip install --no-cache-dir -U pip && \
+    python3 -m pip install -v --no-cache-dir -r requirements/npu.txt --default-timeout=60
 
-RUN python3 -m pip install -v --no-deps \
-      "stepaudio2-minicpmo>=0.1.1" \
-      "step-audio2>=1.0.0"
+# Keep --no-deps so pip does not overwrite the Ascend torch build.
+RUN python3 -m pip install -v --no-cache-dir --no-deps \
+        "step-audio2>=1.0.0" \
+        "silero-vad==6.2.3" \
+        --default-timeout=60
+
+COPY . .
+RUN python3 -m pip install -v --no-cache-dir -e . \
+    --no-deps --no-build-isolation --default-timeout=60
 
 ENV VLLM_TARGET_DEVICE=npu
 ENV VLLM_WORKER_MULTIPROC_METHOD=spawn
