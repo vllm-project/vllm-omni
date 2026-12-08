@@ -18,6 +18,7 @@ from vllm.v1.metrics.prometheus import unregister_vllm_metrics
 from vllm.v1.metrics.stats import IterationStats, SchedulerStats
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 
+from tests.helpers.stage_metadata import make_stage_metadata
 from vllm_omni.engine.orchestrator import Orchestrator
 from vllm_omni.engine.stage_pool import StagePool
 from vllm_omni.metrics import definitions as defs
@@ -741,6 +742,7 @@ async def test_orchestrator_records_stats_from_late_replica(stats_config, initia
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[pool],
+        stage_metadata=[make_stage_metadata()],
         log_stats=True,
     )
     raw = EngineCoreOutputs(outputs=[], scheduler_stats=SchedulerStats(num_running_reqs=5))

@@ -3,6 +3,8 @@
 
 import hashlib
 import io
+import shutil
+import subprocess
 from contextlib import contextmanager
 from threading import Event
 from types import SimpleNamespace
@@ -12,7 +14,12 @@ import numpy as np
 import pytest
 
 from vllm_omni.diffusion.utils.chunked_video import ChunkedVideoMP4Session
-from vllm_omni.diffusion.utils.media_utils import ChunkedMP4Encoder, mux_av_video_audio_bytes, mux_video_audio_bytes
+from vllm_omni.diffusion.utils.media_utils import (
+    ChunkedMP4Encoder,
+    mux_av_video_audio_bytes,
+    mux_video_audio_bytes,
+    mux_video_audio_ffmpeg_bytes,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -123,7 +130,9 @@ def test_early_audio_preserves_decoded_media_and_timestamps(encode_audio_first) 
     frames = _frames()
     time = np.arange(8000, dtype=np.float32) / 24000
     audio = np.stack([0.1 * np.sin(2 * np.pi * frequency * time) for frequency in (440, 660)])
-    options = dict(fps=24, audio_sample_rate=24000, video_codec_options={"threads": "1"})
+    # libx264 mbtree lookahead is not bit-stable in AMD CI when AAC work moves
+    # ahead of video encoding. Keep both comparison paths deterministic.
+    options = dict(fps=24, audio_sample_rate=24000, video_codec_options={"threads": "1", "mbtree": "0"})
     baseline = mux_video_audio_bytes(frames, audio, **options)
     result = mux_av_video_audio_bytes(
         (av.VideoFrame.from_ndarray(frame, format="rgb24") for frame in frames),
@@ -155,20 +164,23 @@ def test_early_audio_preserves_decoded_media_and_timestamps(encode_audio_first) 
 
 
 def test_chunked_mp4_is_byte_identical_to_whole_mux() -> None:
+    # mbtree lookahead is not bit-stable across the pauses between chunks.
+    # threads=1 leaves mbtree enabled; AMD CI (Lavf 62) then mismatches.
+    video_codec_options = {"threads": "1", "mbtree": "0"}
     frames = _frames()
     baseline = mux_av_video_audio_bytes(
         (av.VideoFrame.from_ndarray(frame, format="rgb24") for frame in frames),
         width=24,
         height=16,
         fps=24,
-        video_codec_options={"threads": "1"},
+        video_codec_options=video_codec_options,
     )
     encoder = ChunkedMP4Encoder(
         width=24,
         height=16,
         fps=24,
         max_pending=2,
-        video_codec_options={"threads": "1"},
+        video_codec_options=video_codec_options,
     )
     for start in (0, 1, 5):
         stop = {0: 1, 1: 5, 5: len(frames)}[start]
@@ -185,7 +197,7 @@ def test_chunked_mp4_is_byte_identical_to_whole_mux() -> None:
         fps=24,
         audio_waveform=audio,
         audio_sample_rate=32000,
-        video_codec_options={"threads": "1"},
+        video_codec_options=video_codec_options,
         encode_audio_first=True,
     )
     encoder_audio = ChunkedMP4Encoder(
@@ -194,7 +206,7 @@ def test_chunked_mp4_is_byte_identical_to_whole_mux() -> None:
         fps=24,
         audio_waveform=audio,
         audio_sample_rate=32000,
-        video_codec_options={"threads": "1"},
+        video_codec_options=video_codec_options,
     )
     encoder_audio.push(frames)
     assert encoder_audio.finish() == baseline_audio
@@ -227,6 +239,97 @@ def test_chunked_mp4_close_returns_encoded_bytes() -> None:
     assert result == encoder.finish() == encoder.close()
     with av.open(io.BytesIO(result)) as container:
         assert len(list(container.decode(video=0))) == len(_frames())
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is not installed")
+def test_ffmpeg_mux_encodes_video_and_audio() -> None:
+    result = mux_video_audio_ffmpeg_bytes(
+        _frames(),
+        np.zeros((2, 320), dtype=np.float32),
+        fps=24,
+        audio_sample_rate=32000,
+        video_codec_options={"i": "/not-an-input", "threads": "1"},
+    )
+
+    with av.open(io.BytesIO(result)) as container:
+        assert len(list(container.decode(video=0))) == len(_frames())
+        assert len(container.streams.audio) == 1
+
+
+def test_ffmpeg_mux_reports_error_after_broken_pipe(monkeypatch) -> None:
+    from vllm_omni.diffusion.utils import media_utils
+
+    class BrokenPipeInput:
+        closed = False
+
+        def write(self, _: bytes) -> int:
+            raise BrokenPipeError
+
+        def close(self) -> None:
+            self.closed = True
+
+    class Process:
+        def __init__(self) -> None:
+            self.stdin = BrokenPipeInput()
+            self.stderr = io.BytesIO(b"encoder unavailable")
+
+        def poll(self) -> int:
+            return 1
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            return 1
+
+    monkeypatch.setattr(media_utils.subprocess, "Popen", lambda *args, **kwargs: Process())
+
+    with pytest.raises(RuntimeError, match="encoder unavailable"):
+        mux_video_audio_ffmpeg_bytes(_frames(), fps=24)
+
+
+def test_ffmpeg_mux_kills_process_that_survives_stdin_eof(monkeypatch) -> None:
+    from vllm_omni.diffusion.utils import media_utils
+
+    class Input:
+        closed = False
+
+        def write(self, data: bytes) -> int:
+            return len(data)
+
+        def close(self) -> None:
+            self.closed = True
+
+    class Process:
+        def __init__(self) -> None:
+            self.stdin = Input()
+            self.stderr = io.BytesIO(b"still encoding")
+            self.terminated = False
+            self.killed = False
+
+        def poll(self) -> int | None:
+            return -9 if self.killed else None
+
+        def wait(self, timeout: float | None = None) -> int:
+            if self.killed:
+                return -9
+            assert timeout is not None
+            raise subprocess.TimeoutExpired("ffmpeg", timeout)
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+        def kill(self) -> None:
+            self.killed = True
+
+    process = Process()
+    monkeypatch.setattr(media_utils.subprocess, "Popen", lambda *args, **kwargs: process)
+    monkeypatch.setattr(media_utils, "_FFMPEG_ENCODE_TIMEOUT_SECONDS", 0)
+    monkeypatch.setattr(media_utils, "_FFMPEG_TERMINATE_GRACE_SECONDS", 0)
+
+    with pytest.raises(RuntimeError, match="timed out: still encoding"):
+        mux_video_audio_ffmpeg_bytes(_frames(), fps=24)
+
+    assert process.stdin.closed
+    assert process.terminated and process.killed
 
 
 def test_chunked_mp4_failure_during_push(monkeypatch) -> None:
