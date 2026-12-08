@@ -700,6 +700,7 @@ class StageDeployConfig:
     hsdp_data_parallel: bool | None = None
     hsdp_shard_size: int | None = None
     hsdp_replicate_size: int | None = None
+    hsdp_shard_layers: int | None = None
 
     # Diffusion model loading and adapter construction.
     model_class_name: str | None = None

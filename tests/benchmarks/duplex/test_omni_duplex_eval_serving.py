@@ -1076,7 +1076,8 @@ async def test_model_failure_drains_queued_responses(
         async for raw in socket:
             event = json.loads(raw)
             if event["type"] == "session.update":
-                await socket.send(json.dumps({"type": "session.created"}))
+                session = {"capabilities": {"supports_playback_ack": True}}
+                await socket.send(json.dumps({"type": "session.created", "session": session}))
             elif event["type"] == trigger and not failed:
                 failed = True
                 if turn_detection == "none":

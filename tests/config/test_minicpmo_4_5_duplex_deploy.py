@@ -50,8 +50,9 @@ def _resolve_stages(monkeypatch, platform: str, deploy_name: str = _DEPLOY):
     return config, merge_pipeline_deploy(MINICPMO_4_5_PIPELINE, config)
 
 
-def test_duplex_cuda_profile(monkeypatch) -> None:
-    config, stages = _resolve_stages(monkeypatch, "cuda")
+@pytest.mark.parametrize("deploy_name", [_DEPLOY, "minicpmo_4_5_duplex_h200.yaml"])
+def test_duplex_cuda_profile(monkeypatch, deploy_name) -> None:
+    config, stages = _resolve_stages(monkeypatch, "cuda", deploy_name)
     assert config.session_mode == "duplex"
     assert [s.yaml_engine_args["use_v2_model_runner"] for s in stages] == [True, True, True]
     assert stages[1].yaml_engine_args["attention_backend"] == "FLASH_ATTN"
@@ -61,9 +62,19 @@ def test_duplex_cuda_profile(monkeypatch) -> None:
     assert stages[1].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 15
     assert stages[1].yaml_engine_args["async_scheduling"] is False
     assert stages[2].yaml_engine_args.get("async_scheduling") is not False
-    # Retain the base profile capacity and Talker KV budget.
-    assert [s.yaml_engine_args["max_num_seqs"] for s in stages] == [16, 16, 8]
+    assert [s.yaml_engine_args["max_num_seqs"] for s in stages] == [64, 64, 64]
+    assert config.duplex_session.max_sessions == 16
     assert stages[1].yaml_engine_args["kv_cache_memory_bytes"] == 4 * 1024**3
+    options = stages[0].yaml_engine_args.get("hf_overrides", {})
+    if deploy_name == "minicpmo_4_5_duplex_h200.yaml":
+        for flag in (
+            "duplex_incremental_fbank",
+            "vision_fused_layers",
+            "vision_cuda_graph",
+            "duplex_audio_encoder_cuda_graph",
+            "duplex_audio_encoder_pinned_h2d",
+        ):
+            assert options[flag] is True
 
 
 def test_duplex_rocm_profile_preserves_shared_contract(monkeypatch) -> None:
@@ -142,7 +153,7 @@ def test_multigpu_deploy_inherits_cuda_serving_defaults(monkeypatch, cards, code
     config, stages = _resolve_stages(monkeypatch, "cuda", f"minicpmo_4_5_{cards}gpu.yaml")
     thinker, talker, vocoder = stages
     assert config.duplex_session.max_sessions == 16
-    assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [16, 16, 16]
+    assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [64, 64, 16]
     assert all(stage.yaml_engine_args["use_v2_model_runner"] for stage in stages)
     assert thinker.yaml_engine_args["limit_mm_per_prompt"] == {"image": 64, "audio": 64, "video": 1}
     assert thinker.yaml_engine_args["media_io_kwargs"]["video"] == {"fps": 1, "num_frames": 128}
@@ -151,7 +162,7 @@ def test_multigpu_deploy_inherits_cuda_serving_defaults(monkeypatch, cards, code
     assert (vocoder.yaml_runtime["devices"], vocoder.yaml_runtime["num_replicas"]) == (code2wav_device, 1)
     assert talker.yaml_engine_args["attention_backend"] == "FLASH_ATTN"
     assert talker.yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 15
-    assert not vocoder.yaml_engine_args.get("additional_config")
+    assert vocoder.yaml_engine_args["additional_config"]["generation_min_batch_size"] == "auto"
     extra = config.connectors["connector_of_shared_memory"]["extra"]
     assert extra["token2wav_float16"] is True
     assert extra["token2wav_n_timesteps"] == 5
