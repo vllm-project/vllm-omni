@@ -15,6 +15,37 @@ from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+def test_native_input_item_identity_is_per_row_and_cleared_by_next_unit():
+    from vllm_omni.utils.mm_outputs import partition_flat_payload, to_payload_element
+    from vllm_omni.worker_v2.omni_ar_model_runner import _ensure_tensor_values
+
+    first = omni._duplex_row_outputs(
+        [
+            {"duplex": {"data_plane": True, "payload": {"realtime_item_id": "first"}}},
+            {"duplex": {"data_plane": True, "payload": {"realtime_item_id": "second"}}},
+        ],
+        completes_prefill=[True, True],
+    )
+    for index, expected in enumerate(["first", "second"]):
+        payload = to_payload_element(first["meta"], idx=index, start=index, end=index + 1)
+        inter_stage, client = partition_flat_payload({f"meta.{key}": value for key, value in payload.items()})
+        # A client payload would make the output processor drop the Thinker's
+        # pooling_output, including the latent llm2tts needs.
+        assert client == {}
+        wire = _ensure_tensor_values(inter_stage)
+        encoded = wire["meta.duplex_input_item_id_utf8"]
+        assert encoded.device.type == "cpu"
+        assert bytes(encoded.tolist()).decode("utf-8") == expected
+    following = omni._duplex_row_outputs(
+        [
+            {"duplex": {"data_plane": True, "payload": {}}},
+            {"duplex": {"data_plane": True, "payload": {}}},
+        ],
+        completes_prefill=[True, True],
+    )
+    assert [value.numel() for value in following["meta"]["duplex_input_item_id_utf8"]] == [0, 0]
+
+
 def test_cuda_turn_inherits_mrv2_talker_kstep(monkeypatch):
     from pathlib import Path
 
@@ -288,10 +319,11 @@ def test_mrv2_thinker_duplex_output_and_prompt_rows(mocker):
                 "duplex_prompt_token_ids": [1, 2, 3],
                 "duplex_explicit_reply": True,
                 "text_input": True,
+                "data_plane": True,
                 "special_token_ids": {"tts_bos_token_id": 151703, "turn_start_token_id": 151644},
             }
         },
-        {},
+        {"duplex": {"data_plane": True, "payload": {"realtime_item_id": "next-commit"}}},
     ]
     out = model.make_omni_output_mrv2(
         hidden,
@@ -311,6 +343,13 @@ def test_mrv2_thinker_duplex_output_and_prompt_rows(mocker):
     assert out.multimodal_outputs["meta"]["tts_bos_token_id"][1].item() == 151703
     # Host-only metadata: a device tensor would cost a blocking H2D per row and key.
     assert out.multimodal_outputs["meta"]["tts_bos_token_id"][0].device.type == "cpu"
+    item_key = "duplex_input_item_id_utf8"
+    assert [row.numel() for row in out.multimodal_outputs["meta"][item_key]] == [0, 0]
+
+    batch.is_prefilling_np = np.array([False, True])
+    batch.num_computed_prefill_tokens_np[1] = 4
+    out = model.make_omni_output_mrv2(hidden, input_batch=batch, req_states=None, model_intermediate_buffer=buffers)
+    assert [bytes(row.tolist()) for row in out.multimodal_outputs["meta"][item_key]] == [b"", b"next-commit"]
 
     # Pure decode steps leave the accumulated prompt/meta snapshot untouched.
     batch.is_prefilling_np = np.array([False, False])
