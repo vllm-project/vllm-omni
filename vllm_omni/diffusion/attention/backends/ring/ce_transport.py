@@ -106,6 +106,8 @@ The loop order, kernels and merge are those of ``RingComm``; only the path the b
 changes, so the output is bit-identical. Without symmetric memory or P2P (multi-node, PCIe
 without P2P, ROCm, a non-CUDA symmetric-memory backend, tracing or graph capture) the caller
 falls back to ``RingComm``.
+An agreed setup failure keeps the affected device and process group on
+``RingComm`` for the lifetime of that group.
 """
 
 from __future__ import annotations
@@ -115,6 +117,7 @@ import os
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import NoReturn
+from weakref import WeakKeyDictionary
 
 import torch
 import torch.distributed as dist
@@ -136,6 +139,10 @@ logger = init_logger(__name__)
 #   the same rank, so if READY and FREE shared channel numbers they would share a word.
 _READY = (0, 1)
 _FREE = (2, 3)
+
+# Scope fallback to the actual process group, even if a later group reuses
+# its name. Weak keys avoid keeping destroyed groups alive.
+_CE_SETUP_FAILURES: WeakKeyDictionary[dist.ProcessGroup, dict[torch.device, str]] = WeakKeyDictionary()
 
 
 class _CeSetupUnavailableError(RuntimeError):
@@ -183,7 +190,7 @@ def _copy_stream(device: torch.device) -> torch.cuda.Stream:
     return torch.cuda.Stream(device)
 
 
-def _unavailable_reason(process_group: dist.ProcessGroup, k: torch.Tensor, v: torch.Tensor) -> str | None:
+def _unavailable_reason(process_group: dist.ProcessGroup | None, k: torch.Tensor, v: torch.Tensor) -> str | None:
     if torch.version.hip is not None:
         return "ROCm"
     if not k.is_cuda:
@@ -204,7 +211,7 @@ def _unavailable_reason(process_group: dist.ProcessGroup, k: torch.Tensor, v: to
     return None
 
 
-def maybe_ce_ring_comm(process_group: dist.ProcessGroup, k: torch.Tensor, v: torch.Tensor) -> CeRingComm | None:
+def maybe_ce_ring_comm(process_group: dist.ProcessGroup | None, k: torch.Tensor, v: torch.Tensor) -> CeRingComm | None:
     """Return a copy-engine transport for this ring call, or None to use ``RingComm``.
 
     ``k`` and ``v`` must be contiguous. Buffer setup is collective, so a rank that picked this
@@ -213,12 +220,18 @@ def maybe_ce_ring_comm(process_group: dist.ProcessGroup, k: torch.Tensor, v: tor
     then agrees on rank-local failures before granting credits or choosing NCCL.
     """
     comm = None
-    try:
-        reason = _unavailable_reason(process_group, k, v)
+    reason = _unavailable_reason(process_group, k, v)
+    if reason is None:
+        group = process_group if process_group is not None else dist.group.WORLD
+        assert group is not None  # The eligibility check requires initialized distributed state.
+        failures = _CE_SETUP_FAILURES.get(group)
+        reason = failures.get(k.device) if failures is not None else None
         if reason is None:
-            comm = CeRingComm(process_group, k)
-    except _CeSetupUnavailableError as e:
-        reason = f"{type(e).__name__}: {e}"
+            try:
+                comm = CeRingComm(group, k)
+            except _CeSetupUnavailableError as e:
+                reason = f"{type(e).__name__}: {e}"
+                _CE_SETUP_FAILURES.setdefault(group, {})[k.device] = reason
     if comm is None:
         logger.warning_once(
             "VLLM_OMNI_RING_CE_TRANSPORT=1 but the copy-engine ring transport is unavailable (%s); using RingComm",

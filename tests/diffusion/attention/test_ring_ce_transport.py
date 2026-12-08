@@ -156,7 +156,7 @@ def _spawn(fn, world_size: int, needs_peer_access: bool = False) -> None:
     torch.multiprocessing.spawn(fn, args=(world_size, get_open_port()), nprocs=world_size, join=True)
 
 
-@hardware_test(res={"cuda": ["L4", "H100"]}, num_cards=2)
+@hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=2)
 @pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="the copy-engine transport requires CUDA")
 def test_ce_transport_matches_ring_comm_2_ranks():
     _spawn(_run_ce_matches_ring_comm, 2, needs_peer_access=True)
@@ -168,7 +168,7 @@ def test_ce_transport_matches_ring_comm_8_ranks():
     _spawn(_run_ce_matches_ring_comm, 8, needs_peer_access=True)
 
 
-@hardware_test(res={"cuda": ["L4", "H100"]}, num_cards=2)
+@hardware_test(res={"cuda": ["L4", "H100", "B200"]}, num_cards=2)
 @pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="the copy-engine transport requires CUDA")
 def test_ce_transport_falls_back_when_peer_mapping_fails():
     _spawn(_run_ce_falls_back, 2)
@@ -273,6 +273,9 @@ def _run_rank_local_setup_failure(rank: int, rendezvous_path: str) -> None:
             raise RuntimeError("injected event creation failure")
         return object()
 
+    def unexpected_agreement(_group):
+        raise AssertionError("cached fallback and steady-state CE must not coordinate setup")
+
     try:
         with pytest.MonkeyPatch.context() as patch:
             # The production workspace and agreement code run unchanged on CPU.
@@ -303,6 +306,12 @@ def _run_rank_local_setup_failure(rank: int, rendezvous_path: str) -> None:
                 # No rank may grant credits when another rank's setup failed.
                 assert all(not handle.credits for handle in handles)
                 assert not any(workspace.ring_credited for workspace in a2a_permute._SYMM_WORKSPACES.values())
+                with pytest.MonkeyPatch.context() as retry_patch:
+                    retry_patch.setattr(ce_transport, "_SetupAgreement", unexpected_agreement)
+                    # An implicit WORLD group must hit the same cache entry.
+                    assert ce_transport.maybe_ce_ring_comm(None, k, k) is None
+                # Reset only to exercise the next independent injected failure.
+                ce_transport._CE_SETUP_FAILURES.pop(group)
 
             failure[0] = ""
             handles.clear()
@@ -312,32 +321,34 @@ def _run_rank_local_setup_failure(rank: int, rendezvous_path: str) -> None:
             handle_ref = weakref.ref(comm._handle)
             assert len(handles[-1].credits) == 2
 
-            # Failed growth on one rank preserves the previous usable workspace.
-            failure[0] = "allocation"
-            larger = torch.empty(1, 8, 2, 8)
-            assert ce_transport.maybe_ce_ring_comm(group, larger, larger) is None
-            assert a2a_permute._SYMM_WORKSPACES[(k.device, group.group_name)].handle is comm._handle
-            failure[0] = ""
-
             # Reused workspaces must not perform host agreement or grant credits again.
             with pytest.MonkeyPatch.context() as reuse_patch:
-
-                def unexpected_agreement(_group):
-                    raise AssertionError("steady-state CE must not coordinate setup")
-
                 reuse_patch.setattr(ce_transport, "_SetupAgreement", unexpected_agreement)
                 reused = ce_transport.maybe_ce_ring_comm(group, k, k)
                 assert reused is not None
                 assert reused._handle is comm._handle
                 assert len(handles[-1].credits) == 2
+
+            # Failed growth leaves the old allocation intact but disables CE
+            # for this group, even for a shape that would fit the old workspace.
+            failure[0] = "allocation"
+            larger = torch.empty(1, 8, 2, 8)
+            assert ce_transport.maybe_ce_ring_comm(group, larger, larger) is None
+            assert a2a_permute._SYMM_WORKSPACES[(k.device, group.group_name)].handle is comm._handle
+            failure[0] = ""
+            with pytest.MonkeyPatch.context() as retry_patch:
+                retry_patch.setattr(ce_transport, "_SetupAgreement", unexpected_agreement)
+                assert ce_transport.maybe_ce_ring_comm(group, larger, larger) is None
+            assert ce_transport.maybe_ce_ring_comm(group, k, k) is None
             del reused, comm
             handles.clear()
             a2a_permute.clear_a2a_permute_workspaces()
             gc.collect()  # Failed growth can leave transient exception/traceback cycles.
             assert handle_ref() is None, "credit tracking must not retain the handle after workspace cleanup"
 
-            # A fresh workspace gets fresh credits after cleanup.
-            fresh = ce_transport.maybe_ce_ring_comm(group, k, k)
+            # A new group is eligible and grants fresh credits.
+            new_group = dist.new_group(backend="gloo")
+            fresh = ce_transport.maybe_ce_ring_comm(new_group, k, k)
             assert fresh is not None
             assert len(handles[-1].credits) == 2
     finally:
