@@ -675,6 +675,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 embed = accumulated.get("embed")
                 if isinstance(embed, dict):
                     embed.pop("decode", None)
+                    embed.pop("decode_projection_keys", None)
                     embed.pop("decode_token_start", None)
                     embed.pop("decode_token_end", None)
                 hidden_states = accumulated.get("hidden_states")
