@@ -19,6 +19,8 @@ from vllm_omni.diffusion.sampler import (
     SamplingState,
     _commit,
     dpmpp_2m_coefficients,
+    euler_eta0_step,
+    euler_eta0_step_unchecked,
     res_multistep_coefficients,
     sample_dpmpp_2m,
     sample_heun,
@@ -403,3 +405,15 @@ def test_dpmpp_2m_history_is_per_request_and_released_when_finished():
     sampler.sample(lambda es: [(torch.full((3,), 4.0),)], [first], num_steps=1)
     assert first.finished
     assert first.history.old_denoised == (None,)
+
+
+def test_public_euler_step_keeps_the_finite_output_guarantee() -> None:
+    """The exported helper validates its result; the sampler loop uses the unchecked form."""
+    state = torch.zeros(2, dtype=torch.float16)
+    denoised = torch.full((2,), 100000.0)
+
+    unchecked = euler_eta0_step_unchecked(state, denoised, sigma_curr=0.5, sigma_next=0.0)
+    assert not torch.isfinite(unchecked).all()
+
+    with pytest.raises(ValueError, match="euler_eta0_step output"):
+        euler_eta0_step(state, denoised, sigma_curr=0.5, sigma_next=0.0)

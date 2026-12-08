@@ -328,6 +328,12 @@ class MiniMaxH3DenoiseBranch:
         audio_ref_cond_timestep: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Sorted unique timesteps and inverse indices of fill_timesteps' rows, without a host sync."""
+        precomputed = getattr(self, "_precomputed_step_ts", None)
+        if precomputed is not None:
+            key = (float(t_video), float(t_audio), float(imgvid_cond_timestep), float(audio_ref_cond_timestep))
+            hit = precomputed.get(key)
+            if hit is not None:
+                return hit
         audio_timestep = t_audio if self.locked_audio_rows is None else 1.0
         sources = (t_video, t_video, imgvid_cond_timestep, audio_timestep, audio_ref_cond_timestep)
         values = torch.tensor([float(value) for value in sources], dtype=torch.float32).tolist()
@@ -336,6 +342,61 @@ class MiniMaxH3DenoiseBranch:
         unique_dev = self._upload(torch.tensor(unique, dtype=torch.float32))
         lookup_dev = self._upload(torch.tensor(lookup, dtype=torch.long))
         return unique_dev, lookup_dev[self.timestep_group_dev]
+
+    def precompute_step_timesteps(
+        self,
+        *,
+        sigmas_video: list[float],
+        sigmas_audio: list[float],
+        imgvid_cond_timestep: float,
+        audio_ref_cond_timestep: float,
+    ) -> None:
+        """Upload every step's timesteps once per request.
+
+        The sampler passes ``1 - sigma`` as the step timestep, so the keys use
+        that value; the per-step fallback stays for other callers.
+        """
+        num_steps = min(len(sigmas_video), len(sigmas_audio)) - 1
+        if num_steps <= 0:
+            return
+        reference_isolation = self.static_kwargs.get(REFERENCE_ISOLATION_STATE)
+        uniques: list[list[float]] = []
+        lookups: list[list[int]] = []
+        keys: list[tuple[float, float, float, float]] = []
+        for step in range(num_steps):
+            t_video = 1.0 - float(sigmas_video[step])
+            t_audio = 1.0 - float(sigmas_audio[step])
+            eff_imgvid = (
+                float(reference_isolation.condition_timestep)
+                if reference_isolation is not None
+                else max(t_video, float(imgvid_cond_timestep))
+            )
+            eff_audio = max(t_audio, float(audio_ref_cond_timestep))
+            audio_t = t_audio if self.locked_audio_rows is None else 1.0
+            sources = (t_video, t_video, eff_imgvid, audio_t, eff_audio)
+            values = torch.tensor(sources, dtype=torch.float32).tolist()
+            unique = sorted({values[group] for group in self.timestep_groups_present})
+            lookups.append([unique.index(value) if value in unique else 0 for value in values])
+            uniques.append(unique)
+            keys.append((t_video, t_audio, eff_imgvid, eff_audio))
+        flat_uniques = [value for unique in uniques for value in unique]
+        uniques_dev = torch.tensor(flat_uniques, dtype=torch.float32, device=self.device)
+        lookups_dev = torch.tensor(lookups, dtype=torch.long, device=self.device)
+        inverse_by_lookup: dict[tuple[int, ...], torch.Tensor] = {}
+        cache: dict[tuple[float, float, float, float], tuple[torch.Tensor, torch.Tensor]] = {}
+        offset = 0
+        for index, key in enumerate(keys):
+            width = len(uniques[index])
+            unique_dev = uniques_dev[offset : offset + width]
+            setattr(unique_dev, "_h3_host_key", repr(uniques[index]))
+            offset += width
+            lookup_key = tuple(lookups[index])
+            inverse = inverse_by_lookup.get(lookup_key)
+            if inverse is None:
+                inverse = lookups_dev[index][self.timestep_group_dev]
+                inverse_by_lookup[lookup_key] = inverse
+            cache[key] = (unique_dev, inverse)
+        self._precomputed_step_ts = cache
 
     def _upload(self, host: torch.Tensor) -> torch.Tensor:
         if torch.device(self.device).type == "cuda":
@@ -584,6 +645,12 @@ def minimax_h3_denoise_loop(
         if reference_isolation is not None:
             positive.static_kwargs[REFERENCE_ISOLATION_STATE] = reference_isolation
 
+        positive.precompute_step_timesteps(
+            sigmas_video=sigmas_video,
+            sigmas_audio=sigmas_audio,
+            imgvid_cond_timestep=imgvid_cond_noise_aug_for_inference,
+            audio_ref_cond_timestep=audio_cond_noise_aug_for_inference,
+        )
         adapter = MiniMaxH3Model(
             model,
             positive,
@@ -613,6 +680,12 @@ def minimax_h3_denoise_loop(
                     device=device,
                 )
                 positive = base
+                base.precompute_step_timesteps(
+                    sigmas_video=sigmas_video,
+                    sigmas_audio=sigmas_audio,
+                    imgvid_cond_timestep=imgvid_cond_noise_aug_for_inference,
+                    audio_ref_cond_timestep=audio_cond_noise_aug_for_inference,
+                )
                 video_rows = switched
                 adapter.branch = base
                 adapter.rows = (switched, audio_rows)

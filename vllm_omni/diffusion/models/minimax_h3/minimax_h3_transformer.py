@@ -630,6 +630,7 @@ class MiniMaxH3FinalLayer(nn.Module):
         # Fused per-step output heads of a PDD release (load_fused_pdd_heads);
         # None on every ordinary run.
         self.fused_pdd_heads: dict[str, torch.Tensor] | None = None
+        self._audio_width = arch.audio_latents_dim
 
     def load_fused_pdd_heads(self, path: str) -> int:
         """Swap the output heads for a per-step stack (Parallel Decoding Distillation).
@@ -704,28 +705,36 @@ class MiniMaxH3FinalLayer(nn.Module):
         t_emb: torch.Tensor,
         inverse_indices: torch.Tensor,
         pdd_step: int | None = None,
+        audio_row_indices: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """x: [T, H] -> (video_logits [T, 96] fp32, audio_logits [T, 32] fp32).
+        """x: [T, H] -> (video_logits [T, 96] fp32, audio_logits [A, 32] fp32).
 
         Apply single-modality shift/scale AdaLN to the final normalized
-        activations, cast to fp32, then apply both output heads to all rows.
+        activations, cast to fp32, then apply the output heads. When
+        ``audio_row_indices`` is given, the audio head runs only on those rows
+        and returns their logits in that order.
         """
         shift, scale = self.adaln_proj(t_emb)
         h = self.norm(x)
         h = indexed_scale_shift_(h, shift, scale, inverse_indices)
         # Preserve full precision through both final output projections.
         h = h.to(_FP32_DTYPE)
+        h_audio = h if audio_row_indices is None else h.index_select(0, audio_row_indices)
         if self.pdd_steps is not None:
-            return self.video_out(h, pdd_step), self.audio_out(h, pdd_step)
+            if h_audio.shape[0] == 0:
+                return self.video_out(h, pdd_step), h.new_empty((0, self._audio_width))
+            return self.video_out(h, pdd_step), self.audio_out(h_audio, pdd_step)
         if self.fused_pdd_heads is not None:
             video = self._fused_pdd_project(h, "video_out", pdd_step)
         else:
             video, _ = self.video_out(h)
         if self.audio_out is None:
-            return video, h.new_empty((h.shape[0], 0))
+            return video, h.new_empty((h_audio.shape[0], 0))
+        if h_audio.shape[0] == 0:
+            return video, h.new_empty((0, self._audio_width))
         if self.fused_pdd_heads is not None:
-            return video, self._fused_pdd_project(h, "audio_out", pdd_step)
-        audio, _ = self.audio_out(h)
+            return video, self._fused_pdd_project(h_audio, "audio_out", pdd_step)
+        audio, _ = self.audio_out(h_audio)
         return video, audio
 
 
@@ -1227,6 +1236,8 @@ class MiniMaxH3DiTModel(nn.Module):
         # Derived outputs must not keep the old device alive after offload/move.
         if getattr(self, "adaln_cache", None) is not None:
             self.adaln_cache.clear()
+        self._embed_row_cache = None
+        self._final_audio_row_cache = None
         return super()._apply(fn, recurse=recurse)
 
     def post_load_weights(self) -> None:
@@ -1367,6 +1378,8 @@ class MiniMaxH3DiTModel(nn.Module):
             ids = getattr(pos_info, "position_ids", None)
         if ids is None:
             raise ValueError(f"{key}.position_ids is required")
+        if ids.ndim == 1 and ids.dtype == torch.long:
+            return ids
         return ids.view(-1).to(torch.long)
 
     @staticmethod
@@ -1393,17 +1406,30 @@ class MiniMaxH3DiTModel(nn.Module):
         seq_len: int,
         local_span: tuple[int, int],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        """Select this rank's rows; derived models may reuse a prepared selection."""
+        """Select this rank's rows; derived models may reuse a prepared selection.
+
+        The packed layout is immutable for the branch, so the selection is
+        computed once per layout. The cache holds the position tensors, which
+        keeps their identity unique for the lifetime of the entry.
+        """
         local_start, local_len = local_span
         if local_len == seq_len:
             return img_pos, audio_pos, img_pos, audio_pos, text_pos, None
+        positions = (img_pos, audio_pos, text_pos)
+        cached = getattr(self, "_embed_row_cache", None)
+        if (
+            cached is not None
+            and cached[0] == (seq_len, local_span)
+            and all(cached_pos is pos for cached_pos, pos in zip(cached[1], positions, strict=True))
+        ):
+            return cached[2]
         local_end = local_start + local_len
         img_mask = (img_pos >= local_start) & (img_pos < local_end)
         audio_mask = (audio_pos >= local_start) & (audio_pos < local_end)
         text_mask = (text_pos >= local_start) & (text_pos < local_end)
         img_global_pos = img_pos[img_mask]
         audio_global_pos = audio_pos[audio_mask]
-        return (
+        result = (
             img_global_pos,
             audio_global_pos,
             img_global_pos - local_start,
@@ -1411,6 +1437,29 @@ class MiniMaxH3DiTModel(nn.Module):
             text_pos[text_mask] - local_start,
             torch.nonzero(text_mask, as_tuple=False).view(-1),
         )
+        self._embed_row_cache = ((seq_len, local_span), positions, result)
+        return result
+
+    def _final_audio_row_indices(
+        self,
+        *,
+        audio_pos: torch.Tensor,
+        seq_len: int,
+        local_span: tuple[int, int],
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Memoize local audio rows and output slots to avoid per-step nonzero syncs."""
+        cached = getattr(self, "_final_audio_row_cache", None)
+        if cached is not None and cached[0] == (seq_len, local_span, device) and cached[1] is audio_pos:
+            return cached[2]
+        local_start, local_len = local_span
+        local_end = local_start + local_len
+        audio_mask = (audio_pos >= local_start) & (audio_pos < local_end)
+        audio_slots = torch.nonzero(audio_mask, as_tuple=False).view(-1).to(device)
+        audio_rows = (audio_pos[audio_mask] - local_start).to(device)
+        result = (audio_rows, audio_slots)
+        self._final_audio_row_cache = ((seq_len, local_span, device), audio_pos, result)
+        return result
 
     def _embed(
         self,
@@ -1901,6 +1950,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 handover = {"pending_gate": pending_gate}
             if block_index in hints:
                 hidden = hidden + hints.pop(block_index) * control_scale
+        selective_audio = False
         if local_len == seq_len:
             hidden = self.sp_gather(hidden)
             final_inverse_indices = (
@@ -1944,22 +1994,39 @@ class MiniMaxH3DiTModel(nn.Module):
                 local_start,
                 local_len,
             )
+            selective_audio = self.final_layer.audio_out is not None and audio_pos.numel() > 0
+            if selective_audio:
+                audio_rows, audio_slots = self._final_audio_row_indices(
+                    audio_pos=audio_pos,
+                    seq_len=seq_len,
+                    local_span=local_span,
+                    device=device,
+                )
+            else:
+                audio_rows = None
+                audio_slots = None
             video_logits, audio_logits = self.final_layer(
                 hidden,
                 t_emb=t_emb,
                 inverse_indices=local_inverse_indices,
                 pdd_step=pdd_step,
+                audio_row_indices=audio_rows,
             )
-            compact_logits = torch.cat((video_logits, audio_logits), dim=-1)
-            compact_logits = self.sp_gather(compact_logits)
-            video_width = self.arch.latents_dim * math.prod(self.arch.patch_size)
-            video_logits = compact_logits[..., :video_width]
-            audio_logits = compact_logits[..., video_width:]
+            video_logits = self.sp_gather(video_logits)
+            if selective_audio:
+                from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+
+                audio_full = audio_logits.new_zeros((audio_pos.numel(), audio_logits.shape[-1]))
+                if audio_slots is not None and audio_slots.numel():
+                    audio_full.index_copy_(0, audio_slots, audio_logits)
+                torch.distributed.all_reduce(audio_full, group=get_sp_group().device_group)
+                audio_logits = audio_full
 
         # Select target and condition rows at inference-output positions, then
         # zero the condition rows.
         video_logits = video_logits.index_select(0, infer_out_pos.to(device))
-        audio_logits = audio_logits.index_select(0, audio_pos.to(device))
+        if not selective_audio:
+            audio_logits = audio_logits.index_select(0, audio_pos.to(device))
         if not skip_mask_out_condition:
             update_mask = update_mask.view(-1).to(device)
             if update_mask.shape[0] != video_logits.shape[0]:
