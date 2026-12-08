@@ -191,7 +191,7 @@ class MockResponse:
 
     headers: dict[str, str]
 
-    def __init__(self, status, chunks, delay_between_chunks=0, headers=None):
+    def __init__(self, status, chunks, delay_between_chunks=0, headers=None, delays=None):
         self.status = status
         self.reason = "OK" if status == 200 else "Error"
         # The speech request function reads the format headers; without a
@@ -199,12 +199,13 @@ class MockResponse:
         self.headers = headers or {}
         self._chunks = chunks
         self._delay = delay_between_chunks
-        self.content = self
+        self._delays = delays
 
     async def iter_any(self):
-        for chunk in self._chunks:
-            if self._delay > 0:
-                await asyncio.sleep(self._delay)
+        for i, chunk in enumerate(self._chunks):
+            delay = self._delays[i] if self._delays else self._delay
+            if delay > 0:
+                await asyncio.sleep(delay)
             yield chunk
 
     async def __aenter__(self):
@@ -1281,6 +1282,66 @@ async def test_wer_capture_on_wav_stream_passes_data_chunk_only(mocker: MockerFi
     # the sample count matches the metrics (12000, not 12022).
     assert seen[0] == payload
     assert output.tts_output_pcm_bytes  # normalized 24 kHz bytes came back
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("save_audio", [False, True])
+async def test_continuity_starts_at_the_first_pcm_chunk_for_wav_streams(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, tmp_path, save_audio
+):
+    """Continuity measures playable PCM: the header cannot start the clock.
+
+    A header-only chunk that arrives before any PCM must not open the
+    playback window — the player has nothing to play until the first data
+    byte. With the header delivered immediately and the first PCM chunk
+    delayed, the fix keeps continuity clean; counting the header bytes as
+    playable audio (the pre-fix behavior) books a 0.3 s underrun instead.
+    """
+    import itertools
+
+    from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
+
+    if save_audio:
+        monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
+        patch._BENCH_AUDIO_SAVE_INDEX = itertools.count(1)
+    else:
+        monkeypatch.delenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", raising=False)
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="continuity check",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+    )
+    header = _create_wav_header(48000, 1, 16)
+    assert len(header) == 44
+    wav_bytes = header + _pcm_s16le_sine(0.5, 0.25)
+    # Header chunk arrives immediately; the first PCM chunk 0.3 s later.
+    chunks = [wav_bytes[:44], wav_bytes[44:24044], wav_bytes[24044:]]
+    mock_response = MockResponse(200, chunks, delays=[0.0, 0.3, 0.0])
+    mock_session = mocker.AsyncMock()
+    mock_session.post = mocker.MagicMock(return_value=mock_response)
+
+    output = await async_request_openai_audio_speech(request_input, mock_session)
+
+    assert output.success is True
+    assert output.audio_frames == 12000
+    assert output.audio_duration == pytest.approx(0.25)
+    # The delayed first PCM chunk must not book an underrun: the clock
+    # starts when PCM arrives, not when the header did.
+    assert output.audio_underrun_event_count == 0
+    assert output.audio_underrun_s == pytest.approx(0.0)
+    assert output.audio_continuity_ok is True
+    if not save_audio:
+        return
+    await patch._await_pending_audio_saves()
+    run_dir = Path(patch._BENCH_AUDIO_RUN_DIRS[str(tmp_path)])
+    wavs = list(run_dir.glob("bench_*.wav"))
+    assert len(wavs) == 1
+    saved = wavs[0].read_bytes()
+    assert saved[44:] == wav_bytes[44:]
+    assert int.from_bytes(saved[4:8], "little") == len(saved) - 8
 
 
 @pytest.mark.asyncio

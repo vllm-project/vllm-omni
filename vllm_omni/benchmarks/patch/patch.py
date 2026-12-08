@@ -3126,15 +3126,10 @@ def _wav_data_chunk_extent(buf: bytes) -> tuple[int, int] | None:
 
 
 def _wav_data_payload(buf: bytes | bytearray) -> bytes | None:
-    """Return the data-chunk payload of a captured WAV stream.
+    """Playable bytes of a captured WAV stream: ``min(declared, received)``
+    from the data offset — the one view shared by frame metrics, WER
+    capture, and QA export. ``None`` when no data chunk can be located."""
 
-    Streaming headers declare an unknown length (0xFFFFFFFF) and a truncated
-    finalized stream declares more than arrived; either way the usable
-    payload is ``min(declared, received)`` bytes from the data offset. All
-    WAV consumers (frame metrics, WER capture, QA export) must share this
-    view so the metrics, the captured PCM, and the saved file agree. Returns
-    ``None`` when no data chunk can be located.
-    """
     extent = _wav_data_chunk_extent(bytes(buf))
     if extent is None:
         return None
@@ -3144,13 +3139,10 @@ def _wav_data_payload(buf: bytes | bytearray) -> bytes | None:
 
 
 def _finalize_riff_sizes(buf: bytes) -> bytes:
-    """Patch RIFF ChunkSize and the data chunk size to the real byte counts.
+    """Finalize RIFF ChunkSize and the data-chunk size to real byte counts
+    (streaming placeholders say 0xFFFFFFFF) so a QA copy reopens with the
+    length its manifest row reports. Sample bytes and layout untouched."""
 
-    Streaming headers carry 0xFFFFFFFF placeholders; a QA copy whose manifest
-    says 12000 frames must not reopen as 2147483647. Sample bytes and chunk
-    layout are untouched — only the two size fields are finalized, so players
-    and ``wave`` reopen the copy with its true length.
-    """
     extent = _wav_data_chunk_extent(buf)
     if extent is None:
         return buf
@@ -3215,11 +3207,8 @@ async def async_request_openai_audio_speech(
     # with a RIFF header; reading it as raw PCM would count the header as
     # samples and misframe the clip.
     server_wav_bytes: bytearray | None = None
-    # The RIFF/"WAVE" magic spans 12 bytes and the transport may split the
-    # stream prefix anywhere (e.g. right after the 8-byte RIFF size field),
-    # so the format decision needs the buffered stream prefix, not the first
-    # chunk alone. The buffer is the head of the WAV file (it may extend
-    # beyond the probe window), not a disposable probe scrap.
+    # The 12-byte RIFF/"WAVE" magic may split across chunks; decide from the
+    # buffered prefix (which is the WAV file head, not a probe scrap).
     _WAV_PROBE_BYTES = 12
     wav_prefix = bytearray()
     wav_format_decided = False
@@ -3304,9 +3293,33 @@ async def async_request_openai_audio_speech(
                 if output.audio_duration <= 0:
                     logger.warning("Audio duration is zero")
 
+                continuity_arrival_times_s = chunk_arrival_times_s
+                continuity_chunk_sizes = chunk_sizes
+                if server_wav_bytes is not None:
+                    # Continuity must measure playable PCM: a WAV stream's
+                    # first bytes are the RIFF header, and a header-only chunk
+                    # arriving before any PCM cannot starve a player with
+                    # nothing to play yet. Drop the header bytes from the
+                    # chunk list and let the playback clock start at the
+                    # first PCM-bearing chunk.
+                    extent = _wav_data_chunk_extent(bytes(server_wav_bytes))
+                    header_left = extent[0] if extent else 0
+                    arrivals, sizes = [], []
+                    for _ts, _size in zip(chunk_arrival_times_s, chunk_sizes):
+                        _pcm = _size
+                        if header_left:
+                            _drop = min(header_left, _size)
+                            header_left -= _drop
+                            _pcm = _size - _drop
+                        if _pcm > 0:
+                            arrivals.append(_ts)
+                            sizes.append(_pcm)
+                    if arrivals:
+                        continuity_arrival_times_s = arrivals
+                        continuity_chunk_sizes = sizes
                 continuity = compute_continuity_stats(
-                    chunk_arrival_times_s=chunk_arrival_times_s,
-                    chunk_bytes=chunk_sizes,
+                    chunk_arrival_times_s=continuity_arrival_times_s,
+                    chunk_bytes=continuity_chunk_sizes,
                     sample_rate=sample_rate,
                     sample_width=sample_width,
                     channels=channels,
