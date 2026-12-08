@@ -740,6 +740,8 @@ async def test_multiturn_drain_and_clip_end(tmp_path, prepared, monkeypatch, sta
         responded = False
 
         async def finish_tail():
+            if status == "failed":
+                await socket.send(json.dumps({"type": "error", "error": {"code": "runtime_data_plane_stream_failed"}}))
             await asyncio.sleep(0.05)
             await socket.send(json.dumps({"type": "response.output_text.delta", "response_id": "r2", "delta": "Tail."}))
             await socket.send(json.dumps({"type": "response.done", "response": {"id": "r2", "status": status}}))
@@ -795,6 +797,9 @@ async def test_multiturn_drain_and_clip_end(tmp_path, prepared, monkeypatch, sta
     assert closed_before_tail is (status in {"timeout", "close_tail"})
     if status == "timeout":
         assert "Timed out" in output.error
+    if status == "failed":
+        assert output.duplex_eval_result.metadata["response_done"] is True
+        assert "runtime_data_plane_stream_failed" in output.error
     if status == "close_tail":
         assert output.duplex_eval_result.metadata["unfinished_response_ids"] == ["r2"]
     summary = adapter.finalize_duplex_eval([sample], [output])
@@ -883,6 +888,418 @@ async def test_padding_listens_do_not_reset_the_drain_quiet_window(tmp_path, pre
 
 
 @pytest.mark.asyncio
+async def test_drain_timeout_reports_the_error_used_by_the_deadline_decision(tmp_path, prepared, monkeypatch, caplog):
+    sample = _samples(tmp_path)[0]
+    code = "runtime_data_plane_unterminated_unit"
+    retry = False
+    monkeypatch.setattr(runner, "_COMPLETION_SETTLE_S", 60.0)
+    monkeypatch.setattr(runner, "_drain_timeout_s", lambda duration: 1.0)
+
+    async def handler(socket):
+        async for raw in socket:
+            kind = json.loads(raw)["type"]
+            if kind == "session.update":
+                await socket.send(json.dumps({"type": "session.created"}))
+            elif kind == "input_audio_buffer.commit":
+                await socket.send(
+                    json.dumps(
+                        {
+                            "type": "input_audio_buffer.committed",
+                            "item_id": "clip",
+                            "event": {"epoch": 0, "processing_required": True},
+                        }
+                    )
+                )
+                if retry:
+                    await socket.send(
+                        json.dumps(
+                            {
+                                "type": "duplex.input.processed",
+                                "event": {"item_id": "clip", "epoch": 0, "model_listen": True},
+                            }
+                        )
+                    )
+                    continue
+                await socket.send(json.dumps({"type": "error", "error": {"code": code}}))
+                await socket.send(json.dumps({"type": "error", "error": {"code": "playback_ack_too_late"}}))
+                for _ in range(151):
+                    await socket.send(
+                        json.dumps({"type": "response.listen", "response": {"metadata": {"buffering": True}}})
+                    )
+            elif kind == "session.close":
+                if not retry:
+                    await socket.send(json.dumps({"type": "error", "error": {"code": "close_error"}}))
+                await socket.send(json.dumps({"type": "session.closed"}))
+                return
+
+    async with websockets.serve(handler, "127.0.0.1", 0) as server:
+
+        async def generate():
+            return await runner.generate_sample(
+                sample.sample,
+                url=f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1/realtime",
+                model="mock",
+                ref_audio=None,
+                output_root=tmp_path,
+                prepared=prepared,
+                turn_detection="none",
+                overwrite=retry,
+            )
+
+        result = await generate()
+        meta_path = result.output.with_suffix(".meta.json")
+        failed_meta = json.loads(meta_path.read_text())
+        retry = True
+        monkeypatch.setattr(runner, "_COMPLETION_SETTLE_S", 0)
+        assert not (await generate()).error
+        assert "diagnostics" not in json.loads(meta_path.read_text())
+    state = result.diagnostics["drain_timeout_state"]
+    assert state["quiet_window_satisfied"] is False
+    assert state["normal_terminal_decision"] is False
+    assert state["settled_silence_terminal_decision"] is True
+    logged = next(message for message in caplog.messages if message.startswith("duplex drain timeout state: "))
+    logged_state = json.loads(logged.split(": ", 1)[1])
+    assert logged_state["quiet_window_satisfied"] is False
+    assert logged_state["normal_terminal_decision"] is False
+    assert logged_state["settled_silence_terminal_decision"] is True
+    assert logged_state["sample_id"] == sample.sample.id
+    assert logged_state["split"] == sample.sample.split
+    assert logged_state["last_error_code"] == "playback_ack_too_late"
+    assert logged_state["last_unanswered_model_error_code"] == code
+    assert logged_state["unfinished_response_ids"] == []
+    assert logged_state["recent_event_types"][-1] == "response.listen"
+    assert failed_meta["diagnostics"]["drain_timeout_state"] == state
+    assert state["completion_event_type_counts"]["response.listen"] == 151
+    assert sum(row["type"] == "response.listen" for row in state["completion_state_events"]) == 151
+    assert {"type": "error", "error_code": code} in state["completion_state_events"]
+    assert state["completion_state_events_after_timeout"] == [{"type": "error", "error_code": "close_error"}]
+
+
+@pytest.mark.asyncio
+async def test_vad_timeout_uses_the_last_turn_activity(tmp_path, prepared, monkeypatch, caplog):
+    sample = _samples(tmp_path)[0]
+    monkeypatch.setattr(runner, "SERVER_VAD_TAIL_S", 0.0)
+    monkeypatch.setattr(runner, "_SERVER_TURN_SETTLE_S", 0.3)
+    monkeypatch.setattr(runner, "_drain_timeout_s", lambda duration: 0.6)
+
+    async def handler(socket):
+        async def stream_reply():
+            while True:
+                await socket.send(json.dumps({"type": "response.output_text.delta", "response_id": "r", "delta": "."}))
+                await asyncio.sleep(0.02)
+
+        reply = None
+        try:
+            async for raw in socket:
+                kind = json.loads(raw)["type"]
+                if kind == "session.update":
+                    await socket.send(json.dumps({"type": "session.created"}))
+                elif kind == "input_audio_buffer.append" and reply is None:
+                    await socket.send(json.dumps({"type": "input_audio_buffer.speech_started", "item_id": "clip"}))
+                    await socket.send(json.dumps({"type": "input_audio_buffer.speech_stopped", "item_id": "clip"}))
+                    await socket.send(json.dumps({"type": "response.created", "response": {"id": "r"}}))
+                    reply = asyncio.create_task(stream_reply())
+                elif kind == "session.close":
+                    await socket.send(json.dumps({"type": "response.done", "response": {"id": "r"}}))
+                    await socket.send(json.dumps({"type": "session.closed"}))
+                    return
+        finally:
+            if reply is not None:
+                reply.cancel()
+                await asyncio.gather(reply, return_exceptions=True)
+
+    async with websockets.serve(handler, "127.0.0.1", 0) as server:
+        result = await runner.generate_sample(
+            sample.sample,
+            url=f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1/realtime",
+            model="mock",
+            ref_audio=None,
+            prepared=prepared,
+            output_root=tmp_path,
+            turn_detection="server_vad",
+            defer_artifacts=True,
+        )
+    state = result.diagnostics["drain_timeout_state"]
+    assert state["quiet_for_s"] < state["settle_required_s"] == 0.3
+    assert state["quiet_window_satisfied"] is False
+    assert state["normal_terminal_decision"] is False
+    assert state["settled_silence_terminal_decision"] is None
+    assert state["unfinished_response_ids"] == ["r"]
+    logged = next(message for message in caplog.messages if message.startswith("duplex drain timeout state: "))
+    logged_state = json.loads(logged.split(": ", 1)[1])
+    assert logged_state["unfinished_response_ids"] == ["r"]
+    assert logged_state["quiet_window_satisfied"] is False
+    assert logged_state["settled_silence_terminal_decision"] is None
+    assert state["completion_event_type_counts"]["input_audio_buffer.speech_stopped"] == 1
+    assert state["completion_state_events"][:2] == [
+        {"type": "input_audio_buffer.speech_started", "item_id": "clip"},
+        {"type": "input_audio_buffer.speech_stopped", "item_id": "clip"},
+    ]
+    assert state["completion_state_events_after_timeout"] == [{"type": "response.done", "response_id": "r"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("turn_detection", ["none", "server_vad"])
+@pytest.mark.parametrize(
+    ("queued_reply", "after_drain_check"),
+    [("none", False), ("completed", False), ("stalled", False), ("completed", True), ("stalled", True)],
+)
+async def test_model_failure_drains_queued_responses(
+    tmp_path, prepared, monkeypatch, turn_detection, queued_reply, after_drain_check
+):
+    sample = _samples(tmp_path)[0]
+    error = {"code": "runtime_data_plane_unterminated_unit", "message": "Stage0 stopped without a unit terminator"}
+    monkeypatch.setattr(runner, "_drain_timeout_s", lambda duration: 0.3 if queued_reply == "stalled" else 5.0)
+    monkeypatch.setattr(runner, "SERVER_VAD_TAIL_S", 0.0)
+    trigger = "input_audio_buffer.commit" if turn_detection == "none" else "input_audio_buffer.append"
+    failed = False
+    checked_after_error = asyncio.Event()
+    queued_response = json.dumps({"type": "response.created", "response": {"id": "queued"}})
+    activity_name = "_completion_activity" if turn_detection == "none" else "turn_activity_count"
+    count_activity = getattr(runner, activity_name)
+
+    def observe_drain_check(events, *args, **kwargs):
+        if any(event.get("error") == error for event in events):
+            checked_after_error.set()
+        return count_activity(events, *args, **kwargs)
+
+    monkeypatch.setattr(runner, activity_name, observe_drain_check)
+
+    async def open_after_drain_check(socket):
+        await checked_after_error.wait()
+        await socket.send(queued_response)
+
+    async def handler(socket):
+        nonlocal failed
+        queued_acks = 0
+        queued_task = None
+        async for raw in socket:
+            event = json.loads(raw)
+            if event["type"] == "session.update":
+                await socket.send(json.dumps({"type": "session.created"}))
+            elif event["type"] == trigger and not failed:
+                failed = True
+                if turn_detection == "none":
+                    await socket.send(
+                        json.dumps(
+                            {
+                                "type": "input_audio_buffer.committed",
+                                "item_id": "clip",
+                                "event": {"processing_required": True, "epoch": 0},
+                            }
+                        )
+                    )
+                await socket.send(json.dumps({"type": "response.created", "response": {"id": "prior"}}))
+                await socket.send(json.dumps({"type": "response.done", "response": {"id": "prior"}}))
+                await socket.send(json.dumps({"type": "error", "error": error}))
+                if after_drain_check:
+                    queued_task = asyncio.create_task(open_after_drain_check(socket))
+                elif queued_reply != "none":
+                    await socket.send(queued_response)
+            elif event["type"] == "playback.ack" and event.get("response_id") == "queued":
+                queued_acks += 1
+                if queued_reply == "completed" and queued_acks == 2:
+                    await socket.send(
+                        json.dumps({"type": "response.output_text.delta", "response_id": "queued", "delta": "Tail."})
+                    )
+                    await socket.send(
+                        json.dumps({"type": "response.done", "response": {"id": "queued", "status": "completed"}})
+                    )
+            elif event["type"] == "session.close":
+                if queued_task is not None:
+                    queued_task.cancel()
+                    await asyncio.gather(queued_task, return_exceptions=True)
+                await socket.send(json.dumps({"type": "session.closed"}))
+                return
+
+    async with websockets.serve(handler, "127.0.0.1", 0) as server:
+        result = await runner.generate_sample(
+            sample.sample,
+            url=f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1/realtime",
+            model="mock",
+            ref_audio=None,
+            output_root=tmp_path,
+            prepared=prepared,
+            turn_detection=turn_detection,
+            defer_artifacts=True,
+        )
+    assert failed
+    assert error["code"] in result.error
+    assert result.metadata["server_errors"]
+    assert (result.metadata["drain_timeout"] is not None) is (queued_reply == "stalled")
+    assert result.metadata["unfinished_response_ids"] == (["queued"] if queued_reply == "stalled" else [])
+    assert result.metadata["response_done"] is (queued_reply == "completed")
+    if queued_reply == "completed":
+        assert [row["sentence"] for row in result.timed_sentences] == ["Tail."]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "delayed",
+    [
+        "processing_ack",
+        "speaking_reply",
+        "vad_speech_stop",
+        "error_before_ack",
+        "error_after_ack",
+        "failed_response_before_ack",
+    ],
+)
+async def test_prior_model_error_cannot_finish_new_input(tmp_path, prepared, monkeypatch, delayed):
+    sample = _samples(tmp_path)[0]
+    error = {"code": "runtime_data_plane_unterminated_unit", "message": "Earlier unit failed"}
+    server_vad = delayed == "vad_speech_stop"
+    monkeypatch.setattr(runner, "_COMPLETION_SETTLE_S", 0.05)
+    monkeypatch.setattr(runner, "_SERVER_TURN_SETTLE_S", 0.05)
+    monkeypatch.setattr(runner, "_drain_timeout_s", lambda duration: 0.4 if server_vad else 3.0)
+    monkeypatch.setattr(runner, "SERVER_VAD_TAIL_S", 0.0)
+
+    async def handler(socket):
+        async def emit(kind, **fields):
+            await socket.send(json.dumps({"type": kind, **fields}))
+
+        async def finish_clip():
+            if delayed == "failed_response_before_ack":
+                await emit("response.created", response={"id": "old-failure"})
+                await emit("error", error=error)
+                await emit("response.done", response={"id": "old-failure", "status": "failed"})
+            elif delayed == "error_before_ack":
+                await emit("error", error=error)
+            if delayed in ("processing_ack", "error_before_ack", "failed_response_before_ack"):
+                await asyncio.sleep(0.4)
+            await emit(
+                "duplex.input.processed",
+                event={"item_id": "clip", "epoch": 0, "model_turn_id": 2, "model_listen": False},
+            )
+            if delayed == "error_after_ack":
+                await emit("error", error=error)
+            if delayed in ("speaking_reply", "error_after_ack"):
+                await asyncio.sleep(0.4)
+            await emit(
+                "response.created",
+                response={"id": "clip-reply", "metadata": {"duplex_event": {"epoch": 0, "model_turn_id": 2}}},
+            )
+            await emit("response.output_text.delta", response_id="clip-reply", delta="Final reply.")
+            await emit("response.done", response={"id": "clip-reply", "status": "completed"})
+
+        final_reply = None
+        try:
+            async for raw in socket:
+                kind = json.loads(raw)["type"]
+                if kind == "session.update":
+                    if delayed in ("processing_ack", "speaking_reply", "vad_speech_stop"):
+                        await emit("error", error=error)
+                    await emit("response.created", response={"id": "earlier"})
+                    await emit("response.done", response={"id": "earlier", "status": "completed"})
+                    await emit("session.created")
+                elif kind == "input_audio_buffer.append" and server_vad:
+                    await emit("input_audio_buffer.speech_started", item_id="later-speech")
+                elif kind == "input_audio_buffer.commit":
+                    await emit(
+                        "input_audio_buffer.committed", item_id="clip", event={"epoch": 0, "processing_required": True}
+                    )
+                    final_reply = asyncio.create_task(finish_clip())
+                elif kind == "session.close":
+                    await emit("session.closed")
+                    return
+        finally:
+            if final_reply is not None:
+                final_reply.cancel()
+                await asyncio.gather(final_reply, return_exceptions=True)
+
+    async with websockets.serve(handler, "127.0.0.1", 0) as server:
+        result = await runner.generate_sample(
+            sample.sample,
+            url=f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1/realtime",
+            model="mock",
+            ref_audio=None,
+            output_root=tmp_path,
+            prepared=prepared,
+            turn_detection="server_vad" if server_vad else "none",
+            defer_artifacts=True,
+        )
+    assert error["code"] in result.error
+    if server_vad:
+        assert result.metadata["drain_timeout"]
+        assert not result.metadata["response_done"]
+        state = result.diagnostics["drain_timeout_state"]
+        assert state["unfinished_response_ids"] == []
+        assert state["normal_terminal_decision"] is False
+        assert state["completion_state_events"][-1] == {
+            "type": "input_audio_buffer.speech_started",
+            "item_id": "later-speech",
+        }
+    else:
+        assert result.metadata["drain_timeout"] is None
+        assert result.metadata["response_done"]
+        assert [row["sentence"] for row in result.timed_sentences] == ["Final reply."]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["reply", "listen", "stalled", "absent"])
+async def test_deferred_commit_drains_past_an_unattributed_error(tmp_path, prepared, monkeypatch, outcome):
+    sample = _samples(tmp_path)[0]
+    monkeypatch.setattr(runner, "_COMPLETION_SETTLE_S", 0.05)
+    monkeypatch.setattr(runner, "_drain_timeout_s", lambda duration: 1.0)
+    error = {"code": "runtime_data_plane_unterminated_unit", "message": "Earlier queued unit failed"}
+    tail_reached = False
+
+    async def handler(socket):
+        nonlocal tail_reached
+
+        async def emit(kind, **fields):
+            await socket.send(json.dumps({"type": kind, **fields}))
+
+        tail_due_at = math.inf
+        async for raw in socket:
+            kind = json.loads(raw)["type"]
+            if kind == "session.update":
+                await emit("response.created", response={"id": "earlier"})
+                await emit("session.created", session={"capabilities": {"chunk_period_ms": 40}})
+            elif kind == "input_audio_buffer.commit":
+                await emit(
+                    "input_audio_buffer.committed",
+                    item_id="clip",
+                    event={"epoch": 0, "overlap_deferred": True, "response_create_deferred": True},
+                )
+                await emit("response.done", response={"id": "earlier", "status": "completed"})
+                await emit("error", error=error)
+                tail_due_at = time.monotonic() + 0.25
+            elif kind == "input_audio_buffer.append" and not tail_reached and time.monotonic() >= tail_due_at:
+                # Only a client still draining beyond the ordinary quiet window sends this padding.
+                tail_reached = True
+                if outcome in ("reply", "stalled"):
+                    await emit("response.created", response={"id": "clip-reply"})
+                    if outcome == "reply":
+                        await emit("response.output_text.delta", response_id="clip-reply", delta="Final reply.")
+                        await emit("response.done", response={"id": "clip-reply", "status": "completed"})
+                elif outcome == "listen":
+                    await emit("response.listen", response={"metadata": {"model_listen": True}})
+            elif kind == "session.close":
+                await emit("session.closed")
+                return
+
+    async with websockets.serve(handler, "127.0.0.1", 0) as server:
+        result = await runner.generate_sample(
+            sample.sample,
+            url=f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1/realtime",
+            model="mock",
+            ref_audio=None,
+            output_root=tmp_path,
+            prepared=prepared,
+            turn_detection="none",
+            defer_artifacts=True,
+        )
+
+    assert tail_reached
+    assert error["code"] in result.error
+    assert result.metadata["response_done"] is (outcome in ("reply", "listen"))
+    assert (result.metadata["drain_timeout"] is not None) is (outcome == "stalled")
+    assert result.metadata["unfinished_response_ids"] == (["clip-reply"] if outcome == "stalled" else [])
+    assert [row["sentence"] for row in result.timed_sentences] == (["Final reply."] if outcome == "reply" else [])
+
+
+@pytest.mark.asyncio
 async def test_drain_settles_when_the_committed_clip_gets_only_a_listen(tmp_path, prepared, monkeypatch):
     """A model that answers the committed clip by listening still settles.
 
@@ -906,6 +1323,7 @@ async def test_drain_settles_when_the_committed_clip_gets_only_a_listen(tmp_path
                 await socket.send(json.dumps({"type": "session.created"}))
             elif event["type"] == "input_audio_buffer.commit":
                 await socket.send(json.dumps({"type": "input_audio_buffer.committed"}))
+                await socket.send(json.dumps({"type": "error", "error": {"code": "playback_ack_too_late"}}))
                 # No response is created for the clip: the model listens.
                 listen = {"type": "response.listen", "response": {"metadata": {"model_listen": True}}}
                 await socket.send(json.dumps(listen))
