@@ -269,6 +269,8 @@ the API returns `200` with `data[0].b64_json`.
     - `evidence/sample_*.jpg` — output previews at the original dimensions;
     - `replay/tests/qwen2.1 temp/` — fixed prompts and condition images
       (`t2i`, anchor, `edit1`–`edit4`, `ref1`–`ref4`);
+    - `replay/clean_checkout/` — clean-worktree edit replay: command,
+      log, metrics, and output image (`1/1` successful);
     - `environment.json`, `image_digest.txt`, `model_base.txt`,
       `model_turbo.txt`, and `SHA256SUMS`.
 
@@ -279,7 +281,9 @@ the API returns `200` with `data[0].b64_json`.
   `status=200` rows (its median is a spot check, not the table N); confirm
   `delta_mb = peak_mb - baseline_mb`; check that sample dimensions match the
   workload resolution; and copy `replay/tests/qwen2.1 temp/` into `<repo>/tests/`
-  to rerun any table cell with the exact prompts and condition images.
+  to rerun any table cell with the exact prompts and condition images. The
+  `replay/clean_checkout/` log records the public CLI edit replay from a
+  detached worktree with no tracked changes.
 - **Without the bundle**: rerun the Command and Benchmark client with the same
   image digest and inputs. Table values are comparable within the limits above.
 - **Scope**: only A3 was remeasured on v0.34.0; A2/A5 and the 910B1 numbers are
