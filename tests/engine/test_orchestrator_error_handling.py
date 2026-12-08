@@ -563,7 +563,7 @@ async def test_streaming_input_to_mrv2_downstream_stage_fails_with_client_error(
         error_msg = await _wait_for_error_message(fixture, request_id="req-stream")
         assert error_msg.fatal is False
         assert error_msg.status_code == 400
-        assert "stage 1 runs on model_runner v2" in error_msg.error
+        assert "stage 1 supports turn-based requests only" in error_msg.error
         assert stage0.add_request_calls == [] and stage1.add_request_calls == []
         assert fixture.thread.is_alive()
         assert "req-stream" not in fixture.orchestrator.request_states

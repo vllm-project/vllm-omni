@@ -810,21 +810,28 @@ def register_stage_with_omni_master(
     )
 
 
-def fetch_deployment_id(*, omni_master_address: str, omni_master_port: int) -> str:
+def fetch_deployment_id(
+    *,
+    omni_master_address: str,
+    omni_master_port: int,
+    stage_init_timeout: int = _DEFAULT_STARTUP_TIMEOUT_S,
+) -> str:
     """Read the head's deployment id before this process builds connectors.
 
     Head and ``--headless`` can name the same master differently (``127.0.0.1``
     versus a hostname). Hashing those strings would put their shared-memory
     markers in different directories. The head generates one id and serves it
-    on the registration socket.
+    on the registration socket. If the caller passes a nonpositive timeout,
+    this fetch uses the default bounded wait for the master.
     """
+    timeout_s = stage_init_timeout if stage_init_timeout > 0 else _DEFAULT_STARTUP_TIMEOUT_S
     reg_ctx = zmq.Context()
     try:
         reg_sock: zmq.Socket = reg_ctx.socket(zmq.DEALER)  # type: ignore[attr-defined]
         try:
             reg_sock.connect(f"tcp://{omni_master_address}:{omni_master_port}")
             reg_sock.send(msgspec.msgpack.encode({"query": "deployment_id"}))
-            if not reg_sock.poll(timeout=_DEFAULT_STARTUP_TIMEOUT_S * 1_000):
+            if not reg_sock.poll(timeout=timeout_s * 1_000):
                 raise RuntimeError(
                     f"Timed out waiting for deployment id from OmniMasterServer "
                     f"({omni_master_address}:{omni_master_port})."
@@ -1625,11 +1632,13 @@ def launch_headless_diffusion_replicas(
     per_replica_devices: list[str | None],
     config_path: str,
     replica_bind_address: str | None = None,
+    stage_init_timeout: int = _DEFAULT_STARTUP_TIMEOUT_S,
 ) -> None:
     """Prepare diffusion config, launch replicas, monitor, and clean up."""
     expected_deployment_id = fetch_deployment_id(
         omni_master_address=omni_master_address,
         omni_master_port=omni_master_port,
+        stage_init_timeout=stage_init_timeout,
     )
     omni_transfer_config = stage_init_utils.load_omni_transfer_config_for_model(
         model,
