@@ -1250,7 +1250,17 @@ P99 IMAGE_GENERATION (ms):               2734.65
 
 Use the same pattern with `--endpoint /v1/images/edits` or `--endpoint /v1/videos` (and model-specific `--extra-body` as needed). Pure image/video runs omit the Text Result section when there is no generated text.
 
-Example (`/v1/videos`, Wan2.2 text-to-video served with `vllm serve Wan-AI/Wan2.2-T2V-A14B-Diffusers --omni --port 8091`). No separate benchmark script is needed:
+Example (`/v1/videos`, Wan2.2 text-to-video served with `vllm serve Wan-AI/Wan2.2-T2V-A14B-Diffusers --omni --port 8091`). No separate benchmark script is needed.
+
+The random dataset builds its prompts with a tokenizer. This Diffusers checkpoint keeps its tokenizer files under `tokenizer/`, not at the repository root, so `--model` alone cannot load it. Download that folder to a local snapshot first and pass it with `--tokenizer`, as the Qwen-Image example above does:
+
+```bash
+hf download Wan-AI/Wan2.2-T2V-A14B-Diffusers \
+  --include "tokenizer/*" \
+  --local-dir ~/models/Wan-AI/Wan2.2-T2V-A14B-Diffusers
+```
+
+Then run the benchmark:
 
 ```bash
 vllm bench serve --omni \
@@ -1258,6 +1268,7 @@ vllm bench serve --omni \
   --base-url http://127.0.0.1:8091 \
   --dataset-name random \
   --model Wan-AI/Wan2.2-T2V-A14B-Diffusers \
+  --tokenizer ~/models/Wan-AI/Wan2.2-T2V-A14B-Diffusers/tokenizer \
   --num-prompts 4 \
   --max-concurrency 1 \
   --random-input-len 64 \
