@@ -102,6 +102,7 @@ class QwenImageCFGParallelMixin(CFGParallelMixin, ProgressBarMixin):
                 self._current_timestep = t
 
                 timestep = t.expand(latents.shape[0]).to(device=latents.device, dtype=latents.dtype)
+                model_timestep = timestep / 1000
 
                 latent_model_input = latents
                 if image_latents is not None:
@@ -109,7 +110,7 @@ class QwenImageCFGParallelMixin(CFGParallelMixin, ProgressBarMixin):
 
                 positive_kwargs = {
                     "hidden_states": latent_model_input,
-                    "timestep": timestep / 1000,
+                    "timestep": model_timestep,
                     "guidance": guidance,
                     "encoder_hidden_states_mask": prompt_embeds_mask,
                     "encoder_hidden_states": prompt_embeds,
@@ -120,7 +121,7 @@ class QwenImageCFGParallelMixin(CFGParallelMixin, ProgressBarMixin):
                 if do_true_cfg:
                     negative_kwargs = {
                         "hidden_states": latent_model_input,
-                        "timestep": timestep / 1000,
+                        "timestep": model_timestep,
                         "guidance": guidance,
                         "encoder_hidden_states_mask": negative_prompt_embeds_mask,
                         "encoder_hidden_states": negative_prompt_embeds,

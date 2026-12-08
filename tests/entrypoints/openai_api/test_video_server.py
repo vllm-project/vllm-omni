@@ -211,18 +211,199 @@ def test_remote_diffusion_stage_enables_borrowed_frames_for_both_video_responses
         handler.shutdown()
 
 
+@pytest.mark.parametrize(
+    ("model_class_name", "preencode_flag"),
+    [("WanPipeline", {"preencode_mp4": True}), ("MiniMaxH3Pipeline", {})],
+    ids=["explicit-flag", "model-default"],
+)
 @pytest.mark.parametrize("batch_frames", [0, -1, True, 1.5, "17", None])
-def test_preencode_rejects_invalid_batch_frames_before_generation(batch_frames):
+def test_preencode_rejects_invalid_batch_frames_before_generation(batch_frames, model_class_name, preencode_flag):
     engine = FakeAsyncOmni()
+    engine.model_class_name = model_class_name
     handler = OmniOpenAIServingVideo.for_diffusion(engine, model_name="test-model")
     request = VideoGenerationRequest(
-        prompt="test", extra_params={"preencode_mp4": True, "preencode_batch_frames": batch_frames}
+        prompt="test", extra_params={**preencode_flag, "preencode_batch_frames": batch_frames}
     )
     try:
         with pytest.raises(HTTPException, match="preencode_batch_frames") as exc:
             asyncio.run(handler.generate_video_bytes(request, "invalid-batch"))
         assert exc.value.status_code == 400
         assert engine.captured_prompt is None
+    finally:
+        handler.shutdown()
+
+
+def test_preencode_opt_out_skips_batch_frame_validation(mocker: MockerFixture):
+    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-video")
+    engine = FakeAsyncOmni()
+    engine.model_class_name = "MiniMaxH3Pipeline"
+    handler = OmniOpenAIServingVideo.for_diffusion(engine, model_name="test-model")
+    request = VideoGenerationRequest(prompt="test", extra_params={"preencode_mp4": False, "preencode_batch_frames": 0})
+    try:
+        asyncio.run(handler.generate_video_bytes(request, "opt-out"))
+        assert engine.captured_sampling_params_list is not None
+        assert engine.captured_sampling_params_list[0].extra_args["preencode_mp4"] is False
+    finally:
+        handler.shutdown()
+
+
+def test_preencode_rejects_frame_interpolation_before_generation():
+    engine = FakeAsyncOmni()
+    handler = OmniOpenAIServingVideo.for_diffusion(engine, model_name="test-model")
+    request = VideoGenerationRequest(
+        prompt="test", enable_frame_interpolation=True, extra_params={"preencode_mp4": True}
+    )
+    try:
+        with pytest.raises(HTTPException, match="enable_frame_interpolation") as exc:
+            asyncio.run(handler.generate_video_bytes(request, "interpolated"))
+        assert exc.value.status_code == 400
+        assert engine.captured_prompt is None
+    finally:
+        handler.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("request_fields", "expect_worker_mp4", "expected_fps"),
+    [
+        ({}, True, 24),
+        ({"fps": 24}, True, 24),
+        ({"fps": 12}, False, 12),
+        ({"fps": 12, "extra_params": {"preencode_mp4": False}}, False, 12),
+        ({"extra_params": {"preencode_mp4": False}}, False, 24),
+    ],
+)
+def test_h3_default_preencode_keeps_the_requested_frame_rate(
+    mocker: MockerFixture, request_fields, expect_worker_mp4, expected_fps
+):
+    engine = FakeAsyncOmni()
+    engine.model_class_name = "MiniMaxH3Pipeline"
+    handler = OmniOpenAIServingVideo.for_diffusion(engine, model_name="test-model")
+    frames = np.zeros((6, 24, 32, 3), dtype=np.uint8)
+    captured = {}
+
+    async def fake_run_generation(prompt, gen_params, request_id, **kwargs):
+        captured["extra_args"] = dict(gen_params.extra_args)
+        # Like the H3 worker, a pre-encoded MP4 is always muxed at the model's native 24 fps.
+        if gen_params.extra_args.get("preencode_mp4"):
+            video = mux_video_audio_bytes(frames, fps=24, video_codec_options={"preset": "ultrafast"})
+        else:
+            video = frames
+        return MockVideoResult([video], multimodal_output={"video": [video], "metadata": {"video": {"fps": 24.0}}})
+
+    mocker.patch.object(handler, "_run_generation", side_effect=fake_run_generation)
+    try:
+        result = asyncio.run(
+            handler.generate_video_bytes(VideoGenerationRequest(prompt="test", **request_fields), "fps")
+        )
+        assert bool(captured["extra_args"].get("preencode_mp4")) is expect_worker_mp4
+        with av.open(io.BytesIO(result.video_bytes)) as container:
+            stream_fps = float(container.streams.video[0].average_rate)
+        assert stream_fps == expected_fps
+        assert result.video_metadata["fps"] == expected_fps
+    finally:
+        handler.shutdown()
+
+
+@pytest.mark.parametrize("interpolate", [False, True])
+def test_h3_default_preencode_skips_frame_interpolation_requests(mocker: MockerFixture, interpolate):
+    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-video")
+    engine = FakeAsyncOmni()
+    engine.model_class_name = "MiniMaxH3Pipeline"
+    handler = OmniOpenAIServingVideo.for_diffusion(engine, model_name="test-model")
+    request = VideoGenerationRequest(prompt="test", enable_frame_interpolation=interpolate)
+    try:
+        asyncio.run(handler.generate_video_bytes(request, "interp"))
+        assert engine.captured_sampling_params_list is not None
+        assert engine.captured_sampling_params_list[0].extra_args.get("preencode_mp4") is (
+            None if interpolate else True
+        )
+    finally:
+        handler.shutdown()
+
+
+@pytest.mark.parametrize("method", ["generate_video_bytes", "generate_videos"])
+def test_h3_ffmpeg_backend_skips_default_preencode(mocker: MockerFixture, method):
+    encoder = mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video."
+        + ("_encode_video_bytes" if method == "generate_video_bytes" else "encode_video_base64"),
+        return_value=b"fake-video" if method == "generate_video_bytes" else "fake-video",
+    )
+    engine = FakeAsyncOmni()
+    engine.model_class_name = "MiniMaxH3Pipeline"
+    handler = OmniOpenAIServingVideo.for_diffusion(engine, model_name="test-model")
+    request = VideoGenerationRequest(prompt="test", extra_params={"video_encoder_backend": "ffmpeg"})
+    try:
+        asyncio.run(getattr(handler, method)(request, "ffmpeg"))
+        assert engine.captured_sampling_params_list is not None
+        assert not engine.captured_sampling_params_list[0].extra_args.get("preencode_mp4")
+        assert encoder.call_args.kwargs["backend"] == "ffmpeg"
+    finally:
+        handler.shutdown()
+
+
+@pytest.mark.parametrize("method", ["generate_video_bytes", "generate_videos"])
+@pytest.mark.parametrize(
+    ("defaults", "extra_params"),
+    [
+        ({}, {"preencode_mp4": True, "video_encoder_backend": "ffmpeg"}),
+        ({"preencode_mp4": True}, {"video_encoder_backend": "ffmpeg"}),
+        ({"preencode_mp4": True, "video_encoder_backend": "ffmpeg"}, {}),
+    ],
+)
+def test_preencode_rejects_ffmpeg_backend_before_generation(method, defaults, extra_params):
+    engine = FakeAsyncOmni()
+    engine.default_sampling_params_list[0].extra_args.update(defaults)
+    handler = OmniOpenAIServingVideo.for_diffusion(engine, model_name="test-model")
+    request = VideoGenerationRequest(prompt="test", extra_params=extra_params)
+    try:
+        with pytest.raises(HTTPException, match="preencode_mp4 cannot be combined") as exc:
+            asyncio.run(getattr(handler, method)(request, "conflicting-encoder"))
+        assert exc.value.status_code == 400
+        assert engine.captured_prompt is None
+    finally:
+        handler.shutdown()
+
+
+@pytest.mark.parametrize("method", ["generate_video_bytes", "generate_videos"])
+@pytest.mark.parametrize("inherited", [False, True])
+def test_rejects_invalid_video_encoder_backend_before_generation(method, inherited):
+    engine = FakeAsyncOmni()
+    extra_params = {"video_encoder_backend": "bogus"}
+    if inherited:
+        engine.default_sampling_params_list[0].extra_args.update(extra_params)
+        extra_params = {}
+    handler = OmniOpenAIServingVideo.for_diffusion(engine, model_name="test-model")
+    request = VideoGenerationRequest(prompt="test", extra_params=extra_params)
+    try:
+        with pytest.raises(HTTPException, match="Unsupported video encoder backend") as exc:
+            asyncio.run(getattr(handler, method)(request, "invalid-encoder"))
+        assert exc.value.status_code == 400
+        assert engine.captured_prompt is None
+    finally:
+        handler.shutdown()
+
+
+@pytest.mark.parametrize("method", ["generate_video_bytes", "generate_videos"])
+@pytest.mark.parametrize("backend", ["pyav", "ffmpeg"])
+def test_video_encoder_backend_uses_merged_defaults(mocker: MockerFixture, method, backend):
+    encoder = mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video."
+        + ("_encode_video_bytes" if method == "generate_video_bytes" else "encode_video_base64"),
+        return_value=b"fake-video" if method == "generate_video_bytes" else "fake-video",
+    )
+    engine = FakeAsyncOmni()
+    engine.default_sampling_params_list[0].extra_args.update(preencode_mp4=True, video_encoder_backend="ffmpeg")
+    handler = OmniOpenAIServingVideo.for_diffusion(engine, model_name="test-model")
+    # A request may opt out of worker encoding and override the deployment's backend.
+    extra_params: dict[str, bool | str] = {"preencode_mp4": False}
+    if backend == "pyav":
+        extra_params["video_encoder_backend"] = backend
+    request = VideoGenerationRequest(prompt="test", extra_params=extra_params)
+    try:
+        asyncio.run(getattr(handler, method)(request, "inherited-encoder"))
+        assert engine.captured_sampling_params_list is not None
+        assert engine.captured_sampling_params_list[0].extra_args["preencode_mp4"] is False
+        assert encoder.call_args.kwargs["backend"] == backend
     finally:
         handler.shutdown()
 
@@ -1271,6 +1452,37 @@ def test_i2v_video_generation_with_image_reference_form(test_client, mocker: Moc
     assert input_image.size == (40, 24)
 
 
+def test_i2v_video_generation_rejects_oversized_image_url(test_client, monkeypatch):
+    async_client = httpx.AsyncClient
+
+    def _client_factory(*args, **kwargs):
+        return async_client(
+            *args,
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(
+                    200,
+                    headers={"content-length": "5"},
+                    content=b"12345",
+                )
+            ),
+            **kwargs,
+        )
+
+    monkeypatch.setattr(video_api_utils, "MAX_IMAGE_INPUT_BYTES", 4)
+    monkeypatch.setattr(video_api_utils.httpx, "AsyncClient", _client_factory)
+
+    response = test_client.post(
+        "/v1/videos",
+        data={
+            "prompt": "reject oversized reference",
+            "image_reference": json.dumps({"image_url": "https://93.184.216.34/large.png"}),
+        },
+    )
+
+    assert response.status_code == 400
+    assert "exceeds" in response.json()["detail"]
+
+
 def test_i2v_video_generation_follows_allowed_image_redirect(test_client, mocker: MockerFixture, monkeypatch):
     requested_paths = []
     async_client = httpx.AsyncClient
@@ -1295,7 +1507,7 @@ def test_i2v_video_generation_follows_allowed_image_redirect(test_client, mocker
         "/v1/videos",
         data={
             "prompt": "A fox running through snow.",
-            "image_reference": json.dumps({"image_url": "https://example.com/redirect.png"}),
+            "image_reference": json.dumps({"image_url": "https://93.184.216.34/redirect.png"}),
         },
     )
 
@@ -1622,6 +1834,34 @@ def test_h3_regenerate_forwards_a_maskless_draft(test_client, mocker: MockerFixt
     assert "video_noise_mask" not in multi_modal_data and "audio_noise_mask" not in multi_modal_data
     # A 2K regenerate is never continued, so its job is not tagged for the latent cache.
     assert "latent_cache_key" not in engine.captured_sampling_params_list[0].extra_args
+
+
+@pytest.mark.parametrize(
+    ("model_class_name", "extra_params", "expected"),
+    [
+        ("MiniMaxH3Pipeline", None, True),
+        ("MiniMaxH3Pipeline", {"preencode_mp4": False}, False),
+        (None, None, None),
+    ],
+)
+def test_complete_mp4_requests_preencode_by_model_default(
+    test_client, mocker: MockerFixture, model_class_name, extra_params, expected
+):
+    mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
+        return_value=b"fake-video",
+    )
+    engine = test_client.app.state.openai_serving_video._engine_client
+    if model_class_name is not None:
+        engine.model_class_name = model_class_name
+    data = {"prompt": "A red fox in fresh snow."}
+    if extra_params is not None:
+        data["extra_params"] = json.dumps(extra_params)
+
+    response = test_client.post("/v1/videos/sync", data=data)
+
+    assert response.status_code == 200
+    assert engine.captured_sampling_params_list[0].extra_args.get("preencode_mp4") is expected
 
 
 def test_latent_edit_fields_are_rejected_for_models_without_capability(test_client):
@@ -2388,8 +2628,9 @@ def test_audio_sample_rate_comes_from_model_config(test_client, mocker: MockerFi
         audio_sample_rate=None,
         video_codec_options=None,
         frame_converter=None,
+        backend="pyav",
     ):
-        del video, fps, audio, video_codec_options, frame_converter
+        del video, fps, audio, video_codec_options, frame_converter, backend
         audio_sample_rates.append(audio_sample_rate)
         return b"fake-video"
 
@@ -4460,6 +4701,73 @@ def test_h3_control_upload_contract(endpoint, mode, test_client, mocker):
             path = captured[key]
             assert isinstance(path, str)
             assert not Path(path).exists()
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+@pytest.mark.parametrize("path_source", ["filename", "extra_params"])
+def test_h3_control_cleanup_preserves_client_named_file(endpoint, path_source, test_client, mocker, tmp_path):
+    _mock_encode_video_bytes(mocker)
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "MiniMaxH3Pipeline"
+    engine.controlnet_model_path = "/configured/control.safetensors"
+    sentinel = tmp_path / "keep.mp4"
+    sentinel.write_bytes(b"unrelated server file")
+    fields = {"prompt": "Follow the control.", "control_type": "canny"}
+    if path_source == "extra_params":
+        fields["extra_params"] = json.dumps({"canny": {"control_path": str(sentinel)}})
+    response = test_client.post(
+        endpoint,
+        data=fields,
+        files={"control_reference": (str(sentinel), _make_test_video_bytes(), "video/mp4")},
+    )
+    if path_source == "extra_params":
+        assert response.status_code == 400
+        assert "server-local" in response.json()["detail"]
+        assert engine.captured_prompt is None
+        assert asyncio.run(api_server.VIDEO_STORE.list_values()) == []
+    else:
+        assert response.status_code == 200, response.text
+        if not endpoint.endswith("/sync"):
+            _wait_for_status(test_client, response.json()["id"], VideoGenerationStatus.COMPLETED.value)
+        path = engine.captured_prompt["multi_modal_data"]["minimax_h3_control"]["control_path"]
+        assert path != str(sentinel)
+        assert not Path(path).exists()
+    assert sentinel.read_bytes() == b"unrelated server file"
+
+
+def test_h3_control_cleanup_when_task_cancelled_before_start(test_client, mocker):
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "MiniMaxH3Pipeline"
+    engine.controlnet_model_path = "/configured/control.safetensors"
+    created = []
+    original_mkstemp = video_generation_helpers.tempfile.mkstemp
+    original_upsert = api_server.VIDEO_TASKS.upsert
+
+    def track(*args, **kwargs):
+        result = original_mkstemp(*args, **kwargs)
+        created.append(Path(result[1]))
+        return result
+
+    async def cancel_before_start(video_id, task):
+        task.cancel()
+        await original_upsert(video_id, task)
+
+    mocker.patch.object(video_generation_helpers.tempfile, "mkstemp", side_effect=track)
+    mocker.patch.object(api_server.VIDEO_TASKS, "upsert", side_effect=cancel_before_start)
+    video_bytes = _make_test_video_bytes()
+    response = test_client.post(
+        "/v1/videos",
+        data={"prompt": "Cancel before generation.", "control_type": "canny"},
+        files={
+            "control_reference": ("hint.mp4", video_bytes, "video/mp4"),
+            "source_reference": ("source.mp4", video_bytes, "video/mp4"),
+            "mask_reference": ("mask.png", _make_test_image_bytes(), "image/png"),
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert len(created) == 3
+    _wait_until(lambda: all(not path.exists() for path in created))
+    assert engine.captured_prompt is None
 
 
 @pytest.mark.parametrize(("endpoint", "with_hint"), [("/v1/videos/sync", False), ("/v1/videos", True)])
