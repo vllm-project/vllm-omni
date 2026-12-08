@@ -16,6 +16,7 @@ import msgspec
 import torch
 import zmq
 
+from ..utils.config import MOONCAKE_COMPLETION_PROTOCOLS, validate_mooncake_completion_config
 from ..utils.logging import get_connector_logger
 from ..utils.memory_pool import BufferAllocator, ManagedBuffer
 from ..utils.serialization import OmniSerializer
@@ -181,15 +182,7 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
         self.protocol = config.get("protocol", "rdma")
         if os.environ.get("MC_TCP_PROTO") == "1":
             raise ValueError("Mooncake protocol v2 requires acknowledged TCP completion; unset MC_TCP_PROTO=1")
-        try:
-            self.native_tcp_proto_version = int(config.get("native_tcp_proto_version", 0))
-        except (TypeError, ValueError) as exc:
-            raise ValueError("native_tcp_proto_version must be an integer") from exc
-        if self.protocol.lower() == "tcp" and self.native_tcp_proto_version != 2:
-            raise ValueError(
-                "Mooncake TCP requires native_tcp_proto_version=2; "
-                "the installed SDK capability must be verified explicitly"
-            )
+        self.native_tcp_proto_version = validate_mooncake_completion_config(config)
 
         # --- RDMA Device Configuration ---
         # Specify device names to filter (comma-separated), or empty for all devices.
@@ -240,7 +233,7 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
         exposes a stronger capability, and reuse the acknowledged-completion
         handshake already used by TCP.
         """
-        return self.protocol.lower() in {"tcp", "rdma"}
+        return self.protocol.lower() in MOONCAKE_COMPLETION_PROTOCOLS
 
     def _has_acknowledged_completion(self, peer_version: int | None) -> bool:
         """Check the local and peer completion capability as one predicate."""
@@ -710,7 +703,7 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
             resp = req_socket.recv()
             if resp == INFO_NOT_FOUND:
                 return None
-            query_resp = msgspec.msgpack.decode(resp, type=QueryResponse)
+            query_resp: QueryResponse = msgspec.msgpack.decode(resp, type=QueryResponse)
             return {
                 "source_host": host,
                 "protocol_version": query_resp.protocol_version,
@@ -1464,7 +1457,7 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
             if payload.startswith(QUERY_INFO):
                 self._handle_query_request(response_queue, notify_addr, identity, payload[len(QUERY_INFO) :])
                 return
-            meta = msgspec.msgpack.decode(payload, type=MooncakeAgentMetadata)
+            meta: MooncakeAgentMetadata = msgspec.msgpack.decode(payload, type=MooncakeAgentMetadata)
             # Legacy consumers release memory on any error. Reject before
             # invoking the SDK; mixed-version transfers are not supported.
             if meta.protocol_version != _PROTOCOL_VERSION:
@@ -1522,7 +1515,7 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
     def _handle_query_request(self, response_queue: queue.Queue, notify_addr: str, identity, payload):
         """Handle metadata query request."""
         try:
-            query = msgspec.msgpack.decode(payload, type=QueryRequest)
+            query: QueryRequest = msgspec.msgpack.decode(payload, type=QueryRequest)
 
             with self._local_buffers_lock:
                 item = self._local_buffers.get(query.request_id)

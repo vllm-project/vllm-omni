@@ -16,6 +16,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 def _prepare_unconstructed_get(connector):
     connector.protocol = "rdma"
+    connector.native_tcp_proto_version = 2
     connector._state_lock = threading.RLock()
     connector._req_local = threading.local()
     connector._closing = False
@@ -268,6 +269,7 @@ def test_mooncake_connector_defaults_missing_host_to_detected_ip(monkeypatch: py
         {
             "zmq_port": 50051,
             "memory_pool_size": 4096,
+            "native_tcp_proto_version": 2,
         }
     )
     try:
@@ -291,6 +293,7 @@ def test_mooncake_get_counts_zmq_timeout_separately(mocker: MockerFixture):
             "source_port": 1234,
             "data_size": 8,
             "protocol_version": 2,
+            "native_tcp_proto_version": 2,
         }
     )
     recv_buffer = mocker.Mock()
@@ -316,6 +319,7 @@ def test_mooncake_get_counts_cuda_sync_failure_as_error(mocker: MockerFixture):
             "source_port": 1234,
             "data_size": 8,
             "protocol_version": 2,
+            "native_tcp_proto_version": 2,
         }
     )
     recv_buffer = mocker.Mock()

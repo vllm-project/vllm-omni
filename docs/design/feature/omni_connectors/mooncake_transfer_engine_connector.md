@@ -75,18 +75,32 @@ stages:
 | `sender_host` | `None` | **Internal.** Receiver-side only — dynamically resolved via `update_sender_info()`. Not needed in YAML. |
 | `sender_zmq_port` | `None` | **Internal.** Receiver-side only — defaults to the sender's adjusted port. Not needed in YAML. |
 | `device_name` | `""` | RDMA device name (e.g., `"mlx5_0"`). Empty for auto-detect. Can also be set via `RDMA_DEVICE_NAME` env var. |
-| `native_tcp_proto_version` | `0` | Acknowledged-completion capability; set to `2` on both endpoints. |
+| `native_tcp_proto_version` | `0` | Verified acknowledged-completion capability; TCP and RDMA reject startup unless set to `2`. Required on both endpoints. |
 
 #### RDMA Transport Guard
 
 > **Required on both endpoints:** set `native_tcp_proto_version: 2` for
-> `protocol: "rdma"` or `protocol: "tcp"`. Missing or mismatched values are
-> rejected before a destination is published or native WRITE is submitted.
+> `protocol: "rdma"` or `protocol: "tcp"`. Missing or unsupported local values
+> fail stage configuration preflight before workers launch, including lazy KV
+> connectors. Direct connector construction also checks before native engine,
+> pool or listener initialization. Peer checks remain before publishing a
+> destination or submitting native WRITE.
 
 For `protocol: "rdma"`, startup verifies local HCA availability unless
 `MC_FORCE_HCA=1` delegates that check to the native SDK; `MC_FORCE_TCP` is
 rejected. Topology discovery does not prove the effective transport, so the
 capability requirement applies even when an HCA is found.
+
+#### Migrating Existing RDMA Profiles
+
+Existing RDMA profiles, including `vllm_omni/deploy/hunyuan_image_3_moe.yaml`,
+require an explicit capability declaration. Verify acknowledged TCP completion
+in the installed SDK/build on **both endpoints**, including possible fallback,
+then set `native_tcp_proto_version: 2` under the connector's `extra` mapping.
+For Hunyuan, uncomment the declaration in `connectors.rdma_connector.extra`,
+which is shared by the AR output and DiT input. This is an operator assertion,
+not automatic SDK detection; it does not enable TCP v2 or upgrade the SDK.
+Upgrade or replace incompatible SDK builds before declaring support.
 
 #### ZMQ Port Offset Scheme
 

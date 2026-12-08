@@ -1,18 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Receive deadlines and ambiguous WRITE ownership; no native SDK or GPU needed."""
+"""Startup capability, receive deadlines and WRITE ownership; no native SDK or GPU needed."""
 
 import ctypes
 import socket
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import msgspec
 import pytest
 import torch
+import yaml
 import zmq
 
 from vllm_omni.distributed.omni_connectors.connectors import mooncake_transfer_engine_connector as module
+from vllm_omni.distributed.omni_connectors.utils.config import ConnectorSpec, OmniTransferConfig
+from vllm_omni.distributed.omni_connectors.utils.initialization import get_stage_connector_config
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
 
@@ -116,6 +121,50 @@ def receive(receiver, metadata, key="key", budget=1):
     return receiver.get_with_deadline("0", "1", key, metadata, deadline=time.monotonic() + budget)
 
 
+def test_close_reclaims_idle_socket_before_receiver_thread_exits(connectors):
+    """Completed transfers must not leave close() waiting on another thread's cache."""
+    sender, receiver = connectors("sender", protocol="tcp"), connectors(protocol="tcp")
+    metadata = publish(sender)
+    endpoint = {name: metadata[name] for name in ("source_host", "source_port")}
+    received = threading.Event()
+    release_worker = threading.Event()
+    cached_sockets = []
+
+    def receive_and_hold():
+        try:
+            result, size = receiver.get("0", "1", "key", endpoint)
+            assert result == {"value": 42} and size > 0
+            cached_sockets.extend(receiver._req_local.cache.values())
+            assert len(cached_sockets) == 1
+            received.set()
+            release_worker.wait()
+        finally:
+            cache = getattr(receiver._req_local, "cache", {})
+            for sock in cache.values():
+                sock.close(linger=0)
+            cache.clear()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        worker = executor.submit(receive_and_hold)
+        try:
+            assert received.wait(5), "receive did not complete"
+            assert not worker.done() and not cached_sockets[0].closed
+            eventually(lambda: sender._active_handlers == 0)
+            assert len(sender.engine.calls) == 1
+            for connector in (sender, receiver):
+                assert connector.allocator.free_blocks == [(0, connector.pool_size)]
+
+            closer = executor.submit(receiver.close)
+            closer.result(timeout=5)
+            assert not worker.done()
+            assert receiver.pool is None
+            assert receiver.engine.unregistered.is_set()
+            assert receiver.zmq_ctx.closed and cached_sockets[0].closed
+        finally:
+            release_worker.set()
+            worker.result(timeout=5)
+
+
 def test_late_success_retains_both_ends_and_defers_close(connectors):
     sender, receiver = connectors("sender"), connectors()
     metadata = publish(sender)
@@ -199,12 +248,65 @@ def test_expired_deadline_never_allocates_or_submits(connectors):
     assert not hasattr(receiver._req_local, "deadline")
 
 
+@pytest.mark.parametrize("protocol", ["tcp", "rdma"])
 @pytest.mark.parametrize("capability", [0, 1, 3])
-def test_tcp_requires_exact_acknowledged_native_capability(connectors, capability):
+def test_requires_exact_acknowledged_native_capability(connectors, monkeypatch, protocol, capability):
+    def unexpected_startup(*args):
+        pytest.fail("incompatible capability reached resource initialization")
+
+    for name in ("_init_engine", "_init_pool", "_init_listener"):
+        monkeypatch.setattr(module.MooncakeTransferEngineConnector, name, unexpected_startup)
     with pytest.raises(ValueError, match="native_tcp_proto_version=2"):
-        connectors(protocol="tcp", native_tcp_proto_version=capability)
-    connector = connectors(protocol="tcp", native_tcp_proto_version=2)
-    assert connector.native_tcp_proto_version == 2
+        connectors(protocol=protocol, native_tcp_proto_version=capability)
+
+
+@pytest.fixture
+def hunyuan_rdma_options(monkeypatch):
+    path = Path(__file__).resolve().parents[3] / "vllm_omni/deploy/hunyuan_image_3_moe.yaml"
+    profile = yaml.safe_load(path.read_text(encoding="utf-8"))
+    sender_name = profile["stages"][0]["output_connectors"]["to_stage_1"]
+    receiver_name = profile["stages"][1]["input_connectors"]["from_stage_0"]
+    assert sender_name == receiver_name
+    spec = profile["connectors"][sender_name]
+    assert spec["name"] == "MooncakeTransferEngineConnector"
+    for name in ("MC_TCP_PROTO", "MC_FORCE_TCP", "MC_FORCE_HCA", "RDMA_DEVICE_NAME"):
+        monkeypatch.delenv(name, raising=False)
+    return dict(spec["extra"])
+
+
+@pytest.mark.parametrize("role", ["sender", "receiver"])
+def test_hunyuan_rdma_requires_migration_before_startup(monkeypatch, hunyuan_rdma_options, role):
+    # Bypass connectors(): its default capability would hide the shipped profile's omission.
+    assert "native_tcp_proto_version" not in hunyuan_rdma_options
+    options = {**hunyuan_rdma_options, "host": "127.0.0.1", "role": role}
+    monkeypatch.setattr(module, "TransferEngine", Engine)
+
+    def unexpected_startup(*args):
+        pytest.fail("incompatible configuration reached native engine, pool or listener initialization")
+
+    for name in ("_init_engine", "_init_pool", "_init_listener"):
+        monkeypatch.setattr(module.MooncakeTransferEngineConnector, name, unexpected_startup)
+    with pytest.raises(ValueError, match="native_tcp_proto_version=2"):
+        module.MooncakeTransferEngineConnector(options)
+
+
+@pytest.mark.parametrize("metadata_mode", ["inline", "queried"])
+def test_hunyuan_rdma_explicit_capability_transfers(connectors, hunyuan_rdma_options, metadata_mode):
+    # The fake engine models verified completion. This is not native RDMA validation.
+    # Keep the shipped options except for local test addresses/ports; the fixture
+    # substitutes a small CPU pool instead of allocating the configured 4 GiB.
+    options = {**hunyuan_rdma_options, "native_tcp_proto_version": 2}
+    options.pop("host")
+    options.pop("zmq_port")
+    sender, receiver = connectors("sender", **options), connectors(**options)
+    metadata = publish(sender)
+    if metadata_mode == "queried":
+        metadata = {name: metadata[name] for name in ("source_host", "source_port")}
+    result, size = receiver.get("0", "1", "key", metadata)
+    assert result == {"value": 42}
+    assert size > 0
+    assert len(sender.engine.calls) == 1
+    assert not receiver._pending_receives
 
 
 def test_tcp_capability_mismatch_rejects_before_native_submission(connectors):
@@ -437,3 +539,48 @@ def test_missing_source_is_a_safe_rejection(connectors, monkeypatch):
     assert not sender.engine.calls
     assert not receiver._pending_receives
     assert len(allocated) == 1 and allocated[0]._released
+
+
+@pytest.fixture
+def hunyuan_transfer_config():
+    path = Path(__file__).resolve().parents[3] / "vllm_omni/deploy/hunyuan_image_3_moe.yaml"
+    profile = yaml.safe_load(path.read_text(encoding="utf-8"))
+    sender, receiver = profile["stages"][:2]
+    edge = (str(sender["stage_id"]), str(receiver["stage_id"]))
+    name = sender["output_connectors"][f"to_stage_{edge[1]}"]
+    assert receiver["input_connectors"][f"from_stage_{edge[0]}"] == name
+    return OmniTransferConfig(connectors={edge: ConnectorSpec(**profile["connectors"][name])})
+
+
+@pytest.mark.parametrize("stage_id", [0, 1])
+def test_hunyuan_missing_capability_fails_before_stage_launch(hunyuan_transfer_config, stage_id):
+    with pytest.raises(ValueError, match="native_tcp_proto_version=2"):
+        get_stage_connector_config(hunyuan_transfer_config, stage_id)
+
+
+@pytest.mark.parametrize("stage_id", [0, 1])
+def test_hunyuan_declared_capability_passes_stage_preflight(hunyuan_transfer_config, stage_id, monkeypatch):
+    from vllm_omni.distributed.omni_connectors.factory import OmniConnectorFactory
+
+    def unexpected_creation(*args, **kwargs):
+        pytest.fail("stage configuration validation must not instantiate a native connector")
+
+    monkeypatch.setattr(OmniConnectorFactory, "create_connector", unexpected_creation)
+    hunyuan_transfer_config.connectors[("0", "1")].extra["native_tcp_proto_version"] = 2
+    result = get_stage_connector_config(hunyuan_transfer_config, stage_id)
+    edge_key = "to_stage_1" if stage_id == 0 else "from_stage_0"
+    assert result[edge_key]["spec"]["extra"]["native_tcp_proto_version"] == 2
+
+
+def test_mooncake_preflight_ignores_edges_of_other_stages(hunyuan_transfer_config):
+    assert get_stage_connector_config(hunyuan_transfer_config, 2) == {}
+
+
+@pytest.mark.parametrize("name", ["SharedMemoryConnector", "MoriTransferEngineConnector", "MooncakeStoreConnector"])
+def test_stage_preflight_preserves_other_backend_defaults(name):
+    config = OmniTransferConfig(connectors={("0", "1"): ConnectorSpec(name=name)})
+    assert get_stage_connector_config(config, 1)["from_stage_0"]["spec"]["name"] == name
+
+
+def test_stage_preflight_without_transfer_config():
+    assert get_stage_connector_config(None, 0) == {}
