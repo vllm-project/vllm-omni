@@ -729,9 +729,8 @@ class LingBotWorldCausalDMDPipeline(
             transformer_config,
             quant_config=getattr(od_config, "quantization_config", None),
             prefix="transformer",
+            npu_fused_rmsnorm=npu_fused_rmsnorm,
         )
-        if npu_fused_rmsnorm:
-            self.transformer.enable_npu_qk_rmsnorm()
 
         from vllm_omni.experimental.ar_diffusion.worldkv import WorldKVConfig
 

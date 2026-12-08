@@ -102,9 +102,11 @@ class _FakeTransformerFactory:
     last_call: tuple[object, object, str]
 
     @classmethod
-    def from_config(cls, config, *, quant_config=None, prefix=""):
+    def from_config(cls, config, *, quant_config=None, prefix="", npu_fused_rmsnorm=False):
         cls.last_call = (config, quant_config, prefix)
-        return _RecordingTransformer()
+        transformer = _RecordingTransformer()
+        transformer.npu_fused_rmsnorm = npu_fused_rmsnorm
+        return transformer
 
 
 class _Cache:
@@ -1515,18 +1517,12 @@ def test_first_frame_condition_and_camera_fold_match_transformer_contract() -> N
 @pytest.mark.parametrize(
     "config_value", [{}, {"lingbot_npu_fused_rmsnorm": False}, {"lingbot_npu_fused_rmsnorm": True}]
 )
-def test_pipeline_configures_npu_qk_rmsnorm(monkeypatch: pytest.MonkeyPatch, config_value: dict) -> None:
-    enabled_transformers = []
-
-    def enable(model):
-        enabled_transformers.append(model)
-
-    monkeypatch.setattr(_RecordingTransformer, "enable_npu_qk_rmsnorm", enable, raising=False)
+def test_pipeline_configures_npu_qk_rmsnorm(config_value: dict) -> None:
     config = _od_config()
     config.model_config.update(config_value)
     pipeline = _pipeline(_load_pipeline_module(), od_config=config)
 
-    assert enabled_transformers == ([pipeline.transformer] if config_value.get("lingbot_npu_fused_rmsnorm") else [])
+    assert pipeline.transformer.npu_fused_rmsnorm is config_value.get("lingbot_npu_fused_rmsnorm", False)
 
 
 @pytest.mark.parametrize("value", ["true", 1, 0, None])
