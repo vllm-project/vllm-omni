@@ -359,7 +359,7 @@
     ]
   },
 {
-    "test_name": "test_minimax_h3_t2v_dlo_50step_4npu_a3",
+    "test_name": "test_minimax_h3_t2v_resident_50step_4npu_a3",
     "mark": [
       {
         "hardware_marks": {
@@ -372,7 +372,7 @@
       "full_model",
       "diffusion"
     ],
-    "description": "MiniMax-H3 T2VA at 50 steps and 5 s of video requested by duration (1344x768, no frame count in the request) with 4-card distributed layerwise offload (DLO), USP4, encoder-TP4 and VAE-PP4 tile on Ascend A3, serving through the MindIE-SD (mindiesd) operator path",
+    "description": "MiniMax-H3 T2VA at 50 steps and 5 s of video requested by duration (1344x768, no frame count in the request) on 4 cards with the DiT resident, the adaLN weights kept on the host and the text encoder layer-offloaded, USP4, encoder-TP4 and VAE-PP4 tile on Ascend, serving through the MindIE-SD (mindiesd) operator path",
     "server_params": {
       "model": "MiniMaxAI/MiniMax-H3/FL2VA",
       "serve_args": {
@@ -382,16 +382,22 @@
         "usp": 4,
         "ring": 1,
         "text-encoder-tp-size": 4,
+        "diffusion-attention-backend": "FLASH_ATTN",
         "vae-patch-parallel-size": 4,
         "vae-parallel-mode": "tile",
         "vae-use-tiling": true,
+        "diffusion-offload-config": {
+          "mode": "layer",
+          "components": ["text_encoder"]
+        },
+        "cache-config": {
+          "minimax_h3_adaln_cache": true,
+          "minimax_h3_adaln_offload": true
+        },
+        "enforce-eager": true,
         "stage-init-timeout": 1800,
         "init-timeout": 1800,
-        "enable-diffusion-pipeline-profiler": true,
-        "enable-distributed-layerwise-offload": true,
-        "dlo-no-use-allgather": true,
-        "dlo-resident-layers": 8,
-        "enforce-eager": true
+        "enable-diffusion-pipeline-profiler": true
       }
     },
     "benchmark_params": [
