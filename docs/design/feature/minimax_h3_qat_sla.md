@@ -285,7 +285,9 @@ activations before quantization; it never silently promotes them. BF16 is the
 validated H3 execution type. The codec also accepts FP32 for numerical reference
 tests, which does not establish FP32 native-GEMM support.
 
-This path requires distributed layerwise offload to be disabled. Nonzero
+H3 rejects transformer layerwise, distributed layerwise and submodule offload
+after resolving both partitions' quantization policies, including disk-detected
+C7. Text-encoder-only offload is retained. Nonzero
 storage offsets in pooled packed-byte weights require a separate C7
 compatibility change. It is not included here.
 
@@ -301,3 +303,42 @@ test-only sparse/linear oracle before the output projection. It checks both
 FP4 GEMM calls, FP8 sparse dispatch and suffix padding. RoPE is explicitly
 disabled in this small test; it does not establish position-encoding parity.
 The test skips when the SLA backend or its numerical reference is absent.
+
+## Selector and dispatch evidence
+
+The nonconstant A5 test has separate fixed-map and production-selector cases.
+The fixed map isolates sparse-kernel numerics. The production case runs
+MindIE-SD pooling, K centering and top-k on the native C7 projections, checks
+indices against an independent CPU reference and requires a score margin
+greater than one. Both cases check FP4/FP8 dispatch counts and padding.
+
+For composition evidence, identify this PR's revision, the SLA revision and
+the combined source tree. Run with both implementations installed, retain
+the JUnit report and require zero failures and zero skipped cases. An
+optional-dependency skip is not a passing composition result.
+
+```bash
+python -m pytest -q -rA \
+  tests/diffusion/quantization/test_mxfp4_c7_npu.py \
+  tests/diffusion/models/minimax_h3/test_minimax_h3_qat_npu.py \
+  -m 'core_model and npu and A5 and cards_1' --run-level core_model \
+  --junitxml=c7-sla-npu.xml -o junit_family=legacy
+```
+
+For a complete FL2VA request, save the fixed conditioning input, prompt, seed,
+checkpoint recipe, software versions and decoded audio/video output. Record
+operator dispatch counts with the existing profiler's `/start_profile` and
+`/stop_profile` endpoints. Enable the diagnostic service with
+`--profiler-config '{"profiler":"torch","torch_profiler_dir":"/path/to/traces"}'`
+and stop profiling after the complete request returns.
+
+Some torch-npu builds record inside daemon workers but cannot automatically
+export parsed traces there. Decode the saved framework records in a separate
+process using the same torch-npu build. Preserve each rank's raw-record hash,
+exact operator names and filtered CPU events. Count `npu::npu_quant_matmul`
+and `mindiesd::block_sparse_attention` separately; nested ACLNN events can
+corroborate dispatch but must not be added to the same call count.
+
+These are CPU operator-dispatch counts, not device-kernel counts. A once-only
+execution log cannot provide them. Keep profiled diagnostic requests outside
+unprofiled latency statistics.

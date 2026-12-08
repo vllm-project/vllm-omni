@@ -218,8 +218,9 @@ def test_h3_fake_linears_load_and_execute_without_sla(h3_npu_parallel, recipe, e
         assert linear.weight.dtype == torch.bfloat16
 
 
+@pytest.mark.parametrize("selector", ["fixed", "production"])
 @torch.inference_mode()
-def test_native_c7_fp8_sla_nonconstant_reference(h3_npu_parallel, monkeypatch, record_property):
+def test_native_c7_fp8_sla_nonconstant_reference(h3_npu_parallel, monkeypatch, record_property, selector):
     pytest.importorskip(
         "vllm_omni.diffusion.attention.backends.sla_fp8",
         reason="FP8 SLA composition requires PR #11089",
@@ -266,13 +267,33 @@ def test_native_c7_fp8_sla_nonconstant_reference(h3_npu_parallel, monkeypatch, r
         else:
             value = torch.linspace(0.9, 1.1, param.numel()).reshape(param.shape)
         values[name] = value.to(param.dtype)
+    if selector == "production":
+        structured = torch.zeros(2, 3, 128, 256, dtype=torch.bfloat16)
+        for head in range(2):
+            structured[head, 0, :64, 1] = 1
+            structured[head, 1, :64, 2 + head] = 1
+            structured[head, 1, 64:, 0] = 1
+            structured[head, 2, :64, 4] = 1
+            structured[head, 2, 64:, 4] = -1
+        values["blocks.0.attn.qkv_proj.weight"] = structured.reshape(768, 256)
+        values["blocks.0.attn.out_proj.weight"] = torch.eye(256, dtype=torch.bfloat16)
+        for name in ("q_norm", "k_norm"):
+            values[f"blocks.0.attn.{name}.weight"].fill_(1)
     assert values.keys() <= model.load_weights(values.items())
     for linear in (attention.qkv_proj, attention.out_proj):
         linear.quant_method.process_weights_after_loading(linear)
         assert linear.weight.dtype in (torch.int8, torch.uint8)
 
-    length, total = 1313, 1408
+    length, total = (1280 if selector == "production" else 1313), 1408
     x = (torch.randn(total, 256, generator=generator) * 0.3).to(torch.bfloat16)
+    if selector == "production":
+        x.zero_()
+        block_ids = torch.arange(length) // 64
+        x[:length, 0] = 1
+        x[:length, 1] = torch.where(block_ids % 2 == 0, 1, -1)
+        x[:length, 2] = (block_ids == 3).float() - (block_ids == 11).float()
+        x[:length, 3] = (block_ids == 7).float() - (block_ids == 17).float()
+        x[:length, 4] = (block_ids % 5 - 2).float() / 4
     x[length:] = 256
     qkv_weight = values["blocks.0.attn.qkv_proj.weight"].reshape(2, 3, 128, 256)
     qkv_weight = qkv_weight.permute(1, 0, 2, 3).reshape(768, 256)
@@ -284,14 +305,38 @@ def test_native_c7_fp8_sla_nonconstant_reference(h3_npu_parallel, monkeypatch, r
         )
         tensor.copy_((normalized * values[f"blocks.0.attn.{name}.weight"].float()).to(torch.bfloat16))
     expected_qkv = tuple(tensor.transpose(0, 1).unsqueeze(0).contiguous() for tensor in (q, k, v))
-    mask = torch.zeros(1, 2, 21, 21, dtype=torch.int8)
-    for head in range(2):
-        for row in range(21):
-            mask[0, head, row, (7 * row + 3 * head + 20) % 21] = 1
+    blocks_count = (length + 63) // 64
+    mask = torch.zeros(1, 2, blocks_count, blocks_count, dtype=torch.int8)
+    if selector == "production":
+        ref_q, ref_k = (tensor.float() for tensor in expected_qkv[:2])
+        ref_k = ref_k - ref_k.mean(-2, keepdim=True)
+        pooled_q = ref_q.reshape(1, 2, blocks_count, 64, 128).mean(-2)
+        pooled_k = ref_k.reshape(1, 2, blocks_count, 64, 128).mean(-2)
+        scores = pooled_q @ pooled_k.transpose(-1, -2)
+        best = scores.topk(2, dim=-1)
+        margin = (best.values[..., 0] - best.values[..., 1]).min().item()
+        assert margin > 1.0
+        mask.scatter_(-1, best.indices[..., :1], 1)
+        expected_indices = torch.tensor([[3, 11], [7, 17]])[:, torch.arange(blocks_count) % 2]
+        torch.testing.assert_close(best.indices[0, ..., 0], expected_indices, atol=0, rtol=0)
+        record_property("selector_min_score_margin", margin)
+    else:
+        for head in range(2):
+            for row in range(blocks_count):
+                mask[0, head, row, (7 * row + 3 * head + 20) % blocks_count] = 1
+    production_select = attention.sla_module._block_map
+    selector_calls = []
 
-    def select(q_arg, k_arg, *_args):
+    def select(q_arg, k_arg, *args):
+        selector_calls.append(selector)
         for actual, expected in zip((q_arg, k_arg), expected_qkv[:2]):
             torch.testing.assert_close(actual.cpu(), expected, atol=0.02, rtol=0.02)
+        if selector == "production":
+            selected, indices, kept = production_select(q_arg, k_arg, *args)
+            torch.testing.assert_close(selected.cpu(), mask, atol=0, rtol=0)
+            torch.testing.assert_close(indices.cpu(), best.indices[..., :1], atol=0, rtol=0)
+            assert kept == 1
+            return selected, indices, kept
         return mask.to("npu"), None, 1
 
     monkeypatch.setattr(attention.sla_module, "_block_map", select)
@@ -321,6 +366,10 @@ def test_native_c7_fp8_sla_nonconstant_reference(h3_npu_parallel, monkeypatch, r
     hidden = sparse_expected.to(torch.bfloat16) + linear_expected.to(torch.bfloat16)
     hidden = hidden.squeeze(0).transpose(0, 1).reshape(length, 256)
     expected = torch.nn.functional.linear(c7_qdq(hidden), c7_qdq(values["blocks.0.attn.out_proj.weight"]))
+    assert selector_calls == [selector]
+    record_property("native_c7_dispatch_count", len(fp4_calls))
+    record_property("fp8_sla_dispatch_count", len(fp8_calls))
+    record_property("production_selector_calls", int(selector == "production"))
     record_property("native_composition_max_abs", (actual[:length] - expected).abs().max().item())
     torch.testing.assert_close(actual[:length], expected, atol=0.04, rtol=0.02)
     assert torch.count_nonzero(actual[length:]) == 0

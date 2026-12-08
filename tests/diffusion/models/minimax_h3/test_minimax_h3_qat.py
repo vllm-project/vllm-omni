@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -13,9 +14,70 @@ from vllm_omni.diffusion.models.minimax_h3.qat import (
     is_serialized_mxfp4,
     resolve_h3_transformer_checkpoint,
     resolve_h3_transformer_quant_config,
+    validate_h3_transformer_offload,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
+
+
+@pytest.mark.parametrize("from_disk", [False, True])
+@pytest.mark.parametrize(
+    "offload_options, rejected",
+    [
+        ({"enable_layerwise_offload": True}, True),
+        ({"enable_distributed_layerwise_offload": True}, True),
+        ({"enable_distributed_layerwise_offload": True, "dlo_use_allgather": False}, True),
+        ({"enable_submodule_offload": True}, True),
+        ({"diffusion_offload_config": {"mode": "layer", "components": ["dit"]}}, True),
+        (
+            {
+                "diffusion_offload_config": {
+                    "mode": "layer",
+                    "components": ["dit", "text_encoder"],
+                    "layer_options": {"dit": {"weight_transfer": "allgather"}},
+                }
+            },
+            True,
+        ),
+        ({"diffusion_offload_config": {"mode": "layer", "components": ["text_encoder"]}}, False),
+        (
+            {
+                "diffusion_offload_config": {
+                    "mode": "layer",
+                    "components": ["text_encoder"],
+                    "layer_options": {"text_encoder": {"weight_transfer": "allgather"}},
+                }
+            },
+            False,
+        ),
+        ({"enable_cpu_offload": True}, False),
+        ({}, False),
+    ],
+)
+def test_native_c7_rejects_resolved_dit_block_offload(from_disk, offload_options, rejected):
+    from vllm_omni.diffusion.offloader.config import resolve_offload
+    from vllm_omni.quantization import build_quant_config
+
+    metadata = {"quant_method": "mxfp4", "mxfp4_recipe": "mxfp4_c7"}
+    requested = None if from_disk else build_quant_config(metadata)
+    resolved = resolve_h3_transformer_quant_config(requested, metadata, diffusers_weights=False, runtime_lora=False)
+    offload = resolve_offload(SimpleNamespace(**offload_options))
+    if rejected:
+        with pytest.raises(ValueError, match="native C7 does not support transformer"):
+            validate_h3_transformer_offload(resolved, offload)
+    else:
+        validate_h3_transformer_offload(resolved, offload)
+
+
+@pytest.mark.parametrize("method", [None, "mxfp4", "mxfp4_fake"])
+def test_other_quantization_policies_keep_dit_offload(method):
+    from vllm_omni.diffusion.offloader.config import resolve_offload
+    from vllm_omni.quantization import build_quant_config
+
+    validate_h3_transformer_offload(
+        build_quant_config(method), resolve_offload(SimpleNamespace(enable_distributed_layerwise_offload=True))
+    )
+
 
 _WeightCall = tuple[str, torch.Tensor, tuple[int, ...]]
 

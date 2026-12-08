@@ -839,9 +839,11 @@ The first implementation uses unfused C7 encoding; benchmark complete requests
 before claiming latency improvements.
 
 Keep `mxfp4_scale_alg=0` and both W4A8 fallback lists empty for C7; conflicting
-settings and serialized MX weights are rejected. Use this recipe with
-distributed layerwise offload disabled. Packed-byte weights with nonzero
-storage offsets need a separate compatibility change.
+settings and serialized MX weights are rejected. H3 rejects this recipe with
+transformer layerwise, distributed layerwise or submodule offload, including
+when C7 is selected from checkpoint metadata. These block-streaming backends
+can give packed-byte weights nonzero storage offsets and require a separate
+compatibility change. Text-encoder-only offload remains available.
 SLA is optional and is provided separately by the SLA backend; this recipe
 does not select or implement an attention backend.
 

@@ -1306,6 +1306,7 @@ class MiniMaxH3Pipeline(
             read_transformer_quant_metadata,
             resolve_h3_transformer_checkpoint,
             resolve_h3_transformer_quant_config,
+            validate_h3_transformer_offload,
         )
 
         tf_config = od_config.tf_model_config
@@ -1416,6 +1417,9 @@ class MiniMaxH3Pipeline(
                 "but a checkpoint declares quantization. "
                 "Use BF16 checkpoints or enable the matching quantization method."
             )
+        resolved_offload = resolve_offload(od_config)
+        for quant_config in (transformer_quant_config, ref_quant_config):
+            validate_h3_transformer_offload(quant_config, resolved_offload)
         from vllm_omni.quantization.fp8_config import SerializedPerChannelFp8Config
 
         if isinstance(transformer_quant_config, SerializedPerChannelFp8Config):

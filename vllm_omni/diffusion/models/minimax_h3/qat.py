@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
+    from vllm_omni.diffusion.offloader.config import ResolvedOffload
+
 
 @dataclass(frozen=True)
 class H3TransformerCheckpoint:
@@ -111,6 +113,23 @@ def read_transformer_quant_metadata(transformer_path: Path) -> dict[str, Any] | 
     if not isinstance(config, dict):
         raise ValueError(f"Expected a JSON object in MiniMax-H3 transformer config: {config_path}")
     return config.get("quantization_config")
+
+
+def validate_h3_transformer_offload(config: "QuantizationConfig | None", offload: "ResolvedOffload") -> None:
+    from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, OffloadStrategy
+
+    if (
+        config is not None
+        and config.get_name() == "mxfp4"
+        and getattr(config, "mxfp4_recipe", None) == "mxfp4_c7"
+        and offload.offloads(DIT_COMPONENT)
+        and offload.strategy
+        in (OffloadStrategy.LAYER_WISE, OffloadStrategy.DISTRIBUTED_LAYER_WISE, OffloadStrategy.SUBMODULE)
+    ):
+        raise ValueError(
+            "MiniMax-H3 native C7 does not support transformer layerwise, distributed layerwise or submodule offload; "
+            "disable DiT offload or select text_encoder-only offload"
+        )
 
 
 def resolve_h3_transformer_quant_config(
