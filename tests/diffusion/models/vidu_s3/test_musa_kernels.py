@@ -197,3 +197,60 @@ def test_musa_grouped_w4a8_linear_reference_parity(dtype: torch.dtype, gather: b
                     token_ref[tok] += gate_weights[tok, slot] * expert_out
         assert token_ref.abs().mean().item() > 0.05
         torch.testing.assert_close(reduced, token_ref.to(dtype), rtol=tol[0], atol=tol[1])
+
+
+@hardware_test(res={"musa": "S5000"}, num_cards=1)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_musa_pro_projection_shapes_reference_parity(dtype: torch.dtype) -> None:
+    dev = _require_musa()
+    torch.manual_seed(3)
+    tol = (1e-4, 1e-4) if dtype == torch.float32 else (1.6e-2, 1e-2)
+
+    m, k_dense, padded_k_dense, n_dense = 19, 16320, 16384, 4096
+    x_dense = torch.randn((m, k_dense), device=dev, dtype=dtype)
+    w_dense = torch.randint(0, 256, (n_dense, padded_k_dense // 2), device=dev, dtype=torch.uint8)
+    gs_dense = torch.randint(1, 16, (n_dense, padded_k_dense // 16), device=dev, dtype=torch.uint8)
+    cs_dense = torch.rand((n_dense,), device=dev, dtype=torch.float32) * 0.02 + 1e-3
+    inv_dense = torch.rand((padded_k_dense,), device=dev, dtype=torch.float32) * 1.5 + 0.5
+    out_dense = w4a8_linear(x_dense, w_dense, gs_dense, cs_dense, inv_dense)
+    ref_dense = _ref_w4a8_linear(x_dense, w_dense, gs_dense, cs_dense, inv_dense)
+    assert ref_dense.float().abs().mean().item() > 1.0
+    torch.testing.assert_close(out_dense, ref_dense, rtol=tol[0], atol=tol[1])
+
+    tokens, top_k, experts = 19, 8, 256
+    k_moe, n_moe = 4096, 512
+    indices = torch.randint(0, experts, (tokens, top_k), device=dev, dtype=torch.int32)
+    routing = dispatch(indices, experts)
+    x_moe = torch.randn((tokens, k_moe), device=dev, dtype=dtype)
+    gw = torch.randint(0, 256, (experts, n_moe, k_moe // 2), device=dev, dtype=torch.uint8)
+    ggs = torch.randint(1, 16, (experts, n_moe, k_moe // 16), device=dev, dtype=torch.uint8)
+    gcs = torch.rand((experts, n_moe), device=dev, dtype=torch.float32) * 0.02 + 1e-3
+    ginv = torch.rand((experts, k_moe), device=dev, dtype=torch.float32) * 1.5 + 0.5
+    out_moe = grouped_w4a8_linear(x_moe, gw, ggs, gcs, ginv, routing, gather=True)
+    ref_moe = torch.empty_like(out_moe)
+    for exp in range(experts):
+        lo = int(routing.row_offsets[exp].item())
+        hi = int(routing.row_offsets[exp + 1].item())
+        if hi > lo:
+            src = routing.token_indices[lo:hi].long()
+            ref_moe[lo:hi] = _ref_w4a8_linear(x_moe[src], gw[exp], ggs[exp], gcs[exp], ginv[exp])
+    assert ref_moe.float().abs().mean().item() > 1.0
+    torch.testing.assert_close(out_moe, ref_moe, rtol=tol[0], atol=tol[1])
+
+    k_fc2, n_fc2, experts_fc2 = 1920, 4096, 8
+    indices_fc2 = torch.randint(0, experts_fc2, (tokens, top_k), device=dev, dtype=torch.int32)
+    routing_fc2 = dispatch(indices_fc2, experts_fc2)
+    x_fc2 = torch.randn((tokens * top_k, k_fc2), device=dev, dtype=dtype)
+    gw2 = torch.randint(0, 256, (experts_fc2, n_fc2, k_fc2 // 2), device=dev, dtype=torch.uint8)
+    ggs2 = torch.randint(1, 16, (experts_fc2, n_fc2, k_fc2 // 16), device=dev, dtype=torch.uint8)
+    gcs2 = torch.rand((experts_fc2, n_fc2), device=dev, dtype=torch.float32) * 0.02 + 1e-3
+    ginv2 = torch.rand((experts_fc2, k_fc2), device=dev, dtype=torch.float32) * 1.5 + 0.5
+    out_fc2 = grouped_w4a8_linear(x_fc2, gw2, ggs2, gcs2, ginv2, routing_fc2, gather=False)
+    ref_fc2 = torch.empty_like(out_fc2)
+    for exp in range(experts_fc2):
+        lo = int(routing_fc2.row_offsets[exp].item())
+        hi = int(routing_fc2.row_offsets[exp + 1].item())
+        if hi > lo:
+            ref_fc2[lo:hi] = _ref_w4a8_linear(x_fc2[lo:hi], gw2[exp], ggs2[exp], gcs2[exp], ginv2[exp])
+    assert ref_fc2.float().abs().mean().item() > 1.0
+    torch.testing.assert_close(out_fc2, ref_fc2, rtol=tol[0], atol=tol[1])
