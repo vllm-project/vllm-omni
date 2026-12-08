@@ -6,20 +6,35 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
+from PIL import Image
 from torch import nn
+from transformers.feature_extraction_utils import BatchFeature
 from transformers.models.whisper.modeling_whisper import WhisperConfig
 
 from tests.helpers.mark import hardware_test
+from tests.model_executor.models.minicpmo_4_5.helpers import stage0_vision_runtime
 from vllm_omni.model_executor.models.minicpmo_4_5 import streaming_audio_encoder
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
+    _MiniCPMO45AudioEncodeRequest,
+    _MiniCPMO45Stage0SessionState,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
     MiniCPMO45OmniLLMForConditionalGeneration,
     MiniCPMWhisperEncoder,
     MultiModalProjector,
+    Resampler,
+    SiglipVisionConfig,
+    SiglipVisionTransformer,
 )
-from vllm_omni.model_executor.models.minicpmo_4_5.streaming_audio_encoder import StreamingAudioChunk
+from vllm_omni.model_executor.models.minicpmo_4_5.streaming_audio_encoder import (
+    StreamingAudioChunk,
+    StreamingAudioGraphEncoder,
+)
+from vllm_omni.model_executor.models.minicpmo_4_5.vision_fused import VisionGraphEncoder
 
 pytestmark = [pytest.mark.core_model]
 
@@ -34,6 +49,17 @@ _SCHEDULE: list[list[int | None]] = [
     [24, 24, 24, None],
     [25, 24, 23, 24],
 ]
+
+
+def test_streaming_graph_unit_must_fit_position_table(mocker):
+    encoder = mocker.Mock()
+    encoder.conv1.weight = SimpleNamespace(device=torch.device("cuda"), dtype=torch.float32)
+    encoder.config = SimpleNamespace(d_model=32, encoder_attention_heads=2)
+    encoder.embed_positions.weight = torch.empty(9, 32)
+    graph = StreamingAudioGraphEncoder(encoder, nn.Identity(), nn.Identity(), unit_frames=22, pool_step=1)
+    assert graph.unit_length == graph.max_positions == 9
+    with pytest.raises(ValueError, match="unit needs 10 positions, encoder has 9"):
+        StreamingAudioGraphEncoder(encoder, nn.Identity(), nn.Identity(), unit_frames=24, pool_step=1)
 
 
 def _thinker() -> Any:
@@ -147,6 +173,47 @@ def test_native_cache_can_switch_between_batched_and_single_units(monkeypatch) -
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize("batch_fails", [False, True])
+def test_stage0_ascend_audio_pairs_and_fallback(mocker, batch_fails):
+    """Keep two-row batches and disable them for the remaining groups after a failure."""
+    runtime = stage0_vision_runtime()
+    runtime._colocated_npu_duplex = True
+    states = [_MiniCPMO45Stage0SessionState(session_id=str(index)) for index in range(5)]
+    requests = [
+        _MiniCPMO45AudioEncodeRequest(
+            {
+                "audio_features": torch.full((1, N_MELS, 102), float(index)),
+                "audio_feature_lens": torch.tensor([102]),
+            },
+            state,
+        )
+        for index, state in enumerate(states)
+    ]
+    caches: list[object] = [object() for _ in requests]
+
+    def encode_pair(chunks):
+        assert len(chunks) == 2
+        if batch_fails:
+            raise RuntimeError("injected audio batch failure")
+        ids = [int(chunk.features[0, 0, 0]) for chunk in chunks]
+        return [torch.tensor(index) for index in ids], [caches[index] for index in ids]
+
+    batch = runtime._batched_audio_encoder_fn = mocker.Mock(side_effect=encode_pair)
+    single = mocker.patch.object(
+        runtime, "_stage_audio_embeddings", side_effect=lambda _feature, *, state: torch.tensor(int(state.session_id))
+    )
+
+    outputs = runtime._stage_audio_embeddings_batch(requests)
+
+    assert [int(output) for output in outputs if output is not None] == list(range(5))
+    assert batch.call_count == (1 if batch_fails else 2)
+    assert single.call_count == (5 if batch_fails else 1)
+    assert runtime._batched_audio_encoder_fn is (None if batch_fails else batch)
+    expected_caches: list[object] = [None] * 5 if batch_fails else [*caches[:4], None]
+    assert [state.audio_past_key_values for state in states] == expected_caches
+
+
+@pytest.mark.cpu
 def test_graph_build_honors_eager_without_engine_config() -> None:
     # The thinker keeps no vllm_config: the gate reads the flag __init__ stored.
     thinker = _thinker()
@@ -162,6 +229,7 @@ def test_graph_build_honors_eager_without_engine_config() -> None:
         (None, [1, 2], [1, 2]),
         (2, None, [1, 2]),
         (3, None, [1, 2, 3]),
+        (16, None, [1, 2, 4, 8, 16]),
         (64, None, [1, 2, 4, 8, 16, 32]),
         (3, [1, 2], [1, 2]),
     ],
@@ -223,6 +291,117 @@ def test_graph_build_captures_on_cuda(mocker) -> None:
             torch.testing.assert_close(output, saved, rtol=0, atol=0)
         previous_outputs.extend((output, output.clone()) for output in outputs)
     assert replay.call_count > 0
+
+
+@pytest.mark.cpu
+def test_isolated_graph_rejects_reentry_and_fences_work_on_error(mocker):
+    device = torch.device("cuda")
+    encoder = mocker.Mock()
+    encoder.conv1.weight = SimpleNamespace(device=device, dtype=torch.float32)
+    encoder.config = SimpleNamespace(d_model=32, encoder_attention_heads=2)
+    encoder.embed_positions.weight = torch.empty(40, 32)
+    event = mocker.patch("torch.Event").return_value
+    stream = mocker.patch("torch.accelerator.current_stream").return_value
+    graph = StreamingAudioGraphEncoder(
+        encoder, nn.Identity(), nn.Identity(), unit_frames=24, pool_step=1, isolated_pool=True
+    )
+    chunk = StreamingAudioChunk(torch.zeros((1, N_MELS, 24)), SimpleNamespace(length=0), 2, 2)
+
+    def reenter(*args):
+        graph.encode([chunk])
+
+    replay = mocker.patch.object(graph, "_replay", side_effect=reenter)
+    with pytest.raises(RuntimeError, match="Concurrent submissions"):
+        graph.encode([chunk])
+    replay.assert_called_once()
+    stream.wait_event.assert_called_once_with(event)
+    stream.record_event.assert_called_once_with(event)
+
+    replay.side_effect = None
+    graph.encode([chunk])
+    assert replay.call_count == stream.record_event.call_count == 2
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@torch.inference_mode()
+def test_camera_and_audio_append_matches_serial_eager_on_cuda(monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    # Deterministic host features, real stage-0 assembly, SigLIP/resampler and streaming Whisper.
+    runtime = stage0_vision_runtime()
+    del runtime._stage_vision_embeddings
+    thinker = runtime.thinker = _thinker()
+    vision = SiglipVisionConfig(
+        hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=2, image_size=4, patch_size=2
+    )
+    vision._attn_implementation = "eager"
+    thinker.vpm = SiglipVisionTransformer(vision)
+    thinker.resampler = Resampler(num_queries=64, embed_dim=24, num_heads=2, kv_dim=32, max_size=(2, 2))
+    thinker.resampler.query.normal_()
+    thinker.llm = SimpleNamespace(model=SimpleNamespace(embed_tokens=nn.Embedding(256, 24).to("cuda")))
+    thinker.eval().to("cuda")
+    thinker.config.vision_batch_size = 1
+    thinker.vision_packed_encode = True
+    thinker.vision_cuda_graph = False
+    runtime._batched_audio_encoder_fn = thinker.get_audio_embedding_streaming_batch
+    samples = N_MELS * 24
+    runtime.processor.get_streaming_chunk_size = lambda: samples
+    runtime.processor.process_audio_streaming = lambda pcm, **kwargs: BatchFeature(
+        {
+            "audio_features": torch.from_numpy(pcm).reshape(1, N_MELS, 24),
+            "audio_feature_lens": torch.tensor([24]),
+        }
+    )
+
+    def process_image(frames, **kwargs):
+        pixels = torch.from_numpy(np.array(frames[0])).permute(2, 0, 1).float().div(255)
+        return {"pixel_values": [[pixels.reshape(3, 2, 8)]], "tgt_sizes": [[[2, 2]]]}
+
+    runtime.processor.process_image = process_image
+    rng = np.random.default_rng(17)
+    appends = [
+        (rng.normal(size=samples).astype(np.float32), Image.fromarray(rng.integers(0, 256, (4, 4, 3), dtype=np.uint8)))
+        for _ in range(4)
+    ]
+
+    # An audio-only unit between camera units reuses the same graph on the owner stream.
+    appends.insert(3, (rng.normal(size=samples).astype(np.float32), None))
+
+    def run():
+        state = _MiniCPMO45Stage0SessionState(session_id="camera")
+        results = []
+        for pcm, frame in appends:
+            out = runtime._stage_prefill_embeddings_only(state, pcm, video_frames=[frame] if frame is not None else [])
+            assert out["success"], out
+            cache = state.audio_past_key_values
+            results.append((out["input_token_ids"], out["inputs_embeds"], cache.history(cache.length).clone()))
+        return results
+
+    expected = run()
+    thinker._enforce_eager = False
+    thinker.config.duplex_overlap_encoders = thinker.vision_cuda_graph = True
+    vision_graph = thinker._vision_graph_encoder = VisionGraphEncoder(thinker.vpm, thinker.resampler)
+    thinker.config.duplex_audio_encoder_cuda_graph_cache_buckets = [32]
+    thinker.config.duplex_audio_encoder_cuda_graph_batch_sizes = [1]
+    assert thinker.build_streaming_audio_graph_encoder(unit_frames=24)
+    graph = thinker._duplex_audio_cuda_graph_encoder
+    replay = graph._replay
+    replay_streams = []
+
+    def observe_replay(*args):
+        replay_streams.append(torch.accelerator.current_stream(graph.device))
+        return replay(*args)
+
+    monkeypatch.setattr(graph, "_replay", observe_replay)
+    actual = run()
+    assert vision_graph._managers
+    side, owner = runtime._audio_side_stream, torch.accelerator.current_stream(graph.device)
+    assert side != owner
+    assert replay_streams == [side, side, owner, side]
+    for (ids, embeds, kv), (want_ids, want_embeds, want_kv) in zip(actual, expected, strict=True):
+        assert ids == want_ids
+        torch.testing.assert_close(embeds, want_embeds, rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(kv, want_kv, rtol=1e-4, atol=1e-5)
 
 
 @pytest.mark.cpu
