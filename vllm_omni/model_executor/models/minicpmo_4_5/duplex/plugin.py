@@ -55,7 +55,11 @@ from vllm_omni.model_executor.common.request_outputs import coerce_int as _coerc
 from vllm_omni.model_executor.common.request_outputs import coerce_int_list as _coerce_int_list
 from vllm_omni.model_executor.common.request_outputs import first_completion as _first_completion
 from vllm_omni.model_executor.common.request_outputs import multimodal_output as _multimodal_output
-from vllm_omni.model_executor.models.minicpmo_4_5.config import COLOCATED_NPU_DUPLEX_KEY
+from vllm_omni.model_executor.models.minicpmo_4_5.config import (
+    COLOCATED_NPU_DUPLEX_KEY,
+    COLOCATED_NPU_DUPLEX_PLACEMENT_KEY,
+    MiniCPMODuplexPlacement,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.capabilities import (
     minicpmo45_native_capabilities,
 )
@@ -1014,20 +1018,21 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         self.data_plane.thinker_only = not self.deployment_capabilities(max_sessions=1).emits_audio
 
     def configure_resolved_stages(self, stages: Sequence[StageConfigType], *, local_full_pipeline: bool) -> None:
-        if self._pipeline_config is None or self._pipeline_config.model_type != "minicpmo_4_5":
-            return
         thinker = next((stage for stage in stages if stage.model_stage == "llm"), None)
         if thinker is None:
             logger.info("MiniCPM-o duplex preparation disabled: no Thinker stage")
             return
         extra = dict(thinker.runtime_config.additional_config or {})
+        extra.pop(COLOCATED_NPU_DUPLEX_PLACEMENT_KEY, None)
         device = (thinker.runtime_config.devices or "").strip()
         if extra.get(COLOCATED_NPU_DUPLEX_KEY) is False:
             reason = "disabled in the Thinker additional_config"
         elif not current_omni_platform.is_npu():
             reason = "requires Ascend"
         elif (
-            not local_full_pipeline
+            self._pipeline_config is None
+            or self._pipeline_config.model_type != "minicpmo_4_5"
+            or not local_full_pipeline
             or len(stages) != 3
             or {stage.model_stage for stage in stages} != {"llm", "tts", "code2wav"}
         ):
@@ -1043,15 +1048,12 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         ):
             reason = "requires local single-replica MRv2 stages sharing one device without parallel sharding"
         else:
-            extra[COLOCATED_NPU_DUPLEX_KEY] = True
+            extra[COLOCATED_NPU_DUPLEX_PLACEMENT_KEY] = MiniCPMODuplexPlacement.COLOCATED_SINGLE_NPU
             reason = None
+        thinker.runtime_config.additional_config = extra or None
         if reason is None:
-            thinker.runtime_config.additional_config = extra
             logger.info("MiniCPM-o duplex preparation eligible on device %s; the Thinker checks for 910B1", device)
         else:
-            if extra.get(COLOCATED_NPU_DUPLEX_KEY) is True:
-                del extra[COLOCATED_NPU_DUPLEX_KEY]
-                thinker.runtime_config.additional_config = extra or None
             logger.info("MiniCPM-o duplex preparation disabled: %s", reason)
 
     def validate_client_extra_body(self, extra_body: object) -> None:

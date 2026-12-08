@@ -14,7 +14,8 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 _MAX_VERIFIED_LAYOUTS = 128
-_FrameLayout = tuple[int, tuple[int, int], tuple[tuple[int, int], ...]]
+_FrameInput = tuple[int, tuple[int, int]]
+_FrameLayout = tuple[_FrameInput, tuple[tuple[int, int], ...]]
 
 
 class BF16VisionFrameProcessor:
@@ -32,6 +33,7 @@ class BF16VisionFrameProcessor:
         self._lookup = torch.from_numpy(normalized[0].T.copy()).to(torch.bfloat16).view(torch.uint16).numpy()
         self._channels = np.arange(3)[:, None, None]
         self._verified: dict[_FrameLayout, bool] = {}
+        self._checked_inputs: set[_FrameInput] = set()
         self._lock = Lock()
 
     @classmethod
@@ -83,13 +85,16 @@ class BF16VisionFrameProcessor:
     def _prepare(self, frame: Image.Image, max_slices: int) -> tuple[_FrameLayout, bool, dict[str, Any]] | None:
         if frame.mode != "RGB":
             return None
+        frame_input = (max_slices, frame.size)
+        if len(self._verified) >= _MAX_VERIFIED_LAYOUTS and frame_input not in self._checked_inputs:
+            return None
         patch_size = self.image_processor.patch_size
         tiles = self.image_processor.get_sliced_images(frame, max_slices)
         if not tiles or any(
             tile.mode != "RGB" or tile.width % patch_size or tile.height % patch_size for tile in tiles
         ):
             return None
-        layout = (max_slices, frame.size, tuple(tile.size for tile in tiles))
+        layout = (frame_input, tuple(tile.size for tile in tiles))
         verified = self._verified.get(layout)
         if verified is False:
             return None
@@ -118,5 +123,6 @@ class BF16VisionFrameProcessor:
             matches = False
         with self._lock:
             if layout in self._verified or len(self._verified) < _MAX_VERIFIED_LAYOUTS:
+                self._checked_inputs.add(layout[0])
                 self._verified[layout] = self._verified.get(layout, True) and matches
         return reference

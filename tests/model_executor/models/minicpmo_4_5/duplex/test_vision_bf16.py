@@ -101,5 +101,28 @@ def test_packing_failure_falls_back_to_checkpoint():
     assert processor.calls == 2
 
 
+def test_full_layout_cache_slices_a_new_frame_size_only_in_checkpoint(monkeypatch):
+    monkeypatch.setattr("vllm_omni.model_executor.models.minicpmo_4_5.duplex.vision_bf16._MAX_VERIFIED_LAYOUTS", 1)
+    processor = CheckpointProcessor()
+    fast = BF16VisionFrameProcessor.try_create(processor)
+    assert fast is not None
+    admitted = Image.new("RGB", (16, 18))
+    fast.process(admitted, 1)
+    assert fast.process(admitted, 1)["pixel_values"][0][0].dtype == torch.bfloat16
+
+    new_size = Image.new("RGB", (18, 20), (29, 131, 252))
+    expected = processor.process_image([new_size], max_slice_nums=1)
+    image_processor = processor.image_processor
+    with patch.object(image_processor, "get_sliced_images", wraps=image_processor.get_sliced_images) as sliced:
+        actual = fast.process(new_size, 1)
+    sliced.assert_called_once()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    image_processor.tile_sizes = [(6, 4)]
+    result = fast.process(admitted, 1)
+    assert result["pixel_values"][0][0].dtype == torch.float32
+    assert result["tgt_sizes"][0].tolist() == [[2, 3]]
+
+
 def test_unknown_processor_skips_acceleration():
     assert BF16VisionFrameProcessor.try_create(object()) is None

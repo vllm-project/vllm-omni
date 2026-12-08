@@ -8,6 +8,7 @@ import os
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -17,6 +18,16 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 COLOCATED_NPU_DUPLEX_KEY = "_minicpmo_colocated_npu_duplex"
+COLOCATED_NPU_DUPLEX_PLACEMENT_KEY = "_minicpmo_duplex_placement"
+
+
+class MiniCPMODuplexPlacement(str, Enum):
+    COLOCATED_SINGLE_NPU = "colocated_single_npu"
+
+
+def has_colocated_npu_duplex_placement(additional_config: Mapping[str, object]) -> bool:
+    """Check the local engine's placement decision by identity."""
+    return additional_config.get(COLOCATED_NPU_DUPLEX_PLACEMENT_KEY) is MiniCPMODuplexPlacement.COLOCATED_SINGLE_NPU
 
 
 def supports_colocated_npu_duplex_preparation() -> bool:

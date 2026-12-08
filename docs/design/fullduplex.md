@@ -1787,10 +1787,11 @@ camera frames in an affinity-aware CPU pool when the three native MRv2 stages
 share one 910B1 device and each stage has one replica. The two CPU pools share a
 budget of up to eight workers, bounded by process CPU affinity and the
 visible Linux cgroup CPU quota.
-The MiniCPM-o plugin checks the resolved placement before workers start. Startup
-logs report deployment eligibility and the Thinker's device decision. Operators
-can set `_minicpmo_colocated_npu_duplex: false` in the Thinker stage's
-`additional_config` to disable this preparation path.
+The MiniCPM-o plugin authorizes the path after checking the resolved placement.
+The Thinker checks the device after receiving that decision. Operators can set
+`_minicpmo_colocated_npu_duplex: false` in the Thinker stage's `additional_config`
+to disable this preparation path. A Thinker-only or headless launch has no
+placement decision for the full local pipeline.
 It matches ready results by session, epoch, append sequence, and frame payload.
 An unfinished prefetch falls back to ordinary frame preparation.
 The frame path qualifies BF16 preprocessing per layout against the checkpoint processor.

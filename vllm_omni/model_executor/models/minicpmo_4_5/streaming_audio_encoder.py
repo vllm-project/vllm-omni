@@ -8,12 +8,13 @@ import functools
 import itertools
 import math
 from collections.abc import Sequence
+from copy import copy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
-from transformers.cache_utils import DynamicCache, EncoderDecoderCache
+from transformers.cache_utils import DynamicCache, DynamicLayer, EncoderDecoderCache
 
 if TYPE_CHECKING:
     from torch.cuda import CUDAGraph
@@ -129,7 +130,6 @@ class _Row:
     cache: StreamingAudioKVCache | EncoderDecoderCache
     past: int = 0
     offset: int = 0
-    previous: EncoderDecoderCache | None = None
 
     @property
     def total(self) -> int:
@@ -183,10 +183,6 @@ def _attend_native_cache(
 ) -> torch.Tensor:
     """Use the same contiguous heads, boolean mask and KV layout as Ascend Whisper SDPA."""
     assert isinstance(row.cache, EncoderDecoderCache)
-    if row.previous is not None:
-        previous = row.previous.self_attention_cache.layers[layer_index]
-        key = torch.cat((previous.keys, key), dim=2)
-        value = torch.cat((previous.values, value), dim=2)
     key, value = row.cache.self_attention_cache.update(key, value, layer_index)
     return _attend(query, key, value, mask, "sdpa")
 
@@ -235,7 +231,10 @@ def encode_streaming_audio_batch(
     page_positions: int = DEFAULT_KV_PAGE_POSITIONS,
     native_cache: bool = False,
 ) -> tuple[list[torch.Tensor | None], list[StreamingAudioKVCache | EncoderDecoderCache | None]]:
-    """Encode one streaming unit per session, optionally retaining Ascend's native session caches."""
+    """Encode one streaming unit per session, optionally retaining Ascend's native session caches.
+
+    The native path returns a new cache so the original session can retry after a failed batch.
+    """
     implementation = getattr(encoder.config, "_attn_implementation", None) or "eager"
     weight = encoder.conv1.weight
     dtype, device = weight.dtype, weight.device
@@ -267,9 +266,13 @@ def encode_streaming_audio_batch(
             past = 0 if cache is None else int(cache.self_attention_cache.get_seq_length())
             if past + length >= max_positions:
                 past = 0
-            # Build the updated cache separately so a failed batch leaves singleton retry safe.
             updated = EncoderDecoderCache(DynamicCache(), DynamicCache())
-            row = _Row(index, frames, prefix, length, pooled_length, updated, past, previous=cache if past else None)
+            if cache is not None and past:
+                for layer in cache.self_attention_cache.layers:
+                    if type(layer) is not DynamicLayer:
+                        raise NotImplementedError("native audio batching requires dynamic Whisper KV layers")
+                    updated.self_attention_cache.layers.append(copy(layer))
+            row = _Row(index, frames, prefix, length, pooled_length, updated, past)
         else:
             assert cache is None or isinstance(cache, StreamingAudioKVCache)
             if cache is None or cache.length + length >= max_positions:

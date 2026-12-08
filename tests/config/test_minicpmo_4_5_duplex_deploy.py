@@ -3,6 +3,7 @@
 """Resolve the MiniCPM-o default duplex deployment's CUDA and non-CUDA runners."""
 
 import os
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -18,13 +19,23 @@ from vllm_omni.config.stage_config import (
 from vllm_omni.distributed.omni_connectors.utils.initialization import load_omni_transfer_config
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
 from vllm_omni.engine.duplex_omni_engine import DuplexOmniEngine
-from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args, get_stage_connector_spec
+from vllm_omni.engine.stage_init_utils import (
+    _project_omni_stage_engine_args,
+    build_engine_args_dict_from_omni_stage_config,
+    get_stage_connector_spec,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.config import (
     COLOCATED_NPU_DUPLEX_KEY,
+    COLOCATED_NPU_DUPLEX_PLACEMENT_KEY,
+    MiniCPMODuplexPlacement,
+    has_colocated_npu_duplex_placement,
     npu_prefill_startup_environment,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import MiniCPMO45DuplexPlugin
-from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE
+from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import (
+    MINICPMO_4_5_PIPELINE,
+    MINICPMO_4_5_THINKER_ONLY_PIPELINE,
+)
 from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -259,6 +270,29 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
 
     engine_args = _project_omni_stage_engine_args(thinker)
     assert deploy.duplex_session.max_sessions == 16
-    assert (engine_args.get("additional_config") or {}).get(COLOCATED_NPU_DUPLEX_KEY, False) is prepared
+    worker_config = deepcopy(engine_args.get("additional_config") or {})
+    assert has_colocated_npu_duplex_placement(worker_config) is prepared
     if prepared:
         assert not engine_args.get("hf_overrides")
+
+
+@pytest.mark.parametrize("headless", [False, True], ids=["thinker-only", "headless-stage-0"])
+def test_explicit_duplex_flag_cannot_enable_single_stage_preparation(monkeypatch, headless):
+    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setattr(current_omni_platform, "get_omni_ar_worker_cls", lambda: "npu.Worker")
+    pipeline = MINICPMO_4_5_PIPELINE if headless else MINICPMO_4_5_THINKER_ONLY_PIPELINE
+    config = VllmOmniConfig.from_pipeline_config(pipeline)
+    thinker = config.stage_by_id(0)
+    thinker.runtime_config.additional_config = {
+        COLOCATED_NPU_DUPLEX_KEY: True,
+        COLOCATED_NPU_DUPLEX_PLACEMENT_KEY: MiniCPMODuplexPlacement.COLOCATED_SINGLE_NPU.value,
+    }
+    if not headless:
+        plugin = MiniCPMO45DuplexPlugin(lambda *_: None)
+        plugin.configure_pipeline(config.pipeline_config)
+        plugin.configure_resolved_stages(config.stage_configs, local_full_pipeline=True)
+    engine_args = build_engine_args_dict_from_omni_stage_config(thinker, "minicpm")
+    worker_config = engine_args["additional_config"]
+    assert worker_config[COLOCATED_NPU_DUPLEX_KEY] is True
+    assert not has_colocated_npu_duplex_placement(worker_config)

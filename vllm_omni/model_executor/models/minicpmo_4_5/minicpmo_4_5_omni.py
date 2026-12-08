@@ -192,7 +192,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         self.config = config
         self.multimodal_config = multimodal_config
         from vllm_omni.model_executor.models.minicpmo_4_5.config import (
-            COLOCATED_NPU_DUPLEX_KEY,
+            has_colocated_npu_duplex_placement,
             patch_minicpmo_remote_config,
             supports_colocated_npu_duplex_preparation,
         )
@@ -203,7 +203,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         is_duplex = getattr(vllm_config.model_config, "session_mode", "turn") == "duplex"
         self._colocated_npu_duplex = False
         if self.model_stage == "llm" and is_duplex and current_omni_platform.is_npu():
-            if additional_config.get(COLOCATED_NPU_DUPLEX_KEY) is True:
+            if has_colocated_npu_duplex_placement(additional_config):
                 self._colocated_npu_duplex = supports_colocated_npu_duplex_preparation()
             else:
                 logger.info("MiniCPM-o Thinker duplex preparation disabled by the resolved deployment")
