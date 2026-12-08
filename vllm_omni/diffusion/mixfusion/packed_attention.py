@@ -17,11 +17,16 @@ output is a ``dict`` keyed by stream name.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.mixfusion.adapter import AttentionLayout
 from vllm_omni.diffusion.mixfusion.execution_plan import PackedExecutionPlan
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.attention.layer import Attention
 
 MIXFUSION_PLAN_KEY = "mixfusion_plan"
 MIXFUSION_STREAMS_KEY = "mixfusion_streams"
@@ -69,6 +74,59 @@ def _stream_rows(
             keys.append(req_key.reshape(-1, num_kv_heads, head_dim))
             values.append(req_value.reshape(-1, num_kv_heads, head_dim))
     return torch.cat(queries, dim=0), torch.cat(keys, dim=0), torch.cat(values, dim=0)
+
+
+def _uniform_dense_attention(
+    attn: Attention,
+    streams: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    plan: PackedExecutionPlan,
+) -> dict[str, torch.Tensor]:
+    """Keep equal-length documents in batch rows, without a flat round trip.
+
+    The chunked stream is already in request order. Reshape it to full rows,
+    concatenate the streams once, and slice the result back into each stream.
+    Padding remains isolated by the plan's key mask; padded query outputs are
+    zeroed to preserve the packed output contract.
+    """
+    num_requests = len(plan.request_chunk_ranges)
+    widths = {name: max(lens) for name, lens in plan.request_stream_lens.items()}
+    grouped = []
+    for component in range(3):
+        stream_rows = []
+        for spec in plan.layout.streams:
+            tensor = streams[spec.name][component]
+            if spec.kind == "chunked":
+                tensor = tensor.reshape(num_requests, widths[spec.name], *tensor.shape[2:])
+            else:
+                tensor = tensor[:, : widths[spec.name]]
+            stream_rows.append(tensor)
+        grouped.append(torch.cat(stream_rows, dim=1))
+
+    mask = plan.dense_attention_mask
+    metadata = (
+        AttentionMetadata()
+        if mask is None
+        else AttentionMetadata(attn_mask=mask, extra={"attention_mask_mode": "padding"})
+    )
+    result = attn.forward(grouped[0], grouped[1], grouped[2], metadata)
+    outputs = {}
+    offset = 0
+    for spec in plan.layout.streams:
+        width = widths[spec.name]
+        rows = result[:, offset : offset + width]
+        if spec.kind == "chunked":
+            outputs[spec.name] = rows.reshape(plan.num_chunks, plan.chunk_size, *result.shape[2:])
+        else:
+            if mask is not None:
+                rows = rows.masked_fill(~mask[:, offset : offset + width, None, None], 0)
+            padded = plan.stream_padded_lens[spec.name]
+            if width < padded:
+                buffer = rows.new_zeros(num_requests, padded, *result.shape[2:])
+                buffer[:, :width] = rows
+                rows = buffer
+            outputs[spec.name] = rows
+        offset += width
+    return outputs
 
 
 def _packed_dense_with_text_mask(
@@ -181,6 +239,10 @@ def run_mixfusion_packed_attention(
     head_dim = query.shape[3]
     num_requests = len(plan.request_chunk_ranges)
 
+    masked_dense = not attn.supports_multi_doc_packed_varlen() and _backend_supports_attention_mask(attn)
+    if masked_dense and len(set(plan.request_stream_lens[chunked_name])) == 1:
+        return _uniform_dense_attention(attn, all_streams, plan)
+
     # Recover each request to its logical stream order, then stack every
     # request into the flat varlen layout the kernel expects.
     flat_queries: list[torch.Tensor] = []
@@ -206,7 +268,7 @@ def run_mixfusion_packed_attention(
     # without a kv dtype on purpose: a quantized policy (which rejects both
     # cu_seqlens and masks) then reaches ``forward_packed``, whose mask-free
     # exact-length buckets are the only path it can run.
-    if not attn.supports_multi_doc_packed_varlen() and _backend_supports_attention_mask(attn):
+    if masked_dense:
         packed_hidden_states = _packed_dense_with_text_mask(
             attn,
             flat_queries,

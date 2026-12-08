@@ -271,7 +271,11 @@ The packed layout can execute through any of the existing attention routes:
 
 - Native multi-document varlen uses `cu_seqlens` to isolate requests.
 - A mask-capable dense backend groups equal image lengths and pads/masks
-  request-level text within each group.
+  request-level text within each group. When all image lengths match, it
+  reshapes the chunk stream directly into batch rows and concatenates streams
+  without per-document gather/scatter. The key mask is cached with the layout;
+  padded request-stream outputs remain zero. Per-request RoPE and conditioning
+  still run through the packed model boundaries.
 - Other dense paths group exact joint text-plus-image lengths without masks.
   Effective KV quantization policy is included in the varlen capability check.
 

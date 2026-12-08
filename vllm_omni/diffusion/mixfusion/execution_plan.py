@@ -51,6 +51,9 @@ class PackedExecutionPlan:
     # Stream name -> (gather rows out of the packed result, scatter targets in
     # the padded per-request output space or None when no padding is needed).
     output_indices: dict[str, tuple[torch.Tensor, torch.Tensor | None]]
+    # Equal chunked lengths can use batch rows directly on dense backends.
+    # Cache their key mask with the layout, rather than rebuilding it per block.
+    dense_attention_mask: torch.Tensor | None = None
 
 
 def build_execution_plan(
@@ -95,6 +98,21 @@ def build_execution_plan(
             scatter = torch.tensor(scatter_rows, dtype=torch.long, device=device)
         output_indices[spec.name] = (gather, scatter)
 
+    dense_attention_mask = None
+    chunked_name = next(spec.name for spec in layout.streams if spec.kind == "chunked")
+    if len(set(lens_by_stream[chunked_name])) == 1 and any(
+        len(set(lens_by_stream[spec.name])) > 1 for spec in layout.streams if spec.kind == "request"
+    ):
+        widths = {name: max(lens) for name, lens in lens_by_stream.items()}
+        dense_attention_mask = torch.tensor(
+            [
+                [pos < lens_by_stream[spec.name][row] for spec in layout.streams for pos in range(widths[spec.name])]
+                for row in range(len(request_chunk_ranges))
+            ],
+            dtype=torch.bool,
+            device=device,
+        )
+
     return PackedExecutionPlan(
         layout=layout,
         chunk_size=chunk_size,
@@ -107,6 +125,7 @@ def build_execution_plan(
         cu_seqlens_tensor=torch.tensor(cu_seqlens, dtype=torch.int32, device=device),
         max_seq_len=max_seq_len,
         output_indices=output_indices,
+        dense_attention_mask=dense_attention_mask,
     )
 
 
