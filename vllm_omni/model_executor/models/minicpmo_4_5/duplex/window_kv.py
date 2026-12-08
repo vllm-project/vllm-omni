@@ -117,6 +117,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import torch
+from vllm.logger import init_logger
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, ManagerConfig
 
@@ -155,6 +156,9 @@ if TYPE_CHECKING:
 #: Default block size for sliding window on CUDA. Hardware like Ascend NPU may
 #: use larger page sizes (e.g. 128).
 DUPLEX_WINDOW_BLOCK_SIZE = 16
+
+
+logger = init_logger(__name__)
 
 
 def duplex_stage0_session_id(request_id: str) -> str | None:
@@ -739,7 +743,18 @@ class MiniCPMO45SchedulerWindowPolicy:
             unit_tokens=unit_tokens,
             segment_output_ids=segment_output_ids,
         )
-        if plan is None:
+        info = getattr(update, "model_intermediate_buffer", None) or {}
+        duplex = info.get("duplex") if isinstance(info, dict) else None
+        if not isinstance(duplex, dict) or duplex.get("data_plane") is not True:
+            return None
+        runtime = duplex.get("runtime_config")
+        if not isinstance(runtime, dict):
+            return None
+        window = runtime.get("duplex_window_config")
+        if not isinstance(window, dict):
+            return None
+        dual = window.get("basic_dual_span") and window.get("sliding_window_mode") == "basic"
+        if plan is None and not dual:
             return None
 
         duplex_mgr = cls.find_duplex_window_manager(scheduler)
@@ -761,10 +776,46 @@ class MiniCPMO45SchedulerWindowPolicy:
                 if isinstance(rope, dict) and rope.get("rope_type", rope.get("type", "default")) != "default":
                     return None
 
-        # Free and compact blocks via explicit request-local sink boundary on KV manager.
-        # Rejection before state mutation: if compaction returns 0, no state is changed.
+        gaps = []
+        closed: dict[str, Any] = {}
+        projected = session.num_computed_tokens + len(update.prompt_token_ids) if dual else 0
+        if dual and projected > window["basic_window_high_tokens"]:
+            from .dual_span import choose_gaps, score_unit
+
+            prefix = int(runtime.get("duplex_first_append_context_tokens", 0))
+            units = list(getattr(session, "_minicpmo45_window_units", ()))
+            boundary = session.num_prompt_tokens + len(segment_output_ids or ()) + stage0_unit_closure_tokens(duplex)
+            start = getattr(session, "_minicpmo45_window_open_start", None)
+            length = boundary - (prefix if start is None else start)
+            blocks = duplex_mgr.req_to_blocks.get(session.request_id, ())
+            needed = (session.num_computed_tokens + block_size - 1) // block_size
+            attention = getattr(getattr(scheduler, "vllm_config", None), "attention_config", None)
+            backend = getattr(getattr(attention, "backend", None), "name", None)
+            if (
+                length > 0
+                and duplex.get("seq", 0) > 1
+                and backend in {"FLASH_ATTN", "TRITON_ATTN"}
+                and getattr(cache_config, "cache_dtype", "auto") in {"auto", "float16", "bfloat16"}
+                and 0 < needed <= len(blocks)
+                and all(getattr(b, "ref_cnt", 0) == 1 and not getattr(b, "is_null", False) for b in blocks[:needed])
+                and prefix + sum(u["length"] for u in units) + length == boundary
+            ):
+                score_unit(session, closed)
+                gaps = choose_gaps(
+                    [*units, dict(closed, length=length)],
+                    prefix,
+                    session.num_computed_tokens,
+                    projected,
+                    window["basic_window_low_tokens"],
+                )
+        if gaps:
+            plan = PositionReanchor(sum(b - a for a, b in gaps), gaps[-1][1], 0)
+        if plan is None:
+            return None
         gap_blocks = plan.delta // block_size
-        if hasattr(duplex_mgr, "compact_request_blocks"):
+        if gaps:
+            freed_tokens = plan.delta
+        elif hasattr(duplex_mgr, "compact_request_blocks"):
             freed_tokens = duplex_mgr.compact_request_blocks(
                 session.request_id,
                 sink_blocks=plan.sink_blocks,
@@ -786,12 +837,19 @@ class MiniCPMO45SchedulerWindowPolicy:
             if getattr(session, "prompt_token_ids", None) is not None
             else int(getattr(session, "num_prompt_tokens", 0) or old_computed)
         )
+
+        def compact(tokens: list[int]) -> list[int]:
+            result = list(tokens)
+            for a, b in reversed(gaps or [(sink_end, moved_from)]):
+                del result[a:b]
+            return result
+
         if getattr(session, "prompt_token_ids", None) is not None and len(session.prompt_token_ids) >= moved_from:
-            session.prompt_token_ids = session.prompt_token_ids[:sink_end] + session.prompt_token_ids[moved_from:]
+            session.prompt_token_ids = compact(session.prompt_token_ids)
             session.num_prompt_tokens = len(session.prompt_token_ids)
 
         if getattr(session, "_all_token_ids", None) is not None and len(session._all_token_ids) >= moved_from:
-            session._all_token_ids = session._all_token_ids[:sink_end] + session._all_token_ids[moved_from:]
+            session._all_token_ids = compact(session._all_token_ids)
 
         session.num_computed_tokens -= freed_tokens
 
@@ -843,6 +901,20 @@ class MiniCPMO45SchedulerWindowPolicy:
                     "generated_token_ids": [int(t) for t in generated_ids if t not in special_ids],
                 }
             )
+
+            if dual:
+                from .dual_span import score_unit
+
+                score_unit(session, units[-1])
+        if gaps:
+            from .dual_span import retained_indices
+
+            duplex["stage0_reanchor"]["span_gaps"] = gaps
+            logger.info("MiniCPM-o dual-span trim: gaps=%d dropped=%d", len(gaps), freed_tokens)
+            kept = retained_indices([u["length"] for u in units], preserve_len, gaps)
+            session._minicpmo45_window_units = [units[i] for i in kept]
+            session._minicpmo45_window_open_start = boundary_before - freed_tokens
+            return plan
 
         # Prune units dropped by compaction
         drop_start = max(0, plan.sink_end - preserve_len)
@@ -1523,30 +1595,52 @@ class MiniCPMO45DuplexWorkerHelper:
                 if getattr(req_state, "mrope_position_delta", None) is not None:
                     req_state.mrope_position_delta = max(0, req_state.mrope_position_delta - plan.delta)
 
-            positions = torch.arange(plan.moved_from, old_computed, dtype=torch.long, device=runner.device)
-            if mrope_pos is None:
-                assert_uniform_position_shift(positions, plan.moved_from)
+            if gaps := reanchor.get("span_gaps"):
+                from ..ops.relocate_kv import relocate_packed_kv
 
-            if positions.numel() > 0 and hasattr(runner, "kv_caches") and runner.kv_caches:
                 block_size, head_dim, inv_freq = cls.get_reanchor_parameters(runner)
-                kv_groups = getattr(runner, "kv_cache_group_ids", None)
-                # Layers share their KV group's table; on MRv2 each lookup is a device read.
-                group_block_ids: dict[int, list[int]] = {}
-                for layer_idx, kv_cache in enumerate(runner.kv_caches):
-                    group_idx = kv_groups[layer_idx] if (kv_groups and layer_idx < len(kv_groups)) else 0
-                    layer_block_ids = group_block_ids.get(group_idx)
-                    if layer_block_ids is None:
-                        layer_block_ids = cls.resolve_group_block_ids(runner, req_id, req_idx, group_idx=group_idx)
-                        group_block_ids[group_idx] = layer_block_ids
-                    rotate_cached_keys(
-                        kv_cache,
-                        block_ids=layer_block_ids,
-                        positions=positions,
-                        plan=plan,
-                        inv_freq=inv_freq,
-                        block_size=block_size,
-                        head_dim=head_dim,
+                ids = cls.resolve_group_block_ids(runner, req_id, req_idx)
+                if (
+                    mrope_pos is not None
+                    or old_computed > block_size * len(ids)
+                    or not runner.kv_caches
+                    or any(c.ndim != 4 or c.shape[2] != block_size for c in runner.kv_caches)
+                ):
+                    raise RuntimeError("Invalid dual-span KV table or position encoding")
+                table = torch.as_tensor(ids, dtype=torch.long, device=runner.device)
+                shift = 0
+                for i, (a, b) in enumerate(gaps):
+                    shift += b - a
+                    end = gaps[i + 1][0] if i + 1 < len(gaps) else old_computed
+                    relocate_packed_kv(
+                        runner.kv_caches, table, b, b - shift, end - b, head_dim or 2 * inv_freq.numel(), inv_freq
                     )
+                if req_states is not None:
+                    req_states.num_computed_tokens.gpu[slot].fill_(old_computed - plan.delta)
+            else:
+                positions = torch.arange(plan.moved_from, old_computed, dtype=torch.long, device=runner.device)
+                if mrope_pos is None:
+                    assert_uniform_position_shift(positions, plan.moved_from)
+
+                if positions.numel() > 0 and hasattr(runner, "kv_caches") and runner.kv_caches:
+                    block_size, head_dim, inv_freq = cls.get_reanchor_parameters(runner)
+                    kv_groups = getattr(runner, "kv_cache_group_ids", None)
+                    group_block_ids: dict[int, list[int]] = {}
+                    for layer_idx, kv_cache in enumerate(runner.kv_caches):
+                        group_idx = kv_groups[layer_idx] if (kv_groups and layer_idx < len(kv_groups)) else 0
+                        layer_block_ids = group_block_ids.get(group_idx)
+                        if layer_block_ids is None:
+                            layer_block_ids = cls.resolve_group_block_ids(runner, req_id, req_idx, group_idx=group_idx)
+                            group_block_ids[group_idx] = layer_block_ids
+                        rotate_cached_keys(
+                            kv_cache,
+                            block_ids=layer_block_ids,
+                            positions=positions,
+                            plan=plan,
+                            inv_freq=inv_freq,
+                            block_size=block_size,
+                            head_dim=head_dim,
+                        )
 
             # Evict worker-held unit history so state.window_units remains bounded
             model = getattr(runner, "model", None)

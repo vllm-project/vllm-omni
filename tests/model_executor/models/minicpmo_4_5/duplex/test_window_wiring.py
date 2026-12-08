@@ -1543,3 +1543,81 @@ def test_flattened_layout_preflight_preserves_storage():
     view = validate(key, 16, 8, 8)
     assert view.data_ptr() == key.data_ptr()
     torch.testing.assert_close(storage, before)
+
+
+def test_dual_span_preserves_the_same_units_on_scheduler_and_worker(monkeypatch):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import MiniCPMO45DuplexWindowConfig
+
+    cfg = MiniCPMO45DuplexWindowConfig.from_mapping({"basic_dual_span": True}).as_dict()
+    units = [{"length": 100, "input_seq": i, "score": float(i in (5, 6, 7, 15, 16, 17))} for i in range(80)]
+    prefix = 16
+    size = prefix + 8000
+    pages = [SimpleNamespace(ref_cnt=1) for _ in range(size // BLOCK_SIZE)]
+    manager = SimpleNamespace(req_to_blocks={"r": pages})
+    policy = MiniCPMO45SchedulerWindowPolicy
+    monkeypatch.setattr(policy, "find_duplex_window_manager", lambda scheduler: manager)
+    scheduler = SimpleNamespace(
+        kv_cache_manager=SimpleNamespace(coordinator=SimpleNamespace(single_type_managers=[manager])),
+        vllm_config=SimpleNamespace(attention_config=SimpleNamespace(backend=SimpleNamespace(name="FLASH_ATTN"))),
+    )
+    session = SimpleNamespace(
+        request_id="r",
+        num_computed_tokens=size - 2,
+        num_prompt_tokens=size - 2,
+        prompt_token_ids=list(range(size - 2)),
+        _all_token_ids=list(range(size - 2)),
+        _minicpmo45_window_units=units[:-1],
+        _minicpmo45_window_open_start=size - 100,
+    )
+    duplex = {
+        "seq": 81,
+        "data_plane": True,
+        "runtime_config": {
+            "duplex_window_config": cfg,
+            "duplex_first_append_context_tokens": prefix,
+            "duplex_window_prefix_tokens": prefix,
+        },
+    }
+    update = SimpleNamespace(prompt_token_ids=[0] * 50, model_intermediate_buffer={"duplex": duplex})
+    manager.compact_request_blocks = lambda *args, **kwargs: 0
+    scheduler.cache_config = SimpleNamespace(block_size=BLOCK_SIZE, cache_dtype="fp8")
+    assert policy.apply_session_window(scheduler, session, update) is None
+    scheduler.cache_config.cache_dtype = "auto"
+    pages[0].ref_cnt = 2
+    assert policy.apply_session_window(scheduler, session, update) is None
+    assert "stage0_reanchor" not in duplex
+    assert session.num_computed_tokens == size - 2
+    pages[0].ref_cnt = 1
+    plan = policy.apply_session_window(scheduler, session, update)
+    assert plan is not None
+    command = duplex["stage0_reanchor"]
+    assert isinstance(command, dict)
+    assert len(command["span_gaps"]) == 3
+    assert session.num_computed_tokens + 50 <= 6000
+    assert session.prompt_token_ids == session._all_token_ids
+    assert session.prompt_token_ids[:prefix] == list(range(prefix))
+    state = SimpleNamespace(
+        window_units=[SimpleNamespace(token_ids=list(range(i, i + 100))) for i in range(prefix, size, 100)]
+    )
+    MiniCPMO45Stage0DuplexRuntime._evict_window_units_for_reanchor(None, state, command)
+    ids = [token for u in state.window_units for token in u.token_ids]
+    assert ids[:-2] == session.prompt_token_ids[prefix:]
+    assert len(state.window_units) == len(session._minicpmo45_window_units)
+    assert all(prefix + i * 100 in ids for i in (5, 6, 7, 15, 16, 17, 79))
+    tail_start = command["span_gaps"][-1][1]
+    assert sum(i < tail_start for i in ids) == 800
+    assert ids[800:] == list(range(tail_start, size))
+
+
+def test_dual_span_is_opt_in_and_respects_media_discontinuities():
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.dual_span import choose_gaps
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import MiniCPMO45DuplexWindowConfig as Config
+
+    assert "basic_dual_span" not in Config().as_dict()
+    for invalid in ({"basic_dual_span": "false"}, {"basic_dual_span": True, "sliding_window_mode": "context"}):
+        with pytest.raises(ValueError, match="basic_dual_span"):
+            Config.from_mapping(invalid)
+    units = [{"length": 100, "input_seq": i * 2, "score": 1.0} for i in range(81)]
+    gaps = choose_gaps(units, 0, 8000, 8100, 6000)
+    assert gaps and gaps[0][0] == 100
+    assert choose_gaps(units, 0, 8000, 8100, 1000) == []

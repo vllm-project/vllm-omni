@@ -660,6 +660,29 @@ prefix is kept. Dropped input and earlier replies are no longer directly
 available to the Thinker. The retained time span depends on the input and
 generated speech; these limits are token counts, not a fixed number of seconds.
 
+To keep earlier observations, set
+`extra_body={"sliding_window_mode": "basic", "basic_dual_span": True}`
+when opening a session. At each trim the server can retain up to two runs
+of complete audio/video units (800 tokens total) alongside the recent tail.
+It scores frame changes and audio energy relative to recent observations.
+A scene change may outrank quiet dialogue. Retained keys are repositioned
+without recomputing the original context, so answers can differ from replay.
+There is no question-time search or recovery of discarded units.
+
+This option targets MiniCPM-o CUDA deployments with unquantized packed KV rows,
+standard RoPE and an explicit FlashAttention or Triton attention backend.
+The session keeps its allocated pages for reuse until release. When the
+scheduler cannot select spans or establish exclusive ownership, ordinary
+basic trimming applies. The option is off by default.
+
+The planner compares each observation with up to 64 earlier observations.
+It considers runs of up to 400 or 800 tokens, splitting runs at gaps in
+the original stream. It ranks each run by its strongest three observations
+and discounts isolated peaks. A second run contributes 55% of its score
+and must improve the best single-run score by more than 0.10. The worker
+moves retained runs in chronological order, using temporary storage for
+one layer so that overlapping writes cannot overwrite unread rows.
+
 Pass `extra_body={"sliding_window_mode": "off"}` to retain the full history.
 The `"context"` mode instead retains `context_max_units` (24) recent units
 plus up to `context_previous_max_tokens` (500) tokens of earlier model text.

@@ -21,7 +21,7 @@ from binascii import Error as BinasciiError
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -49,7 +49,7 @@ from vllm_omni.engine.duplex.plugin import (
     reject_changed_runtime_value,
     reject_private_runtime_keys,
 )
-from vllm_omni.model_executor.common.duplex.payload import payload_audio
+from vllm_omni.model_executor.common.duplex.payload import decode_pcm_f32le_payload, payload_audio
 from vllm_omni.model_executor.common.duplex.payload import payload_sample_count as _duplex_pcm_sample_count
 from vllm_omni.model_executor.common.request_outputs import coerce_int as _coerce_int
 from vllm_omni.model_executor.common.request_outputs import coerce_int_list as _coerce_int_list
@@ -418,6 +418,10 @@ def build_duplex_data_plane_prompt(
         # force_listen. A session that did not ask for them samples exactly
         # as before: neutral values never touch the payload.
         payload = {**payload, "listen_prob_scale": listen_scale, "listen_top_k": listen_top_k}
+    fields: dict[str, object] = {"scheduler_token_id": token_id}
+    window = runtime_config.get("duplex_window_config")
+    if isinstance(window, dict) and window.get("basic_dual_span"):
+        fields["span_observation"] = _span_observation(payload)
     return build_duplex_append_prompt(
         request_id=request_id,
         fence=fence,
@@ -428,8 +432,40 @@ def build_duplex_data_plane_prompt(
         payload=payload,
         final=final,
         prompt_token_ids=[token_id] * token_budget,
-        model_fields={"scheduler_token_id": token_id},
+        model_fields=fields,
     )
+
+
+def _span_observation(payload: object) -> tuple[bytes, float]:
+    from io import BytesIO
+
+    from PIL import Image
+
+    frame = b""
+    if frames := _duplex_frames(payload):
+        try:
+            with open_image(BytesIO(b64decode(frames[0], validate=True))) as image:
+                image.draft("RGB", (16, 16))
+                frame = image.convert("RGB").resize((16, 16), Image.Resampling.BOX).tobytes()
+        except (BinasciiError, ValueError, OSError, Image.DecompressionBombError):
+            pass
+    if payload_audio(payload) is None:
+        return frame, 0.0
+    try:
+        pcm = decode_pcm_f32le_payload(payload, sample_rate_hz=MiniCPMO45DuplexPolicy.SAMPLE_RATE_HZ)
+    except ValueError:
+        return frame, 0.0
+    samples = np.frombuffer(pcm, dtype="<f4")
+    window_samples = MiniCPMO45DuplexPolicy.SAMPLE_RATE_HZ // 50
+    count = len(samples) // window_samples
+    if not count:
+        return frame, 0.0
+    windows = np.clip(samples[: count * window_samples], -1.0, 1.0).reshape(-1, window_samples)
+    envelope = np.mean(windows * windows, axis=1)
+    energy = float(np.max(envelope))
+    if not math.isfinite(energy) or energy <= 0:
+        return frame, 0.0
+    return frame, energy
 
 
 # ---- engine policy helpers: listen decision ----
@@ -848,7 +884,8 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
                 payload = {**payload, "text_before_unit": True}
             text_ids = await asyncio.to_thread(tokenizer.encode, text, add_special_tokens=False)
             payload = {**payload, "text_token_ids": text_ids}
-        return self.plan_append(
+        plan = partial(
+            self.plan_append,
             request_id=request_id,
             fence=fence,
             session_config=session_config,
@@ -859,6 +896,11 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             final=final,
             sampling_params=sampling_params,
         )
+
+        window = runtime_config.get("duplex_window_config")
+        if isinstance(window, dict) and window.get("basic_dual_span"):
+            return await asyncio.to_thread(plan)
+        return plan()
 
     def plan_append(
         self,
@@ -1251,6 +1293,7 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
     def _pop_window_config(extra_body: dict[str, object]) -> MiniCPMO45DuplexWindowConfig | None:
         names = (
             "sliding_window_mode",
+            "basic_dual_span",
             "basic_window_high_tokens",
             "basic_window_low_tokens",
             "context_previous_max_tokens",
