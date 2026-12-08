@@ -88,8 +88,16 @@ async def test_realtime_client_configure_omits_ref_audio_by_default():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("supports_playback_ack", [True, False])
-async def test_realtime_client_acks_only_when_the_deployment_accepts_acks(supports_playback_ack):
+@pytest.mark.parametrize(
+    ("session", "expected_events"),
+    [
+        ({"capabilities": {"supports_playback_ack": True}}, ["playback.ack"]),
+        ({"capabilities": {"supports_playback_ack": False}}, []),
+        ({"capabilities": {}}, []),
+        ({}, []),
+    ],
+)
+async def test_realtime_client_acks_only_when_the_deployment_accepts_acks(session, expected_events):
     class Client(RealtimeDuplexClient):
         def __init__(self):
             super().__init__("ws://unused")
@@ -99,14 +107,12 @@ async def test_realtime_client_acks_only_when_the_deployment_accepts_acks(suppor
             self.sent.append(event)
 
     client = Client()
-    client.events.add(
-        {"type": "session.created", "session": {"capabilities": {"supports_playback_ack": supports_playback_ack}}}
-    )
+    client.events.add({"type": "session.created", "session": session})
     client.events.add({"type": "response.created", "response_id": "resp_1"})
 
     await client.acknowledge_playback()
 
-    assert [event["type"] for event in client.sent] == (["playback.ack"] if supports_playback_ack else [])
+    assert [event["type"] for event in client.sent] == expected_events
 
 
 @pytest.mark.asyncio
