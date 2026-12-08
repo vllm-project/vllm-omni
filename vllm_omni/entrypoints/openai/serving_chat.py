@@ -3564,7 +3564,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 if lora_body and isinstance(lora_body, (dict, list)):
                     try:
                         lora_reqs, lora_scales = parse_lora_requests(lora_body)
-                        if lora_reqs:
+                        if lora_reqs and lora_scales is not None:
                             default_stage_params.lora_request = lora_reqs
                             default_stage_params.lora_scale = lora_scales
                     except Exception as e:  # pragma: no cover - safeguard
@@ -3648,7 +3648,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         if lora_body and isinstance(lora_body, (dict, list)):
             try:
                 lora_reqs, lora_scales = parse_lora_requests(lora_body)
-                if lora_reqs:
+                if lora_reqs and lora_scales is not None:
                     gen_params.lora_request = lora_reqs
                     gen_params.lora_scale = lora_scales
             except Exception as e:  # pragma: no cover - safeguard
@@ -4063,7 +4063,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 if lora_body and isinstance(lora_body, (dict, list)):
                     try:
                         lora_reqs, lora_scales = parse_lora_requests(lora_body)
-                        if lora_reqs:
+                        if lora_reqs and lora_scales is not None:
                             gen_params.lora_request = lora_reqs
                             gen_params.lora_scale = lora_scales
                     except Exception as exc:  # pragma: no cover - safeguard
