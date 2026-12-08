@@ -196,12 +196,7 @@ class Qwen3Omni_VisionTransformer(_Qwen3Omni_VisionTransformer):
         self.tp_size = get_tensor_model_parallel_world_size()
 
     def compute_attn_mask_seqlen(self, cu_seqlens: torch.Tensor) -> torch.Tensor | None:
-        """Compute max_seqlen only for flash attention backends.
-
-        Vendored verbatim from ``vllm/model_executor/models/
-        qwen3_omni_moe_thinker.py`` @ 62d4bc3c7e; upstream folded this into
-        inline code when it reworked the encoder CUDA-graph stack.
-        """
+        """Compute max_seqlen only for flash attention backends (vendored from vLLM v0.34.0)."""
         max_seqlen = None
         if self.attn_backend in {
             AttentionBackendEnum.FLASH_ATTN,
@@ -432,13 +427,7 @@ class Qwen3OmniMoeAudioEncoderLayer(_Qwen3OmniMoeAudioEncoderLayer):
 
 
 class Qwen3OmniMoeAudioEncoder(_Qwen3OmniMoeAudioEncoder):
-    """Subclass that adds quant_config support to the audio encoder.
-
-    ``compute_attn_mask_seqlen`` is vendored verbatim from
-    ``vllm/model_executor/models/qwen3_omni_moe_thinker.py`` @ 62d4bc3c7e;
-    upstream folded it into inline code when it reworked the encoder
-    CUDA-graph stack.
-    """
+    """Subclass that adds quant_config support to the audio encoder."""
 
     def compute_attn_mask_seqlen(
         self,
@@ -803,9 +792,7 @@ class Qwen3OmniMoeThinkerProcessingInfo(Qwen2AudioProcessingInfo, Qwen2_5_VLProc
     processor_kwargs_cls = Qwen3OmniMoeProcessorKwargs
 
     def get_hf_config(self):
-        # Upstream's pinned Qwen3OmniMoeThinkerProcessingInfo resolves the
-        # thinker config directly (OmniModelConfig.hf_config is the thinker
-        # config on this pin); the wrapper `.thinker_config` form predates it.
+        # hf_config is the thinker config itself; the wrapper form predates it.
         return self.ctx.get_hf_config(Qwen3OmniMoeThinkerConfig)
 
     def get_hf_processor(self, **kwargs: object) -> Qwen3OmniMoeProcessor:

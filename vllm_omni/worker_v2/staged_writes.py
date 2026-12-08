@@ -324,10 +324,8 @@ def install() -> None:
         if isinstance(prefill_positions, torch.Tensor):
             prefill_positions = prefill_positions.detach().cpu().numpy()
         if position_delta is not None and not mm_features:
-            # Same semantics as the pin's RopeState.init_prefill_positions:
-            # a P/D prefill instance reported this delta for a prompt whose
-            # multimodal inputs never reached this instance, so shift the
-            # text-only positions onto its numbering (clamped at zero).
+            # Same as upstream RopeState.init_prefill_positions: shift text-only
+            # positions by the delta a P/D prefill instance reported (clamped at zero).
             prefill_positions = np.clip(prefill_positions + position_delta, 0, None)
             delta = position_delta
         self.prefill_delta.np[req_idx] = delta

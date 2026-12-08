@@ -610,14 +610,10 @@ _patch_inductor_factorable_divisibility()
 
 
 def _cumem_allocator_helpers(cumem_module):
-    """Resolve the pin's CuMemAllocator helper trio.
+    """Resolve the CuMemAllocator helper trio.
 
-    Upstream #66518 ("Make CuMemAllocator helpers overridable") replaced the
-    module-level ``create_and_map`` / ``unmap_and_release`` /
-    ``release_cpu_backup`` functions with ``CuMemAllocator`` staticmethods
-    (``_create_and_map`` / ``_unmap_and_release`` / ``_release_cpu_backup``)
-    so subclasses can override them. Older pins keep the module globals; the
-    globals win when present so a patched module binding is honored.
+    Upstream #66518 moved the module-level helpers to ``CuMemAllocator``
+    staticmethods; module globals win when present.
     """
     from vllm.device_allocator.cumem import CuMemAllocator
 

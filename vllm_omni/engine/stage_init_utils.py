@@ -757,11 +757,8 @@ def extract_stage_metadata_from_omni_stage_config(
     else:
         sampling_params_cls = SamplingParams if stage_type == "llm" else OmniDiffusionSamplingParams
         default_params = stage_config.model_config.default_sampling_params or {}
-        # Pipeline sampling_constraints are trusted server-side config, and
-        # codec stop spans are wide by design (CosyVoice3 carries 200). The
-        # pin caps REQUEST stop_token_ids as input-bound hardening
-        # (VLLM_MAX_STOP_TOKEN_IDS, default 128); raise the process cap to fit
-        # the deploy's own defaults instead of rejecting the stage config.
+        # Pipeline stop spans are trusted server config and wide by design; raise
+        # upstream's request cap (VLLM_MAX_STOP_TOKEN_IDS) to fit the deploy defaults.
         required_stop_ids = len(default_params.get("stop_token_ids") or [])
         try:
             stop_ids_cap = int(os.environ.get("VLLM_MAX_STOP_TOKEN_IDS", "128"))

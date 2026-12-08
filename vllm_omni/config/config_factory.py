@@ -187,10 +187,7 @@ class StageConfigFactory:
         """
         hf_config = None
         try:
-            # Upstream `get_config` declares `trust_remote_code: bool`; at the
-            # eff4de9be3 pin it does `trust_remote_code |= kwargs.get(...)`,
-            # which TypeErrors on None. The omni resolver threads an optional
-            # flag through, so normalize unspecified (None) to False here.
+            # Upstream `get_config` requires a bool; treat an unspecified (None) flag as False.
             return get_config(
                 _materialize_object_storage_configs(model),
                 trust_remote_code=bool(trust_remote_code),
@@ -207,17 +204,9 @@ class StageConfigFactory:
     ) -> PretrainedConfig | None:
         """Rebuild the checkpoint's top-level config when upstream unwrapped it.
 
-        Upstream ``get_config`` returns only the nested thinker config for
-        thinker-wrapped checkpoints, dropping top-level fields that select the
-        pipeline variant (e.g. ``enable_audio_output``). This reads
-        ``config.json`` from the same source and revision ``get_hf_config``
-        used -- the materialized object-storage directory, a local directory,
-        or the HF cache entry that call just populated -- so the pinned
-        revision is honoured and no second hub round trip is needed.
-
-        No remote code is loaded: only config classes already registered with
-        transformers are instantiated, so ``trust_remote_code`` only keys the
-        ``get_hf_config`` lookup.
+        Reads ``config.json`` from the source and revision ``get_hf_config``
+        used, so top-level fields such as ``enable_audio_output`` are available
+        without a second hub round trip. No remote code is loaded.
 
         Returns:
             The top-level config, or None when the checkpoint was not

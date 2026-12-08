@@ -314,13 +314,9 @@ class OmniMsgpackDecoder:
     def _decode_completion_output(self, obj: dict[str, Any]) -> CompletionOutput:
         """Decode dict to CompletionOutput.
 
-        msgspec.convert can no longer target CompletionOutput directly:
-        upstream #60542 widened the logprobs annotations to
-        ``FlatLogprobs | list[dict[int, Logprob]]`` and msgspec rejects unions
-        of two custom types at schema time (regardless of the value). The
-        list shape is still msgspec-supported standalone, so it is decoded
-        separately and the dataclass is constructed manually, mirroring
-        ``_decode_request_output``.
+        msgspec rejects the upstream ``FlatLogprobs | list[dict[int, Logprob]]``
+        logprobs union, so decode the list shape separately and build the
+        dataclass manually, mirroring ``_decode_request_output``.
         """
         mm_output = obj.pop("multimodal_output", None)
         logprobs = obj.pop("logprobs", None)

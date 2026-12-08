@@ -258,18 +258,8 @@ class OmniModelConfig(ModelConfig):
             # talker_config/thinker_config/etc
             stage_config = getattr(self.hf_config, self.hf_config_name, None)
             if stage_config is None:
-                # The config itself is the stage: either a standalone stage
-                # cls (e.g. talker), or a _THINKER_MODEL_TYPES checkpoint
-                # (qwen2_5_omni / qwen3_omni_moe / qwen3_asr) whose upstream
-                # get_config unwrap hands every stage the bare thinker
-                # config, which carries neither the named stage sub-config
-                # nor a self-nested thinker_config. Resolving only
-                # thinker_uses_mrope() there flips mrope stages (thinker,
-                # talker) to rope_state=None and 1-D positions, which the
-                # pin's IR RoPE rejects for mrope-section models. The base
-                # uses_mrope() covers the stage's own text_config section —
-                # the same config the stage rope is built from — and still
-                # includes the nested-thinker fallback for wrapped configs.
+                # The config itself is the stage (a standalone stage cls, or a checkpoint
+                # upstream unwrapped to the bare thinker config): use its own text config.
                 return super().uses_mrope
         return super().uses_mrope
 
@@ -316,14 +306,8 @@ class OmniModelConfig(ModelConfig):
             return stage_config.get_text_config()
         except AttributeError:
             pass
-        # Post-eff4de9be3, upstream get_config unwraps _THINKER_MODEL_TYPES
-        # checkpoints (qwen2_5_omni / qwen3_omni_moe / qwen3_asr), so every
-        # stage receives the bare thinker config, which no longer carries the
-        # named stage sub-config. The stage's true text config (vocab size,
-        # hidden size, num heads differ per stage) still lives in the
-        # checkpoint's top-level config: reload it and draw the text config
-        # from the named stage, exactly like the omni model wrappers reload
-        # the same top-level config for module construction.
+        # Upstream get_config unwraps thinker checkpoints to the bare thinker config;
+        # draw the stage text config from the checkpoint's top-level config.
         top_config = getattr(self, "_qwen3_omni_handoff_config", None)
         if top_config is None and getattr(self.hf_config, "name_or_path", None):
             try:

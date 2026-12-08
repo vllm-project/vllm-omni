@@ -1155,14 +1155,9 @@ class AudioStreamDetails(TypedDict):
 
 @dataclass
 class MixRequestFuncInput(RequestFuncInput):
-    """Request input carrying vLLM-Omni per-request metadata.
+    """Non-slots request input carrying vLLM-Omni per-request metadata.
 
-    Upstream made ``RequestFuncInput`` a ``slots=True`` dataclass, so the
-    ``_attach_*`` helpers' out-of-field attributes need a non-slots carrier —
-    the input-side twin of ``MixRequestFuncOutput``. ``video_sample`` and
-    ``measured`` stay deliberately undeclared: tests branch on
-    ``hasattr(request, "video_sample")`` and only ``bind_realtime_video`` /
-    ``make_realtime_video_warmup`` set them.
+    ``video_sample`` and ``measured`` stay undeclared: tests branch on ``hasattr``.
     """
 
     omni_chat_messages: list[dict[str, Any]] | None = None

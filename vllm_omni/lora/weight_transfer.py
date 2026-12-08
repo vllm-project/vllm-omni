@@ -348,9 +348,8 @@ class MergedLoRAIPCWeightTransferEngine(IPCWeightTransferEngine):
         else:
             self.model = self._staged
             try:
-                # Adapter sessions bypass upstream's start_weight_update, so
-                # the packed consumer it creates would never exist here. The
-                # previous pin built its importer at construction time.
+                # Adapter sessions bypass upstream's start_weight_update, which creates
+                # the packed consumer.
                 if self.packed and self._packed_consumer is None:
                     gpu_uuid, device_index = self._local_gpu()
                     self._packed_consumer = PackedIpcConsumer(device_index, gpu_uuid)
@@ -389,12 +388,9 @@ class MergedLoRAIPCWeightTransferEngine(IPCWeightTransferEngine):
     def _close_packed_transfer(self) -> None:
         """Close the current packed transfer, mirroring upstream's finish path.
 
-        The importer of the previous pin was created unconditionally and closed
-        explicitly; this pin hands out a consumer per packed session instead.
         ``finish_weight_update`` calls this before preparing so a transfer cut
-        short fails the session while the previous policy is still live;
-        ``_cleanup_session`` calls it again for every other exit. The consumer
-        is detached before closing, so a repeated call is a no-op.
+        short fails the session while the previous policy is still live. The
+        consumer is detached before closing, so a repeated call is a no-op.
         """
         consumer, self._packed_consumer = self._packed_consumer, None
         if consumer is not None:
@@ -478,11 +474,8 @@ class MergedLoRAIPCWeightTransferEngine(IPCWeightTransferEngine):
         """Disconnect the trainer while retaining the live merged policy."""
         if hasattr(self, "_staged"):
             self._staged.tensors.clear()
-        # Release an in-flight packed transfer's buffers; upstream's shutdown
-        # only drops the reference (an active consumer holds IPC mappings).
-        # close() raises when the transfer was cut short, which is expected
-        # here: nothing is committed at shutdown, so log it and keep tearing
-        # down. Detaching first makes a repeated shutdown close only once.
+        # Release an in-flight packed transfer's buffers; upstream's shutdown only
+        # drops the reference. close() raises for a transfer cut short; log it.
         consumer, self._packed_consumer = self._packed_consumer, None
         try:
             if consumer is not None:

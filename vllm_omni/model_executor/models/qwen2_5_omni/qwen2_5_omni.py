@@ -95,12 +95,8 @@ class Qwen2_5OmniForConditionalGeneration(
         self.have_multimodal_outputs = True
         config: Qwen2_5OmniConfig = vllm_config.model_config.hf_config
         if not hasattr(config, "thinker_config"):
-            # Upstream (eff4de9be3) unwraps thinker-nested checkpoints inside
-            # ``get_config`` (``_THINKER_MODEL_TYPES``), so every omni stage of
-            # Qwen2.5-Omni receives the bare ``Qwen2_5OmniThinkerConfig``. The
-            # omni thinker+talker+code2wav stage wrappers still need the
-            # top-level wrapper config for the talker and token2wav
-            # sub-configs, so reload it from the checkpoint source (HF cache).
+            # Upstream get_config unwraps the checkpoint to the bare thinker config;
+            # reload the top-level config for the talker and token2wav sub-configs.
             name_or_path = getattr(config, "name_or_path", None)
             if name_or_path:
                 config = AutoConfig.from_pretrained(

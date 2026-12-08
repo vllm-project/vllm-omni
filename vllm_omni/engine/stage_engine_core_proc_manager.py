@@ -96,9 +96,7 @@ class StageEngineCoreProcManager(CoreEngineProcManager):
             "local_client": local_client,
             "handshake_address": handshake_address,
             "executor_class": executor_class,
-            # vLLM v0.35 renamed EngineCoreProc's ``log_stats`` parameter to
-            # ``collect_stats``. Omni keeps ``log_stats`` in its own signatures
-            # and translates here, where the kwargs cross into upstream.
+            # EngineCoreProc takes ``collect_stats`` since vLLM v0.35.
             "collect_stats": log_stats,
             "tensor_queue": tensor_queue,
             "omni_stage_id": int(omni_stage_id),

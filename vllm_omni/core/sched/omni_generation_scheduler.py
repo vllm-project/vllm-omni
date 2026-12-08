@@ -1040,11 +1040,8 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                     spec_decoding_stats,
                     num_draft_tokens=num_draft_tokens,
                     num_accepted_tokens=max(num_accepted, 0),
-                    # Upstream (eff4de9be3) renamed the retired
-                    # ``num_invalid_spec_tokens`` kwarg to ``num_verified_tokens``
-                    # and no longer takes ``request_id``. The omni runner does not
-                    # report per-request verified counts, so mirror upstream's own
-                    # out-of-tree-runner fallback: verified == scheduled drafts.
+                    # Upstream takes ``num_verified_tokens`` and no ``request_id``; like its
+                    # out-of-tree-runner fallback, verified == scheduled drafts.
                     num_verified_tokens=num_draft_tokens,
                 )
 

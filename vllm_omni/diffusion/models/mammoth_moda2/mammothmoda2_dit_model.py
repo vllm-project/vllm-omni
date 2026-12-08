@@ -407,17 +407,9 @@ class AttnProcessor:
         batch_size, sequence_length, _ = hidden_states.shape
 
         if sequence_length == 0 or encoder_hidden_states.shape[1] == 0:
-            # The pipeline's default unconditional branch is a text stream with
-            # zero tokens (negative_prompt_embeds has no rows), so under CFG the
-            # context refiner attends over an empty sequence. SDPA returns an
-            # empty tensor for that; the flash-attention varlen fallback builds
-            # cu_seqlens with arange(step=seq_len) and rejects step 0. Nothing
-            # to attend to either way, so skip the kernel entirely. The pin's
-            # upstream linear forward also flattens 3D activations through
-            # apply_flattened, whose trailing -1 reshape is ambiguous for
-            # 0-element tensors (the previous pin passed the 3D input to
-            # quant_method.apply directly), so build the projected empty
-            # tensor directly instead of calling the projections.
+            # CFG's default unconditional branch has zero text tokens. The varlen
+            # flash-attention fallback and upstream's flattening linear forward both
+            # reject empty sequences, so build the projected empty tensor directly.
             return hidden_states.new_zeros(batch_size, sequence_length, attn.to_out[0].output_size)
 
         query = attn.to_q(hidden_states)
@@ -576,12 +568,8 @@ class TransformerBlock(nn.Module):
         temb: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if hidden_states.shape[1] == 0:
-            # CFG's unconditional branch carries zero text tokens. Every op
-            # below is elementwise on that stream, so the block is a
-            # shape-preserving identity; the pin's upstream linear forward
-            # additionally cannot flatten 0-element activations (its
-            # apply_flattened trailing -1 reshape is ambiguous, where the
-            # previous pin passed 3D input to quant_method.apply directly).
+            # CFG's unconditional branch carries zero text tokens: the block is a
+            # shape-preserving identity, and upstream linear cannot flatten empty input.
             return hidden_states
         if self.modulation:
             if temb is None:

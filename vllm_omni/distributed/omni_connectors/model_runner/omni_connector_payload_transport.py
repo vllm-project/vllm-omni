@@ -526,10 +526,8 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         if isinstance(base, OmniModelRunnerOutput):
             return replace(base, omni_connector_output=omni_output)
         if isinstance(base, ModelRunnerOutput):
-            # Upstream made ModelRunnerOutput a slots dataclass (#67297 at pin
-            # eff4de9be3), so the connector output can no longer be attached
-            # dynamically. Rebuild the copy as omni's runner-output subclass,
-            # which declares the field; schedulers keep reading it via getattr.
+            # ModelRunnerOutput is a slots dataclass upstream; rebuild the copy as
+            # omni's runner-output subclass, which declares the connector field.
             field_values = {f.name: getattr(base, f.name) for f in dataclasses_fields(ModelRunnerOutput)}
             return OmniModelRunnerOutput(**field_values, omni_connector_output=omni_output)
         wrapped = copy(base)

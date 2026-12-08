@@ -142,14 +142,9 @@ def resolve_qwen3_omni_pipeline(
     By default, we load the full pipeline, as this is the common case.
     """
     if isinstance(hf_config, Qwen3OmniMoeThinkerConfig):
-        # Post-eff4de9be3, upstream get_config unwraps _THINKER_MODEL_TYPES
-        # checkpoints into the bare thinker config, which carries neither
-        # enable_audio_output nor talker_config. StageConfigFactory therefore
-        # passes this resolver the top-level config rebuilt from the pinned
-        # source and revision. A bare thinker config only reaches here from a
-        # direct caller, where the pin is unknown: read the signal from a
-        # local checkpoint directory (which has no revision), and never
-        # refetch from the hub at its default revision.
+        # Upstream get_config unwraps the checkpoint to the bare thinker config.
+        # StageConfigFactory passes the rebuilt top-level config; for a direct
+        # caller, read a local checkpoint directory and never refetch from the hub.
         enable_audio_output = _local_enable_audio_output(hf_config)
     else:
         enable_audio_output = getattr(hf_config, "enable_audio_output", True)
