@@ -660,7 +660,9 @@ def _local_pipeline(monkeypatch: pytest.MonkeyPatch):
         qwen_videos=[object()],
         video_timestamps=[[0.0]],
         condition_labels=[("image", 1), ("video", 1)],
-        media=SimpleNamespace(num_frames=NUM_FRAMES, height=64, width=64),
+        media=SimpleNamespace(
+            num_frames=NUM_FRAMES, height=64, width=64, requires_vae_encoder=True
+        ),
     )
     media_conditioning = MiniMaxH3EncoderMediaConditioning(
         task="ref2va",
