@@ -199,10 +199,9 @@ reuses native KV only: a later turn skips the prefill of the history the
 previous turn computed, and no Thinker output rows are cached. The
 stage-output prefix cache is used only when an overlay removes the Thinker
 `speculative_config`. The checkpoint's chat template and `minicpmo45_native.jinja`
-both end the prompt where the reply starts, so a hit never covers reply tokens. A custom template that
-opens the reply earlier in the prompt gets no audio on a hit; with such a
-template, set stage 0 `enable_prefix_caching: false` under `platforms.cuda`
-(a stage-level entry does not override the platform entry).
+both end the prompt where the reply starts, so a hit never covers reply tokens. With a custom
+template that puts assistant text after `<|tts_bos|>`, a hit stops before
+that text and the text is recomputed, so the reply keeps its audio.
 
 The output cache also needs host RAM: its persistent CPU mirror has the same
 number of blocks as the Thinker KV pool, with no independent block limit.

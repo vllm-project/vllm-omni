@@ -358,6 +358,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             if required is not None:
                 self._record_context_overflow(request, required, self.max_model_len)
                 return
+        self._bound_minicpmo45_reply_hit(request)
         super().add_request(request)
 
     def register_input_stream(self, request_id: str, stream: object) -> None:
@@ -2635,6 +2636,36 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         return bool(getattr(getattr(self, "kv_cache_manager", None), "enable_caching", False)) and caches_turn_outputs(
             getattr(self, "vllm_config", None)
         )
+
+    def _bound_minicpmo45_reply_hit(self, request: Request) -> None:
+        """Keep the prompt's reply span out of native prefix-cache hits.
+
+        Without the stage-0 output cache (a Thinker draft turns it off) a hit
+        restores KV but no Thinker rows. A template that puts assistant text
+        after ``<|tts_bos|>`` would then hand the Talker an empty span, so that
+        text is recomputed; the history before it still hits.
+        """
+        cache = getattr(self, "_minicpmo45_native_reply_hits_cache", None)
+        if cache is None:
+            from vllm_omni.model_executor.models.minicpmo_4_5.handoff import caches_turn_outputs
+
+            config = getattr(self, "vllm_config", None)
+            model = getattr(config, "model_config", None)
+            cache = self._minicpmo45_native_reply_hits_cache = bool(
+                getattr(getattr(self, "kv_cache_manager", None), "enable_caching", False)
+                and getattr(model, "model_arch", None) == "MiniCPMO45OmniForConditionalGeneration"
+                and getattr(model, "model_stage", None) == "llm"
+                and getattr(model, "session_mode", None) == "turn"
+                and not caches_turn_outputs(config)
+            )
+        if not cache or not self._minicpmo45_feeds_talker(request):
+            return
+        from vllm_omni.model_executor.models.minicpmo_4_5.handoff import turn_reply_hit_limit
+
+        limit = turn_reply_hit_limit(request.prompt_token_ids or ())
+        if limit is not None:
+            current = request.prefix_cache_hit_limit
+            request.prefix_cache_hit_limit = limit if current is None else min(current, limit)
 
     def _hold_minicpmo45_terminal_steps(self) -> list[tuple[Request, int]]:
         """Keep terminal forwards draft-free and never schedule one twice.
