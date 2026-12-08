@@ -26,6 +26,15 @@ Slots:           slot 0: Layer N    slot 1: Layer N+1
 AllGather communicates only request-independent weight shards, so data-
 parallel ranks may process different requests concurrently.
 
+For the MiniMax-H3 2-block refiner and 50-block DiT on multi-rank AllGather,
+`VLLM_OMNI_H3_DLO_FIRST_CACHE=1` enables an optional first-block weight cache.
+After the first AllGather of each group's first block, DLO retains the complete
+weights on each device. Later group entries copy those weights into the normal
+shared slot, while the group tail skips a circular prefetch that the other
+group would overwrite. The first request fills the cache; measure subsequent
+requests. The two retained full blocks increase device memory use. Leave the
+variable unset for other models and for the ordinary DLO schedule.
+
 The public API describes intent in one nested configuration:
 
 | Level | Setting | Question answered |
