@@ -197,11 +197,14 @@ with vLLM 0.34.
 With a Stage-0 `speculative_config` (the default ngram included) the Thinker
 reuses native KV only: a later turn skips the prefill of the history the
 previous turn computed, and no Thinker output rows are cached. The
-stage-output prefix cache is used only when an overlay removes the Thinker
-`speculative_config`. The checkpoint's chat template and `minicpmo45_native.jinja`
+stage-output prefix cache is used only when an overlay sets stage 0
+`speculative_config: null` under `platforms.cuda.stages`. The checkpoint's chat template and `minicpmo45_native.jinja`
 both end the prompt where the reply starts, so a hit never covers reply tokens. With a custom
 template that puts assistant text after `<|tts_bos|>`, a hit stops before
-that text and the text is recomputed, so the reply keeps its audio.
+that text and the text is recomputed, so the reply keeps its audio. To keep
+the Thinker prefix cache off on CUDA, set stage 0 `enable_prefix_caching: false`
+under `platforms.cuda.stages`, as `sage_interaction_turn.yaml` does; a
+stage-level entry does not override the platform entry.
 
 The output cache also needs host RAM: its persistent CPU mirror has the same
 number of blocks as the Thinker KV pool, with no independent block limit.

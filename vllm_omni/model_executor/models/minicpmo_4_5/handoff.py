@@ -9,8 +9,6 @@ import torch
 # Speech boundaries are independent of dialogue turn boundaries.
 SPEECH_FLUSH_KEY = "speech_flush"
 TEXT_WITHOUT_AUDIO_KEY = "text_without_audio"
-# Turn requests carry no special_token_ids; llm2tts starts the Talker span
-# after the last of these in the prompt and reply.
 TURN_TTS_BOS_TOKEN_ID = 151703
 
 

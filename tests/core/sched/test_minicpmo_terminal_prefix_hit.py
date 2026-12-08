@@ -432,9 +432,9 @@ def test_running_prefix_cache_reset_keeps_the_final_row(prefix_caching, stale_fi
 
 
 TTS_BOS = handoff.TURN_TTS_BOS_TOKEN_ID
-HISTORY = list(range(1001, 1009))  # two full blocks before the reply opens
-PREFILLED = [*HISTORY, TTS_BOS, *range(2001, 2008)]  # assistant text after the marker; reply rows start at 9
-OPENS_AT_END = [*range(1001, 1016), TTS_BOS]  # the shipped templates end the prompt with the marker
+HISTORY = list(range(1001, 1009))
+PREFILLED = [*HISTORY, TTS_BOS, *range(2001, 2008)]
+OPENS_AT_END = [*range(1001, 1016), TTS_BOS]
 
 
 def _repeat(scheduler, prompt, **extra):
@@ -463,11 +463,9 @@ def test_repeated_prefilled_speech_request_keeps_its_reply_rows(num_spec):
     reply = PREFILLED.index(TTS_BOS) + 1
     rows = _turn_hidden_rows(payload, payload["latent"], PREFILLED, reply, len(PREFILLED), "B")
     if num_spec:
-        # Drafts turn the output cache off: the hit stops at the block before the reply.
         assert (b.prefix_cache_hit_limit, start) == (reply, reply // BLOCK * BLOCK)
         assert rows.shape[0] == len(PREFILLED) - reply
     else:
-        # The output cache restores the cached rows; the hit is not bounded here.
         assert b.prefix_cache_hit_limit is None and start == (len(PREFILLED) - 1) // BLOCK * BLOCK
 
 

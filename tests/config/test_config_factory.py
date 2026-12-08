@@ -1721,7 +1721,6 @@ class TestDeployConfigLoading:
         assert [stage.session_mode for stage in stages] == [mode] * 3
         assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [64, 64, 64]
         assert stages[2].yaml_runtime["devices"] == devices
-        # Only the turn profile keeps the Thinker prefix cache on; duplex keeps its mutable KV window uncached.
         assert stages[0].yaml_engine_args["enable_prefix_caching"] is (mode == "turn")
         assert stages[0].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 7
         assert stages[1].yaml_engine_args["additional_config"] == {
@@ -2293,7 +2292,7 @@ stages:
         ],
     )
     def test_thinker_prefix_cache_defaults(self, monkeypatch, yaml_name: str, platform: str, enabled: bool):
-        """Only the default profile on CUDA enables stage-0 prefix caching.
+        """Stage-0 prefix caching of each deployment and platform.
 
         Checked on the final engine args: the stage value rides in
         ``engine_extras`` and must keep winning over the pipeline-wide flag.
