@@ -36,7 +36,7 @@ Seed-TTS optimization settings are included in the default
 deployment. It places all three stages and two Code2Wav replicas
 on logical GPU 0, enables grouped reference setup and Flow FP16, and disables
 Thinker prefix caching for ngram speculation. Measurements used private CUDA
-MPS and one large-memory L20X; this is not a qualified production preset.
+MPS and one large-memory L20X; performance on other GPU models requires validation.
 The CUDA profile also drops unused upstream CFM attention buffers before
 placing Code2Wav on the device; its batched backend owns the active caches.
 
@@ -45,9 +45,99 @@ vllm serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
   --deploy-config vllm_omni/deploy/minicpmo_4_5_turn.yaml
 ```
 
-See the [performance contract](../../docs/design/minicpm_o45_mrv2_performance.md#seed-tts-experimental-optimization-bundle)
+See the [performance contract](../../docs/design/minicpm_o45_turn_performance.md#seed-tts-experimental-optimization-bundle)
 for controls and performance-evidence limits. CPU background
 reference extraction remains disabled because it regressed the C16 screen.
+
+## Single-GPU CUDA defaults
+
+The shared CUDA defaults use two Code2Wav processes on logical GPU 0 through CUDA
+MPS, 64 sequences per stage, seven-token Thinker ngram speculation, and the
+Talker's K16 codec loop. They retain 25-frame chunks, three frames of left
+context and five CFM steps. NPU and other platforms retain their own settings.
+The turn and H200 deployments explicitly select four Code2Wav replicas.
+This separates the shared duplex memory budget from the larger replica layout;
+GPU-specific capacity and performance still need validation. The scheduler has
+no additional regular-batch cap. No tuning overlay is required:
+
+```bash
+# Automatic deployment selection: realtime duplex and ordinary HTTP chat.
+vllm serve "$MODEL" --omni --trust-remote-code
+
+# Ordinary turn engine with four Code2Wav replicas.
+vllm serve "$MODEL" --omni --trust-remote-code \
+  --deploy-config vllm_omni/deploy/minicpmo_4_5_turn.yaml
+```
+
+Successful starts in the shared-host L20X screen took 564–736 seconds,
+sometimes exceeding the default 600-second global initialization timeout.
+If startup reaches this limit, add the existing `--stage-init-timeout 1200
+--init-timeout 1500` options to either command. These extend startup waiting
+only; they do not change serving performance settings.
+
+On the measured L20X, an earlier four-replica automatic deployment reached a sampled
+whole-device serving peak of 82,378 MiB (80.447 GiB), from startup through
+generation and excluding later quality scoring. This is not a universal
+minimum-memory requirement; deployment on an 80GB GPU has not been qualified.
+
+Set `MODEL` to the same checkpoint snapshot for the service and benchmark.
+The realtime session limit remains 16; ordinary HTTP requests use the stage
+queues. Streaming-audio graph batch buckets follow that session limit, capped
+at 32 unless `duplex_audio_encoder_cuda_graph_batch_sizes` explicitly sets
+the buckets. The HTTP benchmark below measures generated-audio RTF, not realtime
+`busy_rtf` or `stall_ratio`. The `test_minicpmo_4_5_async_prefix` performance
+case explicitly removes Thinker speculation and enables prefix caching, so
+its server overrides select a different configuration.
+
+Prepare the English `zhaochenyang20/seed-tts-eval` dataset and set
+`SEED_TTS_DATA` to its directory. Run the sweep against one fresh server.
+C1, C4, C16 and C32 run in order with 2, 4, 16 and 32 warmup requests.
+The two C64 passes then reuse that server with zero additional warmups.
+Average `mean_audio_rtf` from `c64-r1.json` and `c64-r2.json` after checking
+all 1,088 requests produced audio in each pass.
+
+```bash
+RESULTS=results
+mkdir -p "$RESULTS"
+
+bench_seed_tts() {
+  local concurrency=$1 prompts=$2 warmups=$3 result=$4
+  shift 4
+  vllm bench serve --omni --model "$MODEL" --tokenizer "$MODEL" \
+    --trust-remote-code --host 127.0.0.1 --port 8000 \
+    --backend openai-chat-omni --endpoint /v1/chat/completions \
+    --dataset-name seed-tts --dataset-path "$SEED_TTS_DATA" --seed-tts-locale en \
+    --no-oversample --disable-shuffle --seed 0 --request-rate inf \
+    --num-prompts "$prompts" --max-concurrency "$concurrency" \
+    --num-warmups "$warmups" --ready-check-timeout-sec 0 \
+    --extra-body '{"modalities":["text","audio"],"chat_template_kwargs":{"enable_thinking":false,"use_tts_template":true}}' \
+    --percentile-metrics ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration \
+    --save-result --save-detailed --result-dir "$RESULTS" \
+    --result-filename "$result" "$@"
+}
+
+bench_seed_tts 1 32 2 c1.json
+bench_seed_tts 4 32 4 c4.json
+bench_seed_tts 16 256 16 c16.json
+bench_seed_tts 32 512 32 c32.json
+bench_seed_tts 64 1088 0 c64-r1.json
+bench_seed_tts 64 1088 0 c64-r2.json
+```
+
+Run quality scoring as a separate pass after the timing sweep. Install the
+[Seed-TTS evaluator](../../vllm_omni/benchmarks/data_modules/seed_tts_eval.py)
+dependencies and set the evaluation devices to match your GPU visibility.
+
+```bash
+(
+  export SEED_TTS_EVAL_DEVICE=cuda:0
+  export SEED_TTS_SIM_EVAL=1 SEED_TTS_SIM_DEVICE=cuda:0
+  export SEED_TTS_UTMOS_EVAL=1 SEED_TTS_UTMOS_DEVICE=cuda:0
+  export SEED_TTS_WER_SAVE_AUDIO_DIR="$RESULTS/c64-audio"
+  bench_seed_tts 64 1088 0 quality-n1088.json \
+    --seed-tts-wer-eval --seed-tts-wer-save-items
+)
+```
 
 ## References
 
@@ -102,7 +192,7 @@ Talker uses FlashAttention and decodes up to sixteen codec frames per K-step.
 CUDA turn serving inherits Thinker ngram speculation and disabled prefix
 caching, and passes the completed Thinker payload to the Talker. The Talker
 streams codec chunks to Code2Wav. Model Runner V2 is the only supported runner
-with vLLM 0.34; a custom overlay that selects V1 is rejected.
+with vLLM 0.34.
 
 Stage-0 speculative decoding (including n-gram) cannot be combined with the
 stage-output prefix cache. Existing CUDA turn overlays that enable speculation
@@ -114,8 +204,8 @@ The output cache also needs host RAM: its persistent CPU mirror has the same
 number of blocks as the Thinker KV pool, with no independent block limit.
 It stores hidden states, `latent`, token ids and positions. Temporary GPU rows
 awaiting a host copy use a 512 MiB flush threshold, not a hard allocation cap.
-The H200 turn profile's 4 GiB Talker KV reservation does not budget these buffers.
-See [cache memory sizing](../../docs/design/minicpm_o45_mrv2_performance.md#turn-prefix-cache-memory)
+The 4 GiB CUDA Talker KV reservation does not budget these Thinker buffers.
+See [cache memory sizing](../../docs/design/minicpm_o45_turn_performance.md#turn-prefix-cache-memory)
 before enabling large Thinker KV pools or increasing concurrency.
 
 ### Migration from the fused deployment
@@ -342,27 +432,24 @@ route.
 
 #### Notes
 
-- Memory budget: Thinker, Talker, and Code2Wav reserve 0.55, 0.15, and
-  0.15 of GPU 0. The larger Thinker share protects its multimodal KV cache,
-  while the unreserved memory remains available to runtime kernels; all three
-  model processes still share one CUDA device.
+- The CUDA deployment sets explicit Thinker/Talker KV pools of 8/4 GiB and
+  places two Code2Wav replicas on the same device (four in turn/H200 profiles).
+  Weights, CUDA graphs and
+  runtime workspaces also consume memory; see the measured capacity limits above.
 - `--trust-remote-code` is required — the HF repo ships a custom
   `MiniCPMO` config / model class.
 - Stage 0 Thinker and Stage 1 Talker enable vLLM CUDA Graphs. Stage 2 keeps its
   request orchestration eager while using inner CFM and HiFT CUDA Graphs. On
   Ascend, the exact-shape CFM DiT estimator instead uses inner NPUGraph replay.
-- All default stages use `max_num_seqs: 4` to reduce cross-process GPU
-  contention. Talker AR
-  state and Code2Wav caches are request-owned; Code2Wav batches only
-  exact-shape-compatible chunks and does not fall back to serial decode.
-- `limit_mm_per_prompt.video.num_frames: 32` bounds startup dummy profiling,
-  not runtime media decoding. Use `media_io_kwargs.video.num_frames` when a
-  matching URL/file video sampling limit is required.
+- The CUDA deployment uses `max_num_seqs: 64` per stage. Talker AR state and
+  Code2Wav caches remain request-owned when compatible chunks are batched.
+- Use `media_io_kwargs.video.num_frames` to configure runtime video sampling;
+  multimodal profiling limits do not set the runtime decoding limit.
 - `StageRequestStats.batch_size` is a request-scoped placeholder, not the
   scheduler's execution batch.
 - Single-GPU co-location trades throughput for hardware density: Stage 0/1
-  CUDA Graph replay and Stage 2 vocoder kernels compete across three CUDA
-  contexts. Use the 8x4090 config or a custom multi-GPU mapping for
+  CUDA Graph replay and Stage 2 vocoder kernels compete on the same GPU.
+  Use the 8x4090 config or a custom multi-GPU mapping for
   throughput-sensitive serving.
 
 ### 8 x RTX 4090 24GB (consumer-GPU layout)
@@ -395,8 +482,7 @@ vllm serve openbmb/MiniCPM-o-4_5 --omni \
 
 ## Intel XPU
 
-`minicpmo_4_5.yaml` sets `platforms.xpu.model_runner: v2`, so on XPU all three
-stages build on Model Runner V2, as on CUDA. Thinker and Talker capture XPU
+All three stages in `minicpmo_4_5.yaml` use Model Runner V2 on XPU. Thinker and Talker capture XPU
 graphs (`PIECEWISE` + `FULL`). Code2Wav keeps its HiFT/CFM device graphs
 disabled on XPU and runs them eagerly.
 

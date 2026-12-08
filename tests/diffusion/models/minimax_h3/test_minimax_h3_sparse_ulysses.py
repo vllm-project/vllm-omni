@@ -66,6 +66,14 @@ def _configuration(degree):
     )
 
 
+def _initialize_tiny_weights(model):
+    for weight in model.parameters():
+        weight.fill_(1) if weight.ndim == 1 else weight.normal_(std=0.02)
+    freq_dim = model.arch.rope_inv_freq_len
+    exponents = torch.arange(0, 2 * freq_dim, 2, dtype=torch.float32, device="cpu") / (2 * freq_dim)
+    model.rope.inv_freq.copy_(1.0 / (model._rope_theta**exponents))
+
+
 def _inputs(real_length, device):
     # Single document followed by suffix padding; both totals divide by U=2.
     total = ((real_length + 63) // 64) * 64
@@ -146,8 +154,7 @@ def _run_case(rank, degree, offload_mode):
         patch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
         with set_current_diffusion_config(configs[0]), context(configs[0]):
             reference = h3.MiniMaxH3DiTModel(configs[0]).to(device=device).eval()
-        for weight in reference.parameters():
-            weight.fill_(1) if weight.ndim == 1 else weight.normal_(std=0.02)
+        _initialize_tiny_weights(reference)
         reference.post_load_weights()
         inputs = [_inputs(length, device) for length in (1024, 1089)]
         with context(configs[0]):
@@ -316,7 +323,7 @@ def test_minimax_sparse_recipe_constructs_model_and_dispatches(monkeypatch):
             "rope_inv_freq_len": 16,
         },
         diffusion_attention_config=AttentionConfig(**recipe),
-        parallel_config=SimpleNamespace(ring_degree=1, ulysses_degree=1),
+        parallel_config=SimpleNamespace(ring_degree=1, ulysses_degree=1, use_hsdp=False, hsdp_shard_layers=-1),
         dtype=torch.bfloat16,
         diffusion_kv_cache_dtype=None,
         diffusion_kv_cache_skip_step_indices=None,
@@ -326,8 +333,7 @@ def test_minimax_sparse_recipe_constructs_model_and_dispatches(monkeypatch):
         model = transformer.MiniMaxH3DiTModel(cfg).to(device="cuda")
     # Real model construction and projections, with initialized tiny weights;
     # no checkpoint, kernel substitute or hand-assigned attention role.
-    for weight in model.parameters():
-        weight.fill_(1) if weight.ndim == 1 else weight.normal_(std=0.02)
+    _initialize_tiny_weights(model)
     dit = model.blocks[0].attn
     refiner = model.token_refiner.blocks[0].attn
     assert dit.attention.role == "minimax_h3.dit" and dit.attention.role_category == "self"
