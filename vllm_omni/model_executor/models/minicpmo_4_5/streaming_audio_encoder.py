@@ -8,11 +8,13 @@ import functools
 import itertools
 import math
 from collections.abc import Sequence
+from copy import copy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
+from transformers.cache_utils import DynamicCache, DynamicLayer, EncoderDecoderCache
 
 if TYPE_CHECKING:
     from torch.cuda import CUDAGraph
@@ -95,8 +97,6 @@ class StreamingAudioKVCache:
 
     def to_legacy_cache(self):
         """The committed history as the ``EncoderDecoderCache`` the per-session path grows."""
-        from transformers.cache_utils import DynamicCache, EncoderDecoderCache
-
         self_attention = DynamicCache()
         if self.length:
             _, _, keys, values = self.layer_views(0, self.length)
@@ -111,8 +111,8 @@ class StreamingAudioChunk:
 
     #: ``[n_mels, frames]`` or ``[1, n_mels, frames]`` log-mel features, host or device.
     features: torch.Tensor
-    #: Session cache; ``None`` starts a new history.
-    cache: StreamingAudioKVCache | None
+    #: Packed or native session cache; ``None`` starts a new history.
+    cache: StreamingAudioKVCache | EncoderDecoderCache | None
     prefix_extra_frames: int = 0
     suffix_extra_frames: int = 0
     use_extra_context: bool = True
@@ -127,7 +127,7 @@ class _Row:
     start: int
     length: int
     pooled_length: int
-    cache: StreamingAudioKVCache
+    cache: StreamingAudioKVCache | EncoderDecoderCache
     past: int = 0
     offset: int = 0
 
@@ -173,6 +173,20 @@ def _attend(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, mask: t
     return torch.matmul(torch.nn.functional.softmax(weights, dim=-1), value)
 
 
+def _attend_native_cache(
+    row: _Row,
+    layer_index: int,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    mask: torch.Tensor,
+) -> torch.Tensor:
+    """Use the same contiguous heads, boolean mask and KV layout as Ascend Whisper SDPA."""
+    assert isinstance(row.cache, EncoderDecoderCache)
+    key, value = row.cache.self_attention_cache.update(key, value, layer_index)
+    return _attend(query, key, value, mask, "sdpa")
+
+
 def _stack_features(rows: list[_Row], features: list[torch.Tensor], device: torch.device) -> torch.Tensor:
     """Zero-padded ``[B, mels, max_frames]`` on ``device`` with one host-to-device copy."""
     max_frames = max(row.frames for row in rows)
@@ -215,8 +229,12 @@ def encode_streaming_audio_batch(
     *,
     pool_step: int,
     page_positions: int = DEFAULT_KV_PAGE_POSITIONS,
-) -> tuple[list[torch.Tensor | None], list[StreamingAudioKVCache | None]]:
-    """Encode one streaming unit per session in one encoder pass."""
+    native_cache: bool = False,
+) -> tuple[list[torch.Tensor | None], list[StreamingAudioKVCache | EncoderDecoderCache | None]]:
+    """Encode one streaming unit per session, optionally retaining Ascend's native session caches.
+
+    The native path returns a new cache so the original session can retry after a failed batch.
+    """
     implementation = getattr(encoder.config, "_attn_implementation", None) or "eager"
     weight = encoder.conv1.weight
     dtype, device = weight.dtype, weight.device
@@ -224,7 +242,7 @@ def encode_streaming_audio_batch(
     embed_dim, num_heads = int(encoder.config.d_model), int(encoder.config.encoder_attention_heads)
 
     outputs: list[torch.Tensor | None] = [None] * len(chunks)
-    caches: list[StreamingAudioKVCache | None] = [chunk.cache for chunk in chunks]
+    caches = [chunk.cache for chunk in chunks]
     rows: list[_Row] = []
     features: list[torch.Tensor] = []
     for index, chunk in enumerate(chunks):
@@ -243,9 +261,24 @@ def encode_streaming_audio_batch(
         feature_length = frames if chunk.feature_length is None else int(chunk.feature_length)
         pooled_length = ((feature_length - 1) // 2 + 1 - pool_step) // pool_step + 1
         cache = chunk.cache
-        if cache is None or cache.length + length >= max_positions:
-            cache = StreamingAudioKVCache.for_encoder(encoder, page_positions)
-        rows.append(_Row(index, frames, prefix, length, pooled_length, cache, past=cache.length))
+        if native_cache:
+            assert cache is None or isinstance(cache, EncoderDecoderCache)
+            past = 0 if cache is None else int(cache.self_attention_cache.get_seq_length())
+            if past + length >= max_positions:
+                past = 0
+            updated = EncoderDecoderCache(DynamicCache(), DynamicCache())
+            if cache is not None and past:
+                for layer in cache.self_attention_cache.layers:
+                    if type(layer) is not DynamicLayer:
+                        raise NotImplementedError("native audio batching requires dynamic Whisper KV layers")
+                    updated.self_attention_cache.layers.append(copy(layer))
+            row = _Row(index, frames, prefix, length, pooled_length, updated, past)
+        else:
+            assert cache is None or isinstance(cache, StreamingAudioKVCache)
+            if cache is None or cache.length + length >= max_positions:
+                cache = StreamingAudioKVCache.for_encoder(encoder, page_positions)
+            row = _Row(index, frames, prefix, length, pooled_length, cache, past=cache.length)
+        rows.append(row)
         features.append(feature)
     if not rows:
         return outputs, caches
@@ -254,7 +287,6 @@ def encode_streaming_audio_batch(
     for row in rows:
         row.offset = offset
         offset += row.length
-        row.cache.reserve(row.total, dtype=dtype, device=device)
 
     # CNN front end on the zero-padded batch, transformer layers on the packed rows.
     mel = _stack_features(rows, features, device).to(dtype=dtype)
@@ -271,25 +303,40 @@ def encode_streaming_audio_batch(
 
     # Every per-row view is built once here, not per layer: at batch sizes
     # that matter the host cost of view ops, not the GPU, bounds this loop.
-    views = [row.cache.layer_views(row.past, row.total) for row in rows]
+    views = []
+    for row in rows:
+        if isinstance(row.cache, StreamingAudioKVCache):
+            row.cache.reserve(row.total, dtype=dtype, device=device)
+            views.append(row.cache.layer_views(row.past, row.total))
     lengths = [row.length for row in rows]
     total_rows = sum(lengths)
     head_dim = embed_dim // num_heads
-    # The per-session path passes an all-zero additive mask; keep it for the same attention kernel.
-    masks = [torch.zeros((1, 1, row.length, row.total), dtype=dtype, device=device) for row in rows]
+    if native_cache:
+        # Transformers converts the all-zero additive mask to bool on Ascend before calling SDPA.
+        masks = [torch.ones((1, 1, row.length, row.total), dtype=torch.bool, device=device) for row in rows]
+    else:
+        masks = [torch.zeros((1, 1, row.length, row.total), dtype=dtype, device=device) for row in rows]
     for layer_index, layer in enumerate(encoder.layers):
         attention = layer.self_attn
         residual = hidden
         normed = layer.self_attn_layer_norm(hidden)
         query = attention.q_proj(normed) * attention.scaling
         key, value = attention.k_proj(normed), attention.v_proj(normed)
-        destinations = [view[0][layer_index] for view in views] + [view[1][layer_index] for view in views]
-        torch._foreach_copy_(destinations, [*key.split(lengths), *value.split(lengths)])
         queries = query.view(1, total_rows, num_heads, head_dim).transpose(1, 2).split(lengths, dim=2)
-        attended = [
-            _attend(row_query, view[2][layer_index], view[3][layer_index], mask, implementation)
-            for row_query, view, mask in zip(queries, views, masks, strict=True)
-        ]
+        if native_cache:
+            keys = key.view(1, total_rows, num_heads, head_dim).transpose(1, 2).split(lengths, dim=2)
+            values = value.view(1, total_rows, num_heads, head_dim).transpose(1, 2).split(lengths, dim=2)
+            attended = [
+                _attend_native_cache(row, layer_index, q.contiguous(), k.contiguous(), v.contiguous(), mask)
+                for row, q, k, v, mask in zip(rows, queries, keys, values, masks, strict=True)
+            ]
+        else:
+            destinations = [view[0][layer_index] for view in views] + [view[1][layer_index] for view in views]
+            torch._foreach_copy_(destinations, [*key.split(lengths), *value.split(lengths)])
+            attended = [
+                _attend(row_query, view[2][layer_index], view[3][layer_index], mask, implementation)
+                for row_query, view, mask in zip(queries, views, masks, strict=True)
+            ]
         # [1, heads, rows, head_dim] per row -> packed [rows, embed_dim].
         attended_rows = (attended[0] if len(attended) == 1 else torch.cat(attended, dim=2)).transpose(1, 2)
         hidden = residual + attention.out_proj(attended_rows.reshape(total_rows, embed_dim))
@@ -311,7 +358,8 @@ def encode_streaming_audio_batch(
             outputs[row.index] = pooled[: row.pooled_length]
 
     for row in rows:
-        row.cache.length = row.total
+        if isinstance(row.cache, StreamingAudioKVCache):
+            row.cache.length = row.total
         caches[row.index] = row.cache
     return outputs, caches
 
@@ -329,8 +377,8 @@ DEFAULT_GRAPH_CACHE_BUCKETS: tuple[int, ...] = (250, 500, 750, 900)
 
 
 def batch_sizes_for_sessions(max_sessions: int) -> tuple[int, ...]:
-    """Powers of two below ``max_sessions``, plus ``max_sessions`` itself."""
-    top = max(1, int(max_sessions))
+    """Session-sized graph buckets bounded by the default capture capacity."""
+    top = min(max(1, int(max_sessions)), max(DEFAULT_GRAPH_BATCH_SIZES))
     sizes = [1 << i for i in range(top.bit_length()) if (1 << i) < top]
     return normalize_buckets([*sizes, top])
 

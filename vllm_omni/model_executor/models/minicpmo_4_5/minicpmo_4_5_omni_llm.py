@@ -3355,8 +3355,6 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         multimodal_config = vllm_config.model_config.multimodal_config
 
         self.config = config
-        # Duplex session cap of this deployment; sizes the audio-encoder graph
-        # grid when ``duplex_audio_encoder_cuda_graph_batch_sizes_from_sessions``.
         self._duplex_max_sessions = int(getattr(vllm_config.model_config, "duplex_max_sessions", 1) or 1)
         self._enforce_eager = bool(vllm_config.model_config.enforce_eager)
         # The packed vision path still needs the CUDA graph opt-out after
@@ -3960,7 +3958,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             final_audio_embeds.append(target_audio_embeds)
         return final_audio_embeds
 
-    def supports_streaming_audio_batch(self) -> bool:
+    def supports_streaming_audio_batch(self, *, native_cache: bool = False) -> bool:
         """Whether ``get_audio_embedding_streaming_batch`` can serve this encoder."""
         if self.apm is None or self.audio_projection_layer is None or self.audio_avg_pooler is None:
             return False
@@ -3971,6 +3969,13 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         if reason is not None:
             logger.info("MiniCPM-o streaming audio encoder stays per-session: %s", reason)
             return False
+        if native_cache:
+            weight = self.apm.conv1.weight
+            return (
+                weight.device.type == "npu"
+                and weight.dtype == torch.bfloat16
+                and self.apm.config._attn_implementation == "sdpa"
+            )
         return requested is not None or self.apm.conv1.weight.device.type in ("cuda", "cpu")
 
     def build_streaming_audio_graph_encoder(self, *, unit_frames: int) -> bool:
@@ -3984,9 +3989,9 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             logger.info("MiniCPM-o streaming audio encoder CUDA graph needs a CUDA device; staying eager")
             return False
         batch_sizes = getattr(config, "duplex_audio_encoder_cuda_graph_batch_sizes", None)
-        if getattr(config, "duplex_audio_encoder_cuda_graph_batch_sizes_from_sessions", False) is True:
-            # Overrides the explicit list: the grid follows duplex max_sessions.
-            batch_sizes = streaming_audio.batch_sizes_for_sessions(getattr(self, "_duplex_max_sessions", 1))
+        max_sessions = getattr(self, "_duplex_max_sessions", None)
+        if batch_sizes is None and max_sessions is not None:
+            batch_sizes = streaming_audio.batch_sizes_for_sessions(max_sessions)
         allocated = torch.accelerator.memory_allocated(self.apm.conv1.weight.device)
         try:
             wrapper = streaming_audio.StreamingAudioGraphEncoder(
@@ -4019,6 +4024,8 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
     def get_audio_embedding_streaming_batch(
         self,
         chunks: Sequence[Any],
+        *,
+        native_cache: bool = False,
     ) -> tuple[list[torch.Tensor | None], list[Any]]:
         """Batched ``get_audio_embedding_streaming`` (embeddings, updated caches); graphs take steady rows."""
         graph = getattr(self, "_duplex_audio_cuda_graph_encoder", None)
@@ -4031,6 +4038,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             chunks,
             pool_step=int(self.config.audio_pool_step),
             page_positions=self._duplex_audio_kv_page_positions(),
+            native_cache=native_cache,
         )
 
     def _duplex_audio_kv_page_positions(self) -> int:

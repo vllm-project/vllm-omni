@@ -117,8 +117,7 @@ def _should_emit_engine_output(
     if stopped or has_control:
         return True
     return not (
-        bool(getattr(model_config, "use_v2_model_runner", False))
-        and bool(getattr(model_config, "async_chunk", False))
+        bool(getattr(model_config, "async_chunk", False))
         and not bool(getattr(model_config, "final_output", False))
         # Only suppress per-step IPC on stages that stream async outputs over a
         # connector (e.g. Talker). Orchestrator-fed stages (e.g. Stage-0 ASR)
@@ -331,7 +330,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         self._init_omni_io_scheduling_state()
         # Snapshot prompt length for each streaming input update
         self._new_prompt_len_snapshot: dict[str, int] = {}
-        self._finished_req_output_token_ids: dict[str, list[int]] = {}
         # Streaming sessions finished because their next prompt extension
         # would exceed max_model_len: request_id -> (client_index, reason).
         # Drained into an explicit FinishReason.ERROR output on the next
@@ -803,8 +801,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         speculative = getattr(config, "speculative_config", None)
         model = getattr(config, "model_config", None)
         if (
-            getattr(self, "use_v2_model_runner", False)
-            and getattr(model, "model_stage", None) == "llm"
+            getattr(model, "model_stage", None) == "llm"
             and any("MiniCPMO45" in arch for arch in (getattr(model, "architectures", None) or ()))
             and getattr(model, "session_mode", None) == "duplex"
             and speculative is not None
@@ -905,7 +902,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         num_running = len(self.running) + int(getattr(self, "num_waiting_for_streaming_input", 0) or 0)
         return num_running < int(max_running)
 
-    def _drop_talker_drafts_if_prefill_pending(self) -> None:
+    def _drop_talker_drafts_if_prefill_pending(self, *, prefill_admission_deferred: bool = False) -> None:
         """Clear batch drafts when the next step would have uneven query spans.
 
         Prefill, streaming input and requests near the context limit may
@@ -919,7 +916,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             max_len = int(max_len) if max_len is not None else None
         except (TypeError, ValueError):
             max_len = None
-        prefill_pending = self._talker_waiting_prefill_may_run()
+        prefill_pending = not prefill_admission_deferred and self._talker_waiting_prefill_may_run()
         widths: set[int] = set()
         starved_req_ids: list[str] = []
         for req in self.running:
@@ -1242,7 +1239,12 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         unit = self._isolation_unit(request)
         return None if unit is None else len(unit)
 
-    def _begin_seeded_isolation(self, *, coalesce_talker_refill: bool = False) -> _SeededIsolationStep:
+    def _begin_seeded_isolation(
+        self,
+        *,
+        coalesce_talker_refill: bool = False,
+        prefill_admission_deferred: bool | None = None,
+    ) -> _SeededIsolationStep:
         """Apply this step's seeded-isolation queue surgery.
 
         Kept out of ``schedule()`` so the policy keeps a small, self-contained
@@ -1315,7 +1317,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # alongside. A drain step keeps ``kv_holding_waiting`` and hides only
         # the fresh ``waiting`` queue.
         original_wait_queues = None
-        deferred = seeded_defer or coalesce_talker_refill or self._should_defer_waiting_admission()
+        if prefill_admission_deferred is None:
+            prefill_admission_deferred = self._should_defer_waiting_admission()
+        deferred = seeded_defer or coalesce_talker_refill or prefill_admission_deferred
         if deferred or solo_queue is not None or drain_kv:
             original_wait_queues = self.waiting, self.kv_holding_waiting
             if deferred:
@@ -1361,9 +1365,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             else original_max_num_active_reqs
         )
         async_chunk_transport = self._async_chunk_transport_enabled()
-        reserved_running_slots = (
-            self._get_async_chunk_reserved_running_slots() if async_chunk_transport and self.use_v2_model_runner else 0
-        )
+        reserved_running_slots = self._get_async_chunk_reserved_running_slots() if async_chunk_transport else 0
         if reserved_running_slots:
             limit = min(limit, max(0, original_max_num_active_reqs - reserved_running_slots))
         return _SeededIsolationStep(
@@ -1425,14 +1427,18 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # steady-state K-step request) must not carry the K-step drafts --
         # the multi-frame loop requires uniform decode spans and the runner
         # refuses the rest.
+        prefill_admission_deferred = self._should_defer_waiting_admission()
         coalesce_talker_refill = self._should_coalesce_talker_refill()
         if coalesce_talker_refill:
             logger.info_once("MiniCPM-o Talker coalesced a refill for one K-step")
         self._last_talker_refill_deferred = coalesce_talker_refill
         if not coalesce_talker_refill and not coalescing_enabled:
-            self._drop_talker_drafts_if_prefill_pending()
+            self._drop_talker_drafts_if_prefill_pending(prefill_admission_deferred=prefill_admission_deferred)
 
-        step = self._begin_seeded_isolation(coalesce_talker_refill=coalesce_talker_refill)
+        step = self._begin_seeded_isolation(
+            coalesce_talker_refill=coalesce_talker_refill,
+            prefill_admission_deferred=prefill_admission_deferred,
+        )
         original_max_num_active_reqs = self.max_num_active_reqs
         self.max_num_active_reqs = step.limit
         text_input_waits = None
@@ -1457,7 +1463,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 if defer_generation:
                     self.max_num_scheduled_tokens = 0
             if coalesce_talker_refill or (coalescing_enabled and not defer_generation):
-                self._drop_talker_drafts_if_prefill_pending()
+                self._drop_talker_drafts_if_prefill_pending(prefill_admission_deferred=prefill_admission_deferred)
             scheduler_output = super().schedule(throttle_prefills)
             scheduled_tokens = getattr(scheduler_output, "num_scheduled_tokens", None)
             if scheduled_tokens is None and isinstance(scheduler_output, dict):
@@ -2589,7 +2595,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 getattr(model, "model_arch", None) == "MiniCPMO45OmniForConditionalGeneration"
                 and getattr(model, "model_stage", None) == "llm"
                 and getattr(model, "session_mode", "turn") == "turn"
-                and getattr(self, "use_v2_model_runner", False)
                 and not getattr(model, "async_chunk", False)
             )
         return cache
@@ -2896,14 +2901,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             ):
                 self._dtps.register_finished_downstream(request_id)
 
-        if (
-            getattr(self, "num_spec_tokens", 0) > 0
-            and not self.use_v2_model_runner
-            and not self.vllm_config.model_config.async_chunk
-        ):
-            # Worker histories can contain post-stop verifier samples or async
-            # placeholders. Preserve the scheduler's final history before free.
-            self._finished_req_output_token_ids[request_id] = list(request.output_token_ids)
         self._new_prompt_len_snapshot.pop(request_id, None)
         if self.finished_req_ids_dict is not None:
             self.finished_req_ids_dict[request.client_index].add(request_id)
