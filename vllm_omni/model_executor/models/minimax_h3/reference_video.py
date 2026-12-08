@@ -91,7 +91,49 @@ def _nearest_multiple(value: float, multiple: int) -> int:
     return max(multiple, int(round(float(value) / multiple)) * multiple)
 
 
+def _probe_with_pyav(path: str, media: str) -> dict[str, Any]:
+    import av
+
+    def codec_name(stream):
+        name = stream.codec_context.name.lower()
+        return {"mp3float": "mp3", "aac_fixed": "aac"}.get(name, name)
+
+    with av.open(path) as source:
+        streams = source.streams.video if media == "video" else source.streams.audio
+        if not streams:
+            raise OmniClientError(f"media has no {media} stream: {path}")
+        stream = streams[0]
+        seconds = None
+        if stream.duration is not None and stream.time_base is not None:
+            seconds = float(stream.duration * stream.time_base)
+        elif source.duration is not None:
+            seconds = source.duration / av.time_base
+        info = {
+            "format_names": tuple(source.format.name.lower().split(",")),
+            "file_size": os.path.getsize(path),
+        }
+        if media == "audio":
+            if seconds is None:
+                raise OmniClientError(f"cannot determine audio duration: {path}")
+            return dict(info, duration=seconds, codec=codec_name(stream))
+        rate = stream.base_rate or stream.average_rate
+        fps = float(rate) if rate is not None else 0.0
+        if not math.isfinite(fps) or fps <= 0:
+            raise OmniClientError(f"cannot determine video FPS: {path}")
+        count = stream.frames or sum(1 for _ in source.decode(stream))
+        if count <= 0:
+            raise OmniClientError(f"cannot determine video frame count: {path}")
+        return dict(info, width=stream.width, height=stream.height, fps=fps,
+                    frame_count=count, duration=seconds if seconds is not None else count / fps,
+                    video_codec=codec_name(stream),
+                    audio_codecs=tuple(codec_name(a) for a in source.streams.audio))
+
+
 def _probe_video(path: str) -> dict[str, Any]:
+    import shutil
+
+    if shutil.which("ffprobe") is None:
+        return _probe_with_pyav(path, "video")
     show_entries = (
         "stream=codec_type,codec_name,width,height,r_frame_rate,nb_read_frames,nb_frames,duration,"
         "sample_aspect_ratio:format=format_name,size,duration"
@@ -215,6 +257,10 @@ def _audio_items(values: Any) -> list[Any]:
 
 
 def _probe_audio(path: str) -> dict[str, Any]:
+    import shutil
+
+    if shutil.which("ffprobe") is None:
+        return _probe_with_pyav(path, "audio")
     result = subprocess.run(
         [
             "ffprobe",
@@ -574,8 +620,8 @@ def _decode_video_frames_ffmpeg(
         command.extend(["-vf", f"select={select}"])
     command.extend(
         [
-            "-vsync",
-            "0",
+            "-fps_mode",
+            "passthrough",
             "-frames:v",
             str(output_frame_count),
             "-f",

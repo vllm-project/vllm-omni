@@ -71,6 +71,9 @@ def check_base_vsa_provider(spec: AttentionSpec | None, *, name: str, tile_size:
 
     H3 skips warm-up, so a provider the device can't run would otherwise fail the first request.
     """
+    import os
+    if os.environ.get("FASTH3_ASCEND_EXPERIMENT") and tile_size == 128:
+        return
     if spec is None or str(spec.backend).upper() != "FASTVIDEO_VSA":
         return
     try:
@@ -282,6 +285,16 @@ class FastH3OmniCheckpointSpec(FastH3CheckpointSpec):
         }
 
     def resolve_base_components(self, *, load_text_encoder: bool) -> Path:
+        import os
+        local = os.environ.get("FASTH3_LOCAL_REF2VA_COMPONENTS")
+        if local:
+            path = Path(local)
+            names = ["video_vae", "audio_vae"]
+            if load_text_encoder:
+                names += ["text_encoder", "tokenizer", "processor"]
+            if not all((path / name).is_dir() for name in names):
+                raise ValueError(f"Incomplete local Ref2VA components: {path}")
+            return path
         patterns = ["Ref2VA/video_vae/**", "Ref2VA/audio_vae/**"]
         if load_text_encoder:
             patterns += ["Ref2VA/text_encoder/**", "Ref2VA/tokenizer/**", "Ref2VA/processor/**"]

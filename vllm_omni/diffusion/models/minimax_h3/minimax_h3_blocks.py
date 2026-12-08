@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import os
+
 from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -289,7 +291,7 @@ class MiniMaxH3Attention(nn.Module):
             self.total_num_heads * self.head_dim,
             bias=False,
             params_dtype=_BF16_DTYPE,
-            quant_config=self._gate_quant_config,
+            quant_config=None if os.environ.get('FASTH3_ASCEND_EXPERIMENT') else self._gate_quant_config,
             prefix=self._gate_prefix,
         )
         if hasattr(self.to_gate_compress, "weight"):
@@ -445,8 +447,10 @@ class MiniMaxH3Attention(nn.Module):
         }
         if gate_compress is not None:
             extra["gate_compress"] = gate_compress.unsqueeze(0)
-            if video_layout is not None and video_layout.video_spans:
-                extra["vsa_h3_prefix_segments"] = vsa_prefix_segments
+        if (gate_compress is not None or (
+            os.environ.get("FASTH3_ASCEND_EXPERIMENT") and self.vsa_tile_size == 128
+        )) and video_layout is not None and video_layout.video_spans:
+            extra["vsa_h3_prefix_segments"] = vsa_prefix_segments
         if reference_isolation is not None and reference_isolation.reference_rows:
             extra[REFERENCE_ISOLATION] = (reference_isolation, reference_kv_compact)
         if vdn_window is not None:
@@ -560,7 +564,7 @@ class MiniMaxH3Attention(nn.Module):
         # reshards it alongside Q/K/V in UlyssesParallelAttention so each VSA
         # rank receives the full sequence for its local head shard.
         gate_compress = None
-        if self.to_gate_compress is not None:
+        if self.to_gate_compress is not None and os.environ.get("FASTH3_ASCEND_EXPERIMENT") not in ("bsa08", "bsa09", "dense"):
             gate_result = self.to_gate_compress(x)
             gate_compress = gate_result[0] if isinstance(gate_result, tuple) else gate_result
             gate_compress = gate_compress.view(total, self.num_heads, self.head_dim)

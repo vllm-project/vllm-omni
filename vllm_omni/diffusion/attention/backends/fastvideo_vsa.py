@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import math
+import os
 from collections.abc import Mapping
 from typing import Any
 
@@ -123,6 +124,8 @@ class FastVideoVSABackend(AttentionBackend):
         # packed_padding. NPU/MUSA still hand the tensors straight to SDPA,
         # which reads attn_mask and nothing else, so pad rows would be attended
         # as real keys there.
+        if current_omni_platform.is_npu() and os.environ.get("FASTH3_ASCEND_EXPERIMENT"):
+            return True
         if current_omni_platform.is_xpu():
             from vllm_omni.diffusion.attention.ops.ark_block_sparse import supports_ark_sparse
 
@@ -131,6 +134,12 @@ class FastVideoVSABackend(AttentionBackend):
 
     @classmethod
     def validate_available(cls) -> None:
+        if current_omni_platform.is_npu() and os.environ.get("FASTH3_ASCEND_EXPERIMENT"):
+            from mindiesd import vsa_region_attention
+
+            if not callable(vsa_region_attention):
+                raise ImportError("FastH3 Ascend requires MindIE SD vsa_region_attention")
+            return
         if all(
             importlib.util.find_spec(name) is None
             for name in ("fastvideo_kernel", "flashinfer", "cudnn", "auto_round_kernel")
