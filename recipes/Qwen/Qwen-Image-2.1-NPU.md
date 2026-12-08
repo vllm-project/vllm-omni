@@ -240,6 +240,7 @@ for throughput.
 
 ## Additional resources
 
+- [Qwen-Image-2.1-NPU-A3.md](Qwen-Image-2.1-NPU-A3.md) — A3 performance recipe (TP1/TP2/SP2/SP4)
 - [Qwen-Image-2.1.md](Qwen-Image-2.1.md) — full GPU guide (CUDA graphs, FP8,
   prefix KV cache, quality comparison)
 - [Qwen-Image-2.1.md § NPU performance defaults](Qwen-Image-2.1.md#npu-performance-defaults)
