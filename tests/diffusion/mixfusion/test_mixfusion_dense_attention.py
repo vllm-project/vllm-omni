@@ -111,7 +111,10 @@ def test_nonfinite_padding_is_removed_before_attention_without_mutating_inputs(
     assert (plan.dense_attention_mask is not None) == (not varlen and len(set(image_lens)) == 1)
     if not varlen and image_lens == (1, 1, 2):
         assert len(attn.calls) == 2
-        assert torch.equal(attn.calls[0].attn_mask, torch.tensor([[True, False, True], [True, True, True]]))
+        group_masks = [call.attn_mask for call in attn.calls]
+        assert sum(mask is None for mask in group_masks) == 1
+        masked_group = next(mask for mask in group_masks if mask is not None)
+        assert torch.equal(masked_group, torch.tensor([[True, False, True], [True, True, True]]))
 
 
 @pytest.mark.parametrize("varlen,mask_capable", [(True, True), (False, False)])
