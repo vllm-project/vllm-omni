@@ -1132,7 +1132,6 @@ def _parse_stage_deploy(stage_data: dict[str, Any]) -> StageDeployConfig:
 
 _DEEP_MERGE_KEYS = frozenset(
     {
-        "additional_config_defaults",
         "default_sampling_params",
         "default_pooling_params",
         "subtalker_sampling_params",
@@ -1155,7 +1154,11 @@ def _merge_config_fields(base: dict, overlay: dict, *, deep_merge_keys: frozense
 
 def _deep_merge_stage(base: dict, overlay: dict) -> dict:
     """Deep-merge ``_DEEP_MERGE_KEYS`` so thin overlays don't drop base keys."""
-    return _merge_config_fields(base, overlay, deep_merge_keys=_DEEP_MERGE_KEYS)
+    keys = _DEEP_MERGE_KEYS
+    # EPD extends the duplex scheduling defaults. The turn profile clears them with an empty map.
+    if overlay.get("additional_config_defaults"):
+        keys = keys | {"additional_config_defaults"}
+    return _merge_config_fields(base, overlay, deep_merge_keys=keys)
 
 
 def _merge_platform_stage(base: dict, overlay: dict) -> dict:
