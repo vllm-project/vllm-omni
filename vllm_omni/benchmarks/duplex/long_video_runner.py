@@ -241,17 +241,14 @@ async def run_video_question(
             # A thread cannot be cancelled: join it before removing its files.
             if not preparation.done():
                 await preparation
-        return await asyncio.wait_for(
-            replay_video(
-                case,
-                prepared,
-                fps=fps,
-                url=url,
-                model=model,
-                timeout_s=timeout_s,
-                extra_body=extra_body,
-                headers=headers,
-                events=events,
-            ),
-            timeout=prepared.duration_s + timeout_s,
+        return await replay_video(
+            case,
+            prepared,
+            fps=fps,
+            url=url,
+            model=model,
+            timeout_s=timeout_s,
+            extra_body=extra_body,
+            headers=headers,
+            events=events,
         )

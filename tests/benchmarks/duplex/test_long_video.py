@@ -10,7 +10,7 @@ import websockets
 from PIL import Image
 
 from vllm_omni.benchmarks.data_modules.long_video_dataset import load_video_questions
-from vllm_omni.benchmarks.duplex.long_video_runner import PreparedVideo, prepare_video, replay_video
+from vllm_omni.benchmarks.duplex.long_video_runner import PreparedVideo, prepare_video, run_video_question
 from vllm_omni.benchmarks.duplex.long_video_serving import (
     LongVideoSampleRequest,
     extract_choice,
@@ -236,14 +236,15 @@ def test_accuracy_file_failure_preserves_measurements(tmp_path, monkeypatch):
     assert report["artifact_error"] == "disk full"
 
 
-@pytest.mark.parametrize("fail", [False, True])
+@pytest.mark.parametrize(("fail", "response_delay"), [(False, 0), (True, 0), (False, 0.6)])
 @pytest.mark.parametrize("text_event", ["response.output_text.delta", "response.output_audio_transcript.delta"])
-def test_real_websocket_replay_and_cleanup(tmp_path, fail, text_event):
+def test_real_websocket_replay_and_cleanup(tmp_path, monkeypatch, fail, response_delay, text_event):
     annotation, _ = _annotation(tmp_path)
     (case,) = load_video_questions(annotation, tmp_path, dataset="ovo-bench")
     frame = tmp_path / "frame.png"
     Image.new("RGB", (16, 16), "red").save(frame)
     prepared = PreparedVideo((frame, frame), 0.12, "test-digest")
+    monkeypatch.setattr("vllm_omni.benchmarks.duplex.long_video_runner.prepare_video", lambda *args, **kwargs: prepared)
     commands = []
     events: list[dict] = []
 
@@ -274,6 +275,7 @@ def test_real_websocket_replay_and_cleanup(tmp_path, fail, text_event):
                 elif kind == "input_audio_buffer.commit":
                     count += 1
                     rid = f"response-{count}"
+                    await asyncio.sleep(response_delay)
                     if fail:
                         await socket.send(json.dumps({"type": "error", "error": {"message": "broken"}}))
                         continue
@@ -288,12 +290,12 @@ def test_real_websocket_replay_and_cleanup(tmp_path, fail, text_event):
 
         async with websockets.serve(handler, "127.0.0.1", 0) as server:
             port = server.sockets[0].getsockname()[1]
-            return await replay_video(
+            return await run_video_question(
                 case,
-                prepared,
                 url=f"http://127.0.0.1:{port}/v1/realtime",
                 model="test",
                 fps=20,
+                max_edge=16,
                 timeout_s=1,
                 extra_body={},
                 events=events,
@@ -306,6 +308,8 @@ def test_real_websocket_replay_and_cleanup(tmp_path, fail, text_event):
         result = asyncio.run(exercise())
         assert result["text"] == "C"
         assert result["input_frames"] == 2
+        if response_delay:
+            assert result["elapsed_s"] > prepared.duration_s + 1
         assert 0 <= result["query_ttft_ms"] <= result["query_completion_ms"]
         appends = [when for when, event in commands if event["type"] == "input_audio_buffer.append"]
         question_at = next(when for when, event in commands if event["type"] == "conversation.item.create")
