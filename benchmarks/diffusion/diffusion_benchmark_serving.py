@@ -3,7 +3,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 """
-DEPRECATED: Use `vllm bench serve --omni --diffusion-task t2i` instead.
+DEPRECATED: For new benchmarks, prefer `vllm bench serve --omni`
+(e.g. `--endpoint /v1/images/generations` for text-to-image).
 
 This standalone script is maintained as a fallback for advanced diffusion-only workflows
 not yet covered by the unified CLI. For new benchmarks, prefer `vllm bench serve --omni`.
