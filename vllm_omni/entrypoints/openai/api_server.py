@@ -141,6 +141,11 @@ from vllm_omni.entrypoints.openai.image_api_utils import (
     parse_size,
     validate_layered_layers,
 )
+from vllm_omni.entrypoints.openai.images.fast_png_b64_json import (
+    DEFAULT_STREAM_MIN_RAW_BYTES,
+    build_image_json_response_chunks,
+    can_use_fast_png_b64,
+)
 from vllm_omni.entrypoints.openai.images.helpers import (
     _build_hunyuan_edit_extra_args,
     _check_max_generated_image_size,
@@ -2392,7 +2397,7 @@ def _image_json_response(response: Any) -> Any:
     return Response(content=orjson.dumps(response.model_dump(mode="json")), media_type="application/json")
 
 
-def _build_image_generation_response(
+async def _build_image_generation_response(
     *,
     images: list[Image.Image],
     request: ImageGenerationRequest,
@@ -2413,6 +2418,37 @@ def _build_image_generation_response(
             output_format,
         )
 
+    metrics = _build_image_response_metrics(
+        response_metrics=response_metrics,
+        stage_durations=stage_durations,
+        peak_memory_mb=peak_memory_mb,
+    )
+    size = _generated_size_str(images, request.size)
+    if can_use_fast_png_b64(
+        images,
+        output_format=output_format,
+        output_compression=request.output_compression,
+        min_raw_bytes=DEFAULT_STREAM_MIN_RAW_BYTES,
+    ):
+        chunks, total_len = await asyncio.to_thread(
+            build_image_json_response_chunks,
+            images,
+            created=int(time.time()),
+            output_format=output_format,
+            size=size,
+            metrics=metrics,
+        )
+
+        async def _stream_json() -> AsyncIterator[bytes]:
+            for chunk in chunks:
+                yield chunk
+
+        return StreamingResponse(
+            _stream_json(),
+            media_type="application/json",
+            headers={"Content-Length": str(total_len)},
+        )
+
     image_data = [
         ImageData(
             b64_json=encode_image_base64_with_compression(
@@ -2426,13 +2462,8 @@ def _build_image_generation_response(
         "created": int(time.time()),
         "data": image_data,
         "output_format": output_format,
-        "metrics": _build_image_response_metrics(
-            response_metrics=response_metrics,
-            stage_durations=stage_durations,
-            peak_memory_mb=peak_memory_mb,
-        ),
+        "metrics": metrics,
     }
-    size = _generated_size_str(images, request.size)
     if size is not None:
         response_kwargs["size"] = size
     return ImageGenerationResponse(**response_kwargs)
@@ -2556,7 +2587,7 @@ async def generate_images(
                     content=generation_result.model_dump(),
                 )
             flat_images, stage_durations, peak_memory_mb, _, response_metrics = generation_result
-            return _build_image_generation_response(
+            return await _build_image_generation_response(
                 images=flat_images,
                 request=request,
                 stage_durations=stage_durations,
@@ -2661,7 +2692,7 @@ async def generate_images(
         peak_memory_mb = getattr(result, "peak_memory_mb", None)
         response_metrics = getattr(result, "metrics", None) if request.return_stage_metrics else None
         return _image_json_response(
-            _build_image_generation_response(
+            await _build_image_generation_response(
                 images=images,
                 request=request,
                 stage_durations=stage_durations,
