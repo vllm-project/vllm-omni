@@ -4006,11 +4006,12 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         self._duplex_audio_cuda_graph_encoder = wrapper
         logger.info(
             "Captured MiniCPM-o streaming audio encoder CUDA graphs: unit_frames=%d batch_sizes=%s "
-            "cache_buckets=%s pinned_h2d=%s, took %.2f GiB",
+            "cache_buckets=%s pinned_h2d=%s isolated_pool=%s, took %.2f GiB",
             unit_frames,
             wrapper.batch_sizes,
             wrapper.cache_buckets,
             wrapper.pinned_h2d,
+            wrapper.isolated_pool,
             (torch.accelerator.memory_allocated(self.apm.conv1.weight.device) - allocated) / (1 << 30),
         )
         return True

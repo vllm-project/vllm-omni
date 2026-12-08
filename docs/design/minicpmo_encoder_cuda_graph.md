@@ -14,6 +14,12 @@ stage 0 HF overrides to disable packed capture. The MiniCPM-o, Realtime-Venus
 and Sage-Interaction turn profiles use the checkpoint's vision settings unless
 the deployment supplies its own stage 0 HF overrides.
 
+On a singleton append with camera frames and audio, `duplex_overlap_encoders`
+lets streaming Whisper run on a side stream while the packed vision encoder
+runs on the owner stream. Whisper uses an isolated graph pool. Its static
+buffers accept one host submission at a time. A CUDA event orders their reuse
+after the previous replay has copied the output embeddings and KV history.
+
 The default MiniCPM-o, Realtime-Venus and Sage-Interaction deployments each
 admit up to 16 live sessions and use two Code2Wav replicas on CUDA. The
 native MiniCPM-o Talker keeps up to the stage scheduler's maximum number of

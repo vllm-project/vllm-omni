@@ -7,7 +7,9 @@ from __future__ import annotations
 import functools
 import itertools
 import math
-from collections.abc import Sequence
+import threading
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -392,6 +394,9 @@ class StreamingAudioGraphEncoder:
         self.encoder, self.projection, self.pooler = encoder, projection, pooler
         self.device, self.dtype = weight.device, weight.dtype
         self.isolated_pool = isolated_pool
+        if isolated_pool:
+            self._replay_lock = threading.Lock()
+            self._replay_done = torch.Event(device=self.device)
         self.pool_step, self.page_positions, self.pinned_h2d = int(pool_step), int(page_positions), bool(pinned_h2d)
         self.embed_dim, self.num_heads = int(config.d_model), int(config.encoder_attention_heads)
         self.max_positions = int(encoder.embed_positions.weight.shape[0])
@@ -506,8 +511,10 @@ class StreamingAudioGraphEncoder:
                 continue
             cache_out = StreamingAudioKVCache.for_encoder(self.encoder, self.page_positions) if reset else cache_in
             steady.append(_Group(index, cache_in, cache_out, past))
-        for start in range(0, len(steady), self.max_batch):
-            self._replay(steady[start : start + self.max_batch], chunks, outputs, caches)
+        if steady:
+            with self._use_isolated_pool() if self.isolated_pool else nullcontext():
+                for start in range(0, len(steady), self.max_batch):
+                    self._replay(steady[start : start + self.max_batch], chunks, outputs, caches)
         if eager:
             eager_outputs, eager_caches = encode_streaming_audio_batch(
                 self.encoder,
@@ -520,6 +527,22 @@ class StreamingAudioGraphEncoder:
             for index, output, cache in zip(eager, eager_outputs, eager_caches, strict=True):
                 outputs[index], caches[index] = output, cache
         return outputs, caches
+
+    @contextmanager
+    def _use_isolated_pool(self) -> Iterator[None]:
+        # A graph has one set of static buffers, shared by owner- and side-stream submissions.
+        stream = torch.accelerator.current_stream(self.device)
+        if not self._replay_lock.acquire(blocking=False):
+            raise RuntimeError("Concurrent submissions to one streaming audio CUDA graph are unsupported")
+        try:
+            stream.wait_event(self._replay_done)
+            try:
+                yield
+            finally:
+                # The next stream can reuse the buffers after the output clone and KV copy.
+                stream.record_event(self._replay_done)
+        finally:
+            self._replay_lock.release()
 
     @torch.inference_mode()
     def _replay(
