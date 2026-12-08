@@ -269,6 +269,14 @@ cached request without admission or connector work. The final step runs in
 the next call, so the scheduler can process interactions before the chunk
 boundary. A one-step chunk finishes in its first call.
 
+A streaming pipeline may hold a request at a chunk boundary. After a clean,
+nonterminal chunk the runner asks the pipeline's `ar_diffusion_step_wait` hook
+whether the request waits; the scheduler then owns the deadline and the wake
+reason. On the next call the runner passes that reason to
+`ar_diffusion_resume_step` once, before batching and inside any session binding
+of a runner subclass. A resume failure releases the scheduled requests through
+the stepwise exception path.
+
 **Step mode is also the path for streaming diffusion output**. Enabling
 `streaming_output` turns on step execution if needed. Chunk-capable pipelines
 can emit intermediate outputs through the same request stream; final-only step
