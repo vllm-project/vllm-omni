@@ -536,7 +536,5 @@ def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
     )
     pipeline.run(build_payload(batch, "editing"), _Group(0, {}))
 
-    # Preset 384 at the 640x360 source is 512x288 for the eight frames plus the
-    # VAE grid padding frame; the 3:4 reference rounds down to 320x432.
     assert encoded["source"] == [(1, 3, 9, 288, 512)]
     assert encoded["reference"] == [(1, 3, 1, 432, 320)]

@@ -421,7 +421,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                     for module in (self.backbone, self.refiner)
                 )
                 self.release()
-        # These components load and validate their own checkpoint sources.
         for param in self.parameters():
             param.is_checkpoint_optional = True
         return set()
@@ -444,8 +443,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         pending = frames * self.ar_grid_tokens + (BODY_AUDIO if avatar else 0)
         static_tokens = MAX_TEXT_TOKENS + (0 if avatar else 2 * self.ar_grid_tokens)
         condition_bytes = 4 * layers * heads * head_size * static_tokens
-        # The causal decoder feature maps scale with the canvas area. Reserve
-        # space for its BF16 history and the longest admitted source latents.
         media_bytes = self.ar_grid_tokens * (2 * 1024**2 + 4 * 48 * ((MAX_REALTIME_FRAMES + 3) // 4))
         return ARDiffusionKVCacheSpec(
             num_layers=layers,
@@ -765,7 +762,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         state.prompt_embeds_mask = rollout.prompt_masks[0]
         state.txt_seq_lens = [state.prompt_embeds.size(-2)]
         state.total_chunks = round(rollout.duration * 2) if self.task == "avatar" else 1 + (rollout.num_frames + 2) // 4
-        # One scheduler step is one model window, including all its Euler evaluations.
         state.chunk_num_steps = 1
         state.timesteps = torch.arange(state.total_chunks, dtype=torch.float32)
         state.latents = torch.zeros((1, 1), device=self.device, dtype=torch.bfloat16)

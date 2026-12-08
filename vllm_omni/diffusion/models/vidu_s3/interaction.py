@@ -38,5 +38,4 @@ class ViduS3PromptInteractionHandler(PromptInteractionHandler):
         payload: InteractionPayload,
         transition_chunks: int | None,
     ) -> None:
-        # Denoising conditions use the entire new caption at the next window.
         super().enqueue(state, event_id=event_id, received_at=received_at, payload=payload, transition_chunks=0)

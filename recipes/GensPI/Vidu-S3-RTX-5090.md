@@ -257,12 +257,15 @@ four devices with tensor parallelism. Copy the deploy config and set
 
 ```bash
 vllm serve /path/to/Vidu-S3 --omni \
-  --deploy-config vllm_omni/deploy/vidu_s3_mini_realtime.yaml
+  --deploy-config vllm_omni/deploy/vidu_s3_mini_realtime.yaml \
+  --allowed-local-media-path /media
 ```
 
 Send a `session.start` message with `prompt`, `fps: 24` and `num_frames`. Put
-`backbone_resolution` and any local media paths from the request fields below
-in `extra_params`. This example uses media on the server.
+`backbone_resolution` and server-local media paths in `extra_params`.
+WebSocket clients can name server-local files only within the directory
+configured with `--allowed-local-media-path`. Without that flag, use inline
+portrait and audio inputs for Avatar.
 
 ```json
 {

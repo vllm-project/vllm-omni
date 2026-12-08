@@ -227,6 +227,7 @@ def _build_test_app(
     final_chunk: bytes = b"",
     stall_timeout: float = 5.0,
     stage_configs: list[object] | None = None,
+    allowed_local_media_path: str = "",
 ) -> tuple[FastAPI, OmniStreamingVideoOutputHandler, MagicMock]:
     engine_client = mocker.MagicMock()
     engine_client.abort = mocker.AsyncMock()
@@ -276,6 +277,7 @@ def _build_test_app(
         stage_configs=engine_client.stage_configs,
         stall_timeout=stall_timeout,
         start_timeout=5.0,
+        allowed_local_media_path=allowed_local_media_path,
     )
     app = FastAPI()
 
@@ -284,6 +286,82 @@ def _build_test_app(
         await handler.handle_session(websocket)
 
     return app, handler, engine_client
+
+
+@pytest.mark.parametrize(
+    ("field", "request_field"),
+    [
+        ("image_path", "extra_params"),
+        ("audio_path", "sampling_params"),
+        ("video_path", "extra_params"),
+        ("reference_image_paths", "extra_params"),
+    ],
+)
+def test_realtime_local_media_requires_allowlist(mocker, tmp_path, field, request_field):
+    media = tmp_path / "media"
+    media.touch()
+    path_value = [str(media)] if field == "reference_image_paths" else str(media)
+    app, _, engine = _build_test_app(mocker=mocker, streaming_chunks=[], mock_generate=mocker.MagicMock())
+
+    with TestClient(app) as client, client.websocket_connect("/v1/realtime/video") as ws:
+        ws.send_json({"type": "session.start", "prompt": "test", request_field: {field: path_value}})
+        error = ws.receive_json()
+
+    assert error["type"] == "error"
+    assert "requires --allowed-local-media-path" in error["message"]
+    engine.generate.assert_not_called()
+
+
+@pytest.mark.parametrize("via_symlink", [False, True], ids=["outside-directory", "symlink-outside"])
+def test_realtime_local_media_stays_inside_allowlist(mocker, tmp_path, via_symlink):
+    allowed = tmp_path / "media"
+    allowed.mkdir()
+    other_dir = tmp_path / "media-other"
+    other_dir.mkdir()
+    outside = other_dir / "image.png"
+    outside.touch()
+    if via_symlink:
+        reference = allowed / "image.png"
+        reference.symlink_to(outside)
+    else:
+        reference = outside
+    app, _, engine = _build_test_app(
+        mocker=mocker,
+        streaming_chunks=[],
+        mock_generate=mocker.MagicMock(),
+        allowed_local_media_path=str(allowed),
+    )
+
+    with TestClient(app) as client, client.websocket_connect("/v1/realtime/video") as ws:
+        ws.send_json(
+            {
+                "type": "session.start",
+                "prompt": "test",
+                "extra_params": {"reference_image_paths": [str(reference)]},
+            }
+        )
+        error = ws.receive_json()
+
+    assert error["type"] == "error"
+    assert "outside --allowed-local-media-path" in error["message"]
+    engine.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_realtime_allowlisted_paths_are_resolved(mocker, tmp_path):
+    media = tmp_path / "portrait.png"
+    media.touch()
+    alias = tmp_path / "alias.png"
+    alias.symlink_to(media)
+    handler = OmniStreamingVideoOutputHandler(engine_client=mocker.MagicMock(), allowed_local_media_path=str(tmp_path))
+    websocket = _MockVideoOutputWebSocket(
+        [json.dumps({"type": "session.start", "prompt": "test", "extra_params": {"image_path": str(alias)}})]
+    )
+
+    start = await handler._receive_start(websocket)
+
+    assert start is not None
+    assert start[0].extra_params == {"image_path": str(media.resolve())}
 
 
 def test_playback_feedback_reaches_engine_and_releases_next_chunk(mocker: MockerFixture):
