@@ -26,10 +26,11 @@ Per request:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import threading
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import replace
 from itertools import groupby
 from math import sqrt
@@ -736,6 +737,22 @@ class MiniMaxH3ImagePipeline(
         holder["thread"].start()
         return holder
 
+    @contextlib.contextmanager
+    def _text_inputs(self, prompt: str, references: list[Image.Image]) -> Iterator[dict[str, Any]]:
+        """Prepare the Qwen inputs while the caller encodes the references.
+
+        Yields a holder for ``_join_text_inputs``. When the caller leaves the block with an
+        error, such as a failed reference encode or a cancelled request, the helper thread
+        is joined first, so it never outlives the request.
+        """
+        holder = self._start_text_inputs(prompt, references)
+        try:
+            yield holder
+        except BaseException:
+            if "thread" in holder:
+                holder["thread"].join()
+            raise
+
     def _join_text_inputs(self, holder: dict[str, Any]) -> _TextInputs:
         if "thread" in holder:
             holder["thread"].join()
@@ -846,24 +863,23 @@ class MiniMaxH3ImagePipeline(
         canvas_w, canvas_h = parsed["canvas"]
         latent_h, latent_w = canvas_h // 16, canvas_w // 16
         references = parsed["references"]
-        text_inputs = self._start_text_inputs(parsed["prompt"], references)
+        with self._text_inputs(parsed["prompt"], references) as text_inputs:
+            generator = torch.Generator(device=parsed["generator_device"]).manual_seed(parsed["seed"])
+            # Draw 1: target noise; draw 2: per-reference anchor noise; draw 3 (in
+            # the VAE encode): per-reference posterior samples.
+            target_noise = self._noise_rows(generator, latent_h, latent_w)
+            vae_refs = [_bound_reference(image, MINIMAX_H3_IMAGE_VAE_SHORT_EDGE) for image in references]
+            grids = [minimax_h3_image_reference_grid(*image.size) for image in vae_refs]
+            anchor_noise = [self._noise_rows(generator, h, w) for h, w in grids]
+            clean_rows = self._encode_references(vae_refs, grids, generator)
+            cond_t = torch.tensor(MINIMAX_H3_IMGVID_COND_TIMESTEP, dtype=torch.float32)
+            anchors = (
+                torch.cat([cond_t * clean + (1.0 - cond_t) * noise for clean, noise in zip(clean_rows, anchor_noise)])
+                if clean_rows
+                else torch.empty((0, _LATENT_CHANNELS * 4), dtype=torch.float32)
+            )
 
-        generator = torch.Generator(device=parsed["generator_device"]).manual_seed(parsed["seed"])
-        # Draw 1: target noise; draw 2: per-reference anchor noise; draw 3 (in
-        # the VAE encode): per-reference posterior samples.
-        target_noise = self._noise_rows(generator, latent_h, latent_w)
-        vae_refs = [_bound_reference(image, MINIMAX_H3_IMAGE_VAE_SHORT_EDGE) for image in references]
-        grids = [minimax_h3_image_reference_grid(*image.size) for image in vae_refs]
-        anchor_noise = [self._noise_rows(generator, h, w) for h, w in grids]
-        clean_rows = self._encode_references(vae_refs, grids, generator)
-        cond_t = torch.tensor(MINIMAX_H3_IMGVID_COND_TIMESTEP, dtype=torch.float32)
-        anchors = (
-            torch.cat([cond_t * clean + (1.0 - cond_t) * noise for clean, noise in zip(clean_rows, anchor_noise)])
-            if clean_rows
-            else torch.empty((0, _LATENT_CHANNELS * 4), dtype=torch.float32)
-        )
-
-        check_request_cancellation()
+            check_request_cancellation()
         hidden, text_tags = self._encode_text(self._join_text_inputs(text_inputs))
         # DLO keeps resident DiT layers on the host outside the denoise loop.
         with self._resident_dit_layers_on_device():

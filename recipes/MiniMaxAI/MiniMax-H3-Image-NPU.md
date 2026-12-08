@@ -428,5 +428,5 @@ The test case is the same as the Atlas 350 table.
 | DiT DLO | `--diffusion-offload-config '{"mode":"layer","components":["dit"]}'` (add `"layer_options":{"dit":{"weight_transfer":"allgather"}}` for multiple NPUs) |
 | Text-encoder DLO | `--diffusion-offload-config '{"mode":"layer","components":["text_encoder"]}'` (add `"layer_options":{"text_encoder":{"weight_transfer":"rank-local"}}` for multiple NPUs) |
 | VAE tile parallel | On by default with multiple NPUs (`additional_config.vae_tile_parallel`) |
-| Reference-tile batching of the VAE encoder | On by default with the native FP32 encoder (`additional_config.minimax_h3_image_vae_encoder`; `conv3d` is the released path) |
+| Reference-tile batching of the VAE encoder | On by default with the native FP32 encoder, in batches of 16 tiles (`additional_config.minimax_h3_image_vae_encoder`): `conv2d` keeps the 2-D convolutions with one tile per forward and less transient memory; `conv3d` is the released path |
 | Text-encoder input overlap | On by default (`additional_config.minimax_h3_image_text_prep_overlap`; `false` prepares the inputs serially, before the reference encode) |

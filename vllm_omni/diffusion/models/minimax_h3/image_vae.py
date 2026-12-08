@@ -670,9 +670,12 @@ class _BatchedEncoder:
     single tiles by 1.4e-4 relative in RMS on H200. With TF32 disabled the batch
     is bitwise equal to single tiles. The reference tiles are spread over the
     ranks in a tile-parallel deployment, so with TF32 enabled batched tiles
-    differ between GPU layouts; the pipeline batches on CUDA only on request. A
-    batch of 16 needs about 3.6 GiB of transient memory on H200, against 0.4 GiB
-    for one tile at a time.
+    differ between GPU layouts; the pipeline batches on CUDA only on request.
+    Tiles of different shapes are encoded one per forward. A batch of 16 needs
+    about 3.6 GiB of transient memory on H200 and on Ascend 910C, against 0.4 GiB
+    for one tile at a time. The size is a compromise: on H200 a batch of 16 took
+    0.23 s for a 1760x2048 image against 0.27 s for 8 tiles, and on 910C batches
+    of 8, 16 and 32 tiles took the same time with 1.8, 3.6 and 7.1 GiB.
     """
 
     def __init__(self, encode: Callable[[torch.Tensor], torch.Tensor], batch_size: int = _ENCODER_TILE_BATCH) -> None:
@@ -686,6 +689,9 @@ class _BatchedEncoder:
         outputs: list[torch.Tensor] = []
         for start in range(0, len(tiles), self._batch_size):
             chunk = tiles[start : start + self._batch_size]
+            if any(tile.shape != chunk[0].shape for tile in chunk):
+                outputs.extend(self(tile) for tile in chunk)
+                continue
             moments = self._encode(chunk[0] if len(chunk) == 1 else torch.cat(chunk))
             outputs.extend(tile[None] for tile in moments.unbind(0))
         return outputs

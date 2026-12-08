@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 import numpy as np
@@ -13,7 +14,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
-from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionOutput, DiffusionRequestAbortedError, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 from vllm_omni.diffusion.models.minimax_h3 import image_vae
 from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_image as h3i
@@ -731,6 +732,24 @@ def test_batched_encoder_matches_tile_by_tile():
             torch.testing.assert_close(got, want, rtol=1e-3, atol=1e-5)
 
 
+def test_batched_encoder_encodes_tiles_of_different_shapes_one_per_forward():
+    with torch.device("cpu"):
+        vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config()).eval()
+    calls = []
+    original = vae._encode_moments
+
+    def encode(tile):
+        calls.append(tuple(tile.shape))
+        return original(tile)
+
+    tiles = [torch.randn(1, 3, 1, 32, 32), torch.randn(1, 3, 1, 32, 48), torch.randn(1, 3, 1, 32, 32)]
+
+    outputs = image_vae._BatchedEncoder(encode, 3).map(tiles)
+
+    assert calls == [tuple(tile.shape) for tile in tiles]
+    assert [tuple(output.shape) for output in outputs] == [tuple(original(tile).shape) for tile in tiles]
+
+
 def test_encode_image_latent_matches_the_released_path_with_and_without_batched_tiles():
     with torch.device("cpu"):
         vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config()).eval()
@@ -805,6 +824,43 @@ def test_tile_encoder_leaves_a_batching_wrapper_to_the_npu_graph_adapter(monkeyp
     assert vae.encoder_mode == "conv2d_batched" and vae._tile_encoder() is adapter
     vae.encoder_mode = "conv3d"
     assert vae._tile_encoder() is adapter
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError("reference encode failed"),
+        DiffusionRequestAbortedError("Request cancelled at a model execution boundary"),
+    ],
+)
+def test_text_inputs_thread_is_joined_when_the_request_ends_early(monkeypatch, error):
+    pipe, _presentations, presentation = _pipeline_with_fake_qwen_preprocessor()
+    monkeypatch.setattr(h3i, "minimax_h3_image_presentation", presentation)
+    references = [Image.new("RGB", (64, 48))]
+    prepare = pipe._prepare_text_inputs
+
+    def slow_prepare(prompt, images):
+        time.sleep(0.3)
+        return prepare(prompt, images)
+
+    monkeypatch.setattr(pipe, "_prepare_text_inputs", slow_prepare)
+
+    with pytest.raises(type(error), match=str(error)):
+        with pipe._text_inputs("a prompt", references) as holder:
+            raise error
+    assert not holder["thread"].is_alive()
+
+    monkeypatch.setattr(pipe, "_prepare_text_inputs", prepare)
+    with pipe._text_inputs("a prompt", references) as holder:
+        pass
+    fresh = pipe._join_text_inputs(holder)
+    assert not holder["thread"].is_alive()
+    torch.testing.assert_close(
+        fresh[0]["pixel_values"],
+        prepare("a prompt", references)[0]["pixel_values"],
+        rtol=0,
+        atol=0,
+    )
 
 
 @pytest.mark.parametrize(("frames", "enabled", "expected_calls"), [(1, True, 1), (1, False, 0), (3, True, 0)])
