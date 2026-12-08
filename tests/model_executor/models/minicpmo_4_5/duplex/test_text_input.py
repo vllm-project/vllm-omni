@@ -222,7 +222,8 @@ def test_text_units_match_exact_scheduler_budget_and_preserve_audio_state(window
             expected += text_ids
         assert result["success"] and result["input_token_ids"] == expected
         assert result["num_input_tokens"] == len(prompt["prompt_token_ids"]) == len(expected)
-        assert _duplex_row_outputs([{"duplex": result}, {"duplex": {}}])[INTERRUPTION_KEY] == [interruption, False]
+        rows = _duplex_row_outputs([{"duplex": result}, {"duplex": {}}], completes_prefill=[True, False])
+        assert rows[INTERRUPTION_KEY] == [interruption, False]
         torch.testing.assert_close(
             result["inputs_embeds"], torch.cat([runtime._embed_token(i).reshape(1, -1) for i in expected])
         )

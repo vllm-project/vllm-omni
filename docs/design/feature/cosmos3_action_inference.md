@@ -16,13 +16,21 @@ Requests cannot select an origin. Redirects and non-2xx responses fail; publishe
 close their sessions when inference exits. Token format validation does not prove
 that a channel has been issued; the receiving service owns that check.
 
+Both native LIBERO profiles accept one sample and one output per request.
+Batched conditioning and multiple requested outputs are rejected before latent
+preparation; the sampler also rejects unexpected batched latents. The batch-one
+NumPy noise sequence is unchanged for synchronous and streaming calls.
+
 The core has no dependency on the policy HTTP frontend, client plugin or LIBERO
 installation. A separate frontend may create channels and consume these callbacks.
 Non-streaming inference does not require callback configuration.
 
 The platform initialization hook accepts optional `od_config`, including the ROCm
 override. Existing one-argument calls remain valid. Strict FP32 is opt-in and
-retains existing GPU precision defaults when disabled.
+retains existing GPU precision defaults when disabled. Shared transformer input
+dtypes are preserved independently of projection-weight dtypes, including the
+timestep embedding output dtype. Request preparation and GEN projection use the
+upstream attention-context split; action timesteps still reach the HAS embedding.
 
 Regression coverage lives in `tests/diffusion/models/cosmos3/` and
 `tests/platforms/test_rocm_diffusion_worker_env.py`. These CPU-marked cases are

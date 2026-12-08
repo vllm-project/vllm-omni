@@ -23,7 +23,7 @@ from vllm_omni.entrypoints.openai.protocol.videos import VideoGenerationRequest
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def run_policy(*, return_video=None, seed=0, constant=False, stream=None, raw_action_dim=10, profiling=False):
+def run_policy(*, return_video=None, seed=0, constant=False, stream=None, raw_action_dim=10, profiling=False, outputs=1, image_batch=1):
     pipeline = _make_cosmos3_pipeline()
     pipeline.transformer = pipeline.transformer.__class__(latent_channel_size=2, action_gen=True, action_dim=64)
     ForwardRouting()._install_forward_stubs(pipeline)
@@ -59,13 +59,14 @@ def run_policy(*, return_video=None, seed=0, constant=False, stream=None, raw_ac
         guidance_scale_provided=True,
         frame_rate=20.0,
         seed=seed,
+        num_outputs_per_prompt=outputs,
         extra_args=extras,
     )
     request = make_request_batch(
         {
             "prompt": "pick",
             "modalities": ["video"],
-            "additional_information": {"preprocessed_image": torch.zeros(1, 3, 16, 16)},
+            "additional_information": {"preprocessed_image": torch.zeros(image_batch, 3, 16, 16)},
         },
         params,
     )
@@ -158,3 +159,19 @@ def test_enabled_sampler_timing_measures_both_boundaries(monkeypatch):
     assert result.output["metadata"]["actions"]["policy_timing"]["infer_ms"] == 250
     with pytest.raises(ValueError, match="profiling"):
         run_policy(profiling=True)
+
+
+@pytest.mark.parametrize("constant", [False, True])
+@pytest.mark.parametrize("return_video", [False, True])
+@pytest.mark.parametrize("batch_kind", ["outputs", "image"])
+def test_native_profile_rejects_batch_before_preparing_latents(monkeypatch, constant, return_video, batch_kind):
+    def unexpected_preparation(*args, **kwargs):
+        pytest.fail("Unsupported native batch reached latent preparation")
+
+    monkeypatch.setattr(Cosmos3OmniDiffusersPipeline, "_prepare_action_latents", unexpected_preparation)
+    with pytest.raises(ValueError, match="native LIBERO profile requires batch size 1"):
+        run_policy(
+            constant=constant, return_video=return_video,
+            outputs=2 if batch_kind == "outputs" else 1,
+            image_batch=2 if batch_kind == "image" else 1,
+        )
