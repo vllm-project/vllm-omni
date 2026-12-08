@@ -74,6 +74,6 @@ class NoRepeatNGramLogitsProcessor(LogitsProcessor):
             banned[candidates[matches, -1]] = True
             if whitelist:
                 allowed = [token for token in whitelist if 0 <= token < logits.shape[-1]]
-                banned[allowed] = False
-            logits[row].masked_fill_(banned, -float("inf"))
+                banned[allowed] = 0
+            logits[row].masked_fill_(banned.bool(), -float("inf"))
         return logits
