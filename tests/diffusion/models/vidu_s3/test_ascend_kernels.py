@@ -48,6 +48,35 @@ def test_vidu_attention_noncausal(npu_device: torch.device) -> None:
     torch.testing.assert_close(actual, expected, atol=0.005, rtol=0.02)
 
 
+def test_vidu_int8_rounds_values_next_to_half_integer(npu_device: torch.device) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear
+
+    x = torch.zeros(1, 128, dtype=torch.bfloat16)
+    x[0, :3] = torch.tensor([2.328125, 1.1640625, -1.1640625])
+    weight = torch.zeros(16, 128, dtype=torch.int8)
+    weight[0, :3] = torch.tensor([-126, 127, -127], dtype=torch.int8)
+    scales = torch.ones(16, 1)
+
+    output = int8_linear(x.to(npu_device), weight.to(npu_device), scales.to(npu_device))
+    torch.testing.assert_close(output.cpu(), torch.zeros_like(output, device="cpu"), rtol=0, atol=0)
+
+
+def test_vidu_int8_saturates_large_finite_activations(npu_device: torch.device) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear
+
+    x = torch.zeros(2, 128, dtype=torch.float32)
+    large = torch.finfo(x.dtype).max * 0.999
+    x[:, 0] = torch.tensor([large, -large])
+    weight = torch.zeros(16, 128, dtype=torch.int8)
+    weight[0, 0] = 1
+    scales = torch.full((16, 1), 1.0 / 256.0)
+    expected = torch.zeros(2, 16)
+    expected[:, 0] = x[:, 0] * scales[0, 0]
+
+    output = int8_linear(x.to(npu_device), weight.to(npu_device), scales.to(npu_device))
+    torch.testing.assert_close(output.cpu(), expected, rtol=1e-6, atol=0)
+
+
 def test_vidu_rotary_tables(npu_device: torch.device) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.rope import apply_rotary, temporal_rotary, video_rotary
 

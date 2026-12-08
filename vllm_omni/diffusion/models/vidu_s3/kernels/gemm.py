@@ -172,7 +172,11 @@ def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
 
 
 def _ascend_int8_linear(flat: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
-    """Accumulate INT8 dot products with FP32 scales in bounded group and row tiles."""
+    """Accumulate INT8 dot products with FP32 scales in bounded group and row tiles.
+
+    Splitting the scale preserves the residual near an INT8 rounding boundary.
+    Limiting the midpoint to the last boundary keeps the residual products finite.
+    """
     import torch_npu
 
     m, k = flat.shape
@@ -180,8 +184,13 @@ def _ascend_int8_linear(flat: Tensor, weight: Tensor, weight_scale: Tensor) -> T
     group_width = k // groups
     rows = flat.reshape(m, groups, group_width).float()
     activation_scale = rows.abs().amax(dim=-1).clamp_min(1.0e-6) * (1.0 / 127.0)
-    quantized = (rows / activation_scale.unsqueeze(-1)).round().clamp(-127, 127).to(torch.int8)
-    del rows
+    row_scales = activation_scale.unsqueeze(-1)
+    midpoint = (rows / row_scales).abs_().floor_().clamp_max_(126).add_(0.5).mul_(rows.sign())
+    scale_hi = row_scales.bfloat16().float()
+    residual = rows - midpoint * scale_hi
+    residual.sub_(midpoint * (row_scales - scale_hi)).div_(row_scales)
+    quantized = midpoint.add_(residual).round_().clamp_(-127, 127).to(torch.int8)
+    del rows, midpoint, residual
 
     result = torch.zeros((m, n), dtype=torch.float32, device=flat.device)
     grouped_weights = weight.view(n, groups, group_width)

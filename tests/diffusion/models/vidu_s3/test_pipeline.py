@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -290,6 +291,19 @@ def test_pipeline_rejects_text_encoder_device_with_tensor_parallelism(tmp_path):
     config = _config_for(tmp_path, "avatar-pro", DiffusionParallelConfig(tensor_parallel_size=4))
     config.model_config["text_encoder_device"] = "cuda:1"
     with pytest.raises(ValueError, match="tensor_parallel_size=1"):
+        ViduS3Pipeline(od_config=config)
+
+
+@pytest.mark.parametrize("variant", ["avatar-pro", "editing-pro"])
+def test_pipeline_rejects_pro_on_npu_before_resolving_checkpoint(tmp_path, monkeypatch, variant):
+    config = _config_for(tmp_path, variant, DiffusionParallelConfig(tensor_parallel_size=4))
+    monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", SimpleNamespace(is_npu=lambda: True))
+    monkeypatch.setattr(
+        pipeline_vidu_s3,
+        "resolve_model_root",
+        lambda *args: pytest.fail("Unsupported checkpoints must be rejected before resolution"),
+    )
+    with pytest.raises(ValueError, match="Ascend Vidu S3 supports the Mini INT8 backbone"):
         ViduS3Pipeline(od_config=config)
 
 

@@ -184,6 +184,8 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         variant_str = str(cfg.get("model_variant", "avatar-pro"))
         if variant_str not in MODEL_VARIANTS:
             raise ValueError(f"model_variant must be one of {', '.join(MODEL_VARIANTS)}")
+        if current_omni_platform.is_npu() and variant_str.endswith("-pro"):
+            raise ValueError("Ascend Vidu S3 supports the Mini INT8 backbone; Pro requires W4A8 MoE kernels")
         expected_task = variant_str.split("-", 1)[0]
         if od_config.task_type is not None and od_config.task_type != expected_task:
             raise ValueError(f"task_type={od_config.task_type!r} does not match model_variant={variant_str!r}")
@@ -203,8 +205,6 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         self.checkpoint = ViduS3Checkpoint.from_snapshot(self.model_root, variant_str, validate=False)
         self.task = self.checkpoint.task  # "avatar" | "editing"
         self.variant = self.checkpoint.variant  # "pro" | "mini"
-        if current_omni_platform.is_npu() and self.variant != "mini":
-            raise ValueError("Ascend Vidu S3 supports the Mini INT8 backbone; Pro requires W4A8 MoE kernels")
         validate_parallelism(od_config, self.variant)
 
         self.device = get_local_device()
