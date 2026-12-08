@@ -2457,11 +2457,8 @@ def test_full_payload_poll_uses_recv_deadline_for_every_pending_request(monkeypa
 @pytest.mark.parametrize(
     ("worker_type", "payload", "expected_empty"),
     [
-        # An upstream request that finished before producing any input (#11346).
         ("ar", {"meta": {"finished": torch.tensor(True)}}, True),
-        # A one-chunk answer: the terminal flag rides on real input.
         ("ar", {"meta": {"finished": torch.tensor(True)}, "embed": {"prefill": torch.zeros(2, 4)}}, False),
-        # Generation stages keep their own contract: explicit empty codes clear the prompt.
         ("generation", {"meta": {"finished": torch.tensor(True)}}, False),
     ],
 )
@@ -2497,6 +2494,49 @@ def test_finish_only_marker_after_input_is_not_terminal_without_input():
         assert host._poll_single_request("req-1")
         update = host.get_local_request_metadata("req-1")
         assert update is not None and update.input_terminal
+        assert not update.terminal_without_input
+    finally:
+        host.shutdown_omni_connectors()
+
+
+def test_finish_after_metadata_only_chunk_is_terminal_without_input():
+    host = MixinHost()
+    host.init_omni_connectors(model_config=_make_model_config(stage_id=1, async_chunk=True, worker_type="ar"))
+    host._omni_connector = MockConnector(stage_id=1)
+    host._stage_id = 1
+    req = _make_request("req-1", "ext-req-1")
+    host._omni_connector.put("0", "1", "ext-req-1_0_0", {"meta": {"next_stage_prompt_len": 8}})
+    host._omni_connector.put("0", "1", "ext-req-1_0_1", {"meta": {"finished": torch.tensor(True)}})
+    host.register_chunk_recv(req)
+    try:
+        host._poll_single_request("req-1")
+        host.register_chunk_recv(req)
+        assert host._poll_single_request("req-1")
+        update = host.get_local_request_metadata("req-1")
+        assert update is not None and update.input_terminal
+        assert update.terminal_without_input
+    finally:
+        host.shutdown_omni_connectors()
+
+
+def test_generation_receiver_retires_explicit_empty_codes_without_a_decode():
+    host = MixinHost()
+    host.init_omni_connectors(model_config=_make_model_config(stage_id=2, async_chunk=True, worker_type="generation"))
+    host._omni_connector = MockConnector(stage_id=2)
+    host._stage_id = 2
+    req = _make_request("req-1", "ext-req-1")
+    payload = {
+        "codes": {"audio": torch.empty(0, dtype=torch.long)},
+        "meta": {"left_context_size": 0, "finished": torch.tensor(True)},
+    }
+    assert not host._payload_is_consumable(payload)
+    host._omni_connector.put("1", "2", "ext-req-1_1_0", payload)
+    host.register_chunk_recv(req)
+    try:
+        assert host._poll_single_request("req-1")
+        update = host.get_local_request_metadata("req-1")
+        assert update is not None and update.input_terminal
+        assert update.prompt_token_ids == ()
         assert not update.terminal_without_input
     finally:
         host.shutdown_omni_connectors()
