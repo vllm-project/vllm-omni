@@ -604,11 +604,12 @@ def test_turn_cuda_profile_clears_inherited_thinker_wait():
     assert not s._should_defer_ar_generation({"0"})
 
 
+@pytest.mark.parametrize("base_profile", ["minicpmo_4_5.yaml", "minicpmo_4_5_duplex_epd.yaml"])
 @pytest.mark.parametrize("cuda_override", [False, True])
-def test_derived_cuda_profile_preserves_explicit_thinker_scheduling(tmp_path, monkeypatch, cuda_override):
+def test_derived_cuda_profile_preserves_explicit_thinker_scheduling(tmp_path, monkeypatch, cuda_override, base_profile):
     explicit = {"generation_min_batch_size": 1, "generation_max_wait_ms": 0}
     profile: dict[str, object] = {
-        "base_config": str(get_deploy_config_path("minicpmo_4_5.yaml")),
+        "base_config": str(get_deploy_config_path(base_profile)),
         "stages": [{"stage_id": 0, "additional_config": explicit}],
     }
     if cuda_override:
@@ -621,6 +622,7 @@ def test_derived_cuda_profile_preserves_explicit_thinker_scheduling(tmp_path, mo
     settings = deploy.stages[0].engine_extras["additional_config"]
     assert settings["generation_min_batch_size"] == 1
     assert settings["generation_max_wait_ms"] == (3 if cuda_override else 0)
+    assert settings.get("minicpmo_duplex_epd", False) is (base_profile == "minicpmo_4_5_duplex_epd.yaml")
     assert settings["generation_always_wait_target_batch"] is True
     s = scheduler(extras=settings, population=2)
     for elapsed in (0, 0.007, 0.009):

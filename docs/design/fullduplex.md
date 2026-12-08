@@ -67,9 +67,9 @@ registered. Once the target is ready, it selects a phase immediately. For
 example, two ready prefills and two ready decodes can produce a step with
 just the two decodes. This lets mixed traffic make
 progress without waiting for four requests in one phase, at the cost of
-smaller batches. The deployment overlay repeats the base Thinker's
-coalescing settings because the CUDA stage override replaces its
-`additional_config` map.
+smaller batches. The EPD profile inherits the base Thinker's CUDA scheduling
+defaults. Derived profiles can override the wait and batch size through
+Stage 0's `additional_config`. A CUDA-specific wait override also keeps EPD enabled.
 
 ```bash
 vllm-omni serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \

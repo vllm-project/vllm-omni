@@ -4,8 +4,5 @@ platforms:
   cuda:
     stages:
       - stage_id: 0
-        additional_config:
+        additional_config_defaults:
           minicpmo_duplex_epd: true
-          ar_default_generation_min_batch_size: 4
-          generation_max_wait_ms: 8
-          generation_always_wait_target_batch: true
