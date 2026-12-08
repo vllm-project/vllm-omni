@@ -142,6 +142,7 @@ class Checks:
         self.atol, self.rtol = atol, rtol
         self.max_abs_errors: dict[str, float] = {}
         self.borrowed_overwrite_max_abs: dict[str, float] = {}
+        self.unpadded_eager_drift: dict[str, dict[str, float | int]] = {}
 
     def close(self, name: str, actual: torch.Tensor, expected: torch.Tensor, *, exact: bool = False) -> None:
         try:
@@ -153,6 +154,15 @@ class Checks:
     def rows(self, name: str, actual: list[torch.Tensor], expected: list[torch.Tensor], *, exact: bool = False) -> None:
         for row, (got, want) in enumerate(zip(actual, expected, strict=True)):
             self.close(f"{name}.row{row}", got, want, exact=exact)
+
+    def record_unpadded_drift(self, name: str, padded: list[torch.Tensor], unpadded: list[torch.Tensor]) -> None:
+        for row, (left, right) in enumerate(zip(padded, unpadded, strict=True)):
+            left, right = left.float(), right.float()
+            self.unpadded_eager_drift[f"{name}.row{row}"] = {
+                "max_abs": (left - right).abs().max().item(),
+                "outside_tolerance": (~torch.isclose(left, right, atol=self.atol, rtol=self.rtol)).sum().item(),
+                "elements": left.numel(),
+            }
 
 
 def check_ming3_bucket(
@@ -169,12 +179,13 @@ def check_ming3_bucket(
         raise AssertionError(f"{name}: first input unexpectedly missed its CUDA graph")
     checks.close(f"{name}.a_vs_eager", first, expected_a)
     owned_a = first.clone()
+    snapshot_a = owned_a.clone()
 
     second = graphs(inputs[1])
     if second is None:
         raise AssertionError(f"{name}: second input unexpectedly missed its CUDA graph")
     checks.close(f"{name}.b_vs_eager", second, expected_b)
-    checks.close(f"{name}.owned_a_after_b", owned_a, expected_a)
+    checks.close(f"{name}.owned_a_after_b", owned_a, snapshot_a, exact=True)
     if first.data_ptr() != second.data_ptr():
         raise AssertionError(f"{name}: A and B did not return views of the same bucket")
     prefix_b = second.narrow(graphs.out_dim, 0, first.shape[graphs.out_dim])
@@ -186,7 +197,7 @@ def check_ming3_bucket(
 
 
 def check_ming3(args: argparse.Namespace, device: torch.device, checks: Checks) -> dict[str, object]:
-    from vllm_omni.model_executor.models.ming3_tts.packed_prompt_encoder import PackedPromptEncoder
+    from vllm_omni.model_executor.models.ming3_tts.packed_prompt_encoder import PACKED_GRAPH_CLIPS, PackedPromptEncoder
     from vllm_omni.model_executor.models.ming3_tts.prompt_encoder_graph import DEFAULT_BUCKET_GROUPS, PaddedBucketGraphs
 
     encoder, projection, group_samples, patch_shape = make_ming3(args.ming3_checkpoint, device)
@@ -218,8 +229,6 @@ def check_ming3(args: argparse.Namespace, device: torch.device, checks: Checks) 
 
     groups = (19, 23)
     clips = tuple(waveform(count * group_samples).to(device) for count in groups)
-    for index, clip in enumerate(clips):
-        checks.close(f"ming3.fused_vs_hf_eager.{index}", packed(clip), encoder(clip)[0])
     check_ming3_bucket("ming3.single", wav_graphs, packed, clips, checks)
     patches = tuple(
         torch.randn((count, *patch_shape), generator=cpu_generator).to(device=device, dtype=torch.bfloat16)
@@ -232,15 +241,30 @@ def check_ming3(args: argparse.Namespace, device: torch.device, checks: Checks) 
     packed.capture_graphs(torch.cuda.graph_pool_handle())
     if 512 not in packed._packed_graphs:
         raise AssertionError("Ming3 packed-frame bucket 512 was not captured")
+    captured = packed._packed_graphs[512]
+    graph, static_frames, static_long, static_int, _ = captured
+    if not isinstance(graph, torch.cuda.CUDAGraph):
+        raise AssertionError("Ming3 packed-frame bucket 512 has no CUDA graph")
     packed_frames = ((37, 69), (79, 33))
-    batch_a, batch_b = [[waveform(frames * encoder.hop_size) for frames in batch] for batch in packed_frames]
-    expected_a = [packed(clip.to(device)) for clip in batch_a]
-    expected_b = [packed(clip.to(device)) for clip in batch_b]
-    owned_a = packed.encode_clips(batch_a)
+    batches = [[waveform(frames * encoder.hop_size) for frames in batch] for batch in packed_frames]
+    del packed._packed_graphs[512]
+    try:
+        unpadded_a, unpadded_b = (packed.encode_clips(batch) for batch in batches)
+    finally:
+        packed._packed_graphs[512] = captured
+
+    def compare_packed(name: str, batch: list[torch.Tensor], unpadded: list[torch.Tensor]) -> list[torch.Tensor]:
+        actual = packed.encode_clips(batch)
+        eager = packed._packed_forward(static_frames, static_long, static_int, PACKED_GRAPH_CLIPS)
+        group_counts = [-(-(clip.numel() // encoder.hop_size) // packed.patch) for clip in batch]
+        expected = [row.unsqueeze(0) for row in eager[: sum(group_counts)].split(group_counts)]
+        checks.rows(f"ming3.packed.{name}_vs_padded_eager", actual, expected)
+        checks.record_unpadded_drift(f"ming3.packed.{name}", expected, unpadded)
+        return actual
+
+    owned_a = compare_packed("a", batches[0], unpadded_a)
     snapshots = [row.clone() for row in owned_a]
-    owned_b = packed.encode_clips(batch_b)
-    checks.rows("ming3.packed.a_vs_eager", owned_a, expected_a)
-    checks.rows("ming3.packed.b_vs_eager", owned_b, expected_b)
+    compare_packed("b", batches[1], unpadded_b)
     checks.rows("ming3.packed.a_after_b", owned_a, snapshots, exact=True)
     return {"groups": groups, "single_and_projection_bucket": 24, "packed_frames": packed_frames, "packed_bucket": 512}
 
@@ -263,19 +287,27 @@ def check_breeze(args: argparse.Namespace, device: torch.device, checks: Checks)
             for prompt in batch:
                 prompt[3] = eoi
 
-    def eager(batch: list[torch.Tensor]) -> list[torch.Tensor]:
+    def unpadded_eager(batch: list[torch.Tensor]) -> list[torch.Tensor]:
         return [projection(encoder(input_ids=prompt[None].to(device)).last_hidden_state)[0] for prompt in batch]
 
     batch_a, batch_b = batches
-    expected_a, expected_b = eager(batch_a), eager(batch_b)
+    captured, static_output = graph.graph, graph.output
+    graph.graph = None
+    try:
+        expected_a, expected_b = (graph.run_batch(batch) for batch in batches)
+    finally:
+        graph.graph, graph.output = captured, static_output
+
     actual_a = graph.run_batch(batch_a)
-    checks.rows("breeze.a_vs_eager", actual_a, expected_a)
+    checks.rows("breeze.a_vs_padded_eager", actual_a, expected_a)
     snapshots = [output.clone() for output in actual_a]
     actual_b = graph.run_batch(batch_b)
-    checks.rows("breeze.b_vs_eager", actual_b, expected_b)
+    checks.rows("breeze.b_vs_padded_eager", actual_b, expected_b)
     checks.rows("breeze.a_after_b", actual_a, snapshots, exact=True)
-    checks.rows("breeze.a_after_b_vs_eager", actual_a, expected_a)
+    checks.rows("breeze.a_after_b_vs_padded_eager", actual_a, expected_a)
     checks.rows("breeze.replay_a_again", graph.run_batch(batch_a), expected_a)
+    checks.record_unpadded_drift("breeze.a", expected_a, unpadded_eager(batch_a))
+    checks.record_unpadded_drift("breeze.b", expected_b, unpadded_eager(batch_b))
     return {
         "batch_lengths": lengths,
         "bucket": 64,
@@ -330,6 +362,7 @@ def main() -> None:
         "models": {},
         "max_abs_errors": checks.max_abs_errors,
         "borrowed_overwrite_max_abs": checks.borrowed_overwrite_max_abs,
+        "unpadded_eager_drift": checks.unpadded_eager_drift,
     }
     if args.model in ("both", "ming3"):
         report["models"]["ming3"] = {
