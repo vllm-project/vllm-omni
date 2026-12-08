@@ -75,7 +75,7 @@ def test_duplex_rocm_profile_preserves_shared_contract(monkeypatch) -> None:
 
 
 def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
-    config, stages = _resolve_stages(monkeypatch, "npu", "minicpmo_4_5_2gpu.yaml")
+    config, stages = _resolve_stages(monkeypatch, "npu", "minicpmo_4_5_2device.yaml")
     thinker, talker, vocoder = stages
     assert thinker.yaml_engine_args["max_model_len"] == 40960
     assert thinker.yaml_runtime["env"]["MINICPMO_NPU_DSPARK_NATIVE_GATHER"] == "1"
@@ -121,7 +121,7 @@ def test_two_card_prefill_startup_uses_private_markers(monkeypatch) -> None:
     with npu_prefill_startup_environment(get_deploy_config_path(_DEPLOY)):
         assert all(key not in os.environ for key in keys)
 
-    with npu_prefill_startup_environment(get_deploy_config_path("minicpmo_4_5_2gpu.yaml")):
+    with npu_prefill_startup_environment(get_deploy_config_path("minicpmo_4_5_2device.yaml")):
         thinker, talker = (Path(os.environ[key]) for key in keys)
         assert thinker.parent == talker.parent and thinker != talker
         assert not thinker.exists() and not talker.exists()
@@ -156,7 +156,7 @@ def test_two_card_deploy_accepts_single_vocoder_stage_override(monkeypatch) -> N
     monkeypatch.setattr(current_omni_platform, "device_name", "npu")
     config = VllmOmniConfig.from_pipeline_config(
         MINICPMO_4_5_PIPELINE,
-        user_deploy_config=load_deploy_config(get_deploy_config_path("minicpmo_4_5_2gpu.yaml")),
+        user_deploy_config=load_deploy_config(get_deploy_config_path("minicpmo_4_5_2device.yaml")),
         cli_overrides={"stage_2_devices": "0", "stage_2_num_replicas": 1},
     )
     assert [(s.runtime_config.devices, s.runtime_config.num_replicas) for s in config.stage_configs] == [

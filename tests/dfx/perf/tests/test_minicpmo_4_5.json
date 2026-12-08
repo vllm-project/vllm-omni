@@ -75,7 +75,7 @@
   },
   {
     "test_name": "test_minicpmo_4_5_cuda_async_seed_tts",
-    "description": "CUDA nightly duplex serving with async_chunk and Thinker speculation. One model service runs Seed-TTS C1/32, C16/256, C32/512, and C64/1088 in order. C64 gates WER 0.05 and SIM 0.80. The second GPU scores audio. Performance baselines await calibration for this configuration.",
+    "description": "CUDA nightly Turn serving with async_chunk, Thinker prefix caching and Ngram. One model service runs Seed-TTS C1/32, C16/256, C32/512, and C64/1088 in order. C64 gates WER 0.05 and SIM 0.80. The second GPU scores audio. Performance baselines await calibration for this configuration.",
     "mark": [
       {
         "hardware_marks": {
@@ -90,26 +90,7 @@
     ],
     "server_params": {
       "model": "openbmb/MiniCPM-o-4_5",
-      "extra_cli_args": ["--deploy-config", "vllm_omni/deploy/minicpmo_4_5.yaml", "--trust-remote-code"],
-      "update": {
-        "async_chunk": true,
-        "session_mode": "duplex",
-        "duplex_session.max_sessions": 64,
-        "stages": {
-          "0": {
-            "enable_prefix_caching": false,
-            "max_num_seqs": 64
-          },
-          "1": {
-            "max_num_seqs": 64
-          },
-          "2": {
-            "max_num_seqs": 64
-          }
-        },
-        "platforms.cuda.stages.0.enable_prefix_caching": false,
-        "platforms.cuda.stages.2.max_num_seqs": 64
-      }
+      "extra_cli_args": ["--deploy-config", "vllm_omni/deploy/minicpmo_4_5_turn.yaml", "--trust-remote-code"]
     },
     "benchmark_params": [
       {

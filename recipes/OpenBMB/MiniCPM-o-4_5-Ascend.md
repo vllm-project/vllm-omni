@@ -13,7 +13,7 @@
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0,1 vllm serve openbmb/MiniCPM-o-4_5 \
   --omni --trust-remote-code \
-  --deploy-config vllm_omni/deploy/minicpmo_4_5_2gpu.yaml
+  --deploy-config vllm_omni/deploy/minicpmo_4_5_2device.yaml
 ```
 
 Use a local model directory in place of the model ID for offline serving.

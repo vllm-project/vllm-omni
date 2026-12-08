@@ -2684,10 +2684,9 @@ def test_offline_model_resolution_uses_the_pinned_revision(monkeypatch, extra):
 
 
 def test_minicpmo_cuda_nightly_seed_tts_shares_async_service():
-    import yaml
-
     from tests.dfx.conftest import create_paired_omni_benchmark_pytest_params
     from tests.dfx.perf.scripts.run_benchmark import DEPLOY_CONFIGS_DIR, _cli_flag_value
+    from vllm_omni.config.stage_config import resolve_deploy_yaml
 
     configs = json.loads((Path(__file__).parent / "test_minicpmo_4_5.json").read_text())
     cuda_seed_tts = {
@@ -2725,13 +2724,12 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_service():
     cli_args = pairs[0].values[0][4]
     assert "--no-async-chunk" not in cli_args
     deploy_path = _cli_flag_value(cli_args, "--deploy-config")
-    assert deploy_path is not None
-    deploy = yaml.safe_load(Path(deploy_path).read_text(encoding="utf-8"))
-    assert deploy["session_mode"] == "duplex"
-    assert deploy["duplex_session"]["max_sessions"] == 64
+    assert deploy_path == "vllm_omni/deploy/minicpmo_4_5_turn.yaml"
+    deploy = resolve_deploy_yaml(deploy_path)
+    assert deploy["session_mode"] == "turn"
     assert deploy["async_chunk"] is True
     cuda_stages = {stage["stage_id"]: stage for stage in deploy["platforms"]["cuda"]["stages"]}
-    assert cuda_stages[0]["enable_prefix_caching"] is False
+    assert cuda_stages[0]["enable_prefix_caching"] is True
     assert cuda_stages[0]["kernel_config"] == {}
     assert cuda_stages[0]["compilation_config"] == {}
     assert cuda_stages[0]["speculative_config"]["method"] == "ngram"
