@@ -587,3 +587,108 @@ def test_request_reference_limit_and_order(count):
         assert [image.getpixel((0, 0))[0] for image in parsed["references"]] == list(range(count))
         assert parsed["steps"] == 6
         assert parsed["canvas"] == (2048, 2048)
+
+
+def test_non_member_init_skips_external_encoder_and_supports_explicit_offload(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.offloader.base import OffloadConfig
+    from vllm_omni.diffusion.offloader.config import TEXT_ENCODER_COMPONENT, OffloadStrategy
+    from vllm_omni.diffusion.offloader.plan_resolver import resolve_offload_plan
+
+    model_dir = tmp_path / "h3_image"
+    (model_dir / "pdd").mkdir(parents=True)
+    (model_dir / "model_index.json").write_text(
+        json.dumps(
+            {
+                "_class_name": "MiniMaxH3ImagePipeline",
+                "_minimax_h3": {
+                    "partition": "image",
+                    "tasks": ["t2i"],
+                    "pdd_fused_heads": "pdd/heads.safetensors",
+                },
+                "text_encoder": [
+                    "transformers",
+                    "Qwen3VLForConditionalGeneration",
+                    {
+                        "pretrained_model_name_or_path": "org/external-minimax-h3-base",
+                        "subfolder": "text_encoder",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (model_dir / "pdd" / "pdd_config.json").write_text("{}", encoding="utf-8")
+
+    class _DummyDiT(torch.nn.Module):
+        def __init__(self, od_config, quant_config=None):
+            super().__init__()
+            self.arch = SimpleNamespace(audio_enabled=False)
+
+        def independently_managed_offload_paths(self):
+            return ()
+
+    loaded_preprocessors: list[tuple[str, str, str | None, bool]] = []
+
+    def _fake_tokenizer_from_pretrained(path, *, subfolder=None, local_files_only=False):
+        loaded_preprocessors.append(("tokenizer", str(path), subfolder, local_files_only))
+        return SimpleNamespace(kind="tokenizer")
+
+    def _fake_processor_from_pretrained(path, *, subfolder=None, local_files_only=False):
+        loaded_preprocessors.append(("processor", str(path), subfolder, local_files_only))
+        return SimpleNamespace(kind="processor")
+
+    monkeypatch.setattr(h3i, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(h3i, "minimax_h3_image_pdd_grid", lambda _cfg: [1.0, 0.5, 0.0])
+    monkeypatch.setattr(h3i, "MiniMaxH3DiTModel", _DummyDiT)
+    monkeypatch.setattr(h3i.Qwen2TokenizerFast, "from_pretrained", staticmethod(_fake_tokenizer_from_pretrained))
+    monkeypatch.setattr(h3i.Qwen3VLProcessor, "from_pretrained", staticmethod(_fake_processor_from_pretrained))
+    monkeypatch.setattr(h3i, "_dit_rank_world", lambda: (None, 2, 4))
+    monkeypatch.setattr(
+        h3i.MiniMaxH3ImagePipeline,
+        "_build_text_encoder_group",
+        lambda self, tp_size: SimpleNamespace(is_member=False, rank_in_group=-1, ranks=list(range(tp_size))),
+    )
+    monkeypatch.setattr(
+        h3i.MiniMaxH3ImagePipeline,
+        "_resolve_text_encoder_root",
+        staticmethod(
+            lambda *args, **kwargs: pytest.fail("non-member rank must not resolve external text encoder repo")
+        ),
+    )
+    monkeypatch.setattr(h3i.MiniMaxH3ImageVAE, "from_pretrained", staticmethod(lambda _path: torch.nn.Module()))
+    monkeypatch.setattr(h3i.MiniMaxH3ImagePipeline, "setup_diffusion_pipeline_profiler", lambda self, **kw: None)
+
+    od_config = SimpleNamespace(
+        model=str(model_dir),
+        revision=None,
+        parallel_config=SimpleNamespace(cfg_parallel_size=1, use_hsdp=False, text_encoder_tp_size=2),
+        additional_config={},
+        enable_sleep_mode=False,
+        quantization_config=None,
+        enable_cuda_graph_decode=False,
+        enforce_eager=True,
+        enable_diffusion_pipeline_profiler=False,
+    )
+
+    pipe = h3i.MiniMaxH3ImagePipeline(od_config=od_config)
+
+    assert loaded_preprocessors == [
+        ("tokenizer", str(model_dir), "tokenizer", True),
+        ("processor", str(model_dir), "processor", True),
+    ]
+    assert [src.prefix for src in pipe.weights_sources] == ["transformer."]
+    assert pipe.text_encoder.is_loaded is False
+
+    resolved = resolve_offload_plan(
+        pipe,
+        OffloadConfig(
+            strategy=OffloadStrategy.LAYER_WISE,
+            components=frozenset({TEXT_ENCODER_COMPONENT}),
+        ),
+    )
+    assert len(resolved.encoders) == 1
+    assert resolved.encoders[0].path == "text_encoder"
+    assert resolved.encoders[0].selected is True
+    assert resolved.encoders[0].stacks == ()
