@@ -550,7 +550,7 @@ def test_real_upstream_empty_step_preserves_tokens_and_emits_finished_ids(
     s.model_uses_mrope = False
     s._pending_encoder_input_ids = {}
     s.dynamic_sd_lookup = None
-    s.log_stats = False
+    s.collect_stats = False
     s.defer_block_free = False
     s.connector = s.aux_output_connector = s.ec_connector = None
     s.needs_kv_cache_zeroing = False

@@ -81,7 +81,7 @@ def _make_scheduler(*, stage_id: int = 0, session_mode: str = "turn") -> OmniARS
         model_config=SimpleNamespace(stage_id=stage_id, session_mode=session_mode),
     )
     sched.num_waiting_for_streaming_input = 0
-    sched.log_stats = False
+    sched.collect_stats = False
     # Upstream Scheduler.__init__ resolves hash_block_size = block_size (16 by
     # default); the super()._update_request_as_session call at the pinned
     # target truncates session.block_hashes with it.

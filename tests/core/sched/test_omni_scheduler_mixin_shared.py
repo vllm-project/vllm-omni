@@ -32,49 +32,6 @@ class _Scheduler(OmniSchedulerMixin):
     _is_blocked_waiting_status = staticmethod(Scheduler._is_blocked_waiting_status)
 
 
-@pytest.mark.parametrize(
-    ("set_name", "read_name"),
-    [("collect_stats", "log_stats"), ("log_stats", "collect_stats")],
-)
-@pytest.mark.parametrize("enabled", [True, False])
-def test_stats_flag_resolves_under_either_vllm_name(set_name, read_name, enabled):
-    """vLLM 0.35 sets collect_stats; older vLLM and direct stubs set log_stats."""
-    scheduler = _Scheduler()
-    setattr(scheduler, set_name, enabled)
-
-    assert getattr(scheduler, read_name) is enabled
-    assert getattr(scheduler, set_name) is enabled
-
-
-def test_stats_flag_alias_leaves_other_lookups_untouched():
-    scheduler = _Scheduler()
-
-    # Neither name set: still a plain AttributeError, not recursion or a default.
-    for name in ("collect_stats", "log_stats", "not_a_scheduler_attribute"):
-        with pytest.raises(AttributeError, match=name):
-            getattr(scheduler, name)
-    assert getattr(scheduler, "_last_stats_time", 0.0) == 0.0
-
-    # Both set: each name keeps its own value.
-    scheduler.collect_stats = True
-    scheduler.log_stats = False
-    assert scheduler.collect_stats is True
-    assert scheduler.log_stats is False
-
-
-def test_upstream_scheduler_init_stats_flag_is_visible_to_omni_reads():
-    """The real constructor must leave Omni's stats reads resolvable."""
-    import inspect
-
-    stats_params = {"collect_stats", "log_stats"} & set(inspect.signature(Scheduler.__init__).parameters)
-    assert len(stats_params) == 1, stats_params
-    (param,) = stats_params
-
-    scheduler = object.__new__(OmniGenerationScheduler)
-    setattr(scheduler, param, True)
-    assert scheduler.collect_stats is True
-
-
 @dataclass
 class _OutputRequest:
     request_id: str = "req-output"

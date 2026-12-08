@@ -67,9 +67,6 @@ from vllm_omni.outputs import OmniConnectorOutput, SchedulingMetadataUpdate
 logger = init_logger(__name__)
 
 _STATS_INTERVAL_S = 1.0
-# vLLM 0.35 renamed Scheduler.log_stats to collect_stats; each name falls back
-# to the other so either vLLM generation (and direct test stubs) keeps working.
-_STATS_FLAG_ALIASES = {"collect_stats": "log_stats", "log_stats": "collect_stats"}
 _ASYNC_CHUNK_PREWARM_PREFIX = f"{ASYNC_CHUNK_PREWARM_NS}."
 _FINISH_ON_NEXT_STOP_ATTR = f"_{JOYAI_FINISH_ON_NEXT_STOP_KEY}"
 
@@ -215,25 +212,6 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
     running: list[Request]
     _pending_input_timeout_outputs: dict[str, tuple[int, OmniEngineCoreOutput]]
     _outputs_awaiting_stage_payload: dict[str, tuple[int, OmniEngineCoreOutput]]
-
-    if not TYPE_CHECKING:
-
-        def __getattr__(self, name: str) -> Any:
-            """Resolve the stats flag under whichever name this vLLM sets.
-
-            vLLM 0.35 renamed ``Scheduler.log_stats`` to ``collect_stats``.
-            Omni reads ``collect_stats``; older vLLM builds and schedulers
-            built without ``__init__`` only set ``log_stats``, while upstream
-            0.35 methods reached through ``super()`` read ``collect_stats``.
-            Only runs when normal lookup misses, so a set attribute always wins.
-            """
-            alias = _STATS_FLAG_ALIASES.get(name)
-            if alias is not None:
-                try:
-                    return self.__dict__[alias]
-                except KeyError:
-                    pass
-            raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
     def _init_omni_connector_output_inbox(self) -> None:
         self._omni_connector_output_inbox: queue.SimpleQueue[OmniConnectorOutput] = queue.SimpleQueue()

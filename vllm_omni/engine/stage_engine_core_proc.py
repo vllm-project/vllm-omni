@@ -351,11 +351,6 @@ class StageEngineCoreProc(EngineCoreProc):
             exceed vLLM's fixed 5-minute wait.
         """
         signal_callback: SignalCallback | None = None
-        # Callers written against the pre-v0.35 contract pass ``log_stats``;
-        # EngineCoreProc now only accepts ``collect_stats``.
-        if "log_stats" in kwargs:
-            legacy_log_stats = kwargs.pop("log_stats")
-            kwargs.setdefault("collect_stats", legacy_log_stats)
         vllm_config: VllmConfig = kwargs["vllm_config"]
         if logging_config := getattr(vllm_config, "logging_config", None):
             configure_logging(logging_config)

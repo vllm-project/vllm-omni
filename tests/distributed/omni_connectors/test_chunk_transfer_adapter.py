@@ -2911,7 +2911,7 @@ def test_generation_scheduler_calls_cleanup_on_finished(monkeypatch, mocker: Moc
     scheduler.connector = None
     scheduler.ec_connector = None
     scheduler.perf_metrics = None
-    scheduler.log_stats = False
+    scheduler.collect_stats = False
     scheduler.recompute_kv_load_failures = False
     scheduler.structured_output_manager = mocker.MagicMock()
     scheduler.structured_output_manager.accept_tokens.return_value = True
@@ -2996,7 +2996,7 @@ def test_ar_scheduler_defers_cleanup_and_queues_save_on_finished(mocker: MockerF
     bind_omits_transfer_helpers(scheduler)
     scheduler.connector = None
     scheduler.perf_metrics = None
-    scheduler.log_stats = False
+    scheduler.collect_stats = False
     scheduler.recompute_kv_load_failures = False
     scheduler.structured_output_manager = mocker.MagicMock()
     scheduler.structured_output_manager.accept_tokens.return_value = True
@@ -3516,7 +3516,7 @@ def _build_deferred_finish_scheduler(mocker, *, running, pending_finish_reqs):
     scheduler.connector = None
     scheduler.ec_connector = None
     scheduler.perf_metrics = None
-    scheduler.log_stats = False
+    scheduler.collect_stats = False
     scheduler.recompute_kv_load_failures = False
     scheduler.structured_output_manager = mocker.MagicMock()
     scheduler.structured_output_manager.accept_tokens.return_value = True

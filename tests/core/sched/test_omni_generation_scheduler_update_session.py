@@ -49,9 +49,9 @@ class _ChunkTransferAdapterStub:
 class _SchedulerStub(OmniGenerationScheduler):
     """Minimal scheduler surface required by OmniGenerationScheduler."""
 
-    def __init__(self, *, log_stats: bool = False) -> None:
+    def __init__(self, *, collect_stats: bool = False) -> None:
         self.num_waiting_for_streaming_input = 0
-        self.log_stats = log_stats
+        self.collect_stats = collect_stats
         self.chunk_transfer_adapter = _ChunkTransferAdapterStub()
         self.kv_holding_waiting = _SkippedWaitingStub()
         self.deferred_waiting: set[Request] = set()
@@ -104,7 +104,6 @@ class _ActionCaptureSchedulerStub(OmniGenerationScheduler):
         )
         self.finished_req_ids_dict: dict[int, set[str]] = {}
         self.collect_stats = False
-        self.log_stats = False
 
 
 def _make_request(**kwargs) -> Request:
@@ -508,37 +507,14 @@ class TestReplaceSessionWithStreamingUpdate:
         sched._update_request_as_session(session, _make_update())
         assert sched.num_waiting_for_streaming_input == 5
 
-    def test_records_queued_event_when_log_stats_enabled(self) -> None:
-        sched = _SchedulerStub(log_stats=True)
-        session = _make_request()
-        session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
-        sched._update_request_as_session(session, _make_update())
-
-        assert session.events
-        assert session.events[-1].type == EngineCoreEventType.QUEUED
-
     def test_records_queued_event_when_collect_stats_enabled(self) -> None:
-        """vLLM 0.35 only sets ``collect_stats``; resuming must not need ``log_stats``."""
-        sched = _SchedulerStub()
-        del sched.log_stats
-        sched.collect_stats = True
+        sched = _SchedulerStub(collect_stats=True)
         session = _make_request()
         session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
         sched._update_request_as_session(session, _make_update())
 
         assert session.events
         assert session.events[-1].type == EngineCoreEventType.QUEUED
-
-    def test_resume_without_stats_under_collect_stats_only(self) -> None:
-        sched = _SchedulerStub()
-        del sched.log_stats
-        sched.collect_stats = False
-        session = _make_request()
-        session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
-        sched._update_request_as_session(session, _make_update())
-
-        assert session.status == RequestStatus.WAITING
-        assert not session.events
 
 
 class _RealignSchedulerStub(OmniSchedulerMixin):

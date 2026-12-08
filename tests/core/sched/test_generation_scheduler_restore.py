@@ -82,7 +82,7 @@ def _make_generation_scheduler(waiting_request):
     scheduler.chunk_transfer_adapter.requests_with_ready_chunks.add(waiting_request.request_id)
     scheduler._native_data_plane = False
     scheduler.input_coordinator = None
-    scheduler.log_stats = False
+    scheduler.collect_stats = False
     scheduler.scheduler_config = SimpleNamespace(enable_chunked_prefill=True)
     scheduler.num_lookahead_tokens = 0
     scheduler.num_spec_tokens = 0

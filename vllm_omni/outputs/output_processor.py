@@ -167,10 +167,6 @@ class OmniRequestState(RequestState):
         prompt_token_ids = kwargs.get("prompt_token_ids")
         if isinstance(prompt_token_ids, np.ndarray):
             kwargs["prompt_token_ids"] = prompt_token_ids.tolist()
-        if "log_stats" in kwargs:
-            if "collect_stats" in kwargs:
-                raise TypeError("Specify either log_stats or collect_stats")
-            kwargs["collect_stats"] = kwargs.pop("log_stats")
         super().__init__(*args, **kwargs)
         self.is_pooling_request = False
         self.native_text_stats = RequestStateStats(arrival_time=float(arrival_time or 0.0))

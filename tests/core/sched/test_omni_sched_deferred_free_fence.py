@@ -175,7 +175,7 @@ def _make_fast_path_sched(*, defer_block_free: bool) -> tuple[MagicMock, Request
     sched.chunk_transfer_adapter = None
     sched.scheduler_config = MagicMock(enable_chunked_prefill=True)
     sched.num_lookahead_tokens = 0
-    sched.log_stats = False
+    sched.collect_stats = False
     sched.kv_cache_config = MagicMock(kv_cache_groups=[])
     sched.use_v2_model_runner = False
     sched.needs_kv_cache_zeroing = False
