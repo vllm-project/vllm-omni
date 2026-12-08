@@ -876,7 +876,8 @@ def test_num_warmups_resolves_each_sweep_point():
     ] == [1, 8, 16]
 
 
-def test_perf_sweep_collects_all_baseline_regressions(monkeypatch, pytestconfig):
+@pytest.mark.parametrize("invalid_metric", [False, True])
+def test_perf_sweep_collects_all_baseline_regressions(monkeypatch, pytestconfig, invalid_metric):
     from tests.dfx.conftest import PerformanceBaselineRegressionError
     from tests.dfx.perf.scripts import run_benchmark
 
@@ -892,7 +893,12 @@ def test_perf_sweep_collects_all_baseline_regressions(monkeypatch, pytestconfig)
         return {"completed": kwargs["num_prompt"], "flow": kwargs["flow"]}
 
     def assert_regression(result, _params, _num_prompt, *, check_baseline=False, require_baseline=False):
-        raise PerformanceBaselineRegressionError(f"performance baseline regression:\nflow={result['flow']}")
+        metrics = {"mean_audio_rtf"}
+        raise PerformanceBaselineRegressionError(
+            f"performance baseline regression:\nflow={result['flow']}",
+            failed_metrics=metrics,
+            threshold_metrics=set() if invalid_metric and result["flow"] == 4 else metrics,
+        )
 
     monkeypatch.setattr(run_benchmark, "BENCHMARK_CONFIGS", [config])
     monkeypatch.setattr(run_benchmark, "run_benchmark", benchmark)
@@ -910,6 +916,7 @@ def test_perf_sweep_collects_all_baseline_regressions(monkeypatch, pytestconfig)
         )
 
     assert calls == [1, 4]
+    assert exc_info.value.is_threshold_regression == (not invalid_metric)
     message = str(exc_info.value)
     assert "across 2 sweep(s)" in message
     assert "max_concurrency=1 num_prompts=2" in message

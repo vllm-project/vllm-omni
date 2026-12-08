@@ -131,6 +131,11 @@ scalar `tolerance` or one value per sweep point; that tolerance applies only to
 the configured metrics after their repeated values have been reduced to the
 confirmed median.
 
+In Buildkite, a DFX pytest run exits with status 42 when all reported failures
+are performance metrics exceeding baseline thresholds. Hardware steps using
+the shared retry policy and the AMD TTS nightly steps rerun the job up to twice
+for that status. TTS benchmark cases use job retries for this confirmation.
+
 ## Qwen3-Omni dataset accuracy and performance
 
 Qwen3-Omni's dataset scenarios use the shared DFX JSON runner. An explicit

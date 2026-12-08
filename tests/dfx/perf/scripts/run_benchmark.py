@@ -969,7 +969,7 @@ def _assert_sweep_result(
     pytestconfig: pytest.Config,
     *,
     context: str,
-    baseline_regressions: list[str],
+    baseline_regressions: list[tuple[str, PerformanceBaselineRegressionError]],
     baseline_tolerance: float = BASELINE_REGRESSION_TOLERANCE,
 ) -> PerformanceBaselineRegressionError | None:
     baseline_kwargs: dict[str, float] = {}
@@ -985,7 +985,7 @@ def _assert_sweep_result(
             **baseline_kwargs,
         )
     except PerformanceBaselineRegressionError as exc:
-        baseline_regressions.append(f"{context}\n{exc}")
+        baseline_regressions.append((context, exc))
         print(
             f"[baseline-check] DEFER {context}; continuing remaining sweeps to preserve diagnostic artifacts",
             flush=True,
@@ -1033,7 +1033,7 @@ def _baseline_confirmation_policy(
     tolerance = float(tolerances[sweep_index] if isinstance(raw_tolerance, list) else raw_tolerance)
     metrics = frozenset(raw_metrics)
     failed_metrics = regression.failed_metrics
-    if not failed_metrics or failed_metrics != regression.threshold_metrics or not failed_metrics <= metrics:
+    if not regression.is_threshold_regression or not failed_metrics <= metrics:
         return None
     return metrics, attempts, tolerance
 
@@ -1162,13 +1162,13 @@ def _assert_sweep_with_confirmation(
     pytestconfig: pytest.Config,
     *,
     context: str,
-    baseline_regressions: list[str],
+    baseline_regressions: list[tuple[str, PerformanceBaselineRegressionError]],
     sweep_index: int,
     sweep_size: int,
     run_confirmation_attempt: Callable[[int], dict[str, Any]],
 ) -> None:
     """Apply the baseline gate and, when configured, confirm a noisy threshold regression."""
-    initial_regressions: list[str] = []
+    initial_regressions: list[tuple[str, PerformanceBaselineRegressionError]] = []
     regression = _assert_sweep_result(
         result,
         assert_params,
@@ -1201,7 +1201,7 @@ def _assert_sweep_with_confirmation(
         retry_result = run_confirmation_attempt(attempt)
         confirmation_results.append(retry_result)
         last_result = retry_result
-        retry_regressions: list[str] = []
+        retry_regressions: list[tuple[str, PerformanceBaselineRegressionError]] = []
         retry_regression = _assert_sweep_result(
             _without_confirmed_baseline_metrics(retry_result, confirmation_metrics),
             assert_params,
@@ -1222,7 +1222,7 @@ def _assert_sweep_with_confirmation(
             )
             return
 
-    confirmed_regressions: list[str] = []
+    confirmed_regressions: list[tuple[str, PerformanceBaselineRegressionError]] = []
     confirmed_result = _median_confirmation_result(confirmation_results, confirmation_metrics)
     confirmed_regression = _assert_sweep_result(
         _with_only_confirmed_baseline_metrics(confirmed_result, confirmation_metrics),
@@ -1321,7 +1321,7 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
 
     print(f"Running benchmark for model: {model}")
     print(f"Benchmark parameters: {benchmark_params}")
-    baseline_regressions: list[str] = []
+    baseline_regressions: list[tuple[str, PerformanceBaselineRegressionError]] = []
 
     def to_list(value, default=None):
         if value is None:
@@ -1546,9 +1546,14 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
             finally:
                 _maybe_write_omniinteract_aggregate_accuracy_result(result, assert_params)
         if baseline_regressions:
+            failed_metrics = frozenset().union(*(error.failed_metrics for _, error in baseline_regressions))
+            pure_threshold_regression = all(error.is_threshold_regression for _, error in baseline_regressions)
+            details = "\n\n".join(f"{context}\n{error}" for context, error in baseline_regressions)
             raise PerformanceBaselineRegressionError(
                 f"performance baseline regression across {len(baseline_regressions)} sweep(s); "
-                "all configured sweeps completed:\n\n" + "\n\n".join(baseline_regressions)
+                "all configured sweeps completed:\n\n" + details,
+                failed_metrics=failed_metrics,
+                threshold_metrics=failed_metrics if pure_threshold_regression else frozenset(),
             )
         if (stage_id := params.get("require_speculative_stage")) is not None:
             import httpx

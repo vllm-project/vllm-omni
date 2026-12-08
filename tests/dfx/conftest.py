@@ -25,6 +25,8 @@ from tests.helpers.stage_config import modify_stage_config
 
 BASELINE_REGRESSION_TOLERANCE = 0.10
 BENCHMARK_RESULT_PATH_KEY = "_vllm_omni_benchmark_result_path"
+BUILDKITE_BASELINE_FAILURE_EXIT_STATUS = 42
+_BASELINE_FAILURE_COUNT = pytest.StashKey[int]()
 
 # Substrings, not a closed metric list. ``throughput_qps`` matches the higher
 # group only; ``mean_audio_rtf`` and ``peak_memory_mb_mean`` match the lower group.
@@ -45,6 +47,33 @@ class PerformanceBaselineRegressionError(AssertionError):
         super().__init__(message)
         self.failed_metrics = frozenset(failed_metrics)
         self.threshold_metrics = frozenset(threshold_metrics)
+
+    @property
+    def is_threshold_regression(self) -> bool:
+        return bool(self.failed_metrics) and self.failed_metrics == self.threshold_metrics
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo):
+    report = yield
+    error = call.excinfo.value if call.excinfo is not None else None
+    if (
+        report.failed
+        and report.when == "call"
+        and isinstance(error, PerformanceBaselineRegressionError)
+        and error.is_threshold_regression
+    ):
+        stash = item.config.stash
+        stash[_BASELINE_FAILURE_COUNT] = stash.get(_BASELINE_FAILURE_COUNT, 0) + 1
+    return report
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    if exitstatus != pytest.ExitCode.TESTS_FAILED or not os.environ.get("BUILDKITE_BRANCH"):
+        return
+    baseline_failures = session.config.stash.get(_BASELINE_FAILURE_COUNT, 0)
+    if baseline_failures and baseline_failures == session.testsfailed:
+        session.exitstatus = BUILDKITE_BASELINE_FAILURE_EXIT_STATUS
 
 
 class BenchmarkResult(dict[str, Any]):

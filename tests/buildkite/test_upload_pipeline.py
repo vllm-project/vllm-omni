@@ -306,15 +306,7 @@ def test_mirror_hardwares_l4_1_expands_to_agents_and_plugins(monkeypatch: pytest
     step = rendered["steps"][0]
     assert "mirror_hardwares" not in step
     assert step["agents"]["queue"] == "l4-k8s"
-    assert step["retry"] == {
-        "manual": {"permit_on_passed": True},
-        "automatic": [
-            {"exit_status": -1, "limit": 1},
-            {"exit_status": 128, "limit": 1},
-            {"signal_reason": "agent_stop", "limit": 1},
-            {"signal_reason": "agent_refused", "limit": 1},
-        ],
-    }
+    assert step["retry"] == _load_mirror_hardwares()["l4_1"]["retry"]
     container = step["plugins"][0]["kubernetes"]["podSpec"]["containers"][0]
     assert container["image"].endswith("$BUILDKITE_COMMIT")
     assert container["resources"]["limits"]["nvidia.com/gpu"] == 1
@@ -336,6 +328,7 @@ def test_every_hardware_preset_uses_shared_retry() -> None:
         assert preset["retry"]["automatic"] == [
             {"exit_status": -1, "limit": 1},
             {"exit_status": 128, "limit": 1},
+            {"exit_status": 42, "limit": 2},
             {"signal_reason": "agent_stop", "limit": 1},
             {"signal_reason": "agent_refused", "limit": 1},
         ]
