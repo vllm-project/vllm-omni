@@ -96,6 +96,8 @@ class AuKAdapter(ARTTSAdapter):
         for key in extra:
             if key not in {"num_inference_steps", "guidance_scale", "sway", "t_grid", "vae_sample"}:
                 return f"AuK does not support extra_params.{key}"
+        # Match the existing int/float coercions in build and sampling overrides:
+        # int(True) == 1 and int(4.9) == 4 remain accepted.
         for key, convert in (("num_inference_steps", int), ("guidance_scale", float), ("sway", float)):
             if key not in extra:
                 continue
