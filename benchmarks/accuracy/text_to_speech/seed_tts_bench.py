@@ -55,6 +55,7 @@ from vllm_omni.benchmarks.data_modules.seed_tts_eval import (
     pcm_s16le_mono_to_wav_bytes,
     print_seed_tts_wer_summary,
 )
+from vllm_omni.benchmarks.patch.patch import _pcm_s16le_to_seed_tts_wer_bytes
 
 
 @dataclass
@@ -103,6 +104,11 @@ async def generate_tts_outputs(
                     "voice": "default",
                     "response_format": "pcm",
                 }
+                # Voice-cloning conditioning (ref_audio, ref_text, task_type,
+                # ...) rides the same body keys the inline --wer-eval path
+                # merges via extra_body.
+                if request.seed_tts_speech_extra:
+                    payload.update(request.seed_tts_speech_extra)
 
                 async with session.post(endpoint, json=payload, timeout=aiohttp.ClientTimeout(total=300)) as resp:
                     if resp.status != 200:
@@ -110,7 +116,13 @@ async def generate_tts_outputs(
                         continue
 
                     audio_bytes = await resp.read()
-                    results.append(TTSBenchOutput(success=True, tts_output_pcm_bytes=audio_bytes))
+                    # Raw PCM carries no header; the server states the
+                    # model-native format. Normalize to the 24 kHz mono the
+                    # evaluator assumes (same helper the inline path uses).
+                    sample_rate = int(resp.headers.get("X-Audio-Sample-Rate", 24000))
+                    channels = int(resp.headers.get("X-Audio-Channels", 1))
+                    pcm = _pcm_s16le_to_seed_tts_wer_bytes(audio_bytes, sample_rate, channels)
+                    results.append(TTSBenchOutput(success=True, tts_output_pcm_bytes=pcm))
             except Exception as e:
                 results.append(TTSBenchOutput(success=False, error=str(e)))
 
@@ -186,10 +198,10 @@ def summarize_results(
     }
 
     # Extract aggregate metrics
-    if metrics.get("seed_tts_mean_wer") is not None:
-        summary["mean_wer"] = metrics["seed_tts_mean_wer"]
-        summary["mean_sim"] = metrics.get("seed_tts_mean_sim")
-        summary["mean_utmos"] = metrics.get("seed_tts_mean_utmos")
+    if metrics.get("seed_tts_content_error_mean") is not None:
+        summary["mean_wer"] = metrics["seed_tts_content_error_mean"]
+        summary["mean_sim"] = metrics.get("seed_tts_sim_mean")
+        summary["mean_utmos"] = metrics.get("seed_tts_utmos_mean")
 
     # Save full metrics
     metrics_path = output_dir / f"metrics_{_utc_timestamp()}.json"
@@ -239,13 +251,13 @@ async def main() -> None:
     try:
         from vllm_omni.benchmarks.data_modules.seed_tts_dataset import resolve_seed_tts_root
 
-        dataset_root = resolve_seed_tts_root(args.dataset_path, locale=args.locale)
+        dataset_root = resolve_seed_tts_root(None, explicit_root=args.dataset_path, locale=args.locale)
         dataset = SeedTTSDataset(
-            dataset_root=dataset_root,
+            dataset_path=str(dataset_root),
             locale=args.locale,
-            num_requests=args.num_prompts,
         )
-        requests = list(dataset.sample(None, num_requests=args.num_prompts or 10))
+        # The sampler derives prompt lengths from the served model's tokenizer.
+        requests = list(dataset.sample(args.model, num_requests=args.num_prompts or 10))
     except Exception as e:
         print(f"  Warning: Could not load real Seed-TTS dataset: {e}")
         print("  Using standalone prompts instead")

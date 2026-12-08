@@ -65,8 +65,9 @@ Output: JSON with per-prompt and aggregate metrics at `{output_dir}/summary_*.js
 - ✓ Concurrent request testing
 - ✓ Streaming metrics (if supported)
 
-Both use identical evaluation logic from `vllm_omni/benchmarks/data_modules/seed_tts_eval.py`,
-so metrics are directly comparable.
+Both use the same evaluation logic from `vllm_omni/benchmarks/data_modules/seed_tts_eval.py`,
+so metrics are comparable when the standalone run uses a real Seed-TTS dataset (the
+fallback prompts are not conditioned on reference audio and do not support SIM).
 
 Test guidance:
 
