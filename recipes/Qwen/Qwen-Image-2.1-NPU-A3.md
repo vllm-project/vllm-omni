@@ -187,6 +187,22 @@ python benchmarks/diffusion/diffusion_benchmark_serving.py \
   --output-file t2i_1024_metrics.json
 ```
 
+Measure 4-image edit (10 prompts, one warmup discarded):
+
+```bash
+python benchmarks/diffusion/diffusion_benchmark_serving.py \
+  --host 127.0.0.1 --port 8091 --model Qwen/Qwen-Image-2.1-Turbo \
+  --endpoint /v1/images/edits --task i2i \
+  --dataset custom \
+  --dataset-path "tests/qwen2.1 temp/prompts/edit4.jsonl" \
+  --num-prompts 10 --warmup-requests 1 \
+  --width 1024 --height 1024 --num-inference-steps 8 --seed 42 \
+  --output-file edit4_metrics.json
+```
+
+Run the commands from the repository root. The replay edit manifests use
+repo-root-relative `image_paths` (`tests/qwen2.1 temp/assets/...`).
+
 The exact replay inputs are in the evidence bundle:
 
 | Workload | Manifest | Condition images |
@@ -196,9 +212,9 @@ The exact replay inputs are in the evidence bundle:
 | Multi-image edit 1–4 | `replay/tests/qwen2.1 temp/prompts/edit1.jsonl` … `edit4.jsonl` | `replay/tests/qwen2.1 temp/assets/ref1.png` … `ref4.png` |
 
 Copy `replay/tests/qwen2.1 temp/` into `<repo>/tests/` before running.
-`--dataset-path` is resolved from the repo root; `image_paths` rows are
-resolved from `<repo>/tests`. Without these exact inputs, the commands
-reproduce the method but not the table numbers.
+Both `--dataset-path` and the replay `image_paths` are resolved from the
+repository root. Without these exact inputs, the commands reproduce the
+method but not the table numbers.
 
 ## Verification
 
@@ -508,6 +524,8 @@ that configuration.
 - **Memory table**: values are averaged across the dies used by one test; `Devices` is the die count; `avg delta = avg peak − avg baseline`, and delta is the number to use on shared cards; Total delta is the sum across the dies of a test.
 - **Memory vs parallelism**: Ulysses (SP) shards the sequence/tokens, not the weights; every rank still holds the full text encoder/DiT/VAE. At batch 1 the activation share is small, so SP4's per-die delta is close to TP1, while TP2 is clearly lower because it shards weights. SP4 buys latency, not per-die memory; by total delta, SP2/SP4 are higher.
 - **2048² extreme tier**: run separately. SP4 remains the fastest tier at 2048²; memory is reported from `npu-smi` baseline/peak.
+- **Quality scope**: this evidence covers latency, speedup, and memory only;
+  no PSNR/LPIPS or paired input/output quality check is claimed.
 - **Limits**: single machine, single measurement session, shared host;
   differences below about 5% are noise, especially the 512² four-card cell.
 - **Reference baseline (historical)**: the Turbo TP1 2.67 s, SP4 1.47 s and base
