@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Equal image lengths retain document isolation without per-document copies."""
+"""Packed attention retains document isolation across supported routes."""
+
+from itertools import accumulate
 
 import pytest
 import torch
@@ -67,18 +69,21 @@ class _DenseAttention:
         )
 
 
-def _two_row_attention_case(image_lens=(1, 1)):
+def _attention_case(image_lens=(1, 1)):
+    num_requests = len(image_lens)
+    text_lens = (1, 2) + (1,) * (num_requests - 2)
+    bounds = [0, *accumulate(image_lens)]
     plan = build_execution_plan(
         layout=AttentionLayout((StreamSpec("text", "request"), StreamSpec("image", "chunked"))),
         chunk_size=1,
-        request_chunk_ranges=[(0, image_lens[0]), (image_lens[0], sum(image_lens))],
-        image_row_counts=(1, 1),
-        request_stream_lens={"text": (1, 2), "image": image_lens},
+        request_chunk_ranges=list(zip(bounds, bounds[1:])),
+        image_row_counts=(1,) * num_requests,
+        request_stream_lens={"text": text_lens, "image": image_lens},
         stream_padded_lens={"text": 2},
-        chunk_to_request=torch.arange(2).repeat_interleave(torch.tensor(image_lens)),
+        chunk_to_request=torch.arange(num_requests).repeat_interleave(torch.tensor(image_lens)),
         device=torch.device("cpu"),
     )
-    text = tuple(torch.ones(2, 2, 1, 4) for _ in range(3))
+    text = tuple(torch.ones(num_requests, 2, 1, 4) for _ in range(3))
     image = tuple(torch.ones(sum(image_lens), 1, 1, 4) for _ in range(3))
     metadata = AttentionMetadata(extra={MIXFUSION_PLAN_KEY: plan, MIXFUSION_STREAMS_KEY: {"text": text}})
     return plan, text, image, metadata
@@ -86,28 +91,32 @@ def _two_row_attention_case(image_lens=(1, 1)):
 
 @pytest.mark.parametrize("component", [0, 1, 2])
 @pytest.mark.parametrize("padding_value", [float("nan"), float("inf"), float("-inf")])
-@pytest.mark.parametrize("image_lens", [(1, 1), (1, 2)])
+@pytest.mark.parametrize("image_lens", [(1, 1), (1, 2), (1, 1, 2)])
 @pytest.mark.parametrize("varlen", [False, True])
 def test_nonfinite_padding_is_removed_before_attention_without_mutating_inputs(
     component, padding_value, image_lens, varlen
 ):
-    plan, text, image, metadata = _two_row_attention_case(image_lens)
+    plan, text, image, metadata = _attention_case(image_lens)
     text[component][0, 1] = padding_value
     original = tuple(tensor.clone() for tensor in text)
     attn = _DenseAttention(varlen=varlen)
     actual = run_mixfusion_packed_attention(attn, *image, metadata)
     torch.testing.assert_close(actual["image"], torch.ones_like(actual["image"]))
-    torch.testing.assert_close(actual["text"][0, 0], torch.ones_like(actual["text"][0, 0]))
-    assert torch.count_nonzero(actual["text"][0, 1]) == 0
-    assert all(torch.isfinite(tensor).all() for tensor in attn.inputs[0])
+    for row, length in enumerate(plan.request_stream_lens["text"]):
+        torch.testing.assert_close(actual["text"][row, :length], torch.ones_like(actual["text"][row, :length]))
+        assert torch.count_nonzero(actual["text"][row, length:]) == 0
+    assert all(torch.isfinite(tensor).all() for tensors in attn.inputs for tensor in tensors)
     for tensor, saved in zip(text, original):
         torch.testing.assert_close(tensor, saved, equal_nan=True)
     assert (plan.dense_attention_mask is not None) == (not varlen and len(set(image_lens)) == 1)
+    if not varlen and image_lens == (1, 1, 2):
+        assert len(attn.calls) == 2
+        assert torch.equal(attn.calls[0].attn_mask, torch.tensor([[True, False, True], [True, True, True]]))
 
 
 @pytest.mark.parametrize("varlen,mask_capable", [(True, True), (False, False)])
 def test_other_attention_routes_do_not_build_dense_mask(varlen, mask_capable):
-    plan, _, image, metadata = _two_row_attention_case()
+    plan, _, image, metadata = _attention_case()
     assert plan.dense_attention_mask is None
     actual = run_mixfusion_packed_attention(_DenseAttention(varlen=varlen, mask_capable=mask_capable), *image, metadata)
     torch.testing.assert_close(actual["image"], torch.ones_like(actual["image"]))
