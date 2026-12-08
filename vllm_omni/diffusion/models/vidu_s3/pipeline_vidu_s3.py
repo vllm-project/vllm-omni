@@ -391,7 +391,11 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
 
         group = get_world_group()
         try:
-            payload = run_on_rank_zero(group, lambda: build_payload(request, self.task), client_error=OmniClientError)
+            payload = run_on_rank_zero(
+                group,
+                lambda: build_payload(request, self.task, probe=self.probe_source),
+                client_error=OmniClientError,
+            )
         except INPUT_ERRORS as exc:
             raise OmniClientError(str(exc)) from exc
 
@@ -404,6 +408,12 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
             raise RuntimeError(f"Vidu S3 inference failed: {exc}") from exc
 
         return DiffusionOutput(output=result, post_process_func=vidu_s3_post_process)
+
+    def probe_source(self, path: Path, frame_limit: int | None) -> tuple[int, int, int]:
+        """Probe an Editing source, reusing the answer for a recent file: the probe decodes all of it."""
+        return self.conditioning.get(
+            ("probe", file_digest(path), frame_limit), lambda: probe_editing_source(path, frame_limit)
+        )
 
     # ── inference ────────────────────────────────────────────────────────────
 
@@ -444,9 +454,8 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
             if task == "avatar":
                 # Every rank sees the same requests, so all of them reuse a recent
                 # portrait's latents together or encode it together.
-                portrait = hashlib.sha256(Path(payload["image_path"]).read_bytes()).hexdigest()
                 cond_latent, ref_latent = self.conditioning.get(
-                    ("portrait", portrait, w, h),
+                    ("portrait", file_digest(payload["image_path"]), w, h),
                     lambda codec=vae: encode_portrait(codec, payload["image_path"], (w, h), self.device),
                 )
 
@@ -477,29 +486,31 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
                 speech_cond = audio_cond[:, 64:]
                 soundtrack = F.pad(wave[0], (2000, 0))  # 1/6 s silent head
             else:
-                src = load_video(
-                    payload["video_path"],
-                    size=(w, h),
-                    limit=payload["num_frames"],
-                    source_size=payload["source_size"],
-                ).to(self.device)
-                # The causal VAE decodes a head frame plus groups of four, so the
-                # source is padded to (at least 9 frames, then 1+4N) by repeating
-                # its last frame; ``num_frames`` crops the padding off the output.
-                inference_frames = max(9, num_frames)
-                inference_frames += (1 - inference_frames) % 4
-                if padding := inference_frames - num_frames:
-                    src = torch.cat((src, src[:, :, -1:].expand(-1, -1, padding, -1, -1)), dim=2)
+                # Decoding and encoding a source takes seconds, so every rank keeps
+                # the latents of recent sources and reference images.
+                src_latent = self.conditioning.get(
+                    ("source", file_digest(payload["video_path"]), w, h, num_frames, tuple(payload["source_size"])),
+                    lambda codec=vae: encode_source(
+                        codec, payload["video_path"], (w, h), num_frames, payload["source_size"], self.device
+                    ),
+                )
                 # Each reference covers backbone area at its own aspect ratio, like a
                 # source frame. The refiner's 2x canvas belongs to Avatar's HR
                 # portrait only: a reference encoded at that size quadruples its
                 # token count and pushes the backbone prefill out of distribution.
-                reference_pixels = [
-                    load_image(path, size=canvas_size(side, aspect), resample=Image.Resampling.BILINEAR).to(self.device)
-                    for path, aspect in zip(payload["reference_image_paths"], payload["reference_aspects"])
-                ]
-                src_latent = vae.encode(src)
-                ref_latents = tuple(vae.encode(pixels, image=True) for pixels in reference_pixels)
+                ref_latents = tuple(
+                    self.conditioning.get(
+                        ("reference", file_digest(path), size),
+                        lambda codec=vae, path=path, size=size: codec.encode(
+                            load_image(path, size=size, resample=Image.Resampling.BILINEAR).to(self.device),
+                            image=True,
+                        ),
+                    )
+                    for path, size in (
+                        (path, canvas_size(side, aspect))
+                        for path, aspect in zip(payload["reference_image_paths"], payload["reference_aspects"])
+                    )
+                )
                 reference = None
         finally:
             del vae
@@ -767,7 +778,12 @@ def validate_parallelism(od_config: OmniDiffusionConfig, variant: str) -> None:
         raise ValueError(f"Vidu S3 Mini supports ulysses_degree 1, 2 or 4, got {parallel.ulysses_degree}")
 
 
-def build_payload(request: DiffusionRequestBatch, task: str) -> dict:
+def build_payload(
+    request: DiffusionRequestBatch,
+    task: str,
+    probe: Callable[[Path, int | None], tuple[int, int, int]] | None = None,
+) -> dict:
+    """Validate a request into the payload every rank runs; *probe* replaces the Editing source probe."""
     if len(request.prompts) != 1:
         raise OmniClientError("Vidu S3 supports one request at a time")
     prompt_obj = request.prompts[0]
@@ -831,7 +847,7 @@ def build_payload(request: DiffusionRequestBatch, task: str) -> dict:
             ref_width, ref_height = image_size(path, "Editing reference")
             reference_aspects.append(ref_width / ref_height)
         # num_frames above 1 edits that many leading source frames; the default edits the whole source.
-        width, height, num_frames = probe_editing_source(video_path, num_frames if num_frames > 1 else None)
+        width, height, num_frames = (probe or probe_editing_source)(video_path, num_frames if num_frames > 1 else None)
         return {
             "task": "editing",
             "text": text,
@@ -931,6 +947,31 @@ def encode_prompts(
     embeds = [hidden[i : i + 1, :n].contiguous() for i, n in enumerate(lengths)]
     masks = [tokens["attention_mask"][i : i + 1, :n].cpu() for i, n in enumerate(lengths)]
     return embeds, masks
+
+
+def file_digest(path: str | Path) -> str:
+    """SHA-256 of a media file, the cache key that follows its content."""
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def encode_source(
+    vae: ViduS3VideoCodec,
+    path: str,
+    size: tuple[int, int],
+    num_frames: int,
+    source_size: tuple[int, int],
+    device: torch.device,
+) -> torch.Tensor:
+    """Encode the first *num_frames* frames of an Editing source at the backbone canvas *size*."""
+    src = load_video(path, size=size, limit=num_frames, source_size=source_size).to(device)
+    # The causal VAE decodes a head frame plus groups of four, so the source is
+    # padded to (at least 9 frames, then 1+4N) by repeating its last frame;
+    # ``num_frames`` crops the padding off the output.
+    inference_frames = max(9, num_frames)
+    inference_frames += (1 - inference_frames) % 4
+    if padding := inference_frames - num_frames:
+        src = torch.cat((src, src[:, :, -1:].expand(-1, -1, padding, -1, -1)), dim=2)
+    return vae.encode(src)
 
 
 def encode_portrait(

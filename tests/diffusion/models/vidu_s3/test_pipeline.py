@@ -552,6 +552,10 @@ def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
     assert encoded["source"] == [(1, 3, 9, 288, 512)]
     assert encoded["reference"] == [(1, 3, 1, 448, 336)]
 
+    # A request that repeats the source and the reference reuses their latents.
+    pipeline.run(build_payload(batch, "editing", probe=pipeline.probe_source), _Group(0, {}))
+    assert len(encoded["source"]) == 1 and len(encoded["reference"]) == 1
+
 
 @dataclass(frozen=True)
 class _DeviceDouble:
