@@ -134,10 +134,11 @@ class DistributedAutoencoderKLHunyuan(AutoencoderKLConv3D, DistributedVaeMixin):
         )
 
     def attach_vae_tile_runner(self, runner) -> None:
-        """Opt into the shared eager tile runner (RFC #10537 PR1).
+        """Opt into the shared tile runner (RFC #10537).
 
-        Serving CLI wiring is deferred to a later PR. Component tests and
-        callers attach a prepared ``VaeTileRunner`` explicitly.
+        Serving attaches via ``vae_tile_serving.setup_hunyuan_vae_tile_runner``
+        when ``--vae-tile-batch-size`` / ``--vae-tile-graph`` opt in. Component
+        tests may attach a prepared ``VaeTileRunner`` explicitly.
         """
         self.vae_tile_runner = runner
 
