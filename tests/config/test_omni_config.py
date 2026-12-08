@@ -65,10 +65,13 @@ from vllm_omni.config.stage_config import (
     resolve_deploy_yaml,
     update_deploy_config_async_chunk_enabled,
 )
-from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.engine.stage_engine_startup import _serialize_stage_config
-from vllm_omni.engine.stage_init_utils import build_legacy_engine_args_dict
+from vllm_omni.engine.stage_init_utils import (
+    build_engine_args_dict_from_omni_stage_config,
+    build_legacy_engine_args_dict,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -2378,8 +2381,6 @@ def test_structured_diffusion_torch_dtype_is_msgpack_transport_safe():
 
 
 def test_diffusion_parallel_config_fields_cover_legacy_surface():
-    from vllm_omni.diffusion.data import DiffusionParallelConfig
-
     legacy_fields = {f.name for f in fields(DiffusionParallelConfig)}
     structured_fields = {f.name for f in fields(OmniStageDiffusionParallelConfig)}
     expected_upstream_fields = {"mask_sp_padding"}
@@ -2387,6 +2388,26 @@ def test_diffusion_parallel_config_fields_cover_legacy_surface():
 
     assert legacy_fields | expected_upstream_fields <= structured_fields
     assert structured_fields - legacy_fields - expected_upstream_fields - vllm_parallel_fields == set()
+
+
+@pytest.mark.parametrize(
+    ("profile", "expected_tp", "expected_ulysses", "expected_vae_parallel"),
+    [
+        ("invoker_render_streaming", 1, 8, 1),
+        ("invoker_render_streaming_4gpu", 4, 1, 4),
+        ("invoker_render_streaming_4gpu_fp8", 4, 1, 4),
+    ],
+)
+def test_invoker_render_deploy_projects_parallelism(profile, expected_tp, expected_ulysses, expected_vae_parallel):
+    config = _from_pipeline_key("invoker_render", deploy_config_path=str(_DEPLOY_DIR / f"{profile}.yaml"))
+    stage = config.stage_by_id(0)
+    assert isinstance(stage, VllmOmniDiffusionStageConfig)
+
+    engine_args = build_engine_args_dict_from_omni_stage_config(stage, "test-model")
+    parallel = DiffusionParallelConfig.from_stage_overrides(engine_args)
+    assert parallel.tensor_parallel_size == expected_tp
+    assert parallel.ulysses_degree == expected_ulysses
+    assert parallel.vae_patch_parallel_size == expected_vae_parallel
 
 
 def test_diffusion_parallel_config_keeps_current_diffusion_parallel_surface():

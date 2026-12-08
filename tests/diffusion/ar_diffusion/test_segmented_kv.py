@@ -195,17 +195,42 @@ def test_commit_validation_does_not_publish_or_evict_before_peer_agreement():
 def test_noisy_steps_reuse_history_and_never_mutate_committed_pages():
     cache = make_cache()
     state = make_state(cache).segmented("main")
-    append(state, (3, 5))
+    history = append(state, (3, 5))
+    append(state, (4, 2), offset=7, retain=lambda pending: history + pending)
     pool_before = [pool.clone() for pool in cache._k_pools + cache._v_pools]
     pointers = [(key.data_ptr(), value.data_ptr()) for key, value in state._staging().layers]
     for step in range(4):
         state.prepare_layer_views(4, 2)
         for layer in range(cache.num_layers):
-            state.assemble(layer, rows(2), rows(2), rows(4, step), rows(4, step))
-    assert state.history_gathers == 1
+            key, value = state.assemble(layer, rows(2), rows(2), rows(4, step), rows(4, step))
+            expected = torch.cat((rows(8, 100 * layer), rows(6, 7 + 100 * layer)))
+            torch.testing.assert_close(key[:14], expected, rtol=0, atol=0)
+            torch.testing.assert_close(value[:14], -expected, rtol=0, atol=0)
+    assert state.history_gathers == 0
     assert pointers == [(key.data_ptr(), value.data_ptr()) for key, value in state._staging().layers]
     for before, after in zip(pool_before, cache._k_pools + cache._v_pools):
         torch.testing.assert_close(before, after, equal_nan=True)
+
+
+def test_appended_history_reads_staged_pages_when_a_layer_was_reassembled():
+    cache = make_cache()
+    state = make_state(cache).segmented("main")
+    history = append(state, (3, 5))
+    state.prepare_layer_views(4, 0)
+    pending = state.begin_commit((4,))
+    for layer in range(cache.num_layers):
+        media = rows(4, 7 + 100 * layer)
+        state.assemble(layer, rows(0), rows(0), media, -media)
+        state.stage(layer)
+    state.assemble(0, rows(0), rows(0), rows(4, 99), rows(4, 99))
+    state.commit(retain=history + pending)
+
+    state.prepare_layer_views(1, 0)
+    key, value = state.assemble(0, rows(0), rows(0), rows(1), rows(1))
+    expected = torch.cat((rows(8), rows(4, 7)))
+    torch.testing.assert_close(key[:12], expected, rtol=0, atol=0)
+    torch.testing.assert_close(value[:12], -expected, rtol=0, atol=0)
+    assert state.history_gathers == 1
 
 
 def test_failed_clean_layer_rolls_back_without_publishing_or_leaking():
@@ -398,6 +423,24 @@ def test_segment_bounds_and_staging_are_in_admission_budget():
         replace(SPEC, initial_staging_tokens=8)
     with pytest.raises(ValueError, match="must be positive"):
         replace(SPEC, max_pending_segments=0)
+
+
+def test_initial_staging_can_follow_the_models_combined_shape():
+    spec = replace(SPEC, initial_staging_tokens=72)
+    cache = make_cache(segmented=spec)
+    state = make_state(cache).segmented("main")
+    first = append(state, (12, 12), offset=3)
+    second = append(state, (12, 12), offset=9, retain=lambda new: first + new)
+    append(state, (16,), offset=15, retain=lambda new: first + second + new)
+
+    state.prepare_layer_views(8, 0)
+    key, value = state.assemble(0, rows(0), rows(0), rows(8, 21), -rows(8, 21))
+
+    assert cache.history_staging_tokens == spec.initial_staging_tokens
+    assert state._staging().capacity == spec.initial_staging_tokens
+    expected = torch.cat((rows(24, 3), rows(24, 9), rows(16, 15), rows(8, 21)))
+    torch.testing.assert_close(key, expected)
+    torch.testing.assert_close(value, -expected)
 
 
 def test_segments_larger_than_the_frame_window_keep_every_row():

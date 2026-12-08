@@ -12,6 +12,7 @@ class DiffusionModelMetadata:
     max_multimodal_image_inputs: int | None = None
     supports_mixed_reference_inputs: bool = False
     supports_multiview_reference_inputs: bool = False
+    supports_proxy_video_input: bool = False
     # Multipart controls are exposed as ``control_reference`` plus
     # ``control_type`` by the video API.  A pipeline that opts in receives the
     # persisted upload through ``extra_args[control_type]["control_path"]``.
@@ -49,6 +50,7 @@ class DiffusionModelMetadata:
     # API's complete-MP4 requests pre-encode on the worker unless they opt out,
     # ask for another frame rate, or enable frame interpolation.
     preencode_mp4_default_fps: float | None = None
+    native_transformer_config_path: str | None = None
 
     def default_attention_backend(self, capability_major: int | None) -> str | None:
         """This model's default attention backend on a CUDA device of ``capability_major``, if it has one."""
@@ -164,6 +166,15 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     "TaoMateH3Pipeline": DiffusionModelMetadata(
         final_output_type="video",
         attention_mask_free=True,
+    ),
+    "InvokerRenderPipeline": DiffusionModelMetadata(
+        supports_multimodal_inputs=True,
+        max_multimodal_image_inputs=1,
+        supports_mixed_reference_inputs=True,
+        supports_proxy_video_input=True,
+        final_output_type="video",
+        attention_mask_free=True,
+        native_transformer_config_path="transformer/config.json",
     ),
     "Magi2Pipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,

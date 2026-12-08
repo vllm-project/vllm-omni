@@ -49,6 +49,7 @@ class _Pending:
     handles: tuple[SegmentHandle, ...]
     slots: torch.Tensor
     written_layers: set[int] = field(default_factory=set)
+    staging_unchanged: bool = True
 
 
 class ARDiffusionSegmentedKVState:
@@ -135,7 +136,7 @@ class ARDiffusionSegmentedKVState:
         k_media: torch.Tensor,
         v_media: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return the exact initialized ``[history | media | condition]`` rows."""
+        """Borrow the exact initialized ``[history | media | condition]`` rows for attention."""
         self._check_open()
         self._validate_layer(layer_idx)
         staging = self._staging()
@@ -158,6 +159,9 @@ class ARDiffusionSegmentedKVState:
         start = self.history_tokens
         media_end = start + media_tokens
         end = media_end + condition_tokens
+        pending = self._pending
+        if pending is not None and layer_idx in pending.written_layers:
+            pending.staging_unchanged = False
         key[start:media_end].copy_(k_media)
         value[start:media_end].copy_(v_media)
         key[media_end:end].copy_(k_condition)
@@ -295,8 +299,19 @@ class ARDiffusionSegmentedKVState:
     def commit(self, *, retain: Sequence[SegmentHandle]) -> None:
         """Publish all layers together, then release excluded allocations."""
         retained = self.validate_commit(retain=retain)
+        pending = self._pending
+        assert pending is not None
+        staging = self._staging()
+        reuse_staging = (
+            pending.staging_unchanged
+            and staging.owner is self
+            and staging.revision == self._revision
+            and retained == self._retained + pending.handles
+        )
         self._pending = None
         self._publish_retention(retained)
+        if reuse_staging:
+            staging.revision = self._revision
 
     def pending_layer_views(self) -> tuple[tuple[torch.Tensor, torch.Tensor], ...]:
         """Borrow initialized pending rows for archival before publication.

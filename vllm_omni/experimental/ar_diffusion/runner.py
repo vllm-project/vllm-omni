@@ -21,7 +21,7 @@ from vllm_omni.diffusion.models.interface import supports_step_execution
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput, KVPrefetchJob
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
-from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, StepRequestState
+from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, RunnerOutput, StepRequestState, StepWait
 from vllm_omni.experimental.ar_diffusion.capability import (
     ARDiffusionKVCacheSpec,
     SupportsARDiffusionNoisyKV,
@@ -732,31 +732,45 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             # boundary below is the meaningful one, and syncing per step would
             # cost one synchronize per denoise step instead of per AR block.
             with self._bound_ar_session(session_id, description="stepwise", synchronize=False):
+                resume_wait = None
                 resume_reason = scheduler_output.step_resumes.get(request_id)
                 if resume_reason is not None:
                     resume = getattr(pipeline, "ar_diffusion_resume_step", None)
                     if not callable(resume):
                         raise RuntimeError("Pipeline requested a step wait without an AR-Diffusion resume hook")
-                    resume(self.state_cache[request_id], resume_reason)
-                output = super().execute_stepwise(scheduler_output)
-                wait_hook = getattr(pipeline, "ar_diffusion_step_wait", None)
-                req_output = output.get_request_output(request_id)
-                state = self.state_cache.get(request_id) if callable(wait_hook) else None
-                if (
-                    callable(wait_hook)
-                    and state is not None
-                    and req_output is not None
-                    and not req_output.finished
-                    and req_output.result is not None
-                    and not req_output.result.error
-                ):
-                    req_output.wait_for_interaction = wait_hook(state)
+                    resume_wait = resume(self.state_cache[request_id], resume_reason)
+                    if resume_wait is not None and not isinstance(resume_wait, StepWait):
+                        raise TypeError("AR-Diffusion resume hook must return StepWait or None")
+                if resume_wait is not None:
+                    output = BatchRunnerOutput.from_list(
+                        [
+                            RunnerOutput(
+                                request_id,
+                                step_index=self.state_cache[request_id].step_index,
+                                wait_for_interaction=resume_wait,
+                            )
+                        ]
+                    )
+                else:
+                    output = super().execute_stepwise(scheduler_output)
+                    wait_hook = getattr(pipeline, "ar_diffusion_step_wait", None)
+                    req_output = output.get_request_output(request_id)
+                    state = self.state_cache.get(request_id) if callable(wait_hook) else None
+                    if (
+                        callable(wait_hook)
+                        and state is not None
+                        and req_output is not None
+                        and not req_output.finished
+                        and req_output.result is not None
+                        and not req_output.result.error
+                    ):
+                        req_output.wait_for_interaction = wait_hook(state)
             runner_output = output.get_request_output(request_id)
             finished = bool(runner_output is not None and runner_output.finished)
             result = None if runner_output is None else runner_output.result
             errored = bool(result is not None and getattr(result, "error", None))
             chunk_emitted = result is not None or finished or errored
-            if chunk_emitted:
+            if chunk_emitted or resume_wait is not None:
                 # The barrier is where an asynchronous device error surfaces, so
                 # it must sit inside the same fail-closed scope as the step
                 # itself rather than leave cleanup to the scheduler's next cycle.
@@ -772,6 +786,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         # with request mode, where one execute_model() is one block.
         if chunk_emitted:
             self._perf_e2e_times.append(time.perf_counter() - chunk_started)
+        if chunk_emitted or resume_wait is not None:
             self._stepwise_chunk_started.pop(request_id, None)
         if finished or errored:
             self._release_session(

@@ -38,7 +38,11 @@ from vllm_omni.diffusion.distributed.sp_plan import (
     SequenceParallelOutput,
 )
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION_STATE
-from vllm_omni.diffusion.layers.indexed_modulation import indexed_scale_shift_
+from vllm_omni.diffusion.layers.indexed_modulation import (
+    indexed_gate_rms_norm_scale_shift,
+    indexed_scale_shift_,
+    rms_norm_indexed_scale_shift,
+)
 from vllm_omni.diffusion.models.host_weight_contract import FinalLayoutModelContract
 from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, OffloadStrategy, resolve_offload
 from vllm_omni.platforms import current_omni_platform
@@ -558,6 +562,8 @@ class MiniMaxH3TokenRefiner(nn.Module):
         max_seqlen: int,
         num_requests: int = 1,
     ) -> torch.Tensor:
+        if x.shape[0] == 0:
+            return x
         for block in self.blocks:
             x = block(x, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen, num_requests=num_requests)
         return self.final_norm(x)
@@ -694,6 +700,7 @@ class MiniMaxH3FinalLayer(nn.Module):
         t_emb: torch.Tensor,
         inverse_indices: torch.Tensor,
         pdd_step: int | None = None,
+        compute_audio: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """x: [T, H] -> (video_logits [T, 96] fp32, audio_logits [T, 32] fp32).
 
@@ -713,6 +720,9 @@ class MiniMaxH3FinalLayer(nn.Module):
             video, _ = self.video_out(h)
         if self.audio_out is None:
             return video, h.new_empty((h.shape[0], 0))
+        if not compute_audio:
+            audio_width = getattr(self.audio_out, "output_size", self.audio_out.weight.shape[0])
+            return video, h.new_empty((0, audio_width))
         if self.fused_pdd_heads is not None:
             return video, self._fused_pdd_project(h, "audio_out", pdd_step)
         audio, _ = self.audio_out(h)
@@ -869,6 +879,13 @@ class MiniMaxH3DiTModel(nn.Module):
         )
         if type(enabled) is not bool:
             raise ValueError("minimax_h3_adaln_cache must be a boolean")
+        self._adaln_batch_votes = (
+            cache_config.get("minimax_h3_adaln_batch_votes", False)
+            if isinstance(cache_config, Mapping)
+            else getattr(cache_config, "minimax_h3_adaln_batch_votes", False)
+        )
+        if type(self._adaln_batch_votes) is not bool:
+            raise ValueError("minimax_h3_adaln_batch_votes must be a boolean")
         offload = resolve_offload(od_config)
         file_backed = (getattr(od_config, "additional_config", None) or {}).get("minimax_h3_file_backed_offload")
         conflicting_offload = (
@@ -1407,19 +1424,24 @@ class MiniMaxH3DiTModel(nn.Module):
                     f"but the request packs {audio_rows.shape[0]} audio rows"
                 )
             audio_embed = audio_rows.new_empty((0, self.hidden_size))
+        elif audio_pos.numel() == 0:
+            audio_embed = audio_rows.new_empty((0, self.hidden_size))
         else:
             audio_embed, _ = self.audio_patch_proj(audio_rows)
 
         text_embed = None if refined_text is None else refined_text.rows
         if text_embed is None:
-            text_rows = text_embeddings_selected.to(device=device, dtype=_BF16_DTYPE)
-            text_embed, _ = self.condition_proj(text_rows)
-            text_embed = self.token_refiner(
-                text_embed,
-                cu_seqlens=refiner_cu_seqlens,
-                max_seqlen=refiner_max_seqlen,
-                num_requests=num_requests,
-            )
+            if text_embeddings_selected.shape[0] == 0:
+                text_embed = x_rows.new_empty((0, self.hidden_size), dtype=_BF16_DTYPE)
+            else:
+                text_rows = text_embeddings_selected.to(device=device, dtype=_BF16_DTYPE)
+                text_embed, _ = self.condition_proj(text_rows)
+                text_embed = self.token_refiner(
+                    text_embed,
+                    cu_seqlens=refiner_cu_seqlens,
+                    max_seqlen=refiner_max_seqlen,
+                    num_requests=num_requests,
+                )
             if refined_text is not None:
                 refined_text.rows = text_embed
         if text_local_indices is not None:
@@ -1430,21 +1452,24 @@ class MiniMaxH3DiTModel(nn.Module):
             device=device,
             dtype=_BF16_DTYPE,
         )
-        embeddings.index_copy_(
-            0,
-            text_local_pos,
-            text_embed.to(_BF16_DTYPE)[: text_local_pos.shape[0]],
-        )
-        embeddings.index_copy_(
-            0,
-            img_local_pos,
-            video_embed.to(_BF16_DTYPE)[: img_local_pos.shape[0]],
-        )
-        embeddings.index_copy_(
-            0,
-            audio_local_pos,
-            audio_embed.to(_BF16_DTYPE)[: audio_local_pos.shape[0]],
-        )
+        if text_local_pos.numel() > 0:
+            embeddings.index_copy_(
+                0,
+                text_local_pos,
+                text_embed.to(_BF16_DTYPE)[: text_local_pos.shape[0]],
+            )
+        if img_local_pos.numel() > 0:
+            embeddings.index_copy_(
+                0,
+                img_local_pos,
+                video_embed.to(_BF16_DTYPE)[: img_local_pos.shape[0]],
+            )
+        if audio_local_pos.numel() > 0:
+            embeddings.index_copy_(
+                0,
+                audio_local_pos,
+                audio_embed.to(_BF16_DTYPE)[: audio_local_pos.shape[0]],
+            )
 
         t_emb = self.time_embedder(unique_timesteps)
         return embeddings, t_emb
@@ -1789,13 +1814,45 @@ class MiniMaxH3DiTModel(nn.Module):
                 packed_total=seq_len,
                 num_requests=num_requests,
             )
+        has_outputs = infer_out_pos.numel() > 0 or audio_pos.numel() > 0
         if getattr(self, "adaln_cache", None) is not None:
             self.adaln_cache.prepare(t_emb)
+            if getattr(self, "_adaln_batch_votes", False) and not torch.compiler.is_compiling():
+                adaln_projections = [block.adaln_proj for block in self.blocks]
+                if has_outputs:
+                    adaln_projections.append(self.final_layer.adaln_proj)
+                self.adaln_cache.prepare_tp_projection_votes(
+                    t_emb,
+                    [(proj._cache_name, proj.linear) for proj in adaln_projections],
+                    allowed=not self.adaln_cache._has_forward_hooks(self),
+                )
 
         last_block = len(self.blocks) - 1
         handover = {}
         for block_index, block in enumerate(self.blocks):
             defer_gate = block_index < last_block and block_index not in hints
+            if (
+                not has_outputs
+                and block_index == last_block
+                and not hints
+                and hasattr(block.attn, "can_stage_kv_only")
+                and block.attn.can_stage_kv_only()
+            ):
+                shift_msa, scale_msa, *_ = block.adaln_proj(t_emb)
+                norm_args = (
+                    block.norm1.weight,
+                    shift_msa,
+                    scale_msa,
+                    block_combined,
+                    block.norm1.variance_epsilon,
+                )
+                pending_gate = handover.get("pending_gate")
+                if pending_gate is None:
+                    h = rms_norm_indexed_scale_shift(hidden, *norm_args)
+                else:
+                    _, h = indexed_gate_rms_norm_scale_shift(hidden, *pending_gate, *norm_args)
+                block.attn.stage_kv_only(h, rope_table=block_rope)
+                break
             hidden = block(
                 hidden,
                 t_emb=t_emb,
@@ -1820,16 +1877,27 @@ class MiniMaxH3DiTModel(nn.Module):
                 handover = {"pending_gate": pending_gate}
             if block_index in hints:
                 hidden = hidden + hints.pop(block_index) * control_scale
+        if not has_outputs:
+            if not skip_mask_out_condition and update_mask.numel() != 0:
+                raise ValueError(f"update_mask length mismatch: {update_mask.numel()} != 0")
+            video_width = self.arch.latents_dim * math.prod(self.arch.patch_size)
+            audio_width = self.arch.audio_latents_dim if self.arch.audio_enabled else 0
+            return (
+                hidden.new_empty((0, video_width), dtype=torch.float32),
+                hidden.new_empty((0, audio_width), dtype=torch.float32),
+            )
         if local_len == seq_len:
             hidden = self.sp_gather(hidden)
             final_inverse_indices = (
                 inverse_indices.index_select(0, active_positions) if active_positions is not None else inverse_indices
             )
+            compute_audio = audio_pos.numel() > 0 or active_positions is not None
             video_logits, audio_logits = self.final_layer(
                 hidden,
                 t_emb=t_emb,
                 inverse_indices=final_inverse_indices,
                 pdd_step=pdd_step,
+                compute_audio=compute_audio,
             )
             if active_positions is not None:
                 compact_video = video_logits
