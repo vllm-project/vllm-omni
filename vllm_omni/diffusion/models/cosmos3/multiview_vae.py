@@ -51,6 +51,7 @@ class MultiviewVaeMixin:
         num_frames: int,
         frame_rate: float,
         vision_views: Sequence[int],
+        vision_frames: int,
         keep_first: bool,
         require_complete: bool,
         encode_control: bool,
@@ -60,7 +61,9 @@ class MultiviewVaeMixin:
 
         Returns camera-major vision latents, camera-major control latents, LiDAR
         control latents and LiDAR condition latents, each None when absent.
-        Vision is encoded only for ``vision_views`` and is zero for other views.
+        Vision is encoded only for the first ``vision_frames`` frames of
+        ``vision_views``; its other latent frames and views are zero. The VAE is
+        causal in time, so the encoded latent frames equal those of the full clip.
         """
         latent_shape = (
             1,
@@ -69,14 +72,21 @@ class MultiviewVaeMixin:
             height // self.vae_scale_factor_spatial,
             width // self.vae_scale_factor_spatial,
         )
+        vision_shape = (
+            *latent_shape[:2],
+            (vision_frames - 1) // self.vae_scale_factor_temporal + 1,
+            *latent_shape[3:],
+        )
+        task_frames = {"vision": vision_frames, "control": num_frames}
+        shapes = {"vision": vision_shape, "control": latent_shape}
         fields = [("vision", index) for index in vision_views]
         if encode_control:
             fields += [("control", index) for index in range(len(views))]
         tasks = [
             VaeTask(
                 f"{field}/{index}",
-                _CAMERA_ENCODE_COST * num_frames * height * width,
-                latent_shape,
+                _CAMERA_ENCODE_COST * task_frames[field] * height * width,
+                shapes[field],
                 self.sampling_dtype,
                 run=self._encode_video_tensor,
                 prepare=partial(
@@ -85,7 +95,7 @@ class MultiviewVaeMixin:
                     field=field,
                     height=height,
                     width=width,
-                    num_frames=num_frames,
+                    num_frames=task_frames[field],
                     keep_first=keep_first and field == "vision",
                     require_complete=require_complete and field == "vision",
                     load_frames=stream_media_to_uint8_cthw,
@@ -128,8 +138,13 @@ class MultiviewVaeMixin:
         results = self._vae_scheduler.run_on_all(tasks)
         vision = control = lidar_control = None
         if vision_views:
-            blank = torch.zeros(latent_shape, dtype=self.sampling_dtype, device=self.device)
-            vision = torch.cat([results.get(f"vision/{index}", blank) for index in range(len(views))], dim=2)
+            vision = torch.zeros(
+                (*latent_shape[:2], len(views) * latent_shape[2], *latent_shape[3:]),
+                dtype=self.sampling_dtype,
+                device=self.device,
+            )
+            for index in vision_views:
+                vision.narrow(2, index * latent_shape[2], vision_shape[2]).copy_(results[f"vision/{index}"])
         if encode_control:
             control = torch.cat([results[f"control/{index}"] for index in range(len(views))], dim=2)
         if lidar_request is not None:
