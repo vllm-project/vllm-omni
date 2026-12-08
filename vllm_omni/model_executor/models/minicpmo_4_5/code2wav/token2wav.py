@@ -1513,7 +1513,7 @@ class BatchedToken2Wav(nn.Module):
             # split input cache, hand over a packed shadow of the output
             # buffer and fold the packed result back -- the same exchange the
             # eager branch and the Whole-Euler bridge below perform.
-            result, _, packed_att = self._cfm_graph_wrapper.replay(
+            result, cnn_out, packed_att = self._cfm_graph_wrapper.replay(
                 estimator_input,
                 time_embedding,
                 graph_cnn,

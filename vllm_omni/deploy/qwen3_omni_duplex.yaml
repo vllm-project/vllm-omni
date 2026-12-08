@@ -1,21 +1,32 @@
-# Concurrent input / interruptible VAD turns; not native streaming input KV.
-# This historical V1 profile is unavailable with vLLM 0.34 and is rejected.
-# Use qwen3_omni_duplex_mrv2.yaml for the V2 duplex path.
-# Unconfigured history_policy uses full_history: all effective originals, with
-# capacity errors instead of clipping. Set model_custom_options.history_policy
-# to recent in a duplex_session overlay to restore the legacy bounded window.
+# Qwen3-Omni duplex deployment.
+# Qwen duplex commits each utterance as a fresh request, so Thinker, Talker,
+# and Code2Wav use the same native data plane as turn mode.
+# Unconfigured history_policy preserves full history. Per-request media counts
+# use vLLM defaults; configure smaller counts explicitly when needed. Context
+# capacity and Session input-admission budgets still apply.
 base_config: qwen3_omni_moe.yaml
-model_runner: v1
+
 session_mode: duplex
-platforms:
-  # Preserve the historical V1 duplex contract after inheriting the ROCm V2
-  # production override from qwen3_omni_moe.yaml.
-  rocm:
-    model_runner: v1
+
 stages:
   - stage_id: 0
-    # The base profile's Thinker prefix cache is validated for turn serving only.
     enable_prefix_caching: false
-    limit_mm_per_prompt:
-      audio: 4
-      image: 8
+
+platforms:
+  cuda:
+    cuda_mps: false
+    stages:
+      - stage_id: 0
+        block_size: null
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          codec_chunk_ramp: [1, 2, 4, 8, 16, 25]
+          talker_first_audio: true
+          code_predictor_fused_seeded_uniforms: false
+          talker_text_projection_cache: false
+          codec_state_slots: 0
+          code_predictor_kv_cache: false
+          code_predictor_short_kv: false
+          code_predictor_fused_sampling: false
+          codec_cudnn_benchmark: false

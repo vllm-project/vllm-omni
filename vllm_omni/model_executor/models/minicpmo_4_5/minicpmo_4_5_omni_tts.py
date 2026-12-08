@@ -571,8 +571,7 @@ def _cuda_kstep_upload(model: Any, workspace: Any, name: str, row: int, values: 
         host = torch.empty(target.shape, dtype=target.dtype, pin_memory=target.is_cuda)
         staging[key] = host
     if isinstance(values, (list, tuple)):
-        for index, value in enumerate(values):
-            host.view(-1)[index] = value
+        host.view(-1)[: len(values)].copy_(torch.as_tensor(values, dtype=host.dtype, device="cpu"))
     else:
         host.fill_(values)
     target.copy_(host, non_blocking=False)
@@ -1987,14 +1986,14 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             if self._mrv2_duplex_session() or current_omni_platform.is_cuda():
                 return talker_sampler, None
             raise NotImplementedError(
-                "MiniCPM-o 4.5 Talker (model_runner: v2) K-step frames require "
+                "MiniCPM-o 4.5 Talker K-step frames require "
                 "session_mode: duplex; remove the stage-1 speculative_config "
                 "from turn sessions"
             )
         # Any other stage-1 draft method would verify draft rows without the
         # Talker's codec-window penalty and forced EOS: fail closed.
         raise NotImplementedError(
-            "MiniCPM-o 4.5 Talker (model_runner: v2) verifies draft codes in "
+            "MiniCPM-o 4.5 Talker verifies draft codes in "
             "turn sessions only; remove the stage-1 speculative_config for "
             "duplex sessions without the K-step frame loop"
         )
@@ -2034,7 +2033,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         if not self._mrv2_turn_drafts():
             raise NotImplementedError(
                 "MiniCPM-o 4.5 Talker drafters that read its hidden layers (DSpark) need "
-                "turn sessions with the Talker on model_runner: v2"
+                "turn sessions with the native Talker runner"
             )
         self.tts_model._set_aux_hidden_state_layers(layers)
 
