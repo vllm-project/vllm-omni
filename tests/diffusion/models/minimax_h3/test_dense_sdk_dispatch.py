@@ -20,14 +20,11 @@ def test_dense_head_config_rejects_invalid_splits(splits):
 
 
 @pytest.mark.parametrize("laser", [False, True])
-@pytest.mark.parametrize("cp", [1, 2])
-def test_dense_sdk_contract(monkeypatch, laser, cp):
+def test_dense_sdk_contract(monkeypatch, laser):
     monkeypatch.setenv("MINDIE_SD_FA_TYPE", "ascend_laser_attention" if laser else "fused_attn_score")
     group = SimpleNamespace(
         dense_attention_state=None,
         ulysses_group=object(),
-        allgather_group=object(),
-        allgather_world_size=cp,
         ulysses_world_size=8,
     )
     config = dense_head_config({"mindiesd_dense_attention": {"head_splits": [1, 6], "overlap_comm": True}})
@@ -39,7 +36,7 @@ def test_dense_sdk_contract(monkeypatch, laser, cp):
         for value, delta in zip((q, k, v), (0, 1, 2)):
             torch.testing.assert_close(value, (x + delta) / factor)
         assert state.group is group.ulysses_group
-        assert state.cp_group is (group.allgather_group if cp > 1 else None)
+        assert not hasattr(state, "cp_group")
         assert (state.head_splits, state.overlap_comm) == ((1, 6), True)
         assert used_len == 7 and scale == 0.125 * factor**2
         calls.append(state)
@@ -65,7 +62,7 @@ def test_dense_sdk_contract(monkeypatch, laser, cp):
 
 
 @pytest.mark.parametrize("strategy_name", ["ulysses", "ulysses_allgather_kv"])
-def test_packed_h3_dispatches_global_length_before_ulysses(monkeypatch, strategy_name):
+def test_packed_h3_dispatches_only_for_pure_ulysses(monkeypatch, strategy_name):
     from vllm_omni.diffusion.attention import layer as attention_layer
     from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
     from vllm_omni.diffusion.attention.parallel import dense_sdk_dispatch
@@ -86,6 +83,12 @@ def test_packed_h3_dispatches_global_length_before_ulysses(monkeypatch, strategy
 
     monkeypatch.setattr(dense_sdk_dispatch, "distributed_dense_attention", distributed)
 
+    class NativePathReachedError(Exception):
+        pass
+
+    def pre_attention(*args):
+        raise NativePathReachedError
+
     class Target(torch.nn.Module):
         softmax_scale = 0.25
         _explicit_cross_contract = False
@@ -104,7 +107,10 @@ def test_packed_h3_dispatches_global_length_before_ulysses(monkeypatch, strategy
             return self, FlashAttentionBackend, None
 
         def _get_active_parallel_strategy(self):
-            return SimpleNamespace(name=strategy_name, enabled=True)
+            return SimpleNamespace(name=strategy_name, enabled=True, pre_attention=pre_attention)
+
+        def _ulysses_ce_overlap_chunks(self, *args):
+            return 0
 
         def forward(self, q, k, v, metadata):
             shard = SimpleNamespace(shape=q.shape, device=SimpleNamespace(type="npu"), dtype=q.dtype)
@@ -115,8 +121,12 @@ def test_packed_h3_dispatches_global_length_before_ulysses(monkeypatch, strategy
     model.attention = Target()
     model.dense_head_config = ((1, 6), False)
     local = torch.zeros(2, 56, 8, dtype=torch.bfloat16)
-    result = model._run_packed_attention(
-        local, local, local, cu_seqlens=torch.tensor([0, 13, 16]), max_seqlen=13, packed_total=16
-    )
+    packed = dict(cu_seqlens=torch.tensor([0, 13, 16]), max_seqlen=13, packed_total=16)
+    if strategy_name == "ulysses_allgather_kv":
+        with pytest.raises(NativePathReachedError):
+            model._run_packed_attention(local, local, local, **packed)
+        assert captured == []
+        return
+    result = model._run_packed_attention(local, local, local, **packed)
     assert result.shape == local.shape
     assert captured == [dict(group=group, config=((1, 6), False), used_len=13, scale=0.25, laser_input_scale=256)]

@@ -1525,7 +1525,7 @@ class Attention(nn.Module):
             and query.device.type == "npu"
             and query.dtype == torch.bfloat16
             and query.shape == key.shape == value.shape
-            and strategy.name in {"ulysses", "ulysses_allgather_kv"}
+            and strategy.name == "ulysses"
             and strategy.enabled
             and not (
                 self._scheduler_paged_kv or self.use_ring or self.causal or self.attention_execution.strategy_enabled
