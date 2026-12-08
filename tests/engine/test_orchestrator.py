@@ -4653,6 +4653,76 @@ _PAUSE_MESSAGE = "Generation is paused. Please retry after it resumes."
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("session_owned", "stage_id"), [(True, 0), (False, 0), (True, 1)])
+async def test_input_identity_survives_speaking_unit_decode_but_not_next_segment(mocker, session_owned, stage_id):
+    pools = _build_stage_pools([[FakeStageClient()] for _ in range(stage_id + 1)])
+    mocker.patch.object(pools[stage_id], "process_llm_raw_outputs", new_callable=mocker.AsyncMock, return_value=[])
+    orchestrator = Orchestrator(
+        request_async_queue=asyncio.Queue(),
+        output_async_queue=asyncio.Queue(),
+        rpc_async_queue=asyncio.Queue(),
+        stage_pools=[],
+        stage_metadata=[stage_metadata_for_client(i, pool.stage_client) for i, pool in enumerate(pools)],
+    )
+    orchestrator.stage_pools = pools
+    state = OrchestratorRequestState(request_id="speaking", session_owned=session_owned)
+    state.streaming.enabled = True
+    orchestrator.request_states[state.request_id] = state
+    mocker.patch.object(orchestrator, "_handle_kv_ready_raw_outputs", new_callable=mocker.AsyncMock)
+    mocker.patch.object(
+        orchestrator, "_apply_raw_terminal_stage_finish", new_callable=mocker.AsyncMock, return_value=False
+    )
+    key = "meta.duplex_input_item_id_utf8"
+    identity = torch.tensor(list(b"committed-input"), dtype=torch.uint8)
+
+    async def deliver(metadata, *, finished=False, pooling=None, generation_tokens=None):
+        raw = EngineCoreOutputs(
+            outputs=[
+                OmniEngineCoreOutput(
+                    request_id=state.request_id,
+                    new_token_ids=[1],
+                    multimodal_output=metadata,
+                    pooling_output=pooling,
+                    is_segment_finished=finished,
+                    num_generation_tokens=generation_tokens,
+                )
+            ]
+        )
+        await orchestrator._process_llm_stage_outputs(stage_id, 0, raw, set())
+        return state.streaming.segment(stage_id).output_metadata
+
+    prefill = await deliver({key: identity, "latent": torch.ones(16, 8)})
+    if not session_owned or stage_id != 0:
+        assert prefill == {}
+        assert await deliver({"ordinary": 1}, finished=True, generation_tokens=7) == {"ordinary": 1}
+        return
+    assert set(prefill) == {key}  # Do not retain the model's activation buffer.
+    assert (await deliver({}))[key] is identity
+    finished = await deliver({}, finished=True, generation_tokens=7)
+    assert finished[key] is identity
+    assert finished["segment_output_token_count"] == 7
+    assert await deliver({}, finished=True, generation_tokens=1) == {"segment_output_token_count": 1}
+
+    # A batched step republishes this decoding row's buffer payload, which
+    # may be empty or describe a later append; the unit keeps its identity.
+    await deliver({key: identity})
+    cleared = torch.empty(0, dtype=torch.uint8)
+    later = torch.tensor(list(b"later-input"), dtype=torch.uint8)
+    assert (await deliver({key: cleared}))[key] is identity
+    assert (await deliver({key: later}, finished=True))[key] is identity
+    # The next unit starts a new segment and may clear the identity.
+    assert (await deliver({key: cleared}, finished=True))[key] is cleared
+
+    # A placeholder can arrive before the new unit's actual prefill.
+    await deliver({key: cleared})
+    assert (await deliver(None, pooling={key: later}))[key] is later
+    assert (await deliver({key: identity}, finished=True))[key] is later
+
+    # An empty client-side value can also coincide with a valid MRv2 pooling ID.
+    assert (await deliver({key: cleared}, pooling={key: later}, finished=True))[key] is later
+
+
+@pytest.mark.asyncio
 async def test_raw_stage_error_prefers_request_error_message(mocker):
     pools = _build_stage_pools([[FakeStageClient()], [FakeStageClient()]])
     for pool in pools:

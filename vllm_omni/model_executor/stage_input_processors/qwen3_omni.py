@@ -3,6 +3,7 @@
 # Copyright 2025 The Qwen team.
 """Stage input processor for Qwen3 Omni MoE: Thinker → Talker transition."""
 
+import hashlib
 import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -885,9 +886,29 @@ def thinker2talker_async_chunk(
             )
             return None
         meta = MetaStruct(finished=torch.tensor(is_finished, dtype=torch.bool))
+        # Only the explicitly published sample is a static text embedding
+        # for the ID sampled on this step. Layer captures can refer to the
+        # preceding token, prompt data, or a speculative span.
+        decode = thinker_emb.detach().cpu()
+        cache_keys = None
+        producer_config = getattr(transfer_manager, "vllm_config", None)
+        if (
+            sampled_stream
+            and producer_config is not None
+            and producer_config.weight_transfer_config is None
+            and producer_config.lora_config is None
+        ):
+            connector_cfg = getattr(getattr(transfer_manager, "connector", None), "config", {}) or {}
+            extra = connector_cfg.get("extra", connector_cfg) if isinstance(connector_cfg, dict) else {}
+            sample_ids = getattr(request, "sampled_token_ids", None)
+            if extra.get("talker_text_projection_cache") is True and isinstance(sample_ids, list):
+                if len(sample_ids) == 1 and sample_ids[0] == getattr(request, "last_output_token_id", None):
+                    # A stage-local reload can change this row without notifying the Talker.
+                    raw = decode.contiguous().view(torch.uint8).numpy()
+                    cache_keys = [f"{decode.dtype}:{hashlib.sha256(raw).hexdigest()}"]
         payload = OmniPayloadStruct(
             meta=meta,
-            embed=EmbeddingsStruct(decode=thinker_emb.detach().cpu()),
+            embed=EmbeddingsStruct(decode=decode, decode_projection_keys=cache_keys),
             speaker=speaker,
             language=language,
         )
@@ -1151,6 +1172,7 @@ def talker2code2wav_async_chunk(
             codes=CodesStruct(audio=codes),
             meta=MetaStruct(
                 first_audio=torch.tensor(first_audio and chunk_id == 0),
+                chunk_seq=chunk_id if cfg.get("codec_state_slots") else None,
                 left_context_size=left_context_size,
                 finished=torch.tensor(is_finished, dtype=torch.bool),
             ),
@@ -1190,6 +1212,8 @@ def talker2code2wav_async_chunk(
         codes=CodesStruct(audio=codes),
         meta=MetaStruct(
             first_audio=torch.tensor(first_audio and chunk_id == 0),
+            chunk_seq=chunk_id if cfg.get("codec_state_slots") else None,
+            is_segment_start=segment_chunk_id == 0 if cfg.get("codec_state_slots") else None,
             left_context_size=left_context_size,
             finished=torch.tensor(is_finished, dtype=torch.bool),
         ),

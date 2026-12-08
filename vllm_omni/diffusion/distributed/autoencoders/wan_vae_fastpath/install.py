@@ -147,6 +147,27 @@ def _restore_module_layouts(
             restore(grad, strides)
 
 
+def _is_xpu(device: torch.device) -> bool:
+    """Whether the component lives on XPU: the one platform check of the XPU-only decoder tuning."""
+    return device.type == "xpu"
+
+
+def _channels_first_tail(component: nn.Module, family: fam.WanVaeFamily) -> frozenset[nn.Module]:
+    """Modules of the last up block and output head that stay channels-first, or an empty set.
+
+    Called only for the XPU channels_last decoder (not under multi-GPU spatial decode, whose wrappers keep one
+    input memory format per convolution), and only for families that opt in.
+    """
+    if not family.xpu_channels_first_tail:
+        return frozenset()
+    up_blocks = getattr(component, "up_blocks", None)
+    norm_out = getattr(component, "norm_out", None)
+    conv_out = getattr(component, "conv_out", None)
+    if not up_blocks or norm_out is None or conv_out is None:
+        return frozenset()
+    return frozenset((*up_blocks[-1].modules(), *norm_out.modules(), *conv_out.modules()))
+
+
 def install_wan_vae_fastpath(vae: nn.Module, *, level: str = "lossless") -> WanVaeFastPathReport:
     """Install the decoder fast path on one loaded Wan-family VAE (see :mod:`.families`). Idempotent.
 
@@ -186,6 +207,7 @@ def install_wan_vae_fastpath(vae: nn.Module, *, level: str = "lossless") -> WanV
     distributed_enabled = getattr(vae, "is_distributed_enabled", None)
     if (
         not spatial
+        and executor is not None
         and isinstance(parallel_mode, str)
         and parallel_mode.startswith("spatial_shard")
         and getattr(executor, "parallel_size", 1) > 1
@@ -276,10 +298,19 @@ def _install_bindings(
         probe_norm_reduction=family.rms_norm_upcasts,
         keep_channels_last=not encoder,
     )
+    xpu_decoder = cfg.channels_last and not encoder and not spatial_shard and _is_xpu(device)
+    tail = _channels_first_tail(component, family) if xpu_decoder else frozenset()
+    if xpu_decoder and family.causal_conv_kind == "conv2d_single_frame":
+        cfg = replace(cfg, fuse_conv_residual=True)
+    tail_cfg = cfg
+    if tail:
+        tail_cfg = replace(cfg, channels_first_activations=True)
+        cfg = replace(cfg, channels_first_tail=True)
+        convs = [module for module in convs if module not in tail]
     # Preserve the output projection's validated formulation. Internal decoder
     # convolutions can use implicit padding under the channels-last tolerance
     # contract without allocating full-size first-use equivalence probes.
-    output_cfg = replace(cfg, verify_spatial_padding=True)
+    output_cfg = replace(tail_cfg if tail else cfg, verify_spatial_padding=True)
 
     with ExitStack() as rollback:
         undo: list[Callable[[], None]] = []
@@ -300,7 +331,10 @@ def _install_bindings(
             undo.append(restore)
             if forward is not None:
                 module.forward = MethodType(forward, module)
-            module_cfg = output_cfg if module is getattr(component, "conv_out", None) else cfg
+            if module is getattr(component, "conv_out", None):
+                module_cfg = output_cfg
+            else:
+                module_cfg = tail_cfg if module in tail else cfg
             setattr(module, forwards.CFG_ATTR, module_cfg)
             patched[type(module).__name__] = patched.get(type(module).__name__, 0) + 1
 

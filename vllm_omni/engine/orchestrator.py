@@ -1277,10 +1277,30 @@ class OrchestratorBase:
             # Only streaming requests maintain the per-stage segment snapshot.
             if req_state.streaming.enabled:
                 raw_mm = self._completion_multimodal_output(eco, None)
+                output_metadata = dict(raw_mm) if segment_finished and isinstance(raw_mm, dict) else {}
+                if stage_id == 0 and req_state.session_owned:
+                    # Preserve the first nonempty prefill identity until this unit's
+                    # terminal decode. Batched steps can republish another append's
+                    # payload, and MRv2 Thinkers carry the ID only in pooling_output.
+                    input_key = "meta.duplex_input_item_id_utf8"
+                    previous = req_state.streaming.segment(stage_id)
+                    input_item_id = None if previous.finished else previous.output_metadata.get(input_key)
+                    if input_item_id is None:
+                        for channel in (raw_mm, getattr(eco, "pooling_output", None)):
+                            candidate = channel.get(input_key) if isinstance(channel, dict) else None
+                            if isinstance(candidate, torch.Tensor) and candidate.numel():
+                                input_item_id = candidate
+                                break
+                    if input_item_id is not None:
+                        output_metadata[input_key] = input_item_id
+                    if segment_finished or getattr(eco, "finish_reason", None) is not None:
+                        generation_tokens = getattr(eco, "num_generation_tokens", None)
+                        if generation_tokens is not None:
+                            output_metadata["segment_output_token_count"] = generation_tokens
                 req_state.streaming.segments[stage_id] = StreamingSegmentState(
                     finished=segment_finished,
-                    token_ids=(self._coerce_int_list(getattr(eco, "new_token_ids", None)) if segment_finished else []),
-                    output_metadata=(dict(raw_mm) if segment_finished and isinstance(raw_mm, dict) else {}),
+                    token_ids=self._coerce_int_list(getattr(eco, "new_token_ids", None)) if segment_finished else [],
+                    output_metadata=output_metadata,
                 )
                 req_state.streaming.new_prompt_len_snapshot = getattr(
                     eco,

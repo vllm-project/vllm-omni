@@ -33,6 +33,7 @@ from fractions import Fraction
 from typing import TYPE_CHECKING, TypeVar, cast
 
 import pybase64 as base64
+import torch
 from vllm.logger import init_logger
 
 from vllm_omni.engine import CONTEXT_LENGTH_EXCEEDED
@@ -505,6 +506,29 @@ class DuplexSessionRunner:
             # Optional mid-pipeline projection: client sees this stage; TTS still runs.
             if decision is None:
                 project = self.model.project_intermediate_output(stage_id, output, context)
+        if (
+            stage_id == 0
+            and context.segment_finished
+            and self.session.capabilities.supports_input_processing_ack
+            and context.identity.fence.epoch == self.session.epoch
+            and not self.run.closing
+            and self.session.state == DuplexSessionState.OPEN
+        ):
+            encoded_item_id = context.segment_output_metadata.get("meta.duplex_input_item_id_utf8")
+            if isinstance(encoded_item_id, torch.Tensor) and encoded_item_id.numel():
+                item_id = bytes(encoded_item_id.reshape(-1).tolist()).decode("utf-8")
+                self._mailbox.put_nowait(
+                    _Internal(
+                        "input_processed",
+                        {
+                            "epoch": self.session.epoch,
+                            "item_id": item_id,
+                            "model_listen": decision is not None and decision.metadata.get("model_listen") is True,
+                            "model_turn_id": context.model_turn_id,
+                            "final_stage0_output": output if context.final_stage_id == 0 and decision is None else None,
+                        },
+                    )
+                )
         if self.session.capabilities.supports_concurrent_turn_requests and self.model.release_concurrent_turn_requests(
             stage_id, output, context, streaming_context=streaming_context
         ):
@@ -1130,6 +1154,44 @@ class DuplexSessionRunner:
             self._on_input_clock_expire()
             return
         if self.memory.handle_event(item.kind, item.payload):
+            return
+        if item.kind == "input_processed":
+            if (
+                item.payload.get("epoch") == self.session.epoch
+                and not self.run.closing
+                and self.session.state == DuplexSessionState.OPEN
+            ):
+                output = item.payload.get("final_stage0_output")
+                model_listen = (
+                    self.plugin.data_plane.final_stage0_is_listen(output)
+                    if output is not None
+                    else item.payload["model_listen"]
+                )
+                processed = {
+                    "type": "input.processed",
+                    "session_id": self.session.session_id,
+                    "epoch": self.session.epoch,
+                    "item_id": item.payload["item_id"],
+                    "model_listen": model_listen,
+                }
+                if not model_listen:
+                    producer_turn = item.payload.get("model_turn_id")
+                    turn = producer_turn
+                    if output is not None:
+                        # The final Thinker projects this snapshot next, on the same mailbox.
+                        turn = self.session.active_response_turn_id
+                        if turn is None:
+                            turn = self.session.turn_id
+                    if turn is not None:
+                        processed["model_turn_id"] = turn
+                        if (
+                            not self.run.interruption_pending
+                            and self.session.active_response_id is not None
+                            and self.session.active_response_turn_id == turn
+                            and producer_turn in (None, turn)
+                        ):
+                            processed["response_id"] = self.session.active_response_id
+                self.emit(processed)
             return
         if item.kind == "stage_metrics":
             stage_metrics = item.payload.get("stage_metrics")
@@ -3430,6 +3492,7 @@ class DuplexSessionRunner:
                 committed=committed,
                 realtime_item_id=realtime_item_id,
                 transcript=event.get("transcript"),
+                submitted_payload=flushed if should_create_response else None,
             )
         )
         operation_id = commit_reservation.operation_id if commit_reservation is not None else uuid.uuid4().hex
@@ -3737,6 +3800,7 @@ class DuplexSessionRunner:
                 committed=committed,
                 realtime_item_id=realtime_item_id,
                 transcript=event.get("transcript"),
+                submitted_payload=final_payload,
             )
         )
         if final_payload is not None:

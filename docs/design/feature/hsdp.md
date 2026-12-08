@@ -29,6 +29,7 @@ This enables inference of large models (e.g., Wan2.2 14B) on GPUs with limited m
 
 - HSDP cannot be used with Tensor Parallelism
 - For standalone HSDP (no other parallelism), `hsdp_shard_size` must be specified explicitly
+- `hsdp_shard_layers` (`--hsdp-shard-layers`) shards only the first `N` DiT blocks and keeps the rest resident, which trades memory for communication. It is implemented by models that define an `_is_sharded_block` predicate, currently MiniMax-H3; any other model raises rather than silently sharding the whole stack
 
 **Request concurrency (optional):** with `--hsdp-data-parallel`, each HSDP rank runs a
 different compatible request while weights stay sharded. This requires TP, SP, PP and CFG

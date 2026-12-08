@@ -106,7 +106,7 @@ The new deploy schema lives under `vllm_omni/deploy/` and is paired with a froze
 | `connectors` | dict | optional | `null` | Named connector specs (`{name, extra}`). Referenced by each stage's `input_connectors` / `output_connectors`. See [Connector schema](#connector-schema). |
 | `edges` | list | optional | `null` | Explicit edge list for the KV transfer graph. Auto-derived from stage inputs if omitted. |
 | `stages` | list | optional | `[]` | Per-stage runtime overrides matched by `stage_id`. Pipeline stages are still created from `PipelineConfig` when this list is empty. |
-| `platforms` | dict | optional | `null` | Keyed by platform (`cuda`, `npu`, `rocm`, `xpu`, etc.). Each platform may provide `stages:` overrides, and named `connectors:` overrides deep-merged into the shared defaults. |
+| `platforms` | dict | optional | `null` | Keyed by platform (`cuda`, `npu`, `rocm`, `xpu`, etc.). Each platform may provide `stages:` overrides, and named `connectors:` overrides deep-merged into the shared defaults. A platform stage can supply `additional_config_defaults` for missing settings. Explicit stage `additional_config` values take precedence over these defaults, and explicit platform-stage values have highest priority. An explicit empty platform-stage `additional_config: {}` clears the inherited settings. A platform stage can also supply `hf_overrides_defaults`. It supplies the entire HF overrides map only when neither the shared stage nor the platform stage defines `hf_overrides`. An explicit platform map takes precedence over a shared one, including when either map is empty. |
 | `pipeline` | str | optional | `null` | Override the auto-detected pipeline registry key (used for structural variants like `qwen2_5_omni_thinker_only` / `qwen3_omni_moe_thinker_only`). |
 | `trust_remote_code` | bool \| null | optional | `null` | **Pipeline-wide.** Trust HF remote code on model load; applies to every stage when specified. |
 | `distributed_executor_backend` | str \| null | optional | `null` | **Pipeline-wide.** Distributed executor backend forwarded to vLLM (`"mp"`, `"ray"`, `"external_launcher"`). If omitted, vLLM auto-selects backend from runtime topology. |
@@ -118,6 +118,12 @@ The new deploy schema lives under `vllm_omni/deploy/` and is paired with a froze
 | `pipeline_parallel_size` | int \| null | optional | `null` | **Pipeline-wide.** PP degree for every stage. |
 | `custom_voice_dir` | str \| null | optional | `null` | **Pipeline-wide.** Directory containing custom voice profiles for supported TTS models. |
 | `weight_transfer_config` | dict \| null | optional | `null` | **Pipeline-wide.** Weight transfer configuration for RL training. Enables dynamic model weight updates without engine restart. See [Weight Transfer](../user_guide/weight_transfer.md). |
+
+Within a platform stage, a child can clear inherited `hf_overrides` or
+`additional_config` with `{}`, whether the parent or child writes the option
+directly on the stage or under `engine_extras`. If one stage entry uses both
+forms, the direct HF map wins. For scheduler settings, the direct form wins
+on overlapping keys and an empty direct map clears all settings.
 
 ### Duplex replica placement
 

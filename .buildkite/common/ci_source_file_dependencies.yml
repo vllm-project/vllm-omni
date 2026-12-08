@@ -637,6 +637,9 @@ source_file_dependencies:
     - .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
     - .buildkite/amd/scripts/assert-pytest-collection.sh
 
+  rocm_hf_offline:
+    - .buildkite/amd/scripts/hf_offline_check.py
+
   rocm_tts_perf_runner:
     - .buildkite/amd/scripts/run_rocm_tts_perf.py
     - .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
@@ -658,6 +661,9 @@ source_file_dependencies:
 
   diffusion_sparse_fa4:
     - *sparse_fa4
+
+  diffusion_attention_recipes:
+    - recipes/attention/
 
   diffusion_sparse_models:
     - *sparse_fa4
@@ -1653,6 +1659,7 @@ source_file_dependencies:
     - tests/e2e/accuracy/conftest.py
     - *wan22
     - tests/e2e/accuracy/wan22_i2v/
+    - tests/assets/wan22_i2v/
     - tests/e2e/accuracy/test_diffusers_backend_similarity.py
 
   diffusion_wan22_perf:
@@ -2186,7 +2193,6 @@ source_file_dependencies:
     - vllm_omni/diffusion/model_metadata.py
     - vllm_omni/diffusion/offloader/
     - tests/e2e/online_serving/test_lingbot_video.py
-    - tests/e2e/online_serving/test_lingbot_video_expansion.py
     - tests/e2e/online_serving/test_lingbot_video_moe.py
     - tests/e2e/online_serving/test_lingbot_video_offload.py
     - tests/e2e/offline_inference/test_lingbot_world_v2.py

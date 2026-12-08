@@ -14,7 +14,9 @@ from typing import Any
 
 import numpy as np
 import pytest
+from fastapi import WebSocketDisconnect
 from openai.types import realtime as types
+from pydantic import ValidationError
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import RequestOutputKind, SamplingParams
@@ -24,6 +26,7 @@ from vllm_omni.entrypoints.openai.realtime.connection import (
     RESPONSE_CANCEL_NOT_ACTIVE,
     SAMPLE_RATE_HZ,
     OpenAIFullDuplexConnection,
+    _parse_client_event,
     _ResolvedResponse,
 )
 from vllm_omni.entrypoints.openai.realtime.session import (
@@ -82,6 +85,20 @@ class _FakeWebSocket:
 
     async def send_text(self, message: str) -> None:
         self.messages.append(message)
+
+
+class _ScriptedWebSocket(_FakeWebSocket):
+    def __init__(self, incoming: list[str]) -> None:
+        super().__init__()
+        self.incoming = list(incoming)
+
+    async def accept(self) -> None:
+        pass
+
+    async def receive_text(self) -> str:
+        if self.incoming:
+            return self.incoming.pop(0)
+        raise WebSocketDisconnect()
 
 
 def _make_connection(
@@ -766,15 +783,11 @@ async def test_generated_audio_honors_session_speed() -> None:
     await connection._handle_session_update(_session_update("alloy", speed=0.5))
     assert connection.session.output_speed == 0.5
 
-    response = _ResolvedResponse(
-        input=[],
-        instructions=None,
-        modalities=["audio"],
-        max_output_tokens="inf",
-        tools=None,
-        tool_choice="none",
-        metadata=None,
-    )
+    response = connection._resolve_response(None)
+    assert response.output_speed == 0.5
+    # A later session update must not change the response that was already resolved.
+    await connection._handle_session_update(_session_update("alloy", speed=1.0))
+    assert connection.session.output_speed == 1.0
     active = ActiveResponse(response_id="resp_test", request_id="req_test")
     connection.session.active_response = active
 
@@ -824,6 +837,7 @@ async def test_generated_audio_stretches_each_delta() -> None:
         tools=None,
         tool_choice="none",
         metadata=None,
+        output_speed=0.5,
     )
     active = ActiveResponse(response_id="resp_test", request_id="req_test")
     connection.session.active_response = active
@@ -876,6 +890,7 @@ async def test_generated_audio_applies_speed_before_resampling() -> None:
         tools=None,
         tool_choice="none",
         metadata=None,
+        output_speed=0.5,
     )
     active = ActiveResponse(response_id="resp_test", request_id="req_test")
     connection.session.active_response = active
@@ -1842,20 +1857,22 @@ async def test_cancel_without_matching_active_response_uses_openai_error_code(ac
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("session_updates", "expected_wm_vals", "expected_error_codes", "expected_num_updated"),
+    ("session_updates", "expected_generate_wm_vals", "expected_echo_wm_vals"),
     [
-        ([], [], [], 0),
-        ([{"watermarking": False}, {"instructions": "Be brief."}], [False], [], 2),
-        ([{"watermarking": None}], [], ["invalid_request_error"], 0),
+        ([], [], []),
+        ([{"instructions": "Be brief."}], [], [None]),
+        ([{"watermarking": False, "unsupported": True}, {"instructions": "Be brief."}], [False], [False, False]),
+        ([{"watermarking": True}], [True], [True]),
+        ([{"watermarking": False}, {"watermarking": True}], [True], [False, True]),
+        ([{"watermarking": True}, {"instructions": "Be brief."}], [True], [True, True]),
     ],
 )
 async def test_realtime_watermarking_follows_session_updates(
     session_updates,
-    expected_wm_vals,
-    expected_error_codes,
-    expected_num_updated,
+    expected_generate_wm_vals,
+    expected_echo_wm_vals,
 ) -> None:
-    """Ensure responses use the session's latest valid watermarking setting and invalid updates are not applied."""
+    """Ensure responses use the latest session watermarking override and partial updates preserve it."""
     submitted_wm_vals: list[bool] = []
 
     async def generate(**kwargs: Any):
@@ -1871,19 +1888,9 @@ async def test_realtime_watermarking_follows_session_updates(
     websocket = _FakeWebSocket()
     connection, _ = _make_connection(websocket=websocket, engine=engine)
     for session in session_updates:
-        event = types.SessionUpdateEvent.model_validate(
-            {"type": "session.update", "session": {"type": "realtime", **session}}
-        )
+        event = _parse_client_event(json.dumps({"type": "session.update", "session": {"type": "realtime", **session}}))
         await connection._dispatch_event(event)
-    response = _ResolvedResponse(
-        input=[],
-        instructions=None,
-        modalities=["text"],
-        max_output_tokens="inf",
-        tools=None,
-        tool_choice="none",
-        metadata=None,
-    )
+    response = connection._resolve_response(None)
     active = ActiveResponse(response_id="resp_test", request_id="req_test")
     connection.session.active_response = active
 
@@ -1892,10 +1899,111 @@ async def test_realtime_watermarking_follows_session_updates(
     assert events and events[-1]["response"]["status"] == "completed"
 
     actual_error_codes = [event["error"]["code"] for event in events if event["type"] == "error"]
-    actual_num_updated = sum(event["type"] == "session.updated" for event in events)
+    updated_sessions = [event["session"] for event in events if event["type"] == "session.updated"]
 
     # Ensure the watermark value submitted to generate is correct
-    assert submitted_wm_vals == expected_wm_vals
-    # Ensure that we have the right numbers of errors vs successful updates
-    assert actual_error_codes == expected_error_codes
-    assert actual_num_updated == expected_num_updated
+    assert submitted_wm_vals == expected_generate_wm_vals
+    assert actual_error_codes == []
+    assert [session.get("watermarking") for session in updated_sessions] == expected_echo_wm_vals
+    assert all("unsupported" not in session for session in updated_sessions)
+
+
+@pytest.mark.asyncio
+async def test_realtime_watermarking_is_snapshotted_when_response_is_resolved() -> None:
+    """A later session.update must not change a response already being created."""
+    submitted_wm_vals: list[bool] = []
+
+    async def generate(**kwargs: Any):
+        if "watermarking" in kwargs:
+            submitted_wm_vals.append(kwargs["watermarking"])
+        yield SimpleNamespace(final_output_type="text", outputs=[])
+
+    engine = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=100, multimodal_config=None),
+        default_sampling_params_list=[],
+        generate=generate,
+    )
+    connection, _ = _make_connection(websocket=_FakeWebSocket(), engine=engine)
+    await connection._dispatch_event(
+        _parse_client_event(
+            json.dumps(
+                {
+                    "type": "session.update",
+                    "session": {"type": "realtime", "watermarking": False},
+                }
+            )
+        )
+    )
+    response = connection._resolve_response(None)
+    assert response.watermarking is False
+
+    await connection._dispatch_event(
+        _parse_client_event(
+            json.dumps(
+                {
+                    "type": "session.update",
+                    "session": {"type": "realtime", "watermarking": True},
+                }
+            )
+        )
+    )
+    assert connection.session.watermarking is True
+
+    active = ActiveResponse(response_id="resp_test", request_id="req_test")
+    connection.session.active_response = active
+    await connection._run_response(active.response_id, response, {"prompt_token_ids": []})
+
+    assert submitted_wm_vals == [False]
+
+
+@pytest.mark.parametrize("watermarking", [None, "false", 0, 1])
+def test_realtime_watermarking_rejects_non_booleans(watermarking: object) -> None:
+    """Strict bool parsing rejects null and non-boolean JSON values."""
+    with pytest.raises(ValidationError):
+        _parse_client_event(
+            json.dumps(
+                {
+                    "type": "session.update",
+                    "session": {"type": "realtime", "watermarking": watermarking},
+                }
+            )
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("frame", "expected_message", "expected_param", "expected_event_id"),
+    [
+        ("{not-json", "Invalid JSON", None, None),
+        (json.dumps({"type": "unknown.event"}), "does not match any of the expected tags", None, None),
+        (json.dumps({"type": "session.update"}), "Field required", "session", None),
+        (
+            json.dumps(
+                {
+                    "type": "session.update",
+                    "event_id": "evt_invalid",
+                    "session": {"type": "realtime", "watermarking": None},
+                }
+            ),
+            "Input should be a valid boolean",
+            "session.realtime.watermarking",
+            "evt_invalid",
+        ),
+    ],
+)
+async def test_realtime_invalid_event_returns_pydantic_detail(
+    frame: str,
+    expected_message: str,
+    expected_param: str | None,
+    expected_event_id: str | None,
+) -> None:
+    websocket = _ScriptedWebSocket([frame])
+    connection, _ = _make_connection(websocket=websocket)
+
+    await connection.handle_connection()
+
+    error = next(event for event in _websocket_events(websocket) if event["type"] == "error")
+    assert error["error"]["code"] == "invalid_event"
+    assert expected_message in error["error"]["message"]
+    assert error["error"].get("param") == expected_param
+    assert error["error"].get("event_id") == expected_event_id
