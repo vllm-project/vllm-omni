@@ -135,10 +135,10 @@ class FastVideoVSABackend(AttentionBackend):
     @classmethod
     def validate_available(cls) -> None:
         if current_omni_platform.is_npu() and os.environ.get("FASTH3_ASCEND_EXPERIMENT"):
-            from mindiesd import vsa_region_attention
+            from mindiesd import fasth3_ref2va_attention
 
-            if not callable(vsa_region_attention):
-                raise ImportError("FastH3 Ascend requires MindIE SD vsa_region_attention")
+            if not callable(fasth3_ref2va_attention):
+                raise ImportError("FastH3 Ascend requires MindIE SD fasth3_ref2va_attention")
             return
         if all(
             importlib.util.find_spec(name) is None

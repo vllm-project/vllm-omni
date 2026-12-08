@@ -188,9 +188,26 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
 
         block_size = attn_metadata.extra.get("vsa_h3_tile_size", 64)
         sparsity = attn_metadata.extra.get("vsa_h3_sparsity")
+        if block_size == 128 and attn_metadata.extra.get("vsa_h3_ref_policy") != "p2_multi_region":
+            raise ValueError("FastH3 Omni tile 128 requires p2_multi_region routing")
+        if provider in ("vsa09", "bsa08", "bsa09", "dense"):
+            from mindiesd import fasth3_ref2va_attention
+
+            regions = tuple((span.start, span.latent_grid) for span in attn_metadata.video_layout.video_spans)
+            return fasth3_ref2va_attention(
+                query,
+                key,
+                value,
+                prefix_segments=prefix_segments,
+                video_regions=regions,
+                mode=provider,
+                scale=self.softmax_scale,
+                sparsity=sparsity,
+                reference_keep_rate=attn_metadata.extra.get("vsa_h3_ref_keep_rate"),
+                gate_compress=gate,
+            )
+
         if block_size == 128:
-            if attn_metadata.extra.get("vsa_h3_ref_policy") != "p2_multi_region":
-                raise ValueError("FastH3 Omni tile 128 requires p2_multi_region routing")
             regions = tuple((span.start, span.latent_grid) for span in attn_metadata.video_layout.video_spans)
             partition, sizes, non_pad, untile, prefix_blocks, spans = _get_h3_multiregion_tile_metadata(
                 prefix_segments, regions, query.device
@@ -203,31 +220,6 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
             spans = ((prefix_blocks, prefix_blocks + video_blocks),)
         else:
             raise ValueError(f"unsupported VSA-H3 tile size: {block_size}")
-        if provider in ("vsa09", "bsa08", "bsa09", "dense"):
-            from mindiesd import vsa_region_attention
-
-            keep = None
-            if provider == "vsa09":
-                if gate is None:
-                    raise ValueError("FastH3 Omni requires its official VSA compression gate")
-                target_rate = 1.0 - float(sparsity)
-                ref_rate = attn_metadata.extra.get("vsa_h3_ref_keep_rate")
-                ref_rate = target_rate if ref_rate is None else 1.0 - (1.0 - float(ref_rate))
-                rates = (ref_rate,) * (len(spans) - 1) + (target_rate,)
-                keep = tuple(max(1, min(math.ceil(rate * (end - start)), end - start))
-                             for (start, end), rate in zip(spans, rates, strict=True))
-            elif provider in ("bsa08", "bsa09"):
-                divisor = 5 if provider == "bsa08" else 10
-                spans = ((prefix_blocks, prefix_blocks + video_blocks),)
-                keep = ((video_blocks + divisor - 1) // divisor,)
-            logger.info_once("FastH3 Omni Ascend attention: %s, tile128 EQBSA mix", provider)
-            return vsa_region_attention(
-                query, key, value, tile_sizes=sizes, permutation=partition, valid_slots=non_pad,
-                inverse=untile, prefix_blocks=prefix_blocks, regions=spans,
-                keep_blocks=keep, scale=self.softmax_scale,
-                gate_compress=gate if provider == "vsa09" else None,
-            )
-
         logical_blocks = int(sizes.numel())
         target_shape = (query.shape[0], logical_blocks * block_size, query.shape[2], query.shape[3])
         q_tiled = torch.zeros(target_shape, device=query.device, dtype=query.dtype)
