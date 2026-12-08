@@ -56,9 +56,11 @@ Decode reads the same pages to generate the next tokens. Talker and Code2Wav
 continue to stream speech from the Thinker's output.
 
 When requests for both prefill and decode are ready, the scheduler alternates
-between the two, starting with decode. It can batch several sessions in the
-same phase. A running request deferred to the other phase keeps its place in
-the scheduler’s KV preemption order. A new append returns its session to
+between the two, starting with decode. When a request's final allowed token is
+already in flight, a ready prefill can run. When vLLM throttles prefill, ready
+decodes continue until prefill can run again. The scheduler can batch several
+sessions in the same phase. A running request deferred to the other phase keeps
+its place in the scheduler’s KV preemption order. A new append returns its session to
 prefill. All phases share the Thinker worker, GPU, model weights and KV allocator.
 
 The CUDA profile gives the Thinker up to 8 ms to collect runnable requests

@@ -41,6 +41,8 @@ def scheduler(*, native=False, extras=None, population=4, async_scheduling=False
     s.chunk_transfer_adapter = None if native else FakeAdapter()
     s.input_coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True) if native else None
     s._pause_state = PauseState.UNPAUSED
+    s.local_prefill_interval = 1
+    s.prefill_capacity_bound = False
     s.requests = {str(i): _make_request(str(i), 8) for i in range(population)}
     s.running = []
     s.policy = SchedulingPolicy.FCFS

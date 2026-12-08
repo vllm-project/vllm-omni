@@ -34,6 +34,7 @@ def _scheduler(
     num_blocks=2,
     async_scheduling=False,
     duplex_epd=False,
+    prefill_schedule_interval=1,
 ):
     config = VllmConfig()
     # Avoid downloading model weights/config; all scheduler/cache objects are real.
@@ -64,6 +65,7 @@ def _scheduler(
         max_num_seqs=4 if duplex_epd else 2,
         max_num_batched_tokens=64,
         is_encoder_decoder=False,
+        prefill_schedule_interval=prefill_schedule_interval,
     )
     config.aux_output_config.enable_return_routed_experts = auxiliary
     config.cache_config = CacheConfig(block_size=block_size, enable_prefix_caching=False)
@@ -255,6 +257,36 @@ def test_epd_coalesces_across_phases_before_selecting_decode():
     assert decode.num_scheduled_tokens == {"decode-1": 1, "decode-2": 1}
     scheduler.update_from_output(decode, _output(first, second))
     assert scheduler.schedule().num_scheduled_tokens == {"prefill-1": 3, "prefill-2": 3}
+
+
+@pytest.mark.parametrize("max_tokens", [1, 2])
+def test_epd_only_selects_async_decode_with_output_budget(max_tokens):
+    scheduler = _scheduler(mode="allow", num_blocks=8, duplex_epd=True, async_scheduling=True)
+    first = Request("first", [1, 2, 3], SamplingParams(max_tokens=max_tokens), None)
+    scheduler.add_request(first)
+    assert scheduler.schedule().num_scheduled_tokens == {"first": 3}
+    assert first.num_output_placeholders == 1
+
+    scheduler.add_request(Request("next", [4, 5, 6], SamplingParams(max_tokens=8), None))
+    expected = {"next": 3} if max_tokens == 1 else {"first": 1}
+    assert scheduler.schedule().num_scheduled_tokens == expected
+
+
+@pytest.mark.parametrize(("interval", "throttle"), [(4, False), (1, True)], ids=["local-cadence", "explicit-throttle"])
+def test_epd_runs_decode_until_prefill_can_be_admitted(interval, throttle):
+    scheduler = _scheduler(mode="allow", num_blocks=8, duplex_epd=True, prefill_schedule_interval=interval)
+    decoder = Request("decode", [1, 2, 3], SamplingParams(max_tokens=8), None)
+    scheduler.add_request(decoder)
+    initial = scheduler.schedule()
+    assert initial.num_scheduled_tokens == {"decode": 3}
+    scheduler.update_from_output(initial, _output(decoder))
+
+    scheduler.add_request(Request("prefill", [4, 5, 6], SamplingParams(max_tokens=8), None))
+    for _ in range(3):
+        step = scheduler.schedule(throttle_prefills=throttle)
+        assert step.num_scheduled_tokens == {"decode": 1}
+        scheduler.update_from_output(step, _output(decoder))
+    assert scheduler.schedule().num_scheduled_tokens == {"prefill": 3}
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])

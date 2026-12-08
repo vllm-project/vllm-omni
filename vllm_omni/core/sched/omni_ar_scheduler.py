@@ -1098,7 +1098,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     return True
         return False
 
-    def _epd_step(self) -> tuple[list[Request], bool]:
+    def _epd_step(self, throttle_prefills: bool) -> tuple[list[Request], bool]:
         """Return running requests to defer and whether upstream may admit prefills.
 
         Admission and replay after preemption start with a prefill. On a
@@ -1111,7 +1111,13 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         prefill = []
         decode = []
         for request in self.running:
-            if request.num_computed_tokens >= request.num_tokens_with_spec + request.num_output_placeholders:
+            placeholders = request.num_output_placeholders
+            if request.num_computed_tokens >= request.num_tokens_with_spec + placeholders:
+                continue
+            # Match vLLM's async length cap before a pending final token can claim the decode turn.
+            if placeholders > 0 and request.num_computed_tokens + 2 - placeholders >= (
+                request.num_prompt_tokens + request.max_tokens
+            ):
                 continue
             if request.num_computed_tokens < request.num_prompt_tokens or request.is_prefill_chunk:
                 prefill.append(request)
@@ -1122,15 +1128,23 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         free_slot = len(self.running) + self.num_waiting_for_streaming_input < self.max_num_active_reqs
         if not prefill and not (free_slot and self._epd_has_waiting_prefill()):
             return [], False
-        serve_decode = self._epd_decode_first
+        # Upstream counts executed steps for local cadence and lifts throttling when capacity-bound.
+        prefill_throttled = not self.prefill_capacity_bound and (
+            throttle_prefills
+            or (
+                self.local_prefill_interval > 1
+                and self.num_executed_steps + 1 - self.last_prefill_step < self.local_prefill_interval
+            )
+        )
+        serve_decode = self._epd_decode_first or prefill_throttled
         self._epd_decode_first = not serve_decode
         logger.info_once("MiniCPM-o duplex EPD splitting ready prefill and decode requests")
         if serve_decode:
             return prefill, False
         return decode, True
 
-    def _park_step_requests(self, blocked_ids: set[str]):
-        """Keep ineligible requests and their KV slots reserved for a later step."""
+    def _prepare_text_input_waits(self, blocked_ids: set[str]):
+        """Park input-starved requests and return this tick's restoration data."""
         if not blocked_ids:
             return None
         original_running = list(self.running)
@@ -1149,7 +1163,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             self.max_num_active_reqs -= len(held)
         return original_running, held, held_waiting, original_running_limit, original_active_limit
 
-    def _restore_step_requests(self, waiting_state) -> None:
+    def _restore_text_input_waits(self, waiting_state) -> None:
         """Restore parked requests before the outer Omni queue/limit restoration."""
         if waiting_state is None:
             return
@@ -1536,7 +1550,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if self._dtps is not None:
             self._dtps.maybe_reorder_waiting(self.waiting, self.running)
         try:
-            text_input_waits = self._park_step_requests(blocked_text_requests)
+            text_input_waits = self._prepare_text_input_waits(blocked_text_requests)
             defer_generation = False
             if coalescing_enabled:
                 # Isolation owns solo and drain steps. Count only the queues
@@ -1550,7 +1564,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             if coalesce_talker_refill or (coalescing_enabled and not defer_generation):
                 self._drop_talker_drafts_if_prefill_pending(prefill_admission_deferred=prefill_admission_deferred)
             if self._duplex_epd and not defer_generation:
-                deferred_running, admit_prefills = self._epd_step()
+                deferred_running, admit_prefills = self._epd_step(throttle_prefills)
                 # Keep the whole running queue available for KV victim selection.
                 for request in deferred_running:
                     held_steps.append((request, request.next_decode_eligible_step))
@@ -1565,7 +1579,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         finally:
             if original_token_budget is not None:
                 self.max_num_scheduled_tokens = original_token_budget
-            self._restore_step_requests(text_input_waits)
+            self._restore_text_input_waits(text_input_waits)
             self._release_step_holds(held_steps)
             self.max_num_active_reqs = original_max_num_active_reqs
             self._finish_seeded_isolation(step, scheduled_any=scheduled_any)
@@ -2870,7 +2884,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
     def _release_step_holds(self, held: list[tuple[Request, int]]) -> None:
         """Undo the holds, keeping any value schedule() wrote for a held request."""
-        for request, eligible_step in reversed(held):
+        for request, eligible_step in held:
             if request.next_decode_eligible_step == _HELD_DECODE_STEP:
                 request.next_decode_eligible_step = eligible_step
 
