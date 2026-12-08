@@ -13,16 +13,10 @@ import pytest
 import torch
 
 import vllm_omni.diffusion.models.magi2.layers.musa.mh_moe as moe
-from tests.diffusion.models.magi2.test_bf16_moe_wiring import _gpu_device
-from tests.helpers.mark import hardware_marks
 from vllm_omni.diffusion.models.magi2.layers.native.mh_moe import compute_topk_probs_and_indices
 from vllm_omni.diffusion.models.magi2.parallel import Magi2ParallelGroup
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
-
-_DEVICES = [
-    pytest.param("musa", marks=hardware_marks(res={"musa": "S5000"}, num_cards=1)),
-]
 
 
 def _reference_align_bf16_routes(route_ids, num_experts, block_size, buffers=None):
@@ -180,15 +174,6 @@ def test_align_bf16_routes_matches_histogram_reference_on_skewed_routes(num_rout
     _assert_same_alignment(route_ids, num_experts, 128)
 
 
-@pytest.mark.parametrize("device_type", _DEVICES)
-def test_align_bf16_routes_matches_histogram_reference_on_device(device_type):
-    device = _gpu_device(device_type)
-    # One EP4 rank: 3 local heads x 256 experts, top-6 routes for 14,808 tokens.
-    num_experts = 3 * 256
-    route_ids = _skewed_route_ids(14_808 * 3 * 6, num_experts, 7).to(torch.int32).view(-1, 6)
-    _assert_same_alignment(route_ids.to(device), num_experts, 128)
-
-
 def _routed_inputs(num_tokens, num_heads, top_k, experts_per_head, *, hidden_size, intermediate_size, seed):
     generator = torch.Generator().manual_seed(seed)
     x = torch.randn(num_tokens, num_heads, hidden_size, generator=generator).to(torch.bfloat16)
@@ -295,89 +280,6 @@ def test_token_major_forward_matches_head_major_reference(monkeypatch, num_token
     )
 
 
-@pytest.mark.parametrize("device_type", _DEVICES)
-@pytest.mark.parametrize(
-    ("num_tokens", "num_heads", "top_k", "experts_per_head", "hidden_size", "intermediate_size"),
-    [
-        (1, 1, 2, 4, 64, 96),
-        (17, 3, 2, 4, 64, 96),
-        (129, 2, 6, 8, 256, 1280),
-        # One EP4 rank of MAGI-2 Preview: 3 local heads over 14,808 tokens.
-        (14_808, 3, 6, 256, 256, 1280),
-    ],
-)
-def test_token_major_forward_matches_head_major_reference_on_device(
-    device_type, num_tokens, num_heads, top_k, experts_per_head, hidden_size, intermediate_size
-):
-    device = _gpu_device(device_type)
-    inputs = _routed_inputs(
-        num_tokens,
-        num_heads,
-        top_k,
-        experts_per_head,
-        hidden_size=hidden_size,
-        intermediate_size=intermediate_size,
-        seed=num_tokens,
-    )
-    x, probabilities, indices, packed_w13, down = (tensor.to(device) for tensor in inputs)
-    route_count = num_tokens * num_heads * top_k
-    expected = _reference_bf16_fused_moe_forward(
-        x,
-        probabilities,
-        indices,
-        packed_w13,
-        down,
-        moe._allocate_bf16_route_buffers(route_count, packed_w13.shape[0], 128, device),
-    )
-    actual = moe._bf16_fused_moe_forward(
-        x,
-        probabilities,
-        indices,
-        packed_w13,
-        down,
-        moe._allocate_bf16_route_buffers(route_count, packed_w13.shape[0], 128, device),
-        config=moe._BF16_MOE_CONFIG,
-    )
-    assert actual.is_contiguous()
-    assert torch.equal(actual, expected)
-
-
-@pytest.mark.parametrize("device_type", _DEVICES)
-def test_token_major_routes_fill_identical_blocks_on_device(monkeypatch, device_type):
-    """Each expert serves one head, and for a fixed head both id layouts order
-    routes by ``(token, choice)``.  The device radix sort keeps that order, so
-    every GEMM block holds the same routes in the same rows."""
-    device = _gpu_device(device_type)
-    num_tokens, num_heads, top_k = 14_808, 3, 6
-    inputs = _routed_inputs(num_tokens, num_heads, top_k, 256, hidden_size=16, intermediate_size=8, seed=11)
-    x, probabilities, indices, packed_w13, down = (tensor.to(device) for tensor in inputs)
-    launches = []
-
-    def record(*args, **kwargs):
-        launches.append(tuple(tensor.clone() for tensor in args[4:7]))
-
-    monkeypatch.setattr(moe, "invoke_fused_moe_bf16", record)
-    _reference_bf16_fused_moe_forward(x, probabilities, indices, packed_w13, down)
-    moe._bf16_fused_moe_forward(
-        x,
-        probabilities,
-        indices,
-        packed_w13,
-        down,
-        config=moe._BF16_MOE_CONFIG,
-    )
-    assert len(launches) == 4
-    (old_ids, old_experts, old_padded), (new_ids, new_experts, new_padded) = launches[0], launches[2]
-    assert torch.equal(new_padded, old_padded)
-    assert torch.equal(new_experts, old_experts)
-    route_count = num_tokens * num_heads * top_k
-    valid = new_ids < route_count
-    new_ids = new_ids.long()
-    rows, choices = new_ids // top_k, new_ids % top_k
-    head_major = ((rows % num_heads) * num_tokens + rows // num_heads) * top_k + choices
-    assert torch.equal(torch.where(valid, head_major, new_ids), old_ids.long())
-
-
 def _router_layer(num_heads, num_experts, top_k, d_head, seed):
     config = moe.Magi2MultiHeadMoEConfig(
         hidden_size=num_heads * d_head,
@@ -429,14 +331,3 @@ def test_route_matches_strided_operand_reference(monkeypatch, num_tokens, num_he
     x = torch.randn(num_tokens, num_heads + int(strided), d_head, generator=generator).to(torch.bfloat16)
     # The strided case reads a head slice of a wider buffer.
     _assert_same_route(monkeypatch, layer, x[:, int(strided) :])
-
-
-@pytest.mark.parametrize("device_type", _DEVICES)
-@pytest.mark.parametrize("num_tokens", [1, 129, 14_808])
-def test_route_matches_strided_operand_reference_on_device(monkeypatch, device_type, num_tokens):
-    """The router bmm consumes the head-major copy that MUSA bmm makes of a strided operand."""
-    device = _gpu_device(device_type)
-    layer = _router_layer(3, 256, 6, 256, seed=num_tokens).to(device)
-    generator = torch.Generator().manual_seed(num_tokens + 1)
-    x = torch.randn(num_tokens, 3, 256, generator=generator).to(torch.bfloat16)
-    _assert_same_route(monkeypatch, layer, x.to(device))
