@@ -117,6 +117,40 @@ def test_custom_duplex_cuda_encoder_settings(tmp_path, monkeypatch, shared, plat
     assert config.stage_by_id(0).model_config.hf_overrides == expected
 
 
+@pytest.mark.parametrize("shared_hf", [None, {"shared_only": True}])
+@pytest.mark.parametrize("clear", [False, True])
+def test_nested_cuda_engine_extras_override_duplex_defaults(tmp_path, monkeypatch, clear, shared_hf):
+    hf = {} if clear else {"vision_cuda_graph": False}
+    scheduling = {} if clear else {"generation_max_wait_ms": 0, "generation_min_batch_size": 1}
+    shared_stage: dict = {"stage_id": 0, "additional_config": {"shared_key": 2}}
+    if shared_hf is not None:
+        shared_stage["hf_overrides"] = shared_hf
+    profile = {
+        "base_config": str(get_deploy_config_path(_DEPLOY)),
+        "stages": [shared_stage],
+        "platforms": {
+            "cuda": {
+                "stages": [{"stage_id": 0, "engine_extras": {"hf_overrides": hf, "additional_config": scheduling}}]
+            }
+        },
+    }
+    path = tmp_path / "derived.yaml"
+    path.write_text(yaml.safe_dump(profile))
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    thinker = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, deploy_config_path=str(path)).stage_by_id(0)
+    assert thinker.model_config.hf_overrides == hf
+    assert thinker.runtime_config.additional_config == (
+        {}
+        if clear
+        else {
+            "ar_default_generation_min_batch_size": 4,
+            "generation_always_wait_target_batch": True,
+            "shared_key": 2,
+            **scheduling,
+        }
+    )
+
+
 @pytest.mark.parametrize("pipeline", ["minicpmo_4_5", "realtime_venus_omni", "sage_interaction"])
 @pytest.mark.parametrize("custom", [False, True], ids=["stock", "custom"])
 def test_turn_cuda_stage_settings(tmp_path, monkeypatch, pipeline, custom):

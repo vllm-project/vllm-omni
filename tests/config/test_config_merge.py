@@ -109,6 +109,24 @@ def test_platform_stage_engine_extras_merge_recursively():
     }
 
 
+@pytest.mark.parametrize("nested_first", [True, False])
+def test_platform_defaults_use_flat_settings_after_nested_extras(nested_first):
+    nested: dict[str, object] = {
+        "engine_extras": {"hf_overrides": {"nested": True}, "additional_config": {"keep": 1, "wait": 8}}
+    }
+    flat: dict[str, object] = {"hf_overrides": {}, "additional_config": {"wait": 0}}
+    stage = {
+        "stage_id": 0,
+        "hf_overrides_defaults": {"default": True},
+        "additional_config_defaults": {"target": 4},
+        **(nested | flat if nested_first else flat | nested),
+    }
+    deploy = DeployConfig(stages=[StageDeployConfig(stage_id=0)], platforms={"cuda": {"stages": [stage]}})
+    resolved = _apply_platform_overrides(deploy, platform="cuda").stages[0].engine_extras
+    assert resolved["hf_overrides"] == {}
+    assert resolved["additional_config"] == {"target": 4, "keep": 1, "wait": 0}
+
+
 def test_single_stage_streaming_capability_uses_central_async_resolver():
     from vllm_omni.config.stage_config import DeployConfig, _resolve_pipeline_async_chunk_enabled
     from vllm_omni.model_executor.models.qwen3_tts.pipeline import QWEN3_TTS_FUSED_PIPELINE

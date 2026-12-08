@@ -499,6 +499,9 @@ refuses to reuse a proactive-reminder response that has no `chunks`; RTD
 responses are reused from their sentences. Publication occurs after benchmark timing, alongside
 `duplex_metrics.json`; artifact errors are recorded in the saved result's
 `omni_duplex_eval` summary without discarding service measurements.
+If `--profile` cannot stop the profiler after replay, the benchmark still
+publishes the completed samples and metrics. With `--save-result`, the result
+JSON includes `profile_stop_error` before the command exits with an error.
 
 Accuracy scoring is optional. To score immediately after the performance run,
 add these flags to the `vllm bench serve` command above:

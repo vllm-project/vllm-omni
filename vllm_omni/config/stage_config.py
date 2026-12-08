@@ -1346,6 +1346,30 @@ def get_unsupported_mrv2_sampling_params(
     return tuple(sorted(set(bad)))
 
 
+def _resolve_platform_engine_defaults(shared: dict, overrides: dict) -> dict:
+    """Consume the defaults and resolve their fields in shared, nested, then flat precedence order."""
+    resolved = {}
+    nested = overrides.get("engine_extras", {})
+    hf_defaults = overrides.pop("hf_overrides_defaults", None)
+    if hf_defaults is not None:
+        if not isinstance(hf_defaults, dict):
+            raise ValueError("hf_overrides_defaults must be a mapping")
+        # Each explicit HF map selects the entire overlay, including an empty map.
+        hf = shared.get("hf_overrides", hf_defaults)
+        resolved["hf_overrides"] = overrides.get("hf_overrides", nested.get("hf_overrides", hf))
+    defaults = overrides.pop("additional_config_defaults", None)
+    if defaults is not None:
+        if not isinstance(defaults, dict):
+            raise ValueError("additional_config_defaults must be a mapping")
+        settings = _get_recursively_merged_dict(defaults, shared.get("additional_config") or {})
+        for layer in (nested, overrides):
+            if "additional_config" in layer:
+                explicit = layer["additional_config"]
+                settings = _get_recursively_merged_dict(settings or {}, explicit) if explicit else explicit
+        resolved["additional_config"] = settings
+    return resolved
+
+
 def _apply_platform_overrides(
     deploy: DeployConfig,
     platform: str | None = None,
@@ -1382,21 +1406,7 @@ def _apply_platform_overrides(
         if base is None:
             continue
         po = _extract_platform_overrides(ps)
-        hf_defaults = po.overrides.pop("hf_overrides_defaults", None)
-        if hf_defaults is not None:
-            if not isinstance(hf_defaults, dict):
-                raise ValueError("hf_overrides_defaults must be a mapping")
-            # HF overrides select a complete model configuration overlay, including an explicit empty map.
-            if "hf_overrides" not in base.engine_extras and "hf_overrides" not in po.overrides:
-                po.overrides["hf_overrides"] = hf_defaults
-        defaults = po.overrides.pop("additional_config_defaults", None)
-        if defaults is not None:
-            if not isinstance(defaults, dict):
-                raise ValueError("additional_config_defaults must be a mapping")
-            explicit = po.overrides.get("additional_config")
-            if "additional_config" not in po.overrides or explicit:
-                settings = _get_recursively_merged_dict(defaults, base.engine_extras.get("additional_config") or {})
-                po.overrides["additional_config"] = _get_recursively_merged_dict(settings, explicit or {})
+        resolved_defaults = _resolve_platform_engine_defaults(base.engine_extras, po.overrides)
         if po.devices is not None:
             base.devices = po.devices
         if po.env is not None:
@@ -1429,6 +1439,7 @@ def _apply_platform_overrides(
                 setattr(base, key, val)
             else:
                 base.engine_extras[key] = val
+        base.engine_extras.update(resolved_defaults)
         # Platform overlays run after construction and can reintroduce nested
         # backend extras. Reapply normalization and first-class precedence.
         _normalize_stage_engine_fields(base)

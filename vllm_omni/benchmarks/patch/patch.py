@@ -4077,8 +4077,9 @@ async def _request_profile(url: str, session: aiohttp.ClientSession, extra_heade
 @contextlib.asynccontextmanager
 async def _profile_replay(enabled, base_url, session, extra_headers):
     if not enabled:
-        yield
+        yield {}
         return
+    profile_status: dict[str, str | None] = {"profile_stop_error": None}
     print("Starting profiler...")
     start = asyncio.create_task(_request_profile(base_url + "/start_profile", session, extra_headers))
 
@@ -4096,14 +4097,14 @@ async def _profile_replay(enabled, base_url, session, extra_headers):
         # Let normal trace exports use the HTTP session timeout.
         rejection = await stop if replay_completed else await asyncio.wait_for(stop, _PROFILE_CLEANUP_TIMEOUT_S)
         if rejection is not None:
-            raise RuntimeError(f"Failed to stop profiler: {rejection}")
+            raise RuntimeError(rejection)
 
     replay_completed = False
     try:
         rejection = await asyncio.shield(start)
         if rejection is not None:
             raise RuntimeError(f"Failed to start profiler: {rejection}")
-        yield
+        yield profile_status
         replay_completed = True
     finally:
         cleanup = asyncio.create_task(stop_after_start())
@@ -4117,9 +4118,13 @@ async def _profile_replay(enabled, base_url, session, extra_headers):
                 logger.error("Profiler cleanup failed after cancellation: %r", exc)
             raise
         except Exception as exc:
+            detail = str(exc) or type(exc).__name__
+            if isinstance(exc, aiohttp.ClientResponseError):
+                detail = f"{exc.status} {exc.message}".strip()
             if replay_completed:
-                raise
-            logger.error("Profiler cleanup failed: %r", exc)
+                # Return the failure with the measurements so the serving entry point can save both.
+                profile_status["profile_stop_error"] = detail
+            logger.error("Failed to stop profiler: %s", detail)
 
 
 async def benchmark(
@@ -4340,7 +4345,7 @@ async def benchmark(
             probe_outputs.append(await request_func(request_func_input=probe_input, session=session))
             await asyncio.sleep(interval)
 
-    async with session, _profile_replay(profile, base_url, session, extra_headers):
+    async with session, _profile_replay(profile, base_url, session, extra_headers) as profile_status:
         probe_task: asyncio.Task | None = None
         tasks: list[asyncio.Task] = []
         try:
@@ -4452,7 +4457,7 @@ async def benchmark(
         benchmark_end_time = datetime.now().isoformat()
 
     if endpoint_type == "realtime-video":
-        return await asyncio.to_thread(
+        video_result = await asyncio.to_thread(
             finalize_realtime_video,
             input_requests,
             outputs,
@@ -4463,6 +4468,7 @@ async def benchmark(
             selected_percentile_metrics=selected_percentile_metrics,
             selected_percentiles=selected_percentiles,
         )
+        return {**video_result, **profile_status}
 
     duplex_eval_summary = await asyncio.to_thread(finalize_duplex_eval, input_requests, outputs)
     if duplex_eval_summary is not None:
@@ -4589,6 +4595,7 @@ async def benchmark(
             "errors": [output.error for output in outputs],
         }
     result["benchmark_end_time"] = benchmark_end_time
+    result.update(profile_status)
     result["request_cached_tokens"] = [getattr(output, "cached_tokens", None) for output in outputs]
     result["request_latencies_s"] = [output.latency for output in outputs]
     result["request_audio_ttfp_s"] = [measured_audio_ttfp(output) for output in outputs]
