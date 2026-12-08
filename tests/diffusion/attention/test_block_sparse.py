@@ -2,14 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import math
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 import torch
+from packaging.version import Version
+from vllm.platforms.interface import DeviceCapability
 
 from tests.helpers.block_sparse import make_attention_inputs, selected_attention_reference
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, PackedPaddingMetadata
-from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
+from vllm_omni.diffusion.attention.backends.flash_attn import FA4SparseAdapter, FlashAttentionBackend
+from vllm_omni.diffusion.attention.block_selection.abstract import BlockSelection
 from vllm_omni.diffusion.attention.capabilities import (
     CompilationMode,
     ExecutionContext,
@@ -23,6 +28,7 @@ from vllm_omni.diffusion.data import (
     build_attention_config,
     parse_attention_config,
 )
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
 
@@ -423,6 +429,154 @@ def test_adapter_preparation_does_not_probe_synthetic_shapes(monkeypatch):
     adapter = FA4SparseAdapter()
     adapter.prepare("auto", 192, 12, 3, torch.device("cuda:0"), (128, 128))
     assert adapter.dependency_version == "test"
+
+
+@pytest.mark.cpu
+def test_fa4_prepare_rejects_non_cuda_before_loading(monkeypatch):
+    def unexpected_probe(*args):
+        pytest.fail("Non-CUDA preparation must fail before loading FA4 or querying capability")
+
+    monkeypatch.setattr(FA4SparseAdapter, "_load_api", staticmethod(unexpected_probe))
+    monkeypatch.setattr(current_omni_platform, "get_device_capability", unexpected_probe)
+    adapter = FA4SparseAdapter()
+    with pytest.raises(ValueError, match="^FA4 block-sparse attention requires CUDA$"):
+        adapter.prepare("auto", 64, 1, 1, torch.device("cpu"), (128, 64))
+    assert not hasattr(adapter, "dependency_version")
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("major,minor", [(8, 0), (8, 6), (8, 9), (12, 0), (12, 1)])
+@pytest.mark.parametrize("dependency_version", ["4.0.0b33", "4.0.0b41", "4.0.0b42.dev0"])
+def test_fa4_prepare_rejects_affected_device(monkeypatch, major, minor, dependency_version):
+    def get_capability(index):
+        assert index == 2
+        return DeviceCapability(major, minor)
+
+    monkeypatch.setattr(current_omni_platform, "get_device_capability", get_capability)
+    monkeypatch.setattr(FA4SparseAdapter, "_load_api", staticmethod(lambda: (None, None, dependency_version)))
+    adapter = FA4SparseAdapter()
+    with pytest.raises(ValueError, match="silently ignore block_sparse_tensors") as error:
+        adapter.prepare("auto", 64, 1, 1, torch.device("cuda:2"), (128, 64))
+    message = str(error.value)
+    assert f"flash-attn-4=={dependency_version}" in message
+    assert f"compute capability {major}.{minor}" in message
+    assert "SM 8.x and SM 12.x and compute dense attention" in message
+    assert "Upgrade flash-attn-4 to >=4.0.0b42" in message
+    assert "Hopper SM 9.x or datacenter Blackwell SM 10.x" in message
+    assert "select another attention backend" in message
+    assert not hasattr(adapter, "dependency_version")
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("capability", [DeviceCapability(9, 0), DeviceCapability(10, 0), DeviceCapability(10, 3), None])
+def test_fa4_prepare_allows_unaffected_device(monkeypatch, capability):
+    monkeypatch.setattr(current_omni_platform, "get_device_capability", lambda index: capability)
+    monkeypatch.setattr(FA4SparseAdapter, "_load_api", staticmethod(lambda: (None, None, "4.0.0b33")))
+    adapter = FA4SparseAdapter()
+    adapter.prepare("auto", 64, 1, 1, torch.device("cuda:0"), (128, 64))
+    assert adapter.dependency_version == "4.0.0b33"
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("major,minor", [(8, 9), (12, 0)])
+@pytest.mark.parametrize("dependency_version", ["4.0.0b42", "4.0.0", "4.1.0"])
+def test_fa4_prepare_does_not_probe_capability_on_fixed_versions(monkeypatch, major, minor, dependency_version):
+    def unexpected_probe(index):
+        pytest.fail(f"FA4 {dependency_version} should not query compute capability {major}.{minor}")
+
+    monkeypatch.setattr(current_omni_platform, "get_device_capability", unexpected_probe)
+    monkeypatch.setattr(FA4SparseAdapter, "_load_api", staticmethod(lambda: (None, None, dependency_version)))
+    adapter = FA4SparseAdapter()
+    adapter.prepare("auto", 64, 1, 1, torch.device("cuda:0"), (128, 64))
+    assert adapter.dependency_version == dependency_version
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("major,minor", [(8, 9), (12, 0)])
+def test_fa4_run_rejects_affected_device_before_kernel(monkeypatch, major, minor):
+    def unexpected_call(*args, **kwargs):
+        pytest.fail("FA4 must reject the device before building sparse metadata or launching the kernel")
+
+    monkeypatch.setattr(current_omni_platform, "get_device_capability", lambda index: DeviceCapability(major, minor))
+    monkeypatch.setattr(
+        FA4SparseAdapter, "_load_api", staticmethod(lambda: (unexpected_call, unexpected_call, "4.0.0b33"))
+    )
+    query = SimpleNamespace(device=torch.device("cuda:0"))
+    with pytest.raises(ValueError, match="silently ignore block_sparse_tensors") as error:
+        FA4SparseAdapter._run(query, None, None, None, 0.125, (128, 64), torch.ones(1, dtype=torch.int32))
+    assert f"compute capability {major}.{minor}" in str(error.value)
+    assert "rejected the request with block_size=" not in str(error.value)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("major,minor", [(8, 9), (12, 0)])
+def test_block_sparse_request_keeps_affected_device_unsupported(monkeypatch, major, minor):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(torch.accelerator, "device_index", lambda index: nullcontext())
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda device: pytest.fail("Rejected request synchronized"))
+    monkeypatch.setattr(current_omni_platform, "get_device_capability", lambda index: DeviceCapability(major, minor))
+    monkeypatch.setattr(FA4SparseAdapter, "_load_api", staticmethod(lambda: (None, None, "4.0.0b33")))
+    with pytest.raises(ValueError, match="silently ignore block_sparse_tensors"):
+        make_impl(heads=1, kv_heads=1, head_size=64)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(current_omni_platform, "get_device_capability", lambda index: DeviceCapability(9, 0))
+        impl = make_impl(heads=1, kv_heads=1, head_size=64)
+
+    def execute(query, key, value, prefix):
+        return impl.adapter._run(query, key, value, None, impl.scale, impl.block_size, None)
+
+    monkeypatch.setattr(impl, "_execute", execute)
+    tensor = SimpleNamespace(
+        device=impl.device, dtype=torch.float16, ndim=4, shape=(1, 64, 1, 64), stride=lambda: (4096, 64, 64, 1)
+    )
+    with pytest.raises(ValueError, match="silently ignore block_sparse_tensors"):
+        impl.prepare_request(tensor, tensor, tensor)
+    context = ExecutionContext(platform="cuda")
+    support = impl.resolve_execution_path(context, tensor, tensor, tensor, None).support
+    assert support.status is SupportStatus.UNSUPPORTED
+    assert "silently ignore block_sparse_tensors" in support.reason
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@torch.inference_mode()
+def test_fa4_sparse_numerics_on_sm80_and_sm120():
+    if not torch.cuda.is_available():
+        pytest.skip("Requires CUDA")
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    capability = current_omni_platform.get_device_capability(device.index)
+    if capability is None or capability.major not in (8, 12):
+        pytest.skip("Requires SM 8.x or SM 12.x")
+    pytest.importorskip("flash_attn.cute", exc_type=ImportError)
+    _, _, dependency_version = FA4SparseAdapter._load_api()
+
+    adapter = FA4SparseAdapter()
+    head_size = 64
+    block_size = (128, 64)
+    q = torch.zeros(1, block_size[0], 1, head_size, device=device, dtype=torch.float16)
+    k = torch.zeros(1, 16 * block_size[1], 1, head_size, device=device, dtype=q.dtype)
+    v = torch.zeros_like(k)
+    v[:, : k.shape[1] // 2] = 1
+    selection = BlockSelection(
+        torch.arange(8, dtype=torch.int32, device=device).view(1, 1, 1, 8),
+        torch.full((1, 1, 1), 8, dtype=torch.int32, device=device),
+    )
+    scale = head_size**-0.5
+    if Version(dependency_version) < Version("4.0.0b42"):
+        with pytest.raises(ValueError, match="silently ignore block_sparse_tensors"):
+            adapter.prepare("auto", head_size, 1, 1, device, block_size)
+        with pytest.raises(ValueError, match="silently ignore block_sparse_tensors"):
+            make_impl(heads=1, kv_heads=1, sparsity=0.5, block_size=block_size, head_size=head_size)
+        with pytest.raises(ValueError, match="silently ignore block_sparse_tensors"):
+            adapter._run(q, k, v, selection.indices, scale, block_size, selection.counts)
+        return
+
+    adapter.prepare("auto", head_size, 1, 1, device, block_size)
+    impl = make_impl(heads=1, kv_heads=1, sparsity=0.5, block_size=block_size, head_size=head_size)
+    expected = torch.ones_like(q)
+    torch.testing.assert_close(adapter.execute(q, k, v, selection, scale, block_size), expected, atol=1e-3, rtol=0)
+    torch.testing.assert_close(impl.forward(q, k, v), expected, atol=1e-3, rtol=0)
 
 
 @pytest.fixture
