@@ -27,13 +27,12 @@ steps:
   - label: "Temporary DFX baseline retry probe"
     key: dfx-baseline-retry-probe
     depends_on: upload-ready-pipeline
-    if: build.env("DFX_BASELINE_RETRY_PROBE") == "1"
+    if: build.branch == "ci/retry-performance-baseline"
     mirror_hardwares: l4_1
     timeout_in_minutes: 10
     commands:
       - >-
-        DFX_BASELINE_RETRY_PROBE=1 pytest -sv
-        tests/dfx/perf/tests/test_baseline_gate.py::test_buildkite_baseline_retry_probe
+        pytest -sv tests/dfx/perf/tests/baseline_retry_probe.py::test_buildkite_baseline_retry_probe
         --junitxml="artifacts/dfx-baseline-retry/$${BUILDKITE_JOB_ID}.xml"
     artifact_paths:
       - "artifacts/dfx-baseline-retry/*.xml"

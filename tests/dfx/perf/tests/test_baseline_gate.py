@@ -5,7 +5,6 @@
 
 import json
 import math
-import os
 from pathlib import Path
 
 import pytest
@@ -16,15 +15,6 @@ from tests.dfx.conftest import (
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
-
-
-@pytest.mark.skipif(os.environ.get("DFX_BASELINE_RETRY_PROBE") != "1", reason="temporary Buildkite retry probe")
-def test_buildkite_baseline_retry_probe() -> None:
-    assert_baseline_within_tolerance(
-        {"mean_e2el_ms": 150.0},
-        {"L4": {"mean_e2el_ms": 100.0}},
-        "L4",
-    )
 
 
 def test_all_configured_baseline_metrics_have_a_direction() -> None:
