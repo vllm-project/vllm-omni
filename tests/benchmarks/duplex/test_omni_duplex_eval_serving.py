@@ -11,11 +11,17 @@ import time
 import weakref
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import aiohttp
+import httpx
 import pybase64 as base64
 import pytest
 import websockets
 from aiohttp import web
+from aiohttp.test_utils import TestServer as AiohttpTestServer
+from fastapi import FastAPI
 from vllm.benchmarks.lib.endpoint_request_func import RequestFuncInput
 
 from tests.helpers.assertions import assert_duplex_artifact_publication
@@ -275,6 +281,12 @@ def test_evaluation_requires_a_judge_model(tmp_path):
         preprocess_serve_args(_args(tmp_path, "--duplex-eval-evaluate"))
 
 
+def test_duplex_eval_accepts_model_server_profiling(tmp_path):
+    args = _args(tmp_path, "--profile")
+    preprocess_serve_args(args)
+    assert args.profile is True
+
+
 @pytest.mark.parametrize(
     "option,value",
     [
@@ -431,6 +443,16 @@ def test_finalization_reports_published_samples_with_unfinished_responses(
     if evaluate:
         assert summary["accuracy"]["evaluated"] == summary["published"]
         assert summary["accuracy"]["pr"]["mean_all_success"] == 1
+
+
+def test_admission_diagnostics_survive_without_a_sample_result(tmp_path):
+    sample = _samples(tmp_path)[0]
+    output = patch.MixRequestFuncOutput(duplex_admission_retries=3, duplex_admission_wait_ms=125.0)
+    summary = adapter.finalize_duplex_eval([sample], [output])
+    assert summary["published"] == 0
+    assert summary["admission_without_result"] == [
+        {"split": sample.sample.split, "id": sample.sample.id, "admission_retry_count": 3, "admission_wait_ms": 125.0}
+    ]
 
 
 def test_evaluation_summary_write_failure_preserves_service_results(tmp_path, prepared, monkeypatch):
@@ -1484,6 +1506,250 @@ async def test_benchmark_bounds_decoded_media_and_shares_reference(tmp_path, pre
     assert result["completed"] == 5 and result["omni_duplex_eval"]["published"] == 5
     assert len(refs) == 6 and all(ref() is None for ref in refs)
     assert reference_reads == 1 and all(reference is samples[0].ref_audio for reference in references)
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_dispatch_joins_requests_and_probe_before_profile_stop(tmp_path, monkeypatch):
+    samples = _samples(tmp_path)
+    tasks = {}
+    both_running = asyncio.Event()
+    stopped_with = []
+
+    async def dispatch(*args):
+        yield samples[0], float("inf")
+        await asyncio.Event().wait()
+
+    async def request(request_func_input, session, pbar=None):
+        kind = "probe" if request_func_input.prompt == "Hi" else "measured"
+        task = asyncio.current_task()
+        assert task is not None
+        tasks[kind] = task
+        if len(tasks) == 2:
+            both_running.set()
+        await asyncio.Event().wait()
+
+    async def profile(url, session, extra_headers):
+        if url.endswith("/stop_profile"):
+            stopped_with.append({kind: task.done() for kind, task in tasks.items()})
+
+    monkeypatch.setattr(patch, "get_request", dispatch)
+    monkeypatch.setitem(patch.ASYNC_REQUEST_FUNCS, "openai-realtime-duplex", request)
+    monkeypatch.setattr(patch, "_request_profile", profile)
+    benchmark = asyncio.create_task(
+        patch.benchmark(
+            task_type=patch.TaskType.GENERATION,
+            endpoint_type="openai-realtime-duplex",
+            api_url="http://localhost/v1/realtime",
+            base_url="http://localhost",
+            model_id="mock",
+            model_name="mock",
+            tokenizer=None,
+            input_requests=samples,
+            logprobs=None,
+            request_rate=1.0,
+            burstiness=1.0,
+            disable_tqdm=True,
+            num_warmups=0,
+            profile=True,
+            selected_percentile_metrics=["ttft"],
+            selected_percentiles=[50],
+            ignore_eos=False,
+            goodput_config_dict={},
+            max_concurrency=1,
+            lora_modules=None,
+            extra_headers=None,
+            extra_body=None,
+            ready_check_timeout_sec=0,
+            probe_request_rate=1.0,
+        )
+    )
+    try:
+        await asyncio.wait_for(both_running.wait(), 5)
+        benchmark.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await benchmark
+        assert stopped_with == [{"probe": True, "measured": True}]
+    finally:
+        for task in [benchmark, *tasks.values()]:
+            task.cancel()
+        await asyncio.gather(benchmark, *tasks.values(), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_success", [True, False])
+async def test_cancelled_replay_stops_server_profiler(monkeypatch, stop_success):
+    errors = []
+    monkeypatch.setattr(patch.logger, "error", lambda fmt, msg: errors.append(fmt % msg))
+    calls = []
+    replaying = asyncio.Event()
+
+    async def request(url, session, extra_headers):
+        calls.append(url)
+        return None if len(calls) == 1 or stop_success else "stop failed"
+
+    async def replay():
+        async with patch._profile_replay(True, "http://localhost", None, {}):
+            replaying.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(patch, "_request_profile", request)
+    task = asyncio.create_task(replay())
+    await replaying.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    if not stop_success:
+        assert len(errors) == 1 and "Failed to stop profiler: stop failed" in errors[0]
+    assert calls == ["http://localhost/start_profile", "http://localhost/stop_profile"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ack", ["accepted", "rejected", "disconnected", "timeout", "gateway_timeout"])
+async def test_cancelled_before_profile_start_acknowledgement(monkeypatch, ack):
+    received, acknowledge = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def profile(request):
+        assert request.headers["X-Replay"] == "test"
+        endpoint = request.match_info["endpoint"]
+        calls.append(endpoint)
+        if endpoint == "start_profile":
+            received.set()
+            await acknowledge.wait()
+            if ack == "disconnected":
+                request.transport.close()
+            return web.Response(status={"rejected": 409, "gateway_timeout": 504}.get(ack, 200))
+        return web.Response()
+
+    async def replay(url, session):
+        async with patch._profile_replay(True, url, session, {"X-Replay": "test"}):
+            pytest.fail("cancelled replay started")
+
+    monkeypatch.setattr(patch, "_PROFILE_CLEANUP_TIMEOUT_S", 0.1)
+    app = web.Application()
+    app.router.add_post("/{endpoint}", profile)
+    async with AiohttpTestServer(app) as server, aiohttp.ClientSession() as session:
+        task = asyncio.create_task(replay(str(server.make_url("/")).rstrip("/"), session))
+        await received.wait()
+        task.cancel()
+        if ack != "timeout":
+            acknowledge.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        acknowledge.set()
+    assert calls == (["start_profile"] if ack == "rejected" else ["start_profile", "stop_profile"])
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_profile_export_waits_for_stop(monkeypatch):
+    stopping, exported = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def request(url, session, extra_headers):
+        calls.append(url)
+        if url.endswith("/stop_profile"):
+            stopping.set()
+            await exported.wait()
+            calls.append("exported")
+
+    async def replay():
+        async with patch._profile_replay(True, "http://localhost", None, {}):
+            pass
+
+    monkeypatch.setattr(patch, "_request_profile", request)
+    task = asyncio.create_task(replay())
+    await stopping.wait()
+    task.cancel()
+    exported.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert calls == ["http://localhost/start_profile", "http://localhost/stop_profile", "exported"]
+
+
+@pytest.mark.asyncio
+async def test_rejected_profile_start_fails_before_replay(monkeypatch):
+    calls = []
+
+    async def request(url, session, extra_headers):
+        endpoint = url.rsplit("/", 1)[1]
+        calls.append(endpoint)
+        return "Not Found"
+
+    monkeypatch.setattr(patch, "_request_profile", request)
+    with pytest.raises(RuntimeError, match="Not Found"):
+        async with patch._profile_replay(True, "http://localhost", None, {}):
+            pytest.fail("replay started after profiling was rejected")
+    assert calls == ["start_profile"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_status", [200, 404, 500, 503])
+async def test_profile_stop_preserves_completed_benchmark(tmp_path, monkeypatch, stop_status):
+    from vllm_omni.benchmarks.serve import main_async
+    from vllm_omni.entrypoints.openai.api_server import profiler_router
+
+    events = []
+    profiling_api = FastAPI()
+    profiling_api.include_router(profiler_router)
+    profiling_api.state.engine_client = SimpleNamespace(
+        stage_configs=[{"stage_id": 0, "profiler_config": {"profiler": "torch"}}],
+        start_profile=AsyncMock(return_value=[[None]]),
+        stop_profile=AsyncMock(return_value=[{"supported": False, "error": "injected replica failure"}]),
+    )
+
+    async def profile(request):
+        events.append(request.path)
+        if stop_status == 500:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=profiling_api), base_url="http://profiling-server"
+            ) as client:
+                response = await client.post(request.path)
+            return web.Response(status=response.status_code)
+        return web.Response(status=stop_status if request.path == "/stop_profile" else 200)
+
+    async def measured(request_func_input, session, pbar=None):
+        sample = request_func_input.duplex_eval_sample
+        events.append(sample.sample.id)
+        output = patch.MixRequestFuncOutput(success=True, latency=0.1)
+        output.duplex_eval_result = _result(sample)
+        return output
+
+    monkeypatch.setattr(patch.serve, "get_tokenizer", lambda *args, **kwargs: None)
+    monkeypatch.setitem(patch.ASYNC_REQUEST_FUNCS, "openai-realtime-duplex", measured)
+    app = web.Application()
+    app.router.add_post("/{action}", profile)
+    async with AiohttpTestServer(app) as server:
+        args = _args(
+            tmp_path,
+            "--profile",
+            "--base-url",
+            str(server.make_url("/")).rstrip("/"),
+            "--ready-check-timeout-sec",
+            "0",
+            "--save-result",
+            "--result-dir",
+            str(tmp_path),
+            "--result-filename",
+            "benchmark.json",
+        )
+        preprocess_serve_args(args)
+        if stop_status != 200:
+            with pytest.raises(RuntimeError, match=f"Failed to stop profiler.*{stop_status}"):
+                await main_async(args)
+        else:
+            await main_async(args)
+
+    assert events == ["/start_profile", "0", "1", "/stop_profile"]
+    saved = json.loads((tmp_path / "benchmark.json").read_text())
+    assert saved["completed"] == 2
+    assert_duplex_artifact_publication(saved, {"dataset_name": "omni-duplex-eval"}, 2)
+    root = Path(saved["omni_duplex_eval"]["response_root"])
+    assert (root / "duplex_metrics.json").is_file()
+    for sample_id in ("0", "1"):
+        assert json.loads((root / "PR_correction" / f"{sample_id}.json").read_text())["sentences"]
+        assert (root / "PR_correction" / f"{sample_id}.meta.json").is_file()
+    if stop_status != 200:
+        assert str(stop_status) in saved["profile_stop_error"]
 
 
 def test_artifact_io_failure_preserves_service_results(tmp_path, prepared, monkeypatch):

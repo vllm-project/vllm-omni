@@ -194,6 +194,9 @@ platforms:
       - stage_id: 0
         max_num_seqs: 64
         kv_cache_memory_bytes: 8589934592
+        hf_overrides_defaults:
+          vision_cuda_graph: true
+          duplex_overlap_encoders: true
         enable_prefix_caching: false
         speculative_config:
           method: ngram
@@ -201,11 +204,20 @@ platforms:
           prompt_lookup_min: 1
           prompt_lookup_max: 4
         kernel_config: {}
-        compilation_config: {}
+        # Wait for four only when the resolved scheduler capacity and topology support it.
+        additional_config_defaults:
+          ar_default_generation_min_batch_size: 4
+          generation_max_wait_ms: 8
+          generation_always_wait_target_batch: true
+        compilation_config:
+          cudagraph_mode: FULL
         # Match the CUDA Thinker backend used for Transformers accuracy validation.
         # Keep this scoped to stage 0; Talker retains its own backend selection.
         attention_backend: TRITON_ATTN
       - stage_id: 1
+        hf_overrides_defaults:
+          duplex_talker_nonterminal_graph: true
+          duplex_talker_backbone_graph: true
         max_num_seqs: 64
         # K-step advances one codec frame per FlashAttention query.
         attention_backend: FLASH_ATTN
