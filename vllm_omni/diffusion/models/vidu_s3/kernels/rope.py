@@ -273,9 +273,9 @@ def apply_rotary(
     if cosine.device != x.device or sine.device != x.device:
         raise ValueError("RoPE tables and input must share a device")
     if x.device.type == "npu":
-        from vllm_omni.platforms.npu.layers.rotary_embedding import apply_grouped_rotary
+        from vllm_omni.platforms.npu.models import vidu_s3
 
-        return apply_grouped_rotary(
+        return vidu_s3.apply_grouped_rotary(
             x, cosine, sine, widths, fused=fused, low_precision=low_precision, dtype=output_dtype or x.dtype
         )
     output = torch.empty(x.shape, device=x.device, dtype=output_dtype or x.dtype)

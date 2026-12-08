@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Groupwise INT8 linear execution on Ascend."""
+"""Ascend kernel and layout adapters for Vidu S3 Mini."""
 
 import torch
 from torch import Tensor
@@ -47,3 +47,55 @@ def groupwise_int8_linear(
             row_scale = activation_scale[row:end, start:stop].transpose(0, 1).unsqueeze(-1)
             result[row:end].add_((dot.float() * (row_scale * scale)).sum(dim=0))
     return result.to(flat.dtype)
+
+
+def fused_attention_bnsd(query: Tensor, key: Tensor, value: Tensor) -> Tensor:
+    """Run unmasked BNSD attention with the Ascend fused operator."""
+    import torch_npu
+
+    return torch_npu.npu_fusion_attention(
+        query.contiguous(),
+        key.contiguous(),
+        value.contiguous(),
+        query.shape[1],
+        "BNSD",
+        scale=query.shape[-1] ** -0.5,
+        pre_tockens=2147483647,
+        next_tockens=2147483647,
+    )[0]
+
+
+def apply_grouped_rotary(
+    x: Tensor,
+    cosine: Tensor,
+    sine: Tensor,
+    widths: tuple[int, ...],
+    *,
+    fused: bool,
+    low_precision: bool,
+    dtype: torch.dtype,
+) -> Tensor:
+    """Apply split-half rotations with a separate phase table for each channel group."""
+    if x.ndim == 3:
+        cosine, sine = cosine[:, None, :], sine[:, None, :]
+    rotated: list[Tensor] = []
+    channel = 0
+    for width in widths:
+        half = width // 2
+        left, right = x[..., channel : channel + width].float().split(half, dim=-1)
+        cos = cosine[..., channel // 2 : channel // 2 + half].float()
+        sin = sine[..., channel // 2 : channel // 2 + half].float()
+        if low_precision:
+            rotated.extend(
+                (
+                    (left * cos).to(x.dtype) - (right * sin).to(x.dtype),
+                    (right * cos).to(x.dtype) + (left * sin).to(x.dtype),
+                )
+            )
+        elif fused:
+            rotated.extend((torch.addcmul(left * cos, -right, sin), torch.addcmul(right * cos, left, sin)))
+        else:
+            rotated.extend((left * cos - right * sin, right * cos + left * sin))
+        channel += width
+    rotated.append(x[..., channel:])
+    return torch.cat([part.to(dtype) for part in rotated], dim=-1)

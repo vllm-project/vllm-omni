@@ -162,10 +162,10 @@ def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
     flat = x.reshape(-1, k).contiguous()
     m = flat.shape[0]
     if x.device.type == "npu" and m:
-        from vllm_omni.platforms.npu.quant.groupwise_int8 import groupwise_int8_linear
+        from vllm_omni.platforms.npu.models import vidu_s3
 
         grouped_weights = weight.view(n, groups, k // groups)
-        output = groupwise_int8_linear(flat, grouped_weights, weight_scale, min_amax=1.0e-6)
+        output = vidu_s3.groupwise_int8_linear(flat, grouped_weights, weight_scale, min_amax=1.0e-6)
         return output.reshape(*x.shape[:-1], n)
     output = torch.empty((m, n), device=x.device, dtype=x.dtype)
     if m:
