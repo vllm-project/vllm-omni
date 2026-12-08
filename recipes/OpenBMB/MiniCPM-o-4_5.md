@@ -216,6 +216,13 @@ single-GPU entry point; `minicpmo_4_5_2device.yaml` is the recommended
 two-GPU profile. The removed fused two-stage implementation is not retained as
 a fallback because it would duplicate state machines and correctness paths.
 
+Update launch scripts that used the former `2gpu` filename to the `2device`
+path above. For streaming text and audio requests on CUDA and Ascend, Turn
+returns Thinker text deltas while preserving the full Talker input. Client
+TTFT measures the first text delta in Turn and the completed Thinker text in
+Duplex. Compare TTFT within the same mode and use audio TTFP for the first
+audio packet.
+
 ### Graph execution
 
 Graph boundaries follow each stage's state model:

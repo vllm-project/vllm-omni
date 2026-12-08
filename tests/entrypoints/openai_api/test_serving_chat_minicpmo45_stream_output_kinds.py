@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Check that Ascend Turn streams text while keeping the Talker handoff complete."""
+"""Check MiniCPM-o text and audio streaming output modes."""
 
 from __future__ import annotations
 
@@ -66,18 +66,22 @@ def test_typed_stages_force_thinker_final_only(serving_chat):
 
 
 @pytest.mark.parametrize(
-    ("mode", "npu", "modalities", "expected"),
+    ("mode", "platform", "modalities", "expected"),
     [
-        ("turn", True, ["text", "audio"], RequestOutputKind.DELTA),
-        ("turn", True, ["audio"], RequestOutputKind.FINAL_ONLY),
-        ("duplex", True, ["text", "audio"], RequestOutputKind.FINAL_ONLY),
-        ("turn", False, ["text", "audio"], RequestOutputKind.FINAL_ONLY),
+        ("turn", "npu", ["text", "audio"], RequestOutputKind.DELTA),
+        ("turn", "cuda", ["text", "audio"], RequestOutputKind.DELTA),
+        ("turn", "npu", ["audio"], RequestOutputKind.FINAL_ONLY),
+        ("turn", "cuda", ["audio"], RequestOutputKind.FINAL_ONLY),
+        ("duplex", "npu", ["text", "audio"], RequestOutputKind.FINAL_ONLY),
+        ("duplex", "cuda", ["text", "audio"], RequestOutputKind.FINAL_ONLY),
+        ("turn", "other", ["text", "audio"], RequestOutputKind.FINAL_ONLY),
     ],
 )
-def test_ascend_turn_streams_text_with_audio(serving_chat, monkeypatch, mode, npu, modalities, expected):
+def test_turn_streams_text_with_audio(serving_chat, monkeypatch, mode, platform, modalities, expected):
     from vllm_omni.entrypoints.openai import serving_chat as chat_module
 
-    monkeypatch.setattr(chat_module.current_omni_platform, "is_npu", lambda: npu)
+    monkeypatch.setattr(chat_module.current_omni_platform, "is_npu", lambda: platform == "npu")
+    monkeypatch.setattr(chat_module.current_omni_platform, "is_cuda", lambda: platform == "cuda")
     serving_chat.engine_client = SimpleNamespace(
         stage_configs=_minicpmo45_stages(),
         model_config=SimpleNamespace(session_mode=mode),

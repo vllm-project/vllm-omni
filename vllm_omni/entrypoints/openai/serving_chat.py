@@ -396,7 +396,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         """Keep completion-only text handoffs coherent under ``stream=true``.
 
         MiniCPM-o and synchronous Ming3 hand off to the Talker on completion.
-        Ascend MiniCPM-o Turn can stream text deltas while retaining that full handoff.
+        CUDA and Ascend Turn can stream text deltas while retaining that full handoff.
         """
         if not output_modalities or "audio" not in output_modalities:
             return sampling_params_list
@@ -414,8 +414,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     model_config = getattr(self.engine_client, "model_config", None)
                     if (
                         "text" in output_modalities
-                        and current_omni_platform.is_npu()
                         and getattr(model_config, "session_mode", None) == "turn"
+                        and (current_omni_platform.is_npu() or current_omni_platform.is_cuda())
                     ):
                         sp.output_kind = RequestOutputKind.DELTA
                     else:
