@@ -15,7 +15,10 @@ and ordered image references:
   50-point shifted schedule; reference rows keep the 0.999 condition timestep;
 * every chunk except the last recomputes its clean (sigma = 0) audio/video K/V
   with the same adapter and commits it to the AR-Diffusion history (the first
-  chunk's video as sink plus the two latest chunks).
+  chunk's video as sink plus the two latest chunks);
+* optionally (``taomate_r1_condition_kv_cache``), the first warm chunk stores
+  the condition K/V of each forward phase and later warm chunks run the media
+  rows only (see ``condition_kv``).
 
 The streaming attention, persistent KV policy and incremental decoders are
 TaoMate-H3's; this pipeline replaces the conditioning, chunk plan, adapters
@@ -86,6 +89,7 @@ from .chunks import (
     compact_chunk_layout,
     plan_session,
 )
+from .condition_kv import R1ConditionKVCache
 from .conditioning import (
     REFERENCE_SHORT_EDGE,
     build_encoder_inputs,
@@ -120,6 +124,8 @@ _AR_BRANCH = "main"
 # Largest chunk: the opening chunk's 12 video latents and 65 audio latents per channel.
 _MAX_CHUNK_VIDEO_LATENTS = 12
 _MAX_CHUNK_AUDIO_LATENTS = 66
+# Forward phases of a chunk: the student steps, then the clean commit.
+_COMMIT_PHASE = STUDENT_STEPS
 
 
 @dataclass
@@ -131,6 +137,9 @@ class _ChunkState:
     seq_len: int
     condition_span: tuple[int, int]
     media_span: tuple[int, int]
+    # Media-only document for forwards that restore cached condition K/V.
+    media_branch: MiniMaxH3DenoiseBranch | None = None
+    media_seq_len: int = 0
     started_at: float = field(default_factory=time.perf_counter)
     timings: dict[str, float] = field(default_factory=dict)
 
@@ -171,6 +180,8 @@ class _R1Session:
         self.last_chunk_end: float | None = None
         # (chunk index, layout) built on the host while the previous chunk decodes.
         self.layout_ahead: tuple[int, dict[str, Any]] | None = None
+        # Whether this session holds the pipeline's condition K/V cache.
+        self.condition_cached = False
 
     @property
     def cache(self) -> ARDiffusionSegmentedKVState:
@@ -223,6 +234,28 @@ class _R1Session:
         self.audio_velocity = None
         return self.chunk
 
+    def media_branch(self, *, device: torch.device) -> MiniMaxH3DenoiseBranch:
+        """The current chunk's document without text and reference rows (built once per chunk)."""
+        chunk = self.chunk
+        assert chunk is not None
+        if chunk.media_branch is None:
+            layout = compact_chunk_layout(
+                self.packed,
+                reference_rows=self.reference_rows,
+                chunk=chunk.chunk,
+                frame_rows=self.canvas.frame_rows,
+                audio_latent_t=self.plan.audio_latent_t,
+                with_condition=False,
+            )
+            chunk.media_branch = MiniMaxH3DenoiseBranch(
+                packed=layout,
+                text_embeddings=self.text_embeddings[:0],
+                token_tags=layout["token_tags"],
+                device=device,
+            )
+            chunk.media_seq_len = int(layout["seq_len"])
+        return chunk.media_branch
+
     def initial_noise(self, chunk: R1Chunk, *, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
         generator = torch.Generator(device=device).manual_seed(self.seed + chunk.index * _CHUNK_SEED_STRIDE)
         video = torch.randn(
@@ -236,9 +269,21 @@ class _R1Session:
         )
         return video, audio
 
-    def stream_context(self, mode: StreamMode) -> StreamContext:
+    def stream_context(self, mode: StreamMode, *, condition_staged: bool = False) -> StreamContext:
         chunk = self.chunk
         assert chunk is not None
+        if condition_staged:
+            media_count = chunk.media_span[1]
+            return StreamContext(
+                cache=self.cache,
+                mode=mode,
+                condition_rows=chunk.condition_rows[:0],
+                media_rows=chunk.media_rows - chunk.media_span[0],
+                seq_len=chunk.media_seq_len,
+                condition_span=(0, 0),
+                media_span=(0, media_count),
+                condition_staged=True,
+            )
         return StreamContext(
             cache=self.cache,
             mode=mode,
@@ -313,6 +358,10 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
         )
         if self._r1_condition_tokens < 1:
             raise ValueError("taomate_r1_condition_tokens must be positive")
+        # Store the warm bank's condition K/V per forward phase and run later
+        # warm chunks on their media rows only.
+        self._r1_condition_kv_enabled = bool(model_config.get("taomate_r1_condition_kv_cache", False))
+        self._r1_condition_kv: R1ConditionKVCache | None = None
         self._r1_warmup_chunks = int(model_config.get("taomate_r1_warmup_chunks", 3))
         if self._r1_warmup_chunks < 1:
             raise ValueError("taomate_r1_warmup_chunks must be at least 1")
@@ -425,13 +474,46 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
                 max_pending_segments=2,
                 initial_staging_tokens=retained_rows + chunk_rows + self._r1_condition_tokens,
             ),
-            model_owned_state_bytes_per_session=decoder_bytes + audio_bytes + anchor_bytes,
+            model_owned_state_bytes_per_session=decoder_bytes + audio_bytes + anchor_bytes + self._condition_kv_bytes(),
         )
+
+    def _condition_kv_shape(self) -> dict[str, Any]:
+        return {
+            "phases": STUDENT_STEPS + 1,
+            "num_layers": int(self.transformer.arch.num_layers),
+            "capacity_rows": self._r1_condition_tokens,
+            "heads": int(self.transformer.streaming_local_heads),
+            "head_dim": int(self.transformer.arch.attention_head_dim),
+            "dtype": torch.bfloat16,
+        }
+
+    def _condition_kv_bytes(self) -> int:
+        if not self._r1_condition_kv_enabled:
+            return 0
+        return R1ConditionKVCache.nbytes(**self._condition_kv_shape())
+
+    def _claim_condition_kv(self, session_id: str, condition_rows: int) -> bool:
+        if not self._r1_condition_kv_enabled:
+            return False
+        if self._r1_condition_kv is None:
+            self._r1_condition_kv = R1ConditionKVCache(**self._condition_kv_shape(), device=self.device)
+        claimed = self._r1_condition_kv.claim(session_id, condition_rows)
+        if not claimed:
+            logger.warning(
+                "TaoMate-R1 session %s has %d condition rows, more than the %d the condition K/V cache holds "
+                "(taomate_r1_condition_tokens); it recomputes them in every forward",
+                session_id,
+                condition_rows,
+                self._r1_condition_tokens,
+            )
+        return claimed
 
     def _release_session(self, session_id: str) -> None:  # type: ignore[override]
         session = self._r1_sessions.pop(session_id, None)
         if session is not None:
             session.close()
+        if self._r1_condition_kv is not None:
+            self._r1_condition_kv.release(session_id)
 
     def _session(self, state: StepRequestState) -> _R1Session:  # type: ignore[override]
         key = state.extra.get("taomate_session_id") or self._bound_session_id(state)
@@ -613,6 +695,7 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
             audio_decoder=StreamingAudioDecoder(self.audio_vae, device=self.device),
         )
         self._r1_sessions[session_id] = session
+        session.condition_cached = self._claim_condition_kv(session_id, text_len + reference_rows)
         state.prompt_embeds = hidden
         state.chunk_num_steps = STUDENT_STEPS
         state.total_chunks = plan.total_chunks
@@ -676,8 +759,30 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
         t_video: float,
         t_audio: float,
         mode: StreamMode,
+        phase: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        branch = chunk_state.branch
+        """One forward of the chunk; returns the target video rows' and the audio rows' velocities.
+
+        With the condition K/V cache, a warm forward whose phase is stored runs
+        the media rows only; otherwise the full document runs and, on a warm
+        chunk, its condition K/V are stored for the phase.
+        """
+        condition_kv = self._r1_condition_kv
+        if not session.condition_cached or chunk_state.chunk.bank != "warm":
+            condition_kv = None
+        elif condition_kv is not None and not condition_kv.owns(session.session_id):
+            condition_kv = None
+        restore = condition_kv is not None and condition_kv.ready(session.session_id, phase)
+        if restore:
+            assert condition_kv is not None
+            branch = session.media_branch(device=self.device)
+            visual_rows = video_rows
+            context = session.stream_context(mode, condition_staged=True)
+            condition_kv.restore(session.session_id, phase, session.cache)
+        else:
+            branch = chunk_state.branch
+            visual_rows = torch.cat((session.anchors, video_rows), dim=0)
+            context = session.stream_context(mode)
         if "rope_table" not in branch.static_kwargs:
             branch.prepare_rope_table(self.transformer)
         if not hasattr(branch, "taomate_embed_plan"):
@@ -689,7 +794,7 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
                 device=self.device,
             )
         forward_kwargs = branch.forward_kwargs(
-            video_rows=torch.cat((session.anchors, video_rows), dim=0),
+            video_rows=visual_rows,
             audio_rows=audio_rows,
             t_video=float(t_video),
             t_audio=float(t_audio),
@@ -700,11 +805,16 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
         self._select_bank(chunk_state.chunk.bank)
         with (
             local_embed_plan(branch.taomate_embed_plan),
-            stream_context(session.stream_context(mode)),
+            stream_context(context),
             torch.inference_mode(),
         ):
             velocity_video, velocity_audio = self.transformer(**forward_kwargs)
-        return velocity_video, velocity_audio
+        if restore:
+            return velocity_video, velocity_audio
+        if condition_kv is not None:
+            condition_kv.store(session.session_id, phase, session.cache)
+        # Output rows cover every visual row (references first, zeroed); keep the targets.
+        return velocity_video[session.reference_rows :], velocity_audio
 
     def denoise_step(  # type: ignore[override]
         self,
@@ -741,13 +851,13 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
             t_video=1.0 - session.sigmas_video[step],
             t_audio=1.0 - session.sigmas_audio[step],
             mode=StreamMode.NOISY,
+            phase=step,
         )
         if self._tm_log_timings and velocity_video.is_cuda:
             torch.accelerator.synchronize()
         chunk_state.timings["denoise"] = chunk_state.timings.get("denoise", 0.0) + (time.perf_counter() - started)
-        # Output rows cover every visual row (references first, zeroed); keep the targets.
         session.audio_velocity = velocity_audio.float()
-        return velocity_video[session.reference_rows :].float()
+        return velocity_video.float()
 
     def step_scheduler(self, state: StepRequestState, noise_pred: torch.Tensor | None, **kwargs: Any) -> None:  # type: ignore[override]
         del kwargs
@@ -844,6 +954,7 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
                     t_video=1.0,
                     t_audio=1.0,
                     mode=StreamMode.CLEAN_COMMIT,
+                    phase=_COMMIT_PHASE,
                 )
                 session.history.commit()
             except BaseException:

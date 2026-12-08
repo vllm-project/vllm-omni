@@ -135,6 +135,41 @@ def test_compact_layout_gathers_global_positions_for_every_chunk() -> None:
         assert layout["video_spans"][0]["start"] == nt + nr + na
 
 
+def test_media_layout_keeps_the_full_layouts_media_rows_and_positions() -> None:
+    plan, packed, reference_rows, canvas = _session_packed()
+    for chunk in plan.chunks:
+        options = dict(
+            reference_rows=reference_rows, chunk=chunk, frame_rows=canvas.frame_rows, audio_latent_t=plan.audio_latent_t
+        )
+        full = compact_chunk_layout(packed, **options)
+        media = compact_chunk_layout(packed, with_condition=False, **options)
+        conditions = 7 + reference_rows
+        used = int(full["cu_seqlens"][1]) - conditions
+        assert media["text_pos"].numel() == 0 and media["update_mask"].all()
+        assert media["cu_seqlens"].tolist() == [0, used, media["seq_len"]] and media["seq_len"] % 64 == 0
+        # Same media rows in the same order, with the same global RoPE positions and tags.
+        assert torch.equal(media["img_position_ids"][:used], full["img_position_ids"][conditions : conditions + used])
+        assert torch.equal(media["token_tags"][:used], full["token_tags"][conditions : conditions + used])
+        assert torch.equal(media["audio_pos"], full["audio_pos"] - conditions)
+        assert media["video_spans"][0]["start"] == full["video_spans"][0]["start"] - conditions
+
+
+def test_condition_kv_cache_refuses_sessions_past_its_capacity() -> None:
+    from vllm_omni.diffusion.models.taomate_r1.condition_kv import R1ConditionKVCache
+
+    shape = dict(phases=4, num_layers=2, capacity_rows=8, heads=1, head_dim=2, dtype=torch.bfloat16)
+    assert R1ConditionKVCache.nbytes(**shape) == 4 * 2 * 2 * 8 * 1 * 2 * 2
+    cache = R1ConditionKVCache(**shape, device="cpu")
+    assert cache.claim("a", 8) and cache.owns("a") and not cache.ready("a", 0)
+    # A larger session takes the cache away from "a" but runs uncached.
+    assert not cache.claim("b", 9) and not cache.owns("a") and not cache.owns("b")
+    assert cache.claim("c", 3)
+    cache.release("a")
+    assert cache.owns("c")
+    cache.release("c")
+    assert not cache.owns("c")
+
+
 def test_compact_layout_rejects_a_mismatched_canvas() -> None:
     plan, packed, reference_rows, canvas = _session_packed()
     with pytest.raises(ValueError, match="latent_grid"):
@@ -275,6 +310,7 @@ def _r1_pipeline(**attributes):
     pipeline._r1_prepared = {}
     pipeline._r1_sessions = {}
     pipeline._r1_dump_latents_dir = None
+    pipeline._r1_condition_kv = None
     pipeline._tm_decode_overlap = False
     pipeline._tm_profile_chunk = None
     pipeline._tm_profiler = None
@@ -479,6 +515,8 @@ class _FakeTransformer(nn.Module):
         super().__init__()
         self.pipeline = pipeline
         self.calls: list[tuple[str, str, int]] = []
+        # Condition K the media-only forwards found staged (each full forward writes its call index).
+        self.staged: list[float] = []
 
     def plan_local_embed(self, **_kwargs):
         return None
@@ -490,14 +528,23 @@ class _FakeTransformer(nn.Module):
         session = next(iter(self.pipeline._r1_sessions.values()))
         img_pos = kwargs["img_pos_info"]["position_ids"]
         x = kwargs["x"][0]
-        reference_rows = session.reference_rows
-        # Anchors lead the visual rows of every forward.
-        assert torch.equal(x[img_pos[:reference_rows]], session.anchors)
-        c_start, c_len = context.condition_span
         m_start, m_len = context.media_span
         heads, dim = context.cache.cache.num_kv_heads, context.cache.cache.head_size
-        rows = lambda count: torch.zeros(count, heads, dim, dtype=torch.bfloat16)  # noqa: E731
-        context.cache.assemble(0, rows(c_len), rows(c_len), rows(m_len), rows(m_len))
+        rows = lambda count, fill=0.0: torch.full((count, heads, dim), fill, dtype=torch.bfloat16)  # noqa: E731
+        if context.condition_staged:
+            # Media rows only: no text, no anchors.
+            reference_rows = 0
+            assert kwargs["text_pos_info"]["position_ids"].numel() == 0
+            assert m_start == 0 and context.seq_len == x.shape[0]
+            self.staged.append(float(context.cache.condition_views(0)[0][0, 0, 0]))
+            context.cache.assemble(0, None, None, rows(m_len), rows(m_len))
+        else:
+            reference_rows = session.reference_rows
+            # Anchors lead the visual rows of every full forward.
+            assert torch.equal(x[img_pos[:reference_rows]], session.anchors)
+            c_len = context.condition_span[1]
+            fill = float(len(self.calls))
+            context.cache.assemble(0, rows(c_len, fill), rows(c_len, fill), rows(m_len), rows(m_len))
         if context.mode is StreamMode.CLEAN_COMMIT:
             context.cache.stage(0)
         self.calls.append((bank, context.mode.value, m_len))
@@ -548,8 +595,10 @@ class _FakeAudioDecoder:
         pass
 
 
-def test_three_chunk_session_runs_banks_commits_and_release_euler(tmp_path) -> None:
+@pytest.mark.parametrize("condition_kv_cache", [False, True])
+def test_three_chunk_session_runs_banks_commits_and_release_euler(tmp_path, condition_kv_cache) -> None:
     from vllm_omni.diffusion.models.taomate_r1 import pipeline as r1
+    from vllm_omni.diffusion.models.taomate_r1.condition_kv import R1ConditionKVCache
     from vllm_omni.diffusion.worker.utils import StepRequestState
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
@@ -582,6 +631,12 @@ def test_three_chunk_session_runs_banks_commits_and_release_euler(tmp_path) -> N
         audio_decoder=audio_decoder,
     )
     pipeline._r1_sessions["test"] = session
+    if condition_kv_cache:
+        pipeline._r1_condition_kv = R1ConditionKVCache(
+            phases=4, num_layers=1, capacity_rows=64, heads=1, head_dim=2, dtype=torch.bfloat16, device="cpu"
+        )
+        session.condition_cached = pipeline._r1_condition_kv.claim("test", 5 + reference_rows)
+        assert session.condition_cached
     built_layouts = []
     build_layout = session._chunk_layout
 
@@ -639,6 +694,11 @@ def test_three_chunk_session_runs_banks_commits_and_release_euler(tmp_path) -> N
         + [("warm", "noisy")] * 3
     )
     assert set(manager.selected) == {"cold", "warm"}
+    if condition_kv_cache:
+        # Chunk 1 (calls 4-7) stores the warm phases; chunk 2's student steps restore phases 0-2.
+        assert transformer.staged == [4.0, 5.0, 6.0]
+    else:
+        assert transformer.staged == []
     # Two commits: chunk 0 (also the video sink) and chunk 1 are the retained history.
     committed = [m_len for _, mode, m_len in transformer.calls if mode == "clean_commit"]
     assert bound.segmented("main").history_tokens == sum(committed)

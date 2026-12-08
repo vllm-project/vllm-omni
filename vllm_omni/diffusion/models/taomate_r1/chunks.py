@@ -162,6 +162,7 @@ def compact_chunk_layout(
     chunk: R1Chunk,
     frame_rows: int,
     audio_latent_t: int,
+    with_condition: bool = True,
 ) -> dict[str, Any]:
     """Gather ``[text | references | chunk audio | chunk video | pad]`` from the session document.
 
@@ -169,6 +170,8 @@ def compact_chunk_layout(
     written into its text rows); ``reference_rows`` counts its leading visual
     condition rows. Positions keep their global values; only the rows are
     renumbered, so the chunk sees the same RoPE as the full sequence.
+    ``with_condition=False`` leaves out the text and reference rows, for a
+    forward whose condition K/V are already cached.
     """
     if reference_rows < 0 or frame_rows <= 0:
         raise ValueError("reference_rows must be >= 0 and frame_rows > 0")
@@ -181,6 +184,9 @@ def compact_chunk_layout(
     video = img_pos[reference_rows:][chunk.video_latent_start * frame_rows : chunk.video_latent_stop * frame_rows]
     if video.numel() != chunk.video_latent_count * frame_rows:
         raise ValueError(f"chunk {chunk.index} reaches past the session's video rows")
+    if not with_condition:
+        text = text[:0]
+        references = references[:0]
     selected = torch.cat((text, references, audio, video))
     used = int(selected.numel())
     length = -(-used // SEQ_ALIGN) * SEQ_ALIGN

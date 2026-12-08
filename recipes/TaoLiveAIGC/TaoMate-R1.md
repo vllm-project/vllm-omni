@@ -108,6 +108,7 @@ These keys live under the stage's `model_config`.
 | `taomate_r1_warmup_chunks` | 3 | Chunks in the startup rollout. |
 | `taomate_r1_reference_short_edge` | 2048 | Reference resize short edge, a multiple of 32 in [256, 4096]. Values other than 2048 depart from the release and only serve capacity smoke tests. |
 | `taomate_r1_condition_tokens` | two 3:2 references + 1024 (25600 at 2048) | KV staging reserved for the text and reference rows. Each reference costs two rows per 32x32 pixels (Qwen3-VL tokens and anchor rows). A session that needs more grows staging when it starts, or is rejected before streaming if memory cannot hold the larger buffer. |
+| `taomate_r1_condition_kv_cache` | false | Store the warm bank's text and reference K/V for each forward phase (the three student steps and the clean commit) in the first warm chunk. Later chunks then run only their media rows. Costs four phases x `taomate_r1_condition_tokens` rows of this rank's K/V per layer in GPU memory. A session with more condition rows than that runs uncached. |
 | `taomate_r1_dump_latents_dir` | unset | Parity debugging: the output rank saves each chunk's final video/audio rows to `<dir>/<session>/chunk_<i>.pt`. Adds a device-to-host copy per chunk. |
 
 The TaoMate decoder and logging controls keep their TaoMate-H3 names because the
