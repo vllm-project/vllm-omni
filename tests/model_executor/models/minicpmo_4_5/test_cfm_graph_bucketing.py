@@ -287,7 +287,7 @@ def test_precapture_covers_final_chunk_without_displacing_steady_graphs(monkeypa
         device=torch.device("cpu"),
         dtype=torch.float32,
         _euler_dtype=torch.float32,
-        _entry=entry,
+        _ensure_graph=entry,
         _precapture_fill=lambda statics: None,
         _stats=stats,
         arena=SimpleNamespace(att_bytes=lambda: 0),
@@ -373,6 +373,34 @@ def test_graph_memory_telemetry_uses_device_allocator(monkeypatch, device_type):
             getattr(api, name).assert_called_once_with(device)
 
 
+def test_aligned_reserve_does_not_retry_same_allocation(mocker):
+    arena = mocker.Mock()
+    arena.att_cache_fits.return_value = False
+    arena.att_cache_view.side_effect = torch.OutOfMemoryError("arena")
+    wrapper = SimpleNamespace(
+        device=SimpleNamespace(type="cuda"),
+        arena=arena,
+        _cache={("old",): object()},
+        _unsupported=set(),
+        _att_capacity=0,
+        _reserved_frames=0,
+        query_bucket_frames=0,
+        micro_batch_size=1,
+        att_slots=0,
+        _flush=mocker.Mock(),
+        _statics=mocker.Mock(),
+    )
+    key = ("new",)
+    assert (
+        WholeEulerCFMGraphWrapper._capture(
+            wrapper, key, graph_batch=1, channels=4, query_cap=6, spk_dim=4, offset=16, fill=None
+        )
+        is None
+    )
+    arena.att_cache_view.assert_called_once()
+    assert wrapper._unsupported == {key}
+
+
 @pytest.mark.parametrize("estimator_dtype", [torch.float32, torch.float16], ids=["fp32", "fp16"])
 def test_npu_precapture_stops_after_graph_exceeds_memory_budget(monkeypatch, estimator_dtype):
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import graphs as graph_module
@@ -408,7 +436,7 @@ def test_npu_precapture_stops_after_graph_exceeds_memory_budget(monkeypatch, est
         wrapper._stats["captures"] += 1
         return ()
 
-    wrapper._entry = entry
+    wrapper._ensure_graph = entry
     assert wrapper.precapture(offsets=[50, 100, 150], steady=150, channels=4, spk_dim=4, max_graph_bytes=1024) == 1
     assert api.memory_reserved.call_count == 2
 
