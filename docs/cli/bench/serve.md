@@ -767,7 +767,11 @@ chunk's append, so unlike the server key it also counts the plugin's prompt prep
 `collect_stats` and the response's own turn to be final, and it is omitted for a turn bound to more than one
 response. The speak-open chunk may sit in an earlier turn of the stats: a chunk joins the turn that was open when
 its append arrived, which under backlog is the previous one. So the key can be present on a row whose
-`duplex_busy_rtf` is withheld for missing stage work. It assumes the last stage works only while the model speaks,
+`duplex_busy_rtf` is withheld for missing stage work. A turn drops spans that arrive after it is final and counts
+them in `late_spans`; when such a turn has chunks after its last last-stage work that were submitted before the
+candidate chunk, the speak-open chunk's work may be among the dropped spans, so the key is withheld rather than
+started later. `num_duplex_stats_ttfp_ms_samples` against `num_duplex_response_ttfp_ms_samples` shows how many
+responses were withheld. It assumes the last stage works only while the model speaks,
 as on MiniCPM-o 4.5; on a pipeline whose last stage runs on every chunk it would count listening time. OmniInteract
 and Omni-DuplexEval report it; the Seed-TTS per-turn stats do not.
 Qwen3-Omni duplex reports no per-token timing, so TPOT and ITL are unavailable. A turn-based model acknowledges a proactive request right away but does not speak again when the
