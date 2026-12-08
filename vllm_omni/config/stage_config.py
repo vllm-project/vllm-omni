@@ -738,6 +738,7 @@ class StageDeployConfig:
     cache_config: dict[str, Any] | None = None
     video_output_transport: dict[str, Any] | None = None
     enable_cache_dit_summary: bool | None = None
+    enable_execution_summary: bool | None = None
     step_execution: bool | None = None
     vae_use_slicing: bool | None = None
     vae_use_tiling: bool | None = None
@@ -1136,6 +1137,27 @@ def _deep_merge_stage(base: dict, overlay: dict) -> dict:
     return _merge_config_fields(base, overlay, deep_merge_keys=_DEEP_MERGE_KEYS)
 
 
+def _merge_platform_stage(base: dict, overlay: dict) -> dict:
+    """Apply child engine extras after both spellings of the parent's settings."""
+    extras = overlay.get("engine_extras") or {}
+    if not isinstance(extras, dict):
+        return _deep_merge_stage(base, overlay)
+
+    base = base.copy()
+    inherited = dict(base.get("engine_extras") or {})
+    for key in ("hf_overrides", "additional_config"):
+        if key in base and (key in extras or (key in overlay and key in inherited)):
+            flat = base.pop(key)
+            if key == "additional_config":
+                flat = _overlay_platform_settings(inherited.get(key), flat)
+            inherited[key] = flat
+        if extras.get(key) == {} or overlay.get(key) == {}:
+            inherited.pop(key, None)
+    if inherited or isinstance(base.get("engine_extras"), dict):
+        base["engine_extras"] = inherited
+    return _deep_merge_stage(base, overlay)
+
+
 def _get_recursively_merged_dict(original: dict, update: dict) -> dict:
     """Recursively merge two dicts, returning a new dict."""
     merged = original.copy()
@@ -1160,13 +1182,15 @@ def _get_recursively_merged_dict(original: dict, update: dict) -> dict:
 def _merge_stage_lists(
     base_stages: list[dict[str, Any]] | None,
     overlay_stages: list[dict[str, Any]] | None,
+    *,
+    merge_stage: Callable[[dict, dict], dict] = _deep_merge_stage,
 ) -> list[dict[str, Any]]:
     """Merge two ``stages:`` lists by ``stage_id`` (overlay wins per field)."""
     by_id: dict[int, dict[str, Any]] = {s["stage_id"]: s for s in (base_stages or [])}
     for overlay_stage in overlay_stages or []:
         sid = overlay_stage["stage_id"]
         if sid in by_id:
-            by_id[sid] = _deep_merge_stage(by_id[sid], overlay_stage)
+            by_id[sid] = merge_stage(by_id[sid], overlay_stage)
         else:
             by_id[sid] = overlay_stage
     return list(by_id.values())
@@ -1188,7 +1212,9 @@ def _merge_platforms(
         bp = base.get(plat) or {}
         op = overlay.get(plat) or {}
         merged_plat = {**bp, **{k: v for k, v in op.items() if k not in ("stages", "connectors")}}
-        merged_plat["stages"] = _merge_stage_lists(bp.get("stages"), op.get("stages"))
+        merged_plat["stages"] = _merge_stage_lists(
+            bp.get("stages"), op.get("stages"), merge_stage=_merge_platform_stage
+        )
         merged_conns = _merge_connectors(bp.get("connectors"), op.get("connectors"))
         if merged_conns is not None:
             merged_plat["connectors"] = merged_conns
@@ -1346,6 +1372,46 @@ def get_unsupported_mrv2_sampling_params(
     return tuple(sorted(set(bad)))
 
 
+def _overlay_platform_settings(inherited: dict | None, explicit: dict | None) -> dict | None:
+    """A populated scheduler map overrides individual settings. An empty map clears them."""
+    if isinstance(inherited, dict) and explicit:
+        return _get_recursively_merged_dict(inherited, explicit)
+    return explicit
+
+
+def _resolve_platform_engine_defaults(shared: dict, overrides: dict) -> dict:
+    """Consume the defaults and resolve their fields in shared, nested, then flat precedence order."""
+    resolved = {}
+    nested = overrides.get("engine_extras") or {}
+    layers = (nested, overrides)
+    hf_defaults = overrides.pop("hf_overrides_defaults", None)
+    if hf_defaults is not None and not isinstance(hf_defaults, dict):
+        raise ValueError("hf_overrides_defaults must be a mapping")
+    duplicate_keys = nested.keys() & overrides.keys()
+    if (
+        hf_defaults is not None
+        or "hf_overrides" in duplicate_keys
+        or any(layer.get("hf_overrides") == {} for layer in layers)
+    ):
+        # Each explicit HF map selects the entire overlay, including an empty map.
+        hf = shared.get("hf_overrides", hf_defaults)
+        resolved["hf_overrides"] = overrides.get("hf_overrides", nested.get("hf_overrides", hf))
+    defaults = overrides.pop("additional_config_defaults", None)
+    if defaults is not None and not isinstance(defaults, dict):
+        raise ValueError("additional_config_defaults must be a mapping")
+    if (
+        defaults is not None
+        or "additional_config" in duplicate_keys
+        or any(layer.get("additional_config") == {} for layer in layers)
+    ):
+        settings: dict | None = _get_recursively_merged_dict(defaults or {}, shared.get("additional_config") or {})
+        for layer in layers:
+            if "additional_config" in layer:
+                settings = _overlay_platform_settings(settings, layer["additional_config"])
+        resolved["additional_config"] = settings
+    return resolved
+
+
 def _apply_platform_overrides(
     deploy: DeployConfig,
     platform: str | None = None,
@@ -1382,6 +1448,7 @@ def _apply_platform_overrides(
         if base is None:
             continue
         po = _extract_platform_overrides(ps)
+        resolved_defaults = _resolve_platform_engine_defaults(base.engine_extras, po.overrides)
         if po.devices is not None:
             base.devices = po.devices
         if po.env is not None:
@@ -1414,6 +1481,7 @@ def _apply_platform_overrides(
                 setattr(base, key, val)
             else:
                 base.engine_extras[key] = val
+        base.engine_extras.update(resolved_defaults)
         # Platform overlays run after construction and can reintroduce nested
         # backend extras. Reapply normalization and first-class precedence.
         _normalize_stage_engine_fields(base)
