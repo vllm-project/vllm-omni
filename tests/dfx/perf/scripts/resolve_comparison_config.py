@@ -604,6 +604,7 @@ DIFFUSION_PROFILES = {
     "hunyuan-image-dit",
     "qwen-image-21-turbo",
     "minimax-h3-image",
+    "minimax-h3-t2va",
 }
 
 

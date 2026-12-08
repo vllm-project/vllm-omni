@@ -278,6 +278,7 @@ def test_schedule_first_uploads_cuda_image_and_npu_cases(comparison_runner, tmp_
         "perf-sglang-qwen-image-21-turbo-edit",
         "perf-sglang-minimax-h3-image-h100-1",
         "perf-sglang-minimax-h3-image-h100-4",
+        "perf-sglang-minimax-h3-t2va-h100-4",
     ]
     assert "perf-sglang-hunyuan-image3-ar-dit" not in by_key
     assert "perf-sglang-hunyuan-image3-dit-sp4" not in by_key

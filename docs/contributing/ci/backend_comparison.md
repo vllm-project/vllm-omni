@@ -135,10 +135,19 @@ online AdaLN, eager, and `--disable-conditioning-cache`. The 4-card deploy
 sets DiT TP4/SP1, `--encoder-parallel fold`, resident weights, eager, and
 the same cache switch. Issue 192 leaves the A3 SGLang column empty, so no
 NPU comparison job is scheduled. The removed two-card profile is not a job.
-MiniMax H3 T2VA stays off this schedule.
+
+MiniMax-H3 T2VA uses the same diffusion image on `h100_4`. The job resolves
+`test_minimax_h3_t2v_partial_hsdp_50step_4gpu`: the custom
+`tests/assets/minimax_h3/perf_t2va.jsonl` prompt, 1344×768, 50 steps, duration
+5.0, task `t2va`, one warmup and three measured requests at concurrency 1.
+SGLang serves fl2va weights with TP 2, Ulysses 2, `--performance-mode speed`,
+and torch.compile off. Cache-DiT stays off because `--cache-dit-config` is
+unset. The NPU row is not scheduled. Issue 192 names 910C with laser attention,
+a resident DiT, and text-encoder layerwise offload, but this pipeline's A3
+image is sglang-omni 0.5.23 rather than SGLang Diffusion 1.0.0.
 
 Rows without a matching source stay off this schedule: Qwen3-TTS 1-card C1,
-the older Qwen-Image rows, MiniMax H3 T2VA, Wan2.2, and lingbot
+the older Qwen-Image rows, Wan2.2, and lingbot
 4-card USP4. `qwen3_omni_seed_tts_replica2.json` is not a job. The old weekly
 SGLang JSON files for Qwen3-Omni QPS, Qwen3-TTS
 20-prompt C1, Qwen-Image, MiniCPM, MiniMax, and Wan are deleted.

@@ -1,0 +1,61 @@
+{
+  "source": {
+    "file": "tests/dfx/perf/tests/test_minimax_h3_vllm_omni.json",
+    "test_name": "test_minimax_h3_t2v_partial_hsdp_50step_4gpu",
+    "benchmark_name": "1344x768_duration5_steps50",
+    "model": "MiniMaxAI/MiniMax-H3",
+    "hardware": {"resource": "H100", "num_cards": 4},
+    "backend": null,
+    "endpoint": "/v1/videos"
+  },
+  "test_name": "test_sglang_minimax_h3_t2va_h100_4",
+  "server_type": "sglang-diffusion",
+  "server_params": {
+    "serve_args": {"config": "tests/dfx/perf/deploy/sgl_minimax_h3_t2va_h100_4.yaml"}
+  },
+  "source_deploy": {
+    "profile": "minimax-h3-t2va",
+    "expected": {
+      "serve_args": {
+        "trust-remote-code": true,
+        "task-type": "fl2va",
+        "num-gpus": 4,
+        "usp": 4,
+        "ring": 1,
+        "use-hsdp": true,
+        "hsdp-shard-size": 4,
+        "text-encoder-tp-size": 4,
+        "vae-patch-parallel-size": 4,
+        "vae-parallel-mode": "tile",
+        "vae-use-tiling": true,
+        "stage-init-timeout": 1800,
+        "init-timeout": 1800,
+        "enable-diffusion-pipeline-profiler": true,
+        "hsdp-shard-layers": 18
+      }
+    },
+    "target_serve_args": {
+      "backend": "sglang",
+      "model-variant": "fl2va",
+      "num-gpus": 4,
+      "tp-size": 2,
+      "sp-degree": 2,
+      "ulysses-degree": 2,
+      "ring-degree": 1,
+      "performance-mode": "speed",
+      "enable-torch-compile": false,
+      "trust-remote-code": true
+    }
+  },
+  "result_metadata": {
+    "comparison_status": "candidate",
+    "resolution": "1344x768",
+    "num_inference_steps": 50,
+    "comparison_gaps": [
+      "Issue 192 H100 MiniMax-H3 video row: T2VA on fl2va weights, TP 2, Ulysses 2, performance-mode speed, torch.compile off, Cache-DiT off, custom prompt, concurrency 1, one warmup and three measured requests, mean end-to-end latency. Source case is test_minimax_h3_t2v_partial_hsdp_50step_4gpu.",
+      "The request stays the official body: tests/assets/minimax_h3/perf_t2va.jsonl, 1344x768, num_inference_steps 50, extra_params task t2va and duration 5.0, no num_frames. It is not a first-frame fl2va request. Endpoint /v1/videos.",
+      "SGLang v1.0.0 flags are model-variant fl2va, num-gpus 4, tp-size 2, sp-degree 2, ulysses-degree 2, ring-degree 1, performance-mode speed, and enable-torch-compile false. Cache-DiT stays off because --cache-dit-config is unset. The vLLM source serve is USP4 plus HSDP4 with hsdp-shard-layers 18; that topology is not copied onto SGLang.",
+      "The NPU job is not scheduled. Issue 192's 910C row asks for TP 2, SP 2, laser_attn, resident DiT, text-encoder layerwise offload, and Cache-DiT off. This pipeline's A3 image is sglang-omni 0.5.23, not SGLang Diffusion 1.0.0, and there is no A3 SGLang Diffusion image to run that recipe. CI would be A3 even where the issue says 910C."
+    ]
+  }
+}

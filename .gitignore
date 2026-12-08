@@ -266,6 +266,8 @@ datasets/
 # Shared Hunyuan IT2I input for accuracy tests and vllm bench.
 !tests/assets/hunyuan_image3/it2i.jsonl
 !tests/assets/livekit/client_vad_replay.jsonl
+# MiniMax-H3 T2VA custom prompt used by the official perf case.
+!tests/assets/minimax_h3/perf_t2va.jsonl
 *.parquet
 
 # Output files

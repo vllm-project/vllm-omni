@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0
+# Issue 192 H100 MiniMax-H3 video row, mapped onto SGLang Diffusion v1.0.0.
+# fl2va weights, DiT TP2, Ulysses SP2 on 4 GPUs, performance-mode speed,
+# torch.compile off. Cache-DiT stays off: v1.0.0 enables it only when
+# --cache-dit-config is set, and this file does not set it.
+# The client request stays official T2VA (task t2va), not a first-frame fl2va
+# request. NPU is not scheduled: the A3 comparison image is sglang-omni 0.5.23,
+# not SGLang Diffusion 1.0.0, so laser_attn / DiT-resident / text-encoder
+# layerwise offload from the issue 192 910C row are not run here.
+model_path: MiniMaxAI/MiniMax-H3
+serve_args:
+  backend: sglang
+  model-variant: fl2va
+  num-gpus: 4
+  tp-size: 2
+  sp-degree: 2
+  ulysses-degree: 2
+  ring-degree: 1
+  performance-mode: speed
+  enable-torch-compile: false
+  trust-remote-code: true
