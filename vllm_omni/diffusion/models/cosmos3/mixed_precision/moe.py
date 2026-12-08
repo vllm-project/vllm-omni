@@ -49,7 +49,7 @@ if HAS_TRITON:
         tl.store(output + expert * expert_elems + offset, result, offset < expert_elems)
 
 
-def _dequant_expert_weight(weight: torch.Tensor, scale: torch.Tensor, *, swap_halves: bool = False) -> torch.Tensor:
+def _dequant_experts(weight: torch.Tensor, scale: torch.Tensor, *, swap_halves: bool = False) -> torch.Tensor:
     if HAS_TRITON and current_omni_platform.is_cuda() and weight.is_cuda and weight.is_contiguous():
         output = torch.empty_like(weight, dtype=torch.bfloat16)
         expert_elems = weight.shape[1] * weight.shape[2]
@@ -123,8 +123,8 @@ def dequantize_fp8_experts(layer: torch.nn.Module, backend: Fp8MoeBackend) -> tu
     w13_scale = _expert_scale(layer, "w13_weight_scale", num_experts, w13.device)
     w2_scale = _expert_scale(layer, "w2_weight_scale", num_experts, w2.device)
     return (
-        _dequant_expert_weight(w13, w13_scale, swap_halves=backend == Fp8MoeBackend.FLASHINFER_CUTLASS),
-        _dequant_expert_weight(w2, w2_scale),
+        _dequant_experts(w13, w13_scale, swap_halves=backend == Fp8MoeBackend.FLASHINFER_CUTLASS),
+        _dequant_experts(w2, w2_scale),
     )
 
 

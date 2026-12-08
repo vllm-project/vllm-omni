@@ -48,9 +48,10 @@ HUNYUAN_FP8 = os.environ.get("HUNYUAN_IMAGE3_FP8_MODEL", "feizhai123/hunyuan-ima
 
 @hardware_test(res={"cuda": ["H100", "B200"]})
 @pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize("contiguous", [True, False])
 @pytest.mark.parametrize("on_cuda", [True, False])
 @pytest.mark.parametrize("backend", [Fp8MoeBackend.TRITON, Fp8MoeBackend.FLASHINFER_CUTLASS])
-def test_fused_expert_dequantization(monkeypatch, backend: Fp8MoeBackend, on_cuda: bool) -> None:
+def test_fused_expert_dequantization(monkeypatch, backend: Fp8MoeBackend, on_cuda: bool, contiguous: bool) -> None:
     kernel, grids = moe._dequant_experts_kernel, []
 
     class KernelSpy:
@@ -65,9 +66,12 @@ def test_fused_expert_dequantization(monkeypatch, backend: Fp8MoeBackend, on_cud
     layer = torch.nn.Module()
     layer.w13_weight_scale = torch.tensor([0.013, 0, 0.071, 0, 0.33, 0, 1.1, 0], device=device)[::2]
     layer.w2_weight_scale = layer.w13_weight_scale.flip(0)
+    step = 1 if contiguous else 2
     for _ in range(2):
-        layer.w13_weight = torch.randn(4, 130, 129, generator=generator, device=device).to(torch.float8_e4m3fn)
-        layer.w2_weight = torch.randn(4, 129, 65, generator=generator, device=device).to(torch.float8_e4m3fn)
+        w13 = torch.randn(4, 130, 129 * step, generator=generator, device=device)
+        w2 = torch.randn(4, 129, 65 * step, generator=generator, device=device)
+        layer.w13_weight = w13.to(torch.float8_e4m3fn)[..., ::step]
+        layer.w2_weight = w2.to(torch.float8_e4m3fn)[..., ::step]
         w13 = layer.w13_weight
         if backend == Fp8MoeBackend.FLASHINFER_CUTLASS:
             up, gate = w13.chunk(2, dim=1)
@@ -81,7 +85,7 @@ def test_fused_expert_dequantization(monkeypatch, backend: Fp8MoeBackend, on_cud
 
         for result, reference in zip(actual, expected, strict=True):
             torch.testing.assert_close(result, reference, rtol=0, atol=0)
-    assert len(grids) == (4 if on_cuda else 0)
+    assert len(grids) == (4 if on_cuda and contiguous else 0)
 
 
 @pytest.fixture
