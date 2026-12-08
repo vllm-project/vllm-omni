@@ -721,8 +721,10 @@ def _npu_apply_rope_table(
     bypass the kernel.
 
     ``x`` is modified in place: the rotated channels are written back into it
-    and ``x`` itself is returned. Callers must pass a tensor they own and do
-    not read afterwards (``_npu_qk_norm_rope`` passes fresh RMSNorm outputs).
+    and ``x`` itself is returned, so the result keeps ``x``'s dtype. Callers
+    must pass a tensor whose contents they no longer need
+    (``_npu_qk_norm_rope`` passes fresh RMSNorm outputs). Inference only: the
+    in-place write is not autograd-safe.
     """
     import torch_npu
 
