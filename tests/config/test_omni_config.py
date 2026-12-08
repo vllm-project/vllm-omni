@@ -1609,6 +1609,7 @@ def test_qwen3_omni_default_cuda_projects_one_replica_per_stage(monkeypatch):
     assert extra["codec_chunk_ramp"] is None
     assert extra["talker_first_audio"] is False
     assert extra["codec_state_slots"] == 32
+    assert extra["codec_time_major_conv"] is True
     assert extra["talker_text_projection_cache"] is True
     assert extra["code_predictor_fused_seeded_uniforms"] is True
     assert thinker_args["gpu_memory_utilization"] == 0.90
@@ -1643,6 +1644,7 @@ def test_qwen3_omni_default_keeps_throughput_settings_cuda_only(platform):
     assert extra["talker_first_audio"] is True
     assert not deploy.cuda_mps
     assert "codec_state_slots" not in extra
+    assert "codec_time_major_conv" not in extra
     assert "code_predictor_fused_seeded_uniforms" not in extra
     assert "talker_text_projection_cache" not in extra
 
@@ -1657,6 +1659,7 @@ def test_qwen3_omni_derived_cuda_profiles_keep_codec_ramp(profile):
     assert extra["talker_first_audio"] is True
     assert extra["code_predictor_fused_seeded_uniforms"] is False
     assert extra["talker_text_projection_cache"] is False
+    assert extra["codec_time_major_conv"] is (profile == "qwen3_omni_moe_h200.yaml")
 
 
 def test_qwen3_omni_downstream_mrv2_accepts_duplex_sessions():
