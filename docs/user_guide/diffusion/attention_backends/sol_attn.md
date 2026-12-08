@@ -3,7 +3,11 @@
 Wan2.2-TI2V-5B can use MindIE-SD diagonal-threshold Sol-Attn for video
 self-attention on a single Ascend 910B. Install a MindIE-SD wheel exporting
 `mindiesd.sol_attn` from [MindIE-SD PR 929](https://gitcode.com/Ascend/MindIE-SD/pull/929)
-(tested at `6985241966212ee36cc1f10a222e03e8154330e9`).
+(merged in `3ec1e2ba4ddbf35a06c280c3bb3c4829df2d253e`).
+The CPython 3.12 Linux aarch64 PyPI wheel for MindIE-SD 3.3.3 lacks this
+entry point and uses the Flash fallback. To enable sparse attention on 910B,
+build the merged source with CANN 9 or later and include `mindie_sol_attn`
+for `ascend910b`.
 The integration uses unmasked BF16 attention with a head dimension of 128.
 
 From the repository root, set `WAN_MODEL` to your local model path and `WAN_PROMPT`
@@ -34,7 +38,7 @@ so generated frames can differ from the dense baseline.
 
 Before the first sparse step, the single-NPU worker checks for a callable
 `mindiesd.sol_attn`, a supported SoC (910B or 950 in MindIE-SD PR 929),
-the Sol PyTorch operators with NPU dispatch, and the compiled objects referenced
+the fused `mindiesd::sol_attn` operator with NPU dispatch, and the compiled objects referenced
 by the CANN kernel manifests for that SoC in the custom OPP paths. A stale object
 from a different build does not satisfy this check. If any capability is missing, the worker
 logs one warning naming the reason and `FLASH_ATTN`. All Wan video

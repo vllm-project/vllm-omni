@@ -54,26 +54,18 @@ def _sol_unavailable_reason() -> str | None:
 
     import torch_npu
 
-    # MindIE-SD #929 uses three common torch operators. On A2 its short
-    # sequence and fused routing paths also need four A2-specific operators.
     soc = torch_npu.npu.get_soc_version()
-    ops: tuple[str, ...] = ("prepare_qkv", "prepare_route_pack", "fwd_m128")
     if 220 <= soc <= 225:
         arch = "ascend910b"
-        ops += ("prepare_diag_thresh", "prepare_short", "prepare_route_stats", "short_fwd_m128")
-        binaries = tuple(f"sol_attn_{op}_kernel" for op in ops)
     elif soc == 260:
         arch = "ascend950"
-        binaries = ("sol_attn_a5_summary", "sol_attn_a5_route", "sol_attn_a5_forward")
     else:
         return f"MindIE-SD Sol-Attn does not support NPU SoC {soc}"
 
-    for op in ops:
-        name = f"sol_attn_{op}"
-        if not hasattr(torch.ops.mindiesd, name) or not torch._C._dispatch_has_kernel_for_dispatch_key(
-            f"mindiesd::{name}", "PrivateUse1"
-        ):
-            return f"missing NPU operator mindiesd::{name}"
+    if not hasattr(torch.ops.mindiesd, "sol_attn") or not torch._C._dispatch_has_kernel_for_dispatch_key(
+        "mindiesd::sol_attn", "PrivateUse1"
+    ):
+        return "missing NPU operator mindiesd::sol_attn"
 
     # The torch plugin registers schemas independently of the SoC binaries
     # shipped in the CANN custom OPP package.
@@ -82,9 +74,8 @@ def _sol_unavailable_reason() -> str | None:
         for path in os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(os.pathsep)
         if path
     ]
-    for binary in binaries:
-        if not any(_has_cann_kernel(root, arch, binary) for root in roots):
-            return f"missing or incomplete CANN kernel {binary} for {arch}"
+    if not any(_has_cann_kernel(root, arch, "mindie_sol_attn") for root in roots):
+        return f"missing or incomplete CANN kernel mindie_sol_attn for {arch}"
     return None
 
 

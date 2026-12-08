@@ -10,7 +10,7 @@ The Sol backend caches Morton indices by video grid and device. When a forward u
 
 ## 50-step comparison
 
-Both runs used one Ascend 910B3, identical BF16 weights and prompt, 1280 × 704 resolution, 121 frames, 24 fps, UniPC, CFG 5, flow shift 5 and seed 1024. With `tau=1.0`, `dense_steps=4` and `dense_layers=1`, steps 1–4 used FlashAttention throughout. On steps 5–50, layer 1 used FlashAttention and layers 2–30 used Sol. Each timing is one observation on a shared host. [Reproduction commands](../../../docs/user_guide/diffusion/attention_backends/sol_attn.md)
+These timings and quality measurements used MindIE-SD revision `69852419`, before the merged single-kernel implementation. Both runs used one Ascend 910B3, identical BF16 weights and prompt, 1280 × 704 resolution, 121 frames, 24 fps, UniPC, CFG 5, flow shift 5 and seed 1024. With `tau=1.0`, `dense_steps=4` and `dense_layers=1`, steps 1–4 used FlashAttention throughout. On steps 5–50, layer 1 used FlashAttention and layers 2–30 used Sol. Each timing is one observation on a shared host. [Reproduction commands](../../../docs/user_guide/diffusion/attention_backends/sol_attn.md)
 
 | Stage | FlashAttention | Sol diag |
 | --- | ---: | ---: |

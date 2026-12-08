@@ -132,41 +132,25 @@ def test_sol_device_kernels_and_opp_coverage(monkeypatch, tmp_path, soc, arch):
     registered = Mock(return_value=True)
     monkeypatch.setattr(torch._C, "_dispatch_has_kernel_for_dispatch_key", registered)
     monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", str(tmp_path))
-    if arch == "ascend950":
-        binaries = ["sol_attn_a5_" + name for name in ("summary", "route", "forward")]
-    else:
-        binaries = [
-            "sol_attn_" + name + "_kernel"
-            for name in (
-                "prepare_qkv",
-                "prepare_route_pack",
-                "fwd_m128",
-                "prepare_diag_thresh",
-                "prepare_short",
-                "prepare_route_stats",
-                "short_fwd_m128",
-            )
-        ]
     root = tmp_path / "op_impl/ai_core/tbe/kernel"
     config = root / "config" / arch
     config.mkdir(parents=True)
-    for binary in binaries:
-        directory = root / arch / binary
-        directory.mkdir(parents=True)
-        metadata = directory / "variant.json"
-        metadata.write_text(json.dumps({"binFileName": "kernel", "binFileSuffix": ".o"}))
-        entry = {"binInfo": {"jsonFilePath": metadata.relative_to(root).as_posix()}}
-        (config / f"{binary}.json").write_text(json.dumps({"binList": [entry]}))
-        (directory / "kernel.o").touch()
+    directory = root / arch / "mindie_sol_attn"
+    directory.mkdir(parents=True)
+    metadata = directory / "variant.json"
+    metadata.write_text(json.dumps({"binFileName": "kernel", "binFileSuffix": ".o"}))
+    entry = {"binInfo": {"jsonFilePath": metadata.relative_to(root).as_posix()}}
+    (config / "mindie_sol_attn.json").write_text(json.dumps({"binList": [entry]}))
+    (directory / "kernel.o").touch()
     assert sol_backend._sol_unavailable_reason() is None
-    directory = root / arch / binaries[-1]
+    registered.assert_called_once_with("mindiesd::sol_attn", "PrivateUse1")
     (directory / "kernel.o").rename(directory / "obsolete_build.o")
-    assert binaries[-1] in sol_backend._sol_unavailable_reason()
+    assert "mindie_sol_attn" in sol_backend._sol_unavailable_reason()
     registered.return_value = False
     assert "missing NPU operator" in sol_backend._sol_unavailable_reason()
     registered.reset_mock()
-    del ops.sol_attn_prepare_qkv
-    assert "mindiesd::sol_attn_prepare_qkv" in sol_backend._sol_unavailable_reason()
+    del ops.sol_attn
+    assert "mindiesd::sol_attn" in sol_backend._sol_unavailable_reason()
     registered.assert_not_called()
     npu.get_soc_version.return_value = 250
     assert "SoC 250" in sol_backend._sol_unavailable_reason()
