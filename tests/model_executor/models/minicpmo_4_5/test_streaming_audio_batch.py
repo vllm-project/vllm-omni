@@ -4,6 +4,7 @@
 
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -11,6 +12,7 @@ from torch import nn
 from transformers.models.whisper.modeling_whisper import WhisperConfig
 
 from tests.helpers.mark import hardware_test
+from vllm_omni.model_executor.models.minicpmo_4_5 import streaming_audio_encoder
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
     MiniCPMO45OmniLLMForConditionalGeneration,
@@ -84,6 +86,64 @@ def test_batched_rounds_match_sequential_sessions() -> None:
         # Not in the batch: the same cache object, the same committed length.
         assert all(batched[s] is c and (c.length if c else 0) == n for s, (c, n) in idle.items())
     assert resets >= 2, "the schedule must cross the max_source_positions reset"
+
+
+@pytest.mark.cpu
+def test_native_cache_can_switch_between_batched_and_single_units(monkeypatch) -> None:
+    thinker = _thinker()
+    reference: list[Any] = [None, None]
+    current: list[Any] = [None, None]
+    concatenations: list[int] = []
+    attend = streaming_audio_encoder._attend_native_cache
+
+    def count_concatenations(row, *args):
+        with patch.object(torch, "cat", wraps=torch.cat) as concatenate:
+            output = attend(row, *args)
+        if row.past:
+            concatenations.append(concatenate.call_count)
+        return output
+
+    monkeypatch.setattr(streaming_audio_encoder, "_attend_native_cache", count_concatenations)
+
+    def encode_one(chunk):
+        thinker.audio_past_key_values = chunk.cache
+        data = {"audio_features": chunk.features, "audio_feature_lens": [torch.tensor([24])]}
+        output = thinker.get_audio_embedding_streaming(
+            data, use_extra_context=True, prefix_extra_frames=2, suffix_extra_frames=2
+        )
+        return output[0][0], thinker.audio_past_key_values
+
+    with torch.inference_mode():
+        for active in ((0, 1), (0,), (0, 1), (1,), (0, 1), (0, 1)):
+            features = [torch.randn(1, N_MELS, 24) for _ in active]
+            expected = []
+            for index, feat in zip(active, features, strict=True):
+                output, reference[index] = encode_one(StreamingAudioChunk(feat, reference[index], 2, 2))
+                expected.append(output)
+            chunks = [StreamingAudioChunk(feat, current[index], 2, 2) for index, feat in zip(active, features)]
+            if len(chunks) == 1:
+                output, cache = encode_one(chunks[0])
+                outputs, caches = [output], [cache]
+            else:
+                original_layers = [
+                    [(layer.keys.clone(), layer.values.clone()) for layer in chunk.cache.self_attention_cache.layers]
+                    if chunk.cache is not None
+                    else []
+                    for chunk in chunks
+                ]
+                outputs, caches = thinker.get_audio_embedding_streaming_batch(chunks, native_cache=True)
+                for chunk, saved in zip(chunks, original_layers, strict=True):
+                    if chunk.cache is not None:
+                        for layer, want in zip(chunk.cache.self_attention_cache.layers, saved, strict=True):
+                            torch.testing.assert_close((layer.keys, layer.values), want, rtol=0, atol=0)
+            for index, output, cache, want in zip(active, outputs, caches, expected, strict=True):
+                torch.testing.assert_close(output, want)
+                for actual, original in zip(
+                    cache.self_attention_cache.layers, reference[index].self_attention_cache.layers, strict=True
+                ):
+                    torch.testing.assert_close((actual.keys, actual.values), (original.keys, original.values))
+                current[index] = cache
+    assert concatenations and set(concatenations) == {2}
 
 
 @pytest.mark.cpu
