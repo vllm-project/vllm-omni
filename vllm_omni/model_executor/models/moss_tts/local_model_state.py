@@ -119,16 +119,16 @@ class MossLocalModelState(OmniModelState):
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
         self._init_slot_buffers(self.scheduler_config.max_num_seqs, model.hidden_size, device, self.dtype)
-        self._batch_prefill = bool(getattr(model.config, "mrv2_batch_prefill", False))
-        self._direct_tokens = bool(getattr(model.config, "mrv2_direct_tokens", False))
-        self._local_eager_mtp = bool(getattr(model.config, "mrv2_eager_mtp", False))
+        self._batch_prefill = bool(getattr(model.config, "local_batch_prefill", False))
+        self._direct_tokens = bool(getattr(model.config, "local_direct_tokens", False))
+        self._local_eager_mtp = bool(getattr(model.config, "local_eager_mtp", False))
         logger.info(
-            "MOSS Local MRV2 batch prefill=%s, determined tokens=%s, eager MTP=%s",
+            "MOSS Local batch prefill=%s, determined tokens=%s, eager MTP=%s",
             self._batch_prefill,
             self._direct_tokens,
             self._local_eager_mtp,
         )
-        logger.info("MOSS Local MRV2 GPU slot state enabled: capacity=%d", self.scheduler_config.max_num_seqs)
+        logger.info("MOSS Local GPU slot state enabled: capacity=%d", self.scheduler_config.max_num_seqs)
         # Per-step slot/offset indices go through pinned device-mapped (UVA)
         # ring buffers read directly by fused copy kernels, instead of a pinned
         # allocation + H2D upload and several eager gathers per step.
@@ -138,7 +138,7 @@ class MossLocalModelState(OmniModelState):
             # Round-robin depth: CPU may run a few steps ahead of the GPU.
             depth = buffer_utils._DEFAULT_MAX_CONCURRENCY + 2
             self._uva = _UvaIndexPools(self.scheduler_config.max_num_seqs, depth)
-            logger.info("MOSS Local MRV2 UVA slot-state indices enabled (depth=%d)", depth)
+            logger.info("MOSS Local UVA slot-state indices enabled (depth=%d)", depth)
         self._partitioned_rows = bool(getattr(getattr(vllm_config, "model_config", None), "async_chunk", False))
         self._early_first_audio = None
         decoder = getattr(model, "first_frame_decoder", None)
