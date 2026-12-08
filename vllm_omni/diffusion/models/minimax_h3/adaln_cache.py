@@ -29,6 +29,7 @@ from vllm_omni.diffusion.cache.exact_projection_cache import (
     canonical_json as canonical_json,
 )
 
+from .runtime_dtype import sequence_dtype
 from .time_request import minimax_h3_time_shift_sigmas
 
 if TYPE_CHECKING:
@@ -257,8 +258,11 @@ class MiniMaxH3AdalnCache(nn.Module):
         for index, plan in enumerate(plans):
             expected_plans[index, : len(plan)] = plan
         shapes = {
-            "block_params": ((len(plans), width, arch.num_layers, 18 * arch.hidden_size), torch.bfloat16),
-            "final_params": ((len(plans), width, 2 * arch.hidden_size), torch.bfloat16),
+            "block_params": (
+                (len(plans), width, arch.num_layers, 18 * arch.hidden_size),
+                sequence_dtype(),
+            ),
+            "final_params": ((len(plans), width, 2 * arch.hidden_size), sequence_dtype()),
             "time_embeddings": ((len(plans), width, arch.time_embed_dim), torch.float32),
             "plan_timesteps": (tuple(expected_plans.shape), torch.float32),
             "plan_lengths": (tuple(expected_lengths.shape), torch.int64),
@@ -370,8 +374,10 @@ def build_cache(
     payload = {
         "plan_timesteps": torch.zeros((len(plans), width), dtype=torch.float32),
         "plan_lengths": torch.tensor([len(plan) for plan in plans], dtype=torch.int64),
-        "block_params": torch.zeros((len(plans), width, arch.num_layers, 18 * arch.hidden_size), dtype=torch.bfloat16),
-        "final_params": torch.zeros((len(plans), width, 2 * arch.hidden_size), dtype=torch.bfloat16),
+        "block_params": torch.zeros(
+            (len(plans), width, arch.num_layers, 18 * arch.hidden_size), dtype=sequence_dtype()
+        ),
+        "final_params": torch.zeros((len(plans), width, 2 * arch.hidden_size), dtype=sequence_dtype()),
         "time_embeddings": torch.zeros((len(plans), width, arch.time_embed_dim), dtype=torch.float32),
     }
     for i, plan in enumerate(plans):
@@ -394,7 +400,7 @@ def build_cache(
     for name, weight in weights:
         if name not in input_names(arch.num_layers) or name in fingerprints:
             raise ValueError(f"Unexpected or duplicate AdaLN builder input: {name}")
-        dtype = torch.float32 if name.startswith("time_embedder.") else torch.bfloat16
+        dtype = torch.float32 if name.startswith("time_embedder.") else sequence_dtype()
         if weight.dtype != dtype or not bool(torch.isfinite(weight).all()):
             raise ValueError(f"Invalid AdaLN builder input dtype/values: {name}")
         fingerprints[name] = tensor_digest(weight)
@@ -410,7 +416,7 @@ def build_cache(
             embeddings = [embedder(plan.to(device)) for plan in plans]
             for index, embedding in enumerate(embeddings):
                 payload["time_embeddings"][index, : len(embedding)].copy_(embedding.cpu())
-            inputs = [nn.functional.silu(embedding).to(torch.bfloat16) for embedding in embeddings]
+            inputs = [nn.functional.silu(embedding).to(sequence_dtype()) for embedding in embeddings]
         pending[name] = weight.to(device)
         prefix = name.rsplit(".", 1)[0]
         if f"{prefix}.weight" not in pending or f"{prefix}.bias" not in pending:

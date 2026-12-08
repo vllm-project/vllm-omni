@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -395,6 +396,9 @@ class MiniMaxH3ImageVAE(nn.Module):
         self.quant_conv = nn.Conv3d(2 * channels, 2 * channels, 1)
         self.post_quant_conv = nn.Conv2d(channels, channels, 1)
         self._decode_graphs: _TileGraphs | None = None
+        # Decoder compute dtype. BF16 is the release default; FP16 is selected
+        # on platforms without BF16 matrix hardware (Ascend 310P).
+        self.decode_dtype: torch.dtype = torch.bfloat16
         self.decoder = _ViT2dDecoder(config["vit_decoder_kwargs"], in_channels=channels)
         fp32 = torch.float32
         self.register_buffer(
@@ -491,9 +495,10 @@ class MiniMaxH3ImageVAE(nn.Module):
     def _decode_tile(self, z: torch.Tensor) -> torch.Tensor:
         return self.decoder(self.post_quant_conv(z.squeeze(2))).unsqueeze(2)
 
-    def prepare_decoder_weights(self, dtype: torch.dtype = torch.bfloat16) -> None:
+    def prepare_decoder_weights(self, dtype: torch.dtype | None = None) -> None:
         """Cast the decoder weights to ``dtype``; the RoPE bases stay FP32 because
         the angle math runs in FP32 and rounded bases shift every frequency."""
+        dtype = self.decode_dtype if dtype is None else dtype
         for module in (self.post_quant_conv, self.decoder):
             ropes = [m for m in module.modules() if isinstance(m, _RotaryEmbedding2d)]
             rope_buffers = {id(m.inv_freq) for m in ropes}
@@ -522,7 +527,7 @@ class MiniMaxH3ImageVAE(nn.Module):
         if _group_world(group)[0] > 1:
             raw = raw.contiguous()
             dist.broadcast(raw, src=dist.get_global_rank(group, 0), group=group)
-        self.prepare_decoder_weights(torch.bfloat16)
+        self.prepare_decoder_weights(self.decode_dtype)
         decode_tile = self._decode_tile
         if (
             use_cuda_graph
@@ -530,9 +535,10 @@ class MiniMaxH3ImageVAE(nn.Module):
             and raw.device.type == current_omni_platform.device_type
         ):
             if getattr(self, "_decode_graphs", None) is None:
-                self._decode_graphs = _TileGraphs(self._decode_tile, autocast_dtype=torch.bfloat16)
+                self._decode_graphs = _TileGraphs(self._decode_tile, autocast_dtype=self.decode_dtype)
             decode_tile = self._decode_graphs
-        with torch.autocast(device_type=raw.device.type, dtype=torch.bfloat16):
+        reduced = self.decode_dtype in (torch.float16, torch.bfloat16)
+        with torch.autocast(device_type=raw.device.type, dtype=self.decode_dtype) if reduced else nullcontext():
             if self.decoder_tiling:
                 decoded = self._tiled(raw, decode_tile, latent_in=True, group=group)
             else:

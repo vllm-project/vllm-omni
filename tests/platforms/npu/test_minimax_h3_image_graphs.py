@@ -25,6 +25,7 @@ class _VAE(torch.nn.Module):
         self.quant_conv = torch.nn.Linear(2, 2)
         self.encode_batches = []
         self.decode_batches = []
+        self.decode_dtype = torch.bfloat16
 
     def prepare_decoder_weights(self, dtype=torch.bfloat16):
         self.post_quant_conv.to(dtype)
