@@ -1318,6 +1318,41 @@ def _sampling_extra_args_keys(default_sampling_params: Any) -> tuple[str, ...]:
         return ()
 
 
+def _hunyuan_ar_decode_compile_defaults() -> dict[str, Any]:
+    """FULL decode capture for HunyuanImage AR batches of size 1, 2, 4, and 8."""
+    return {
+        "mode": "VLLM_COMPILE",
+        "cudagraph_mode": "FULL",
+        "cudagraph_capture_sizes": [1, 2, 4, 8],
+    }
+
+
+def _apply_hunyuan_ar_decode_compile_defaults(engine_args_dict: dict[str, Any]) -> None:
+    """Fill missing FULL-decode capture keys without dropping user settings.
+
+    Dict configs keep every key the caller already set. A prebuilt
+    ``CompilationConfig`` is updated in place, and only fields that are still
+    ``None`` (vLLM's unset sentinel) receive the decode-capture default.
+    """
+    defaults = _hunyuan_ar_decode_compile_defaults()
+    existing = engine_args_dict.get("compilation_config")
+    if existing is None or isinstance(existing, dict):
+        # Caller keys win, including values the caller explicitly left null.
+        engine_args_dict["compilation_config"] = {**defaults, **dict(existing or {})}
+        return
+
+    from vllm.config import CUDAGraphMode, CompilationMode
+
+    object_defaults = {
+        "mode": CompilationMode.VLLM_COMPILE,
+        "cudagraph_mode": CUDAGraphMode.FULL,
+        "cudagraph_capture_sizes": defaults["cudagraph_capture_sizes"],
+    }
+    for key, value in object_defaults.items():
+        if getattr(existing, key, None) is None:
+            setattr(existing, key, list(value) if isinstance(value, list) else value)
+
+
 def _finalize_engine_args_dict(
     engine_args_dict: dict[str, Any],
     *,
@@ -1349,16 +1384,18 @@ def _finalize_engine_args_dict(
         engine_args_dict.get("tokenizer") is not None or engine_args_dict.get("tokenizer_subdir") is not None
     )
     model = _resolve_model_path(model, engine_args_dict)
-    # Capture the eager HunyuanImage AR decode forward and replay it. Fusion
-    # stays off so the captured kernels remain the batch-invariant eager ops.
-    # Prefill token counts above 8 stay eager.
-    if "diffusion" not in str(stage_type).lower() and "HunyuanImage-3" in str(model):
+    # Capture the HunyuanImage AR decode forward and replay it when the stage
+    # has not opted into eager execution. Fusion stays off so the captured
+    # kernels remain the batch-invariant eager ops. Prefill token counts above
+    # 8 stay eager. An explicit enforce_eager opt-in is preserved, and only
+    # compilation_config keys the user left unset are filled.
+    if (
+        "diffusion" not in str(stage_type).lower()
+        and "HunyuanImage-3" in str(model)
+        and not engine_args_dict.get("enforce_eager")
+    ):
         engine_args_dict["enforce_eager"] = False
-        engine_args_dict["compilation_config"] = {
-            "mode": "VLLM_COMPILE",
-            "cudagraph_mode": "FULL",
-            "cudagraph_capture_sizes": [1, 2, 4, 8],
-        }
+        _apply_hunyuan_ar_decode_compile_defaults(engine_args_dict)
         extra = dict(engine_args_dict.get("additional_config") or {})
         ascend_compile = dict(extra.get("ascend_compilation_config") or {})
         ascend_compile.update(
