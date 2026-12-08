@@ -6,7 +6,7 @@ python -m benchmarks.kernels.benchmark_magi2_bf16_moe --tokens 2 4096 10000
 
 Default (`--mode dispatch`): the same MAGI-2 layer is timed with its native
 reference and default BF16 fast path, including routing and all preprocessing.
-With `--mode routed`, routing probabilities/IDs are inputs to BOTH timed paths. Sorting,
+On MUSA, `--mode routed` supplies routing probabilities/IDs to both timed paths. Sorting,
 padding, packing, allocations and reduction remain inside their respective
 calls. The reference uses deterministic routed storage in diagnostic mode.
 Use --mode dispatch to measure the
@@ -327,13 +327,14 @@ def main():
     if not has_gpu:
         print(json.dumps({"status": "skip", "reason": "No visible CUDA/MUSA device"}))
         return
-    import vllm_omni.diffusion.models.magi2.layers.musa.fused_moe_kernels as kernels
     from vllm_omni.platforms import current_omni_platform
 
     platform = "musa" if current_omni_platform.is_musa() else "cuda"
-    cuda_dispatch = platform == "cuda" and args.mode == "dispatch"
-    module_platform = "cuda" if cuda_dispatch else "musa"
-    moe = importlib.import_module(f"vllm_omni.diffusion.models.magi2.layers.{module_platform}.mh_moe")
+    if platform == "cuda" and args.mode == "routed":
+        raise ValueError("CUDA FlashInfer includes routing. Use --mode dispatch. Pre-routed inputs require MUSA.")
+    if platform == "musa":
+        from vllm_omni.diffusion.models.magi2.layers.musa import fused_moe_kernels as kernels
+    moe = importlib.import_module(f"vllm_omni.diffusion.models.magi2.layers.{platform}.mh_moe")
 
     root = Path(__file__).resolve().parents[2]
     try:
@@ -357,7 +358,7 @@ def main():
         for tokens in args.tokens:
             result = (
                 benchmark_cuda_dispatch(torch, moe, tokens, args)
-                if cuda_dispatch
+                if platform == "cuda"
                 else benchmark(torch, moe, kernels, tokens, args)
             )
             report["results"].append(result)

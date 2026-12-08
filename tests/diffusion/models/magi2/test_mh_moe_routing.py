@@ -3,7 +3,7 @@
 
 """Parity tests for the fused MAGI-2 multi-head MoE route construction.
 
-The fused CUDA path must reproduce the unfused fallback: the same expert bank
+The MUSA path must reproduce the unfused fallback: the same expert bank
 per head, a bias that steers selection only, the same route weights, and a
 bit-identical CSR layout.
 """
@@ -25,7 +25,11 @@ from vllm_omni.diffusion.models.magi2.layers.native.mh_moe import (
     torch_mh_moe_forward,
 )
 
-pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
+pytestmark = [
+    pytest.mark.core_model,
+    pytest.mark.diffusion,
+    pytest.mark.skipif(not hasattr(torch, "musa") or not torch.musa.is_available(), reason="requires MUSA"),
+]
 
 
 # ``heads, tokens, experts, top_k``.  The released MAGI-2 Preview bank is
@@ -59,7 +63,7 @@ def _router_inputs(
     return logits, torch.randn(heads, experts, device=device, generator=generator) * 0.01
 
 
-@hardware_test(res={"cuda": ["B200", "H100", "L4"], "rocm": "MI325"}, num_cards=1)
+@hardware_test(res={"musa": "S5000"}, num_cards=1)
 @pytest.mark.parametrize(("heads", "tokens", "experts", "top_k"), ROUTING_SHAPES)
 def test_global_sort_routes_is_bit_identical_to_reference(heads: int, tokens: int, experts: int, top_k: int) -> None:
     logits, expert_bias = _router_inputs(heads, tokens, experts, device=DEVICE_TYPE)
@@ -71,7 +75,7 @@ def test_global_sort_routes_is_bit_identical_to_reference(heads: int, tokens: in
         assert torch.equal(candidate, reference_tensor), name
 
 
-@hardware_test(res={"cuda": ["B200", "H100", "L4"], "rocm": "MI325", "xpu": "B60"}, num_cards=1)
+@hardware_test(res={"musa": "S5000"}, num_cards=1)
 def test_global_sort_routes_layout_invariants() -> None:
     heads, tokens, experts, top_k = 6, 333, 64, 3
     logits, expert_bias = _router_inputs(heads, tokens, experts, device=DEVICE_TYPE)
@@ -96,7 +100,7 @@ def test_global_sort_routes_layout_invariants() -> None:
         assert torch.equal(bucket, expected_tokens.to(bucket.dtype))
 
 
-@hardware_test(res={"cuda": ["B200", "H100", "L4"], "rocm": "MI325"}, num_cards=1)
+@hardware_test(res={"musa": "S5000"}, num_cards=1)
 def test_routes_drive_the_expert_kernel_identically() -> None:
     """The two route builders must produce interchangeable expert inputs."""
 

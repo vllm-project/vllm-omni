@@ -2,7 +2,10 @@
 
 Use this recipe with the vLLM-Omni checkout containing the CUDA implementation
 of `Magi2MultiHeadMoE`. The released Preview checkpoint uses 256-wide expert
-heads. CUDA runs those experts through FlashInfer automatically. With TP1 and
+heads. All CUDA routed experts require the FlashInfer operator on SM90, SM100,
+or SM120/121. The stock v0.34.0 image needs the pinned source mount below.
+SM89 GPUs, including L4 and L20X, cannot run this operator. MUSA uses its
+own backend. With TP1 and
 Ulysses SP4, each rank owns three heads and exchanges tokens through NCCL.
 
 ## Prepare the checkpoint and sources
@@ -40,6 +43,9 @@ git -C "$MAGI2_FI" fetch --depth 1 https://github.com/lishunyang12/flashinfer.gi
   d32020a583a51c5a2ff03a624e8a6dfd813f98a5
 git -C "$MAGI2_FI" checkout --detach FETCH_HEAD
 ```
+
+Set `MAGI2_TEST_SM120_WIDE=1` when running
+`tests/diffusion/models/magi2/test_flashinfer_moe.py` with this extended revision.
 
 ## Start the service
 

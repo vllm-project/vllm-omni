@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Benchmark MAGI-2 multi-head MoE route construction.
+"""Benchmark the MUSA MAGI-2 multi-head MoE route construction.
 
 Measures the native top-k reference and the stable flattened-expert sort
 used by the Triton MUSA backend. The top-k columns use the same native
@@ -15,18 +15,13 @@ Example:
 """
 
 import argparse
+import importlib
 import math
 import statistics
 from collections.abc import Callable
 
 import torch
-from vllm.triton_utils import triton
 
-from vllm_omni.diffusion.models.magi2.layers.musa.fused_moe_kernels import (
-    _reference_global_sort_routes,
-    global_sort_routes,
-    triton_mh_moe_forward,
-)
 from vllm_omni.diffusion.models.magi2.layers.native.mh_moe import (
     _reference_topk_probs_and_indices,
     compute_topk_probs_and_indices,
@@ -107,6 +102,11 @@ def print_header(args: argparse.Namespace) -> None:
 
 
 def benchmark_shape(tokens: int, args: argparse.Namespace) -> None:
+    from vllm_omni.diffusion.models.magi2.layers.musa.fused_moe_kernels import (
+        _reference_global_sort_routes,
+        global_sort_routes,
+    )
+
     device = torch.device("cuda")
     heads, experts, top_k = args.heads, args.experts, args.top_k
     logits = torch.randn(heads, tokens, experts, device=device, dtype=torch.float32)
@@ -172,6 +172,10 @@ def benchmark_expert_share(
     fused_total: float,
     reference_total: float,
 ) -> None:
+    from vllm.triton_utils import triton
+
+    from vllm_omni.diffusion.models.magi2.layers.musa.fused_moe_kernels import global_sort_routes, triton_mh_moe_forward
+
     device = torch.device("cuda")
     heads, experts = args.heads, args.experts
     flat_experts = heads * experts
@@ -205,8 +209,9 @@ def benchmark_expert_share(
 
 def main() -> None:
     args = parse_args()
-    if not torch.cuda.is_available():
-        raise RuntimeError("This benchmark requires a CUDA GPU")
+    if getattr(torch.version, "musa", None) is None or not torch.musa.is_available():
+        raise RuntimeError("This diagnostic requires MUSA. For CUDA, run benchmark_magi2_bf16_moe.py --mode dispatch.")
+    importlib.import_module("torchada")
     if args.warmup < 0 or args.iterations <= 0:
         raise ValueError("warmup must be non-negative and iterations must be positive")
     torch.manual_seed(args.seed)

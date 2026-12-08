@@ -13,17 +13,14 @@ import pytest
 import torch
 
 import vllm_omni.diffusion.models.magi2.layers.musa.mh_moe as moe
-import vllm_omni.diffusion.models.magi2.layers.musa.mh_moe as musa_moe
 from tests.diffusion.models.magi2.test_bf16_moe_wiring import _gpu_device
 from tests.helpers.mark import hardware_marks
 from vllm_omni.diffusion.models.magi2.layers.native.mh_moe import compute_topk_probs_and_indices
 from vllm_omni.diffusion.models.magi2.parallel import Magi2ParallelGroup
-from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
 
 _DEVICES = [
-    pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1)),
     pytest.param("musa", marks=hardware_marks(res={"musa": "S5000"}, num_cards=1)),
 ]
 
@@ -269,7 +266,7 @@ def test_token_major_forward_matches_head_major_reference(monkeypatch, num_token
         indices,
         packed_w13,
         down,
-        config=(musa_moe if current_omni_platform.is_musa() else moe)._BF16_MOE_CONFIG,
+        config=moe._BF16_MOE_CONFIG,
     )
 
     assert actual.shape == expected.shape == x.shape
@@ -339,7 +336,7 @@ def test_token_major_forward_matches_head_major_reference_on_device(
         packed_w13,
         down,
         moe._allocate_bf16_route_buffers(route_count, packed_w13.shape[0], 128, device),
-        config=(musa_moe if device_type == "musa" else moe)._BF16_MOE_CONFIG,
+        config=moe._BF16_MOE_CONFIG,
     )
     assert actual.is_contiguous()
     assert torch.equal(actual, expected)
@@ -367,7 +364,7 @@ def test_token_major_routes_fill_identical_blocks_on_device(monkeypatch, device_
         indices,
         packed_w13,
         down,
-        config=(musa_moe if device_type == "musa" else moe)._BF16_MOE_CONFIG,
+        config=moe._BF16_MOE_CONFIG,
     )
     assert len(launches) == 4
     (old_ids, old_experts, old_padded), (new_ids, new_experts, new_padded) = launches[0], launches[2]

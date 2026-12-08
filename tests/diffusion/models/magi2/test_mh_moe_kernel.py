@@ -7,26 +7,32 @@ import torch
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.models.magi2.layers.musa import fused_moe_kernels as kernels
 
-pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
+pytestmark = [
+    pytest.mark.core_model,
+    pytest.mark.diffusion,
+    pytest.mark.skipif(not hasattr(torch, "musa") or not torch.musa.is_available(), reason="requires MUSA"),
+]
 
 
 def _expert_inputs(tokens):
     torch.manual_seed(0)
     d_head, d_expert = 256, 1280
-    x = torch.randn(tokens, 1, d_head, device="cuda", dtype=torch.bfloat16)
-    gather_ids = torch.arange(tokens, device="cuda", dtype=torch.int32)
-    probs = torch.ones(tokens, device="cuda", dtype=torch.float32)
-    offsets = torch.tensor([0, tokens], device="cuda", dtype=torch.int64)
-    gate = torch.randn(1, d_head, d_expert, device="cuda", dtype=x.dtype) / d_head**0.5
+    x = torch.randn(tokens, 1, d_head, device="musa", dtype=torch.bfloat16)
+    gather_ids = torch.arange(tokens, device="musa", dtype=torch.int32)
+    probs = torch.ones(tokens, device="musa", dtype=torch.float32)
+    offsets = torch.tensor([0, tokens], device="musa", dtype=torch.int64)
+    gate = torch.randn(1, d_head, d_expert, device="musa", dtype=x.dtype) / d_head**0.5
     up = torch.randn_like(gate) / d_head**0.5
-    down = torch.randn(1, d_expert, d_head, device="cuda", dtype=x.dtype) / d_expert**0.5
+    down = torch.randn(1, d_expert, d_head, device="musa", dtype=x.dtype) / d_expert**0.5
     return x, gather_ids, probs, offsets, gate, up, down
 
 
-@hardware_test(res={"cuda": ["B200", "H100", "H200", "L4"]}, num_cards=1)
+@hardware_test(res={"musa": "S5000"}, num_cards=1)
 @pytest.mark.parametrize("tokens", [1, 65, 129])
 @pytest.mark.parametrize("deterministic", [False, True])
 def test_released_expert_shape_matches_torch(monkeypatch, tokens, deterministic):
+    if not deterministic and tuple(int(v) for v in kernels.triton.__version__.split(".")[:2]) < (3, 6):
+        pytest.skip("Triton-MUSA < 3.6 does not support BF16 atomic_add")
     args = _expert_inputs(tokens)
     x = args[0]
     monkeypatch.setattr(kernels, "_RESOLVED_BLOCK_CONFIG", {})
@@ -43,9 +49,11 @@ def test_released_expert_shape_matches_torch(monkeypatch, tokens, deterministic)
     torch.testing.assert_close(repeated, expected, atol=2e-2, rtol=2e-2)
 
 
-@hardware_test(res={"cuda": ["B200", "H100", "H200", "L4"]}, num_cards=1)
+@hardware_test(res={"musa": "S5000"}, num_cards=1)
 @pytest.mark.parametrize("deterministic", [False, True])
 def test_resource_rejection_retries_real_kernel_and_caches(monkeypatch, deterministic):
+    if not deterministic and tuple(int(v) for v in kernels.triton.__version__.split(".")[:2]) < (3, 6):
+        pytest.skip("Triton-MUSA < 3.6 does not support BF16 atomic_add")
     args = _expert_inputs(65)
     original_kernel = kernels._mh_moe_kernel
     attempts = []

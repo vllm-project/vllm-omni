@@ -13,6 +13,8 @@ from tests.diffusion.models.magi2.test_native_packing import (
     _tiny_sampler,
 )
 from tests.helpers.mark import hardware_marks
+from vllm_omni.diffusion.models.magi2 import modeling_magi2
+from vllm_omni.diffusion.models.magi2.layers.native.mh_moe import Magi2MultiHeadMoE as NativeMoE
 from vllm_omni.diffusion.models.magi2.sampler_magi2 import CFGConfig
 from vllm_omni.platforms import current_omni_platform
 
@@ -36,7 +38,8 @@ def _cuda_steps(sampler, tensors=_sampler_tensors):
     ]
 
 
-def test_inductor_regions_match_eager_in_deterministic_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_dense_inductor_regions_match_eager_with_reference_moe(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(modeling_magi2, "Magi2MultiHeadMoE", NativeMoE)
     monkeypatch.setenv("MAGI2_DETERMINISTIC", "1")
     model = _tiny_model(params_dtype=torch.bfloat16).cuda()
     sampler = _tiny_sampler(model)

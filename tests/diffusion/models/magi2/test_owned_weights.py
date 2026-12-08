@@ -262,7 +262,6 @@ def test_owned_bank_forward_matches_the_unowned_module():
 @pytest.mark.parametrize(
     "device_type",
     [
-        pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1)),
         pytest.param("musa", marks=hardware_marks(res={"musa": "S5000"}, num_cards=1)),
     ],
 )

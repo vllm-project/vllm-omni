@@ -10,6 +10,8 @@ from functools import cache
 
 import torch
 
+from vllm_omni.platforms import current_omni_platform
+
 from ...parallel import Magi2ParallelGroup
 from ..native.mh_moe import Magi2MultiHeadMoE as NativeMagi2MultiHeadMoE
 from ..native.mh_moe import Magi2MultiHeadMoEConfig
@@ -22,9 +24,21 @@ def _flashinfer_ops():
     except ImportError as exc:
         raise RuntimeError(
             "MAGI-2 CUDA routed MoE requires FlashInfer with multi_head_latent_moe and the CuTe DSL backend. "
-            "Install the revision documented in the MAGI-2 model guide."
+            "See recipes/SandAI/MAGI-2-preview-CUDA.md for the tested revision and installation."
         ) from exc
     return prepare_multi_head_latent_moe_weights, multi_head_latent_moe
+
+
+def require_flashinfer_moe(device_id: int) -> None:
+    """Check the CUDA worker before downloading the checkpoint or allocating expert weights."""
+    capability = current_omni_platform.get_device_capability(device_id)
+    if capability is None or capability.major not in (9, 10, 12):
+        sm = "unknown" if capability is None else f"SM{capability.major}{capability.minor}"
+        raise RuntimeError(
+            f"MAGI-2 CUDA routed MoE requires FlashInfer on SM90, SM100 or SM120/121; got {sm}. "
+            "See recipes/SandAI/MAGI-2-preview-CUDA.md for supported GPUs."
+        )
+    _flashinfer_ops()
 
 
 class Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):

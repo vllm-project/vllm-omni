@@ -31,9 +31,10 @@ def fake_platform(device_type: str, available: bool = True):
     )
 
 
-def config():
+@pytest.fixture
+def config(tmp_path):
     return OmniDiffusionConfig(
-        model="/unused/checkpoint",
+        model=str(tmp_path),
         parallel_config=DiffusionParallelConfig(tensor_parallel_size=2, ulysses_degree=2),
     )
 
@@ -50,24 +51,30 @@ def stop_before_weights(monkeypatch):
 
 @pytest.mark.cpu
 @pytest.mark.parametrize("device_type", ["cuda", "musa"])
-def test_constructor_uses_selected_device(monkeypatch, device_type):
+def test_constructor_uses_selected_device(monkeypatch, device_type, config):
+    check_moe = Mock()
+    monkeypatch.setattr("vllm_omni.diffusion.models.magi2.layers.cuda.mh_moe.require_flashinfer_moe", check_moe)
     monkeypatch.setattr(pipeline, "current_omni_platform", fake_platform(device_type))
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 2)
     resolver = stop_before_weights(monkeypatch)
     pipe = pipeline.Magi2Pipeline.__new__(pipeline.Magi2Pipeline)
     with pytest.raises(ResolvedDeviceError):
-        pipe.__init__(od_config=config())
+        pipe.__init__(od_config=config)
     assert pipe.device_str == f"{device_type}:2"
     resolver.assert_called_once()
+    if device_type == "cuda":
+        check_moe.assert_called_once_with(2)
+    else:
+        check_moe.assert_not_called()
 
 
 @pytest.mark.cpu
 @pytest.mark.parametrize("device_type,available", [("cuda", False), ("musa", False), ("cpu", True)])
-def test_constructor_rejects_unsupported_or_unavailable(monkeypatch, device_type, available):
+def test_constructor_rejects_unsupported_or_unavailable(monkeypatch, device_type, available, config):
     monkeypatch.setattr(pipeline, "current_omni_platform", fake_platform(device_type, available))
     resolver = stop_before_weights(monkeypatch)
     with pytest.raises(RuntimeError, match="requires an accelerator"):
-        pipeline.Magi2Pipeline(od_config=config())
+        pipeline.Magi2Pipeline(od_config=config)
     resolver.assert_not_called()
 
 
@@ -148,13 +155,13 @@ def test_bundled_flash_attention_requires_cuda_platform(monkeypatch, device_type
 
 
 @hardware_test(res={"musa": "S5000"}, num_cards=1)
-def test_actual_musa_constructor_selects_device(monkeypatch):
+def test_actual_musa_constructor_selects_device(monkeypatch, config):
     require_musa()
     assert pipeline.current_omni_platform.is_musa()
     stop_before_weights(monkeypatch)
     pipe = pipeline.Magi2Pipeline.__new__(pipeline.Magi2Pipeline)
     with pytest.raises(ResolvedDeviceError):
-        pipe.__init__(od_config=config())
+        pipe.__init__(od_config=config)
     assert pipe.device_str == f"musa:{torch.accelerator.current_device_index()}"
 
 
