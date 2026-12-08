@@ -7,13 +7,17 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
 from fastapi import WebSocket, WebSocketDisconnect
 
+from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 from vllm_omni.diffusion.models.hy_nomas.configuration_hy_nomas import HyNomasARConfig
 from vllm_omni.entrypoints.openai.serving_video import _config_value, _stage_diffusion_model_class_name
+from vllm_omni.experimental.ar_diffusion.engine import ARDiffusionEngine
+from vllm_omni.experimental.ar_diffusion.runner import ARDiffusionModelRunner
 from vllm_omni.experimental.ar_diffusion.session import ARDiffusionSession, ARDiffusionSessionEvent
 from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionControlInput
 from vllm_omni.outputs import OmniRequestOutput
@@ -25,8 +29,13 @@ def timeline_stage(stages: list[Any]) -> tuple[int, HyNomasARConfig]:
             continue
         config = _config_value(stage, "diffusion_config") or _config_value(stage, "engine_args")
         custom = _config_value(config, "custom_pipeline_args") or {}
-        ar_backends = ("ar_diffusion", "vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine")
-        if _config_value(config, "engine_backend") not in ar_backends:
+        backend = _config_value(config, "engine_backend")
+        routing = SimpleNamespace(
+            engine_backend=ARDiffusionEngine if backend == "ar_diffusion" else backend,
+            diffusion_model_runner_cls=_config_value(config, "diffusion_model_runner_cls"),
+        )
+        runner_cls = DiffusionEngine.resolve_model_runner_class(routing)
+        if not issubclass(runner_cls, ARDiffusionModelRunner):
             raise ValueError("Timeline sessions require an AR-Diffusion stage.")
         if _config_value(config, "step_execution", False) or _config_value(config, "streaming_output", False):
             raise ValueError("Timeline sessions require step_execution=false and streaming_output=false.")

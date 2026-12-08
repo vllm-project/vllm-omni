@@ -18,6 +18,7 @@ from websockets.exceptions import ConnectionClosedError
 
 from vllm_omni.entrypoints.openai.serving_video_output_stream import OmniStreamingVideoOutputHandler
 from vllm_omni.entrypoints.openai.video.generation.timeline import TimelineSession
+from vllm_omni.experimental.ar_diffusion.engine import AR_DIFFUSION_MODEL_RUNNER_CLS
 from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionChunkMetadata, ARDiffusionTickRequest
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.outputs import OmniRequestOutput
@@ -188,12 +189,22 @@ async def test_disconnect_aborts_inflight_timeline_tick_before_closing_session()
 
 
 @pytest.mark.parametrize("model_class", ["HyNomasPipeline", "HyNomasModularPipeline"])
-def test_timeline_client_replaces_received_segment_and_preserves_every_pts(monkeypatch, tmp_path, model_class):
+@pytest.mark.parametrize(
+    ("backend", "runner"),
+    [("ar_diffusion", None), ("default", AR_DIFFUSION_MODEL_RUNNER_CLS)],
+    ids=["legacy-backend", "explicit-runner"],
+)
+def test_timeline_client_replaces_received_segment_and_preserves_every_pts(
+    monkeypatch, tmp_path, model_class, backend, runner
+):
     examples = Path(__file__).resolve().parents[3] / "examples/online_serving/streaming_video_generation"
     monkeypatch.syspath_prepend(str(examples))
     client = importlib.import_module("streaming_video_client")
     engine = Engine()
-    engine.stage_configs[0].diffusion_config.model_class_name = model_class
+    stage_config = engine.stage_configs[0].diffusion_config
+    stage_config.model_class_name = model_class
+    stage_config.engine_backend = backend
+    stage_config.diffusion_model_runner_cls = runner
     target = tmp_path / "timeline.mp4"
     commands = [
         {"type": "session.next", "camera_trajectory": "pan_left"},
@@ -330,7 +341,8 @@ def test_timeline_rejects_invalid_start_before_generation(overrides, reason):
 
 
 @pytest.mark.parametrize(
-    "option", ["wrong_model", "wrong_backend", "step_execution", "streaming_output", "disabled", "replicated"]
+    "option",
+    ["wrong_model", "wrong_backend", "wrong_runner", "step_execution", "streaming_output", "disabled", "replicated"],
 )
 def test_timeline_rejects_unsupported_deployment_before_generation(option):
     engine = Engine()
@@ -339,6 +351,8 @@ def test_timeline_rejects_unsupported_deployment_before_generation(option):
         config.model_class_name = "OtherPipeline"
     elif option == "wrong_backend":
         config.engine_backend = "default"
+    elif option == "wrong_runner":
+        config.diffusion_model_runner_cls = "vllm_omni.diffusion.worker.diffusion_model_runner.DiffusionModelRunner"
     elif option == "step_execution":
         config.step_execution = True
     elif option == "streaming_output":

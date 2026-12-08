@@ -167,6 +167,23 @@ def test_legacy_deploy_runner_selection(tmp_path, resolve_deploy, runner_overrid
     assert DiffusionEngine.resolve_model_runner_class(config) is expected_runner
 
 
+def test_timeline_accepts_the_shipped_hy_nomas_runner(tmp_path, resolve_deploy):
+    from vllm_omni.entrypoints.openai.video.generation.timeline import timeline_stage
+
+    raw = yaml.safe_load(Path(get_deploy_config_path("hy_nomas_ar_recent.yaml")).read_text())
+    [stage] = raw["stages"]
+    stage["step_execution"] = False
+    stage["streaming_output"] = False
+    stage["custom_pipeline_args"].update(ar_enable_undo=True, ar_history_archive_max_bytes=10000)
+    deployment = tmp_path / "timeline.yaml"
+    deployment.write_text(yaml.safe_dump(raw))
+
+    config = resolve_deploy(deployment)
+    stage_id, ar = timeline_stage([{"diffusion_config": config}])
+    assert stage_id == 0
+    assert ar.enable_undo
+
+
 def test_default_engine_uses_platform_runner(monkeypatch):
     from vllm_omni.platforms import current_omni_platform
 

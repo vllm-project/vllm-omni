@@ -1547,7 +1547,7 @@ class DiffusionEngine:
             return request_id in self._out_streams
 
     @staticmethod
-    def resolve_engine_class(config: OmniDiffusionConfig) -> type[DiffusionEngine]:
+    def resolve_engine_class(config: object) -> type[DiffusionEngine]:
         """Resolve the engine class selected by ``config.engine_backend``.
 
         Mirrors ``DiffusionExecutor.get_class``: accepts ``"default"``, a
@@ -1582,7 +1582,7 @@ class DiffusionEngine:
         raise ValueError(f"Unknown engine_backend: {backend!r}")
 
     @staticmethod
-    def resolve_model_runner_class(config: OmniDiffusionConfig) -> type[DiffusionModelRunner]:
+    def resolve_model_runner_class(config: object) -> type[DiffusionModelRunner]:
         """Select the runner from the explicit override, engine default, or platform."""
         from vllm_omni.platforms import current_omni_platform
 
