@@ -335,16 +335,19 @@ with active prefill admission batching (`ar_prefill_admission_min_batch > 1`)
 or `coalesce_kstep_refill: true` raises a configuration error on AR
 stages. Inactive prefill admission settings do not conflict.
 The legacy admission-only policy retains its existing behavior when execution
-coalescing is disabled.
+coalescing is disabled. The Ascend two-card MiniCPM-o deployment explicitly
+enables K-step refill for its Talker. The policy can defer admission for one
+decode step when the batch is nearly full.
 
-Ascend Talker K-step refill can defer admission for one decode step when a batch
-is nearly full. It is selected by default where the stage has room to reach
-that batch shape and neither execution coalescing nor prefill admission
-batching is configured. Set `coalesce_kstep_refill: false` to disable this
-default.
-
-For both AR and generation schedulers, `generation_min_batch_size` must be in
-`[1, max_num_seqs]`, including when batch waiting is disabled.
+For both AR and generation schedulers, a numeric `generation_min_batch_size`
+must be in `[1, max_num_seqs]`, including when batch waiting is disabled.
+Use `auto` to target up to four requests, bounded by the effective
+`max_num_seqs`. The default target is one.
+An AR deployment can supply `ar_default_generation_min_batch_size` as a
+fallback. The fixed coalescing policy uses this target at TP1/PP1 when it fits
+the resolved capacity and neither prefill admission batching nor Talker refill coalescing
+is active. Otherwise it runs ready work immediately. An explicit
+`generation_min_batch_size` takes precedence and follows the validation above.
 
 The AR gate counts distinct input-ready streams, runnable waiting requests,
 and running requests with outstanding token work. In-flight execution alone

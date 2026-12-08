@@ -12,6 +12,9 @@ def make_encoder_graph(forward, vllm_config):
         return None
     if current_omni_platform.is_npu():
         extra = vllm_config.additional_config or {}
+        # Honor the legacy opt-out for existing deployments.
+        if extra.get("encoder_enable_npu_graph") is False:
+            return None
         max_graphs = int(extra.get("encoder_max_npu_graphs", 4))
         if max_graphs <= 0:
             return None

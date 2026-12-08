@@ -73,24 +73,39 @@ def _session_stats_error_message(event: Mapping[str, object]) -> str:
 
 
 class RealtimeEventCollector(EventCollector):
-    """Probe event collector that remembers unavailable VAD backends."""
+    """Track backend availability and model errors received on the session socket."""
 
     def __init__(self) -> None:
         super().__init__()
-        self._backend_error: dict[str, object] | None = None
+        self._terminal_error: dict[str, object] | None = None
+        self._response_count_at_model_failure: int | None = None
+        self.last_unanswered_model_error = -1
+
+    @property
+    def all_responses_done(self) -> bool:
+        return all(self.response_is_done(response_id) for response_id in self.response_ids)
+
+    @property
+    def model_failed_without_response(self) -> bool:
+        """Whether no response has opened since the last unanswered model error."""
+        return self._response_count_at_model_failure == len(self.response_ids)
 
     def add(self, event: dict[str, object] | DuplexEvent, *, received_at_s: float | None = None) -> None:
         super().add(event, received_at_s=received_at_s)
         event = self.events[-1]
         error = event.get("error")
-        if (
-            self._backend_error is None
-            and event.get("type") == "error"
-            and isinstance(error, dict)
-            and isinstance(error.get("code"), str)
-            and error.get("code") in _BACKEND_UNAVAILABLE_CODES
+        if event.get("type") != "error" or not isinstance(error, dict):
+            return
+        code = error.get("code")
+        if not isinstance(code, str):
+            return
+        if code.startswith("runtime_data_plane_") and self.all_responses_done:
+            self._response_count_at_model_failure = len(self.response_ids)
+            self.last_unanswered_model_error = len(self.events) - 1
+        if self._terminal_error is None and (
+            code in _BACKEND_UNAVAILABLE_CODES or (code == "resource_exhausted" and not self.count("session.created"))
         ):
-            self._backend_error = self.events[-1]
+            self._terminal_error = event
 
 
 class RealtimeDuplexClient:
@@ -199,9 +214,9 @@ class RealtimeDuplexClient:
         )
 
     def raise_if_reader_stopped(self) -> None:
-        """Stop waiting after a transport failure or an unavailable backend."""
+        """Stop waiting after a transport failure or terminal protocol error."""
 
-        event = self.events._backend_error
+        event = self.events._terminal_error
         if event is not None:
             error = event["error"]
             assert isinstance(error, dict)
@@ -420,7 +435,7 @@ class RealtimeDuplexClient:
     async def acknowledge_playback(self) -> None:
         session = next((e.get("session") for e in self.events.events if e.get("type") == "session.created"), None)
         capabilities = session.get("capabilities") if isinstance(session, dict) else None
-        if isinstance(capabilities, dict) and capabilities.get("supports_playback_ack") is False:
+        if not isinstance(capabilities, dict) or capabilities.get("supports_playback_ack") is not True:
             return
         for response_id in self.events.response_ids:
             pcm16 = self.events.audio_bytes(response_id)

@@ -5,6 +5,7 @@
 from types import SimpleNamespace
 
 import pytest
+import yaml
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.sched.interface import PauseState
@@ -14,6 +15,8 @@ from vllm.v1.request import RequestStatus
 
 from tests.core.sched.test_generation_scheduler_atomic_chunk import FakeAdapter, _make_request
 from tests.core.sched.test_generation_scheduler_init import _config
+from tests.helpers.stage_config import get_deploy_config_path
+from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARAsyncScheduler, OmniARScheduler, VLLMScheduler
 from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
 from vllm_omni.core.sched.output import OmniChunkCommit
@@ -94,6 +97,43 @@ def test_configuration_supports_both_transports_and_additional_config(native):
 
 
 @pytest.mark.parametrize(
+    "capacity,tp,pp,expected",
+    [(1, 1, 1, 1), (2, 1, 1, 1), (3, 1, 1, 1), (4, 1, 1, 4), (8, 2, 1, 1), (8, 1, 2, 1)],
+)
+def test_deploy_default_respects_resolved_capacity_and_topology(capacity, tp, pp, expected):
+    s = scheduler()
+    s.max_num_running_reqs = capacity
+    s.vllm_config.parallel_config.tensor_parallel_size = tp
+    s.vllm_config.parallel_config.pipeline_parallel_size = pp
+    s.vllm_config.additional_config = {"ar_default_generation_min_batch_size": 4, "generation_max_wait_ms": 8}
+    _init_policies(s)
+    assert s._generation_min_batch_size == expected
+    assert s._should_defer_ar_generation({"0"}) is (expected == 4)
+
+    if expected == 1:
+        s.vllm_config.additional_config["generation_min_batch_size"] = 4
+        with pytest.raises(ValueError, match="max_num_seqs|TP1/PP1"):
+            _init_policies(s)
+    else:
+        s.vllm_config.additional_config["generation_min_batch_size"] = 2
+        _init_policies(s)
+        assert s._generation_min_batch_size == 2
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        {"ar_prefill_admission_min_batch": 4, "ar_prefill_admission_max_wait_ms": 12},
+        {"minicpmo_talker_refill_coalesce": True},
+        {"generation_coalescing_policy": "idle_wait"},
+    ],
+)
+def test_deploy_default_yields_to_explicit_policy(policy):
+    s = scheduler(extras={"ar_default_generation_min_batch_size": 4, "generation_max_wait_ms": 8, **policy})
+    assert s._generation_min_batch_size == 1
+
+
+@pytest.mark.parametrize(
     "key,value,message",
     [
         ("generation_min_batch_size", 0, "max_num_seqs"),
@@ -153,22 +193,19 @@ def test_talker_refill_is_allowed_when_execution_coalescing_is_disabled(target, 
 
 
 @pytest.mark.parametrize(
-    "device, method, capacity, extras, expected",
+    "extras, expected",
     [
-        ("npu", "ngram", 16, {}, True),
-        ("npu", "ngram", 8, {}, False),
-        ("cuda", "ngram", 16, {}, False),
-        ("npu", "dspark", 16, {}, False),
-        ("npu", "ngram", 16, {"coalesce_kstep_refill": False}, False),
-        ("npu", "ngram", 16, knobs(), False),
-        ("npu", "ngram", 16, {"ar_prefill_admission_min_batch": 2, "ar_prefill_admission_max_wait_ms": 5}, False),
+        ({}, False),
+        ({"coalesce_kstep_refill": True}, True),
+        ({"minicpmo_talker_refill_coalesce": True, "coalesce_kstep_refill": False}, False),
     ],
 )
-def test_ascend_kstep_refill_defaults_to_one_near_full_step(monkeypatch, device, method, capacity, extras, expected):
+def test_ascend_kstep_refill_requires_opt_in_and_defers_one_near_full_step(monkeypatch, extras, expected):
+    capacity = 16
     s = scheduler(native=True, extras=extras)
-    s.vllm_config.device_config = SimpleNamespace(device_type=device)
+    s.vllm_config.device_config = SimpleNamespace(device_type="npu")
     s.vllm_config.model_config.model_stage = "tts"
-    s.vllm_config.speculative_config = SimpleNamespace(method=method, num_speculative_tokens=15)
+    s.vllm_config.speculative_config = SimpleNamespace(method="ngram", num_speculative_tokens=15)
     s.max_num_running_reqs = capacity
     s.num_spec_tokens = 15
     _init_policies(s)
@@ -587,3 +624,36 @@ def test_real_upstream_empty_step_preserves_tokens_and_emits_finished_ids(
     assert request.num_in_flight_tokens == 1
     assert request.num_output_placeholders == int(async_scheduling)
     cache.allocate_slots.assert_called_once()
+
+
+def test_turn_cuda_profile_clears_inherited_thinker_wait():
+    path = get_deploy_config_path("minicpmo_4_5_turn.yaml")
+    deploy = _apply_platform_overrides(load_deploy_config(path), "cuda")
+    settings = deploy.stages[0].engine_extras["additional_config"]
+    assert settings == {}
+    s = scheduler(extras=settings, population=2)
+    assert not s._should_defer_ar_generation({"0"})
+
+
+@pytest.mark.parametrize("cuda_override", [False, True])
+def test_derived_cuda_profile_preserves_explicit_thinker_scheduling(tmp_path, monkeypatch, cuda_override):
+    explicit = {"generation_min_batch_size": 1, "generation_max_wait_ms": 0}
+    profile: dict[str, object] = {
+        "base_config": str(get_deploy_config_path("minicpmo_4_5.yaml")),
+        "stages": [{"stage_id": 0, "additional_config": explicit}],
+    }
+    if cuda_override:
+        profile["platforms"] = {
+            "cuda": {"stages": [{"stage_id": 0, "additional_config": {"generation_max_wait_ms": 3}}]}
+        }
+    path = tmp_path / "custom.yaml"
+    path.write_text(yaml.safe_dump(profile))
+    deploy = _apply_platform_overrides(load_deploy_config(path), "cuda")
+    settings = deploy.stages[0].engine_extras["additional_config"]
+    assert settings["generation_min_batch_size"] == 1
+    assert settings["generation_max_wait_ms"] == (3 if cuda_override else 0)
+    assert settings["generation_always_wait_target_batch"] is True
+    s = scheduler(extras=settings, population=2)
+    for elapsed in (0, 0.007, 0.009):
+        monkeypatch.setattr("vllm_omni.core.sched.omni_ar_scheduler.time.monotonic", lambda: elapsed)
+        assert not s._should_defer_ar_generation({"0"})

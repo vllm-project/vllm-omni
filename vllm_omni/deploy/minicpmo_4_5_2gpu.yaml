@@ -41,6 +41,7 @@ platforms:
         max_num_seqs: 16
         engine_extras:
           additional_config:
+            coalesce_kstep_refill: true
             wide_decode_graph_max_context: 256
       - stage_id: 2
         devices: "0,1"
