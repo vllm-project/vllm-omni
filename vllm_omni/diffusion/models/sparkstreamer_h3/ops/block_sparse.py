@@ -13,7 +13,7 @@ from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 
 if TYPE_CHECKING:
-    from .config import SparkStreamerConfig
+    from ..config import SparkStreamerConfig
 
 logger = init_logger(__name__)
 
@@ -196,7 +196,7 @@ def block_sparse_attention_lut(
     v_flat = value.contiguous().view(batch * heads, key_rows, dim)
     lut_flat = lut.contiguous().view(batch * heads, n_query_blocks, maxk)
     if _TMA and block_size in (64, 128) and torch.cuda.get_device_capability(query.device)[0] == 9:
-        from .hopper_kernels import block_sparse_attention_tma
+        from .hopper_bsa import block_sparse_attention_tma
 
         tma_warps = (
             int(_WARPS_OVERRIDE) if _WARPS_OVERRIDE is not None else (num_warps or (8 if block_size >= 128 else 4))

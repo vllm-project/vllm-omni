@@ -310,7 +310,7 @@ def triton_block_sparse_attention(
     prefix_rows: int,
     current_key_start: int,
 ) -> torch.Tensor:
-    from .rola_sparse_exact import block_map_to_compact_lut, block_sparse_attention_lut
+    from .ops.block_sparse import block_map_to_compact_lut, block_sparse_attention_lut
 
     block = config.block_size
     key_blocks = block_map.shape[-1]

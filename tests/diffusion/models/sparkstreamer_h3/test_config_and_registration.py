@@ -20,7 +20,7 @@ from vllm_omni.config.stage_config import (
     merge_pipeline_deploy,
 )
 from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
-from vllm_omni.diffusion.models.sparkstreamer_h3 import attention, cache, quantization, rola, rola_sparse_exact
+from vllm_omni.diffusion.models.sparkstreamer_h3 import attention, cache, quantization, rola
 from vllm_omni.diffusion.models.sparkstreamer_h3.config import (
     SparkStreamerConfig,
     apply_runtime_config,
@@ -28,6 +28,7 @@ from vllm_omni.diffusion.models.sparkstreamer_h3.config import (
     reject_removed_switches,
     resolve_vae_two_phase,
 )
+from vllm_omni.diffusion.models.sparkstreamer_h3.ops import block_sparse as rola_sparse_exact
 from vllm_omni.diffusion.registry import _DIFFUSION_MODELS, _NO_CACHE_ACCELERATION
 from vllm_omni.quantization.factory import SUPPORTED_QUANTIZATION_METHODS, build_quant_config
 
