@@ -792,6 +792,7 @@ vllm_omni/
 │           ├── control.py           SessionControl: server VAD and the events that reconfigure it
 │           ├── append_task.py       AppendAttempt: one append in flight and the rollback its failure owes
 │           ├── input_clock.py       InputClock: model units and input acknowledgements of input-clocked sessions
+│           ├── token_trace.py       TokenTracer: the opt-in per-unit token trace (debug.unit_tokens)
 │           ├── helpers.py           pure reads and payload builders over a session
 │           ├── lease.py             DuplexLeaseState (idle TTL, disconnect grace, resume generation)
 │           └── overlap_policy.py / commit_policy.py / playback_ledger.py
@@ -1684,6 +1685,32 @@ epoch (an overlap barge-in does so too, where a session without the clock
 keeps its epoch when nothing else was running), so a called-off submission
 that already reached Stage0 has its output dropped instead of shifting the
 count.
+
+The opt-in token trace (`extra_body.trace_tokens`, `session/token_trace.py`)
+rides on the input clock's units, so it exists only for input-clocked
+sessions (`token_trace_requires_input_clock` otherwise) and is fixed at
+creation. When a session is traced, the runner shows the `TokenTracer` every
+output of the stages before the final one as it arrives
+(`unit_token_trace_step(stage_id, output)`: a plugin returns a record for a
+stage whose produced ids travel per output in its multimodal payload rather
+than in its completion's `token_ids`, e.g. a Talker's codec frames; default
+none), and the `StageProgress` of such a stage's segment end carries its
+output plus the records collected since the stage's previous segment end.
+The clock hands the tracer each segment end as it credits it to a unit, and
+every final-stage output as it hands it to the oldest speaking unit
+(`_advance_speaking`; the final stage emits per chunk, without a segment end
+per unit). The tracer asks the plugin's `unit_token_trace(stage_id, output,
+context, cursor, runtime_config, steps)` for the ids the stage consumed and
+produced (default: the deltas of the stage output's `prompt_token_ids` /
+`token_ids` within one stage request; a model whose stage prompt is built
+from embeddings, or whose produced ids are not its completion's, reports the
+real ids it has), merges a unit's entries of one stage in arrival order, and
+emits one `debug.unit_tokens` when the unit completes, before the
+acknowledgement that covers it. `token_trace_started` /
+`token_trace_stopped` bracket a traced session. The
+trace is refused unless the deploy config sets
+`duplex_session.enable_debug_events: true` (error `token_trace_disabled`),
+because it exposes the full model context.
 
 Frame-based plugins use `engine/duplex/intermediate.py::build_duplex_append_prompt`
 for the shared request identity, sequencing and config snapshots. Token budgets,

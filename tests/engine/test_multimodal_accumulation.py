@@ -153,3 +153,18 @@ def test_meta_finished_consolidates_to_latest_flag_without_cat():
     payload.consolidate_tensors(OutputModality.TEXT)
 
     assert bool(payload["meta.finished"].reshape(())) is True
+
+
+def test_codec_ids_are_a_per_chunk_snapshot_not_a_growing_stack():
+    """Code2Wav echoes the frames each chunk decoded (``meta.codec_ids``, variable length) for the
+    duplex token trace: the latest chunk's frames replace the previous chunk's instead of concatenating."""
+    accumulated = MultimodalPayload.from_dict({"audio": torch.zeros(4), "meta.codec_ids": torch.tensor([1, 2, 3])})
+    incoming = MultimodalPayload.from_dict({"audio": torch.ones(2), "meta.codec_ids": torch.tensor([4])})
+    assert accumulated is not None and incoming is not None
+
+    replace_snapshot_keys(accumulated, incoming)
+    merged = accumulated.merged_with(incoming)
+
+    assert merged["meta.codec_ids"].tolist() == [4]
+    drain_delta_payload(merged)
+    assert "meta.codec_ids" not in merged

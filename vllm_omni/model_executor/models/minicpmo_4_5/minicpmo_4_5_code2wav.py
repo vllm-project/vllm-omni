@@ -271,6 +271,15 @@ def reference_campplus_fbank_frames(max_seconds: float) -> int:
     return int(features.shape[0])
 
 
+def _host_codec_ids(value: Any) -> torch.Tensor:
+    """The codec ids of a chunk as a host tensor (they arrive from the connector as host data)."""
+    if isinstance(value, torch.Tensor):
+        return value.detach().reshape(-1).to(device="cpu", dtype=torch.long)
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        return torch.as_tensor(list(value), dtype=torch.long).reshape(-1)
+    return torch.empty(0, dtype=torch.long)
+
+
 def _codec_tensor(value: Any, fallback: torch.Tensor) -> torch.Tensor:
     # Codec ids arrive from the connector as host data. A pageable host copy
     # would block the host once per request per step; stage them pinned.
@@ -370,6 +379,11 @@ class _WorkItem:
     turn_end: bool
     has_payload: bool = True
     text_without_audio: bool = False
+    #: The bridge stamps ``trace_tokens`` on the chunks of a session whose per-unit token trace is on.
+    trace_tokens: bool = False
+    #: For such a chunk only, the codec frames it adds (host copy, the producer's left context excluded):
+    #: echoed on the output as ``meta.codec_ids`` for the trace, which cannot see the Talker's stream.
+    codec_ids: torch.Tensor = field(default_factory=lambda: torch.empty(0, dtype=torch.long))
 
 
 def _slot_resident(item: _WorkItem) -> bool:
@@ -847,15 +861,22 @@ class MiniCPMO45Code2Wav(nn.Module):
             )
         last_chunk = bool(_scalar(meta.get("last_chunk"), False))
         tts_is_last_chunk = bool(_scalar(meta.get("tts_is_last_chunk"), False))
+        trace_tokens = bool(_scalar(meta.get("trace_tokens"), False))
         codes = info.get("codes")
         audio = codes.get("audio") if isinstance(codes, Mapping) else None
         tokens = _codec_tensor(audio, segment)
+        # The frames are copied to the host only for a traced session's chunk: the echo is debug surface.
+        codec_ids = _host_codec_ids(audio) if trace_tokens else torch.empty(0, dtype=torch.long)
         if int(_scalar(meta.get("code_flat_numel"), tokens.numel())) == 0:
             # The generation scheduler reserves one placeholder token for an
             # empty terminal or segment-boundary chunk. The producer's
             # explicit length is the authority, so do not decode that
             # placeholder as codec data.
             tokens = segment.new_empty(0, dtype=torch.long)
+            codec_ids = codec_ids[:0]
+        # The producer prepends the previous chunk's tail as left context (or
+        # silence on the first chunk); only the frames after it are new.
+        codec_ids = codec_ids[int(_scalar(meta.get("codec_left_context_frames"), 0)) :]
         previous = self._states.get(state_id)
         if previous is None:
             if chunk_seq != 0:
@@ -921,6 +942,7 @@ class MiniCPMO45Code2Wav(nn.Module):
             prompt_wav=prompt_wav,
             last_chunk=last_chunk,
             tokens=tokens,
+            codec_ids=codec_ids,
             previous=previous,
             runtime_prompt_key=runtime_prompt_key,
             duplex_epoch=int(_scalar(meta.get("duplex_epoch"), -1)),
@@ -930,6 +952,7 @@ class MiniCPMO45Code2Wav(nn.Module):
             segment_end=bool(_scalar(meta.get("segment_end"), False)),
             turn_end=bool(_scalar(meta.get("turn_end"), False)),
             text_without_audio=bool(_scalar(meta.get(TEXT_WITHOUT_AUDIO_KEY), False)),
+            trace_tokens=trace_tokens,
         )
 
     @staticmethod
@@ -1609,27 +1632,31 @@ class MiniCPMO45Code2Wav(nn.Module):
             else:
                 self._states[request_id] = state
         sample_rate_tensor = torch.as_tensor(sample_rate, dtype=torch.int32)
-        return OmniOutput(
-            text_hidden_states=None,
-            multimodal_outputs={
-                "model_outputs": outputs,
-                "sr": [sample_rate_tensor.clone() for _ in outputs],
-                # Generation runner wire payloads are flat and tensor-only.
-                # Dotted metadata keys are unflattened again by the output
-                # processor before the full-duplex data plane consumes them.
-                "meta.duplex_epoch": [torch.tensor(item.duplex_epoch, dtype=torch.int32) for item in items],
-                "meta.duplex_turn_id": [torch.tensor(item.duplex_turn_id, dtype=torch.int32) for item in items],
-                "meta.llm_output_text_utf8": [item.segment_text_utf8 for item in items],
-                "meta.tts_is_last_chunk": [torch.tensor(item.tts_is_last_chunk, dtype=torch.bool) for item in items],
-                "meta.duplex_audio_cache_epoch": [torch.tensor(item.cache_epoch, dtype=torch.int64) for item in items],
-                "meta.duplex_audio_chunk_seq": [torch.tensor(item.chunk_seq, dtype=torch.int64) for item in items],
-                "meta.segment_end": [torch.tensor(item.segment_end, dtype=torch.bool) for item in items],
-                "meta.turn_end": [torch.tensor(item.turn_end, dtype=torch.bool) for item in items],
-                f"meta.{TEXT_WITHOUT_AUDIO_KEY}": [
-                    torch.tensor(item.text_without_audio, dtype=torch.bool) for item in items
-                ],
-            },
-        )
+        multimodal_outputs: dict[str, Any] = {
+            "model_outputs": outputs,
+            "sr": [sample_rate_tensor.clone() for _ in outputs],
+            # Generation runner wire payloads are flat and tensor-only.
+            # Dotted metadata keys are unflattened again by the output
+            # processor before the full-duplex data plane consumes them.
+            "meta.duplex_epoch": [torch.tensor(item.duplex_epoch, dtype=torch.int32) for item in items],
+            "meta.duplex_turn_id": [torch.tensor(item.duplex_turn_id, dtype=torch.int32) for item in items],
+            "meta.llm_output_text_utf8": [item.segment_text_utf8 for item in items],
+            "meta.tts_is_last_chunk": [torch.tensor(item.tts_is_last_chunk, dtype=torch.bool) for item in items],
+            "meta.duplex_audio_cache_epoch": [torch.tensor(item.cache_epoch, dtype=torch.int64) for item in items],
+            "meta.duplex_audio_chunk_seq": [torch.tensor(item.chunk_seq, dtype=torch.int64) for item in items],
+            "meta.segment_end": [torch.tensor(item.segment_end, dtype=torch.bool) for item in items],
+            "meta.turn_end": [torch.tensor(item.turn_end, dtype=torch.bool) for item in items],
+            f"meta.{TEXT_WITHOUT_AUDIO_KEY}": [
+                torch.tensor(item.text_without_audio, dtype=torch.bool) for item in items
+            ],
+        }
+        if any(item.trace_tokens for item in items):
+            # The frames each chunk decoded (left context excluded), for the chunks the bridge
+            # stamped as traced: the Talker's codec stream is otherwise invisible to the
+            # orchestrator (the async-chunk connector carries it worker to worker), and the
+            # duplex token trace reports it from here. Untraced chunks in the batch echo nothing.
+            multimodal_outputs["meta.codec_ids"] = [item.codec_ids for item in items]
+        return OmniOutput(text_hidden_states=None, multimodal_outputs=multimodal_outputs)
 
     def on_requests_finished(self, finished_req_ids: set[str] | list[str]) -> None:
         for request_id in finished_req_ids:
