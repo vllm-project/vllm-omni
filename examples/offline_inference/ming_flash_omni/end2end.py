@@ -342,10 +342,13 @@ def main(args):
     with closing(Omni(**omni_kwargs)) as omni:
         sampling_params_list = all_sampling_params[: omni.num_stages]
         with profile_generation(omni, enabled=args.enable_profiler, stages=args.profiler_stages):
-            _save_outputs(omni.generate(prompts, sampling_params_list), output_dir)
+            failures = _save_outputs(omni.generate(prompts, sampling_params_list), output_dir)
+    if failures:
+        raise OSError(f"Failed writing {len(failures)} output file(s): {'; '.join(failures)}")
 
 
-def _save_outputs(outputs: Iterable[OmniRequestOutput], output_dir: str) -> None:
+def _save_outputs(outputs: Iterable[OmniRequestOutput], output_dir: str) -> list[str]:
+    failures: list[str] = []
     for output in outputs:
         if output.final_output_type == "text":
             request_id = output.request_id
@@ -365,6 +368,7 @@ def _save_outputs(outputs: Iterable[OmniRequestOutput], output_dir: str) -> None
                 print(f"Request ID: {request_id}, text saved to {out_txt}")
             except Exception as e:
                 print(f"Failed to write output file {out_txt}: {e}")
+                failures.append(f"{out_txt}: {e}")
 
         elif output.final_output_type == "audio":
             request_id = output.request_id
@@ -379,11 +383,13 @@ def _save_outputs(outputs: Iterable[OmniRequestOutput], output_dir: str) -> None
                     sf.write(output_wav, audio_numpy, samplerate=sample_rate, format="WAV")
                 except (OSError, sf.LibsndfileError) as error:
                     print(f"Failed writing audio file {output_wav}: {error}")
+                    failures.append(f"{output_wav}: {error}")
                     continue
                 print(
                     f"Request ID: {request_id}, audio saved to {output_wav} "
                     f"({len(audio_numpy) / sample_rate:.2f}s, {sample_rate}Hz)"
                 )
+    return failures
 
 
 def parse_args():

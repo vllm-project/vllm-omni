@@ -10,7 +10,7 @@ import numpy as np
 from PIL import Image
 from vllm.assets.audio import AudioAsset
 from vllm.assets.image import ImageAsset
-from vllm.assets.video import VideoAsset, video_to_ndarrays
+from vllm.assets.video import VideoAsset, video_get_metadata, video_to_ndarrays
 from vllm.multimodal.image import convert_image_mode
 from vllm.multimodal.media.audio import load_audio
 
@@ -107,12 +107,13 @@ def build_multimodal_prompt(
     media: dict[str, object] = {}
     if "video" in modalities:
         if video_path:
-            media["video"] = video_to_ndarrays(video_path, num_frames=num_frames)
+            frames = video_to_ndarrays(video_path, num_frames=num_frames)
+            media["video"] = frames if minicpm else (frames, video_get_metadata(video_path, num_frames=num_frames))
             if video_audio:
                 media["audio"] = _read_audio(video_path, sampling_rate)
         else:
             asset = VideoAsset(name="baby_reading", num_frames=num_frames)
-            media["video"] = asset.np_ndarrays
+            media["video"] = asset.np_ndarrays if minicpm else (asset.np_ndarrays, asset.metadata)
             if video_audio:
                 media["audio"] = (asset.get_audio(sampling_rate=sampling_rate), sampling_rate)
         if video_audio:

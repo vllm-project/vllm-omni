@@ -62,10 +62,13 @@ def test_prompt_matches_supplied_media(
     audio_path.touch()
     waveform = np.array([0.25, -0.25], dtype=np.float32)
     frames = np.zeros((4, 4, 4, 3), dtype=np.uint8)
+    video_meta = {"total_num_frames": 4, "fps": 2.0, "duration": 2.0, "frames_indices": [0, 1, 2, 3]}
     decode_audio = Mock(return_value=(waveform, 8000))
     decode_video = Mock(return_value=frames)
+    decode_video_meta = Mock(return_value=video_meta)
     monkeypatch.setattr(multimodal_chat, "load_audio", decode_audio)
     monkeypatch.setattr(multimodal_chat, "video_to_ndarrays", decode_video)
+    monkeypatch.setattr(multimodal_chat, "video_get_metadata", decode_video_meta)
     demo_clip = (np.ones(3), 16000)
     demo_audio = Mock(return_value=Mock(audio_and_sample_rate=demo_clip))
     monkeypatch.setattr(multimodal_chat, "AudioAsset", demo_audio)
@@ -113,7 +116,16 @@ def test_prompt_matches_supplied_media(
         assert data["image"].getpixel((0, 0)) == (123, 123, 123)
     if "video" in data:
         decode_video.assert_called_once_with(str(video_path), num_frames=4)
-        assert repeated["multi_modal_data"]["video"] is data["video"] is frames
+        if model == "minicpmo":
+            decode_video_meta.assert_not_called()
+            assert repeated["multi_modal_data"]["video"] is data["video"] is frames
+        else:
+            decode_video_meta.assert_called_once_with(str(video_path), num_frames=4)
+            actual_frames, actual_meta = data["video"]
+            repeated_frames, repeated_meta = repeated["multi_modal_data"]["video"]
+            assert actual_frames is frames and repeated_frames is frames
+            assert actual_meta == video_meta and repeated_meta == video_meta
+            assert repeated_meta is not actual_meta
     if "audio" in data:
         decode_audio.assert_called_once_with(str(audio_path), sr=8000)
         if query == "use_multi_audios":
@@ -132,14 +144,24 @@ def test_prompt_matches_supplied_media(
 def test_video_audio_keeps_sample_rate_and_uses_one_video_placeholder(model, local_video, monkeypatch, tmp_path):
     waveform = np.array([0.25, -0.25], dtype=np.float32)
     frames = np.zeros((2, 4, 4, 3), dtype=np.uint8)
-    asset = Mock(np_ndarrays=frames)
+    video_meta = {
+        "total_num_frames": 2,
+        "fps": 30.0,
+        "duration": 60.0,
+        "video_backend": "opencv",
+        "frames_indices": [0, 1799],
+        "do_sample_frames": False,
+    }
+    asset = Mock(np_ndarrays=frames, metadata=video_meta)
     asset.get_audio.return_value = waveform
     monkeypatch.setattr(multimodal_chat, "VideoAsset", Mock(return_value=asset))
     video_path = tmp_path / "clip.mp4"
     video_path.touch()
     decode_audio = Mock(return_value=(waveform, 8000))
+    decode_video_meta = Mock(return_value=video_meta)
     monkeypatch.setattr(multimodal_chat, "load_audio", decode_audio)
     monkeypatch.setattr(multimodal_chat, "video_to_ndarrays", Mock(return_value=frames))
+    monkeypatch.setattr(multimodal_chat, "video_get_metadata", decode_video_meta)
 
     prompt = multimodal_chat.build_multimodal_prompt(
         model,
@@ -152,14 +174,48 @@ def test_video_audio_keeps_sample_rate_and_uses_one_video_placeholder(model, loc
     assert prompt["prompt"].count(marker) == 1
     assert "<|AUDIO|>" not in prompt["prompt"] and "<|audio_pad|>" not in prompt["prompt"]
     assert prompt["mm_processor_kwargs"] == {"use_audio_in_video": True}
-    assert prompt["multi_modal_data"]["video"] is frames
+    actual_frames, actual_meta = prompt["multi_modal_data"]["video"]
+    assert actual_frames is frames
+    assert actual_meta == video_meta
     samples, rate = prompt["multi_modal_data"]["audio"]
     assert rate == 8000
     np.testing.assert_array_equal(samples, waveform)
     if local_video:
+        decode_video_meta.assert_called_once_with(str(video_path), num_frames=2)
         decode_audio.assert_called_once_with(str(video_path), sr=8000)
     else:
         asset.get_audio.assert_called_once_with(sampling_rate=8000)
+
+
+def test_qwen_local_video_metadata_preserves_sampled_fps(monkeypatch, tmp_path):
+    from transformers.video_utils import VideoMetadata
+
+    from vllm_omni.model_executor.models.qwen2_5_omni.qwen2_5_omni_thinker import _presampled_videos_hf_kwargs
+
+    video_path = tmp_path / "long_clip.mp4"
+    video_path.touch()
+    frames = np.zeros((16, 4, 4, 3), dtype=np.uint8)
+    metadata = {
+        "total_num_frames": 16,
+        "fps": 30.0,
+        "duration": 60.0,
+        "video_backend": "opencv",
+        "frames_indices": np.linspace(0, 1799, 16, dtype=int).tolist(),
+        "do_sample_frames": False,
+    }
+    monkeypatch.setattr(multimodal_chat, "video_to_ndarrays", Mock(return_value=frames))
+    monkeypatch.setattr(multimodal_chat, "video_get_metadata", Mock(return_value=metadata))
+    monkeypatch.setattr(multimodal_chat, "load_audio", Mock(return_value=(np.zeros(8, dtype=np.float32), 16000)))
+
+    prompt = multimodal_chat.build_multimodal_prompt(
+        "qwen2_5_omni", "use_audio_in_video", video_path=str(video_path), num_frames=16
+    )
+    actual_frames, actual_meta = prompt["multi_modal_data"]["video"]
+    assert actual_frames is frames
+    video_metadata = VideoMetadata(**{k: v for k, v in actual_meta.items() if k != "do_sample_frames"})
+    hf_kwargs = _presampled_videos_hf_kwargs({"video_metadata": [video_metadata]}, {"use_audio_in_video": True})
+    assert hf_kwargs["videos_kwargs"]["do_sample_frames"] is False
+    assert hf_kwargs["videos_kwargs"]["fps"] == pytest.approx(16.0 / 60.0)
 
 
 @pytest.mark.parametrize("example_name", ["qwen2_5_omni", "qwen3_omni"])

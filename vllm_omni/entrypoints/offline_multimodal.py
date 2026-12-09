@@ -13,6 +13,7 @@ from vllm import SamplingParams
 
 from vllm_omni.entrypoints.omni import Omni
 from vllm_omni.inputs.data import OmniTextPrompt
+from vllm_omni.metrics.definitions import resolve_audio_sample_rate
 from vllm_omni.model_extras.multimodal_chat import build_multimodal_prompt
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.outputs.utils import audio_to_waveform
@@ -73,6 +74,14 @@ def make_parser(
     return parser
 
 
+def _copy_media_value(value: object) -> object:
+    if isinstance(value, list):
+        return list(value)
+    if isinstance(value, tuple) and len(value) == 2 and isinstance(value[1], dict):
+        return (value[0], value[1].copy())
+    return value
+
+
 def build_prompts(args: TrackingNamespace, model_type: str) -> list[OmniTextPrompt]:
     if args.modalities is not None:
         modalities = [m.strip() for m in args.modalities.split(",") if m.strip()]
@@ -106,9 +115,7 @@ def build_prompts(args: TrackingNamespace, model_type: str) -> list[OmniTextProm
         for _ in range(args.num_prompts):
             prompt = template.copy()
             if (media := template.get("multi_modal_data")) is not None:
-                prompt["multi_modal_data"] = {
-                    key: list(value) if isinstance(value, list) else value for key, value in media.items()
-                }
+                prompt["multi_modal_data"] = {key: _copy_media_value(value) for key, value in media.items()}
             if (processor_kwargs := template.get("mm_processor_kwargs")) is not None:
                 prompt["mm_processor_kwargs"] = processor_kwargs.copy()
             prompts.append(prompt)
@@ -118,7 +125,7 @@ def build_prompts(args: TrackingNamespace, model_type: str) -> list[OmniTextProm
     return prompts
 
 
-def _save_output(output: OmniRequestOutput, directory: Path) -> None:
+def _save_output(output: OmniRequestOutput, directory: Path) -> str | None:
     if output.final_output_type == "text":
         path = directory / f"{output.request_id}.txt"
         text = output.outputs[0].text.strip()
@@ -126,20 +133,22 @@ def _save_output(output: OmniRequestOutput, directory: Path) -> None:
             path.write_text(f"Prompt:\n{output.prompt}\nvllm_text_output:\n{text}\n", encoding="utf-8")
         except OSError as error:
             print(f"Failed writing text file {path}: {error}")
-            return
+            return f"{path}: {error}"
     elif output.final_output_type == "audio":
         mm = output.multimodal_output
         if not mm or "audio" not in mm:
-            return
+            return None
         path = directory / f"output_{output.request_id}.wav"
+        sample_rate = resolve_audio_sample_rate(mm)
         try:
-            sf.write(path, audio_to_waveform(mm["audio"]).detach().numpy(), samplerate=24000)
-        except (OSError, sf.LibsndfileError) as error:
+            sf.write(path, audio_to_waveform(mm["audio"]).detach().numpy(), samplerate=sample_rate)
+        except (OSError, sf.LibsndfileError, ValueError) as error:
             print(f"Failed writing audio file {path}: {error}")
-            return
+            return f"{path}: {error}"
     else:
-        return
+        return None
     print(f"Request ID: {output.request_id}, saved {output.final_output_type} to {path}")
+    return None
 
 
 def run_multimodal(
@@ -156,6 +165,7 @@ def run_multimodal(
     engine_args = {key: explicit[key] for key in _ENGINE_OPTIONS if key in explicit}
     if trust_remote_code:
         engine_args["trust_remote_code"] = True
+    failures: list[str] = []
     with closing(
         Omni(
             model=args.model,
@@ -169,4 +179,7 @@ def run_multimodal(
             omni, enabled=args.profiler_config is not None or args.enable_profiler, stages=args.profiler_stages
         ):
             for output in omni.generate(prompts, sampling_params[: omni.num_stages], py_generator=args.py_generator):
-                _save_output(output, directory)
+                if (failure := _save_output(output, directory)) is not None:
+                    failures.append(failure)
+    if failures:
+        raise OSError(f"Failed writing {len(failures)} output file(s): {'; '.join(failures)}")

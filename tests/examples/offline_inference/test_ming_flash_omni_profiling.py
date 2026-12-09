@@ -53,7 +53,8 @@ def test_ming_profile_finishes_after_a_wav_write_fails(monkeypatch, tmp_path, sa
         assert (info.frames, info.samplerate) == (8, sample_rate or 44100)
 
     engine.stop_profile.side_effect = check_files
-    end2end.main(end2end.parse_args())
+    with pytest.raises(OSError, match="blocked.wav"):
+        end2end.main(end2end.parse_args())
     assert engine.method_calls == [
         call.start_profile(stages=[1]),
         call.generate([{"prompt": "prompt"}], ANY),

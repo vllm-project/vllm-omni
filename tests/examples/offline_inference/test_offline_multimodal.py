@@ -215,9 +215,33 @@ def test_audio_save_errors_do_not_skip_stop_profile(error_source, monkeypatch, t
         monkeypatch.setattr(offline_multimodal.sf, "write", Mock(side_effect=OSError("disk full")))
     else:
         (tmp_path / "output_fail.wav").mkdir()
-    offline_multimodal.run_multimodal(args, "qwen2_5_omni", [Mock()])
+    with pytest.raises(OSError, match="output_fail.wav"):
+        offline_multimodal.run_multimodal(args, "qwen2_5_omni", [Mock()])
     assert "Failed writing audio file" in capsys.readouterr().out
     assert (tmp_path / "after.txt").read_text().endswith("next\n")
     engine.start_profile.assert_called_once_with(stages=None)
     engine.stop_profile.assert_called_once_with(stages=None)
     engine.close.assert_called_once()
+
+
+@pytest.mark.parametrize("sample_rate", [None, 22050])
+def test_audio_save_uses_output_sample_rate(sample_rate, monkeypatch, tmp_path):
+    parser = offline_multimodal.make_parser("Qwen/Qwen3-Omni-30B-A3B-Instruct", ("text",), default_query="text")
+    args = parser.parse_args(["--output-dir", str(tmp_path)])
+    audio = MultimodalCompletionOutput(
+        index=0,
+        text="",
+        token_ids=[],
+        cumulative_logprob=None,
+        logprobs=None,
+        multimodal_output=MultimodalPayload(
+            tensors={"audio": torch.zeros(8)},
+            metadata={"sr": sample_rate} if sample_rate is not None else {},
+        ),
+    )
+    engine = Mock(spec=offline_multimodal.Omni, num_stages=1)
+    engine.generate.return_value = [OmniRequestOutput(request_id="req", final_output_type="audio", outputs=[audio])]
+    monkeypatch.setattr(offline_multimodal, "Omni", Mock(return_value=engine))
+    offline_multimodal.run_multimodal(args, "qwen3_omni_moe", [Mock()])
+    info = sf.info(tmp_path / "output_req.wav")
+    assert (info.frames, info.samplerate) == (8, sample_rate or 24000)
