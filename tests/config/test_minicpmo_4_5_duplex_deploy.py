@@ -7,6 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 
 import pytest
+from vllm.config import CUDAGraphMode
 
 from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.config.omni_config import VllmOmniConfig
@@ -259,6 +260,10 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
     monkeypatch.setattr(current_omni_platform, "device_name", platform)
     monkeypatch.setattr(current_omni_platform, "is_npu", lambda: platform == "npu")
     monkeypatch.setattr(AsyncOmniEngine, "_initialize_stages", lambda self, stage_init_timeout: None)
+    monkeypatch.setattr(
+        "vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin.supports_colocated_npu_duplex_preparation",
+        lambda device: device == 0,
+    )
     deploy = load_deploy_config(get_deploy_config_path(deploy_name))
     config = VllmOmniConfig.from_pipeline_config(
         MINICPMO_4_5_PIPELINE, user_deploy_config=deploy, cli_overrides=cli_overrides
@@ -277,6 +282,7 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
         thinker.runtime_config.additional_config = {COLOCATED_NPU_DUPLEX_KEY: True}
     if deployment == "mr1":
         code2wav.model_config.use_v2_model_runner = False
+    original_modes = {stage.stage_id: stage.compilation_config for stage in engine.stage_configs}
     engine._initialize_stages(stage_init_timeout=1)
 
     engine_args = _project_omni_stage_engine_args(thinker)
@@ -285,6 +291,43 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
     assert has_colocated_npu_duplex_placement(worker_config) is prepared
     if prepared:
         assert not engine_args.get("hf_overrides")
+        assert engine_args["compilation_config"].cudagraph_mode is CUDAGraphMode.FULL
+        assert engine_args["compilation_config"].prefill_cudagraph_capture_token_sizes == [80, 96, 160, 240, 320, 400]
+    for stage in engine.stage_configs:
+        if stage is not thinker or not prepared:
+            assert stage.compilation_config == original_modes[stage.stage_id]
+
+
+@pytest.mark.parametrize(
+    ("soc_supported", "override"),
+    [
+        (False, {}),
+        (True, {"enforce_eager": True}),
+        (True, {"compilation_config": {"cudagraph_mode": "NONE"}}),
+        (True, {"compilation_config": {"cudagraph_mode": "FULL", "prefill_cudagraph_capture_token_sizes": [96]}}),
+        (True, {"compilation_config": {"prefill_cudagraph_capture_token_sizes": []}}),
+    ],
+)
+def test_duplex_thinker_full_keeps_custom_and_unsupported_profiles(monkeypatch, soc_supported, override):
+    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setattr(
+        "vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin.supports_colocated_npu_duplex_preparation",
+        lambda device: soc_supported,
+    )
+    deploy = load_deploy_config(get_deploy_config_path(_DEPLOY))
+    config = VllmOmniConfig.from_pipeline_config(
+        MINICPMO_4_5_PIPELINE,
+        user_deploy_config=deploy,
+        cli_overrides={f"stage_0_{key}": value for key, value in override.items()},
+    )
+    thinker = config.stage_by_id(0)
+    assert thinker.compilation_config is not None
+    original = thinker.compilation_config
+    plugin = MiniCPMO45DuplexPlugin(lambda *_: None)
+    plugin.configure_pipeline(config.pipeline_config)
+    plugin.configure_resolved_stages(config.stage_configs, local_full_pipeline=True)
+    assert thinker.compilation_config is original
 
 
 @pytest.mark.parametrize("headless", [False, True], ids=["thinker-only", "headless-stage-0"])

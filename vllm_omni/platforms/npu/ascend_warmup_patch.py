@@ -63,15 +63,16 @@ _WARMUP_NAMES = (
 )
 
 
-def _probe_soc_name() -> str:
+def _probe_soc_name(device: int | None = None) -> str:
     """torch_npu device name, or "" when it cannot be read yet."""
     try:
         import torch_npu
 
-        try:
-            device = torch_npu.npu.current_device()
-        except Exception:
-            device = 0
+        if device is None:
+            try:
+                device = torch_npu.npu.current_device()
+            except Exception:
+                device = 0
         return str(torch_npu.npu.get_device_name(device))
     except Exception:
         return ""

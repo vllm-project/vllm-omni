@@ -30,10 +30,10 @@ def has_colocated_npu_duplex_placement(additional_config: Mapping[str, object]) 
     return additional_config.get(COLOCATED_NPU_DUPLEX_PLACEMENT_KEY) is MiniCPMODuplexPlacement.COLOCATED_SINGLE_NPU
 
 
-def supports_colocated_npu_duplex_preparation() -> bool:
+def supports_colocated_npu_duplex_preparation(device: int | None = None) -> bool:
     from vllm_omni.platforms.npu.ascend_warmup_patch import _probe_soc_name
 
-    soc = _probe_soc_name().strip()
+    soc = (_probe_soc_name() if device is None else _probe_soc_name(device)).strip()
     supported = soc.lower().removeprefix("ascend") == "910b1"
     logger.info(
         "MiniCPM-o Thinker duplex preparation %s on %s (requires 910B1)",
