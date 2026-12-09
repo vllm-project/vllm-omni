@@ -2697,17 +2697,7 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_service(mode):
         and any(params["dataset_name"] == "seed-tts" for params in case["benchmark_params"])
     }
     cases = {"duplex": "test_minicpmo_4_5_cuda_async_seed_tts", "turn": "test_minicpmo_4_5_cuda_turn_seed_tts"}
-    assert set(cuda_seed_tts) == {"test_minicpmo_4_5_default", *cases.values()}
-    default = cuda_seed_tts["test_minicpmo_4_5_default"]
-    default_server = default["server_params"]
-    assert default_server["extra_cli_args"][1] == "vllm_omni/deploy/minicpmo_4_5.yaml"
-    assert "--no-async-chunk" in default_server["extra_cli_args"]
-    assert default_server["update"]["async_chunk"] is False
-    assert default_server["update"]["duplex_session.max_sessions"] == 64
-    (default_c64,) = default["benchmark_params"]
-    assert (default_c64["max_concurrency"], default_c64["num_prompts"]) == ([64], [1088])
-    assert default_c64["seed_tts_wer_eval"] is True
-    assert default_c64["baseline"]["H100"]
+    assert set(cuda_seed_tts) == set(cases.values())
 
     config = cuda_seed_tts[cases[mode]]
     c1, mid, c64 = config["benchmark_params"]
@@ -2761,9 +2751,7 @@ def test_minicpmo_cuda_nightly_daily_omni_keeps_async_prefix():
 def test_minicpmo_npu_nightly_seed_tts_matrix():
     configs = json.loads((Path(__file__).parent / "test_minicpmo_4_5.json").read_text())
     by_name = {config["test_name"]: config for config in configs}
-    default = by_name["test_minicpmo_4_5_npu_default"]
     prefix = by_name["test_minicpmo_4_5_npu_async_prefix"]
-    default_params = default["benchmark_params"][0]
     prefix_by_name = {item["name"]: item for item in prefix["benchmark_params"]}
     npu_stage2 = {
         "platforms.npu.stages.2.num_replicas": 2,
@@ -2771,23 +2759,9 @@ def test_minicpmo_npu_nightly_seed_tts_matrix():
         "platforms.npu.stages.2.gpu_memory_utilization": 0.11,
     }
     topology_1card = "1 card · 3-stage · stage2: 2 replicas"
-    assert default["description"].startswith(topology_1card)
     assert prefix["description"].startswith(topology_1card)
     assert "test_minicpmo_4_5_npu_nightly_async_prefix_c32" not in by_name
     assert "test_minicpmo_4_5_npu_nightly_async_prefix_c64" not in by_name
-    assert default["mark"][0]["hardware_marks"] == {"res": {"npu": "A3"}, "num_cards": 2}
-    assert default["server_params"]["update"]["async_chunk"] is False
-    assert "--no-async-chunk" in default["server_params"]["extra_cli_args"]
-    assert default["server_params"]["update"]["duplex_session.max_sessions"] == 16
-    assert default["server_params"]["update"]["platforms.npu.stages.2.num_replicas"] == 2
-    assert {key: default["server_params"]["update"][key] for key in npu_stage2} == npu_stage2
-    assert default_params["name"] == "default-seed-tts-c16"
-    assert default_params["max_concurrency"] == [16]
-    assert default_params["num_prompts"] == [1088]
-    assert default_params["seed_tts_wer_eval"] is True
-    assert default_params["max_seed_tts_mean_wer"] == 0.05
-    assert default_params["min_seed_tts_mean_sim"] == 0.80
-    assert "tpot" in default_params["percentile-metrics"]
     assert prefix["server_params"]["extra_cli_args"][1] == "vllm_omni/deploy/minicpmo_4_5_turn.yaml"
     assert prefix["server_params"]["update"]["stages"]["0"]["enable_prefix_caching"] is True
     assert prefix["server_params"]["update"]["platforms.npu.stages.0.enable_prefix_caching"] is True
