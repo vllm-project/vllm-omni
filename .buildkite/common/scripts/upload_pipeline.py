@@ -1017,11 +1017,18 @@ def _render_comment_job(selector: str, bootstrap_path: Path) -> str:
     doc, path, step = matches[0]
     dependency = step.get("depends_on")
     branch = os.environ.get("BUILDKITE_BRANCH")
-    matches_build_branch = bool(branch and step.get("if") == f"build.branch == {json.dumps(branch)}")
+    pull_request = os.environ.get("BUILDKITE_PULL_REQUEST", "")
+    condition = step.get("if")
+    matches_build_branch = branch and condition == f"build.branch == {json.dumps(branch)}"
+    matches_pull_request = (
+        pull_request.isascii()
+        and pull_request.isdigit()
+        and (condition == f"build.pull_request.id == {json.dumps(pull_request)}")
+    )
     if (
         not (step.get("command") or step.get("commands"))
         or "skip" in step
-        or ("if" in step and not matches_build_branch)
+        or ("if" in step and not (matches_build_branch or matches_pull_request))
         or (
             dependency is not None
             and (platform != "npu" or not isinstance(dependency, str) or dependency not in BOOTSTRAP_IMAGE_BUILD_KEYS)
