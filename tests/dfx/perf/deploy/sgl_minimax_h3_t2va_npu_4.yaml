@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-# Unscheduled MiniMax-H3 T2VA candidate. Measured 2026-12-08 on 4x910B1
-# with quay.io/ascend/sglang:main-cann9.0.0-910b: fl2va, TP1 / SP4 /
+# MiniMax-H3 T2VA on A3. Measured 2026-12-08 on 4x910B1 with
+# quay.io/ascend/sglang:main-cann9.0.0-910b: fl2va, TP1 / SP4 /
 # Ulysses 4 / ring 1, laser_attn, DiT resident, text encoder
 # layerwise-offload, online AdaLN, tiled parallel VAE decode, and
 # torch.compile off. Cache-DiT stays off because --cache-dit-config is unset.
-# This file only launches the server. The comparison adapter keeps the
-# existing vLLM-Omni client. Not a CI step: the A3 comparison image remains
-# sglang-omni 0.5.23, not this SGLang Diffusion image.
+# Those serve flags are unchanged. This file only launches the server.
+# The comparison adapter keeps the existing vLLM-Omni client. CI runs it
+# on a3_npu_4 with the A3 SGLang Diffusion image, not the sglang-omni image.
 model_path: MiniMaxAI/MiniMax-H3
 serve_args:
   backend: sglang

@@ -145,11 +145,11 @@ MiniMax-H3 T2VA uses the same diffusion image on `h100_4`. The job resolves
 5.0, task `t2va`, one warmup and three measured requests at concurrency 1.
 SGLang serves fl2va weights with TP 2, Ulysses 2, `--performance-mode speed`,
 and torch.compile off. Cache-DiT stays off because `--cache-dit-config` is
-unset. The measured 4×910B1 recipe (TP 1, SP 4, Ulysses 4, laser attention,
-resident DiT) is an unscheduled candidate in
-`tests/dfx/perf/adapters/minimax_h3_t2va_npu_4.json`. It is not a weekly or
-NPU step. This pipeline's A3 image stays sglang-omni 0.5.23 rather than
-SGLang Diffusion 1.0.0 or `quay.io/ascend/sglang:main-cann9.0.0-910b`.
+unset. The measured NPU serve flags (TP 1, SP 4, Ulysses 4, laser attention,
+resident DiT) are scheduled on A3 as `perf-sglang-npu-minimax-h3-t2va-4` in
+`tests/dfx/perf/adapters/minimax_h3_t2va_npu_4.json`. That job uses
+`image-build-sglang-diffusion-npu` and `a3_npu_4`. This H100 job stays on the
+CUDA diffusion image.
 
 Rows without a matching source stay off this schedule: Qwen3-TTS 1-card C1,
 the older Qwen-Image rows, Wan2.2, and lingbot
@@ -180,7 +180,8 @@ or hardware mirrors.
 
 `BACKEND_COMPARISON_ONLY=1` does not set `BACKEND_COMPARISON_PLATFORM`. The
 first upload still builds the CUDA SGLang-Omni comparison image, the SGLang
-1.0.0 diffusion image, and `image-build-sglang-omni-npu`, and it runs the
+1.0.0 diffusion image, `image-build-sglang-omni-npu`, and
+`image-build-sglang-diffusion-npu`, and it runs the
 diffusion and NPU cases that depend on those images. Those NPU steps are not gated on `BACKEND_COMPARISON_PLATFORM=npu`.
 After the CUDA image lock is recorded, the second upload is only the CUDA
 jobs. A targeted refresh stays on the CUDA image.

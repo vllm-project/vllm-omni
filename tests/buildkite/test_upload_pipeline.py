@@ -108,6 +108,12 @@ def _render(changed_files: list[str]) -> str:
             "perf-sglang-npu-minicpm-o-seed-tts",
             "image-build-sglang-omni-npu",
         ),
+        (
+            NPU_BOOTSTRAP_STEPS,
+            "/ci-npu perf-sglang-npu-minimax-h3-t2va-4",
+            "perf-sglang-npu-minimax-h3-t2va-4",
+            "image-build-sglang-diffusion-npu",
+        ),
         (NPU_BOOTSTRAP_STEPS, "/ci-npu perf-sglang-qwen3-omni-seed-tts", None, None),
     ],
 )
@@ -161,6 +167,15 @@ def test_comment_job_upload(monkeypatch, capsys, bootstrap, body, expected, imag
                 "sglang-omni-comparison-npu:${BUILDKITE_COMMIT}-a3"
             )
             assert "build-comparison-image.sh --image-only" in image["command"]
+        elif image_key == "image-build-sglang-diffusion-npu":
+            assert job["image"] == (
+                "swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/"
+                "sglang-omni-comparison-npu:${BUILDKITE_COMMIT}-a3-sglang-diffusion"
+            )
+            assert job["agents"] == {"queue": "ascend-a3", "resource_class": "npu-4"}
+            assert "build-comparison-diffusion-image.sh --image-only" in image["command"]
+            assert "minimax_h3_t2va_npu_4.json" in command
+            assert "run_benchmark.py" in command
         else:
             plugin = next(iter(job["plugins"][0].values()))
             container_image = plugin["podSpec"]["containers"][0]["image"]
@@ -401,6 +416,13 @@ def test_npu_comparison_cases_ride_sglang_omni_yaml() -> None:
         assert f"--adapter {adapter}" in step["commands"][-1]
         assert "nvidia.com/gpu" not in rendered
         assert "mithril-h100-pool" not in rendered
+    minimax = by_key["perf-sglang-npu-minimax-h3-t2va-4"]
+    assert minimax["depends_on"] == "image-build-sglang-diffusion-npu"
+    assert minimax["mirror_hardwares"] == "a3_npu_4"
+    assert "minimax_h3_t2va_npu_4.json" in str(minimax["commands"])
+    diffusion = by_key["image-build-sglang-diffusion-npu"]
+    assert diffusion["agents"] == {"queue": "ascend-a3", "resource_class": "npu-2"}
+    assert diffusion["commands"][-1] == "bash .buildkite/npu/scripts/build-comparison-diffusion-image.sh --image-only"
     recipe = Path(".buildkite/npu/scripts/comparison_image.py").read_text()
     script = Path(".buildkite/npu/scripts/build-comparison-image.sh").read_text()
     assert "base-image-a3" in recipe

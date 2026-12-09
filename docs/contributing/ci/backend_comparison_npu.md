@@ -49,16 +49,32 @@ uploads that file. Set `BACKEND_COMPARISON_PLATFORM=npu` and leave
 `BACKEND_COMPARISON_ONLY` empty. Do not combine that request with `NIGHTLY`,
 `WEEKLY`, `NON_CRITICAL`, or `MIRROR_HW`. This is not a new Buildkite schedule.
 
-The NPU image step in that file runs `.buildkite/npu/scripts/comparison_image.py`
-through `build-comparison-image.sh --image-only`. The recipe is unchanged: a
-digest-pinned A3 base, `lmsysorg/sglang:v0.5.23-cann9.1.0-a3`. The script then
-copies that digest to
-`swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/sglang-omni-comparison-npu:${BUILDKITE_COMMIT}-a3`
-so the case steps can name the image when the file is uploaded. Case steps set
-`mirror_hardwares` to `a3_npu_2` or `a3_npu_4` and invoke
+The NPU SGLang-Omni image step in that file runs
+`.buildkite/npu/scripts/comparison_image.py` through
+`build-comparison-image.sh --image-only`. That builder still resolves
+sglang-omni main and the `base-image-a3` pin in that checkout, then installs
+sglang-omni. It copies the digest to
+`swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/sglang-omni-comparison-npu:${BUILDKITE_COMMIT}-a3`.
+MiniCPM Seed-TTS and Qwen3-TTS Base use this image.
+
+The SGLang Diffusion image step is `image-build-sglang-diffusion-npu` on queue
+`ascend-a3`. It builds `docker/Dockerfile.sglang-diffusion-npu` from the
+official A3 image
+`lmsysorg/sglang:v1.0.0-cann9.1.0-a3@sha256:549deeb92f366645e9b86d536389695fa0f717c697708e0763d3ecf11554eb4b`.
+SGLang v1.0.0 `docker/npu.Dockerfile` installs `.[all_npu]`, and
+`python/pyproject_npu.toml` sets `all_npu = ["sglang[diffusion]"]`. The image
+build checks `import sglang.multimodal_gen` and that `sgl-omni` is absent.
+Air-gapped BuildKit pulls the same tag and digest from
+`quay.nju.edu.cn/ascend/sglang`. The commit tag is
+`sglang-omni-comparison-npu:${BUILDKITE_COMMIT}-a3-sglang-diffusion`.
+This step does not install sglang-omni and does not replace the SGLang-Omni image.
+
+Case steps set `mirror_hardwares` to `a3_npu_2` or `a3_npu_4` and invoke
 `resolve_comparison_config --adapter`. The uploader expands those presets and
-points the image at the comparison tag. The weekly schedule's first upload,
-`BACKEND_COMPARISON_ONLY=1`, includes this image step and these cases without
+points each image at the comparison tag for the build that step depends on.
+SGLang-Omni cases use `${BUILDKITE_COMMIT}-a3`. The MiniMax-H3 T2VA case uses
+`${BUILDKITE_COMMIT}-a3-sglang-diffusion`. The weekly schedule's first upload,
+`BACKEND_COMPARISON_ONLY=1`, includes both image steps and these cases without
 setting `BACKEND_COMPARISON_PLATFORM`.
 
 | Case | Adapter | Class |
@@ -67,6 +83,7 @@ setting `BACKEND_COMPARISON_PLATFORM`.
 | MiniCPM duplexEval C1 | `tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_npu.json` | `npu-2` (one inference device, two Code2Wav replicas; the second card is the VL-7B judge) |
 | Qwen3-Omni Seed-TTS C64 | `tests/dfx/perf/adapters/qwen3_omni_seed_tts_npu.json` | `npu-4` (3 devices: Thinker TP2 on 0,1 and Talker plus Code2Wav on 2, matching main `platforms.npu`; there is no 3-card class) |
 | Qwen3-TTS Base C64 | `tests/dfx/perf/adapters/qwen3_tts_base_npu_c64.json` | `npu-2` |
+| MiniMax-H3 T2VA 50-step | `tests/dfx/perf/adapters/minimax_h3_t2va_npu_4.json` | `npu-4` (`a3_npu_4`, SGLang Diffusion image) |
 
 HunyuanImage AR+DiT and DiT SP4 adapters remain. Their NPU jobs stay
 unscheduled, and the CUDA jobs `perf-sglang-hunyuan-image3-ar-dit` and
@@ -82,17 +99,17 @@ serves that model with vLLM rather than SGLang Diffusion.
 MiniMax-H3-Image has official A3 vLLM rows, but issue 192 leaves the SGLang
 column empty. No NPU comparison job is scheduled for that model.
 
-MiniMax-H3 T2VA has an unscheduled SGLang candidate at
-`tests/dfx/perf/adapters/minimax_h3_t2va_npu_4.json`. The measured serve is
-4×910B1, `--model-variant fl2va`, TP 1, SP 4, Ulysses 4, ring 1,
+MiniMax-H3 T2VA is `perf-sglang-npu-minimax-h3-t2va-4` on `a3_npu_4` (queue
+`ascend-a3`). It depends on `image-build-sglang-diffusion-npu`. The adapter
+is `tests/dfx/perf/adapters/minimax_h3_t2va_npu_4.json`. The measured serve
+flags stay 4 cards, `--model-variant fl2va`, TP 1, SP 4, Ulysses 4, ring 1,
 `--attention-backend laser_attn`, a resident DiT, text-encoder layerwise
 offload, online AdaLN, and tiled parallel VAE decode, with Cache-DiT off.
-The client stays the existing vLLM-Omni workload
-`test_minimax_h3_t2v_partial_hsdp_50step_4gpu` through `run_benchmark.py`.
-No source case here matches the measured vLLM resident serve;
-`test_minimax_h3_t2v_resident_50step_4npu_a3` is not in this checkout. The
-candidate is not a step in `test-sglang-omni.yml`. The A3 comparison image
-pin stays `lmsysorg/sglang:v0.5.23-cann9.1.0-a3`.
+The client stays `test_minimax_h3_t2v_partial_hsdp_50step_4gpu` through
+`run_benchmark.py`. Reported hardware is A3. The source workload is not
+rewritten. No source case here matches the measured vLLM resident serve;
+`test_minimax_h3_t2v_resident_50step_4npu_a3` is not in this checkout.
+MiniMax-H3-Image and Qwen-Image NPU jobs are not added.
 
 CUDA steps in the same file are the issue 192 H100 rows that have a source
 JSON. They use `mirror_hardwares` and `resolve_comparison_config --adapter`,

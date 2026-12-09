@@ -962,6 +962,7 @@ SGLANG_IMAGE_KEYS = frozenset(
         "image-build-sglang-omni",
         "image-build-sglang-diffusion",
         "image-build-sglang-omni-npu",
+        "image-build-sglang-diffusion-npu",
     }
 )
 

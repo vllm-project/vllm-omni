@@ -94,8 +94,8 @@ def test_npu_candidate_keeps_the_official_request_and_measured_sglang_serve():
     assert "test_minimax_h3_t2v_resident_50step_4npu_a3" not in SOURCE.read_text()
     assert case["server_type"] == "sglang-diffusion"
     assert case["server_params"]["model"] == "MiniMaxAI/MiniMax-H3"
-    assert case["mark"][0]["hardware_marks"] == {"res": {"npu": "A2"}, "num_cards": 4}
-    assert {mark.name for mark in hardware_marks(res={"npu": "A2"}, num_cards=4)} >= {"npu", "A2", "cards_4"}
+    assert case["mark"][0]["hardware_marks"] == {"res": {"npu": "A3"}, "num_cards": 4}
+    assert {mark.name for mark in hardware_marks(res={"npu": "A3"}, num_cards=4)} >= {"npu", "A3", "cards_4"}
     assert params["name"] == "1344x768_duration5_steps50"
     assert params["dataset_name"] == "custom"
     assert params["dataset_path"] == "tests/assets/minimax_h3/perf_t2va.jsonl"
@@ -193,13 +193,28 @@ def _step_commands(document: dict) -> str:
     return "\n".join(chunks)
 
 
-def test_npu_candidate_is_not_scheduled_and_keeps_the_a3_pin():
-    pipeline = PIPELINE.read_text()
-    assert "minimax_h3_t2va_npu_4" not in _step_commands(yaml.safe_load(pipeline))
-    assert "lmsysorg/sglang:v0.5.23-cann9.1.0-a3" in pipeline
-    assert "minimax_h3_t2va_h100_4.json" in pipeline
+def test_npu_case_is_scheduled_on_the_a3_diffusion_image():
+    document = yaml.safe_load(PIPELINE.read_text())
+    by_key = {step["key"]: step for step in document["steps"]}
+    job = by_key["perf-sglang-npu-minimax-h3-t2va-4"]
+    command = "\n".join(job["commands"])
+    assert job["depends_on"] == "image-build-sglang-diffusion-npu"
+    assert job["mirror_hardwares"] == "a3_npu_4"
+    assert "minimax_h3_t2va_npu_4.json" in command
+    assert "run_benchmark.py" in command
+    assert "npu_bench.py" not in command
+    assert by_key["perf-sglang-npu-minicpm-o-seed-tts"]["depends_on"] == "image-build-sglang-omni-npu"
+    assert by_key["perf-sglang-npu-qwen3-tts-base-c64"]["depends_on"] == "image-build-sglang-omni-npu"
+    diffusion = by_key["image-build-sglang-diffusion-npu"]
+    assert diffusion["agents"] == {"queue": "ascend-a3", "resource_class": "npu-2"}
+    assert "build-comparison-diffusion-image.sh --image-only" in "\n".join(diffusion["commands"])
+    assert "minimax_h3_t2va_h100_4.json" in PIPELINE.read_text()
     npu_pipeline = (ROOT / ".buildkite/npu/pipeline-npu.yml").read_text()
     assert "minimax_h3_t2va_npu_4" not in npu_pipeline
     image_builder = (ROOT / ".buildkite/npu/scripts/comparison_image.py").read_text()
     assert 'version = stack["sglang-version"]' in image_builder
     assert "quay.io/ascend/sglang:main-cann9.0.0-910b" not in image_builder
+    dockerfile = (ROOT / "docker/Dockerfile.sglang-diffusion-npu").read_text()
+    assert "lmsysorg/sglang:v1.0.0-cann9.1.0-a3@sha256:549deeb92f366645e9b86d536389695fa0f717c697708e0763d3ecf11554eb4b" in dockerfile
+    assert "import sglang.multimodal_gen" in dockerfile
+    assert "910" not in dockerfile

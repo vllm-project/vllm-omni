@@ -33,11 +33,14 @@ image build that case already depends on. `BACKEND_COMPARISON_COMMIT` stays
 /ci-cuda perf-sglang-qwen3-omni-seed-tts
 /ci-cuda perf-sglang-minimax-h3-t2va-h100-4
 /ci-npu perf-sglang-npu-minicpm-o-seed-tts
+/ci-npu perf-sglang-npu-minimax-h3-t2va-4
 ```
 
 The first comment runs that Seed-TTS case after `image-build-sglang-omni`.
 The second runs MiniMax-H3 T2VA after `image-build-sglang-diffusion`. The
-third runs the NPU MiniCPM case after `image-build-sglang-omni-npu`. `/ci-cuda`
+third runs the NPU MiniCPM case after `image-build-sglang-omni-npu`. The
+fourth runs NPU MiniMax-H3 T2VA after `image-build-sglang-diffusion-npu`.
+`/ci-cuda`
 does not select an NPU-only comparison step, and `/ci-npu` does not select a
 CUDA comparison step.
 

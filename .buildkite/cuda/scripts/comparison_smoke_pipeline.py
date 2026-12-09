@@ -19,6 +19,11 @@ KUBERNETES_PLUGIN = "github.com/buildkite-plugins/kubernetes-buildkite-plugin"
 NPU_COMPARISON_IMAGE = (
     "swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/sglang-omni-comparison-npu:${BUILDKITE_COMMIT}-a3"
 )
+NPU_DIFFUSION_IMAGE_KEY = "image-build-sglang-diffusion-npu"
+NPU_DIFFUSION_IMAGE = (
+    "swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/"
+    "sglang-omni-comparison-npu:${BUILDKITE_COMMIT}-a3-sglang-diffusion"
+)
 DIFFUSION_IMAGE_KEY = "image-build-sglang-diffusion"
 
 # CUDA jobs the comparison schedule and the label upload actually run.
@@ -62,7 +67,9 @@ def _retarget_comparison_image(step: dict, preset: str) -> None:
                 return
         raise ValueError(f"H100 preset image is not the standard CI tag: {image}")
     if preset.startswith("a3_"):
-        step["image"] = NPU_COMPARISON_IMAGE
+        step["image"] = (
+            NPU_DIFFUSION_IMAGE if step.get("depends_on") == NPU_DIFFUSION_IMAGE_KEY else NPU_COMPARISON_IMAGE
+        )
 
 
 def _normalize_step(step: dict) -> None:
@@ -157,6 +164,20 @@ def weekly_npu_steps(rendered: dict) -> list[dict]:
     return [image, *cases]
 
 
+def weekly_npu_diffusion_steps(rendered: dict) -> list[dict]:
+    """A3 SGLang Diffusion image and the NPU cases that depend on it."""
+    image = copy.deepcopy(next(step for step in rendered["steps"] if step["key"] == NPU_DIFFUSION_IMAGE_KEY))
+    image.pop("if", None)
+    cases = []
+    for step in rendered["steps"]:
+        if step.get("depends_on") != NPU_DIFFUSION_IMAGE_KEY:
+            continue
+        job = copy.deepcopy(step)
+        job.pop("if", None)
+        cases.append(job)
+    return [image, *cases]
+
+
 def weekly_diffusion_steps(rendered: dict) -> list[dict]:
     """SGLang 1.0.0 diffusion image and the diffusion cases that depend on it."""
     image = copy.deepcopy(next(step for step in rendered["steps"] if step["key"] == DIFFUSION_IMAGE_KEY))
@@ -205,6 +226,7 @@ def comparison_pipeline(
         if only_models is None:
             steps.extend(weekly_diffusion_steps(rendered))
             steps.extend(weekly_npu_steps(rendered))
+            steps.extend(weekly_npu_diffusion_steps(rendered))
         return {"env": rendered.get("env", {}), "steps": steps}
     if environment is not None and not weekly:
         raise ValueError("An environment lock is only supported for weekly jobs")

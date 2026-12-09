@@ -265,6 +265,22 @@ def test_schedule_first_uploads_cuda_image_and_npu_cases(comparison_runner, tmp_
     minicpm = by_key["perf-sglang-npu-minicpm-o-seed-tts"]
     assert minicpm["agents"] == {"queue": "ascend-a3", "resource_class": "npu-2"}
     assert minicpm["image"].endswith("sglang-omni-comparison-npu:${BUILDKITE_COMMIT}-a3")
+    assert not minicpm["image"].endswith("-a3-sglang-diffusion")
+    qwen_tts = by_key["perf-sglang-npu-qwen3-tts-base-c64"]
+    assert qwen_tts["image"] == minicpm["image"]
+    npu_diffusion = by_key["image-build-sglang-diffusion-npu"]
+    assert "if" not in npu_diffusion
+    assert npu_diffusion["agents"] == {"queue": "ascend-a3", "resource_class": "npu-2"}
+    assert "build-comparison-diffusion-image.sh --image-only" in npu_diffusion["command"]
+    assert "build-comparison-image.sh" not in npu_diffusion["command"]
+    npu_diffusion_cases = [step for step in steps if step.get("depends_on") == "image-build-sglang-diffusion-npu"]
+    assert [step["key"] for step in npu_diffusion_cases] == ["perf-sglang-npu-minimax-h3-t2va-4"]
+    minimax = npu_diffusion_cases[0]
+    assert minimax["agents"] == {"queue": "ascend-a3", "resource_class": "npu-4"}
+    assert minimax["image"].endswith("sglang-omni-comparison-npu:${BUILDKITE_COMMIT}-a3-sglang-diffusion")
+    assert "minimax_h3_t2va_npu_4.json" in minimax["command"]
+    assert "run_benchmark.py" in minimax["command"]
+    assert "npu_bench.py" not in minimax["command"]
     diffusion = by_key["image-build-sglang-diffusion"]
     assert "if" not in diffusion
     assert "docker/Dockerfile.sglang-diffusion" in diffusion["command"]
@@ -289,7 +305,9 @@ def test_schedule_first_uploads_cuda_image_and_npu_cases(comparison_runner, tmp_
         cuda["key"],
         diffusion["key"],
         npu_image["key"],
+        npu_diffusion["key"],
         *(step["key"] for step in npu_cases),
+        *(step["key"] for step in npu_diffusion_cases),
         *(step["key"] for step in diffusion_cases),
     }
 
@@ -454,7 +472,15 @@ def test_npu_platform_uploads_sglang_omni_yaml(comparison_runner, tmp_path):
     npu = next(step for step in uploaded["steps"] if step["key"] == "perf-sglang-npu-minicpm-o-seed-tts")
     assert npu["agents"]["resource_class"] == "npu-2"
     assert npu["image"].endswith("${BUILDKITE_COMMIT}-a3")
+    assert not npu["image"].endswith("-a3-sglang-diffusion")
     assert "mirror_hardwares" not in npu
+    minimax = next(step for step in uploaded["steps"] if step["key"] == "perf-sglang-npu-minimax-h3-t2va-4")
+    assert minimax["agents"] == {"queue": "ascend-a3", "resource_class": "npu-4"}
+    assert minimax["depends_on"] == "image-build-sglang-diffusion-npu"
+    assert minimax["image"].endswith("${BUILDKITE_COMMIT}-a3-sglang-diffusion")
+    qwen_tts = next(step for step in uploaded["steps"] if step["key"] == "perf-sglang-npu-qwen3-tts-base-c64")
+    assert qwen_tts["image"] == npu["image"]
+    assert qwen_tts["depends_on"] == "image-build-sglang-omni-npu"
     assert (ROOT / "tests/dfx/perf/adapters/qwen3_omni_seed_tts_npu.json").is_file()
 
 

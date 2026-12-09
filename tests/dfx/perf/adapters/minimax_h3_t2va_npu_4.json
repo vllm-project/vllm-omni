@@ -62,10 +62,10 @@
     },
     "value": {
       "platform": "npu",
-      "resource": "A2",
+      "resource": "A3",
       "num_cards": 4
     },
-    "reason": "The measured SGLang run is 4x910B1, which this repo labels A2. Card count stays 4. The A3 comparison image is a different pin and this candidate is not scheduled on it."
+    "reason": "CI runs this candidate on A3 (a3_npu_4) with the SGLang Diffusion image. Card count stays 4. The measured serve flags stay the 4x910B1 recipe: TP 1, SP 4, Ulysses 4, ring 1, laser_attn. The source vLLM-Omni workload is unchanged."
   },
   "result_metadata": {
     "comparison_status": "candidate",
@@ -75,7 +75,7 @@
       "Measured 2026-12-08 on 4x910B1 with quay.io/ascend/sglang:main-cann9.0.0-910b. SGLang serve is fl2va, 4 NPUs, TP 1, SP 4, Ulysses 4, ring 1, attention-backend laser_attn, dit-cpu-offload false, component-residency text_encoder=layerwise-offload, component-precisions.text_encoder bf16, enable-torch-compile false, minimax-h3-adaln-online true, and VAE parallel tiled decode. Cache-DiT stays off because --cache-dit-config is unset. This is the measured recipe, not issue 192 TP 2 / SP 2.",
       "No source case in this checkout matches the measured vLLM resident serve (DiT resident, text-encoder layer offload, AdaLN host offload, USP4, no HSDP, no DLO). test_minimax_h3_t2v_resident_50step_4npu_a3 is absent. The resolver audits the only existing 50-step custom T2VA workload, test_minimax_h3_t2v_partial_hsdp_50step_4gpu. That H100 partial-HSDP serve is not rewritten and is not copied onto SGLang.",
       "The client stays that vLLM-Omni workload and run_benchmark.py: tests/assets/minimax_h3/perf_t2va.jsonl, 1344x768, num_inference_steps 50, seed 1101, flow_shift 12.0, extra_params task t2va, duration 5.0, aspect_ratio 16:9, audio_flow_shift 3.0, concurrency 1, one warmup and three measured requests, endpoint /v1/videos. The adapter adds target {short_edge: 768, aspect_ratio: 16:9, duration_seconds: 5.0}, conditions [], and seconds 5. task and audio_flow_shift stay inside the source extra_params string. npu_bench.py is not the CI client.",
-      "Unscheduled candidate. The A3 comparison image stays the sglang-omni 0.5.23 pin and is not replaced by quay.io/ascend/sglang:main-cann9.0.0-910b. No weekly or NPU step references this adapter. The measured container also bind-mounts an AdaLN cache probe patch that is not in this tree."
+      "Scheduled on A3 (a3_npu_4) through image-build-sglang-diffusion-npu. The image is official SGLang v1.0.0-cann9.1.0-a3, not the sglang-omni comparison image and not quay.io/ascend/sglang:main-cann9.0.0-910b. MiniCPM and Qwen3-TTS stay on the sglang-omni NPU image. The measured container also bind-mounts an AdaLN cache probe patch that is not in this tree."
     ]
   },
   "extra_body_additions": {
