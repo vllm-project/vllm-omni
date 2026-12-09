@@ -382,7 +382,10 @@ class DreamZeroPipeline(nn.Module, CFGParallelMixin):
         from vllm_omni.experimental.ar_diffusion.runner import ARDiffusionModelRunner
 
         # Every forward uses the AR runner's pool-backed KV state.
-        runner_cls = DiffusionEngine.resolve_model_runner_class(od_config)
+        runner_cls = DiffusionEngine.resolve_model_runner_class(
+            engine_backend=getattr(od_config, "engine_backend", None),
+            diffusion_model_runner_cls=getattr(od_config, "diffusion_model_runner_cls", None),
+        )
         if not issubclass(runner_cls, ARDiffusionModelRunner):
             raise ValueError(
                 "DreamZeroPipeline requires ARDiffusionModelRunner. Set "

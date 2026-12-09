@@ -495,7 +495,10 @@ class DiffusionWorker:
         try:
             from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 
-            model_runner_cls = DiffusionEngine.resolve_model_runner_class(self.od_config)
+            model_runner_cls = DiffusionEngine.resolve_model_runner_class(
+                engine_backend=getattr(self.od_config, "engine_backend", None),
+                diffusion_model_runner_cls=getattr(self.od_config, "diffusion_model_runner_cls", None),
+            )
             self.model_runner = model_runner_cls(
                 vllm_config=self.vllm_config,
                 od_config=self.od_config,

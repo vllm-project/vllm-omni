@@ -1547,7 +1547,7 @@ class DiffusionEngine:
             return request_id in self._out_streams
 
     @staticmethod
-    def resolve_engine_class(config: object) -> type[DiffusionEngine]:
+    def resolve_engine_class(config: OmniDiffusionConfig) -> type[DiffusionEngine]:
         """Resolve the engine class selected by ``config.engine_backend``.
 
         Mirrors ``DiffusionExecutor.get_class``: accepts ``"default"``, a
@@ -1561,8 +1561,11 @@ class DiffusionEngine:
         Returns:
             The ``DiffusionEngine`` (sub)class to instantiate.
         """
-        backend = getattr(config, "engine_backend", "default") or "default"
+        return DiffusionEngine._resolve_engine_backend(getattr(config, "engine_backend", "default"))
 
+    @staticmethod
+    def _resolve_engine_backend(backend: str | type | None) -> type[DiffusionEngine]:
+        backend = backend or "default"
         if isinstance(backend, type):
             if not issubclass(backend, DiffusionEngine):
                 raise TypeError(f"engine_backend must be a DiffusionEngine subclass. Got {backend}.")
@@ -1582,17 +1585,18 @@ class DiffusionEngine:
         raise ValueError(f"Unknown engine_backend: {backend!r}")
 
     @staticmethod
-    def resolve_model_runner_class(config: object) -> type[DiffusionModelRunner]:
+    def resolve_model_runner_class(
+        *, engine_backend: str | type | None, diffusion_model_runner_cls: str | None
+    ) -> type[DiffusionModelRunner]:
         """Select the runner from the explicit override, engine default, or platform."""
         from vllm_omni.platforms import current_omni_platform
 
         # Guard against non-string values such as unconfigured test mocks.
-        override = getattr(config, "diffusion_model_runner_cls", None)
-        if isinstance(override, str) and override:
-            return resolve_obj_by_qualname(override)
+        if isinstance(diffusion_model_runner_cls, str) and diffusion_model_runner_cls:
+            return resolve_obj_by_qualname(diffusion_model_runner_cls)
 
         try:
-            engine_class = DiffusionEngine.resolve_engine_class(config)
+            engine_class = DiffusionEngine._resolve_engine_backend(engine_backend)
         except (ImportError, AttributeError, TypeError, ValueError):
             logger.warning("engine_backend resolution failed; using platform diffusion runner", exc_info=True)
         else:

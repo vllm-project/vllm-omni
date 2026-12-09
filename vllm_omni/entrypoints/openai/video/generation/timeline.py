@@ -7,7 +7,6 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
-from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -30,11 +29,10 @@ def timeline_stage(stages: list[Any]) -> tuple[int, HyNomasARConfig]:
         config = _config_value(stage, "diffusion_config") or _config_value(stage, "engine_args")
         custom = _config_value(config, "custom_pipeline_args") or {}
         backend = _config_value(config, "engine_backend")
-        routing = SimpleNamespace(
+        runner_cls = DiffusionEngine.resolve_model_runner_class(
             engine_backend=ARDiffusionEngine if backend == "ar_diffusion" else backend,
             diffusion_model_runner_cls=_config_value(config, "diffusion_model_runner_cls"),
         )
-        runner_cls = DiffusionEngine.resolve_model_runner_class(routing)
         if not issubclass(runner_cls, ARDiffusionModelRunner):
             raise ValueError("Timeline sessions require an AR-Diffusion stage.")
         if _config_value(config, "step_execution", False) or _config_value(config, "streaming_output", False):

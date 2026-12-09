@@ -197,7 +197,10 @@ def validate_config(config: OmniDiffusionConfig) -> None:
         from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
         from vllm_omni.experimental.ar_diffusion.runner import ARDiffusionModelRunner
 
-        runner_cls = DiffusionEngine.resolve_model_runner_class(config)
+        runner_cls = DiffusionEngine.resolve_model_runner_class(
+            engine_backend=getattr(config, "engine_backend", None),
+            diffusion_model_runner_cls=getattr(config, "diffusion_model_runner_cls", None),
+        )
         if not issubclass(runner_cls, ARDiffusionModelRunner):
             raise ValueError("Hy-Nomas step execution requires ARDiffusionModelRunner.")
     text_encoder = custom.get("text_encoder")

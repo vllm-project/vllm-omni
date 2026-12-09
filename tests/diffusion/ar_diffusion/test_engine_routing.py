@@ -140,7 +140,11 @@ def test_shipped_deploy_resolves_default_engine_with_explicit_ar_runner(resolve_
     config = resolve_deploy(get_deploy_config_path(f"{name}.yaml"))
     assert config.diffusion_model_runner_cls == AR_DIFFUSION_MODEL_RUNNER_CLS
     assert DiffusionEngine.resolve_engine_class(config) is DiffusionEngine
-    assert DiffusionEngine.resolve_model_runner_class(config) is ARDiffusionModelRunner
+    runner_cls = DiffusionEngine.resolve_model_runner_class(
+        engine_backend=config.engine_backend,
+        diffusion_model_runner_cls=config.diffusion_model_runner_cls,
+    )
+    assert runner_cls is ARDiffusionModelRunner
     assert config.step_execution is step_execution
     engine = object.__new__(DiffusionEngine)
     expected_mode = DiffusionExecutionMode.STEP_BATCH if step_execution else DiffusionExecutionMode.REQUEST_BATCH
@@ -164,7 +168,11 @@ def test_legacy_deploy_runner_selection(tmp_path, resolve_deploy, runner_overrid
 
     config = resolve_deploy(legacy)
     assert DiffusionEngine.resolve_engine_class(config) is ARDiffusionEngine
-    assert DiffusionEngine.resolve_model_runner_class(config) is expected_runner
+    runner_cls = DiffusionEngine.resolve_model_runner_class(
+        engine_backend=config.engine_backend,
+        diffusion_model_runner_cls=config.diffusion_model_runner_cls,
+    )
+    assert runner_cls is expected_runner
 
 
 def test_timeline_accepts_the_shipped_hy_nomas_runner(tmp_path, resolve_deploy):
@@ -188,7 +196,12 @@ def test_default_engine_uses_platform_runner(monkeypatch):
     from vllm_omni.platforms import current_omni_platform
 
     monkeypatch.setattr(current_omni_platform, "get_diffusion_model_runner_cls", lambda: _DEFAULT_RUNNER)
-    assert DiffusionEngine.resolve_model_runner_class(OmniDiffusionConfig()) is DiffusionModelRunner
+    config = OmniDiffusionConfig()
+    runner_cls = DiffusionEngine.resolve_model_runner_class(
+        engine_backend=config.engine_backend,
+        diffusion_model_runner_cls=config.diffusion_model_runner_cls,
+    )
+    assert runner_cls is DiffusionModelRunner
 
 
 @pytest.mark.parametrize("backend", ["default", _AR_ENGINE])
