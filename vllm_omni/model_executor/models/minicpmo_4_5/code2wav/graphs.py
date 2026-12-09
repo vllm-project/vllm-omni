@@ -2149,6 +2149,7 @@ class WholeEulerCFMGraphWrapper:
                 break
             if self.query_widths and offset < self._att_capacity and any(key in w._cache for w in self._companions):
                 break
+            peer = None
             try:
                 peer = self._new_companion()
                 peer._att_capacity = self._att_capacity
@@ -2173,6 +2174,9 @@ class WholeEulerCFMGraphWrapper:
                 self._companions.append(peer)
                 available.append((stream, peer._cache[key]))
             except torch.OutOfMemoryError:
+                if peer is not None:
+                    peer._flush()
+                torch.accelerator.empty_cache()
                 self._max_companions = len(self._companions)
                 logger.info("Retaining %d secondary CFM workspaces after insufficient memory", self._max_companions)
                 break

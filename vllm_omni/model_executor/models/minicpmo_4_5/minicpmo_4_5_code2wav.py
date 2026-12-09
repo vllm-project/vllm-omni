@@ -656,7 +656,7 @@ class MiniCPMO45Code2Wav(nn.Module):
         )
         if waveform.numel() == 0:
             raise _batch_error("empty_ref_audio")
-        samples = waveform.numpy()
+        samples = np.ascontiguousarray(waveform.numpy())
         if not np.isfinite(samples).all():
             raise _batch_error("non_finite_ref_audio")
 

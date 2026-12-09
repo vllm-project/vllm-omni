@@ -22,6 +22,8 @@ def _copy_planes(src, dst, width, shape: tl.constexpr, ss, ds, block: tl.constex
 
 
 def copy_kv_planes(target: torch.Tensor, source: torch.Tensor) -> None:
+    if source.ndim != 7 or target.ndim != 7:
+        raise ValueError(f"copy_kv_planes expects 7D tensors, got {source.ndim}D and {target.ndim}D")
     width = source.shape[-1] * source.shape[-2]
     block = 1024
     _copy_planes[(triton.cdiv(width, block), source.numel() // width)](

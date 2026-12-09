@@ -6,6 +6,7 @@ import hashlib
 import os
 import tempfile
 import threading
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -18,21 +19,41 @@ logger = init_logger(__name__)
 _RUNTIME = re.compile(r"runtime-ref-[0-9a-f]{24}-[0-9]+\Z")
 
 
+def _cleanup_peer_features(
+    writer: ThreadPoolExecutor,
+    active_link: Path,
+    directory: Path,
+    local: tempfile.TemporaryDirectory,
+) -> None:
+    writer.shutdown(wait=True, cancel_futures=True)
+    try:
+        if active_link.is_symlink() and active_link.resolve() == directory.resolve():
+            active_link.unlink(missing_ok=True)
+    except OSError:
+        pass
+    local.cleanup()
+
+
 class PeerFeatures:
     def __init__(self, root: Path, replica: int, limit: int):
         self.root = root
         self.local = tempfile.TemporaryDirectory(prefix=f"worker-{replica}-", dir=root)
         self.directory = Path(self.local.name)
+        self.active_link = root / f"active-{replica}"
         self.peer = root / f"active-{1 - replica}"
         link = self.directory / "new-link"
         link.symlink_to(self.directory)
-        link.replace(root / f"active-{replica}")
+        link.replace(self.active_link)
         self.limit = limit
         self.owners = {}
         self.pending = 0
+        self._closed = False
         self.lock = threading.Lock()
         self.writer = ThreadPoolExecutor(1, thread_name_prefix="minicpm-reference-copy")
         self.hits = 0
+        self._finalizer = weakref.finalize(
+            self, _cleanup_peer_features, self.writer, self.active_link, self.directory, self.local
+        )
 
     @classmethod
     def for_engine(cls, model, profile, limit):
@@ -70,7 +91,7 @@ class PeerFeatures:
         if not _RUNTIME.fullmatch(key):
             return
         with self.lock:
-            if self.pending >= self.limit or key in self.owners:
+            if self._closed or self.pending >= self.limit or key in self.owners:
                 return
             self.pending += 1
             token = self.owners[key] = object()
@@ -84,7 +105,8 @@ class PeerFeatures:
         except (RuntimeError, OSError) as exc:
             with self.lock:
                 self.pending -= 1
-                self.owners.pop(key, None)
+                if self.owners.get(key) is token:
+                    self.owners.pop(key, None)
             logger.debug("Could not stage a peer reference: %s", exc)
 
     def _finish(self, key, token, host, ready):
@@ -95,9 +117,12 @@ class PeerFeatures:
                 temporary = Path(file.name)
             save_file(host, str(temporary))
             with self.lock:
-                if self.owners.get(key) is token:
+                if not self._closed and self.owners.get(key) is token:
                     temporary.replace(self.directory / key)
-        except (RuntimeError, OSError) as exc:
+        except Exception as exc:
+            with self.lock:
+                if self.owners.get(key) is token:
+                    self.owners.pop(key, None)
             logger.debug("Could not publish peer reference: %s", exc)
         finally:
             if temporary is not None:
@@ -110,3 +135,11 @@ class PeerFeatures:
             with self.lock:
                 self.owners.pop(key, None)
                 (self.directory / key).unlink(missing_ok=True)
+
+    def close(self) -> None:
+        with self.lock:
+            if self._closed:
+                return
+            self._closed = True
+            self.owners.clear()
+        self._finalizer()

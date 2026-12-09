@@ -24,10 +24,14 @@ See ``openai/README.md`` (utils vs helpers, no overlap).
 from io import BytesIO
 
 import numpy as np
-import pybase64
 import torch
 import torchaudio
 from vllm.logger import init_logger
+
+try:
+    import pybase64 as base64
+except ImportError:
+    import base64
 
 from vllm_omni.entrypoints.openai.protocol.audio import (
     DEFAULT_AUDIO_FORMAT,
@@ -118,7 +122,7 @@ class AudioMixin:
                 audio_data = buffer.getvalue()
 
         if base64_encode:
-            audio_data = pybase64.b64encode(audio_data).decode("ascii")
+            audio_data = base64.b64encode(audio_data).decode("ascii")
 
         return AudioResponse(
             audio_data=audio_data,

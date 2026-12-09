@@ -1022,7 +1022,7 @@ class BatchedToken2Wav(nn.Module):
                         continue
                     if len(group) == 1:
                         continue
-                    if not hasattr(self, "_reference_frontend_workers"):
+                    if getattr(self, "_reference_frontend_workers", None) is None:
                         self._reference_frontend_workers = ThreadPoolExecutor(
                             max_workers=maximum, thread_name_prefix="minicpm-ref-frontend"
                         )
@@ -1041,7 +1041,9 @@ class BatchedToken2Wav(nn.Module):
                     if len(shapes) != 1 or inputs[0][0].shape[-1] > _S3_MAX_FRAMES:
                         for key, cpu in zip(group, inputs, strict=True):
                             values = core._prepare_prompt(key[1], cpu_features=cpu)
-                            self._prompt_features[key] = PromptFeatures(key, values[0], values[2], values[3])
+                            feature = PromptFeatures(key, values[0], values[2], values[3])
+                            self._prompt_features[key] = feature
+                            self._publish_reference(key, feature)
                         continue
                     mel, length, fbank, prompt = zip(*inputs, strict=True)
                     device = self.speech_window.device
@@ -1061,6 +1063,17 @@ class BatchedToken2Wav(nn.Module):
                         self._publish_reference(key, self._prompt_features[key])
         finally:
             torch.set_default_dtype(previous_dtype)
+
+    def close(self) -> None:
+        """Release background reference-feature workers and peer exchange resources."""
+        peers = getattr(self, "_peer_features", None)
+        if peers is not None:
+            peers.close()
+        for attr in ("_reference_frontend_workers", "_cpu_prompt_pool"):
+            pool = getattr(self, attr, None)
+            if pool is not None:
+                pool.shutdown(wait=False, cancel_futures=True)
+                setattr(self, attr, None)
 
     def evict_prompt(self, prompt_cache_id: str, prompt_wav: str) -> None:
         """Release all cached artifacts associated with one prompt."""
