@@ -7,7 +7,6 @@ platforms:
     stages:
       - stage_id: 0
         enable_prefix_caching: true
-        kv_cache_memory_bytes: 12884901888  # 12 GiB
         engine_extras:
           additional_config:
             enable_per_request_rope: false

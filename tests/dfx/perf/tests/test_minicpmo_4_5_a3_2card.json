@@ -25,7 +25,10 @@
         "--init-timeout",
         "1500",
         "--log-stats"
-      ]
+      ],
+      "update": {
+        "platforms.npu.stages.0.kv_cache_memory_bytes": 12884901888
+      }
     },
     "benchmark_params": [
       {
