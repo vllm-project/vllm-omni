@@ -2133,12 +2133,13 @@ class StagePool:
         self,
         request_ids: Sequence[str],
         *,
-        count: bool,
+        count_all_statuses: bool,
     ) -> None:
-        """Count the watermark status of running requests' output since the last call.
-        If count is set, update the applicable watermarking metrics.
+        """Close a duplex reply's watermark period and update metrics.
 
-        This is only used for duplex requests currently.
+        If `count_all_statuses` is True, we publish watermarked and no-media counts.
+        Otherwise we only publish pending failures, which is needed since duplex sessions
+        have long running requests for processor states.
         """
         if not self._watermarkers:
             return
@@ -2150,9 +2151,13 @@ class StagePool:
             if request_id in self.output_processor.request_states
             and not (self._strict_watermarking and self._watermark_results.get(request_id) is WatermarkStatus.SKIPPED)
         ]
-        if count:
-            self._record_watermark_metrics(running_request_ids)
-        # Discard all request IDs from watermark results after updating count (if needed)
+        counted_ids = [
+            request_id
+            for request_id in running_request_ids
+            if count_all_statuses or self._watermark_results.get(request_id) is WatermarkStatus.SKIPPED
+        ]
+        if counted_ids:
+            self._record_watermark_metrics(counted_ids)
         for request_id in running_request_ids:
             self._watermark_results.pop(request_id, None)
 
@@ -2174,22 +2179,31 @@ class StagePool:
             raise RuntimeError(f"Missing watermarking state for active request {request_id}")
         return False
 
-    def _maybe_get_late_request_ids_for_wm_metrics(
+    def _handle_late_watermark_results(
         self,
         outputs: Sequence[OmniEngineCoreOutput | OmniRequestOutput],
-        late_output: Callable[[OmniEngineCoreOutput], bool] | None = None,
+        failed_request_ids: set[str],
+        late_output: Callable[[OmniEngineCoreOutput], bool] | None,
     ) -> set[str]:
-        """Gets the set of request IDs to be omitted from watermarking metrics.
-        This is used for duplex sessions when we don't have strict watermarking
-        turned on so that we contaminate across replies.
+        """Count late duplex failures and return IDs to exclude from the current reply.
+
+        In non-strict mode, a late failure contributes a separate skipped count.
         """
-        if late_output is not None and not self._strict_watermarking:
-            return {
-                output.request_id
-                for output in outputs
-                if isinstance(output, OmniEngineCoreOutput) and late_output(output)
-            }
-        return set()
+        if late_output is None or self._strict_watermarking:
+            return set()
+
+        late_request_ids = {
+            output.request_id for output in outputs if isinstance(output, OmniEngineCoreOutput) and late_output(output)
+        }
+        if self._prom_metrics is not None:
+            # Increment each modality's skip counter if this is a failure
+            # TODO: This should handle per modality failure as well when we implement it
+            # it in the payload watermarking. When that happens, it's probably cleanest to
+            # move this in there.
+            for _ in failed_request_ids & late_request_ids:
+                for modality in self._watermarkers:
+                    self._prom_metrics.count_request_watermark_status(modality, WatermarkStatus.SKIPPED.value)
+        return late_request_ids
 
     async def _process_watermark_outputs(
         self,
@@ -2211,8 +2225,10 @@ class StagePool:
                 try:
                     results = await asyncio.shield(worker)
                     watermark_failed_request_ids = results.failed_request_ids
-                    # For now, we filter late outputs to prevent metric contamination
-                    late_request_ids = self._maybe_get_late_request_ids_for_wm_metrics(outputs, late_output)
+                    # Check duplex lateness after watermarking because the session can advance while the worker runs.
+                    late_request_ids = self._handle_late_watermark_results(
+                        outputs, watermark_failed_request_ids, late_output
+                    )
 
                     # Update success / failure cases for requests meant to be watermarked
                     for request_id in results.watermarked_request_ids - late_request_ids:
@@ -2313,7 +2329,6 @@ class StagePool:
         if self._watermarkers:
             async with self._watermark_lock:
                 self._discard_watermark_state(watermark_abort_ids)
-
         return abort_outputs
 
     def schedule_release_request_resources(self, request_ids: list[str]) -> None:

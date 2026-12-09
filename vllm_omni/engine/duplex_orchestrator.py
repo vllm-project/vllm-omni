@@ -657,7 +657,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
     def response_done(self, session_id: str, response_status: str | None) -> None:
         """Count the watermark status of the requests spanning a session per response, since they never finish.
 
-        Like aborts and engine errors for requests, cancelled and failed responses aren't counted.
+        Cancelled and failed replies contribute only pending watermark failures.
         """
         spanning_request_ids = [
             request_id
@@ -669,7 +669,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         # Output after response.done counts toward the next response, except late output (see _is_late_output)
         completed = response_status in ("completed", "incomplete")
         for pool in self.stage_pools:
-            pool.end_watermark_period(spanning_request_ids, count=completed)
+            pool.end_watermark_period(spanning_request_ids, count_all_statuses=completed)
 
     def _is_late_output(self, output: OmniEngineCoreOutput) -> bool:
         """Whether raw output belongs to a turn below the session's current accounting cutoff.
