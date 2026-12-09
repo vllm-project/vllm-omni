@@ -117,6 +117,7 @@ RESOLUTION_PRESETS: dict[str, int] = {
     "1080p": 1440,
 }
 MODEL_VARIANTS = ("avatar-pro", "avatar-mini", "editing-pro", "editing-mini")
+QUALITY_MODES = ("exact", "near_lossless")
 
 
 # ---------------------------------------------------------------------------
@@ -183,6 +184,13 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
             and reference images keep their conditioning, per kind, so that a
             request repeating one skips its encoder. 0 keeps none. Defaults to
             4 for Mini and 0 for Pro.
+        quality (str):
+            "exact" (default) or "near_lossless". The second mode lets Mini
+            split each VAE decode across its sequence-parallel ranks, as Pro
+            does, and runs the refiner's RMS scaling in one fused kernel. Its
+            frames are not bit-identical to the exact mode's and no bound on
+            the difference is enforced; the recipe gives the measured PSNR.
+            Pro ignores the option.
     """
 
     supports_request_batch: ClassVar[bool] = False
@@ -232,6 +240,10 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         if resident is not None and not isinstance(resident, bool):
             raise ValueError("keep_models_resident must be a boolean")
         self.keep_models_resident: bool | None = resident
+        quality = cfg.get("quality", "exact")
+        if quality not in QUALITY_MODES:
+            raise ValueError(f"quality must be one of {', '.join(QUALITY_MODES)}")
+        self.near_lossless = mini and quality == "near_lossless"
         self.resident_models: dict[str, nn.Module] = {}
         self.stage_reached = False
         capacity = cfg.get("conditioning_cache_size", 4 if mini else 0)
@@ -354,7 +366,15 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
             self.model_root / "lightvae" / "decoder.safetensors",
             group=get_world_group().device_group if self.variant == "pro" else None,
             device=self.device,
+            decode_group=self.mini_decode_group(),
         )
+
+    def mini_decode_group(self):
+        """Ranks that share one Mini VAE decode in the near-lossless mode, else None."""
+        if not self.near_lossless:
+            return None
+        sp_group = get_sp_group()
+        return sp_group.device_group if sp_group.world_size > 1 else None
 
     def load_backbone(self) -> nn.Module:
         if self.variant == "pro":
@@ -388,6 +408,7 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
             device=self.device,
             task=self.task,
             cp_group=get_world_group().device_group,
+            fused_norm=self.near_lossless,
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

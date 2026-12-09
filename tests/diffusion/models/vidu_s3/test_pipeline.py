@@ -509,6 +509,20 @@ def test_text_encoder_falls_back_to_the_hugging_face_snapshot(tmp_path, monkeypa
     assert "*.safetensors" in kwargs["allow_patterns"] and kwargs["require_all"]
 
 
+def test_quality_mode_defaults_to_exact_and_rejects_unknown_names(tmp_path):
+    config = _config_for(tmp_path, "editing-mini")
+    pipeline = ViduS3Pipeline(od_config=config)
+    assert not pipeline.near_lossless
+    assert pipeline.mini_decode_group() is None
+
+    config.model_config["quality"] = "near_lossless"
+    assert ViduS3Pipeline(od_config=config).near_lossless
+
+    config.model_config["quality"] = "fast"
+    with pytest.raises(ValueError, match="quality must be one of"):
+        ViduS3Pipeline(od_config=config)
+
+
 # ---------------------------------------------------------------------------
 # Encoding stage media shapes
 # ---------------------------------------------------------------------------
@@ -944,3 +958,25 @@ def test_int8_tile_follows_the_product_size_and_the_card(monkeypatch, capability
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
     assert gemm._int8_tile(m, n, 64, torch.device("cuda", 0)) == expected
     assert gemm._int8_tile(m, n, 64, _DeviceDouble("musa", 0)) == (16, 128, 64, 4, 1)
+
+
+@pytest.mark.parametrize("size", [2, 3, 4])
+@pytest.mark.parametrize("total", [*range(4, 40), 78, 86, 90])
+def test_a_split_decode_covers_every_latent_row_once(size, total):
+    from vllm_omni.diffusion.models.vidu_s3.vae import DECODE_HALO, decode_split_widths
+
+    widths = decode_split_widths(total, size)
+    assert len(widths) == size and sum(widths) == total and min(widths) >= 1
+    rows = torch.arange(total)
+    kept = []
+    for rank, width in enumerate(widths):
+        start = sum(widths[:rank])
+        left, end = max(0, start - DECODE_HALO), min(total, start + width + DECODE_HALO)
+        kept.append(rows[left:end][start - left : start - left + width])
+    assert torch.equal(torch.cat(kept), rows)
+
+
+def test_pro_ignores_the_near_lossless_mode(tmp_path):
+    config = _config_for(tmp_path, "editing-pro", DiffusionParallelConfig(tensor_parallel_size=4))
+    config.model_config["quality"] = "near_lossless"
+    assert not ViduS3Pipeline(od_config=config).near_lossless

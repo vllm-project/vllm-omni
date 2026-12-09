@@ -12,6 +12,7 @@ import torch.distributed as dist
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from .kernels.fused import rms_scale
 from .kernels.rope import (
     RotaryPhases,
     apply_rotary,
@@ -53,6 +54,7 @@ class ViduS3DenseRefiner(nn.Module):
         task: str = "avatar",
         cp_group: dist.ProcessGroup | None = None,
         tp_group=None,
+        fused_norm: bool = False,
     ) -> None:
         super().__init__()
         if task not in ("avatar", "editing"):
@@ -111,6 +113,7 @@ class ViduS3DenseRefiner(nn.Module):
                     quantized=gemm_backend == "int8",
                     cp_group=cp_group,
                     tp_group=tp_group,
+                    fused_norm=fused_norm,
                 )
                 for _ in range(depth)
             )
@@ -343,8 +346,10 @@ class RefinerBlock(nn.Module):
         quantized: bool,
         cp_group=None,
         tp_group=None,
+        fused_norm: bool = False,
     ):
         super().__init__()
+        self.affine = rms_scale if fused_norm else refiner_affine
         self.self_attention = RefinerAttention(
             hidden,
             heads,
@@ -383,21 +388,21 @@ class RefinerBlock(nn.Module):
         if isinstance(selector, int):
             xs, xg, xms, xmg = xs[selector], xg[selector], xms[selector], xmg[selector]
             selector = None
-        video_input = refiner_affine(video, xs, selector=selector)
+        video_input = self.affine(video, xs, selector=selector)
         audio_input = None
         if audio is not None:
             audio_attn_scale, ag, ams, amg = self.a_modulation.unbind(0)
-            audio_input = refiner_affine(audio, audio_attn_scale)
+            audio_input = self.affine(audio, audio_attn_scale)
         vx, ax = self.self_attention(video_input, audio_input, video_rope, audio_rope)
-        video = refiner_affine(vx, xg, video, selector=selector)
-        video_input = refiner_affine(video, xms, selector=selector)
+        video = self.affine(vx, xg, video, selector=selector)
+        video_input = self.affine(video, xms, selector=selector)
         video_update = self.x_mlp(video_input)
-        video = refiner_affine(video_update, xmg, video, selector=selector)
+        video = self.affine(video_update, xmg, video, selector=selector)
         if audio is not None:
-            audio = refiner_affine(ax, ag, audio)
-            audio_input = refiner_affine(audio, ams)
+            audio = self.affine(ax, ag, audio)
+            audio_input = self.affine(audio, ams)
             audio_update = self.a_mlp(audio_input)
-            audio = refiner_affine(audio_update, amg, audio)
+            audio = self.affine(audio_update, amg, audio)
         return video, audio
 
 

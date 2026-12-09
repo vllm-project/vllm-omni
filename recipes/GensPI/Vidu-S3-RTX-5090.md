@@ -265,6 +265,7 @@ Startup configuration uses `model_config`:
 | `text_encoder_device` | Non-TP text encoder placement; omit under TP4 |
 | `task_type` | Optional startup check matching the variant task |
 | `keep_models_resident` | Keep the VAE, backbone and refiner loaded between stages and requests; Mini defaults to whether the card has room, Pro to `false` |
+| `quality` | `exact` (default) or `near_lossless`. `near_lossless` lets Mini split each VAE decode across its Ulysses ranks and fuses the refiner's RMS scaling. The frames are not bit-identical to `exact` and no bound is enforced: on the official examples with four ranks the frames handed to the encoder measured 41-49 dB whole-clip PSNR against `exact`, 39.9 dB for the worst frame. Pro ignores it |
 | `conditioning_cache_size` | Recent prompts, soundtracks, portraits, Editing sources and reference images whose conditioning is kept, per kind, so a request repeating one skips its encoder; `0` keeps none; default `4` for Mini, `0` for Pro |
 
 `OmniDiffusionSamplingParams` carries request sampling values:

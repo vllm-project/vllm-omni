@@ -65,3 +65,32 @@ def test_int8_linear_does_not_depend_on_the_tile(monkeypatch, dtype, group_size)
         outputs.append(gemm.int8_linear(x, weight, scale))
     assert all(torch.equal(outputs[0], other) for other in outputs[1:])
     assert outputs[0].float().abs().mean().item() > 0.05
+
+
+@pytest.mark.parametrize("with_residual", [False, True])
+@pytest.mark.parametrize("with_selector", [False, True])
+@pytest.mark.parametrize("width", [256, 200])
+def test_rms_scale_stays_within_one_bf16_step_of_the_eager_expression(with_residual, with_selector, width):
+    from vllm_omni.diffusion.models.vidu_s3.dense_refiner import refiner_affine
+    from vllm_omni.diffusion.models.vidu_s3.kernels.fused import rms_scale
+
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randn((2, 131, width), generator=generator).to("cuda", torch.bfloat16)
+    residual = torch.randn((2, 131, width), generator=generator).to("cuda", torch.bfloat16) if with_residual else None
+    if with_selector:
+        scale = torch.randn((width, 3), generator=generator).to("cuda").T
+        selector = torch.randint(0, 3, (2, 131), generator=generator).to("cuda")
+    else:
+        scale, selector = torch.randn((width,), generator=generator).to("cuda"), None
+    actual = rms_scale(x, scale, residual, selector=selector).float()
+    expected = refiner_affine(x, scale, residual, selector=selector).float()
+    step = expected.abs().clamp_min(1e-3) * 2.0**-7
+    assert bool(((actual - expected).abs() <= step).all())
+    assert (actual != expected).float().mean().item() < 1e-3
+
+
+def test_rms_scale_rejects_fp32_activations():
+    from vllm_omni.diffusion.models.vidu_s3.kernels.fused import rms_scale
+
+    with pytest.raises(ValueError, match="BF16 or FP16"):
+        rms_scale(torch.zeros((2, 8), device="cuda"), torch.ones(8, device="cuda"))
