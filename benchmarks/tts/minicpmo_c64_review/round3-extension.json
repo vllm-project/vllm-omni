@@ -1,0 +1,88 @@
+{
+  "model": "openbmb/MiniCPM-o-4_5",
+  "weights": "fb09628e98b1f55d8d5b863e0eccfcdd11bff499",
+  "hardware": "One NVIDIA RTX 6000D, physical device 0",
+  "service_order": [
+    "r3balance",
+    "r3parent",
+    "r3extend",
+    "r3stock",
+    "r3stock",
+    "r3extend",
+    "r3parent",
+    "r3balance"
+  ],
+  "arms": {
+    "r3parent": {
+      "commit": "c679df33297e312410e36b4a63636bccf0e810bf",
+      "deploy_sha256": "973dd1a8e262f4337e0f22dc7f66aaaf97bca88fa26a0b7c5df3d2f0ddc16c73"
+    },
+    "r3balance": {
+      "commit": "287ccc16b5f032321b57e2141581f70580b88349",
+      "deploy_sha256": "973dd1a8e262f4337e0f22dc7f66aaaf97bca88fa26a0b7c5df3d2f0ddc16c73"
+    },
+    "r3stock": {
+      "commit": "0d026222493b154be23a5ce806169faf572e9582",
+      "deploy_sha256": "973dd1a8e262f4337e0f22dc7f66aaaf97bca88fa26a0b7c5df3d2f0ddc16c73"
+    },
+    "r3extend": {
+      "commit": "7ea022c55ddfb986a8d5e74d9807d3f8037a4fbd",
+      "deploy_sha256": "973dd1a8e262f4337e0f22dc7f66aaaf97bca88fa26a0b7c5df3d2f0ddc16c73"
+    }
+  },
+  "client": {
+    "commit": "c679df33297e312410e36b4a63636bccf0e810bf",
+    "python_sources": 2676,
+    "roots": [
+      "benchmarks",
+      "vllm_omni"
+    ],
+    "tree_sha256": "5aabbd742fa84833769a64582ed060350904c05cff13b88809b4571df2f22cc6",
+    "matching_clean_tree": true
+  },
+  "dataset_sha256": "7cd29f701743e6c7033edbca764ddc0b979de8c4f4907eff5e5454682114661f",
+  "workload": "Entire English Seed-TTS manifest in order, 1088 requests, seed 42, openai-chat-omni streaming, concurrency 64",
+  "procedure": "The first dedicated-container parent achieved two valid timings but its co-resident scorer failed and fresh Docker containers stopped starting when the host service manager stalled writing a cpuset. Discard that series from pooled comparisons. The replacement uses the same image, physical GPU 0, weights, deployment, model payload, client, source SHAs, 192+1088 warmups, and 1088/C64. Every visit launches a fresh vLLM service process tree in the existing benchmark container, with a 4 GiB shared-memory mount common to every arm. The generation workload and official scoring are separated by terminating that server process tree after the last response and before allowing the official evaluator to load models on GPU 0. Order: candidate, direct PR parent, stock, stock, direct PR parent, candidate. Score the three first visits and take two additional independent timings in every visit. Require improvement over the PR parent in both orders, and report both the stock 20% gate and quality. Check pending dedicated container for interference before accepting results. Original-candidate placement is unmeasured; r3balance is candidate 287ccc16b5f032321b57e2141581f70580b88349.",
+  "incremental_comparison": "Require reduced mean request RTF vs the direct PR parent in both visit orders.",
+  "campaign_gate": "Require 20% lower mean request RTF vs the PR upstream merge base in each visit and overall; all requests successful; WER <= 5% and WavLM cosine SIM >= 0.80 in every scored arm.",
+  "projection": "HTTP-lifetime simulation on first timed PR-parent pass: original round-robin 0 same-replica live reference pairs, bounded last-reference affinity 262, bounded affinity plus least-load fallback 418, of 422 opportunities. These are simulated placements, not measured cache hits.",
+  "prior_protocol_commit": "a858ef0fb42bc581187c2b3ae49c7f0b56abfafc",
+  "service_container_image_sha256": "sha256:9ebe23bf849e2cc2c0d474db6fbb964ca81ba0cee912b8c21b4bd38b5d1c0791",
+  "extension_selection": "The parent and candidate HTTP timings plus measured stage-2 generation spans can approximate Code2Wav admission order. On candidate perf-1, using the most recent input only gives 294 simulated colocations vs 388 using up to 16 recent inputs. This estimate motivates checking all currently bound reference owners. It does not establish actual hit count or speed. Before any measurements of this extension, reserve one additional arm between PR parent and upstream in both orders (candidate, parent, extension, upstream; upstream, extension, parent, candidate). All previous pairwise visit orders and measurement settings stay matched. Include the experimental single-row HiFT finalization in this arm only if its accelerator correctness smoke and both paired shape timings show lower median replay time; otherwise measure only active reference lookup. Report the whole measured change versus its control and upstream, without attributing the entire change to either operator.",
+  "operator_screen": {
+    "measure": "same-device small deterministic HiFT with 32 replays per measurement, original then candidate then candidate then original, repeated twice",
+    "shape_ms": {
+      "(1, 16, 0)": {
+        "baseline_ms": [
+          0.5544474406633526,
+          0.5531094793695956,
+          0.5544820596696809,
+          0.5527414759853855
+        ],
+        "candidate_ms": [
+          0.5499498220160604,
+          0.5491155025083572,
+          0.5503423017216846,
+          0.5493582139024511
+        ],
+        "relative_reduction": 0.0074478195795042446
+      },
+      "(1, 64, 960)": {
+        "baseline_ms": [
+          0.6100966566009447,
+          0.6090634997235611,
+          0.6095427088439465,
+          0.6094408745411783
+        ],
+        "candidate_ms": [
+          0.6081683823140338,
+          0.6076048448449001,
+          0.6072879332350567,
+          0.6080803723307326
+        ],
+        "relative_reduction": 0.002705833166622762
+      }
+    },
+    "candidate": "active reference owners plus singleton HiFT graph finalization"
+  }
+}
