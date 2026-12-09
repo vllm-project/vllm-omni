@@ -10,6 +10,9 @@ connectors:
 
 stages:
   - stage_id: 0
+    engine_extras:
+      enable_prefix_caching: false
+      enable_chunked_prefill: false
     # Encoder is an LLM-AR stage. Diffusion stays on its own runner.
     devices: "0,1"
     max_num_seqs: 1

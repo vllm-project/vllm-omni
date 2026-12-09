@@ -126,20 +126,21 @@ def test_pipeline_owns_three_encoders_then_dit_and_decoders() -> None:
     assert diffusion.requires_full_payload_input is False
 
 
-def _patch_encoder_constructors(monkeypatch, *, rank: int):
+def _patch_encoder_constructors(monkeypatch, *, rank):
     from vllm_omni.model_executor.models.minimax_h3 import encoder as encoder_module
 
-    group = SimpleNamespace(rank_in_group=rank, world_size=2, device_group=object())
+    group = SimpleNamespace(rank_in_group=rank, world_size=2, device_group=object(), cpu_group=object())
 
     class FakeVideoVAE(torch.nn.Module):
-        def __init__(self, path, *, device, encode_only, trust_remote_code):
+        def __init__(self, path, *, device, encode_only, trust_remote_code, additional_config):
             super().__init__()
             self.path = path
             self.parallel_args = None
             self.trust_remote_code = trust_remote_code
+            self.additional_config = additional_config
 
-        def set_parallel_size(self, size, *, process_group):
-            self.parallel_args = (size, process_group)
+        def set_parallel_size(self, size, *, process_group, cpu_group):
+            self.parallel_args = (size, process_group, cpu_group)
 
     class FakeAudioVAE(torch.nn.Module):
         def __init__(self, path, *, device, encode_only, trust_remote_code):
@@ -180,7 +181,8 @@ def _encoder_config(root, *, video_mode="patch", roles=None, trust_remote_code=T
             model=str(root / "text_encoder"),
             hf_config=SimpleNamespace(minimax_h3_encoder_components=components),
             trust_remote_code=trust_remote_code,
-        )
+        ),
+        additional_config={},
     )
 
 
@@ -203,17 +205,22 @@ def test_encoder_uses_tp_patch_and_leader_on_the_same_rank_set(
     rank,
     has_audio_vae,
     trust_remote_code,
-) -> None:
+):
     encoder_module, group = _patch_encoder_constructors(monkeypatch, rank=rank)
     root = _component_root(tmp_path)
     config = _encoder_config(root, trust_remote_code=trust_remote_code)
+    config.additional_config = {
+        "video_vae_encode": {"tile_batch_size": 4, "tile_size": 288, "tile_min_overlap": 16},
+    }
 
     model = encoder_module.MiniMaxH3Encoder(vllm_config=config)
+
+    assert model.video_vae.additional_config is config.additional_config
 
     assert model.component_config.text_parallel_mode == "tp"
     assert model.component_config.video_parallel_mode == "patch"
     assert model.component_config.audio_parallel_mode == "leader"
-    assert model.video_vae.parallel_args == (2, group.device_group)
+    assert model.video_vae.parallel_args == (2, group.device_group, group.cpu_group)
     assert model.video_vae.trust_remote_code is trust_remote_code
     assert (model.audio_vae is not None) is has_audio_vae
     if has_audio_vae:
@@ -583,7 +590,8 @@ def _cached_encoder_info():
     }
 
 
-def test_make_omni_output_mixed_warmup_and_real_request_metadata() -> None:
+def test_make_omni_output_mixed_warmup_and_real_request_metadata(monkeypatch):
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
     model = _bare_encoder()
     real = _cached_encoder_info()
     output = model.make_omni_output(
