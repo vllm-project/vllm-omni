@@ -1937,12 +1937,12 @@ async def test_nemotron_session_state_release_runs_without_scheduler_window_poli
     core.model_executor = SimpleNamespace(collective_rpc=lambda fn, args: [fn(worker, *args)])
     rpc_calls: list[tuple[str, tuple[str]]] = []
 
-    async def collective_rpc_async(*, method: str, args: tuple[Any, ...] = (), **kwargs: Any) -> Any:
+    async def call_utility_async(method: str, *args: Any) -> Any:
         rpc_calls.append((method, args))
         return getattr(core, method)(*args)
 
     for client in pool.clients:
-        client.collective_rpc_async = collective_rpc_async
+        client.call_utility_async = call_utility_async
 
     _NVC_TIMELINE_CARRY.clear()
     _save_timeline_state(_stage0_request_id(), {"nvc_timeline_len": 7, "nvc_duplex_text_tokens": [7, 8, 9]})

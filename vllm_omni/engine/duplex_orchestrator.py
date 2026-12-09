@@ -625,7 +625,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         """
         pool = self.stage_pools[0]
         releases = [
-            client.collective_rpc_async(method="omni_release_session_state", args=(session_id,))
+            client.call_utility_async("omni_release_session_state", session_id)
             for replica_id in pool.live_replica_ids()
             if (client := pool.clients[replica_id]) is not None
         ]
