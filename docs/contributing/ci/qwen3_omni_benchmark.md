@@ -89,6 +89,10 @@ Daily-Omni records TTFT, TPOT, ITL, E2E latency and request throughput.
 The text-only case retains the H100 mean TTFT reference of 3647.318585 ms
 from the two earlier runs with text and audio output. Seed-TTS also records audio
 duration and uses audio RTF and TTFP for performance regression checks.
+Async-prefix Seed-TTS also reports client-side audio inter-chunk latency.
+`mean_audio_icl_ms` is the mean interval between successive audio chunks
+received for successful requests, and `num_audio_icl_samples` counts those
+intervals.
 Throughput is an aggregate metric, not a per-request percentile.
 `result_validation.metrics` checks that each metric has a valid value and
 the expected number of samples. The H100 references in

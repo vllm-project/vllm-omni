@@ -151,10 +151,10 @@ def _qwen_speech_projection(
             raise ValueError("SGLang stage2 topology changed; review the adapter")
         placement: list[int | list[int]] = [0, 1, 1]
     elif layout == "h100-one-replica":
-        # Issue 192: one replica of each stage, Thinker on GPU 0 and Talker/Code2Wav on GPU 1.
+        # Pinned SGLang-Omni 137eaa97: Thinker and Code2Wav on GPU 0, Talker on GPU 1.
         if "processes" in target:
             raise ValueError("H100 Qwen placement changed; review the adapter")
-        placement = [0, 1, 1]
+        placement = [0, 1, 0]
     elif layout == "npu-two-card":
         # Issue 192 keeps one code2wav on the second card. The replica2 candidate is separate.
         if "processes" in target:
@@ -201,11 +201,24 @@ def _qwen_speech_projection(
         for key in ("initial_codec_chunk_frames", "stream_chunk_size", "left_context_size")
     ]
     talker_chunks = target_stages["talker_ar"]["factory"]
-    if target_windows != actual["codec_windows"] or [
+    talker_windows = [
         talker_chunks.get("codec_coalesce_first_frames"),
         talker_chunks.get("codec_coalesce_early_frames"),
         talker_chunks.get("codec_coalesce_frames"),
-    ] != [actual["codec_windows"][0], 0, actual["codec_windows"][1]]:
+    ]
+    if layout == "h100-one-replica":
+        # Official Code2Wav 0/10/25, memory fraction 0.02, and Talker coalesce 0/10/10.
+        if (
+            target_stages["code2wav"].get("gpu_memory_fraction") != 0.02
+            or target_windows != [0, 10, 25]
+            or talker_windows != [0, 10, 10]
+        ):
+            raise ValueError("SGLang H100 speech codec windows are not the official defaults")
+    elif target_windows != actual["codec_windows"] or talker_windows != [
+        actual["codec_windows"][0],
+        0,
+        actual["codec_windows"][1],
+    ]:
         raise ValueError("SGLang codec windows differ from the reviewed source")
     return _talker_sampling(stages)
 

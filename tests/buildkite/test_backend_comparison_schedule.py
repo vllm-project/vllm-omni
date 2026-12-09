@@ -494,7 +494,9 @@ def test_only_one_entry_route_is_selected(branch: str, flag: str | None, compari
     for step in yaml.safe_load(ENTRY.read_text())["steps"]:
         # Evaluate the boolean subset used by these actual YAML expressions;
         # values are fixed test inputs, and no builtins are available.
-        expression = step["if"].replace('build.env("BACKEND_COMPARISON_ONLY")', repr(flag))
+        expression = step["if"].replace('build.source_event == "issue_comment"', "False")
+        expression = expression.replace('build.source_event != "issue_comment"', "True")
+        expression = expression.replace('build.env("BACKEND_COMPARISON_ONLY")', repr(flag))
         expression = expression.replace('build.env("BACKEND_COMPARISON_PLATFORM")', "None")
         expression = expression.replace('build.pull_request.labels includes "npu-test"', "False")
         expression = expression.replace(

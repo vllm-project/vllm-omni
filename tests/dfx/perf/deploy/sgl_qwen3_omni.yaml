@@ -4,7 +4,7 @@
 # sgl_qwen3_omni_session_h100.yaml cannot serve that chat client.
 config_cls: Qwen3OmniSpeechPipelineConfig
 model_path: Qwen/Qwen3-Omni-30B-A3B-Instruct
-# Match the two-GPU vLLM-Omni stage placement; keep TP at its default of 1.
+# Thinker and Code2Wav share GPU 0; Talker uses GPU 1. TP stays at its default of 1.
 stages:
   image_encoder:
     gpu: 0
@@ -24,15 +24,18 @@ stages:
     engine:
       max_running_requests: 64
       disable_radix_cache: true
+    # Pinned SGLang-Omni 137eaa97 talker_stage coalesce: first 0, early 10, steady 10.
     factory:
-      codec_coalesce_first_frames: 4
-      codec_coalesce_early_frames: 0
-      codec_coalesce_frames: 25
+      codec_coalesce_first_frames: 0
+      codec_coalesce_early_frames: 10
+      codec_coalesce_frames: 10
   code2wav:
-    gpu: 1
-    gpu_memory_fraction: 0.10
-    # Match qwen3_omni_moe.yaml's first/steady/left-context codec windows.
+    # Ordinary speech places Code2Wav on the Thinker GPU.
+    gpu: 0
+    # Pinned SGLang-Omni 137eaa97 code2wav_stage memory fraction.
+    gpu_memory_fraction: 0.02
+    # Pinned SGLang-Omni 137eaa97 create_code2wav_scheduler window: first 0, steady 10, left 25.
     factory:
-      initial_codec_chunk_frames: 4
-      stream_chunk_size: 25
+      initial_codec_chunk_frames: 0
+      stream_chunk_size: 10
       left_context_size: 25

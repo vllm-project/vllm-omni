@@ -10,6 +10,35 @@ import re
 import sys
 from pathlib import Path
 
+_BENCH_EXTRA_ERROR = "Please install vllm[bench] for bench support"
+
+
+def _require_custom_jsonl_support() -> None:
+    """Custom JSONL uses upstream CustomDataset, which reads rows with pandas.
+
+    On vLLM 0.34, ``vllm.benchmarks.datasets`` is a package. It re-exports
+    ``CustomDataset`` and leaves ``pd`` bound only in
+    ``vllm.benchmarks.datasets.datasets``. A missing bench extra sets that
+    name to PlaceholderModule, which fails when CustomDataset calls
+    ``read_json``.
+    """
+    try:
+        pandas_mod = importlib.import_module("pandas")
+    except ModuleNotFoundError as exc:
+        raise ImportError(_BENCH_EXTRA_ERROR) from exc
+    datasets_mod = importlib.import_module("vllm.benchmarks.datasets")
+    if getattr(datasets_mod, "CustomDataset", None) is None:
+        raise ImportError(_BENCH_EXTRA_ERROR)
+    # The public package does not re-export pd. Read the module that binds it.
+    datasets_impl = importlib.import_module("vllm.benchmarks.datasets.datasets")
+    bound = getattr(datasets_impl, "pd", None)
+    try:
+        read_json = None if bound is None else getattr(bound, "read_json", None)
+    except ImportError as exc:
+        raise ImportError(_BENCH_EXTRA_ERROR) from exc
+    if not callable(read_json) or not callable(getattr(pandas_mod, "read_json", None)):
+        raise ImportError(_BENCH_EXTRA_ERROR)
+
 
 def main(*, benchmark_client: bool = False) -> None:
     root = Path(__file__).resolve().parents[3]
@@ -47,6 +76,9 @@ def main(*, benchmark_client: bool = False) -> None:
         sys.path.insert(0, str(root))
         for module in ("vllm_omni.benchmarks.patch.patch", "tests.dfx.perf.scripts.run_benchmark"):
             importlib.import_module(module)
+        # Custom JSONL workloads need the bench extra. The diffusion image
+        # build and every comparison GPU job run this path.
+        _require_custom_jsonl_support()
         print(f"Verified vLLM comparison client: vllm={vllm.__version__} commit={expected_commit}")
         return
 

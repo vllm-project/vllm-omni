@@ -88,8 +88,9 @@ steps:
   # loads, shared YAML does not place AR and DiT on separate devices). NPU
   # Hunyuan stays unscheduled. Wan2.2 TI2V-5B and lingbot world still have
   # no comparison adapter. MiniMax H3 T2VA is the 4-H100 diffusion job below.
-  # Its NPU row is not scheduled: the A3 image is sglang-omni 0.5.23, not
-  # SGLang Diffusion. MiniMax-H3-Image NPU rows stay off: issue 192 leaves
+  # Its measured 4x910B1 recipe is adapters/minimax_h3_t2va_npu_4.json and is
+  # not a step: the A3 image is sglang-omni 0.5.23, not SGLang Diffusion.
+  # MiniMax-H3-Image NPU rows stay off: issue 192 leaves
   # that SGLang column empty. Qwen-Image-2.1-Turbo has no public SGLang NPU
   # recipe, so no NPU job is added.
   - &diffusion_case

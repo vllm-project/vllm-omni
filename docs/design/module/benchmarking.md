@@ -144,7 +144,10 @@ prefixes with explicit sample counts. The shared DFX parameter fixture prepares
 pinned sources through the existing dataset modules. JSON declares evaluator
 environment, input packing, score thresholds and deployment metadata. The
 ordinary runner and result writer check complete requests, audio, scoring and
-metric samples, and persist diagnostics before asserting. Smoke subsets are identified
+metric samples, and persist diagnostics before asserting. Async-prefix Seed-TTS
+requests `audio_icl`. `mean_audio_icl_ms` is the mean interval, in milliseconds,
+between successive non-empty audio chunks received for successful requests, and
+`num_audio_icl_samples` counts those intervals. Smoke subsets are identified
 separately from full-dataset accuracy and regular performance subsets.
 Numerical performance floors require
 hardware-specific calibration; collect mode still checks measurement validity.

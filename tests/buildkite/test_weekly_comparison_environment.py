@@ -355,7 +355,7 @@ def test_weekly_pins_are_declared_at_first_use():
     assert _run_indexes_seeing(runtime, "VLLM_VERSION") == [
         i for i, (op, _) in enumerate(runtime) if op == "RUN" and i >= client
     ]
-    # Unchanged pins and recipes in the other comparison images.
+    # Pins in the other comparison images. The diffusion client installs the bench extra.
     diffusion = (ROOT / "docker/Dockerfile.sglang-diffusion").read_text()
     assert "SGLANG_OMNI_COMMIT" not in diffusion and "UCX_COMMIT" not in diffusion
     assert "sha256:e48aa4d5616bcd0c6e817a91625b0664148b389be8d542fc987021ac8a0a2475" in diffusion
@@ -370,6 +370,21 @@ def test_weekly_pins_are_declared_at_first_use():
         i for i, (op, body) in enumerate(diffusion_body) if op == "ARG" and body.startswith("VLLM_VERSION=")
     )
     assert version_checks and max(version_checks) < vllm_arg
+    # Custom JSONL needs the bench extra inside the isolated client venv.
+    assert '"vllm[bench]==${VLLM_VERSION}"' in diffusion
+    assert '"vllm==${VLLM_VERSION}"' not in diffusion
+    assert "--system-site-packages" not in diffusion
+    client_install = next(
+        i for i, (op, body) in enumerate(diffusion_body) if op == "RUN" and "vllm[bench]==${VLLM_VERSION}" in body
+    )
+    client_check = next(
+        i
+        for i, (op, body) in enumerate(diffusion_body)
+        if op == "RUN" and "check_vllm_runtime.py --benchmark-client" in body
+    )
+    assert vllm_arg < client_install < client_check
+    assert '"${VLLM_OMNI_VENV}/bin/python" -m pip install' in diffusion_body[client_install][1]
+    assert '"${VLLM_OMNI_VENV}/bin/python"' in diffusion_body[client_check][1]
     npu = (ROOT / "docker/Dockerfile.comparison-npu").read_text()
     assert "\nARG " not in "\n" + npu and "SGLANG_OMNI_COMMIT" not in npu
     assert "137eaa97b7ba426b13aa8837d37c5ba4e0a0daba" in (ROOT / ".buildkite/cuda/test-sglang-omni.yml").read_text()

@@ -111,8 +111,11 @@ job `perf-sglang-qwen3-omni-seed-tts` remains. It resolves one test with both
 official benches, so the server starts once. The client stays
 `openai-chat-omni` on `/v1/chat/completions`. The server is the ordinary speech
 deploy `tests/dfx/perf/deploy/sgl_qwen3_omni.yaml`
-(`Qwen3OmniSpeechPipelineConfig`): image encoder, audio encoder, and Thinker
-on GPU 0, Talker and Code2Wav on GPU 1, with radix cache disabled. Official
+(`Qwen3OmniSpeechPipelineConfig`): image encoder, audio encoder, Thinker, and
+Code2Wav on GPU 0, Talker on GPU 1, with radix cache disabled. Code2Wav uses
+the pinned ordinary-speech window 0/10/25 and memory fraction 0.02. Talker
+uses coalesce 0/10/10.
+Official
 `examples/qwen3_omni/session_h100.yaml`
 (`tests/dfx/perf/deploy/sgl_qwen3_omni_session_h100.yaml`) serves the manual H100
 DuplexEval adapter. Session stages have no `compute_fn` for ordinary chat.
@@ -159,9 +162,11 @@ MiniMax-H3 T2VA uses the same diffusion image on `h100_4`. The job resolves
 5.0, task `t2va`, one warmup and three measured requests at concurrency 1.
 SGLang serves fl2va weights with TP 2, Ulysses 2, `--performance-mode speed`,
 and torch.compile off. Cache-DiT stays off because `--cache-dit-config` is
-unset. The NPU row is not scheduled. Issue 192 names 910C with laser attention,
-a resident DiT, and text-encoder layerwise offload, but this pipeline's A3
-image is sglang-omni 0.5.23 rather than SGLang Diffusion 1.0.0.
+unset. The measured 4×910B1 recipe (TP 1, SP 4, Ulysses 4, laser attention,
+resident DiT) is an unscheduled candidate in
+`tests/dfx/perf/adapters/minimax_h3_t2va_npu_4.json`. It is not a weekly or
+NPU step. This pipeline's A3 image stays sglang-omni 0.5.23 rather than
+SGLang Diffusion 1.0.0 or `quay.io/ascend/sglang:main-cann9.0.0-910b`.
 
 Rows without a matching source stay off this schedule: Qwen3-TTS 1-card C1,
 the older Qwen-Image rows, Wan2.2, and lingbot
@@ -276,7 +281,10 @@ python -m pytest --noconftest -o addopts='' \
 pytest invocation starts `tests/dfx/perf/deploy/sgl_qwen3_omni.yaml` once and
 runs both concurrencies. The client stays `openai-chat-omni` on
 `/v1/chat/completions`, so the official Session deploy is not used. C16 and
-C32 are not selected. Read the adapter for the recorded gaps.
+C32 are not selected. Both selected workloads inherit `audio_icl` from the
+source. `mean_audio_icl_ms` is the mean interval between successive non-empty
+audio chunks received for successful requests. Read the adapter for the
+recorded gaps.
 
 The weekly image step runs `build_weekly_comparison.py`. It resolves
 SGLang-Omni main to a full SHA, stores it in build-scoped metadata, then reads
@@ -309,6 +317,14 @@ client's version, commit and benchmark imports on CPU. Comparison jobs use
 continues to check cuDNN and LMCache for ordinary vLLM jobs. The client sends
 requests to the independently installed SGLang runtime. The vLLM comparison
 data continues to come from existing nightly artifacts.
+
+The SGLang Diffusion image keeps that client in its own venv and installs
+`vllm[bench]` at the same version pin. Upstream `CustomDataset` reads custom
+JSONL, including MiniMax-H3 T2VA, through pandas from that extra. The
+diffusion image build runs `check_vllm_runtime.py --benchmark-client`, and
+that check imports pandas and `CustomDataset`, so a missing extra fails on
+the CPU image build before a GPU job starts. The SGLang server interpreter
+does not receive this vLLM install.
 
 Manual diagnostic selections retain explicit historical inputs for replay
 (SGLang-Omni `137eaa97b`, SGLang `0.5.22`, or the previously validated native
@@ -379,7 +395,8 @@ SGLang-Omni's audited `ec55779c82fd19cfb9efa6e767515b8e9216cef7` chat path
 does not propagate `cache_salt`. This candidate disables radix cache and marks
 that difference in result metadata. The existing vLLM async-prefix C64 baseline
 uses prefix caching and one Code2Wav replica; it cannot qualify this candidate
-as a matched comparison. Inter-chunk latency also remains unmeasured.
+as a matched comparison. The resolved workload does report client-side audio
+ICL as `mean_audio_icl_ms`.
 No weekly or Buildkite smoke route selects this configuration.
 
 Use an allocated two-H100 host with the comparison image/client environment

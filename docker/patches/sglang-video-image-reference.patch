@@ -3,7 +3,7 @@
 @@ -149,6 +149,14 @@
      for key in _multipart_extra_form_keys(sampling_params_cls):
          if key in raw_form:
-             extra_from_form[key] = _parse_form_extra_value(raw_form[key])
+             extra_from_form[key] = parse_form_extra_value(raw_form[key])
 +
 +
 +def _image_reference_url(value: str) -> str:
