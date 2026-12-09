@@ -655,21 +655,21 @@ def test_rope_accepts_musa_device_and_rejects_cpu():
 
 
 @pytest.mark.parametrize(
-    ("capability", "m", "n", "expected"),
+    ("capability", "m", "n", "expected", "expected_musa"),
     [
-        ((8, 9), 64, 4096, (16, 64, 64, 4, 2)),
-        ((8, 9), 2048, 4096, (64, 128, 64, 4, 2)),
-        ((8, 9), 8192, 4096, (128, 128, 64, 8, 2)),
-        ((9, 0), 64, 4096, (16, 64, 64, 4, 3)),
-        ((9, 0), 8192, 4096, (64, 128, 64, 4, 3)),
+        ((8, 9), 64, 4096, (16, 64, 64, 4, 2), (16, 128, 64, 4, 1)),
+        ((8, 9), 2048, 4096, (64, 128, 64, 4, 2), (64, 256, 32, 8, 1)),
+        ((8, 9), 8192, 4096, (128, 128, 64, 8, 2), (128, 256, 32, 16, 1)),
+        ((9, 0), 64, 4096, (16, 64, 64, 4, 3), (16, 128, 64, 4, 1)),
+        ((9, 0), 8192, 4096, (64, 128, 64, 4, 3), (128, 256, 32, 16, 1)),
     ],
 )
-def test_int8_tile_follows_the_product_size_and_the_card(monkeypatch, capability, m, n, expected):
+def test_int8_tile_follows_the_product_size_and_the_card(monkeypatch, capability, m, n, expected, expected_musa):
     from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
-    assert gemm._int8_tile(m, n, 64, torch.device("cuda", 0)) == expected
-    assert gemm._int8_tile(m, n, 64, _DeviceDouble("musa", 0)) == (16, 128, 64, 4, 1)
+    assert gemm._int8_tile(m, n, 64, _DeviceDouble("cuda", 0)) == expected
+    assert gemm._int8_tile(m, n, 64, _DeviceDouble("musa", 0)) == expected_musa
 
 
 def test_editing_probe_and_load_video_fallback_to_pyav_without_ffmpeg(tmp_path, monkeypatch):
@@ -1470,7 +1470,29 @@ def test_avatar_attention_replicated_audio_and_static_kv_match_dynamic(tmp_path,
     from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases
     from vllm_omni.platforms import current_omni_platform
 
-    def _cpu_apply_rotary(x, phases, *, add_bias=None, out=None, output_dtype=None, **_kwargs):
+    def _cpu_apply_rotary(
+        x,
+        phases,
+        *,
+        norm_weight=None,
+        apply_norm=False,
+        intermediate_cast=True,
+        norm_bf16_gain=False,
+        add_bias=None,
+        out=None,
+        output_dtype=None,
+        **_kwargs,
+    ):
+        from vllm_omni.diffusion.models.vidu_s3.kernels.rope import _apply_rms_norm_torch
+
+        if apply_norm or norm_weight is not None:
+            x = _apply_rms_norm_torch(
+                x,
+                x.shape[-1],
+                norm_weight,
+                intermediate_cast=intermediate_cast,
+                norm_bf16_gain=norm_bf16_gain,
+            )
         res = x.to(output_dtype or x.dtype)
         if add_bias is not None:
             res = res + add_bias.to(res.dtype)
@@ -1761,9 +1783,33 @@ def test_refiner_attention_replicated_audio_matches_single_rank(tmp_path, monkey
         "get_device_capability",
         classmethod(lambda cls, device_id=0: DeviceCapability(major=9, minor=0)),
     )
+
+    def _cpu_refiner_rotary(
+        x,
+        phases,
+        *,
+        norm_weight=None,
+        apply_norm=False,
+        intermediate_cast=True,
+        norm_bf16_gain=False,
+        output_dtype=None,
+        **_kwargs,
+    ):
+        from vllm_omni.diffusion.models.vidu_s3.kernels.rope import _apply_rms_norm_torch
+
+        if apply_norm or norm_weight is not None:
+            x = _apply_rms_norm_torch(
+                x,
+                x.shape[-1],
+                norm_weight,
+                intermediate_cast=intermediate_cast,
+                norm_bf16_gain=norm_bf16_gain,
+            )
+        return x.to(output_dtype or x.dtype)
+
     monkeypatch.setattr(
         "vllm_omni.diffusion.models.vidu_s3.dense_refiner.apply_rotary",
-        lambda x, phases, output_dtype=None: x.to(output_dtype or x.dtype),
+        _cpu_refiner_rotary,
     )
     _cached_get_backend_cls.cache_clear()
     od_config = OmniDiffusionConfig(
@@ -2102,3 +2148,156 @@ def test_vidu_s3_fp8_linear_and_sm90_int8_config_validation(tmp_path, monkeypatc
         )
     )
     assert default_pipe.sm90_int8_kernel is False
+
+
+def test_avatar_audio_vae_stays_off_gpu_until_audio_encoding(tmp_path, monkeypatch):
+    pipeline = ViduS3Pipeline(od_config=_config_for(tmp_path, "avatar-mini"))
+    target_device = _DeviceDouble("musa", 1)
+    pipeline.device = target_device
+    pipeline.text_encoder_device = _DeviceDouble("npu", 1)
+    moves: list[object] = []
+    recorded: dict[str, object] = {}
+
+    class _StubCheckpoint:
+        @staticmethod
+        def validate():
+            return None
+
+    class _FakeAudioVAE:
+        def __init__(self, device):
+            self.device = device
+
+        def to(self, device):
+            moves.append(device)
+            self.device = device
+            return self
+
+    pipeline.checkpoint = _StubCheckpoint()
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: _Group(0, {}))
+    monkeypatch.setattr(pipeline_vidu_s3, "text_encoder_path", lambda *args: str(tmp_path))
+    monkeypatch.setattr(pipeline_vidu_s3.AutoTokenizer, "from_pretrained", lambda *args, **kwargs: object())
+
+    class _FakeEncoderConfig:
+        encoder = object()
+
+    class _FakeT5(torch.nn.Module):
+        def __init__(self, config):
+            del config
+            super().__init__()
+
+        def to(self, *args, **kwargs):
+            del args, kwargs
+            return self
+
+    monkeypatch.setattr(pipeline_vidu_s3.AutoConfig, "from_pretrained", lambda *args, **kwargs: _FakeEncoderConfig())
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.t5_encoder.t5_gemma_encoder.T5GemmaEncoderModelTP",
+        _FakeT5,
+    )
+    monkeypatch.setattr(pipeline_vidu_s3, "load_t5gemma_weights", lambda *args, **kwargs: None)
+
+    def _fake_dac(path, device="cpu", dtype="fp32"):
+        recorded["dac_path"] = path
+        recorded["dac_device"] = device
+        recorded["dac_dtype"] = dtype
+        return _FakeAudioVAE(device)
+
+    def _fake_w2v(path, device="cpu", dtype="bf16"):
+        recorded["w2v_path"] = path
+        recorded["w2v_device"] = device
+        recorded["w2v_dtype"] = dtype
+        return object()
+
+    monkeypatch.setattr(pipeline_vidu_s3, "DacAudioVAE", _fake_dac)
+    monkeypatch.setattr(pipeline_vidu_s3, "Wav2Vec2Encoder", _fake_w2v)
+
+    pipeline.ensure_loaded()
+    assert pipeline.loaded
+    assert recorded["dac_device"] == torch.device("cpu")
+    assert recorded["w2v_device"] == target_device
+
+    def _fake_build_avatar_audio(wave, duration, audio_vae, speech_encoder, device):
+        del wave, duration, speech_encoder
+        recorded["encode_vae_device"] = audio_vae.device
+        recorded["encode_target_device"] = device
+        return torch.zeros((1, 832, 33), dtype=torch.float32)
+
+    monkeypatch.setattr(pipeline_vidu_s3, "build_avatar_audio", _fake_build_avatar_audio)
+    encoded = pipeline._encode_avatar_audio(torch.zeros((1, 2, 48_000)), 1.0)
+    assert encoded.shape == (1, 832, 33)
+    assert recorded["encode_vae_device"] == target_device
+    assert recorded["encode_target_device"] == target_device
+    assert moves == [target_device, torch.device("cpu")]
+    assert pipeline.audio_vae.device == torch.device("cpu")
+
+    pipeline.loaded = False
+    pipeline.ascend_avatar_fast = False
+    pipeline.device = _DeviceDouble("musa", 0)
+    pipeline.text_encoder_device = _DeviceDouble("musa", 1)
+    moves.clear()
+    pipeline.ensure_loaded()
+    assert recorded["dac_device"] == pipeline.text_encoder_device
+    pipeline._encode_avatar_audio(torch.zeros((1, 2, 48_000)), 1.0)
+    assert moves == []
+
+    pipeline.loaded = False
+    pipeline.ascend_avatar_fast = True
+    pipeline.device = _DeviceDouble("npu", 0)
+    pipeline.text_encoder_device = _DeviceDouble("npu", 1)
+    moves.clear()
+    pipeline.ensure_loaded()
+    assert recorded["dac_device"] == pipeline.text_encoder_device
+    pipeline._encode_avatar_audio(torch.zeros((1, 2, 48_000)), 1.0)
+    assert moves == []
+
+
+def test_watermark_frames_matches_reference_and_accepts_inference_tensors():
+    from PIL import ImageDraw, ImageFont
+
+    from vllm_omni.diffusion.models.vidu_s3.utils import _WATERMARK_TEXT, watermark_frames
+
+    def _reference_watermark(frames: torch.Tensor) -> torch.Tensor:
+        if frames.ndim == 4:
+            frames = frames.unsqueeze(0)
+        width, height = frames.size(-1), frames.size(-2)
+        size = max(18, width // 32)
+        try:
+            font = ImageFont.truetype("DejaVuSans.ttf", size=size)
+        except OSError:
+            font = ImageFont.load_default(size=size)
+        left, top, right, bottom = font.getbbox(_WATERMARK_TEXT)
+        mask = Image.new("L", (right - left + 1, bottom - top + 1))
+        draw = ImageDraw.Draw(mask)
+        draw.text((-left, -top), _WATERMARK_TEXT, font=font, fill=255)
+        alpha = torch.from_numpy(np.array(mask)).to(device=frames.device, dtype=torch.float32).div_(255)
+        pixels = frames.mul(0.5).add(0.5).clamp(0, 1)
+        h, w = min(alpha.shape[0], height - 1), min(alpha.shape[1], width - 1)
+        alpha = alpha[:h, :w]
+        y, x = max(0, height - h - 10), max(0, width - w - 10)
+        region = pixels[..., y : y + h, x : x + w]
+        shadow = pixels[..., y + 1 : y + h + 1, x + 1 : x + w + 1]
+        blend = alpha.to(pixels.dtype)
+        shadow.mul_(1 - blend * 0.10)
+        region.lerp_(torch.ones_like(alpha, dtype=pixels.dtype), blend * 0.15)
+        return pixels.mul_(2.0).sub_(1.0)
+
+    torch.manual_seed(0)
+    with torch.inference_mode():
+        src = torch.randn(1, 3, 2, 128, 192, dtype=torch.float32).mul_(1.2)
+    out = watermark_frames(src)
+    ref = _reference_watermark(src.clone())
+    torch.testing.assert_close(out, ref, rtol=1e-6, atol=1e-6)
+
+
+def test_cpu_refiner_affine_fallback_matches_formula():
+    from vllm_omni.diffusion.models.vidu_s3.dense_refiner import refiner_affine
+
+    torch.manual_seed(1)
+    x = torch.randn(6, 1, 32, dtype=torch.bfloat16)
+    res = torch.randn_like(x)
+    scale = torch.randn(2, 1, 32, dtype=torch.float32)
+    selector = torch.tensor([0, 0, 1, 1, 1, 0], dtype=torch.long)
+    out = refiner_affine(x, scale, res, selector=selector)
+    vals = x.float()
+    expected = res + (vals * torch.rsqrt(vals.square().mean(-1, keepdim=True) + 1e-6) * scale[selector]).to(x.dtype)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)

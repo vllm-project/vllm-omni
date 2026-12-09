@@ -51,6 +51,44 @@ def _quantize_groups(
         tl.store(SCALES + rows * GROUPS + group, scale, rows < M)
 
 
+@triton.jit(do_not_specialize=["M", "SCALE_GROUP_STRIDE"])
+def _swiglu_quantize_groups(
+    GATE_UP,
+    QUANTIZED,
+    SCALES,
+    M,
+    K: tl.constexpr,
+    GROUPS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    CAST_INTERMEDIATE: tl.constexpr,
+    TRANSPOSED_SCALES: tl.constexpr = False,
+    SCALE_GROUP_STRIDE=0,
+):
+    rows = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    group = tl.program_id(1).to(tl.int64)
+    lanes = tl.arange(0, BLOCK_K)
+    columns = group * GROUP_SIZE + lanes
+    valid = (rows[:, None] < M) & (lanes[None, :] < GROUP_SIZE)
+    base = rows[:, None] * (2 * K) + columns[None, :]
+    gate = tl.load(GATE_UP + base, valid, other=0).to(tl.float32)
+    up = tl.load(GATE_UP + base + K, valid, other=0).to(tl.float32)
+    values = tl.div_rn(gate, 1.0 + libdevice.exp(-gate)) * up
+    if CAST_INTERMEDIATE:
+        values = values.to(GATE_UP.dtype.element_ty).to(tl.float32)
+    amax = tl.reduce(tl.abs(values), axis=1, combine_fn=_maximum_with_nan)
+    scale = tl.maximum(amax, 1.0e-6, propagate_nan=tl.PropagateNan.ALL) * (1.0 / 127.0)
+    quantized = libdevice.nearbyint(tl.div_rn(values, scale[:, None]))
+    quantized = tl.minimum(tl.maximum(quantized, -127.0), 127.0).to(tl.int8)
+    offsets = rows[:, None] * K + columns[None, :]
+    tl.store(QUANTIZED + offsets, quantized, valid)
+    if TRANSPOSED_SCALES:
+        tl.store(SCALES + group * SCALE_GROUP_STRIDE + rows, scale, rows < M)
+    else:
+        tl.store(SCALES + rows * GROUPS + group, scale, rows < M)
+
+
 @triton.jit
 def _grouped_matmul(
     QUANTIZED,
@@ -66,51 +104,55 @@ def _grouped_matmul(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
     FP16_DOT: tl.constexpr = False,
 ):
-    rows = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
-    columns = tl.program_id(1).to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
-    lanes = tl.arange(0, BLOCK_K)
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BLOCK_M)
+    num_pid_n = tl.cdiv(N, BLOCK_N)
+    num_pid_in_group = GROUP_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_M
+    group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    rows = pid_m.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    columns = pid_n.to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
+    lanes = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_K), BLOCK_K), BLOCK_K)
+
+    a_base = QUANTIZED + rows[:, None] * K
+    b_base = WEIGHT + columns[None, :] * K
+    sa_base = ACT_SCALES + rows * GROUPS
+    sb_base = WEIGHT_SCALES + columns * GROUPS
+    mask_m = rows < M
+    mask_n = columns < N
     accumulator = tl.full((BLOCK_M, BLOCK_N), 0.0, tl.float32)
+
     for group in range(GROUPS):
-        act_scale = tl.load(ACT_SCALES + rows * GROUPS + group, rows < M, other=0)
-        weight_scale = tl.load(WEIGHT_SCALES + columns * GROUPS + group, columns < N, other=0)
+        act_scale = tl.load(sa_base + group, mask_m, other=0)
+        weight_scale = tl.load(sb_base + group, mask_n, other=0)
         scale = act_scale[:, None] * weight_scale[None, :]
         if FP16_DOT:
             group_dot = tl.full((BLOCK_M, BLOCK_N), 0.0, tl.float32)
             for sub in tl.static_range(0, GROUP_SIZE, BLOCK_K):
                 k = group * GROUP_SIZE + sub + lanes
                 in_group = (sub + lanes) < GROUP_SIZE
-                a = tl.load(
-                    QUANTIZED + rows[:, None] * K + k[None, :],
-                    (rows[:, None] < M) & in_group[None, :],
-                    other=0,
-                ).to(tl.float16)
-                b = tl.load(
-                    WEIGHT + columns[None, :] * K + k[:, None],
-                    (columns[None, :] < N) & in_group[:, None],
-                    other=0,
-                ).to(tl.float16)
-                group_dot += tl.dot(a, b)
+                a = tl.load(a_base + k[None, :], mask_m[:, None] & in_group[None, :], other=0).to(tl.float16)
+                b = tl.load(b_base + k[:, None], mask_n[None, :] & in_group[:, None], other=0).to(tl.float16)
+                group_dot = tl.dot(a, b, group_dot)
             accumulator = tl.fma(group_dot, scale, accumulator)
         else:
             k = group * GROUP_SIZE + lanes
-            a = tl.load(
-                QUANTIZED + rows[:, None] * K + k[None, :],
-                (rows[:, None] < M) & (lanes[None, :] < GROUP_SIZE),
-                other=0,
-            )
-            b = tl.load(
-                WEIGHT + columns[None, :] * K + k[:, None],
-                (columns[None, :] < N) & (lanes[:, None] < GROUP_SIZE),
-                other=0,
-            )
+            in_group = lanes < GROUP_SIZE
+            a = tl.load(a_base + k[None, :], mask_m[:, None] & in_group[None, :], other=0)
+            b = tl.load(b_base + k[:, None], mask_n[None, :] & in_group[:, None], other=0)
             dot = tl.dot(a, b, out_dtype=tl.int32)
             accumulator = tl.fma(dot.to(tl.float32), scale, accumulator)
     tl.store(
         OUTPUT + rows[:, None] * N + columns[None, :],
         accumulator,
-        (rows[:, None] < M) & (columns[None, :] < N),
+        mask_m[:, None] & mask_n[None, :],
     )
 
 
@@ -144,6 +186,40 @@ def _quantize_rows(flat: Tensor, group_size: int, *, transposed_scales: bool = F
     return quantized, scales
 
 
+def _swiglu_quantize_rows(
+    flat: Tensor, group_size: int, *, cast_intermediate: bool, transposed_scales: bool = False
+) -> tuple[Tensor, Tensor]:
+    m, two_k = flat.shape
+    k = two_k // 2
+    groups = k // group_size
+    quantized = torch.empty((m, k), device=flat.device, dtype=torch.int8)
+    if transposed_scales:
+        padded_m = (m + 3) // 4 * 4
+        scales = torch.empty((groups, padded_m), device=flat.device, dtype=torch.float32)
+    else:
+        padded_m = 0
+        scales = torch.empty((m, groups), device=flat.device, dtype=torch.float32)
+    if m:
+        block_k = max(32, triton.next_power_of_2(group_size))
+        _swiglu_quantize_groups[(triton.cdiv(m, 16), groups)](
+            flat,
+            quantized,
+            scales,
+            m,
+            k,
+            groups,
+            group_size,
+            16,
+            block_k,
+            cast_intermediate,
+            transposed_scales,
+            padded_m,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+    return quantized, scales
+
+
 def _int8_tile(m: int, n: int, group_size: int, device: torch.device) -> tuple[int, int, int, int, int]:
     """Return ``(block_m, block_n, block_k, warps, stages)`` for the grouped INT8 matmul.
 
@@ -152,6 +228,8 @@ def _int8_tile(m: int, n: int, group_size: int, device: torch.device) -> tuple[i
     accumulation, so the output does not depend on the choice.
     """
     if device.type == "musa":
+        if m >= 512 and n >= 256 and group_size % 32 == 0:
+            return (128, 256, 32, 16, 1) if m >= 4096 else (64, 256, 32, 8, 1)
         return 16, 128 if n >= 128 else 64, 64, 4, 1
     block_k = max(32, triton.next_power_of_2(group_size))
     hopper = device.type == "cuda" and torch.cuda.get_device_capability(device) == (9, 0)
@@ -179,13 +257,34 @@ def _int8_linear_sm90(flat: Tensor, weight: Tensor, weight_scale: Tensor, output
     return True
 
 
+def _swiglu_int8_linear_sm90(
+    flat: Tensor, weight: Tensor, weight_scale: Tensor, output: Tensor, *, cast_intermediate: bool
+) -> bool:
+    from .int8_sm90 import get_sm90_module, transposed_weight_scale
+
+    n, groups = weight_scale.shape
+    k = weight.shape[-1]
+    group_size = k // groups
+    if output.dtype != torch.bfloat16 or group_size not in (64, 128) or k <= 0 or k % 128 or n <= 0 or n % 8:
+        return False
+    module = get_sm90_module(flat.device)
+    if module is None:
+        return False
+    quantized, scales_t = _swiglu_quantize_rows(
+        flat, group_size, cast_intermediate=cast_intermediate, transposed_scales=True
+    )
+    module.group_gemm(output, quantized, scales_t, weight, transposed_weight_scale(weight_scale), group_size)
+    return True
+
+
 def _int8_matmul(quantized, scales, weight, weight_scale, output):
     m, k = quantized.shape
     n, groups = weight_scale.shape
     group_size = k // groups
     is_musa = quantized.device.type == "musa"
     block_m, block_n, block_k, warps, stages = _int8_tile(m, n, group_size, quantized.device)
-    _grouped_matmul[(triton.cdiv(m, block_m), triton.cdiv(n, block_n))](
+    grid = (triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)
+    _grouped_matmul[grid](
         quantized,
         scales,
         weight,
@@ -199,6 +298,7 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output):
         block_m,
         block_n,
         block_k,
+        8,
         is_musa,
         num_warps=warps,
         num_stages=stages,
@@ -206,15 +306,13 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output):
     )
 
 
-def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor, *, use_sm90: bool = False) -> Tensor:
-    """Apply [N,K] INT8 weights with FP32 [N,K/G] scales; keep x's dtype and leading shape."""
+def _validate_int8_linear_inputs(x: Tensor, k: int, weight: Tensor, weight_scale: Tensor) -> tuple[int, int]:
     if (x.device.type != "npu" and not is_gpu_tensor(x)) or x.dtype not in (
         torch.float16,
         torch.bfloat16,
         torch.float32,
     ):
         raise ValueError("INT8 linear requires accelerator FP16, BF16 or FP32 activations")
-    k = x.shape[-1]
     if weight.ndim != 2 or weight_scale.ndim != 2:
         raise ValueError("INT8 weights and scales must be two-dimensional")
     n, groups = weight_scale.shape
@@ -230,6 +328,13 @@ def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor, *, use_sm90: bo
         or not weight_scale.is_contiguous()
     ):
         raise ValueError("INT8 weight/scale shapes, dtypes and contiguity must match the input")
+    return n, groups
+
+
+def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor, *, use_sm90: bool = False) -> Tensor:
+    """Apply [N,K] INT8 weights with FP32 [N,K/G] scales; keep x's dtype and leading shape."""
+    k = x.shape[-1]
+    n, groups = _validate_int8_linear_inputs(x, k, weight, weight_scale)
     flat = x.reshape(-1, k).contiguous()
     m = flat.shape[0]
     if x.device.type == "npu" and m:
@@ -245,6 +350,46 @@ def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor, *, use_sm90: bo
                 quantized, scales = _quantize_rows(flat, k // groups)
                 _int8_matmul(quantized, scales, weight, weight_scale, output)
     return output.reshape(*x.shape[:-1], n)
+
+
+def swiglu_int8_linear(
+    gate_up: Tensor,
+    weight: Tensor,
+    weight_scale: Tensor,
+    *,
+    output_dtype: torch.dtype | None = None,
+    cast_intermediate: bool = True,
+    use_sm90: bool = False,
+) -> Tensor:
+    """Fuse SwiGLU activation and groupwise A8 quantization before INT8 projection."""
+    two_k = gate_up.shape[-1]
+    if two_k <= 0 or two_k % 2:
+        raise ValueError("SwiGLU INT8 linear requires an even positive last dimension")
+    k = two_k // 2
+    n, groups = _validate_int8_linear_inputs(gate_up, k, weight, weight_scale)
+    out_dtype = output_dtype or gate_up.dtype
+    if gate_up.device.type == "npu":
+        gate, up = gate_up.chunk(2, dim=-1)
+        hidden = torch.nn.functional.silu(gate.float()) * up.float()
+        if cast_intermediate and gate_up.dtype != torch.float32:
+            hidden = hidden.to(gate_up.dtype)
+        return int8_linear(hidden.to(out_dtype), weight, weight_scale, use_sm90=use_sm90)
+    flat = gate_up.reshape(-1, two_k).contiguous()
+    m = flat.shape[0]
+    output = torch.empty((m, n), device=gate_up.device, dtype=out_dtype)
+    if m:
+        do_cast = cast_intermediate and gate_up.dtype != torch.float32
+        with current_omni_platform.device(gate_up.device):
+            if not (
+                use_sm90 and _swiglu_int8_linear_sm90(flat, weight, weight_scale, output, cast_intermediate=do_cast)
+            ):
+                quantized, scales = _swiglu_quantize_rows(
+                    flat,
+                    k // groups,
+                    cast_intermediate=do_cast,
+                )
+                _int8_matmul(quantized, scales, weight, weight_scale, output)
+    return output.reshape(*gate_up.shape[:-1], n)
 
 
 @triton.jit(do_not_specialize=["M", "STRIDE_X"])
