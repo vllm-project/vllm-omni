@@ -1142,7 +1142,7 @@ def test_installed_attention_dispatches_duplex_window_config():
         upstream_admitted = SlidingWindowManager.max_admission_blocks(
             ordinary.manager_config, BLOCK_SIZE, in_flight, max_model_len
         )
-        assert admitted == spec.max_admission_blocks_per_request(in_flight, max_model_len)
+        assert admitted == -(-min(spec.sliding_window - 1 + in_flight, max_model_len) // BLOCK_SIZE) + 1
         assert upstream_admitted <= admitted < max_model_len // BLOCK_SIZE
 
     # The worker reads its mask reach from the group: dense for duplex, a window for upstream.

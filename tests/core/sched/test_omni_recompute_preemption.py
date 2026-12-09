@@ -16,13 +16,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.engine import FinishReason
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
-from vllm_omni.v1_compat.kv_specs import FullAttentionSpec
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -54,7 +53,7 @@ def _scheduler(mode="fail", requires_kv_delivery=False, auxiliary=False, block_s
     # Upstream #61452 retired spec-registry manager selection: the group now
     # carries its manager via FullAttentionManager.layer_config, so nothing
     # needs to be pre-registered before constructing the scheduler.
-    spec = FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.float16)
+    spec = AttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.float16)
     layer = FullAttentionManager.layer_config(spec)
     kv_config = KVCacheConfig(
         num_blocks=num_blocks,

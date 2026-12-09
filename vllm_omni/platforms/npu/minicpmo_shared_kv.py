@@ -13,17 +13,7 @@ from functools import wraps
 import torch
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
-from vllm.v1.kv_cache_interface import KVCacheSpec
-
-try:
-    # vLLM 0.34 (the line Ascend runs on): the layers report upstream's own
-    # class, and the eligibility check below compares exact types, so the
-    # upstream identity must be used whenever it exists.
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
-except ImportError:
-    # Upstream folded the class into ``AttentionSpec`` (#61452); only then
-    # fall back to the vendored spec that omni layers report on that line.
-    from vllm_omni.v1_compat.kv_specs import FullAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 
 logger = init_logger(__name__)
 
@@ -44,7 +34,7 @@ def can_share_minicpmo_kv(config: VllmConfig, specs: Iterable[KVCacheSpec]) -> b
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import MiniCPMO45DuplexWindowSpec
 
     specs = tuple(specs)
-    if {type(spec) for spec in specs} != {FullAttentionSpec, MiniCPMO45DuplexWindowSpec}:
+    if {type(spec) for spec in specs} != {AttentionSpec, MiniCPMO45DuplexWindowSpec}:
         return False
     if config.cache_config.cache_dtype not in ("auto", "float16", "bfloat16"):
         return False

@@ -65,11 +65,10 @@ def test_bound_kv_export_with_native_vllm_035_kv_cache_group(monkeypatch: pytest
     """Exercise _bound_kv_caches_for_transfer + _extract_kv_cache with native KVCacheGroup on CPU."""
     try:
         from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-        from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
+        from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
         from vllm.v1.worker.gpu import model_runner as gpu_runner
 
         from vllm_omni.distributed.omni_connectors.kv_transfer_manager import OmniKVTransferManager
-        from vllm_omni.v1_compat.kv_specs import FullAttentionSpec
     except ImportError:
         pytest.skip(_SKIP_REASON)
 
@@ -96,7 +95,7 @@ def test_bound_kv_export_with_native_vllm_035_kv_cache_group(monkeypatch: pytest
     context = {name: MagicMock(kv_cache=pairs[i // 2]) for i, name in enumerate(names)}
     context["vision.attn"] = MagicMock(kv_cache=torch.empty(0))
 
-    spec = FullAttentionSpec(block_size=2, num_kv_heads=2, head_size=4, dtype=torch.float32)
+    spec = AttentionSpec(block_size=2, num_kv_heads=2, head_size=4, dtype=torch.float32)
     group = KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec) for name in (names[0], names[2])})
     config = KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=[group])
 

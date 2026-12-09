@@ -7,11 +7,10 @@ import torch
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_omni.core.sched.fast_allocate import install_decode_allocate_fast_path
-from vllm_omni.v1_compat.kv_specs import FullAttentionSpec
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -22,7 +21,7 @@ def _manager(num_blocks=40, enable_caching=False, groups=1):
     # Upstream #61452 retired spec-registry manager selection: each group now
     # carries its manager via FullAttentionManager.layer_config, so no
     # registration step is needed before construction.
-    spec = FullAttentionSpec(block_size=BLOCK, num_kv_heads=1, head_size=8, dtype=torch.float16)
+    spec = AttentionSpec(block_size=BLOCK, num_kv_heads=1, head_size=8, dtype=torch.float16)
     layer = FullAttentionManager.layer_config(spec)
     config = KVCacheConfig(
         num_blocks=num_blocks,

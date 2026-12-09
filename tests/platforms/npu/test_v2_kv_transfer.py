@@ -15,24 +15,12 @@ pytest.importorskip("vllm_ascend")
 
 
 def _make_kv_cache_config(layer_names: list[str]):
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
-    try:
-        from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
+    from tests.helpers.kv_groups import full_attention_group
 
-        group = KVCacheGroupSpec(
-            layer_names=layer_names,
-            kv_cache_spec=FullAttentionSpec(block_size=2, num_kv_heads=2, head_size=4, dtype=torch.float32),
-        )
-    except ImportError:
-        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-        from vllm.v1.kv_cache_interface import KVCacheGroup
-
-        from vllm_omni.v1_compat.kv_specs import FullAttentionSpec
-
-        spec = FullAttentionSpec(block_size=2, num_kv_heads=2, head_size=4, dtype=torch.float32)
-        group = KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec) for name in layer_names})
-    return KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=[group])
+    spec = AttentionSpec(block_size=2, num_kv_heads=2, head_size=4, dtype=torch.float32)
+    return KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=[full_attention_group(layer_names, spec)])
 
 
 def test_bound_kv_export_preserves_pairs_and_shared_layer_positions():

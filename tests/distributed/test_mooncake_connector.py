@@ -45,10 +45,10 @@ from vllm.v1.core.sched.output import SchedulerOutput
 
 # Upstream #61452 retired the spec classes and the flat KVCacheGroupSpec:
 # ordinary full attention is the pin's AttentionSpec allocated by
-# FullAttentionManager; the vendored SlidingWindowSpec stands in for the
-# retired CrossAttentionSpec in the rejection case (any non-plain
-# AttentionSpec subclass is rejected by the connector's startup guard).
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+# FullAttentionManager; a sliding-window group stands in for the retired
+# CrossAttentionSpec in the rejection case (any other manager is rejected
+# by the connector's startup guard).
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request
@@ -66,8 +66,6 @@ from vllm_omni.distributed.kv_transfer.mooncake.connector import (
     cache_namespace,
 )
 from vllm_omni.distributed.kv_transfer.mooncake.thinker_captures import RequestHS, encode_hs, hs_key
-from vllm_omni.v1_compat.kv_cache_spec_registry import register_all_kvcache_specs
-from vllm_omni.v1_compat.kv_specs import SlidingWindowSpec
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -1098,9 +1096,13 @@ def test_non_cuda_platform_fails_at_startup(supported_config, monkeypatch):
     [
         [],
         [
-            _full_attention_group(
-                "layer",
-                SlidingWindowSpec(block_size=4, num_kv_heads=1, head_size=3, dtype=torch.float32, sliding_window=8),
+            KVCacheGroup.from_layers(
+                {
+                    "layer": SlidingWindowManager.layer_config(
+                        AttentionSpec(block_size=4, num_kv_heads=1, head_size=3, dtype=torch.float32),
+                        sliding_window=8,
+                    )
+                }
             )
         ],
     ],
@@ -1482,7 +1484,6 @@ def ar_scheduler(connector):
     )
     config.cache_config = CacheConfig(block_size=16, enable_prefix_caching=False)
     config.cache_config.num_gpu_blocks = 16
-    register_all_kvcache_specs(config)
     scheduler = OmniARScheduler(config, BLOCK16_KV_CONFIG, Mock(spec=StructuredOutputManager), 16)
     native = Mock(spec=KVConnectorBase_V1)
     native.requires_kv_delivery = False

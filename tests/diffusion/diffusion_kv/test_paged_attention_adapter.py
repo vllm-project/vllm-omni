@@ -16,7 +16,7 @@ from torch import nn
 
 from tests.helpers.kv_layout import layout_for_backend
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionImpl
-from vllm_omni.diffusion.attention.layer import Attention
+from vllm_omni.diffusion.attention.layer import Attention, DiffusionFullAttentionSpec
 from vllm_omni.diffusion.diffusion_kv import paged_attention_adapter as adapter_module
 from vllm_omni.diffusion.diffusion_kv.paged_attention_adapter import (
     DiffusionPagedAttentionAdapter,
@@ -31,7 +31,6 @@ from vllm_omni.diffusion.forward_context import (
     set_forward_context,
     set_forward_context_denoise_step_idx,
 )
-from vllm_omni.v1_compat.kv_specs import FullAttentionSpec
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -1300,7 +1299,7 @@ def test_layer_adapter_accepts_platform_native_backend_and_uses_rank_local_heads
         specialize_backend,
     )
     layer = SimpleNamespace(num_heads=8, softmax_scale=0.125)
-    spec = FullAttentionSpec(
+    spec = DiffusionFullAttentionSpec(
         block_size=16,
         num_kv_heads=4,
         head_size=8,

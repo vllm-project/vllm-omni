@@ -13,12 +13,12 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 import vllm_omni.diffusion.worker.diffusion_worker as diffusion_worker_module
+from tests.helpers.kv_groups import full_attention_group
 from tests.helpers.kv_layout import build_kv_cache_tensor, layout_for_backend
 from vllm_omni.diffusion.attention.layer import Attention, DiffusionFullAttentionSpec
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
-from vllm_omni.v1_compat.kv_specs import KVCacheGroupSpec
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -79,7 +79,7 @@ def test_runner_discovers_native_spec_from_loaded_attention() -> None:
 
     assert set(specs) == {"image_attention"}
     spec = specs["image_attention"]
-    # Upstream #61452 retired FullAttentionSpec; an opted-in diffusion layer
+    # Upstream #61452 retired DiffusionFullAttentionSpec; an opted-in diffusion layer
     # resolves the omni-local full-attention geometry instead.
     assert isinstance(spec, DiffusionFullAttentionSpec)
     assert spec.block_size == 4
@@ -122,7 +122,7 @@ def test_runner_retains_matching_rank_local_config() -> None:
     config = KVCacheConfig(
         num_blocks=8,
         kv_cache_tensors=[build_kv_cache_tensor(spec, 8, ["image_attention"])],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["image_attention"], kv_cache_spec=spec)],
+        kv_cache_groups=[full_attention_group(["image_attention"], spec)],
     )
 
     runner.set_kv_cache_config(config)
@@ -136,7 +136,7 @@ def test_runner_rejects_rank_local_config_for_different_layers() -> None:
     config = KVCacheConfig(
         num_blocks=8,
         kv_cache_tensors=[build_kv_cache_tensor(spec, 8, ["other_attention"])],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["other_attention"], kv_cache_spec=spec)],
+        kv_cache_groups=[full_attention_group(["other_attention"], spec)],
     )
 
     with pytest.raises(ValueError, match="layer mismatch"):

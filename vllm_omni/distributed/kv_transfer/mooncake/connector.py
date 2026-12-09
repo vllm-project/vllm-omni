@@ -380,8 +380,8 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
         # Upstream #61452: the group's spec(s) live in ``kv_cache_specs`` and the
         # allocation policy in ``manager_config``. "Ordinary full attention" is a
         # FullAttentionManager group whose specs are exactly AttentionSpec —
-        # excluding MLA (attention but not ordinary) and omni's vendored
-        # sliding-window spec (a different AttentionSpec subclass).
+        # excluding MLA (attention but not ordinary) and omni's chunk-window
+        # spec (a different AttentionSpec subclass).
         group = kv_config.kv_cache_groups[0]
         if group.manager_config.manager_cls is not FullAttentionManager or any(
             type(spec) is not AttentionSpec for spec in group.kv_cache_specs.values()

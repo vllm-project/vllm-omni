@@ -85,7 +85,7 @@ manager's retained pages.
 
 Wiring, in the order the pieces get used
 ----------------------------------------
-1. Model module: import this module for its spec registration, call
+1. Model module: call
    :func:`install_duplex_window_layers` on the Stage 0 backbone right after
    ``init_vllm_registered_model`` so the profiler sees the windowed config, and run
    :func:`validate_duplex_window_install` as the startup assertion.
@@ -144,7 +144,6 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_plan import (
     prepare_stage0_window,
     stage0_unit_closure_tokens,
 )
-from vllm_omni.v1_compat.kv_cache_spec_registry import register_kv_cache_spec
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -323,29 +322,19 @@ class MiniCPMO45DuplexWindowManager(ChunkWindowManager):
         )
 
 
-@register_kv_cache_spec(manager_class=MiniCPMO45DuplexWindowManager, uniform_type_base_spec=None)
 class MiniCPMO45DuplexWindowSpec(ChunkWindowSpec):
     """A :class:`ChunkWindowSpec` carrying the chunk/sink geometry the manager reads.
 
-    Adds no fields. On vLLM 0.35 the manager is named by the layer's
-    ``ManagerConfig`` (see :func:`duplex_window_layer_config`); the registration
-    is kept for the flat-group consumers that still resolve a manager by walking
-    the spec's MRO, where an unregistered subclass would silently keep the
-    parent manager.
+    Adds no fields. The manager is named by the layer's ``ManagerConfig`` (see
+    :func:`duplex_window_layer_config`).
     """
-
-    @property
-    def num_retained_tokens(self) -> int:
-        """Spec-level mirror of :meth:`MiniCPMO45DuplexWindowManager.sliding_window_reach`."""
-        return 0
 
 
 def duplex_window_spec(geometry: DuplexWindowGeometry, layer_spec: AttentionSpec) -> MiniCPMO45DuplexWindowSpec:
     """Re-express a layer's physical spec as the duplex one.
 
     ``layer_spec`` is what an upstream ``Attention`` reports once it has a
-    sliding window: a plain ``AttentionSpec`` on vLLM 0.35, a
-    ``SlidingWindowSpec`` from older callers. Its ``block_size`` was chosen by
+    sliding window: a plain ``AttentionSpec``. Its ``block_size`` was chosen by
     the kernel, not by ``--block-size``, so every count below is in the pages
     the cache will actually use -- and it has to be the pages the planner counts
     in too, or ``plan.sink_blocks`` and ``spec.sink_chunks`` describe different

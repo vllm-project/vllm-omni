@@ -12,7 +12,9 @@ from pytest_mock import MockerFixture
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 
+from tests.helpers.kv_groups import full_attention_group
 from tests.helpers.kv_layout import build_kv_cache_tensor
+from vllm_omni.diffusion.attention.layer import DiffusionFullAttentionSpec
 from vllm_omni.diffusion.attention.schedule import AttentionScheduleRange, InvalidAttentionScheduleError
 from vllm_omni.diffusion.data import (
     AttentionConfig,
@@ -38,8 +40,6 @@ from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, RunnerOutput
 from vllm_omni.distributed.omni_connectors.utils.kv_utils import PER_SAMPLE_KV_COUNT_KEY
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
-from vllm_omni.v1_compat import kv_cache_spec_registry as compat_spec_registry
-from vllm_omni.v1_compat.kv_specs import FullAttentionSpec, KVCacheGroupSpec
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -124,8 +124,7 @@ def _initialize_paged_scheduler(
     max_num_seqs: int = 1,
     enable_prefix_caching: bool = False,
 ) -> None:
-    compat_spec_registry.register_all_kvcache_specs(None)
-    spec = FullAttentionSpec(
+    spec = DiffusionFullAttentionSpec(
         block_size=4,
         num_kv_heads=2,
         head_size=8,
@@ -134,7 +133,7 @@ def _initialize_paged_scheduler(
     config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[build_kv_cache_tensor(spec, num_blocks, ["layer0"])],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer0"], kv_cache_spec=spec)],
+        kv_cache_groups=[full_attention_group(["layer0"], spec)],
     )
     scheduler.initialize(
         _scheduler_config(

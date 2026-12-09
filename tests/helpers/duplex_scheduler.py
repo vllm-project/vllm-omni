@@ -17,7 +17,7 @@ from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
 from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
 from vllm.sampling_params import SamplingParams
 from vllm.v1.engine import EngineCoreOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
@@ -27,7 +27,6 @@ from vllm.v1.structured_output import StructuredOutputManager
 # ``SlidingWindowManager.Params``), and ``Scheduler.__init__`` reads
 # ``group.prefix_replay_tokens`` off every group.
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
-from vllm_omni.v1_compat.kv_specs import SlidingWindowSpec
 
 # isort: on
 
@@ -75,12 +74,11 @@ def make_engine_duplex_scheduler(
     )
     num_blocks = DUPLEX_MAX_NUM_SEQS * (max_model_len // DUPLEX_BLOCK_SIZE + 2)
     vllm_config.cache_config.num_gpu_blocks = num_blocks
-    spec = SlidingWindowSpec(
+    spec = AttentionSpec(
         block_size=DUPLEX_BLOCK_SIZE,
         num_kv_heads=2,
         head_size=32,
         dtype=torch.float16,
-        sliding_window=sliding_window,
     )
     layer = SlidingWindowManager.layer_config(spec, sliding_window=sliding_window)
     kv_cache_config = KVCacheConfig(

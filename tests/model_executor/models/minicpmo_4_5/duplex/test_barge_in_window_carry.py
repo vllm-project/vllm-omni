@@ -1038,10 +1038,8 @@ def test_the_real_schedule_hands_the_window_and_sends_the_decision_with_the_step
     scheduled step and the op travels in that step's output."""
     from vllm.config import CacheConfig, SchedulerConfig, VllmConfig
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
     from vllm.v1.structured_output import StructuredOutputManager
-
-    from vllm_omni.v1_compat.kv_specs import FullAttentionSpec
 
     config = VllmConfig()
     config.model_config = SimpleNamespace(
@@ -1061,7 +1059,7 @@ def test_the_real_schedule_hands_the_window_and_sends_the_decision_with_the_step
     )
     config.cache_config = CacheConfig(block_size=16, enable_prefix_caching=False)
     config.cache_config.num_gpu_blocks = 4
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float16)
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float16)
     layer = FullAttentionManager.layer_config(spec)
     kv_config = KVCacheConfig(
         num_blocks=4,

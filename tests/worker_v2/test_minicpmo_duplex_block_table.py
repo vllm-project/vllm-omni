@@ -5,7 +5,7 @@
 import pytest
 import torch
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
-from vllm.v1.kv_cache_interface import KVCacheGroup
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 from vllm.v1.worker.gpu.block_table import BlockTables
 
 from tests.helpers.device import DEVICE_TYPE
@@ -15,7 +15,6 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import (
     duplex_window_layer_config,
     duplex_window_spec,
 )
-from vllm_omni.v1_compat.kv_specs import SlidingWindowSpec
 
 pytestmark = pytest.mark.core_model
 
@@ -30,25 +29,21 @@ def test_duplex_keeps_history_beyond_allocation_window(computed: int) -> None:
         max_model_len=40960,
         high_watermark_tokens=8000,
     )
-    ordinary = SlidingWindowSpec(
-        block_size=16,
-        num_kv_heads=2,
-        head_size=128,
-        dtype=torch.bfloat16,
-        sliding_window=8112,
-    )
+    ordinary = AttentionSpec(block_size=16, num_kv_heads=2, head_size=128, dtype=torch.bfloat16)
     duplex = duplex_window_spec(geometry, ordinary)
-    # The override changes attention visibility, not the admission budget.
-    assert duplex.max_admission_blocks_per_request(128, 40960) == ordinary.max_admission_blocks_per_request(128, 40960)
     # The runner sizes BlockTables from each group's manager config, so take
     # the reach from the configs the layer hook would hand it.
-    ordinary_config = SlidingWindowManager.layer_config(ordinary, sliding_window=ordinary.sliding_window)
+    ordinary_config = SlidingWindowManager.layer_config(ordinary, sliding_window=8112)
     duplex_config = duplex_window_layer_config(geometry, ordinary_config)
     assert duplex_config.spec == duplex
+    # The override changes attention visibility, not the admission budget.
+    assert duplex_config.manager_cls.max_admission_blocks(
+        duplex_config.manager_config, 16, 128, 40960
+    ) == SlidingWindowManager.max_admission_blocks(ordinary_config.manager_config, 16, 128, 40960)
     duplex_reach, ordinary_reach = (
         KVCacheGroup.from_layers({"layer": config}).sliding_window_reach for config in (duplex_config, ordinary_config)
     )
-    assert (duplex_reach, ordinary_reach) == (0, ordinary.num_retained_tokens)
+    assert (duplex_reach, ordinary_reach) == (0, 8111)
     tables = BlockTables(
         block_sizes=[16, 16],
         max_num_reqs=2,

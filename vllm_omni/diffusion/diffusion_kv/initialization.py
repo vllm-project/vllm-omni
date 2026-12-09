@@ -35,17 +35,11 @@ def _layer_config(spec: KVCacheSpec) -> KVCacheLayerConfig:
     """Wrap a worker spec into the pin's planning entry (upstream #61452).
 
     Planning pairs every layer's spec with the manager that allocates its
-    blocks. Diffusion workers emit full-attention specs; an omni
-    sliding-window spec keeps its manager pairing, everything else is
-    allocated as full attention like the pre-refactor ``FullAttentionSpec``.
+    blocks. Diffusion workers emit full-attention specs only.
     """
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
-    from vllm_omni.v1_compat.kv_specs import SlidingWindowSpec
-
-    if isinstance(spec, SlidingWindowSpec):
-        return KVCacheLayerConfig(SlidingWindowManager.config(sliding_window=spec.sliding_window), spec)
-    return KVCacheLayerConfig(FullAttentionManager.config(), spec)
+    return FullAttentionManager.layer_config(spec)
 
 
 def build_native_kv_cache_configs(

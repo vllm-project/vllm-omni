@@ -35,9 +35,8 @@ from vllm.v1.engine import EngineCoreOutput, EngineCoreRequestType, FinishReason
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.structured_output import StructuredOutputManager
-from vllm_omni.v1_compat.kv_specs import FullAttentionSpec
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARAsyncScheduler, OmniARScheduler
 from vllm_omni.core.sched.output import OmniNewRequestData
 from vllm_omni.engine.serialization import deserialize_additional_information, serialize_additional_information
@@ -2195,7 +2194,7 @@ def route_scheduler_factory(tmp_path, monkeypatch):
         # The native Scheduler reads the release group shape (manager config,
         # prefix_replay_tokens), so the group carries its manager explicitly.
         layer = FullAttentionManager.layer_config(
-            FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=16, dtype=torch.float32)
+            AttentionSpec(block_size=4, num_kv_heads=1, head_size=16, dtype=torch.float32)
         )
         cache = KVCacheConfig(
             num_blocks=num_blocks,

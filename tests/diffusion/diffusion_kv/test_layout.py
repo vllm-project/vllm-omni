@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.config import CacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_omni.diffusion.diffusion_kv.layout import (
@@ -19,7 +20,6 @@ from vllm_omni.diffusion.diffusion_kv.layout import (
     get_connector_required_kv_cache_layout,
     resolve_diffusion_kv_cache_layout,
 )
-from vllm_omni.v1_compat.kv_specs import FullAttentionSpec
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -182,7 +182,7 @@ def test_connector_layout_without_cache_config() -> None:
 
 
 def test_tensor_strides_come_from_the_upstream_derivation() -> None:
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=2, head_size=8, dtype=torch.bfloat16)
+    spec = AttentionSpec(block_size=16, num_kv_heads=2, head_size=8, dtype=torch.bfloat16)
 
     tensor = build_kv_cache_tensor(spec, 4, ["layer0", "layer1"])
 

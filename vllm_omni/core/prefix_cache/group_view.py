@@ -182,8 +182,6 @@ def check_prefix_cache_kv_groups(kv_cache_groups: Iterable[Any] | None) -> None:
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import AttentionSpec
 
-    from vllm_omni.v1_compat.kv_specs import SlidingWindowSpec
-
     group = groups[0]
     # Upstream #61452 moved the group's specs into ``KVCacheGroup.kv_cache_specs``
     # and manager selection into ``manager_config``; hand-built groups and test
@@ -199,7 +197,7 @@ def check_prefix_cache_kv_groups(kv_cache_groups: Iterable[Any] | None) -> None:
             f"found {manager_config.manager_cls.__name__}. disable enable_prefix_caching for this model"
         )
     specs = dict(cast(Iterable[tuple[str, object]], specs.items()))
-    windowed = [spec for spec in specs.values() if isinstance(spec, SlidingWindowSpec)]
+    windowed = [spec for spec in specs.values() if getattr(spec, "sliding_window", None) is not None]
     if windowed or not all(isinstance(spec, AttentionSpec) for spec in specs.values()):
         spec = next(iter(specs.values()), None)
         raise OmniPrefixCacheUnmatchError(

@@ -10,15 +10,14 @@ from types import MethodType
 import torch
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
-from vllm_omni.v1_compat.kv_specs import FullAttentionSpec
 
 
 def make_kv_cache_manager(block_size: int) -> KVCacheManager:
     """Build a small real manager for scheduler-side CPU connector tests."""
-    spec = FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.float16)
+    spec = AttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.float16)
     # Upstream #61452 retired spec-registry manager selection: the group now
     # carries the manager explicitly via FullAttentionManager.layer_config.
     layer = FullAttentionManager.layer_config(spec)
