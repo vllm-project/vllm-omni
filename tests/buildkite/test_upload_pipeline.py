@@ -133,6 +133,21 @@ def test_comment_job_upload(monkeypatch, capsys, bootstrap, body, expected, imag
         assert job["timeout_in_minutes"] == source["timeout_in_minutes"]
 
 
+@pytest.mark.parametrize("branch", ["ci/retry-performance-baseline", "main"])
+def test_comment_job_preserves_probe_branch_guard(monkeypatch: pytest.MonkeyPatch, branch: str) -> None:
+    monkeypatch.setenv("BUILDKITE_BRANCH", branch)
+    monkeypatch.delenv("MIRROR_HW", raising=False)
+    selector = "dfx-baseline-retry-probe"
+    if branch == "main":
+        with pytest.raises(ValueError, match="cannot run as an independent job"):
+            upload_pipeline._render_comment_job(selector, CUDA_BOOTSTRAP_STEPS)
+        return
+    image, job = yaml.safe_load(upload_pipeline._render_comment_job(selector, CUDA_BOOTSTRAP_STEPS))["steps"]
+    assert job["depends_on"] == image["key"]
+    assert job["if"] == 'build.branch == "ci/retry-performance-baseline"'
+    assert {"exit_status": 42, "limit": 2} in job["retry"]["automatic"]
+
+
 @pytest.mark.parametrize("bootstrap", [CUDA_BOOTSTRAP_STEPS, NPU_BOOTSTRAP_STEPS])
 def test_label_event_uses_regular_bootstrap(monkeypatch, bootstrap):
     monkeypatch.setenv("BUILDKITE_GITHUB_EVENT", "pull_request")

@@ -1016,9 +1016,14 @@ def _render_comment_job(selector: str, bootstrap_path: Path) -> str:
         )
     doc, path, step = matches[0]
     dependency = step.get("depends_on")
+    branch = os.environ.get("BUILDKITE_BRANCH")
+    matches_build_branch = bool(
+        platform == "cuda" and branch and step.get("if") == f"build.branch == {json.dumps(branch)}"
+    )
     if (
         not (step.get("command") or step.get("commands"))
-        or {"if", "skip"}.intersection(step)
+        or "skip" in step
+        or ("if" in step and not matches_build_branch)
         or (
             dependency is not None
             and (platform != "npu" or not isinstance(dependency, str) or dependency not in BOOTSTRAP_IMAGE_BUILD_KEYS)
