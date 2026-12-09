@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """PD (Prefill-Decode) disaggregation helpers.
 
 Mixin for OmniBase — keeps omni.py focused on orchestration.
 """
 
 import logging
+import os
 import threading
 from dataclasses import asdict, is_dataclass
 from typing import TYPE_CHECKING, Any
@@ -61,17 +62,31 @@ class PDDisaggregationMixin:
         prefill_by_id: dict[int, int] = {}
         decode_indices: list[int] = []
         for i, stage in enumerate(stage_configs):
-            if getattr(stage, "is_prefill_only", False):
+            pd_role = getattr(stage, "pd_role", None)
+            pd_role_value = getattr(pd_role, "value", pd_role)
+            is_prefill = pd_role_value == "prefill"
+            is_decode = pd_role_value == "decode"
+
+            # Keep the community boolean markers as a compatibility fallback
+            # until their structured-config projection is implemented.
+            if pd_role_value is None:
+                is_prefill = bool(getattr(stage, "is_prefill_only", False))
+                is_decode = bool(getattr(stage, "is_decode_only", False))
+
+            if is_prefill:
                 prefill_by_id[i] = i
                 sid = getattr(stage, "stage_id", i)
                 if sid != i:
                     prefill_by_id[sid] = i
-            if getattr(stage, "is_decode_only", False):
+            if is_decode:
                 decode_indices.append(i)
 
         pd_pairs: list[tuple[int, int]] = []
         for j in decode_indices:
-            source_ids = getattr(stage_configs[j], "engine_input_source", [])
+            decode_stage = stage_configs[j]
+            source_ids = getattr(decode_stage, "engine_input_source", None)
+            if source_ids is None:
+                source_ids = getattr(decode_stage, "input_sources", [])
             for src in source_ids:
                 if src in prefill_by_id:
                     pd_pairs.append((prefill_by_id[src], j))
@@ -121,6 +136,72 @@ class PDDisaggregationMixin:
     def _normalize_kv_transfer_params(self, kv_params: Any) -> dict[str, Any] | None:
         return self._to_dict(kv_params)
 
+    @staticmethod
+    def get_mooncake_bootstrap_addr(stage: Any) -> str | None:
+        """Return the HTTP bootstrap address advertised by a Mooncake stage."""
+        engine_args = getattr(stage, "engine_args", None)
+        kv_cfg = getattr(engine_args, "kv_transfer_config", None)
+        if kv_cfg is None and hasattr(engine_args, "get"):
+            kv_cfg = engine_args.get("kv_transfer_config")
+
+        # Structured stage configs keep vLLM KV transfer settings under the
+        # connector config instead of the legacy engine_args projection.
+        if kv_cfg is None:
+            connector_config = getattr(stage, "connector_config", None)
+            kv_cfg = getattr(connector_config, "kv_transfer_config", None)
+
+        kv_cfg_dict = PDDisaggregationMixin._to_dict(kv_cfg, default={}) or {}
+        connector = str(kv_cfg_dict.get("kv_connector", "") or "")
+        if "mooncake" not in connector.lower():
+            # Omni-connector flavor: the KV plane lives under omni_kv_config
+            # (connector_config.type = MooncakeStoreConnector) instead of the
+            # native kv_transfer_config; keep that shape discoverable here.
+            # After pipeline merging omni_kv_config sits in engine_args; on raw
+            # stage configs it is a top-level (or OmegaConf) attribute.
+            omni_kv_raw = None
+            ea = getattr(stage, "engine_args", None)
+            if ea is not None:
+                omni_kv_raw = getattr(ea, "omni_kv_config", None)
+                if omni_kv_raw is None and hasattr(ea, "get"):
+                    omni_kv_raw = ea.get("omni_kv_config")
+            if omni_kv_raw is None:
+                omni_kv_raw = getattr(stage, "omni_kv_config", None)
+            omni_kv = PDDisaggregationMixin._to_dict(omni_kv_raw, default={}) or {}
+            connector_cfg = PDDisaggregationMixin._to_dict(omni_kv.get("connector_config"), default={}) or {}
+            omni_type = str(connector_cfg.get("type", "") or connector_cfg.get("name", "") or "")
+            if "mooncake" in omni_type.lower():
+                connector = omni_type
+            else:
+                return None
+
+        extra_cfg = (
+            PDDisaggregationMixin._to_dict(
+                kv_cfg_dict.get("kv_connector_extra_config"),
+                default={},
+            )
+            or {}
+        )
+
+        runtime = getattr(stage, "runtime", None)
+        if runtime is None:
+            runtime = getattr(stage, "runtime_config", None)
+        runtime_dict = PDDisaggregationMixin._to_dict(runtime, default={}) or {}
+        stage_env = PDDisaggregationMixin._to_dict(runtime_dict.get("env"), default={}) or {}
+
+        bootstrap_port = extra_cfg.get("mooncake_bootstrap_port")
+        if bootstrap_port is None:
+            bootstrap_port = stage_env.get("VLLM_MOONCAKE_BOOTSTRAP_PORT")
+        if bootstrap_port is None:
+            bootstrap_port = os.getenv(
+                "VLLM_MOONCAKE_BOOTSTRAP_PORT",
+                str(_DEFAULT_MOONCAKE_BOOTSTRAP_PORT),
+            )
+
+        kv_ip = kv_cfg_dict.get("kv_ip") or stage_env.get("VLLM_HOST_IP") or os.getenv("VLLM_HOST_IP")
+        if not kv_ip:
+            kv_ip = "127.0.0.1"
+        return f"http://{kv_ip}:{bootstrap_port}"
+
     def _validate_pd_separation_config(self) -> None:
         """Validate PD stage configurations are consistent."""
         pair = self._get_pd_separation_pair()
@@ -130,10 +211,15 @@ class PDDisaggregationMixin:
         d_stage = self.stage_configs[d_id]
 
         def _get_kv_cfg(stage: Any) -> dict[str, Any]:
-            ea = stage.engine_args
-            cfg = getattr(ea, "kv_transfer_config", None)
+            ea = getattr(stage, "engine_args", None)
+            cfg = getattr(ea, "kv_transfer_config", None) if ea is not None else None
+            if cfg is None and ea is not None and hasattr(ea, "get"):
+                cfg = ea.get("kv_transfer_config", None)
             if cfg is None:
-                cfg = ea.get("kv_transfer_config", None) if hasattr(ea, "get") else None
+                # New stage-config schema carries native kv_transfer_config on
+                # connector_config (legacy schema used engine_args / a plain dict).
+                connector_config = getattr(stage, "connector_config", None)
+                cfg = getattr(connector_config, "kv_transfer_config", None)
             if cfg is None:
                 raise ValueError(f"Stage-{stage.stage_id} is marked for PD but has no 'kv_transfer_config'")
             cfg_dict = self._kv_cfg_to_dict(cfg)
@@ -141,8 +227,48 @@ class PDDisaggregationMixin:
                 raise ValueError(f"Stage-{stage.stage_id} kv_transfer_config could not be parsed")
             return cfg_dict
 
-        p_cfg = _get_kv_cfg(p_stage)
-        d_cfg = _get_kv_cfg(d_stage)
+        try:
+            p_cfg = _get_kv_cfg(p_stage)
+            d_cfg = _get_kv_cfg(d_stage)
+        except ValueError:
+            # PD pair exists but the KV plane is carried by omni_kv_config with
+            # per-edge connectors (e.g. MooncakeConnector for P->D, SharedMemory
+            # for D->DiT): no native kv_transfer_config to validate against.
+            # Only allow that when omni_kv_config is actually present, so a
+            # misconfigured stage (nothing to fall back to) still surfaces the
+            # validation error instead of being silently skipped.
+            # Legacy PD plane carried by per-edge connectors: the resolver moved
+            # omni_kv_config into engine_extras, so accept either location.
+            # Legacy PD plane carried by per-edge connectors: the resolver moved
+            # omni_kv_config into engine_extras / connector_config, so accept
+            # any of the historical locations before falling back to the native
+            # kv_transfer_config validation error.
+            def _has_legacy_plane(stg: Any) -> bool:
+                if getattr(stg, "omni_kv_config", None):
+                    return True
+                if (getattr(stg, "engine_extras", None) or {}).get("omni_kv_config"):
+                    return True
+                cc = getattr(stg, "connector_config", None)
+                if cc is not None:
+                    kv = getattr(cc, "omni_kv_config", None)
+                    if kv is None and isinstance(cc, dict):
+                        kv = cc.get("omni_kv_config")
+                    if kv:
+                        return True
+                ea = getattr(stg, "engine_args", None)
+                if ea is not None:
+                    val = ea.get("omni_kv_config") if isinstance(ea, dict) else getattr(ea, "omni_kv_config", None)
+                    if val:
+                        return True
+                return False
+
+            logger.debug(
+                "PD validation fallback: stage types=%s",
+                [type(stg).__name__ for stg in (getattr(self, "stage_configs", []) or [])],
+            )
+            if any(_has_legacy_plane(stg) for stg in getattr(self, "stage_configs", []) or []):
+                return
+            raise
 
         p_role = p_cfg.get("kv_role")
         d_role = d_cfg.get("kv_role")
@@ -151,7 +277,7 @@ class PDDisaggregationMixin:
         if d_role not in ("kv_consumer", "kv_both"):
             raise ValueError(f"Decode stage-{d_id} kv_role must be 'kv_consumer' or 'kv_both', got '{d_role}'")
 
-        d_sources = list(getattr(d_stage, "engine_input_source", []) or [])
+        d_sources = list(getattr(d_stage, "engine_input_source", None) or getattr(d_stage, "input_sources", []) or [])
         if p_id not in d_sources and p_stage.stage_id not in d_sources:
             raise ValueError(f"Decode stage-{d_id} must list prefill stage-{p_id} in engine_input_source")
 
@@ -182,33 +308,50 @@ class PDDisaggregationMixin:
         p_id, _ = pair
         p_stage = self.stage_configs[p_id]
 
-        ea = p_stage.engine_args
-        kv_cfg = getattr(ea, "kv_transfer_config", None)
-        if kv_cfg is None and hasattr(ea, "get"):
-            kv_cfg = ea.get("kv_transfer_config")
-        if kv_cfg is None:
-            return None
+        bootstrap_addr = self.get_mooncake_bootstrap_addr(p_stage)
+        if bootstrap_addr is None:
+            return {}
+        return {"prefill_bootstrap_addr": bootstrap_addr}
 
-        kv_cfg_dict = self._kv_cfg_to_dict(kv_cfg)
-        if not kv_cfg_dict:
-            return None
+    @staticmethod
+    def _resolve_pd_sampling_params(sampling_params_list: list, pair: tuple[int, int] | None) -> list:
+        """D owns logical AR defaults and request overrides; P derives a copy.
 
-        kv_connector = str(kv_cfg_dict.get("kv_connector", "") or "")
-        extra_cfg = kv_cfg_dict.get("kv_connector_extra_config", {}) or {}
-        if not isinstance(extra_cfg, dict):
-            extra_cfg = self._kv_cfg_to_dict(extra_cfg)
+        Apply both to exposed defaults and at submission, so independently
+        configured P sampling defaults cannot silently win over D's settings.
+        Transport-only changes are applied later by prefill preparation.
+        """
+        from vllm_omni.engine.pd_continuation import PD_RESUME_KEY
 
-        info: dict[str, Any] = {}
+        result = list(sampling_params_list)
+        if pair is not None:
+            p_id, d_id = pair
+            decode_params = result[d_id]
+            if (decode_params.extra_args or {}).get(PD_RESUME_KEY):
+                result[p_id] = decode_params.clone()
+        return result
 
-        if "mooncake" in kv_connector.lower():
-            bootstrap_port = extra_cfg.get("mooncake_bootstrap_port", _DEFAULT_MOONCAKE_BOOTSTRAP_PORT)
-            kv_ip = kv_cfg_dict.get("kv_ip") or "127.0.0.1"
-            info["prefill_bootstrap_addr"] = f"{kv_ip}:{bootstrap_port}"
-
-        return info
-
-    def _prepare_prefill_sampling_params(self, req_id: str, sp: "SamplingParams") -> "SamplingParams":
+    @staticmethod
+    def _prepare_prefill_sampling_params(req_id: str, sp: "SamplingParams") -> "SamplingParams":
         sp = sp.clone()
+        from vllm_omni.engine.pd_continuation import PD_PREFILL_KEY, PD_RESUME_KEY, validate_pd_sampling
+
+        if (sp.extra_args or {}).get(PD_RESUME_KEY):
+            validate_pd_sampling(sp)
+            sp.extra_args = dict(sp.extra_args or {})
+            sp.extra_args[PD_PREFILL_KEY] = True
+            sp.extra_args["kv_transfer_params"] = {
+                **(PDDisaggregationMixin._to_dict(sp.extra_args.get("kv_transfer_params")) or {}),
+                "do_remote_decode": True,
+                "do_remote_prefill": False,
+                "transfer_id": f"xfer-{req_id}",
+            }
+            # The scheduler ends the producer after ONE sample. Preserve the
+            # logical min/max/EOS masks; the transport's finish reason is length.
+            # Stop strings are evaluated by D against the original parameters.
+            sp.stop = []
+            sp.detokenize = False
+            return sp
         sp.max_tokens = 1
         if hasattr(sp, "min_tokens"):
             try:
@@ -221,7 +364,7 @@ class PDDisaggregationMixin:
         sp.include_stop_str_in_output = False
         if sp.extra_args is None:
             sp.extra_args = {}
-        kv_params = self._normalize_kv_transfer_params(sp.extra_args.get("kv_transfer_params"))
+        kv_params = PDDisaggregationMixin._to_dict(sp.extra_args.get("kv_transfer_params"))
         merged: dict[str, Any] = {}
         if kv_params:
             merged.update(kv_params)
@@ -300,6 +443,11 @@ class PDDisaggregationMixin:
         if prefill_kv_params:
             decode_kv_params.update(prefill_kv_params)
 
+        from vllm_omni.engine.pd_continuation import PD_RNG_STATE_KEY
+
+        # RNG travels in the handoff envelope, not in Mooncake's parameters.
+        decode_kv_params.pop(PD_RNG_STATE_KEY, None)
+
         decode_kv_params["do_remote_prefill"] = True
         decode_kv_params["do_remote_decode"] = False
         if not decode_kv_params.get("transfer_id"):
@@ -343,7 +491,7 @@ class PDDisaggregationMixin:
         )
         if "remote_request_id" not in decode_kv_params:
             logger.warning(
-                "[PD] remote_request_id NOT SET for req %s. Apply mooncake_connector.py patch to fix.",
+                "[PD] remote_request_id is not set for req %s; forwarding connector metadata without field validation",
                 req_id,
             )
 

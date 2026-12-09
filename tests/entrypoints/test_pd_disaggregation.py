@@ -28,7 +28,7 @@ from vllm_omni.entrypoints.pd_utils import PDDisaggregationMixin
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-pytestmark = pytest.mark.skip(reason="Temporarily skip PD entrypoint tests while PD config is being removed.")
+# UN-SKIPPED for v0.34 verification (see PR 7217 follow-up)
 
 # Suppress noisy DeprecationWarnings from optional Swig bindings imported by vLLM dependencies.
 warnings.filterwarnings(
@@ -329,12 +329,9 @@ def mock_get_config(monkeypatch):
     monkeypatch.setattr(
         "vllm.utils.length_from_prompt_token_ids_or_embeds", _mock_length_from_prompt_token_ids_or_embeds, raising=False
     )
-    monkeypatch.setattr(
-        "vllm_omni.engine.input_processor.length_from_prompt_token_ids_or_embeds",
-        _mock_length_from_prompt_token_ids_or_embeds,
-        raising=False,
-    )
-
+    # vLLM 0.34 dropped vllm_omni.engine.input_processor; the tokenizer mock
+    # is only meaningful when that module exists (footgun: raising=False does
+    # not cover import errors, only attribute errors).
     processor_module_path = "vllm_omni.engine.input_processor"
     if processor_module_path in sys.modules:
         setattr(
@@ -626,7 +623,7 @@ class TestGetPDConnectorInfo:
         )
         info = omni._pd_connector_info
         assert "prefill_bootstrap_addr" in info
-        assert info["prefill_bootstrap_addr"] == "127.0.0.1:25201"
+        assert info["prefill_bootstrap_addr"] == "http://127.0.0.1:25201"
 
     def test_none_for_non_pd_pipeline(self, monkeypatch):
         omni = _make_pd_omni(
@@ -1006,7 +1003,7 @@ class TestPDRouting:
         assert kv_params["do_remote_prefill"] is True
         assert kv_params["do_remote_decode"] is False
         assert kv_params["transfer_id"] == f"xfer-{expected_rid}"
-        assert kv_params["remote_bootstrap_addr"] == "127.0.0.1:25201"
+        assert kv_params["remote_bootstrap_addr"] == "http://127.0.0.1:25201"
 
 
 # ===================================================================
@@ -1072,40 +1069,31 @@ class TestKVParamsCleanup:
 
 class TestPDYAMLConfig:
     def test_pd_yaml_loads(self):
-        """The PD separation YAML config should load without errors."""
-        import os
+        """The shipped HunyuanImage-3.0 PD deployment YAMLs should load cleanly
+        and encode the two-hop PD topology (P --Mooncake--> D --SharedMemory--> DiT)."""
+        from pathlib import Path
 
-        yaml_path = os.path.join(
-            os.path.dirname(__file__),
-            "../../vllm_omni/model_executor/stage_configs/qwen3_omni_moe_pd_separation.yaml",
-        )
-        yaml_path = os.path.abspath(yaml_path)
-        if not os.path.exists(yaml_path):
-            pytest.skip("PD separation YAML not found")
+        import yaml
 
-        from omegaconf import OmegaConf
+        base = Path(__file__).resolve().parents[2] / "vllm_omni" / "deploy"
 
-        cfg = OmegaConf.load(yaml_path)
-        stages = cfg.stage_args
-        assert len(stages) == 4
-
-        # Prefill stage
-        assert stages[0].is_prefill_only is True
-        assert stages[0].final_output is False
-        assert stages[0].is_comprehension is True
-
-        # Decode stage
-        assert stages[1].is_decode_only is True
-        assert stages[1].final_output is True
-        assert stages[1].final_output_type == "text"
-        assert stages[1].is_comprehension is True
-        assert 0 in stages[1].engine_input_source
-
-        # KV transfer configs
-        assert stages[0].engine_args.kv_transfer_config.kv_role == "kv_producer"
-        assert stages[1].engine_args.kv_transfer_config.kv_role == "kv_consumer"
-        assert stages[0].engine_args.kv_transfer_config.kv_connector == "MooncakeConnector"
-        assert stages[1].engine_args.kv_transfer_config.kv_connector == "MooncakeConnector"
+        # Shipped PD configs (greedy + random) carry the two-hop topology:
+        # P -> D over the Mooncake store connector, D -> DiT over shared memory.
+        for name, exp_temp, exp_seed in (
+            ("pd_greedy_mc.yaml", 0.0, 42),
+            ("pd_random_mc.yaml", 1.0, 43),
+        ):
+            cfg = yaml.safe_load((base / name).read_text())
+            assert cfg["pipeline"] == "hunyuan_image3_pd"
+            p_stage, d_stage, dit_stage = cfg["stages"]
+            assert (p_stage["stage_id"], d_stage["stage_id"], dit_stage["stage_id"]) == (0, 1, 2)
+            assert p_stage["omni_kv_config"]["omni_to_stage"] == 1
+            assert p_stage["omni_kv_config"]["connector_config"]["type"] == "MooncakeStoreConnector"
+            assert p_stage["default_sampling_params"]["seed"] == exp_seed
+            assert p_stage["default_sampling_params"]["temperature"] == exp_temp
+            assert p_stage["default_sampling_params"]["extra_args"]["pd_resume_from_prefill"] is True
+            assert d_stage["output_connectors"]["to_stage_2"] == "shared_memory_connector"
+            assert dit_stage["input_connectors"]["from_stage_1"] == "shared_memory_connector"
 
 
 class TestPrefillStopNeutralization:

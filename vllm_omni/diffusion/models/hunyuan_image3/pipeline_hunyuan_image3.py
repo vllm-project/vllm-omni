@@ -221,14 +221,16 @@ def _shift_full_attn_spans(
 
 
 def get_hunyuan_image_3_pre_process_func(od_config: OmniDiffusionConfig):
-    hf_config = get_config(od_config.model, trust_remote_code=True, revision=od_config.revision)
+    hf_config = get_config(od_config.model, trust_remote_code=True, revision=getattr(od_config, "revision", None))
     image_processor = HunyuanImage3ImageProcessor(hf_config)
     prepare_diffusion_kv_layout = od_config.diffusion_kv_mode is DiffusionKVCacheMode.PAGED_SCHEDULER
     tokenizer_wrapper = (
-        TokenizerWrapper(od_config.model, revision=od_config.revision) if prepare_diffusion_kv_layout else None
+        TokenizerWrapper(od_config.model, revision=getattr(od_config, "revision", None))
+        if prepare_diffusion_kv_layout
+        else None
     )
     generation_config = (
-        GenerationConfig.from_pretrained(od_config.model, revision=od_config.revision)
+        GenerationConfig.from_pretrained(od_config.model, revision=getattr(od_config, "revision", None))
         if prepare_diffusion_kv_layout
         else None
     )
@@ -303,6 +305,14 @@ def get_hunyuan_image_3_pre_process_func(od_config: OmniDiffusionConfig):
         if "additional_information" not in prompt:
             prompt["additional_information"] = {}
 
+        # The AR bridge carries the target size for both T2I and IT2I.
+        # Resolve it before layout preparation and the pipeline's size fallback,
+        # while preserving explicitly configured sampling dimensions.
+        if request.sampling_params.height is None and prompt.get("height") is not None:
+            request.sampling_params.height = int(prompt["height"])
+        if request.sampling_params.width is None and prompt.get("width") is not None:
+            request.sampling_params.width = int(prompt["width"])
+
         multi_modal_data = prompt.get("multi_modal_data") or {}
         raw_images = multi_modal_data.get("image")
         if raw_images is None:
@@ -313,13 +323,11 @@ def get_hunyuan_image_3_pre_process_func(od_config: OmniDiffusionConfig):
             cond_image_infos = [_build_cond_joint_image(image) for image in image_list]
             prompt["additional_information"]["batch_cond_image_info"] = cond_image_infos
 
-            bridge_h = prompt.get("height") if isinstance(prompt, dict) else None
-            bridge_w = prompt.get("width") if isinstance(prompt, dict) else None
             first_image_w, first_image_h = _to_pil_image(image_list[0]).size
             if request.sampling_params.width is None:
-                request.sampling_params.width = int(bridge_w or first_image_w)
+                request.sampling_params.width = int(first_image_w)
             if request.sampling_params.height is None:
-                request.sampling_params.height = int(bridge_h or first_image_h)
+                request.sampling_params.height = int(first_image_h)
 
         request.prompt = prompt
         if prepare_diffusion_kv_layout:
@@ -422,19 +430,23 @@ class HunyuanImage3Pipeline(
         vae_cudnn_benchmark = od_config.additional_config.get("vae_cudnn_benchmark", False)
         if not isinstance(vae_cudnn_benchmark, bool):
             raise ValueError("vae_cudnn_benchmark must be a boolean")
-        self.hf_config = get_config(od_config.model, trust_remote_code=True, revision=od_config.revision)
+        self.hf_config = get_config(
+            od_config.model, trust_remote_code=True, revision=getattr(od_config, "revision", None)
+        )
         self.hf_config.cfg_distilled = _config_flag(self.hf_config, "cfg_distilled")
         self.hf_config.use_meanflow = _config_flag(self.hf_config, "use_meanflow")
         super().__init__(self.hf_config)
         # update diffusion config
-        self.generation_config = GenerationConfig.from_pretrained(od_config.model, revision=od_config.revision)
+        self.generation_config = GenerationConfig.from_pretrained(
+            od_config.model, revision=getattr(od_config, "revision", None)
+        )
         self.od_config = od_config
         _log_step0_profile_reuse(od_config)
         self.weights_sources = [
             DiffusersPipelineLoader.ComponentSource(
                 model_or_path=od_config.model,
                 subfolder=None,
-                revision=od_config.revision,
+                revision=getattr(od_config, "revision", None),
                 prefix="",
                 fall_back_to_pt=True,
             )
@@ -481,7 +493,7 @@ class HunyuanImage3Pipeline(
                 if isinstance(block, ResnetBlock):
                     block.cudnn_benchmark = vae_cudnn_benchmark
         self._pipeline = None
-        self._tkwrapper = TokenizerWrapper(od_config.model, revision=od_config.revision)
+        self._tkwrapper = TokenizerWrapper(od_config.model, revision=getattr(od_config, "revision", None))
         self.image_processor = HunyuanImage3ImageProcessor(self.hf_config)
         self.vision_model = Siglip2VisionTransformer(self.hf_config.vit)
         # self.vision_model = vision_model.vision_model
@@ -2074,6 +2086,32 @@ class HunyuanImage3Pipeline(
             kv = ar_kv_data[layer_idx]
             cache_mgr = layer.self_attn.image_attn
             k, v = kv["key"], kv["value"]
+            _nkh = cache_mgr.num_kv_heads
+            _hd = cache_mgr.head_dim
+            if _nkh and _hd and k.numel() == k.shape[0] * _hd and _nkh > 1:
+                k = (
+                    k.view(k.shape[0], 1, _hd)
+                    .expand(k.shape[0], _nkh, _hd)
+                    .contiguous()
+                    .reshape(k.shape[0], _nkh * _hd)
+                )
+                v = (
+                    v.view(v.shape[0], 1, _hd)
+                    .expand(v.shape[0], _nkh, _hd)
+                    .contiguous()
+                    .reshape(v.shape[0], _nkh * _hd)
+                )
+            logging.getLogger("vllm_omni.hy3_ar_kv").info(
+                "[AR_KV] layer=%d k=%s v=%s reuse=%d (num_kv_heads=%s head_dim=%s)",
+                layer_idx,
+                tuple(k.shape),
+                tuple(v.shape),
+                positive_reuse_len,
+                getattr(getattr(layer, "self_attn", None), "num_kv_heads", "?"),
+                getattr(getattr(layer, "self_attn", None), "head_dim", "?"),
+            )
+            # MRV2-A: keep the transfer + diag hashing; restore the official inject
+            # so the DiT CFG/KV state machine runs the full path (record + apply).
             cache_mgr._injected_ar_kv = [(k[:positive_reuse_len], v[:positive_reuse_len])]
 
     def _extract_ar_kv_from_request(self, req) -> dict[str, Any]:
@@ -2092,8 +2130,8 @@ class HunyuanImage3Pipeline(
         if not ar_kv_data:
             return {}
         logger.info(
-            f"[AR KV Reuse] Extracted {len(ar_kv_data)} layers of AR KV, "
-            f"each with length: {next(iter(ar_kv_data.values()))['key'].shape}"
+            f"[AR KV Reuse] Extracted {len(ar_kv_data)} layers of AR KV, ",
+            f"each with length: {next(iter(ar_kv_data.values()))['key'].shape}",
         )
         return {"ar_kv_data": ar_kv_data}
 
@@ -2243,6 +2281,7 @@ class HunyuanImage3Pipeline(
         state.scheduler = req_scheduler
         cfg_factor = request_layout_utils.hunyuan_cfg_factor(image_info, guidance_scale)
         state.do_true_cfg = cfg_factor > 1
+        _ar_kv_snap = self._snapshot_injected_ar_kv()
         state.extra = {
             _STEP_MODEL_KWARGS: model_kwargs,
             _STEP_INPUT_IDS: input_ids,
@@ -2251,7 +2290,7 @@ class HunyuanImage3Pipeline(
             _STEP_CFG_FACTOR: cfg_factor,
             _STEP_OUTPUT_SIZE: (target_height, target_width),
             _STEP_COT_TEXT_LIST: cot_text_list,
-            _STEP_AR_KV: self._snapshot_injected_ar_kv(),
+            _STEP_AR_KV: _ar_kv_snap,
         }
         return state
 

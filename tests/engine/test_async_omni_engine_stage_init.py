@@ -463,6 +463,7 @@ def test_async_omni_engine_initialize_stages_passes_log_stats_and_client_config_
     import vllm_omni.engine.omni_engine_base as engine_mod
 
     engine = object.__new__(AsyncOmniEngine)
+    engine._pd_pair = None
     engine.stage_configs = [
         VllmOmniARStageConfig(
             stage_pipeline_config=StagePipelineConfig(stage_id=0, model_stage="text_encoder", owns_tokenizer=True)
@@ -506,6 +507,7 @@ def test_async_omni_engine_initialize_stages_retains_stage0_prompt_transform(mon
     import vllm_omni.engine.omni_engine_base as engine_mod
 
     engine = object.__new__(AsyncOmniEngine)
+    engine._pd_pair = None
     engine.stage_configs = [
         VllmOmniARStageConfig(
             stage_pipeline_config=StagePipelineConfig(stage_id=0, model_stage="text_encoder", owns_tokenizer=True)
@@ -2978,6 +2980,10 @@ def test_native_kv_producer_replica_identity_and_bootstrap_are_isolated(mocker, 
     [
         (["kv_producer", "kv_consumer"], [0], False, True),
         (["kv_producer", "kv_consumer"], [0], True, False),
+        # HunyuanImage-3.0 PD: P (0) -> D (1) over Mooncake, D -> DiT (2) Omni.
+        (["kv_producer", "kv_consumer", None], [0], False, True),
+        (["kv_producer", "kv_consumer", None], [0], True, False),
+        (["kv_producer", "kv_consumer", "kv_consumer"], [0], False, False),
         ([None, "kv_consumer"], [0], False, False),
         (["kv_producer", None], [0], False, False),
         ([None, "kv_producer", "kv_consumer"], [1], False, False),
