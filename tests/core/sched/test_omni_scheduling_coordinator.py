@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Unit tests for OmniSchedulingCoordinator.
 
-These CPU tests use mock request objects and mock queues. They cover native
+These CPU tests mostly use mock request objects and mock queues. They cover native
 chunk and full-payload waiting, including running-list partitioning in
 `process_pending_chunks`. Legacy adapter tests live under
 `tests/distributed/omni_connectors/`.
@@ -272,19 +272,29 @@ def test_chunk_waiting_partitions_running_list_without_remove_scans(monkeypatch)
     }
 
 
-def test_chunk_waiting_overflow_requeues_retained_requests_in_order():
+def test_chunk_waiting_overflow_reparks_waiting_request_and_requeues_ready_tail():
     coord = OmniSchedulingCoordinator(scheduler_max_num_seqs=2, stage_id=1, async_chunk=True)
-    requests = [_make_request(f"request-{i}", status=RequestStatus.RUNNING) for i in range(4)]
-    running = list(requests)
     waiting = MockQueue()
-    ready_ids = {request.request_id for request in requests}
+    parked = _make_request("parked", status=RequestStatus.RUNNING)
+    coord.process_pending_chunks(waiting, [parked], set(), set())
+    parked_since = coord._waiting_since[parked.request_id]
+
+    ready = [_make_request(f"request-{i}", status=RequestStatus.RUNNING) for i in range(4)]
+    running = list(ready)
+    ready_ids = {request.request_id for request in ready}
+    coord.restore_queues(waiting, running)
 
     coord.process_pending_chunks(waiting, running, ready_ids, set())
 
-    assert running == requests[:2]
-    assert list(waiting) == requests[2:]
+    assert running == ready[:2]
+    assert list(waiting) == ready[2:]
+    assert list(coord._waiting_for_chunk_running) == [parked]
     assert [request.status for request in running] == [RequestStatus.RUNNING] * 2
     assert [request.status for request in waiting] == [RequestStatus.WAITING] * 2
+    assert parked.status == RequestStatus.WAITING_FOR_CHUNK
+    assert coord.requests_with_ready_chunks == ready_ids
+    assert coord.pending_chunk_registrations == []
+    assert coord._waiting_since == {parked.request_id: parked_since}
 
 
 class TestChunkCoordinatorUpdateRequestMetadata(unittest.TestCase):

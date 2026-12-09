@@ -30,7 +30,7 @@ class BenchmarkRequest:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--queue-sizes", type=int, nargs="+", default=[4, 128, 512, 2048])
+    parser.add_argument("--queue-sizes", type=int, nargs="+", default=[4, 128, 512, 2048, 8192])
     parser.add_argument(
         "--ready-fraction", type=float, default=0.5, help="Fraction of requests with ready chunks (default: 0.5)"
     )
@@ -91,7 +91,7 @@ def main() -> None:
     print(f"cpus={os.cpu_count()}")
     print(f"ready_fraction={args.ready_fraction:g}")
     print(f"warmups={args.warmups} samples={args.samples} iterations={args.iterations}")
-    print("size,mean_ms,stdev_ms,min_ms,max_ms")
+    print("size,mean_ms,median_ms,stdev_ms,min_ms,max_ms")
 
     for size in args.queue_sizes:
         for _ in range(args.warmups):
@@ -107,7 +107,10 @@ def main() -> None:
 
         samples_ms = [sample / 1_000_000 for sample in samples_ns]
         stdev_ms = statistics.stdev(samples_ms) if len(samples_ms) > 1 else 0.0
-        print(f"{size},{statistics.mean(samples_ms):.4f},{stdev_ms:.4f},{min(samples_ms):.4f},{max(samples_ms):.4f}")
+        print(
+            f"{size},{statistics.mean(samples_ms):.4f},{statistics.median(samples_ms):.4f},"
+            f"{stdev_ms:.4f},{min(samples_ms):.4f},{max(samples_ms):.4f}"
+        )
 
 
 if __name__ == "__main__":
