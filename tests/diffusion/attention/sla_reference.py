@@ -41,6 +41,28 @@ def fixpipe_scale_reference(scale: torch.Tensor) -> torch.Tensor:
     return scale.float().contiguous().view(torch.int32).bitwise_and(-8192).view(torch.float32)
 
 
+def _fp8_online_reduce(
+    score_tiles: list[torch.Tensor],
+    value_tiles: list[torch.Tensor],
+    v_scales: torch.Tensor,
+    scale: torch.Tensor,
+) -> torch.Tensor:
+    rows = score_tiles[0].shape[0]
+    running_max = torch.full((rows, 1), -torch.inf)
+    denominator = torch.zeros_like(running_max)
+    numerator = torch.zeros_like(value_tiles[0][:1]).expand(rows, -1)
+    for scores, values, v_scale in zip(score_tiles, value_tiles, v_scales, strict=True):
+        scores = (scores.to(torch.bfloat16) * scale).float()
+        updated_max = torch.maximum(running_max, scores.amax(-1, keepdim=True))
+        rescale = (running_max - updated_max).exp()
+        exponent = (scores - updated_max).exp()
+        denominator = denominator * rescale + exponent.sum(-1, keepdim=True)
+        weights = (exponent * 448).to(torch.float8_e4m3fn).float()
+        numerator = numerator * rescale + (weights @ values) * fixpipe_scale_reference(v_scale)
+        running_max = updated_max
+    return numerator / (denominator * 448)
+
+
 def sparse_reference(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -58,8 +80,9 @@ def sparse_reference(
     by a BF16 attention scale, and round exponent weights before PV, keeping
     the unrounded FP32 row sum. FP8 takes raw E4M3 values plus block scales:
     QK and PV dequantization scales pass through Fixpipe; exponent weights
-    use E4M3 with a static 448 multiplier. This oracle joins selected tiles
-    and does not reproduce a multi-tile kernel's online reduction order.
+    use E4M3 with a static 448 multiplier. The FP8 oracle visits each selected
+    KV block in mask order and rescales the running numerator and denominator
+    when the row maximum changes.
     """
     if precision not in ("fp32", "bf16", "fp8"):
         raise ValueError("reference precision must be fp32, bf16 or fp8")
@@ -88,28 +111,22 @@ def sparse_reference(
                             q_scale[batch, head, block] * k_scale[batch, head, index]
                         )
                     score_tiles.append(tile_scores)
-                scores = torch.cat(score_tiles, -1)
-                values = torch.cat([v[batch, head, rows] for rows in tiles])
-                if precision == "fp32":
-                    output = (scores / q.shape[-1] ** 0.5).softmax(-1) @ values
+                value_tiles = [v[batch, head, rows] for rows in tiles]
+                scale = torch.tensor(q.shape[-1] ** -0.5, dtype=torch.bfloat16)
+                if precision == "fp8":
+                    assert dequant_scales is not None
+                    output = _fp8_online_reduce(
+                        score_tiles, value_tiles, dequant_scales[2][batch, head, selected], scale
+                    )
                 else:
-                    scale = torch.tensor(q.shape[-1] ** -0.5, dtype=torch.bfloat16)
-                    scores = (scores.to(torch.bfloat16) * scale).float()
-                    exponent = (scores - scores.amax(-1, keepdim=True)).exp()
-                    denominator = exponent.sum(-1, keepdim=True)
-                    if precision == "fp8":
-                        assert dequant_scales is not None
-                        weights = (exponent * 448).to(torch.float8_e4m3fn).float()
-                        output = torch.zeros_like(q[batch, head, start:stop])
-                        offset = 0
-                        for index, rows in zip(selected, tiles):
-                            size = rows.stop - rows.start
-                            numerator = weights[:, offset : offset + size] @ v[batch, head, rows]
-                            output += numerator * fixpipe_scale_reference(dequant_scales[2][batch, head, index])
-                            offset += size
-                        output /= denominator * 448
+                    scores = torch.cat(score_tiles, -1)
+                    values = torch.cat(value_tiles)
+                    if precision == "fp32":
+                        output = (scores / q.shape[-1] ** 0.5).softmax(-1) @ values
                     else:
-                        output = (exponent.to(torch.bfloat16).float() @ values) / denominator
+                        scores = (scores.to(torch.bfloat16) * scale).float()
+                        exponent = (scores - scores.amax(-1, keepdim=True)).exp()
+                        output = (exponent.to(torch.bfloat16).float() @ values) / exponent.sum(-1, keepdim=True)
                 result[batch, head, start:stop] = output
     return result
 

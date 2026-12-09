@@ -85,9 +85,14 @@ def test_bf16_explicit_mask_parity_with_nonzero_projection():
     torch.testing.assert_close(explicit_mask(q, k, v), ordinary(q, k, v), atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("dimension,block,length", [(64, 64, 1280), (128, 64, 1313), (128, 128, 2627)])
+@pytest.mark.parametrize(
+    "dimension,block,length,selected_blocks",
+    [(64, 64, 1280, 1), (128, 64, 1313, 1), (128, 128, 2627, 1), pytest.param(64, 128, 2577, 2, id="two-kv-blocks")],
+)
 @torch.inference_mode()
-def test_fp8_sla_matches_independent_block_reference(monkeypatch, record_property, dimension, block, length):
+def test_fp8_sla_matches_independent_block_reference(
+    monkeypatch, record_property, dimension, block, length, selected_blocks
+):
     if not current_omni_platform.is_npu():
         pytest.skip("Ascend NPU is required")
     from tests.diffusion.attention.sla_reference import (
@@ -114,18 +119,20 @@ def test_fp8_sla_matches_independent_block_reference(monkeypatch, record_propert
         prefix="blocks.0.attn",
         role="minimax_h3.dit",
         qkv_layout="BSND",
-        backend_kwargs={"sla": {"precision": "fp8", "topk": 0.05, "blkq": block, "blkk": block}},
+        backend_kwargs={"sla": {"precision": "fp8", "topk": 0.05 * selected_blocks, "blkq": block, "blkk": block}},
     )
     provider = impl.sla_module.to("npu")
     count = (length + block - 1) // block
     mask = torch.zeros(1, 2, count, count, dtype=torch.int8)
     for head in range(2):
         for row in range(count):
-            mask[0, head, row, (row * 7 + head * 3 + count - 1) % count] = 1
+            for offset in range(selected_blocks):
+                index = (row * 7 + head * 3 + count - 1 + offset * (count // selected_blocks)) % count
+                mask[0, head, row, index] = 1
 
     def select(q_arg, k_arg, *_args):
         assert q_arg.shape == k_arg.shape == (1, 2, length, dimension)
-        return mask.to("npu"), None, 1
+        return mask.to("npu"), None, selected_blocks
 
     monkeypatch.setattr(provider, "_block_map", select)
     kernel = provider._sparse_attention
@@ -156,6 +163,10 @@ def test_fp8_sla_matches_independent_block_reference(monkeypatch, record_propert
     expected = (sparse.to(torch.bfloat16) + linear.to(torch.bfloat16)).float()
     actual = impl.forward(q, k, v, metadata)
     assert len(kernel_outputs) == 1
+    actual_mask = kernel_arguments[0]["block_sparse_mask"].cpu()
+    torch.testing.assert_close(actual_mask, mask, atol=0, rtol=0)
+    assert torch.all(actual_mask.sum(-1) == selected_blocks)
+    record_property("selected_kv_blocks_per_query_block", selected_blocks)
     for name, scale_name, (values, block_scales) in zip(
         ("query", "key", "value"), ("q_dequant_scale", "k_dequant_scale", "v_dequant_scale"), quantized
     ):
@@ -192,7 +203,8 @@ def test_fp8_sla_matches_independent_block_reference(monkeypatch, record_propert
     torch.testing.assert_close(valid, expected, atol=0.02, rtol=0.02)
     assert torch.count_nonzero(actual[:, length:]) == 0
     wrong_scales = tuple(scale.clone() for scale in scales)
-    wrong_scales[2][0, 0, count - 1] *= 2
+    first_selected = mask[0, 0, 0].nonzero().flatten()[0].item()
+    wrong_scales[2][0, 0, first_selected] *= 2
     wrong = sparse_reference(
         rounded[0], rounded[1], rounded[2], mask, block, block, precision="fp8", dequant_scales=wrong_scales
     )

@@ -252,10 +252,13 @@ construction, loading, packing, shared dispatch and MindIE-SD remain real.
 The ideal FP32 reference is retained separately from the A5
 implementation-precision reference. The latter models BF16 QK storage and
 scaling, BF16/FP8 exponent-weight rounding before PV, the unrounded FP32
-denominator and Fixpipe scale truncation. Fixed-input cases select one KV
-block per query block; this reference does not reproduce multi-tile online
-reduction order. Kernel/reference error and FP8-versus-BF16 quantization
-error are reported separately.
+denominator and Fixpipe scale truncation. The FP8 multi-block case selects
+two nonadjacent 128-token KV blocks per query block, including a partial final
+block. An independent CPU reference visits the selected KV blocks in mask
+order and rescales the running numerator and denominator when the row
+maximum rises. The sparse kernel output and final SLA output each use
+`atol=0.02` and `rtol=0.02`. Kernel/reference error and FP8-versus-BF16
+quantization error are reported separately.
 
 ### Full model request
 

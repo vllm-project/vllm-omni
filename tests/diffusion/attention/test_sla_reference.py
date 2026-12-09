@@ -78,3 +78,14 @@ def test_fp8_sparse_reference_applies_fixpipe_before_qk_bf16_storage():
     expected = torch.tensor([1.0, 2.0]).div(1.0 + math.exp(-1.4140625)).expand_as(q)
     actual = sparse_reference(q, k, v, torch.ones(1, 1, 1, 1), 2, 2, precision="fp8", dequant_scales=scales)
     torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-6)
+
+
+def test_fp8_online_reference_rescales_history_when_later_block_raises_maximum():
+    q = torch.tensor([[[[2.0, 0.0]]]]).expand(1, 1, 4, 2)
+    k = torch.tensor([[[[0.0, 0.0], [0.0, 0.0], [1.0, 0.0], [1.0, 0.0]]]])
+    v = torch.tensor([[[[4.0, 0.0], [4.0, 0.0], [0.0, 2.0], [0.0, 2.0]]]])
+    scales = tuple(torch.ones(1, 1, 2) for _ in range(3))
+    rescale = math.exp(-1.4140625)
+    expected = torch.tensor([4 * rescale, 2.0]).div(1 + rescale).expand_as(q)
+    actual = sparse_reference(q, k, v, torch.ones(1, 1, 2, 2), 2, 2, precision="fp8", dequant_scales=scales)
+    torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-6)
