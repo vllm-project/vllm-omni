@@ -249,12 +249,39 @@ def _client_response_latencies(
     return round(max(0.0, first_text_at_s - created_at_s) * 1000.0, 3)
 
 
+def _reply_audio_metrics(collector: EventCollector, *, stream_start: float) -> dict[str, dict[str, float]]:
+    """Collect the two client receive times and the PCM between those packet boundaries."""
+    chunks: dict[str, list[tuple[float, float]]] = {}
+    for event, arrived in zip(collector.events, collector.event_received_at_s, strict=True):
+        if arrived < stream_start or event.get("type") != "response.output_audio.delta":
+            continue
+        duration = event.get("_client_pcm_duration_s")
+        if isinstance(duration, float) and (response_id := collector.response_id(event)):
+            chunks.setdefault(response_id, []).append((arrived, duration))
+
+    metrics = {}
+    for response_id, packets in chunks.items():
+        if len(packets) < 2:
+            continue
+        first, last = packets[0][0], packets[-1][0]
+        # The last packet has only just arrived; its own playback is outside this interval.
+        streamed_s = sum(duration for _, duration in packets[:-1])
+        metrics[response_id] = {
+            "first_audio_from_stream_start_s": first - stream_start,
+            "last_audio_from_stream_start_s": last - stream_start,
+            "audio_before_last_packet_s": streamed_s,
+            "reply_rtf": (last - first) / streamed_s,
+        }
+    return metrics
+
+
 def collect_duplex_session_metrics(
     collector: EventCollector,
     *,
     stream_start: float,
     session_id: str | None,
     session_stats: Mapping[str, object] | None = None,
+    measure_reply_rtf: bool = False,
 ) -> DuplexSessionMetricBundle:
     """Build per-response and session/stream metrics for one duplex session.
 
@@ -268,6 +295,7 @@ def collect_duplex_session_metrics(
 
     request_metrics: list[dict[str, object]] = []
     output_tokens = 0
+    reply_audio = _reply_audio_metrics(collector, stream_start=stream_start) if measure_reply_rtf else {}
     for request_index, response_id in enumerate(collector.response_ids):
         timing = collector.timing_summary(
             after_s=stream_start,
@@ -284,6 +312,7 @@ def collect_duplex_session_metrics(
             "request_index": request_index,
             "response_id": response_id,
         }
+        metric.update(reply_audio.get(response_id, {}))
         if timing.get("output_modality") == "text":
             # Classify the turn even when it ended before any text arrived.
             metric["output_modality"] = "text"
@@ -380,6 +409,12 @@ def duplex_response_latency_metrics(request_metrics: Sequence[Mapping[str, objec
         result[f"mean_{name}"] = summary["mean"]
         result[f"median_{name}"] = summary["p50"]
         result[f"p99_{name}"] = summary["p99"]
+    reply_rtfs = _finite_nonnegative(request_metrics, "reply_rtf")
+    if reply_rtfs:
+        import numpy as np
+
+        result["num_duplex_reply_rtf_samples"] = len(reply_rtfs)
+        result["p90_duplex_reply_rtf"] = float(np.percentile(reply_rtfs, 90))
     return result
 
 
@@ -395,6 +430,10 @@ def print_duplex_response_latency_metrics(metrics: Mapping[str, float | int]) ->
             heading = f"{title} {label} ({unit}):" if unit else f"{title} {label}:"
             printed_digits = 2 if unit == "ms" else digits
             print(f"{{:<40}} {{:<10.{printed_digits}f}}".format(heading, metrics[f"{stat}_{name}"]))
+    if "p90_duplex_reply_rtf" in metrics:
+        print(
+            f"P90 reply RTF: {metrics['p90_duplex_reply_rtf']:.4f} ({metrics['num_duplex_reply_rtf_samples']} replies)"
+        )
     print("=" * 50)
 
 

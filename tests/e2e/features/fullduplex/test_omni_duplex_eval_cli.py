@@ -612,6 +612,8 @@ async def test_generate_preserves_av_inputs(tmp_path, monkeypatch, turn_detectio
                 for response in [
                     *([] if server_turns else [{"type": "input_audio_buffer.committed"}]),
                     {"type": "response.created", "response": {"id": "r1"}},
+                    {"type": "response.output_audio.delta", "response_id": "r1", "delta": "AAA="},
+                    {"type": "response.output_audio.delta", "response_id": "r1", "delta": "AAA="},
                     {"type": "response.done", "response": {"id": "r1"}},
                 ]:
                     await socket.send(json.dumps(response))
@@ -684,6 +686,7 @@ async def test_generate_preserves_av_inputs(tmp_path, monkeypatch, turn_detectio
     )
     assert any(event["type"] == "input_audio_buffer.commit" for event in received) is not server_turns
     assert not result.error and result.metadata["response_done"]
+    assert ("reply_rtf" in result.request_metrics[0]) is server_turns
     assert prepared.pcm == pcm  # Readiness, warmups and measurements reuse this object.
 
 

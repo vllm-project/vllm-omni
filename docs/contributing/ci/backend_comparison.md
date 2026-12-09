@@ -87,8 +87,18 @@ The H100 MiniCPM and Qwen3-Omni DuplexEval C1 adapters use
 `--duplex-eval-protocol sglang-session` with an audiovisual Session server.
 The Session accepts separate timestamped video frames and PCM and confirms input
 drain. Frame receipts measure transport delivery. The Qwen Session retains up to
-four recent frames per VAD utterance. Compare client TTFT, TTFP and RTF across
-backends. SGLang does not expose stage spans for busy RTF or stall ratio.
+four recent frames per VAD utterance. For Qwen, compare `p90_duplex_reply_rtf` and
+`num_duplex_reply_rtf_samples` on the same clips and concurrency. Each reply
+with at least two PCM packets contributes one value: the time from receiving
+its first packet to receiving its last, divided by the audio duration before
+the last packet. The per-response JSON includes both packet times relative to
+replay start and the PCM duration used. This measures delivery once speech has
+started. Client TTFT/TTFP also depend on when each server emits `response.created`.
+
+For native MiniCPM, SGLang measures how often a model unit finishes late. The
+vLLM-Omni audiovisual path lacks a matched completion receipt for each input
+unit, so a cross-backend unit miss rate is unavailable. Busy RTF uses server
+stage spans, which SGLang does not expose.
 
 These adapters are manual candidates. The transport was exercised with weekly
 SGLang revision `de9722c40626` on H800. The historical manual image pin

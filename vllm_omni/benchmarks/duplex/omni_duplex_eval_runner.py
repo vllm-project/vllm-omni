@@ -1043,14 +1043,6 @@ async def generate_sample(
     }
     if session_client is not None:
         meta.update(protocol=protocol, frame_transport="sglang.input_image.append", **session_client.delivery)
-    from vllm_omni.benchmarks.duplex_session_metrics import collect_duplex_session_metrics
-
-    bundle = collect_duplex_session_metrics(
-        collector,
-        stream_start=stream_start if stream_start is not None else 0.0,
-        session_id=sample.id,
-        session_stats=session_stats,
-    )
     errors = []
     # Server-side failures are recorded apart from the timeouts below, which are
     # folded into ``error``: a retry policy must tell a reported failure from a stall.
@@ -1093,6 +1085,15 @@ async def generate_sample(
     # boundary in metadata; drain/close timeouts and server errors above still
     # fail the sample instead of silently publishing a broken session.
     meta["unfinished_response_ids"] = sorted(set(client.events.response_ids) - finished)
+    from vllm_omni.benchmarks.duplex_session_metrics import collect_duplex_session_metrics
+
+    bundle = collect_duplex_session_metrics(
+        collector,
+        stream_start=stream_start if stream_start is not None else 0.0,
+        session_id=sample.id,
+        session_stats=session_stats,
+        measure_reply_rtf=server_turns and response_done and not errors,
+    )
     session_metrics = _with_sample_identity(bundle.session_metrics, sample)
     if server_stats := _session_stats_diagnostics(session_stats):
         session_metrics["server_stats"] = server_stats
