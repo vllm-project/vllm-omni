@@ -1606,8 +1606,8 @@ class Cosmos3OmniDiffusersPipeline(
         packed = {}
         for prefix, module in self.named_modules():
             if isinstance(module, Cosmos3NPUFusedGatedMLP):
-                for shard, part in enumerate(("gate_proj", "up_proj")):
-                    packed[f"{prefix}.{part}.weight"] = (f"{prefix}.gate_up_proj.weight", module.gate_up_proj, shard)
+                for target, part, shard in module.stacked_params_mapping:
+                    packed[f"{prefix}.{part}.weight"] = (f"{prefix}.{target}.weight", getattr(module, target), shard)
         seen = set()
 
         def _remapped_weights() -> Iterable[tuple[str, torch.Tensor]]:

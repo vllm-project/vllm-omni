@@ -1367,11 +1367,9 @@ def test_npu_ffn_loader_contract(options, packed, monkeypatch, tmp_path):
     from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3 as tr
     from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3 import Cosmos3OmniDiffusersPipeline
 
-    # Select the NPU MLP at construction without changing the CPU runtime used by vLLM.
     platform = Mock(wraps=tr.current_omni_platform)
     platform.is_npu.return_value = True
     monkeypatch.setattr(tr, "current_omni_platform", platform)
-    # Attention backends need accelerator discovery; none of these tests executes attention.
     monkeypatch.setattr(tr, "FrameworkAttention", nn.Identity)
     cfg = SimpleNamespace(tf_model_config=_tiny_cosmos3_config(num_hidden_layers=1), dtype=torch.float32, **options)
     dit = tr.Cosmos3VFMTransformer(cfg)
@@ -1380,7 +1378,6 @@ def test_npu_ffn_loader_contract(options, packed, monkeypatch, tmp_path):
         assert type(und) is type(gen) is tr.Cosmos3NPUFusedGatedMLP
         return
 
-    # Isolate the actual FFN parameters; retain Cosmos3's real checkpoint remapper and adapter.
     pipe = Cosmos3OmniDiffusersPipeline.__new__(Cosmos3OmniDiffusersPipeline)
     nn.Module.__init__(pipe)
     pipe.transformer = dit

@@ -616,6 +616,8 @@ class Cosmos3GatedMLP(nn.Module):
 
 
 class Cosmos3NPUFusedGatedMLP(nn.Module):
+    stacked_params_mapping = (("gate_up_proj", "gate_proj", 0), ("gate_up_proj", "up_proj", 1))
+
     def __init__(self, hidden_size: int, intermediate_size: int, prefix: str) -> None:
         super().__init__()
         self.gate_up_proj = MergedColumnParallelLinear(
@@ -1565,7 +1567,6 @@ class Cosmos3VFMTransformer(nn.Module):
         release_completed_blocks_to_meta = (
             use_hsdp and getattr(od_config, "hsdp_weight_load_strategy", "full") == "pre_sharded"
         )
-        # Both pre-sharded HSDP and DiT direct mmap bind one checkpoint tensor per runtime parameter.
         allow_packed_ffn = not release_completed_blocks_to_meta
         if current_omni_platform.is_npu() and not use_hsdp:
             offload = resolve_offload(od_config)
