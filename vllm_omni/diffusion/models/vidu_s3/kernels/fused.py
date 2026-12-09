@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-# ruff: noqa: N803  # Triton kernel arguments keep the math names X, OUT, BLOCK
+# ruff: noqa: N803
 """Single-launch forms of elementwise expressions in the Vidu S3 blocks."""
 
 from __future__ import annotations
@@ -21,7 +21,6 @@ def _swiglu(X, OUT, NUMEL: tl.constexpr, WIDTH: tl.constexpr, BLOCK: tl.constexp
     column = offsets - row * WIDTH
     gate = tl.load(X + row * (2 * WIDTH) + column, valid, other=0).to(tl.float32)
     up = tl.load(X + row * (2 * WIDTH) + WIDTH + column, valid, other=0).to(tl.float32)
-    # torch computes SiLU as x / (1 + exp(-x)); the correctly rounded division keeps its bits.
     hidden = tl.div_rn(gate, 1.0 + libdevice.exp(-gate))
     tl.store(OUT + offsets, (hidden * up).to(OUT.dtype.element_ty, fp_downcast_rounding="rtne"), valid)
 
@@ -29,7 +28,9 @@ def _swiglu(X, OUT, NUMEL: tl.constexpr, WIDTH: tl.constexpr, BLOCK: tl.constexp
 def swiglu(x: Tensor) -> Tensor:
     """Return ``silu(gate) * up`` for ``x = [gate | up]`` on the last dimension, in ``x``'s dtype.
 
-    Bit-identical to ``(F.silu(gate.float()) * up.float()).to(x.dtype)`` on CUDA.
+    Bit-identical to ``(F.silu(gate.float()) * up.float()).to(x.dtype)`` on CUDA:
+    torch computes SiLU as ``x / (1 + exp(-x))`` and the kernel keeps that form
+    with a correctly rounded division.
     """
     flat = x.reshape(-1, x.shape[-1])
     if not flat.is_contiguous():

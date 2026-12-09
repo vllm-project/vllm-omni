@@ -212,8 +212,6 @@ class ViduS3DenseBackbone(nn.Module):
                 raise RuntimeError("Mini Avatar requires a prefill before decode")
             chunk, frames, cache = self.chunk_index, BODY_FRAMES, self.cache
 
-        # The caption stream attends only to itself, so its keys and values in
-        # every block depend on the prompt alone and serve each chunk that keeps it.
         caption_kv = self.caption_kv if request.prompt is None else None
         caption = self.prepare_caption(request, prefill)
         dac, audio = self.prepare_audio(request, chunk)
@@ -281,7 +279,6 @@ class ViduS3DenseBackbone(nn.Module):
             )
             conditions.append(condition)
             new_audio.append(raw_audio)
-        self.caption_kv = tuple(condition.caption for condition in conditions)
 
         # Sink KV is clean (t=0). Rolling KV comes from the last noisy evaluation.
         if prefill:
@@ -319,6 +316,7 @@ class ViduS3DenseBackbone(nn.Module):
             cache = cache[: self.sink_chunks] + cache[-self.window_chunks :]
         self.cache, self.chunk_index = cache, chunk + 1
         self.grid, self.prompt, self.generator = grid, caption, generator
+        self.caption_kv = tuple(condition.caption for condition in conditions)
         video = gather_sequence(
             video,
             sequence_counts(frames * height * width, self.cp_group),
@@ -478,8 +476,12 @@ class ViduS3DenseBackbone(nn.Module):
         return self.final_layer(video, step).float(), saved, saved_source
 
     def editing_denoise(self, video, source, pos, cache, *, cache_sink):
-        # The clean source runs through the blocks without seeing the step, so
-        # only the chunk's first step computes it.
+        """Denoise one chunk.
+
+        The clean source runs through the blocks without seeing the step, so
+        the chunk's first step computes its keys and values and the later
+        steps reuse them.
+        """
         source_kv = None
         for step in range(len(self.timesteps) - 1, 0, -1):
             s, t = self.timesteps[step - 1], self.timesteps[step]
@@ -947,8 +949,6 @@ class DenseBlock(ViduS3BackboneBlock):
     ):
         xs, xg, xms, xmg = self.x_modulation[step].unbind(0)
         if source_kv is not None:
-            # The source stream uses the step-0 modulation at every step, so its
-            # keys and values from the chunk's first step stand in for it here.
             vx, _, video_kv, _ = self.self_attention.forward_editing(
                 self.norm(target) * xs,
                 None,

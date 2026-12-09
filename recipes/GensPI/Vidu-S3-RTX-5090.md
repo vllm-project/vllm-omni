@@ -143,13 +143,17 @@ The snapshot ships the agreement and the release's own notices.
 | Accelerator | NVIDIA GeForce RTX 5090 |
 | Per-device memory | 32,607 MiB (about 31.8 GiB) |
 | Device count | 1 to 4, one per rank |
-| Host memory | About 12.7 MB per 1376x768 decoded frame stays resident until the MP4 is written, and roughly four copies of that list are live while it is encoded |
+| Host memory | Decoded windows leave the device as 8-bit RGB, about 3.2 MB per 1376x768 frame, and are encoded while later windows are refined; up to four windows wait in pinned host memory |
 
 The video stack does not fit resident: a Mini backbone is 26.3 GB, an Avatar
 refiner 16.7 GB, an Editing refiner 8.5 GB, and the Wan2.2 encoder plus LightVAE
 decoder of the codec about 3 GB. The pipeline therefore loads the VAE, releases
 it, loads the backbone, releases it, then loads the refiner beside the VAE, so a
 request peaks at its largest stage.
+On a card with room for all three beside the conditioning encoders (their
+weights plus 16 GiB free), Mini keeps them resident across stages and requests
+instead, and returns to one stage at a time after an out-of-memory error;
+`keep_models_resident` overrides the choice.
 The Mini text encoder is a separate 17 GiB encoder half and is not released
 between requests: it does not fit beside the Mini backbone on one 32 GiB card,
 which is why the single-GPU profile places it on a second GPU or the host.
@@ -259,6 +263,8 @@ Startup configuration uses `model_config`:
 | `model_variant` | Required backbone and task selection |
 | `text_encoder_device` | Non-TP text encoder placement; omit under TP4 |
 | `task_type` | Optional startup check matching the variant task |
+| `keep_models_resident` | Keep the VAE, backbone and refiner loaded between stages and requests; Mini defaults to whether the card has room, Pro to `false` |
+| `conditioning_cache_size` | Recent prompts, soundtracks, portraits, Editing sources and reference images whose conditioning is kept, per kind, so a request repeating one skips its encoder; `0` keeps none; default `4` for Mini, `0` for Pro |
 
 `OmniDiffusionSamplingParams` carries request sampling values:
 

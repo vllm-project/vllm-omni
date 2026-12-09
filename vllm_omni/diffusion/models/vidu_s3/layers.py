@@ -113,7 +113,6 @@ class GatedMLP(nn.Module):
         if hidden.is_cuda:
             from .kernels.fused import swiglu
 
-            # One launch instead of five; the kernel reproduces the expression below bit for bit.
             hidden = swiglu(hidden)
         else:
             gate, up = hidden.chunk(2, dim=-1)

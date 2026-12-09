@@ -522,106 +522,59 @@ def mux_video_audio_bytes(
         )
     if backend != "pyav":
         raise ValueError(f"Unsupported video encoder backend: {backend}")
+    video_codec = video_codec or "h264"
 
-    samples = None if audio_waveform is None else planar_audio(audio_waveform)
-    writer = Mp4StreamWriter(
-        video_frames.shape[2],
-        video_frames.shape[1],
-        fps=fps,
-        video_codec=video_codec,
-        crf=crf,
-        video_codec_options=video_codec_options,
-        audio_channels=None if samples is None else samples.shape[0],
-        audio_sample_rate=audio_sample_rate,
-        audio_codec=audio_codec,
-    )
-    writer.write(video_frames)
-    return writer.finish(samples)
+    buf = io.BytesIO()
+    container = av.open(buf, mode="w", format="mp4")
 
+    v_stream = cast(av.VideoStream, container.add_stream(video_codec, rate=Fraction(fps).limit_denominator(10000)))
+    v_stream.width = video_frames.shape[2]
+    v_stream.height = video_frames.shape[1]
+    v_stream.pix_fmt = "yuv420p"
 
-def planar_audio(audio_waveform: np.ndarray) -> np.ndarray:
-    """Return float32 ``(C, N)`` samples from a mono ``(N,)``, ``(N, C)`` or ``(C, N)`` waveform."""
-    samples = audio_waveform.astype(np.float32)
-    if samples.ndim == 1:
-        samples = samples.reshape(1, -1)
-    elif samples.ndim == 2 and samples.shape[0] > samples.shape[1]:
-        samples = np.ascontiguousarray(samples.T)
-    return samples
+    options: dict[str, object] = {"crf": str(crf)}
+    if video_codec_options:
+        options.update(video_codec_options)
+    v_stream.options = options
 
+    a_stream: av.AudioStream | None = None
+    samples: np.ndarray | None = None
+    layout: str | None = None
+    if audio_waveform is not None:
+        samples = audio_waveform.astype(np.float32)
+        if samples.ndim == 1:
+            samples = samples.reshape(1, -1)
+        elif samples.ndim == 2 and samples.shape[0] > samples.shape[1]:
+            samples = np.ascontiguousarray(samples.T)
+        num_channels = samples.shape[0]
+        layout = "stereo" if num_channels >= 2 else "mono"
+        a_stream = cast(av.AudioStream, container.add_stream(audio_codec, rate=audio_sample_rate))
+        a_stream.layout = layout
 
-class Mp4StreamWriter:
-    """MP4 muxer that takes video frames as they are produced.
+    for frame_data in video_frames:
+        frame = av.VideoFrame.from_ndarray(frame_data, format="rgb24")
+        for packet in v_stream.encode(frame):
+            container.mux(packet)
+    for packet in v_stream.encode():
+        container.mux(packet)
 
-    :func:`mux_video_audio_bytes` is this writer fed in a single call, so both
-    return the same bytes for the same frames. The audio track, when there is
-    one, is declared up front and its samples arrive with :meth:`finish`.
-    """
+    if a_stream is not None and audio_waveform is not None:
+        if samples is None or layout is None:
+            raise ValueError("Audio samples were not prepared for muxing.")
+        audio_frame = av.AudioFrame.from_ndarray(samples, format="fltp", layout=layout)
+        audio_frame.sample_rate = audio_sample_rate
+        # AAC has a one-frame encoder delay. Mark the input waveform as
+        # starting at t=0 so the MP4 muxer writes the corresponding negative
+        # priming timestamp instead of exposing the delay as leading silence.
+        audio_frame.pts = 0
+        audio_frame.time_base = Fraction(1, audio_sample_rate)
+        for packet in a_stream.encode(audio_frame):
+            container.mux(packet)
+        for packet in a_stream.encode():
+            container.mux(packet)
 
-    def __init__(
-        self,
-        width: int,
-        height: int,
-        *,
-        fps: float = 25.0,
-        video_codec: str | None = None,
-        crf: str = "18",
-        video_codec_options: dict[str, str] | None = None,
-        audio_channels: int | None = None,
-        audio_sample_rate: int = 44100,
-        audio_codec: str = "aac",
-    ) -> None:
-        self.buffer = io.BytesIO()
-        self.container = av.open(self.buffer, mode="w", format="mp4")
-        rate = Fraction(fps).limit_denominator(10000)
-        self.video_stream = cast(av.VideoStream, self.container.add_stream(video_codec or "h264", rate=rate))
-        self.video_stream.width = width
-        self.video_stream.height = height
-        self.video_stream.pix_fmt = "yuv420p"
-        options: dict[str, object] = {"crf": str(crf)}
-        if video_codec_options:
-            options.update(video_codec_options)
-        self.video_stream.options = options
-
-        self.audio_stream: av.AudioStream | None = None
-        self.audio_sample_rate = audio_sample_rate
-        self.audio_layout = "stereo" if audio_channels is not None and audio_channels >= 2 else "mono"
-        if audio_channels is not None:
-            self.audio_stream = cast(av.AudioStream, self.container.add_stream(audio_codec, rate=audio_sample_rate))
-            self.audio_stream.layout = self.audio_layout
-
-    def write(self, video_frames: np.ndarray) -> None:
-        """Encode uint8 RGB frames of shape ``(T, H, W, 3)``."""
-        for frame_data in video_frames:
-            frame = av.VideoFrame.from_ndarray(frame_data, format="rgb24")
-            for packet in self.video_stream.encode(frame):
-                self.container.mux(packet)
-
-    def finish(self, audio_samples: np.ndarray | None = None) -> bytes:
-        """Flush the video, encode float32 ``(C, N)`` *audio_samples* and return the file."""
-        for packet in self.video_stream.encode():
-            self.container.mux(packet)
-
-        if self.audio_stream is not None:
-            if audio_samples is None:
-                raise ValueError("Audio samples were not prepared for muxing.")
-            audio_frame = av.AudioFrame.from_ndarray(audio_samples, format="fltp", layout=self.audio_layout)
-            audio_frame.sample_rate = self.audio_sample_rate
-            # AAC has a one-frame encoder delay. Mark the input waveform as
-            # starting at t=0 so the MP4 muxer writes the corresponding negative
-            # priming timestamp instead of exposing the delay as leading silence.
-            audio_frame.pts = 0
-            audio_frame.time_base = Fraction(1, self.audio_sample_rate)
-            for packet in self.audio_stream.encode(audio_frame):
-                self.container.mux(packet)
-            for packet in self.audio_stream.encode():
-                self.container.mux(packet)
-
-        self.container.close()
-        return self.buffer.getvalue()
-
-    def close(self) -> None:
-        """Abandon the file, releasing the encoders."""
-        self.container.close()
+    container.close()
+    return buf.getvalue()
 
 
 def mux_video_audio_ffmpeg_bytes(
