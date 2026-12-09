@@ -256,11 +256,14 @@ class ImageGenerationRequest(BaseModel):
 
     @field_validator("output_format")
     @classmethod
-    def validate_output_format(cls, v):
+    def validate_output_format(cls, v: str | None) -> str | None:
         valid = {"png", "jpg", "jpeg", "webp"}
-        if v is not None and v not in valid:
+        if v is None:
+            return None
+        normalized = v.lower()
+        if normalized not in valid:
             raise ValueError(f"output_format must be one of {sorted(valid)}, got: '{v}'")
-        return v
+        return normalized
 
 
 class ImageData(BaseModel):

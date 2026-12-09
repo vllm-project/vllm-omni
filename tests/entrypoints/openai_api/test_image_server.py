@@ -1605,6 +1605,7 @@ def test_parameter_validation():
 
     for output_format in ("png", "jpg", "jpeg", "webp"):
         assert ImageGenerationRequest(prompt="test", output_format=output_format).output_format == output_format
+    assert ImageGenerationRequest(prompt="test", output_format="PNG").output_format == "png"
     with pytest.raises(ValueError, match="output_format"):
         ImageGenerationRequest(prompt="test", output_format="gif")
 
