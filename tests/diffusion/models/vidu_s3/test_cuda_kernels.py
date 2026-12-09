@@ -45,3 +45,23 @@ def test_swiglu_matches_the_eager_expression_for_every_finite_bf16_gate():
         actual, expected = swiglu(x), _eager_swiglu(x)
         assert torch.equal(actual.isnan(), expected.isnan())
         assert torch.equal(actual.nan_to_num(), expected.nan_to_num())
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("group_size", [32, 64, 128])
+def test_int8_linear_does_not_depend_on_the_tile(monkeypatch, dtype, group_size):
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+
+    generator = torch.Generator().manual_seed(0)
+    m, k, n = 300, 512, 384
+    x = torch.randn((m, k), generator=generator).to("cuda", dtype)
+    weight = torch.randint(-64, 64, (n, k), generator=generator, dtype=torch.int8).to("cuda")
+    scale = (torch.rand((n, k // group_size), generator=generator) * 0.02 + 1e-3).to("cuda")
+    outputs = []
+    for tile in ((16, 64, 2), (64, 128, 2), (64, 128, 3), (128, 128, 2)):
+        monkeypatch.setattr(
+            gemm, "_int8_tile", lambda m, n, group, device, tile=tile: (tile[0], tile[1], max(32, group), 4, tile[2])
+        )
+        outputs.append(gemm.int8_linear(x, weight, scale))
+    assert all(torch.equal(outputs[0], other) for other in outputs[1:])
+    assert outputs[0].float().abs().mean().item() > 0.05

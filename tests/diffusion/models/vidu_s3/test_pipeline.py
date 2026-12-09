@@ -854,15 +854,21 @@ def test_stage_models_are_rebuilt_without_residency(od_config, monkeypatch):
 
 @pytest.mark.parametrize(
     ("error", "resident_after"),
-    [(torch.OutOfMemoryError("out of memory"), False), (ValueError("bad window"), True)],
+    [
+        (torch.OutOfMemoryError("CUDA out of memory"), False),
+        (RuntimeError("cuDNN error: out of memory"), False),
+        (ValueError("bad window"), True),
+    ],
 )
 def test_a_failed_request_drops_resident_models_and_out_of_memory_ends_residency(
     od_config, monkeypatch, error, resident_after
 ):
     pipeline, _ = _pipeline_with_stage_doubles(od_config, monkeypatch, resident=True)
     pipeline.stage_model("backbone")
+    pipeline.conditioning.get(("text", "a"), lambda: "a")
 
     def fail(payload, group):
+        pipeline.stage_model("refiner")
         raise error
 
     monkeypatch.setattr(pipeline, "ensure_loaded", lambda: None)
@@ -873,6 +879,39 @@ def test_a_failed_request_drops_resident_models_and_out_of_memory_ends_residency
         pipeline.forward(SimpleNamespace(is_dummy_run=lambda: False))
     assert pipeline.resident_models == {}
     assert pipeline.keep_models_resident is resident_after
+    assert bool(pipeline.conditioning.entries.get("text")) is resident_after
+
+
+def test_a_request_rejected_before_any_stage_keeps_the_resident_models(od_config, monkeypatch):
+    pipeline, _ = _pipeline_with_stage_doubles(od_config, monkeypatch, resident=True)
+    backbone = pipeline.stage_model("backbone")
+
+    def reject(payload, group):
+        raise ValueError("Editing accepts one static prompt segment")
+
+    monkeypatch.setattr(pipeline, "ensure_loaded", lambda: None)
+    monkeypatch.setattr(pipeline, "run", reject)
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: None)
+    monkeypatch.setattr(pipeline_vidu_s3, "run_on_rank_zero", lambda group, compute, client_error: {})
+    with pytest.raises(RuntimeError, match="Vidu S3 inference failed"):
+        pipeline.forward(SimpleNamespace(is_dummy_run=lambda: False))
+    assert pipeline.resident_models == {"backbone": backbone}
+
+
+def test_mp4_encoder_copies_synchronously_without_a_transfer_ring(monkeypatch):
+    from vllm_omni.diffusion.utils import chunked_video
+    from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
+
+    def unavailable(**kwargs):
+        raise RuntimeError("no stream on this device")
+
+    monkeypatch.setattr(chunked_video, "PinnedChunkRing", unavailable)
+    frames = pipeline_vidu_s3.rgb24_frames(torch.rand((1, 3, 9, 32, 48), generator=torch.Generator().manual_seed(0)))
+    encoder = pipeline_vidu_s3.Mp4Encoder(fps=24)
+    for window in (frames[:1], frames[1:]):
+        encoder.put(window)
+    assert encoder.finish() == mux_video_audio_bytes(frames.numpy(), None, fps=24, crf="18")
+    encoder.close()
 
 
 @pytest.mark.parametrize(("device", "free", "fits"), [("cuda", 25, True), ("cuda", 24, False), ("cpu", 25, False)])

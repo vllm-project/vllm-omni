@@ -233,6 +233,7 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
             raise ValueError("keep_models_resident must be a boolean")
         self.keep_models_resident: bool | None = resident
         self.resident_models: dict[str, nn.Module] = {}
+        self.stage_reached = False
         capacity = cfg.get("conditioning_cache_size", 4 if mini else 0)
         if isinstance(capacity, bool) or not isinstance(capacity, int) or capacity < 0:
             raise ValueError("conditioning_cache_size must be a non-negative integer")
@@ -276,6 +277,7 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         A resident model serves every later stage and request and is reset to
         the state of a freshly built one, so results do not depend on residency.
         """
+        self.stage_reached = True
         model = self.resident_models.get(name)
         if model is not None:
             model.reset()
@@ -412,12 +414,15 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         except INPUT_ERRORS as exc:
             raise OmniClientError(str(exc)) from exc
 
+        self.stage_reached = False
         try:
             result = self.run(payload, group)
         except Exception as exc:
-            self.resident_models.clear()
-            if isinstance(exc, torch.OutOfMemoryError):
+            if self.stage_reached:
+                self.resident_models.clear()
+            if out_of_memory(exc):
                 self.keep_models_resident = False
+                self.conditioning.entries.clear()
             self.release()
             raise RuntimeError(f"Vidu S3 inference failed: {exc}") from exc
 
@@ -704,6 +709,11 @@ def validate_configuration(od_config: OmniDiffusionConfig) -> None:
 RESIDENT_WORKING_BYTES = 16 << 30
 
 
+def out_of_memory(error: BaseException) -> bool:
+    """Whether *error* reports an exhausted device, as its own type or in a backend's message."""
+    return isinstance(error, torch.OutOfMemoryError) or "out of memory" in str(error).lower()
+
+
 def models_fit_resident(checkpoint: ViduS3Checkpoint, device: torch.device, wan_vae: Path) -> bool:
     """Whether *device* can hold this rank's VAE, backbone and refiner at once.
 
@@ -964,11 +974,13 @@ def encode_source(
     source_size: tuple[int, int],
     device: torch.device,
 ) -> torch.Tensor:
-    """Encode the first *num_frames* frames of an Editing source at the backbone canvas *size*."""
+    """Encode the first *num_frames* frames of an Editing source at the backbone canvas *size*.
+
+    The causal VAE decodes a head frame plus groups of four, so the source is
+    padded to (at least 9 frames, then 1+4N) by repeating its last frame;
+    ``num_frames`` crops the padding off the output.
+    """
     src = load_video(path, size=size, limit=num_frames, source_size=source_size).to(device)
-    # The causal VAE decodes a head frame plus groups of four, so the source is
-    # padded to (at least 9 frames, then 1+4N) by repeating its last frame;
-    # ``num_frames`` crops the padding off the output.
     inference_frames = max(9, num_frames)
     inference_frames += (1 - inference_frames) % 4
     if padding := inference_frames - num_frames:
@@ -1019,7 +1031,8 @@ class Mp4Encoder:
 
     Frames reach the host through :class:`PinnedChunkRing` without blocking the
     caller and are muxed by :class:`ChunkedMP4Encoder`, the shared bounded H.264
-    encoder. *audio* (``[C, N]`` float, the Avatar soundtrack) becomes the AAC
+    encoder; where the ring is unavailable the copy blocks instead. *audio* (the
+    Avatar soundtrack, a float waveform with channels first) becomes the AAC
     track of the same container.
     """
 
@@ -1040,7 +1053,13 @@ class Mp4Encoder:
 
         if self.encoder is None:
             self.encoder = ChunkedMP4Encoder(width=frames.size(2), height=frames.size(1), **self.settings)
-            self.ring = PinnedChunkRing(depth=TRANSFER_SLOTS, device=frames.device, max_pending_bytes=None)
+            try:
+                self.ring = PinnedChunkRing(depth=TRANSFER_SLOTS, device=frames.device, max_pending_bytes=None)
+            except Exception:
+                logger.warning("Pinned chunk transfers unavailable on %s; copying frames synchronously", frames.device)
+        if self.ring is None:
+            self.encoder.push(frames.cpu().numpy())
+            return
         self.encode_landed(wait=self.ring.would_block(frames.numel()))
         self.in_flight.append(self.ring.transfer(frames, readers=1))
 
