@@ -8,7 +8,10 @@ import pytest
 import torch
 from torch.nn import functional as F
 
+from vllm_omni.diffusion.attention import layer as attention_layer
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
+from vllm_omni.diffusion.attention.backends.sdpa import SDPABackend, SDPAImpl
+from vllm_omni.diffusion.attention.parallel.base import NoParallelAttention
 from vllm_omni.diffusion.mixfusion.adapter import AttentionLayout, StreamSpec
 from vllm_omni.diffusion.mixfusion.execution_plan import build_execution_plan
 from vllm_omni.diffusion.mixfusion.packed_attention import (
@@ -16,6 +19,7 @@ from vllm_omni.diffusion.mixfusion.packed_attention import (
     MIXFUSION_STREAMS_KEY,
     run_mixfusion_packed_attention,
 )
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -130,9 +134,10 @@ def test_other_attention_routes_do_not_build_dense_mask(varlen, mask_capable):
 @pytest.mark.parametrize("text_lens", [(2, 4, 1), (2, 2, 2), (0, 0, 0)])
 @pytest.mark.parametrize("stream_order", [("text", "image"), ("image", "text", "reference")])
 @pytest.mark.parametrize("padding_value", [None, float("nan"), float("inf"), float("-inf")])
-def test_uniform_dense_matches_independent_attention(
-    monkeypatch, chunks_per_row, text_lens, stream_order, padding_value
+def test_uniform_dense_sdpa_matches_independent_attention(
+    monkeypatch, mocker, chunks_per_row, text_lens, stream_order, padding_value
 ):
+    """Exercise the real attention layer and CUDA SDPA adapter with CPU tensors."""
     batch, chunk_size, dim = 3, 4, 8
     image_len = chunks_per_row * chunk_size
     layout = AttentionLayout(
@@ -184,7 +189,14 @@ def test_uniform_dense_matches_independent_attention(
         pytest.fail("Equal image lengths must not gather one document at a time")
 
     monkeypatch.setattr("vllm_omni.diffusion.mixfusion.packed_attention._stream_rows", forbid_flat_gather)
-    attn = _DenseAttention()
+    monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
+    monkeypatch.setattr(attention_layer, "get_attn_backend_for_role", lambda **_kwargs: (SDPABackend, None))
+    monkeypatch.setattr(attention_layer, "build_parallel_attention_strategy", lambda **_kwargs: NoParallelAttention())
+    attn = attention_layer.Attention(num_heads=4, num_kv_heads=2, head_size=dim, softmax_scale=dim**-0.5, causal=False)
+    assert isinstance(attn.attention, SDPAImpl)
+    backend_forward = mocker.spy(attn.attention, "forward_cuda")
     metadata = AttentionMetadata(
         extra={
             MIXFUSION_PLAN_KEY: plan,
@@ -193,8 +205,9 @@ def test_uniform_dense_matches_independent_attention(
     )
     assert plan.dense_attention_mask is None
     for _ in range(2):
-        actual = run_mixfusion_packed_attention(attn, *streams["image"], metadata)
+        actual = attn(*streams["image"], metadata)
         for name in stream_order:
             torch.testing.assert_close(actual[name], expected[name], atol=1e-6, rtol=1e-5)
-    assert len(attn.calls) == 2
-    assert attn.calls[0].attn_mask is attn.calls[1].attn_mask
+    assert backend_forward.call_count == 2
+    first_mask = backend_forward.call_args_list[0].args[3].attn_mask
+    assert first_mask is backend_forward.call_args_list[1].args[3].attn_mask

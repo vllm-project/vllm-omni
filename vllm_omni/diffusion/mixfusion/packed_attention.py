@@ -83,13 +83,14 @@ def _uniform_dense_attention(
 ) -> dict[str, torch.Tensor]:
     """Keep equal-length documents in batch rows, without a flat round trip.
 
-    The chunked stream is already in request order. Reshape it to full rows,
+    Each batch row represents one image. A caller state may own several rows.
+    The chunked stream is already in row order. Reshape it to full rows,
     concatenate the streams once, and slice the result back into each stream.
     Build the key mask on first use and retain it with the layout. Zero padded
     Q/K/V before attention so non-finite unused slots cannot contaminate valid
     outputs. Padded query outputs retain the packed zero-padding contract.
     """
-    num_requests = len(plan.request_chunk_ranges)
+    num_rows = len(plan.request_chunk_ranges)
     widths = {name: max(lens) for name, lens in plan.request_stream_lens.items()}
     mask = plan.dense_attention_mask
     if mask is None and any(
@@ -102,7 +103,7 @@ def _uniform_dense_attention(
                     for spec in plan.layout.streams
                     for pos in range(widths[spec.name])
                 ]
-                for row in range(num_requests)
+                for row in range(num_rows)
             ],
             dtype=torch.bool,
             device=next(iter(streams.values()))[0].device,
@@ -115,7 +116,7 @@ def _uniform_dense_attention(
         for spec in plan.layout.streams:
             tensor = streams[spec.name][component]
             if spec.kind == "chunked":
-                tensor = tensor.reshape(num_requests, widths[spec.name], *tensor.shape[2:])
+                tensor = tensor.reshape(num_rows, widths[spec.name], *tensor.shape[2:])
             else:
                 tensor = tensor[:, : widths[spec.name]]
                 if mask is not None:
@@ -142,7 +143,7 @@ def _uniform_dense_attention(
                 rows = rows.masked_fill(~mask[:, offset : offset + width, None, None], 0)
             padded = plan.stream_padded_lens[spec.name]
             if width < padded:
-                buffer = rows.new_zeros(num_requests, padded, *result.shape[2:])
+                buffer = rows.new_zeros(num_rows, padded, *result.shape[2:])
                 buffer[:, :width] = rows
                 rows = buffer
             outputs[spec.name] = rows
