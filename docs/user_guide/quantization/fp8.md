@@ -28,6 +28,29 @@ in deep DiT blocks.
 Legend: `✅` supported, `❌` unsupported, `⭕` not verified in this
 guide. FP8 on Ampere may use a weight-only path where available.
 
+### Online blockwise FP8
+
+The upstream `fp8_per_block` method is also available through Omni's
+quantization factory. It quantizes checkpoint weights in 128×128 blocks and
+uses dynamic activation scales for groups of 128 elements. For DiT-only
+quantization, use:
+
+```bash
+vllm serve <model> --omni \
+  --diffusion-quantization-config '{"transformer":{"method":"fp8_per_block"}}'
+```
+
+The Python equivalent is
+`quantization_config={"transformer": {"method": "fp8_per_block"}}` when
+constructing `Omni`. Kernel availability depends on the installed vLLM runtime
+and GPU. This path reuses vLLM's online blockwise FP8 implementation; it does
+not require the CUDA MXFP8 adapter. MXFP8 uses a different scaling format and
+is selected with `mxfp8`.
+
+For the separate ROCm-specific `online_block_size` option, which exposes
+32/64/128-element groups through the `fp8` method, see
+[Online FP8 Block Scaling](rocm_online_fp8.md).
+
 ### Faster FP8 GEMM on Blackwell (quack)
 
 On Blackwell (SM 100+), vLLM runs FP8 linears through the FlashInfer kernel, which
@@ -154,6 +177,7 @@ FlashInfer.
 | HunyuanImage-3.0 | `tencent/HunyuanImage-3.0`, `tencent/HunyuanImage-3.0-Instruct` | Yes | Yes | All layers; use the Hunyuan deploy config for multi-stage runs | None | |
 | HunyuanVideo-1.5 | `hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v`, `720p_t2v`, `480p_i2v` | Yes | Yes | All layers | None | |
 | Cosmos3 | `nvidia/Cosmos3-Nano`, `nvidia/Cosmos3-Super` | Yes | Not validated | All layers | None | |
+| DreamZero | `GEAR-Dreams/DreamZero-DROID` | Yes (measured on ROCm gfx950 only; against BF16 over 141 decoded frames with `step_cache` off: PSNR 23.3 dB, MAE 7.2, SSIM 0.89, which passes the smoke thresholds in the quantization overview but misses the stricter target) | Not validated | Component key `transformer`. Quantizes the DiT blocks' `self_attn.qkv`/`o`, `cross_attn.q`/`k`/`v`/`o`/`k_img`/`v_img` and `ffn.0`/`ffn.2`; `img_emb` and plain `nn.Linear` projections stay in checkpoint precision | None | |
 | MiniMax-H3 | `MiniMaxAI/MiniMax-H3` (`FL2VA` / `Ref2VA`) | Yes | Not validated | `quantization="fp8"` quantizes eligible DiT and text-encoder linears; mixed-precision input/output heads stay FP32 | None | ✅︎ |
 | MiniMax-H3-Image | `MiniMaxAI/MiniMax-H3-Image` (`t2i` / `edit`) | Yes | Not validated | DiT linears only; fused PDD heads stay FP32 and the text encoder stays BF16. On 4× RTX PRO 6000 (USP 4) median latency drops 16–20%; edits stay close to BF16 (~32 dB) while t2i layouts can shift (16–19 dB), so validate output quality before enabling | None | |
 | SenseNova-U1.5 | `sensenova/SenseNova-U1.5-8B-MoT` | Yes | Not validated | UND/GEN language-model linears only | None | |
@@ -275,6 +299,14 @@ weight and scale sharding contracts are qualified.
 
 The available `ignored_layers` names depend on the model architecture, for
 example `to_qkv`, `to_out`, `img_mlp`, or `txt_mlp`.
+
+An entry names a layer's **full prefix** by default, so a short module name
+covers nothing on its own. A pipeline that documents short names as patterns
+raises the match mode for its own components — Qwen-Image-2.1 does, which is
+what makes `img_mlp` there stand for every block's `img_mlp.*` and keeps whole
+subtrees such as the text encoder's vision tower out of FP8. Check the model
+recipe before relying on a short name, and give the full prefix
+(`transformer_blocks.3.attn.to_qkv`) for a model that does not document one.
 
 ## Validation and Notes
 
