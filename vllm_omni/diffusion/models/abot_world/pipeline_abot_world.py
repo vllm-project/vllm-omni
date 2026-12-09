@@ -64,7 +64,6 @@ if TYPE_CHECKING:
     )
 
 ABOT_DMD_TIMESTEPS = (1000, 750, 500, 250)
-_WINDOW_FRAMES = 21
 _MAX_RAW_FRAMES = 117
 _MAX_SEQUENCE_LENGTH = 512
 _IRIS_GLOBAL_TOKENS = 384
@@ -610,7 +609,7 @@ class ABotWorldCausalPipeline(
             head_size=int(cfg.attention_head_dim),
             tokens_per_frame=tokens_per_frame,
             frames_per_block=self._num_frame_per_block,
-            window_frames=_WINDOW_FRAMES,
+            window_frames=int(cfg.local_attn_size),
             sink_frames=0,
             kv_branches=(ARDiffusionKVBranchSpec(self._AR_BRANCH, 0),),
             session_capacity=2,
@@ -973,17 +972,10 @@ class ABotWorldCausalPipeline(
 
     # ── Generation ───────────────────────────────────────────────────────
 
-    def _ar_text_caches(
-        self,
-        prompt_embeds: torch.Tensor,
-        *,
-        invalidate: bool,
-    ) -> list[ABotAttentionCache]:
+    def _ar_text_caches(self, prompt_embeds: torch.Tensor) -> list[ABotAttentionCache]:
         state = self._ar_diffusion_kv_state
         if state is None:
             raise RuntimeError("ABot AR text cache requested without a bound state.")
-        if invalidate:
-            state.kv_cache.release_cross_attention_branch(state.session_id, self._AR_TEXT_CACHE, self._AR_BRANCH)
         if not state.is_cross_attention_populated(self._AR_BRANCH, self._AR_TEXT_CACHE):
             # These projections bypass transformer.forward and its offload hook.
             residency = sequential_offload_component(self.transformer) if self._module_offload else nullcontext()
@@ -1246,10 +1238,7 @@ class ABotWorldCausalPipeline(
         state.extra["action_condition"] = self._build_action_tensor(
             actions, block_frames, inputs.height, inputs.width, state.extra["dtype"]
         )
-        state.extra["ar_cross_attention"] = self._ar_text_caches(
-            cast(torch.Tensor, state.prompt_embeds),
-            invalidate=False,
-        )
+        state.extra["ar_cross_attention"] = self._ar_text_caches(cast(torch.Tensor, state.prompt_embeds))
         if relative and state.chunk_index == 0:
             self._prefill_source_frame(state, state.extra["ar_cross_attention"], actions)
         state.extra["ar_reference"] = self._ar_reference_caches() if relative else None

@@ -162,6 +162,7 @@ def test_ar_diffusion_spec_reserves_persistent_vae_state(monkeypatch) -> None:
                 attention_head_dim=8,
                 text_dim=4096,
                 use_relative_rope=False,
+                local_attn_size=7,
             ),
             dtype=torch.bfloat16,
         ),
@@ -178,6 +179,7 @@ def test_ar_diffusion_spec_reserves_persistent_vae_state(monkeypatch) -> None:
 
     spec = ABotWorldCausalPipeline.ar_diffusion_kv_cache_spec(pipeline)
 
+    assert spec.window_frames == 7
     vae_cache_bytes = TAEW2Decoder.persistent_state_bytes(32, 52, torch.bfloat16)
     assert vae_cache_bytes == 17_891_328
     assert (
@@ -445,7 +447,7 @@ def test_text_cache_projection_activates_the_offloaded_transformer(monkeypatch, 
     cache = _RecordingTextCache(moves)
     pipeline = _bare_pipeline(transformer=transformer, _ar_diffusion_kv_state=cache, _module_offload=module_offload)
 
-    caches = pipeline._ar_text_caches(torch.zeros(1, 4, 16), invalidate=False)
+    caches = pipeline._ar_text_caches(torch.zeros(1, 4, 16))
 
     assert len(caches) == 1
     if module_offload:
@@ -484,23 +486,6 @@ def test_iris_prompt_is_a_global_row_and_an_empty_local_row(relative: bool, eos_
     assert embeds[0, :3, 0].tolist() == [2.0, 4.0, 4.0]
     assert torch.nonzero(embeds[0, :, 0] == 1.0).flatten().tolist() == eos_at
     assert int(torch.count_nonzero(embeds[0, :, 0])) == 3 + len(eos_at)
-
-
-def test_text_cache_rebuild_keeps_the_reference_kv() -> None:
-    model = _relative_transformer()
-    state = _relative_kv_state(model)
-    pipeline = _bare_pipeline(transformer=model, _ar_diffusion_kv_state=state, _module_offload=False)
-    generator = torch.Generator().manual_seed(0)
-    reference = torch.randn(1, _REF_TOKENS, 1, 8, generator=generator)
-    state.populate_cross_attention("main", "ref", [(reference, -reference)])
-
-    with torch.no_grad():
-        before = pipeline._ar_text_caches(torch.randn(1, 5, 16, generator=generator), invalidate=False)[0].key.clone()
-        after = pipeline._ar_text_caches(torch.randn(1, 5, 16, generator=generator), invalidate=True)[0].key
-
-    assert not torch.equal(after, before)
-    kept = pipeline._ar_reference_caches()[0]
-    assert torch.equal(kept.key, reference) and torch.equal(kept.value, -reference)
 
 
 @pytest.mark.parametrize("model_type", ["ti2v", "ci2v"])
@@ -673,9 +658,11 @@ def test_camera_action_script_needs_one_chunk_per_generated_chunk() -> None:
         _parse(_parsing_pipeline(relative=True), num_frames=25, refs=None, script=_SCRIPT[:1])
 
 
-class _NoOpRelativeTransformer:
-    config = SimpleNamespace(patch_size=(1, 2, 2), use_relative_rope=True, out_channels=4)
+class _NoOpTransformer:
     dtype = torch.float32
+
+    def __init__(self, relative: bool) -> None:
+        self.config = SimpleNamespace(patch_size=(1, 2, 2), use_relative_rope=relative, out_channels=4)
 
     def allocate_cache(self, **kwargs) -> None:
         return None
@@ -684,11 +671,14 @@ class _NoOpRelativeTransformer:
         return None
 
 
-def test_request_mode_conditions_the_prefill_and_every_block_on_the_script() -> None:
+@pytest.mark.parametrize(("relative", "num_frames", "prefill"), [(False, 21, []), (True, 25, [((("w",),), 1)])])
+def test_request_mode_conditions_the_prefill_and_every_block_on_the_script(
+    relative: bool, num_frames: int, prefill: list
+) -> None:
     script = ((("w",), (), ()), (("d",), (), ()))
     built: list = []
-    pipeline = _parsing_pipeline(relative=True)
-    pipeline.transformer = _NoOpRelativeTransformer()
+    pipeline = _parsing_pipeline(relative=relative)
+    pipeline.transformer = _NoOpTransformer(relative)
     pipeline._ar_diffusion_kv_state = None
     pipeline.device = torch.device("cpu")
 
@@ -704,9 +694,9 @@ def test_request_mode_conditions_the_prefill_and_every_block_on_the_script() -> 
     pipeline._generate_block = lambda **kwargs: torch.zeros(1, 4, 3, 44, 80)
     pipeline.progress_bar = lambda total: contextlib.nullcontext()
 
-    pipeline.forward(_request_batch(num_frames=25, refs=None, output_type="latent", script=script))
+    pipeline.forward(_request_batch(num_frames=num_frames, refs=None, output_type="latent", script=script))
 
-    assert built == [(script[0][:1], 1), (script[0], 3), (script[1], 3)]
+    assert built == [*prefill, (script[0], 3), (script[1], 3)]
 
 
 @pytest.mark.parametrize("relative", [False, True])

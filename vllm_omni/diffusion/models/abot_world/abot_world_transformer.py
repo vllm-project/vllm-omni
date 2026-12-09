@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from types import SimpleNamespace
 from typing import Any, Self, cast
@@ -152,6 +152,14 @@ class ABotRelativeRope:
     video_rope: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
     ref_rope: tuple[torch.Tensor, torch.Tensor] | None = None
     window_slots: torch.Tensor | None = None
+    _window_tables: dict[int, tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
+
+    def window_rope(self, frames: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        """Cos/sin of a ``frames``-frame window, built once per forward call and shared by every layer."""
+        if frames not in self._window_tables:
+            frame_ids = torch.arange(frames, device=device).clamp(max=_RELATIVE_MAX_FRAME_ID)
+            self._window_tables[frames] = self.video_rope(frame_ids)
+        return self._window_tables[frames]
 
 
 def allocate_abot_cache(
@@ -362,12 +370,12 @@ class ABotCausalSelfAttention(nn.Module):
             return self.rotary_embedding(x.float(), cos, sin).to(x.dtype)
 
         frames = (visible_key.shape[1] - ref) // relative.frame_tokens
-        frame_ids = torch.arange(frames, device=query.device).clamp(max=_RELATIVE_MAX_FRAME_ID)
-        video_cos, video_sin = relative.video_rope(frame_ids)
+        video_cos, video_sin = relative.window_rope(frames, query.device)
         key_parts = [rotate(visible_key[:, ref:], video_cos, video_sin)]
-        query_frames = (query.shape[1] - relative.query_ref_tokens) // relative.frame_tokens
-        query_cos, query_sin = relative.video_rope(frame_ids[-query_frames:])
-        query_parts = [rotate(query[:, relative.query_ref_tokens :], query_cos, query_sin)]
+        query_tokens = query.shape[1] - relative.query_ref_tokens
+        query_parts = [
+            rotate(query[:, relative.query_ref_tokens :], video_cos[-query_tokens:], video_sin[-query_tokens:])
+        ]
         if ref:
             ref_cos, ref_sin = cast(tuple[torch.Tensor, torch.Tensor], relative.ref_rope)
             key_parts.insert(0, rotate(visible_key[:, :ref], ref_cos, ref_sin))
