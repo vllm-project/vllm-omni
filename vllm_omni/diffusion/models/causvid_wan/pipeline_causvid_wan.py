@@ -146,6 +146,7 @@ class CausVidWanPipeline(nn.Module):
     # Skip engine dummy: num_inference_steps=2 breaks vertical S=D+1.
     dummy_run_num_frames: ClassVar[int] = 0
     _transformer_cls: ClassVar[type[StageWanTransformer]] = StageWanTransformer
+    allow_same_step: bool = True
 
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = "") -> None:
         super().__init__()
@@ -166,6 +167,7 @@ class CausVidWanPipeline(nn.Module):
         self._causvid_ckpt = str(ckpt) if ckpt else None
         self._causvid_dit_loaded = False
         self.step_replicas = cfg_step_replicas(stage_cfg)
+        self.allow_same_step = bool(stage_cfg.get("allow_same_step", True))
         pp_world = int(getattr(getattr(od_config, "parallel_config", None), "pipeline_parallel_size", 1) or 1)
         self.layer_groups = max(1, pp_world // max(1, self.step_replicas))
         if bool(stage_cfg.get("tiny", False)):
@@ -294,9 +296,10 @@ class CausVidWanPipeline(nn.Module):
         # window size is also the version count. Same-Step keeps one version per
         # denoise step plus chunk 0's clean sink, so the retained set is wider and
         # the shared pool has to be sized for it at load time.
-        versions_per_chunk = 1
-        if self.step_replicas > 1 and self.step_replicas == self._default_denoise:
-            versions_per_chunk = self._default_denoise + 1
+        same_step_capable = (
+            self.allow_same_step and self.step_replicas > 1 and self.step_replicas == self._default_denoise
+        )
+        versions_per_chunk = self._default_denoise + 1 if same_step_capable else 1
         return ARDiffusionNoisyKVSpec(
             num_layers=local_layers,
             num_kv_heads=self.transformer.num_heads,
@@ -305,7 +308,7 @@ class CausVidWanPipeline(nn.Module):
             max_chunk_tokens=self.max_chunk_tokens,
             max_history_chunks=max(1, self.max_history_chunks),
             max_history_versions=max(1, max(1, self.max_history_chunks) * versions_per_chunk),
-            materialize_sink_key=True,
+            materialize_sink_key=self.allow_same_step,
         )
 
     @contextmanager
@@ -477,6 +480,8 @@ class CausVidWanPipeline(nn.Module):
         # Same-Step is the S=D vertical placement (one replica per denoise step);
         # Latest-KV is S=D+1 (one extra clean replica).
         if ordering is Ordering.SAME_STEP:
+            if not self.allow_same_step:
+                raise ValueError("same_step is disabled by ar_diffusion_stage_config.allow_same_step")
             if step_replicas != denoise:
                 raise ValueError(
                     f"same_step requires step_replicas=D ({denoise}) so every denoise step owns a "
@@ -856,21 +861,39 @@ class CausVidWanPipeline(nn.Module):
             source = rank_of_block(step - 1, schedule.num_blocks - 1, schedule)
             target = rank_of_block(step, 0, schedule)
             rank, pp = ctx.spec.rank, ctx.spec.pp_group
-            if source == target:
-                if rank == target:
-                    adapter.seed_clean_sink(req, adapter.finished[req][0])
-            else:
-                # The last layer group of the head hands the final latent back
-                # to the first group of that replica for the clean forward.
-                if pp is None:
-                    raise RuntimeError("Split Same-Step clean sink requires a pipeline group")
+            if source != target and pp is None:
+                raise RuntimeError("Split Same-Step clean sink requires a pipeline group")
+            latent = None
+            handoff_error: Exception | None = None
+            if rank == source:
+                try:
+                    latent = adapter.finished[req][0]
+                except Exception as exc:
+                    handoff_error = exc
+            if source != target:
+                # The last layer group returns the final latent to the first.
+                # Send metadata even when the source could not obtain the latent.
                 if rank == source:
-                    pp.send_tensor_dict({"latent": adapter.finished[req][0]}, dst=target)
+                    pp.send_tensor_dict({"latent": latent}, dst=target)
                 elif rank == target:
                     payload = pp.recv_tensor_dict(src=source)
-                    if payload is None:
+                    latent = payload.get("latent") if payload is not None else None
+            if rank == target and handoff_error is None:
+                try:
+                    if latent is None:
                         raise RuntimeError("Missing chunk-zero latent for the Same-Step clean sink")
-                    adapter.seed_clean_sink(req, payload["latent"])
+                    adapter.seed_clean_sink(req, latent)
+                except Exception as exc:
+                    handoff_error = exc
+            if pp is not None and pp.world_size > 1:
+                ready = torch.tensor(int(handoff_error is None), dtype=torch.int64, device="cpu")
+                dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=pp.cpu_group)
+                if not ready.item():
+                    raise RuntimeError(
+                        "CausVid Same-Step clean sink handoff failed on a pipeline rank"
+                    ) from handoff_error
+            elif handoff_error is not None:
+                raise handoff_error
 
             phase.enqueue(
                 req, bootstrap.sink, chunk_tokens=admitted.chunk_tokens, retain=keep | bootstrap.sink_versions
@@ -886,6 +909,11 @@ class CausVidWanPipeline(nn.Module):
     def _run_admitted_cells(
         self, ctx: ARDiffusionCellContext, members: dict[str, WanCell], bootstraps: dict[str, SameStepBootstrap]
     ) -> None:
+        """Run ordinary admits in phases around each isolated Same-Step bootstrap.
+
+        Each bootstrap completes its head, clean sink, and tail before the next
+        phase starts. On failure, drop all admits still pending in this wave.
+        """
         if not bootstraps:
             run_cell_pipeline(ctx=ctx, members=members)
             return

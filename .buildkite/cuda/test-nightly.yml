@@ -590,6 +590,8 @@ steps:
         timeout_in_minutes: 60
         commands:
           - pytest -sv tests/diffusion/distributed/ -m 'full_model and cuda and H100 and B200 and cards_4' --run-level "full_model"
+          # Requires PHYSIS_WAN21_1P3B_MODEL_PATH on workers with access to the gated snapshot.
+          - pytest -sv -rs tests/e2e/offline_inference/test_physis_wan_same_step.py -m 'advanced_model and cuda and diffusion and H100 and cards_4' --run-level "advanced_model"
 
       - label: ":full_moon: Diffusion · Offloader Test"
         source_file_dependencies: diffusion_offloader

@@ -570,6 +570,7 @@ source_file_dependencies:
 
   diffusion_distributed_attention:
     - tests/diffusion/distributed/
+    - tests/e2e/offline_inference/test_physis_wan_same_step.py
     - tests/diffusion/test_mossimage_rope.py
     - tests/diffusion/attention/test_attention_sp.py
     - tests/diffusion/attention/test_ulysses_uaa.py

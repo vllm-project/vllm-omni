@@ -242,8 +242,10 @@ Physis Wan runs the clean pass on the final step replica and sends each
 layer's pre-RoPE K/V to the other replicas that read that layer. Noisy KV
 keeps the three latent frames of sink K/V separately from ordinary
 one-frame version slots. Attention applies RoPE after assembling the
-sink and rolling window. Physis LTX and H3 keep their transformer-local sink
-storage.
+sink and rolling window. If a Wan layer group fails to capture the sink, it
+forwards a failure marker through the capture chain. All PP ranks agree on
+capture success and geometry before sending sink K/V, then drop the failed
+request on error. Physis LTX and H3 keep their transformer-local sink storage.
 
 ### Same-Step with a first-chunk clean sink
 
@@ -252,10 +254,15 @@ persistent single-chunk bootstrap requests.
 The topology stays `S=D`. The CausVid pipeline completes chunk 0's denoising
 schedule, then runs a separate clean pass on the last replica using chunk 0's
 final latent. When the replica spans layer groups, the last group sends that
-latent back to the first group for the clean pass. Noisy KV publishes and
+latent back to the first group for the clean pass. All PP ranks check the
+handoff result before scheduling the clean pass. Noisy KV publishes and
 transfers the raw sink keys. On first read, each local layer materializes
 a request-scoped paged view with CausVid's original absolute chunk-zero
 RoPE. The raw pages are the versions retained across sessions.
+The shipped Self-Forcing and Latest-KV presets set
+`ar_diffusion_stage_config.allow_same_step: false` to omit the materialized
+sink-key slot. Custom deployments may enable Same-Step and request a denoise
+step count matching their replica count.
 An ephemeral single-chunk request skips the unused clean pass. A persistent
 single-chunk request retains the sink for continuation.
 

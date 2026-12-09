@@ -76,6 +76,7 @@ class _SinkAdapter(CellAdapter):
         self.steps = steps
         self.fixed_shape = fixed_shape
         self.clean_calls = 0
+        self.skip_completion = False
         self.completed: dict[int, torch.Tensor] = {}
         self.finished = {"A": self.completed}
         self.clean_latent: torch.Tensor | None = None
@@ -128,7 +129,7 @@ class _SinkAdapter(CellAdapter):
         if block == self.blocks - 1:
             if step < self.steps:
                 current = result + 0.5
-            if step == self.steps - 1:
+            if step == self.steps - 1 and not self.skip_completion:
                 self.completed[chunk] = current
             return {"latent": current}
         return {"latent": current, "hidden_states": result}
@@ -398,6 +399,16 @@ def _sink_pipeline_worker(
             for chunk, value in adapter.completed.items():
                 torch.testing.assert_close(value, torch.tensor([latent[chunk]], device=device), rtol=1e-5, atol=1e-5)
         if standalone:
+            # The finishing rank normally publishes chunk zero to the bootstrap.
+            # Let the real head complete but make the source latent unavailable.
+            adapter.completed.clear()
+            adapter.skip_completion = True
+            state.set_sink_key_transform("A", lambda key: key + 3)
+            ctx.enqueue("A", bootstrap.head, chunk_tokens=1)
+            with pytest.raises(RuntimeError, match="Same-Step clean sink handoff failed"):
+                pipeline._run_admitted_cells(ctx, {"A": adapter}, {"A": bootstrap})
+            assert not ctx.pending and state.resident_versions == 0
+            pp.barrier()
             _check_physis_sink_distribution(rank, pp)
         pp.destroy()
         torch.distributed.destroy_process_group()
@@ -439,12 +450,18 @@ def test_standalone_same_step_sinks_across_layer_groups():
     )
 
 
-class _PhysisSinkTransformer:
+class _PhysisSinkTransformer(torch.nn.Module):
     def __init__(self, group: int):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.zeros(()))
         self.start_layer = 2 * group
         self.end_layer = self.start_layer + 2
         self.capture_sink: Callable[[int, torch.Tensor, torch.Tensor], None] | None = None
         self.seen: list[int] = []
+        self.fail_capture = False
+
+    def prepare_cell(self, prompt):
+        pass
 
     @staticmethod
     def embed(latent):
@@ -456,7 +473,9 @@ class _PhysisSinkTransformer:
 
     def block(self, index, hidden, **kwargs):
         self.seen.append(index)
-        key = hidden.flatten().view(3, 1, 1)
+        if self.fail_capture and index == self.start_layer + 1:
+            raise RuntimeError("injected sink capture failure after the first layer")
+        key = hidden.to(torch.float32).reshape(3, 1, 1)
         assert self.capture_sink is not None
         self.capture_sink(index, key, -key)
         return hidden + 1
@@ -477,7 +496,7 @@ def _check_physis_sink_distribution(rank, pp):
         dtype=torch.float32,
         device=torch.device("cpu"),
         layer_groups=groups,
-        max_batch_size=1,
+        max_batch_size=2,
         step_replicas=2,
         layer_offset=2 * group,
     )
@@ -516,3 +535,65 @@ def _check_physis_sink_distribution(rank, pp):
         torch.testing.assert_close(key, expected)
         torch.testing.assert_close(value, -expected)
     state.finish_request("A")
+    _check_physis_sink_failure(pipeline, state, plan, pp, latent)
+
+
+def _check_physis_sink_failure(pipeline, state, plan, pp, latent):
+    from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_executor import (
+        ARDiffusionCellContext,
+        CellRunSpec,
+        CellTopology,
+    )
+    from vllm_omni.diffusion.models.physis.wan.sampler import WAN21_1_3B
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+    rank = pipeline.pp_rank
+    cache = state.cache
+    ctx = ARDiffusionCellContext(CellRunSpec(CellTopology(2, 2), rank=rank, pp_group=pp), state)
+    pipeline._chunk_ctx = ctx
+    pipeline.profile = WAN21_1_3B
+    pipeline.latent_shape = (1, 1, 1, 1, 1)
+
+    live = NoisyKVState(cache)
+    live.bind_rank(rank, pp)
+    page = latent.reshape(3, 1, 1) + 5
+    block = pipeline.transformer.start_layer
+    for index in range(block, pipeline.transformer.end_layer):
+        live.store_external_sink("other", index, page, -page)
+    live.begin_request("other", plan, chunk_tokens=1)
+    cache.bind_session_structure("other", ("unrelated session",))
+    cell = next(plan.task(slot, rank) for slot in range(plan.num_slots) if plan.task(slot, rank) is not None)
+    live_view = live.prepare((("other", cell),))[0][0]
+    live_view.key_pool[live_view.video_slots] = 17.0
+    live_view.value_pool[live_view.video_slots] = -19.0
+
+    for source in (2, 3):
+        pipeline.transformer.fail_capture = rank == source
+        request = OmniDiffusionRequest(
+            prompt="x",
+            request_id="request",
+            sampling_params=OmniDiffusionSamplingParams(seed=0, extra_args={"session_id": "failed"}),
+        )
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(pipeline, "_plan_for", lambda _: (plan, {}, 2))
+            patch.setattr(pipeline, "_encode_prompt", lambda *_: torch.zeros(1, 1, 1))
+            patch.setattr(pipeline, "_sink_forward", lambda x, *_, **__: torch.zeros_like(x))
+            with pytest.raises(RuntimeError, match="capture failed on a pipeline rank") as error:
+                pipeline.forward(request)
+        if rank == source:
+            assert "injected sink capture failure" in str(error.value.__cause__)
+        assert pipeline.transformer.capture_sink is None
+        assert not ctx.pending
+        assert "failed" not in cache._external_sinks
+        assert cache._active_states["other"] is live
+        assert all(key[0] == "other" for key in cache.pool.keys)
+        cache.bind_session_structure("other", ("unrelated session",))
+        torch.testing.assert_close(live_view.key_pool[live_view.video_slots], torch.full((1, 1, 1), 17.0))
+        torch.testing.assert_close(live_view.value_pool[live_view.video_slots], torch.full((1, 1, 1), -19.0))
+        key, value = live_view.external_sink
+        torch.testing.assert_close(key, page)
+        torch.testing.assert_close(value, -page)
+        print(f"rank {rank} exited capture failure at rank {source} with active session KV intact", flush=True)
+        pp.barrier()
+    live.end_request("other", retain=())

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
@@ -193,6 +195,28 @@ def test_physis_plan_has_only_noisy_steps_and_matching_step_history(groups):
             assert [source.version for source in plan.sources(task, rank)] == [
                 (previous, step, block) for previous in range(max(0, chunk - 18), chunk)
             ]
+
+
+def test_physis_wan_sizes_external_sink_separately():
+    from vllm_omni.diffusion.models.physis.wan.pipeline_physis_wan import PhysisWanPipeline
+
+    pipeline = PhysisWanPipeline.__new__(PhysisWanPipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.step_replicas = pipeline._default_denoise = 4
+    pipeline.block_size = 1
+    pipeline.max_chunk_tokens = 8
+    pipeline.max_history_chunks = 18
+    pipeline.latent_shape = (1, 16, 1, 2, 4)
+    pipeline.transformer = SimpleNamespace(
+        local_num_layers=2, num_heads=3, head_dim=8, seq_len_for_latent=lambda shape: shape[2] * shape[3] * shape[4]
+    )
+
+    spec = pipeline.ar_diffusion_noisy_kv_spec()
+
+    assert spec.max_history_versions == 18
+    assert spec.max_chunk_tokens == 8
+    assert spec.max_external_sink_tokens == 24
+    assert not spec.materialize_sink_key
 
 
 @pytest.mark.parametrize("fail_at", ["capture", "adapter"])

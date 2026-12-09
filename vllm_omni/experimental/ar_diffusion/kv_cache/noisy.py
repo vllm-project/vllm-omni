@@ -686,11 +686,21 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
         sinks.setdefault(req, {})[layer] = (key.detach().contiguous(), value.detach().contiguous())
 
     def distribute_external_sink(
-        self, req: str, *, rank: int, source: int, readers: Sequence[int], tokens: int, pp_group: Any
+        self,
+        req: str,
+        *,
+        rank: int,
+        source: int,
+        readers: Sequence[int],
+        tokens: int,
+        pp_group: Any,
+        capture_error: Exception | None = None,
     ) -> None:
-        """Distribute the clean pages once, with all PP ranks participating."""
+        """Agree on capture success and geometry before distributing the clean pages."""
         peers = tuple(reader for reader in readers if reader != source)
         if not peers:
+            if capture_error is not None:
+                raise capture_error
             return
         if pp_group is None:
             raise RuntimeError("Noisy KV external sink distribution requires a pipeline group")
@@ -708,9 +718,13 @@ class NoisyKVState(KVBackend[tuple[str, Cell], list[NoisyLayerContext]], KVCache
             valid = valid and rank in peers
 
         # Agree on geometry before any rank posts a potentially unmatched receive.
-        bounds = torch.tensor([tokens, -tokens, int(valid)], dtype=torch.int64, device="cpu")
+        bounds = torch.tensor(
+            [tokens, -tokens, int(valid), int(capture_error is None)], dtype=torch.int64, device="cpu"
+        )
         dist.all_reduce(bounds, op=dist.ReduceOp.MIN, group=pp_group.cpu_group)
-        min_tokens, neg_max_tokens, all_valid = bounds.tolist()
+        min_tokens, neg_max_tokens, all_valid, all_captured = bounds.tolist()
+        if not all_captured:
+            raise RuntimeError("Noisy KV external sink capture failed on a pipeline rank") from capture_error
         if not all_valid or min_tokens != -neg_max_tokens:
             raise ValueError("Noisy KV external sink pages and token counts must agree across pipeline ranks")
         if rank == source:

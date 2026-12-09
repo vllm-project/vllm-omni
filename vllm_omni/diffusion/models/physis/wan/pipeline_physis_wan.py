@@ -278,24 +278,39 @@ class PhysisWanPipeline(CausVidWanPipeline):
         group = self.pp_rank % self.layer_groups
         readers = tuple(range(group, self.step_replicas * self.layer_groups, self.layer_groups))
         source = readers[-1]
+        capture_error: Exception | None = None
         if self.pp_rank == source:
-            hidden = tf.embed(latent) if group == 0 else pp.recv_tensor_dict(src=source - 1)["hidden_states"]
-            timestep = torch.zeros((), dtype=torch.float32)
-            tf.capture_sink = partial(kv.store_external_sink, request_id)
+            upstream = pp.recv_tensor_dict(src=source - 1) if group else None
+            hidden = None
             try:
-                for block in range(tf.start_layer, tf.end_layer):
-                    hidden = tf.block(block, hidden, chunk=0, step=4, latent=latent, timestep=timestep)
+                hidden = tf.embed(latent) if group == 0 else upstream["hidden_states"]
+                if hidden is not None:
+                    timestep = torch.zeros((), dtype=torch.float32)
+                    tf.capture_sink = partial(kv.store_external_sink, request_id)
+                    for block in range(tf.start_layer, tf.end_layer):
+                        hidden = tf.block(block, hidden, chunk=0, step=4, latent=latent, timestep=timestep)
+            except Exception as exc:
+                capture_error = exc
+                hidden = None
             finally:
                 tf.capture_sink = None
             if group < self.layer_groups - 1:
+                # Forward a failed capture through the chain so downstream ranks
+                # can enter the same agreement as the readers.
                 pp.send_tensor_dict({"hidden_states": hidden}, dst=source + 1)
+        tokens = 0
+        try:
+            tokens = tf.seq_len_for_latent(tuple(latent.shape))
+        except Exception as exc:
+            capture_error = capture_error or exc
         kv.distribute_external_sink(
             request_id,
             rank=self.pp_rank,
             source=source,
             readers=readers,
-            tokens=tf.seq_len_for_latent(tuple(latent.shape)),
+            tokens=tokens,
             pp_group=pp,
+            capture_error=capture_error,
         )
 
     def forward(self, req):

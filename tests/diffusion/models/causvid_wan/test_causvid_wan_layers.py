@@ -281,6 +281,78 @@ def test_rotary_emb_applies_chunk_temporal_offset():
     assert cos1.mean().item() > cos0.mean().item()
 
 
+@pytest.mark.parametrize(("replicas", "enabled"), [(1, False), (4, False), (3, True), (4, True)])
+def test_sink_key_budget_follows_deployment_support(replicas, enabled):
+    pipeline = _bare_pipeline(step_replicas=replicas)
+    pipeline.allow_same_step = enabled
+    pipeline.block_size = pipeline.max_chunk_tokens = 1
+    pipeline.transformer.num_heads = pipeline.transformer.head_dim = 1
+
+    assert pipeline.ar_diffusion_noisy_kv_spec().materialize_sink_key is enabled
+    request = OmniDiffusionRequest(
+        prompt="x",
+        request_id="sink",
+        sampling_params=OmniDiffusionSamplingParams(
+            extra_args={"cell_schedule": "same_step", "num_denoise_steps": replicas, "num_chunks": 2}
+        ),
+    )
+    if enabled:
+        plan, _, _ = pipeline._plan_for(request)
+        assert plan.schedule.same_step_has_sink
+    else:
+        with pytest.raises(ValueError, match="same_step is disabled"):
+            pipeline._plan_for(request)
+
+
+def test_same_step_sink_transform_matches_chunk_zero_attention(monkeypatch):
+    from vllm_omni.diffusion.layers.rope import RotaryEmbeddingWan
+    from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import WanRotaryPosEmbed
+
+    shape = (1, 4, 2, 2, 3)
+    heads, head_dim = 2, 24
+    tokens = shape[2] * shape[3] * shape[4]
+    hidden = torch.sin(torch.arange(tokens * heads * head_dim, dtype=torch.float32)).view(1, tokens, -1)
+    rotary = RotaryEmbeddingWan(is_neox_style=False, half_head_dim=True)
+    attention = SimpleNamespace(
+        num_heads=heads,
+        num_kv_heads=heads,
+        head_dim=head_dim,
+        to_qkv=lambda x: (torch.cat((x, x + 1, x + 2), dim=-1), None),
+        norm_q=torch.nn.Identity(),
+        norm_k=torch.nn.Identity(),
+        rotary_embedding=rotary.forward_native,
+        to_out=torch.nn.Identity(),
+        dropout=torch.nn.Identity(),
+    )
+    tf = StageWanTransformer.__new__(StageWanTransformer)
+    torch.nn.Module.__init__(tf)
+    tf.start_layer = 1
+    tf._wan = SimpleNamespace(
+        rope=WanRotaryPosEmbed(head_dim, (1, 1, 1), max_seq_len=16),
+        blocks=[None, SimpleNamespace(attn1=attention)],
+    )
+    tf._rotary = {}
+    latent = torch.zeros(shape)
+    ctx = SimpleNamespace(
+        write_raw_sink_key=True,
+        key_pool=torch.empty(tokens, heads, head_dim),
+        video_slots=torch.arange(tokens),
+    )
+    attention_key = torch.empty_like(ctx.key_pool)
+
+    def paged_attention(inputs, query, key, value, *_):
+        attention_key.copy_(key)
+        inputs.key_pool.copy_(key)
+        return query
+
+    monkeypatch.setattr("vllm_omni.diffusion.models.causvid_wan.transformer.paged_write_attn", paged_attention)
+    _wan_self_attn_with_kv(attention, hidden, tf._rotary_emb(0, latent), ctx)
+
+    transform = tf.sink_key_transform(shape, device=latent.device, dtype=latent.dtype)
+    assert not torch.equal(ctx.key_pool, attention_key)
+    torch.testing.assert_close(transform(ctx.key_pool), attention_key, rtol=0, atol=0)
+
+
 def test_cell_schedule_rejects_unknown_values():
     pipeline = _bare_pipeline()
     req = OmniDiffusionRequest(

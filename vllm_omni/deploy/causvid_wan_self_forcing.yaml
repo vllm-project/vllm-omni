@@ -38,6 +38,7 @@ stages:
       num_denoise_steps: 3
       # causvid_ckpt: /path/to/tianweiy/CausVid/autoregressive_checkpoint/model.pt
       ar_diffusion_stage_config:
+        allow_same_step: false
         step_replicas: 1
         max_batch_size: 1
         max_history_chunks: 6
