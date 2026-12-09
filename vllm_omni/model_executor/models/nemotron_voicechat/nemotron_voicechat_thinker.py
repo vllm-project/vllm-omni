@@ -46,7 +46,7 @@ import os
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 import torch
@@ -69,9 +69,6 @@ from vllm_omni.model_executor.models.nemotron_voicechat.runtime_info import (
 )
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.worker_v2.omni_sampler import OmniSampler
-
-if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
 
 logger = init_logger(__name__)
 
@@ -587,7 +584,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
     def prepare_duplex_sampling(
         self,
         logits: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
+        sampling_metadata: Any,
         rows: tuple[DuplexSamplingRow, ...],
     ) -> None:
         del logits, sampling_metadata
@@ -596,7 +593,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
     def sample(
         self,
         logits: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
+        sampling_metadata: Any,
     ) -> SamplerOutput | None:
         del sampling_metadata
         rows = self._duplex_sampling_rows

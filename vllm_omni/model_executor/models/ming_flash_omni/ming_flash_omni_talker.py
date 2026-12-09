@@ -348,9 +348,6 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
     def compute_logits(self, hidden_states: torch.Tensor, sampling_metadata=None) -> torch.Tensor | None:
         return None
 
-    def sample(self, logits: torch.Tensor, sampling_metadata):
-        return None
-
     def embed_input_ids(
         self,
         input_ids: torch.Tensor,

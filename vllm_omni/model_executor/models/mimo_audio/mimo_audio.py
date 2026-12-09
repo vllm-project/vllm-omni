@@ -6,8 +6,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterable, Mapping, Sequence
-from functools import cached_property
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 import torch
@@ -56,9 +55,6 @@ from vllm_omni.model_executor.models.mimo_audio.config_mimo_audio import (
 )
 from vllm_omni.model_executor.models.mimo_audio.mimo_audio_code2wav import get_tokenizer_worker
 from vllm_omni.model_executor.models.qwen2_5_omni.qwen2_5_omni import OmniOutput
-
-if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
 
 logger = init_logger(__name__)
 
@@ -680,14 +676,6 @@ class MiMoAudioForConditionalGeneration(
         if token2wav_device is not None and self.token2wav is not None:
             self.token2wav.to(token2wav_device)
 
-    @cached_property
-    def sampler(self):
-        from vllm.v1.sample.sampler import Sampler
-
-        if hasattr(self.model, "sampler"):
-            return self.model.sampler
-        return Sampler()
-
     def embed_input_ids(
         self,
         input_ids: torch.Tensor,
@@ -754,7 +742,7 @@ class MiMoAudioForConditionalGeneration(
         inputs_embeds: torch.Tensor | None = None,
         generate_audio: bool = True,
         codec: torch.Tensor | None = None,
-        sampling_metadata: SamplingMetadata | None = None,
+        sampling_metadata: Any = None,
         logits_index: int | None = None,
         sampler=None,
         additional_information: dict[str, object] | None = None,
@@ -894,7 +882,7 @@ class MiMoAudioForConditionalGeneration(
     def compute_logits(
         self,
         hidden_states: torch.Tensor,
-        sampling_metadata: SamplingMetadata | None = None,
+        sampling_metadata: Any = None,
     ) -> torch.Tensor | None:
         # logits = self.logits_processor(self.lm_head, hidden_states,
         #                                sampling_metadata)

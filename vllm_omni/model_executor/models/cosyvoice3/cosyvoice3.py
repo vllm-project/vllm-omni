@@ -12,7 +12,7 @@ from functools import partial
 from math import gcd
 from threading import Lock
 from types import MethodType
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any
 
 import numpy as np
 import onnxruntime
@@ -37,9 +37,7 @@ from vllm.multimodal.processing import (
     PromptInsertion,
     PromptUpdate,
 )
-from vllm.sampling_params import SamplingParams
 from vllm.sequence import IntermediateTensors
-from vllm.v1.outputs import SamplerOutput
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
 from vllm_omni.data_entry_keys import EmbeddingsStruct, OmniPayloadStruct, to_dict, to_struct
@@ -61,21 +59,11 @@ from vllm_omni.model_executor.models.cosyvoice3.utils import (
     mel_spectrogram,
     unpad_prompt_conditioning,
 )
-from vllm_omni.model_executor.models.cosyvoice3.v1_sampling import (
-    DeferredRejection,
-    _use_triton,
-    categorical_sample,
-    conditional_sample,
-    nucleus_sample,
-)
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.transformers_utils.configs.cosyvoice3 import CosyVoice3Config
 from vllm_omni.transformers_utils.repo_utils import hf_api
 from vllm_omni.utils.speaker_cache import SpeakerEmbeddingCache, get_speaker_cache
-
-if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
 
 logger = init_logger(__name__)
 
@@ -850,9 +838,6 @@ class CosyVoice3Model(
     supports_embed_input_ids_query_start_loc = True
     supports_prefill_token_mask = True
     prefer_model_sampler = True
-    model_sampler_wants_sampling_params = True
-    model_sampler_can_defer_rng = True
-    supports_sampled_token_ids_cpu_override = True
     _sampling_eps = 1e-5
 
     @property
@@ -888,8 +873,6 @@ class CosyVoice3Model(
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
-        self._pending_rejection_rng: DeferredRejection | None = None
-        self._sampled_token_feedback: tuple[torch.Tensor, list[list[int]]] | None = None
         self.config = vllm_config.model_config.hf_config
         scheduler_config = getattr(vllm_config, "scheduler_config", None)
         self._max_num_seqs = max(1, int(getattr(scheduler_config, "max_num_seqs", 1)))
@@ -1037,275 +1020,6 @@ class CosyVoice3Model(
         valid_mask = (req_ids >= 0) & (req_ids < vocab_size)
         return req_ids[valid_mask]
 
-    def _cosyvoice3_ras_enabled(
-        self,
-        sampling_metadata: SamplingMetadata,
-        per_req_sampling_params: Sequence[SamplingParams] | None = None,
-    ) -> bool:
-        if self.model_stage != "cosyvoice3_talker":
-            return False
-        if sampling_metadata.max_num_logprobs is not None:
-            return False
-        if sampling_metadata.temperature is None:
-            return False
-        if bool(sampling_metadata.bad_words_token_ids):
-            return False
-        if per_req_sampling_params is not None:
-            # InputBatch stores these values as float32. Match its rounding,
-            # including penalties that underflow to zero, without a D2H read.
-            return not any(
-                np.float32(params.frequency_penalty) != 0 or np.float32(params.presence_penalty) != 0
-                for params in per_req_sampling_params
-            )
-        if torch.any(sampling_metadata.frequency_penalties != 0):
-            return False
-        if torch.any(sampling_metadata.presence_penalties != 0):
-            return False
-        return True
-
-    def _ras_sample_batch(
-        self,
-        logits: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
-        *,
-        default_top_p: float,
-        default_top_k: int,
-        win_size: int,
-        tau_r: float,
-        greedy_mask: list[bool] | None = None,
-        defer_rng: bool = False,
-    ) -> torch.Tensor:
-        """Batch RAS, excluding greedy rows from all RNG draws.
-
-        The runner can supply a host greedy mask from request parameters; direct
-        callers without it read the mask once per mixed batch. The all-random
-        path needs neither. Compact row indices retain request-owned generators
-        and histories; greedy generators must not advance.
-        Immediate callers compact rejection on the host; the runner
-        instead commits conditional RNG consumption with final-token feedback.
-        Both paths preserve generator ownership and rejected-only RNG draws.
-        """
-        batch_size = logits.shape[0]
-
-        # InputBatch supplies device tensors with one entry per batch row.
-        # RAS routing guarantees temperature is present; absent top-p/k retain
-        # the model defaults used by the original sampler.
-        temperature = cast(torch.Tensor, sampling_metadata.temperature)
-        top_p = sampling_metadata.top_p
-        if top_p is None:
-            top_p = torch.full((batch_size,), default_top_p, device=logits.device)
-        top_k = sampling_metadata.top_k
-        if top_k is None:
-            top_k = torch.full((batch_size,), default_top_k, device=logits.device)
-        histories = sampling_metadata.output_token_ids
-        # History can omit padding rows; normalize once before either compaction.
-        histories = [histories[i] if i < len(histories) else [] for i in range(batch_size)]
-        generators = sampling_metadata.generators
-        random_indices = None
-        if not sampling_metadata.all_random:
-            # Match the old Python-float comparison at the epsilon boundary.
-            greedy = greedy_mask
-            if greedy is None:
-                greedy = (temperature.to(torch.float64) < self._sampling_eps).tolist()
-            random_rows = [i for i, is_greedy in enumerate(greedy) if not is_greedy]
-            mixed_output = logits.argmax(dim=1).to(torch.int32)
-            if not random_rows:
-                return mixed_output
-            random_indices = torch.tensor(random_rows, dtype=torch.long, device=logits.device)
-            logits = logits.index_select(0, random_indices)
-            temperature = temperature.index_select(0, random_indices)
-            top_p = top_p.index_select(0, random_indices)
-            top_k = top_k.index_select(0, random_indices)
-            histories = [histories[i] for i in random_rows]
-            generators = {i: generators[row] for i, row in enumerate(random_rows) if row in generators}
-        weighted_scores = torch.log_softmax(logits / temperature.clamp_min(self._sampling_eps).unsqueeze(1), dim=1)
-        sorted_probs, sorted_ids = weighted_scores.softmax(dim=1).sort(dim=1, descending=True, stable=True)
-        history = None
-        if win_size > 0 and any(histories):
-            recent = [tokens[-win_size:] for tokens in histories]
-            history = torch.tensor(
-                [[-1] * (win_size - len(row)) + row for row in recent], dtype=torch.long, device=logits.device
-            )
-        sampled, repeated = nucleus_sample(
-            sorted_probs, sorted_ids, top_p, top_k, history, win_size * tau_r, generators
-        )
-        if repeated is not None and defer_rng and _use_triton(weighted_scores):
-            sampled = conditional_sample(weighted_scores, sampled, repeated, generators)
-            self._pending_rejection_rng = DeferredRejection(repeated, generators, weighted_scores.shape[1])
-        elif repeated is not None:
-            rejected_rows = [i for i, reject in enumerate(repeated.tolist()) if reject]
-            if rejected_rows:
-                rows = torch.tensor(rejected_rows, device=logits.device, dtype=torch.long)
-                scores = weighted_scores.index_select(0, rows)
-                rejected_ids = sampled.index_select(0, rows).unsqueeze(1)
-                selected_scores = scores.gather(1, rejected_ids)
-                scores.scatter_(1, rejected_ids, float("-inf"))
-                scores.scatter_(
-                    1,
-                    rejected_ids,
-                    torch.where(torch.isfinite(scores).any(dim=1, keepdim=True), float("-inf"), selected_scores),
-                )
-                compact_generators = {i: generators[row] for i, row in enumerate(rejected_rows) if row in generators}
-                # RAS rejection samples the complete remaining distribution,
-                # without applying top-k/top-p a second time.
-                replacement_ids = categorical_sample(scores.softmax(dim=1), compact_generators)
-                sampled.index_copy_(0, rows, replacement_ids)
-        sampled = sampled.to(torch.int32)
-        if random_indices is not None:
-            mixed_output.index_copy_(0, random_indices, sampled)
-            return mixed_output
-        return sampled
-
-    def sample(
-        self,
-        logits: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
-        *,
-        per_req_sampling_params: list[SamplingParams | None] | None = None,
-        defer_rng: bool = False,
-    ) -> SamplerOutput | None:
-        from vllm.v1.sample.sampler import Sampler
-
-        if logits is None or logits.numel() == 0:
-            return None
-        if self.model_stage != "cosyvoice3_talker":
-            return None
-
-        if cosyvoice3_standard_sampling(self.config):
-            sampler = getattr(self, "_talker_sampler", None)
-            if sampler is None:
-                sampler = Sampler()
-                self._talker_sampler = sampler
-            # Penalize generated tokens only, never text or reference
-            # speech in the multimodal prompt. Padding is ignored by vLLM.
-            if sampling_metadata.prompt_token_ids is not None:
-                sampling_metadata = replace(
-                    sampling_metadata,
-                    prompt_token_ids=torch.full_like(sampling_metadata.prompt_token_ids, logits.shape[-1]),
-                )
-            return sampler(logits=logits, sampling_metadata=sampling_metadata)
-
-        # The runner supplies live parameters in batch-row order, including
-        # None for missing request state. Use tensor routing for incomplete input.
-        host_params = None
-        if (
-            per_req_sampling_params is not None
-            and len(per_req_sampling_params) == logits.shape[0]
-            and all(params is not None for params in per_req_sampling_params)
-        ):
-            host_params = cast(list[SamplingParams], per_req_sampling_params)
-
-        if not self._cosyvoice3_ras_enabled(sampling_metadata, host_params):
-            sampler = getattr(self, "_talker_sampler", None)
-            if sampler is None:
-                sampler = Sampler()
-                self._talker_sampler = sampler
-            return sampler(logits=self._full_vocab_logits(logits), sampling_metadata=sampling_metadata)
-
-        logits = logits.to(torch.float32)
-        mask = sampling_metadata.allowed_token_ids_mask
-        if mask is not None and mask.shape[-1] != logits.shape[-1]:
-            sampling_metadata = replace(sampling_metadata, allowed_token_ids_mask=mask[..., : logits.shape[-1]])
-        # Apply logits processors directly — RAS handles its own repetition
-        # logic.  We avoid instantiating Sampler() here because its import
-        # chain pulls in flashinfer / GPU deps that fail in CPU-only tests.
-        if sampling_metadata.allowed_token_ids_mask is not None:
-            logits.masked_fill_(sampling_metadata.allowed_token_ids_mask, float("-inf"))
-        for processor in sampling_metadata.logitsprocs.non_argmax_invariant:
-            logits = processor.apply(logits)
-        # The text tokenizer vocabulary is much larger than the speech head.
-        # compute_logits pads its output for the generic sampler/processors;
-        # RAS only needs speech codes and the merged stop token. Keep the
-        # original token indices, and trim only after full-vocabulary masks
-        # and processors have run. The generic sampler fallback above retains
-        # its full-vocabulary contract (including logprobs and bad words).
-        speech_head_size = int(self.config.llm["speech_token_size"]) + 200
-        logits = logits[..., :speech_head_size]
-        finite_logits = torch.isfinite(logits)
-        valid_rows = finite_logits.any(dim=-1)
-        error_msg = "CosyVoice3 sampling received a row with no finite logits"
-        if not (defer_rng and logits.is_cuda) and not valid_rows.all():
-            raise ValueError(error_msg)
-        logits.masked_fill_(~finite_logits, float("-inf"))
-        if defer_rng and logits.is_cuda:
-            # Invalid rows produce a safe placeholder until request-local error
-            # handling at token consumption. Never publish it as a sampled token.
-            logits[:, 0] = torch.where(valid_rows, logits[:, 0], 0.0)
-
-        sampling_cfg = dict(self.config.llm.get("sampling", {}))
-        default_top_p = float(sampling_cfg.get("top_p", 0.8))
-        default_top_k = int(sampling_cfg.get("top_k", 25))
-        win_size = int(sampling_cfg.get("win_size", 10))
-        tau_r = float(sampling_cfg.get("tau_r", 0.1))
-        greedy_mask = None
-        if host_params is not None and not sampling_metadata.all_random:
-            # Compare float32 values as Python floats, like the legacy scalar
-            # read. numpy's float32 scalar comparison would round eps as well.
-            greedy_mask = [float(np.float32(params.temperature)) < self._sampling_eps for params in host_params]
-
-        sampled = self._ras_sample_batch(
-            logits,
-            sampling_metadata,
-            default_top_p=default_top_p,
-            default_top_k=default_top_k,
-            win_size=win_size,
-            tau_r=tau_r,
-            greedy_mask=greedy_mask,
-            defer_rng=defer_rng,
-        )
-        if defer_rng and logits.is_cuda:
-            pending = self._pending_rejection_rng
-            if pending is None:
-                pending = DeferredRejection(torch.empty(0, dtype=torch.bool, device=logits.device), {}, logits.shape[1])
-                self._pending_rejection_rng = pending
-            pending.invalid_logits = ~valid_rows
-        return SamplerOutput(sampled_token_ids=sampled.unsqueeze(-1), logprobs_tensors=None)
-
-    def finalize_deferred_sampling(self, sampled_token_ids: torch.Tensor) -> DeferredRejection | None:
-        """Commit synchronous feedback and cache host tokens at token completion."""
-        pending = self._pending_rejection_rng
-        if pending is None:
-            return
-        payload = torch.cat((sampled_token_ids.reshape(-1), pending.flags().to(sampled_token_ids.dtype)))
-        host = torch.empty(payload.shape, dtype=payload.dtype, pin_memory=True)
-        host.copy_(payload, non_blocking=True)
-        ready = torch.Event()
-        ready.record()
-        ready.synchronize()
-        values = host.tolist()
-        count = sampled_token_ids.numel()
-        pending.host = host[count:]
-        pending.ready = ready
-        pending.commit(ready=True)
-        self._pending_rejection_rng = None
-        self._sampled_token_feedback = (sampled_token_ids, [[token] for token in values[:count]])
-        return pending
-
-    def stage_deferred_sampling(self, stream: torch.cuda.Stream, ready: torch.Event) -> DeferredRejection | None:
-        """Stage async rejection flags on the token-copy stream and event."""
-        pending = self._pending_rejection_rng
-        if pending is not None:
-            pending.stage(stream, ready)
-        return pending
-
-    def commit_deferred_sampling(self) -> None:
-        """Commit the previous step once before reserving RNG for the next sample."""
-        pending = self._pending_rejection_rng
-        if pending is not None:
-            pending.commit()
-            self._pending_rejection_rng = None
-
-    def consume_sampled_token_ids_cpu_override(self, sampled_token_ids: torch.Tensor) -> list[list[int]] | None:
-        """Consume cached host tokens once for their originating sample tensor."""
-        feedback = self._sampled_token_feedback
-        if feedback is None:
-            return None
-        self._sampled_token_feedback = None
-        tensor, tokens = feedback
-        if tensor is not sampled_token_ids:
-            raise RuntimeError("CosyVoice3 sampled-token feedback belongs to another step")
-        return tokens
-
     def mrv2_custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
         """Model Runner V2: the V1 sampling policies on the MRv2 sampler.
 
@@ -1362,13 +1076,6 @@ class CosyVoice3Model(
             return sampler, _CosyVoice3RejectionSampler(sampler, self._dspark_config, sampler.req_states.device)
         return None
 
-    def _full_vocab_logits(self, logits: torch.Tensor) -> torch.Tensor:
-        """Pad the speech head to the text vocabulary for the generic sampler contract."""
-        pad_size = int(self.config.vocab_size) - logits.size(-1)
-        if pad_size <= 0:
-            return logits
-        return torch.cat([logits, logits.new_full(logits.shape[:-1] + (pad_size,), float("-inf"))], dim=-1)
-
     def compute_logits(self, hidden_states: torch.Tensor | OmniOutput) -> torch.Tensor | None:
         if isinstance(hidden_states, OmniOutput):
             hidden_states = hidden_states.text_hidden_states
@@ -1389,7 +1096,6 @@ class CosyVoice3Model(
             # The model owns sampling and the runner accepts a narrow codec
             # head, so keep only the speech head: padding every decode step to
             # the ~152k text vocabulary multiplied sampler and penalty work.
-            # The generic-sampler fallback pads on demand (_full_vocab_logits).
             return logits
         else:
             raise RuntimeError(f"compute_logits is only valid for {self.model_stage}.")

@@ -4,7 +4,6 @@
 from pathlib import Path
 
 import pytest
-import torch
 import yaml
 from vllm import SamplingParams
 from vllm.v1.core.sched.utils import check_stop
@@ -49,28 +48,6 @@ def test_scheduler_stops_only_on_codec_eos(talker_sampling_params, codec_token, 
         assert request.stop_reason == 2051
     else:
         assert request.status == RequestStatus.RUNNING
-
-
-@pytest.mark.parametrize("codec_token", [1, 2051])
-def test_first_step_keeps_codec_token_and_eos_logits(talker_sampling_params, codec_token, monkeypatch):
-    legacy = pytest.importorskip("vllm.v1.sample.logits_processor", reason="V1 masking implementation is retired")
-    BatchUpdate, MinTokensLogitsProcessor = legacy.BatchUpdate, legacy.MinTokensLogitsProcessor
-    # vLLM's tensor helper uses a global flag rather than is_pin_memory,
-    # and pinned allocations require a CUDA device even for this CPU test.
-    monkeypatch.setattr("vllm.utils.torch_utils.PIN_MEMORY", False)
-    # ignore_eos still leaves text EOS in all_stop_token_ids. Exercise the
-    # actual processor so the first codec frame and immediate EOS stay valid.
-    processor = MinTokensLogitsProcessor(None, device=torch.device("cpu"), is_pin_memory=False)
-    processor.update_state(
-        BatchUpdate(batch_size=1, removed=[], added=[(0, talker_sampling_params, None, [])], moved=[])
-    )
-    logits = torch.full((1, 2052), -float("inf"))
-    logits[0, codec_token] = 0.0
-
-    processed = processor.apply(logits.clone())
-
-    assert torch.equal(processed, logits)
-    assert processed.argmax(dim=-1).item() == codec_token
 
 
 def test_pipeline_disallows_minimum_tokens_that_mask_selected_codec_ids():

@@ -174,15 +174,6 @@ class MingFlashOmniForConditionalGeneration(
             return self.model.compute_logits(hidden_states, sampling_metadata)
         return None
 
-    def sample(
-        self,
-        logits: torch.Tensor,
-        sampling_metadata,
-    ):
-        if hasattr(self.model, "sample"):
-            return self.model.sample(logits, sampling_metadata)
-        return None
-
     def get_mrope_input_positions(self, *args, **kwargs):
         if hasattr(self.model, "get_mrope_input_positions"):
             return self.model.get_mrope_input_positions(*args, **kwargs)
@@ -233,10 +224,6 @@ class MingFlashOmniForConditionalGeneration(
             connector=["thinker.linear_proj.", "thinker.linear_proj_audio."],
             tower_model=["thinker.vision.", "thinker.audio."],
         )
-
-    @property
-    def sampler(self):
-        return getattr(self.model, "sampler", None)
 
     def embed_input_ids(
         self,
