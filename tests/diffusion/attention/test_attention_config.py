@@ -80,6 +80,18 @@ class TestAttentionSpec:
         with pytest.raises(ValueError, match="only supported by the TRTLLM_ATTN"):
             AttentionSpec(backend="TORCH_SDPA", skip_softmax={"target_sparsity": 0.5})
 
+    def test_npu_fa_type_serialized_for_flash_attn(self):
+        spec = AttentionSpec(backend="FLASH_ATTN", npu_fa_type="ascend_laser_attention")
+        assert spec.backend_kwargs() == {"npu_fa_type": "ascend_laser_attention"}
+
+    def test_npu_fa_type_rejected_on_non_flash_attn(self):
+        with pytest.raises(ValueError, match="only supported by the FLASH_ATTN"):
+            AttentionSpec(backend="TORCH_SDPA", npu_fa_type="ascend_laser_attention")
+
+    def test_npu_fa_type_rejects_unknown_value(self):
+        with pytest.raises(ValueError, match="npu_fa_type must be one of"):
+            AttentionSpec(backend="FLASH_ATTN", npu_fa_type="unknown_op")
+
     def test_quant_serialized_with_defaults_and_overrides(self):
         assert AttentionSpec(backend="TRTLLM_ATTN", quant={"dtype_qk": "fp8_e4m3"}).backend_kwargs()["quant"] == {
             "dtype_qk": "fp8_e4m3",
