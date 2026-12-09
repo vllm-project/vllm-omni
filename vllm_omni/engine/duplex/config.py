@@ -158,6 +158,11 @@ class DuplexCapabilities:
     supports_independent_io_streams: bool = False
     supports_realtime_endpoint: bool = False
     supports_multi_session: bool = False
+    #: Full-duplex binary media lane & unbounded AR-Diffusion streaming capabilities.
+    supports_binary_media_frames: bool = False
+    supports_unbounded_stream: bool = False
+    supports_midstream_prompt_update: bool = False
+    supports_midstream_reference_update: bool = False
     supports_multi_session_same_replica: bool = False
     supports_session_lease: bool = False
     supports_session_resume: bool = False

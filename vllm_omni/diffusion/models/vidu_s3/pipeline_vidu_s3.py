@@ -64,6 +64,7 @@ from vllm_omni.diffusion.distributed.parallel_state import get_sp_group, get_wor
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.interaction.mixin import InteractionMixin
 from vllm_omni.diffusion.interaction.modality_handlers.prompt import PromptSession
+from vllm_omni.diffusion.interaction.modality_handlers.reference_image import ReferenceImageSession
 from vllm_omni.diffusion.interaction.types import ChunkMediaSpec
 from vllm_omni.diffusion.models.interface import (
     SupportAudioInput,
@@ -88,6 +89,7 @@ from vllm_omni.platforms import current_omni_platform
 
 from .conditioning import (
     DacAudioVAE,
+    StreamingAvatarAudioEncoder,
     Wav2Vec2Encoder,
     build_avatar_audio,
     canvas_size,
@@ -154,6 +156,8 @@ class _ViduS3Rollout:
     prompt_masks: list[torch.Tensor]
     prompt_starts: list[float]
     output_rank: bool
+    resolution: str = "512"
+    canvas_wh: tuple[int, int] = (0, 0)
     reference: torch.Tensor | None = None
     ref_latents: tuple[torch.Tensor, ...] = ()
     audio_ref: torch.Tensor | None = None
@@ -163,6 +167,13 @@ class _ViduS3Rollout:
     emitted_frames: int = 0
     timeline_index: int = 0
     prompt_version: int = 0
+    reference_version: int = 0
+    unbounded: bool = False
+    streaming_audio_encoder: StreamingAvatarAudioEncoder | None = None
+    pending_audio_ref: torch.Tensor | None = None
+    pending_speech_cond: torch.Tensor | None = None
+    pending_soundtrack_chunk: torch.Tensor | None = None
+    pending_source_latent: torch.Tensor | None = None
     pending_window: torch.Tensor | None = None
 
 
@@ -542,6 +553,76 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         embeds, masks = self._encode_text([prompt], get_world_group())
         return embeds[0], masks[0]
 
+    def encode_reference_images(
+        self,
+        images: Sequence[Image.Image],
+        state: StepRequestState,
+    ) -> tuple[torch.Tensor, ...]:
+        """Encode 1-2 mid-stream Editing reference images into backbone latents."""
+        if self.task != "editing":
+            raise OmniClientError("Mid-stream reference images are supported for Editing only")
+        rollout: _ViduS3Rollout | None = state.extra.get("vidu_s3")
+        resolution = rollout.resolution if rollout is not None else "512"
+        side = float(RESOLUTION_PRESETS[resolution])
+        ref_sizes = [editing_canvas_size(side, *image.size) for image in images]
+        if self.od_config.step_execution and any(
+            (width // 16) * (height // 16) > self.ar_grid_tokens for width, height in ref_sizes
+        ):
+            raise OmniClientError(
+                "Updated Editing reference exceeds deployed ar_diffusion_max_grid_tokens; use a smaller preset"
+            )
+        vae = self.vae
+        if vae is None:
+            raise RuntimeError("Vidu S3 realtime VAE is not loaded")
+        return tuple(
+            vae.encode(load_editing_reference(image, size).to(self.device), image=True)
+            for image, size in zip(images, ref_sizes, strict=True)
+        )
+
+    def ingest_audio_chunk(self, state: StepRequestState, audio_chunk_48k: torch.Tensor) -> None:
+        """Incrementally encode one 0.5 s (24,000-sample) Avatar audio chunk for the next step."""
+        if self.task != "avatar":
+            raise OmniClientError("ingest_audio_chunk is supported for Avatar only")
+        rollout: _ViduS3Rollout = state.extra["vidu_s3"]
+        if rollout.streaming_audio_encoder is None:
+            if self.audio_vae is None or self.speech_encoder is None:
+                raise RuntimeError("Avatar audio encoders are not loaded")
+            rollout.streaming_audio_encoder = StreamingAvatarAudioEncoder(self.audio_vae, self.speech_encoder)
+        group = get_world_group()
+
+        def _encode():
+            a_ref, s_cond, wave = rollout.streaming_audio_encoder.encode_chunk(audio_chunk_48k, self.device)
+            return a_ref.cpu(), s_cond.cpu(), wave
+
+        a_ref, s_cond, wave = run_on_rank_zero(group, _encode, client_error=OmniClientError)
+        rollout.pending_audio_ref = a_ref.to(self.device)
+        rollout.pending_speech_cond = s_cond.to(self.device)
+        rollout.pending_soundtrack_chunk = wave
+
+    def ingest_video_chunk(self, state: StepRequestState, video_frames_rgb: torch.Tensor) -> None:
+        """Causally encode one incoming Editing camera chunk (1 frame first, 4 frames thereafter)."""
+        if self.task != "editing":
+            raise OmniClientError("ingest_video_chunk is supported for Editing only")
+        rollout: _ViduS3Rollout = state.extra["vidu_s3"]
+        if self.vae is None:
+            raise RuntimeError("Vidu S3 realtime VAE is not loaded")
+        frames = video_frames_rgb.to(self.device)
+        if rollout.canvas_wh != (0, 0) and (frames.size(-1), frames.size(-2)) != rollout.canvas_wh:
+            w, h = rollout.canvas_wh
+            b, c, t, fh, fw = frames.shape
+            frames = (
+                F.interpolate(
+                    frames.permute(0, 2, 1, 3, 4).reshape(b * t, c, fh, fw),
+                    size=(h, w),
+                    mode="bilinear",
+                    align_corners=False,
+                    antialias=True,
+                )
+                .reshape(b, t, c, h, w)
+                .permute(0, 2, 1, 3, 4)
+            )
+        rollout.pending_source_latent = self.vae.encode_chunk(frames)
+
     def _prepare_rollout(self, payload: dict, group) -> _ViduS3Rollout:
         task = payload["task"]
         num_frames = payload["num_frames"]
@@ -634,11 +715,14 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             prompt_masks=prompt_masks,
             prompt_starts=[segment.start for segment in segments],
             output_rank=group.rank_in_group == 0,
+            resolution=payload["resolution"],
+            canvas_wh=(w, h),
             reference=reference,
             ref_latents=ref_latents,
             audio_ref=audio_ref,
             speech_cond=speech_cond,
             soundtrack=soundtrack,
+            unbounded=bool(payload.get("unbounded", False)),
         )
 
     def run(self, payload: dict, group) -> tuple[bytes, int | None]:
@@ -722,17 +806,31 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             self.backbone.reset()
 
     def _denoise_window(
-        self, rollout: _ViduS3Rollout, index: int, live_prompt: torch.Tensor | None = None
+        self,
+        rollout: _ViduS3Rollout,
+        index: int,
+        live_prompt: torch.Tensor | None = None,
+        live_references: tuple[torch.Tensor, ...] = (),
     ) -> torch.Tensor:
         if self.task == "editing":
+            source_latent = rollout.pending_source_latent if rollout.pending_source_latent is not None else rollout.cond
+            rollout.pending_source_latent = None
+            if index == 0:
+                prompt = rollout.prompt_embeds[0]
+                prompt_mask = rollout.prompt_masks[0]
+                refs = rollout.ref_latents
+            else:
+                prompt = live_prompt
+                prompt_mask = None
+                refs = live_references
             return self.backbone.infer(
                 ViduS3EditingBackboneRequest(
-                    source_latent=rollout.cond,
-                    reference_latents=rollout.ref_latents,
+                    source_latent=source_latent,
+                    reference_latents=refs,
                     seed=rollout.seed,
                     mode="prefill" if index == 0 else "decode",
-                    prompt=rollout.prompt_embeds[0],
-                    prompt_mask=rollout.prompt_masks[0],
+                    prompt=prompt,
+                    prompt_mask=prompt_mask,
                 ),
                 ar_kv=self._bound_ar_kv,
             )
@@ -748,19 +846,28 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if prompt is None and (index == 0 or rollout.timeline_index != previous):
             prompt = rollout.prompt_embeds[rollout.timeline_index]
             mask = rollout.prompt_masks[rollout.timeline_index]
+        audio_ref = rollout.pending_audio_ref if rollout.pending_audio_ref is not None else rollout.audio_ref
+        speech_cond = rollout.pending_speech_cond if rollout.pending_speech_cond is not None else rollout.speech_cond
         request = ViduS3AvatarBackboneRequest(
             resolution=(rollout.cond.size(-2) * 16, rollout.cond.size(-1) * 16),
             duration=rollout.duration,
             seed=rollout.seed,
             cond_video_latent=rollout.cond,
-            audio_ref=rollout.audio_ref,
-            speech_cond=rollout.speech_cond,
+            audio_ref=audio_ref,
+            speech_cond=speech_cond,
             mode="decode",
             prompt=prompt,
             prompt_mask=mask,
         )
         if index == 0:
-            head = self.backbone.infer(replace(request, mode="prefill"), ar_kv=self._bound_ar_kv)
+            head_audio_ref = audio_ref
+            head_speech_cond = speech_cond
+            if rollout.unbounded and rollout.streaming_audio_encoder is not None:
+                head_audio_ref, head_speech_cond = rollout.streaming_audio_encoder.encode_head(self.device)
+            head = self.backbone.infer(
+                replace(request, mode="prefill", audio_ref=head_audio_ref, speech_cond=head_speech_cond),
+                ar_kv=self._bound_ar_kv,
+            )
             body = self.backbone.infer(replace(request, prompt=None, prompt_mask=None), ar_kv=self._bound_ar_kv)
             return torch.cat((head, body), dim=2)
         return self.backbone.infer(request, ar_kv=self._bound_ar_kv)
@@ -768,10 +875,16 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
     def _refine_window(self, rollout: _ViduS3Rollout, lr: torch.Tensor, index: int, *, last: bool) -> torch.Tensor:
         lr = lr.to(self.device)
         if self.task == "avatar":
-            a = HEAD_AUDIO + BODY_AUDIO * index
+            if rollout.pending_audio_ref is not None:
+                chunk_audio_ref = rollout.pending_audio_ref
+                rollout.pending_audio_ref = None
+                rollout.pending_speech_cond = None
+            else:
+                a = HEAD_AUDIO + BODY_AUDIO * index
+                chunk_audio_ref = rollout.audio_ref[..., a : a + BODY_AUDIO]
             request = ViduS3AvatarRefinerRequest(
                 video_latent=lr,
-                audio_ref=rollout.audio_ref[..., a : a + BODY_AUDIO],
+                audio_ref=chunk_audio_ref,
                 reference_latent=rollout.reference,
                 latent_start=rollout.latent_start,
                 seed=rollout.seed,
@@ -786,7 +899,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         frames = self.vae.decode_chunk(self.refiner.infer(request))
         if not last:
             rollout.reference = self.vae.encode(frames[:, :, -1:], image=True)
-        frames = frames[:, :, : rollout.num_frames - rollout.emitted_frames]
+        if not rollout.unbounded:
+            frames = frames[:, :, : rollout.num_frames - rollout.emitted_frames]
         rollout.latent_start += lr.size(2)
         rollout.emitted_frames += frames.size(2)
         return watermark_frames(frames) if rollout.output_rank and frames.size(2) else frames
@@ -823,8 +937,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         first = state.chunk_index == 0
         latent_frames = BODY_FRAMES + int(first) if self.task == "avatar" else 1
         pixels = 4 * latent_frames - (3 if first else 0)
+        num_media = pixels if rollout.unbounded else min(pixels, rollout.num_frames - rollout.emitted_frames)
         return ChunkMediaSpec(
-            num_media_frames=min(pixels, rollout.num_frames - rollout.emitted_frames),
+            num_media_frames=num_media,
             num_latent_frames=latent_frames,
             fps=float(VIDEO_FPS),
         )
@@ -850,10 +965,25 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if isinstance(prompt, PromptSession) and prompt.version != rollout.prompt_version:
             rollout.prompt_version = prompt.version
             live_prompt = state.prompt_embeds
+        ref_session = state.interaction_sessions.get("reference_image")
+        live_references: tuple[torch.Tensor, ...] = ()
+        if (
+            isinstance(ref_session, ReferenceImageSession)
+            and ref_session.version != rollout.reference_version
+            and ref_session.active_references is not None
+        ):
+            rollout.reference_version = ref_session.version
+            live_references = tuple(ref_session.active_references)
+            rollout.ref_latents = live_references
         if self.stage_residency == "cpu_offload":
             self.refiner.to("cpu")
             self.backbone.to(self.device)
-        rollout.pending_window = self._denoise_window(rollout, state.chunk_index, live_prompt)
+        rollout.pending_window = self._denoise_window(
+            rollout,
+            state.chunk_index,
+            live_prompt,
+            live_references=live_references,
+        )
         state.step_index += 1
         state.step_in_chunk += 1
         return {state.request_id: None}
@@ -869,7 +999,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             self.refiner.to(self.device)
         index = state.chunk_index
         frame_start = rollout.emitted_frames
-        finished = index + 1 == state.total_chunks
+        finished = False if rollout.unbounded or state.total_chunks is None else index + 1 == state.total_chunks
         expected_frames = self.peek_chunk_media(state).num_media_frames
         frames = self._refine_window(rollout, lr, index, last=finished)
         if frames.size(2) != expected_frames:
@@ -887,7 +1017,16 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 "num_frames": n,
             },
         }
-        if rollout.soundtrack is not None:
+        if rollout.pending_soundtrack_chunk is not None:
+            chunk_wave = rollout.pending_soundtrack_chunk
+            rollout.pending_soundtrack_chunk = None
+            if index == 0:
+                chunk_wave = F.pad(chunk_wave, (SAMPLES_PER_FRAME, 0))
+            audio = chunk_wave[:, : n * SAMPLES_PER_FRAME].T.contiguous().numpy()
+            payload["audio"] = audio
+            metadata["audio"] = {"sample_rate": AUDIO_SAMPLE_RATE}
+            metadata["vidu_s3"]["audio_samples"] = len(audio)
+        elif rollout.soundtrack is not None:
             start = frame_start * SAMPLES_PER_FRAME
             audio = rollout.soundtrack[:, start : start + n * SAMPLES_PER_FRAME].T.contiguous().numpy()
             payload["audio"] = audio

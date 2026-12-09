@@ -49,6 +49,7 @@ from vllm_omni.engine.duplex.commands import (
     Heartbeat,
     SignalTurn,
     TruncateItem,
+    UpdateReferenceImage,
     UpdateSession,
 )
 from vllm_omni.protocol.duplex import (
@@ -293,6 +294,19 @@ def translate_realtime_command(
         if force_listen is not None and not isinstance(force_listen, bool):
             raise DuplexCommandError("force_listen must be a boolean", code="bad_event", event_id=event_id)
         return AppendText(event_id=event_id, text=text, force_listen=force_listen)
+
+    if event_type == "input.reference_image.update":
+        images = payload.get("images")
+        if not isinstance(images, (list, tuple)) or not 1 <= len(images) <= 2:
+            raise DuplexCommandError(
+                "input.reference_image.update requires 1 or 2 images",
+                code="bad_event",
+                event_id=event_id,
+            )
+        apply_policy = payload.get("apply_policy", "next_window_boundary")
+        if not isinstance(apply_policy, str) or not apply_policy.strip():
+            raise DuplexCommandError("apply_policy must be a non-empty string", code="bad_event", event_id=event_id)
+        return UpdateReferenceImage(event_id=event_id, images=tuple(images), apply_policy=apply_policy)
 
     if event_type == "input.cancel":
         return CancelInput(event_id=event_id)

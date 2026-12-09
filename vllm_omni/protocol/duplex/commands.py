@@ -98,6 +98,15 @@ class AppendText(RealtimeCommand):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class UpdateReferenceImage(RealtimeCommand):
+    """Hot-swap visual reference images (e.g. Editing 1-2 references) at the next window boundary."""
+
+    wire_type: ClassVar[str] = "input.reference_image.update"
+    images: tuple[Mapping[str, object] | str, ...] = ()
+    apply_policy: str = "next_window_boundary"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class CancelInput(RealtimeCommand):
     wire_type: ClassVar[str] = "input.cancel"
 
@@ -185,4 +194,5 @@ __all__ = [
     "GetSessionStats",
     "Heartbeat",
     "SignalTurn",
+    "UpdateReferenceImage",
 ]

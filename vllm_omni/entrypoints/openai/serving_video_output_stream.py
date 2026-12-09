@@ -82,6 +82,7 @@ _DEFAULT_START_TIMEOUT = 10.0
 _CONTROL_POLL_INTERVAL = 1.0
 _MAX_START_MESSAGE_SIZE = 4 * 1024 * 1024
 _MAX_CONTROL_MESSAGE_SIZE = 128 * 1024
+_MAX_REFERENCE_INTERACTION_MESSAGE_SIZE = 4 * 1024 * 1024
 _MAX_INTERACTION_QUEUE_SIZE = 64
 _MAX_INTERACTION_HISTORY_SIZE = 4096
 _MAX_CONTROL_RESPONSE_QUEUE_SIZE = 64
@@ -636,7 +637,10 @@ class OmniStreamingVideoOutputHandler:
                     await self._abort_request(request_id)
                     return
 
-                if len(raw) > _MAX_CONTROL_MESSAGE_SIZE:
+                max_size = (
+                    _MAX_REFERENCE_INTERACTION_MESSAGE_SIZE if '"reference_image"' in raw else _MAX_CONTROL_MESSAGE_SIZE
+                )
+                if len(raw) > max_size:
                     await self._send_error(
                         websocket, "control message too large", send_lock=send_lock, response_queue=response_queue
                     )

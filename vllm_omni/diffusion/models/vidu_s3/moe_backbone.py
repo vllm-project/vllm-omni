@@ -204,7 +204,7 @@ class ViduS3MoEBackbone(nn.Module):
         prefill = request.mode == "prefill"
         if not prefill and self.generator is None:
             raise RuntimeError("Call prefill before decode")
-        new_prompt = prefill or (avatar and request.prompt is not None)
+        new_prompt = prefill or request.prompt is not None
         prompt = self.prepare_caption(request.prompt, request.prompt_mask) if new_prompt else self.prompt
         # All denoising steps share the current prompt's clean caption KV.
         caption_cache = ([] if new_prompt else self.caption_cache) if avatar else None
@@ -237,7 +237,12 @@ class ViduS3MoEBackbone(nn.Module):
             else:
                 if grid != self.grid:
                     raise ValueError("source_latent spatial size cannot change after prefill")
-                refs = self.references
+                new_refs = bool(request.reference_latents)
+                refs = self.prepare_references(request.reference_latents, 2) if new_refs else self.references
+                if new_prompt or new_refs:
+                    # Hot-swap Editing static conditions without clearing rolling video KV.
+                    self.references = refs
+                    self.static_conditions = ()
             index = 0 if prefill or source.shape[2] == 1 else self.chunk_index
             source = source[:, :, index].unsqueeze(2).to(self.device, torch.float32)
 

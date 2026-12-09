@@ -374,49 +374,16 @@ class ViduS3DenseBackbone(nn.Module):
 
         head_dim = self.patch_embed[0].out_features // self.num_heads
         if prefill:
-            references = request.reference_latents
-            if not 1 <= len(references) <= 2:
-                raise ValueError("Mini Editing requires one or two reference latents on prefill")
-            ref_grids = []
-            for reference in references:
-                if reference.ndim != 5 or reference.shape[:3] != (1, channels, 1) or min(reference.shape[-2:]) < 1:
-                    raise ValueError(f"Reference must have shape [1,{channels},1,h,w]")
-                ref_grids.append(tuple(reference.shape[2:]))
+            references = self._validate_editing_references(request.reference_latents, channels)
             caption = self.prepare_caption(request, prefill=True)
-            # Each reference starts at T=0 with its own spatial grid. Both use segment 2.
-            reference_rope = video_rotary(
-                ref_grids,
-                0,
-                head_dim,
-                self.device,
-                mode="pow",
-                pinned=len(references) > 1,
-            )
-            reference_segment = temporal_rotary(2, 1, head_dim, self.device, mode="pow", dtype=self.dtype)
             generator = torch.Generator(device="cpu").manual_seed(request.seed)
             self.reset()
-            reference = references[0][0, :, 0].flatten(1).T.to(self.device, self.dtype)
-            if len(references) == 2:
-                reference = torch.cat(
-                    (
-                        reference,
-                        references[1][0, :, 0].flatten(1).T.to(self.device, self.dtype),
-                    )
-                )
-            reference = self.patch_embed(reference)
-            caption = self.c_embed(caption)
-            conditions = []
-            for block in self.vidu_blocks:
-                reference, caption, condition = block(
-                    block.prefill_editing,
-                    reference,
-                    caption,
-                    reference_rope,
-                    reference_segment,
-                )
-                conditions.append(condition)
-            self.static_conditions = tuple(conditions)
+            self.prompt = caption
+            self._editing_references = references
+            self.static_conditions = self._build_editing_static_conditions(references, caption, head_dim)
         else:
+            if request.prompt is not None or request.reference_latents:
+                self.refresh_static_conditions(request)
             # Publish the advanced RNG together with the successful chunk's KV.
             generator = self.generator.clone_state()
 
@@ -524,10 +491,76 @@ class ViduS3DenseBackbone(nn.Module):
             video = video + velocity * (s - t)
         return video, current
 
+    def _validate_editing_references(self, references: tuple[Tensor, ...], channels: int) -> tuple[Tensor, ...]:
+        if not 1 <= len(references) <= 2:
+            raise ValueError("Mini Editing requires one or two reference latents")
+        for reference in references:
+            if reference.ndim != 5 or reference.shape[:3] != (1, channels, 1) or min(reference.shape[-2:]) < 1:
+                raise ValueError(f"Reference must have shape [1,{channels},1,h,w]")
+        return tuple(references)
+
+    def _build_editing_static_conditions(
+        self,
+        references: tuple[Tensor, ...],
+        caption: Tensor,
+        head_dim: int,
+    ) -> tuple[EditingConditions, ...]:
+        ref_grids = [tuple(reference.shape[2:]) for reference in references]
+        # Each reference starts at T=0 with its own spatial grid. Both use segment 2.
+        reference_rope = video_rotary(
+            ref_grids,
+            0,
+            head_dim,
+            self.device,
+            mode="pow",
+            pinned=len(references) > 1,
+        )
+        reference_segment = temporal_rotary(2, 1, head_dim, self.device, mode="pow", dtype=self.dtype)
+        reference = references[0][0, :, 0].flatten(1).T.to(self.device, self.dtype)
+        if len(references) == 2:
+            reference = torch.cat(
+                (
+                    reference,
+                    references[1][0, :, 0].flatten(1).T.to(self.device, self.dtype),
+                )
+            )
+        reference = self.patch_embed(reference)
+        embedded_caption = self.c_embed(caption)
+        conditions = []
+        for block in self.vidu_blocks:
+            reference, embedded_caption, condition = block(
+                block.prefill_editing,
+                reference,
+                embedded_caption,
+                reference_rope,
+                reference_segment,
+            )
+            conditions.append(condition)
+        return tuple(conditions)
+
+    def refresh_static_conditions(self, request: ViduS3EditingBackboneRequest) -> None:
+        """Hot-swap Editing prompt and/or reference latents without clearing video KV."""
+        if self.generator is None:
+            raise RuntimeError("Mini Editing requires a prefill before refreshing conditions")
+        channels = self.patch_embed[0].in_features
+        head_dim = self.patch_embed[0].out_features // self.num_heads
+        caption = self.prepare_caption(request, prefill=False)
+        references = (
+            self._validate_editing_references(request.reference_latents, channels)
+            if request.reference_latents
+            else self._editing_references
+        )
+        if not references:
+            raise ValueError("Mini Editing has no active reference latents to refresh")
+        self.prompt = caption
+        self._editing_references = references
+        self.static_conditions = self._build_editing_static_conditions(references, caption, head_dim)
+
     def reset(self) -> None:
         self.cache: tuple[ChunkKV, ...] = ()
         self.editing_cache: tuple[list[KV], ...] = ()
         self.static_conditions: tuple[EditingConditions, ...] = ()
+        self._editing_references: tuple[Tensor, ...] = ()
         self.chunk_index = 0
         self.grid = self.prompt = self.generator = None
 

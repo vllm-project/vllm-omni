@@ -160,8 +160,8 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
     else:
         assert media["video"].shape == (1, 32, 32, 3)
         assert "audio" not in media
-        with pytest.raises(ValueError, match="Editing does not support"):
-            handler.enqueue(state, **event)
+        handler.enqueue(state, **event)
+        handler.apply_at_chunk_boundary(state, boundary_at=2.0)
     if abort:
         runner.release_step_requests([state.request_id])
     else:
@@ -171,7 +171,7 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
         assert len(payload["video"]) == (12 if task == "avatar" else 2)
         if task == "avatar":
             assert len(payload["audio"]) == 24_000
-            assert chunks[-1].prompt.size(-2) == 3
+        assert chunks[-1].prompt.size(-2) == 3
     assert runner.kv_cache.manager.block_pool.get_num_free_blocks() == free_pages
     assert pipe._active_session is None
     assert not pipe.vae.started

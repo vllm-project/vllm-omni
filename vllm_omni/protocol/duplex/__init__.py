@@ -50,6 +50,13 @@ half, which is why :data:`~vllm_omni.protocol.duplex.events.DuplexEvent` can be
 a plain alias of ``RealtimeEvent`` while ``DuplexCommand`` cannot.
 """
 
+from vllm_omni.protocol.duplex.binary_media import (
+    BINARY_MEDIA_HEADER_SIZE,
+    BINARY_MEDIA_MAGIC,
+    BinaryMediaFlags,
+    BinaryMediaFrame,
+    BinaryMediaTrack,
+)
 from vllm_omni.protocol.duplex.errors import (
     REALTIME_ERROR_TYPES_BY_CODE,
     RealtimeProtocolError,
@@ -114,6 +121,11 @@ from vllm_omni.protocol.realtime.session import (
 )
 
 __all__ = [
+    "BINARY_MEDIA_HEADER_SIZE",
+    "BINARY_MEDIA_MAGIC",
+    "BinaryMediaFlags",
+    "BinaryMediaFrame",
+    "BinaryMediaTrack",
     "CONVERTIBLE_INPUT_FORMATS",
     "MAX_INPUT_SAMPLE_RATE_HZ",
     "MIN_INPUT_SAMPLE_RATE_HZ",

@@ -72,6 +72,7 @@ from vllm_omni.protocol.duplex.events import (
     TranscriptDelta,
     TranscriptDone,
     TurnEvent,
+    VideoDelta,
     error_event,
     new_event_id,
 )
@@ -96,6 +97,7 @@ MODEL_OUTPUT_EVENTS = frozenset(
         "response.content_part.added",
         "response.output_audio.delta",
         "response.output_audio.done",
+        "response.output_video.delta",
         "response.output_text.delta",
         "response.output_text.done",
         "response.text.delta",
@@ -157,6 +159,7 @@ __all__ = [
     "TranscriptDelta",
     "TranscriptDone",
     "TurnEvent",
+    "VideoDelta",
     "error_event",
     "new_event_id",
 ]
