@@ -1677,19 +1677,56 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 if new_req.diffusion_kv_metadata is not None:
                     self.install_diffusion_kv_metadata(new_req.diffusion_kv_metadata)
                     installed_request_ids.append(new_req.request_id)
+            self._dispatch_step_resumes(scheduler_output)
             run_step = partial(
                 self._execute_stepwise_core,
                 record_output_peak_memory=record_output_peak_memory,
                 in_diffusion_kv_memory_profile=in_diffusion_kv_memory_profile,
             )
             if self._groups_chunk_steps(scheduler_output):
-                return self._execute_grouped_chunk(scheduler_output, run_step)
-            return run_step(scheduler_output)
+                output = self._execute_grouped_chunk(scheduler_output, run_step)
+            else:
+                output = run_step(scheduler_output)
+            self._apply_step_wait(scheduler_output, output)
+            return output
         except Exception:
             self.release_step_requests(scheduler_output.scheduled_request_ids)
             if installed_request_ids:
                 self.remove_diffusion_kv_requests(installed_request_ids)
             raise
+
+    def _dispatch_step_resumes(self, scheduler_output: DiffusionSchedulerOutput) -> None:
+        """Let the pipeline install the input each woken request resumes with.
+
+        The scheduler owns the wait deadline and chooses the wake reason. This
+        runs before the step builds its batch and inside any binding a runner
+        subclass wraps around the call. A failure propagates to the stepwise
+        exception path, which releases the scheduled requests.
+        """
+        if not scheduler_output.step_resumes:
+            return
+        resume = getattr(self.pipeline, "ar_diffusion_resume_step", None)
+        if not callable(resume):
+            raise RuntimeError("Pipeline requested a step wait without a resume hook")
+        for request_id, reason in scheduler_output.step_resumes.items():
+            resume(self.state_cache[request_id], reason)
+
+    def _apply_step_wait(self, scheduler_output: DiffusionSchedulerOutput, output: BatchRunnerOutput) -> None:
+        """Ask the pipeline whether each request that emitted a clean chunk waits before the next one."""
+        wait_hook = getattr(self.pipeline, "ar_diffusion_step_wait", None)
+        if not callable(wait_hook):
+            return
+        for request_id in scheduler_output.scheduled_request_ids:
+            state = self.state_cache.get(request_id)
+            request_output = output.get_request_output(request_id)
+            if (
+                state is not None
+                and request_output is not None
+                and not request_output.finished
+                and request_output.result is not None
+                and not request_output.result.error
+            ):
+                request_output.wait_for_interaction = wait_hook(state)
 
     def _groups_chunk_steps(self, scheduler_output: DiffusionSchedulerOutput) -> bool:
         """Policy: does this stepwise call run the scheduled request's chunk to its boundary?
