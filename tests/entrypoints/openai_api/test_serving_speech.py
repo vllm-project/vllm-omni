@@ -4868,51 +4868,50 @@ class TestStreamingResponse:
         assert response.status_code == 200
         assert captured["tts_params"] is finalized_tts_params
         assert captured["target_sample_rate"] is None
-        # The raw-audio route wires stream_flag from request.stream; this
-        # request omits stream, so the E2E log must see "false".
         assert captured["stream_flag"] == "false"
 
-    def test_sse_route_passes_stream_flag_to_common_guard(self, streaming_app, monkeypatch):
-        """The SSE route also wires stream_flag from request.stream.
+    def test_sse_route_reports_real_stream_flag_in_e2e_log(self, streaming_app, mocker, caplog):
+        """The SSE route forwards the request's own flag into the E2E log.
 
-        stream=false with stream_format=sse routes here as SSE delivery, and
-        the E2E log must not label it true.
+        stream=false with stream_format=sse routes here as SSE delivery; the
+        emitted [SpeechE2E] line must carry stream=false, not the hardcoded
+        true. Capture mechanics mirror test_speech_e2e_log_reports_real_
+        stream_flag: _log_request logs at DEBUG unless request_logger is set,
+        and the vllm logger chain sets propagate=False, so caplog.handler is
+        attached to the module logger at DEBUG level.
         """
+        import logging as _logging
+
         speech_server = streaming_app.state.speech_server
-        captured: dict = {}
+        speech_server.request_logger = None  # force the DEBUG path
 
-        async def prepare(_request, request_id=None, arrival_time=None):
-            return request_id, object(), {"task_type": ["Base"]}
+        async def fake_generate():
+            yield SimpleNamespace(multimodal_output={"model_outputs": torch.zeros(320), "sr": 24000})
 
-        async def generate_chunks(
-            _generator,
-            _request_id,
-            _response_format="pcm",
-            raw_request=None,
-            request_start_s=None,
-            request_arrival_ts=None,
-            include_sample_rate=False,
-            usage_acc=None,
-            tts_params=None,
-            collect=None,
-            target_sample_rate=None,
-            audio_format=None,
-            stream_flag=None,
-        ):
-            captured["stream_flag"] = stream_flag
-            yield b"\x00\x00"
-
-        monkeypatch.setattr(speech_server, "_prepare_speech_generation", prepare)
-        monkeypatch.setattr(speech_server, "_generate_audio_chunks", generate_chunks)
-
-        response = TestClient(streaming_app).post(
-            "/v1/audio/speech",
-            json={"input": "Hello", "stream_format": "sse", "response_format": "pcm"},
+        mocker.patch.object(
+            speech_server,
+            "_prepare_speech_generation",
+            new=mocker.AsyncMock(return_value=("sse-flag", fake_generate(), {})),
         )
+
+        target_logger = _logging.getLogger("vllm_omni.entrypoints.openai.serving_speech")
+        target_logger.addHandler(caplog.handler)
+        prev_level = target_logger.level
+        target_logger.setLevel(_logging.DEBUG)
+        try:
+            response = TestClient(streaming_app).post(
+                "/v1/audio/speech",
+                json={"input": "Hello", "stream_format": "sse", "stream": False, "response_format": "pcm"},
+            )
+        finally:
+            target_logger.removeHandler(caplog.handler)
+            target_logger.setLevel(prev_level)
 
         assert response.status_code == 200
         assert "text/event-stream" in response.headers["content-type"]
-        assert captured["stream_flag"] == "false"
+        e2e = [r.getMessage() for r in caplog.records if "[SpeechE2E]" in r.getMessage()]
+        assert e2e, "the real SSE path must emit the [SpeechE2E] log"
+        assert any("stream=false" in m for m in e2e), e2e
 
     def test_sse_streaming(self, streaming_app):
         """stream_format=sse without stream=True returns audio deltas as SSE."""
