@@ -40,15 +40,21 @@ per-stream fused path) keep the default.
 
 from __future__ import annotations
 
+import importlib
+import os
+
 import torch
 import torch.nn.functional as F
 from torch.library import Library
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_omni.diffusion import envs
 from vllm_omni.platforms import current_omni_platform
+
+logger = init_logger(__name__)
 
 _FUSED_HEAD_DIM = 128
 _FUSED_ROTARY_DIM = 96
@@ -706,35 +712,441 @@ def _eager_qk_norm_rope(
     )
 
 
+def _npu_get_expanded_cos_sin(
+    rope_table: torch.Tensor,
+    rotary_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Expand half-width cos/sin once per ``rope_table`` with inference-tensor safety."""
+    if rope_table.is_inference():
+        version = -1
+    else:
+        try:
+            version = int(rope_table._version)
+        except RuntimeError:
+            version = -1
+    cached = getattr(rope_table, "_npu_cos_sin_cache", None)
+    if cached is not None and cached[0] == rotary_dim and cached[1] == version:
+        return cached[2], cached[3]
+    half = rotary_dim // 2
+    cos = rope_table[..., :half].unsqueeze(0).unsqueeze(2).repeat(1, 1, 1, 2).contiguous()
+    sin = rope_table[..., half:].unsqueeze(0).unsqueeze(2).repeat(1, 1, 1, 2).contiguous()
+    try:
+        rope_table._npu_cos_sin_cache = (rotary_dim, version, cos, sin)
+    except Exception:
+        pass
+    return cos, sin
+
+
 def _npu_apply_rope_table(
     x: torch.Tensor,
     rope_table: torch.Tensor,
     rotary_dim: int,
+    *,
+    cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
-    """Apply H3's rotary dimensions through Ascend's fused rotary kernel.
-
-    ``torch_npu.npu_rotary_mul`` takes a 4-D BSND tensor, whereas MiniMax-H3
-    keeps packed activations as ``[tokens, heads, head_dim]``; normalize the
-    3-D layout to BSND and restore it afterwards. The kernel receives the
-    half-width cos/sin values from the packed table; expand them to H3's
-    non-interleaved 96-D rotary layout. The 32 non-rotary head dimensions
-    bypass the kernel.
-    """
+    """Apply H3's rotary dimensions through Ascend's fused rotary kernel."""
     import torch_npu
 
-    half = rotary_dim // 2
-    x_rot, x_pass = x[..., :rotary_dim], x[..., rotary_dim:]
-    cos = rope_table[..., :half]
-    sin = rope_table[..., half:]
-
-    # npu_rotary_mul uses BSND and full rotary-width cos/sin. H3 uses
-    # NeoX/rotated-half ordering, so duplicate rather than interleave the
-    # half-width table along the final dimension.
-    cos = cos.unsqueeze(0).unsqueeze(2).repeat(1, 1, 1, 2)
-    sin = sin.unsqueeze(0).unsqueeze(2).repeat(1, 1, 1, 2)
+    x_rot = x[..., :rotary_dim]
+    cos, sin = _npu_get_expanded_cos_sin(rope_table, rotary_dim) if cos_sin is None else cos_sin
     x_rot = torch_npu.npu_rotary_mul(x_rot.unsqueeze(0), cos, sin).squeeze(0)
+    if os.getenv("VLLM_OMNI_NPU_ROPE_INPLACE", "0") == "1":
+        x[..., :rotary_dim].copy_(x_rot)
+        return x
+    return torch.cat((x_rot, x[..., rotary_dim:]), dim=-1)
 
-    return torch.cat((x_rot, x_pass), dim=-1)
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _npu_rms_norm_rope96_3chunk48_bt_kernel(
+        out_ptr,
+        x_ptr,
+        w_ptr,
+        rope_ptr,
+        total_toks,
+        tok_offset,
+        x_stride_t,
+        x_stride_h,
+        out_stride_t,
+        out_stride_h,
+        rope_stride_t,
+        bh: tl.constexpr,
+        bt: tl.constexpr,
+        eps: tl.constexpr,
+    ):
+        tb = tl.program_id(0).to(tl.int64) * bt + tok_offset
+        hg = tl.program_id(1).to(tl.int64)
+        h = hg * bh + tl.arange(0, bh)
+        d48 = tl.arange(0, 48)
+        d32 = tl.arange(0, 32)
+        w0 = tl.load(w_ptr + d48).to(tl.float32)[None, :]
+        w1 = tl.load(w_ptr + 48 + d48).to(tl.float32)[None, :]
+        w2 = tl.load(w_ptr + 96 + d32).to(tl.float32)[None, :]
+        for i in tl.static_range(bt):
+            tok = tb + i
+            if tok < total_toks:
+                xbase = x_ptr + tok * x_stride_t + h[:, None] * x_stride_h
+                x0 = tl.load(xbase + d48[None, :]).to(tl.float32)
+                x1 = tl.load(xbase + 48 + d48[None, :]).to(tl.float32)
+                x2 = tl.load(xbase + 96 + d32[None, :]).to(tl.float32)
+                sq = tl.sum(x0 * x0, axis=1) + tl.sum(x1 * x1, axis=1) + tl.sum(x2 * x2, axis=1)
+                inv_rms = tl.rsqrt(sq / 128.0 + eps)
+                n0 = (x0 * inv_rms[:, None] * w0).to(tl.bfloat16).to(tl.float32)
+                n1 = (x1 * inv_rms[:, None] * w1).to(tl.bfloat16).to(tl.float32)
+                n2 = (x2 * inv_rms[:, None] * w2).to(tl.bfloat16)
+                rbase = rope_ptr + tok * rope_stride_t
+                cos = tl.load(rbase + d48).to(tl.float32)[None, :]
+                sin = tl.load(rbase + 48 + d48).to(tl.float32)[None, :]
+                obase = out_ptr + tok * out_stride_t + h[:, None] * out_stride_h
+                tl.store(obase + d48[None, :], (n0 * cos - n1 * sin).to(tl.bfloat16))
+                tl.store(obase + 48 + d48[None, :], (n1 * cos + n0 * sin).to(tl.bfloat16))
+                tl.store(obase + 96 + d32[None, :], n2)
+
+    @triton.jit
+    def _npu_rms_norm_rope96_to_wire_2shard_bt_kernel(
+        wire_ptr,
+        x_ptr,
+        w_ptr,
+        rope_ptr,
+        total_toks,
+        tok_offset,
+        x_stride_t,
+        x_stride_h,
+        wire_stride_n,
+        wire_stride_t,
+        wire_stride_h,
+        rope_stride_t,
+        h_shard: tl.constexpr,
+        bt: tl.constexpr,
+        eps: tl.constexpr,
+    ):
+        tb = tl.program_id(0).to(tl.int64) * bt + tok_offset
+        h0 = tl.arange(0, h_shard)
+        d48 = tl.arange(0, 48)
+        d32 = tl.arange(0, 32)
+        w0 = tl.load(w_ptr + d48).to(tl.float32)[None, :]
+        w1 = tl.load(w_ptr + 48 + d48).to(tl.float32)[None, :]
+        w2 = tl.load(w_ptr + 96 + d32).to(tl.float32)[None, :]
+        for i in tl.static_range(bt):
+            tok = tb + i
+            if tok < total_toks:
+                rbase = rope_ptr + tok * rope_stride_t
+                cos = tl.load(rbase + d48).to(tl.float32)[None, :]
+                sin = tl.load(rbase + 48 + d48).to(tl.float32)[None, :]
+
+                xb0 = x_ptr + tok * x_stride_t + h0[:, None] * x_stride_h
+                x0 = tl.load(xb0 + d48[None, :]).to(tl.float32)
+                x1 = tl.load(xb0 + 48 + d48[None, :]).to(tl.float32)
+                x2 = tl.load(xb0 + 96 + d32[None, :]).to(tl.float32)
+                inv0 = tl.rsqrt(
+                    (tl.sum(x0 * x0, axis=1) + tl.sum(x1 * x1, axis=1) + tl.sum(x2 * x2, axis=1)) / 128.0 + eps
+                )
+                n0 = (x0 * inv0[:, None] * w0).to(tl.bfloat16).to(tl.float32)
+                n1 = (x1 * inv0[:, None] * w1).to(tl.bfloat16).to(tl.float32)
+                n2 = (x2 * inv0[:, None] * w2).to(tl.bfloat16)
+                ob0 = wire_ptr + tok * wire_stride_t + h0[:, None] * wire_stride_h
+                tl.store(ob0 + d48[None, :], (n0 * cos - n1 * sin).to(tl.bfloat16))
+                tl.store(ob0 + 48 + d48[None, :], (n1 * cos + n0 * sin).to(tl.bfloat16))
+                tl.store(ob0 + 96 + d32[None, :], n2)
+
+                xb1 = x_ptr + tok * x_stride_t + (h_shard + h0)[:, None] * x_stride_h
+                y0 = tl.load(xb1 + d48[None, :]).to(tl.float32)
+                y1 = tl.load(xb1 + 48 + d48[None, :]).to(tl.float32)
+                y2 = tl.load(xb1 + 96 + d32[None, :]).to(tl.float32)
+                inv1 = tl.rsqrt(
+                    (tl.sum(y0 * y0, axis=1) + tl.sum(y1 * y1, axis=1) + tl.sum(y2 * y2, axis=1)) / 128.0 + eps
+                )
+                m0 = (y0 * inv1[:, None] * w0).to(tl.bfloat16).to(tl.float32)
+                m1 = (y1 * inv1[:, None] * w1).to(tl.bfloat16).to(tl.float32)
+                m2 = (y2 * inv1[:, None] * w2).to(tl.bfloat16)
+                ob1 = wire_ptr + wire_stride_n + tok * wire_stride_t + h0[:, None] * wire_stride_h
+                tl.store(ob1 + d48[None, :], (m0 * cos - m1 * sin).to(tl.bfloat16))
+                tl.store(ob1 + 48 + d48[None, :], (m1 * cos + m0 * sin).to(tl.bfloat16))
+                tl.store(ob1 + 96 + d32[None, :], m2)
+
+    @triton.jit
+    def _npu_rms_norm_rope96_to_wire_nshard_bt_kernel(
+        wire_ptr,
+        x_ptr,
+        w_ptr,
+        rope_ptr,
+        total_toks,
+        tok_offset,
+        x_stride_t,
+        x_stride_h,
+        wire_stride_n,
+        wire_stride_t,
+        wire_stride_h,
+        rope_stride_t,
+        h_shard: tl.constexpr,
+        bt: tl.constexpr,
+        eps: tl.constexpr,
+    ):
+        tb = tl.program_id(0).to(tl.int64) * bt + tok_offset
+        shard = tl.program_id(1).to(tl.int64)
+        h_local = tl.arange(0, h_shard)
+        h_src = shard * h_shard + h_local
+        d48 = tl.arange(0, 48)
+        d32 = tl.arange(0, 32)
+        w0 = tl.load(w_ptr + d48).to(tl.float32)[None, :]
+        w1 = tl.load(w_ptr + 48 + d48).to(tl.float32)[None, :]
+        w2 = tl.load(w_ptr + 96 + d32).to(tl.float32)[None, :]
+        for i in tl.static_range(bt):
+            tok = tb + i
+            if tok < total_toks:
+                xbase = x_ptr + tok * x_stride_t + h_src[:, None] * x_stride_h
+                x0 = tl.load(xbase + d48[None, :]).to(tl.float32)
+                x1 = tl.load(xbase + 48 + d48[None, :]).to(tl.float32)
+                x2 = tl.load(xbase + 96 + d32[None, :]).to(tl.float32)
+                sq = tl.sum(x0 * x0, axis=1) + tl.sum(x1 * x1, axis=1) + tl.sum(x2 * x2, axis=1)
+                inv_rms = tl.rsqrt(sq / 128.0 + eps)
+                n0 = (x0 * inv_rms[:, None] * w0).to(tl.bfloat16).to(tl.float32)
+                n1 = (x1 * inv_rms[:, None] * w1).to(tl.bfloat16).to(tl.float32)
+                n2 = (x2 * inv_rms[:, None] * w2).to(tl.bfloat16)
+                rbase = rope_ptr + tok * rope_stride_t
+                cos = tl.load(rbase + d48).to(tl.float32)[None, :]
+                sin = tl.load(rbase + 48 + d48).to(tl.float32)[None, :]
+                obase = wire_ptr + shard * wire_stride_n + tok * wire_stride_t + h_local[:, None] * wire_stride_h
+                tl.store(obase + d48[None, :], (n0 * cos - n1 * sin).to(tl.bfloat16))
+                tl.store(obase + 48 + d48[None, :], (n1 * cos + n0 * sin).to(tl.bfloat16))
+                tl.store(obase + 96 + d32[None, :], n2)
+
+
+_NPU_ROPE96_MAX_GRID_T = 65535
+_NPU_ROPE96_BT = 4
+_NPU_TRITON_ROPE96_UNSUPPORTED = False
+
+
+def _is_triton_compile_rejection(exc: BaseException) -> bool:
+    """Return True only for expected Triton compile or specialization rejections."""
+    if isinstance(exc, MemoryError):
+        return False
+    oom_type = getattr(torch, "OutOfMemoryError", None)
+    if oom_type is not None and isinstance(exc, oom_type):
+        return False
+    exc_types: list[type[BaseException]] = []
+    for mod_path, cls_name in (
+        ("triton.compiler.errors", "CompilationError"),
+        ("triton.runtime.errors", "OutOfResources"),
+        ("triton.runtime.errors", "InterpreterError"),
+    ):
+        try:
+            mod = importlib.import_module(mod_path)
+            cls = getattr(mod, cls_name, None)
+            if isinstance(cls, type) and issubclass(cls, BaseException):
+                exc_types.append(cls)
+        except Exception:
+            pass
+    if exc_types and isinstance(exc, tuple(exc_types)):
+        return True
+    if isinstance(exc, (ValueError, TypeError, RuntimeError)):
+        msg = str(exc).lower()
+        return any(
+            token in msg
+            for token in (
+                "power of 2",
+                "power of two",
+                "pow2",
+                "arange",
+                "triton",
+                "compile",
+                "mlir",
+            )
+        )
+    return False
+
+
+def _npu_triton_rope96_enabled() -> bool:
+    if not HAS_TRITON or _NPU_TRITON_ROPE96_UNSUPPORTED:
+        return False
+    return os.getenv("VLLM_OMNI_NPU_TRITON_QK_ROPE", "0").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _try_launch_npu_rope96_chunks(
+    kernel,
+    tokens: int,
+    bt: int,
+    grid_fn,
+    launch_fn,
+) -> bool:
+    """Launch NPU Triton RoPE96 chunks, falling back to torch_npu only on chunk-0 compile rejection."""
+    global _NPU_TRITON_ROPE96_UNSUPPORTED
+    max_toks_chunk = _NPU_ROPE96_MAX_GRID_T * bt
+    offsets = iter(range(0, tokens, max_toks_chunk))
+    first_off = next(offsets, None)
+    if first_off is None:
+        return True
+    chunk_toks = min(max_toks_chunk, tokens - first_off)
+    try:
+        launch_fn(kernel, grid_fn(chunk_toks), first_off)
+    except Exception as exc:
+        if not _is_triton_compile_rejection(exc):
+            raise
+        _NPU_TRITON_ROPE96_UNSUPPORTED = True
+        logger.warning(
+            "NPU Triton RMSNorm+RoPE96 kernel rejected at compile time (%s); falling back to torch_npu primitives.",
+            exc,
+        )
+        return False
+    for tok_off in offsets:
+        chunk_toks = min(max_toks_chunk, tokens - tok_off)
+        launch_fn(kernel, grid_fn(chunk_toks), tok_off)
+    return True
+
+
+def npu_fused_rms_norm_rope_single(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    rope_table: torch.Tensor,
+    eps: float,
+    rotary_dim: int = 96,
+    out_ulysses: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Single-tensor NPU fused RMSNorm + partial-96 RoPE with optional direct Ulysses wire output.
+
+    Supports strided ``x`` of shape ``(S, H, 128)`` (e.g. direct slice from fused ``qkv_proj``).
+    When ``out_ulysses`` is provided with shape ``(P, S, H//P, 128)`` or ``(P, S, 1, H//P, 128)``,
+    writes rotated results directly into the All-to-All wire buffer, eliminating both intermediate
+    ``(S, H, 128)`` allocation and the permute-copy into the collective staging buffer.
+    """
+    tokens, heads, head_dim = x.shape
+    can_triton = (
+        _npu_triton_rope96_enabled()
+        and x.device.type == "npu"
+        and x.dtype == torch.bfloat16
+        and head_dim == _FUSED_HEAD_DIM
+        and rotary_dim == _FUSED_ROTARY_DIM
+        and rope_table.ndim == 2
+        and rope_table.shape[-1] == rotary_dim
+        and x.stride(-1) == 1
+        and weight.stride(-1) == 1
+        and rope_table.stride(-1) == 1
+    )
+
+    if can_triton and out_ulysses is not None:
+        wire_view = out_ulysses.squeeze(2) if (out_ulysses.ndim == 5 and out_ulysses.shape[2] == 1) else out_ulysses
+        if (
+            wire_view.ndim == 4
+            and wire_view.dtype == torch.bfloat16
+            and wire_view.device == x.device
+            and wire_view.stride(-1) == 1
+            and wire_view.shape[1] == tokens
+            and wire_view.shape[3] == head_dim
+            and wire_view.shape[0] * wire_view.shape[2] == heads
+        ):
+            n_shards, _, h_shard, _ = wire_view.shape
+            if tokens == 0:
+                return out_ulysses
+            bt = _NPU_ROPE96_BT
+            wire_mode = os.getenv("VLLM_OMNI_NPU_TRITON_QK_ROPE_WIRE_MODE", "2shard").strip().lower()
+            if n_shards == 2 and h_shard in (14, 28) and wire_mode != "nshard":
+                if _try_launch_npu_rope96_chunks(
+                    _npu_rms_norm_rope96_to_wire_2shard_bt_kernel,
+                    tokens,
+                    bt,
+                    lambda chunk_toks: ((chunk_toks + bt - 1) // bt,),
+                    lambda k, grid, tok_off: k[grid](
+                        wire_view,
+                        x,
+                        weight,
+                        rope_table,
+                        tokens,
+                        tok_off,
+                        x.stride(0),
+                        x.stride(1),
+                        wire_view.stride(0),
+                        wire_view.stride(1),
+                        wire_view.stride(2),
+                        rope_table.stride(0),
+                        h_shard=h_shard,
+                        bt=bt,
+                        eps=eps,
+                    ),
+                ):
+                    return out_ulysses
+            elif h_shard in (7, 8, 14, 16, 28, 32, 56):
+                if _try_launch_npu_rope96_chunks(
+                    _npu_rms_norm_rope96_to_wire_nshard_bt_kernel,
+                    tokens,
+                    bt,
+                    lambda chunk_toks: ((chunk_toks + bt - 1) // bt, n_shards),
+                    lambda k, grid, tok_off: k[grid](
+                        wire_view,
+                        x,
+                        weight,
+                        rope_table,
+                        tokens,
+                        tok_off,
+                        x.stride(0),
+                        x.stride(1),
+                        wire_view.stride(0),
+                        wire_view.stride(1),
+                        wire_view.stride(2),
+                        rope_table.stride(0),
+                        h_shard=h_shard,
+                        bt=bt,
+                        eps=eps,
+                    ),
+                ):
+                    return out_ulysses
+
+    if can_triton and out_ulysses is None:
+        bh = 0
+        for cand in (56, 28, 14, 8):
+            if heads % cand == 0:
+                bh = cand
+                break
+        if bh > 0:
+            out = torch.empty((tokens, heads, head_dim), dtype=x.dtype, device=x.device)
+            if tokens == 0:
+                return out
+            bt = _NPU_ROPE96_BT
+            n_hg = heads // bh
+            if _try_launch_npu_rope96_chunks(
+                _npu_rms_norm_rope96_3chunk48_bt_kernel,
+                tokens,
+                bt,
+                lambda chunk_toks: ((chunk_toks + bt - 1) // bt, n_hg),
+                lambda k, grid, tok_off: k[grid](
+                    out,
+                    x,
+                    weight,
+                    rope_table,
+                    tokens,
+                    tok_off,
+                    x.stride(0),
+                    x.stride(1),
+                    out.stride(0),
+                    out.stride(1),
+                    rope_table.stride(0),
+                    bh=bh,
+                    bt=bt,
+                    eps=eps,
+                ),
+            ):
+                return out
+
+    import torch_npu
+
+    cos_sin = _npu_get_expanded_cos_sin(rope_table, rotary_dim)
+    x_norm = torch_npu.npu_rms_norm(x, weight, epsilon=eps)[0]
+    x_rot = _npu_apply_rope_table(x_norm, rope_table, rotary_dim, cos_sin=cos_sin)
+    if out_ulysses is not None:
+        if out_ulysses.ndim == 5:
+            n_s, s_l, _, h_s, d_l = out_ulysses.shape
+            out_ulysses.copy_(x_rot.view(s_l, n_s, h_s, d_l).unsqueeze(0).permute(2, 1, 0, 3, 4))
+        else:
+            n_s, s_l, h_s, d_l = out_ulysses.shape
+            out_ulysses.copy_(x_rot.view(s_l, n_s, h_s, d_l).permute(1, 0, 2, 3))
+        return out_ulysses
+    return x_rot
 
 
 def _npu_qk_norm_rope(
@@ -746,14 +1158,20 @@ def _npu_qk_norm_rope(
     eps: float,
     rotary_dim: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Use Ascend RMSNorm and RoPE fused primitives for MiniMax-H3 DiT."""
+    """Use opt-in Triton-Ascend RMSNorm+RoPE96 (or Ascend primitives by default) for MiniMax-H3 DiT."""
+    if _npu_triton_rope96_enabled():
+        return (
+            npu_fused_rms_norm_rope_single(q, q_weight, rope_table, eps, rotary_dim=rotary_dim),
+            npu_fused_rms_norm_rope_single(k, k_weight, rope_table, eps, rotary_dim=rotary_dim),
+        )
     import torch_npu
 
+    cos_sin = _npu_get_expanded_cos_sin(rope_table, rotary_dim)
     q_norm = torch_npu.npu_rms_norm(q, q_weight, epsilon=eps)[0]
     k_norm = torch_npu.npu_rms_norm(k, k_weight, epsilon=eps)[0]
     return (
-        _npu_apply_rope_table(q_norm, rope_table, rotary_dim),
-        _npu_apply_rope_table(k_norm, rope_table, rotary_dim),
+        _npu_apply_rope_table(q_norm, rope_table, rotary_dim, cos_sin=cos_sin),
+        _npu_apply_rope_table(k_norm, rope_table, rotary_dim, cos_sin=cos_sin),
     )
 
 
