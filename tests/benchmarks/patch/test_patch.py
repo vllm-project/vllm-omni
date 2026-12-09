@@ -2067,6 +2067,84 @@ async def test_text_only_video_request_is_sent_as_multipart_with_prompt() -> Non
     assert captured["extra_params"] == extra_params
 
 
+@pytest.mark.asyncio
+async def test_sglang_minimax_h3_t2va_target_is_a_multipart_object() -> None:
+    """A top-level target dict must survive multipart encoding as a JSON object.
+
+    SGLang 1.0.0 MiniMax-H3 accepts declared extra fields on the form, including
+    target, and json-decodes them. Width and height stay off the form; size is
+    the only geometry transport field, and it does not replace target.
+    """
+    import aiohttp
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    source_extra_params = '{"task":"t2va","duration":5.0,"aspect_ratio":"16:9","audio_flow_shift":3.0}'
+    target = {"short_edge": 768, "aspect_ratio": "16:9", "duration_seconds": 5.0}
+    captured: dict[str, object] = {}
+
+    async def handler(request: web.Request) -> web.Response:
+        captured["content_type"] = request.headers.get("Content-Type", "")
+        form = await request.post()
+        captured["fields"] = {key: form.getall(key) for key in form.keys()}
+        return web.json_response({"id": "vid_test", "status": "completed"})
+
+    app = web.Application()
+    app.router.add_post("/v1/videos", handler)
+    server = TestServer(app)
+    await server.start_server()
+    try:
+        request = RequestFuncInput(
+            model="MiniMaxAI/MiniMax-H3",
+            model_name="MiniMaxAI/MiniMax-H3",
+            prompt="three cats march in playing tiny brass instruments",
+            api_url=str(server.make_url("/v1/videos")),
+            prompt_len=10,
+            output_len=1,
+            extra_body={
+                "width": 1344,
+                "height": 768,
+                "num_inference_steps": 50,
+                "seed": 1101,
+                "flow_shift": 12.0,
+                "extra_params": source_extra_params,
+                "target": target,
+                "conditions": [],
+                "seconds": 5,
+            },
+        )
+        async with aiohttp.ClientSession() as session:
+            output = await async_request_openai_videos_omni(request, session)
+    finally:
+        await server.close()
+
+    assert output.success, output.error
+    content_type = str(captured["content_type"])
+    assert content_type.startswith("multipart/form-data"), content_type
+    fields = captured["fields"]
+    assert isinstance(fields, dict)
+
+    def one(name: str) -> str:
+        values = fields[name]
+        assert isinstance(values, list) and len(values) == 1
+        value = values[0]
+        assert isinstance(value, str)
+        return value
+
+    assert "width" not in fields
+    assert "height" not in fields
+    assert one("size") == "1344x768"
+    assert one("seconds") == "5"
+    assert one("num_inference_steps") == "50"
+    assert one("seed") == "1101"
+    assert one("flow_shift") == "12.0"
+    assert one("extra_params") == source_extra_params
+    assert json.loads(one("conditions")) == []
+    assert json.loads(one("target")) == target
+    assert "num_frames" not in fields
+    assert "fps" not in fields
+
+
 def test_video_local_image_reference_not_forwarded_as_raw_extra_field(tmp_path, mocker: MockerFixture) -> None:
     """Local image_reference must only be uploaded via dedicated serializer."""
     import aiohttp

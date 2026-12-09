@@ -41,8 +41,20 @@ def test_h100_job_keeps_the_official_t2va_request_and_sglang_topology():
     assert params["extra_body"]["num_inference_steps"] == 50
     assert "num_frames" not in params["extra_body"]
     extra = json.loads(params["extra_body"]["extra_params"])
-    assert extra["task"] == "t2va"
-    assert extra["duration"] == 5.0
+    assert extra == {
+        "task": "t2va",
+        "duration": 5.0,
+        "aspect_ratio": "16:9",
+        "audio_flow_shift": 3.0,
+    }
+    assert params["extra_body"]["target"] == {
+        "short_edge": 768,
+        "aspect_ratio": "16:9",
+        "duration_seconds": 5.0,
+    }
+    assert params["extra_body"]["conditions"] == []
+    assert params["extra_body"]["seconds"] == 5
+    assert params["result_metadata"]["comparison_config"]["request_additions"]["target"]["duration_seconds"] == 5.0
     assert "baseline" not in params
     assert params["result_metadata"]["resolution"] == "1344x768"
     assert params["result_metadata"]["num_inference_steps"] == 50
