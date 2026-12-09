@@ -17,18 +17,31 @@ from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_executor i
     CellRunSpec,
     CellTopology,
 )
-from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan import Ordering
+from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan import (
+    Ordering,
+    SameStepBootstrap,
+    expected_prior_cells,
+)
 from vllm_omni.diffusion.models.causvid_wan.pipeline_causvid_wan import (
     CAUSVID_DEFAULT_DENOISE_STEPS,
     CAUSVID_DEFAULT_SHIFT,
     CausVidWanPipeline,
 )
-from vllm_omni.diffusion.models.causvid_wan.transformer import StageWanTransformer, stage_layer_range
+from vllm_omni.diffusion.models.causvid_wan.transformer import (
+    StageWanTransformer,
+    _wan_self_attn_with_kv,
+    stage_layer_range,
+)
 from vllm_omni.diffusion.models.causvid_wan.wan_cell import WanCell
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.experimental.ar_diffusion.flow_euler import FlowEuler
-from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import ARDiffusionNoisyKVSpec, NoisyKVCache, NoisyKVState
+from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import (
+    ARDiffusionNoisyKVSpec,
+    NoisyKVCache,
+    NoisyKVState,
+    clean_history_cells,
+)
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -101,7 +114,7 @@ def _compute_cell(adapter, req: str, cell, member_input=None):
 def _admit_cell(req: OmniDiffusionRequest, *, decode_tag: int, tags: dict[str, int], cells: dict):
     """Record the decode tag and hand back the prebuilt Cell, without a job."""
     tags[req.request_id] = decode_tag
-    return cells[req.request_id], req.request_id, False, None
+    return cells[req.request_id], req.request_id, False, None, None
 
 
 def _admit_cell_with_job(
@@ -116,7 +129,7 @@ def _admit_cell_with_job(
     del decode_tag
     if req.request_id == "B" and failure_stage == "admit":
         raise ValueError("decode wave failed")
-    return cells[req.request_id], req.request_id, False, _CancelJob(req.request_id, cancelled)
+    return cells[req.request_id], req.request_id, False, _CancelJob(req.request_id, cancelled), None
 
 
 def _emit_cell(adapter, kv_id, stream_job=None, *, emitted: list[str]):
@@ -268,6 +281,78 @@ def test_rotary_emb_applies_chunk_temporal_offset():
     assert cos1.mean().item() > cos0.mean().item()
 
 
+@pytest.mark.parametrize(("replicas", "enabled"), [(1, False), (4, False), (3, True), (4, True)])
+def test_sink_key_budget_follows_deployment_support(replicas, enabled):
+    pipeline = _bare_pipeline(step_replicas=replicas)
+    pipeline.allow_same_step = enabled
+    pipeline.block_size = pipeline.max_chunk_tokens = 1
+    pipeline.transformer.num_heads = pipeline.transformer.head_dim = 1
+
+    assert pipeline.ar_diffusion_noisy_kv_spec().materialize_sink_key is enabled
+    request = OmniDiffusionRequest(
+        prompt="x",
+        request_id="sink",
+        sampling_params=OmniDiffusionSamplingParams(
+            extra_args={"cell_schedule": "same_step", "num_denoise_steps": replicas, "num_chunks": 2}
+        ),
+    )
+    if enabled:
+        plan, _, _ = pipeline._plan_for(request)
+        assert plan.schedule.same_step_has_sink
+    else:
+        with pytest.raises(ValueError, match="same_step is disabled"):
+            pipeline._plan_for(request)
+
+
+def test_same_step_sink_transform_matches_chunk_zero_attention(monkeypatch):
+    from vllm_omni.diffusion.layers.rope import RotaryEmbeddingWan
+    from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import WanRotaryPosEmbed
+
+    shape = (1, 4, 2, 2, 3)
+    heads, head_dim = 2, 24
+    tokens = shape[2] * shape[3] * shape[4]
+    hidden = torch.sin(torch.arange(tokens * heads * head_dim, dtype=torch.float32)).view(1, tokens, -1)
+    rotary = RotaryEmbeddingWan(is_neox_style=False, half_head_dim=True)
+    attention = SimpleNamespace(
+        num_heads=heads,
+        num_kv_heads=heads,
+        head_dim=head_dim,
+        to_qkv=lambda x: (torch.cat((x, x + 1, x + 2), dim=-1), None),
+        norm_q=torch.nn.Identity(),
+        norm_k=torch.nn.Identity(),
+        rotary_embedding=rotary.forward_native,
+        to_out=torch.nn.Identity(),
+        dropout=torch.nn.Identity(),
+    )
+    tf = StageWanTransformer.__new__(StageWanTransformer)
+    torch.nn.Module.__init__(tf)
+    tf.start_layer = 1
+    tf._wan = SimpleNamespace(
+        rope=WanRotaryPosEmbed(head_dim, (1, 1, 1), max_seq_len=16),
+        blocks=[None, SimpleNamespace(attn1=attention)],
+    )
+    tf._rotary = {}
+    latent = torch.zeros(shape)
+    ctx = SimpleNamespace(
+        write_raw_sink_key=True,
+        key_pool=torch.empty(tokens, heads, head_dim),
+        video_slots=torch.arange(tokens),
+    )
+    attention_key = torch.empty_like(ctx.key_pool)
+
+    def paged_attention(inputs, query, key, value, *_):
+        attention_key.copy_(key)
+        inputs.key_pool.copy_(key)
+        return query
+
+    monkeypatch.setattr("vllm_omni.diffusion.models.causvid_wan.transformer.paged_write_attn", paged_attention)
+    _wan_self_attn_with_kv(attention, hidden, tf._rotary_emb(0, latent), ctx)
+
+    transform = tf.sink_key_transform(shape, device=latent.device, dtype=latent.dtype)
+    assert not torch.equal(ctx.key_pool, attention_key)
+    torch.testing.assert_close(transform(ctx.key_pool), attention_key, rtol=0, atol=0)
+
+
 def test_cell_schedule_rejects_unknown_values():
     pipeline = _bare_pipeline()
     req = OmniDiffusionRequest(
@@ -296,8 +381,40 @@ def test_cell_schedule_accepts_known_values(name, step_replicas):
     assert plan.schedule.ordering.value == name
 
 
+@pytest.mark.parametrize("capture_sink", [False, True])
+def test_wan_attention_preserves_raw_sink_key_after_rotated_forward(monkeypatch, capture_sink):
+    hidden = torch.arange(8, dtype=torch.float32).view(1, 2, 4)
+    ctx = SimpleNamespace(
+        write_raw_sink_key=capture_sink,
+        key_pool=torch.zeros(2, 1, 4),
+        video_slots=torch.arange(2),
+    )
+    attn = SimpleNamespace(
+        num_heads=1,
+        num_kv_heads=1,
+        head_dim=4,
+        to_qkv=lambda x: (torch.cat((x, x + 1, x + 2), dim=-1), None),
+        norm_q=torch.nn.Identity(),
+        norm_k=torch.nn.Identity(),
+        rotary_embedding=lambda x, *_: -x,
+        to_out=torch.nn.Identity(),
+        dropout=torch.nn.Identity(),
+    )
+
+    def paged_attention(inputs, query, key, value, *_):
+        torch.testing.assert_close(key.flatten(1), -(hidden[0] + 1))
+        torch.testing.assert_close(value.flatten(1), hidden[0] + 2)
+        inputs.key_pool.copy_(key)
+        return query
+
+    monkeypatch.setattr("vllm_omni.diffusion.models.causvid_wan.transformer.paged_write_attn", paged_attention)
+    actual = _wan_self_attn_with_kv(attn, hidden, (torch.empty(0), torch.empty(0)), ctx)
+    torch.testing.assert_close(actual, -hidden)
+    torch.testing.assert_close(ctx.key_pool.flatten(1), (1 if capture_sink else -1) * (hidden[0] + 1))
+
+
 @pytest.mark.parametrize("persistent", [False, True])
-def test_same_step_pipeline_single_chunk_sink_matches_session_policy(persistent):
+def test_same_step_pipeline_single_chunk_sink_runs_as_separate_session_phase(persistent):
     pipeline = _bare_pipeline(step_replicas=3, history=2)
     request = OmniDiffusionRequest(
         prompt="x",
@@ -307,9 +424,61 @@ def test_same_step_pipeline_single_chunk_sink_matches_session_policy(persistent)
         ),
     )
     plan, _, _ = pipeline._plan_for(request, same_step_session=persistent)
-    produced = {plan.task(slot, rank) for slot in range(plan.num_slots) for rank in range(plan.world)}
-    assert ((0, 3, 0) in produced) is persistent
-    assert (0, 0, 0) in produced
+    assert isinstance(plan, SameStepBootstrap) is persistent
+    head = plan.head if isinstance(plan, SameStepBootstrap) else plan
+    produced = {head.task(slot, rank) for slot in range(head.num_slots) for rank in range(head.world)}
+    assert produced - {None} == {(0, step, 0) for step in range(3)}
+    if isinstance(plan, SameStepBootstrap):
+        assert [plan.sink.task(0, rank) for rank in range(plan.sink.world)] == [None, None, (0, 3, 0)]
+        assert plan.tail is None
+
+
+@pytest.mark.parametrize("chunks", [1, 4])
+def test_standalone_sink_survives_session_continuation(chunks):
+    pipeline = _bare_pipeline(history=2)
+    device = torch.device("cpu")
+    cache = NoisyKVCache(
+        ARDiffusionNoisyKVSpec(1, 1, 1, 3, 3, 2, materialize_sink_key=True),
+        dtype=torch.float32,
+        device=device,
+        layer_groups=1,
+        max_batch_size=1,
+    )
+    ctx = ARDiffusionCellContext(CellRunSpec(CellTopology(1, 1)), NoisyKVState(cache))
+    ctx.kv.set_sink_key_transform("session", torch.neg)
+    adapter = WanCell(
+        _GroupTransformer(is_layer_group_first=True, is_layer_group_last=True),
+        sampler=FlowEuler(1, shift=1.0),
+        prompt_embeds=torch.zeros(1, 8, 16),
+        latent_shape=(1, 4, 1, 2, 2),
+        seed=0,
+        device=device,
+        dtype=torch.float32,
+    )
+    req = OmniDiffusionRequest(
+        prompt="x",
+        request_id="session",
+        sampling_params=OmniDiffusionSamplingParams(
+            extra_args={"cell_schedule": "same_step", "num_denoise_steps": 1, "num_chunks": chunks}
+        ),
+    )
+    plan, _, _ = pipeline._plan_for(req, same_step_session=True)
+    assert isinstance(plan, SameStepBootstrap)
+    keep = clean_history_cells(plan.schedule, num_blocks=1)
+    ctx.enqueue("session", plan.head, chunk_tokens=3, retain=keep)
+    pipeline._run_admitted_cells(ctx, {"session": adapter}, {"session": plan})
+    assert set(adapter.finished["session"]) == set(range(chunks))
+    assert set(cache.pool.keys) == {("session", *cell) for cell in keep}
+
+    req.sampling_params.extra_args["num_chunks"] = 1
+    continuation, _, _ = pipeline._plan_for(req, chunk_base=chunks, same_step_session=True)
+    assert not isinstance(continuation, SameStepBootstrap)
+    assert expected_prior_cells(continuation.schedule) == keep
+    keep = clean_history_cells(continuation.schedule, num_blocks=1)
+    ctx.enqueue("session", continuation, chunk_tokens=3, retain=keep)
+    pipeline._run_admitted_cells(ctx, {"session": adapter}, {})
+    assert set(adapter.finished["session"]) == set(range(chunks + 1))
+    assert set(cache.pool.keys) == {("session", *cell) for cell in keep}
 
 
 @pytest.mark.parametrize("name", ["serial", "latest", "interleaved", "vertical", "same_step_kv"])
