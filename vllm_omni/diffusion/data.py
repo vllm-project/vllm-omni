@@ -3135,7 +3135,7 @@ def validate_kv_cache_dtype_vs_attention_specs(
     attention_config: "AttentionConfig | None",
     schedule: "AttentionScheduleConfig | None" = None,
 ) -> None:
-    """Reject a global attention-quant knob combined with per-backend quant precision.
+    """Validate precision selectors and precision-specific execution options.
 
     ``diffusion_kv_cache_dtype`` requests quantized attention for every layer;
     explicit ``quant.dtype_qk``, ``quant.dtype_vo`` or ``quant.precision`` overrides
@@ -3143,10 +3143,11 @@ def validate_kv_cache_dtype_vs_attention_specs(
     Execution options such as ``flashinfer_backend`` or MindIE modes may coexist
     with the global knob when no quant dtype or precision is set. Attention
     schedule profiles follow the same rule, because a scheduled step keeps the
-    global knob.
+    global knob. MindIE execution options must match the spec's precision or
+    the global precision before skip-step, skip-layer and model opt-outs apply.
+    Raise ValueError for conflicting selectors or incompatible options.
     """
-    if kv_cache_dtype in (None, "auto", "float"):
-        return
+    global_dtype = None if kv_cache_dtype in (None, "auto", "float") else kv_cache_dtype
     configs = {"diffusion_attention_config": attention_config}
     if schedule is not None:
         configs |= {
@@ -3161,12 +3162,29 @@ def validate_kv_cache_dtype_vs_attention_specs(
     for source, spec in specs:
         if not isinstance(spec, AttentionSpec) or spec.quant is None:
             continue
-        if spec.quant.dtype_qk is not None or spec.quant.dtype_vo is not None or spec.quant.precision is not None:
+        quant = spec.quant
+        if global_dtype is not None and any(
+            value is not None for value in (quant.dtype_qk, quant.dtype_vo, quant.precision)
+        ):
             raise ValueError(
                 f"diffusion_kv_cache_dtype conflicts with a {source} quant spec: "
                 "the unified knob already requests quantized attention. Remove the explicit "
                 "quant spec, or set diffusion_kv_cache_dtype to 'auto' and keep the spec."
             )
+        if spec.backend.upper() != "FLASH_ATTN":
+            continue
+        precision = quant.precision or global_dtype
+        for option, required_precision in (
+            ("fp8_fa_mode", "fp8"),
+            ("mxfp4_scale_alg", "mxfp4"),
+            ("mxfp4_dst_type_max", "mxfp4"),
+        ):
+            if getattr(quant, option) is not None and precision != required_precision:
+                raise ValueError(
+                    f"{source}: quant.{option} requires precision {required_precision!r}, "
+                    f"but resolved precision is {precision!r}. "
+                    "Set a matching quant.precision or diffusion_kv_cache_dtype, or remove the option."
+                )
 
 
 @dataclass

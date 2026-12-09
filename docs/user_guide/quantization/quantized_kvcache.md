@@ -191,8 +191,9 @@ it does not inherit `quant.precision` from the baseline configuration.
 The existing global `diffusion_kv_cache_dtype` option remains supported. When
 using it, omit `quant.precision` and supply only execution options in `quant`.
 Setting both an explicit `quant.precision` and a quantized global dtype is
-rejected at config load. Execution options such as `fp8_fa_mode` alone do not
-select a precision or enable quantization.
+rejected at config load. Execution options such as `fp8_fa_mode` require a
+matching precision selected through one of these entry points; they do not
+select a precision or enable quantization themselves.
 
 Scheduler-managed paged KV layers reject explicit `quant.precision` at startup,
 including precision selected by a role or schedule profile. Their `forward_paged`
@@ -203,7 +204,8 @@ precision for those layers or use `diffusion_kv_mode: dense_legacy`.
 other platforms reject these options during backend initialization. For CUDA
 FA3 FP8, use `quant.precision: fp8` without MindIE-SD execution options.
 
-Only non-null options for the active precision are passed to MindIE-SD:
+Non-null execution options must match the resolved precision at config load,
+including in `per_role` selections and schedule profiles:
 
 | Option | Precision | Behavior when omitted |
 | --- | --- | --- |
@@ -211,10 +213,13 @@ Only non-null options for the active precision are passed to MindIE-SD:
 | `mxfp4_scale_alg` | `mxfp4` | Installed MX quantization operator's default scaling algorithm |
 | `mxfp4_dst_type_max` | `mxfp4` | Installed MX quantization operator's default destination maximum |
 
-Changing `quant.precision` to `mxfp4` selects the MXFP4 options;
-the FP8 mode is not forwarded. Existing skip-step and skip-layer selectors
-and model opt-outs continue to choose floating-point attention with either
-precision configuration entry point.
+For example, `precision: mxfp8` with `fp8_fa_mode: C8V16_TILING512` is rejected,
+as are execution options without a selected precision. When changing the
+precision to `mxfp4`, remove `fp8_fa_mode` and use the MXFP4 options instead.
+Zero-valued options remain explicit settings and are validated and forwarded.
+This validation uses the configured precision before skip-step and skip-layer
+selectors or model opt-outs apply. Those policies continue to choose
+floating-point attention without invalidating otherwise compatible options.
 
 `C8V16_TILING512` requires batch size 1, Q/K/V head dimensions of 128, and a
 compatible MindIE-SD build with the C8V16 custom operator. It selects Q/K/V
