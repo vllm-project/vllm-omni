@@ -2058,6 +2058,10 @@ class WholeEulerCFMGraphWrapper:
         )
         return (statics, static_final_x, out_cnn_cache, out_att_cache, graph)
 
+    @staticmethod
+    def _graph_key(graph_batch, query_cap, offset, x):
+        return ("whole_euler", graph_batch, query_cap, offset, str(x.dtype), str(x.device))
+
     def _ensure_graph(
         self,
         *,
@@ -2070,7 +2074,7 @@ class WholeEulerCFMGraphWrapper:
     ) -> tuple | None:
         # One graph per (batch, capture query width, cache offset).
         # Presence of cnn/att/mask is data copied into static buffers, not a key.
-        key = ("whole_euler", graph_batch, query_cap, offset, str(x.dtype), str(x.device))
+        key = self._graph_key(graph_batch, query_cap, offset, x)
         if key in self._unsupported:
             return None
         if key in self._cache:
@@ -2130,25 +2134,31 @@ class WholeEulerCFMGraphWrapper:
             return []
         main = torch.cuda.current_stream(self.device)
         available = []
+        unused = list(self._companions)
         for lane in range(min(len(groups) - 1, self._max_companions)):
             if groups[lane + 1][0] != self.micro_batch_size:
                 break
+            width = query_cap if group_caps is None else group_caps[lane + 1]
+            key = self._graph_key(self.micro_batch_size, width, offset, x)
+            peer = next((worker for worker in unused if key in worker._cache), None)
+            if peer is not None:
+                unused.remove(peer)
+                available.append((peer._capture_stream, peer._cache[key]))
+                continue
+            if len(self._companions) >= self._max_companions or self.stats_snapshot()["cache_size"] >= self.max_graphs:
+                break
+            if self.query_widths and offset < self._att_capacity and any(key in w._cache for w in self._companions):
+                break
             try:
-                if lane == len(self._companions):
-                    if self.stats_snapshot()["cache_size"] >= self.max_graphs:
-                        break
-                    self._companions.append(self._new_companion())
-                peer = self._companions[lane]
-                if not peer.enabled:
-                    break
+                peer = self._new_companion()
                 peer._att_capacity = self._att_capacity
                 stream = peer._capture_stream
                 stream.wait_stream(main)
                 try:
                     with torch.cuda.stream(stream):
-                        key = peer._ensure_graph(
+                        captured = peer._ensure_graph(
                             graph_batch=self.micro_batch_size,
-                            query_cap=query_cap if group_caps is None else group_caps[lane + 1],
+                            query_cap=width,
                             offset=offset,
                             x=x,
                             spk_dim=spk_dim,
@@ -2156,16 +2166,15 @@ class WholeEulerCFMGraphWrapper:
                         )
                 finally:
                     main.wait_stream(stream)
-                if key is None:
-                    if not peer._cache:
-                        self._release_companions(lane)
-                        self._max_companions = lane
+                if captured is None:
+                    peer._flush()
+                    self._max_companions = len(self._companions)
                     break
+                self._companions.append(peer)
                 available.append((stream, peer._cache[key]))
             except torch.OutOfMemoryError:
-                self._release_companions(lane)
-                self._max_companions = lane
-                logger.info("Retaining %d secondary CFM workspaces after insufficient memory", lane)
+                self._max_companions = len(self._companions)
+                logger.info("Retaining %d secondary CFM workspaces after insufficient memory", self._max_companions)
                 break
         return available
 
