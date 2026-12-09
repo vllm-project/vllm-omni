@@ -633,7 +633,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                 # Put the current request back to the head of the waiting queue
                 # Note: the original queue order is preserved
                 break
-            if self.log_stats:
+            if self.collect_stats:
                 request.record_event(EngineCoreEventType.SCHEDULED, scheduled_timestamp)
             if num_computed_tokens == 0:
                 self._record_prefill_stats(request)
@@ -748,7 +748,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
             request = request_queue.pop_request()
             self.deferred_waiting.discard(request)
             self.running.append(request)
-            if self.log_stats:
+            if self.collect_stats:
                 request.record_event(EngineCoreEventType.SCHEDULED, scheduled_timestamp)
             if request.num_computed_tokens == 0:
                 self._record_prefill_stats(request)
@@ -1017,6 +1017,10 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
             generated_token_ids = sampled_token_ids[req_index] if sampled_token_ids else []
 
             scheduled_spec_token_ids = scheduler_output.scheduled_spec_decode_tokens.get(req_id)
+            if (generated_token_ids or scheduled_spec_token_ids) and getattr(
+                request, "num_output_placeholder_steps", 0
+            ) > 0:
+                request.num_output_placeholder_steps -= 1
             if scheduled_spec_token_ids and generated_token_ids:
                 num_draft_tokens = len(scheduled_spec_token_ids)
                 num_accepted = len(generated_token_ids) - 1
@@ -1035,9 +1039,10 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                 spec_decoding_stats = self.make_spec_decoding_stats(
                     spec_decoding_stats,
                     num_draft_tokens=num_draft_tokens,
-                    num_accepted_tokens=num_accepted,
-                    num_invalid_spec_tokens=scheduler_output.num_invalid_spec_tokens,
-                    request_id=req_id,
+                    num_accepted_tokens=max(num_accepted, 0),
+                    # Upstream takes ``num_verified_tokens`` and no ``request_id``; like its
+                    # out-of-tree-runner fallback, verified == scheduled drafts.
+                    num_verified_tokens=num_draft_tokens,
                 )
 
             # Free encoder inputs only after the step has actually executed.
@@ -1293,11 +1298,16 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
 
         return engine_core_outputs
 
-    def _update_request_as_session(self, session: Request, update: StreamingUpdate) -> None:
+    def _update_request_as_session(self, session: Request, update: StreamingUpdate) -> bool:
         """
         Override: Just replace the existing session with the next streaming update.
 
         Do not expend prompt id using update.
+
+        The replacement re-enters admission, so the update always reports
+        applied per the pinned upstream ``_update_request_as_session`` bool
+        contract (``_handle_stopped_request`` parks the session otherwise).
         """
         set_request_perf_chunk(session, perf_chunk_from_buffer(getattr(update, "model_intermediate_buffer", None)))
         self._replace_streaming_session(session, update)
+        return True

@@ -75,7 +75,7 @@ def test_stage_client_forwards_renderer_to_the_actual_upstream_constructor(dp_si
             client,
             config,
             object,
-            log_stats=False,
+            collect_stats=False,
             client_addresses=addresses,
             client_count=1,
             client_index=0,

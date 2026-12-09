@@ -4,7 +4,11 @@
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_omni.model_executor.models.personaplex.modeling_helium import (
     check_window_bounds_kv_cache,
@@ -39,28 +43,32 @@ def test_helium_window_matches_the_moshi_ring_before_and_after_it_wraps(context:
     assert len(_moshi_keys(5 * context + 3, context)) == context - 1
 
 
-def _kv_spec(sliding_window: int | None) -> FullAttentionSpec | SlidingWindowSpec:
+def _kv_config(sliding_window: int | None) -> object:
+    """A layer's KV config as the pin's ``Attention.get_kv_cache_config``
+    resolves it: window reach lives in the manager params, never the spec."""
     layout = {"block_size": 16, "num_kv_heads": 2, "head_size": 32, "dtype": torch.float16}
+    spec = AttentionSpec(**layout)
     if sliding_window is None:
-        return FullAttentionSpec(**layout)
-    return SlidingWindowSpec(**layout, sliding_window=sliding_window)
+        return FullAttentionManager.layer_config(spec)
+    return SlidingWindowManager.layer_config(spec, sliding_window=sliding_window)
 
 
 def test_context_past_the_window_needs_a_sliding_window_kv_cache() -> None:
-    """A call longer than the window frees its KV only under a SlidingWindowSpec
-    of Helium's window, so any other resolved spec is refused at startup."""
-    check_window_bounds_kv_cache(46_080, 3000, _kv_spec(moshi_attention_window(3000)))
-    with pytest.raises(ValueError, match="resolved FullAttentionSpec"):
-        check_window_bounds_kv_cache(46_080, 3000, _kv_spec(None))
-    with pytest.raises(ValueError, match=r"resolved SlidingWindowSpec\(sliding_window=3000\)"):
-        check_window_bounds_kv_cache(46_080, 3000, _kv_spec(3000))
+    """A call longer than the window frees its KV only under a
+    SlidingWindowManager of Helium's window, so any other resolved policy is
+    refused at startup."""
+    check_window_bounds_kv_cache(46_080, 3000, _kv_config(moshi_attention_window(3000)))
+    with pytest.raises(ValueError, match="resolved FullAttentionManager"):
+        check_window_bounds_kv_cache(46_080, 3000, _kv_config(None))
+    with pytest.raises(ValueError, match=r"resolved SlidingWindowManager\(sliding_window=3000\)"):
+        check_window_bounds_kv_cache(46_080, 3000, _kv_config(3000))
     with pytest.raises(ValueError, match="resolved NoneType"):
         check_window_bounds_kv_cache(46_080, 3000, None)
 
 
 def test_context_within_the_window_accepts_any_kv_cache() -> None:
     # No call can outgrow the window, so a backend without one is harmless.
-    check_window_bounds_kv_cache(3000, 3000, _kv_spec(None))
+    check_window_bounds_kv_cache(3000, 3000, _kv_config(None))
     check_window_bounds_kv_cache(3000, 3000, None)
 
 
