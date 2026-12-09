@@ -10,7 +10,12 @@ from cache_dit import ForwardPattern
 from diffusers.models.embeddings import TimestepEmbedding, Timesteps, get_1d_rotary_pos_embed
 from torch import nn
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import MergedColumnParallelLinear, QKVParallelLinear, RowParallelLinear
+from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
+    MergedColumnParallelLinear,
+    QKVParallelLinear,
+    RowParallelLinear,
+)
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
@@ -31,14 +36,20 @@ from vllm_omni.diffusion.layers.fused_qk_norm_rope import (
 )
 from vllm_omni.diffusion.layers.rope import RotaryEmbedding
 from vllm_omni.diffusion.models.flux.flux_transformer import FeedForward
+from vllm_omni.diffusion.models.minimax_h3.pdd import PDD_STEPS, MiniMaxH3PDDOutput
+from vllm_omni.diffusion.models.pan2.vsa2_attention import PAN2_VSA2_LAYOUT, PAN2VSA2Impl, PAN2VSA2Layout
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+
+    from vllm_omni.diffusion.models.pan2.fastpan2 import FastPAN2Contract
 
 
 # Fuse the video Q/K RMSNorm + RoPE only when a call covers at least this many tokens; below it the host launch
 # overhead dominates. Override with VLLM_OMNI_FUSED_QK_NORM_ROPE_MIN_TOKENS (0 = always fuse).
 _FUSED_MIN_TOKENS = 2048
+
+PAN2_JOINT_ATTENTION_ROLE = "pan2.joint"
 
 
 class PAN2RotaryPosEmbed(nn.Module):
@@ -143,7 +154,8 @@ class PAN2TokenRefinerBlock(nn.Module):
 class PAN2Attention(nn.Module):
     """Joint attention over ``[video; text]`` with per-stream, tensor-parallel projections.
 
-    RoPE is applied to the video stream only, before it is joined with the text stream.
+    RoPE is applied to the video stream only, before it is joined with the text stream. With ``vsa2`` (a sparse
+    FastPAN2 student) the attention is VSA2 on the ``FASTVIDEO_VSA`` backend, gated by a learned ``to_gate_compress``.
     """
 
     def __init__(
@@ -154,6 +166,7 @@ class PAN2Attention(nn.Module):
         eps: float,
         quant_config: "QuantizationConfig | None" = None,
         prefix: str = "",
+        vsa2: bool = False,
     ):
         super().__init__()
         self.head_dim = dim_head
@@ -198,6 +211,17 @@ class PAN2Attention(nn.Module):
             prefix=f"{prefix}.to_add_out",
         )
 
+        self.to_gate_compress: ColumnParallelLinear | None = None
+        if vsa2:
+            self.to_gate_compress = ColumnParallelLinear(
+                dim,
+                heads * dim_head,
+                bias=False,
+                gather_output=False,
+                return_bias=False,
+                prefix=f"{prefix}.to_gate_compress",
+            )
+
         self.rope = RotaryEmbedding(is_neox_style=False)
         self.attn = Attention(
             num_heads=self.to_qkv.num_heads,
@@ -205,6 +229,9 @@ class PAN2Attention(nn.Module):
             softmax_scale=1.0 / (dim_head**0.5),
             causal=False,
             num_kv_heads=self.to_qkv.num_kv_heads,
+            role=PAN2_JOINT_ATTENTION_ROLE,
+            role_category="self",
+            impl_overrides={"FASTVIDEO_VSA": PAN2VSA2Impl} if vsa2 else None,
         )
 
     def _project(
@@ -259,7 +286,16 @@ class PAN2Attention(nn.Module):
         encoder_hidden_states: torch.Tensor,
         image_rotary_emb: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None],
         hidden_states_mask: torch.Tensor | None = None,
+        vsa2_layout: PAN2VSA2Layout | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Joint attention of the video and text streams; ``vsa2_layout`` is required by, and only by, VSA2."""
+        vsa2_extra = {}
+        if self.to_gate_compress is not None:
+            if vsa2_layout is None:
+                raise ValueError("A sparse FastPAN2 attention needs its PAN2VSA2Layout")
+            gate_compress = self.to_gate_compress(hidden_states).unflatten(-1, (self.to_qkv.num_heads, -1))
+            vsa2_extra = {"gate_compress": gate_compress, PAN2_VSA2_LAYOUT: vsa2_layout}
+
         query, key, value = self._project(self.to_qkv, hidden_states)
         query, key = self._video_qk_norm_rope(query, key, image_rotary_emb)
 
@@ -275,6 +311,7 @@ class PAN2Attention(nn.Module):
                 joint_key=encoder_key,
                 joint_value=encoder_value,
                 joint_strategy="rear",
+                extra=vsa2_extra,
             )
             if hidden_states_mask is not None:
                 attn_metadata.attn_mask = hidden_states_mask
@@ -283,7 +320,7 @@ class PAN2Attention(nn.Module):
             query = torch.cat([query, encoder_query], dim=1)
             key = torch.cat([key, encoder_key], dim=1)
             value = torch.cat([value, encoder_value], dim=1)
-            hidden_states = self.attn(query, key, value, None)
+            hidden_states = self.attn(query, key, value, AttentionMetadata(extra=vsa2_extra) if vsa2_extra else None)
 
         hidden_states = hidden_states.flatten(2, 3).to(query.dtype)
         hidden_states, encoder_hidden_states = hidden_states.split_with_sizes(
@@ -303,6 +340,7 @@ class PAN2TransformerBlock(nn.Module):
         eps: float = 1e-6,
         quant_config: "QuantizationConfig | None" = None,
         prefix: str = "",
+        vsa2: bool = False,
     ):
         super().__init__()
         # The modulation runs in float32 and is not quantized.
@@ -312,7 +350,13 @@ class PAN2TransformerBlock(nn.Module):
         self.scale_shift_table_context = nn.Parameter(torch.zeros(6 * dim, dtype=torch.float32))
 
         self.attn = PAN2Attention(
-            dim, num_attention_heads, attention_head_dim, eps, quant_config=quant_config, prefix=f"{prefix}.attn"
+            dim,
+            num_attention_heads,
+            attention_head_dim,
+            eps,
+            quant_config=quant_config,
+            prefix=f"{prefix}.attn",
+            vsa2=vsa2,
         )
 
         self.norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=eps)
@@ -329,7 +373,9 @@ class PAN2TransformerBlock(nn.Module):
         temb: torch.Tensor,
         image_rotary_emb: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None],
         hidden_states_mask: torch.Tensor | None = None,
+        vsa2_layout: PAN2VSA2Layout | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """One dual-stream block; ``vsa2_layout`` describes the joint sequence to a VSA2 attention."""
         # The norms, their shift/scale and the gated residuals run in float32, like the modulation.
         norm_hidden_states, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.norm1(hidden_states.float(), emb=temb)
         norm_hidden_states = norm_hidden_states.type_as(hidden_states)
@@ -346,7 +392,7 @@ class PAN2TransformerBlock(nn.Module):
         ).type_as(encoder_hidden_states)
 
         attn_output, context_attn_output = self.attn(
-            norm_hidden_states, norm_encoder_hidden_states, image_rotary_emb, hidden_states_mask
+            norm_hidden_states, norm_encoder_hidden_states, image_rotary_emb, hidden_states_mask, vsa2_layout
         )
         hidden_states = (hidden_states.float() + attn_output * gate_msa.unsqueeze(1)).type_as(hidden_states)
         encoder_hidden_states = (encoder_hidden_states.float() + context_attn_output * context_gate_msa).type_as(
@@ -374,6 +420,9 @@ class PAN2Transformer3DModel(nn.Module):
 
     The video input stacks the noisy latents, the conditioning latents and a one-channel conditioning mask along
     channels, so the same model serves text-to-video and image-to-video.
+
+    A FastPAN2 student (``pdd_steps`` in its config and a ``fastpan2`` contract from its ``fastvideo_inference.json``)
+    widens ``proj_out`` to one head per fine-grid interval, fused per forward by ``pdd_step``, and attends with VSA2.
     """
 
     # The pipeline switches has_separate_cfg off when CFG parallelism runs one CFG branch per rank.
@@ -416,8 +465,16 @@ class PAN2Transformer3DModel(nn.Module):
         rope_theta: float = 256.0,
         rope_temporal_scale: float = 16 / 24,
         quant_config: "QuantizationConfig | None" = None,
+        pdd_steps: int | None = None,
+        fastpan2: "FastPAN2Contract | None" = None,
     ):
         super().__init__()
+        if (pdd_steps is None) != (fastpan2 is None):
+            raise ValueError("A PAN 2 PDD transformer (pdd_steps) and a FastPAN2 contract go together")
+        if pdd_steps is not None and pdd_steps != PDD_STEPS:
+            raise ValueError(f"FastPAN2 supports pdd_steps={PDD_STEPS}, got {pdd_steps!r}")
+        self.pdd_steps = pdd_steps
+        self.fastpan2 = fastpan2
         self.patch_size = tuple(patch_size)
         inner_dim = num_attention_heads * attention_head_dim
 
@@ -448,6 +505,7 @@ class PAN2Transformer3DModel(nn.Module):
                     context_mlp_ratio,
                     quant_config=quant_config,
                     prefix=f"transformer_blocks.{i}",
+                    vsa2=fastpan2 is not None,
                 )
                 for i in range(num_layers)
             ]
@@ -455,9 +513,14 @@ class PAN2Transformer3DModel(nn.Module):
 
         self.norm_out = AdaLayerNormContinuous(inner_dim, inner_dim, elementwise_affine=False, eps=1e-6)
         self.norm_out.linear.float()
-        self.proj_out = nn.Linear(
-            inner_dim, self.patch_size[0] * self.patch_size[1] * self.patch_size[2] * out_channels
-        )
+        patch_out_channels = self.patch_size[0] * self.patch_size[1] * self.patch_size[2] * out_channels
+        self.proj_out: nn.Linear | MiniMaxH3PDDOutput
+        if fastpan2 is None:
+            self.proj_out = nn.Linear(inner_dim, patch_out_channels)
+        else:
+            self.proj_out = MiniMaxH3PDDOutput(
+                inner_dim, patch_out_channels, shift=fastpan2.shift, params_dtype=getattr(od_config, "dtype", None)
+            )
 
     @staticmethod
     def _sp_padding_mask(batch_size: int, device: torch.device) -> torch.Tensor | None:
@@ -480,7 +543,13 @@ class PAN2Transformer3DModel(nn.Module):
         hidden_states: torch.Tensor,
         timestep: torch.Tensor,
         encoder_hidden_states: torch.Tensor,
+        pdd_step: int | None = None,
+        pdd_partition: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
+        """Predict the velocity of one step; a FastPAN2 student fuses the heads of block ``pdd_step`` of
+        ``pdd_partition`` (default: the trained partition)."""
+        if (pdd_step is None) != (self.pdd_steps is None):
+            raise ValueError("pdd_step is required by, and only by, a FastPAN2 PDD transformer")
         batch_size, _, num_frames, height, width = hidden_states.shape
         p_t, p_h, p_w = self.patch_size
         post_patch_num_frames = num_frames // p_t
@@ -517,13 +586,25 @@ class PAN2Transformer3DModel(nn.Module):
             encoder_hidden_states = block(encoder_hidden_states)
         encoder_hidden_states = encoder_hidden_states + self.context_type_embedding
 
+        vsa2_layout = None
+        if self.fastpan2 is not None:
+            vsa2_layout = PAN2VSA2Layout(
+                video_grid=(post_patch_num_frames, post_patch_height, post_patch_width),
+                text_len=encoder_hidden_states.shape[1],
+                sparsity=self.fastpan2.sparsity,
+                first_time_tile=self.fastpan2.first_time_tile,
+            )
+
         for block in self.transformer_blocks:
             hidden_states, encoder_hidden_states = block(
-                hidden_states, encoder_hidden_states, temb, image_rotary_emb, hidden_states_mask
+                hidden_states, encoder_hidden_states, temb, image_rotary_emb, hidden_states_mask, vsa2_layout
             )
 
         hidden_states = self.norm_out(hidden_states.type_as(temb), temb).type_as(hidden_states)
-        hidden_states = self.proj_out(hidden_states)
+        if pdd_step is None:
+            hidden_states = self.proj_out(hidden_states)
+        else:
+            hidden_states = self.proj_out(hidden_states, pdd_step, pdd_partition)
 
         hidden_states = hidden_states.reshape(
             batch_size, post_patch_num_frames, post_patch_height, post_patch_width, -1, p_t, p_h, p_w
