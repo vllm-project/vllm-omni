@@ -40,6 +40,19 @@ def test_full_transpose_matches_native(in_ch, out_ch, kernel, stride, padding, b
     torch.testing.assert_close(value, reference, rtol=0, atol=1e-12)
 
 
+def test_bfloat16_bias_is_added_before_rounding():
+    x = torch.tensor([[[129 / 128]]], dtype=torch.bfloat16)
+    weight = torch.tensor([[[129 / 128]]], dtype=torch.bfloat16)
+    bias = torch.tensor([-130 / 128], dtype=torch.bfloat16)
+
+    expected = F.conv_transpose1d(x.float(), weight.float(), bias.float()).to(torch.bfloat16)
+    value = _conv_transpose1d_as_conv1d(x, weight, bias, 1, 0)
+
+    assert value.dtype == torch.bfloat16
+    assert torch.equal(value, expected)
+    assert float(value.flatten()[0]) == 2.0**-14
+
+
 @pytest.mark.parametrize(
     ("channels", "ratio", "kernel"),
     [
