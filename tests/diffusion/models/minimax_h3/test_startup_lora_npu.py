@@ -22,7 +22,7 @@ from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 
-def _prepare(monkeypatch, tp_size, tp_rank):
+def prepare_a5_tp_test(monkeypatch, tp_size, tp_rank):
     if not current_omni_platform.is_npu():
         pytest.skip("requires an NPU")
     device = current_omni_platform.get_torch_device()
@@ -47,7 +47,7 @@ def test_startup_merge_npu_quantizes_original_qkv_once(
 ):
     import torch_npu
 
-    device, config = _prepare(monkeypatch, tp_size, tp_rank)
+    device, config = prepare_a5_tp_test(monkeypatch, tp_size, tp_rank)
     with set_current_vllm_config(config), torch.device(device):
         transformer = MiniMaxH3DiTModel.__new__(MiniMaxH3DiTModel)
         torch.nn.Module.__init__(transformer)
