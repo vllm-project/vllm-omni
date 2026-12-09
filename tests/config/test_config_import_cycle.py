@@ -199,3 +199,79 @@ if vllm_omni.AsyncOmni is None:
 """,
         timeout=180,
     )
+
+
+def test_duplex_encode_audio_without_pyav() -> None:
+    """First DuplexOmni encode_audio call must not require PyAV.
+
+    ``encode_audio`` only needs the pure-audio helpers from
+    ``audio_utils_mixin``, but importing that module used to execute
+    ``entrypoints.openai.__init__``, which eagerly imported ``api_server``
+    -> ``serving_video`` -> ``media_utils`` -> ``av``. The first call in
+    a process without PyAV therefore failed and silently dropped the
+    first audio chunk. See
+    https://github.com/vllm-project/vllm-omni/issues/11879.
+    """
+    _assert_isolated_import_succeeds(
+        """
+import sys
+
+sys.modules["av"] = None
+
+import numpy as np
+
+from vllm_omni.entrypoints.duplex.audio_encoding import encode_audio
+
+samples = np.zeros(2400, dtype=np.float32)
+encoded = encode_audio(samples, 24000, "pcm", None)
+if not isinstance(encoded, str) or not encoded:
+    raise SystemExit(
+        "expected encode_audio to return base64 on first call without PyAV"
+    )
+
+if "vllm_omni.diffusion.utils.media_utils" in sys.modules:
+    raise SystemExit("encode_audio eagerly imported media_utils (PyAV)")
+""",
+        timeout=180,
+    )
+
+
+def test_openai_package_lazy_exports_still_resolve() -> None:
+    """``entrypoints.openai`` re-exports must resolve after lazy loading.
+
+    The package ``__init__`` no longer eagerly imports ``api_server`` /
+    ``serving_chat`` (see #11879); the names must still resolve to the
+    same objects as direct submodule imports.
+    """
+    _assert_isolated_import_succeeds(
+        """
+from vllm_omni.entrypoints.openai import (
+    OmniOpenAIServingChat,
+    build_async_omni,
+    omni_init_app_state,
+    omni_run_server,
+)
+from vllm_omni.entrypoints.openai.api_server import (
+    build_async_omni as direct_build_async_omni,
+)
+from vllm_omni.entrypoints.openai.api_server import (
+    omni_init_app_state as direct_omni_init_app_state,
+)
+from vllm_omni.entrypoints.openai.api_server import (
+    omni_run_server as direct_omni_run_server,
+)
+from vllm_omni.entrypoints.openai.serving_chat import (
+    OmniOpenAIServingChat as DirectOmniOpenAIServingChat,
+)
+
+if omni_run_server is not direct_omni_run_server:
+    raise SystemExit("omni_run_server did not resolve to api_server export")
+if build_async_omni is not direct_build_async_omni:
+    raise SystemExit("build_async_omni did not resolve to api_server export")
+if omni_init_app_state is not direct_omni_init_app_state:
+    raise SystemExit("omni_init_app_state did not resolve to api_server export")
+if OmniOpenAIServingChat is not DirectOmniOpenAIServingChat:
+    raise SystemExit("OmniOpenAIServingChat did not resolve to serving_chat export")
+""",
+        timeout=180,
+    )
