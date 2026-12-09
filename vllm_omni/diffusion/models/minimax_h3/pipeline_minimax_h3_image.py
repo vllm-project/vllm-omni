@@ -76,6 +76,7 @@ from .minimax_h3_transformer import MiniMaxH3DiTModel, MiniMaxH3RefinedText
 from .packed_sequence import minimax_h3_packed_sequence_ref2va_blocks
 from .packed_tokens import minimax_h3_patchify_video_latent, minimax_h3_unpatchify_video_tokens
 from .pipeline_minimax_h3 import MiniMaxH3Pipeline, _broadcast_tensor, _dit_rank_world
+from .reference_isolation import reference_isolation_enabled
 
 logger = init_logger(__name__)
 
@@ -440,6 +441,7 @@ class MiniMaxH3ImagePipeline(
                     "Text reuse requires native unquantized CUDA Flash TP2/USP1/DP1",
                 )
         independent = self.transformer.independently_managed_offload_paths()
+        self._prefill_adaln = bool(independent) and get_tensor_model_parallel_world_size() == 1
         if retain:
             from vllm_omni.diffusion.offloader.config import resolve_offload
 
@@ -759,6 +761,17 @@ class MiniMaxH3ImagePipeline(
         sigmas = minimax_h3_image_run_sigmas(self.pdd_sigmas)
         sigma_values = torch.tensor(sigmas, dtype=torch.float32, device=self.device)
         deltas = sigma_values[:-1] - sigma_values[1:]
+        adaln_steps = ()
+        if self._prefill_adaln and not reference_isolation_enabled(self.od_config):
+            adaln_steps = self.transformer.prefill_adaln_projections(
+                branch.unique_step_timesteps(
+                    t_video=1.0 - sigma,
+                    t_audio=1.0 - sigma,
+                    imgvid_cond_timestep=MINIMAX_H3_IMGVID_COND_TIMESTEP,
+                    audio_ref_cond_timestep=1.0,
+                )[0]
+                for sigma in sigmas[:num_steps]
+            )
         refined_text = None
         if self._reuse_refined_text and not grids:
             if self.training or torch.is_grad_enabled():
@@ -783,6 +796,7 @@ class MiniMaxH3ImagePipeline(
                 velocity, _ = self.transformer(
                     pdd_step=step,
                     refined_text=refined_text,
+                    adaln_step=adaln_steps[step] if adaln_steps else None,
                     **kwargs,
                 )
                 _euler_target_step(video_rows, velocity, n_cond, deltas[step])
