@@ -3075,27 +3075,6 @@ def test_pre_sharded_groups_require_component_sources(mocker):
     index.assert_not_called()
 
 
-def test_block_local_pre_sharded_rejects_load_time_weight_fusion_before_source_planning() -> None:
-    from vllm_omni.diffusion.distributed.hsdp import HSDPInferenceConfig
-    from vllm_omni.diffusion.model_loader import checkpoint_load_proxy
-
-    model = nn.Module()
-    model.transformer = nn.Linear(2, 2, bias=False)
-    model.transformer._hsdp_shard_conditions = [lambda _name, _module: False]
-    model.transformer._hsdp_pre_sharded_block_load = True
-    model.lora_is_fused = True
-    discovered = PipelineModules(
-        dits=[model.transformer], dit_names=["transformer"], encoders=[], encoder_names=[], vaes=[]
-    )
-    loader = _make_loader_with_weights([])
-    config = HSDPInferenceConfig(enabled=True, hsdp_shard_size=2)
-
-    with patch.object(loader, "_get_weight_sources") as get_sources:
-        with pytest.raises(ValueError, match="load-time weight fusion"):
-            checkpoint_load_proxy.load_with_checkpoint_proxies(loader, model, discovered, config, torch.device("cpu"))
-        get_sources.assert_not_called()
-
-
 def test_pre_sharded_groups_apply_model_remap(tmp_path):
     from vllm_omni.diffusion.model_loader.checkpoint_load_proxy import _plan_checkpoint_groups
     from vllm_omni.diffusion.offloader.module_collector import PipelineModules

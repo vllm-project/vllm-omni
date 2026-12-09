@@ -134,8 +134,6 @@ def _plan_checkpoint_groups(
         raise ValueError("No DiT modules discovered for HSDP sharding")
     if int(getattr(loader.parallel_config, "tensor_parallel_size", 1)) != 1:
         raise ValueError("Pre-sharded checkpoint proxies require tensor_parallel_size=1")
-    if getattr(model, "lora_is_fused", False):
-        raise ValueError("Block-local pre_sharded weight loading does not support load-time weight fusion")
     sources = loader._get_weight_sources(model)
     expected_prefixes = {f"{name}." for name in root_names}
     available_prefixes = {source.prefix for source in sources}
@@ -150,9 +148,8 @@ def _plan_checkpoint_groups(
             raise ValueError(f"Model {type(root).__name__} has no _hsdp_shard_conditions defined")
         if not getattr(root, "_hsdp_pre_sharded_block_load", False):
             # Per-group loading bypasses the DiT root's load_weights for block
-            # tensors. A root that renames, fuses or transforms block weights
-            # only there would load incomplete or wrong values, so each model
-            # opts in after its block-local loading is verified.
+            # tensors. The model's opt-in covers its active configuration and
+            # requires every block-weight transform to run during the group's load.
             raise ValueError(
                 f"Model {type(root).__name__} has not declared block-local weight loading safe for "
                 "hsdp_weight_load_strategy='pre_sharded' (_hsdp_pre_sharded_block_load)"
