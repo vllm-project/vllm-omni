@@ -627,6 +627,43 @@ async def test_chat_requested_audio_requires_decodable_frames(mocker: MockerFixt
 
 
 @pytest.mark.asyncio
+async def test_seed_tts_chat_audio_icl_uses_only_nonempty_audio_chunks(mocker: MockerFixture) -> None:
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as pcm:
+        pcm.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+        pcm.writeframes(b"\x00\x00" * 240)
+    audio = base64.b64encode(buffer.getvalue()).decode()
+    stream = [
+        create_sse_chunk({"modality": modality, "choices": [{"delta": {"content": content}}]})
+        for modality, content in [
+            ("audio", audio),
+            ("audio", ""),
+            ("text", "hello"),
+            ("audio", audio),
+            ("audio", audio),
+        ]
+    ]
+    stream.append(b"data: [DONE]\n\n")
+    session = mocker.Mock()
+    session.post.return_value = MockResponse(200, stream)
+    now = 10.0
+
+    async def timed_reads():
+        nonlocal now
+        for now, chunk in zip([10.2, 10.23, 10.25, 10.26, 10.41, 10.5], stream, strict=True):
+            yield chunk
+
+    mocker.patch.object(session.post.return_value, "iter_any", timed_reads)
+    mocker.patch.object(patch, "time", SimpleNamespace(perf_counter=lambda: now))
+
+    output = await async_request_openai_chat_omni_completions(_seed_tts_request_func_input(), session)
+
+    assert output.success
+    assert output.audio_ttfp == pytest.approx(0.2)
+    assert output.audio_chunk_intervals_s == pytest.approx([0.06, 0.15])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status", [200, 503], ids=["sse", "http"])
 async def test_retryable_cache_error_retries_before_output(mocker: MockerFixture, status):
     request_input = RequestFuncInput(

@@ -1161,6 +1161,8 @@ class MixRequestFuncOutput(RequestFuncOutput):
     # Request start to receipt of the last non-empty audio payload; None for
     # backends without this request-level clock (e.g. multi-turn duplex).
     audio_latency: float | None = None
+    # Client-side arrival gaps between non-empty audio payloads, in seconds.
+    audio_chunk_intervals_s: list[float] | None = None
     audio_frames: int = 0
     audio_rtf: float = 0.0
     audio_stream_details: AudioStreamDetails | None = None
@@ -2214,6 +2216,7 @@ async def async_request_openai_chat_omni_completions(
         output.audio_ttfp = 0.0
         output.audio_duration = 0.0
         output.audio_latency = None
+        output.audio_chunk_intervals_s = None
         output.audio_frames = 0
         output.audio_rtf = 0.0
         output.text_latency = 0.0
@@ -2249,6 +2252,8 @@ async def async_request_openai_chat_omni_completions(
                         if not chunk_bytes:
                             continue
 
+                        # Events delivered in one read share an arrival time.
+                        chunk_received_at = time.perf_counter()
                         messages = handler.add_chunk(chunk_bytes)
                         for message in messages:
                             if type(message) is bytes:
@@ -2330,9 +2335,17 @@ async def async_request_openai_chat_omni_completions(
                                         if isinstance(delta.get("audio"), dict):
                                             content = delta["audio"].get("data")
                                         if content:
+                                            # Gaps are between successive non-empty audio payloads.
+                                            audio_arrival = chunk_received_at - st
+                                            if output.audio_latency is not None:
+                                                if output.audio_chunk_intervals_s is None:
+                                                    output.audio_chunk_intervals_s = []
+                                                output.audio_chunk_intervals_s.append(
+                                                    audio_arrival - output.audio_latency
+                                                )
                                             if output.audio_ttfp == 0.0:
-                                                output.audio_ttfp = timestamp - st
-                                            output.audio_latency = timestamp - st
+                                                output.audio_ttfp = audio_arrival
+                                            output.audio_latency = audio_arrival
                                             audio_bytes = base64.b64decode(content)
                                             if response_format == "wav":
                                                 try:
@@ -4639,6 +4652,8 @@ async def benchmark(
         result["duplex_metric_aggregation"] = _DUPLEX_METRIC_AGGREGATION
 
     if task_type == TaskType.GENERATION:
+        if defs.AUDIO_ICL in result_percentile_metrics:
+            result["num_audio_icl_samples"] = metrics.num_audio_icl_samples
         for metric in result_percentile_metrics:
             process_one_metric(metric)
     else:

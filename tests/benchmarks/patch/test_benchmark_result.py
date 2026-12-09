@@ -99,7 +99,7 @@ def test_last_audio_survives_benchmark_export(monkeypatch, tmp_path, backend, in
             disable_tqdm=True,
             num_warmups=0,
             profile=False,
-            selected_percentile_metrics=["e2el", "audio_rtf", "audio_duration"],
+            selected_percentile_metrics=["e2el", "audio_rtf", "audio_duration", "audio_icl"],
             selected_percentiles=[50.0],
             ignore_eos=False,
             goodput_config_dict={},
@@ -114,6 +114,13 @@ def test_last_audio_survives_benchmark_export(monkeypatch, tmp_path, backend, in
     assert saved["completed"] == 1
     assert saved["mean_e2el_ms"] == 3000
     assert saved["mean_audio_rtf"] == 0.5
+    if backend == "chat":
+        assert saved["num_audio_icl_samples"] == 1
+        assert saved["mean_audio_icl_ms"] == 500.0
+        assert saved["p50_audio_icl_ms"] == 500.0
+    else:
+        assert saved["num_audio_icl_samples"] == 0
+        assert "mean_audio_icl_ms" not in saved
     expected_audio: list[dict[str, float] | None] = [{"audio_duration_s": 2.0, "audio_latency_s": 1.0}]
     if include_failed:
         expected_audio.append(None)
@@ -256,6 +263,66 @@ def test_benchmark_result_preserves_tpot_sample_count(monkeypatch, measured, sel
         assert saved_result["mean_tpot_ms"] == pytest.approx(10.0)
     else:
         assert "mean_tpot_ms" not in saved_result
+
+
+@pytest.mark.parametrize("selected", [True, False])
+def test_benchmark_result_reports_client_audio_icl(monkeypatch, selected):
+    async def request_func(request_func_input, **kwargs):
+        if request_func_input.prompt == "fail":
+            return patch.MixRequestFuncOutput(success=False, error="stream failed", audio_chunk_intervals_s=[9.0])
+        return patch.MixRequestFuncOutput(
+            success=True,
+            prompt_len=2,
+            output_tokens=3,
+            generated_text="hello world!",
+            start_time=time.perf_counter(),
+            ttft=0.01,
+            latency=0.03,
+            text_latency=0.03,
+            itl=[0.01, 0.01],
+            audio_chunk_intervals_s=[0.06, 0.15],
+        )
+
+    monkeypatch.setitem(patch.ASYNC_REQUEST_FUNCS, "test-audio-icl", request_func)
+    result = asyncio.run(
+        patch.benchmark(
+            task_type=TaskType.GENERATION,
+            endpoint_type="test-audio-icl",
+            api_url="http://unused/v1/chat/completions",
+            base_url="http://unused",
+            model_id="test-model",
+            model_name="test-model",
+            tokenizer=None,
+            input_requests=[
+                SampleRequest(prompt=prompt, prompt_len=2, expected_output_len=3) for prompt in ("hi", "fail")
+            ],
+            logprobs=None,
+            request_rate=float("inf"),
+            burstiness=1.0,
+            disable_tqdm=True,
+            num_warmups=0,
+            profile=False,
+            selected_percentile_metrics=["audio_icl"] if selected else [],
+            selected_percentiles=[50.0],
+            ignore_eos=False,
+            goodput_config_dict={},
+            max_concurrency=1,
+            lora_modules=None,
+            extra_headers=None,
+            extra_body=None,
+            ready_check_timeout_sec=0,
+        )
+    )
+    saved_result = json.loads(json.dumps(result, allow_nan=False))
+    assert saved_result["completed"] == 1
+    if selected:
+        assert saved_result["num_audio_icl_samples"] == 2
+        assert saved_result["mean_audio_icl_ms"] == pytest.approx(105.0)
+        assert saved_result["median_audio_icl_ms"] == pytest.approx(105.0)
+        assert saved_result["p50_audio_icl_ms"] == pytest.approx(105.0)
+    else:
+        assert "num_audio_icl_samples" not in saved_result
+        assert "mean_audio_icl_ms" not in saved_result
 
 
 def test_benchmark_result_flattens_duplex_per_response_latency(monkeypatch):
