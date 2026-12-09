@@ -315,6 +315,7 @@ class StagePool:
         self._route_code2wav_by_load = stage_id == 2 and routing_policy == "adaptive_secondary"
         self.route_by_reference = stage_id == 2 and routing_policy == "reference"
         self._next_reference_replica = 0
+        self._used_reference_replicas: set[int] = set()
         self._reference_replicas: OrderedDict[bytes, int] = OrderedDict()
         self._code2wav_primary_weight = 2.5
         self._code2wav_secondary_limit = 16
@@ -1146,12 +1147,16 @@ class StagePool:
         load = self._replica_load()
         minimum = min(load[r] for r in live)
         previous = self._reference_replicas.pop(key, None)
-        if previous in live and load[previous] <= minimum + 2:
+        # Serial requests can repeat one reference and leave other workers'
+        # encoder graphs cold. Give each idle worker one initial request.
+        unused = [r for r in live if r not in self._used_reference_replicas] if not any(load[r] for r in live) else []
+        if not unused and previous in live and load[previous] <= minimum + 2:
             chosen = previous
         else:
-            candidates = [r for r in live if load[r] == minimum]
+            candidates = unused or [r for r in live if load[r] == minimum]
             chosen = next((r for r in candidates if r >= self._next_reference_replica), candidates[0])
             self._next_reference_replica = chosen + 1
+        self._used_reference_replicas.add(chosen)
         self._reference_replicas[key] = chosen
         if len(self._reference_replicas) > 64:
             self._reference_replicas.popitem(last=False)

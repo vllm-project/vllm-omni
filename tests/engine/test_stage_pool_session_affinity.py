@@ -513,6 +513,17 @@ def test_reference_route_respects_load_and_explicit_placement(mocker):
     assert pool.select_reference_replica("first", ref) is None
 
 
+def test_serial_repeated_reference_visits_idle_workers_then_reuses_last(mocker):
+    pool = _pool(mocker, replicas=4)
+    ref = torch.zeros(1)
+    for i, expected in enumerate((0, 1, 2, 3, 3)):
+        request = str(i)
+        assert pool.select_reference_replica(request, ref) == expected
+        pool.bind_requested_replica(request, expected)
+        pool.release_binding(request)
+    assert pool.select_reference_replica("new", ref + 1) == 0
+
+
 def test_serial_cold_references_rotate_across_idle_replicas(mocker):
     pool = _pool(mocker, replicas=4)
     placements = []
