@@ -11,7 +11,7 @@ from tests.helpers.mark import hardware_marks
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 _ASCEND = pytest.param("npu", marks=hardware_marks(res={"npu": "A2"}, num_cards=1))
-_CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1))
+_CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1))
 _shared_devices = pytest.mark.parametrize("device", [_ASCEND, _CUDA], indirect=True)
 
 
@@ -21,8 +21,8 @@ def device(request: pytest.FixtureRequest) -> torch.device:
         pytest.importorskip("torch_npu")
         if not torch.npu.is_available():
             pytest.skip("Requires an Ascend NPU")
-    elif torch.version.cuda is None or not torch.cuda.is_available():
-        pytest.skip("Requires NVIDIA CUDA")
+    elif not torch.cuda.is_available():
+        pytest.skip("Requires a CUDA or ROCm GPU")
     return torch.device(request.param, 0)
 
 
