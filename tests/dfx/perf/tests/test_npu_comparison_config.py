@@ -210,9 +210,20 @@ def test_h100_adapter_keeps_cuda_mark(name):
         assert deploy_path.name == "sgl_qwen3_omni.yaml"
         assert deploy["config_cls"] == "Qwen3OmniSpeechPipelineConfig"
         assert "processes" not in deploy
-        assert [deploy["stages"][stage]["gpu"] for stage in ("thinker", "talker_ar", "code2wav")] == [0, 1, 1]
+        assert [deploy["stages"][stage]["gpu"] for stage in ("thinker", "talker_ar", "code2wav")] == [0, 1, 0]
+        assert deploy["stages"]["code2wav"]["factory"] == {
+            "initial_codec_chunk_frames": 0,
+            "stream_chunk_size": 10,
+            "left_context_size": 25,
+        }
+        assert deploy["stages"]["talker_ar"]["factory"] == {
+            "codec_coalesce_first_frames": 0,
+            "codec_coalesce_early_frames": 10,
+            "codec_coalesce_frames": 10,
+        }
         assert deploy["stages"]["audio_encoder"]["gpu"] == 0
         assert deploy["stages"]["thinker"]["engine"]["disable_radix_cache"] is True
+        assert deploy["stages"]["talker_ar"]["engine"]["disable_radix_cache"] is True
         assert all(item["backend"] == "openai-chat-omni" for item in by_name.values())
         assert all(item["endpoint"] == "/v1/chat/completions" for item in by_name.values())
     elif name == "qwen3-omni-duplex":
@@ -229,7 +240,7 @@ def test_h100_adapter_keeps_cuda_mark(name):
         deploy = yaml.safe_load(
             (resolver.ROOT / "tests/dfx/perf/deploy/sgl_qwen3_omni.yaml").read_text(encoding="utf-8")
         )
-        assert [deploy["stages"][stage]["gpu"] for stage in ("thinker", "talker_ar", "code2wav")] == [0, 1, 1]
+        assert [deploy["stages"][stage]["gpu"] for stage in ("thinker", "talker_ar", "code2wav")] == [0, 1, 0]
         assert "processes" not in deploy
     elif name == "qwen3-tts":
         assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == ("seed-tts", [64], [128])

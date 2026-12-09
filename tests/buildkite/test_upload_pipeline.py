@@ -466,7 +466,17 @@ def test_qwen3_omni_comparison_matches_seed_tts_source() -> None:
         "audio_encoder": 0,
         "thinker": 0,
         "talker_ar": 1,
-        "code2wav": 1,
+        "code2wav": 0,
+    }
+    assert deploy["stages"]["code2wav"]["factory"] == {
+        "initial_codec_chunk_frames": 0,
+        "stream_chunk_size": 10,
+        "left_context_size": 25,
+    }
+    assert deploy["stages"]["talker_ar"]["factory"] == {
+        "codec_coalesce_first_frames": 0,
+        "codec_coalesce_early_frames": 10,
+        "codec_coalesce_frames": 10,
     }
     by_name = {item["name"]: item for item in config["benchmark_params"]}
     assert list(by_name) == ["async-prefix-seed-tts-c1", "async-prefix-seed-tts-c64"]
