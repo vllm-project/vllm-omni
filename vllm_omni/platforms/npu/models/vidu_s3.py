@@ -15,9 +15,20 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+from vllm.logger import init_logger
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import ExpertRouting
+
+
+logger = init_logger(__name__)
+
+
+def supports_avatar_acceleration(device: torch.device) -> bool:
+    """Match the Ascend model validated with both accelerated Avatar variants."""
+    import torch_npu
+
+    return torch_npu.npu.get_device_name(device).startswith("Ascend910B4")
 
 
 @contextmanager
@@ -331,11 +342,16 @@ def native_int8_linear(x: Tensor, weight: Tensor, scale: Tensor, group_size: int
     return output.reshape(*x.shape[:-1], weight.shape[-1]).to(x.dtype)
 
 
-def load_native_w4_cache(model: nn.Module, checkpoint: Path, root: Path, *, tp_rank: int, tp_size: int) -> None:
-    """Replace eligible CPU weight buffers with this rank's packed native layout."""
+def load_native_w4_cache(model: nn.Module, checkpoint: Path, *, tp_rank: int, tp_size: int) -> None:
+    """Use the checkpoint's optional Ascend G16 cache when present."""
+    root = checkpoint.parent / "ascend_g16"
+    manifest_path = root / "manifest.json"
+    if not manifest_path.is_file():
+        return
+
     from vllm_omni.diffusion.models.vidu_s3.layers import GroupedW4A8Linear, W4A8Linear
 
-    manifest = json.loads((root / "manifest.json").read_text())
+    manifest = json.loads(manifest_path.read_text())
     checkpoint_sha = hashlib.sha256(checkpoint.read_bytes()).hexdigest()
     if manifest["schema"] != 1 or manifest["source_index_sha256"] != checkpoint_sha:
         raise ValueError("The Vidu G16 cache does not belong to the selected checkpoint")
@@ -368,6 +384,8 @@ def load_native_w4_cache(model: nn.Module, checkpoint: Path, root: Path, *, tp_r
         if original != expected:
             stored = stored[tp_rank]
         module.weight = stored.unsqueeze(0) if stored.ndim == 2 else stored
+    if tp_rank == 0:
+        logger.info("Loaded Vidu Pro Ascend G16 cache", extra={"cache_dir": str(root)})
 
 
 def native_g16_linear(

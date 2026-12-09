@@ -30,8 +30,8 @@ def test_prepack_preserves_signed_values_and_native_order(tmp_path: Path, monkey
     shard = "weights.safetensors"
     save_file(tensors, checkpoint / shard)
     (checkpoint / "model.safetensors.index.json").write_text(json.dumps({"weight_map": dict.fromkeys(tensors, shard)}))
-    output = tmp_path / "cache"
-    monkeypatch.setattr(sys, "argv", ["prepack.py", str(checkpoint), str(output)])
+    output = checkpoint / "ascend_g16"
+    monkeypatch.setattr(sys, "argv", ["prepack.py", str(checkpoint)])
     main()
 
     manifest = json.loads((output / "manifest.json").read_text())

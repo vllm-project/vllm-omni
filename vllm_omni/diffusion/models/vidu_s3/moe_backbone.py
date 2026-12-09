@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import math
-import os
 from collections.abc import Sequence
 from pathlib import Path
 from typing import NamedTuple, TypedDict
@@ -159,10 +158,10 @@ class ViduS3MoEBackbone(nn.Module):
             self.final_layer = FinalLayer(hidden, config["video_channels"])
         tp_rank = dist.get_rank(tp_group) if tp_group is not None else 0
         load_weights(self, self.path, tp_rank=tp_rank, tp_size=tp_size)
-        if ascend_fast_mode(self.device) and (cache_dir := os.getenv("VIDU_G16_PREPACK_DIR")):
+        if ascend_fast_mode(self.device):
             from vllm_omni.platforms.npu.models.vidu_s3 import load_native_w4_cache
 
-            load_native_w4_cache(self, self.path, Path(cache_dir), tp_rank=tp_rank, tp_size=tp_size)
+            load_native_w4_cache(self, self.path, tp_rank=tp_rank, tp_size=tp_size)
 
         precompute_device = self.device if ascend_fast_mode(self.device) else torch.device("cpu")
         if precompute_device.type == "npu":

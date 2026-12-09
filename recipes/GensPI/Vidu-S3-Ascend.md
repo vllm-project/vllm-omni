@@ -139,36 +139,35 @@ H.264 frames at 24 fps, or about 1.04 seconds of video.
 These runs cover short offline generation. Longer clips and real-time
 interaction require separate validation.
 
-## Experimental Avatar acceleration
+## Avatar acceleration on 910B4
 
-Set `VIDU_ASCEND_FAST_MODE=1` before starting the Ascend worker. The mode
-uses BF16 activations with the checkpoint's groupwise INT8 weights, runs
-AdaLN precomputation on the device and overlaps the MP4 encode with generation.
+Avatar selects the accelerated path on 910B4. It uses BF16 activations with
+the checkpoint's groupwise INT8 weights, runs AdaLN precomputation on the
+device, and overlaps MP4 encoding with generation.
 The optional Pro packed layout also uses BF16 activations with the original
-4-bit weights and G16 scales. Outputs can differ from the default path.
+4-bit weights and G16 scales. Outputs can differ from the original W8A8 and
+W4A8 paths.
 
 For Mini, set `task = "avatar"`, `size = "mini"`, and change the example
 to `model_config["text_encoder_device"] = "npu:1"` and `parallelism = {}`.
 Expose two 910B4 devices. One runs video generation and the other runs
 T5Gemma and DAC audio conditioning.
 
-For Pro, expose four 910B4 devices and keep TP4. Create the native layout
-once from the local, indexed Avatar Pro backbone. Run from the repository
-root with Python and NumPy.
+For Pro, expose four 910B4 devices and keep TP4. To enable the native G16
+backbone, prepare its cache once from the local, indexed Avatar Pro
+checkpoint. Run from the repository root with Python and NumPy.
 
 ```bash
 python tools/vidu_s3/prepack.py \
-  /path/to/Vidu-S3/avatar-pro/backbone/quantized \
-  /path/to/new-vidu-g16-cache
-export VIDU_G16_PREPACK_DIR=/path/to/new-vidu-g16-cache
-export VIDU_ASCEND_FAST_MODE=1
+  /path/to/Vidu-S3/avatar-pro/backbone/quantized
 ```
 
-The cache is separate from the snapshot and needs approximately 67 GB for
-the released Avatar Pro weights. Use a new cache directory each time the
-checkpoint changes. The prepack tool defaults to 16 CPU threads. Set
-`--workers` to control CPU use on shared hosts. The runtime can reuse the
-cache across process starts.
+The tool creates an `ascend_g16/` directory next to the backbone's safetensors
+index. Pro discovers that cache at load time. Without a cache, the backbone
+uses the original W4A8 projection path. The cache needs approximately 67 GB
+for the released weights and can be reused across process starts. Rebuild the
+cache for a different checkpoint. Set `--workers` to change the default of
+16 CPU threads.
 
 To reproduce the long Avatar benchmark with the
 [official example assets](https://github.com/shengshu-ai/Vidu-S3/tree/main/assets),

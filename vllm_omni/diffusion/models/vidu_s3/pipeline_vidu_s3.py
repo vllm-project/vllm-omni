@@ -79,7 +79,7 @@ from .utils import (
     ViduS3AvatarRefinerRequest,
     ViduS3EditingBackboneRequest,
     ViduS3EditingRefinerRequest,
-    ascend_fast_mode,
+    ascend_avatar_acceleration,
     parse_prompt_timeline,
     watermark_frames,
 )
@@ -207,8 +207,11 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         validate_parallelism(od_config, self.variant)
 
         self.device = get_local_device()
-        if self.task != "avatar" and ascend_fast_mode(self.device):
-            raise ValueError("VIDU_ASCEND_FAST_MODE is currently validated for Avatar only")
+        self.ascend_avatar_fast = False
+        if self.task == "avatar" and self.device.type == "npu":
+            from vllm_omni.platforms.npu.models.vidu_s3 import supports_avatar_acceleration
+
+            self.ascend_avatar_fast = supports_avatar_acceleration(self.device)
         self.loaded = False
 
         # Component holders; populated by ensure_loaded().
@@ -288,7 +291,7 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
 
         # ── audio components (Avatar only) ────────────────────────────────────
         if self.task == "avatar" and conditioning_rank:
-            audio_device = self.text_encoder_device if ascend_fast_mode(self.device) else torch.device("cpu")
+            audio_device = self.text_encoder_device if self.ascend_avatar_fast else torch.device("cpu")
             self.audio_vae = DacAudioVAE(self.model_root / "audio_vae", device=audio_device)
             local_w2v = self.model_root / "local" / "wav2vec"
             w2v_path = str(local_w2v) if local_w2v.is_dir() else HF_WAV2VEC
@@ -352,10 +355,10 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
     # ── forward ──────────────────────────────────────────────────────────────
 
     def forward(self, request: DiffusionRequestBatch) -> DiffusionOutput:
-        if ascend_fast_mode(self.device):
+        if self.ascend_avatar_fast:
             from vllm_omni.platforms.npu.models.vidu_s3 import fast_runtime_settings
 
-            with fast_runtime_settings():
+            with ascend_avatar_acceleration(), fast_runtime_settings():
                 return self._forward(request)
         return self._forward(request)
 
@@ -491,7 +494,7 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
 
         # ── stage: refiner + causal VAE decode ────────────────────────────────
         output_rank = group.rank == 0
-        if task == "avatar" and ascend_fast_mode(self.device):
+        if self.ascend_avatar_fast:
             waveform = soundtrack.cpu().float().numpy() if output_rank else None
             sample_rate = 48_000
             encoder = (

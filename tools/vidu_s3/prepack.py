@@ -81,11 +81,12 @@ def _write_packed(
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("source", type=Path)
-    p.add_argument("output", type=Path)
+    p.add_argument("output", type=Path, nargs="?", help="output directory (default: ascend_g16 under source)")
     p.add_argument("--workers", type=int, default=16, help="number of CPU worker threads (default: 16)")
     args = p.parse_args()
     if args.workers < 1:
         p.error("--workers must be positive")
+    output_dir = args.output if args.output is not None else args.source / "ascend_g16"
     index_bytes = (args.source / "model.safetensors.index.json").read_bytes()
     weight_map = json.loads(index_bytes)["weight_map"]
     weights = [
@@ -95,7 +96,7 @@ def main() -> None:
     ]
     if not weights:
         raise ValueError("No packed W4 weights in the Pro checkpoint index")
-    args.output.mkdir(parents=True)
+    output_dir.mkdir(parents=True)
     entries = {}
     start = time.perf_counter()
     with ExitStack() as stack:
@@ -126,7 +127,7 @@ def main() -> None:
                 continue
             begin, end = tensor_range(w, w_start, w_header[name])
             size = end - begin
-            target = args.output / (name + ".i32")
+            target = output_dir / (name + ".i32")
             _write_packed(w, begin, size, shape, target, workers)
             entries[name] = {
                 "checkpoint_shape": shape,
@@ -148,9 +149,9 @@ def main() -> None:
         "repack_s": time.perf_counter() - start,
         "unconverted_weights": len(weights) - len(entries),
     }
-    pending = args.output / "manifest.tmp"
+    pending = output_dir / "manifest.tmp"
     pending.write_text(json.dumps(outcome, indent=2) + "\n")
-    pending.replace(args.output / "manifest.json")
+    pending.replace(output_dir / "manifest.json")
     print(json.dumps({name: value for name, value in outcome.items() if name != "weights"}), flush=True)
 
 
