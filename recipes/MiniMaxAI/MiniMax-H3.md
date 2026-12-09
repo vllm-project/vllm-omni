@@ -654,8 +654,11 @@ vllm-omni serve /models/10eros-max/10Eros_Max_h3_TURBO-hybrid_beta5.safetensors 
   store the AdaLN projections in FP16). INT8 and W4A8 single files are
   rejected at load time. The exact AdaLN sidecar cache (below) is disabled for
   single files; the runtime AdaLN cache still applies.
-- Validated profile: TP2 + distributed layerwise offload, the command above.
-  File-backed DiT offload is rejected at startup for single files.
+- Validated profiles: TP2 + distributed layerwise offload (the command above),
+  and one GPU with `--num-gpus 1 --diffusion-offload-config
+  '{"mode":"layer","components":["dit","text_encoder"]}'` (about 13 GiB peak
+  HBM at 640×352). File-backed DiT offload is rejected at startup for single
+  files.
 
 In the [disaggregated deployments](MiniMax-H3-Disaggregated.md), the DiT
 stage loads the file and the encoder and VAE-decode stages load the shared
