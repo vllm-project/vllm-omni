@@ -84,7 +84,6 @@ def reference_precision(device: torch.device) -> Iterator[None]:
             stack.callback(setattr, torch.backends.cudnn, "allow_tf32", torch.backends.cudnn.allow_tf32)
             torch.backends.cudnn.allow_tf32 = False
         elif device.type == "npu":
-            # torch_npu registers this namespace before an NPU encoder is created.
             accelerator = getattr(torch, "npu")
             for name in ("conv", "matmul"):
                 backend = getattr(accelerator, name)
