@@ -3,18 +3,24 @@
 """Build a disposable native-layout cache from local immutable Pro weight shards."""
 
 import argparse
-import ctypes
 import hashlib
 import json
 import math
 import mmap
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from pathlib import Path
 
+import numpy as np
+from numpy.typing import NDArray
 
-def pointer(mapping: mmap.mmap, offset: int) -> int:
-    return ctypes.addressof(ctypes.c_uint8.from_buffer(mapping, offset))
+# Convert each sign-magnitude nibble to its four-bit two's-complement code.
+_nibbles = np.arange(16, dtype=np.int16)
+_signed = np.where(_nibbles < 8, _nibbles, -(_nibbles & 7)) & 15
+_SIGNED_BYTES = ((_signed[:, None] << 4) | _signed[None, :]).astype(np.uint8)
+_SIGNED_BYTES = _SIGNED_BYTES.ravel()
+_CHANNEL_GROUPS_PER_TILE = 32
 
 
 def header(mapping: mmap.mmap) -> tuple[dict, int]:
@@ -35,38 +41,49 @@ def tensor_range(mapping: mmap.mmap, start: int, tensor: dict) -> tuple[int, int
     return start + begin, start + end
 
 
-def selftest(lib: ctypes.CDLL) -> None:
-    width, k_half, leading = 16, 128, 2
-    n8 = width // 8
-    packed = bytes((j * 129 + 45) % 256 for j in range(leading * width * k_half))
-    source = (ctypes.c_uint8 * len(packed)).from_buffer_copy(packed)
-    native = (ctypes.c_uint32 * (len(packed) // 4))()
-    lib.pack_g16(source, native, leading, width, k_half)
-    for expert in range(leading):
-        for k in range(k_half * 2):
-            for group in range(n8):
-                word = 0
-                for lane in range(8):
-                    byte = packed[(expert * width + group * 8 + lane) * k_half + (k // 128) * 64 + k % 64]
-                    nibble = (byte >> (4 if k % 128 >= 64 else 0)) & 15
-                    signed = nibble if nibble < 8 else -(nibble & 7)
-                    word |= (signed & 15) << (4 * lane)
-                assert native[(expert * (k_half * 2) + k) * n8 + group] == word
-    assert lib.max_scale(source, len(packed)) == max(packed)
+def _merge_nibbles(lanes: NDArray[np.uint64]) -> NDArray[np.uint32]:
+    # Compress the low nibble of each byte into its consecutive four-bit lane.
+    words = lanes & np.uint64(0x0F0F0F0F0F0F0F0F)
+    words = (words | (words >> np.uint64(4))) & np.uint64(0x00FF00FF00FF00FF)
+    words = (words | (words >> np.uint64(8))) & np.uint64(0x0000FFFF0000FFFF)
+    return (words | (words >> np.uint64(16))).astype(np.uint32)
+
+
+def _pack_matrix(source: NDArray[np.uint8], target: NDArray[np.uint32]) -> None:
+    groups, _, blocks, _ = source.shape
+    for start in range(0, groups, _CHANNEL_GROUPS_PER_TILE):
+        stop = min(start + _CHANNEL_GROUPS_PER_TILE, groups)
+        lanes = np.ascontiguousarray(source[start:stop].transpose(0, 2, 3, 1))
+        words = _SIGNED_BYTES[lanes].view("<u8")[..., 0]
+        target[:, 0, :, start:stop] = _merge_nibbles(words).transpose(1, 2, 0)
+        target[:, 1, :, start:stop] = _merge_nibbles(words >> np.uint64(4)).transpose(1, 2, 0)
+
+
+def _write_packed(
+    source: mmap.mmap, offset: int, size: int, shape: list[int], target: Path, workers: ThreadPoolExecutor
+) -> None:
+    channels, packed_k = shape[-2:]
+    groups, blocks = channels // 8, packed_k // 64
+    values = np.ndarray((math.prod(shape[:-2]), groups, 8, blocks, 64), dtype=np.uint8, buffer=source, offset=offset)
+    # Each K128 block contains 64 low-nibble and 64 high-nibble values.
+    # CANN stores eight output channels in each little-endian 32-bit word.
+    with target.open("w+b") as fd:
+        fd.truncate(size)
+        with mmap.mmap(fd.fileno(), size, access=mmap.ACCESS_WRITE) as storage:
+            output = np.ndarray((values.shape[0], blocks, 2, 64, groups), dtype="<u4", buffer=storage)
+            # Matrices along the leading TP/expert axes write disjoint output slices.
+            # Wait for all jobs before closing the mapped output, including on failure.
+            jobs = [workers.submit(_pack_matrix, src, dst) for src, dst in zip(values, output, strict=True)]
+            wait(jobs)
+            for job in jobs:
+                job.result()
 
 
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("source", type=Path)
     p.add_argument("output", type=Path)
-    p.add_argument("library", type=Path)
     args = p.parse_args()
-    lib = ctypes.CDLL(str(args.library.resolve()))
-    lib.pack_g16.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t]
-    lib.pack_g16.restype = None
-    lib.max_scale.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-    lib.max_scale.restype = ctypes.c_uint
-    selftest(lib)
     index_bytes = (args.source / "model.safetensors.index.json").read_bytes()
     weight_map = json.loads(index_bytes)["weight_map"]
     weights = [
@@ -80,6 +97,7 @@ def main() -> None:
     entries = {}
     start = time.perf_counter()
     with ExitStack() as stack:
+        workers = stack.enter_context(ThreadPoolExecutor(max_workers=8))
         mapped = {}
         for name in weights:
             scale_key = name.removesuffix(".weight") + ".group_scale"
@@ -89,7 +107,7 @@ def main() -> None:
                     raise ValueError(f"Invalid shard filename: {filename!r}")
                 if filename not in mapped:
                     fd = stack.enter_context((args.source / filename).open("rb"))
-                    mm = stack.enter_context(mmap.mmap(fd.fileno(), 0, access=mmap.ACCESS_COPY))
+                    mm = stack.enter_context(mmap.mmap(fd.fileno(), 0, access=mmap.ACCESS_READ))
                     h, data_start = header(mm)
                     mapped[filename] = mm, h, data_start
             w, w_header, w_start = mapped[weight_map[name]]
@@ -101,16 +119,13 @@ def main() -> None:
             if any(dim <= 0 for dim in shape) or n % 8 or k_half % 64:
                 continue
             g_begin, g_end = tensor_range(gs, gs_start, gs_header[scale_key])
-            maximum = lib.max_scale(pointer(gs, g_begin), g_end - g_begin)
+            maximum = int(np.frombuffer(gs, dtype=np.uint8, offset=g_begin, count=g_end - g_begin).max())
             if maximum > 18:
                 continue
             begin, end = tensor_range(w, w_start, w_header[name])
             size = end - begin
             target = args.output / (name + ".i32")
-            with target.open("w+b") as fd:
-                fd.truncate(size)
-                with mmap.mmap(fd.fileno(), size, access=mmap.ACCESS_WRITE) as storage:
-                    lib.pack_g16(pointer(w, begin), pointer(storage, 0), math.prod(shape[:-2]), n, k_half)
+            _write_packed(w, begin, size, shape, target, workers)
             entries[name] = {
                 "checkpoint_shape": shape,
                 "vendor_shape": [*shape[:-2], k_half * 2, n // 8],

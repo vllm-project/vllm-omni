@@ -154,14 +154,12 @@ T5Gemma and DAC audio conditioning.
 
 For Pro, expose four 910B4 devices and keep TP4. Create the native layout
 once from the local, indexed Avatar Pro backbone. Run from the repository
-root on the host with a C++17 compiler and OpenMP.
+root with Python and NumPy.
 
 ```bash
-g++ -std=c++17 -O3 -shared -fPIC -fopenmp \
-  vllm_omni/platforms/npu/models/vidu_s3_prepack.cc -o /tmp/vidu_g16_pack.so
-python vllm_omni/platforms/npu/models/vidu_s3_prepack.py \
+python tools/vidu_s3/prepack.py \
   /path/to/Vidu-S3/avatar-pro/backbone/quantized \
-  /path/to/new-vidu-g16-cache /tmp/vidu_g16_pack.so
+  /path/to/new-vidu-g16-cache
 export VIDU_G16_PREPACK_DIR=/path/to/new-vidu-g16-cache
 export VIDU_ASCEND_FAST_MODE=1
 ```
