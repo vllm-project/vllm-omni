@@ -416,13 +416,14 @@ def test_quantization_key_maps_to_quantization_config(tmp_path):
 
 
 @hardware_test(res={"cuda": ["L4", "B200"], "rocm": "MI325"})
-def test_quantization_and_quantization_config_conflict():
+def test_quantization_and_quantization_config_conflict(tmp_path):
     """Two explicit quantization sources are rejected instead of silently merged."""
     from vllm_omni.diffusion.data import OmniDiffusionConfig
 
+    # Same empty temp dir as the mapping test: do not pass a fake repo id.
     with pytest.raises(ValueError, match=r"quantization.*quantization_config"):
         OmniDiffusionConfig.from_kwargs(
-            model="test",
+            model=str(tmp_path),
             quantization="fp8",
             quantization_config={"method": "fp8", "activation_scheme": "static"},
         )
