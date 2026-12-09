@@ -1130,7 +1130,7 @@ class _UnsupportedOnlineQuantMethod:
 
 def _compact_layer_offload_config(
     components: list[str],
-    layer_options: dict[str, dict[str, str]],
+    layer_options: dict[str, dict[str, str | int]],
 ) -> SimpleNamespace:
     return _loader_config(
         dtype=torch.float32,
@@ -1410,6 +1410,70 @@ def test_dlo_ordinary_loader_preserves_startup_fusion(monkeypatch, application, 
 
     assert loader.load_model(load_device="cpu") is model
     assert calls == expected_calls
+    assert loader.take_host_weight_plan() is None
+
+
+def test_dlo_fuses_startup_lora_before_offload_with_managed_adaln(monkeypatch):
+    from vllm.lora.lora_model import LoRAModel
+    from vllm.lora.lora_weights import LoRALayerWeights
+
+    from vllm_omni.diffusion.models.minimax_h3.startup_lora import MiniMaxH3StartupLoRA
+
+    config = _compact_layer_offload_config(["dit"], {"dit": {"weight_transfer": "rank-local", "resident_layers": 1}})
+    config.lora_application = "startup-merge"
+    loader = DiffusersPipelineLoader(LoadConfig(), config)
+    base = torch.ones(2, 2)
+    adaln = torch.eye(2)
+    target = "transformer.proj"
+    adapter = LoRAModel(1, 1, {target: LoRALayerWeights(target, 1, 1, torch.tensor([[1.0, 2.0]]), torch.ones(2, 1))})
+
+    class StartupFusionPipeline(nn.Module):
+        supports_startup_lora_fusion = True
+        _offload_plan = OffloadPlan(independently_managed_submodules=frozenset({"transformer.adaln_proj"}))
+
+        def __init__(self):
+            super().__init__()
+            self.transformer = nn.Module()
+            self.transformer.proj = nn.Linear(2, 2, bias=False)
+            self.transformer.adaln_proj = nn.Linear(2, 2, bias=False)
+
+        def prepare_startup_lora(self):
+            self.fusion = MiniMaxH3StartupLoRA(adapter, 1.0)
+
+        @torch.no_grad()
+        def load_weights(self, weights):
+            params = dict(self.named_parameters())
+            loaded = set()
+            for name, weight in weights:
+                self.fusion.load_weight(name.removeprefix("transformer."), torch.Tensor.copy_, params[name], weight)
+                loaded.add(name)
+            self.fusion.validate()
+            return loaded
+
+    model = StartupFusionPipeline()
+    monkeypatch.setattr(loader, "_init_from_load_format", lambda *_args, **_kwargs: model)
+    monkeypatch.setattr(
+        loader,
+        "get_all_weights",
+        lambda _model: iter([(f"{target}.weight", base), ("transformer.adaln_proj.weight", adaln)]),
+    )
+    monkeypatch.setattr(loader, "_apply_skip_softmax_calibration", lambda _model: None)
+    monkeypatch.setattr(
+        loader_module, "build_checkpoint_mmap_plan", lambda *_args, **_kwargs: pytest.fail("unexpected mmap plan")
+    )
+    attached = []
+    attach = loader._attach_offload_startup_state
+
+    def check_offload_startup_state(loaded_model):
+        torch.testing.assert_close(loaded_model.transformer.proj.weight, torch.tensor([[2.0, 3.0], [2.0, 3.0]]))
+        torch.testing.assert_close(loaded_model.transformer.adaln_proj.weight, adaln)
+        attached.append(loaded_model)
+        attach(loaded_model)
+
+    monkeypatch.setattr(loader, "_attach_offload_startup_state", check_offload_startup_state)
+
+    assert loader.load_model(load_device="cpu") is model
+    assert attached == [model]
     assert loader.take_host_weight_plan() is None
 
 

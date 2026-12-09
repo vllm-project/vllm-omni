@@ -58,12 +58,17 @@ and Host Weight Runtime are unsupported. Request-mode DLO uses the ordinary
 loader. Module and layer offload can select the text encoder alone. Startup
 fusion skips original-weight AdaLN sidecars.
 
-On eight Ascend 950PR NPUs with online DiT MXFP8, a four-step FlashGen run
-generated 15-second, 1344x768 videos in 18.020 s with runtime LoRA and 16.326 s
-with startup fusion (median of three requests after two warmups). Rank 0's
-peak reserved memory during these requests was 59,304 MiB and 57,986 MiB,
-respectively. The [per-request records](https://github.com/vllm-project/vllm-omni/pull/11494)
-include both revisions, request IDs, seeds, and timings.
+In a historical four-step FlashGen benchmark on eight Ascend 950PR NPUs
+with online DiT MXFP8, runtime LoRA (`d896cbae`) and startup fusion
+(`11538506`) generated 15-second, 1344x768 videos in 18.020 s and 16.326 s,
+respectively (median of three requests after two warmups). Rank 0's peak
+reserved memory was 59,304 MiB and 57,986 MiB, respectively.
+
+Under MXFP8, startup fusion changed the paired output for the same prompts
+and seeds. Historical video SSIM was approximately 0.59–0.67 and mono audio
+cosine similarity was approximately 0.23–0.49. The
+[benchmark records](https://github.com/vllm-project/vllm-omni/pull/11494#historical-benchmark)
+include the revisions, request IDs, seeds, and timings.
 
 ## LoRA Adapter Format
 
