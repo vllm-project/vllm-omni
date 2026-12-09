@@ -27,7 +27,6 @@
     waiting: vad ? 'Waiting for you' : 'Ready',
     camera: true,
     cameraMaxDimension: 448,
-    cameraJpegQuality: 0.6,
     // Display only. Shared CSS puts .camera-preview-large on its own row.
     // Other profiles keep the 96×72 preview in index.html.
     cameraPreviewLarge: true,
