@@ -89,11 +89,13 @@ from vllm_omni.experimental.ar_diffusion.capability import (
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
 from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
+from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.platforms import current_omni_platform
 
 from .conditioning import (
     DacAudioVAE,
+    StreamingAvatarAudioEncoder,
     Wav2Vec2Encoder,
     build_avatar_audio,
     canvas_size,
@@ -130,9 +132,16 @@ MAX_TEXT_TOKENS = 4096
 VIDEO_FPS = 24
 AUDIO_SAMPLE_RATE = 48_000
 SAMPLES_PER_FRAME = AUDIO_SAMPLE_RATE // VIDEO_FPS
+#: Speech one Avatar body chunk (three latent frames, 12 video frames) is driven by.
+BODY_AUDIO_SAMPLES = AUDIO_SAMPLE_RATE // 2
 MAX_REALTIME_FRAMES = 1441
 AR_ENGINE = "vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine"
 AR_KV_BRANCH = "vidu"
+#: ``multi_modal_data`` keys of a duplex tick (see ``model_executor/models/vidu_s3/duplex``).
+TICK_VIDEO_FRAMES_KEY = "vidu_s3_video_frames"
+TICK_REFERENCES_KEY = "vidu_s3_reference_images"
+#: A tick session has no planned length: the refiner never trims its last chunk.
+UNBOUNDED_FRAMES = 2**62
 
 # Reading a request's media can fail on the client's side: unreadable files, or
 # ffmpeg refusing a stream. Every rank must hear about it, so rank 0 turns these
@@ -172,6 +181,20 @@ class _ViduS3Rollout:
     timeline_index: int = 0
     prompt_version: int = 0
     pending_window: torch.Tensor | None = None
+
+
+@dataclass
+class _ViduS3TickSession:
+    """Rollout of one AR-Diffusion tick session: one chunk per request, no planned end."""
+
+    rollout: _ViduS3Rollout
+    prompt: str
+    canvas: tuple[int, int]
+    side: float
+    next_chunk: int = 0
+    audio_encoder: StreamingAvatarAudioEncoder | None = None
+    #: Editing camera frames not yet encoded, each ``[1, 3, 1, H, W]`` on the canvas.
+    source_frames: list[torch.Tensor] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -304,8 +327,11 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 "ViduS3Pipeline on Ascend NPU uses native Ascend attention and does not support custom "
                 "diffusion_attention_config"
             )
+        # Duplex sessions run request-mode AR-Diffusion ticks; stepwise runs one rollout per request.
+        self.tick_mode = uses_tick_requests(od_config)
+        self.realtime = bool(od_config.step_execution) or self.tick_mode
         self.ascend_avatar_fast = False
-        if self.task == "avatar" and self.device.type == "npu" and not od_config.step_execution:
+        if self.task == "avatar" and self.device.type == "npu" and not self.realtime:
             from vllm_omni.platforms.npu.models.vidu_s3 import supports_avatar_acceleration
 
             self.ascend_avatar_fast = supports_avatar_acceleration(self.device)
@@ -320,12 +346,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         capacity = cfg.get("conditioning_cache_size", 4 if self.variant == "mini" else 0)
         if isinstance(capacity, bool) or not isinstance(capacity, int) or capacity < 0:
             raise ValueError("conditioning_cache_size must be a non-negative integer")
-        self.conditioning = ConditioningCache(0 if od_config.step_execution else capacity)
+        self.conditioning = ConditioningCache(0 if self.realtime else capacity)
         self.ar_grid_tokens = cfg.get("ar_diffusion_max_grid_tokens", 1152)
-        if od_config.step_execution and (type(self.ar_grid_tokens) is not int or self.ar_grid_tokens <= 0):
+        if self.realtime and (type(self.ar_grid_tokens) is not int or self.ar_grid_tokens <= 0):
             raise ValueError("ar_diffusion_max_grid_tokens must be a positive integer")
         self.stage_residency = cfg.get("stage_residency", "auto")
-        if od_config.step_execution and self.stage_residency not in ("auto", "resident", "cpu_offload"):
+        if self.realtime and self.stage_residency not in ("auto", "resident", "cpu_offload"):
             raise ValueError("Vidu S3 realtime stage_residency must be auto, resident or cpu_offload")
         self.avatar_cuda_graph = cfg.get("avatar_cuda_graph", False)
         if type(self.avatar_cuda_graph) is not bool:
@@ -358,6 +384,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self._audio_stage_lock = threading.Lock()
         self._active_session: str | None = None
         self._bound_ar_kv: ARDiffusionSegmentedKVState | None = None
+        self._tick_sessions: dict[str, _ViduS3TickSession] = {}
 
         # Component holders; populated by ensure_loaded().
         self.backbone: nn.Module | None = None
@@ -579,7 +606,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.ensure_loaded()
         for weight in weights:
             del weight
-        if self.od_config.step_execution:
+        if self.realtime:
             if self.stage_residency == "auto":
                 _, total_bytes = current_omni_platform.get_device_memory(self.device)
                 self.stage_residency = "resident" if total_bytes >= 64 * 1024**3 else "cpu_offload"
@@ -669,6 +696,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             self._bound_ar_kv = None
 
     def close_ar_diffusion_session(self, session_id: str) -> None:
+        self._tick_sessions.pop(session_id, None)
         if self._active_session != session_id:
             return
         self._active_session = None
@@ -701,6 +729,11 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.ensure_loaded()
         if request.is_dummy_run():
             return DiffusionOutput(output=None)
+        if self.tick_mode:
+            tick = ARDiffusionTickRequest.from_extra_args(request.sampling_params.extra_args or {})
+            if tick is None:
+                raise OmniClientError("The Vidu S3 duplex deployment serves AR Diffusion ticks only")
+            return self._forward_tick(request, tick)
         if self.od_config.step_execution:
             raise OmniClientError("Use /v1/realtime/video with the Vidu S3 AR Diffusion deployment")
 
@@ -781,7 +814,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         else:
             w, h = editing_canvas_size(side, *payload["source_size"])
             ref_sizes = [editing_canvas_size(side, *size) for size in payload["reference_sizes"]]
-        if self.od_config.step_execution:
+        if self.realtime:
             if num_frames > MAX_REALTIME_FRAMES:
                 raise OmniClientError(f"Vidu S3 realtime supports at most {MAX_REALTIME_FRAMES} frames")
             if any((width // 16) * (height // 16) > self.ar_grid_tokens for width, height in [(w, h), *ref_sizes]):
@@ -797,7 +830,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if task == "editing" and len(segments) != 1:
             raise OmniClientError("Editing accepts one static prompt segment")
         prompt_embeds, prompt_masks = self._encode_text([segment.prompt for segment in segments], group)
-        vae = self.vae if self.od_config.step_execution else self.stage_model("vae")
+        vae = self.vae if self.realtime else self.stage_model("vae")
         if vae is None:
             raise RuntimeError("Vidu S3 realtime VAE is not loaded")
         ref_latents = ()
@@ -851,7 +884,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                     for index, (image, size) in enumerate(zip(references, ref_sizes, strict=True))
                 )
         finally:
-            if not self.od_config.step_execution:
+            if not self.realtime:
                 del vae
                 self.release()
 
@@ -963,17 +996,37 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             self.backbone.reset()
 
     def _denoise_window(
-        self, rollout: _ViduS3Rollout, index: int, live_prompt: torch.Tensor | None = None
+        self,
+        rollout: _ViduS3Rollout,
+        index: int,
+        live_prompt: torch.Tensor | None = None,
+        *,
+        live_mask: torch.Tensor | None = None,
+        live_references: tuple[torch.Tensor, ...] = (),
+        source_latent: torch.Tensor | None = None,
+        audio: tuple[torch.Tensor, torch.Tensor] | None = None,
+        head_audio: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
+        """Denoise backbone window ``index``.
+
+        The keyword inputs are a tick's own conditions: its source latent
+        (Editing), its 0.5 s audio window and silent head (Avatar), and a prompt
+        or reference set swapped in at this chunk.
+        """
         if self.task == "editing":
+            # The prompt and references are static conditions: sent on prefill, then only when swapped.
+            if index == 0:
+                prompt, mask, references = rollout.prompt_embeds[0], rollout.prompt_masks[0], rollout.ref_latents
+            else:
+                prompt, mask, references = live_prompt, live_mask, live_references
             return self.backbone.infer(
                 ViduS3EditingBackboneRequest(
-                    source_latent=rollout.cond,
-                    reference_latents=rollout.ref_latents,
+                    source_latent=rollout.cond if source_latent is None else source_latent,
+                    reference_latents=references,
                     seed=rollout.seed,
                     mode="prefill" if index == 0 else "decode",
-                    prompt=rollout.prompt_embeds[0],
-                    prompt_mask=rollout.prompt_masks[0],
+                    prompt=prompt,
+                    prompt_mask=mask,
                 ),
                 ar_kv=self._bound_ar_kv,
             )
@@ -985,34 +1038,48 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 if rollout.prompt_starts[rollout.timeline_index + 1] > t:
                     break
                 rollout.timeline_index += 1
-        prompt, mask = live_prompt, None
+        prompt, mask = live_prompt, live_mask
         if prompt is None and (index == 0 or rollout.timeline_index != previous):
             prompt = rollout.prompt_embeds[rollout.timeline_index]
             mask = rollout.prompt_masks[rollout.timeline_index]
+        audio_ref, speech_cond = (rollout.audio_ref, rollout.speech_cond) if audio is None else audio
         request = ViduS3AvatarBackboneRequest(
             resolution=(rollout.cond.size(-2) * 16, rollout.cond.size(-1) * 16),
             duration=rollout.duration,
             seed=rollout.seed,
             cond_video_latent=rollout.cond,
-            audio_ref=rollout.audio_ref,
-            speech_cond=rollout.speech_cond,
+            audio_ref=audio_ref,
+            speech_cond=speech_cond,
             mode="decode",
             prompt=prompt,
             prompt_mask=mask,
         )
         if index == 0:
-            head = self.backbone.infer(replace(request, mode="prefill"), ar_kv=self._bound_ar_kv)
+            head_request = replace(request, mode="prefill")
+            if head_audio is not None:
+                head_request = replace(head_request, audio_ref=head_audio[0], speech_cond=head_audio[1])
+            head = self.backbone.infer(head_request, ar_kv=self._bound_ar_kv)
             body = self.backbone.infer(replace(request, prompt=None, prompt_mask=None), ar_kv=self._bound_ar_kv)
             return torch.cat((head, body), dim=2)
         return self.backbone.infer(request, ar_kv=self._bound_ar_kv)
 
-    def _refine_window(self, rollout: _ViduS3Rollout, lr: torch.Tensor, index: int, *, last: bool) -> torch.Tensor:
+    def _refine_window(
+        self,
+        rollout: _ViduS3Rollout,
+        lr: torch.Tensor,
+        index: int,
+        *,
+        last: bool,
+        audio_ref: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         lr = lr.to(self.device)
         if self.task == "avatar":
-            a = HEAD_AUDIO + BODY_AUDIO * index
+            if audio_ref is None:
+                a = HEAD_AUDIO + BODY_AUDIO * index
+                audio_ref = rollout.audio_ref[..., a : a + BODY_AUDIO]
             request = ViduS3AvatarRefinerRequest(
                 video_latent=lr,
-                audio_ref=rollout.audio_ref[..., a : a + BODY_AUDIO],
+                audio_ref=audio_ref,
                 reference_latent=rollout.reference,
                 latent_start=rollout.latent_start,
                 seed=rollout.seed,
@@ -1031,6 +1098,216 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         rollout.latent_start += lr.size(2)
         rollout.emitted_frames += frames.size(2)
         return watermark_frames(frames) if rollout.output_rank and frames.size(2) else frames
+
+    # ── duplex ticks ─────────────────────────────────────────────────────────
+
+    def _forward_tick(self, request: DiffusionRequestBatch, tick: ARDiffusionTickRequest) -> DiffusionOutput:
+        """Render one chunk of a duplex session (an AR-Diffusion tick).
+
+        The tick's ``session_id`` names the rollout; chunk 0 opens it. Avatar
+        ticks carry 0.5 s of 48 kHz speech, Editing ticks four camera frames.
+        Reference images and a changed prompt arrive only when they change.
+        """
+        if self._bound_ar_kv is None:
+            raise RuntimeError("Vidu S3 ticks require an AR Diffusion session binding")
+        if len(request.prompts) != 1 or not isinstance(request.prompts[0], dict):
+            raise OmniClientError("A Vidu S3 tick carries one prompt mapping")
+        media = request.prompts[0].get("multi_modal_data") or {}
+        text = tick.prompt
+        if not isinstance(text, str) or not text.strip():
+            raise OmniClientError("A Vidu S3 tick needs a non-empty prompt")
+        group = get_world_group()
+        index = tick.chunk_index
+        if index == 0:
+            session = self._open_tick_session(tick.session_id, text, media, request.sampling_params, group)
+        else:
+            session = self._tick_sessions.get(tick.session_id)
+            if session is None or index != session.next_chunk:
+                expected = None if session is None else session.next_chunk
+                raise OmniClientError(f"Vidu S3 tick chunk {index} is out of order (expected {expected})")
+        self._active_session = tick.session_id
+        rollout = session.rollout
+
+        live_prompt = live_mask = None
+        if text != session.prompt:
+            embeds, masks = self._encode_text([text], group)
+            rollout.prompt_embeds, rollout.prompt_masks = embeds, masks
+            session.prompt = text
+            live_prompt, live_mask = embeds[0], masks[0]
+        live_references: tuple[torch.Tensor, ...] = ()
+        references = media.get(TICK_REFERENCES_KEY)
+        if references and index > 0:
+            if self.task == "avatar":
+                raise OmniClientError("The Avatar portrait is fixed for a session; start a new one to change it")
+            live_references = self._encode_tick_references(references, session)
+            rollout.ref_latents = live_references
+
+        if self.stage_residency == "cpu_offload":
+            self.refiner.to("cpu")
+            self.backbone.to(self.device)
+        chunk_audio_ref = soundtrack = None
+        if self.task == "avatar":
+            chunk_audio_ref, speech_cond, soundtrack, head_audio = self._encode_tick_audio(media, session, group)
+            lr = self._denoise_window(
+                rollout,
+                index,
+                live_prompt,
+                live_mask=live_mask,
+                audio=(chunk_audio_ref, speech_cond),
+                head_audio=head_audio,
+            )
+        else:
+            lr = self._denoise_window(
+                rollout,
+                index,
+                live_prompt,
+                live_mask=live_mask,
+                live_references=live_references,
+                source_latent=self._encode_tick_source(media, session),
+            )
+        if self.stage_residency == "cpu_offload":
+            self.backbone.to("cpu")
+            self.refiner.to(self.device)
+        frame_start = rollout.emitted_frames
+        frames = self._refine_window(rollout, lr, index, last=False, audio_ref=chunk_audio_ref)
+        session.next_chunk += 1
+
+        n = frames.size(2) if rollout.output_rank else 0
+        rgb = frames[0, :, :n].permute(1, 2, 3, 0).clamp(-1, 1).add(1).mul(127.5).round().byte().cpu().numpy()
+        payload: dict = {"video": rgb}
+        metadata: dict = {
+            "video": {"fps": float(VIDEO_FPS)},
+            "vidu_s3": {"task": self.task, "chunk_index": index, "frame_start": frame_start, "num_frames": n},
+        }
+        if soundtrack is not None:
+            # The first chunk's head frame is the portrait: it plays over one frame of silence.
+            if index == 0:
+                soundtrack = F.pad(soundtrack, (SAMPLES_PER_FRAME, 0))
+            payload["audio"] = soundtrack[:, : n * SAMPLES_PER_FRAME].T.contiguous().numpy()
+            metadata["audio"] = {"sample_rate": AUDIO_SAMPLE_RATE}
+        return DiffusionOutput(
+            output={"payload": payload, "metadata": metadata}, post_process_func=vidu_s3_post_process
+        )
+
+    def _open_tick_session(self, session_id: str, text: str, media: dict, sampling, group) -> _ViduS3TickSession:
+        # One rollout per replica: a new session replaces whatever the modules still hold.
+        self._tick_sessions.clear()
+        self._active_session = None
+        self.backbone.reset()
+        self.refiner.reset()
+        self.vae.reset_causal_state()
+
+        extra = getattr(sampling, "extra_args", None) or {}
+        resolution = str(extra.get("backbone_resolution", "512"))
+        if resolution not in RESOLUTION_PRESETS:
+            raise OmniClientError(
+                f"Unknown backbone_resolution {resolution!r}; expected one of {', '.join(RESOLUTION_PRESETS)}"
+            )
+        side = float(RESOLUTION_PRESETS[resolution])
+        images = decode_tick_images(media.get(TICK_REFERENCES_KEY))
+        if not images:
+            raise OmniClientError("The first Vidu S3 tick needs its reference image")
+        prompt_embeds, prompt_masks = self._encode_text([text], group)
+        reference = None
+        ref_latents: tuple[torch.Tensor, ...] = ()
+        source_frames = None
+        if self.task == "avatar":
+            portrait = images[-1]
+            canvas = canvas_size(side, portrait.width / portrait.height)
+            self._check_tick_grid([canvas])
+            w, h = canvas
+            cond = self.vae.encode(load_request_image(portrait, (w, h)).to(self.device), image=True)
+            reference = self.vae.encode(load_request_image(portrait, (2 * w, 2 * h)).to(self.device), image=True)
+        else:
+            first = decode_tick_images(media.get(TICK_VIDEO_FRAMES_KEY))
+            if not first:
+                raise OmniClientError("An Editing tick needs camera frames")
+            canvas = editing_canvas_size(side, *first[0].size)
+            self._check_tick_grid([canvas])
+            # Editing ticks always pass their own source latent; the rollout keeps no source video.
+            cond = torch.empty(0)
+            source_frames = []
+        session = _ViduS3TickSession(
+            rollout=_ViduS3Rollout(
+                seed=sampling.seed if sampling.seed is not None else 42,
+                num_frames=UNBOUNDED_FRAMES,
+                duration=0.0,
+                cond=cond,
+                prompt_embeds=prompt_embeds,
+                prompt_masks=prompt_masks,
+                prompt_starts=[0.0],
+                output_rank=group.rank_in_group == 0,
+                reference=reference,
+                ref_latents=ref_latents,
+            ),
+            prompt=text,
+            canvas=canvas,
+            side=side,
+            source_frames=source_frames,
+        )
+        if self.task == "editing":
+            session.rollout.ref_latents = self._encode_tick_references(media[TICK_REFERENCES_KEY], session)
+        self._tick_sessions[session_id] = session
+        return session
+
+    def _check_tick_grid(self, sizes: list[tuple[int, int]]) -> None:
+        if any((width // 16) * (height // 16) > self.ar_grid_tokens for width, height in sizes):
+            raise OmniClientError(
+                "Vidu S3 canvas exceeds the deployed ar_diffusion_max_grid_tokens; use a smaller backbone_resolution"
+            )
+
+    def _encode_tick_references(self, encoded: object, session: _ViduS3TickSession) -> tuple[torch.Tensor, ...]:
+        images = decode_tick_images(encoded)
+        if not 1 <= len(images) <= 2:
+            raise OmniClientError("Editing takes one or two reference images")
+        sizes = [editing_canvas_size(session.side, *image.size) for image in images]
+        self._check_tick_grid(sizes)
+        return tuple(
+            self.vae.encode(load_editing_reference(image, size).to(self.device), image=True)
+            for image, size in zip(images, sizes, strict=True)
+        )
+
+    def _encode_tick_audio(self, media: dict, session: _ViduS3TickSession, group):
+        """Encode a tick's 0.5 s of speech: ``(audio_ref, speech_cond, stereo soundtrack, head or None)``."""
+        audio = media.get("audio")
+        if not isinstance(audio, tuple) or len(audio) != 2 or audio[1] != AUDIO_SAMPLE_RATE:
+            raise OmniClientError(f"An Avatar tick carries ({BODY_AUDIO_SAMPLES} samples, {AUDIO_SAMPLE_RATE})")
+        wave = torch.as_tensor(audio[0], dtype=torch.float32).reshape(1, 1, -1)
+        if wave.size(-1) != BODY_AUDIO_SAMPLES or not torch.isfinite(wave).all():
+            raise OmniClientError(f"An Avatar tick carries {BODY_AUDIO_SAMPLES} finite samples")
+        first = session.next_chunk == 0
+
+        def encode():
+            if session.audio_encoder is None:
+                if self.audio_vae is None or self.speech_encoder is None:
+                    raise RuntimeError("Avatar audio encoders are not loaded")
+                session.audio_encoder = StreamingAvatarAudioEncoder(self.audio_vae, self.speech_encoder)
+            head = None
+            if first:
+                head = tuple(value.cpu() for value in session.audio_encoder.encode_head(self.device))
+            audio_ref, speech_cond, stereo = session.audio_encoder.encode_chunk(wave, self.device)
+            return audio_ref.cpu(), speech_cond.cpu(), stereo, head
+
+        audio_ref, speech_cond, stereo, head = run_on_rank_zero(group, encode, client_error=OmniClientError)
+        if head is not None:
+            head = (head[0].to(self.device), head[1].to(self.device))
+        return audio_ref.to(self.device), speech_cond.to(self.device), stereo, head
+
+    def _encode_tick_source(self, media: dict, session: _ViduS3TickSession) -> torch.Tensor:
+        """Causally encode the next source chunk: one frame first, then four."""
+        frames = decode_tick_images(media.get(TICK_VIDEO_FRAMES_KEY))
+        if not frames:
+            raise OmniClientError("An Editing tick needs camera frames")
+        assert session.source_frames is not None
+        session.source_frames.extend(
+            pil_to_tensor(frame, session.canvas, resample=Image.Resampling.BILINEAR) for frame in frames
+        )
+        needed = 1 if session.next_chunk == 0 else 4
+        if len(session.source_frames) < needed:
+            raise OmniClientError(f"Editing chunk {session.next_chunk} needs {needed} camera frames")
+        pixels = torch.cat(session.source_frames[:needed], dim=2).to(self.device)
+        del session.source_frames[:needed]
+        return self.vae.encode_chunk(pixels)
 
     def prepare_encode(self, state: StepRequestState, **_kwargs) -> StepRequestState:
         if self._bound_ar_kv is None:
@@ -1147,6 +1424,30 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 # ---------------------------------------------------------------------------
 # Module-level helpers
 # ---------------------------------------------------------------------------
+
+
+def uses_tick_requests(od_config: OmniDiffusionConfig) -> bool:
+    """Whether the stage serves duplex ticks: the AR-Diffusion engine in request mode."""
+    engine = od_config.engine_backend
+    if isinstance(engine, type):
+        engine = f"{engine.__module__}.{engine.__qualname__}"
+    return engine == AR_ENGINE and not od_config.step_execution and not od_config.streaming_output
+
+
+def decode_tick_images(encoded: object) -> list[Image.Image]:
+    """RGB images from the encoded JPEG/PNG bytes a duplex tick carries."""
+    if encoded is None:
+        return []
+    if not isinstance(encoded, (list, tuple)) or not all(isinstance(item, bytes) for item in encoded):
+        raise OmniClientError("Vidu S3 tick images must be encoded image bytes")
+    images = []
+    for item in encoded:
+        try:
+            with Image.open(io.BytesIO(item)) as image:
+                images.append(ImageOps.exif_transpose(image).convert("RGB"))
+        except OSError as exc:
+            raise OmniClientError(f"Invalid Vidu S3 tick image: {exc}") from exc
+    return images
 
 
 def validate_configuration(od_config: OmniDiffusionConfig) -> None:

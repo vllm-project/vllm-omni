@@ -591,6 +591,9 @@ def _realtime_audio_delta_events(
         events.append(
             Speak(response_id=_str_or_none(response_id), item_id=item_id, metadata=_response_speak_metadata(event))
         )
+    video = event.get("video")
+    if not isinstance(video, Mapping):
+        video = None
     events.append(
         AudioDelta(
             response_id=_str_or_none(response_id),
@@ -599,6 +602,7 @@ def _realtime_audio_delta_events(
             format=str(fmt),
             sample_rate_hz=int(sample_rate_hz) if isinstance(sample_rate_hz, int | float) else None,
             metadata=metadata or None,
+            video=video,
         )
     )
     return events

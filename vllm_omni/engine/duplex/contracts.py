@@ -42,6 +42,12 @@ class DuplexInputCapacity:
     reserved_output_tokens: int
 
 
+#: Key of a diffusion-stage append prompt that carries the unit's sampling
+#: ``extra_args`` (an AR-Diffusion tick). The orchestrator moves it into the
+#: stage sampling params and submits the unit as its own diffusion request.
+DIFFUSION_UNIT_EXTRA_ARGS_KEY = "diffusion_unit_extra_args"
+
+
 @dataclass(frozen=True)
 class DuplexAppendPlan:
     prompt: dict[str, object]
@@ -300,6 +306,7 @@ def duplex_resource_request_belongs_to_session(request_id: str, session_id: str)
 
 
 __all__ = [
+    "DIFFUSION_UNIT_EXTRA_ARGS_KEY",
     "ToolCallAbandonReason",
     "abandoned_tool_call_notice",
     "DuplexFence",

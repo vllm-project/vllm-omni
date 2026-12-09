@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import time as _time
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
@@ -29,8 +29,10 @@ from vllm.v1.engine.exceptions import EngineDeadError
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.core.sched.duplex_stage_work import stage_work_rows
 from vllm_omni.core.sched.window_policy import duplex_window_replay_enabled
+from vllm_omni.diffusion.data import is_diffusion_request_started_output
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreRequest
 from vllm_omni.engine.duplex.contracts import (
+    DIFFUSION_UNIT_EXTRA_ARGS_KEY,
     DuplexFence,
     DuplexInputCapacity,
     DuplexOutputContext,
@@ -61,6 +63,8 @@ from vllm_omni.engine.orchestrator import (
     stamp_stage_submit,
 )
 from vllm_omni.engine.stage_pool import StageUnavailableError
+from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.tracing import RequestTrace
 
@@ -115,6 +119,11 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         self.replica_placement: DuplexReplicaPlacement | None = None
         self._window_replicas: dict[str, tuple[int, Any]] = {}
         self._window_releases: dict[str, asyncio.Task] = {}
+        # Diffusion-stage units: each append of a session request runs as its own
+        # AR-Diffusion tick request; its output is routed back to the session request.
+        self._diffusion_unit_owners: dict[str, str] = {}
+        self._diffusion_units_by_owner: dict[str, list[str]] = {}
+        self._diffusion_ar_sessions: dict[str, tuple[int, str]] = {}
         admission_limit = None
         if duplex_session_config.replica_policy == "least_sessions":
             stage_replica_counts = [pool.num_replicas for pool in self.stage_pools]
@@ -547,6 +556,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         if not request_ids:
             return []
         cleanup_ids = list(dict.fromkeys(request_ids))
+        await self._release_diffusion_units(cleanup_ids)
         closing_session_ids: list[str] = []
         if release_owners:
             closed_sessions = self.session_manager.close_sessions_for_request_ids(
@@ -817,6 +827,8 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
 
     async def submit(self, submission: DuplexStageSubmission) -> DuplexStageSubmissionResult:
         context = submission.context
+        if self.stage_pools[context.stage_id].stage_type == "diffusion":
+            return await self._submit_diffusion_unit(submission)
         input_guard = nullcontext() if submission.resumable else self._stage_input_submission(context.stage_id)
         async with input_guard as mark_submitting:
             request_state = self.request_states.get(context.request_id)
@@ -956,6 +968,125 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             replica_id=replica_id,
         )
 
+    async def _submit_diffusion_unit(self, submission: DuplexStageSubmission) -> DuplexStageSubmissionResult:
+        """Run one append of a session request on a diffusion stage as its own tick request.
+
+        A diffusion stage has no resumable request to update. The plugin plans each
+        unit as an AR-Diffusion tick (``DIFFUSION_UNIT_EXTRA_ARGS_KEY``): the tick's
+        ``session_id`` keeps the model's KV across units, and its ``request_id``
+        names the unit. The unit's output is reported under the session request id
+        as one finished segment, so the session sees one long-lived stage request.
+        """
+        context = submission.context
+        request_state = self.request_states.get(context.request_id)
+        if not isinstance(request_state, DuplexOrchestratorRequestState):
+            raise RuntimeError(f"duplex request was not preregistered: {context.request_id}")
+        prompt = dict(submission.prompt)
+        extra_args = prompt.pop(DIFFUSION_UNIT_EXTRA_ARGS_KEY, None)
+        if not isinstance(extra_args, Mapping):
+            raise RuntimeError(
+                f"diffusion duplex unit of {context.request_id} carries no {DIFFUSION_UNIT_EXTRA_ARGS_KEY}"
+            )
+        tick = ARDiffusionTickRequest.from_extra_args(extra_args)
+        if tick is None:
+            raise RuntimeError(f"diffusion duplex unit of {context.request_id} carries no AR-Diffusion tick")
+        unit_id = tick.request_id
+        if unit_id == context.request_id or unit_id in self._diffusion_unit_owners:
+            raise RuntimeError(f"diffusion duplex unit id {unit_id!r} is not unique")
+        params = OmniDiffusionSamplingParams.from_params(context.stage_sampling_params).clone()
+        params.extra_args = {**(params.extra_args or {}), **extra_args}
+
+        pool = self.stage_pools[context.stage_id]
+        pinned_replica_id = self._session_route(context.stage_id, request_state)
+        route_kwargs: dict[str, Any] = {} if pinned_replica_id is None else {"pinned_replica_id": pinned_replica_id}
+        request_state.streaming.enabled = True
+        self._diffusion_unit_owners[unit_id] = context.request_id
+        self._diffusion_units_by_owner.setdefault(context.request_id, []).append(unit_id)
+        self._diffusion_ar_sessions[context.request_id] = (context.stage_id, tick.session_id)
+        # Each unit is its own diffusion segment: its stage clock starts here.
+        stamp_stage_submit(request_state, context.stage_id, refresh=True)
+        try:
+            replica_id = await pool.submit_initial(
+                unit_id,
+                request_state,
+                prompt,
+                params_override=params,
+                **route_kwargs,
+            )
+        except BaseException:
+            self._forget_diffusion_unit(unit_id)
+            raise
+        if pool.get_bound_replica_id(context.request_id) is None:
+            # Session-request lookups (abort, route) resolve through the request id.
+            pool.bind_request_to_replica(context.request_id, replica_id)
+        request_state.stage_fences[context.stage_id] = context.fence
+        request_state.request_timestamp = _time.time()
+        self._register_running_request(request_state)
+        return DuplexStageSubmissionResult(
+            request_id=context.request_id,
+            stage_id=context.stage_id,
+            replica_id=replica_id,
+        )
+
+    def _forget_diffusion_unit(self, unit_id: str) -> None:
+        owner = self._diffusion_unit_owners.pop(unit_id, None)
+        if owner is None:
+            return
+        units = self._diffusion_units_by_owner.get(owner)
+        if units is not None and unit_id in units:
+            units.remove(unit_id)
+
+    async def _handle_processed_outputs(self, stage_id: int, replica_id: int, outputs: list[Any]) -> None:
+        routed: list[Any] = []
+        for output in outputs:
+            unit_id = getattr(output, "request_id", None)
+            owner = self._diffusion_unit_owners.get(unit_id) if isinstance(unit_id, str) else None
+            if owner is None:
+                routed.append(output)
+                continue
+            if is_diffusion_request_started_output(output):
+                continue
+            self._forget_diffusion_unit(unit_id)
+            self.stage_pools[stage_id].release_binding(unit_id)
+            output.request_id = owner
+            if getattr(output, "error", None) is None:
+                # One unit is one segment of the long-lived session request.
+                output.finished = False
+                output.is_segment_finished = True
+            routed.append(output)
+        if routed:
+            await super()._handle_processed_outputs(stage_id, replica_id, routed)
+
+    async def _release_diffusion_units(self, request_ids: list[str]) -> None:
+        """Abort a session request's queued units and close its AR-Diffusion session."""
+        for request_id in request_ids:
+            unit_ids = self._diffusion_units_by_owner.pop(request_id, [])
+            ar_session = self._diffusion_ar_sessions.pop(request_id, None)
+            if ar_session is None and not unit_ids:
+                continue
+            stage_id = ar_session[0] if ar_session is not None else None
+            for unit_id in unit_ids:
+                self._diffusion_unit_owners.pop(unit_id, None)
+            if stage_id is None:
+                continue
+            pool = self.stage_pools[stage_id]
+            if unit_ids:
+                await pool.abort_requests(unit_ids)
+                pool.release_bindings(unit_ids)
+            session_id = ar_session[1]
+            holder = pool.release_session(session_id)
+            if holder is None:
+                continue
+            try:
+                await pool.collective_rpc(holder, "close_ar_diffusion_session", timeout=30, args=(session_id,))
+            except Exception:
+                logger.warning(
+                    "[DuplexOrchestrator] closing AR-Diffusion session %s on stage-%s failed",
+                    session_id,
+                    stage_id,
+                    exc_info=True,
+                )
+
     @staticmethod
     def _partial_forward_source_stage(plan: PartialStageForward, stage_id: int) -> int:
         """Stage to forward from. ``None`` means the producing stage."""
@@ -1077,7 +1208,9 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
 
     async def abort_requests(self, request_ids: list[str]) -> None:
         if request_ids:
-            await self._abort_request_ids(list(dict.fromkeys(request_ids)))
+            request_ids = list(dict.fromkeys(request_ids))
+            await self._release_diffusion_units(request_ids)
+            await self._abort_request_ids(request_ids)
 
 
 __all__ = ["DuplexOrchestrator", "DuplexOrchestratorRequestState"]

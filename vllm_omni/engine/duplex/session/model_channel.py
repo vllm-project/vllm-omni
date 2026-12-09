@@ -2044,6 +2044,10 @@ class ModelChannel:
             sample_rate_hz = model_result.get("sample_rate_hz") or model_result.get("audio_sample_rate_hz")
             if isinstance(sample_rate_hz, int | float) and int(sample_rate_hz) > 0:
                 payload["sample_rate_hz"] = int(sample_rate_hz)
+            video = model_result.get("video")
+            if isinstance(video, Mapping):
+                # Frames that play under this audio chunk (synchronized AV models).
+                payload["video"] = video
             self._attach_runtime_metadata(
                 payload,
                 model_result,
