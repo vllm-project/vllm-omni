@@ -443,13 +443,10 @@ def test_h3_npu_tile64_drops_the_packed_padding_and_restores_it_as_zeros(monkeyp
     assert output[:, valid:].abs().sum() == 0
 
 
-@pytest.mark.parametrize("case", ["no_layout", "tile128"])
-def test_h3_npu_keeps_the_dense_path_for_layouts_it_does_not_run(monkeypatch, case):
+def test_h3_npu_keeps_the_dense_path_without_a_layout(monkeypatch):
     impl = _h3_npu_impl()
     query = torch.randn(1, 37, 2, 128, dtype=torch.bfloat16)
-    metadata = AttentionMetadata() if case == "no_layout" else _h3_metadata((5,), (2, 4, 4))
-    if case == "tile128":
-        metadata.extra["vsa_h3_tile_size"] = 128
+    metadata = AttentionMetadata()
 
     def unexpected(*args, **kwargs):
         pytest.fail("this layout must not reach the NPU sparse route")
@@ -457,6 +454,24 @@ def test_h3_npu_keeps_the_dense_path_for_layouts_it_does_not_run(monkeypatch, ca
     monkeypatch.setattr(impl, "_forward_h3", unexpected)
     output = impl.forward_npu(query, query, query, metadata)
     torch.testing.assert_close(output, impl.sdpa_fallback.forward_npu(query, query, query, metadata), rtol=0, atol=0)
+
+
+def test_h3_npu_refuses_a_tile128_layout(monkeypatch):
+    # A tile128 checkpoint is already refused while the pipeline is built, so
+    # this path is unreachable in serving.  It must still refuse rather than
+    # fall back: the layout comes from a checkpoint that pins its sparsity, and
+    # running that student densely would answer the request with another model.
+    impl = _h3_npu_impl()
+    query = torch.randn(1, 37, 2, 128, dtype=torch.bfloat16)
+    metadata = _h3_metadata((5,), (2, 4, 4))
+    metadata.extra["vsa_h3_tile_size"] = 128
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a tile128 layout must not reach the NPU sparse route")
+
+    monkeypatch.setattr(impl, "_forward_h3", unexpected)
+    with pytest.raises(ValueError, match="64-token tiles only"):
+        impl.forward_npu(query, query, query, metadata)
 
 
 @pytest.mark.parametrize("pinned_sparsity", [False, True])

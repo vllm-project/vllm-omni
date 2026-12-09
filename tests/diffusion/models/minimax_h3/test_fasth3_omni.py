@@ -173,6 +173,20 @@ def test_omni_serving_rejects_unavailable_tile128_provider(monkeypatch, device, 
         FastH3OmniCheckpointSpec().check_serving_contract(partition="ref2va", od_config=config)
 
 
+def test_omni_serving_rejects_tile128_on_ascend(monkeypatch, mocker):
+    # The Ascend block-sparse operator runs 64-token tiles only.  FastH3 Omni
+    # pins tile128, and its serving contract resolves that provider on the
+    # worker's device while the pipeline is built, so the checkpoint is refused
+    # before the server accepts a request rather than on the first forward.
+    device = mocker.Mock(spec=torch.device, type="npu")
+    monkeypatch.setattr("vllm_omni.diffusion.models.minimax_h3.fasth3_checkpoint.get_local_device", lambda: device)
+    config = OmniDiffusionConfig(
+        diffusion_attention_config=AttentionConfig(default=AttentionSpec(backend="FASTVIDEO_VSA"))
+    )
+    with pytest.raises(ValueError, match="64-token tiles only"):
+        FastH3OmniCheckpointSpec().check_serving_contract(partition="ref2va", od_config=config)
+
+
 def test_omni_serving_resolves_its_base_with_bf16_whatever_the_dtype(mocker):
     from vllm_omni.diffusion.models.minimax_h3 import fasth3_checkpoint
 

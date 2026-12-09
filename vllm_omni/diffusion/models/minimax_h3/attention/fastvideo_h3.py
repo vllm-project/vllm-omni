@@ -388,8 +388,4 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
-        # The Ascend operator runs 64-token tiles only. FastH3 Omni's tile128
-        # layouts keep the shared dense path rather than failing the request.
-        if attn_metadata is not None and attn_metadata.extra.get("vsa_h3_tile_size", 64) == 128:
-            return super().forward_npu(query, key, value, attn_metadata)
         return self._forward_h3_device(query, key, value, attn_metadata, fallback=super().forward_npu)
