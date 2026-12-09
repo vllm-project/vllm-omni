@@ -109,6 +109,17 @@ def test_diffusers_index_wins_over_a_local_sa3_signature(tmp_path):
     assert resolve_model_class_name(str(tmp_path)) == "StableAudioPipeline"
 
 
+def test_local_dir_spelled_like_a_hub_id_is_read_as_a_directory(tmp_path, monkeypatch):
+    # A relative path that matches an official Hub ID must not bypass the local manifest.
+    model_dir = tmp_path / "stabilityai" / "stable-audio-3-medium"
+    model_dir.mkdir(parents=True)
+    (model_dir / "model_index.json").write_text(json.dumps({"_class_name": "StableAudioPipeline"}))
+    monkeypatch.chdir(tmp_path)
+    model = "stabilityai/stable-audio-3-medium"
+    assert resolve_native_diffusion_model_class(model) is None
+    assert resolve_model_class_name(model) == "StableAudioPipeline"
+
+
 def test_other_native_stability_checkpoints_are_not_claimed(tmp_path):
     # Stable Audio Open also ships model_config.json, but conditions on T5.
     _write_model_config(tmp_path, "t5")

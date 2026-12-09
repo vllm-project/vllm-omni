@@ -88,11 +88,12 @@ def _looks_like_stable_audio_3(model_name: str) -> bool:
     Hub IDs match case-insensitively, as the Hub resolves them. A local
     directory must have SA3's native ``model_config.json`` layout (diffusion,
     pretransform and a T5Gemma text conditioner, which Stable Audio Open's
-    ``t5`` lacks) and no Diffusers index, which stays authoritative.
+    ``t5`` lacks) and no Diffusers index, which stays authoritative. An existing
+    directory is always read as one, even when its path spells an official ID.
     """
-    if str(model_name).lower() in _STABLE_AUDIO_3_MODEL_IDS:
-        return True
     model_dir = str(model_name)
+    if not os.path.isdir(model_dir):
+        return model_dir.lower() in _STABLE_AUDIO_3_MODEL_IDS
     config_path = os.path.join(model_dir, "model_config.json")
     if not os.path.isfile(config_path):
         return False
