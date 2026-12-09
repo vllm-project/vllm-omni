@@ -47,6 +47,7 @@ from vllm.utils.torch_utils import set_torch_threads_for_runtime
 from vllm_omni.diffusion.cancellation import check_request_cancellation
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig, validate_diffusion_sleep
 from vllm_omni.diffusion.distributed.utils import get_local_device
+from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComponentDiscovery
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
@@ -75,7 +76,7 @@ from .image_vae import MiniMaxH3ImageVAE
 from .minimax_h3_transformer import MiniMaxH3DiTModel, MiniMaxH3RefinedText
 from .packed_sequence import minimax_h3_packed_sequence_ref2va_blocks
 from .packed_tokens import minimax_h3_patchify_video_latent, minimax_h3_unpatchify_video_tokens
-from .pipeline_minimax_h3 import MiniMaxH3Pipeline, _broadcast_tensor, _dit_rank_world
+from .pipeline_minimax_h3 import MiniMaxH3Pipeline, _broadcast_tensor, _dit_cpu_rank_world, _dit_rank_world
 from .reference_isolation import reference_isolation_enabled
 
 logger = init_logger(__name__)
@@ -429,7 +430,7 @@ class MiniMaxH3ImagePipeline(
                 or transformer_quant_config is not None
                 or self.transformer._diffusers_weights
                 or od_config.diffusion_kv_cache_dtype not in (None, "auto", "float")
-                or get_tensor_model_parallel_world_size() != 2
+                or get_tensor_model_parallel_world_size() not in (1, 2, 4)
                 or parallel.sequence_parallel_size != 1
                 or parallel.data_parallel_size != 1
                 or any(
@@ -438,7 +439,7 @@ class MiniMaxH3ImagePipeline(
                 )
             ):
                 raise ValueError(
-                    "Text reuse requires native unquantized CUDA Flash TP2/USP1/DP1",
+                    "Text reuse requires native unquantized CUDA Flash TP1, TP2, or TP4 with USP1/DP1",
                 )
         independent = self.transformer.independently_managed_offload_paths()
         self._prefill_adaln = bool(independent) and get_tensor_model_parallel_world_size() == 1
@@ -447,12 +448,20 @@ class MiniMaxH3ImagePipeline(
 
             if not independent or resolve_offload(od_config).resident_layers <= 0:
                 raise ValueError("Retained cores need CPU AdaLN and resident DLO")
+        pack_bf16 = additional.get("minimax_h3_dlo_pack_bf16", False)
+        if type(pack_bf16) is not bool:
+            raise ValueError("minimax_h3_dlo_pack_bf16 must be a bool")
+        if pack_bf16 and (
+            not self._prefill_adaln or not current_omni_platform.is_cuda() or od_config.enable_sleep_mode
+        ):
+            raise ValueError("Packed BF16 weights require CUDA TP1 rank-local DLO with AdaLN host staging")
         if independent:
             paths = frozenset(f"transformer.{path}" for path in independent)
             self._offload_plan = replace(
                 self._offload_plan,
                 independently_managed_submodules=paths,
                 retain_resident_storage=retain,
+                pack_rank_local_bf16=pack_bf16,
             )
 
         self.tokenizer = Qwen2TokenizerFast.from_pretrained(str(root), subfolder="tokenizer", local_files_only=True)
@@ -460,16 +469,20 @@ class MiniMaxH3ImagePipeline(
 
         dit_group, rank, dit_world = _dit_rank_world()
         self._dit_rank = rank
-        # VAE tiles are spread over every DiT rank; each tile keeps its
-        # single-rank kernels, so outputs do not depend on the rank count.
         tile_parallel = (od_config.additional_config or {}).get("vae_tile_parallel", True)
         if type(tile_parallel) is not bool:
             raise ValueError(f"vae_tile_parallel must be a bool, got {tile_parallel!r}")
         self._vae_group = dit_group if dit_world > 1 and tile_parallel else None
+        decode_batch_size = additional.get("minimax_h3_vae_decode_tile_batch_size", 1)
+        if type(decode_batch_size) is not int or decode_batch_size < 1:
+            raise ValueError("minimax_h3_vae_decode_tile_batch_size must be a positive integer")
+        if decode_batch_size > 1 and not current_omni_platform.is_cuda():
+            raise ValueError("MiniMax-H3-Image batched VAE decode requires CUDA")
         # decode_latent only captures graphs on a cuda-like platform (CUDA,
         # ROCm and MUSA); elsewhere (e.g. XPU) the tiles decode eagerly.
         self._vae_cuda_graph = (
-            current_omni_platform.is_cuda_alike()
+            decode_batch_size == 1
+            and current_omni_platform.is_cuda_alike()
             and bool(getattr(od_config, "enable_cuda_graph_decode", True))
             and not bool(getattr(od_config, "enforce_eager", False))
         )
@@ -514,6 +527,9 @@ class MiniMaxH3ImagePipeline(
         # agreement with the reference (MiniMaxH3Qwen3VLEncoder.cudnn_sdp).
         self.text_encoder.cudnn_sdp = cudnn_sdp
         self.vae = MiniMaxH3ImageVAE.from_pretrained(root / "vae").to(self.device)
+        self.vae.decode_tile_batch_size = decode_batch_size
+        if self._vae_group is not None and decode_batch_size > 1:
+            self.vae.tile_error_group = _dit_cpu_rank_world()[0]
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=od_config.enable_diffusion_pipeline_profiler
         )
@@ -773,10 +789,12 @@ class MiniMaxH3ImagePipeline(
                 for sigma in sigmas[:num_steps]
             )
         refined_text = None
-        if self._reuse_refined_text and not grids:
+        if self._reuse_refined_text:
             if self.training or torch.is_grad_enabled():
                 raise ValueError("Refined text reuse requires eval and no_grad")
-            refined_text = MiniMaxH3RefinedText()
+            context = get_forward_context() if is_forward_context_available() else None
+            if context is None or not (context.attention_schedule or context.attention_sigma_schedule):
+                refined_text = MiniMaxH3RefinedText()
         with self.progress_bar(total=num_steps) as progress_bar:
             for step in range(num_steps):
                 check_request_cancellation()

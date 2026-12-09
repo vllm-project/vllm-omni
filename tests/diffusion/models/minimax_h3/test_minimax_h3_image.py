@@ -273,6 +273,20 @@ def test_vae_tile_split(length, starts):
         assert all(o >= 64 and o % 16 == 0 for o in overlaps)
 
 
+def test_vae_batches_tiles_in_order_with_a_short_final_batch():
+    tiles = [torch.full((2, 1, 1, 1), value) for value in range(5)]
+    batch_sizes = []
+
+    def decode(tile_batch):
+        batch_sizes.append(tile_batch.shape[0])
+        return tile_batch + 1
+
+    actual = image_vae._run_tiles(tiles, decode, None, tile_batch_size=3)
+    assert batch_sizes == [6, 4]
+    assert len(actual) == len(tiles)
+    assert all(torch.equal(decoded, tile + 1) for decoded, tile in zip(actual, tiles, strict=True))
+
+
 def test_vae_tiles_reassemble_identity():
     # Encoder inputs are cropped to the 16px grid.
     x = torch.arange(3 * 608 * 528, dtype=torch.float32).view(1, 3, 608, 528)
@@ -416,6 +430,31 @@ def test_tiles_spread_over_ranks_keep_their_order(monkeypatch, world, count):
     for got in results:
         assert len(got) == count
         assert all(torch.equal(a, b) for a, b in zip(got, expected))
+
+
+@pytest.mark.parametrize(("rank", "count"), [(0, 9), (1, 9), (0, 1), (1, 1)])
+def test_batched_vae_tiles_sync_oom_before_gather(monkeypatch, rank, count):
+    tiles = [torch.ones(1, 2) for _ in range(count)]
+    error_group = object()
+    monkeypatch.setattr(image_vae, "_group_world", lambda group: (2, rank))
+
+    def decode(batch):
+        if rank == 0:
+            raise torch.OutOfMemoryError("CUDA memory exhausted")
+        return batch
+
+    def all_reduce(status, op, group):
+        assert group is error_group
+        assert status.item() == (1 if rank == 0 else 0)
+        status.fill_(1)
+
+    def all_gather(*args, **kwargs):
+        pytest.fail("A rank entered tile gather after a peer ran out of memory")
+
+    monkeypatch.setattr(image_vae.dist, "all_reduce", all_reduce)
+    monkeypatch.setattr(image_vae.dist, "all_gather_into_tensor", all_gather)
+    with pytest.raises(torch.OutOfMemoryError, match="MiniMax H3 image VAE tiles failed"):
+        image_vae._run_tiles(tiles, decode, object(), tile_batch_size=8, error_group=error_group)
 
 
 @pytest.mark.parametrize(

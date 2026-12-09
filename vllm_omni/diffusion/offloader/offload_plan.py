@@ -68,6 +68,8 @@ class OffloadPlan:
             whose model-owned staging must remain outside rank-local DLO.
         retain_resident_storage: Explicit local policy to retain resident-core
             device backing between denoise scopes. Defaults to stage-local.
+        pack_rank_local_bf16: Use lossless packing for eligible pinned DiT BF16
+            weight shards in the rank-local distributed transport.
         one_shot_component_paths: Component paths that run a single forward per
             prompt, so their weights only need to be read sequentially once.
             One-shot components qualify for sequential-read streaming; a
@@ -88,6 +90,7 @@ class OffloadPlan:
     encoder_dlo_weight_replication: frozenset[str] = field(default_factory=frozenset)
     independently_managed_submodules: frozenset[str] = field(default_factory=frozenset)
     retain_resident_storage: bool = False
+    pack_rank_local_bf16: bool = False
 
     one_shot_component_paths: frozenset[str] = field(default_factory=frozenset)
     component_backing: dict[str, BackingKind] = field(default_factory=dict)
