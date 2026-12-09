@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""CPU tests for the audio VAE transposed-conv -> conv1d phase decomposition."""
-
 from types import SimpleNamespace
 
 import pytest
@@ -23,10 +21,10 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 @pytest.mark.parametrize(
     ("in_ch", "out_ch", "kernel", "stride", "padding", "bias"),
     [
-        (12, 8, 9, 5, 2, True),  # BigVGAN stage 0/1 shape: K % stride != 0 (zero-pad path)
-        (8, 4, 4, 2, 1, True),  # BigVGAN stages 2-6 shape: K == 2 * stride
+        (12, 8, 9, 5, 2, True),
+        (8, 4, 4, 2, 1, True),
         (16, 16, 16, 4, 6, True),
-        (6, 5, 12, 2, 0, False),  # no padding, no bias
+        (6, 5, 12, 2, 0, False),
     ],
 )
 def test_full_transpose_matches_native(in_ch, out_ch, kernel, stride, padding, bias):
@@ -45,11 +43,11 @@ def test_full_transpose_matches_native(in_ch, out_ch, kernel, stride, padding, b
 @pytest.mark.parametrize(
     ("channels", "ratio", "kernel"),
     [
-        (7, 2, 12),  # the Activation1d default used across the BigVGAN decoder
+        (7, 2, 12),
         (3, 4, 8),
         (5, 2, 6),
-        (3, 2, 7),  # K % stride != 0: the zero-padded tail must be cropped off
-        (3, 3, 8),  # K % stride != 0, larger remainder (K=8, stride=3)
+        (3, 2, 7),
+        (3, 3, 8),
     ],
 )
 def test_depthwise_upsample_matches_native(channels, ratio, kernel):
@@ -71,8 +69,6 @@ def test_depthwise_upsample_matches_native(channels, ratio, kernel):
 
 
 class UpSample1d(nn.Module):
-    """Same name, buffers, and attributes as the checkpoint's remote class."""
-
     def __init__(self, ratio=2, kernel_size=12):
         super().__init__()
         self.ratio = ratio
@@ -109,7 +105,6 @@ def test_install_is_enabled_by_default(monkeypatch):
     assert install_audio_vae_tconv_conv1d(root) == (1, 1)
     assert root.stage.forward.__func__ is audio_tconv._patched_conv_transpose_forward
     assert root.act.forward.__func__ is audio_tconv._patched_upsample1d_forward
-    # The fallback keeps the module's own forward, not a re-implementation.
     assert root.stage._h3_orig_forward.__func__ is nn.ConvTranspose1d.forward
     assert root.act._h3_orig_forward.__func__ is UpSample1d.forward
 
@@ -119,7 +114,6 @@ def test_install_kill_switch_keeps_native_forwards(monkeypatch):
     root = _audio_graph()
 
     assert install_audio_vae_tconv_conv1d(root) == (0, 0)
-    # Bound methods are recreated per attribute access; compare the underlying functions.
     assert root.stage.forward.__func__ is nn.ConvTranspose1d.forward
     assert root.act.forward.__func__ is UpSample1d.forward
 
@@ -135,7 +129,6 @@ def test_install_patches_both_families_and_cpu_output_is_unchanged(monkeypatch):
 
     assert install_audio_vae_tconv_conv1d(root) == (1, 1)
 
-    # On CPU the patched forwards must take their native branch bit-for-bit.
     torch.testing.assert_close(root.stage(x_stage), ref_stage, rtol=0, atol=0)
     torch.testing.assert_close(root.act(x_act), ref_act, rtol=0, atol=0)
     assert root.stage.forward.__func__ is audio_tconv._patched_conv_transpose_forward
@@ -143,7 +136,6 @@ def test_install_patches_both_families_and_cpu_output_is_unchanged(monkeypatch):
 
 
 def test_conv_transpose_fast_path_skips_output_padding(monkeypatch):
-    """output_padding changes the output length, so it must stay on stock."""
     monkeypatch.setattr(audio_tconv, "_tconv_enabled_on_input", lambda x: True)
     torch.manual_seed(0)
     layer = nn.ConvTranspose1d(4, 3, 4, stride=2, padding=1, output_padding=1)
@@ -157,7 +149,6 @@ def test_conv_transpose_fast_path_skips_output_padding(monkeypatch):
 
 
 def test_conv_transpose_fast_path_skips_explicit_output_size(monkeypatch):
-    """An explicit output_size is forwarded to the module's own forward."""
     monkeypatch.setattr(audio_tconv, "_tconv_enabled_on_input", lambda x: True)
     torch.manual_seed(0)
     layer = nn.ConvTranspose1d(4, 3, 4, stride=2, padding=1)
@@ -173,7 +164,6 @@ def test_conv_transpose_fast_path_skips_explicit_output_size(monkeypatch):
 
 
 def test_conv_transpose_fast_path_skips_unbatched_input(monkeypatch):
-    """The phase helper is batched-only; unbatched 2D input stays on stock."""
     monkeypatch.setattr(audio_tconv, "_tconv_enabled_on_input", lambda x: True)
     torch.manual_seed(0)
     layer = nn.ConvTranspose1d(4, 3, 4, stride=2, padding=1)
@@ -189,8 +179,6 @@ def test_conv_transpose_fast_path_skips_unbatched_input(monkeypatch):
 
 
 class _CountingUpSample1d(UpSample1d):
-    """Remote-shaped module that records whether its own forward ran."""
-
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.calls = 0
@@ -204,7 +192,6 @@ _CountingUpSample1d.__name__ = "UpSample1d"
 
 
 def test_upsample_fallback_calls_the_original_forward():
-    """The non-fast path must call the checkpoint's own forward, not a copy."""
     module = _CountingUpSample1d()
     torch.manual_seed(0)
     x = torch.randn(2, 3, 33)
