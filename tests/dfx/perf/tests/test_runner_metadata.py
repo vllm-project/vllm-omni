@@ -2210,19 +2210,19 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
 
     monkeypatch.setattr(runner, "run_benchmark", benchmark)
     expected = [
-        ("cuda", "H100", 2, "tests/e2e/accuracy/lingbot_world/configs/usp2_compiled.yaml", 2, True),
-        ("npu", "A2", 4, "tests/e2e/accuracy/lingbot_world/configs/npu_usp4_offload.yaml", 4, True),
-        ("cuda", "H100", 4, "benchmarks/lingbot_world/configs/usp4_compiled.yaml", 4, False),
-        ("npu", "A2", 8, "benchmarks/lingbot_world/configs/npu_usp8_resident.yaml", 8, False),
+        ("cuda", "H100", 2, "tests/e2e/accuracy/lingbot_world/configs/usp2_compiled.yaml", 2),
+        ("npu", "A2", 4, "tests/e2e/accuracy/lingbot_world/configs/npu_usp4_offload.yaml", 4),
+        ("cuda", "H100", 4, "benchmarks/lingbot_world/configs/usp4_compiled.yaml", 4),
+        ("npu", "A2", 8, "benchmarks/lingbot_world/configs/npu_usp8_resident.yaml", 8),
     ]
-    for config, (platform, resource, cards, deploy, usp, has_baseline) in zip(configs, expected, strict=True):
+    for config, (platform, resource, cards, deploy, usp) in zip(configs, expected, strict=True):
         assert config["mark"][0]["hardware_marks"] == {"res": {platform: resource}, "num_cards": cards}
         assert config["server_params"]["serve_args"]["deploy-config"] == deploy
         params = config["benchmark_params"][0]
         assert f"deploy_config={deploy}" in params["metadata"]
         assert f"sequence_parallel_size={usp}" in params["metadata"]
-        # New topologies ship without placeholder thresholds until a reviewed CI reference exists.
-        assert (set(params["baseline"]) == {resource}) if has_baseline else ("baseline" not in params)
+        # Every topology carries one baseline bucket for its own hardware.
+        assert set(params["baseline"]) == {resource}
         monkeypatch.setattr(runner, "get_runtime_resource_label", lambda resource=resource: resource)
         runner.test_performance_benchmark(
             SimpleNamespace(host="localhost", port=8000, model="fixture-model"),
@@ -2247,10 +2247,10 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
     assert len(calls) == 4  # One candidate recipe per topology, with no reference loop.
 
 
-def test_lingbot_new_topology_cases_record_without_a_baseline_gate(monkeypatch):
+def test_lingbot_new_topology_cases_gate_on_their_hardware_baseline(monkeypatch):
     from pathlib import Path
 
-    from tests.dfx.conftest import load_benchmark_configs
+    from tests.dfx.conftest import load_benchmark_configs, resolve_baseline_for_sweep
     from tests.dfx.perf.scripts import run_benchmark as runner
 
     configs = {
@@ -2258,19 +2258,27 @@ def test_lingbot_new_topology_cases_record_without_a_baseline_gate(monkeypatch):
         for row in load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json")))
     }
     monkeypatch.setattr(runner, "BENCHMARK_CONFIGS", list(configs.values()))
-    for test_name, label in (
-        ("test_lingbot_world_realtime_cuda_usp4", "H100"),
-        ("test_lingbot_world_realtime_npu_a2_usp8", "910B"),
+    for test_name, label, bucket in (
+        ("test_lingbot_world_realtime_cuda_usp4", "H100", "H100"),
+        ("test_lingbot_world_realtime_npu_a2_usp8", "910B", "A2"),
     ):
         params = configs[test_name]["benchmark_params"][0]
 
-        def benchmark(**kwargs):
-            assert kwargs["baseline_config"] is None
-            return {**_realtime_video_perf_record(), "Hardware": kwargs["resource_label"], "baseline": {}}
+        def benchmark(bucket=bucket, params=params, **kwargs):
+            assert kwargs["baseline_config"] == params["baseline"]
+            assert set(kwargs["baseline_config"]) == {bucket}
+            # A record that meets every threshold of its bucket passes the gate. Like the real
+            # run_benchmark, the record carries the sweep-resolved baseline the gate reads.
+            return {
+                **_realtime_video_perf_record(),
+                **params["baseline"][bucket],
+                "Hardware": kwargs["resource_label"],
+                "baseline": resolve_baseline_for_sweep(kwargs["baseline_config"], sweep_index=kwargs["sweep_index"]),
+            }
 
         monkeypatch.setattr(runner, "run_benchmark", benchmark)
         monkeypatch.setattr(runner, "get_runtime_resource_label", lambda label=label: label)
-        # --assert-baseline (the nightly flag) records and skips the gate when no bucket exists.
+        # --assert-baseline (the nightly flag) gates on the case's bucket; 910B resolves to A2.
         runner.test_performance_benchmark(
             SimpleNamespace(host="localhost", port=8000, model="fixture-model"),
             {"test_name": test_name, "params": params},
