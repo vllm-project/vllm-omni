@@ -2753,6 +2753,21 @@ def test_host_weight_plan_binds_only_override_patterns(tmp_path):
     }
 
 
+@pytest.mark.parametrize(
+    "patterns",
+    [["model.safetensors", "model-*.safetensors"], ["model-*.safetensors", "model.safetensors"]],
+)
+def test_host_weight_plan_uses_first_matching_override_pattern_like_the_loader(tmp_path, patterns):
+    save_file({"a": torch.zeros(1), "b": torch.zeros(1)}, tmp_path / "model.safetensors")
+    save_file({"a": torch.ones(1)}, tmp_path / "model-00001.safetensors")
+    save_file({"b": torch.ones(1)}, tmp_path / "model-00002.safetensors")
+    bindings: dict[str, list[tuple[str, str]]] = {}
+    _add_safetensors_source(str(tmp_path), "", None, bindings, allow_patterns=patterns)
+    _, loader_files, _ = _make_loader_with_weights([])._prepare_weights(str(tmp_path), None, None, False, patterns)
+    assert {path for entries in bindings.values() for _, path in entries} == set(loader_files)
+    assert all(len(entries) == 1 for entries in bindings.values())
+
+
 def test_pinned_dit_keeps_the_ordinary_loader():
     """A PINNED DiT must not enter the checkpoint-mmap plan."""
     from types import SimpleNamespace

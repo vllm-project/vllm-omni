@@ -170,12 +170,11 @@ def _add_safetensors_source(
                 indexed_keys += 1
         return indexed_keys
 
-    weight_files = {
-        os.path.join(checkpoint_dir, filename)
-        for pattern in (["*.safetensors"] if allow_patterns is None else allow_patterns)
-        for filename in glob.glob(pattern, root_dir=checkpoint_dir)
-        if filename.endswith(".safetensors")
-    }
+    weight_files: list[str] = []
+    for pattern in ["*.safetensors"] if allow_patterns is None else allow_patterns:
+        if matches := glob.glob(pattern, root_dir=checkpoint_dir):
+            weight_files = [os.path.join(checkpoint_dir, name) for name in matches if name.endswith(".safetensors")]
+            break
     for filename in sorted(weight_files):
         with safe_open(filename, framework="pt", device="cpu") as handle:
             for checkpoint_key in handle.keys():
