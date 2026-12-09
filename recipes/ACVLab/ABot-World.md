@@ -159,7 +159,8 @@ vllm serve /path/to/ABot-World-0-5-5B-Iris \
   --port 8000
 ```
 
-`session.start` takes `width: 1280`, `height: 704` and `num_frames: 12k + 1`.
+`session.start` takes `width: 1280`, `height: 704` and `num_frames: 12k + 1`
+(13 when omitted, offline as well).
 `image_reference` carries the first frame only, so reference slots stay empty
 over WebSocket. Camera keys work as above. Prompt switch and local event
 prompts are not wired yet.
@@ -342,10 +343,14 @@ by the existing Buildkite `tests/diffusion -m 'core_model and cpu'` sweep.
 - Stepwise mode emits multiple blocks from one request, and `max_num_seqs`
   must be one.
 - SP/USP, pipeline/CFG parallelism, HSDP, VAE parallelism, quantization, Cache-DiT, and TeaCache are not supported.
-- No AMD GPU, Ascend NPU, or Intel GPU support is claimed.
+- `ABot-World-0-5B-LF` claims no AMD GPU support; `ABot-World-0-5-5B-Iris` is
+  validated on AMD MI300X only, offline and over WebSocket. No Ascend NPU or
+  Intel GPU support is claimed.
 - DiT, clean-context KV commit, and VAE decode are serial; no asynchronous
   decode speedup is claimed.
-- Reference images (5-view surround) are not yet integrated.
+- Reference images (5-view surround) apply to `ABot-World-0-5-5B-Iris` through
+  offline `multi_modal_data.reference_images` only; the WebSocket entry point
+  and `ABot-World-0-5B-LF` take none.
 
 ## References
 

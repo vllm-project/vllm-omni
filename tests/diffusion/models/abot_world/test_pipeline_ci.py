@@ -4,16 +4,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
-from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import PIL.Image
+import PIL.ImageOps
 import pytest
 import torch
-import yaml
 
-from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.models.abot_world.abot_world_transformer import (
     ABotAttentionCache,
@@ -21,7 +21,10 @@ from vllm_omni.diffusion.models.abot_world.abot_world_transformer import (
     ABotTransformerCache,
     ABotWorldCausalTransformer3DModel,
 )
-from vllm_omni.diffusion.models.abot_world.actions import parse_abot_camera_action_script
+from vllm_omni.diffusion.models.abot_world.actions import (
+    PREPROCESSED_CAMERA_ACTION_SCRIPT_KEY,
+    parse_abot_camera_action_script,
+)
 from vllm_omni.diffusion.models.abot_world.interaction import ABotCameraSession
 from vllm_omni.diffusion.models.abot_world.pipeline_abot_world import (
     ABotWorldCausalPipeline,
@@ -586,9 +589,9 @@ def test_masked_reference_slot_contributes_no_tokens() -> None:
     assert torch.count_nonzero(tokens[:, 4:]) == 0
 
 
-def _parse(
-    pipeline: ABotWorldCausalPipeline, *, num_frames: int | None, refs: tuple | None, output_type: str = "np"
-) -> _ABotRequestInputs:
+def _request_batch(
+    *, num_frames: int | None, refs: tuple | None, output_type: str = "np", script: tuple | None = None
+) -> DiffusionRequestBatch:
     mm_data = {"image": torch.zeros(3, 64, 64), "reference_images": refs}
     sampling = OmniDiffusionSamplingParams(
         height=704,
@@ -596,12 +599,25 @@ def _parse(
         num_frames=num_frames,
         output_type=output_type,
         generator=torch.Generator(),
-        extra_args={},
+        extra_args={PREPROCESSED_CAMERA_ACTION_SCRIPT_KEY: script},
     )
     request = OmniDiffusionRequest(
         prompt={"prompt": "p", "multi_modal_data": mm_data}, sampling_params=sampling, request_id="r"
     )
-    return pipeline._parse_request(DiffusionRequestBatch(requests=[request]))
+    return DiffusionRequestBatch(requests=[request])
+
+
+def _parse(
+    pipeline: ABotWorldCausalPipeline,
+    *,
+    num_frames: int | None,
+    refs: tuple | None,
+    output_type: str = "np",
+    script: tuple | None = None,
+) -> _ABotRequestInputs:
+    return pipeline._parse_request(
+        _request_batch(num_frames=num_frames, refs=refs, output_type=output_type, script=script)
+    )
 
 
 def _parsing_pipeline(*, relative: bool) -> ABotWorldCausalPipeline:
@@ -624,7 +640,7 @@ def test_reference_images_need_a_relative_rope_checkpoint() -> None:
     assert _parse(_parsing_pipeline(relative=True), num_frames=13, refs=refs).reference_images == refs
 
 
-@pytest.mark.parametrize(("num_frames", "ok"), [(13, True), (25, True), (9, False), (1, False)])
+@pytest.mark.parametrize(("num_frames", "ok"), [(13, True), (25, True), (9, False), (5, False)])
 def test_relative_rope_prefills_one_frame_then_whole_blocks(num_frames: int, ok: bool) -> None:
     pipeline = _parsing_pipeline(relative=True)
 
@@ -635,9 +651,51 @@ def test_relative_rope_prefills_one_frame_then_whole_blocks(num_frames: int, ok:
             _parse(pipeline, num_frames=num_frames, refs=None)
 
 
+@pytest.mark.parametrize("num_frames", [None, OmniDiffusionSamplingParams().num_frames])
 @pytest.mark.parametrize(("relative", "expected"), [(False, 9), (True, 13)])
-def test_default_frame_count_is_one_block(relative: bool, expected: int) -> None:
-    assert _parse(_parsing_pipeline(relative=relative), num_frames=None, refs=None).num_frames == expected
+def test_default_frame_count_is_one_block(num_frames: int | None, relative: bool, expected: int) -> None:
+    assert _parse(_parsing_pipeline(relative=relative), num_frames=num_frames, refs=None).num_frames == expected
+
+
+def test_camera_action_script_needs_one_chunk_per_generated_chunk() -> None:
+    with pytest.raises(ValueError, match="one action chunk per generated chunk"):
+        _parse(_parsing_pipeline(relative=True), num_frames=25, refs=None, script=_SCRIPT[:1])
+
+
+class _NoOpRelativeTransformer:
+    config = SimpleNamespace(patch_size=(1, 2, 2), use_relative_rope=True, out_channels=4)
+    dtype = torch.float32
+
+    def allocate_cache(self, **kwargs) -> None:
+        return None
+
+    def __call__(self, **kwargs) -> None:
+        return None
+
+
+def test_request_mode_conditions_the_prefill_and_every_block_on_the_script() -> None:
+    script = ((("w",), (), ()), (("d",), (), ()))
+    built: list = []
+    pipeline = _parsing_pipeline(relative=True)
+    pipeline.transformer = _NoOpRelativeTransformer()
+    pipeline._ar_diffusion_kv_state = None
+    pipeline.device = torch.device("cpu")
+
+    def build_action_tensor(actions, frames, *args):
+        built.append((actions, frames))
+        return torch.zeros(1)
+
+    pipeline._build_action_tensor = build_action_tensor
+    pipeline.encode_prompt = lambda *args, **kwargs: torch.zeros(1, 1, 16)
+    pipeline._encode_first_frame = lambda *args, **kwargs: torch.zeros(1, 4, 1, 44, 80)
+    pipeline._encode_references = lambda *args: {}
+    pipeline._draw_noise = lambda shape, generator: torch.zeros(shape)
+    pipeline._generate_block = lambda **kwargs: torch.zeros(1, 4, 3, 44, 80)
+    pipeline.progress_bar = lambda total: contextlib.nullcontext()
+
+    pipeline.forward(_request_batch(num_frames=25, refs=None, output_type="latent", script=script))
+
+    assert built == [(script[0][:1], 1), (script[0], 3), (script[1], 3)]
 
 
 @pytest.mark.parametrize("relative", [False, True])
@@ -693,14 +751,19 @@ def test_pre_process_keeps_a_none_placeholder_in_its_slot() -> None:
     assert refs[0] is None and isinstance(refs[1], PIL.Image.Image)
 
 
-def test_iris_deploy_default_makes_an_omitted_num_frames_one_block() -> None:
-    stage = yaml.safe_load(Path(get_deploy_config_path("abot_world_iris_stepwise.yaml")).read_text())["stages"][0]
-    pipeline = _parsing_pipeline(relative=True)
+def test_iris_source_frame_is_preprocessed_as_the_official_stream() -> None:
+    image = PIL.Image.fromarray(np.random.default_rng(0).integers(0, 256, (40, 60, 3), dtype=np.uint8))
+    pipeline = _bare_pipeline(
+        transformer=SimpleNamespace(config=SimpleNamespace(use_relative_rope=True)), device=torch.device("cpu")
+    )
 
-    # The shared default is a single frame, which Iris rejects: it generates whole blocks after the source frame.
-    with pytest.raises(ValueError, match="generated latent frames"):
-        _parse(pipeline, num_frames=OmniDiffusionSamplingParams().num_frames, refs=None)
-    assert _parse(pipeline, num_frames=stage["default_sampling_params"]["num_frames"], refs=None).num_latent_frames == 4
+    source = pipeline._prepare_image_tensor(image, height=16, width=32, source=True)
+
+    fitted = PIL.ImageOps.fit(image, (32, 16), method=PIL.Image.BICUBIC, centering=(0.5, 0.5))
+    official = torch.from_numpy(np.array(fitted, dtype=np.uint8)).permute(2, 0, 1).unsqueeze(0)
+    official = official.to(dtype=torch.bfloat16).mul_(2.0 / 255.0).sub_(1.0)
+    assert torch.equal(source, official.float())
+    assert not torch.equal(pipeline._prepare_image_tensor(image, height=16, width=32), source)
 
 
 @pytest.mark.parametrize(
