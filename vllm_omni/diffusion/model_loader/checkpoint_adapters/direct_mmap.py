@@ -109,7 +109,10 @@ class _MiniMaxH3DirectMmapAdapter:
         single_file = not getattr(model, "_grouped_qkv_weights", True)
         suffix = ".qkv_proj.weight"
         if runtime_name.endswith(suffix):
-            from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3Attention
+            from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import (
+                MiniMaxH3Attention,
+                _reorder_grouped_qkv_to_qkv,
+            )
 
             attention_path = runtime_name[: -len(suffix)]
             attention = self.pipeline.get_submodule(attention_path)
@@ -119,10 +122,6 @@ class _MiniMaxH3DirectMmapAdapter:
                     f"got {type(attention).__name__}"
                 )
             if not single_file:
-                from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import (
-                    _reorder_grouped_qkv_to_qkv,
-                )
-
                 transform = partial(
                     _reorder_grouped_qkv_to_qkv,
                     num_query_groups=attention.total_num_heads,
