@@ -8,7 +8,6 @@ import pytest
 import torch
 
 from vllm_omni.diffusion.attention.backends import aiter_quant
-from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.backends.registry import (
     DiffusionAttentionBackendEnum,
 )
@@ -151,7 +150,6 @@ def test_accepts_supported_gqa_ratios(monkeypatch, gqa_ratio):
 @pytest.mark.parametrize(
     ("overrides", "error", "match"),
     [
-        ({"causal": True}, NotImplementedError, "causal attention"),
         ({"head_size": 64}, NotImplementedError, "head_dim=128"),
         ({"qkv_layout": "BHSD"}, ValueError, "expects.*BSHD"),
         (
@@ -282,10 +280,18 @@ def test_validate_available_accepts_complete_mha_v4(monkeypatch):
     aiter_quant.AiterQuantBackend.validate_available()
 
 
-def test_rejects_attention_mask(monkeypatch):
-    impl = _impl(monkeypatch)
-    tensor = torch.zeros((1, 2, 8, 128), dtype=torch.bfloat16)
-    metadata = AttentionMetadata(attn_mask=torch.ones((1, 2), dtype=torch.bool))
+def test_key_padding_mask_recognizes_key_only_masks():
+    key_valid = torch.tensor([[True, False, True, True]])
+    assert torch.equal(aiter_quant._key_padding_mask(key_valid, 1, 4), key_valid)
+    assert torch.equal(aiter_quant._key_padding_mask(key_valid[:, None, None, :], 1, 4), key_valid)
+    assert aiter_quant._key_padding_mask(torch.ones((1, 1, 4, 4), dtype=torch.bool), 1, 4) is None
+    assert aiter_quant._key_padding_mask(torch.ones((1, 4)), 1, 4) is None
 
-    with pytest.raises(NotImplementedError, match="attention masks"):
-        impl.forward_hip(tensor, tensor, tensor, metadata)
+
+def test_compact_valid_keys_moves_valid_keys_first_in_order():
+    key = torch.arange(5, dtype=torch.float32).view(1, 5, 1, 1).expand(1, 5, 2, 3).contiguous()
+    key_valid = torch.tensor([[False, True, False, True, True]])
+    compact_key, compact_value, seqlens_k = aiter_quant._compact_valid_keys(key, key + 10, key_valid)
+    assert compact_key[0, :3, 0, 0].tolist() == [1.0, 3.0, 4.0]
+    assert compact_value[0, :3, 0, 0].tolist() == [11.0, 13.0, 14.0]
+    assert seqlens_k.tolist() == [3]

@@ -59,7 +59,16 @@ def check_aiter_mha_v4_available() -> None:
 
 
 def _aiter_mixed_attn_call(
-    query, key, value, qk_format, v_format, scale_modes=None, softmax_scale=None, kv_splits=None
+    query,
+    key,
+    value,
+    qk_format,
+    v_format,
+    scale_modes=None,
+    softmax_scale=None,
+    kv_splits=None,
+    causal=False,
+    seqlens_k=None,
 ):
     """Call MHA v4; ``scale_modes`` is a (q, k, v) triple, or None for the canonical modes.
 
@@ -80,6 +89,13 @@ def _aiter_mixed_attn_call(
         elif kv_splits not in ("auto", 1):
             raise RuntimeError(f"kv_splits={kv_splits!r} needs an AITER whose mha_v4 accepts kv_splits.")
 
+    if causal:
+        raise NotImplementedError("Causal attention runs outside MHA v4; see AiterQuantImpl._attend.")
+    if seqlens_k is not None:
+        if not _mha_v4_accepts("seqlens_k"):
+            raise RuntimeError("Key-length AITER_QUANT_ATTN needs an AITER whose mha_v4 accepts seqlens_k.")
+        scale_kwargs["seqlens_k"] = seqlens_k
+
     query = query.contiguous()
     key = key.contiguous()
     value = value.contiguous()
@@ -87,7 +103,7 @@ def _aiter_mixed_attn_call(
     return _aiter_mha_v4(query, key, value, qk_format, qk_format, v_format, softmax_scale=softmax_scale, **scale_kwargs)
 
 
-def _aiter_forward_bf16(query, key, value, softmax_scale=None, kv_splits=None):
+def _aiter_forward_bf16(query, key, value, softmax_scale=None, kv_splits=None, causal=False, seqlens_k=None):
     """Run the AITER MHA v4 BF16 Q/K/V recipe."""
     return _aiter_mixed_attn_call(
         query,
@@ -97,10 +113,12 @@ def _aiter_forward_bf16(query, key, value, softmax_scale=None, kv_splits=None):
         _AiterAttentionFormat.BF16,
         softmax_scale=softmax_scale,
         kv_splits=kv_splits,
+        causal=causal,
+        seqlens_k=seqlens_k,
     )
 
 
-def _aiter_forward_fp8(query, key, value, softmax_scale=None, kv_splits=None):
+def _aiter_forward_fp8(query, key, value, softmax_scale=None, kv_splits=None, causal=False, seqlens_k=None):
     """Run the AITER per-tensor FP8 Q/K/V recipe."""
     fp8_format = _aiter_native_fp8_format()
     return _aiter_mixed_attn_call(
@@ -111,10 +129,12 @@ def _aiter_forward_fp8(query, key, value, softmax_scale=None, kv_splits=None):
         fp8_format,
         softmax_scale=softmax_scale,
         kv_splits=kv_splits,
+        causal=causal,
+        seqlens_k=seqlens_k,
     )
 
 
-def _aiter_forward_i8fp8(query, key, value, softmax_scale=None, kv_splits=None):
+def _aiter_forward_i8fp8(query, key, value, softmax_scale=None, kv_splits=None, causal=False, seqlens_k=None):
     """Run the AITER INT8 Q/K and FP8 V recipe."""
     return _aiter_mixed_attn_call(
         query,
@@ -124,10 +144,12 @@ def _aiter_forward_i8fp8(query, key, value, softmax_scale=None, kv_splits=None):
         _aiter_native_fp8_format(),
         softmax_scale=softmax_scale,
         kv_splits=kv_splits,
+        causal=causal,
+        seqlens_k=seqlens_k,
     )
 
 
-def _aiter_forward_mxfp8(query, key, value, softmax_scale=None, kv_splits=None):
+def _aiter_forward_mxfp8(query, key, value, softmax_scale=None, kv_splits=None, causal=False, seqlens_k=None):
     """Run the AITER MXFP8 Q/K and per-tensor FP8 V recipe."""
     fp8_format = _aiter_native_fp8_format()
     return _aiter_mixed_attn_call(
@@ -143,10 +165,12 @@ def _aiter_forward_mxfp8(query, key, value, softmax_scale=None, kv_splits=None):
         ),
         softmax_scale=softmax_scale,
         kv_splits=kv_splits,
+        causal=causal,
+        seqlens_k=seqlens_k,
     )
 
 
-def _aiter_forward_mxfp6(query, key, value, softmax_scale=None, kv_splits=None):
+def _aiter_forward_mxfp6(query, key, value, softmax_scale=None, kv_splits=None, causal=False, seqlens_k=None):
     """Run the AITER MXFP6 Q/K and FP8 V recipe."""
     return _aiter_mixed_attn_call(
         query,
@@ -156,10 +180,12 @@ def _aiter_forward_mxfp6(query, key, value, softmax_scale=None, kv_splits=None):
         _aiter_native_fp8_format(),
         softmax_scale=softmax_scale,
         kv_splits=kv_splits,
+        causal=causal,
+        seqlens_k=seqlens_k,
     )
 
 
-def _aiter_forward_mxfp4(query, key, value, softmax_scale=None, kv_splits=None):
+def _aiter_forward_mxfp4(query, key, value, softmax_scale=None, kv_splits=None, causal=False, seqlens_k=None):
     """Run the AITER MXFP4 Q/K/V recipe."""
     return _aiter_mixed_attn_call(
         query,
@@ -169,10 +195,12 @@ def _aiter_forward_mxfp4(query, key, value, softmax_scale=None, kv_splits=None):
         _AiterAttentionFormat.MXFP4,
         softmax_scale=softmax_scale,
         kv_splits=kv_splits,
+        causal=causal,
+        seqlens_k=seqlens_k,
     )
 
 
-def _aiter_forward_f8f6(query, key, value, softmax_scale=None, kv_splits=None):
+def _aiter_forward_f8f6(query, key, value, softmax_scale=None, kv_splits=None, causal=False, seqlens_k=None):
     """Run the AITER per-tensor FP8 Q/K and MXFP6 V recipe."""
     return _aiter_mixed_attn_call(
         query,
@@ -182,10 +210,12 @@ def _aiter_forward_f8f6(query, key, value, softmax_scale=None, kv_splits=None):
         _AiterAttentionFormat.MXFP6,
         softmax_scale=softmax_scale,
         kv_splits=kv_splits,
+        causal=causal,
+        seqlens_k=seqlens_k,
     )
 
 
-def _aiter_forward_f6f4(query, key, value, softmax_scale=None, kv_splits=None):
+def _aiter_forward_f6f4(query, key, value, softmax_scale=None, kv_splits=None, causal=False, seqlens_k=None):
     """Run the AITER MXFP6 Q/K and MXFP4 V recipe."""
     return _aiter_mixed_attn_call(
         query,
@@ -195,6 +225,8 @@ def _aiter_forward_f6f4(query, key, value, softmax_scale=None, kv_splits=None):
         _AiterAttentionFormat.MXFP4,
         softmax_scale=softmax_scale,
         kv_splits=kv_splits,
+        causal=causal,
+        seqlens_k=seqlens_k,
     )
 
 
