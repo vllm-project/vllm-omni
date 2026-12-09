@@ -2713,3 +2713,19 @@ def test_hsdp_checkpoint_plan_honors_remap_and_rejects_missing(tmp_path, checkpo
     else:
         assert result.plan is None
         assert "no checkpoint binding" in result.fallback_reason
+
+
+def test_pinned_dit_keeps_the_ordinary_loader():
+    """A PINNED DiT must not enter the checkpoint-mmap plan."""
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.model_loader.diffusers_loader import _dit_modules_for_mmap_plan
+    from vllm_omni.diffusion.offloader.offload_plan import BackingKind, OffloadPlan
+
+    modules = SimpleNamespace(
+        dit_names=["transformer", "transformer_2"],
+        dits=[nn.Linear(2, 2, bias=False), nn.Linear(2, 2, bias=False)],
+    )
+    plan = OffloadPlan(component_backing={"transformer": BackingKind.PINNED})
+    assert [name for name, _ in _dit_modules_for_mmap_plan(modules, plan)] == ["transformer_2"]
+    assert len(_dit_modules_for_mmap_plan(modules, None)) == 2

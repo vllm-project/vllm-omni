@@ -1031,6 +1031,7 @@ class OmniDiffusionConfig:
     cache_config: DiffusionCacheConfig | dict[str, Any] = field(default_factory=dict)
     video_output_transport: VideoOutputTransportConfig = field(default_factory=VideoOutputTransportConfig)
     enable_cache_dit_summary: bool = False
+    enable_execution_summary: bool = False
 
     # Prompt-embedding cache. When enabled, ``DiffusionModelRunner`` wraps the
     # pipeline's ``encode_prompt`` so repeated calls with identical prompt
@@ -1715,6 +1716,18 @@ class OmniDiffusionConfig:
                             f"diffusion_attention_schedule does not support block_sparse in {source} ({role}); "
                             "use block_sparse with fixed roles or remove it from the scheduled configuration."
                         )
+        if self.parallel_config.allgather_degree > 1:
+            for config in (
+                self.diffusion_attention_config,
+                *(self.diffusion_attention_schedule.profiles.values() if self.diffusion_attention_schedule else ()),
+            ):
+                for spec in (config.default, *config.per_role.values()):
+                    block_sparse = getattr(spec, "block_sparse", None)
+                    parallel = block_sparse.parallel if block_sparse is not None else None
+                    if parallel is not None and not parallel.get("rainfusion_reorder_hoist", True):
+                        raise ValueError(
+                            "CP x Ulysses requires rainfusion_reorder_hoist=true; otherwise use pure Ulysses"
+                        )
 
         from vllm_omni.diffusion.attention.strategy import validate_strategy_runtime
 
@@ -2254,6 +2267,11 @@ class DiffusionOutput:
     # Host-side playback diagnostics; carried through the existing output metadata.
     streaming_metrics: dict[str, float | int] = field(default_factory=dict)
 
+    num_completed_steps: int | None = None
+    num_cached_steps: int | None = None
+    execution_facts: dict[str, Any] | None = None
+    execution_runtime: dict[str, Any] | None = None
+
     # In-process ownership only; never part of the pipeline constructor contract.
     _ready_event: torch.Event | None = field(default=None, init=False, repr=False, compare=False)
     _ready_tensors: tuple[torch.Tensor, ...] = field(default=(), init=False, repr=False, compare=False)
@@ -2539,8 +2557,38 @@ class RainFusionPrecision(str, Enum):
     """
 
     BF16 = "bf16"
+    FP16 = "fp16"
     FP8 = "fp8"
     MIX = "mix"
+    MXFP8 = "mxfp8"
+
+
+def resolve_mindie_sparse_backend(sparse_type: str, precision: str, backend: str | None = None) -> str:
+    """Validate the four distributed sparse paths before allocating SDK resources."""
+    if sparse_type == "rf_v2" and precision in ("bf16", "fp16"):
+        required = "cann"
+    elif sparse_type == "rf_v3" and precision in ("bf16", "fp16", "mix", "mxfp8"):
+        required = "cann" if precision == "mxfp8" else "eagle"
+    else:
+        raise ValueError(f"Unsupported MindIE parallel sparse_type={sparse_type!r}, precision={precision!r}")
+    if backend is not None and backend != required:
+        raise ValueError(f"MindIE parallel {sparse_type}/{precision} requires bsa_backend={required!r}")
+    return required
+
+
+@dataclass(frozen=True)
+class MindIEParallelConfig:
+    """Controls for the complete MindIE-SD executor and request-level RF reorder."""
+
+    overlap_comm: bool = True
+    rainfusion_reorder_hoist: bool = True
+    optimize_attention_pipeline: bool = True
+    quantized_comm: bool = False
+
+    def __post_init__(self) -> None:
+        for name in ("overlap_comm", "rainfusion_reorder_hoist", "optimize_attention_pipeline", "quantized_comm"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"MindIE parallel {name} must be a boolean and agree across ranks")
 
 
 @dataclass
@@ -2560,8 +2608,15 @@ class BlockSparseSpec:
     precision: str = RainFusionPrecision.BF16.value
     skip_layers: str | list[int] | None = None
     skip_layer_indices: set[int] | None = field(default=None, repr=False)
+    sparse_type: str = "rf_v2"
+    bsa_backend: str | None = None
+    parallel: dict | None = None
 
     def __post_init__(self) -> None:
+        if self.sparse_type not in ("rf_v2", "rf_v3"):
+            raise ValueError("block_sparse.sparse_type must be rf_v2 or rf_v3")
+        if self.parallel is not None:
+            MindIEParallelConfig(**self.parallel)
         self.sparsity = _in_range(self.sparsity, "block_sparse.sparsity", 0.0, 1.0) or 0.0
         if self.start_step < 0:
             raise ValueError(f"block_sparse.start_step must be >= 0; got {self.start_step!r}.")
@@ -2572,6 +2627,10 @@ class BlockSparseSpec:
         if precision not in valid:
             raise ValueError(f"block_sparse.precision must be one of {sorted(valid)}; got {self.precision!r}.")
         self.precision = precision
+        if self.bsa_backend not in (None, "cann", "eagle"):
+            raise ValueError("block_sparse.bsa_backend must be cann or eagle")
+        if self.parallel is not None:
+            self.bsa_backend = resolve_mindie_sparse_backend(self.sparse_type, precision, self.bsa_backend)
         self.skip_layer_indices = parse_kv_cache_skip_selector(self.skip_layers)
 
 
@@ -2694,6 +2753,12 @@ class AttentionSpec:
             kw["start_step"] = bs.start_step
             kw["end_step"] = bs.end_step
             kw["precision"] = bs.precision
+            if bs.sparse_type != "rf_v2":
+                kw["sparse_type"] = bs.sparse_type
+            if bs.bsa_backend is not None:
+                kw["bsa_backend"] = bs.bsa_backend
+            if bs.parallel is not None:
+                kw["parallel"] = dict(bs.parallel)
             if bs.skip_layer_indices:
                 kw["skip_layers"] = sorted(bs.skip_layer_indices)
 
