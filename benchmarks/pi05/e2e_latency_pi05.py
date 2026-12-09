@@ -18,15 +18,19 @@ Usage:
 Reports p50/p95/min/max over --iters round trips, plus the device-level memory
 high-water mark sampled from nvidia-smi during the run. nvidia-smi reads the GPU
 of the machine this client runs on, so it measures the server only when both
-share that GPU. When no sample succeeds (no nvidia-smi, an NVML error, a remote
-server's GPU), the peak is reported as null with the last sampling error, never
-as 0.
+share that GPU. The client therefore samples by default only for a loopback
+--host; --sample-local-gpu / --no-sample-local-gpu override that, and the result
+records the sampled host and GPU. When it does not sample or no sample succeeds
+(no nvidia-smi, an NVML error), the peak is reported as null with the reason,
+never as 0.
 """
 
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
+import socket
 import statistics
 import subprocess
 import threading
@@ -53,6 +57,15 @@ def make_obs(*, views: int, prompt: str, session_id: str, rng: np.random.Generat
     obs["prompt"] = prompt
     obs["session_id"] = session_id
     return obs
+
+
+def is_loopback_host(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 class MemorySampler(threading.Thread):
@@ -103,7 +116,7 @@ class MemorySampler(threading.Thread):
         self.join(timeout=2 * self.SAMPLE_TIMEOUT_S)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
@@ -112,10 +125,19 @@ def main() -> int:
     ap.add_argument("--warmup", type=int, default=3)
     ap.add_argument("--iters", type=int, default=30)
     ap.add_argument("--num-inference-steps", type=int, default=None)
+    ap.add_argument(
+        "--sample-local-gpu",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Sample this machine's GPU with nvidia-smi. Default: only when --host is a loopback address.",
+    )
     ap.add_argument("--gpu-index", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default=None)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    sample_local_gpu = args.sample_local_gpu
+    if sample_local_gpu is None:
+        sample_local_gpu = is_loopback_host(args.host)
 
     import websockets.sync.client as ws_client
     from openpi_client import msgpack_numpy
@@ -156,8 +178,9 @@ def main() -> int:
         for _ in range(args.warmup):
             one_round_trip()
 
-        sampler = MemorySampler(args.gpu_index)
-        sampler.start()
+        if sample_local_gpu:
+            sampler = MemorySampler(args.gpu_index)
+            sampler.start()
         samples: list[float] = []
         shapes = set()
         for _ in range(args.iters):
@@ -170,10 +193,19 @@ def main() -> int:
             sampler.stop()
         conn.close()
 
-    peak_mib = sampler.peak_mib
-    memory_error = None if peak_mib is not None else (sampler.last_error or "no nvidia-smi sample was taken")
+    if sampler is None:
+        peak_mib = None
+        memory_error = (
+            "not sampled: --no-sample-local-gpu was passed"
+            if args.sample_local_gpu is False
+            else f"not sampled: --host {args.host} is not a loopback address; "
+            "pass --sample-local-gpu if the server runs on this machine"
+        )
+    else:
+        peak_mib = sampler.peak_mib
+        memory_error = None if peak_mib is not None else (sampler.last_error or "no nvidia-smi sample was taken")
     if memory_error is not None:
-        print(f"WARNING: device memory peak unavailable, no nvidia-smi sample succeeded: {memory_error}")
+        print(f"WARNING: device memory peak unavailable: {memory_error}")
     issue_order = list(samples)
     samples.sort()
     result = {
@@ -191,8 +223,14 @@ def main() -> int:
         # null when no nvidia-smi sample succeeded: unavailable, not 0.
         "device_peak_mib": peak_mib,
         "device_peak_gib": None if peak_mib is None else round(peak_mib / 1024.0, 3),
-        "device_memory_samples": {"ok": sampler.samples_ok, "failed": sampler.samples_failed},
+        "device_memory_samples": {
+            "ok": sampler.samples_ok if sampler else 0,
+            "failed": sampler.samples_failed if sampler else 0,
+        },
         "device_memory_error": memory_error,
+        # The machine and GPU the peak was sampled on; null when nothing was sampled.
+        "device_memory_host": socket.gethostname() if sampler else None,
+        "device_memory_gpu_index": args.gpu_index if sampler else None,
         "metadata": {k: (list(v) if isinstance(v, (list, tuple)) else v) for k, v in dict(metadata).items()},
     }
     print(json.dumps(result, indent=1))

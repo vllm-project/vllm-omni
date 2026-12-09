@@ -22,6 +22,8 @@ python benchmarks/pi05/e2e_latency_pi05.py --host 127.0.0.1 --port 8000 --views 
 ```
 
 The device memory peak comes from `nvidia-smi` on the machine that runs the client, so run the client on the server's machine to measure the server.
+The client samples by default only when `--host` is a loopback address; pass `--sample-local-gpu` when the server runs on this machine under another address.
+`device_memory_host` and `device_memory_gpu_index` record where the peak was sampled.
 When no sample succeeds (no `nvidia-smi`, an NVML error), `device_peak_mib` and `device_peak_gib` are `null` and `device_memory_error` gives the reason.
 
 ## Model-level latency
