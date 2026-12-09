@@ -532,6 +532,10 @@ Eight consecutive length rejections for the same source mark compression as
 stalled and stop that source's retries until it changes. Original evidence and
 previous valid memory remain retained; this failure state does not establish
 successful compression or free history capacity.
+Dialogue failure feedback records the full public source references of the
+failed batch. Editing or deleting any captured source clears that feedback at
+history reconciliation; an unrelated append after the captured prefix does not
+reset the failed batch or its attempt limit.
 
 For experimental deployments, the server option
 `duplex_session.model_custom_options.history_summary_during_audio: true` lets

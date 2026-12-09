@@ -347,6 +347,7 @@ class CompressionRetry:
     source_key: Hashable
     attempts: int
     visual_items: int | None = None
+    sources: tuple[DuplexSourceRef, ...] = ()
 
 
 @dataclass
@@ -425,6 +426,9 @@ class QwenHistoryState:
             raise RuntimeError("Bind the current Session history context before Qwen history hooks")
         self.policy_cache_key = None
         self.cached_source_key = None
+        retry = self.compression_retry
+        if retry is not None and retry.sources and self.sources[: len(retry.sources)] != retry.sources:
+            self.compression_retry = None
         if (self.processed and self.sources[: self.processed] != self.processed_sources) or (
             self.summary_node_id is not None and not self.ledger.valid(self.summary_node_id)
         ):

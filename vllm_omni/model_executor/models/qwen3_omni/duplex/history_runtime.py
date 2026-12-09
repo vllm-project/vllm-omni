@@ -1128,7 +1128,9 @@ class QwenHistoryRuntime:
         items = max(1, len(work.source.covered_ids) // 2) if isinstance(work, VisualWork) else None
         if isinstance(work, VisualWork) and work.source.kind != "frames" and len(work.source.covered_ids) > 1:
             items = max(2, items)
-        state.compression_retry = CompressionRetry(key, attempts, items)
+        state.compression_retry = CompressionRetry(
+            key, attempts, items, sources=work.sources if isinstance(work, HistoryWork) else ()
+        )
         if attempts == MAX_COMPRESSION_ATTEMPTS:
             state.counts["stalled_summaries"] += 1
             logger.warning(

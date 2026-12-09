@@ -156,3 +156,48 @@ async def test_repeated_length_failures_are_bounded_without_publishing_or_discar
     assert state.visual.covered == 0
     assert len(state.visual.memory.pending) == 1
     assert state.counts["stalled_summaries"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation", ["edit", "delete"])
+async def test_stalled_dialogue_recovers_when_a_nonfirst_source_changes(mutation):
+    owner = runtime(recent_messages=2, chunk_messages=4)
+    state = state_for(owner)
+    history = text_history(8)
+    sync_history(state, history)
+    first_source = state.sources[0]
+    for _ in range(8):
+        request = await owner.prepare(state)
+        assert request is not None and request.model_source.end > 1
+        assert not owner.apply(state, request, completion("unfinished", "length"))
+    assert owner.policy_for(state, history) is None
+    assert await owner.prepare(state) is None
+    if mutation == "edit":
+        history[1] = {"role": "assistant", "content": "A corrected earlier answer."}
+    else:
+        del history[1]
+    sync_history(state, history)
+    assert state.sources[0] == first_source
+    assert owner.policy_for(state, history) is not None
+    request = await owner.prepare(state)
+    assert request is not None
+    assert request.sampling_params.repetition_penalty == 1.0
+    assert owner.apply(state, request, completion("Memory of the corrected dialogue."))
+
+
+@pytest.mark.asyncio
+async def test_unrelated_append_does_not_reset_a_stalled_dialogue_batch():
+    owner = runtime(recent_messages=2, chunk_messages=4)
+    state = state_for(owner)
+    history = text_history(8)
+    sync_history(state, history)
+    for _ in range(8):
+        request = await owner.prepare(state)
+        assert request is not None
+        assert not owner.apply(state, request, completion("unfinished", "length"))
+    retry = state.compression_retry
+    history.append({"role": "system", "content": "Unrelated later update."})
+    sync_history(state, history)
+    assert state.compression_retry == retry
+    assert owner.policy_for(state, history) is None
+    assert await owner.prepare(state) is None
