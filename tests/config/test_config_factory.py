@@ -2223,10 +2223,16 @@ stages:
         assert deploy.stages[1].devices == "1"
 
     @pytest.mark.parametrize(
-        "deploy_name",
-        ["step_audio_2.yaml", "step_audio_2_async_chunk.yaml", "step_audio_2_base.yaml"],
+        ("deploy_name", "platform", "expected_dtype"),
+        [
+            ("step_audio_2.yaml", "cuda", "float16"),
+            ("step_audio_2.yaml", "npu", None),
+            ("step_audio_2_base.yaml", "cuda", "float16"),
+            ("step_audio_2_base.yaml", "npu", None),
+            ("step_audio_2_async_chunk.yaml", "cuda", None),
+            ("step_audio_2_async_chunk.yaml", "npu", None),
+        ],
     )
-    @pytest.mark.parametrize(("platform", "expected_dtype"), [("cuda", "float16"), ("npu", None)])
     def test_step_audio2_stage1_platform_dtype(self, monkeypatch, deploy_name: str, platform: str, expected_dtype):
         from vllm_omni import platforms
 
