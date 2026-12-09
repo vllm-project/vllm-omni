@@ -23,7 +23,7 @@ from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.torch_utils import direct_register_custom_op
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheSpec
+from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionBackend,
@@ -901,6 +901,8 @@ class Attention(nn.Module):
 
         if self.paged_kv_cache_role is None:
             return None
+        from vllm.v1.kv_cache_interface import FullAttentionSpec
+
         assert self.attn_backend is not None  # Custom attention cannot opt into paged KV.
         dtype = self.paged_kv_cache_dtype or vllm_config.model_config.dtype
         # Keep backend layout discovery under the same config context used by
