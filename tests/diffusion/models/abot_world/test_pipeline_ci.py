@@ -568,7 +568,7 @@ def test_relative_rope_rollout_stays_finite_past_the_window_and_keeps_reference_
     with torch.no_grad():
         assert call(1, 0, 0.0, True).shape == (1, 4, 1, 4, 4)
         sink = cache.self_attention[0].key[:, :ref_tokens].clone()
-        for block in range(6):  # 1 + 18 frames: the 7-frame window wraps twice
+        for block in range(6):
             start = 1 + 3 * block
             assert torch.isfinite(call(3, start, 500.0, False)).all()
             assert torch.isfinite(call(3, start, 0.0, True)).all()
@@ -825,7 +825,7 @@ def test_iris_noise_is_the_official_bf16_frame_major_draw() -> None:
     )
 
 
-_REF_TOKENS = 2 * 4  # two 4x4-latent reference slots, 2x2 patches
+_REF_TOKENS = 2 * 4
 
 
 def _relative_kv_state(model: ABotWorldCausalTransformer3DModel) -> ARDiffusionKVState:
