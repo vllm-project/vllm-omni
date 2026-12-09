@@ -556,3 +556,35 @@ def test_removed_workloads_are_not_uploaded(comparison_runner, cases):
         "test_minicpmo_4_5_sglang.json",
     ):
         assert leftover not in pipeline
+
+
+@pytest.mark.parametrize(
+    ("source", "cases", "success"),
+    [
+        ("api", "perf-sglang-lingbot-world-realtime-h100-4", True),
+        ("api", "perf-sglang-lingbot-world-realtime-h100-4,perf-sglang-qwen-image-21-turbo-t2i", True),
+        ("schedule", "perf-sglang-lingbot-world-realtime-h100-4", False),
+        ("api", "", False),
+        ("api", "perf-sglang-qwen3-tts-base-c64", False),
+        ("api", "image-build-sglang-diffusion", False),
+        ("api", "perf-sglang-lingbot-world-realtime-h100-4,perf-sglang-lingbot-world-realtime-h100-4", False),
+    ],
+)
+def test_diffusion_selector_uploads_only_the_diffusion_image_and_selected_steps(
+    comparison_runner, tmp_path, source, cases, success
+):
+    result, calls = comparison_runner(
+        {"BACKEND_COMPARISON_ONLY": "diffusion", "BUILDKITE_SOURCE": source, "BACKEND_COMPARISON_CASES": cases}
+    )
+    assert (result.returncode == 0) == success, result.stderr
+    assert calls == (["buildkite-agent pipeline upload"] if success else [])
+    if success:
+        image, *jobs = json.loads((tmp_path / "calls.json").read_text())["steps"]
+        assert image["key"] == "image-build-sglang-diffusion"
+        assert "if" not in image
+        assert [job["key"] for job in jobs] == cases.split(",")
+        for job in jobs:
+            assert job["depends_on"] == "image-build-sglang-diffusion"
+            assert "if" not in job
+            container = next(iter(job["plugins"][0].values()))["podSpec"]["containers"][0]
+            assert container["image"].endswith("BUILDKITE_COMMIT-sglang-diffusion")

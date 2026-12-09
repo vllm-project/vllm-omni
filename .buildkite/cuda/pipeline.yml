@@ -50,7 +50,7 @@ steps:
         fi
         if [[ -n "$${BACKEND_COMPARISON_ONLY:-}" || "$${BUILDKITE_BRANCH}" == "refs/pull/1994/head" ]]; then
           case "$${BACKEND_COMPARISON_ONLY:-}/$${BUILDKITE_SOURCE}" in
-            1/schedule|smoke/api|refresh/api) ;;
+            1/schedule|smoke/api|refresh/api|diffusion/api) ;;
             *) echo "Invalid backend comparison mode or build source." >&2; exit 1 ;;
           esac
           if [[ "$${BUILDKITE_BRANCH}" != "refs/pull/1994/head" ||
@@ -73,6 +73,12 @@ steps:
           if [[ "$${BACKEND_COMPARISON_ONLY}" == "smoke" ]]; then
             smoke_steps="$$(python3 .buildkite/cuda/scripts/comparison_smoke_pipeline.py "$${BACKEND_COMPARISON_CASES:?Select at least one model}")"
             printf '%s\n' "$${smoke_steps}" | buildkite-agent pipeline upload
+            exit 0
+          fi
+          # Diagnostic: SGLang Diffusion image plus only the listed diffusion step keys.
+          if [[ "$${BACKEND_COMPARISON_ONLY}" == "diffusion" ]]; then
+            diffusion_steps="$$(python3 .buildkite/cuda/scripts/comparison_smoke_pipeline.py --diffusion-steps "$${BACKEND_COMPARISON_CASES:?Select at least one diffusion step}")"
+            printf '%s\n' "$${diffusion_steps}" | buildkite-agent pipeline upload
             exit 0
           fi
           if [[ "$${BACKEND_COMPARISON_ONLY}" == "refresh" ]]; then

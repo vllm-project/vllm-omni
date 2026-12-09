@@ -171,6 +171,20 @@ def weekly_diffusion_steps(rendered: dict) -> list[dict]:
     return [image, *cases]
 
 
+def diffusion_pipeline(step_keys: list[str]) -> dict:
+    """Diagnostic API selector: the SGLang Diffusion image plus only the named diffusion steps.
+
+    Weekly runs every diffusion case, and refresh covers only SGLang-Omni
+    models. This uploads one image build and the selected h100 steps, nothing else.
+    """
+    rendered = render_pipeline()
+    image, *cases = weekly_diffusion_steps(rendered)
+    available = {step["key"]: step for step in cases}
+    if not step_keys or len(step_keys) != len(set(step_keys)) or set(step_keys) - available.keys():
+        raise ValueError("Select distinct SGLang Diffusion step keys from: " + ", ".join(sorted(available)))
+    return {"env": rendered.get("env", {}), "steps": [image, *(available[key] for key in step_keys)]}
+
+
 def comparison_pipeline(
     *,
     weekly: bool = False,
@@ -228,12 +242,15 @@ if __name__ == "__main__":
     selection.add_argument("cases", nargs="?", help="Removed smoke selector; issue 192 jobs use --weekly")
     selection.add_argument("--weekly", action="store_true", help="Run the issue 192 CUDA comparison jobs")
     selection.add_argument("--render", action="store_true", help="Print the expanded comparison pipeline")
+    selection.add_argument("--diffusion-steps", help="Comma-separated SGLang Diffusion step keys to run alone")
     parser.add_argument("--environment-lock", type=Path, help="Built weekly image and exact package versions")
     parser.add_argument("--only-models", help="Comma-separated issue 192 model keys to run with a freshly locked image")
     args = parser.parse_args()
     try:
         if args.render:
             print(json.dumps(render_pipeline()))
+        elif args.diffusion_steps is not None:
+            print(json.dumps(diffusion_pipeline(args.diffusion_steps.split(","))))
         else:
             environment = json.loads(args.environment_lock.read_text()) if args.environment_lock else None
             only_models = args.only_models.split(",") if args.only_models is not None else None
