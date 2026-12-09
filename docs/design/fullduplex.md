@@ -1018,6 +1018,34 @@ for queue updates and the final validity check before delivery.
   resumable responses also defer video-only commits. If response creation is
   disabled on the commit, a later explicit `response.create` must drain the
   held prefixes before submitting the terminal payload.
+- **Input acceptance and consumption are distinct.** A native commit with
+  `processing_required: true` acknowledges queue acceptance. The model carries
+  the committed input item identity through Stage0; after that unit finishes,
+  the session publishes `input.processed` with the same item and epoch and its
+  listen decision. The Thinker-only pipeline classifies the acknowledgement
+  on the session mailbox using the text projector's current token position.
+  Multi-stage routing also bounds each decision to tokens produced since the
+  previous Stage0 segment ended, including length stops. The terminal scheduler
+  output supplies the generation token count before the request is reset.
+  An earlier unit's listen cannot acknowledge the new input. Unattributed errors
+  after commit can settle a failed sample at the full drain deadline.
+  In a mixed prefill/decode batch, each row publishes its input identity only
+  when that row finishes prefill. The orchestrator retains the first nonempty identity through the
+  segment's terminal decode and clears it at the boundary. Intermediate
+  snapshots carry only the identity. For a speaking unit the benchmark waits
+  for the response belonging to its model turn to finish. If that response is
+  already bound when Stage0 acknowledges the input, the acknowledgement carries
+  its stable response ID. A response reserved during a resident interruption
+  acquires its model turn when Stage0 confirms the interruption. A standalone tool
+  call carries the same epoch and model turn ID on its response. Sage classifies
+  a delegate with an empty query as a listen. A turn that ends
+  without output, including at the continuation limit, emits a terminal listen
+  with the same epoch and turn ID. A later padding
+  unit's listen can arrive while that response is still in the Talker.
+  Models opt in through `supports_input_processing_ack`; commits without a
+  distinct submitted item do not advertise the barrier. This includes deferred
+  commits that can still be coalesced behind an active response. Cancellation fences
+  consumption events by epoch like other session outputs.
 - **Coalesced camera commits.** Single-terminal models such as JoyAI combine
   frames from retained camera commits in capture order. The newest commit
   owns the response while earlier committed frames remain available to model
@@ -1753,6 +1781,27 @@ This also applies to the `minicpmo_4_5_duplex_h200.yaml` profile. Packed encodin
 vision CUDA graphs and the fused scaled softmax remain enabled in that profile.
 Selecting SDPA explicitly allows fused encoder layers, but can change BF16 vision
 outputs and requires rechecking long-video recognition for the workload.
+
+On Ascend, the default MiniCPM-o 4.5 duplex deployment prepares compatible
+camera frames in an affinity-aware CPU pool when the three native MRv2 stages
+share one 910B1 device and each stage has one replica. The two CPU pools share a
+budget of up to eight workers, bounded by process CPU affinity and the
+visible Linux cgroup CPU quota.
+The MiniCPM-o plugin authorizes the path after checking the resolved placement.
+The Thinker checks the device after receiving that decision. Operators can set
+`_minicpmo_colocated_npu_duplex: false` in the Thinker stage's `additional_config`
+to disable this preparation path. A Thinker-only or headless launch has no
+placement decision for the full local pipeline.
+It matches ready results by session, epoch, append sequence, and frame payload.
+An unfinished prefetch falls back to ordinary frame preparation.
+The frame path qualifies BF16 preprocessing per layout against the checkpoint processor.
+The same deployment encodes compatible, ready audio units in pairs through Whisper SDPA.
+It keeps each session's native KV cache so a unit can go back to the single-session path at any time.
+
+Entirely zero PCM windows use the guarded log-mel shortcut, with
+nonzero windows still processed by the checkpoint. The Thinker can pass prompt
+IDs as a little-endian byte snapshot. The Talker accepts both packed snapshots
+and legacy lists.
 
 MiniCPM-o deployments select `TRITON_ATTN` for CUDA stage 0, including the
 standalone 2-GPU, 3-GPU and 8x4090 layouts and inherited replica and turn-mode

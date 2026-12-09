@@ -290,6 +290,42 @@ def test_load_benchmark_configs_from_dir(tmp_path):
     assert [c["test_name"] for c in configs] == ["test_a", "test_b"]
 
 
+def test_load_benchmark_configs_rejects_explicit_retired_schema(tmp_path):
+    """An explicit dataset-only perf JSON fails at load, before parametrization."""
+    from tests.dfx.conftest import load_benchmark_configs
+
+    case_name = "test_retired_diffusion_case"
+    legacy_path = tmp_path / "legacy_diffusion_perf.json"
+    legacy_path.write_text(
+        json.dumps(
+            [
+                {
+                    "test_name": case_name,
+                    "server_params": {"model": "org/retired-model"},
+                    "benchmark_params": [{"name": "row", "dataset": "random", "task": "t2v"}],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    def assert_rejected(caught) -> None:
+        message = str(caught.value)
+        assert str(legacy_path.resolve()) in message
+        assert case_name in message
+        assert "dataset_name" in message
+        assert "run_benchmark.py" in message
+        assert "run_diffusion_benchmark.py" in message
+
+    with pytest.raises(ValueError) as explicit:
+        load_benchmark_configs(str(legacy_path))
+    assert_rejected(explicit)
+
+    with pytest.raises(ValueError) as merged:
+        load_benchmark_configs(config_dir=tmp_path)
+    assert_rejected(merged)
+
+
 def test_create_unique_server_pytest_params_applies_marks(tmp_path):
     from tests.dfx.conftest import create_unique_server_pytest_params
 
@@ -318,57 +354,23 @@ def test_create_unique_server_pytest_params_applies_marks(tmp_path):
     assert not any(m.name == "H100" for m in by_id["test_without_mark"].marks)
 
 
-def test_is_diffusion_perf_config():
-    from tests.dfx.conftest import is_diffusion_perf_config
-
-    assert not is_diffusion_perf_config(
-        {
-            "test_name": "omni_a",
-            "mark": [{"hardware_marks": {"res": {"cuda": "H100"}}}, "omni"],
-            "benchmark_params": [{"dataset_name": "random", "endpoint": "/v1/chat/completions"}],
-        }
-    )
-    assert is_diffusion_perf_config(
-        {
-            "test_name": "diff_a",
-            "server_type": "vllm-omni",
-            "mark": [{"hardware_marks": {"res": {"cuda": "H100"}}}, "diffusion"],
-            "benchmark_params": [{"task": "t2i", "dataset": "random"}],
-        }
-    )
-    videos_cfg = {
-        "test_name": "diff_videos",
-        "server_type": "vllm-omni",
-        "mark": [{"hardware_marks": {"res": {"cuda": "H100"}}}, "diffusion"],
-        "benchmark_params": [{"task": "t2v", "dataset_name": "random", "endpoint": "/v1/videos"}],
-    }
-    assert not is_diffusion_perf_config(videos_cfg)
-    custom_edits_cfg = {
-        "test_name": "diff_custom_edits",
-        "server_type": "vllm-omni",
-        "benchmark_endpoint": "/v1/images/edits",
-        "benchmark_params": [{"dataset": "custom", "task": "ti2i"}],
-    }
-    assert is_diffusion_perf_config(custom_edits_cfg)
-
-
 def test_buildkite_perf_steps_use_matching_runner_schema():
-    """Every Buildkite step must run a perf JSON with the runner matching its schema.
+    """Buildkite perf steps must point at ``run_benchmark.py`` and the current schema.
 
     Regression for #8074: the NPU nightly HunyuanVideo-1.5 step kept invoking
     ``run_diffusion_benchmark.py`` after the JSON was migrated to the omni-bench
-    schema (#7737). The runner skipped every case as omni-bench, pytest selected
-    0 tests and the step failed with exit 5.
+    schema (#7737). The runner skipped every case, pytest selected 0 tests, and
+    the step failed with exit 5. The retired runner is gone. A case is still
+    rejected when any ``benchmark_params`` dict has ``dataset`` and does not
+    have ``dataset_name``.
     """
     import json
     import re
     from pathlib import Path
 
-    from tests.dfx.conftest import is_diffusion_perf_config
-
     repo_root = Path(__file__).resolve().parents[4]
     step_re = re.compile(
-        r"tests/dfx/perf/scripts/(?P<runner>run_diffusion_benchmark|run_benchmark)\.py"
+        r"tests/dfx/perf/scripts/run_benchmark\.py"
         r".*?--test-config-file(?:=|\s+)(?P<file>\S+\.json)"
     )
     pipelines = sorted(repo_root.glob(".buildkite/**/*.yml")) + sorted(repo_root.glob(".buildkite/**/*.yaml"))
@@ -381,22 +383,38 @@ def test_buildkite_perf_steps_use_matching_runner_schema():
             config_rel = match.group("file")
             config_path = repo_root / config_rel
             assert config_path.exists(), f"{pipeline}: perf config not found: {config_rel}"
-            runner_is_diffusion = match.group("runner") == "run_diffusion_benchmark"
             cases = json.loads(config_path.read_text(encoding="utf-8"))
-            mismatched = [cfg["test_name"] for cfg in cases if is_diffusion_perf_config(cfg) != runner_is_diffusion]
+            mismatched = [
+                cfg["test_name"]
+                for cfg in cases
+                if any(
+                    isinstance(params, dict) and "dataset" in params and "dataset_name" not in params
+                    for params in cfg.get("benchmark_params") or []
+                )
+            ]
             assert not mismatched, (
-                f"{pipeline}: {match.group('runner')} runs {config_rel}, but case(s) {mismatched} "
-                f"are not {'diffusion' if runner_is_diffusion else 'omni-bench'}-schema; the runner "
-                "would skip them and pytest may select 0 tests (exit 5), see issue #8074"
+                f"{pipeline}: run_benchmark.py runs {config_rel}, but case(s) {mismatched} "
+                "use the retired diffusion-client schema (dataset without dataset_name)"
             )
 
     assert invocations, "no perf runner invocations found; the scan regex or pipeline layout changed"
 
-    # Pin the issue #8074 scenario itself: the migrated HunyuanVideo-1.5 t2v JSON
-    # is omni-bench schema and must never go back to run_diffusion_benchmark.py.
-    t2v_json = repo_root / "tests" / "dfx" / "perf" / "tests" / "test_hunyuanvideo15_t2v_vllm_omni.json"
-    t2v_cases = json.loads(t2v_json.read_text(encoding="utf-8"))
-    assert t2v_cases and all(not is_diffusion_perf_config(cfg) for cfg in t2v_cases)
+    removed = (
+        "tests/dfx/perf/tests/test_hunyuanvideo15_t2v_vllm_omni.json",
+        "tests/dfx/perf/tests/test_hunyuanvideo15_i2v_vllm_omni.json",
+        "tests/dfx/perf/tests/test_lingbot_video_vllm_omni.json",
+        "tests/dfx/perf/tests/test_bagel_vllm_omni.json",
+        "tests/dfx/perf/tests/test_boogu_image_vllm_omni.json",
+        "tests/dfx/perf/tests/test_boogu_image_edit_vllm_omni.json",
+        "tests/dfx/perf/tests/test_qwen_image_edit_2511_vllm_omni.json",
+        "tests/dfx/perf/tests/test_qwen_image_layered_vllm_omni.json",
+        "tests/dfx/perf/scripts/run_diffusion_benchmark.py",
+    )
+    pipeline_text = "\n".join(path.read_text(encoding="utf-8") for path in pipelines)
+    assert "run_diffusion_benchmark.py" not in pipeline_text
+    for config_rel in removed:
+        assert not (repo_root / config_rel).exists()
+        assert config_rel not in pipeline_text
 
 
 def test_merge_omni_default_server_args_respects_json():
@@ -421,12 +439,11 @@ def test_merge_omni_default_server_args_respects_json():
 def test_prefix_benchmark_uses_unified_runner(monkeypatch, pytestconfig):
     from pathlib import Path
 
-    from tests.dfx.conftest import is_diffusion_perf_config, load_benchmark_configs
+    from tests.dfx.conftest import load_benchmark_configs
     from tests.dfx.perf.scripts import run_benchmark
 
     configs = load_benchmark_configs(str(Path(__file__).with_name("test_hunyuan_image3_prefix_caching.json")))
     assert len(configs) == 3
-    assert all(not is_diffusion_perf_config(config) for config in configs)
     assert all(config["benchmark_params"] == configs[0]["benchmark_params"] for config in configs)
     monkeypatch.setattr(run_benchmark, "BENCHMARK_CONFIGS", configs)
     monkeypatch.setattr(run_benchmark, "get_runtime_resource_label", lambda: "H100")
@@ -735,86 +752,6 @@ def test_resolve_baseline_value_errors():
         resolve_baseline_value({"1": 0.4}, sweep_index=0)
 
 
-def test_diffusion_benchmark_module_is_preloaded_by_name():
-    """Leave ``run_diffusion_benchmark`` bound on its parent package.
-
-    ``test_baseline_gate.py`` imports the submodule by name first, which also
-    sets the attribute on ``tests.dfx.perf.scripts``. The next test pops the
-    submodule from ``sys.modules`` and imports it again; that fresh import must
-    not reuse this stale package attribute. Definition order is what exercises
-    the regression, so keep this test directly above it.
-    """
-    import sys
-
-    from tests.dfx.perf.scripts import run_diffusion_benchmark
-
-    assert run_diffusion_benchmark is sys.modules["tests.dfx.perf.scripts.run_diffusion_benchmark"]
-
-
-def test_diffusion_build_run_params_resolves_baseline_per_sweep(tmp_path, monkeypatch):
-    """``_build_run_params`` / ``_iter_sweep_runs`` narrow list baselines per concurrency."""
-    import importlib
-    import sys
-
-    cfg = tmp_path / "mini_diffusion_perf.json"
-    cfg.write_text(
-        json.dumps(
-            [
-                {
-                    "test_name": "test_mini",
-                    "server_type": "vllm-omni",
-                    "mark": [
-                        {"hardware_marks": {"res": {"cuda": "H100"}, "num_cards": 1}},
-                        "diffusion",
-                        "full_model",
-                    ],
-                    "server_params": {"model": "m/mini"},
-                    "benchmark_params": [{"name": "p0", "num-prompts": 1, "max-concurrency": 1}],
-                }
-            ]
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(sys, "argv", ["pytest", "--test-config-file", str(cfg)])
-    sys.modules.pop("tests.dfx.perf.scripts.run_diffusion_benchmark", None)
-    # Import the module object instead of the attribute bound on the parent
-    # package: a prior ``from ... import run_diffusion_benchmark`` leaves that
-    # attribute pointing at the module we just popped, and reloading it then
-    # fails with "module ... not in sys.modules".
-    rdb = importlib.import_module("tests.dfx.perf.scripts.run_diffusion_benchmark")
-
-    params = {
-        "name": "c_sweep",
-        "dataset": "random",
-        "task": "t2i",
-        "num-prompts": [8, 16, 32],
-        "max-concurrency": [1, 8, 32],
-        "baseline": {
-            "H100": {"throughput_qps": [0.1, 0.2, 0.3], "latency_mean": [10.0, 20.0, 30.0]},
-            "A3": {"throughput_qps": [0.11, 0.22, 0.33], "latency_mean": [9.0, 19.0, 29.0]},
-        },
-    }
-    run32 = rdb._build_run_params(
-        params,
-        num_prompts=32,
-        max_concurrency=32,
-        request_rate="inf",
-        sweep_index=2,
-    )
-    assert run32["max-concurrency"] == 32
-    assert run32["baseline"] == {
-        "H100": {"throughput_qps": 0.3, "latency_mean": 30.0},
-        "A3": {"throughput_qps": 0.33, "latency_mean": 29.0},
-    }
-
-    sweeps = rdb._iter_sweep_runs(params)
-    assert len(sweeps) == 3
-    assert sweeps[2]["params"]["max-concurrency"] == 32
-    assert sweeps[2]["params"]["baseline"]["H100"]["throughput_qps"] == 0.3
-    assert "A3" in sweeps[2]["params"]["baseline"]
-    assert not isinstance(sweeps[2]["params"]["baseline"]["H100"]["throughput_qps"], list)
-
-
 def test_omni_duplex_expected_audio_turns_accepts_complete_session():
     from tests.dfx.perf.scripts.run_benchmark import assert_result
 
@@ -849,47 +786,19 @@ def test_num_warmups_preserves_explicit_zero():
     assert _resolve_num_warmups({"num_warmups": 0}, default=4) == 0
 
 
-def test_voxtral_perf_replays_c1_readiness_after_nightly_split(monkeypatch):
-    from tests.dfx.perf.scripts import run_benchmark
-    from vllm_omni.entrypoints.cli.benchmark.serve import OmniBenchmarkServingSubcommand
-    from vllm_omni.utils.tracking_parser import TrackingArgumentParser
-
+def test_voxtral_and_chatterbox_perf_cases_are_removed():
     config_path = Path(__file__).with_name("test_tts.json")
-    config = next(
-        case for case in json.loads(config_path.read_text(encoding="utf-8")) if case["test_name"] == "test_voxtral_tts"
+    names = {case["test_name"] for case in json.loads(config_path.read_text(encoding="utf-8"))}
+    assert names.isdisjoint(
+        {
+            "test_voxtral_tts",
+            "test_chatterbox_turbo_graph",
+            "test_chatterbox_turbo_eager",
+            "test_chatterbox_original_graph",
+            "test_chatterbox_original_eager",
+        }
     )
-    phases = {
-        params["eval_phase"]: params
-        for params in config["benchmark_params"]
-        if params["eval_phase"] in {"throughput", "stress"}
-    }
-    calls = []
-
-    def benchmark(**kwargs):
-        calls.append(kwargs)
-        return {"completed": kwargs["num_prompt"]}
-
-    monkeypatch.setattr(run_benchmark, "BENCHMARK_CONFIGS", [config])
-    monkeypatch.setattr(run_benchmark, "get_runtime_resource_label", lambda: "MI300")
-    monkeypatch.setattr(run_benchmark, "run_benchmark", benchmark)
-    monkeypatch.setattr(
-        run_benchmark, "assert_result", lambda *args, check_baseline=False, require_baseline=False: None
-    )
-
-    for phase in ("throughput", "stress"):
-        run_benchmark.test_performance_benchmark(
-            ServerEndpoint(model=config["server_params"]["model"]),
-            {"test_name": config["test_name"], "params": phases[phase]},
-            pytestconfig=PytestOptions(assert_baseline=False),
-        )
-
-    assert len(calls) == 2
-    for call, expected_warmups in zip(calls, (8, 2), strict=True):
-        parser = TrackingArgumentParser()
-        OmniBenchmarkServingSubcommand.add_cli_args(parser)
-        args = parser.parse_args(call["args"])
-        assert args.ready_check_timeout_sec == 600
-        assert call["num_warmups"] == expected_warmups
+    assert {"test_qwen3_tts_base", "test_qwen3_tts_customvoice", "test_qwen3_tts_voicedesign"} <= names
 
 
 def _qwen3_c8_params(config):
@@ -2271,12 +2180,12 @@ def _realtime_video_perf_record():
 def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baselines(monkeypatch, pytestconfig):
     from pathlib import Path
 
-    from tests.dfx.conftest import is_diffusion_perf_config, load_benchmark_configs
+    from tests.dfx.conftest import load_benchmark_configs
     from tests.dfx.perf.scripts import run_benchmark as runner
     from vllm_omni.benchmarks.realtime_video.serving import build_serve_args
 
     configs = load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json")))
-    assert len(configs) == 2 and all(not is_diffusion_perf_config(row) for row in configs)
+    assert len(configs) == 2
     monkeypatch.setattr(runner, "BENCHMARK_CONFIGS", configs)
     calls = []
 
@@ -2801,7 +2710,7 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_service():
 
     config = cuda_seed_tts["test_minicpmo_4_5_cuda_async_seed_tts"]
     c1, mid, c64 = config["benchmark_params"]
-    assert (c1["max_concurrency"], c1["num_prompts"], c1["num_warmups"]) == ([1], [32], 2)
+    assert (c1["max_concurrency"], c1["num_prompts"], c1["num_warmups"]) == ([1], [32], 4)
     assert (c64["max_concurrency"], c64["num_prompts"], c64["num_warmups"]) == ([64], [1088], 0)
     assert (mid["max_concurrency"], mid["num_prompts"]) == ([16, 32], [256, 512])
     assert "seed_tts_wer_eval" not in c1 and "seed_tts_wer_eval" not in mid
@@ -2824,7 +2733,7 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_service():
     cuda_stages = {stage["stage_id"]: stage for stage in deploy["platforms"]["cuda"]["stages"]}
     assert cuda_stages[0]["enable_prefix_caching"] is False
     assert cuda_stages[0]["kernel_config"] == {}
-    assert cuda_stages[0]["compilation_config"] == {}
+    assert cuda_stages[0]["compilation_config"] == {"cudagraph_mode": "FULL"}
     assert cuda_stages[0]["speculative_config"]["method"] == "ngram"
     assert cuda_stages[0]["speculative_config"]["num_speculative_tokens"] == 7
     assert cuda_stages[1]["speculative_config"]["num_speculative_tokens"] == 15
