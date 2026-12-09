@@ -468,7 +468,11 @@ def test_pre_sharded_load_restores_checkpoint_values(cpu_process_group, tmp_path
         num_weight_load_threads=1,
         model="",
         parallel_config=SimpleNamespace(
-            use_hsdp=True, hsdp_replicate_size=1, hsdp_shard_size=1, tensor_parallel_size=1
+            use_hsdp=True,
+            hsdp_replicate_size=1,
+            hsdp_shard_size=1,
+            hsdp_shard_layers=-1,
+            tensor_parallel_size=1,
         ),
     )
     loader = DiffusersPipelineLoader(LoadConfig(), config)

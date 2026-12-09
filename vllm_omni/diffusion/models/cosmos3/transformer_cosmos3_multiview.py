@@ -156,6 +156,11 @@ class Cosmos3MultiviewVFMTransformer(Cosmos3VFMTransformer):
 
     def __init__(self, *args, **kwargs) -> None:
         od_config = kwargs.get("od_config", args[0] if args else None)
+        attention_config = getattr(od_config, "diffusion_attention_config", None)
+        if getattr(attention_config, "strategy", None) is not None:
+            raise ValueError(
+                "Cosmos3 multiview uses checkpoint-defined attention and does not support attention strategies"
+            )
         deployment = _tf_config_get(od_config.tf_model_config, "multiview", {})
         super().__init__(*args, **kwargs)
         self.lidar_config = _tf_config_get(deployment, "lidar", None)
@@ -307,12 +312,19 @@ class Cosmos3MultiviewVFMTransformer(Cosmos3VFMTransformer):
             self.cached_freqs_gen = (cos.unsqueeze(2), sin.unsqueeze(2))
 
         context = MultiviewAttentionContext(layout, self._multiview_mask_cache, self._multiview_buffer_cache)
+        final_context = None
         if layout.backend == "maskless":
             # Plan on the host before the compiled GEN layers; the plan tensors
             # cross the compile boundary as opaque custom-op inputs.
-            from .multiview_maskless_attention import prepare_maskless_context
+            from .multiview_maskless_attention import (
+                prepare_last_layer_same_view_context,
+                prepare_long_first_same_view_context,
+                prepare_maskless_context,
+            )
 
             context = prepare_maskless_context(context, num_und_tokens=int(text_ids.shape[1]), device=camera.device)
+            context = prepare_long_first_same_view_context(context, head_dim=self.head_dim, dtype=camera.dtype)
+            final_context = prepare_last_layer_same_view_context(context, head_dim=self.head_dim, dtype=camera.dtype)
         # Compact prompt-dependent dimensions cross the compiled GEN boundary
         # as dynamic tensors, so neither new prompts nor the two CFG branches
         # recompile the GEN layers. Triton pads the UND stream outside the graph.
@@ -341,6 +353,7 @@ class Cosmos3MultiviewVFMTransformer(Cosmos3VFMTransformer):
                     items, streams, timestep, camera, noisy_frame_mask, rig_view_ids, lidar_condition_frames
                 ),
                 multiview_layout=context,
+                final_multiview_layout=final_context,
             )
             outputs = []
             for item, latent, part in zip(

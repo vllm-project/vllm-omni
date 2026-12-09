@@ -106,12 +106,11 @@ class MockQueue:
 
 
 class TestNativeMRV2DataPlaneSelection(unittest.TestCase):
-    def test_native_plane_requires_v2_and_async_chunk_capability(self):
+    def test_native_plane_requires_async_chunk_capability(self):
         native = SimpleNamespace(async_chunk=True, supports_native_mrv2_data_plane=True)
 
-        self.assertTrue(uses_native_mrv2_data_plane(native, use_v2_model_runner=True))
-        self.assertFalse(uses_native_mrv2_data_plane(native, use_v2_model_runner=False))
-        self.assertFalse(uses_native_mrv2_data_plane(SimpleNamespace(async_chunk=False), use_v2_model_runner=True))
+        self.assertTrue(uses_native_mrv2_data_plane(native))
+        self.assertFalse(uses_native_mrv2_data_plane(SimpleNamespace(async_chunk=False)))
 
 
 @pytest.mark.parametrize("stage_id", [0, 1, 2])

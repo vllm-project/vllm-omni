@@ -183,6 +183,11 @@ def _make_aborted_request_output(req_id: str) -> RunnerOutput:
     )
 
 
+async def _read_emitted_output(stream: asyncio.Queue[DiffusionOutput]) -> DiffusionOutput:
+    await asyncio.sleep(0)
+    return stream.get_nowait()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scheduler_cls", [RequestScheduler, StepScheduler])
 @pytest.mark.parametrize("failure", ["timeout", "registration"])
@@ -225,7 +230,7 @@ async def test_single_native_kv_failure_reaches_output_stream(mocker, scheduler_
     output = BatchRunnerOutput.from_list([])
     finished = scheduler.update_from_output(scheduled, output)
     engine._emit_outputs(finished, scheduled.scheduled_request_ids, output)
-    terminal = await asyncio.wait_for(stream.get(), timeout=1)
+    terminal = await _read_emitted_output(stream)
     assert terminal.finished
     assert terminal.error == ("Timed out receiving diffusion KV" if failure == "timeout" else "registration failed")
     assert scheduler.get_request_state("failed") is None
@@ -1945,7 +1950,7 @@ class TestDiffusionEngine:
             finished_req_ids, sched_output.scheduled_request_ids, chunk, worker_execution_completed=True
         )
 
-        notified_chunk = await asyncio.wait_for(queue.get(), timeout=1)
+        notified_chunk = await _read_emitted_output(queue)
         assert notified_chunk.output == "chunk-0"
         assert notified_chunk.finished is False
         assert engine.scheduler.get_request_state(req_id).status == DiffusionRequestStatus.RUNNING
@@ -1961,7 +1966,7 @@ class TestDiffusionEngine:
             finished_req_ids, sched_output.scheduled_request_ids, final_chunk, worker_execution_completed=True
         )
 
-        notified_final = await asyncio.wait_for(queue.get(), timeout=1)
+        notified_final = await _read_emitted_output(queue)
         assert notified_final.output == "chunk-1"
         assert notified_final.finished is True
         assert engine.scheduler.get_request_state(req_id) is None
@@ -1985,7 +1990,7 @@ class TestDiffusionEngine:
 
         engine._emit_finished_outputs({req_id})
 
-        output = await asyncio.wait_for(queue.get(), timeout=1)
+        output = await _read_emitted_output(queue)
         assert output.aborted is True
         assert output.finished is True
         assert engine.scheduler.get_request_state(req_id) is None

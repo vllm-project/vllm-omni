@@ -30,6 +30,7 @@ ROOT = Path(__file__).resolve().parents[2]
     "platform,packages",
     [
         pytest.param("cuda", {"vllm": "0.35.0.dev1", "torch": "2.15.0+cu130"}, id="cuda"),
+        pytest.param("rocm", {"vllm": "0.35.0", "torch": "2.13.0+rocm"}, id="rocm"),
         pytest.param(
             "npu",
             {"vllm": "0.35.0+empty", "torch": "2.11.0", "torch-npu": "2.11.0.post1", "vllm-ascend": "0.35.0rc1"},
@@ -44,11 +45,86 @@ def test_capture_records_installed_package_versions(monkeypatch, platform, packa
     assert prepare.inference_runtime_metadata(platform) == {"packages": packages}
 
 
+def test_rocm_profile_reuses_cuda_capture_workload():
+    profiles = ROOT / "tests/e2e/accuracy/lingbot_world/configs"
+    cuda = json.loads((profiles / "cuda.json").read_text())
+    rocm = json.loads((profiles / "rocm.json").read_text())
+    assert rocm == {
+        **{key: value for key, value in cuda.items() if key not in ("precision_baseline", "score_floors")},
+        "platform": "rocm",
+        "hardware": "MI300",
+    }
+
+
+@pytest.mark.parametrize(
+    "backend,count,device,accepted",
+    [(True, 2, "MI300X", True), (True, 1, "MI325X", False), (False, 2, "H100", False), (True, 2, "MI250", False)],
+)
+def test_rocm_capture_checks_allocation_without_remapping(tmp_path, monkeypatch, backend, count, device, accepted):
+    from tests.e2e.accuracy.lingbot_world.prepare import check_rocm_allocation
+    from vllm_omni import platforms
+
+    platform = SimpleNamespace(
+        is_rocm=lambda: backend, get_device_count=lambda: count, get_device_name=lambda _: device
+    )
+    monkeypatch.setattr(platforms, "current_omni_platform", platform)
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "GPU-a,GPU-b")
+    path = tmp_path / "allocation.json"
+    if accepted:
+        check_rocm_allocation({"dies": 2, "cards": 2}, path)
+        assert json.loads(path.read_text())["devices"] == [device, device]
+    else:
+        with pytest.raises(RegressionError):
+            check_rocm_allocation({"dies": 2, "cards": 2}, path)
+    assert os.environ["ROCR_VISIBLE_DEVICES"] == "GPU-a,GPU-b"
+
+
+@pytest.mark.parametrize("failed_suite", [None, "wbench"])
+def test_measure_capture_checks_all_three_reports(tmp_path, monkeypatch, failed_suite):
+    from tests.e2e.accuracy.lingbot_world import prepare, runner
+    from vllm_omni.benchmarks.realtime_video import eval as accuracy_eval
+
+    capture, output = tmp_path / "generation", tmp_path / "measurement"
+    profile = ROOT / "tests/e2e/accuracy/lingbot_world/configs/rocm.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "prepare",
+            "measure",
+            "--profile",
+            str(profile),
+            "--output",
+            str(output),
+            "--generation",
+            str(capture),
+            "--root",
+            str(tmp_path / "evaluator"),
+        ],
+    )
+    monkeypatch.setattr(runner, "measurement_data", lambda settings: (settings["generation"], {}))
+    monkeypatch.setattr(prepare, "prepare_evaluators", lambda root: root / "bin/python")
+    calls = []
+
+    def measure(path, *, suite, output_dir, **_):
+        assert path == capture / "generation.json" and output_dir == output / suite
+        calls.append(suite)
+        return {"passed": suite != failed_suite}
+
+    monkeypatch.setattr(accuracy_eval, "evaluate_saved", measure)
+    if failed_suite:
+        with pytest.raises(SystemExit, match=failed_suite):
+            prepare.main()
+    else:
+        prepare.main()
+    assert calls == ["precision", "wbench", "vbench"]
+
+
 def test_capture_rejects_unsupported_platform():
     from tests.e2e.accuracy.lingbot_world.prepare import inference_runtime_metadata
 
-    with pytest.raises(RegressionError, match="Unsupported platform: rocm"):
-        inference_runtime_metadata("rocm")
+    with pytest.raises(RegressionError, match="Unsupported platform: xpu"):
+        inference_runtime_metadata("xpu")
 
 
 class _DeviceProperties(NamedTuple):

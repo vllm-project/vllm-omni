@@ -235,13 +235,14 @@ def test_data_plane_emits_one_call_across_units_and_preserves_turn_end(monkeypat
     ]:
         outputs.extend(
             plane.project_output(
-                {"data_plane_request_id": "request", "model_turn_id": 0, "text": text, "end_of_turn": end},
+                {"data_plane_request_id": "request", "model_turn_id": 7, "text": text, "end_of_turn": end},
                 context=DuplexDataPlaneContext(),
             )
         )
     calls = [output for output in outputs if output.get("function_call")]
     assert len(calls) == 1
     assert json.loads(calls[0]["arguments"]) == {"question": "12 + 30"}
+    assert calls[0]["model_turn_id"] == 7
     assert outputs[-1]["end_of_turn"] is True
     plane.close_request("request")
     assert plane._delegations == {}

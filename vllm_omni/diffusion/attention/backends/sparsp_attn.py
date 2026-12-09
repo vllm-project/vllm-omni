@@ -71,7 +71,7 @@ class SparSPAttentionImpl(AttentionImpl):
             raise ValueError("SPARSP_ATTN accepts only the typed sparsp configuration block")
         self.config = SparSPSpec(**kwargs.get("sparsp", {}))
         self.num_heads, self.head_size, self.scale = num_heads, head_size, softmax_scale
-        self._key = (num_heads, head_size, self.config)
+        self._key = ("sparsp", num_heads, head_size, self.config)
 
     def resolve_execution_path(
         self,
@@ -161,11 +161,11 @@ class SparSPAttentionImpl(AttentionImpl):
         owner = get_sp_group()
         if owner.ring_world_size != parallel.ring_degree:
             raise ValueError("SparSP configured Ring degree does not match the process-group owner")
-        executor = owner.sparsp_executors.get(self._key)
-        if executor is None:
-            executor = SparseRingExecutor(self.config, owner.ring_group, self.num_heads, self.head_size, query.device)
-            owner.sparsp_executors[self._key] = executor
-        elif executor.device != query.device:
+        executor = owner.resources.get_or_create(
+            self._key,
+            lambda: SparseRingExecutor(self.config, owner.ring_group, self.num_heads, self.head_size, query.device),
+        )
+        if executor.device != query.device:
             raise ValueError("SparSP executor cannot change its owning CUDA device")
         return executor
 

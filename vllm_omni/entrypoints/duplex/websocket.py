@@ -15,6 +15,8 @@ from contextlib import suppress
 
 from fastapi import WebSocket, WebSocketDisconnect
 
+from vllm_omni.engine.duplex.json_utils import json_dumps_text
+
 #: Largest client frame accepted before it is parsed (base64 audio + video frames).
 MAX_EVENT_BYTES = 15 * 1024 * 1024
 
@@ -40,9 +42,14 @@ def attachment_callbacks(websocket: WebSocket) -> tuple[SendJson, CloseFn]:
     so the caller's disconnect path runs instead of a generic failure.
     """
 
+    use_fast_text = isinstance(websocket, WebSocket) and type(websocket).send_json is WebSocket.send_json
+
     async def attachment_send(payload: dict[str, object]) -> None:
         try:
-            await websocket.send_json(payload)
+            if use_fast_text:
+                await websocket.send_text(json_dumps_text(payload))
+            else:
+                await websocket.send_json(payload)
         except RuntimeError as exc:
             message = str(exc)
             if "after sending 'websocket.close'" in message or "response already completed" in message:

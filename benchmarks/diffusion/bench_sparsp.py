@@ -21,6 +21,7 @@ from vllm_omni.diffusion.attention.sparsp.config import SparSPSpec
 from vllm_omni.diffusion.attention.sparsp.placement import interval_periodic_layout
 from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+from vllm_omni.diffusion.distributed.group_coordinator import SequenceParallelResources
 from vllm_omni.diffusion.distributed.parallel_state import (
     destroy_distributed_env,
     get_sp_group,
@@ -76,12 +77,15 @@ def benchmark(args, device):
                 dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
                 if iteration >= args.warmup:
                     samples.append(elapsed.item())
-        executor = get_sp_group().sparsp_executors.pop((heads, dim, spec))
+            executor = layer.attention._get_executor(*inputs)
         counters = torch.tensor(
             [executor.payload_bytes, executor.dense_payload_bytes], dtype=torch.int64, device=device
         )
         dist.all_reduce(counters)
-        executor.close()
+        # Release this policy's buffers before timing the next one.
+        group = get_sp_group()
+        group.resources.close()
+        group.resources = SequenceParallelResources()
         if reference is None:
             reference = result
         same_bits = torch.equal(reference.view(torch.int16), result.view(torch.int16))

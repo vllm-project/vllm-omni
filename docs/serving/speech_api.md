@@ -151,7 +151,8 @@ Content-Type: application/json
 | `language` | string | "Auto" | Language (see supported languages below) |
 | `instructions` | string | "" | Voice style/emotion instructions |
 | `max_new_tokens` | integer | 2048 | Maximum tokens to generate |
-| `seed` | integer | null | Random seed for repeatable generation. |
+| `temperature` | float | null | Sampling temperature for the first autoregressive stage. Uses vLLM validation and normalization before adapter metadata and stage sampling: finite values in `[0, 2]`, with small positive values raised to `0.01`; `0` selects greedy sampling. A non-null top-level value overrides `extra_params.temperature`; otherwise the legacy nested value or deployment default is used. For Qwen3-TTS, also controls residual Code Predictor sampling unless explicit `extra_params.subtalker_sampling_params` are supplied; see Sampling overrides below. Models whose generation does not consume it (MiniMax Music 3, OmniVoice, VoxCPM2, Voxtral TTS, Ming TTS / Ming-flash-omni TTS, MOSS-TTS family, Higgs Audio v2, Gepard, YuE2, Ming3 Audio) and pure-diffusion TTS deployments reject this field with HTTP 400. For Audex with `cfg_scale > 1`, an explicit value overrides the tuned default of 0.05. |
+| `seed` | integer | null | Random seed for reproducible generation. Controls this request's sampling randomness only; under concurrent batching the interleaving with other requests can still diverge the output. Set `seed` together with `seeded_isolation=true` to run the request in scheduler isolation, which preserves the previously guaranteed byte-reproducible behavior. |
 | `initial_codec_chunk_frames` | integer | null | Per-request initial chunk size override for TTFA tuning. When null, IC is computed dynamically based on server load. |
 | `non_streaming_mode` | bool | null | Qwen3-TTS prompt construction mode override. Does not affect HTTP response streaming or async-chunk pipelining. When null, Qwen3-TTS uses model defaults: Base=false, CustomVoice/VoiceDesign=true. |
 | `extra_params` | object | null | Model-specific generation controls. See the model sections for supported fields. |
@@ -505,7 +506,7 @@ Client -> Server:
 | `{"type": "input.text", "text": "..."}` | Text chunk. It is accumulated in `buffered` mode or fed to the readiness policy in `commitment` mode. |
 | `{"type": "input.done"}` | End-of-input for the current utterance. It flushes buffered text or closes and flushes the commitment policy, waits for submitted work, and keeps the connection open. |
 | `{"type": "session.close"}` | Close the connection. In `commitment` mode it cancels active and queued synthesis. In `buffered` mode it discards text not yet submitted, but a close frame cannot be handled while a request is generating, including requests from the linguistic splitter. There is no separate `input.cancel` message. |
-| `{"type": "session.ping"}`| Deliver an optional keep alive message to the server |
+| `{"type": "session.ping"}` | Deliver an optional keep alive message to the server |
 
 Server -> Client:
 
@@ -672,6 +673,7 @@ the same sampling override validation, precedence, and normalization as REST.
 | `model_input_mode` | `"complete"` or `"incremental"` | `"complete"` | Select one complete request per text segment or one incrementally fed request per utterance. Incremental input requires commitment, PCM streaming, and an opted-in model adapter (currently Qwen3-TTS CustomVoice with MRv2). |
 | `split_granularity` | string | `"none"` | `"none"`: one request per `input.done`. `"sentence"`: split on `.!?` plus CJK `。！？…`, Indic danda `।॥`, and Arabic `؟`. `"clause"`: also split on `,;，；،؛`. |
 | `seed` | integer | null | Forwarded to the speech engine for this session |
+| `seeded_isolation` | bool | false | Explicit opt-in to scheduler isolation for a seeded session: the request waits for the engine to drain and runs alone, which makes its output byte-reproducible under concurrency but lowers throughput while it runs. Requires a seed. A seed alone keeps normal continuous batching. |
 
 ASCII punctuation only ends a unit when whitespace or `input.done` follows it,
 and decimals (`3.14`), thousands separators (`1,000`), abbreviations (`Dr.`,

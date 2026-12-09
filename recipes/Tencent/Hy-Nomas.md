@@ -7,7 +7,7 @@
 - Task: text-to-video with segment prompts and optional camera control
 - Modes: offline generation, `/v1/videos`, realtime streaming, and multi-turn continuation
 - Hardware: one or two NVIDIA H200 GPUs, 141 GB per device
-- Runtime: native `HyNomasPipeline`, BF16
+- Runtime: native `HyNomasPipeline`, BF16 with optional FP8 PixelUMM decoding
 - Maintainer: vLLM-Omni community
 
 Use this recipe for text-controlled video generation and interactive continuation.
@@ -154,6 +154,45 @@ pass `--custom-pipeline-args '{"text_encoder":"/path/to/Qwen2.5-VL-7B-Instruct"}
 to the server, or `custom_pipeline_args={"text_encoder": "/path/to/Qwen2.5-VL-7B-Instruct"}`
 to the Python API.
 
+### Opt-in FP8 PixelUMM decoding
+
+Download Tencent's single-file decoder to a path visible to every worker:
+
+```bash
+hf download tencent/Hy-Nomas \
+  VAE/PixelUMM_FT_FP8/diffusion_pytorch_model_fp8.safetensors \
+  --revision c01402b66c18dd8fe2b6c0b9977768e2e7bcdc07 --local-dir ./Hy-Nomas
+```
+
+Pass `--custom-pipeline-args '{"pixelumm_fp8_checkpoint":"/absolute/path/to/Hy-Nomas/VAE/PixelUMM_FT_FP8/diffusion_pytorch_model_fp8.safetensors"}'`
+to the server or set the same key in the Python `custom_pipeline_args` dictionary.
+Keep the Diffusers model ID or directory for the decoder configuration, DiT, text
+encoder, and scheduler. Only decoder tensors are read from the new file.
+Q, O, gate, up, and down projections use vLLM's block-scaled FP8 linear kernels
+with the serialized 128×128 weight scales and dynamic activation quantization.
+K/V and the other decoder weights use BF16. Omit the option for the standard BF16
+decoder. Use a GPU with a native block-scaled FP8 backend.
+
+On one H20, a 49-frame, 224×128 decoder comparison used identical latents and
+noise (seed 42). Median per-frame RGB PSNR against BF16 was 41.00 dB with the
+default DeepGEMM path and 43.63 dB with CUTLASS. Each backend's streamed and
+offline RGB pixels matched after clipping to the display range. Decoder
+parameter storage before backend packing was 6.80 GiB for FP8 and 12.99 GiB
+for BF16. Blocks were staged from host memory for this comparison.
+
+To run the existing 120-second recent-history serving test with these weights,
+set `HY_NOMAS_PIXELUMM_FP8_CHECKPOINT` to the same absolute file path and run:
+
+```bash
+pytest -q 'tests/e2e/online_serving/test_hy_nomas_expansion.py::test_recent_history_delivers_120_seconds_through_shared_client[fp8]'
+```
+
+Two L20Z GPUs passed this test with SP2, recent history of 36 latents, four
+denoising steps, and seed 42. Both the FP8 and BF16 runs delivered 2,881 frames
+at 1280×704 and 24 fps. The FP8 server selected DeepGEMM. Client completion took
+291.42 seconds with FP8 and 316.01 seconds with BF16. Each mode was run once,
+with FP8 first and a shared compilation cache.
+
 ## Offline generation
 
 Run commands from the vLLM-Omni repository:
@@ -245,9 +284,62 @@ when sending protocol messages directly. A camera event uses
 `camera_trajectory` disables camera control. Composite prompt/camera updates
 are validated together. Chunk metadata acknowledges applied and coalesced event IDs.
 
+The [shared Gradio demo](../../examples/online_serving/streaming_video_generation/README.md#hy-nomas-camera-controls)
+also sends these camera events from arrow keys and on-screen directional buttons.
+
 PixelUMM emits stable frames and retains an overlapping tail between chunks.
 Short chunks may emit no frames. Completion flushes the tail; cancellation or
 disconnect releases the session and discards the withheld tail.
+
+### Undo the last segment
+
+Use the experimental `vllm.video.timeline.v1` WebSocket subprotocol to
+generate one segment at a time and undo the most recently committed segment.
+The session uses BF16 with `recent` history and the bounded CPU archive.
+Use the AR engine and a single diffusion stage replica. In a copy of
+`vllm_omni/deploy/hy_nomas_ar_recent.yaml`, set both
+`step_execution: false` and `streaming_output: false`. Set
+`ar_enable_undo: true` in `custom_pipeline_args`, and set positive
+`ar_history_archive_max_bytes` and `ar_history_archive_max_frames` budgets
+for the entire live session. The byte limit is per session per rank. This
+mode reserves extra GPU space for restored KV and one decoder checkpoint.
+Start `vllm serve` with that edited file as its `--deploy-config`.
+
+Each `session.next` generates one AR chunk with one prompt segment. Set
+`num_frames` so that it fits the configured chunk. This limit applies to each
+segment. The supplied client can apply a replacement and save one MP4.
+
+```bash
+cat > undo-commands.json <<'JSON'
+[
+  {"type":"session.next","prompt":"A forest beside a river."},
+  {"type":"session.next","camera_trajectory":"pan_left"},
+  {"type":"session.undo"},
+  {"type":"session.next","camera_trajectory":"pan_right"}
+]
+JSON
+python examples/online_serving/streaming_video_generation/streaming_video_client.py \
+  --model ./Hy-Nomas-Diffusers --port 8098 --no-helios-distilled-preset \
+  --num-frames 49 --height 384 --width 640 --fps 24 --seed 42 \
+  --timeline-commands undo-commands.json --output hy_nomas_undo.mp4
+```
+
+Clients that directly use the subprotocol must send the latest
+`timeline_revision` with `session.undo`. On `video.timeline_replace`,
+discard media from the reported `frame_start` before appending a new segment.
+The revision increases on every append or replacement. An unavailable or
+stale undo leaves the current timeline in place. After an undo, the session
+must generate a new segment before undo can be used again. Each nonempty
+response is a separate fMP4 file with local timestamps. Empty media preserves
+the metadata/binary message pair when the decoder has no stable frames yet.
+Timeline sessions use a fixed H.264 profile for reliable client remuxing.
+Send the next command only after the current reply and its media arrive.
+`session.stop` keeps delivered stable frames and releases the session,
+including any decoder tail that has not been delivered. A disconnect cancels
+an in-flight segment and releases the session. The example Python client saves
+any complete segments it has received to a separate `.partial.mp4` file.
+
+### PixelUMM window decoding
 
 To enable experimental PixelUMM window decoding, add
 `--custom-pipeline-args '{"decoder_parallel_mode":"window"}'` to a multi-rank
@@ -326,6 +418,44 @@ an explicit option. Recent history is functional qualification work, not a
 real-time performance guarantee. GPU qualification status must be read with
 the revision and workloads in [Verification](#verification).
 
+### Experimental archived history sampling
+
+AR-Diffusion deployments also accept `uniform`, `recent_mix_uniform`, and
+`temporal_context` for `ar_history_mode`. These modes rebuild a bounded GPU
+working set from the CPU archive. `uniform` spreads selected frames across
+history; `recent_mix_uniform` reserves half the video-frame budget, rounded
+down, for the newest frames and samples the older portion uniformly.
+`temporal_context` uses a recency-weighted grid controlled by
+`ar_history_temporal_gamma` (default `2.0`, finite and strictly positive).
+The default history mode remains `full`.
+
+All three policies require a positive integer `ar_history_archive_max_bytes`;
+its default `0` disables archival and is rejected with these policies.
+`ar_history_archive_max_frames` is a separate positive integer limit, default
+`4096`. These limits bound archived tensor payload and latent-frame metadata,
+respectively; they do not measure host RSS. Exhausting either limit fails the
+session explicitly; close/reset it or increase its limits.
+
+Unlike `recent`, sampled policies interpret `ar_history_latent_frames` as a
+**video-only** latent-frame budget (default `72`). Each represented prompt
+segment additionally retains one text block. Capacity also reserves the old
+working set and an unpublished replacement until all SP ranks agree to commit.
+`ar_max_total_latent_frames` and `ar_max_total_segments` still bound generation.
+Changing only the resident history budget does not enlarge the CPU archive.
+
+For example, add the following to the AR deployment command, replacing the
+byte quota with the host-memory budget for your workload:
+
+```bash
+--custom-pipeline-args '{"ar_history_mode":"temporal_context","ar_history_latent_frames":36,"ar_history_temporal_gamma":2.0,"ar_history_archive_max_bytes":1073741824,"ar_history_archive_max_frames":4096}'
+```
+
+This example's 1 GiB payload quota does not guarantee a particular session
+length. Selection preserves absolute positions, masks, action offsets, and
+one text block per represented segment. These policies remain experimental:
+functional and reference-comparison tests do not establish W6 visual-quality
+acceptance or a performance improvement.
+
 ## Multi-turn continuation
 
 ```bash
@@ -357,7 +487,7 @@ MP4 incrementally instead of retaining all decoded frames in host memory.
 | [Sequence parallelism](../../docs/user_guide/diffusion/parallelism/sequence_parallel.md) | Strict Ulysses with the existing worker group. Ring, AllGather-KV, and UAA are unsupported. |
 | [CPU offload](../../docs/user_guide/diffusion/cpu_offload.md) | Module offload, including with SP; layerwise and distributed layerwise offload are unsupported. |
 | [Other parallelism](../../docs/user_guide/diffusion/parallelism/overview.md) | Experimental PixelUMM window decoding uses the Ulysses group. TP, PP, DP, CFG, HSDP, text encoder sharding, and VAE patch parallelism are unsupported. |
-| [Other acceleration](../../docs/user_guide/diffusion_features.md) | Quantization, LoRA, and Cache-DiT are unsupported. Use eager execution; full-transformer compilation is rejected and generic regional compilation leaves the cached reference forward unchanged. FlexAttention retains its own kernel compilation. |
+| [Other acceleration](../../docs/user_guide/diffusion_features.md) | PixelUMM supports the official block-FP8 checkpoint. DiT quantization, LoRA, and Cache-DiT are unsupported. Use eager execution; full-transformer compilation is rejected and generic regional compilation leaves the cached reference forward unchanged. FlexAttention retains its own kernel compilation. |
 
 ## Verification
 
@@ -375,7 +505,7 @@ the recorded adapter revisions; native GPU requalification is pending. Relative 
 | A3 | Session-bound rolling decode, positions, empty stable metadata, normal final flush | Full cancellation/transport qualification |
 | A4 | Full/recent transactional retention; offline AR and normal realtime/typed output; 18/36 precision and 120+ second delivery | Remaining A4 service matrix, 72 precision, complete high-water accounting and broad W6/full-vs-recent quality |
 | B1–B9 | Basic SP/module offload; experimental window decoding | Window decoding needs real-model requalification, including sustained workloads, offload, and SP4/SP8/SP16; media/kernel/attention/staging optimization, chunk residency/prefetch, encoder sharding, regional compile/graphs and sparsity |
-| C1–C8 | Full/recent through AR state interfaces | CPU archival, other history sampling, KV/weight quantization, undo and pause/resume |
+| C1–C8 | Full/recent through AR state interfaces, bounded CPU archival with experimental sampling policies, experimental one-segment undo in recent mode, and 120-second recent-history serving with opt-in FP8 PixelUMM | Sampling quality evaluation, KV/DiT quantization, pause/resume, and broader undo qualification |
 | D1–D3 | Camera trajectory conditioning | Nomas-PE, official LoRA and browser camera UI |
 
 The shared runtime retains its existing cancellation, timeout, quota and

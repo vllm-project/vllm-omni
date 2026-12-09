@@ -168,7 +168,7 @@ talker_dspark_params = [
                 "VLLM_LOGGING_CONFIG_PATH": str(_PROMPT_LOGGING_CONFIG_PATH),
             },
         ),
-        id="turn_mrv2_talker_dspark",
+        id="turn_talker_dspark",
     ),
 ]
 
@@ -428,8 +428,8 @@ def test_text_to_text_001(omni_server, openai_client) -> None:
 @pytest.mark.parametrize("omni_server", talker_dspark_params, indirect=True)
 def test_text_to_audio_talker_dspark(omni_server, openai_client) -> None:
     """
-    Test the MRv2 Talker verifying DSpark draft codes in turn sessions.
-    Deploy Setting: turn MRv2 profile, DSpark draft on stage 1
+    Test the Talker verifying DSpark draft codes in turn sessions.
+    Deploy Setting: turn profile, DSpark draft on stage 1
     Input Modal: text
     Output Modal: text + audio
     Input Setting: stream=True

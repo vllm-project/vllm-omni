@@ -100,9 +100,8 @@ class PersonaPlexTalkerForConditionalGeneration(nn.Module):
         super().__init__()
         self.vllm_config = vllm_config
         model_config = vllm_config.model_config
-        if bool(getattr(model_config, "use_v2_model_runner", False)) and (
-            getattr(model_config, "session_mode", "turn") != "duplex"
-            or not bool(getattr(model_config, "async_chunk", False))
+        if getattr(model_config, "session_mode", "turn") != "duplex" or not bool(
+            getattr(model_config, "async_chunk", False)
         ):
             raise ValueError(
                 "PersonaPlex Stage 0 Model Runner V2 requires session_mode='duplex' "

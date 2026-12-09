@@ -36,7 +36,7 @@ import time
 import uuid
 from collections.abc import AsyncGenerator, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, cast
@@ -47,6 +47,7 @@ import torch
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect
 from PIL import Image
 from pydantic import ValidationError
+from starlette.websockets import WebSocketState
 from vllm.logger import init_logger
 
 from vllm_omni.entrypoints.async_omni import AsyncOmni
@@ -166,6 +167,22 @@ class OmniStreamingVideoOutputHandler:
         logger.info("Streaming video startup warmup completed in %.2f seconds", time.monotonic() - started)
 
     async def handle_session(self, websocket: WebSocket) -> None:
+        if "vllm.video.timeline.v1" in getattr(websocket, "scope", {}).get("subprotocols", ()):
+            await websocket.accept(subprotocol="vllm.video.timeline.v1")
+            try:
+                start = await self._receive_start(websocket)
+                if start is not None:
+                    await self._handle_timeline(websocket, start[0])
+            except WebSocketDisconnect:
+                logger.debug("Timeline video client disconnected")
+            except Exception as exc:
+                logger.warning("Timeline video session ended: %s", exc)
+                await self._send_error(websocket, str(exc))
+            finally:
+                if websocket.client_state == websocket.application_state == WebSocketState.CONNECTED:
+                    with suppress(asyncio.TimeoutError, WebSocketDisconnect):
+                        await asyncio.wait_for(websocket.close(), timeout=self._stall_timeout)
+            return
         await websocket.accept()
 
         request_id: str | None = None
@@ -352,6 +369,91 @@ class OmniStreamingVideoOutputHandler:
                     await asyncio.gather(response_task, return_exceptions=True)
                 if request_id is not None and not generation_done:
                     await self._abort_request(request_id)
+
+    async def _handle_timeline(self, websocket: WebSocket, request: VideoGenerationRequest) -> None:
+        from vllm_omni.diffusion.models.hy_nomas.processing_hy_nomas import normalize_request
+        from vllm_omni.entrypoints.openai.video.generation.timeline import (
+            TimelineSession,
+            timeline_stage,
+        )
+        from vllm_omni.experimental.ar_diffusion.consumer import ARDiffusionOmniTickConsumer
+        from vllm_omni.experimental.ar_diffusion.session import ARDiffusionSession, ARDiffusionWorkerLifecycle
+
+        if request.streaming_buffer_seconds is not None:
+            raise ValueError("Timeline sessions are paced by session.next and do not accept playback pacing.")
+        stages = list(self._stage_configs or self._engine_client.stage_configs)
+        stage_id, ar = timeline_stage(stages)
+        if "|||" in request.prompt:
+            raise ValueError("Each timeline segment accepts one Hy-Nomas prompt.")
+        prompt, params, vp = await self._build_prompt_and_sampling_params(request)
+        if params.extra_args.keys() & {"session_id", "reset", "close_session", "ar_diffusion_tick"}:
+            raise ValueError("Timeline lifecycle fields are owned by the WebSocket session.")
+        if "video_codec_options" in params.extra_args:
+            raise ValueError("Timeline sessions require the fixed H.264 codec profile.")
+        codec_options = {"preset": "ultrafast", "tune": "zerolatency"}
+        if vp.num_frames is None and params.num_frames in (None, 1) and "duration" not in params.extra_args:
+            params.num_frames = 4 * (ar.chunk_latent_frames - 1) + 1
+        normalized = normalize_request(prompt, params)
+        params.seed = normalized.seed
+        if normalized.width > ar.width or normalized.height > ar.height:
+            raise ValueError("Timeline resolution exceeds the deployed ar_width/ar_height.")
+        if (normalized.num_frames - 1) // 4 + 1 > ar.max_chunk_latent_frames:
+            raise ValueError("Each timeline segment must fit one Hy-Nomas tick.")
+        fps = vp.fps or params.resolved_frame_rate or 24
+        if fps != 24:
+            raise ValueError("Hy-Nomas timeline sessions require 24 fps.")
+        consumer = ARDiffusionOmniTickConsumer(
+            self._engine_client,
+            prompt_provider=lambda tick: prompt,
+            sampling_params_list=build_stage_sampling_params_list(
+                stages,
+                get_default_sampling_params_list(self._engine_client),
+                diffusion_params=params,
+                replace_diffusion_params=True,
+            ),
+            diffusion_stage_id=stage_id,
+            output_modalities=["video"],
+        )
+        session = ARDiffusionSession(
+            f"video_timeline-{uuid.uuid4().hex}",
+            tick_consumer=consumer,
+            lifecycle=ARDiffusionWorkerLifecycle(
+                self._engine_client, stage_ids=[stage_id], timeout=self._stall_timeout
+            ),
+            max_pending_events=1,
+        )
+
+        def encode_segment(result: OmniRequestOutput) -> tuple[int, int, bytes]:
+            videos = self._extract_video_outputs(result)
+            if len(videos) != 1:
+                raise ValueError("A Hy-Nomas timeline tick must return one video.")
+            start = self._extract_stream_metadata(result).get("frame_start")
+            if type(start) is not int or start < 0:
+                raise ValueError("Missing stable frame_start from the Hy-Nomas worker.")
+            frames = self._num_video_frames(videos[0])
+            encoder = create_streaming_video_encoder(output_format="m4s", fps=fps, video_codec_options=codec_options)
+            try:
+                media = encoder.encode(videos[0])
+            finally:
+                trailer = encoder.close()
+            data = media + trailer
+            if bool(data) != bool(frames):
+                raise ValueError("Timeline encoder produced an incomplete segment.")
+            return start, frames, data
+
+        try:
+            timeline = TimelineSession(
+                websocket,
+                session,
+                encode_segment,
+                max_command_size=_MAX_CONTROL_MESSAGE_SIZE,
+                timeout=self._stall_timeout,
+            )
+            await timeline.run(request.model_dump(exclude_none=True))
+        finally:
+            with anyio.CancelScope(shield=True):
+                await session.close()
+        await timeline.send("session.done", chunks=session.chunk_index, num_frames=timeline.frame_end, stopped=True)
 
     async def _receive_start(self, websocket: WebSocket) -> tuple[VideoGenerationRequest, StreamingVideoFormat] | None:
         try:

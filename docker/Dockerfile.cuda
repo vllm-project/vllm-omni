@@ -46,7 +46,7 @@ RUN PYTHON_SITE=$(python3 -c 'import sysconfig; print(sysconfig.get_path("pureli
     --no-cache --no-binary lmcache --no-build-isolation-package lmcache --reinstall-package lmcache \
     -r ${COMMON_WORKDIR}/vllm-omni/requirements/cuda-runtime.txt \
     --override ${COMMON_WORKDIR}/vllm-omni/requirements/cuda-telemetry-overrides.txt "lmcache==0.5.6"
-RUN python3 ${COMMON_WORKDIR}/vllm-omni/tools/prepare_ci_telemetry.py --check-runtime
+RUN python3 ${COMMON_WORKDIR}/vllm-omni/tools/prepare_ci_telemetry.py --check-runtime --repair-cusparselt
 
 # cuDNN 9.24 causes the original Qwen-Image 2.1 pixel gate to fail under
 # Torch 2.14. Keep Torch's declared Python dependencies and load the verified

@@ -36,6 +36,7 @@ def resolve_native_single_file(model_class_name: str | None) -> str | None:
 
 _DIFFUSION_MODELS = {
     # arch:(mod_folder, mod_relname, cls_name)
+    "ViduS3Pipeline": ("vidu_s3", "pipeline_vidu_s3", "ViduS3Pipeline"),
     "HyNomasPipeline": ("hy_nomas", "pipeline_hy_nomas", "HyNomasPipeline"),
     "HyNomasModularPipeline": ("hy_nomas", "pipeline_hy_nomas", "HyNomasPipeline"),
     "SeedVR2Pipeline": ("seedvr2", "pipeline_seedvr2", "SeedVR2Pipeline"),
@@ -249,6 +250,11 @@ _DIFFUSION_MODELS = {
         "pipeline",
         "MingImageDiffusionPipeline",
     ),
+    "Motubrain2Pipeline": (
+        "motubrain2",
+        "pipeline_motubrain2",
+        "Motubrain2Pipeline",
+    ),
     "SanaWmPipeline": (
         "sana_wm",
         "pipeline_sana_wm",
@@ -297,6 +303,16 @@ _DIFFUSION_MODELS = {
         "video_depth_anything",
         "pipeline_video_depth_anything",
         "VideoDepthAnythingPipeline",
+    ),
+    "DepthAnything3Pipeline": (
+        "depth_anything_3",
+        "pipeline_depth_anything_3",
+        "DepthAnything3Pipeline",
+    ),
+    "Sam3DBodyPipeline": (
+        "sam3d_body",
+        "pipeline_sam3d_body",
+        "Sam3DBodyPipeline",
     ),
     "LongCatImageEditPipeline": (
         "longcat_image",
@@ -552,6 +568,8 @@ def supports_mixfusion(od_config: OmniDiffusionConfig) -> bool:
 
 
 _NO_CACHE_ACCELERATION = {
+    # Motubrain owns checkpoint-specific cache decisions inside its native denoising loop.
+    "Motubrain2Pipeline",
     # Praxis-1 jointly denoises video and actions in its own Euler window loop.
     "Praxis1Pipeline",
     # Pipelines that do not support cache acceleration (cache_dit / tea_cache).
@@ -659,6 +677,11 @@ def initialize_model(
         if hasattr(model, "vae") and hasattr(model.vae, "use_tiling"):
             model.vae.use_tiling = od_config.vae_use_tiling
 
+        from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
+
+        if isinstance(getattr(model, "vae", None), DistributedAutoencoderKLWan):
+            model.vae.spatial_temporal_chunk_size = od_config.vae_spatial_temporal_chunk_size
+
         if is_distributed_vae:
             model.vae.set_parallel_size(vae_pp_size, mode=vae_mode)
 
@@ -689,7 +712,7 @@ def _apply_vae_fast_paths_if_enabled(model, od_config: OmniDiffusionConfig) -> N
 
     Controlled by ``vae_fast_path`` and ``vae_encode_fast_path`` (``off`` / ``lossless`` / ``channels_last``).
     Each VAE gets the fast path registered for it in :mod:`vllm_omni.diffusion.vae_fast_path` (built in: every
-    Wan-family VAE, on CUDA and XPU). Failures never abort model loading.
+    Wan-family VAE, on CUDA, XPU and MUSA). Failures never abort model loading.
     """
     from vllm_omni.diffusion.vae_fast_path import apply_vae_fast_paths
 
@@ -781,6 +804,7 @@ def _apply_mixfusion_if_enabled(model, od_config: OmniDiffusionConfig) -> None:
 
 
 _DIFFUSION_POST_PROCESS_FUNCS = {
+    "ViduS3Pipeline": "get_vidu_s3_post_process_func",
     "PhysisWanPipeline": "get_wan22_post_process_func",
     "PhysisH3Pipeline": "get_wan22_post_process_func",
     "PhysisLTXPipeline": "get_wan22_post_process_func",

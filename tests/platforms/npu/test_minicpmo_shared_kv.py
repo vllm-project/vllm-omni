@@ -33,7 +33,6 @@ def config(monkeypatch):
         spec=VllmConfig,
         model_config=MagicMock(
             spec=ModelConfig,
-            use_v2_model_runner=True,
             model_stage="llm",
             architectures=["MiniCPMO45OmniForConditionalGeneration"],
             hf_text_config=SimpleNamespace(model_type="qwen3"),
@@ -127,7 +126,6 @@ def test_budget_and_allocator_share_the_same_policy(config, specs, monkeypatch):
 @pytest.mark.parametrize(
     "scope,value",
     [
-        ("use_v2_model_runner", False),
         ("model_stage", "tts"),
         ("architectures", ["Qwen3ForCausalLM"]),
         ("method", "ngram"),
@@ -170,13 +168,13 @@ def test_preserves_original_policy(config, specs, monkeypatch):
     assert not attn_utils.can_share_full_and_sliding_kv_cache(config, specs)
 
 
-def test_no_install_for_other_models_or_runners(config, monkeypatch):
-    original = attn_utils.can_share_full_and_sliding_kv_cache
-    config.model_config.use_v2_model_runner = False
-    install_minicpmo_shared_kv(config)
-    assert attn_utils.can_share_full_and_sliding_kv_cache is original
-    config.model_config.use_v2_model_runner = True
-    config.model_config.architectures = ["Qwen3ForCausalLM"]
+@pytest.mark.parametrize("attribute,value", [("model_stage", "tts"), ("architectures", ["Qwen3ForCausalLM"])])
+def test_no_install_outside_minicpmo_thinker(config, monkeypatch, attribute, value):
+    def original(cfg, specs):
+        return False
+
+    monkeypatch.setattr(attn_utils, "can_share_full_and_sliding_kv_cache", original)
+    setattr(config.model_config, attribute, value)
     install_minicpmo_shared_kv(config)
     assert attn_utils.can_share_full_and_sliding_kv_cache is original
 

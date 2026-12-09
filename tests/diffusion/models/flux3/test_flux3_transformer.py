@@ -698,10 +698,14 @@ class TestPAG:
         out = dit(ctx, ctx_ids, vector, ts_ctx, pag_single_layers=None, **kwargs)
         assert "x_image" in out
 
-    def test_pag_layer_zero_does_not_crash(self, dit):
-        ctx, ctx_ids, vector, ts_ctx, kwargs = _make_inputs(active_mods=["x_image"])
+    @pytest.mark.parametrize("batch_size", [1, 2])
+    @torch.inference_mode()
+    def test_pag_layer_zero_does_not_crash(self, dit, batch_size):
+        # Match the inference-only runner; B=2 exercises a non-empty PAG half.
+        ctx, ctx_ids, vector, ts_ctx, kwargs = _make_inputs(batch_size=batch_size, active_mods=["x_image"])
         out = dit(ctx, ctx_ids, vector, ts_ctx, pag_single_layers=[0], pag_strength=0.5, **kwargs)
         assert "x_image" in out
+        assert out["x_image"].shape == kwargs["x_image"].shape
 
     def test_pag_empty_list_does_not_crash(self, dit):
         ctx, ctx_ids, vector, ts_ctx, kwargs = _make_inputs(active_mods=["x_image"])

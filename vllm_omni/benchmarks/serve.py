@@ -112,7 +112,10 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
     token = CAPTURE_AUDIO_STREAM_DETAILS.set(bool(getattr(args, "save_detailed", False)))
     try:
         with lock:
-            return await vllm_main_async(args)
+            result = await vllm_main_async(args)
+            if getattr(args, "profile", False) and result.get("profile_stop_error"):
+                raise RuntimeError(f"Failed to stop profiler: {result['profile_stop_error']}")
+            return result
     finally:
         CAPTURE_AUDIO_STREAM_DETAILS.reset(token)
 

@@ -57,13 +57,11 @@ def test_initial_stream_survives_request_payload_transport(channel):
 
 @pytest.mark.parametrize(
     "unsupported",
-    ["v1", "prefix", "speculation", "tp", "pp", "dp", "resumable", "base", "layout"],
+    ["prefix", "speculation", "tp", "pp", "dp", "resumable", "base", "layout"],
 )
 def test_unsupported_streams_are_rejected_during_admission(unsupported):
     request, config = request_and_config()
-    if unsupported == "v1":
-        config.model_config.use_v2_model_runner = False
-    elif unsupported == "prefix":
+    if unsupported == "prefix":
         config.cache_config.enable_prefix_caching = True
     elif unsupported == "speculation":
         config.num_speculative_tokens = 1

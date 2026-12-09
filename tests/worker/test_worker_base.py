@@ -697,7 +697,7 @@ def test_xpu_workers_always_build_the_v2_runner(monkeypatch, module_name, class_
     # vLLM 0.34 removed Model Runner V1: the XPU workers have no runner choice.
     module = pytest.importorskip(module_name)
     worker_cls = getattr(module, class_name)
-    v2_module = pytest.importorskip("vllm_omni.platforms.xpu.worker.xpu_omni_v2_model_runner")
+    v2_module = pytest.importorskip("vllm_omni.platforms.xpu.worker.xpu_omni_model_runner")
     assert worker_cls.model_runner_cls is getattr(v2_module, v2_runner)
     assert worker_cls.use_v2_model_runner is True
 

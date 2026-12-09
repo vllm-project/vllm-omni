@@ -8,6 +8,7 @@ import os
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -15,6 +16,31 @@ from typing import Any
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+COLOCATED_NPU_DUPLEX_KEY = "_minicpmo_colocated_npu_duplex"
+COLOCATED_NPU_DUPLEX_PLACEMENT_KEY = "_minicpmo_duplex_placement"
+
+
+class MiniCPMODuplexPlacement(str, Enum):
+    COLOCATED_SINGLE_NPU = "colocated_single_npu"
+
+
+def has_colocated_npu_duplex_placement(additional_config: Mapping[str, object]) -> bool:
+    """Check the local engine's placement decision by identity."""
+    return additional_config.get(COLOCATED_NPU_DUPLEX_PLACEMENT_KEY) is MiniCPMODuplexPlacement.COLOCATED_SINGLE_NPU
+
+
+def supports_colocated_npu_duplex_preparation() -> bool:
+    from vllm_omni.platforms.npu.ascend_warmup_patch import _probe_soc_name
+
+    soc = _probe_soc_name().strip()
+    supported = soc.lower().removeprefix("ascend") == "910b1"
+    logger.info(
+        "MiniCPM-o Thinker duplex preparation %s on %s (requires 910B1)",
+        "enabled" if supported else "disabled",
+        soc or "unknown Ascend SoC",
+    )
+    return supported
 
 
 def stage_connector_extra(vllm_config: object) -> dict[str, Any]:

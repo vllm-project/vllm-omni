@@ -64,7 +64,12 @@ def test_build_multistage_generation_inputs_applies_stage_specific_overrides(ser
     assert engine_prompt["prompt"] == "draw a robot"
     assert engine_prompt["modalities"] == ["img2img"]
     assert engine_prompt["negative_prompt"] == "blurry"
-    assert engine_prompt["mm_processor_kwargs"] == {"target_h": 768, "target_w": 1024, "vae_generator_seed": 0}
+    assert engine_prompt["mm_processor_kwargs"] == {
+        "target_h": 768,
+        "target_w": 1024,
+        "vae_generator_seed": 0,
+        "modalities": ["img2img"],
+    }
     assert engine_prompt["multi_modal_data"]["img2img"].size == (24, 24)
 
     assert len(sampling_params_list) == 3
@@ -94,6 +99,73 @@ def test_build_multistage_generation_inputs_applies_stage_specific_overrides(ser
     assert engine.default_sampling_params_list[1].lora_request is None
     assert engine.default_sampling_params_list[2].resolution == 640
     assert engine.default_sampling_params_list[2].lora_request is None
+
+
+@pytest.mark.parametrize(
+    ("gen_params", "expected"),
+    [
+        (
+            OmniDiffusionSamplingParams(height=1024, width=1024),
+            {"target_h": 1024, "target_w": 1024, "modalities": ["image"]},
+        ),
+        # /v1/images/generations without ``size``: no height/width/seed.
+        (OmniDiffusionSamplingParams(), {"modalities": ["image"]}),
+    ],
+)
+def test_build_multistage_generation_inputs_forwards_modalities_to_mm_processor(serving_chat, gen_params, expected):
+    """MM processors such as Ming-Image read ``modalities`` from mm_processor_kwargs.
+
+    The chat image-generation path already forwards them; /v1/images/generations
+    must too, with or without ``size``, or Ming-Image skips its image-generation
+    template and the thinker2image bridge rejects the prompt.
+    """
+    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+
+    engine = SimpleNamespace(
+        stage_configs=[
+            SimpleNamespace(stage_type="llm", is_comprehension=True),
+            SimpleNamespace(stage_type="diffusion", is_comprehension=False),
+        ],
+        default_sampling_params_list=[SamplingParams(temperature=0.0), OmniDiffusionSamplingParams()],
+    )
+
+    engine_prompt, _ = OmniOpenAIServingChat._build_multistage_generation_inputs(
+        serving_chat,
+        engine=engine,
+        prompt="a red apple",
+        extra_body={},
+        reference_images=[],
+        gen_params=gen_params,
+    )
+
+    assert engine_prompt["modalities"] == ["image"]
+    assert engine_prompt["mm_processor_kwargs"] == expected
+
+
+def test_build_multistage_generation_inputs_forwards_img2img_modalities_without_size(serving_chat):
+    """/v1/images/edits with the default ``size=auto`` and no seed sends no height/width/seed."""
+    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+
+    engine = SimpleNamespace(
+        stage_configs=[
+            SimpleNamespace(stage_type="llm", is_comprehension=True),
+            SimpleNamespace(stage_type="diffusion", is_comprehension=False),
+        ],
+        default_sampling_params_list=[SamplingParams(temperature=0.0), OmniDiffusionSamplingParams()],
+    )
+    reference = Image.new("RGB", (24, 24))
+
+    engine_prompt, _ = OmniOpenAIServingChat._build_multistage_generation_inputs(
+        serving_chat,
+        engine=engine,
+        prompt="make the apple green",
+        extra_body={},
+        reference_images=[reference],
+        gen_params=OmniDiffusionSamplingParams(),
+    )
+
+    assert engine_prompt["mm_processor_kwargs"] == {"modalities": ["img2img"]}
+    assert engine_prompt["multi_modal_data"] == {"img2img": reference}
 
 
 @pytest.mark.parametrize("extra_body", [{}, {"bot_task": "think"}])

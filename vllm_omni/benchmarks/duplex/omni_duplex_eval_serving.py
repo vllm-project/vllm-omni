@@ -217,9 +217,20 @@ def finalize_duplex_eval(samples: list[SampleRequest], outputs: list[RequestFunc
     published: list[OmniDuplexEvalSampleRequest] = []
     published_with_unfinished_responses = 0
     failed_diagnostics = 0
+    admission_without_result = []
     for sample, output in rows:
         result = getattr(output, "duplex_eval_result", None)
         if not isinstance(result, GenerateSampleResult):
+            if sample.sample is None:
+                continue
+            admission_without_result.append(
+                {
+                    "split": sample.sample.split,
+                    "id": sample.sample.id,
+                    "admission_retry_count": getattr(output, "duplex_admission_retries", 0),
+                    "admission_wait_ms": getattr(output, "duplex_admission_wait_ms", 0.0),
+                }
+            )
             continue
         if not output.success:
             try:
@@ -253,6 +264,7 @@ def finalize_duplex_eval(samples: list[SampleRequest], outputs: list[RequestFunc
         "published": len(published),
         "published_with_unfinished_responses": published_with_unfinished_responses,
         "failed_diagnostics": failed_diagnostics,
+        "admission_without_result": admission_without_result,
         "artifact_errors": errors,
     }
     if published_with_unfinished_responses:

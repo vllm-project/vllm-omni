@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+"""Gather both causal convolution histories directly into their output cache."""
+
+import torch
+from vllm.triton_utils import tl, triton
+
+
+@triton.jit
+def _update_cnn_cache(
+    first,
+    second,
+    lengths,
+    out,
+    first_batch: tl.constexpr,
+    first_frame: tl.constexpr,
+    first_channel: tl.constexpr,
+    second_batch: tl.constexpr,
+    second_frame: tl.constexpr,
+    second_channel: tl.constexpr,
+    out_batch: tl.constexpr,
+    out_channel: tl.constexpr,
+    out_frame: tl.constexpr,
+    length_stride: tl.constexpr,
+    first_channels: tl.constexpr,
+    second_channels: tl.constexpr,
+    width: tl.constexpr,
+    block: tl.constexpr,
+):
+    row = tl.program_id(0)
+    offsets = tl.program_id(1) * block + tl.arange(0, block)
+    channels = offsets // width
+    frame = tl.load(lengths + row * length_stride) + offsets % width
+    valid = channels < first_channels + second_channels
+    is_first = channels < first_channels
+    a = tl.load(
+        first + row * first_batch + frame * first_frame + channels * first_channel,
+        valid & is_first,
+        0,
+    )
+    b = tl.load(
+        second + row * second_batch + frame * second_frame + (channels - first_channels) * second_channel,
+        valid & ~is_first,
+        0,
+    )
+    tl.store(
+        out + row * out_batch + channels * out_channel + (offsets % width) * out_frame,
+        tl.where(is_first, a, b),
+        valid,
+    )
+
+
+def update_cnn_cache(first: torch.Tensor, second: torch.Tensor, lengths: torch.Tensor, out: torch.Tensor) -> None:
+    """Copy history[b, lengths[b]:lengths[b]+width] for both cache halves."""
+    rows, _, channels = first.shape
+    width = out.shape[-1]
+    if second.shape[:2] != first.shape[:2] or out.shape != (rows, channels + second.shape[2], width):
+        raise ValueError("Incompatible causal CNN history/cache shapes")
+    if lengths.shape != (rows,) or lengths.dtype not in (torch.int32, torch.int64):
+        raise ValueError("CNN cache lengths must contain one integer per row")
+    if not first.is_cuda or torch.version.hip is not None:
+        raise ValueError("Fused CNN cache update requires CUDA")
+    if any(t.device != first.device for t in (second, lengths, out)):
+        raise ValueError("CNN histories and output cache must share a device")
+    if second.dtype != first.dtype or out.dtype != first.dtype:
+        raise ValueError("CNN histories and output cache must share a dtype")
+    if rows == 0:
+        return
+    _update_cnn_cache[(rows, triton.cdiv((channels + second.shape[2]) * width, 256))](
+        first,
+        second,
+        lengths,
+        out,
+        *first.stride(),
+        *second.stride(),
+        *out.stride(),
+        lengths.stride(0),
+        channels,
+        second.shape[2],
+        width,
+        256,
+        num_warps=4,
+    )

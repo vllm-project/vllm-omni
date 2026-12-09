@@ -345,6 +345,9 @@ For Omni AR and TTS stages, put `profiler_config` under each stage that should
 be captured. The serving API then controls a narrow window with
 `POST /start_profile` and `POST /stop_profile`; model initialization and
 warmup stay outside the trace.
+Requests without a stage list target the stages with a configured profiler.
+If a profiling RPC fails on a selected replica, the endpoint returns an HTTP
+error after the stage calls finish.
 
 Example stage override for a host-stack torch trace:
 

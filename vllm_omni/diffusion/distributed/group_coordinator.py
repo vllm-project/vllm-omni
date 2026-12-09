@@ -8,7 +8,8 @@
 # Copyright (c) 2022, NVIDIA CORPORATION. All rights reserved.
 import pickle
 from collections import namedtuple
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
+from typing import Any, Protocol, TypeVar, cast
 
 import torch
 import torch.distributed
@@ -17,10 +18,6 @@ from vllm.logger import init_logger
 
 from vllm_omni.diffusion import envs
 from vllm_omni.platforms import current_omni_platform
-
-if TYPE_CHECKING:
-    from vllm_omni.diffusion.attention.sparsp.config import SparSPSpec
-    from vllm_omni.diffusion.attention.sparsp.executor import SparseRingExecutor
 
 logger = init_logger(__name__)
 
@@ -823,7 +820,7 @@ class PipelineGroupCoordinator(GroupCoordinator):
                 }
             else:
                 if self.recv_buffer[name].get(segment_idx, None) is not None:
-                    logger.warning(f"Recv buffer [name: {name}, segment_idx: {segment_idx}] already exist. updating...")
+                    logger.warning("Receive buffer already exists.", extra={"buffer": name, "segment": segment_idx})
                 self.recv_buffer[name][segment_idx] = torch.zeros(recv_prev_shape, device=self.device, dtype=self.dtype)
 
     def _communicate_shapes(self, tensor_send_to_next=None, recv_prev=False):
@@ -1010,6 +1007,35 @@ class PipelineGroupCoordinator(GroupCoordinator):
         super().destroy()
 
 
+class ParallelResource(Protocol):
+    def close(self) -> None:
+        """Drain work before process-group teardown."""
+
+
+R = TypeVar("R", bound=ParallelResource)
+
+
+class SequenceParallelResources:
+    """Coordinator-owned state; ordered teardown retains failed resources for retry."""
+
+    def __init__(self) -> None:
+        self._resources: dict[tuple, ParallelResource] = {}
+        self._closed = False
+
+    def get_or_create(self, key: tuple, factory: Callable[[], R]) -> R:
+        if self._closed:
+            raise RuntimeError("sequence-parallel resources are closed")
+        if key not in self._resources:
+            self._resources[key] = factory()
+        return cast(R, self._resources[key])
+
+    def close(self) -> None:
+        for key in tuple(self._resources):
+            self._resources[key].close()
+            del self._resources[key]
+        self._closed = True
+
+
 class SequenceParallelGroupCoordinator(GroupCoordinator):
     def __init__(
         self,
@@ -1041,7 +1067,6 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
             )
         self.ulysses_group = ulysses_group
         self.ring_group = ring_group
-        self.sparsp_executors: dict[tuple[int, int, SparSPSpec], SparseRingExecutor] = {}
         self.allgather_group = allgather_group
 
         self.ulysses_world_size = torch.distributed.get_world_size(self.ulysses_group)
@@ -1050,11 +1075,10 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
         self.ring_rank = torch.distributed.get_rank(self.ring_group)
         self.allgather_world_size = torch.distributed.get_world_size(self.allgather_group)
         self.allgather_rank = torch.distributed.get_rank(self.allgather_group)
+        self.resources = SequenceParallelResources()
 
     def destroy(self):
-        for executor in self.sparsp_executors.values():
-            executor.close()
-        self.sparsp_executors.clear()
+        self.resources.close()
         groups = [self.ulysses_group, self.ring_group, self.allgather_group]
         seen = {id(self.device_group), id(self.cpu_group)}
         for group in groups:

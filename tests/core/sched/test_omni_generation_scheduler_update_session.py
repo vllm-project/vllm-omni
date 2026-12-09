@@ -181,6 +181,73 @@ def test_resumable_generation_stop_marks_segment_boundary() -> None:
     assert sched._pending_finish_reqs == []
 
 
+def test_generation_step_forwards_action_capture() -> None:
+    """A sampled step on a generation stage carries its capture payload onto the output.
+
+    Without the forwarding, a capture stage routed through this scheduler would
+    reach the ledger as a payload-less unit and fail the session.
+    """
+    session = _make_request(request_id="req-generation-capture")
+    session.status = RequestStatus.RUNNING
+    # Mid-prompt: a one-shot generation request finishes once its whole prompt
+    # is computed, and this test wants a running request that keeps emitting.
+    session.num_computed_tokens = 1
+    session.num_in_flight_tokens = 1
+
+    sched = MagicMock()
+    sched.grammar_compile_error_reqs = {}
+    sched._first_chunk_express = False
+    sched._express_min_slack_s = 0.0
+    sched.requests = {session.request_id: session}
+    sched.perf_metrics = None
+    sched.chunk_transfer_adapter = SimpleNamespace(
+        is_done_receiving_chunks=lambda _request_id: True,
+        segment_finished_requests=set(),
+        mark_chunk_consumed=lambda _request_id: None,
+    )
+    sched._supports_pending_generation = False
+    sched._async_chunk_transport_enabled.return_value = False
+    sched._native_data_plane = False
+    sched.running = [session]
+    sched.waiting = MagicMock()
+    sched.kv_holding_waiting = _SkippedWaitingStub()
+    sched.deferred_waiting = set()
+    sched.structured_output_manager.accept_tokens.return_value = True
+    sched._pending_finish_reqs = []
+    sched.recompute_kv_load_failures = False
+    sched.connector = None
+    sched.kv_cache_manager.take_events.return_value = None
+    sched.kv_cache_manager.estimate_cached_tokens.return_value = 0
+    sched.finished_req_ids_dict = {}
+    sched.make_stats.return_value = None
+
+    scheduler_output = MagicMock(spec=SchedulerOutput)
+    scheduler_output.num_scheduled_tokens = {session.request_id: 1}
+    scheduler_output.scheduled_spec_decode_tokens = {}
+    scheduler_output.num_invalid_spec_tokens = 0
+
+    payload = b"unit"
+    model_runner_output = MagicMock(spec=ModelRunnerOutput)
+    model_runner_output.sampled_token_ids = [[5]]
+    model_runner_output.logprobs = None
+    model_runner_output.prompt_logprobs_dict = {}
+    model_runner_output.pooler_output = None
+    model_runner_output.num_nans_in_logits = None
+    model_runner_output.kv_connector_output = None
+    model_runner_output.cudagraph_stats = None
+    model_runner_output.req_ids = [session.request_id]
+    model_runner_output.routed_experts = None
+    model_runner_output.action_capture_payloads = [payload]
+    model_runner_output.action_capture_expected = [True]
+
+    outputs = OmniGenerationScheduler.update_from_output(sched, scheduler_output, model_runner_output)
+
+    [output] = outputs[session.client_index].outputs
+    assert output.new_token_ids == [5]
+    assert output.action_capture_payload == payload
+    assert output.action_capture_expected is True
+
+
 @pytest.mark.parametrize("prompt_complete", [False, True])
 def test_rejected_grammar_finishes_and_frees_generation_request(prompt_complete: bool) -> None:
     session = _make_request(request_id="req-generation-segment")

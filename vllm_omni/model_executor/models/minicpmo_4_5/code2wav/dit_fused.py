@@ -12,6 +12,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ..ops import qkv_head_layer_norm, residual_layer_norm
+from ..ops.fused_cnn_cache import update_cnn_cache
 
 # adaLN chunk order of ``DiTBlock.adaLN_modulation``.
 _SHIFT_MSA, _SCALE_MSA, _GATE_MSA, _SHIFT_MLP, _SCALE_MLP, _GATE_MLP, _SHIFT_CONV, _SCALE_CONV, _GATE_CONV = range(9)
@@ -280,10 +281,13 @@ def blocks_forward_chunk_fused(
             residual_out=None if last else x,
         )
 
-        if width not in cache_index:
-            cache_index[width] = causal_cache_index(lengths, width)
         cnn_out = cnn_cache_buffer[block_index]
-        cnn_out[:, :split].copy_(gather_causal_cache(history, cache_index[width]))
-        cnn_out[:, split:].copy_(gather_causal_cache(history2, cache_index[width]))
+        if x.is_cuda and torch.version.hip is None:
+            update_cnn_cache(history, history2, lengths, cnn_out)
+        else:
+            if width not in cache_index:
+                cache_index[width] = causal_cache_index(lengths, width)
+            cnn_out[:, :split].copy_(gather_causal_cache(history, cache_index[width]))
+            cnn_out[:, split:].copy_(gather_causal_cache(history2, cache_index[width]))
 
     return estimator.final_layer.linear(hidden).transpose(1, 2)

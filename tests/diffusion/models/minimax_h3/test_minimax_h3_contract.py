@@ -4,6 +4,7 @@
 import json
 import sys
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from multiprocessing.reduction import ForkingPickler
 from types import SimpleNamespace
 from typing import Any, TypeVar
@@ -720,6 +721,9 @@ def test_encoder_task_validation_and_transformer_routing():
     with pytest.raises(OmniClientError, match="serves"):
         pipeline._resolve_task("ref2va", {}, turbo_spec=fl2v_spec)
     assert pipeline._resolve_task("ref2va", {"image": object()}, turbo_spec=ref2v_spec) == "ref2va"
+    v1_2_spec = _turbo_spec("minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors")
+    with pytest.raises(OmniClientError, match="serves"):
+        pipeline._resolve_task("ref2va", {"image": object()}, turbo_spec=v1_2_spec)
     assert pipeline._resolve_task("t2va") == "t2va"
     assert pipeline._resolve_task("fl2va") == "fl2va"
     assert pipeline._resolve_task("ref2va") == "ref2va"
@@ -738,6 +742,10 @@ def test_encoder_task_validation_and_transformer_routing():
     pipeline.supported_tasks = frozenset({"ref2va"})
     assert pipeline._resolve_task("ref2va") == "ref2va"
     assert pipeline._resolve_task(None, {"audio": object()}, audio_mode="lock_source") == "ref2va"
+    assert (
+        pipeline._resolve_task("ref2va", {"image": object()}, turbo_spec=replace(v1_2_spec, ref2va_base=True))
+        == "ref2va"
+    )
 
     pipeline.partition = "combined"
     pipeline.supported_tasks = frozenset({"t2va", "fl2va", "ref2va"})
@@ -4339,3 +4347,75 @@ def test_request_cancellation_at_prepare_and_decode_boundaries(preencode, cancel
         pipeline.decode_to_mp4.assert_not_called()
     finally:
         registry.close()
+
+
+@torch.inference_mode()
+def test_unpadded_sage_token_refiner_preserves_legacy_dispatch(monkeypatch):
+    from vllm_omni.diffusion.attention import layer as layer_mod
+    from vllm_omni.diffusion.attention import selector as selector_mod
+    from vllm_omni.diffusion.attention.backends import sage_attn
+    from vllm_omni.diffusion.attention.parallel.base import NoParallelAttention
+    from vllm_omni.diffusion.config import set_current_diffusion_config
+    from vllm_omni.diffusion.data import AttentionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as transformer
+
+    config = AttentionConfig(
+        default={"backend": "TORCH_SDPA"},
+        per_role={"minimax_h3.token_refiner": {"backend": "SAGE_ATTN"}},
+    )
+    arch = transformer.MiniMaxH3DiTArchConfig(
+        num_layers=1, token_refiner_num_layers=1, hidden_size=64, num_attention_heads=2, attention_head_dim=32
+    )
+    # No distributed process group or optional Sage kernel is needed to check
+    # model-owned metadata and dispatch through the real Sage implementation.
+    monkeypatch.setattr(transformer, "QKVParallelLinear", lambda **kwargs: SimpleNamespace(num_heads=2, num_kv_heads=2))
+    monkeypatch.setattr(transformer, "RowParallelLinear", lambda *args, **kwargs: nn.Identity())
+    monkeypatch.setattr(layer_mod, "build_parallel_attention_strategy", lambda **kwargs: NoParallelAttention())
+
+    # The kernel is mocked, so backend lookup must not depend on the host GPU
+    # or optional package availability. Keep role resolution and Sage dispatch real.
+    def resolve_backend(backend_name, head_size):
+        assert backend_name == "SAGE_ATTN" and head_size == 32
+        return sage_attn.SageAttentionBackend
+
+    monkeypatch.setattr(selector_mod, "_cached_get_backend_cls", resolve_backend)
+    calls = []
+
+    def sage_kernel(q, k, v, **kwargs):
+        calls.append(k.shape[1])
+        return torch.nn.functional.scaled_dot_product_attention(
+            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), scale=kwargs["sm_scale"]
+        ).transpose(1, 2)
+
+    monkeypatch.setattr(sage_attn, "sageattn", sage_kernel)
+    # The custom-op boundary imports the optional package at execution time.
+    # Replace that package too, so this CPU dispatch test needs no Sage install.
+    monkeypatch.setitem(sys.modules, "sageattention", SimpleNamespace(sageattn=sage_kernel))
+    cfg = SimpleNamespace(
+        diffusion_attention_config=config,
+        parallel_config=SimpleNamespace(ring_degree=1),
+        diffusion_kv_cache_dtype=None,
+        diffusion_kv_cache_skip_step_indices=None,
+        diffusion_kv_cache_skip_layer_indices=None,
+    )
+    with set_current_diffusion_config(cfg):
+        attn = transformer.MiniMaxH3Attention(
+            arch,
+            None,
+            prefix="token_refiner.blocks.0.attn",
+            role="minimax_h3.token_refiner",
+            role_category="self",
+            skip_sequence_parallel=True,
+        )
+    assert attn.attention.attn_backend is sage_attn.SageAttentionBackend
+    # Call CUDA dispatch on CPU tensors with only the external kernel replaced.
+    monkeypatch.setattr(attn.attention.attention, "forward", attn.attention.attention.forward_cuda)
+    q, k, v = (torch.randn(7, 2, 32) for _ in range(3))
+    cu = torch.tensor([0, 7], dtype=torch.int32)
+    output = attn._run_packed_attention(q, k, v, cu_seqlens=cu, max_seqlen=7, packed_total=7)
+    assert output.shape == q.shape and calls == [7]
+    padded_cu = torch.tensor([0, 6, 7], dtype=torch.int32)
+    attn._run_packed_attention(q, k, v, cu_seqlens=padded_cu, max_seqlen=6, packed_total=7)
+    with pytest.raises(ValueError, match="does not isolate multi-document"):
+        attn._run_packed_attention(q, k, v, cu_seqlens=cu, max_seqlen=7, packed_total=7, num_requests=2)
+    assert calls == [7, 6]

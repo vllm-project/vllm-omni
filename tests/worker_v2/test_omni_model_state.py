@@ -1081,6 +1081,28 @@ def test_rope_shim_propagates_type_error():
         _make_safe_get_rope(broken_get_rope)(SimpleNamespace(uses_mrope=False), object())
 
 
+def test_precomputed_rope_resume_builds_grid_from_original_prompt():
+    from vllm.v1.core.sched.output import NewRequestData
+
+    state = _make_state()
+    state.model.precomputed_mrope_decode = True
+    req = NewRequestData(
+        req_id="resumed",
+        prompt_token_ids=[11, 22],
+        mm_features=[],
+        sampling_params=None,
+        pooling_params=None,
+        block_ids=([],),
+        num_computed_tokens=2,
+        lora_request=None,
+        prefill_token_ids=[11, 22, 33, 44],
+    )
+    with patch.object(DefaultModelState, "add_request") as add:
+        state.add_request(0, req)
+    assert add.call_args.args[1].prefill_token_ids == [11, 22]
+    assert req.prefill_token_ids == [11, 22, 33, 44]
+
+
 def test_rope_shim_constructs_sequential_mrope_state():
     from vllm.platforms.cpu import CpuPlatform
     from vllm.v1.worker.gpu.mm.rope import RopeState, get_rope_state
@@ -1122,6 +1144,47 @@ def test_rope_shim_constructs_sequential_mrope_state():
         contents = rope.prefill_positions._staged_write_contents
         staged = contents if isinstance(contents, list) else [contents]
     assert [np.asarray(chunk).reshape(-1).tolist() for chunk in staged] == [[0, 1, 2, 3]] * 3
+
+
+@pytest.mark.parametrize("image_to_image", [False, True], ids=["t2i", "i2i"])
+def test_precomputed_rope_uses_request_target_size(image_to_image):
+    from vllm.sampling_params import SamplingParams
+
+    from vllm_omni.model_executor.models.glm_image.glm_image_ar import GlmImageForConditionalGeneration
+    from vllm_omni.worker_v2.model_states.precomputed_rope import PrecomputedDecodeRopeState
+
+    state = _make_state()
+    state.model = object.__new__(GlmImageForConditionalGeneration)
+    torch.nn.Module.__init__(state.model)
+    state.model.config = SimpleNamespace(image_token_id=167855, image_start_token_id=16384, image_end_token_id=16385)
+    state.prompt_embeds_state = None
+    rope = state.rope_state = object.__new__(PrecomputedDecodeRopeState)
+    rope.max_model_len = 2048
+    rope.num_dims = 3
+    rope.table_lens = SimpleNamespace(np=np.zeros(1))
+    rope.prefill_delta = SimpleNamespace(np=np.zeros(1))
+    rope.prefill_positions = MagicMock()
+
+    tokens = [100, 16384]
+    features = []
+    if image_to_image:
+        tokens += [167855] * 4 + [16385, 16384]
+        features.append(
+            SimpleNamespace(modality="image", data={"image_grid_thw": SimpleNamespace(data=torch.tensor([1, 2, 2]))})
+        )
+    req = SimpleNamespace(req_id="grid", prompt_token_ids=tokens, prefill_token_ids=tokens, mm_features=features)
+    # Reuse the slot for a request without dimensions; it must get the default grid.
+    for extra_args, width in [({"target_h": 256, "target_w": 256}, 8), (None, 32)]:
+        req.sampling_params = SamplingParams(extra_args=extra_args)
+        state.add_request(0, req)
+        rows = np.stack([call.args[2] for call in rope.prefill_positions.stage_write.call_args_list])
+        target = rows[:, len(tokens) :]
+        if not image_to_image:
+            np.testing.assert_array_equal(target[:, 16] - target[:, 0], [0, 1, 0])
+            target = target[:, 16 * 16 :]  # Skip the preview grid.
+        assert target.shape == (3, width * width + 1)  # target grid + EOS
+        np.testing.assert_array_equal(target[:, width] - target[:, 0], [0, 1, 0])
+        rope.prefill_positions.reset_mock()
 
 
 @pytest.mark.parametrize("output_key", [None, ("only_one",)])
@@ -1348,20 +1411,52 @@ def test_first_audio_requirement_survives_eos_only_if_audio_was_queued(first_was
     assert outputs["meta"]["first_audio"].tolist() == [first_was_valid]
 
 
-@pytest.mark.parametrize("accepted", [[], ["r1"], ["r0", "r1"]])
-def test_first_audio_marker_requires_accepted_delivery(monkeypatch, accepted):
+@pytest.mark.parametrize("accepted, reloaded", [([], False), (["r1"], False), (["r0", "r1"], False), ([], True)])
+def test_first_audio_marker_requires_accepted_delivery(monkeypatch, accepted, reloaded):
     from contextlib import nullcontext
+
+    from vllm_omni.worker.mixins import OmniWorkerMixin
 
     state = _make_mtp_state()
     _fill_buffers(state, "r0", "r1")
-    state.model.first_frame_decoder = SimpleNamespace(
-        sample_rate=24000, decode=lambda codes: torch.ones(codes.shape[0], 2)
+    decoder = state.model.first_frame_decoder = SimpleNamespace(
+        sample_rate=24000,
+        named_parameters=lambda: (),
+        decode=lambda codes: torch.ones(codes.shape[0], 2),
+        release=MagicMock(),
     )
-    state._mtp_state.first_audio_stream = SimpleNamespace(wait_stream=lambda stream: None)
-    state._mtp_state.first_audio_sender = SimpleNamespace(submit=lambda ids, pcm, sr, valid: accepted)
+    stream = state._mtp_state.first_audio_stream = MagicMock()
+    sender = state._mtp_state.first_audio_sender = MagicMock()
+    sender.submit.return_value = accepted
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device: None)
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda tensor, stream: None)
+    if reloaded:
+        sender.submit.return_value = ["previous"]
+        state._mtp_state._publish_first_audio(
+            _EagerBatch([1]), [(0, 0, "previous", True)], torch.zeros(1, 1), torch.tensor([True])
+        )
+        assert state._mtp_state.first_audio_requests == {"previous"}
+        assert state._mtp_state._first_audio_valid is not None
+        worker = SimpleNamespace(
+            model_runner=SimpleNamespace(get_model=lambda: state.model, model_state=state),
+            parallel_config=SimpleNamespace(_api_process_count=1),
+        )
+        with pytest.raises(RuntimeError, match="Drain active requests"):
+            OmniWorkerMixin.prepare_first_frame_weight_change(worker, True)
+        assert state.model.first_frame_decoder is decoder
+        stream.synchronize.assert_not_called()
+        sender.close.assert_not_called()
+        decoder.release.assert_not_called()
+        state._mtp_state.release_request("previous", 0)
+        assert OmniWorkerMixin.prepare_first_frame_weight_change(worker, False)
+        assert OmniWorkerMixin.prepare_first_frame_weight_change(worker, True)
+        state.close_first_audio_sender()
+        stream.synchronize.assert_called_once_with()
+        sender.close.assert_called_once_with()
+        decoder.release.assert_called_once_with()
+        assert state.model.first_frame_decoder is None
+        assert state._mtp_state._first_audio_valid is None
     batch = _EagerBatch([1, 1])
     state._mtp_state.recorded = (
         batch,

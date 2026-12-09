@@ -1,6 +1,6 @@
 ---
 name: precheck-pr
-description: Self-check your branch before creating a PR — catch dead code, prevent new model-specific Python examples, verify accuracy/perf claims, validate PR title format, and confirm merge readiness. Use before implementing a contribution and when the user says "precheck", "self review", "pre-submit check", or "check my PR before I open it." Never posts to GitHub.
+description: Check a vLLM-Omni contribution's intent, diff, and evidence before submission. Use before implementation or PR submission, including independent pre-review for AI-authored changes. Reports to the contributor.
 ---
 
 # PR Pre-Check
@@ -68,14 +68,20 @@ Default to quick if unsure. Run full before marking a PR "ready for review."
 
 ## Workflow
 
-### Step 1: Detect Base Branch
+### Step 1: Pin the target and candidate
+
+Set `TARGET_BRANCH` to the PR's target in vllm-project/vllm-omni. Use
+the same target SHA, comparison merge base, and
+candidate head for all precheck steps. If the merge base is unavailable
+in a shallow checkout, fetch enough history to resolve it.
 
 ```bash
-BASE_SHA=$(git merge-base HEAD origin/main 2>/dev/null \
-         || git merge-base HEAD main 2>/dev/null \
-         || echo origin/main)
-echo "diffing against ${BASE_SHA}"
-git diff --name-only ${BASE_SHA}...HEAD
+TARGET_BRANCH=main
+git fetch --no-tags https://github.com/vllm-project/vllm-omni.git "$TARGET_BRANCH" &&
+TARGET_SHA=$(git rev-parse FETCH_HEAD) &&
+HEAD_SHA=$(git rev-parse HEAD) &&
+BASE_SHA=$(git merge-base "$TARGET_SHA" "$HEAD_SHA") &&
+git diff --name-only "${BASE_SHA}...${HEAD_SHA}"
 ```
 
 ### Step 2: Validate PR Title
@@ -130,7 +136,34 @@ and the supporting regression evidence. Report checks not run explicitly.
 
 **Also confirm local pre-commit gates** from [docs/contributing/README.md](../../../docs/contributing/README.md#linting). GitHub Actions `SKIP` does not prove they passed. Full new-hook list: Omni SPDX (`vLLM-Omni project`); forbidden imports (stdlib `re`/`base64`, pickle, Hugging Face Hub API, Triton/TileLang); no new `torch.cuda` call sites; shellcheck (macOS/Windows must install the binary); mypy-3.10; test files have CI level + hardware marks; TTS `_tts_model_type` branches in `serving_speech.py` must not increase; markdownlint on `docs/`; Buildkite YAML schema. ✗ for growing `allowed_files` / `ALLOWED_FILES` or raising `MAX_MODEL_TYPE_BRANCHES` without review.
 
-### Step 5: Print Report
+### Step 5: Independently score AI-authored changes
+
+Apply this step when a coding agent wrote or modified any submitted code,
+tests, or documentation, including PRs with human-authored changes.
+Finish applicable local tests and pre-commit hooks on the committed
+candidate. Before opening the PR, updating its head, or marking a draft
+ready, start a separate subagent that did not contribute to the change.
+Give it the pinned target, merge base and candidate head SHAs from Step 1,
+intended PR body, and check and artifact evidence. Ask it to use
+[review-pr](../review-pr/SKILL.md) in local branch mode. Load the review
+skill and rubric from the pinned target. If either is absent there, use
+both from a pinned upstream `main` revision and keep the comparison range
+from Step 1. Request findings and the
+[advisory score](../review-pr/references/checks/review-score.md) for that
+committed diff.
+
+Submission requires **at least 80/100** and resolution of blocking findings.
+If the score is lower or withheld, return the findings to the author for
+fixes and request a fresh score after validation. Before submission,
+confirm the current target and outgoing head still match the review.
+Rescore if either SHA or any material claim or evidence changes. When no
+subagent is available, keep submission pending and report the blocker.
+This step applies in both modes.
+
+Include the score, reviewed base and head, and material validation gaps in the PR
+description. Existing human review, evidence, and CI requirements apply.
+
+### Step 6: Print Report
 
 ```
 Pre-check report for <branch>
@@ -149,6 +182,7 @@ Pre-check report for <branch>
   Dead code          ⚠ 2 warnings
   Accuracy           ✓
   Benchmark          ✗ missing software versions
+  Independent review <score and head | pending | human-authored PR>
 
   Verdict: 1 blocking | 2 warnings | recommend fixing ✗ before PR
 ```

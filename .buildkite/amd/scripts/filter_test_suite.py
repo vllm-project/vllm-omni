@@ -20,6 +20,7 @@ from upload_pipeline import filter_pipeline_by_source_dependencies  # noqa: E402
 
 AMD_SOURCE_FILTER_FALLBACKS = (
     ".buildkite/amd/scripts/bootstrap-amd-omni.sh",
+    ".buildkite/amd/scripts/check_process_cleanup.py",
     ".buildkite/amd/scripts/combine_test_suites.py",
     ".buildkite/amd/scripts/filter_test_suite.py",
     ".buildkite/amd/scripts/select_test_suites.py",

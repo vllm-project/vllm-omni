@@ -1301,7 +1301,6 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
                 self.deepstack_input_embeds_num_tokens = 0
 
         self._enable_image_encoder_cudagraph()
-        self._enable_audio_encoder_cudagraph(vllm_config)
 
         with self._mark_language_model(vllm_config):
             lm_vllm_config = vllm_config.with_hf_config(

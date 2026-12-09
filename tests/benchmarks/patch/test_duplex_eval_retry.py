@@ -227,6 +227,8 @@ async def test_stall_is_not_retried_beyond_the_last_attempt(monkeypatch) -> None
     returned = iter(results)
 
     async def generate_sample(*_args, **_kwargs):
+        _kwargs["admission"].retry_count += 1
+        _kwargs["admission"].wait_ms += 25.0
         clock.advance(_SESSION_S)
         return next(returned)
 
@@ -234,6 +236,8 @@ async def test_stall_is_not_retried_beyond_the_last_attempt(monkeypatch) -> None
     output = await patch._async_request_duplex_eval(_request(), pbar=None)
 
     assert output.duplex_retries == 1
+    assert output.duplex_admission_retries == 2
+    assert output.duplex_admission_wait_ms == 50.0
     assert next(returned, None) is None
     # The last attempt is the reported one, stall recorded and all.
     assert output.duplex_session_metrics is results[-1].session_metrics
@@ -262,12 +266,21 @@ def test_retry_tally_aggregates_per_sample_counts() -> None:
     for retries in (0, 1, 0, 2):
         output = patch.MixRequestFuncOutput()
         output.duplex_retries = retries
+        output.duplex_admission_retries = 2 * retries
+        output.duplex_admission_wait_ms = 10.5
         outputs.append(output)
 
-    assert patch._duplex_retry_tally(outputs) == {"duplex_retried_samples": 2, "duplex_retry_count": 3}
+    assert patch._duplex_retry_tally(outputs) == {
+        "duplex_retried_samples": 2,
+        "duplex_retry_count": 3,
+        "duplex_admission_retry_count": 6,
+        "duplex_admission_wait_ms_total": 42.0,
+    }
     assert patch._duplex_retry_tally([SimpleNamespace()]) == {
         "duplex_retried_samples": 0,
         "duplex_retry_count": 0,
+        "duplex_admission_retry_count": 0,
+        "duplex_admission_wait_ms_total": 0.0,
     }
 
 

@@ -646,6 +646,15 @@ def test_execute_stepwise_closes_session_when_request_finishes(monkeypatch):
     assert "req-1" not in runner._sessions
 
 
+def _use_main_runner_step_dispatch(runner: ARDiffusionModelRunner) -> None:
+    """Give the inherited stepwise entry the config it reads before the step core."""
+    from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
+
+    runner.od_config.diffusion_kv_mode = DiffusionKVCacheMode.DENSE_LEGACY
+    runner.od_config.cache_backend = None
+    runner.od_config.streaming_output = False
+
+
 @pytest.mark.parametrize("reason", ["interaction", "timeout"])
 def test_execute_stepwise_resumes_inside_bound_session_before_batch(monkeypatch, reason):
     from vllm_omni.diffusion.data import DiffusionOutput
@@ -653,6 +662,7 @@ def test_execute_stepwise_resumes_inside_bound_session_before_batch(monkeypatch,
 
     pipeline = StepCapablePipeline(lingbot_like_spec())
     runner = make_runner(pipeline, step_execution=True)
+    _use_main_runner_step_dispatch(runner)
     state = SimpleNamespace(ready=False)
     runner.state_cache = {"req-1": state}
 
@@ -670,11 +680,11 @@ def test_execute_stepwise_resumes_inside_bound_session_before_batch(monkeypatch,
     monkeypatch.setattr(pipeline, "ar_diffusion_resume_step", resume, raising=False)
     monkeypatch.setattr(pipeline, "ar_diffusion_step_wait", wait, raising=False)
 
-    def execute(self, output):
+    def execute(self, output, **kwargs):
         assert state.ready, "Resume must update prompts before input batching"
         return BatchRunnerOutput.from_list([RunnerOutput("req-1", result=DiffusionOutput())])
 
-    monkeypatch.setattr(DiffusionModelRunner, "execute_stepwise", execute)
+    monkeypatch.setattr(DiffusionModelRunner, "_execute_stepwise_core", execute)
     scheduled = scheduler_output()
     scheduled.step_resumes["req-1"] = reason
     output = runner.execute_stepwise(scheduled)
@@ -686,6 +696,7 @@ def test_execute_stepwise_resumes_inside_bound_session_before_batch(monkeypatch,
 def test_step_resume_failure_releases_session(monkeypatch):
     pipeline = StepCapablePipeline(lingbot_like_spec())
     runner = make_runner(pipeline, step_execution=True)
+    _use_main_runner_step_dispatch(runner)
     runner.state_cache = {"req-1": object()}
 
     def resume(state, reason):

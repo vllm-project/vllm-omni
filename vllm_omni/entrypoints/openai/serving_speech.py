@@ -2454,6 +2454,10 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         if sample_rate_error is not None:
             raise ValueError(sample_rate_error)
 
+        adapter = self._get_tts_adapter()
+        if adapter is not None and request.temperature is not None and not adapter.supports_temperature:
+            raise ValueError(f"Model '{adapter.name}' does not support 'temperature'")
+
         request_id = request_id or f"speech-{random_uuid()}"
 
         # If this is a streaming request with real async chunks, we need to
@@ -2525,7 +2529,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         additional_prompts: list[dict[str, Any]] = []
         segment_silence_ms = 200
         has_inline_ref_audio = (request.ref_audio is not None) if has_inline_ref_audio is None else has_inline_ref_audio
-        if (adapter := self._get_tts_adapter()) is not None:
+        if adapter is not None:
             adapter.normalize(request)
             validation_error = validate_tts_request(adapter, request)
             if validation_error:
@@ -2597,10 +2601,13 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             if stage0_params.extra_args is None:
                 stage0_params.extra_args = {}
             stage0_params.extra_args["tts_local_seed"] = request.seed
-            # Only this stage received the client seed, so it is the only one
-            # that opts into seeded-request isolation; stage defaults stay
-            # unmarked and keep normal batching.
-            stage0_params.extra_args["omni_user_seed"] = True
+            # #11226: a client seed alone controls request-local randomness and
+            # keeps normal batching; isolation is an explicit opt-in on the
+            # request. Only this stage received the client seed, so it is the
+            # only one that can opt into seeded-request isolation; stage
+            # defaults stay unmarked and keep normal batching.
+            if request.seeded_isolation:
+                stage0_params.extra_args["omni_user_seed"] = True
 
         # When word_timestamps is requested, also ask for the aligner stage's
         # output so the orchestrator drives the request through the forced-aligner
@@ -2910,6 +2917,9 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             if adapter is None:
                 raise ValueError(f"Model {self._diffusion_model_name!r} does not provide a diffusion TTS adapter.")
 
+            if request.temperature is not None:
+                raise ValueError("Diffusion TTS models do not support 'temperature'")
+
             adapter.normalize(request)
 
             has_inline_ref_audio = request.ref_audio is not None
@@ -3135,6 +3145,10 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                 return self._diffusion_error_response(
                     "Streaming is not supported by diffusion speech models. Use a non-streaming request.",
                     status_code=400,
+                )
+            if request.word_timestamps:
+                return self._diffusion_error_response(
+                    "word_timestamps is not supported by diffusion speech models.", status_code=400
                 )
             return await self._create_diffusion_speech(request)
 

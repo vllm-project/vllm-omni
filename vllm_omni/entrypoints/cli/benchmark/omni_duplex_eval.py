@@ -22,6 +22,8 @@ from vllm_omni.benchmarks.duplex.omni_duplex_eval_dataset import DEFAULT_DATASET
 from vllm_omni.benchmarks.duplex.omni_duplex_eval_eval import (
     DEFAULT_JUDGE_FRAME_MAX_SIDE,
     evaluate_sample,
+    pr_score_needs_validation,
+    reuse_pr_score_if_inputs_match,
     summarize_scores,
 )
 from vllm_omni.benchmarks.duplex.omni_duplex_eval_judge import DuplexJudge
@@ -253,11 +255,19 @@ def run(args: argparse.Namespace) -> int:
     response_root = Path(args.response_root)
     score_root = Path(args.score_root)
 
-    def needs_evaluation(sample: DuplexSample, score_path: Path) -> bool:
+    def needs_evaluation(sample: DuplexSample, score_path: Path, *, verify_pr_inputs: bool = False) -> bool:
         if args.overwrite or not score_path.exists():
             return True
+        cached = json.loads(score_path.read_text(encoding="utf-8"))
+        if sample.family == "pr":
+            if not pr_score_needs_validation(cached):
+                return False
+            if not verify_pr_inputs:
+                return True
+            response_path = response_root / sample.split / f"{sample.id}.json"
+            return not reuse_pr_score_if_inputs_match(sample, response_path, score_path, cached, args.window_size)
         if sample.family == "rtd":
-            cached_cap = json.loads(score_path.read_text(encoding="utf-8")).get("judge_frame_max_side")
+            cached_cap = cached.get("judge_frame_max_side")
             if cached_cap != frame_max_side:
                 raise ValueError(
                     f"Cached RTD score {score_path} has judge_frame_max_side={cached_cap!r}, "
@@ -279,7 +289,7 @@ def run(args: argparse.Namespace) -> int:
 
     def evaluate_one(work: tuple[DuplexSample, Path]) -> None:
         sample, score_path = work
-        if not needs_evaluation(sample, score_path):
+        if not needs_evaluation(sample, score_path, verify_pr_inputs=True):
             return
         evaluate_sample(
             sample,

@@ -190,19 +190,24 @@ def test_pipeline_passes_the_compile_decision_to_the_vae():
     pipeline actually passes it. Pin the one production construction site:
     ``allow_decoder_compile=vae_compile_allowed(bool(od_config.enforce_eager),
     current_omni_platform)``. Deleting the keyword or the call turns this red.
+    The site may call the class directly or bind it with ``partial`` (the
+    file-backed path builds the VAEs per stage from that factory).
     Source-level: importing the pipeline module needs the full serving stack.
     """
     import ast
 
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3
 
+    def _name(node):
+        return getattr(node, "id", None) or getattr(node, "attr", None)
+
+    def _constructs_video_vae(node):
+        if _name(node.func) == "MiniMaxH3VideoVAE":
+            return True
+        return _name(node.func) == "partial" and bool(node.args) and _name(node.args[0]) == "MiniMaxH3VideoVAE"
+
     tree = ast.parse(open(pipeline_minimax_h3.__file__.rstrip("c"), encoding="utf-8").read())
-    calls = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and (getattr(node.func, "id", None) or getattr(node.func, "attr", None)) == "MiniMaxH3VideoVAE"
-    ]
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and _constructs_video_vae(node)]
     assert len(calls) == 1, f"expected exactly one video-VAE construction site, found {len(calls)}"
     keywords = {kw.arg: kw.value for kw in calls[0].keywords}
     assert "allow_decoder_compile" in keywords, "pipeline no longer passes the compile decision"

@@ -62,8 +62,6 @@ def test_personaplex_tensor_forward_keeps_full_graph_eligible():
         (True, "turn", True, False),
         (True, "duplex", False, False),
         (True, "duplex", True, True),
-        (False, "turn", False, True),
-        (False, "duplex", True, True),
     ],
 )
 def test_personaplex_runner_mode_guard(use_v2, mode, async_chunk, supported):

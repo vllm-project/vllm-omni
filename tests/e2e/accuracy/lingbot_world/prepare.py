@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[4]
 
 
 def inference_runtime_metadata(platform: str) -> dict:
-    if platform not in ("cuda", "npu"):
+    if platform not in ("cuda", "rocm", "npu"):
         raise RegressionError(f"Unsupported platform: {platform}")
     names = ("vllm", "torch") + (("torch-npu", "vllm-ascend") if platform == "npu" else ())
     return {"packages": {name: importlib.metadata.version(name) for name in names}}
@@ -71,6 +71,22 @@ def prepare_cuda_allocation(settings: dict, output: Path) -> str:
         },
     )
     return visible
+
+
+def check_rocm_allocation(settings: dict, output: Path) -> None:
+    """Verify the scheduler's complete ROCm allocation without remapping devices."""
+    from vllm_omni.platforms import current_omni_platform as platform
+
+    if (
+        not platform.is_rocm()
+        or platform.get_device_count() != settings["dies"]
+        or settings["cards"] != settings["dies"]
+    ):
+        raise RegressionError("ROCm capture requires the requested MI300 allocation")
+    names = [platform.get_device_name(index) for index in range(settings["dies"])]
+    if not all("MI300" in name or "MI325" in name for name in names):
+        raise RegressionError(f"Unexpected devices on the MI300 capture queue: {names}")
+    write_json(output, {"platform": "rocm", "reserved_cards": settings["cards"], "devices": names})
 
 
 def select_npu_devices(available: int, mask: str | None, *, dies: int, reserved_cards: int) -> str:
@@ -327,10 +343,13 @@ def prepare_capture(settings):
     from tests.e2e.accuracy.lingbot_world.runner import collect_measurements
 
     output = settings["output"]
-    prepare = prepare_npu_allocation if settings["platform"] == "npu" else prepare_cuda_allocation
-    visible = prepare(settings, output / "allocation.json")
-    variable = "ASCEND_RT_VISIBLE_DEVICES" if settings["platform"] == "npu" else "CUDA_VISIBLE_DEVICES"
-    os.environ[variable] = visible
+    if settings["platform"] == "rocm":
+        check_rocm_allocation(settings, output / "allocation.json")
+    else:
+        prepare = prepare_npu_allocation if settings["platform"] == "npu" else prepare_cuda_allocation
+        visible = prepare(settings, output / "allocation.json")
+        variable = "ASCEND_RT_VISIBLE_DEVICES" if settings["platform"] == "npu" else "CUDA_VISIBLE_DEVICES"
+        os.environ[variable] = visible
     runtime = inference_runtime_metadata(settings["platform"])
     verify_source_imports()
     model = os.environ.get("LINGBOT_MODEL_PATH")
@@ -353,10 +372,11 @@ def prepare_capture(settings):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("capture", "evaluators"))
+    parser.add_argument("stage", choices=("capture", "evaluators", "measure"))
     parser.add_argument("--profile", type=Path)
     parser.add_argument("--root", type=Path, help="Evaluator cache")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--generation", type=Path, help="Directory containing a downloaded generation.json")
     args = parser.parse_args()
     if args.stage == "evaluators":
         if args.root is None:
@@ -364,10 +384,34 @@ def main():
         print(prepare_evaluators(args.root.resolve()))
         return
     if args.profile is None or args.output is None:
-        parser.error("capture requires --profile and --output")
-    from tests.e2e.accuracy.lingbot_world.runner import load_settings
+        parser.error(f"{args.stage} requires --profile and --output")
+    from tests.e2e.accuracy.lingbot_world.runner import load_settings, measurement_data
 
-    report = prepare_capture(load_settings(args.profile, args.output))
+    settings = load_settings(args.profile, args.output, generation=args.generation)
+    if args.stage == "measure":
+        if args.generation is None or args.root is None:
+            parser.error("measure requires --generation and --root")
+        from vllm_omni.benchmarks.realtime_video.eval import SUITES, evaluate_saved
+
+        capture, _ = measurement_data(settings)
+        root = args.root.resolve()
+        evaluator = prepare_evaluators(root)
+        failures = []
+        for suite in SUITES:
+            result = evaluate_saved(
+                capture / "generation.json",
+                suite=suite,
+                output_dir=settings["output"] / suite,
+                evaluator_root=root,
+                evaluator_python=evaluator,
+                evaluator_requirements=ROOT / "requirements/video-quality.txt",
+            )
+            if not result["passed"]:
+                failures.append(suite)
+        if failures:
+            raise SystemExit(f"Missing or invalid accuracy measurements: {', '.join(failures)}")
+        return
+    report = prepare_capture(settings)
     if not report["complete"]:
         raise SystemExit("Accuracy generation incomplete; preserved data remain available to independent tests")
 

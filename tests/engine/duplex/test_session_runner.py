@@ -26,6 +26,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+import torch
 from vllm.sampling_params import SamplingParams
 
 from tests.engine.duplex.test_playback_finalization import _assert_released
@@ -71,6 +72,17 @@ LISTEN_TOKEN_ID = 7
 # --------------------------------------------------------------------------- #
 # Fakes                                                                       #
 # --------------------------------------------------------------------------- #
+
+
+class AbortOnCancelPlugin(MiniCPMO45DuplexPlugin):
+    """Exercise the shared epoch-cancellation contract with MiniCPM projection.
+
+    Resident MiniCPM interruption has its own real-plugin scenarios in
+    ``test_resident_interruption.py``.
+    """
+
+    def interruption_payload(self) -> None:
+        return None
 
 
 class RecordingStagePort(DuplexStagePort):
@@ -222,21 +234,38 @@ class Harness:
         stage_work: Sequence[tuple[int, int, int, int, int]] = (),
         output_chunk: tuple[int, int] | None = None,
         model_turn_id: int | None = None,
+        capture_payload: bytes | None = None,
+        segment_unit_bearing: bool = True,
     ) -> bool:
         session = self.session
         fence = session.fence if epoch is None else session.fence.__class__(SESSION_ID, epoch=epoch)
+        identity = DuplexRequestIdentity(session_id=SESSION_ID, fence=fence)
+        final_stage_id = self.port.stage_count - 1
+        request_id = getattr(output, "request_id", None)
+        if not isinstance(request_id, str):
+            raise AssertionError("stage output is missing request_id")
+        if capture_payload is not None or (segment_unit_bearing and session.config.action_capture):
+            # The orchestrator queues a capture step ahead of the step's ordinary output.
+            self.runner.submit_capture_step(
+                stage_id,
+                request_id,
+                DuplexOutputContext(
+                    identity=identity,
+                    final_stage_id=final_stage_id,
+                    segment_finished=segment_finished,
+                    segment_capture_payload=capture_payload,
+                    segment_unit_bearing=segment_unit_bearing,
+                ),
+            )
         context = DuplexOutputContext(
-            identity=DuplexRequestIdentity(session_id=SESSION_ID, fence=fence),
-            final_stage_id=self.port.stage_count - 1,
+            identity=identity,
+            final_stage_id=final_stage_id,
             segment_finished=segment_finished,
             segment_token_ids=tuple(segment_token_ids),
             segment_output_metadata=dict(segment_output_metadata or {}),
             perf_chunks={(row[1], row[2]) for row in stage_work} | ({output_chunk} if output_chunk else set()),
             model_turn_id=model_turn_id,
         )
-        request_id = getattr(output, "request_id", None)
-        if not isinstance(request_id, str):
-            raise AssertionError("stage output is missing request_id")
         # The orchestrator hands spans over with the raw output, before the session output.
         self.runner.on_stage_work(stage_work)
         return self.runner.on_stage_output(stage_id, output, metrics, request_id=request_id, context=context)
@@ -261,9 +290,11 @@ async def open_harness(
     log_stats: bool = False,
     plugin: DuplexModelPlugin | None = None,
     model: str = "openbmb/MiniCPM-o-4_5",
+    action_capture: bool = False,
+    seed: int | None = None,
 ) -> Harness:
     if plugin is None:
-        plugin = MiniCPMO45DuplexPlugin(_fake_encode_audio)
+        plugin = AbortOnCancelPlugin(_fake_encode_audio)
     port = RecordingStagePort(stage_count=stage_count)
     output: asyncio.Queue[Any] = asyncio.Queue()
     results: asyncio.Queue[Any] = asyncio.Queue()
@@ -288,6 +319,8 @@ async def open_harness(
         modalities=list(modalities),
         instructions="You are a concise assistant.",
         extra_body=body,
+        action_capture=action_capture,
+        seed=seed,
     )
     await manager.handle(
         OpenDuplexSessionMessage(
@@ -1456,6 +1489,100 @@ async def test_empty_silent_commit_acks_without_opening_response() -> None:
 
 
 @pytest.mark.asyncio
+async def test_trailing_commit_after_consumed_speech_units_is_a_user_turn() -> None:
+    """A commit sent after the whole feed still closes the user turn.
+
+    Each paced append is consumed as its own unit, so nothing is pending when
+    the commit arrives. The commit is a turn marker then: it adds the user
+    item and acks without ``empty``/``no_response``, and it must not re-submit
+    audio the model already consumed.
+    """
+    h = await open_harness()
+    try:
+        for _ in range(3):
+            await h.run(append_audio())
+            request_id = h.port.submissions[-1].context.request_id
+            await h.deliver_and_settle(
+                listen_output(request_id),
+                stage_id=0,
+                segment_finished=True,
+                segment_token_ids=[11, 12, LISTEN_TOKEN_ID],
+                segment_output_metadata={"meta.listen_token_id": LISTEN_TOKEN_ID},
+            )
+        submitted_before = len(h.port.submissions)
+        events = await h.run(commands.Commit(event_id="evt-commit"))
+        assert "response.listen" not in types(events), "a speech commit must not be answered as silence"
+        committed = find(events, "input_audio_buffer.committed")
+        assert committed.details.get("empty") is not True
+        assert committed.details.get("no_response") is not True
+        assert h.session.history[-1]["role"] == "user"
+        assert len(h.port.submissions) == submitted_before
+        assert h.runner.model_state.speech_since_commit is False
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_overlap_terminal_that_discards_nothing_keeps_speech_since_commit() -> None:
+    """A response terminal that discards no input must not erase the commit marker.
+
+    Overlap speech consumed unit-by-unit stays committable: at the terminal the
+    non-promoted-overlap branch runs with an empty buffer, and clearing the
+    marker there made the next trailing commit land as client-marked silence.
+    """
+    h = await open_harness()
+    try:
+        await _open_active_response(h)
+        # The response is still running; overlap speech has accumulated and a
+        # commit waits behind the active response.
+        h.session.accumulate_overlap_speech(1000)
+        h.runner.model_state.deferred_response_create = True
+        context = await _append_turn(h)
+        turn_id = context.fence.turn_id
+        events = await _send_model_result_and_settle(h, _terminal_listen_result(context.request_id, turn_id))
+        assert "response.listen" in types(events)
+        assert h.runner.model_state.audio_buffer.has_pending() is False
+        assert h.runner.model_state.speech_since_commit is True
+
+        commit_events = await h.run(commands.Commit(event_id="evt-commit"))
+        committed = find(commit_events, "input_audio_buffer.committed")
+        assert committed.details.get("empty") is not True
+        assert committed.details.get("no_response") is not True
+        assert h.session.history[-1]["role"] == "user"
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_commit_after_only_silence_units_stays_silent() -> None:
+    """Silence-only input keeps the silent commit semantics.
+
+    Non-speech appends never set the commit marker, so the commit drops the
+    turn: no user item enters the history and no response is scheduled.
+    """
+    h = await open_harness()
+    try:
+        for _ in range(2):
+            await h.run(append_audio(is_speech=False, value=0.0))
+            request_id = h.port.submissions[-1].context.request_id
+            await h.deliver_and_settle(
+                listen_output(request_id),
+                stage_id=0,
+                segment_finished=True,
+                segment_token_ids=[11, 12, LISTEN_TOKEN_ID],
+                segment_output_metadata={"meta.listen_token_id": LISTEN_TOKEN_ID},
+            )
+        events = await h.run(commands.Commit(event_id="evt-commit"))
+        assert "response.listen" not in types(events), types(events)
+        assert "response.created" not in types(events), types(events)
+        find(events, "input_audio_buffer.committed")
+        assert len(h.session.history) == 0
+        assert h.runner.model_state.audio_buffer.has_pending() is False
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
 async def test_commit_projects_the_user_item_and_does_not_resubmit_consumed_audio() -> None:
     h = await open_harness()
     try:
@@ -2287,6 +2414,80 @@ async def test_listen_decision_is_consumed_and_never_forwarded_to_tts() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("create_response", [True, False], ids=["submit", "retain"])
+async def test_idle_manual_commit_promises_processing_only_on_submission(create_response: bool) -> None:
+    h = await open_harness(auto_response=False)
+    try:
+        await h.run(append_audio())
+        events = await h.run(commands.Commit(create_response=create_response))
+        committed = find(events, "input_audio_buffer.committed")
+        assert "duplex.input.processed" not in types(events)
+        if create_response:
+            assert committed.details["processing_required"] is True
+            [submission] = h.port.submissions
+            payload = submission.prompt["model_intermediate_buffer"]["duplex"]["payload"]
+            assert payload["realtime_item_id"] == committed.item_id
+        else:
+            assert "processing_required" not in committed.details
+            assert not h.port.submissions
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_committed_input_ack_waits_for_its_actual_model_unit() -> None:
+    h = await open_harness()
+    try:
+        await h.run(append_audio(samples=16001))
+        events = await h.run(commands.Commit())
+        committed = find(events, "input_audio_buffer.committed")
+        assert committed.details["processing_required"] is True
+        assert "duplex.input.processed" not in types(events)
+        payload = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+        assert payload["realtime_item_id"] == committed.item_id
+        request_id = h.stage0_request_id()
+
+        # Delayed output of a pre-commit unit cannot acknowledge the commit.
+        old_events = await h.deliver_and_settle(
+            listen_output(request_id),
+            stage_id=0,
+            segment_finished=True,
+            segment_output_metadata={"meta.listen_token_id": LISTEN_TOKEN_ID},
+        )
+        assert types(old_events) == ["response.listen"]
+        metadata = {
+            "meta.listen_token_id": LISTEN_TOKEN_ID,
+            "meta.duplex_input_item_id_utf8": torch.tensor(list(committed.item_id.encode("utf-8")), dtype=torch.uint8),
+        }
+        events = await h.deliver_and_settle(
+            listen_output(request_id),
+            stage_id=0,
+            segment_finished=True,
+            segment_output_metadata=metadata,
+        )
+        assert types(events) == ["duplex.input.processed", "response.listen"]
+        assert events[0].to_realtime()["event"] == {
+            "type": "input.processed",
+            "session_id": SESSION_ID,
+            "epoch": 0,
+            "item_id": committed.item_id,
+            "model_listen": True,
+        }
+        assert h.session.active_response_id is None
+
+        stale = await h.deliver_and_settle(
+            listen_output(request_id),
+            stage_id=0,
+            epoch=1,
+            segment_finished=True,
+            segment_output_metadata=metadata,
+        )
+        assert "duplex.input.processed" not in types(stale)
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stage_count", [2, 3], ids=["two-stage-text", "three-stage-audio"])
 async def test_listen_decision_on_a_resumable_request_closes_the_bounded_response(
     stage_count: int, reference_audio_uri: str
@@ -3059,20 +3260,34 @@ async def test_silent_capped_three_stage_reply_rejects_late_playback_ack(ending:
 async def test_short_three_stage_unit_before_first_audio(reference_audio_uri: str, cancel_before_audio: bool) -> None:
     h = await open_harness(stage_count=3, modalities=("text", "audio"), extra_body={"ref_audio": reference_audio_uri})
     try:
-        await h.run(append_audio())
+        await h.run(append_audio(samples=16001))
+        committed = find(await h.run(commands.Commit()), "input_audio_buffer.committed")
         session = h.session
         request_id, turn_id, epoch = h.stage0_request_id(), session.turn_id, session.epoch
         output = listen_output(request_id)
         output.finished = False
         output.outputs[0].text = "hello"
-        output.outputs[0].token_ids = [8, 100, 9, LISTEN_TOKEN_ID]
+        output.outputs[0].token_ids = [LISTEN_TOKEN_ID]
+        output.outputs[0].cumulative_token_ids = [LISTEN_TOKEN_ID, 8, 100, 9, LISTEN_TOKEN_ID]
         output.multimodal_output["special_token_ids"] = {
             "speak_token_id": 8,
             "turn_eos_token_id": 9,
             "listen_token_id": LISTEN_TOKEN_ID,
         }
-        assert not h.deliver(output, stage_id=0, segment_finished=True)
-        await h.settle()
+        assert not h.deliver(
+            output,
+            stage_id=0,
+            model_turn_id=turn_id,
+            segment_finished=True,
+            segment_token_ids=[LISTEN_TOKEN_ID],
+            segment_output_metadata={
+                "segment_output_token_count": 4,
+                "meta.duplex_input_item_id_utf8": torch.tensor(list(committed.item_id.encode()), dtype=torch.uint8),
+            },
+        )
+        processed = find(await h.settle(), "duplex.input.processed").to_realtime()["event"]
+        assert processed["item_id"] == committed.item_id
+        assert processed["model_listen"] is False
         assert session.active_response_id is None
         assert not session._playback.by_response
 
@@ -3086,6 +3301,8 @@ async def test_short_three_stage_unit_before_first_audio(reference_audio_uri: st
             stage_id=2,
             epoch=epoch,
         )
+        created = find(events, "response.created").to_realtime()["response"]["metadata"]["duplex_event"]
+        assert created["model_turn_id"] == processed["model_turn_id"] == turn_id
         response_id = find(events, "response.output_audio.delta").response_id
         assert response_id is not None
         assert find(events, "response.done").response_id == response_id
@@ -3299,20 +3516,27 @@ async def test_a_dropped_continuation_is_not_re_aimed_across_a_barge_in() -> Non
 
 
 @pytest.mark.asyncio
-async def test_stage_failure_fails_the_active_response() -> None:
+@pytest.mark.parametrize(
+    ("reason", "code"),
+    [
+        ("boom", "runtime_data_plane_stream_failed"),
+        ("context_length_exceeded: prompt too long", "context_length_exceeded"),
+    ],
+)
+async def test_stage_failure_fails_the_active_response(reason, code) -> None:
     h = await open_harness()
     try:
         await h.run(append_audio())
         request_id = h.stage0_request_id()
         await h.deliver_and_settle(tts_output(request_id, samples=24000, text="hello"))
 
-        h.runner.on_stage_failure(1, RuntimeError("boom"))
+        h.runner.on_stage_failure(1, RuntimeError(reason))
         events = await h.settle()
         assert types(events)[0] == "error"
-        assert events[0].code == "runtime_data_plane_stream_failed"
+        assert events[0].code == code
         done = find(events, "response.done")
         assert done.status == "failed"
-        assert done.response["status_details"]["reason"] == "runtime_data_plane_stream_failed"
+        assert done.response["status_details"]["reason"] == code
         assert h.session.active_response_id is None
     finally:
         await close_harness(h)
@@ -4565,6 +4789,37 @@ async def test_cancelling_output_keeps_the_pending_semantic_turn(command) -> Non
         events += await h.run(append_audio(samples=9600, value=0.0, is_speech=None))
         assert "input_audio_buffer.speech_started" not in types(events)
         assert types(events).count("input_audio_buffer.committed") == 1
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_coalesced_deferred_commits_do_not_promise_individual_processing_acks() -> None:
+    h = await open_harness(auto_response=False)
+    try:
+        await h.run(append_audio())
+        await h.run(commands.Commit(create_response=True))
+        request_id = h.stage0_request_id()
+        await h.deliver_and_settle(tts_output(request_id, samples=24000, text="hello"))
+        await h.run(commands.AckPlayback(response_id=h.session.active_response_id, played_ms=1000))
+
+        item_ids = []
+        for _ in range(2):
+            await h.run(append_audio(samples=3200))
+            events = await h.run(commands.Commit(create_response=True))
+            committed = find(events, "input_audio_buffer.committed")
+            assert committed.details["overlap_deferred"] is True
+            assert "processing_required" not in committed.details
+            item_ids.append(committed.item_id)
+
+        assert len(h.port.submissions) == 1
+        await h.deliver_and_settle(
+            tts_output(request_id, samples=24000, text="hello", tts_is_last_chunk=True, finished=True),
+            segment_finished=True,
+        )
+        assert len(h.port.submissions) == 2
+        payload = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+        assert [segment["item_id"] for segment in payload["committed_audio_segments"]] == item_ids
     finally:
         await close_harness(h)
 

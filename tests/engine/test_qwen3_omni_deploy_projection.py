@@ -185,7 +185,9 @@ def _project_vllm_config(stage, model_dir: str):
     assert not unexpected, f"stage {stage.stage_id} silently dropped engine args {unexpected}"
     kwargs["model"] = model_dir
     kwargs["skip_tokenizer_init"] = True
-    return OmniEngineArgs(**kwargs).create_engine_config()
+    args = OmniEngineArgs(**kwargs)
+    assert args.async_scheduling == stage.scheduler_config.async_scheduling
+    return args.create_engine_config()
 
 
 def test_production_deploy_projects_into_vllm_config_and_sampling(
@@ -213,6 +215,12 @@ def test_production_deploy_projects_into_vllm_config_and_sampling(
         for name in _DEPLOY_ENGINE_KEYS:
             stage_value = _engine_value(stage, name)
             vllm_value = _engine_value(vllm_config, name)
+            if name == "async_scheduling" and vllm_config.device_config.device_type == "cpu":
+                # vLLM forces synchronous scheduling after the deploy args are projected.
+                assert vllm_value is False
+                if name in explicit:
+                    assert stage_value == explicit[name]
+                continue
             if name == "enforce_eager":
                 # Unset on the CUDA production thinker/talker. ``ModelConfig``
                 # stores False; the stage may still be None. Do not require ``is``.
