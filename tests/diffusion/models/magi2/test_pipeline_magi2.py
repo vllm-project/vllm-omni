@@ -567,15 +567,20 @@ def test_text_encoder_stager_follows_installed_hooks(monkeypatch: pytest.MonkeyP
     )
     encoder = _Encoder()
     component = _Magi2StagedComponent(encoder, torch.device("cpu"), pin_memory=False)
+    assert staged == []
     component.load_to_device()
     assert getattr(component, "_omni_non_block_stager", None) is None
     assert staged == [encoder]
 
-    component._omni_layerwise_enabled = True
-    component._omni_layerwise_hooks = [Mock(pin_memory=False)]
-    component._omni_layerwise_block_groups = [encoder.text_model.layers]
-    component.load_to_device()
-    assert staged[1] == (encoder.text_model.embed, encoder.text_model.norm)
+    hooked = _Encoder()
+    staged.clear()
+    hooked_component = _Magi2StagedComponent(hooked, torch.device("cpu"), pin_memory=False)
+    hooked_component._omni_layerwise_enabled = True
+    hooked_component._omni_layerwise_hooks = [Mock(pin_memory=False)]
+    hooked_component._omni_layerwise_block_groups = [tuple(hooked.text_model.layers)]
+    hooked_component.load_to_device()
+    assert staged == [(hooked.text_model.embed, hooked.text_model.norm)]
+    assert hooked_component._stager is None
     assert component.is_loaded is True
     assert _Magi2StagedComponent(nn.Identity(), torch.device("cpu"), pin_memory=False).is_loaded is False
 
@@ -595,8 +600,7 @@ class _NoEagerMoveComponent(_Magi2StagedComponent):
 
 
 def _offload_pipeline(monkeypatch):
-    stagers = [Mock() for _ in range(4)]
-    stager_factory = Mock(side_effect=stagers)
+    stager_factory = Mock()
     monkeypatch.setattr(
         "vllm_omni.platforms.current_omni_platform.Stream",
         Mock(return_value=Mock()),
@@ -622,7 +626,7 @@ def _offload_pipeline(monkeypatch):
         pipeline.video_decoder,
         pipeline.audio_decoder,
     ) = components
-    return pipeline, stagers
+    return pipeline, stager_factory
 
 
 class _FakeLayerwiseHook:
@@ -646,7 +650,7 @@ def test_dlo_no_allgather_enable_preserves_staged_aux_and_streams_blocks(
         DistributedLayerwiseOffloadBackend,
     )
 
-    pipeline, stagers = _offload_pipeline(monkeypatch)
+    pipeline, stager_factory = _offload_pipeline(monkeypatch)
     hooks: list[_FakeLayerwiseHook] = []
 
     def fake_apply(*args, **kwargs):
@@ -676,8 +680,7 @@ def test_dlo_no_allgather_enable_preserves_staged_aux_and_streams_blocks(
     assert backend.enabled
     assert backend.dp_size == 1
     assert len(hooks) == len(pipeline.transformer.block)
-    assert all(stager.offload.call_count == 1 for stager in stagers)
-    assert all(stager.load.call_count == 0 for stager in stagers)
+    stager_factory.assert_not_called()
     # First prefetch stays lazy so ranks with different local groups cannot
     # enter collectives in a different order during startup.
     for hook in hooks:
