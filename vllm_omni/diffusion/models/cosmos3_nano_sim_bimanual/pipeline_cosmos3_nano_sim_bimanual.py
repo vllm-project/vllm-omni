@@ -71,7 +71,7 @@ from vllm_omni.diffusion.models.cosmos3_nano_sim_bimanual.utils import (
     prompt_token_hash,
 )
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
-from vllm_omni.errors import OmniClientError
+from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionRequestRejectedError
 from vllm_omni.experimental.ar_diffusion.streaming_decode import WanStreamingDecoder
 from vllm_omni.experimental.ar_diffusion.tick_protocol import (
     ARDiffusionChunkMetadata,
@@ -80,13 +80,6 @@ from vllm_omni.experimental.ar_diffusion.tick_protocol import (
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 logger = init_logger(__name__)
-
-
-class ARDiffusionRequestRejectedError(OmniClientError):
-    """A Sim request failed validation before its dense session was modified."""
-
-    def __init__(self, message: str) -> None:
-        super().__init__(message, error_type="ARDiffusionRequestRejectedError")
 
 
 def _first_not_none(*values: Any) -> Any:
@@ -214,6 +207,8 @@ def get_cosmos3_nano_sim_bimanual_pre_process_func(od_config: OmniDiffusionConfi
 
 class Cosmos3NanoSimBimanualPipeline(Cosmos3OmniDiffusersPipeline):
     """Cosmos3-Nano-Sim-Bimanual inference with persistent dense GEN K/V."""
+
+    attention_strategy_components = ()
 
     # The generic 512x512 one-step warmup is incompatible with this model's
     # request-resolved geometry and checkpoint-defined sampling schedule.

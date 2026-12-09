@@ -345,6 +345,9 @@ For Omni AR and TTS stages, put `profiler_config` under each stage that should
 be captured. The serving API then controls a narrow window with
 `POST /start_profile` and `POST /stop_profile`; model initialization and
 warmup stay outside the trace.
+Requests without a stage list target the stages with a configured profiler.
+If a profiling RPC fails on a selected replica, the endpoint returns an HTTP
+error after the stage calls finish.
 
 Example stage override for a host-stack torch trace:
 
@@ -421,6 +424,12 @@ Each 1-second window records:
 | `replicas.<stage,replica>.inflight` | Requests currently bound/routed to the replica |
 
 On shutdown the server also logs a short summary (`loop_active_pct`, per-replica queue averages/maxima).
+
+If a request also sets `return_stage_metrics=true`, each finished-stage snapshot
+includes a bounded `orchestrator_snapshot` with current and run-high-water
+dispatch depth plus per-replica output-queue and inflight values. This makes the
+same signals available in serving benchmark result JSON without parsing the
+shutdown file.
 
 `loop_idle` and `loop_active` count loop iterations, so their absolute scale is
 tied to which orchestration loop is running. Under the legacy poll loop
