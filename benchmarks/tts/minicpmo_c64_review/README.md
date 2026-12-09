@@ -1,7 +1,7 @@
 # MiniCPM-o 4.5 streaming comparison
 
 These files accompany the engine performance review. Each archive contains
-two full timed repetitions and an independent quality run on the complete
+full timed repetitions and an independent quality run on the complete
 English Seed-TTS manifest. Each request has a stable manifest ordinal.
 Utterance IDs are replaced by SHA-256 digests wherever the client provides
 them. Timing-only files omit IDs upstream. The stored results retain PCM lengths,
@@ -37,3 +37,5 @@ For the quality pass enable `--seed-tts-wer-eval --seed-tts-wer-save-items`
 and set `SEED_TTS_SIM_EVAL=1` with the same scorers. For CPU-only replay,
 unpack each archive into its own directory and run the InferRSI Seed-TTS
 validator with the gates and repetitions recorded in InferRSI issue #1233.
+
+The baseline and j39 archives include two original timing repetitions and two more after restarting the services in reverse order. j36 contains its original two timing repetitions. The separately committed main6 protocol pins a newer three-arm comparison.
