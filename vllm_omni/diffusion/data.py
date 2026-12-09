@@ -2598,10 +2598,16 @@ class AiterQuantSpec:
     """Typed configuration for the ROCm AITER quantized attention backend."""
 
     format: str = "fp8"
+    # KV-split count for MHA v4: "auto", a positive integer, or None for the AITER default.
+    kv_splits: str | int | None = None
     _VALID_FORMATS = frozenset({"bf16", "f6f4", "f8f6", "fp8", "i8fp8", "mxfp4", "mxfp6", "mxfp8"})
 
     def __post_init__(self) -> None:
         self.format = str(self.format).lower()
+        if self.kv_splits is not None and self.kv_splits != "auto":
+            if isinstance(self.kv_splits, bool) or int(self.kv_splits) < 1:
+                raise ValueError(f"aiter_quant.kv_splits must be 'auto' or a positive integer, got {self.kv_splits!r}.")
+            self.kv_splits = int(self.kv_splits)
         if self.format not in self._VALID_FORMATS:
             raise ValueError(
                 f"aiter_quant.format={self.format!r} unsupported; use one of {sorted(self._VALID_FORMATS)}."
@@ -2832,6 +2838,8 @@ class AttentionSpec:
             kw["quant"] = quant_kw
         if self.aiter_quant is not None:
             kw["format"] = self.aiter_quant.format
+            if self.aiter_quant.kv_splits is not None:
+                kw["kv_splits"] = self.aiter_quant.kv_splits
         if self.fastvideo_vsa_topk is not None:
             kw["topk"] = self.fastvideo_vsa_topk
         if self.sparge is not None:

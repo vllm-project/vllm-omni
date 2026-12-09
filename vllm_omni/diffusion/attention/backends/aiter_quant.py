@@ -88,6 +88,7 @@ class AiterQuantImpl(AttentionImpl):
         self.softmax_scale = softmax_scale
         self.causal = causal
         self._forward = get_forward_fn(format_name)
+        self.kv_splits = options.get("kv_splits")
 
     @staticmethod
     def _validate_config(
@@ -148,4 +149,5 @@ class AiterQuantImpl(AttentionImpl):
             key,
             value,
             softmax_scale=self.softmax_scale,
+            kv_splits=self.kv_splits,
         )
