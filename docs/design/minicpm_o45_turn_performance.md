@@ -53,8 +53,10 @@ the native draft gather for synchronous DSpark.
 
 The Ascend MiniCPM-o MRv2 Thinker automatically selects per-request RoPE
 for compatible YaRN configurations with a 10,240-token native context and
-prefix caching disabled. Set `per_request_rope: false` in the Thinker's
-`additional_config` to use only the configured YaRN table.
+prefix caching disabled. Explicitly enabling per-request RoPE requires
+the MiniCPM-o Ascend worker, which updates the position offsets for each batch.
+Set `per_request_rope: false` in the Thinker's `additional_config` to use
+only the configured YaRN table.
 The shared Ascend deploy profile sets `vision_resampler_max_frames: 16` for
 the padded vision path. In an overlay, set this key under
 `engine_extras.additional_config` in the Thinker entry in `platforms.npu.stages`.

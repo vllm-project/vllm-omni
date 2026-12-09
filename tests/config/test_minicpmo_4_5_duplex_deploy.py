@@ -353,6 +353,23 @@ def test_request_rope_automatic_selection(rope, cache, worker, shared, options, 
     assert model._use_request_rope(config, options) is expected
 
 
+def test_explicit_legacy_request_rope_rejects_the_generic_ascend_worker():
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
+        MiniCPMO45OmniLLMForConditionalGeneration,
+    )
+
+    model = MiniCPMO45OmniLLMForConditionalGeneration.__new__(MiniCPMO45OmniLLMForConditionalGeneration)
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(worker_cls="vllm_omni.platforms.npu.worker.npu_ar_worker.NPUARWorker"),
+    )
+
+    with pytest.raises(ValueError, match="Per-request MiniCPM-o RoPE requires worker_cls="):
+        model._use_request_rope(config, {"enable_per_request_rope": True})
+
+    config.parallel_config.worker_cls = MINICPMO_NPU_AR_WORKER
+    assert model._use_request_rope(config, {"enable_per_request_rope": True})
+
+
 @pytest.mark.parametrize(
     "is_npu, vision_batch_size, options, expected",
     [

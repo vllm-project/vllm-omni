@@ -3493,11 +3493,17 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             configured = options.get("enable_per_request_rope")
         if configured is None:
             configured = options.get("minicpmo_request_rope")
+        worker_cls = vllm_config.parallel_config.worker_cls
         if configured is not None:
+            if configured is True and worker_cls != MINICPMO_NPU_AR_WORKER:
+                raise ValueError(
+                    f"Per-request MiniCPM-o RoPE requires worker_cls={MINICPMO_NPU_AR_WORKER}; "
+                    f"got {worker_cls!r}. Use that worker or set per_request_rope: false."
+                )
             return configured is True
         rope = getattr(self.llm.config, "rope_parameters", None) or {}
         return (
-            vllm_config.parallel_config.worker_cls == MINICPMO_NPU_AR_WORKER
+            worker_cls == MINICPMO_NPU_AR_WORKER
             and rope.get("original_max_position_embeddings") == MINICPMO_NATIVE_ROPE_CONTEXT
             and self._request_rope_incompatibility(vllm_config) is None
         )

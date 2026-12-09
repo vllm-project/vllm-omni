@@ -1064,6 +1064,7 @@ source_file_dependencies:
 
   omni_minicpmo_4_5_npu_perf:
     - *omni_minicpmo_4_5_perf
+    - *minicpmo_4_5_ascend
     - vllm_omni/platforms/npu/models/minicpmo_4_5_code2wav.py
 
   omni_minicpmo_4_5_a3_2card_perf:

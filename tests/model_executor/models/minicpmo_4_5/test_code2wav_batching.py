@@ -273,17 +273,19 @@ def _config(minimum: int = 1, initial: int = 0, *, runtime_prompt_cache_size: in
     ("replica_id", "enabled", "expected"), [("0", True, False), ("1", False, False), ("1", True, True)]
 )
 def test_code2wav_tight_memory_is_configured_per_secondary_replica(monkeypatch, replica_id, enabled, expected):
+    from tests.helpers.stage_config import get_deploy_config_path
+    from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
     from vllm_omni.platforms import current_omni_platform
 
     monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
     monkeypatch.setenv("VLLM_OMNI_REPLICA_ID", replica_id)
-    config = _config(setup_cache_size=64)
-    config.model_config.stage_connector_config["extra"].update(
-        secondary_vocoder_tight_memory=enabled,
-        secondary_vocoder_micro_batch_size=4,
-        micro_batch_size=8,
-        token2wav_setup_host_cache_size=512,
-    )
+    deploy = load_deploy_config(get_deploy_config_path("minicpmo_4_5_2device.yaml"))
+    resolved = _apply_platform_overrides(deploy, platform="npu")
+    extra = dict(resolved.connectors["connector_of_shared_memory"]["extra"])
+    if not enabled:
+        extra["secondary_vocoder_tight_memory"] = False
+    config = _config()
+    config.model_config.stage_connector_config["extra"].update(extra)
     model = MiniCPMO45Code2Wav(vllm_config=config)
     extra = model._extra_config()
     assert extra["token2wav_setup_cache_size"] == (2 if expected else 64)

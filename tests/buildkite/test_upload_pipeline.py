@@ -201,7 +201,11 @@ def test_minicpmo_ascend_runtime_selects_ready_and_nightly_jobs() -> None:
         "vllm_omni/platforms/npu/models/minicpmo_visual_precision.py",
     )
     jobs = {
-        "ready": {"Omni · MiniCPM-o 4.5 Test", "Omni · MiniCPM-o 4.5 Duplex Test"},
+        "ready": {
+            "Omni · MiniCPM-o 4.5 Test",
+            "Omni · MiniCPM-o 4.5 Duplex Test",
+            "Omni · MiniCPM-o 4.5 Perf Test",
+        },
         "nightly": {
             ":full_moon: Omni · MiniCPM-o 4.5 Test",
             ":full_moon: Omni · MiniCPM-o 4.5 · Duplex Test",

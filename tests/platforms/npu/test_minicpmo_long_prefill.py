@@ -9,9 +9,11 @@ import pytest
 
 pytest.importorskip("vllm_ascend")
 
+from vllm_omni.model_executor.models.minicpmo_4_5.config import MINICPMO_NATIVE_ROPE_CONTEXT
 from vllm_omni.platforms.npu.models import minicpmo_runner
 from vllm_omni.platforms.npu.models.minicpmo_runner import MiniCPMONPUARModelRunner, _minicpmo_mixed_long_prefill
 from vllm_omni.platforms.npu.worker import prefill_graph
+from vllm_omni.platforms.npu.worker.npu_omni_model_runner import NPUOmniARModelRunner
 from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -126,3 +128,33 @@ def test_thinker_prefill_graph_accepts_fixed_rope_turn(monkeypatch, mode, reques
     monkeypatch.setattr(prefill_graph, "run_prefill", lambda *_args, **_kwargs: "graph")
     batch = SimpleNamespace(has_prefill=True, num_reqs=1, req_ids=["request"])
     assert runner._call_model({}, input_batch=batch, batch_desc=None) == ("graph" if expected_graph else "ordinary")
+
+
+def test_thinker_sets_yarn_offset_above_native_context(monkeypatch):
+    runner = object.__new__(MiniCPMONPUARModelRunner)
+    runner._visual_a16_prefill = False
+    runner._minicpmo_native_rope_reqs = set()
+    offsets = np.zeros(2, dtype=np.int64)
+    runner.model = SimpleNamespace(
+        thinker=SimpleNamespace(rope_row_offsets=offsets, rope_long_offset=MINICPMO_NATIVE_ROPE_CONTEXT)
+    )
+    monkeypatch.setattr(NPUOmniARModelRunner, "add_requests", lambda *_: None)
+    monkeypatch.setattr(minicpmo_runner, "async_tensor_h2d", lambda values, *, out: np.copyto(out, values))
+    requests = [
+        SimpleNamespace(
+            req_id=req_id,
+            sampling_params=SimpleNamespace(max_tokens=1),
+            prompt_token_ids=range(prompt_length),
+        )
+        for req_id, prompt_length in (
+            ("short", MINICPMO_NATIVE_ROPE_CONTEXT - 1),
+            ("long", MINICPMO_NATIVE_ROPE_CONTEXT),
+        )
+    ]
+
+    runner.add_requests(SimpleNamespace(scheduled_new_reqs=requests))
+    runner._prepare_minicpmo_rope(
+        SimpleNamespace(req_ids=["short", "long"], num_tokens_after_padding=2, query_start_loc_np=[0, 1, 2])
+    )
+
+    assert offsets.tolist() == [0, MINICPMO_NATIVE_ROPE_CONTEXT]
