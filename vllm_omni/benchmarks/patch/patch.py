@@ -3041,10 +3041,6 @@ def _save_streamed_pcm_as_wav(
     filename = f"bench_{index:04d}.wav"
     path = os.path.join(save_dir, filename)
     if raw_wav:
-        # Server WAV: keep the sample bytes and chunk layout, but finalize
-        # the RIFF/data sizes. A streaming header carries 0xFFFFFFFF
-        # placeholders, and a QA copy whose manifest says 12000 frames must
-        # not reopen as 2147483647 (the manifest and the file must agree).
         with open(path, "wb") as wav_file:
             wav_file.write(_finalize_riff_sizes(pcm))
     else:
@@ -3060,8 +3056,7 @@ def _save_streamed_pcm_as_wav(
         mode = "a" if save_dir in _BENCH_AUDIO_MANIFEST_OPENED else "w"
         _BENCH_AUDIO_MANIFEST_OPENED.add(save_dir)
         with open(os.path.join(save_dir, "manifest.jsonl"), mode, encoding="utf-8") as manifest:
-            # ensure_ascii=False: prompts are typically non-ASCII and the manifest
-            # is read by humans first — keep it greppable, not \u-escaped.
+            # ensure_ascii=False keeps non-ASCII prompts greppable.
             manifest.write(
                 json.dumps(
                     {
@@ -3112,12 +3107,8 @@ async def _await_pending_audio_saves() -> None:
 def _wav_data_chunk_extent(buf: bytes) -> tuple[int, int] | None:
     """Walk the RIFF chunk list; return ``(data_offset, declared_size)``.
 
-    The speech server's streaming WAV header declares an unknown length
-    (0xFFFFFFFF placeholder, matching OpenAI's streaming implementation), so
-    the declared data size cannot be trusted for frame math — callers derive
-    the frame count from the received payload instead. Returns ``None`` when
-    no ``data`` chunk is found.
-    """
+    The declared size is untrusted (streaming headers use a 0xFFFFFFFF
+    placeholder). ``None`` when no ``data`` chunk is found."""
     pos = 12  # skip the RIFF prefix: "RIFF" + size + "WAVE"
     while pos + 8 <= len(buf):
         chunk_id = buf[pos : pos + 4]
@@ -3129,9 +3120,9 @@ def _wav_data_chunk_extent(buf: bytes) -> tuple[int, int] | None:
 
 
 def _wav_data_payload(buf: bytes | bytearray) -> bytes | None:
-    """Playable bytes of a captured WAV stream: ``min(declared, received)``
-    from the data offset — the one view shared by frame metrics, WER
-    capture, and QA export. ``None`` when no data chunk can be located."""
+    """Playable bytes of a captured WAV stream (``min(declared, received)``
+    from the data offset) — the one view shared by metrics, WER capture,
+    and QA export. ``None`` when no ``data`` chunk is found."""
 
     extent = _wav_data_chunk_extent(bytes(buf))
     if extent is None:
@@ -3142,9 +3133,8 @@ def _wav_data_payload(buf: bytes | bytearray) -> bytes | None:
 
 
 def _finalize_riff_sizes(buf: bytes) -> bytes:
-    """Finalize RIFF ChunkSize and the data-chunk size to real byte counts
-    (streaming placeholders say 0xFFFFFFFF) so a QA copy reopens with the
-    length its manifest row reports. Sample bytes and layout untouched."""
+    """Finalize RIFF/data sizes to real byte counts so a QA copy reopens
+    with the length its manifest row reports. Sample bytes untouched."""
 
     extent = _wav_data_chunk_extent(buf)
     if extent is None:
@@ -3206,9 +3196,8 @@ async def async_request_openai_audio_speech(
     capture_wer_pcm = _seed_tts_capture_pcm_for_wer() and getattr(request_func_input, "seed_tts_row", False)
     pcm_capture = bytearray() if capture_wer_pcm else None
     audio_dump = bytearray() if audio_save_dir else None
-    # A server WAV stream (e.g. response_format=wav via --extra-body) starts
-    # with a RIFF header; reading it as raw PCM would count the header as
-    # samples and misframe the clip.
+    # A server WAV stream starts with a RIFF header; raw-PCM framing would
+    # count it as samples.
     server_wav_bytes: bytearray | None = None
     # The 12-byte RIFF/"WAVE" magic may split across chunks; decide from the
     # buffered prefix (which is the WAV file head, not a probe scrap).
@@ -3258,24 +3247,14 @@ async def async_request_openai_audio_speech(
                     )
                 total_samples = 0
                 if server_wav_bytes is not None:
-                    # The server returned a self-describing WAV: read the real
-                    # format from its RIFF header instead of the PCM frame math.
                     with wave.open(io.BytesIO(bytes(server_wav_bytes)), "rb") as wav_file:
                         sample_rate = wav_file.getframerate()
                         channels = wav_file.getnchannels()
                         sample_width = wav_file.getsampwidth()
                         data_payload = _wav_data_payload(server_wav_bytes)
                         if data_payload is None:
-                            # No parseable data chunk: fall back to the
-                            # parser's frame count rather than guessing.
                             total_samples = wav_file.getnframes()
                         else:
-                            # Streaming headers declare 0xFFFFFFFF (unknown
-                            # length); a truncated finalized stream declares
-                            # more than arrived. Both must count the received
-                            # payload, not the placeholder — trusting it
-                            # reported 2147483647 frames / 44739 s for a
-                            # 0.25 s clip and a near-zero RTF.
                             total_samples = len(data_payload) // (sample_width * channels)
                 else:
                     if total_pcm_bytes % (sample_width * channels):
@@ -3367,8 +3346,8 @@ async def async_request_openai_audio_speech(
                         channels=channels,
                         sample_width=sample_width,
                         request_tag=getattr(request_func_input, "request_id", None),
-                        # The manifest must name the text the server actually
-                        # received: --extra-body may override the dataset's input.
+                        # --extra-body may override the dataset's input; the
+                        # manifest must name the text the server received.
                         prompt=str(payload.get("input", request_func_input.prompt) or ""),
                         ttfp_ms=output.audio_ttfp * 1000.0,
                         rtf=output.audio_rtf,
@@ -4655,9 +4634,7 @@ async def benchmark(
                 probe_task = asyncio.create_task(probe_loop())
 
             _prepare_omniinteract_batch(input_requests)
-            # With --num-warmups 0 there is no warmup flush; a readiness-check
-            # WAV save may still be running. Land it before the timer starts.
-            await _await_pending_audio_saves()
+            await _await_pending_audio_saves()  # readiness saves land pre-timer
             # Each run gets its own save subfolder (see _resolve_audio_save_run_dir).
             _BENCH_AUDIO_RUN_DIRS.clear()
             benchmark_start_time = time.perf_counter()

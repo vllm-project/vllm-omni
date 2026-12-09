@@ -194,8 +194,6 @@ class MockResponse:
     def __init__(self, status, chunks, delay_between_chunks=0, headers=None, delays=None):
         self.status = status
         self.reason = "OK" if status == 200 else "Error"
-        # The speech request function reads the format headers; without a
-        # value the read raises AttributeError and the request is marked failed.
         self.headers = headers or {}
         self._chunks = chunks
         self._delay = delay_between_chunks
@@ -960,10 +958,8 @@ async def test_audio_speech_stream_without_save_dir_writes_nothing(
 async def test_audio_speech_stream_saves_off_the_request_slot(
     mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, tmp_path
 ):
-    # [linzeshi]: awaiting the dump inline holds a concurrency slot (visible
-    # at --max-concurrency 1) and extends the timed window. The request
-    # function must return while the dump is still running; the timed run
-    # flushes the queue after the gather.
+    # [linzeshi]: an inline await holds a concurrency slot and extends the
+    # timed window; the queue must flush after the gather instead.
     import itertools
 
     from vllm_omni.benchmarks.patch import patch
@@ -1024,9 +1020,8 @@ def test_save_streamed_pcm_manifest_describes_exactly_one_run(tmp_path):
     lines = manifest_path.read_text(encoding="utf-8").strip().splitlines()
     assert len(lines) == 2
 
-    # A new bench process restarts the bench_*.wav index at 0001, so its first
-    # save must rewrite the manifest: stale lines must never outlive the wav
-    # set they describe.
+    # A fresh process restarts the index at 0001: the first save must
+    # rewrite the manifest so stale lines never outlive their wav set.
     patch._BENCH_AUDIO_MANIFEST_OPENED.discard(str(tmp_path))
     patch._save_streamed_pcm_as_wav(str(tmp_path), b"\x00\x00", request_tag="c", prompt="new-run", **kwargs)
     lines = manifest_path.read_text(encoding="utf-8").strip().splitlines()
@@ -1137,9 +1132,6 @@ async def test_audio_speech_stream_server_wav_is_handled_explicitly(
     # Metrics come from the RIFF header, not from raw-PCM framing of the bytes.
     assert output.audio_frames == 12000
     assert output.audio_duration == pytest.approx(0.25)
-    # RTF derives from the header duration: with the header misframed as PCM
-    # (12022 frames / 0.25046 s) this divisor would change, so any of the
-    # four combinations above catching the bug would break this equality.
     assert output.audio_rtf == pytest.approx((output.audio_latency or 0.0) / 0.25)
     if not save_audio:
         return
@@ -1147,8 +1139,6 @@ async def test_audio_speech_stream_server_wav_is_handled_explicitly(
     run_dir = Path(patch._BENCH_AUDIO_RUN_DIRS[str(tmp_path)])
     wavs = list(run_dir.glob("bench_*.wav"))
     assert len(wavs) == 1
-    # The server WAV is stored with its sample bytes and layout untouched;
-    # its sizes were already final, so the copy stays byte-identical.
     assert wavs[0].read_bytes() == wav_bytes
     # Reopening must agree with the manifest, not just with the bytes.
     with wave.open(wavs[0], "rb") as wav_file:
@@ -1192,9 +1182,8 @@ async def test_audio_speech_stream_streaming_wav_header_uses_received_payload(
         prompt_len=10,
         output_len=20,
     )
-    # The exact header the serving stack sends, then 0.25 s / 48 kHz mono of
-    # payload (12000 frames). The stream also splits the 12-byte magic after
-    # byte 8, so this exercises the boundary probe with a streaming header.
+    # Real serving header + 12000-frame payload; the stream also splits
+    # the 12-byte magic after byte 8.
     header = _create_wav_header(48000, 1, 16)
     assert len(header) == 44
     wav_bytes = header + _pcm_s16le_sine(0.5, 0.25)
@@ -1216,9 +1205,7 @@ async def test_audio_speech_stream_streaming_wav_header_uses_received_payload(
     wavs = list(run_dir.glob("bench_*.wav"))
     assert len(wavs) == 1
     saved = wavs[0].read_bytes()
-    # Sample bytes and chunk layout are untouched: "RIFF" magic, "WAVE"
-    # format tag, and the whole fmt chunk are byte-identical; only the two
-    # size fields are finalized.
+    # Only the two size fields are finalized; samples and layout untouched.
     assert saved[44:] == wav_bytes[44:]
     assert saved[:4] == wav_bytes[:4]
     assert saved[8:12] == wav_bytes[8:12]
@@ -1278,8 +1265,6 @@ async def test_wer_capture_on_wav_stream_passes_data_chunk_only(mocker: MockerFi
 
     assert output.success is True
     assert len(seen) == 1
-    # The normalizer gets exactly the data chunk: header bytes excluded, so
-    # the sample count matches the metrics (12000, not 12022).
     assert seen[0] == payload
     assert output.tts_output_pcm_bytes  # normalized 24 kHz bytes came back
 
@@ -1328,14 +1313,9 @@ async def test_continuity_starts_at_the_first_pcm_chunk_for_wav_streams(
     assert output.success is True
     assert output.audio_frames == 12000
     assert output.audio_duration == pytest.approx(0.25)
-    # The delayed first PCM chunk must not book an underrun: the clock
-    # starts when PCM arrives, not when the header did.
     assert output.audio_underrun_event_count == 0
     assert output.audio_underrun_s == pytest.approx(0.0)
     assert output.audio_continuity_ok is True
-    # TTFP is the first playable byte's arrival, not the RIFF header's:
-    # the header chunk lands immediately and the first PCM chunk 0.3 s
-    # later, so the manifest-visible TTFP must carry that delay.
     assert 0.25 <= output.audio_ttfp <= 0.45
     if not save_audio:
         return
@@ -1384,8 +1364,6 @@ async def test_continuity_and_ttfp_start_at_the_first_complete_frame(
     assert output.success is True
     assert output.audio_frames == 12000
     assert output.audio_duration == pytest.approx(0.25)
-    # Pre-fix, the lone first byte started both clocks at ~0 s and booked a
-    # 0.3 s underrun; now both start on the completing chunk.
     assert output.audio_underrun_event_count == 0
     assert output.audio_underrun_s == pytest.approx(0.0)
     assert output.audio_continuity_ok is True
