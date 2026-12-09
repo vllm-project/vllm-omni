@@ -1,3 +1,4 @@
+# Ming-Image Design-Layer on two GPUs: stage 0 on GPU 0, stage 1 (single-GPU tiled VAE) on GPU 1.
 pipeline: ming_image
 async_chunk: false
 
