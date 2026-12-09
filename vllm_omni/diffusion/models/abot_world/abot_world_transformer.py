@@ -69,9 +69,6 @@ def _rope_axis(max_seq_len: int, dim: int) -> tuple[torch.Tensor, torch.Tensor]:
     return phase.cos().float(), phase.sin().float()
 
 
-_RELATIVE_MAX_FRAME_ID = 20
-
-
 def _projection_prefix(prefix: str, name: str) -> str:
     return f"{prefix}.{name}" if prefix else name
 
@@ -150,6 +147,7 @@ class ABotRelativeRope:
     query_ref_tokens: int
     frame_tokens: int
     video_rope: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
+    max_frame_id: int
     ref_rope: tuple[torch.Tensor, torch.Tensor] | None = None
     window_slots: torch.Tensor | None = None
     _window_tables: dict[int, tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
@@ -157,7 +155,7 @@ class ABotRelativeRope:
     def window_rope(self, frames: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
         """Cos/sin of a ``frames``-frame window, built once per forward call and shared by every layer."""
         if frames not in self._window_tables:
-            frame_ids = torch.arange(frames, device=device).clamp(max=_RELATIVE_MAX_FRAME_ID)
+            frame_ids = torch.arange(frames, device=device).clamp(max=self.max_frame_id)
             self._window_tables[frames] = self.video_rope(frame_ids)
         return self._window_tables[frames]
 
@@ -1198,6 +1196,7 @@ class ABotWorldCausalTransformer3DModel(nn.Module):
                     dtype=torch.float32,
                     device=hidden_states.device,
                 ),
+                max_frame_id=self.config.local_attn_size - 1,
                 ref_rope=ref_rope,
             )
             sink_tokens = ref_tokens

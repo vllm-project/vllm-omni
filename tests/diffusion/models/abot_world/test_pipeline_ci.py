@@ -653,9 +653,10 @@ def test_default_geometry_follows_the_checkpoint(relative: bool, expected: tuple
     assert (parsed.height, parsed.width) == expected
 
 
-def test_camera_action_script_needs_one_chunk_per_generated_chunk() -> None:
+@pytest.mark.parametrize(("relative", "num_frames"), [(False, 21), (True, 25)])
+def test_camera_action_script_needs_one_chunk_per_generated_chunk(relative: bool, num_frames: int) -> None:
     with pytest.raises(ValueError, match="one action chunk per generated chunk"):
-        _parse(_parsing_pipeline(relative=True), num_frames=25, refs=None, script=_SCRIPT[:1])
+        _parse(_parsing_pipeline(relative=relative), num_frames=num_frames, refs=None, script=_SCRIPT[:1])
 
 
 class _NoOpTransformer:
