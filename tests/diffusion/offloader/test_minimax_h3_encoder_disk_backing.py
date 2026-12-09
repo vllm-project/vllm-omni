@@ -78,13 +78,14 @@ def test_loader_fails_closed_for_multi_rank_allgather() -> None:
     assert _select(nn.Identity(), _declaration(), dp_size=2, uses_allgather=True) == ()
 
 
-def test_loader_plans_rank_local_encoder_when_dit_uses_multirank_allgather() -> None:
-    # The encoder's own rank-local transport decides eligibility, so it still
-    # streams from checkpoint mmap under a multi-rank AllGather DiT instead of
-    # inheriting the DiT topology.
+def test_loader_plans_a_rank_local_encoder_when_the_dit_is_rank_local() -> None:
     encoder = nn.Identity()
 
     assert _select(encoder, _declaration(), dp_size=2, uses_allgather=False) == ((ENCODER_PATH, encoder),)
+
+
+def test_loader_fails_closed_when_the_dit_uses_multirank_allgather() -> None:
+    assert _select(nn.Identity(), _declaration(), dp_size=2, uses_allgather=False, dit_mmap_ready=False) == ()
 
 
 def test_loader_ignores_encoders_the_user_did_not_select() -> None:
