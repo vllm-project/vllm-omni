@@ -7,7 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -241,8 +241,8 @@ def w4a8_linear(
 
 def dispatch_expert_routes(
     indices: Tensor, num_experts: int, block_rows: int
-) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, tuple[int, ...]]:
-    """Build the expert-major routing buffers and copy the offsets to host once."""
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Build the expert-major routing buffers used by the Ascend projections."""
     selected = indices.flatten()
     valid = (selected >= 0) & (selected < num_experts)
     buckets = selected.masked_fill(~valid, 0).int()
@@ -255,20 +255,16 @@ def dispatch_expert_routes(
     tiles = (counts + block_rows - 1) // block_rows
     start = counts.new_zeros(1)
     token_indices = (order // max(indices.shape[1], 1)).int()
-    row_offsets = torch.cat((start, counts.cumsum(0, dtype=torch.int32)))
-    tile_offsets = torch.cat((start, tiles.cumsum(0, dtype=torch.int32)))
-    host_row_offsets = tuple(row_offsets.cpu().tolist()) if selected.numel() else (0,) * (num_experts + 1)
     return (
         token_indices,
         experts,
         reverse.view_as(indices),
-        row_offsets,
-        tile_offsets,
-        host_row_offsets,
+        torch.cat((start, counts.cumsum(0, dtype=torch.int32))),
+        torch.cat((start, tiles.cumsum(0, dtype=torch.int32))),
     )
 
 
-def _expert_row_batches(row_offsets: Sequence[int]) -> Iterator[tuple[list[tuple[int, int, int]], int]]:
+def _expert_row_batches(row_offsets: list[int]) -> Iterator[tuple[list[tuple[int, int, int]], int]]:
     """Bound each batch to eight experts and 4096 padded rows.
 
     An expert with more than 4096 rows runs alone. Within a batch the
@@ -296,22 +292,19 @@ def grouped_w4a8_into(
     group_scale: Tensor,
     channel_scale: Tensor,
     inv_smooth: Tensor,
-    routing: ExpertRouting,
+    row_offsets: Tensor,
+    token_indices: Tensor | None,
     output: Tensor,
-    *,
-    gather: bool,
 ) -> None:
     """Unpack bounded batches of experts with similar token counts."""
-    assert routing.host_row_offsets is not None
-    row_offsets = routing.row_offsets
-    for batch, max_rows in _expert_row_batches(routing.host_row_offsets):
+    for batch, max_rows in _expert_row_batches(row_offsets.cpu().tolist()):
         expert_ids = torch.tensor([expert for expert, _, _ in batch], device=x.device)
         first_rows = row_offsets.index_select(0, expert_ids)
         last_rows = row_offsets.index_select(0, expert_ids + 1) - 1
         lanes = torch.arange(max_rows, device=x.device)
         rows = torch.minimum(first_rows[:, None] + lanes, last_rows[:, None]).flatten()
-        if gather:
-            rows = routing.token_indices.index_select(0, rows).long()
+        if token_indices is not None:
+            rows = token_indices.index_select(0, rows).long()
         values = x.index_select(0, rows).reshape(len(batch), max_rows, x.shape[-1])
         results = w4a8_linear(
             values,
@@ -434,8 +427,7 @@ def native_g16_moe(
 
     if gather:
         x = x.index_select(0, routing.token_indices.long())
-    offsets = routing.host_row_offsets
-    assert offsets is not None
+    offsets = routing.row_offsets.cpu().tolist()
     expert_count = group_scale.shape[0]
     result = x.new_empty((x.shape[0], channel_scale.shape[-1]))
     for first in range(0, expert_count, 16):

@@ -46,7 +46,6 @@ class ExpertRouting(NamedTuple):
     reverse_indices: Tensor  # [tokens, top_k] -> dispatched row
     row_offsets: Tensor
     tile_offsets: Tensor  # [experts + 1], exclusive prefix of row tiles
-    host_row_offsets: tuple[int, ...] | None = None
 
 
 def expert_tile_rows(rows: int, experts: int, device: torch.device | None = None) -> int:
@@ -343,9 +342,9 @@ def grouped_w4a8_linear(
             group_scale,
             channel_scale,
             inv_smooth,
-            routing,
+            routing.row_offsets,
+            routing.token_indices if gather else None,
             output,
-            gather=gather,
         )
         return output
     if rows:

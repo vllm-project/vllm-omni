@@ -207,7 +207,7 @@ def test_vidu_pro_w4a8_linear(device: torch.device, width: int, columns: int) ->
 
 
 @pytest.mark.parametrize("device", [_ASCEND], indirect=True)
-def test_vidu_pro_routed_w4a8(device: torch.device, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_vidu_pro_routed_w4a8(device: torch.device) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import dispatch, grouped_w4a8_linear
     from vllm_omni.diffusion.models.vidu_s3.kernels.shuffle_weighted_sum import shuffle_weighted_sum
 
@@ -225,26 +225,15 @@ def test_vidu_pro_routed_w4a8(device: torch.device, monkeypatch: pytest.MonkeyPa
                 values = _pro_reference(x[token : token + 1], expanded[expert], channel[expert], smooth[expert])
                 expected[token] += values[0].float() * weights[token, slot]
 
+    routing = dispatch(indices.to(device), len(packed))
+    assert routing.row_offsets.cpu().tolist() == [0, 5, 7, 7, 10, 11, 12, 13, 14, 16, 17, 18, 18]
+    assert routing.reverse_indices[3].cpu().tolist() == [-1, -1]
     x_npu, packed_npu, groups_npu, channel_npu, smooth_npu = (
         value.to(device) for value in (x, packed, groups, channel, smooth)
     )
-    original_cpu = torch.Tensor.cpu
-    host_copies = []
-
-    def record_host_copy(tensor, *args, **kwargs):
-        host_copies.append(tensor)
-        return original_cpu(tensor, *args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(torch.Tensor, "cpu", record_host_copy)
-        routing = dispatch(indices.to(device), len(packed))
-        routed = grouped_w4a8_linear(x_npu, packed_npu, groups_npu, channel_npu, smooth_npu, routing, gather=True)
-        gathered = x_npu.index_select(0, routing.token_indices.long())
-        already_routed = grouped_w4a8_linear(gathered, packed_npu, groups_npu, channel_npu, smooth_npu, routing)
-
-    assert len(host_copies) == 1 and host_copies[0] is routing.row_offsets
-    assert routing.host_row_offsets == (0, 5, 7, 7, 10, 11, 12, 13, 14, 16, 17, 18, 18)
-    assert routing.reverse_indices[3].cpu().tolist() == [-1, -1]
+    routed = grouped_w4a8_linear(x_npu, packed_npu, groups_npu, channel_npu, smooth_npu, routing, gather=True)
+    gathered = x_npu.index_select(0, routing.token_indices.long())
+    already_routed = grouped_w4a8_linear(gathered, packed_npu, groups_npu, channel_npu, smooth_npu, routing)
     torch.testing.assert_close(already_routed.cpu(), routed.cpu(), rtol=0, atol=0)
 
     actual = torch.empty(expected.shape, dtype=x.dtype, device=device)
