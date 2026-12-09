@@ -15,6 +15,7 @@ import vllm_omni.diffusion.models.hunyuan_image3.request_layout as hy3_layout_mo
 from tests.diffusion.attention.test_attention_schedule_candidates import _make_metadata_candidate
 from vllm_omni.diffusion.attention.schedule import (
     AttentionScheduleRange,
+    AttentionScheduleTrace,
     InvalidAttentionScheduleError,
     parse_attention_sigma_schedule,
 )
@@ -654,6 +655,9 @@ def test_scheduled_step_requests_run_separately_with_their_own_progress(monkeypa
     records: list = []
     pipeline = _recording_step_pipeline(monkeypatch, records)
     states = [_scheduled_state("req-a", 2, 8, 1.0), _scheduled_state("req-b", 5, 10, 2.0)]
+    traces = [AttentionScheduleTrace() for _ in states]
+    for state, trace in zip(states, traces, strict=True):
+        state.attention_schedule_trace = trace
 
     with _denoise_context(_STEP_SCHEDULE, stale_timestep=0.9, stale_total=99) as ctx:
         out = pipeline.denoise_step(InputBatch.make_batch(states))
@@ -665,6 +669,8 @@ def test_scheduled_step_requests_run_separately_with_their_own_progress(monkeypa
     ]
     torch.testing.assert_close(out, torch.tensor([[10.0], [20.0]]))
     assert after == (None, 99, 0.9, None)
+    assert traces[0].ranges == []
+    assert traces[1].ranges == [AttentionScheduleRange(5, 6, "sparse")]
 
 
 def test_scheduled_step_rejects_a_scheduler_it_cannot_normalize(monkeypatch):

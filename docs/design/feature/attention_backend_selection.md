@@ -159,6 +159,8 @@ missing-kernel errors remain startup failures, not runtime fallbacks.
 Use a new backend for a new provider/capability contract. `custom_attention`
 instead owns communication and requires `skip_sequence_parallel=True`.
 
+## MiniMax-H3 SLA
+
 `SLA_ATTN` is an NPU-only provider contract for MiniMax-H3. Its implementation
 owns the MindIE-SD call, while each H3 attention block registers that same
 provider module as `sla_module` so checkpoint loading and offload include
@@ -178,6 +180,10 @@ preserves `sla_module.proj_l` ownership. Pure Ulysses uses the shared dispatcher
 Ring, AllGather-KV, reference isolation/reuse,
 and attention schedules are rejected. No dense fallback or training-specific
 token routing is introduced. See the [SLA guide](../../user_guide/diffusion/attention_backends/sla_attn.md).
+
+## MindIE-SD benchmarking
+
+The shared diffusion `Attention` layer dispatches eligible RainFusion self-attention to SD. H3 can relabel tokens before sharding; SD owns both A2A directions and the SP coordinator drains its state before teardown. Reference isolation declines delegation before allocation and rejects hoisting; incompatible reordered calls raise. See the [configuration contract](../../user_guide/diffusion/parallelism/mindiesd.md). Record hot synchronized DiT/E2E samples, inputs, topology, revisions and SDK path evidence; CPU tests do not qualify NPU numerics or performance.
 
 ## Adding or changing a backend
 

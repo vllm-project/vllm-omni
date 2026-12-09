@@ -57,6 +57,7 @@ from vllm_omni.model_executor.models.sage_interaction.duplex.delegation import (
     MAX_TOOL_RESULT_CHARS,
     SAGE_INTERACTION_DEFAULT_INSTRUCTIONS,
     encode_tool_result_tokens,
+    extract_delegate_query,
     format_delegate_result_payload,
 )
 
@@ -574,6 +575,7 @@ class SageInteractionDuplexPlugin(MiniCPMO45DuplexPlugin):
                     }
                     post_ids = [tid for tid in unit_ids[delegate_pos + 1 :] if tid not in terminators]
                     delegate_text = self._decode_delegate_tokens(post_ids, completion=completion)
+                    query = extract_delegate_query(delegate_text)
                     metadata = dict(output_metadata)
                     for key, value in special_token_ids.items():
                         metadata.setdefault(f"meta.{key}", value)
@@ -583,6 +585,8 @@ class SageInteractionDuplexPlugin(MiniCPMO45DuplexPlugin):
                             "duplex_native_decision": "delegate",
                             "delegate_token_ids": post_ids,
                             "delegate_text": delegate_text,
+                            "delegate_query": query,
+                            "model_listen": query is None,
                         }
                     )
                     return DuplexOutputDecision(
@@ -600,16 +604,17 @@ class SageInteractionDuplexPlugin(MiniCPMO45DuplexPlugin):
         )
 
     def _decode_delegate_tokens(self, token_ids: list[int], *, completion: object | None) -> str:
-        if token_ids:
-            tokenizer = next((tok for tok in self._tokenizers.values() if tok is not None), None)
-            decode = getattr(tokenizer, "decode", None)
-            if callable(decode):
-                try:
-                    return str(decode(token_ids, skip_special_tokens=True))
-                except TypeError:
-                    return str(decode(token_ids))
-                except (ValueError, RuntimeError):
-                    pass
+        if not token_ids:
+            return ""
+        tokenizer = next((tok for tok in self._tokenizers.values() if tok is not None), None)
+        decode = getattr(tokenizer, "decode", None)
+        if callable(decode):
+            try:
+                return str(decode(token_ids, skip_special_tokens=True))
+            except TypeError:
+                return str(decode(token_ids))
+            except (ValueError, RuntimeError):
+                pass
         if completion is not None:
             raw_text = getattr(completion, "text", None)
             if isinstance(raw_text, str):
