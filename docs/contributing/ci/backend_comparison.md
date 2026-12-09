@@ -142,9 +142,11 @@ MiniMax-H3 T2VA uses the same diffusion image on `h100_4`. The job resolves
 5.0, task `t2va`, one warmup and three measured requests at concurrency 1.
 SGLang serves fl2va weights with TP 2, Ulysses 2, `--performance-mode speed`,
 and torch.compile off. Cache-DiT stays off because `--cache-dit-config` is
-unset. The NPU row is not scheduled. Issue 192 names 910C with laser attention,
-a resident DiT, and text-encoder layerwise offload, but this pipeline's A3
-image is sglang-omni 0.5.23 rather than SGLang Diffusion 1.0.0.
+unset. The measured 4×910B1 recipe (TP 1, SP 4, Ulysses 4, laser attention,
+resident DiT) is an unscheduled candidate in
+`tests/dfx/perf/adapters/minimax_h3_t2va_npu_4.json`. It is not a weekly or
+NPU step. This pipeline's A3 image stays sglang-omni 0.5.23 rather than
+SGLang Diffusion 1.0.0 or `quay.io/ascend/sglang:main-cann9.0.0-910b`.
 
 Rows without a matching source stay off this schedule: Qwen3-TTS 1-card C1,
 the older Qwen-Image rows, Wan2.2, and lingbot

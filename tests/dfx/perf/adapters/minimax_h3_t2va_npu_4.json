@@ -1,0 +1,86 @@
+{
+  "source": {
+    "file": "tests/dfx/perf/tests/test_minimax_h3_vllm_omni.json",
+    "test_name": "test_minimax_h3_t2v_partial_hsdp_50step_4gpu",
+    "benchmark_name": "1344x768_duration5_steps50",
+    "model": "MiniMaxAI/MiniMax-H3",
+    "hardware": {"resource": "H100", "num_cards": 4},
+    "backend": null,
+    "endpoint": "/v1/videos"
+  },
+  "test_name": "test_sglang_minimax_h3_t2va_npu_4",
+  "server_type": "sglang-diffusion",
+  "server_params": {
+    "serve_args": {"config": "tests/dfx/perf/deploy/sgl_minimax_h3_t2va_npu_4.yaml"}
+  },
+  "source_deploy": {
+    "profile": "minimax-h3-t2va",
+    "expected": {
+      "serve_args": {
+        "trust-remote-code": true,
+        "task-type": "fl2va",
+        "num-gpus": 4,
+        "usp": 4,
+        "ring": 1,
+        "use-hsdp": true,
+        "hsdp-shard-size": 4,
+        "text-encoder-tp-size": 4,
+        "vae-patch-parallel-size": 4,
+        "vae-parallel-mode": "tile",
+        "vae-use-tiling": true,
+        "stage-init-timeout": 1800,
+        "init-timeout": 1800,
+        "enable-diffusion-pipeline-profiler": true,
+        "hsdp-shard-layers": 18
+      }
+    },
+    "target_serve_args": {
+      "backend": "sglang",
+      "model-type": "diffusion",
+      "model-variant": "fl2va",
+      "num-gpus": 4,
+      "tp-size": 1,
+      "sp-degree": 4,
+      "ulysses-degree": 4,
+      "ring-degree": 1,
+      "attention-backend": "laser_attn",
+      "dit-cpu-offload": false,
+      "component-residency": "text_encoder=layerwise-offload",
+      "component-precisions.text_encoder": "bf16",
+      "enable-torch-compile": false,
+      "minimax-h3-adaln-online": true,
+      "vae-config.use-parallel-decode": true,
+      "vae-config.use-parallel-tiling": true,
+      "vae-config.parallel-decode-mode": "tiled"
+    }
+  },
+  "hardware_override": {
+    "expected": {
+      "platform": "cuda",
+      "resource": "H100",
+      "num_cards": 4
+    },
+    "value": {
+      "platform": "npu",
+      "resource": "A2",
+      "num_cards": 4
+    },
+    "reason": "The measured SGLang run is 4x910B1, which this repo labels A2. Card count stays 4. The A3 comparison image is a different pin and this candidate is not scheduled on it."
+  },
+  "result_metadata": {
+    "comparison_status": "candidate",
+    "resolution": "1344x768",
+    "num_inference_steps": 50,
+    "comparison_gaps": [
+      "Measured 2026-12-08 on 4x910B1 with quay.io/ascend/sglang:main-cann9.0.0-910b. SGLang serve is fl2va, 4 NPUs, TP 1, SP 4, Ulysses 4, ring 1, attention-backend laser_attn, dit-cpu-offload false, component-residency text_encoder=layerwise-offload, component-precisions.text_encoder bf16, enable-torch-compile false, minimax-h3-adaln-online true, and VAE parallel tiled decode. Cache-DiT stays off because --cache-dit-config is unset. This is the measured recipe, not issue 192 TP 2 / SP 2.",
+      "No source case in this checkout matches the measured vLLM resident serve (DiT resident, text-encoder layer offload, AdaLN host offload, USP4, no HSDP, no DLO). test_minimax_h3_t2v_resident_50step_4npu_a3 is absent. The resolver audits the only existing 50-step custom T2VA workload, test_minimax_h3_t2v_partial_hsdp_50step_4gpu. That H100 partial-HSDP serve is not rewritten and is not copied onto SGLang.",
+      "The client stays that vLLM-Omni workload and run_benchmark.py: tests/assets/minimax_h3/perf_t2va.jsonl, 1344x768, num_inference_steps 50, seed 1101, flow_shift 12.0, extra_params task t2va, duration 5.0, aspect_ratio 16:9, audio_flow_shift 3.0, concurrency 1, one warmup and three measured requests, endpoint /v1/videos. The adapter adds target {short_edge: 768, aspect_ratio: 16:9, duration_seconds: 5.0}, conditions [], and seconds 5. task and audio_flow_shift stay inside the source extra_params string. npu_bench.py is not the CI client.",
+      "Unscheduled candidate. The A3 comparison image stays the sglang-omni 0.5.23 pin and is not replaced by quay.io/ascend/sglang:main-cann9.0.0-910b. No weekly or NPU step references this adapter. The measured container also bind-mounts an AdaLN cache probe patch that is not in this tree."
+    ]
+  },
+  "extra_body_additions": {
+    "target": {"short_edge": 768, "aspect_ratio": "16:9", "duration_seconds": 5.0},
+    "conditions": [],
+    "seconds": 5
+  }
+}
