@@ -2,11 +2,50 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Ascend kernel and layout adapters for Vidu S3."""
 
+from __future__ import annotations
+
+import hashlib
+import json
+import math
 from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
-from torch import Tensor
+from torch import Tensor, nn
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import ExpertRouting
+
+
+@contextmanager
+def fast_runtime_settings() -> Iterator[None]:
+    """Use ACLNN kernels for this request and restore the TorchNPU process settings."""
+    import torch_npu
+
+    with ExitStack() as restore:
+        # TorchNPU exposes the internal-format flag via a write-only property.
+        if torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") != b"disable":
+            restore.callback(setattr, torch.npu.config, "allow_internal_format", True)
+            torch.npu.config.allow_internal_format = False
+        if not torch.npu.is_jit_compile_false():
+            restore.callback(torch.npu.set_compile_mode, jit_compile=True)
+            torch.npu.set_compile_mode(jit_compile=False)
+        yield
+
+
+def fused_swiglu(projected: Tensor) -> Tensor:
+    import torch_npu
+
+    return torch_npu.npu_swiglu(projected, dim=-1)
+
+
+def refiner_rms_norm(values: Tensor) -> Tensor:
+    import torch_npu
+
+    return torch_npu.npu_rms_norm(values.contiguous(), values.new_ones(values.shape[-1]), epsilon=1e-6)[0]
 
 
 def _quantize_int8(values: Tensor, scales: Tensor) -> Tensor:
@@ -57,9 +96,22 @@ def groupwise_int8_linear(
     return result.to(flat.dtype)
 
 
-def fused_attention_bnsd(query: Tensor, key: Tensor, value: Tensor) -> Tensor:
+def fused_attention_bnsd(query: Tensor, key: Tensor, value: Tensor, *, fast: bool = False) -> Tensor:
     """Run unmasked BNSD attention with the Ascend fused operator."""
     import torch_npu
+
+    if fast and query.dtype == torch.bfloat16 and max(query.shape[-2], key.shape[-2]) <= 65535:
+        return torch_npu.npu_fused_infer_attention_score(
+            query.contiguous(),
+            key.contiguous(),
+            value.contiguous(),
+            num_heads=query.shape[1],
+            num_key_value_heads=key.shape[1],
+            input_layout="BNSD",
+            scale=query.shape[-1] ** -0.5,
+            pre_tokens=65535,
+            next_tokens=65535,
+        )[0]
 
     return torch_npu.npu_fusion_attention(
         query.contiguous(),
@@ -128,6 +180,25 @@ def apply_grouped_rotary(
     return torch.cat([part.to(dtype) for part in rotated], dim=-1)
 
 
+def _unpack_w4a8_weights(weight: Tensor, group_scale: Tensor, padded_k: int) -> Tensor:
+    """Expand sign-magnitude K128/G16 weights using integer-exact FP16 arithmetic."""
+    blocks = (*weight.shape[:-1], padded_k // 128)
+    packed = weight.view(*blocks, 4, 16).half()
+    scales = group_scale.view(*blocks, 2, 4, 1).half()
+    upper = torch.floor(packed * (1.0 / 16))
+    lower = packed - 16 * upper
+    del packed
+
+    low_sign = torch.floor(lower * (1.0 / 8))
+    high_sign = torch.floor(upper * (1.0 / 8))
+    low = (lower - 8 * low_sign) * (1 - 2 * low_sign) * scales.select(-3, 0)
+    high = (upper - 8 * high_sign) * (1 - 2 * high_sign) * scales.select(-3, 1)
+    # Keep the modulo-256 result of the uint8 product and int8 sign in the reference.
+    low = low - 256 * torch.floor((low + 128) * (1.0 / 256))
+    high = high - 256 * torch.floor((high + 128) * (1.0 / 256))
+    return torch.stack((low, high), dim=-3).to(torch.int8).view(*weight.shape[:-1], padded_k)
+
+
 def w4a8_linear(
     flat: Tensor,
     weight: Tensor,
@@ -143,15 +214,7 @@ def w4a8_linear(
     import torch_npu
 
     padded_k = inv_smooth.shape[-1]
-    blocks = (*weight.shape[:-1], padded_k // 128)
-    packed = weight.view(*blocks, 4, 16)
-    scales = group_scale.view(*blocks, 2, 4, 1)
-    low = ((packed & 7) * scales.select(-3, 0)).to(torch.int8)
-    high = (((packed >> 4) & 7) * scales.select(-3, 1)).to(torch.int8)
-    low = torch.where((packed & 8) != 0, -low, low)
-    high = torch.where((packed & 128) != 0, -high, high)
-    unpacked = torch.stack((low, high), dim=-3).view(*weight.shape[:-1], padded_k)
-    del low, high
+    unpacked = _unpack_w4a8_weights(weight, group_scale, padded_k)
 
     values = flat.float() * inv_smooth[..., None, : flat.shape[-1]]
     row_scale = values.abs().amax(dim=-1, keepdim=True).clamp_min_(1.0e-8) * (1.0 / 127.0)
@@ -257,3 +320,128 @@ def shuffle_weighted_sum(
         values = inputs.index_select(0, indices.clamp(0, rows - 1).long()).float()
         total.add_(values.mul_(factors[:, None]).masked_fill_(~active[:, None], 0))
     output.copy_(total)
+
+
+def native_int8_linear(x: Tensor, weight: Tensor, scale: Tensor, group_size: int) -> Tensor:
+    """Use BF16 activations with pretransposed groupwise INT8 weights."""
+    import torch_npu
+
+    flat = x.reshape(-1, x.shape[-1]).bfloat16().contiguous()
+    output = torch_npu.npu_weight_quant_batchmatmul(flat, weight, scale, antiquant_group_size=group_size)
+    return output.reshape(*x.shape[:-1], weight.shape[-1]).to(x.dtype)
+
+
+def load_native_w4_cache(model: nn.Module, checkpoint: Path, root: Path, *, tp_rank: int, tp_size: int) -> None:
+    """Replace eligible CPU weight buffers with this rank's packed native layout."""
+    from vllm_omni.diffusion.models.vidu_s3.layers import GroupedW4A8Linear, W4A8Linear
+
+    manifest = json.loads((root / "manifest.json").read_text())
+    checkpoint_sha = hashlib.sha256(checkpoint.read_bytes()).hexdigest()
+    if manifest["schema"] != 1 or manifest["source_index_sha256"] != checkpoint_sha:
+        raise ValueError("The Vidu G16 cache does not belong to the selected checkpoint")
+    for name, module in model.named_modules():
+        if not isinstance(module, (W4A8Linear, GroupedW4A8Linear)):
+            continue
+        entry = manifest["weights"].get(f"{name}.weight")
+        if entry is None:
+            continue
+        expected = tuple(module.weight.shape)
+        original = tuple(entry["checkpoint_shape"])
+        if original not in (expected, (tp_size, *expected)):
+            raise ValueError(f"Vidu G16 checkpoint shape differs for {name}")
+        channels, half_k = original[-2:]
+        packed_shape = (*original[:-2], half_k * 2, channels // 8)
+        filename = entry["filename"]
+        if (
+            channels % 8
+            or half_k % 64
+            or tuple(entry["vendor_shape"]) != packed_shape
+            or filename != f"{name}.weight.i32"
+            or not 0 <= entry["max_group_scale"] <= 18
+        ):
+            raise ValueError(f"Invalid Vidu G16 cache layout for {name}")
+        path = root / filename
+        count = math.prod(packed_shape)
+        if path.stat().st_size != 4 * count:
+            raise ValueError(f"Invalid Vidu G16 cache size for {name}")
+        stored = torch.from_file(str(path), shared=False, size=count, dtype=torch.int32).view(packed_shape)
+        if original != expected:
+            stored = stored[tp_rank]
+        module.weight = stored.unsqueeze(0) if stored.ndim == 2 else stored
+
+
+def native_g16_linear(
+    flat: Tensor, weight: Tensor, group_scale: Tensor, channel_scale: Tensor, inv_smooth: Tensor
+) -> Tensor:
+    """Apply one cache-backed G16 projection using BF16 activations."""
+    import torch_npu
+
+    smooth = inv_smooth[: flat.shape[-1]]
+    values = (flat.float() * smooth).bfloat16()
+    if values.shape[-1] != inv_smooth.shape[-1]:
+        values = F.pad(values, (0, inv_smooth.shape[-1] - values.shape[-1]))
+    scale = (group_scale.float() * channel_scale[:, None]).T.contiguous().bfloat16()[None]
+    ends = torch.tensor([values.shape[0]], dtype=torch.int64, device=flat.device)
+    return torch_npu.npu_grouped_matmul(
+        [values.contiguous()],
+        [weight],
+        antiquant_scale=[scale],
+        group_list=ends,
+        group_type=0,
+        split_item=2,
+        group_list_type=0,
+        output_dtype=torch.bfloat16,
+    )[0].to(flat.dtype)
+
+
+def native_g16_moe(
+    x: Tensor,
+    weight: Tensor,
+    group_scale: Tensor,
+    channel_scale: Tensor,
+    inv_smooth: Tensor,
+    routing: ExpertRouting,
+    *,
+    gather: bool,
+) -> Tensor:
+    """Run native grouped matmuls with at most 16 expert weights gathered at once."""
+    import torch_npu
+
+    if gather:
+        x = x.index_select(0, routing.token_indices.long())
+    offsets = routing.row_offsets.cpu().tolist()
+    expert_count = group_scale.shape[0]
+    result = x.new_empty((x.shape[0], channel_scale.shape[-1]))
+    for first in range(0, expert_count, 16):
+        stop = min(first + 16, expert_count)
+        start_row, stop_row = offsets[first], offsets[stop]
+        if stop_row == start_row:
+            continue
+        active = [expert for expert in range(first, stop) if offsets[expert] < offsets[expert + 1]]
+        members = torch.tensor(active, dtype=torch.int64, device=x.device)
+        values = x[start_row:stop_row]
+        inverse = inv_smooth.index_select(0, routing.expert_indices[start_row:stop_row].long())[:, : x.shape[-1]]
+        values = (values.float() * inverse).bfloat16().contiguous()
+        if values.shape[-1] != inv_smooth.shape[-1]:
+            values = F.pad(values, (0, inv_smooth.shape[-1] - values.shape[-1]))
+        scale = (
+            (group_scale.index_select(0, members).float() * channel_scale.index_select(0, members)[..., None])
+            .transpose(1, 2)
+            .contiguous()
+            .bfloat16()
+        )
+        weights = weight.index_select(0, members).contiguous()
+        ends = torch.tensor([offsets[e + 1] - start_row for e in active], dtype=torch.int64, device=x.device)
+        result[start_row:stop_row].copy_(
+            torch_npu.npu_grouped_matmul(
+                [values],
+                [weights],
+                antiquant_scale=[scale],
+                group_list=ends,
+                group_type=0,
+                split_item=2,
+                group_list_type=0,
+                output_dtype=torch.bfloat16,
+            )[0]
+        )
+    return result

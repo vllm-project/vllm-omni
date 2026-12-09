@@ -138,3 +138,43 @@ H.264 frames at 24 fps, or about 1.04 seconds of video.
 
 These runs cover short offline generation. Longer clips and real-time
 interaction require separate validation.
+
+## Experimental Avatar acceleration
+
+Set `VIDU_ASCEND_FAST_MODE=1` before starting the Ascend worker. The mode
+uses BF16 activations with the checkpoint's groupwise INT8 weights, runs
+AdaLN precomputation on the device and overlaps the MP4 encode with generation.
+The optional Pro packed layout also uses BF16 activations with the original
+4-bit weights and G16 scales. Outputs can differ from the default path.
+
+For Mini, set `task = "avatar"`, `size = "mini"`, and change the example
+to `model_config["text_encoder_device"] = "npu:1"` and `parallelism = {}`.
+Expose two 910B4 devices. One runs video generation and the other runs
+T5Gemma and DAC audio conditioning.
+
+For Pro, expose four 910B4 devices and keep TP4. Create the native layout
+once from the local, indexed Avatar Pro backbone. Run from the repository
+root on the host with a C++17 compiler and OpenMP.
+
+```bash
+g++ -std=c++17 -O3 -shared -fPIC -fopenmp \
+  vllm_omni/platforms/npu/models/vidu_s3_prepack.cc -o /tmp/vidu_g16_pack.so
+python vllm_omni/platforms/npu/models/vidu_s3_prepack.py \
+  /path/to/Vidu-S3/avatar-pro/backbone/quantized \
+  /path/to/new-vidu-g16-cache /tmp/vidu_g16_pack.so
+export VIDU_G16_PREPACK_DIR=/path/to/new-vidu-g16-cache
+export VIDU_ASCEND_FAST_MODE=1
+```
+
+The cache is separate from the snapshot and needs approximately 67 GB for
+the released Avatar Pro weights. Use a new cache directory each time the
+checkpoint changes. The runtime can reuse the cache across process starts.
+
+To reproduce the long Avatar benchmark with the
+[official example assets](https://github.com/shengshu-ai/Vidu-S3/tree/main/assets),
+use `avatar_example_image.png`, `avatar_example_audio.wav`, and
+`json.loads(Path("avatar_example_prompt.json").read_text())` as the image,
+audio, and prompt. Set `num_frames=241`, `seed=42`, and
+`backbone_resolution="512"`. Time `omni.generate` after engine startup and
+validate the completed MP4 with both commands above. The resulting
+768 × 1376 video has 241 frames at 24 fps and 48 kHz AAC.

@@ -175,6 +175,22 @@ def _pro_reference(x: torch.Tensor, weight: torch.Tensor, channel: torch.Tensor,
     return ((quantized @ weight.T).float() * scale * channel).to(x.dtype)
 
 
+@pytest.mark.parametrize("device", [_ASCEND], indirect=True)
+def test_vidu_pro_w4a8_unpack_preserves_signed_byte_wrapping(device: torch.device) -> None:
+    from vllm_omni.platforms.npu.models.vidu_s3 import _unpack_w4a8_weights
+
+    byte = torch.arange(256, dtype=torch.int32)
+    scale = torch.arange(256, dtype=torch.int32)
+    packed = byte[None, :, None].expand(256, 256, 64).to(torch.uint8).contiguous()
+    group_scale = scale[:, None, None].expand(256, 256, 8).to(torch.uint8).contiguous()
+    nibbles = torch.stack((byte % 16, byte // 16), dim=-1)
+    signed = nibbles % 8 * (1 - 2 * (nibbles // 8))
+    expected = (scale[:, None, None] * signed[None]).to(torch.int8).repeat_interleave(64, dim=-1)
+
+    actual = _unpack_w4a8_weights(packed.to(device), group_scale.to(device), 128)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(("width", "columns"), [(128, 128), (153, 29)])
 @pytest.mark.parametrize("device", [_ASCEND], indirect=True)
 def test_vidu_pro_w4a8_linear(device: torch.device, width: int, columns: int) -> None:

@@ -113,7 +113,11 @@ def _scatter_routes(
 
 def dispatch(indices: Tensor, num_experts: int) -> ExpertRouting:
     """Group accelerator int32/int64 top-k IDs into a fixed-size expert-major buffer."""
-    if indices.ndim != 2 or (indices.device.type != "npu" and not is_gpu_tensor(indices)) or indices.dtype not in (torch.int32, torch.int64):
+    if (
+        indices.ndim != 2
+        or (indices.device.type != "npu" and not is_gpu_tensor(indices))
+        or indices.dtype not in (torch.int32, torch.int64)
+    ):
         raise ValueError("dispatch requires an accelerator int32 or int64 [tokens, top_k] tensor")
     if num_experts <= 0:
         raise ValueError("num_experts must be positive")
@@ -298,7 +302,11 @@ def grouped_w4a8_linear(
     gather: bool = False,
 ) -> Tensor:
     """Apply contiguous K128/G16 expert weights with routing returned by dispatch."""
-    if x.ndim != 2 or (x.device.type != "npu" and not is_gpu_tensor(x)) or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+    if (
+        x.ndim != 2
+        or (x.device.type != "npu" and not is_gpu_tensor(x))
+        or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+    ):
         raise ValueError("Grouped W4A8 requires an accelerator floating-point activation matrix")
     if weight.ndim != 3 or min(weight.shape) < 1 or x.shape[1] < 1:
         raise ValueError("Grouped W4A8 requires nonempty [experts, N, packed K] weights")

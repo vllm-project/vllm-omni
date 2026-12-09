@@ -18,10 +18,11 @@ from .kernels.rope import (
     temporal_rotary,
     video_rotary,
 )
-from .layers import GatedMLP, Int8Linear, RMSNorm, TimestepEmbedding, vidu_attention
+from .layers import GatedMLP, Int8Linear, RMSNorm, TimestepEmbedding, move_adaln_to_device, vidu_attention
 from .utils import (
     ViduS3AvatarRefinerRequest,
     ViduS3EditingRefinerRequest,
+    ascend_fast_mode,
     gather_sequence,
     heads_to_sequence,
     is_gpu_collective_backend,
@@ -120,17 +121,19 @@ class ViduS3DenseRefiner(nn.Module):
             self.final_layer = FinalLayer(hidden, channels)
             self.upscaler = LatentUpscaler(channels, config["upscaler_channels"], config["upscaler_blocks"]).float()
         load_weights(self, self.path)
+        precompute_device = self.device if ascend_fast_mode(self.device) else torch.device("cpu")
+        if precompute_device.type == "npu":
+            move_adaln_to_device(self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer))
         with torch.no_grad(), torch.autocast("cpu", enabled=False):
             embeddings = tuple(
-                self.timestep_embed(torch.tensor([time], dtype=self.dtype, device="cpu")) for time in (0.0, 0.5)
+                self.timestep_embed(torch.tensor([time], dtype=self.dtype, device=precompute_device))
+                for time in (0.0, 0.5)
             )
             for block in self.vidu_blocks:
                 block.precompute_adaln(embeddings)
             self.final_layer.precompute_adaln(embeddings)
         self.timestep_embed = None
-        # load_weights() assigns CPU tensors; AdaLN precompute runs on CPU on
-        # purpose, then the finished module moves to its device as a whole.
-        self.to(self.device).eval().requires_grad_(False)
+        self.to(self.device, non_blocking=precompute_device.type == "npu").eval().requires_grad_(False)
         self.reset()
 
     @torch.inference_mode()
@@ -253,7 +256,12 @@ class ViduS3DenseRefiner(nn.Module):
 
 def refiner_affine(x, scale, residual=None, *, selector=None):
     values = x.float()
-    normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + 1e-6)
+    if ascend_fast_mode(x.device):
+        from vllm_omni.platforms.npu.models.vidu_s3 import refiner_rms_norm
+
+        normalized = refiner_rms_norm(values)
+    else:
+        normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + 1e-6)
     delta = (normalized * (scale if selector is None else scale[selector])).to(x.dtype)
     return delta if residual is None else residual + delta
 

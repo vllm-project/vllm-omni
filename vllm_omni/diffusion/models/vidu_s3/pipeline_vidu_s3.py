@@ -59,6 +59,7 @@ from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.parallel_state import get_sp_group, get_world_group
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.models.interface import SupportAudioInput, SupportAudioOutput, SupportImageInput
+from vllm_omni.diffusion.utils.media_utils import ChunkedMP4Encoder
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
@@ -78,6 +79,7 @@ from .utils import (
     ViduS3AvatarRefinerRequest,
     ViduS3EditingBackboneRequest,
     ViduS3EditingRefinerRequest,
+    ascend_fast_mode,
     parse_prompt_timeline,
     watermark_frames,
 )
@@ -205,6 +207,8 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         validate_parallelism(od_config, self.variant)
 
         self.device = get_local_device()
+        if self.task != "avatar" and ascend_fast_mode(self.device):
+            raise ValueError("VIDU_ASCEND_FAST_MODE is currently validated for Avatar only")
         self.loaded = False
 
         # Component holders; populated by ensure_loaded().
@@ -284,7 +288,8 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
 
         # ── audio components (Avatar only) ────────────────────────────────────
         if self.task == "avatar" and conditioning_rank:
-            self.audio_vae = DacAudioVAE(self.model_root / "audio_vae")
+            audio_device = self.text_encoder_device if ascend_fast_mode(self.device) else torch.device("cpu")
+            self.audio_vae = DacAudioVAE(self.model_root / "audio_vae", device=audio_device)
             local_w2v = self.model_root / "local" / "wav2vec"
             w2v_path = str(local_w2v) if local_w2v.is_dir() else HF_WAV2VEC
             self.speech_encoder = Wav2Vec2Encoder(w2v_path, device=self.device)
@@ -347,6 +352,14 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
     # ── forward ──────────────────────────────────────────────────────────────
 
     def forward(self, request: DiffusionRequestBatch) -> DiffusionOutput:
+        if ascend_fast_mode(self.device):
+            from vllm_omni.platforms.npu.models.vidu_s3 import fast_runtime_settings
+
+            with fast_runtime_settings():
+                return self._forward(request)
+        return self._forward(request)
+
+    def _forward(self, request: DiffusionRequestBatch) -> DiffusionOutput:
         self.ensure_loaded()
         if request.is_dummy_run():
             return DiffusionOutput(output=None)
@@ -478,6 +491,39 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
 
         # ── stage: refiner + causal VAE decode ────────────────────────────────
         output_rank = group.rank == 0
+        if task == "avatar" and ascend_fast_mode(self.device):
+            waveform = soundtrack.cpu().float().numpy() if output_rank else None
+            sample_rate = 48_000
+            encoder = (
+                ChunkedMP4Encoder(
+                    width=2 * w,
+                    height=2 * h,
+                    fps=24,
+                    crf="18",
+                    audio_waveform=waveform,
+                    audio_sample_rate=sample_rate,
+                )
+                if output_rank
+                else None
+            )
+            try:
+                self.refine_and_decode(
+                    task=task,
+                    windows=windows,
+                    reference=reference,
+                    audio_ref=audio_ref,
+                    seed=seed,
+                    num_frames=num_frames,
+                    output_rank=output_rank,
+                    encoder=encoder,
+                )
+                if encoder is None:
+                    return None, None
+                return encoder.finish(), sample_rate
+            finally:
+                if encoder is not None:
+                    encoder.abort()
+
         video_frames = self.refine_and_decode(
             task=task,
             windows=windows,
@@ -511,6 +557,7 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         seed: int,
         num_frames: int,
         output_rank: bool,
+        encoder: ChunkedMP4Encoder | None = None,
     ) -> list[torch.Tensor]:
         """Refine and causally decode every backbone window.
 
@@ -548,7 +595,12 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
                     reference = self.vae.encode(frames[:, :, -1:], image=True)
                 if output_rank and remaining > 0:
                     n = min(remaining, frames.size(2))
-                    video_frames.append(watermark_frames(frames[:, :, :n]).cpu())
+                    output = watermark_frames(frames[:, :, :n])
+                    if encoder is None:
+                        video_frames.append(output.cpu())
+                    else:
+                        rgb = output[0].permute(1, 2, 3, 0).clamp(-1, 1).mul(127.5).add(127.5).byte().cpu().numpy()
+                        encoder.push(rgb)
                     remaining -= n
                 start += lr.size(2)
         finally:

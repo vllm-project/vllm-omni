@@ -167,7 +167,11 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output):
 
 def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
     """Apply [N,K] INT8 weights with FP32 [N,K/G] scales; keep x's dtype and leading shape."""
-    if (x.device.type != "npu" and not is_gpu_tensor(x)) or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+    if (x.device.type != "npu" and not is_gpu_tensor(x)) or x.dtype not in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+    ):
         raise ValueError("INT8 linear requires accelerator FP16, BF16 or FP32 activations")
     k = x.shape[-1]
     if weight.ndim != 2 or weight_scale.ndim != 2:
@@ -340,7 +344,11 @@ def w4a8_linear(
     inv_smooth: Tensor,
 ) -> Tensor:
     """Apply the inverse-smoothed W4A8 projection with rowwise A8 quantization."""
-    if (x.device.type != "npu" and not is_gpu_tensor(x)) or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+    if (x.device.type != "npu" and not is_gpu_tensor(x)) or x.dtype not in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+    ):
         raise ValueError("W4A8 requires accelerator FP16, BF16 or FP32 activations")
     if x.ndim < 1 or x.shape[-1] < 1 or weight.ndim != 2 or weight.shape[0] < 1:
         raise ValueError("W4A8 requires a nonempty input dimension and a two-dimensional weight")

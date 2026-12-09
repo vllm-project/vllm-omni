@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -53,6 +54,11 @@ def resolve_gpu_device(
             return current_omni_platform.get_torch_device()
         return torch.device("cuda")
     return torch.device(device)
+
+
+def ascend_fast_mode(device: torch.device) -> bool:
+    """Use the experimental Avatar paths only in an explicitly configured NPU worker."""
+    return device.type == "npu" and os.getenv("VIDU_ASCEND_FAST_MODE") == "1"
 
 
 def is_gpu_device(device: torch.device) -> bool:

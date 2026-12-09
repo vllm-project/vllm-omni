@@ -197,7 +197,7 @@ def video_rotary(
 ) -> RotaryPhases:
     """Build all T/H/W tables in one launch, in frame/row/column raster order."""
     if device.type != "npu" and not is_gpu_device(device):
-        raise ValueError("RoPE requires a GPU or Ascend NPU device")
+        raise ValueError("RoPE requires a GPU device or an Ascend NPU device")
     if head_dim <= 0 or head_dim % 16:
         raise ValueError("Video RoPE requires a positive head dimension divisible by 16")
     grids = tuple(tuple(g) for g in grids)
@@ -250,7 +250,7 @@ def temporal_rotary(
 ) -> RotaryPhases:
     """Build an audio interval or a one-row full-head segment table."""
     if device.type != "npu" and not is_gpu_device(device):
-        raise ValueError("RoPE requires a GPU or Ascend NPU device")
+        raise ValueError("RoPE requires a GPU device or an Ascend NPU device")
     if dim <= 0 or dim % 2:
         raise ValueError("Temporal RoPE requires a positive even width")
     if device.type == "npu":
