@@ -64,8 +64,8 @@ from vllm_omni.diffusion.offloader.config import (
     resolve_offload,
 )
 from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery, PipelineModules
-from vllm_omni.diffusion.offloader.offload_plan import get_offload_plan
-from vllm_omni.diffusion.registry import initialize_model
+from vllm_omni.diffusion.offloader.offload_plan import BackingKind, OffloadPlan, get_offload_plan
+from vllm_omni.diffusion.registry import DiffusionModelRegistry, initialize_model
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.transformers_utils.repo_utils import hf_api
 
@@ -185,6 +185,21 @@ class _PreShardedHSDPLoadPlan:
     groups: list[_HSDPModuleLoadGroup]
     bindings: dict[str, TensorBinding]
     binding_names: frozenset[str]
+
+
+def _dit_modules_for_mmap_plan(modules: PipelineModules, plan: OffloadPlan | None) -> tuple[tuple[str, nn.Module], ...]:
+    """DiTs whose resolved backing keeps the checkpoint-mmap plan.
+
+    A DiT declaring ``PINNED`` (or a reserved ``DISK`` declaration the resolver
+    degrades) keeps the ordinary loader and pinned staging; planning it from
+    the checkpoint would leave meta parameters behind.
+    """
+    declared = plan.component_backing if plan is not None else {}
+    return tuple(
+        (name, dit)
+        for name, dit in zip(modules.dit_names, modules.dits)
+        if declared.get(name, BackingKind.CHECKPOINT_MMAP) is BackingKind.CHECKPOINT_MMAP
+    )
 
 
 class DiffusersPipelineLoader(HWRLoaderMixin):
@@ -753,15 +768,24 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             is_offline = getattr(quant_cfg, "data_type", None) == "mx_fp" or getattr(
                 quant_cfg, "is_checkpoint_quantized", False
             )
-            if not is_offline:
-                load_device = device.type
-                offload_after_quant = True
-                logger.info(
-                    "Online quantization with CPU offload, using %s for weight loading (will offload back to CPU)",
-                    load_device,
-                )
-            else:
+            if is_offline:
                 logger.info("Offline-quantized model with CPU offload, loading weights directly on CPU")
+            else:
+                pipeline_cls = None
+                if load_format == "default":
+                    pipeline_cls = DiffusionModelRegistry._try_load_model_cls(
+                        getattr(self.od_config, "model_class_name", None)
+                    )
+                supports_cpu_load = getattr(pipeline_cls, "supports_cpu_load_with_online_quantization", None)
+                if supports_cpu_load is not None and supports_cpu_load(quant_cfg, device):
+                    logger.info("Pipeline handles online quantization during CPU weight loading")
+                else:
+                    load_device = device.type
+                    offload_after_quant = True
+                    logger.info(
+                        "Online quantization with CPU offload, using %s for weight loading (will offload back to CPU)",
+                        load_device,
+                    )
 
         target_device = torch.device(load_device)
 
@@ -801,8 +825,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 dit_uses_allgather = dit_distributed_offload and resolved_offload.uses_allgather(DIT_COMPONENT)
                 tensor_parallel_size = int(self.parallel_config.tensor_parallel_size)
                 use_hsdp = bool(self.parallel_config.use_hsdp)
-                data_parallel_size = int(self.parallel_config.data_parallel_size)
-                sequence_parallel_size = int(self.parallel_config.sequence_parallel_size)
+                data_parallel_size = int(cast(int, self.parallel_config.data_parallel_size))
+                sequence_parallel_size = int(cast(int, self.parallel_config.sequence_parallel_size))
                 dlo_group_size = data_parallel_size if data_parallel_size > 1 else sequence_parallel_size
                 modules = ModuleDiscovery.discover(model)
                 plan = get_offload_plan(model)
@@ -844,6 +868,13 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     )
 
                 plan_result = None
+                # A DiT that resolves to PINNED (declared explicitly, or a
+                # reserved DISK declaration the resolver degrades) must keep the
+                # ordinary loader and its pinned staging. Planning it from the
+                # checkpoint would skip ordinary materialization while the
+                # backend's per-component eligibility keeps it out of mmap
+                # realization, leaving meta parameters behind.
+                dit_mmap_modules = _dit_modules_for_mmap_plan(modules, plan)
                 weight_sources = self._get_weight_sources(model)
                 hwr_state = None
                 if not self._force_canonical_load:
@@ -872,19 +903,25 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 hwr_active = hwr_state is not None
                 if hwr_active and hwr_state is not None:
                     self.host_weight_plan = cast(HostWeightPlan | None, hwr_state.get("plan"))
-                if dit_distributed_offload and not hwr_active and not self._force_canonical_load:
+                if (
+                    dit_distributed_offload
+                    and dit_mmap_modules
+                    and not hwr_active
+                    and not self._force_canonical_load
+                    and not (plan and plan.independently_managed_submodules)
+                ):
                     lora_backend = self.od_config.lora_backend
                     has_distilled_lora = lora_backend in (LoRABackend.DISTILL, "distill") and bool(
                         self.od_config.lora_path
                     )
                     plan_result = build_checkpoint_mmap_plan(
                         model,
-                        dit_modules=tuple(zip(modules.dit_names, modules.dits)),
+                        dit_modules=dit_mmap_modules,
                         sources=weight_sources,
                         model_path=str(self.od_config.model) or None,
                         tensor_parallel_size=tensor_parallel_size,
                         use_hsdp=use_hsdp,
-                        online_quantization=any(self._has_online_quant(dit) for dit in modules.dits),
+                        online_quantization=any(self._has_online_quant(dit) for _, dit in dit_mmap_modules),
                         has_distilled_lora=has_distilled_lora,
                     )
                     self.host_weight_plan = plan_result.plan
@@ -1210,10 +1247,11 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 module_device = next(module.parameters(), None)
                 if module_device is not None:
                     module_device = module_device.device
-                needs_device_move = module_device != target_device
+                postprocess_device = getattr(module, "_quant_weight_postprocess_device", target_device)
+                needs_device_move = module_device != postprocess_device
 
                 if needs_device_move:
-                    module.to(target_device)
+                    module.to(postprocess_device)
 
                 quant_method.process_weights_after_loading(module)
 
@@ -1986,6 +2024,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             enabled=True,
             hsdp_replicate_size=self.parallel_config.hsdp_replicate_size,
             hsdp_shard_size=self.parallel_config.hsdp_shard_size,
+            hsdp_shard_layers=self.parallel_config.hsdp_shard_layers,
             param_dtype=self.od_config.dtype,
         )
 
