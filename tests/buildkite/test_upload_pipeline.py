@@ -63,8 +63,8 @@ def _render(changed_files: list[str]) -> str:
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda :email: Nightly Collection & Email", None, None),
         (
             CUDA_BOOTSTRAP_STEPS,
-            "/ci-cuda nightly-omni-minicpmo-4-5-default-seed-tts",
-            "nightly-omni-minicpmo-4-5-default-seed-tts",
+            "/ci-cuda nightly-omni-minicpmo-4-5-async-seed-tts",
+            "nightly-omni-minicpmo-4-5-async-seed-tts",
             "image-build",
         ),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda unknown-job", None, None),
@@ -96,7 +96,7 @@ def test_comment_job_upload(monkeypatch, capsys, bootstrap, body, expected, imag
         assert args == ["buildkite-agent", "meta-data", "get", "buildkite:webhook"]
         return json.dumps({"action": "created", "comment": {"body": body}})
 
-    uploads = []
+    uploads: list[str] = []
     artifact_uploads = []
     monkeypatch.setattr(upload_pipeline, "_upload_shard_file_lists", lambda: artifact_uploads.append(len(uploads)))
     monkeypatch.setattr(runtime_shard, "_write_file_shards", lambda root, slug, bins: None)
@@ -139,7 +139,7 @@ def test_label_event_uses_regular_bootstrap(monkeypatch, bootstrap):
     monkeypatch.setenv("BUILDKITE_GITHUB_ACTION", "labeled")
     monkeypatch.setenv("BUILDKITE_PULL_REQUEST_LABELS", "ready")
     monkeypatch.setattr(sys, "argv", ["upload_pipeline.py", "--upload", str(bootstrap)])
-    uploads = []
+    uploads: list[str] = []
 
     def render_pipeline(path, *, force_all, e2e_only):
         assert path == upload_pipeline.ROOT / bootstrap

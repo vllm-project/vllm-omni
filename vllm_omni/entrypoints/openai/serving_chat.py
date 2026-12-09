@@ -161,6 +161,7 @@ from vllm_omni.errors import OmniClientError
 from vllm_omni.lora.request import LoRARequest
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.outputs.output_metadata import DiffusionMetadataMapping, DiffusionMetadataValue
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.utils.audio import audio_chunk_pcm_bytes, audio_chunk_sample_rate
 from vllm_omni.utils.speakers import (
     get_supported_speakers_from_hf_config,
@@ -394,8 +395,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
     ) -> list[Any]:
         """Keep completion-only text handoffs coherent under ``stream=true``.
 
-        MiniCPM-o and synchronous Ming3 talkers need completed thinker text;
-        the async Ming3 bridge instead consumes the running token stream.
+        MiniCPM-o and synchronous Ming3 hand off to the Talker on completion.
+        CUDA and Ascend Turn can stream text deltas while retaining that full handoff.
         """
         if not output_modalities or "audio" not in output_modalities:
             return sampling_params_list
@@ -410,7 +411,15 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             model_arch, model_stage = self._stage_model_metadata(stage)
             if model_arch == "MiniCPMO45OmniForConditionalGeneration":
                 if model_stage == "llm":
-                    sp.output_kind = RequestOutputKind.FINAL_ONLY
+                    model_config = getattr(self.engine_client, "model_config", None)
+                    if (
+                        "text" in output_modalities
+                        and getattr(model_config, "session_mode", None) == "turn"
+                        and (current_omni_platform.is_npu() or current_omni_platform.is_cuda())
+                    ):
+                        sp.output_kind = RequestOutputKind.DELTA
+                    else:
+                        sp.output_kind = RequestOutputKind.FINAL_ONLY
                 elif model_stage == "tts":
                     sp.output_kind = RequestOutputKind.DELTA
             elif model_arch == "BailingMoeV3AudioForConditionalGeneration" and model_stage == "thinker":
@@ -3555,7 +3564,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 if lora_body and isinstance(lora_body, (dict, list)):
                     try:
                         lora_reqs, lora_scales = parse_lora_requests(lora_body)
-                        if lora_reqs:
+                        if lora_reqs and lora_scales is not None:
                             default_stage_params.lora_request = lora_reqs
                             default_stage_params.lora_scale = lora_scales
                     except Exception as e:  # pragma: no cover - safeguard
@@ -3639,7 +3648,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         if lora_body and isinstance(lora_body, (dict, list)):
             try:
                 lora_reqs, lora_scales = parse_lora_requests(lora_body)
-                if lora_reqs:
+                if lora_reqs and lora_scales is not None:
                     gen_params.lora_request = lora_reqs
                     gen_params.lora_scale = lora_scales
             except Exception as e:  # pragma: no cover - safeguard
@@ -4054,7 +4063,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 if lora_body and isinstance(lora_body, (dict, list)):
                     try:
                         lora_reqs, lora_scales = parse_lora_requests(lora_body)
-                        if lora_reqs:
+                        if lora_reqs and lora_scales is not None:
                             gen_params.lora_request = lora_reqs
                             gen_params.lora_scale = lora_scales
                     except Exception as exc:  # pragma: no cover - safeguard
