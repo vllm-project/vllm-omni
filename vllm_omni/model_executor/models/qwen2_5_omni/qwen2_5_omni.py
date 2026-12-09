@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 import torch.nn as nn
-from transformers import PretrainedConfig
+from transformers import AutoConfig, PretrainedConfig
 from transformers.models.qwen2_5_omni.configuration_qwen2_5_omni import (
     Qwen2_5OmniConfig,
     Qwen2_5OmniTalkerConfig,
@@ -94,6 +94,16 @@ class Qwen2_5OmniForConditionalGeneration(
         self.has_preprocess = False
         self.have_multimodal_outputs = True
         config: Qwen2_5OmniConfig = vllm_config.model_config.hf_config
+        if not hasattr(config, "thinker_config"):
+            # Upstream get_config unwraps the checkpoint to the bare thinker config;
+            # reload the top-level config for the talker and token2wav sub-configs.
+            name_or_path = getattr(config, "name_or_path", None)
+            if name_or_path:
+                config = AutoConfig.from_pretrained(
+                    name_or_path,
+                    trust_remote_code=bool(vllm_config.model_config.trust_remote_code),
+                    revision=vllm_config.model_config.revision,
+                )
         multimodal_config = vllm_config.model_config.multimodal_config
         # keep vllm_config for later submodule init
         self.vllm_config = vllm_config

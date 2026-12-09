@@ -23,11 +23,7 @@ from typing import Any, cast
 import torch
 from vllm.logger import init_logger
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.kv_cache_interface import (
-    KVCacheConfig,
-    KVCacheGroupSpec,
-    KVCacheSpec,
-)
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.request import RequestStatus
 
 from vllm_omni.diffusion.diffusion_kv.layout import build_kv_cache_tensor
@@ -204,7 +200,7 @@ def compute_num_blocks(
 
 
 def build_kv_manager(
-    spec: KVCacheSpec,
+    spec: ChunkWindowSpec,
     layer_names: Sequence[str],
     num_blocks: int,
     max_model_len: int,
@@ -214,14 +210,15 @@ def build_kv_manager(
     """Build a ``KVCacheManager`` with a single KV cache group for ``spec``.
 
     Args:
-        spec: The KV cache spec for the group (e.g. a ``ChunkWindowSpec``).
+        spec: The chunk-window KV cache spec for the group.
         layer_names: Attention layers sharing this group's block table.
         num_blocks: Total physical blocks in the pool.
         max_model_len: Upper bound on a request's sequence length.
         enable_caching: Cross-request prefix caching (Phase 3); off in Phase 1.
     """
     layer_names = list(layer_names)
-    group = KVCacheGroupSpec(layer_names=layer_names, kv_cache_spec=spec)
+    layer_config = ChunkWindowManager.layer_config(spec, sliding_window=spec.sliding_window)
+    group = KVCacheGroup.from_layers(dict.fromkeys(layer_names, layer_config))
     tensors = [build_kv_cache_tensor(spec, num_blocks, layer_names)]
     config = KVCacheConfig(
         num_blocks=num_blocks,

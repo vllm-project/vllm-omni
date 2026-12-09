@@ -107,8 +107,12 @@ def test_interrupted_unit_and_followup_keep_scheduler_and_worker_window_lengths_
             # forced LISTEN is the next uncomputed sample, not part of the KV.
             scheduler = Scheduler.__new__(Scheduler)
             scheduler.hash_block_size = 16
-            scheduler.log_stats = False
-            scheduler._update_request_as_session(request, update)
+            scheduler.collect_stats = False
+            scheduler.max_model_len = 64
+            scheduler.num_sampled_tokens_per_step = 1
+            scheduler.dropped_streaming_updates = []
+            scheduler.queued_workload_tally = None
+            assert scheduler._update_request_as_session(request, update)
             request.append_output_token_ids(runtime.listen_token_id)
             request.num_computed_tokens = request.num_prompt_tokens
         else:

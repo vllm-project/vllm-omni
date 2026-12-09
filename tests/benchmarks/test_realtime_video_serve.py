@@ -487,8 +487,7 @@ def test_shared_insecure_changes_certificate_verification_without_disabling_wss(
 
 
 def test_video_binding_and_short_warmup_preserve_dynamic_request_and_sample_attributes():
-    from vllm.benchmarks.lib.endpoint_request_func import RequestFuncInput
-
+    from vllm_omni.benchmarks.patch.patch import MixRequestFuncInput
     from vllm_omni.benchmarks.realtime_video.serving import (
         bind_realtime_video,
         get_realtime_video_samples,
@@ -508,7 +507,7 @@ def test_video_binding_and_short_warmup_preserve_dynamic_request_and_sample_attr
     [sample] = get_realtime_video_samples(args)
     future_metadata = object()
     setattr(sample, "future_sample_metadata", future_metadata)
-    request = RequestFuncInput(
+    request = MixRequestFuncInput(
         prompt="",
         api_url="http://localhost/v1/realtime/video",
         prompt_len=0,

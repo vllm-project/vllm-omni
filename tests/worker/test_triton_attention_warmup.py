@@ -83,3 +83,46 @@ def test_skips_when_a_full_budget_dummy_request_could_pass_max_model_len(steps, 
 def test_lone_prefill_request_is_an_omni_warmup_request():
     # Omni runners skip stage-input preprocessing only for warmup request ids.
     assert is_warmup_request(triton_attention_warmup.LONE_PREFILL_REQ_ID)
+
+
+def test_lone_prefill_reserves_native_kv_cache_groups(monkeypatch):
+    import torch
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+    from vllm.v1.worker import extensible_kv_cache
+    from vllm.v1.worker.gpu import warmup
+
+    groups = []
+    for block_size in (8, 16):
+        spec = AttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.float16)
+        groups.append(KVCacheGroup.from_layers({"layer": FullAttentionManager.layer_config(spec)}))
+    disabled = []
+    reservations = []
+    outputs = []
+    runner = SimpleNamespace(
+        max_model_len=64,
+        max_num_tokens=32,
+        model_config=SimpleNamespace(get_vocab_size=lambda: 32),
+        vllm_config=SimpleNamespace(
+            num_lookahead_tokens=3,
+            num_scheduled_spec_tokens=2,
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        ),
+        model_state=SimpleNamespace(),
+        kv_cache_config=SimpleNamespace(kv_cache_groups=groups),
+        kv_connector=SimpleNamespace(set_disabled=disabled.append),
+    )
+    worker = SimpleNamespace(model_runner=runner, execute_model=None, sample_tokens=None)
+    monkeypatch.setattr(extensible_kv_cache, "num_committable_kv_blocks", lambda _: 6)
+    monkeypatch.setattr(extensible_kv_cache, "ensure_kv_cache_blocks", lambda _, n: reservations.append(n))
+    monkeypatch.setattr(warmup, "_run_step", lambda _execute, _sample, output: outputs.append(output))
+
+    triton_attention_warmup._run_lone_prefill(worker, 16)
+
+    prefill, cleanup = outputs
+    request = prefill.scheduled_new_reqs[0]
+    assert request.block_ids == ([1, 2, 3], [4, 5])
+    assert prefill.num_spec_tokens_to_schedule == 2
+    assert cleanup.finished_req_ids == {request.req_id}
+    assert reservations == [6]
+    assert disabled == [True, False]

@@ -7,6 +7,7 @@
 # https://github.com/feifeibear/long-context-attention/blob/main/yunchang/attention/layer.py
 
 
+import dataclasses
 import functools
 import itertools
 import json
@@ -23,7 +24,8 @@ from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.torch_utils import direct_register_custom_op
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheSpec
+from vllm.v1.kv_cache_interface import AttentionSpec as NativeAttentionSpec
+from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionBackend,
@@ -418,6 +420,20 @@ def _try_extract_layer_index(prefix: str) -> int | None:
         return extract_layer_index(prefix)
     except (AssertionError, ValueError):
         return None
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class DiffusionFullAttentionSpec(NativeAttentionSpec):
+    """Full-attention geometry for an opted-in diffusion layer.
+
+    Upstream removed ``FullAttentionSpec`` when the allocation policy moved
+    out of ``KVCacheSpec`` (upstream #61452, pin eff4de9be3). The diffusion
+    paged-attention adapter still keys per-layer causality off
+    ``non_causal`` (``paged_attention_adapter`` reads it via getattr), so the
+    flag lives on this omni-local extension of the plain attention spec.
+    """
+
+    non_causal: bool = False
 
 
 @dataclass(frozen=True)
@@ -912,7 +928,7 @@ class Attention(nn.Module):
         # carried per layer.
         with set_current_vllm_config(vllm_config):
             assert_backend_layout_supported(vllm_config, self.attn_backend)
-        return FullAttentionSpec(
+        return DiffusionFullAttentionSpec(
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_size,
