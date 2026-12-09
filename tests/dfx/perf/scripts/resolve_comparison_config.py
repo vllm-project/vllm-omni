@@ -198,8 +198,12 @@ def _qwen_speech_projection(
         talker_chunks.get("codec_coalesce_frames"),
     ]
     if layout == "h100-one-replica":
-        # Official Code2Wav 0/10/25 and Talker coalesce 0/10/10, not the vLLM 4/25/25 windows.
-        if target_windows != [0, 10, 25] or talker_windows != [0, 10, 10]:
+        # Official Code2Wav 0/10/25, memory fraction 0.02, and Talker coalesce 0/10/10.
+        if (
+            target_stages["code2wav"].get("gpu_memory_fraction") != 0.02
+            or target_windows != [0, 10, 25]
+            or talker_windows != [0, 10, 10]
+        ):
             raise ValueError("SGLang H100 speech codec windows are not the official defaults")
     elif target_windows != actual["codec_windows"] or talker_windows != [
         actual["codec_windows"][0],

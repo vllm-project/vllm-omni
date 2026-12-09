@@ -211,6 +211,7 @@ def test_h100_adapter_keeps_cuda_mark(name):
         assert deploy["config_cls"] == "Qwen3OmniSpeechPipelineConfig"
         assert "processes" not in deploy
         assert [deploy["stages"][stage]["gpu"] for stage in ("thinker", "talker_ar", "code2wav")] == [0, 1, 0]
+        assert deploy["stages"]["code2wav"]["gpu_memory_fraction"] == 0.02
         assert deploy["stages"]["code2wav"]["factory"] == {
             "initial_codec_chunk_frames": 0,
             "stream_chunk_size": 10,

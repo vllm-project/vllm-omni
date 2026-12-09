@@ -32,7 +32,8 @@ stages:
   code2wav:
     # Ordinary speech places Code2Wav on the Thinker GPU.
     gpu: 0
-    gpu_memory_fraction: 0.10
+    # Pinned SGLang-Omni 137eaa97 code2wav_stage memory fraction.
+    gpu_memory_fraction: 0.02
     # Pinned SGLang-Omni 137eaa97 create_code2wav_scheduler window: first 0, steady 10, left 25.
     factory:
       initial_codec_chunk_frames: 0

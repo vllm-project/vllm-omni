@@ -96,7 +96,8 @@ official benches, so the server starts once. The client stays
 deploy `tests/dfx/perf/deploy/sgl_qwen3_omni.yaml`
 (`Qwen3OmniSpeechPipelineConfig`): image encoder, audio encoder, Thinker, and
 Code2Wav on GPU 0, Talker on GPU 1, with radix cache disabled. Code2Wav uses
-the pinned ordinary-speech window 0/10/25 and Talker uses coalesce 0/10/10.
+the pinned ordinary-speech window 0/10/25 and memory fraction 0.02. Talker
+uses coalesce 0/10/10.
 Official
 `examples/qwen3_omni/session_h100.yaml`
 (`tests/dfx/perf/deploy/sgl_qwen3_omni_session_h100.yaml`) stays in the tree

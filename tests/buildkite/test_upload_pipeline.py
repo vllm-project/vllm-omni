@@ -468,6 +468,7 @@ def test_qwen3_omni_comparison_matches_seed_tts_source() -> None:
         "talker_ar": 1,
         "code2wav": 0,
     }
+    assert deploy["stages"]["code2wav"]["gpu_memory_fraction"] == 0.02
     assert deploy["stages"]["code2wav"]["factory"] == {
         "initial_codec_chunk_frames": 0,
         "stream_chunk_size": 10,

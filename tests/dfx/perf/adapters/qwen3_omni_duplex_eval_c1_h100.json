@@ -55,7 +55,7 @@
       "pytest num_cards 3 is the Qwen2.5-7B judge on device 2. sgl_qwen3_omni.yaml places Thinker and Code2Wav on GPU 0 and Talker on GPU 1.",
       "The source deploy is qwen3_omni_duplex_mrv2.yaml. --enable-realtime mounts /v1/realtime. This job does not combine --variant session with that config.",
       "The SGLang YAML disables Thinker radix cache. The vLLM case update turns Thinker prefix caching on.",
-      "The codec parent adds codec_chunk_ramp starting at 1 frame. The reused SGLang YAML uses the official Code2Wav window 0/10/25 and the official Talker coalesce window 0/10/10."
+      "The codec parent adds codec_chunk_ramp starting at 1 frame. The reused SGLang YAML uses the official Code2Wav window 0/10/25, Code2Wav memory fraction 0.02, and the official Talker coalesce window 0/10/10."
     ],
     "inference_devices": 2,
     "thinker_prefix_caching": false,
