@@ -37,7 +37,7 @@ import soundfile as sf
 import torch
 
 from vllm_omni import Omni
-from vllm_omni.outputs.utils import audio_to_waveform
+from vllm_omni.outputs.utils import extract_audio
 
 SAMPLE_RATE = 24_000
 DEFAULT_TEXTS = (
@@ -103,15 +103,7 @@ def _slugify(text: str) -> str:
     return slug[:48] or "prompt"
 
 
-def _extract_pcm(multimodal_output: dict) -> torch.Tensor:
-    audio = multimodal_output.get("model_outputs")
-    if audio is None:
-        audio = multimodal_output.get("audio")
-    if audio is None:
-        raise ValueError(f"no audio key in multimodal_output: {list(multimodal_output.keys())}")
-    if isinstance(audio, list) and all(chunk is None for chunk in audio):
-        raise ValueError("audio list is empty")
-    return audio_to_waveform(audio)
+_extract_pcm = extract_audio
 
 
 def _pcm_to_int16(pcm: torch.Tensor) -> np.ndarray:

@@ -169,3 +169,44 @@ def test_batched_text_keeps_model_defaults(
         assert sampling[0].top_k == -1
     if not thinker_only:
         assert (sampling[1].stop_token_ids or None) == talker_stop
+
+
+def test_modalities_filters_empty_entries_and_rejects_blank():
+    parser = offline_multimodal.make_parser("Qwen/Qwen2.5-Omni-7B", ("text",), default_query="text")
+    prompts = offline_multimodal.build_prompts(parser.parse_args(["--modalities", "text, "]), "minicpmo")
+    assert prompts[0]["modalities"] == ["text"]
+    assert not prompts[0]["prompt"].endswith("<|tts_bos|>")
+    with pytest.raises(ValueError, match="--modalities"):
+        offline_multimodal.build_prompts(parser.parse_args(["--modalities", " , "]), "minicpmo")
+
+
+def test_audio_save_errors_do_not_skip_stop_profile(monkeypatch, tmp_path):
+    parser = offline_multimodal.make_parser("Qwen/Qwen2.5-Omni-7B", ("text",), default_query="text")
+    args = parser.parse_args(["--enable-profiler", "--output-dir", str(tmp_path)])
+    missing_audio = MultimodalCompletionOutput(
+        index=0,
+        text="",
+        token_ids=[],
+        cumulative_logprob=None,
+        logprobs=None,
+        multimodal_output=MultimodalPayload.from_dict({}),
+    )
+    failing_audio = MultimodalCompletionOutput(
+        index=0,
+        text="",
+        token_ids=[],
+        cumulative_logprob=None,
+        logprobs=None,
+        multimodal_output=MultimodalPayload.from_dict({"audio": torch.zeros(4)}),
+    )
+    engine = Mock(spec=offline_multimodal.Omni, num_stages=1)
+    engine.generate.return_value = [
+        OmniRequestOutput(request_id="empty", final_output_type="audio", outputs=[missing_audio]),
+        OmniRequestOutput(request_id="fail", final_output_type="audio", outputs=[failing_audio]),
+    ]
+    monkeypatch.setattr(offline_multimodal, "Omni", Mock(return_value=engine))
+    monkeypatch.setattr(offline_multimodal.sf, "write", Mock(side_effect=OSError("disk full")))
+    offline_multimodal.run_multimodal(args, "qwen2_5_omni", [Mock()])
+    engine.start_profile.assert_called_once_with(stages=None)
+    engine.stop_profile.assert_called_once_with(stages=None)
+    engine.close.assert_called_once()

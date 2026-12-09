@@ -13,7 +13,7 @@ def parse_args() -> TrackingNamespace:
     queries = [query for query in QUERY_TYPES if query != "use_audio_in_video"]
     parser = make_parser("openbmb/MiniCPM-o-4_5", queries, default_query="text")
     parser.add_argument("--dtype", default="auto", help="Engine model dtype.")
-    parser.add_argument("--log-dir", default="logs", help="Log directory.")
+    parser.add_argument("--log-dir", default="logs", help="[Deprecated] Unused; retained for CLI compatibility.")
     return parser.parse_args()
 
 

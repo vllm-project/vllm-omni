@@ -117,6 +117,7 @@ def test_prompt_matches_supplied_media(
     if "audio" in data:
         decode_audio.assert_called_once_with(str(audio_path), sr=8000)
         if query == "use_multi_audios":
+            assert repeated["multi_modal_data"]["audio"] is not data["audio"]
             clip, second = data["audio"]
             demo_audio.assert_called_once_with("mary_had_lamb")
             np.testing.assert_equal(second, demo_clip)
@@ -159,3 +160,17 @@ def test_video_audio_keeps_sample_rate_and_uses_one_video_placeholder(model, loc
         decode_audio.assert_called_once_with(str(video_path), sr=8000)
     else:
         asset.get_audio.assert_called_once_with(sampling_rate=8000)
+
+
+@pytest.mark.parametrize("example_name", ["qwen2_5_omni", "qwen3_omni"])
+def test_missing_local_media_fails_before_engine_init(example_name, monkeypatch, tmp_path):
+    example = import_module(f"examples.offline_inference.{example_name}.end2end")
+    missing = tmp_path / "missing-video.mp4"
+    monkeypatch.setattr(
+        sys, "argv", ["end2end.py", "--query-type", "use_mixed_modalities", "--video-path", str(missing)]
+    )
+    factory = Mock()
+    monkeypatch.setattr(offline_multimodal, "Omni", factory)
+    with pytest.raises(FileNotFoundError, match="missing-video.mp4"):
+        example.main(example.parse_args())
+    factory.assert_not_called()

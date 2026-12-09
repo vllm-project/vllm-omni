@@ -74,7 +74,12 @@ def make_parser(
 
 
 def build_prompts(args: TrackingNamespace, model_type: str) -> list[OmniTextPrompt]:
-    modalities = [m.strip() for m in args.modalities.split(",")] if args.modalities is not None else None
+    if args.modalities is not None:
+        modalities = [m.strip() for m in args.modalities.split(",") if m.strip()]
+        if not modalities:
+            raise ValueError("--modalities must contain at least one modality")
+    else:
+        modalities = None
     use_tts = modalities is None or "audio" in modalities
     if args.txt_prompts is not None:
         if args.query_type != "text":
@@ -101,7 +106,9 @@ def build_prompts(args: TrackingNamespace, model_type: str) -> list[OmniTextProm
         for _ in range(args.num_prompts):
             prompt = template.copy()
             if (media := template.get("multi_modal_data")) is not None:
-                prompt["multi_modal_data"] = dict(media)
+                prompt["multi_modal_data"] = {
+                    key: list(value) if isinstance(value, list) else value for key, value in media.items()
+                }
             if (processor_kwargs := template.get("mm_processor_kwargs")) is not None:
                 prompt["mm_processor_kwargs"] = processor_kwargs.copy()
             prompts.append(prompt)
@@ -121,9 +128,15 @@ def _save_output(output: OmniRequestOutput, directory: Path) -> None:
             print(f"Failed writing text file {path}: {error}")
             return
     elif output.final_output_type == "audio":
+        mm = output.multimodal_output
+        if not mm or "audio" not in mm:
+            return
         path = directory / f"output_{output.request_id}.wav"
-        audio = output.multimodal_output["audio"]
-        sf.write(path, audio_to_waveform(audio).detach().numpy(), samplerate=24000)
+        try:
+            sf.write(path, audio_to_waveform(mm["audio"]).detach().numpy(), samplerate=24000)
+        except OSError as error:
+            print(f"Failed writing audio file {path}: {error}")
+            return
     else:
         return
     print(f"Request ID: {output.request_id}, saved {output.final_output_type} to {path}")

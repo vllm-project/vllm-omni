@@ -12,7 +12,7 @@ from vllm_omni.utils.tracking_parser import TrackingNamespace
 def parse_args() -> TrackingNamespace:
     parser = make_parser("Qwen/Qwen3-Omni-30B-A3B-Instruct", QUERY_TYPES, default_query="use_mixed_modalities")
     parser.add_argument("--dtype", default="auto", help="Engine model dtype.")
-    parser.add_argument("--log-dir", default="logs", help="Log directory.")
+    parser.add_argument("--log-dir", default="logs", help="[Deprecated] Unused; retained for CLI compatibility.")
     return parser.parse_args()
 
 
