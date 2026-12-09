@@ -276,6 +276,9 @@ to produce low-nibble-first E2M1 bytes and biased E8M0 exponents. The existing
 NPU single-scale method executes `npu_quant_matmul` with FP4 operand dtype
 codes. Local K shards must be divisible by 64. Serialized weights, W4A8
 fallback and a conflicting scale algorithm are rejected for this recipe.
+C7 packing and floating QDQ share `c7_elements_and_exponents` for grouping,
+exponent selection and rounding; only packing and reconstruction differ. The
+independent numerical test references do not call this shared implementation.
 Default OCP/UOS methods remain unchanged. Encoding uses chunked PyTorch
 operations; native GEMM alone is not an end-to-end speedup claim.
 

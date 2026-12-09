@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""C7 encoding for native E2M1/E8M0 kernels, without a floating GEMM fallback."""
+"""Shared C7 arithmetic and encoding for native E2M1/E8M0 kernels."""
 
 import torch
 

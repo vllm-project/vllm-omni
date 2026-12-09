@@ -5,6 +5,7 @@ import pytest
 import torch
 
 from vllm_omni.quantization.mxfp4_c7 import pack_mxfp4_c7
+from vllm_omni.quantization.mxfp4_fake_config import fake_quantize_mxfp4
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -39,7 +40,49 @@ def test_packed_matches_training_values(dtype, rows):
     packed, scales = pack_mxfp4_c7(x)
     assert packed.shape == (rows, 64)
     assert scales.shape == (rows, 4)
-    torch.testing.assert_close(unpack(packed, scales, dtype), reference(x), rtol=0, atol=0)
+    expected = reference(x)
+    torch.testing.assert_close(unpack(packed, scales, dtype), expected, rtol=0, atol=0)
+    torch.testing.assert_close(fake_quantize_mxfp4(x, "mxfp4_c7"), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("transposed", [False, True])
+def test_packed_and_qdq_preserve_c7_boundaries(dtype, transposed):
+    x = torch.zeros(128, 65, dtype=dtype).T if transposed else torch.zeros(65, 128, dtype=dtype)
+    values = torch.tensor(
+        [
+            0,
+            0.2490234375,
+            0.25,
+            0.75,
+            1.25,
+            1.75,
+            2.5,
+            3.5,
+            5,
+            6,
+            -0.2490234375,
+            -0.25,
+            -0.75,
+            -1.25,
+            -1.75,
+            -2.5,
+            -3.5,
+            -5,
+            -6,
+        ],
+        dtype=dtype,
+    )
+    for group, exponent in enumerate((-126, -8, 0, 124)):
+        x[:, group * 32 : group * 32 + values.numel()] = values * 2.0**exponent
+    original = x.clone()
+    expected = reference(x)
+    packed, scales = pack_mxfp4_c7(x)
+    torch.testing.assert_close(unpack(packed, scales, dtype), expected, rtol=0, atol=0)
+    actual = fake_quantize_mxfp4(x, "mxfp4_c7")
+    assert actual.shape == x.shape and actual.dtype == dtype
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(x, original, rtol=0, atol=0)
 
 
 def test_codebook_nibble_order_and_sign():

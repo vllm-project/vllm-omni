@@ -11,6 +11,8 @@ from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMetho
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig, QuantizeMethodBase
 from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
 
+from vllm_omni.quantization.mxfp4_c7 import c7_elements_and_exponents
+
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
@@ -18,35 +20,13 @@ if TYPE_CHECKING:
 
 
 _MXFP4_BLOCK_SIZE = 32
-_E8M0_MIN_EXPONENT = -127
-_E8M0_MAX_EXPONENT = 127
-_MXFP4_E2M1_MAX = 6.0
 _MXFP4_TORCH_CHUNK_ROWS = 64
-_MXFP4_C7_SCALE_MAX = 7.0
-_MXFP4_C7_MIN_PRIVATE_EXPONENT = 0.0
-_MXFP4_C7_SCALE_FACTOR = 2.0
-_MXFP4_C7_INV_SCALE_FACTOR = 0.5
-_MXFP4_C7_EPSILON = 1.17e-38
 
 
 def _mxfp4_c7_qdq_chunk(chunk: torch.Tensor) -> torch.Tensor:
-    """Delivered C7 arithmetic, including input-dtype intermediate rounding."""
-    shape = tuple(chunk.shape)
-    blocks = chunk.reshape(*shape[:-1], shape[-1] // _MXFP4_BLOCK_SIZE, _MXFP4_BLOCK_SIZE)
-    max_val = blocks.abs().amax(dim=-1, keepdim=True)
-    shared_exp = torch.ceil(torch.log2(max_val.clamp(min=_MXFP4_C7_EPSILON) * (1.0 / _MXFP4_C7_SCALE_MAX))).clamp(
-        _E8M0_MIN_EXPONENT, _E8M0_MAX_EXPONENT
-    )
-    scale = torch.exp2(shared_exp)
-    normalized_values = blocks * torch.exp2(-shared_exp)
-    private_exp = torch.floor(torch.log2(normalized_values.abs().clamp(min=_MXFP4_C7_EPSILON))).clamp(
-        min=_MXFP4_C7_MIN_PRIVATE_EXPONENT
-    )
-    scaled = normalized_values * torch.exp2(-private_exp) * _MXFP4_C7_SCALE_FACTOR
-    rounded = torch.sign(scaled) * torch.floor(scaled.abs() + 0.5)
-    elements = (rounded * _MXFP4_C7_INV_SCALE_FACTOR * torch.exp2(private_exp)).clamp(-_MXFP4_E2M1_MAX, _MXFP4_E2M1_MAX)
-    restored = elements * scale
-    return restored.reshape(shape)
+    elements, exponent = c7_elements_and_exponents(chunk)
+    blocks = elements.reshape(*exponent.shape, _MXFP4_BLOCK_SIZE)
+    return (blocks * torch.exp2(exponent).unsqueeze(-1)).reshape(chunk.shape)
 
 
 def _mxfp4_c7_qdq(x: torch.Tensor) -> torch.Tensor:
