@@ -42,6 +42,14 @@ Opting out omits hidden-state output copies, while logits and sampling continue
 to receive the original hidden states. Models without the flag retain the
 existing hidden-state payload behavior.
 
+Under speculative decoding with asynchronous scheduling on full-payload stages
+(`async_chunk=False`), `input_batch.num_computed_tokens_np` is a CPU upper bound
+that can run ahead of accepted tokens when prior steps had rejections. Before
+`postprocess_sampled` mutates `req_states.num_computed_tokens.gpu`, the runner
+copies the step's exact device-side `num_computed_tokens` values on the copy
+stream into `OmniAsyncOutput` so `_full_payload_token_ranges` slices prefill and
+decode hidden-state rows against the true post-rejection token count.
+
 A request can also opt into its own last-layer hidden states with
 `SamplingParams.extra_args["return_hidden_states"]`, which the engine-core
 side lifts onto `OmniEngineCoreRequest.return_hidden_states`. RL teacher
