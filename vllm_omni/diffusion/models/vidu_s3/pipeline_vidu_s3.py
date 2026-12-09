@@ -42,11 +42,14 @@ Registry (vllm_omni/diffusion/registry.py)::
 from __future__ import annotations
 
 import gc
+import hashlib
+import json
 import os
 import subprocess
-from collections.abc import Iterable
+from collections import OrderedDict, deque
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 import torch.nn.functional as F
@@ -62,6 +65,7 @@ from vllm_omni.diffusion.models.interface import SupportAudioInput, SupportAudio
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
+from vllm_omni.platforms import current_omni_platform
 
 from .conditioning import (
     DacAudioVAE,
@@ -82,7 +86,11 @@ from .utils import (
     watermark_frames,
 )
 from .vae import ViduS3VideoCodec
-from .weights import ViduS3Checkpoint
+from .weights import ViduS3Checkpoint, export_shards
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.utils.chunked_video import ChunkLease, PinnedChunkRing
+    from vllm_omni.diffusion.utils.media_utils import ChunkedMP4Encoder
 
 logger = init_logger(__name__)
 
@@ -91,6 +99,7 @@ HF_WAV2VEC = "facebook/wav2vec2-base-960h"
 HF_VIDEO_VAE = "Wan-AI/Wan2.2-TI2V-5B"
 VIDEO_VAE_FILE = "Wan2.2_VAE.pth"
 MAX_TEXT_TOKENS = 4096
+TRANSFER_SLOTS = 4
 
 # Reading a request's media can fail on the client's side: unreadable files, or
 # ffmpeg refusing a stream. Every rank must hear about it, so rank 0 turns these
@@ -108,6 +117,7 @@ RESOLUTION_PRESETS: dict[str, int] = {
     "1080p": 1440,
 }
 MODEL_VARIANTS = ("avatar-pro", "avatar-mini", "editing-pro", "editing-mini")
+QUALITY_MODES = ("exact", "near_lossless")
 
 
 # ---------------------------------------------------------------------------
@@ -143,8 +153,10 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
     constructed from a local snapshot without tensor files. A Hub model resolves
     its selected partition during construction. :meth:`ensure_loaded` builds the
     text encoder and the Avatar audio stack.  The VAE, backbone and refiner
-    load inside each request one stage at a time and are released after their
-    stage, so only the largest stage is resident (see :meth:`release`).
+    load inside a request one stage at a time.  On a card that cannot hold them
+    together each is released after its stage, so only the largest stage is
+    resident; on a card that can, they stay loaded for later requests (see
+    :meth:`stage_model`).
 
     **Weight loading.**  Every component reads its own checkpoint and every
     parameter is marked ``is_checkpoint_optional = True``, so the loader's
@@ -162,6 +174,23 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
             tensor_parallel_size=1; defaults to rank 0's device. "cpu", or a GPU
             that no rank uses, keeps it off the video GPUs. With TP every rank
             keeps its shard on its own device, so the option is rejected.
+        keep_models_resident (bool):
+            Keep the VAE, backbone and refiner loaded between stages and
+            requests. Mini defaults to whether this rank's device has room for
+            all three beside the conditioning encoders, and stops after an
+            out-of-memory error; Pro defaults to False.
+        conditioning_cache_size (int):
+            How many recent prompts, soundtracks, portraits, Editing sources
+            and reference images keep their conditioning, per kind, so that a
+            request repeating one skips its encoder. 0 keeps none. Defaults to
+            4 for Mini and 0 for Pro.
+        quality (str):
+            "exact" (default) or "near_lossless". The second mode lets Mini
+            split each VAE decode across its sequence-parallel ranks, as Pro
+            does, and runs the refiner's RMS scaling in one fused kernel. Its
+            frames are not bit-identical to the exact mode's and no bound on
+            the difference is enforced; the recipe gives the measured PSNR.
+            Pro ignores the option.
     """
 
     supports_request_batch: ClassVar[bool] = False
@@ -206,6 +235,21 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
 
         self.device = get_local_device()
         self.loaded = False
+        mini = self.variant == "mini"
+        resident = cfg.get("keep_models_resident", None if mini else False)
+        if resident is not None and not isinstance(resident, bool):
+            raise ValueError("keep_models_resident must be a boolean")
+        self.keep_models_resident: bool | None = resident
+        quality = cfg.get("quality", "exact")
+        if quality not in QUALITY_MODES:
+            raise ValueError(f"quality must be one of {', '.join(QUALITY_MODES)}")
+        self.near_lossless = mini and quality == "near_lossless"
+        self.resident_models: dict[str, nn.Module] = {}
+        self.stage_reached = False
+        capacity = cfg.get("conditioning_cache_size", 4 if mini else 0)
+        if isinstance(capacity, bool) or not isinstance(capacity, int) or capacity < 0:
+            raise ValueError("conditioning_cache_size must be a non-negative integer")
+        self.conditioning = ConditioningCache(capacity)
 
         # Component holders; populated by ensure_loaded().
         self.backbone: nn.Module | None = None
@@ -239,13 +283,32 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         )
         return Path(folder) / VIDEO_VAE_FILE
 
+    def stage_model(self, name: str) -> nn.Module:
+        """Return the ``vae``, ``backbone`` or ``refiner``, loading it when it is not resident.
+
+        A resident model serves every later stage and request and is reset to
+        the state of a freshly built one, so results do not depend on residency.
+        """
+        self.stage_reached = True
+        model = self.resident_models.get(name)
+        if model is not None:
+            model.reset()
+            return model
+        model = {"vae": self.load_vae, "backbone": self.load_backbone, "refiner": self.load_refiner}[name]()
+        if self.keep_models_resident:
+            self.resident_models[name] = model
+        return model
+
     def release(self) -> None:
         """Return a stage's memory to the driver.
 
-        Requests run one stage at a time (encode, backbone, refine) and release
-        each model before loading the next, so two stages never share a card.
-        Only the largest single stage stays resident.
+        Without resident models, requests run one stage at a time (encode,
+        backbone, refine) and release each model before loading the next, so
+        two stages never share a card and only the largest stage is loaded.
+        Resident models keep their memory, so there is nothing to return.
         """
+        if self.resident_models:
+            return
         gc.collect()
         if torch.accelerator.is_available():
             torch.accelerator.synchronize()
@@ -257,8 +320,8 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         With TP every rank builds its T5Gemma shard, because the shards encode
         together. Otherwise rank 0 alone builds T5Gemma; it alone builds the
         Avatar audio encoders in either case, and :meth:`run` broadcasts their
-        outputs. The video stack (VAE, backbone, refiner) loads per stage inside
-        :meth:`run`, because it is too large to keep resident together.
+        outputs. The video stack (VAE, backbone, refiner) loads inside
+        :meth:`run`: per stage, or once when ``keep_models_resident`` holds.
         """
         if self.loaded:
             return
@@ -293,6 +356,8 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         for param in self.parameters():
             param.is_checkpoint_optional = True
 
+        if self.keep_models_resident is None:
+            self.keep_models_resident = models_fit_resident(self.checkpoint, self.device, self.wan_vae_path())
         self.loaded = True
 
     def load_vae(self) -> ViduS3VideoCodec:
@@ -301,7 +366,15 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
             self.model_root / "lightvae" / "decoder.safetensors",
             group=get_world_group().device_group if self.variant == "pro" else None,
             device=self.device,
+            decode_group=self.mini_decode_group(),
         )
+
+    def mini_decode_group(self):
+        """Ranks that share one Mini VAE decode in the near-lossless mode, else None."""
+        if not self.near_lossless:
+            return None
+        sp_group = get_sp_group()
+        return sp_group.device_group if sp_group.world_size > 1 else None
 
     def load_backbone(self) -> nn.Module:
         if self.variant == "pro":
@@ -335,6 +408,7 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
             device=self.device,
             task=self.task,
             cp_group=get_world_group().device_group,
+            fused_norm=self.near_lossless,
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -353,16 +427,33 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
 
         group = get_world_group()
         try:
-            payload = run_on_rank_zero(group, lambda: build_payload(request, self.task), client_error=OmniClientError)
+            payload = run_on_rank_zero(
+                group,
+                lambda: build_payload(request, self.task, probe=self.probe_source),
+                client_error=OmniClientError,
+            )
         except INPUT_ERRORS as exc:
             raise OmniClientError(str(exc)) from exc
 
+        self.stage_reached = False
         try:
             result = self.run(payload, group)
         except Exception as exc:
+            if self.stage_reached:
+                self.resident_models.clear()
+            if out_of_memory(exc):
+                self.keep_models_resident = False
+                self.conditioning.entries.clear()
+            self.release()
             raise RuntimeError(f"Vidu S3 inference failed: {exc}") from exc
 
         return DiffusionOutput(output=result, post_process_func=vidu_s3_post_process)
+
+    def probe_source(self, path: Path, frame_limit: int | None) -> tuple[int, int, int]:
+        """Probe an Editing source, reusing the answer for a recent file: the probe decodes all of it."""
+        return self.conditioning.get(
+            ("probe", file_digest(path), frame_limit), lambda: probe_editing_source(path, frame_limit)
+        )
 
     # ── inference ────────────────────────────────────────────────────────────
 
@@ -387,20 +478,21 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
             prompt_embeds, prompt_masks = encode_prompts(self.tokenizer, self.text_encoder, prompts)
         else:
             prompt_embeds, prompt_masks = run_on_rank_zero(
-                group, lambda: encode_prompts(self.tokenizer, self.text_encoder, prompts)
+                group,
+                lambda: self.conditioning.get(
+                    ("text", *prompts), lambda: encode_prompts(self.tokenizer, self.text_encoder, prompts)
+                ),
             )
         intervals = [(s.start, s.end) for s in segments]
 
         # ── stage: media encode (VAE only) ────────────────────────────────────
-        # One stage at a time: the VAE is released before the backbone loads,
-        # so the two never share a card.
-        vae = self.load_vae()
+        vae = self.stage_model("vae")
         try:
             if task == "avatar":
-                img_lr = load_image(payload["image_path"], size=(w, h)).to(self.device)
-                img_hr = load_image(payload["image_path"], size=(2 * w, 2 * h)).to(self.device)
-                cond_latent = vae.encode(img_lr, image=True)
-                ref_latent = vae.encode(img_hr, image=True)
+                cond_latent, ref_latent = self.conditioning.get(
+                    ("portrait", file_digest(payload["image_path"]), w, h),
+                    lambda codec=vae: encode_portrait(codec, payload["image_path"], (w, h), self.device),
+                )
 
                 import soundfile as sf
 
@@ -416,37 +508,40 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
                 wave = wave[..., :samples]
                 audio_cond = run_on_rank_zero(
                     group,
-                    lambda: build_avatar_audio(
-                        wave, duration, self.audio_vae, self.speech_encoder, device=self.device
-                    ).cpu(),
+                    lambda: self.conditioning.get(
+                        ("audio", duration, hashlib.sha256(wave.numpy().tobytes()).hexdigest()),
+                        lambda: build_avatar_audio(
+                            wave, duration, self.audio_vae, self.speech_encoder, device=self.device
+                        ).cpu(),
+                    ),
                 ).to(self.device)
                 audio_ref = audio_cond[:, :64]
                 speech_cond = audio_cond[:, 64:]
                 soundtrack = F.pad(wave[0], (2000, 0))  # 1/6 s silent head
             else:
-                src = load_video(
-                    payload["video_path"],
-                    size=(w, h),
-                    limit=payload["num_frames"],
-                    source_size=payload["source_size"],
-                ).to(self.device)
-                # The causal VAE decodes a head frame plus groups of four, so the
-                # source is padded to (at least 9 frames, then 1+4N) by repeating
-                # its last frame; ``num_frames`` crops the padding off the output.
-                inference_frames = max(9, num_frames)
-                inference_frames += (1 - inference_frames) % 4
-                if padding := inference_frames - num_frames:
-                    src = torch.cat((src, src[:, :, -1:].expand(-1, -1, padding, -1, -1)), dim=2)
+                src_latent = self.conditioning.get(
+                    ("source", file_digest(payload["video_path"]), w, h, num_frames, tuple(payload["source_size"])),
+                    lambda codec=vae: encode_source(
+                        codec, payload["video_path"], (w, h), num_frames, payload["source_size"], self.device
+                    ),
+                )
                 # Each reference covers backbone area at its own aspect ratio, like a
                 # source frame. The refiner's 2x canvas belongs to Avatar's HR
                 # portrait only: a reference encoded at that size quadruples its
                 # token count and pushes the backbone prefill out of distribution.
-                reference_pixels = [
-                    load_image(path, size=canvas_size(side, aspect), resample=Image.Resampling.BILINEAR).to(self.device)
-                    for path, aspect in zip(payload["reference_image_paths"], payload["reference_aspects"])
-                ]
-                src_latent = vae.encode(src)
-                ref_latents = tuple(vae.encode(pixels, image=True) for pixels in reference_pixels)
+                ref_latents = tuple(
+                    self.conditioning.get(
+                        ("reference", file_digest(path), size),
+                        lambda codec=vae, path=path, size=size: codec.encode(
+                            load_image(path, size=size, resample=Image.Resampling.BILINEAR).to(self.device),
+                            image=True,
+                        ),
+                    )
+                    for path, size in (
+                        (path, canvas_size(side, aspect))
+                        for path, aspect in zip(payload["reference_image_paths"], payload["reference_aspects"])
+                    )
+                )
                 reference = None
         finally:
             del vae
@@ -457,7 +552,7 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         # chains the previous decoded frame, so its reference comes from decode.
         if task == "avatar":
             reference = ref_latent
-        self.backbone = self.load_backbone()
+        self.backbone = self.stage_model("backbone")
         try:
             windows = self.run_backbone(
                 task=task,
@@ -477,29 +572,26 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
             self.release()
 
         # ── stage: refiner + causal VAE decode ────────────────────────────────
-        output_rank = group.rank == 0
-        video_frames = self.refine_and_decode(
-            task=task,
-            windows=windows,
-            reference=reference,
-            audio_ref=audio_ref if task == "avatar" else None,
-            seed=seed,
-            num_frames=num_frames,
-            output_rank=output_rank,
-        )
-
-        if not output_rank:
-            return None, None
-
-        video = torch.cat(video_frames, dim=2)
-        mp4_bytes = encode_mp4(
-            video,
-            fps=24,
-            audio=soundtrack if task == "avatar" else None,
-            audio_sample_rate=48_000 if task == "avatar" else None,
-        )
         sample_rate = 48_000 if task == "avatar" else None
-        return mp4_bytes, sample_rate
+        encoder = None
+        if group.rank == 0:
+            encoder = Mp4Encoder(fps=24, audio=soundtrack if task == "avatar" else None)
+        try:
+            self.refine_and_decode(
+                task=task,
+                windows=windows,
+                reference=reference,
+                audio_ref=audio_ref if task == "avatar" else None,
+                seed=seed,
+                num_frames=num_frames,
+                encoder=encoder,
+            )
+            if encoder is None:
+                return None, None
+            return encoder.finish(), sample_rate
+        finally:
+            if encoder is not None:
+                encoder.close()
 
     def refine_and_decode(
         self,
@@ -510,20 +602,20 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         audio_ref: torch.Tensor | None,
         seed: int,
         num_frames: int,
-        output_rank: bool,
-    ) -> list[torch.Tensor]:
+        encoder: Mp4Encoder | None,
+    ) -> None:
         """Refine and causally decode every backbone window.
 
-        Returns the watermarked frames on the output rank and nothing elsewhere.
-        The refiner and the VAE load inside the guarded region, so a failure
-        while loading either still releases whatever is already resident.
+        The output rank hands the watermarked frames of each window to
+        *encoder*; the other ranks pass ``None``. The refiner and the VAE load
+        inside the guarded region, so a failure while loading either still
+        releases whatever is already resident.
         """
-        video_frames: list[torch.Tensor] = []
         start = 0
         remaining = num_frames
         try:
-            self.refiner = self.load_refiner()
-            self.vae = self.load_vae()
+            self.refiner = self.stage_model("refiner")
+            self.vae = self.stage_model("vae")
             for i, lr in enumerate(windows):
                 lr = lr.to(self.device)
                 if task == "avatar":
@@ -543,18 +635,19 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
                         seed=seed,
                     )
                 z = self.refiner.infer(req)
+                if encoder is not None:
+                    encoder.encode_landed()
                 frames = self.vae.decode_chunk(z)
                 if i + 1 < len(windows):
                     reference = self.vae.encode(frames[:, :, -1:], image=True)
-                if output_rank and remaining > 0:
+                if encoder is not None and remaining > 0:
                     n = min(remaining, frames.size(2))
-                    video_frames.append(watermark_frames(frames[:, :, :n]).cpu())
+                    encoder.put(rgb24_frames(watermark_frames(frames[:, :, :n])))
                     remaining -= n
                 start += lr.size(2)
         finally:
             self.refiner = self.vae = None
             self.release()
-        return video_frames
 
     def run_backbone(
         self,
@@ -634,6 +727,30 @@ def validate_configuration(od_config: OmniDiffusionConfig) -> None:
         raise ValueError(f"Vidu S3 does not support: {', '.join(bad)}")
 
 
+RESIDENT_WORKING_BYTES = 16 << 30
+
+
+def out_of_memory(error: BaseException) -> bool:
+    """Whether *error* reports an exhausted device, as its own type or in a backend's message."""
+    return isinstance(error, torch.OutOfMemoryError) or "out of memory" in str(error).lower()
+
+
+def models_fit_resident(checkpoint: ViduS3Checkpoint, device: torch.device, wan_vae: Path) -> bool:
+    """Whether *device* can hold this rank's VAE, backbone and refiner at once.
+
+    Measured after the conditioning encoders are loaded, so their share of the
+    card is already taken. ``RESIDENT_WORKING_BYTES`` stands for the activations,
+    KV windows and allocator slack a request needs beside the weights.
+    """
+    if device.type != "cuda":
+        return False
+    weights = wan_vae.stat().st_size
+    for directory in (checkpoint.backbone, checkpoint.refiner):
+        manifest = json.loads((directory / "export_manifest.json").read_text())
+        weights += sum((directory / name).stat().st_size for name in export_shards(directory, manifest))
+    return current_omni_platform.get_free_memory(device) >= weights + RESIDENT_WORKING_BYTES
+
+
 def resolve_model_root(model: str, revision: str | None, model_variant: str) -> Path:
     """Return the snapshot root, fetching what *model_variant* needs from the Hub.
 
@@ -690,7 +807,12 @@ def validate_parallelism(od_config: OmniDiffusionConfig, variant: str) -> None:
         raise ValueError(f"Vidu S3 Mini supports ulysses_degree 1, 2 or 4, got {parallel.ulysses_degree}")
 
 
-def build_payload(request: DiffusionRequestBatch, task: str) -> dict:
+def build_payload(
+    request: DiffusionRequestBatch,
+    task: str,
+    probe: Callable[[Path, int | None], tuple[int, int, int]] | None = None,
+) -> dict:
+    """Validate a request into the payload every rank runs; *probe* replaces the Editing source probe."""
     if len(request.prompts) != 1:
         raise OmniClientError("Vidu S3 supports one request at a time")
     prompt_obj = request.prompts[0]
@@ -754,7 +876,7 @@ def build_payload(request: DiffusionRequestBatch, task: str) -> dict:
             ref_width, ref_height = image_size(path, "Editing reference")
             reference_aspects.append(ref_width / ref_height)
         # num_frames above 1 edits that many leading source frames; the default edits the whole source.
-        width, height, num_frames = probe_editing_source(video_path, num_frames if num_frames > 1 else None)
+        width, height, num_frames = (probe or probe_editing_source)(video_path, num_frames if num_frames > 1 else None)
         return {
             "task": "editing",
             "text": text,
@@ -856,26 +978,134 @@ def encode_prompts(
     return embeds, masks
 
 
-def encode_mp4(
-    video: torch.Tensor,
-    fps: int = 24,
-    audio: torch.Tensor | None = None,
-    audio_sample_rate: int | None = None,
-) -> bytes:
-    """Encode ``[1, 3, F, H, W]`` float32 ``[-1, 1]`` video to MP4 bytes.
+def file_digest(path: str | Path) -> str:
+    """SHA-256 of a media file, the cache key that follows its content."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as file:
+        while block := file.read(1 << 20):
+            digest.update(block)
+    return digest.hexdigest()
 
-    Reuses :func:`vllm_omni.diffusion.utils.media_utils.mux_video_audio_bytes`,
-    the shared H.264 muxer used by the OpenAI video endpoints.  When ``audio``
-    is given (Avatar output) the AAC track is muxed into the same container.
+
+def encode_source(
+    vae: ViduS3VideoCodec,
+    path: str,
+    size: tuple[int, int],
+    num_frames: int,
+    source_size: tuple[int, int],
+    device: torch.device,
+) -> torch.Tensor:
+    """Encode the first *num_frames* frames of an Editing source at the backbone canvas *size*.
+
+    The causal VAE decodes a head frame plus groups of four, so the source is
+    padded to (at least 9 frames, then 1+4N) by repeating its last frame;
+    ``num_frames`` crops the padding off the output.
     """
-    from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
+    src = load_video(path, size=size, limit=num_frames, source_size=source_size).to(device)
+    inference_frames = max(9, num_frames)
+    inference_frames += (1 - inference_frames) % 4
+    if padding := inference_frames - num_frames:
+        src = torch.cat((src, src[:, :, -1:].expand(-1, -1, padding, -1, -1)), dim=2)
+    return vae.encode(src)
 
-    frames = video[0].permute(1, 2, 3, 0).clamp(-1.0, 1.0).mul(127.5).add(127.5).byte().cpu().numpy()
-    waveform = audio.cpu().float().numpy() if audio is not None else None
-    return mux_video_audio_bytes(
-        frames,
-        waveform,
-        fps=fps,
-        audio_sample_rate=audio_sample_rate or 48_000,
-        crf="18",
-    )
+
+def encode_portrait(
+    vae: ViduS3VideoCodec, path: str, size: tuple[int, int], device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Encode the Avatar portrait at the backbone canvas *size* and at the refiner's doubled canvas."""
+    width, height = size
+    low = load_image(path, size=(width, height)).to(device)
+    high = load_image(path, size=(2 * width, 2 * height)).to(device)
+    return vae.encode(low, image=True), vae.encode(high, image=True)
+
+
+class ConditioningCache:
+    """Recent conditioning results, keyed by their kind and the inputs that determine them.
+
+    Entries are tensors the pipeline reads and never modifies. Each kind (the
+    first element of the key) keeps its *capacity* most recently used entries,
+    so a prompt does not push out a soundtrack.
+    """
+
+    def __init__(self, capacity: int = 4) -> None:
+        self.capacity = capacity
+        self.entries: dict[object, OrderedDict[tuple, object]] = {}
+
+    def get(self, key: tuple, compute: Callable[[], object]):
+        entries = self.entries.setdefault(key[0], OrderedDict())
+        if key in entries:
+            entries.move_to_end(key)
+            return entries[key]
+        value = entries[key] = compute()
+        while len(entries) > self.capacity:
+            entries.popitem(last=False)
+        return value
+
+
+def rgb24_frames(video: torch.Tensor) -> torch.Tensor:
+    """Convert ``[1, 3, F, H, W]`` float32 ``[-1, 1]`` video to ``[F, H, W, 3]`` uint8 on its device."""
+    return video[0].permute(1, 2, 3, 0).clamp(-1.0, 1.0).mul(127.5).add(127.5).byte().contiguous()
+
+
+class Mp4Encoder:
+    """Encode each window to MP4 while the pipeline produces the next one.
+
+    Frames reach the host through :class:`PinnedChunkRing` without blocking the
+    caller and are muxed by :class:`ChunkedMP4Encoder`, the shared bounded H.264
+    encoder; where the ring is unavailable the copy blocks instead. *audio* (the
+    Avatar soundtrack, a float waveform with channels first) becomes the AAC
+    track of the same container.
+    """
+
+    def __init__(self, *, fps: int = 24, audio: torch.Tensor | None = None, audio_sample_rate: int = 48_000) -> None:
+        self.settings = {
+            "fps": fps,
+            "audio_waveform": None if audio is None else audio.cpu().float().numpy(),
+            "audio_sample_rate": audio_sample_rate,
+        }
+        self.encoder: ChunkedMP4Encoder | None = None
+        self.ring: PinnedChunkRing | None = None
+        self.in_flight: deque[ChunkLease] = deque()
+
+    def put(self, frames: torch.Tensor) -> None:
+        """Start the host copy of ``[F, H, W, 3]`` uint8 frames."""
+        from vllm_omni.diffusion.utils.chunked_video import PinnedChunkRing
+        from vllm_omni.diffusion.utils.media_utils import ChunkedMP4Encoder
+
+        if self.encoder is None:
+            self.encoder = ChunkedMP4Encoder(width=frames.size(2), height=frames.size(1), **self.settings)
+            try:
+                self.ring = PinnedChunkRing(depth=TRANSFER_SLOTS, device=frames.device, max_pending_bytes=None)
+            except Exception:
+                logger.warning("Pinned chunk transfers unavailable on %s; copying frames synchronously", frames.device)
+        if self.ring is None:
+            self.encoder.push(frames.cpu().numpy())
+            return
+        self.encode_landed(wait=self.ring.would_block(frames.numel()))
+        self.in_flight.append(self.ring.transfer(frames, readers=1))
+
+    def encode_landed(self, *, wait: bool = False) -> None:
+        """Hand the encoder every copy that has landed, or every copy with *wait*."""
+        while self.in_flight and (wait or self.in_flight[0].ready()):
+            lease = self.in_flight.popleft()
+            try:
+                self.encoder.push(lease.wait(), on_consumed=lease.release)
+            except BaseException:
+                lease.discard()
+                raise
+
+    def finish(self) -> bytes:
+        """Encode what is still in flight and return the MP4 bytes."""
+        if self.encoder is None:
+            raise ValueError("No frames found to encode.")
+        self.encode_landed(wait=True)
+        return self.encoder.finish()
+
+    def close(self) -> None:
+        """Drop an unfinished file; a no-op after :meth:`finish`."""
+        if self.ring is not None:
+            self.ring.abort()
+        while self.in_flight:
+            self.in_flight.popleft().discard()
+        if self.encoder is not None:
+            self.encoder.abort()

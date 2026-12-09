@@ -109,8 +109,14 @@ class GatedMLP(nn.Module):
                 )
 
     def forward(self, x: Tensor) -> Tensor:
-        gate, up = self.linear_fc1(x).chunk(2, dim=-1)
-        hidden = (F.silu(gate.float()) * up.float()).to(x.dtype)
+        hidden = self.linear_fc1(x)
+        if hidden.is_cuda:
+            from .kernels.fused import swiglu
+
+            hidden = swiglu(hidden)
+        else:
+            gate, up = hidden.chunk(2, dim=-1)
+            hidden = (F.silu(gate.float()) * up.float()).to(x.dtype)
         if self.tp_group is None:
             return self.linear_fc2(hidden)
         if isinstance(self.linear_fc2, Int8Linear):

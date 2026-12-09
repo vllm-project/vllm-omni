@@ -132,18 +132,31 @@ def _quantize_rows(flat: Tensor, group_size: int) -> tuple[Tensor, Tensor]:
     return quantized, scales
 
 
+def _int8_tile(m: int, n: int, group_size: int, device: torch.device) -> tuple[int, int, int, int, int]:
+    """Return ``(block_m, block_n, block_k, warps, stages)`` for the grouped INT8 matmul.
+
+    Hopper takes a three-stage pipeline, and the 64x128 tile for the large
+    products. Neither changes the per-group INT32 dots or the order of the FP32
+    accumulation, so the output does not depend on the choice.
+    """
+    if device.type == "musa":
+        return 16, 128 if n >= 128 else 64, 64, 4, 1
+    block_k = max(32, triton.next_power_of_2(group_size))
+    hopper = device.type == "cuda" and torch.cuda.get_device_capability(device) == (9, 0)
+    stages = 3 if hopper else 2
+    if min(m, n) < 128 or block_k > 128:
+        return 16, 64, block_k, 4, stages
+    if hopper or m * n < (1 << 24):
+        return 64, 128, block_k, 4, stages
+    return 128, 128, block_k, 8, stages
+
+
 def _int8_matmul(quantized, scales, weight, weight_scale, output):
     m, k = quantized.shape
     n, groups = weight_scale.shape
     group_size = k // groups
     is_musa = quantized.device.type == "musa"
-    if is_musa:
-        block_m, block_n, block_k, warps, stages = 16, 128 if n >= 128 else 64, 64, 4, 1
-    else:
-        block_k = max(32, triton.next_power_of_2(group_size))
-        block_m, block_n, warps, stages = 16, 64, 4, 2
-        if min(m, n) >= 128 and block_k <= 128:
-            block_m, block_n, warps = (128, 128, 8) if m * n >= (1 << 24) else (64, 128, 4)
+    block_m, block_n, block_k, warps, stages = _int8_tile(m, n, group_size, quantized.device)
     _grouped_matmul[(triton.cdiv(m, block_m), triton.cdiv(n, block_n))](
         quantized,
         scales,

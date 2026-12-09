@@ -176,17 +176,40 @@ UNIFIED_CONFIG = {**VAE_BASE_CONFIG, "decoder_base_dim": 64}
 # ---------------------------------------------------------------------------
 
 
+DECODE_HALO = 4
+
+
+def decode_split_widths(total: int, size: int) -> list[int]:
+    """Latent rows each of *size* ranks keeps when a decode of *total* rows is split.
+
+    The two outer ranks have a halo on one side only, so with three or more
+    ranks they keep ``DECODE_HALO`` more rows and every rank decodes a tile of
+    about the same size.
+    """
+    if size >= 3 and total - 2 * DECODE_HALO >= size:
+        base, rem = divmod(total - 2 * DECODE_HALO, size)
+        widths = [base] * size
+        widths[0] += DECODE_HALO
+        widths[-1] += DECODE_HALO
+        for i in range(rem):
+            widths[1 + i % (size - 2)] += 1
+        return widths
+    base, rem = divmod(total, size)
+    return [base + int(i < rem) for i in range(size)]
+
+
 class ViduS3VideoCodec(nn.Module):
     """Vidu S3 video codec backed by one ``OmniAutoencoderKLWan``.
 
     The encoder weights come from the Wan2.2 checkpoint; the decoder weights
     come from the pruned LightVAE checkpoint (``decoder_base_dim=64``).
 
-    One codec decodes one video: a new codec starts with empty causal state,
-    then ``decode_chunk()`` runs once per refiner window, in order
-    (``encode()`` may run in between). With a ``group`` of more than one
+    A codec decodes one video at a time: a new or ``reset()`` codec starts with
+    empty causal state, then ``decode_chunk()`` runs once per refiner window, in
+    order (``encode()`` may run in between). With a ``group`` of more than one
     rank, encode and decode are split spatially across its ranks; pass
-    ``None`` for single-GPU inference.
+    ``None`` for single-GPU inference. ``decode_group`` splits the decode alone:
+    every rank still encodes whole frames, so the latents are unchanged.
     """
 
     def __init__(
@@ -195,9 +218,11 @@ class ViduS3VideoCodec(nn.Module):
         student: Path,
         group: dist.ProcessGroup | None = None,
         device: torch.device | str | int | None = None,
+        decode_group: dist.ProcessGroup | None = None,
     ) -> None:
         super().__init__()
         self.group = group
+        self.decode_group = group if decode_group is None else decode_group
         self.vae: OmniAutoencoderKLWan = self.load_vae(teacher, student)
         # create _feat_map now so encode() always has decoder state to restore
         self.vae.clear_cache()
@@ -213,6 +238,11 @@ class ViduS3VideoCodec(nn.Module):
     @property
     def device(self) -> torch.device:
         return self.mean.device
+
+    def reset(self) -> None:
+        """Drop the causal decode state so the codec can decode another video."""
+        self.vae.clear_cache()
+        self.causal_decode_started = False
 
     def load_vae(self, teacher: Path, student: Path) -> OmniAutoencoderKLWan:
         """Build one ``OmniAutoencoderKLWan`` with Wan2.2 encoder + LightVAE decoder."""
@@ -337,26 +367,17 @@ class ViduS3VideoCodec(nn.Module):
         the interleaved ``encode()`` calls that build the next chunk's editing
         reference.
         """
-        size = 1 if self.group is None else dist.get_world_size(self.group)
+        size = 1 if self.decode_group is None else dist.get_world_size(self.decode_group)
         z_scaled = self.from_latent(z)
 
         if size == 1:
             return self.decode_local(z_scaled)
 
-        rank = dist.get_rank(self.group)
+        rank = dist.get_rank(self.decode_group)
         axis = -2 if z_scaled.size(-2) >= z_scaled.size(-1) else -1
         total = z_scaled.size(axis)
-        halo = 4
-        if size >= 3 and total - 2 * halo >= size:
-            base, rem = divmod(total - 2 * halo, size)
-            widths = [base] * size
-            widths[0] += halo
-            widths[-1] += halo
-            for i in range(rem):
-                widths[1 + i % (size - 2)] += 1
-        else:
-            base, rem = divmod(total, size)
-            widths = [base + int(i < rem) for i in range(size)]
+        halo = DECODE_HALO
+        widths = decode_split_widths(total, size)
         start = sum(widths[:rank])
         left = max(0, start - halo)
         end = min(total, start + widths[rank] + halo)
@@ -366,7 +387,7 @@ class ViduS3VideoCodec(nn.Module):
         pad = (max(widths) - widths[rank]) * 16
         padded = F.pad(pixels, (0, pad) if axis == -1 else (0, 0, 0, pad))
         parts = [torch.empty_like(padded) for rank_width in widths]
-        dist.all_gather(parts, padded, group=self.group)
+        dist.all_gather(parts, padded, group=self.decode_group)
         return torch.cat([p.narrow(axis, 0, w * 16) for p, w in zip(parts, widths)], dim=axis)
 
     def decode_local(self, z_scaled: torch.Tensor) -> torch.Tensor:
