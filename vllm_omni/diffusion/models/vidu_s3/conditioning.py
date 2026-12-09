@@ -34,6 +34,8 @@ from safetensors import safe_open
 from torch import nn
 from transformers import Wav2Vec2FeatureExtractor, Wav2Vec2Model
 
+from .utils import resolve_gpu_device
+
 # ===========================================================================
 # Media I/O
 # ===========================================================================
@@ -78,11 +80,71 @@ def check_frames(count: int, limit: int | None) -> None:
         raise ValueError(f"Editing source has {count} frames at 24 fps, expected at least {limit}")
 
 
+def _iter_pyav_24fps_frames(path: Path, frame_limit: int | None):
+    """Yield 24-fps filtered ``av.VideoFrame`` objects when the ``ffmpeg`` CLI is absent."""
+    import av  # noqa: PLC0415
+
+    resolved = str(path.resolve(strict=True))
+    try:
+        container = av.open(resolved)
+    except (OSError, ValueError, av.FFmpegError) as exc:
+        raise OSError(f"Could not open Editing source video {resolved}: {exc}") from exc
+    try:
+        with container:
+            if not container.streams.video:
+                raise OSError(f"Editing source contains no video stream: {resolved}")
+            stream = container.streams.video[0]
+            graph = av.filter.Graph()
+            src = graph.add_buffer(template=stream)
+            fps_filter = graph.add("fps", "24:round=up")
+            sink = graph.add("buffersink")
+            src.link_to(fps_filter)
+            fps_filter.link_to(sink)
+            graph.configure()
+
+            emitted = 0
+            for frame in container.decode(stream):
+                graph.push(frame)
+                while True:
+                    try:
+                        filtered = graph.pull()
+                    except (av.BlockingIOError, av.EOFError):
+                        break
+                    yield filtered
+                    emitted += 1
+                    if frame_limit is not None and emitted >= frame_limit:
+                        return
+            graph.push(None)
+            while True:
+                try:
+                    filtered = graph.pull()
+                except (av.BlockingIOError, av.EOFError):
+                    break
+                yield filtered
+                emitted += 1
+                if frame_limit is not None and emitted >= frame_limit:
+                    return
+    except av.FFmpegError as exc:
+        raise OSError(f"Could not decode Editing source video {resolved}: {exc}") from exc
+
+
 def probe_editing_source(path: Path, frame_limit: int | None) -> tuple[int, int, int]:
     """Probe an Editing source at 24 fps: ``(width, height, frames)``.
 
     Counts at most ``frame_limit`` frames, or the whole source when it is ``None``.
     """
+    if shutil.which("ffmpeg") is None:
+        frames = 0
+        dims: tuple[int, int] | None = None
+        for frame in _iter_pyav_24fps_frames(path, frame_limit):
+            if dims is None:
+                dims = (int(frame.width), int(frame.height))
+            frames += 1
+        check_frames(frames, frame_limit)
+        if dims is None:
+            raise ValueError("Could not determine Editing source dimensions")
+        return dims[0], dims[1], frames
+
     records = (
         read_video(path, EDITING_FPS, frame_limit, ["-c:v", "wrapped_avframe", "-f", "framecrc"])
         .decode("ascii")
@@ -159,7 +221,29 @@ def load_video(
     frame_bytes = source_width * source_height * 3
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
-        raise FileNotFoundError("ffmpeg not found in PATH; Vidu S3 Editing requires ffmpeg")
+        frames = torch.empty((limit, 3, height, width), dtype=torch.float32)
+        count = 0
+        pending: list[np.ndarray] = []
+        for frame in _iter_pyav_24fps_frames(Path(path), limit):
+            rgb = frame.to_ndarray(format="rgb24")
+            if (rgb.shape[1], rgb.shape[0]) != (source_width, source_height):
+                raise ValueError("Editing source changed frame dimensions during decode")
+            pending.append(rgb)
+            if len(pending) >= VIDEO_BATCH:
+                batch = torch.from_numpy(np.stack(pending, axis=0)).permute(0, 3, 1, 2).float()
+                batch = F.interpolate(batch, size=(height, width), mode="bilinear", align_corners=False, antialias=True)
+                take = min(batch.shape[0], limit - count)
+                frames[count : count + take] = batch[:take].div_(127.5).sub_(1)
+                count += take
+                pending.clear()
+        if pending and count < limit:
+            batch = torch.from_numpy(np.stack(pending, axis=0)).permute(0, 3, 1, 2).float()
+            batch = F.interpolate(batch, size=(height, width), mode="bilinear", align_corners=False, antialias=True)
+            take = min(batch.shape[0], limit - count)
+            frames[count : count + take] = batch[:take].div_(127.5).sub_(1)
+            count += take
+        check_frames(count, limit)
+        return frames[:count].permute(1, 0, 2, 3).unsqueeze(0)
     command = [
         ffmpeg,
         "-v",
@@ -380,7 +464,7 @@ class Wav2Vec2Encoder(torch.nn.Module):
         super().__init__()
         if isinstance(device, (list, tuple)):
             device = device[0]
-        self.device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
+        self.device = resolve_gpu_device(device)
         self.dtype = DTYPES[dtype.lower()] if isinstance(dtype, str) else dtype
         self.feature_extractor = Wav2Vec2FeatureExtractor.from_pretrained(path)
         self.model = Wav2Vec2Model.from_pretrained(path, torch_dtype=self.dtype)
@@ -525,7 +609,7 @@ class DacAudioVAE(nn.Module):
         super().__init__()
         if isinstance(device, (list, tuple)):
             device = device[0]
-        self.device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
+        self.device = resolve_gpu_device(device)
         self.dtype = DTYPES[dtype.lower()] if isinstance(dtype, str) else dtype
 
         config_path = Path(path) / "config.json"
