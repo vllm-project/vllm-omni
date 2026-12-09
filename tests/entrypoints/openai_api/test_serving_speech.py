@@ -362,7 +362,7 @@ async def test_speech_e2e_log_reports_real_stream_flag(caplog):
     import logging as _logging
 
     serving = _burst_serving()
-    serving.request_logger = None  # force the DEBUG path
+    serving.request_logger = None
 
     async def results():
         for _ in range(2):
