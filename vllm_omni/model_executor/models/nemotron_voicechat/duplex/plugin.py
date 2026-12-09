@@ -56,6 +56,7 @@ from vllm_omni.model_executor.models.nemotron_voicechat.duplex.input import (
     NemotronVoiceChatPcmAppendBuffer,
     decode_pcm_f32le,
 )
+from vllm_omni.model_executor.models.nemotron_voicechat.runtime_info import FAST_PATH_CALL, FAST_PATH_RESPONSE
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -98,8 +99,12 @@ class NemotronVoiceChatClientRuntimeConfigError(DuplexRuntimeConfigError):
 
 #: Bound batches awaiting worker ownership so per-append runtime snapshots
 #: stay bounded. Once acknowledged, their tokens remain in the model-owned
-#: queue and drain at one forced token per 80 ms frame.
+#: queue and drain back to back on the fast path.
 _MAX_PENDING_FUNCTION_RESPONSE_BATCHES = 8
+
+#: Back-to-back silence frames one tool call may decode, like NVIDIA's
+#: ``MAX_TOOL_TOKENS``. Past it the call finishes at the client frame rate again.
+_FAST_PATH_MAX_STEPS = 512
 
 
 def _stt_config(model_config: Any) -> dict[str, Any]:
@@ -261,6 +266,8 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         # once per tokenizer ref, off the orchestrator loop.
         self._tokenizers: dict[str, Any] = {}
         self._tokenizer_lock = asyncio.Lock()
+        # Fast-path steps already issued per request, reset when its call ends.
+        self._fast_path_steps: dict[str, int] = {}
 
     # ---- engine policy (the frame-locked resumable Stage-0 request) ----
 
@@ -370,6 +377,41 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
             metadata=metadata,
             final_output_type="text",
         )
+
+    def fast_path_active(self, request_id: str, output_metadata: Mapping[str, object]) -> bool:
+        """Decode back to back on silence frames inside a tool call or its response injection.
+
+        The thinker publishes ``nvc_function_fast_path`` as the call state the
+        frame was decoded in, so the first frame inside the call opens the
+        stretch and the frame that decodes ``EOTC`` closes it. One call may
+        issue at most ``_FAST_PATH_MAX_STEPS`` such frames: a model that never
+        leaves the call degrades to one token per client frame again instead of
+        spinning unbounded. The count is per request and resets when the flag
+        drops, which is also the frame that ends the stretch. Frames that inject
+        a forced tool-response token carry ``FAST_PATH_RESPONSE`` instead: the
+        queued response already bounds them, so they decode back to back
+        without counting toward the budget.
+        """
+        flag = output_metadata.get("nvc_function_fast_path")
+        if isinstance(flag, list | tuple):
+            flag = flag[-1] if flag else 0
+        item = getattr(flag, "item", None)
+        if callable(item):
+            flag = item()
+        try:
+            value = int(flag)
+        except (TypeError, ValueError):
+            value = 0
+        if value == FAST_PATH_RESPONSE:
+            return True
+        if value != FAST_PATH_CALL:
+            self._fast_path_steps.pop(request_id, None)
+            return False
+        steps = self._fast_path_steps.get(request_id, 0)
+        if steps >= _FAST_PATH_MAX_STEPS:
+            return False
+        self._fast_path_steps[request_id] = steps + 1
+        return True
 
     # ---- session policy ----
 

@@ -25,11 +25,12 @@ from tests.helpers.assertions import assert_audio_speech_response
 from tests.helpers.client import OmniResponse
 from tests.helpers.mark import hardware_test
 from tests.helpers.media import concat_audio
-from tests.helpers.runtime import OmniServerParams
+from tests.helpers.runtime import OmniServer, OmniServerParams
 from tests.helpers.stage_config import (
     get_deploy_config_path,
     get_deploy_config_stage,
     modify_stage_config,
+    stage_config_path_for_run_level,
 )
 from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
 from vllm_omni.entrypoints.openai.serving_run import decode_output, decode_stage_input, encode_payload
@@ -94,13 +95,23 @@ run_server_params = [
     )
 ]
 
+
+def _single_stage_server(stage_id: int, run_level: str) -> OmniServer:
+    """Start a /v1/run server that runs only one stage, with no master."""
+    (params,) = run_server_params
+    deploy_config = stage_config_path_for_run_level(params.stage_config_path, run_level)
+    base_args = params.server_args if params.server_args is not None else []
+    serve_args = [*base_args, "--deploy-config", deploy_config, "--stage-id", str(stage_id)]
+    return OmniServer(MODEL, serve_args, env_dict=params.env_dict)
+
+
 # Exercise the throughput path in the existing L4 lane with smaller capacities.
 # The production H200 profile retains its own admission and graph buckets.
 _FAST_PATH_STAGE_CONFIG = modify_stage_config(
-    get_deploy_config_path("qwen3_tts_high_concurrency_mrv2_single_gpu.yaml"),
+    get_deploy_config_path("qwen3_tts_high_concurrency_single_gpu.yaml"),
     updates={
         # The temporary overlay lives outside deploy/, so anchor its parent.
-        "base_config": get_deploy_config_path("qwen3_tts_high_concurrency_mrv2.yaml"),
+        "base_config": get_deploy_config_path("qwen3_tts_high_concurrency_b2.yaml"),
         "cuda_mps": False,
         "connectors.connector_of_shared_memory.extra.decode_batch_max_size": 2,
         "connectors.connector_of_shared_memory.extra.decode_cudagraph_batch_sizes": [1, 2],
@@ -137,6 +148,7 @@ def test_cached_predictor_streaming_audio(omni_server, online_client, run_level)
             "response_format": "wav",
             "task_type": "CustomVoice",
             "voice": "vivian",
+            "transcript_escalation_model": "large-v3",
             **codec_budget(run_level),
         },
         request_num=4,
@@ -265,6 +277,31 @@ def test_run_stage_chain_returns_speech(omni_server, run_level: str) -> None:
 
     final = requests.post(url, json=next_request, timeout=300)
     final.raise_for_status()
+    response = OmniResponse(success=True, audio_bytes=_output_to_wav(final.json()["output"]), audio_format="audio/wav")
+    assert_audio_speech_response(response, request_config, run_level)
+
+
+@pytest.mark.core_model
+@pytest.mark.advanced_model
+@pytest.mark.tts
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_run_stage_chain_across_single_stage_servers(run_level: str) -> None:
+    """Ensure servers that each run one stage chain /v1/run calls into the speech."""
+    request_config = {"input": get_prompt(), "voice": "vivian", "response_format": "wav"}
+    # NOTE: Start the servers one at a time to avoid waiting for the other server's GPU memory to clear.
+    with _single_stage_server(0, run_level) as talker:
+        first = requests.post(
+            f"http://{talker.host}:{talker.port}/v1/run",
+            json={"stage_input": _stage0_input(request_config["input"], request_config["voice"])},
+            timeout=300,
+        )
+        first.raise_for_status()
+    next_request = first.json()
+    assert next_request["stage_id"] == 1
+
+    with _single_stage_server(1, run_level) as code2wav:
+        final = requests.post(f"http://{code2wav.host}:{code2wav.port}/v1/run", json=next_request, timeout=300)
+        final.raise_for_status()
     response = OmniResponse(success=True, audio_bytes=_output_to_wav(final.json()["output"]), audio_format="audio/wav")
     assert_audio_speech_response(response, request_config, run_level)
 

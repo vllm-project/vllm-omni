@@ -56,6 +56,7 @@ from vllm_omni.entrypoints.openai.protocol.videos import (
     VideoGenerationRequest,
     VideoGenerationStatus,
     VideoLidarArtifact,
+    VideoParams,
     VideoResponse,
 )
 from vllm_omni.entrypoints.openai.serving_video import (
@@ -84,6 +85,8 @@ from vllm_omni.model_extras.cosmos3 import admit_multiview_uploads, has_multivie
 logger = init_logger(__name__)
 
 
+# These are model-specific upload limits and intentionally do not follow the
+# process-wide vLLM remote-media configuration.
 MINIMAX_H3_MAX_REFERENCE_IMAGE_BYTES = 30 * 1024 * 1024
 
 MINIMAX_H3_MAX_REFERENCE_VIDEO_BYTES = 50 * 1024 * 1024
@@ -292,8 +295,9 @@ def _reference_video_decode_spec(
     return ReferenceVideoDecodeSpec(max_frames=video_params.num_frames, keep="first")
 
 
-def video_response_from_request(model_name: str, req: VideoGenerationRequest) -> VideoResponse:
-    video_params = req.resolve_video_params()
+def video_response_from_request(
+    model_name: str, req: VideoGenerationRequest, video_params: VideoParams
+) -> VideoResponse:
     duration_s = None
     if req.seconds is not None:
         duration_s = float(req.seconds)
