@@ -97,6 +97,7 @@ from vllm_omni.diffusion.sched.interface import (
     NewRequestData,
     validate_new_request_data_identity,
 )
+from vllm_omni.diffusion.torch_tweak import tune_with_torch_tweak
 from vllm_omni.diffusion.worker.chunk_executor import advance_chunk
 from vllm_omni.diffusion.worker.input_batch import InputBatch, scatter_latents
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
@@ -534,8 +535,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             if not current_omni_platform.supports_torch_inductor() or hasattr(self.pipeline, "setup_compile"):
                 raise ValueError("Attention strategies require the shared transformer compiler")
 
-        # Apply torch.compile if not in eager mode
-        if not self.od_config.enforce_eager:
+        # Apply torch.compile if not in eager mode and Torch Tweak does not tune the stage
+        if not self.od_config.enforce_eager and not tune_with_torch_tweak(self.pipeline, self.od_config, self.device):
             if current_omni_platform.supports_torch_inductor():
                 if hasattr(self.pipeline, "setup_compile"):
                     try:
