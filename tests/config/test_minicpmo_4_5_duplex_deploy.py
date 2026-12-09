@@ -269,7 +269,7 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
     config, stages = _resolve_stages(monkeypatch, "npu", "minicpmo_4_5_2gpu.yaml")
     thinker, talker, vocoder = stages
     assert thinker.yaml_engine_args["max_model_len"] == 40960
-    assert thinker.yaml_engine_args["kv_cache_memory_bytes"] == 14 * 2**30
+    assert thinker.yaml_engine_args["kv_cache_memory_bytes"] == 16 * 2**30
     thinker_options = thinker.yaml_engine_args["additional_config"]
     assert thinker_options["encoder_max_npu_graphs"] == 4
     assert thinker.yaml_engine_args["hf_overrides"]["rope_parameters"]["rope_type"] == "yarn"

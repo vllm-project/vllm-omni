@@ -68,8 +68,8 @@ budget use eager execution.
 The [two-card Ascend deployment recipe](gh-file:recipes/OpenBMB/MiniCPM-o-4_5-Ascend.md)
 inherits these settings and defines a 40,960-token Thinker, a 4,096-token
 Talker, two Talker and two Code2Wav replicas, and five-step CFM.
-Its fixed 14 GiB Thinker KV budget leaves room for eager long-prefill
-activations on the NPU that also hosts a Talker and a Code2Wav replica.
+Its Thinker reserves 16 GiB for KV on the NPU that also hosts a Talker and a
+Code2Wav replica. Long-prefill activations share that device memory budget.
 Local Talker replicas use the stage pool's default round-robin routing.
 The `alternate` routing policy is also accepted under its legacy name
 `half`.

@@ -28,7 +28,7 @@ platforms:
         devices: "1"
         max_num_seqs: 16
         max_model_len: 40960
-        kv_cache_memory_bytes: 15032385536  # 14 GiB
+        kv_cache_memory_bytes: 17179869184  # 16 GiB
         hf_overrides:
           rope_parameters:
             rope_type: yarn
