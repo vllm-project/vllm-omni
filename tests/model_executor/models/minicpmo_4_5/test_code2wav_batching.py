@@ -2871,3 +2871,15 @@ def test_active_prompt_setup_expires_with_the_last_request_prefix():
     gc.collect()
     assert held() is None and adapter._ready_setup(key) is None
     assert len(adapter._setup_cache) == 1
+
+
+@pytest.mark.parametrize("lengths", [(5, 5, 5), (5, 2, 4)])
+def test_pad_hidden_rows_preserves_request_order_and_owns_output(lengths):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import _pad_hidden_rows
+
+    rows = [torch.full((1, length, 8), float(index + 1)) for index, length in enumerate(lengths)]
+    out = _pad_hidden_rows(rows, list(lengths))
+    expected = torch.nn.utils.rnn.pad_sequence([row[0] for row in rows], batch_first=True)
+    for row in rows:
+        row.zero_()
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)

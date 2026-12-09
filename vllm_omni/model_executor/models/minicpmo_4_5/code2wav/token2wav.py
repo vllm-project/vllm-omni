@@ -127,6 +127,20 @@ def _trim_streaming_cache(cache: torch.Tensor, prompt_len: int) -> torch.Tensor:
     return torch.cat([cache[..., start : start + length, :] for start, length in ranges], dim=-2)
 
 
+def _pad_hidden_rows(rows: list[torch.Tensor], lengths: list[int]) -> torch.Tensor:
+    width = max(lengths)
+    if min(lengths) == width:
+        return torch.cat(rows)
+    out = rows[0].new_zeros((len(rows), width, rows[0].shape[-1]))
+    destinations = [out[i : i + 1, :n] for i, n in enumerate(lengths)]
+    if out.is_cuda and torch.version.hip is None:
+        torch._foreach_copy_(destinations, rows)
+    else:
+        for destination, source in zip(destinations, rows, strict=True):
+            destination.copy_(source)
+    return out
+
+
 def relpos_encode_token_budget(
     *,
     max_pos: int,
@@ -3054,10 +3068,7 @@ class BatchedToken2Wav(nn.Module):
             )
         resolved_hidden = cast(list[torch.Tensor], hidden_rows)
         hidden_lengths = [int(value.shape[1]) for value in resolved_hidden]
-        max_hidden_length = max(hidden_lengths)
-        padded_hidden = resolved_hidden[0].new_zeros((batch_size, max_hidden_length, int(resolved_hidden[0].shape[2])))
-        for row, hidden in enumerate(resolved_hidden):
-            padded_hidden[row, : int(hidden.shape[1])].copy_(hidden[0])
+        padded_hidden = _pad_hidden_rows(resolved_hidden, hidden_lengths)
 
         flow_cache = self._stack_flow_cache(states, include_conformer=False)
         prompt_lengths, projected_speakers = self._batch_conditioning(features, batch_size)
@@ -3097,11 +3108,12 @@ class BatchedToken2Wav(nn.Module):
             assert conformer_cnn is not None and conformer_att is not None
             # A graphed solve already trimmed the estimator cache; trimming is idempotent.
             row_estimator_att = _trim_streaming_cache(row_estimator_att, prompt_lengths[row])
-            conformer_att = _trim_streaming_cache(conformer_att, prompt_lengths[row])
+            trimmed_att = _trim_streaming_cache(conformer_att, prompt_lengths[row])
+            owned_att = trimmed_att.clone() if trimmed_att is conformer_att else trimmed_att
             new_flow.append(
                 {
                     "conformer_cnn_cache": conformer_cnn.detach().clone(),
-                    "conformer_att_cache": conformer_att.detach().clone(),
+                    "conformer_att_cache": owned_att.detach(),
                     "estimator_cnn_cache": torch.cat(
                         (
                             estimator_cnn[:, :, row : row + 1],
