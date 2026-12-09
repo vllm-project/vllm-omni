@@ -21,8 +21,10 @@ from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import (
     talker_kstep_frames,
 )
 
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
-def _scheduler(spec, stage: str = "tts") -> OmniARScheduler:
+
+def _scheduler(spec, stage: str | None = "tts") -> OmniARScheduler:
     sched = OmniARScheduler.__new__(OmniARScheduler)
     sched._omni_talker_kstep_cache = None
     sched.vllm_config = SimpleNamespace(
@@ -32,7 +34,7 @@ def _scheduler(spec, stage: str = "tts") -> OmniARScheduler:
     return sched
 
 
-def _assert_agree(spec, stage: str = "tts") -> int:
+def _assert_agree(spec, stage: str | None = "tts") -> int:
     """The scheduler's armed flag must mirror the shared contract's verdict."""
     frames = talker_kstep_frames(stage, spec)
     assert _scheduler(spec, stage)._talker_kstep_armed() is (frames > 0)

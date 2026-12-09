@@ -312,6 +312,7 @@ class StagePool:
         vocoder_route = options.get("vocoder_replica_route", options.get("minicpmo_vocoder_replica_route"))
         self._route_code2wav_by_load = stage_id == 2 and vocoder_route == "adaptive_secondary"
         self.route_by_reference = vocoder_route == "reference"
+        self._next_reference_replica = 0
         self._reference_replicas: OrderedDict[bytes, int] = OrderedDict()
         self._code2wav_primary_weight = 2.5
         self._code2wav_secondary_limit = 16
@@ -1141,10 +1142,14 @@ class StagePool:
         # This digest only guides placement. The worker validates its own cache key.
         key = hashlib.blake2b(ref.detach().contiguous().view(torch.uint8).numpy(), digest_size=16).digest()
         load = self._replica_load()
-        chosen = min(live, key=load.__getitem__)
+        minimum = min(load[r] for r in live)
         previous = self._reference_replicas.pop(key, None)
-        if previous in live and load[previous] <= load[chosen] + 2:
+        if previous in live and load[previous] <= minimum + 2:
             chosen = previous
+        else:
+            candidates = [r for r in live if load[r] == minimum]
+            chosen = next((r for r in candidates if r >= self._next_reference_replica), candidates[0])
+            self._next_reference_replica = chosen + 1
         self._reference_replicas[key] = chosen
         if len(self._reference_replicas) > 64:
             self._reference_replicas.popitem(last=False)

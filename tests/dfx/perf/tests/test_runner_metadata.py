@@ -2736,7 +2736,7 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_service():
     assert cuda_stages[0]["compilation_config"] == {"cudagraph_mode": "FULL"}
     assert cuda_stages[0]["speculative_config"]["method"] == "ngram"
     assert cuda_stages[0]["speculative_config"]["num_speculative_tokens"] == 7
-    assert cuda_stages[1]["speculative_config"]["num_speculative_tokens"] == 15
+    assert cuda_stages[1]["speculative_config"]["num_speculative_tokens"] == 24
 
 
 def test_minicpmo_cuda_nightly_daily_omni_keeps_async_prefix():

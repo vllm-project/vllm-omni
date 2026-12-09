@@ -509,3 +509,16 @@ def test_reference_route_respects_load_and_explicit_placement(mocker):
     assert pool.select_reference_replica("spill", ref) == 1
     assert pool.select_reference_replica("reserved", ref) is None
     assert pool.select_reference_replica("first", ref) is None
+
+
+def test_serial_cold_references_rotate_across_idle_replicas(mocker):
+    pool = _pool(mocker, replicas=4)
+    placements = []
+    for i in range(32):
+        request = str(i)
+        replica = pool.select_reference_replica(request, torch.tensor([float(i)]))
+        pool.bind_requested_replica(request, replica)
+        placements.append(replica)
+        pool.release_binding(request)
+    assert placements == [0, 1, 2, 3] * 8
+    assert pool.select_reference_replica("repeat", torch.tensor([31.0])) == 3

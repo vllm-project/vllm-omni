@@ -668,6 +668,11 @@ and the CFM setup-cache capacity are unchanged.
 
 ## Seed-TTS experimental optimization bundle
 
+The CUDA Async Duplex nightly inherits the Talker step size. The first
+nightly containing [#11850](https://github.com/vllm-project/vllm-omni/pull/11850)
+starts the K25 series. Earlier runs used K16. Account for this change when
+comparing results across the two series.
+
 The measured CUDA Seed-TTS configuration used Thinker ngram speculation, 16-frame
 Talker K-step, two Code2Wav replicas on one GPU, grouped reference setup of
 four, HiFT continuation shapes 3/43, speaker/S3 graph replay, and Flow FP16.
