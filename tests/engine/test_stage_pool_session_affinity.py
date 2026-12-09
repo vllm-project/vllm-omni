@@ -44,7 +44,7 @@ def _pool(mocker, replicas: int = 2) -> StagePool:
     ],
 )
 def test_code2wav_adaptive_route_uses_live_and_reserved_turns(mocker, primary, secondary, tuned, expected):
-    options: dict[str, object] = {"vocoder_replica_route": "adaptive_secondary"}
+    options: dict[str, object] = {"replica_routing_policy": "adaptive_secondary"}
     if tuned:
         options.update(minicpmo_vocoder_primary_weight=1.8, minicpmo_vocoder_secondary_limit=22)
     config = mocker.Mock(
@@ -63,15 +63,17 @@ def test_code2wav_adaptive_route_uses_live_and_reserved_turns(mocker, primary, s
         assert [pool.select_code2wav_replica(str(i)) for i in range(3)] == [0, 0, 1]
 
 
-def test_vocoder_route_legacy_fallback_and_explicit_override(mocker):
-    options = {"minicpmo_vocoder_replica_route": "adaptive_secondary"}
+@pytest.mark.parametrize("policy", [{}, {"replica_routing_policy": None}])
+def test_vocoder_route_legacy_fallback_and_explicit_override(mocker, policy):
+    options = {"minicpmo_vocoder_replica_route": "adaptive_secondary", **policy}
     config = mocker.Mock(model_config=mocker.Mock(async_chunk=True), additional_config=options)
     pool = StagePool(2, [_Replica(), _Replica()], stage_vllm_config=config)
     assert pool.select_code2wav_replica("legacy") == 0
-    options["vocoder_replica_route"] = "reference"
+    options["replica_routing_policy"] = "reference"
     pool = StagePool(2, [_Replica(), _Replica()], stage_vllm_config=config)
     assert pool.route_by_reference
     assert pool.select_code2wav_replica("override") is None
+    assert not StagePool(1, [_Replica(), _Replica()], stage_vllm_config=config).route_by_reference
 
 
 def test_talker_even_split_preserves_request_affinity(mocker):

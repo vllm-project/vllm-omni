@@ -677,11 +677,11 @@ The measured CUDA Seed-TTS configuration used Thinker ngram speculation, 16-fram
 Talker K-step, two Code2Wav replicas on one GPU, grouped reference setup of
 four, HiFT continuation shapes 3/43, speaker/S3 graph replay, and Flow FP16.
 
-The vocoder stage selects its replica policy through `additional_config.vocoder_replica_route`.
+The vocoder stage selects its replica policy through `additional_config.replica_routing_policy`.
 Omitting the policy keeps normal routing. The two-card NPU profile uses
 `adaptive_secondary` for asymmetric capacity. The shared CUDA profile uses
 `reference` for eligible local stateless requests. The legacy
-`minicpmo_vocoder_replica_route` is read only when the new key is absent.
+`minicpmo_vocoder_replica_route` is read only when the new key is absent or null.
 
 The CUDA turn profile keeps four Code2Wav replicas. It prefers the worker
 that last received the same reference waveform when that worker has at

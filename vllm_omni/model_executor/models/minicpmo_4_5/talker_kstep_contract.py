@@ -35,6 +35,7 @@ STOP_ROW_WIDTH = 2
 # TND supports at most 16 query positions per sequence. CUDA MRv2
 # replay issues one query per frame and can fill a 25-frame audio chunk.
 MINICPMO_TALKER_FRAMES_MAX = 16
+MINICPMO_TALKER_CUDA_MRV2_FRAMES_MAX = 25
 
 
 def talker_kstep_frames(model_stage: Any, speculative_config: Any, *, model_config: Any = None) -> int:
@@ -65,7 +66,7 @@ def talker_kstep_frames(model_stage: Any, speculative_config: Any, *, model_conf
         from vllm_omni.platforms import current_omni_platform
 
         if current_omni_platform.is_cuda():
-            limit = 25
+            limit = MINICPMO_TALKER_CUDA_MRV2_FRAMES_MAX
     if frames > limit:
         raise ValueError(f"K-step frame count is capped at {limit}, got {frames}")
     return frames

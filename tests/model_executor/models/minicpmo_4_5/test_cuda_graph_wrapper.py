@@ -276,6 +276,21 @@ def test_hift_burst_reuses_captured_batches(monkeypatch, batch, tail):
     wrapper.decode_fn.assert_not_called()
 
 
+@pytest.mark.parametrize(("batch", "missing"), [(19, 16), (19, 4), (33, None)])
+def test_hift_burst_falls_back_before_replay(monkeypatch, batch, missing):
+    monkeypatch.setattr(torch.version, "hip", None)
+    wrapper = _fake_wrapper(monkeypatch)
+    wrapper.device = torch.device("cuda")
+    wrapper.capture_batch_sizes = [1, 2, 4, 8, 16]
+    wrapper.graph = {(b, 7, 0): _FakeGraph() for b in wrapper.capture_batch_sizes if b != missing}
+    wrapper._replay_key = Mock()
+    mel = torch.zeros(batch, 80, 7)
+    source = torch.zeros(batch, 1, 0)
+    wrapper._replay_frames(mel, source, 7, 0, batch)
+    wrapper._replay_key.assert_not_called()
+    wrapper.decode_fn.assert_called_once_with(mel, source)
+
+
 def test_eager_fallbacks_are_counted_by_shape(monkeypatch: pytest.MonkeyPatch) -> None:
     """Bucket-miss and unsupported-batch eager fallbacks are counted per shape.
 
