@@ -172,9 +172,12 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
             keeps its shard on its own device, so the option is rejected.
         keep_models_resident (bool):
             Keep the VAE, backbone and refiner loaded between stages and
-            requests. Mini defaults to whether this rank's device has room for
-            all three beside the conditioning encoders, and stops after an
-            out-of-memory error; Pro defaults to False.
+            requests. Mini defaults to whether every rank's device has room for
+            all three beside the conditioning encoders; Pro defaults to False.
+            A rank on that default returns to one stage at a time after it runs
+            out of memory. The fallback is best-effort: it is local to the
+            rank, an explicit True is kept, and an out-of-memory error inside a
+            collective can still leave the other ranks waiting.
         conditioning_cache_size (int):
             How many recent prompts, soundtracks, portraits, Editing sources
             and reference images keep their conditioning, per kind, so that a
@@ -236,6 +239,7 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         if resident is not None and not isinstance(resident, bool):
             raise ValueError("keep_models_resident must be a boolean")
         self.keep_models_resident: bool | None = resident
+        self.resident_by_default = resident is None
         self.resident_models: dict[str, nn.Module] = {}
         self.stage_reached = False
         capacity = cfg.get("conditioning_cache_size", 4 if mini else 0)
@@ -349,10 +353,20 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         for param in self.parameters():
             param.is_checkpoint_optional = True
 
-        if self.keep_models_resident is None:
-            self.keep_models_resident = models_fit_resident(self.checkpoint, self.device, self.wan_vae_path())
-            logger.info("Vidu S3 stage models stay resident on %s: %s", self.device, self.keep_models_resident)
         self.loaded = True
+
+    def agree_on_residency(self, group) -> bool:
+        """Whether every rank's device has room for the resident stage models.
+
+        The ranks run their collectives together, so one rank that reloads each
+        stage sets the pace for all of them: residency is all or none.
+        """
+        fits = models_fit_resident(self.checkpoint, self.device, self.wan_vae_path())
+        if group.world_size > 1:
+            local = torch.tensor([int(fits)], device=self.device)
+            fits = bool(group.all_reduce(local, op=torch.distributed.ReduceOp.MIN).item())
+        logger.info("Vidu S3 stage models stay resident on %s: %s", self.device, fits)
+        return fits
 
     def load_vae(self) -> ViduS3VideoCodec:
         return ViduS3VideoCodec(
@@ -422,12 +436,19 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         try:
             payload = run_on_rank_zero(
                 group,
-                lambda: build_payload(request, self.task, probe=self.probe_source),
+                lambda: build_payload(
+                    request,
+                    self.task,
+                    probe=self.probe_source,
+                    digest=file_digest if self.conditioning.capacity else None,
+                ),
                 client_error=OmniClientError,
             )
         except INPUT_ERRORS as exc:
             raise OmniClientError(str(exc)) from exc
 
+        if self.keep_models_resident is None:
+            self.keep_models_resident = self.agree_on_residency(group)
         self.stage_reached = False
         try:
             result = self.run(payload, group)
@@ -435,7 +456,7 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
             exhausted = out_of_memory(exc)
             if self.stage_reached or exhausted:
                 self.resident_models.clear()
-            if exhausted and self.keep_models_resident:
+            if exhausted and self.keep_models_resident and self.resident_by_default:
                 self.keep_models_resident = False
                 logger.warning("Vidu S3 ran out of memory on %s: stage models now load one at a time", self.device)
             self.release()
@@ -443,10 +464,10 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
 
         return DiffusionOutput(output=result, post_process_func=vidu_s3_post_process)
 
-    def probe_source(self, path: Path, frame_limit: int | None) -> tuple[int, int, int]:
+    def probe_source(self, path: Path, frame_limit: int | None, digest: str | None) -> tuple[int, int, int]:
         """Probe an Editing source, reusing the answer for a recent file: the probe decodes all of it."""
         return self.conditioning.get(
-            "probe", lambda: (file_digest(path), frame_limit), lambda: probe_editing_source(path, frame_limit)
+            "probe", lambda: (digest, frame_limit), lambda: probe_editing_source(path, frame_limit)
         )
 
     # ── inference ────────────────────────────────────────────────────────────
@@ -485,7 +506,7 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
             if task == "avatar":
                 cond_latent, ref_latent = self.conditioning.get(
                     "portrait",
-                    lambda: (file_digest(payload["image_path"]), w, h),
+                    lambda: (payload["digests"][payload["image_path"]], w, h),
                     lambda codec=vae: encode_portrait(codec, payload["image_path"], (w, h), self.device),
                 )
 
@@ -517,7 +538,13 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
             else:
                 src_latent = self.conditioning.get(
                     "source",
-                    lambda: (file_digest(payload["video_path"]), w, h, num_frames, tuple(payload["source_size"])),
+                    lambda: (
+                        payload["digests"][payload["video_path"]],
+                        w,
+                        h,
+                        num_frames,
+                        tuple(payload["source_size"]),
+                    ),
                     lambda codec=vae: encode_source(
                         codec, payload["video_path"], (w, h), num_frames, payload["source_size"], self.device
                     ),
@@ -529,7 +556,7 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
                 ref_latents = tuple(
                     self.conditioning.get(
                         "reference",
-                        lambda path=path, size=size: (file_digest(path), size),
+                        lambda path=path, size=size: (payload["digests"][path], size),
                         lambda codec=vae, path=path, size=size: codec.encode(
                             load_image(path, size=size, resample=Image.Resampling.BILINEAR).to(self.device),
                             image=True,
@@ -822,9 +849,15 @@ def validate_parallelism(od_config: OmniDiffusionConfig, variant: str) -> None:
 def build_payload(
     request: DiffusionRequestBatch,
     task: str,
-    probe: Callable[[Path, int | None], tuple[int, int, int]] | None = None,
+    probe: Callable[[Path, int | None, str | None], tuple[int, int, int]] | None = None,
+    digest: Callable[[Path], str] | None = None,
 ) -> dict:
-    """Validate a request into the payload every rank runs; *probe* replaces the Editing source probe."""
+    """Validate a request into the payload every rank runs.
+
+    *probe* replaces the Editing source probe. With *digest*, the payload
+    carries the digest of each media file, so the file is hashed once and every
+    rank builds the same cache keys.
+    """
     if len(request.prompts) != 1:
         raise OmniClientError("Vidu S3 supports one request at a time")
     prompt_obj = request.prompts[0]
@@ -872,6 +905,7 @@ def build_payload(
             "aspect": width / height,
             "image_path": str(image_path),
             "audio_path": str(Path(extra["audio_path"]).resolve()),
+            "digests": {str(image_path): digest(image_path)} if digest else {},
         }
     else:
         if not extra.get("video_path"):
@@ -887,8 +921,13 @@ def build_payload(
         for path in reference_paths:
             ref_width, ref_height = image_size(path, "Editing reference")
             reference_aspects.append(ref_width / ref_height)
+        digests = {str(path): digest(path) for path in (video_path, *reference_paths)} if digest else {}
         # num_frames above 1 edits that many leading source frames; the default edits the whole source.
-        width, height, num_frames = (probe or probe_editing_source)(video_path, num_frames if num_frames > 1 else None)
+        frame_limit = num_frames if num_frames > 1 else None
+        if probe is None:
+            width, height, num_frames = probe_editing_source(video_path, frame_limit)
+        else:
+            width, height, num_frames = probe(video_path, frame_limit, digests.get(str(video_path)))
         return {
             "task": "editing",
             "text": text,
@@ -900,6 +939,7 @@ def build_payload(
             "source_size": (width, height),
             "reference_image_paths": [str(path) for path in reference_paths],
             "reference_aspects": reference_aspects,
+            "digests": digests,
         }
 
 

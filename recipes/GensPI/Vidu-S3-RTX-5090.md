@@ -150,11 +150,14 @@ refiner 16.7 GB, an Editing refiner 8.5 GB, and the Wan2.2 encoder plus LightVAE
 decoder of the codec about 3 GB. The pipeline therefore loads the VAE, releases
 it, loads the backbone, releases it, then loads the refiner beside the VAE, so a
 request peaks at its largest stage.
-On a card with room for all three beside the conditioning encoders (their
-weights plus 16 GiB free), Mini keeps them resident across stages and requests
-instead. A request that runs out of device memory fails, and the pipeline then
-returns to one stage at a time;
-`keep_models_resident` overrides the choice.
+When every rank's card has room for all three beside the conditioning encoders
+(their weights plus 16 GiB free), Mini keeps them resident across stages and
+requests instead; the ranks decide together, because one rank that reloads each
+stage sets the pace for all. `keep_models_resident` overrides the choice.
+A request that runs out of device memory fails, and a rank on the default then
+returns to one stage at a time. This fallback is best-effort: it is local to
+the rank, an explicit `keep_models_resident=true` is kept, and an out-of-memory
+error inside a collective can still leave the other ranks waiting.
 The Mini text encoder is a separate 17 GiB encoder half and is not released
 between requests: it does not fit beside the Mini backbone on one 32 GiB card,
 which is why the single-GPU profile places it on a second GPU or the host.

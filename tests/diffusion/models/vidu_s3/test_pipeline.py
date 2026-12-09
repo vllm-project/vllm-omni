@@ -547,14 +547,15 @@ def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
         task="editing",
         extra_overrides={"reference_image_paths": [str(portrait)], "backbone_resolution": "384"},
     )
-    pipeline.run(build_payload(batch, "editing"), _Group(0, {}))
+    digest = pipeline_vidu_s3.file_digest
+    pipeline.run(build_payload(batch, "editing", digest=digest), _Group(0, {}))
 
     # Preset 384 at the 640x360 source is 512x288 for the eight frames plus the
     # VAE grid padding frame; the 3:4 reference is one 336x448 image.
     assert encoded["source"] == [(1, 3, 9, 288, 512)]
     assert encoded["reference"] == [(1, 3, 1, 448, 336)]
 
-    pipeline.run(build_payload(batch, "editing", probe=pipeline.probe_source), _Group(0, {}))
+    pipeline.run(build_payload(batch, "editing", probe=pipeline.probe_source, digest=digest), _Group(0, {}))
     assert len(encoded["source"]) == 1 and len(encoded["reference"]) == 1
 
 
@@ -799,9 +800,10 @@ class _Stage:
         self.resets += 1
 
 
-def _pipeline_with_stage_doubles(od_config, monkeypatch, *, resident: bool):
+def _pipeline_with_stage_doubles(od_config, monkeypatch, *, resident: bool, by_default: bool = False):
     od_config.model_config["keep_models_resident"] = resident
     pipeline = ViduS3Pipeline(od_config=od_config)
+    pipeline.resident_by_default = by_default
     built: list[_Stage] = []
 
     def load() -> _Stage:
@@ -830,17 +832,18 @@ def test_stage_models_are_rebuilt_without_residency(od_config, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("error", "resident_after"),
+    ("error", "by_default", "resident_after"),
     [
-        (torch.OutOfMemoryError("CUDA out of memory"), False),
-        (RuntimeError("cuDNN error: out of memory"), False),
-        (ValueError("bad window"), True),
+        (torch.OutOfMemoryError("CUDA out of memory"), True, False),
+        (RuntimeError("cuDNN error: out of memory"), True, False),
+        (torch.OutOfMemoryError("CUDA out of memory"), False, True),
+        (ValueError("bad window"), True, True),
     ],
 )
-def test_a_failed_request_drops_resident_models_and_out_of_memory_ends_residency(
-    od_config, monkeypatch, error, resident_after
+def test_a_failed_request_drops_resident_models_and_out_of_memory_ends_default_residency(
+    od_config, monkeypatch, error, by_default, resident_after
 ):
-    pipeline, _ = _pipeline_with_stage_doubles(od_config, monkeypatch, resident=True)
+    pipeline, _ = _pipeline_with_stage_doubles(od_config, monkeypatch, resident=True, by_default=by_default)
     pipeline.stage_model("backbone")
 
     def fail(payload, group):
@@ -862,7 +865,7 @@ def test_a_failed_request_drops_resident_models_and_out_of_memory_ends_residency
     [(ValueError("Editing accepts one static prompt segment"), True), (torch.OutOfMemoryError("out of memory"), False)],
 )
 def test_a_failure_before_any_stage_keeps_resident_models_unless_memory_ran_out(od_config, monkeypatch, error, kept):
-    pipeline, _ = _pipeline_with_stage_doubles(od_config, monkeypatch, resident=True)
+    pipeline, _ = _pipeline_with_stage_doubles(od_config, monkeypatch, resident=True, by_default=True)
     backbone = pipeline.stage_model("backbone")
 
     def reject(payload, group):
@@ -876,6 +879,68 @@ def test_a_failure_before_any_stage_keeps_resident_models_unless_memory_ran_out(
         pipeline.forward(SimpleNamespace(is_dummy_run=lambda: False))
     assert pipeline.resident_models == ({"backbone": backbone} if kept else {})
     assert pipeline.keep_models_resident is kept
+
+
+@pytest.mark.parametrize(("world_size", "peers_fit", "resident"), [(1, 0, True), (4, 1, True), (4, 0, False)])
+def test_residency_default_needs_room_on_every_rank(od_config, monkeypatch, world_size, peers_fit, resident):
+    pipeline = ViduS3Pipeline(od_config=od_config)
+    pipeline.device = torch.device("cpu")
+    monkeypatch.setattr(pipeline, "wan_vae_path", lambda: Path("vae.pth"))
+    monkeypatch.setattr(pipeline_vidu_s3, "models_fit_resident", lambda checkpoint, device, vae: True)
+    reductions = []
+
+    def all_reduce(local, op):
+        reductions.append(op)
+        return torch.minimum(local, torch.tensor([peers_fit]))
+
+    group = SimpleNamespace(world_size=world_size, all_reduce=all_reduce)
+    assert pipeline.agree_on_residency(group) is resident
+    assert reductions == ([] if world_size == 1 else [torch.distributed.ReduceOp.MIN])
+
+
+def test_default_residency_is_agreed_on_the_first_request(od_config, monkeypatch):
+    pipeline = ViduS3Pipeline(od_config=od_config)
+    agreed = []
+
+    def agree(group) -> bool:
+        agreed.append(group)
+        return True
+
+    monkeypatch.setattr(pipeline, "ensure_loaded", lambda: None)
+    monkeypatch.setattr(pipeline, "agree_on_residency", agree)
+    monkeypatch.setattr(pipeline, "run", lambda payload, group: (b"mp4", None))
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: "world")
+    monkeypatch.setattr(pipeline_vidu_s3, "run_on_rank_zero", lambda group, compute, client_error: {})
+    assert pipeline.keep_models_resident is None
+    for _ in range(2):
+        pipeline.forward(SimpleNamespace(is_dummy_run=lambda: False))
+    assert pipeline.keep_models_resident is True
+    assert agreed == ["world"]
+
+
+def test_payload_carries_one_digest_per_media_file(tmp_path):
+    digests: list[Path] = []
+    probed: list[str | None] = []
+
+    def digest(path: Path) -> str:
+        digests.append(path)
+        return f"sha-{path.name}"
+
+    def probe(path, frame_limit, source_digest):
+        probed.append(source_digest)
+        return 640, 360, 8
+
+    avatar = build_payload(_batch(tmp_path, task="avatar"), "avatar", digest=digest)
+    assert avatar["digests"] == {avatar["image_path"]: f"sha-{Path(avatar['image_path']).name}"}
+
+    digests.clear()
+    editing = build_payload(_batch(tmp_path, task="editing"), "editing", probe=probe, digest=digest)
+    media = [editing["video_path"], *editing["reference_image_paths"]]
+    assert list(editing["digests"]) == media
+    assert [str(path) for path in digests] == media
+    assert probed == [editing["digests"][editing["video_path"]]]
+
+    assert build_payload(_batch(tmp_path, task="editing"), "editing")["digests"] == {}
 
 
 @pytest.mark.parametrize(("device", "free", "fits"), [("cuda", 25, True), ("cuda", 24, False), ("cpu", 25, False)])
