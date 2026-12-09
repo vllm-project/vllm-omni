@@ -369,7 +369,7 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
     _lora_components: ClassVar[list[str]] = ["bagel"]
     supports_step_execution: ClassVar[bool] = True
 
-    def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = ""):
+    def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = "", tokenizer=None):
         super().__init__()
         self.od_config = od_config
         self.device = get_local_device()
@@ -407,10 +407,14 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
         # Tokenizer and special tokens.
         # Bagel uses a Qwen2 tokenizer variant; prefer trust_remote_code to get the
         # correct tokenizer implementation from the checkpoint repo when available.
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            model_path,
-            local_files_only=True,
-            trust_remote_code=True,
+        self.tokenizer = (
+            tokenizer
+            if tokenizer is not None
+            else AutoTokenizer.from_pretrained(
+                model_path,
+                local_files_only=True,
+                trust_remote_code=True,
+            )
         )
 
         # Try finding vision_config or interpolate from top-level config

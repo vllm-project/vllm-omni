@@ -34,6 +34,10 @@ class BagelModelState(OmniModelState):
                     continue
                 pixels = feature.data["pixel_values_img2img"].data
                 height, width = pixels.shape[-2:]
+                resolve_size = getattr(self.model, "get_img2img_encoded_size", None)
+                if resolve_size is not None:
+                    num_images = sum(item.modality == "img2img" for item in cache.mm_features[req_id])
+                    height, width = resolve_size(height, width, num_images)
                 vae, vit = feature.mm_position.extract_embeds_range()
                 self._edit_layouts[feature.identifier] = (
                     vae[1] - vae[0] + 1,
