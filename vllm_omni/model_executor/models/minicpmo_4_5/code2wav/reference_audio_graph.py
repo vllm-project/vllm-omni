@@ -64,8 +64,21 @@ class SpeakerCudaGraph:
             self._policy = policy
         elif policy != self._policy:
             return self.speaker(feat)
-        feat = feat.to(self.device, non_blocking=True).unsqueeze(0).float()
-        return self.graph(feat)
+        from vllm_omni.model_executor.models.step_audio2.step_audio2_token2wav import _h2d_async
+
+        if feat.device.type == "cpu" and not feat.is_pinned():
+            feat = _h2d_async(feat, self.device)
+        return self.graph(feat.to(self.device, non_blocking=True).unsqueeze(0).float())
+
+    @torch.inference_mode()
+    def encode_batch(self, batch: torch.Tensor) -> torch.Tensor:
+        """Encode equally long, device-resident references along the ordinary batch dimension."""
+        policy = _precision_policy()
+        if self._policy is None:
+            self._policy = policy
+        if self._policy != policy:
+            return self.speaker.model(batch)
+        return self.graph(batch)
 
 
 class S3CudaGraph:
@@ -95,7 +108,31 @@ class S3CudaGraph:
         return torch.cat((codes, lengths.to(codes.dtype).unsqueeze(1)), dim=1)
 
     @torch.inference_mode()
+    def submit(self, mels: torch.Tensor, lengths: torch.Tensor):
+        """Enqueue S3 independently of CAM++ and return a stream for the consumer to join."""
+        if not mels.is_cuda or torch.cuda.is_current_stream_capturing():
+            return (*self._encode(mels, lengths), None)
+        caller = torch.cuda.current_stream(mels.device)
+        stream = getattr(self, "_feature_stream", None)
+        if stream is None:
+            stream = self._feature_stream = torch.cuda.Stream(device=mels.device)
+        stream.wait_stream(caller)
+        mels.record_stream(stream)
+        lengths.record_stream(stream)
+        with torch.cuda.stream(stream):
+            codes, sizes = self._encode(mels, lengths)
+        codes.record_stream(caller)
+        sizes.record_stream(caller)
+        return codes, sizes, stream
+
+    @torch.inference_mode()
     def __call__(self, mels: torch.Tensor, lengths: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        codes, sizes, stream = self.submit(mels, lengths)
+        if stream is not None:
+            torch.cuda.current_stream(mels.device).wait_stream(stream)
+        return codes, sizes
+
+    def _encode(self, mels: torch.Tensor, lengths: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         policy = _precision_policy()
         if self._policy is None:
             self._policy = policy

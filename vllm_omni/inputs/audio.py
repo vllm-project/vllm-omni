@@ -10,7 +10,29 @@ import numpy as np
 import numpy.typing as npt
 from vllm.multimodal.media import audio as audio_io
 
+from vllm_omni.utils.pcm_wave import mono_pcm16_header
+
 _UPSTREAM_LOAD_AUDIO = audio_io.load_audio
+
+
+def _native_mono_pcm16(path: BytesIO, max_duration_s, max_decode_bytes):
+    # Accept the canonical layout only; metadata, other formats and over-budget
+    # inputs use the original decoder, including its error and budget reporting.
+    data = path.getvalue()
+    size = len(data) - 44
+    if not (0 < size <= 0xFFFFFFFF - 36) or size % 2 or data[:4] != b"RIFF":
+        return None
+    native_rate = int.from_bytes(data[24:28], "little")
+    if not (0 < native_rate <= 0x7FFFFFFF) or data[:44] != mono_pcm16_header(native_rate, size):
+        return None
+    if max_duration_s is not None and size / (2 * native_rate) > max_duration_s:
+        return None
+    if max_decode_bytes is not None and 2 * size > max_decode_bytes:
+        return None
+    audio = np.frombuffer(data, dtype="<i2", offset=44).astype(np.float32)
+    audio *= np.float32(2**-15)
+    path.seek(len(data))
+    return audio, native_rate
 
 
 def load_audio_soundfile_first(
@@ -33,6 +55,10 @@ def load_audio_soundfile_first(
     if backend in (None, "auto"):
         if isinstance(path, BytesIO):
             path.seek(0)
+            if sr is None:
+                native = _native_mono_pcm16(path, max_duration_s, max_decode_bytes)
+                if native is not None:
+                    return native
         try:
             return audio_io.load_audio_soundfile(
                 path,

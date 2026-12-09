@@ -671,6 +671,34 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
         if not isinstance(multimodal_outputs, dict):
             return [None] * num_reqs
 
+        # An async copy already owns these CPU tensors. Split homogeneous
+        # columns once, keeping every request's waveform and scalar metadata
+        # in their original order. Nested and broadcast fields use the
+        # recursive materializer below.
+        if multimodal_outputs and num_reqs > 1:
+            columns = []
+            for value in multimodal_outputs.values():
+                if isinstance(value, torch.Tensor) and value.ndim and value.shape[0] == num_reqs:
+                    if value.device.type != "cpu" or not value.is_contiguous() or value.requires_grad:
+                        break
+                    columns.append(value.unbind())
+                elif (
+                    isinstance(value, list)
+                    and len(value) == num_reqs
+                    and all(
+                        isinstance(t, torch.Tensor)
+                        and t.device.type == "cpu"
+                        and t.is_contiguous()
+                        and not t.requires_grad
+                        for t in value
+                    )
+                ):
+                    columns.append(value)
+                else:
+                    break
+            else:
+                return [dict(zip(multimodal_outputs, row, strict=True)) for row in zip(*columns, strict=True)]
+
         pooler: list[dict[str, Any] | None] = []
         for i in range(num_reqs):
             payload = {

@@ -370,3 +370,15 @@ def test_float32_pcm_path_matches_soundfile_across_scales():
             assert _float32_to_pcm16_bytes(audio) == reference(audio)
     stereo = rng.uniform(-1.1, 1.1, (2, 4096)).astype(np.float32).T  # non-contiguous view
     assert _float32_to_pcm16_bytes(stereo) == reference(stereo)
+
+
+@pytest.mark.parametrize("encoded", [False, True])
+def test_streamed_mono_wav_is_byte_identical_to_soundfile(encoded):
+    values = np.r_[np.linspace(-1.2, 1.2, 1024), np.nan, -np.inf, np.inf].astype(np.float32)
+    expected = BytesIO()
+    soundfile.write(expected, values, 24000, format="WAV")
+    response = AudioMixin().create_audio(
+        CreateAudio(audio_tensor=values, sample_rate=24000, response_format="wav", speed=1.0, base64_encode=encoded)
+    )
+    actual = base64.b64decode(response.audio_data) if encoded else response.audio_data
+    assert actual == expected.getvalue()

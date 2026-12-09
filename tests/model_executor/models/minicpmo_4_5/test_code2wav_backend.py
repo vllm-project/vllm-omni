@@ -412,19 +412,21 @@ def test_reference_graphs_respect_selected_backend(tmp_path, monkeypatch, mocker
     _force_platform(monkeypatch, platform)
     monkeypatch.setenv("MINICPMO_TOKEN2WAV_TRT", "1" if selection == "trt-env" else "0")
     mocker.patch.object(step_audio2_dit_trt, "build_dit_trt_stepper", return_value=object())
-    speaker_wrapper = mocker.patch.object(reference_audio_graph, "SpeakerCudaGraph")
+    speaker_wrapper = mocker.patch.object(reference_audio_graph.SpeakerCudaGraph, "__init__", return_value=None)
     s3_wrapper = mocker.patch.object(reference_audio_graph, "S3CudaGraph")
     original_init = _FakeToken2Wav.__init__
     device = torch.device("cuda" if platform == "cuda" else "privateuseone")
 
     def init(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
+        self.float16 = kwargs["float16"]
         tokenizer = mocker.Mock()
         tokenizer.parameters = lambda: iter([mocker.Mock(device=device)])
         self._core = mocker.Mock(device=device, _spk_model=None, audio_tokenizer=tokenizer)
 
     def device_speaker(self, *, use_trt):
         speaker = CampplusTorch.__new__(CampplusTorch)
+        speaker.model = torch.nn.Identity()
         speaker.device = device
         self._core._spk_model = speaker
 

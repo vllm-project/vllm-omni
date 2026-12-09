@@ -27,7 +27,14 @@ def _update_cnn_cache(
     second_channels: tl.constexpr,
     width: tl.constexpr,
     block: tl.constexpr,
+    first_layer: tl.constexpr = 0,
+    second_layer: tl.constexpr = 0,
+    output_layer: tl.constexpr = 0,
 ):
+    layer = tl.program_id(2)
+    first += layer * first_layer
+    second += layer * second_layer
+    out += layer * output_layer
     row = tl.program_id(0)
     offsets = tl.program_id(1) * block + tl.arange(0, block)
     channels = offsets // width
@@ -80,5 +87,32 @@ def update_cnn_cache(first: torch.Tensor, second: torch.Tensor, lengths: torch.T
         second.shape[2],
         width,
         256,
+        num_warps=4,
+    )
+
+
+def update_layer_cnn_caches(
+    first: torch.Tensor, second: torch.Tensor, lengths: torch.Tensor, out: torch.Tensor
+) -> None:
+    """Gather every DiT layer's final convolution state in one launch."""
+    depth, rows, _, first_channels = first.shape
+    width = out.shape[-1]
+    second_channels = second.shape[-1]
+    _update_cnn_cache[(rows, triton.cdiv((first_channels + second_channels) * width, 256), depth)](
+        first,
+        second,
+        lengths,
+        out,
+        *first.stride()[1:],
+        *second.stride()[1:],
+        *out.stride()[1:],
+        lengths.stride(0),
+        first_channels,
+        second_channels,
+        width,
+        256,
+        first.stride(0),
+        second.stride(0),
+        out.stride(0),
         num_warps=4,
     )

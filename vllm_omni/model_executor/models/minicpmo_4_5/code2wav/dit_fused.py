@@ -12,7 +12,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ..ops import qkv_head_layer_norm, residual_layer_norm
-from ..ops.fused_cnn_cache import update_cnn_cache
+from ..ops.fused_cnn_cache import update_cnn_cache, update_layer_cnn_caches
 
 # adaLN chunk order of ``DiTBlock.adaLN_modulation``.
 _SHIFT_MSA, _SCALE_MSA, _GATE_MSA, _SHIFT_MLP, _SCALE_MLP, _GATE_MLP, _SHIFT_CONV, _SCALE_CONV, _GATE_CONV = range(9)
@@ -113,6 +113,38 @@ def _conv_history(
     return history
 
 
+def _stage_layer_histories(blocks, cnn_cache, x):
+    """Pack the fixed causal prefixes once before the CUDA graph's layer loop."""
+    if (
+        not x.is_cuda
+        or x.dtype != torch.float16
+        or torch.version.hip is not None
+        or not isinstance(cnn_cache, torch.Tensor)
+    ):
+        return None
+    rows, frames = x.shape[:2]
+    # Short streaming blocks are launch-bound. Large reference blocks keep
+    # the per-layer workspace and avoid retaining their full activations.
+    if frames > 128:
+        return None
+    first = blocks[0].conv.block
+    channels1, channels2, width = first[1].in_channels, first[6].in_channels, first[1].kernel_size[0] - 1
+    if cnn_cache.shape != (len(blocks), rows, channels1 + channels2, width):
+        return None
+    if any(
+        (b.conv.block[1].in_channels, b.conv.block[6].in_channels, b.conv.block[1].kernel_size[0] - 1)
+        != (channels1, channels2, width)
+        for b in blocks
+    ):
+        return None
+    histories = []
+    for previous in cnn_cache.split((channels1, channels2), dim=2):
+        history = x.new_empty((len(blocks), rows, width + frames, previous.shape[2]))
+        history[:, :, :width].copy_(previous.transpose(2, 3))
+        histories.append(history)
+    return histories
+
+
 def causal_cache_index(lengths: torch.Tensor, width: int) -> torch.Tensor:
     """``(N, width)`` history frames that end each row's valid frames, for ``gather_causal_cache``."""
     return lengths[:, None] + torch.arange(width, device=lengths.device)[None, :]
@@ -123,14 +155,14 @@ def gather_causal_cache(history: torch.Tensor, index: torch.Tensor) -> torch.Ten
     return history.gather(1, index[:, :, None].expand(-1, -1, int(history.shape[2]))).transpose(1, 2)
 
 
-def _mlp(mlp: nn.Module, hidden: torch.Tensor) -> torch.Tensor:
+def _mlp(mlp: nn.Module, hidden: torch.Tensor, *, defer_bias: bool = False) -> torch.Tensor:
     rows = hidden.reshape(-1, int(hidden.shape[-1]))
     if mlp.act.approximate == "tanh" and rows.is_cuda and mlp.fc1.bias is not None:
         # cuBLASLt applies bias + tanh-GELU in the GEMM epilogue.
         inner = torch._addmm_activation(mlp.fc1.bias, rows, mlp.fc1.weight.t(), use_gelu=True)
     else:
         inner = mlp.act(F.linear(rows, mlp.fc1.weight, mlp.fc1.bias))
-    return F.linear(inner, mlp.fc2.weight, mlp.fc2.bias).view(*hidden.shape[:-1], -1)
+    return F.linear(inner, mlp.fc2.weight, None if defer_bias else mlp.fc2.bias).view(*hidden.shape[:-1], -1)
 
 
 @functools.cache
@@ -146,11 +178,14 @@ def _attention(
     attn_mask: torch.Tensor | None,
     kv: torch.Tensor,
     slots: tuple[torch.Tensor, torch.Tensor] | None = None,
+    *,
+    defer_bias: bool = False,
+    mask_summary: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``attn.forward_chunk`` over ``hidden``, writing new keys/values into ``kv``."""
     batch, frames, _ = hidden.shape
     weight, bias = packed_qkv(attn)
-    qkv = F.linear(hidden.reshape(batch * frames, -1), weight, bias).view(batch, frames, -1)
+    qkv = F.linear(hidden.reshape(batch * frames, -1), weight, None if defer_bias else bias).view(batch, frames, -1)
     rows, positions = slots if slots is not None else (None, None)
     if slots is None:
         # ``att_cache`` behind the current frames: left where it is when it
@@ -168,6 +203,7 @@ def _attention(
         head_dim=int(attn.head_dim),
         q_norm=attn.q_norm,
         k_norm=attn.k_norm,
+        projection_bias=bias if defer_bias else None,
         rows=rows,
         positions=positions,
     )
@@ -180,13 +216,13 @@ def _attention(
     ):
         from .cfm_attention import cfm_attention
 
-        out = cfm_attention(q, keys, values, attn_mask, rows)
+        out = cfm_attention(q, keys, values, attn_mask, rows, mask_summary)
     else:
         out = F.scaled_dot_product_attention(
             q, keys, values, attn_mask=None if attn_mask is None else attn_mask.unsqueeze(1)
         )
     out = out.transpose(1, 2).reshape(batch * frames, -1)
-    return F.linear(out, attn.proj.weight, attn.proj.bias).view(batch, frames, -1)
+    return F.linear(out, attn.proj.weight, None if defer_bias else attn.proj.bias).view(batch, frames, -1)
 
 
 def blocks_forward_chunk_fused(
@@ -216,11 +252,29 @@ def blocks_forward_chunk_fused(
 
     x = estimator.in_proj(estimator_input.transpose(1, 2)).contiguous()
     rows, frames, _ = x.shape
+    # For NVIDIA FP16 use plain GEMMs and add the learned biases in the
+    # following pointwise kernels. This also avoids separate bias launches.
+    defer_bias = x.is_cuda and torch.version.hip is None and x.dtype == torch.float16
+    mask_summary = None
+    if defer_bias and slots is None and attn_mask is not None:
+        from .cfm_attention import summarize_cfm_mask
+
+        mask_summary = summarize_cfm_mask(attn_mask)
+    histories = _stage_layer_histories(blocks, cnn_cache, x)
     first = modulation[0]
     hidden = residual_layer_norm(x, weight=first[_SCALE_MSA], bias=first[_SHIFT_MSA], eps=blocks[0].norm1.eps)
     for block_index, block in enumerate(blocks):
         mod = modulation[block_index]
-        x_att = _attention(block.attn, hidden, att_cache[block_index], attn_mask, att_cache_buffer[block_index], slots)
+        x_att = _attention(
+            block.attn,
+            hidden,
+            att_cache[block_index],
+            attn_mask,
+            att_cache_buffer[block_index],
+            slots,
+            defer_bias=defer_bias,
+            mask_summary=mask_summary,
+        )
 
         # CausalConvBlock: [conv1, LayerNorm, Mish, conv2] on (N, width + T, C) histories.
         conv_layers = block.conv.block
@@ -229,11 +283,16 @@ def blocks_forward_chunk_fused(
         old_cnn = cnn_cache[block_index]
         split = conv1.in_channels
         old_cnn1, old_cnn2 = (None, None) if old_cnn is None else (old_cnn[:, :split], old_cnn[:, split:])
-        history = _conv_history(old_cnn1, rows, width, frames, split, x)
+        history = (
+            histories[0][block_index]
+            if histories is not None
+            else _conv_history(old_cnn1, rows, width, frames, split, x)
+        )
         # x += gate_msa * attention; the conv block's modulated LayerNorm lands in the history.
         residual_layer_norm(
             x,
             x_att,
+            y_bias=block.attn.proj.bias if defer_bias else None,
             gate=mod[_GATE_MSA],
             weight=mod[_SCALE_CONV],
             bias=mod[_SHIFT_CONV],
@@ -242,7 +301,11 @@ def blocks_forward_chunk_fused(
             out=history[:, width:],
         )
         taps1 = F.linear(history.view(-1, conv1.in_channels), _conv_taps_weight(conv1))
-        history2 = _conv_history(old_cnn2, rows, width, frames, conv2.in_channels, x)
+        history2 = (
+            histories[1][block_index]
+            if histories is not None
+            else _conv_history(old_cnn2, rows, width, frames, conv2.in_channels, x)
+        )
         residual_layer_norm(
             None,
             taps1.view(rows, width + frames, -1),
@@ -267,13 +330,14 @@ def blocks_forward_chunk_fused(
             eps=block.norm2.eps,
             residual_out=x,
         )
-        mlp_out = _mlp(block.mlp, mlp_in)
+        mlp_out = _mlp(block.mlp, mlp_in, defer_bias=defer_bias)
         # x += gate_mlp * MLP, then the next block's (or the final layer's) modulated LayerNorm:
         # table row ``depth`` holds the final layer's shift and 1 + scale where a block keeps its MSA pair.
         last = block_index + 1 == depth
         hidden = residual_layer_norm(
             x,
             mlp_out,
+            y_bias=block.mlp.fc2.bias if defer_bias else None,
             gate=mod[_GATE_MLP],
             weight=modulation[block_index + 1][_SCALE_MSA],
             bias=modulation[block_index + 1][_SHIFT_MSA],
@@ -281,6 +345,8 @@ def blocks_forward_chunk_fused(
             residual_out=None if last else x,
         )
 
+        if histories is not None:
+            continue
         cnn_out = cnn_cache_buffer[block_index]
         if x.is_cuda and torch.version.hip is None:
             update_cnn_cache(history, history2, lengths, cnn_out)
@@ -290,4 +356,6 @@ def blocks_forward_chunk_fused(
             cnn_out[:, :split].copy_(gather_causal_cache(history, cache_index[width]))
             cnn_out[:, split:].copy_(gather_causal_cache(history2, cache_index[width]))
 
+    if histories is not None:
+        update_layer_cnn_caches(*histories, lengths, cnn_cache_buffer)
     return estimator.final_layer.linear(hidden).transpose(1, 2)

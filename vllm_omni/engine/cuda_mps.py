@@ -72,6 +72,7 @@ class CudaMPSServer:
             "CUDA_VISIBLE_DEVICES": gpu_uuid,
             "CUDA_MPS_PIPE_DIRECTORY": str(root / "pipe"),
             "CUDA_MPS_LOG_DIRECTORY": str(root / "log"),
+            "VLLM_OMNI_PRIVATE_MPS_ROOT": str(root),
         }
         try:
             self._run("-d")

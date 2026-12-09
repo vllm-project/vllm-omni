@@ -938,3 +938,117 @@ def test_large_batch_rejects_incompatible_cache_rows(fake_capture):
     tokens, cnn, att = _inputs(5, 6, 18, "cpu")
     att[-1] = att[-1].double()
     assert graphs.run(tokens, cnn, att) is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA positional projection")
+def test_position_linear_uses_only_its_own_centered_table_and_keeps_graph_storage():
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.flow_position import FlowPositionLinear
+
+    encoding = torch.nn.Module()
+    encoding.register_buffer("pe", torch.randn(1, 3001, 32, device="cuda"))
+    linear = torch.nn.Linear(32, 16, device="cuda", bias=False).eval()
+    projection = FlowPositionLinear(linear, encoding)
+    with torch.inference_mode():
+        center = encoding.pe[:, 1450:1551]
+        torch.testing.assert_close(projection(center), linear(center))
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            result = projection(center) + 0
+        pointer = projection._projected.data_ptr()
+        for sample in (center.clone(), encoding.pe[:, 10:111], encoding.pe):
+            torch.testing.assert_close(projection(sample), linear(sample))
+        graph.replay()
+        torch.testing.assert_close(result, linear(center))
+        assert projection._projected.data_ptr() == pointer
+
+
+@_requires_nvidia_capture
+def test_terminal_graph_masks_old_rows_and_returns_owned_outputs():
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.flow_encoder_graph import TerminalFlowGraph
+
+    cnn = torch.zeros(1, 8, 6, device="cuda")
+    att = torch.randn(2, 1, 1, 8, 4, device="cuda")
+    table = [torch.zeros(1, device="cuda")]
+
+    def body(tokens, convolution, low, high, lengths, valid, offsets, *, terminal_only):
+        assert terminal_only
+        mask = torch.arange(high.shape[3], device=high.device)[None, :] >= offsets[:, None]
+        old = (high[0, :, 0, :, 0] * mask).sum(-1)
+        mask = torch.arange(tokens.shape[1], device=tokens.device)[None, :] < lengths[:, None]
+        current = (tokens * mask).sum(-1) + old
+        return current[:, None, None].expand(-1, 2 * tokens.shape[1], 2).contiguous()
+
+    with torch.inference_mode():
+        runner = TerminalFlowGraph(
+            body, cnn=cnn, att=att, split=1, rows=2, width=5, history=8, position_tables=lambda: table
+        )
+        tokens = [torch.arange(n, device="cuda") for n in (5, 2)]
+        states = [
+            SimpleNamespace(flow_cache={"conformer_cnn_cache": cnn, "conformer_att_cache": att[..., :n, :]})
+            for n in (8, 4)
+        ]
+        assert all(runner.accepts(t, s) for t, s in zip(tokens, states, strict=True))
+        first = runner.run(tokens, states, [0, 1])
+        again = runner.run(tokens, states, [1])
+        for row, output in enumerate(first):
+            expected = tokens[row].sum() + states[row].flow_cache["conformer_att_cache"][1, 0, 0, :, 0].sum()
+            torch.testing.assert_close(output, expected.expand(1, 2 * tokens[row].numel(), 2))
+        torch.testing.assert_close(again[0], first[1])
+        assert runner.compatible()
+        table[0] = table[0].clone()
+        assert not runner.compatible()
+
+
+@_requires_nvidia_capture
+@torch.inference_mode()
+def test_smaller_prompt_reuses_matching_capture_without_sharing_output_storage():
+    def body(tokens, *, last_chunk, cnn_cache, att_cache):
+        hidden = tokens + 1
+        return hidden, hidden * 2, (hidden * 3).unsqueeze(0)
+
+    backend = FlowEncoderGraphs(body, max_graphs=1)
+    tokens = torch.arange(24, device="cuda").view(4, 6)
+    table = torch.zeros(1, device="cuda")
+    assert backend.capture_prompt(tokens.clone(), (table,))
+    backend.capture_on_request = False
+
+    def run(value, table=table, last=False):
+        return backend(value, last_chunk=last, cnn_cache=None, att_cache=None, position_tables=(table,))
+
+    saved = []
+    for rows in (1, 3, 2, 4):
+        current = tokens[:rows] + rows
+        saved.append((run(current), body(current, last_chunk=False, cnn_cache=None, att_cache=None)))
+    for actual, expected in saved:
+        torch.testing.assert_close(actual, expected)
+    assert backend.stats["partial_prompt_hits"] == 3
+    run(tokens[:1, :4])
+    run(tokens[:1], table.clone())
+    run(tokens[:1], last=True)
+    assert backend.stats["partial_prompt_hits"] == 3
+    assert backend.stats["captures"] == 1
+
+
+@_requires_nvidia_capture
+@torch.inference_mode()
+def test_prompt_graph_widens_s3_indices_and_orders_multiple_streams():
+    def encode(ids, **_kwargs):
+        hidden = ids.float() + 1
+        return hidden, hidden * 2, (hidden * 3).unsqueeze(0)
+
+    runner = FlowEncoderGraphs(encode, max_graphs=1)
+    capture_ids = torch.zeros(4, 6, dtype=torch.long, device="cuda")
+    assert runner.capture_prompt(capture_ids, ())
+    runner.capture_on_request = False
+    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    results = []
+    for i, rows in enumerate((4, 1, 3)):
+        with torch.cuda.stream(streams[i % 2]):
+            ids = torch.arange(rows * 6, device="cuda", dtype=torch.int32).reshape(rows, 6) + i
+            results.append((runner(ids, last_chunk=False, cnn_cache=None, att_cache=None), encode(ids)))
+    for stream in streams:
+        torch.cuda.current_stream().wait_stream(stream)
+    for actual, expected in results:
+        torch.testing.assert_close(actual, expected)
+    assert runner.stats["prompt_hits"] == 3
+    assert runner.stats["captures"] == 1

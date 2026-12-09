@@ -332,6 +332,36 @@ def test_multibatch_serial_replay_with_batch1_graph(monkeypatch: pytest.MonkeyPa
     wrapper.decode_fn.assert_not_called()
 
 
+@pytest.mark.parametrize("size", [17, 25, 32])
+def test_oversized_hift_batch_reuses_only_existing_graphs(monkeypatch, size):
+    wrapper = _fake_wrapper(monkeypatch)
+    wrapper.device = torch.device("cuda")
+    wrapper.capture_batch_sizes = [1, 2, 4, 8, 16]
+    wrapper.max_serial_batch = 4
+    mel = torch.arange(size).float().reshape(size, 1, 1).expand(-1, 1, 7)
+    cache = torch.empty(size, 1, 0)
+    tail = next(b for b in wrapper.capture_batch_sizes if b >= size - 16)
+    first, second = (16, 7, 0), (tail, 7, 0)
+    seen = []
+
+    def replay(key, inputs, sources):
+        seen.append(key)
+        return inputs[:, 0, 0].clone(), inputs[:, :, :1].clone()
+
+    wrapper._replay_key = replay
+    wrapper.graph = {key: object() for key in (first, second)}
+    speech, source = wrapper._replay_frames(mel, cache, 7, 0, size)
+    assert seen == [first, second]
+    torch.testing.assert_close(speech, mel[:, 0, 0])
+    torch.testing.assert_close(source, mel[:, :, :1])
+    seen.clear()
+    del wrapper.graph[second]
+    wrapper._replay_frames(mel, cache, 7, 0, size)
+    assert not seen
+    wrapper.decode_fn.assert_called_once_with(mel, cache)
+    wrapper._capture.assert_not_called()
+
+
 def test_hift_replay_clears_padding_and_preserves_previous_outputs(monkeypatch):
     wrapper = _fake_wrapper(monkeypatch)
     key = (4, 7, 8)
@@ -509,7 +539,7 @@ def test_cfm_capture_keeps_the_real_mask(monkeypatch: pytest.MonkeyPatch) -> Non
     wrapper._flush()
 
 
-def test_importing_wrapper_does_not_resolve_platform() -> None:
+def test_importing_wrapper_does_not_resolve_platform(monkeypatch) -> None:
     """Importing this module must not build the OmniPlatform singleton.
 
     The NPU platform's ``__init__`` patches Code2Wav, which imports
@@ -524,15 +554,16 @@ def test_importing_wrapper_does_not_resolve_platform() -> None:
     import vllm_omni.platforms as platforms_module
 
     name = "vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs"
-    importlib.import_module(name)
-    saved = platforms_module._current_omni_platform
-    try:
-        del sys.modules[name]
-        platforms_module._current_omni_platform = None
+    original = importlib.import_module(name)
+    package = importlib.import_module(original.__package__)
+    # importlib installs the fresh module in both places. Undo both
+    # bindings so subsequent tests use the original graph/cache classes.
+    with monkeypatch.context() as patch:
+        patch.delattr(package, "graphs")
+        patch.delitem(sys.modules, name)
+        patch.setattr(platforms_module, "_current_omni_platform", None)
         importlib.import_module(name)
         assert platforms_module._current_omni_platform is None
-    finally:
-        platforms_module._current_omni_platform = saved
 
 
 def _cfm_mock_wrapper(monkeypatch: pytest.MonkeyPatch, *, max_graphs: int = 1) -> CFMGraphWrapper:
@@ -2975,3 +3006,284 @@ def test_pack_att_cache_rejects_a_partially_filled_placeholder() -> None:
     split = torch.zeros(2, 2, 3, 4, 5, 6)
     with pytest.raises(TypeError):
         wrapper_module._pack_att_cache([None, split])
+
+
+@pytest.mark.parametrize("prefix,suffix,initial", [(7, 3, 4), (5, 2, 7), (1, 1, 1)])
+def test_streaming_attention_history_matches_dense_trim(prefix, suffix, initial):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import StreamingAttCache
+
+    expected = torch.randn(2, 2, 2, 2, 2, initial, 4)
+    prompt = expected.clone()
+    ring = StreamingAttCache(prompt, (prefix, suffix))
+    pointer = ring.storage.data_ptr()
+    for count in (1, 3, 2, 10, 4, 4, 1):
+        current = torch.randn(*expected.shape[:-2], count, expected.shape[-1])
+        expected = torch.cat((current, expected), dim=-2)
+        if expected.shape[-2] > prefix + suffix:
+            expected = torch.cat((expected[..., :prefix, :], expected[..., -suffix:, :]), dim=-2)
+        ring.prepend(current)
+        current.zero_()
+        assert ring.shape == expected.shape
+        assert ring.storage.data_ptr() == pointer
+        assert ring.storage.shape[-2] == prefix + suffix
+        torch.testing.assert_close(ring.materialize(), expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay")
+def test_prompt_rows_share_only_immutable_attention_history(monkeypatch):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import PromptBackedAttCache, StreamingAttCache
+
+    pool = torch.cuda.graph_pool_handle()
+    monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: pool)
+    wrapper = WholeEulerCFMGraphWrapper(
+        estimator=_tiny_upstream_dit(),
+        n_timesteps=2,
+        max_graphs=16,
+        ragged_body=BatchedToken2Wav._blocks_forward_chunk_ragged,
+    )
+    prompt = _whole_euler_chunk(2, 12)
+    _, _, stacked = wrapper.replay(**prompt, cnn_cache=None, att_cache=None)
+    _, cnn, initial = wrapper.replay(**prompt, cnn_cache=None, att_cache=None, prompt_rows=True, att_keep=(12, 4))
+    for row, expected in zip(initial, _split_cfg_rows(stacked, 2, cfg_axis=3), strict=True):
+        torch.testing.assert_close(row, expected, rtol=0, atol=0)
+        assert row.untyped_storage().nbytes() == row.numel() * row.element_size()
+    saved = initial[0].clone()
+    histories = [initial[0], initial[0]]
+    for step in range(4):
+        current = _whole_euler_chunk(2, 2)
+        dense = [h if isinstance(h, torch.Tensor) else h.materialize() for h in histories]
+        expected = wrapper.replay(**current, cnn_cache=cnn, att_cache=[v.clone() for v in dense], att_keep=(12, 4))
+        result = wrapper.replay(
+            **current,
+            cnn_cache=cnn,
+            att_cache=histories,
+            att_keep=(12, 4),
+            discard_history=[False, False],
+        )
+        output, cnn, histories = result
+        torch.testing.assert_close(output, expected[0], rtol=0, atol=0)
+        torch.testing.assert_close(cnn, expected[1], rtol=0, atol=0)
+        for row, reference in zip(histories, expected[2], strict=True):
+            assert isinstance(row, PromptBackedAttCache if step < 2 else StreamingAttCache)
+            torch.testing.assert_close(row.materialize(), reference, rtol=0, atol=0)
+        torch.testing.assert_close(initial[0], saved, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="NVIDIA CUDA streams")
+def test_parallel_hift_resblocks_replay_in_original_sum_order():
+    from torch import nn
+
+    from vllm_omni.model_executor.models.cosyvoice3.code2wav_core.hifigan import HiFTGenerator
+
+    model = HiFTGenerator.__new__(HiFTGenerator)
+    nn.Module.__init__(model)
+    model.num_kernels = 3
+    model.resblocks = nn.ModuleList([nn.Conv1d(8, 8, 3, padding=1) for _ in range(6)]).cuda().eval()
+    x = torch.randn(4, 8, 128, device="cuda")
+    model.enable_parallel_cuda_resblocks(x.device)
+
+    def reference():
+        return (model.resblocks[3](x) + model.resblocks[4](x) + model.resblocks[5](x)) / model.num_kernels
+
+    with torch.inference_mode():
+        torch.testing.assert_close(
+            model._parallel_resblocks(1, x, model._resblock_streams), reference(), rtol=0, atol=0
+        )
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            result = model._parallel_resblocks(1, x, model._resblock_streams)
+        for factor in (-2, 0.25):
+            x.mul_(factor)
+            graph.replay()
+            torch.testing.assert_close(result, reference(), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="NVIDIA CUDA graphs")
+@pytest.mark.parametrize("insufficient_memory", [False, True])
+def test_parallel_cfm_groups_own_graph_buffers_and_keep_order(monkeypatch, insufficient_memory):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import _materialize_att_rows
+
+    pool = torch.cuda.graph_pool_handle()
+    monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: pool)
+    est = _tiny_upstream_dit().half()
+    options = dict(
+        estimator=est,
+        n_timesteps=2,
+        att_cache_dtype=torch.float16,
+        ragged_body=BatchedToken2Wav._blocks_forward_chunk_ragged,
+        max_graphs=6,
+        micro_batch_size=2,
+    )
+    par = WholeEulerCFMGraphWrapper(**options)
+    if insufficient_memory:
+        original = par._new_companion
+
+        def allocate(room):
+            if len(par._companions) == 2:
+                raise torch.OutOfMemoryError("simulated private arena exhaustion")
+            return original(room)
+
+        monkeypatch.setattr(par, "_new_companion", allocate)
+    seq = WholeEulerCFMGraphWrapper(**options)
+    monkeypatch.setattr(seq, "_parallel_entry", lambda *a, **k: None)
+    histories = [None, None]
+    cnns = [None, None]
+    for i, width in enumerate((10, 4, 4, 6, 4, 4)):
+        chunk = {k: v.half() for k, v in _whole_euler_chunk(8, width).items()}
+        results = []
+        for n, wrapper in enumerate((seq, par)):
+            result = wrapper.replay(
+                **chunk,
+                cnn_cache=cnns[n],
+                att_cache=histories[n],
+                att_keep=(10, 4),
+                prompt_rows=(i == 0),
+                discard_history=[False] * 8 if i else None,
+            )
+            assert result is not None
+            mel, cnns[n], histories[n] = result
+            results.append((mel, cnns[n], _materialize_att_rows(histories[n])))
+        torch.testing.assert_close(results[0], results[1], rtol=0, atol=0)
+        assert par.stats_snapshot()["cache_size"] <= options["max_graphs"]
+        if i == 1:
+            assert len(par._companions) == (2 if insufficient_memory else 3)
+            assert all(peer._cache for peer in par._companions)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="NVIDIA CUDA graphs")
+def test_ragged_microbatch_width_preserves_valid_mel_and_successor_state(monkeypatch):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import _materialize_att_rows
+
+    pool = torch.cuda.graph_pool_handle()
+    monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: pool)
+    est = _tiny_upstream_dit().half()
+    options = dict(
+        estimator=est,
+        n_timesteps=2,
+        att_cache_dtype=torch.float16,
+        ragged_body=BatchedToken2Wav._blocks_forward_chunk_ragged,
+        query_bucket_frames=(4, 8),
+        micro_batch_size=2,
+        max_graphs=24,
+    )
+    wrappers = [WholeEulerCFMGraphWrapper(**options) for _ in range(2)]
+    first = {k: v.half() for k, v in _whole_euler_chunk(6, 8).items()}
+    states = [wrapper.replay(**first, cnn_cache=None, att_cache=None, prompt_rows=True) for wrapper in wrappers]
+    for lengths in ([4, 3, 7, 6, 2, 3], [6, 5, 2, 4, 4, 2]):
+        width = max(lengths)
+        inputs = {k: v.half() for k, v in _whole_euler_chunk(6, width).items()}
+        out = []
+        for i, wrapper in enumerate(wrappers):
+            _, cnn, old = states[i]
+            offsets = [row.shape[-2] for row in old]
+            q = torch.arange(width, device="cuda")[None, :] < torch.tensor(lengths * 2, device="cuda")[:, None]
+            k = torch.arange(max(offsets), device="cuda")[None, :] < torch.tensor(offsets * 2, device="cuda")[:, None]
+            mask = q[:, :, None] & torch.cat((q, k), 1)[:, None]
+            states[i] = wrapper.replay(
+                **inputs,
+                cnn_cache=cnn,
+                att_cache=old,
+                att_keep=(8, 6),
+                valid_lengths=lengths,
+                attn_mask=mask,
+                discard_history=[False] * 6,
+                trim_masked_queries=bool(i),
+            )
+            mel, cnn, history = states[i]
+            out.append(
+                ([mel[row, :, :n].clone() for row, n in enumerate(lengths)], cnn, _materialize_att_rows(history))
+            )
+        torch.testing.assert_close(out[0], out[1], rtol=0.002, atol=0.003)
+    assert any(key[2] == 4 for key in wrappers[1]._cache)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="NVIDIA CUDA graphs")
+@pytest.mark.parametrize("rows", [5, 6, 9])
+def test_short_group_overlaps_full_groups_without_reordering(monkeypatch, rows):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import _materialize_att_rows
+
+    pool = torch.cuda.graph_pool_handle()
+    monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: pool)
+    options = dict(
+        estimator=_tiny_upstream_dit().half(),
+        n_timesteps=2,
+        att_cache_dtype=torch.float16,
+        ragged_body=BatchedToken2Wav._blocks_forward_chunk_ragged,
+        micro_batch_size=4,
+        max_graphs=24,
+    )
+    serial, parallel = (WholeEulerCFMGraphWrapper(**options) for _ in range(2))
+    monkeypatch.setattr(serial, "_parallel_entry", lambda *args, **kwargs: [])
+    previous = [(None, None), (None, None)]
+    for step, width in enumerate((8, 4, 4)):
+        inputs = {k: v.half() for k, v in _whole_euler_chunk(rows, width).items()}
+        snapshots = []
+        for index, wrapper in enumerate((serial, parallel)):
+            cnn, history = previous[index]
+            mel, cnn, history = wrapper.replay(
+                **inputs,
+                cnn_cache=cnn,
+                att_cache=history,
+                att_keep=(8, 4),
+                prompt_rows=step == 0,
+                discard_history=[False] * rows if step else None,
+            )
+            previous[index] = cnn, history
+            snapshots.append((mel.clone(), cnn.clone(), _materialize_att_rows(history)))
+        torch.testing.assert_close(*snapshots, rtol=0, atol=0)
+    assert parallel._stats["peak_secondary_streams"] == rows // 4
+    assert all(key[1] == 4 for peer in parallel._companions for key in peer._cache)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="NVIDIA CUDA graphs")
+@torch.inference_mode()
+def test_hift_singleton_replay_shares_no_buffers_with_multirow_graphs():
+    hift = _small_hift()
+    wrapper = HiFTGraphWrapper(
+        SimpleNamespace(
+            hift=hift,
+            flow=SimpleNamespace(encoder=SimpleNamespace(), token_mel_ratio=2),
+            mel_cache_len=2,
+            source_cache_len=960,
+        ),
+        connector_config={"codec_chunk_frames": 2, "codec_left_context_frames": 3},
+        capture_batch_sizes=[1, 2],
+    )
+    wrapper.capture()
+    groups = {(4, False, (1, 80, 0), (1, 1, 0), (1, 0)): [0], (4, False, (1, 80, 2), (1, 1, 960), (1, 960)): [1, 2]}
+    stream = wrapper.singleton_replay_stream(groups)
+    assert stream is not None
+    assert wrapper.singleton_replay_stream({**groups, (40, True, (1, 80, 0), (1, 1, 0), (1, 0)): [3]}) is None
+    main = torch.cuda.current_stream()
+    for _ in range(3):
+        small = torch.randn(1, 80, 4, device="cuda"), torch.zeros(1, 1, 0, device="cuda")
+        large = torch.randn(2, 80, 6, device="cuda"), torch.randn(2, 1, 960, device="cuda")
+        expected = [wrapper.replay(*args) for args in (small, large)]
+        stream.wait_stream(main)
+        with torch.cuda.stream(stream):
+            left = wrapper.replay(*small)
+        right = wrapper.replay(*large)
+        main.wait_stream(stream)
+        for actual, reference in zip((left, right), expected, strict=True):
+            # FP32 cuFFT/overlap-add may differ in the last bits between streams.
+            torch.testing.assert_close(actual[0], reference[0], rtol=1e-5, atol=1e-6)
+            torch.testing.assert_close(actual[1], reference[1], rtol=0, atol=0)
+
+
+def test_hift_capture_retries_original_pool_on_allocation_failure(monkeypatch):
+    hift = _fake_wrapper(monkeypatch)
+    hift._single_pool = object()
+    hift._single_stream = object()
+    hift.graph["partial"] = object()
+    seen = []
+
+    def capture():
+        seen.append(hift._single_pool)
+        if hift._single_pool is not None:
+            raise torch.OutOfMemoryError("test")
+        assert not hift.graph
+
+    monkeypatch.setattr(hift, "_capture_all", capture)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    hift.capture()
+    assert len(seen) == 2 and seen[1] is None and hift._single_stream is None

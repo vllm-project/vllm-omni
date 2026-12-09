@@ -482,6 +482,25 @@ class TalkerCudaKStepState:
         ):
             # Do not catch a launch failure here: capture must be aborted by the caller.
             fused_scores = self._launch_native_prelude(logits, eos_token_id)
+        if (
+            fused_scores is not None
+            and batched_noise
+            and self.exponential_noise is not None
+            and torch.version.hip is None
+        ):
+            first = sampling[0]
+            top_k, top_p = int(first[1]), float(first[2])
+            if (
+                first[0]
+                and 1 < top_k <= 32
+                and 0.0 < top_p < 1.0
+                and all(config[0] and config[1:3] == first[1:3] for config in sampling)
+            ):
+                from .ops.codec_tail_sampling import sample_codec_tail
+
+                tokens = sample_codec_tail(fused_scores, self.exponential_noise[frame], top_k, top_p)
+                return self.advance(tokens, frame, eos_token_id)
+
         history = self.history
         lengths = (history >= 0).sum(dim=1)
         if fused_scores is None:

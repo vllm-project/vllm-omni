@@ -525,3 +525,23 @@ def test_optional_prefetch_failure_is_logged_once_and_can_retry(monkeypatch):
     assert log.warning.call_count == 1
     assert log.debug.call_count == 1
     runner._call_optional_model_hook("absent")
+
+
+def test_flat_generation_snapshot_partitions_ragged_audio_and_scalar_columns():
+    audio = [torch.empty(0), torch.arange(3, dtype=torch.float32), torch.ones(1)]
+    epoch = torch.tensor([6, 2, -1], dtype=torch.int32)
+    flags = torch.tensor([True, False, True])
+    snapshot = {"model_outputs": audio, "meta.duplex_epoch": epoch, "meta.turn_end": flags}
+    rows = OmniGenerationModelRunner._build_pooler_output_from_cpu(snapshot, 3)
+    for i, row in enumerate(rows):
+        assert torch.equal(row["model_outputs"], audio[i])
+        assert torch.equal(row["meta.duplex_epoch"], epoch[i])
+        assert torch.equal(row["meta.turn_end"], flags[i])
+    rows[0]["meta.duplex_epoch"].fill_(9)
+    assert rows[1]["meta.duplex_epoch"].item() == 2
+
+    # Broadcast and nested fields still follow the recursive materializer.
+    snapshot["meta"] = {"broadcast": torch.tensor(17), "turn": epoch}
+    rows = OmniGenerationModelRunner._build_pooler_output_from_cpu(snapshot, 3)
+    assert [row["meta.turn"].item() for row in rows] == [9, 2, -1]
+    assert all(row["meta.broadcast"].item() == 17 for row in rows)

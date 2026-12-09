@@ -67,3 +67,28 @@ def test_invalid_probability_flag(bad):
     valid = torch.empty(1, device="cuda", dtype=torch.bool)
     _validate_argmax[(1,)](probabilities, probabilities, output, valid, 6562, triton.next_power_of_2(6562))
     assert not valid.item()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="NVIDIA codec sampling")
+@pytest.mark.parametrize("mode", ["float", "bf16", "tied", "flat", "masked"])
+def test_batched_codec_tail_reuses_original_exponential_draws(mode):
+    from vllm_omni.model_executor.models.minicpmo_4_5 import talker_codec_sample as tcs
+    from vllm_omni.model_executor.models.minicpmo_4_5.ops.codec_tail_sampling import sample_codec_tail
+
+    device = torch.device("cuda")
+    rng = torch.Generator(device=device).manual_seed(197)
+    scores = torch.randn(24, tcs.VOCAB_SIZE, device=device, generator=rng)
+    noise = torch.empty_like(scores).exponential_(generator=rng)
+    if mode == "bf16":
+        scores = scores.bfloat16().float()
+    elif mode == "tied":
+        scores = scores.round()
+    elif mode == "flat":
+        scores.zero_()
+    elif mode == "masked":
+        scores[:, 7:] = -torch.inf
+    for k, p in [(2, 0.6), (25, 0.85), (32, 0.97)]:
+        expected = tcs._truncate_codec_logits(scores.clone(), top_k=k, top_p=p, fused_tail=False)
+        expected = (expected.softmax(-1) / noise).argmax(-1)
+        actual = sample_codec_tail(scores, noise, k, p)
+        assert torch.equal(actual, expected)

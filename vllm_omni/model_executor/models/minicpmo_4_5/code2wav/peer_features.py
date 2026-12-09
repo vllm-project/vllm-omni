@@ -1,0 +1,114 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Read ready immutable speaker features from another local replica of the same engine."""
+
+import hashlib
+import os
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import regex as re
+import torch
+from safetensors.torch import load_file, save_file
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+_RUNTIME = re.compile(r"runtime-ref-[0-9a-f]{24}-[0-9]+\Z")
+
+
+class PeerFeatures:
+    def __init__(self, root: Path, replica: int, limit: int):
+        self.root = root
+        self.local = tempfile.TemporaryDirectory(prefix=f"worker-{replica}-", dir=root)
+        self.directory = Path(self.local.name)
+        self.peer = root / f"active-{1 - replica}"
+        link = self.directory / "new-link"
+        link.symlink_to(self.directory)
+        link.replace(root / f"active-{replica}")
+        self.limit = limit
+        self.owners = {}
+        self.pending = 0
+        self.lock = threading.Lock()
+        self.writer = ThreadPoolExecutor(1, thread_name_prefix="minicpm-reference-copy")
+        self.hits = 0
+
+    @classmethod
+    def for_engine(cls, model, profile, limit):
+        private = os.environ.get("VLLM_OMNI_PRIVATE_MPS_ROOT")
+        replica = os.environ.get("VLLM_OMNI_REPLICA_ID")
+        if not private or replica not in {"0", "1"} or limit <= 0:
+            return None
+        scope = hashlib.sha256(repr((os.path.realpath(model), profile)).encode()).hexdigest()[:24]
+        try:
+            root = Path(private) / f"minicpm-ref-{scope}"
+            root.mkdir(mode=0o700, exist_ok=True)
+            return cls(root, int(replica), limit)
+        except OSError as exc:
+            logger.debug("Local reference exchange unavailable: %s", exc)
+            return None
+
+    def read(self, key, device):
+        if not _RUNTIME.fullmatch(key):
+            return None
+        try:
+            values = load_file(str(self.peer / key), device="cpu")
+        except FileNotFoundError:
+            return None
+        except Exception as exc:
+            logger.debug("Ignoring unavailable peer reference: %s", exc)
+            return None
+        from vllm_omni.model_executor.models.step_audio2.step_audio2_token2wav import _h2d_async
+
+        self.hits += 1
+        if self.hits in (1, 100, 250, 500):
+            logger.info("MiniCPM-o reused %d ready peer reference features", self.hits)
+        return tuple(_h2d_async(values[name], device) for name in ("tokens", "speaker", "mel"))
+
+    def publish(self, key, tensors):
+        if not _RUNTIME.fullmatch(key):
+            return
+        with self.lock:
+            if self.pending >= self.limit or key in self.owners:
+                return
+            self.pending += 1
+            token = self.owners[key] = object()
+        # These copies are small and stay ordered behind the producing CUDA
+        # stream. Only the background writer waits for them to reach the host.
+        try:
+            host = {}
+            for name, value in zip(("tokens", "speaker", "mel"), tensors, strict=True):
+                host[name] = torch.empty(value.shape, dtype=value.dtype, pin_memory=True)
+                host[name].copy_(value, non_blocking=True)
+            ready = torch.cuda.current_stream(tensors[0].device).record_event()
+            self.writer.submit(self._finish, key, token, host, ready)
+        except (RuntimeError, OSError) as exc:
+            with self.lock:
+                self.pending -= 1
+                self.owners.pop(key, None)
+            logger.debug("Could not stage a peer reference: %s", exc)
+
+    def _finish(self, key, token, host, ready):
+        temporary = None
+        try:
+            ready.synchronize()
+            with tempfile.NamedTemporaryFile(dir=self.directory, delete=False) as file:
+                temporary = Path(file.name)
+            save_file(host, str(temporary))
+            with self.lock:
+                if self.owners.get(key) is token:
+                    temporary.replace(self.directory / key)
+        except (RuntimeError, OSError) as exc:
+            logger.debug("Could not publish peer reference: %s", exc)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+            with self.lock:
+                self.pending -= 1
+
+    def evict(self, key):
+        if _RUNTIME.fullmatch(key):
+            with self.lock:
+                self.owners.pop(key, None)
+                (self.directory / key).unlink(missing_ok=True)

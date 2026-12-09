@@ -8,6 +8,7 @@ import json
 import os
 import tempfile
 import time
+import wave
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -17,6 +18,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+import numpy as np
 import soundfile as sf
 import torch
 import torch.nn as nn
@@ -654,11 +656,12 @@ class MiniCPMO45Code2Wav(nn.Module):
         )
         if waveform.numel() == 0:
             raise _batch_error("empty_ref_audio")
-        if not bool(torch.isfinite(waveform).all().item()):
+        samples = waveform.numpy()
+        if not np.isfinite(samples).all():
             raise _batch_error("non_finite_ref_audio")
 
         digest = sha256()
-        digest.update(waveform.numpy().tobytes())
+        digest.update(samples)
         digest.update(str(sample_rate_hz).encode())
         cache_key = digest.hexdigest()
         cache_id = f"runtime-ref-{cache_key[:24]}-{sample_rate_hz}"
@@ -679,12 +682,14 @@ class MiniCPMO45Code2Wav(nn.Module):
             ) as handle:
                 temporary_path = Path(handle.name)
             try:
-                sf.write(
-                    temporary_path,
-                    waveform.numpy(),
-                    sample_rate_hz,
-                    format="WAV",
-                )
+                if isinstance(getattr(self, "backend", None), BatchedToken2Wav) and self.backend.speech_window.is_cuda:
+                    from vllm_omni.utils.audio import float32_to_pcm16_bytes
+
+                    with wave.open(str(temporary_path), "wb") as wav:
+                        wav.setparams((1, 2, sample_rate_hz, 0, "NONE", "not compressed"))
+                        wav.writeframes(float32_to_pcm16_bytes(samples))
+                else:
+                    sf.write(temporary_path, samples, sample_rate_hz, format="WAV")
                 os.replace(temporary_path, prompt_path)
             finally:
                 temporary_path.unlink(missing_ok=True)
@@ -1065,6 +1070,10 @@ class MiniCPMO45Code2Wav(nn.Module):
         fresh: dict[tuple[str, str], list[int]] = {}
         states = [item.previous.token2wav if item.previous is not None else None for item in items]
         features: list[PromptFeatures] = []
+        if type(self.backend) is BatchedToken2Wav and self._ref_setup_batch_size > 1:
+            self.backend.prepare_prompt_batch(
+                [(item.prompt_cache_id, item.prompt_wav) for item in items], self._ref_setup_batch_size
+            )
         for row, item in enumerate(items):
             key = (item.prompt_cache_id, item.prompt_wav)
             if key not in prompts:
@@ -1156,6 +1165,26 @@ class MiniCPMO45Code2Wav(nn.Module):
             or len({int(t.numel()) for t in tokens}) > 1
             or len(set(last_chunks)) > 1
         ):
+            if type(self.backend) is BatchedToken2Wav and tokens[0].is_cuda:
+                wrapper = self.backend._whole_euler_graph_wrapper
+                if self.backend._whole_euler_ragged_active() and len(items) > wrapper.max_graph_batch > 0:
+                    audios, next_states = [], []
+                    for start in range(0, len(items), wrapper.max_graph_batch):
+                        end = start + wrapper.max_graph_batch
+                        selected_features = features[start:end] if isinstance(features, list) else features
+                        chunk, new_states = self.backend.decode_ragged_batch(
+                            tokens[start:end],
+                            selected_features,
+                            states[start:end],
+                            last_chunks=last_chunks[start:end],
+                            discard_final=True,
+                        )
+                        audios.extend(chunk)
+                        next_states.extend(new_states)
+                    return audios, next_states
+                return self.backend.decode_ragged_batch(
+                    tokens, features, states, last_chunks=last_chunks, discard_final=True
+                )
             return self.backend.decode_ragged_batch(tokens, features, states, last_chunks=last_chunks)
         return self.backend.decode_batch(torch.stack(tokens, dim=0), features, states, last_chunk=last_chunks[0])
 
@@ -1608,26 +1637,33 @@ class MiniCPMO45Code2Wav(nn.Module):
                 self._states.pop(request_id, None)
             else:
                 self._states[request_id] = state
-        sample_rate_tensor = torch.as_tensor(sample_rate, dtype=torch.int32)
+
+        def metadata(values, dtype):
+            # MRv2 partitions batched host tensors after the async audio copy.
+            # Preserve the scalar-list payload for the other generation runners.
+            if ids.is_cuda and len(items) > 1:
+                return torch.tensor(values, dtype=dtype, device="cpu")
+            return [torch.tensor(value, dtype=dtype) for value in values]
+
+        rates = (
+            sample_rate.repeat(len(outputs))
+            if ids.is_cuda and len(items) > 1
+            else [sample_rate.clone() for _ in outputs]
+        )
         return OmniOutput(
             text_hidden_states=None,
             multimodal_outputs={
                 "model_outputs": outputs,
-                "sr": [sample_rate_tensor.clone() for _ in outputs],
-                # Generation runner wire payloads are flat and tensor-only.
-                # Dotted metadata keys are unflattened again by the output
-                # processor before the full-duplex data plane consumes them.
-                "meta.duplex_epoch": [torch.tensor(item.duplex_epoch, dtype=torch.int32) for item in items],
-                "meta.duplex_turn_id": [torch.tensor(item.duplex_turn_id, dtype=torch.int32) for item in items],
+                "sr": rates,
+                "meta.duplex_epoch": metadata([item.duplex_epoch for item in items], torch.int32),
+                "meta.duplex_turn_id": metadata([item.duplex_turn_id for item in items], torch.int32),
                 "meta.llm_output_text_utf8": [item.segment_text_utf8 for item in items],
-                "meta.tts_is_last_chunk": [torch.tensor(item.tts_is_last_chunk, dtype=torch.bool) for item in items],
-                "meta.duplex_audio_cache_epoch": [torch.tensor(item.cache_epoch, dtype=torch.int64) for item in items],
-                "meta.duplex_audio_chunk_seq": [torch.tensor(item.chunk_seq, dtype=torch.int64) for item in items],
-                "meta.segment_end": [torch.tensor(item.segment_end, dtype=torch.bool) for item in items],
-                "meta.turn_end": [torch.tensor(item.turn_end, dtype=torch.bool) for item in items],
-                f"meta.{TEXT_WITHOUT_AUDIO_KEY}": [
-                    torch.tensor(item.text_without_audio, dtype=torch.bool) for item in items
-                ],
+                "meta.tts_is_last_chunk": metadata([item.tts_is_last_chunk for item in items], torch.bool),
+                "meta.duplex_audio_cache_epoch": metadata([item.cache_epoch for item in items], torch.int64),
+                "meta.duplex_audio_chunk_seq": metadata([item.chunk_seq for item in items], torch.int64),
+                "meta.segment_end": metadata([item.segment_end for item in items], torch.bool),
+                "meta.turn_end": metadata([item.turn_end for item in items], torch.bool),
+                f"meta.{TEXT_WITHOUT_AUDIO_KEY}": metadata([item.text_without_audio for item in items], torch.bool),
             },
         )
 
@@ -2026,6 +2062,18 @@ class MiniCPMO45Code2Wav(nn.Module):
             cfm_float16=read_bool_flag(extra, "cfm_float16", False),
             watchdog=self._watchdog,
         )
+        if (
+            current_omni_platform.is_cuda()
+            and getattr(getattr(token2wav, "_core", None), "_s3_cuda_graph", None) is not None
+        ):
+            from .code2wav.peer_features import PeerFeatures
+            from .code2wav.reference_audio_graph import SpeakerCudaGraph
+
+            if isinstance(token2wav._core._spk_model, SpeakerCudaGraph):
+                profile = (self._model_revision, self._tf32_mode, self._ref_max_seconds, token2wav.float16)
+                self.backend._peer_features = PeerFeatures.for_engine(
+                    self.model_path, profile, self._runtime_prompt_cache_size
+                )
         wrapper = self.backend._whole_euler_graph_wrapper
         inactive_reason = self._npu_cross_reference_inactive_reason()
         if wrapper is not None:
