@@ -654,28 +654,16 @@ vllm-omni serve /models/10eros-max/10Eros_Max_h3_TURBO-hybrid_beta5.safetensors 
   store the AdaLN projections in FP16). INT8 and W4A8 single files are
   rejected at load time. The exact AdaLN sidecar cache (below) is disabled for
   single files; the runtime AdaLN cache still applies.
-- Validated profiles with 10Eros-Max beta5: TP1 + Ulysses 4 with HSDP, TP2 +
-  distributed layerwise offload, TP4 for Turbo, and single-GPU layerwise
-  offload. File-backed DiT offload is rejected at startup for single files.
+- Validated profile: TP2 + distributed layerwise offload, the command above.
+  File-backed DiT offload is rejected at startup for single files.
 
-The [disaggregated deployments](MiniMax-H3-Disaggregated.md) accept a single
-file the same way. The DiT stage loads the file; the encoder and VAE-decode
-stages load the shared components from `base_model` / `base_revision`.
-Offline (`Omni`) disaggregated runs currently stop at the stage-0 to stage-1
-shared-memory transfer for official and single-file checkpoints alike;
-single-file runs passed before that connector check was added:
-
-```bash
-vllm-omni serve /models/10eros-max/10Eros_Max_h3_TURBO-hybrid_beta5.safetensors \
-  --omni --model-class-name MiniMaxH3Pipeline --trust-remote-code \
-  --task-type fl2va \
-  --deploy-config vllm_omni/deploy/minimax_h3_disaggregated.yaml
-```
-
-This deployment defaults to 50 steps. For a Turbo file, send
-`num_inference_steps=8` with each request. Do not use the `_turbo`
-deployments: they carry the official LightX2V four-step defaults
-(five sigma points, `flow_shift=6`).
+In the [disaggregated deployments](MiniMax-H3-Disaggregated.md), the DiT
+stage loads the file and the encoder and VAE-decode stages load the shared
+components from `base_model` / `base_revision`. These deployments are blocked
+for official and single-file checkpoints alike until
+[#11618](https://github.com/vllm-project/vllm-omni/pull/11618) lands: the
+first stage-0 to stage-1 shared-memory transfer is refused before the
+diffusion stage registers its receiver.
 
 ## AMD ROCm (gfx942 / gfx950)
 

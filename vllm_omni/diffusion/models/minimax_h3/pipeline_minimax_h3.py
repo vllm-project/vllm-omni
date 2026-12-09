@@ -1448,7 +1448,7 @@ class MiniMaxH3Pipeline(
                     revision=None,
                     prefix="controlnet.",
                     fall_back_to_pt=False,
-                    allow_patterns_overrides=[Path(control_path).name],
+                    allow_patterns_overrides=[glob.escape(Path(control_path).name)],
                 )
             )
         self._dit_modules = ["transformer"]
