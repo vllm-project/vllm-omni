@@ -1,0 +1,45 @@
+{
+  "model": "openbmb/MiniCPM-o-4_5",
+  "weights": "fb09628e98b1f55d8d5b863e0eccfcdd11bff499",
+  "hardware": "One NVIDIA RTX 6000D, physical device 0",
+  "service_order": [
+    "r3balance",
+    "r3parent",
+    "r3stock",
+    "r3stock",
+    "r3parent",
+    "r3balance"
+  ],
+  "arms": {
+    "r3parent": {
+      "commit": "c679df33297e312410e36b4a63636bccf0e810bf",
+      "deploy_sha256": "973dd1a8e262f4337e0f22dc7f66aaaf97bca88fa26a0b7c5df3d2f0ddc16c73"
+    },
+    "r3balance": {
+      "commit": "287ccc16b5f032321b57e2141581f70580b88349",
+      "deploy_sha256": "973dd1a8e262f4337e0f22dc7f66aaaf97bca88fa26a0b7c5df3d2f0ddc16c73"
+    },
+    "r3stock": {
+      "commit": "0d026222493b154be23a5ce806169faf572e9582",
+      "deploy_sha256": "973dd1a8e262f4337e0f22dc7f66aaaf97bca88fa26a0b7c5df3d2f0ddc16c73"
+    }
+  },
+  "client": {
+    "commit": "c679df33297e312410e36b4a63636bccf0e810bf",
+    "python_sources": 2676,
+    "roots": [
+      "benchmarks",
+      "vllm_omni"
+    ],
+    "tree_sha256": "5aabbd742fa84833769a64582ed060350904c05cff13b88809b4571df2f22cc6",
+    "matching_clean_tree": true
+  },
+  "dataset_sha256": "7cd29f701743e6c7033edbca764ddc0b979de8c4f4907eff5e5454682114661f",
+  "workload": "Entire English Seed-TTS manifest in order, 1088 requests, seed 42, openai-chat-omni streaming, concurrency 64",
+  "procedure": "The first dedicated-container parent achieved two valid timings but its co-resident scorer failed and fresh Docker containers stopped starting when the host service manager stalled writing a cpuset. Discard that series from pooled comparisons. The replacement uses the same image, physical GPU 0, weights, deployment, model payload, client, source SHAs, 192+1088 warmups, and 1088/C64. Every visit launches a fresh vLLM service process tree in the existing benchmark container, with a 4 GiB shared-memory mount common to every arm. The generation workload and official scoring are separated by terminating that server process tree after the last response and before allowing the official evaluator to load models on GPU 0. Order: candidate, direct PR parent, stock, stock, direct PR parent, candidate. Score the three first visits and take two additional independent timings in every visit. Require improvement over the PR parent in both orders, and report both the stock 20% gate and quality. Check pending dedicated container for interference before accepting results. Original-candidate placement is unmeasured; r3balance is candidate 287ccc16b5f032321b57e2141581f70580b88349.",
+  "incremental_comparison": "Require reduced mean request RTF vs the direct PR parent in both visit orders.",
+  "campaign_gate": "Require 20% lower mean request RTF vs the PR upstream merge base in each visit and overall; all requests successful; WER <= 5% and WavLM cosine SIM >= 0.80 in every scored arm.",
+  "projection": "HTTP-lifetime simulation on first timed PR-parent pass: original round-robin 0 same-replica live reference pairs, bounded last-reference affinity 262, bounded affinity plus least-load fallback 418, of 422 opportunities. These are simulated placements, not measured cache hits.",
+  "prior_protocol_commit": "a48c5940452095f5a1955afb2e48096e62451d79",
+  "service_container_image_sha256": "sha256:9ebe23bf849e2cc2c0d474db6fbb964ca81ba0cee912b8c21b4bd38b5d1c0791"
+}
