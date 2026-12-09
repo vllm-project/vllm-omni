@@ -28,6 +28,10 @@ split-domain Atlas 150 host, see
 [MiniMax-H3-NPU-950PR.md](MiniMax-H3-NPU-950PR.md). This page remains the
 Atlas 800I A2 / A3 route.
 
+For encoder numerical comparisons with GPU, see the optional
+[shared FP32 encoder reference](MiniMax-H3.md#cross-device-encoder-precision-reference).
+Enable it on both devices; it does not change DiT or VAE precision.
+
 ## Prerequisites
 
 ### Checkpoint

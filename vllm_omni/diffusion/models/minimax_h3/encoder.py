@@ -45,6 +45,11 @@ from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMetho
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 from vllm_omni.diffusion.layers.norm import RMSNorm as DiffusionRMSNorm
+from vllm_omni.diffusion.models.minimax_h3.encoder_reference import (
+    reference_attention,
+    reference_decoder_forward,
+    reference_precision,
+)
 from vllm_omni.diffusion.models.minimax_h3.qwen3vl_offload import Qwen3VLBlockOffloader
 from vllm_omni.diffusion.offloader.module_residency import (
     BoundedAllocatorCache,
@@ -579,6 +584,8 @@ def _apply_rotary_pos_emb_vision(
 
 
 class MiniMaxH3Qwen3VLVisionAttention(nn.Module):
+    fp32_reference: bool = False
+
     def __init__(self, config: Any) -> None:
         super().__init__()
         self.dim = config.hidden_size
@@ -608,9 +615,12 @@ class MiniMaxH3Qwen3VLVisionAttention(nn.Module):
 
         lengths = cu_seqlens[1:] - cu_seqlens[:-1]
         splits = [torch.split(tensor, lengths.tolist(), dim=2) for tensor in (query_states, key_states, value_states)]
-        attn_outputs = [
-            F.scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=False) for q, k, v in zip(*splits)
-        ]
+        if self.fp32_reference:
+            attn_outputs = [reference_attention(q, k, v) for q, k, v in zip(*splits)]
+        else:
+            attn_outputs = [
+                F.scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=False) for q, k, v in zip(*splits)
+            ]
         attn_output = torch.cat(attn_outputs, dim=2)
         # The SDPA kernel may return a non-contiguous (1, num_heads, seq_len, head_dim)
         # tensor whose memory layout is seq-major; transpose before flattening exactly
@@ -909,6 +919,8 @@ class MiniMaxH3Qwen3VLTextMLP(nn.Module):
 
 
 class MiniMaxH3Qwen3VLTextDecoderLayer(nn.Module):
+    fp32_reference: bool = False
+
     def __init__(
         self,
         group: Any,
@@ -943,6 +955,8 @@ class MiniMaxH3Qwen3VLTextDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
+        if self.fp32_reference:
+            return reference_decoder_forward(self, hidden_states, position_embeddings)
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
         hidden_states = self.self_attn(hidden_states, position_embeddings=position_embeddings)
@@ -1144,11 +1158,13 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         load_model: bool,
         encoder_group: Any | None = None,
         quant_config: QuantizationConfig | None = None,
+        fp32_reference: bool = False,
     ) -> None:
         super().__init__()
         self.device_target = device
         self.encoder_group = encoder_group
         self.quant_config = quant_config
+        self.fp32_reference = fp32_reference
         self.image_token_id = 151655
         self.video_token_id = 151656
         self._tp_size = 1
@@ -1193,9 +1209,11 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
                 quant_config.block_name_to_quantize = [_MINIMAX_H3_TEXT_LAYER_PREFIX]
             self.quant_config = quant_config
         _validate_encoder_quant_config(quant_config)
+        if fp32_reference and (quant_config is not None or self._tp_size != 1):
+            raise ValueError("MiniMax H3 FP32 encoder reference requires unquantized text_encoder_tp_size=1")
         dtype = torch.bfloat16
         self.vision = MiniMaxH3Qwen3VLVisionModel(config.vision_config)
-        self.vision.to(dtype=dtype)
+        self.vision.to(dtype=torch.float32 if fp32_reference else dtype)
         self.text_model = MiniMaxH3Qwen3VLTextModel(
             encoder_group,
             config.text_config,
@@ -1205,6 +1223,11 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         )
         if not isinstance(quant_config, FastH3NVFP4Config):
             self.text_model.to(dtype=dtype)
+        if fp32_reference:
+            for block in self.vision.blocks:
+                block.attn.fp32_reference = True
+            for layer in self.text_model.layers:
+                layer.fp32_reference = True
         logger.info(
             "MiniMax H3 Qwen3-VL encoder: %d retained decoder layers, text_encoder_tp_size=%d, vision replicated",
             MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER,
@@ -1378,6 +1401,8 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         mm_types[ids == self.video_token_id] = 2
 
         inputs_embeds = self.text_model.embed_tokens(ids)
+        if self.fp32_reference:
+            inputs_embeds = inputs_embeds.float()
         image_mask = None
         video_mask = None
         deepstack_image_embeds: list[torch.Tensor] | None = None
@@ -1504,13 +1529,14 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         cudnn_sdp_enabled = torch.backends.cuda.cudnn_sdp_enabled()
         torch.backends.cuda.enable_cudnn_sdp(self.cudnn_sdp)
         try:
-            hidden = self._encode(
-                input_ids,
-                pixel_values=pixel_values,
-                image_grid_thw=image_grid_thw,
-                pixel_values_videos=pixel_values_videos,
-                video_grid_thw=video_grid_thw,
-            )
+            with reference_precision(self.device_target) if self.fp32_reference else nullcontext():
+                hidden = self._encode(
+                    input_ids,
+                    pixel_values=pixel_values,
+                    image_grid_thw=image_grid_thw,
+                    pixel_values_videos=pixel_values_videos,
+                    video_grid_thw=video_grid_thw,
+                )
             return hidden.cpu()
         finally:
             torch.backends.cuda.enable_cudnn_sdp(cudnn_sdp_enabled)

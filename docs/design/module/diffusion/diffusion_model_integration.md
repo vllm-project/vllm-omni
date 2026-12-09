@@ -166,6 +166,21 @@ Selection is automatic. Matching BF16 inputs use fusion, which can normalize
 the sum before BF16 rounding; this policy does not enforce the native rounding
 boundary for that case. Calls without a residual still use `npu_rms_norm`.
 
+## MiniMax-H3 encoder reference precision
+
+`minimax_h3_encoder_fp32_reference` is an opt-in conditioning reference for
+unquantized encoders with `text_encoder_tp_size=1`, without file-backed offload.
+Native BF16 behavior remains the default. The reference uses FP32 vision and
+text computation, including residuals and explicit attention; text parameters
+retain BF16 storage and are cast per projection. It disables autocast and
+TF32/HF32 for the encoder call and restores the caller's precision settings
+on success or failure. Layer-50 output remains BF16. DiT and VAE precision and
+the external conditioning contract are unchanged.
+
+See `minimax_h3/encoder_reference.py`,
+`test_minimax_h3_encoder_reference.py` and the
+[MiniMax-H3 recipe](../../../../recipes/MiniMaxAI/MiniMax-H3.md#cross-device-encoder-precision-reference).
+
 ## Weight reloading
 
 Pipelines that support live RL weight updates opt in with

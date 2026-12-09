@@ -1209,10 +1209,15 @@ class MiniMaxH3Pipeline(
         # rejects; fail here instead of on every such request.
         service_schedule = od_config.diffusion_attention_schedule
         additional_config = od_config.additional_config or {}
+        encoder_fp32_reference = additional_config.get("minimax_h3_encoder_fp32_reference", False)
+        if not isinstance(encoder_fp32_reference, bool):
+            raise ValueError("minimax_h3_encoder_fp32_reference must be a boolean")
         file_backed = additional_config.get("minimax_h3_file_backed_offload", False)
         if not isinstance(file_backed, bool):
             raise ValueError("minimax_h3_file_backed_offload must be a boolean")
         self._file_backed_offload = file_backed
+        if encoder_fp32_reference and file_backed:
+            raise ValueError("MiniMax H3 FP32 encoder reference does not support file-backed offload")
         if (
             service_schedule is not None
             and service_schedule.default
@@ -1585,6 +1590,7 @@ class MiniMaxH3Pipeline(
                     quant_config=self._record_component_quantization(
                         "text_encoder", _resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config)
                     ),
+                    fp32_reference=encoder_fp32_reference,
                 )
             if rank < text_encoder_tp_size:
                 self.weights_sources.append(

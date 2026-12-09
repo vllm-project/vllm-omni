@@ -31,6 +31,30 @@ reference media is still encoded locally.
 
 The generated MP4 contains H.264 video and synchronized stereo audio.
 
+## Cross-device encoder precision reference
+
+For GPU/NPU conditioning comparisons, enable
+`--additional-config '{"minimax_h3_encoder_fp32_reference":true}'`
+on both deployments. The default remains the native BF16 encoder.
+
+This optional path keeps the vision tower and text activations in FP32,
+uses explicit FP32 attention, and casts BF16 text weights per projection.
+It disables autocast and TF32/HF32 during encoding and restores the caller's
+precision settings afterward. The final layer-50 conditioning remains BF16.
+Text weights retain BF16 storage; temporary FP32 projections and attention
+matrices increase memory use and encoding cost.
+
+The reference currently supports unquantized encoders with
+`text_encoder_tp_size=1`, without file-backed offload. It changes the shared
+conditioning reference, including GPU output. Fix the model revision, input
+frames, preprocessing, prompt, and generation noise when comparing results.
+
+This controls encoder numerical drift. DiT and VAE computation remain on their
+selected native paths, so matching embeddings does not guarantee matching
+final videos. Compare both L2 and cosine for conditioning, then inspect the
+generated videos separately; PSNR measures pixel agreement, not generation
+quality against a ground-truth video.
+
 ## Optional LiteVAE video decoder
 
 To use the standard non-INT8 H3 Lite decoder, add:
