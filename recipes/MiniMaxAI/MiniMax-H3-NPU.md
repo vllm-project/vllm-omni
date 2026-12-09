@@ -694,3 +694,23 @@ logs. A successful HTTP response alone does not prove the cache was used.
 - [Cache-DiT guide](../../docs/user_guide/diffusion/cache_acceleration/cache_dit.md)
 - [Supported models](../../docs/models/supported_models.md)
 - [Video API](../../docs/serving/videos_api.md)
+
+## Independent VAE optimization validation
+
+Cross-chunk scheduling is opt-in and NPU-only. It packs complete native tile
+groups while preserving group membership, order and shape-sensitive projection
+batches. Native fallback keeps the original groups, including when they exceed
+the requested limit.
+
+```bash
+--additional-config '{"video_vae_decode":{"tile_batch_size":4,"tile_size":288,"tile_min_overlap":16}}'
+```
+
+The object accepts only `tile_batch_size`, `tile_size` and `tile_min_overlap`.
+Omit `tile_batch_size` to retain native scheduling. `1` prevents cross-chunk
+batched forwards, not native stacked forwards, and is not a hard cap on native
+fallback. Geometry is in output pixels, must align to the spatial VAE ratio,
+and is lossy. See the [final-head validation][h3-vae-final-validation] for
+timing, memory, PSNR/SSIM and videos.
+
+[h3-vae-final-validation]: https://github.com/number1roy/vllm-omni-test-result/blob/pr10256-rebase-t2va-20261211-DYSmpuVI/PR-10256-Configure-MiniMax-H3-decode-tiles-and-preserve-native-groups/rebase-t2va-20261211-DYSmpuVI/REPORT.md

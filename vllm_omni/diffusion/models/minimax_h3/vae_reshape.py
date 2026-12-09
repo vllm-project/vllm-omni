@@ -11,10 +11,6 @@ import json
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager
 from functools import wraps
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from .vae import MiniMaxH3VideoVAE
 
 import torch
 import torch.distributed as dist
@@ -22,11 +18,18 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 _MISSING = object()
+_STACKED_BLOCK_PROJECTIONS = (
+    ("reference_ffn_projections", "ff", "w1"),
+    ("reference_attention_output_projections", "attn", "to_out"),
+)
+_ALL_BLOCK_PROJECTIONS = _STACKED_BLOCK_PROJECTIONS + (
+    ("reference_attention_qkv_projections", "attn", "to_qkv"),
+    ("reference_ffn_contraction_projections", "ff", "w2"),
+)
 
 
 @contextmanager
 def _temporary_bindings(bindings):
-    """Apply request-local attribute replacements and restore them on exit."""
     previous = []
     try:
         for owner, name, value in bindings:
@@ -75,48 +78,25 @@ def configure_video_decode_tiles(model: torch.nn.Module, config: Mapping[str, ob
     return values.get("tile_batch_size")
 
 
-def _native_stacking_enabled(adapter) -> bool:
+def _native_stacking_enabled(adapter):
     model = adapter.model
     return hasattr(model, "stack_tiling") and (model.stack_tiling or getattr(adapter, "stack_decode_tiles", False))
 
 
-def _reference_projection_modules(model, *, stack_tiling: bool):
+def _reference_projections(model, *, stack_tiling):
+    fields = _STACKED_BLOCK_PROJECTIONS if stack_tiling else _ALL_BLOCK_PROJECTIONS
     for block in getattr(model.decoder, "transformer_blocks", ()):
-        projections = [
-            getattr(getattr(block, "ff", None), "w1", None),
-            getattr(getattr(block, "attn", None), "to_out", None),
-        ]
-        if not stack_tiling:
-            projections.extend(
-                [
-                    getattr(getattr(block, "attn", None), "to_qkv", None),
-                    getattr(getattr(block, "ff", None), "w2", None),
-                ]
-            )
-        for projection in projections:
-            if isinstance(projection, torch.nn.Linear):
-                yield projection
-    projection = getattr(model.decoder, "proj_out", None)
-    if isinstance(projection, torch.nn.Linear):
-        yield projection
-
-
-def _replaced_reference_projection(model) -> bool:
-    projections = [getattr(model.decoder, "proj_out", None)]
-    for block in getattr(model.decoder, "transformer_blocks", ()):
-        for owner, name in (("ff", "w1"), ("ff", "w2"), ("attn", "to_qkv"), ("attn", "to_out")):
-            projections.append(getattr(getattr(block, owner, None), name, None))
-    return any(p is not None and not isinstance(p, torch.nn.Linear) for p in projections)
+        for key, owner, name in fields:
+            yield key, getattr(getattr(block, owner, None), name, None)
+    yield "reference_final_output_projections", getattr(model.decoder, "proj_out", None)
 
 
 @contextmanager
-def _reference_ffn_projection_batches(model, reference_batch_size: int):
+def _reference_ffn_projection_batches(model, reference_batch_size):
     def wrap(original):
         @wraps(original)
         def forward(value):
-            if value.ndim != 3:
-                return original(value)
-            if value.shape[0] <= reference_batch_size:
+            if value.ndim != 3 or value.shape[0] <= reference_batch_size:
                 return original(value)
             if value.shape[0] % reference_batch_size:
                 raise RuntimeError("Packed FFN input disagrees with the native tile batch")
@@ -126,7 +106,8 @@ def _reference_ffn_projection_batches(model, reference_batch_size: int):
 
     bindings = [
         (projection, "forward", wrap(projection.forward))
-        for projection in _reference_projection_modules(model, stack_tiling=False)
+        for _, projection in _reference_projections(model, stack_tiling=False)
+        if isinstance(projection, torch.nn.Linear)
     ]
     with _temporary_bindings(bindings):
         yield len(bindings)
@@ -190,7 +171,9 @@ def _reference_ffn_projection_outputs(model, reference_groups):
         return forward
 
     bindings = []
-    for projection in _reference_projection_modules(model, stack_tiling=True):
+    for _, projection in _reference_projections(model, stack_tiling=True):
+        if not isinstance(projection, torch.nn.Linear):
+            continue
         saved = projection.__dict__.get("forward", _MISSING)
         standard = type(projection) is torch.nn.Linear and saved is _MISSING
         bindings.append(
@@ -205,20 +188,19 @@ def _reference_ffn_projection_outputs(model, reference_groups):
                 ),
             )
         )
-    bindings.append((model, "_h3_projection_out_activity", activity))
     with _temporary_bindings(bindings):
-        yield len(bindings) - 1
+        yield len(bindings), activity
 
 
 class _TilePool:
     def __init__(self, adapter, latent, *, all_outputs):
         self.adapter, self.model = adapter, adapter.model
-        self.raw, self.all_outputs = latent, all_outputs
+        self.all_outputs = all_outputs
+        self.reference_batch_size = int(latent.shape[0])
         model = self.model
         self.step = int(model.tokens_chunk_size)
         self.pad_tokens = -(int(latent.shape[2]) + int(model.token_drop)) % self.step
-        if not self.pad_tokens:
-            self.latent = latent
+        self.latent = None if self.pad_tokens else latent
         self.length = self.step + int(model.token_overlap)
         self.chunks = (int(latent.shape[2]) + self.pad_tokens + int(model.token_drop)) // self.step - int(
             model.token_drop > 0
@@ -229,7 +211,7 @@ class _TilePool:
         self.total = self.chunks * self.tiles
         self.batch = adapter._h3_decode_tile_batch_size
         self.batching = self.batch > 1
-        if _native_stacking_enabled(adapter) and getattr(adapter, "stack_decode_tiles", False):
+        if hasattr(model, "stack_tiling") and getattr(adapter, "stack_decode_tiles", False):
             cap = adapter.max_stacked_decode_tiles
             if cap is not None:
                 self.batch = min(self.batch, cap)
@@ -244,7 +226,7 @@ class _TilePool:
             "tiles": self.tiles,
             "total_items": self.total,
             "max_tile_batch": self.batch,
-            "reference_ffn_batch_size": int(latent.shape[0]),
+            "reference_ffn_batch_size": self.reference_batch_size,
             "wave_items": [],
             "local_batch_sizes": [],
         }
@@ -308,7 +290,7 @@ class _TilePool:
         chunk = self.next_chunk
         if chunk >= self.chunks or int(clip.shape[2]) != self.length:
             raise RuntimeError("H3 cross-chunk scheduler disagrees with the native temporal plan")
-        if self.pad_tokens and "latent" not in self.__dict__:
+        if self.latent is None:
             self.next_chunk += 1
             self.next_item += self.tiles
             self.native_fallback = True
@@ -325,18 +307,10 @@ class _TilePool:
         if not self.all_outputs and skip is not None and skip():
             return None
         model = self.model
-        previous_parallel = model.parallel_tiling
-        previous_tasks = model.__dict__.get("_run_tile_tasks", _MISSING)
-        model.parallel_tiling = False
-        model._run_tile_tasks = lambda *args, **kwargs: ordered
-        try:
+        with _temporary_bindings(
+            [(model, "parallel_tiling", False), (model, "_run_tile_tasks", lambda *args, **kwargs: ordered)]
+        ):
             return self.original_tiled(clip)
-        finally:
-            model.parallel_tiling = previous_parallel
-            if previous_tasks is _MISSING:
-                del model._run_tile_tasks
-            else:
-                model._run_tile_tasks = previous_tasks
 
 
 def _pack_native_groups(groups, size, limit):
@@ -400,8 +374,9 @@ class _BalancedNativeStackTilePool(_TilePool):
         plans = []
         cursor = 0
         while cursor < len(groups):
-            selected = []
-            packed = None
+            selected = [groups[cursor]]
+            packed = _pack_native_groups(selected, self.size, self.batch)
+            cursor += 1
             while cursor < len(groups):
                 trial = selected + [groups[cursor]]
                 trial_plan = _pack_native_groups(trial, self.size, self.batch)
@@ -409,8 +384,6 @@ class _BalancedNativeStackTilePool(_TilePool):
                     break
                 selected, packed = trial, trial_plan
                 cursor += 1
-            if not selected:
-                raise RuntimeError("Native group cannot fit its packing limit")
             if cursor == len(groups):
                 total = sum(map(len, selected))
                 limit = max(max(map(len, selected)), (total + self.size - 1) // self.size)
@@ -445,7 +418,6 @@ class _BalancedNativeStackTilePool(_TilePool):
             )
 
     def _wave(self):
-        self._initialize_native_plan()
         groups_by_rank = self.wave_plans[self.wave_index]
         plan = [[item for group in groups for item in group] for groups in groups_by_rank]
         local = plan[self.rank]
@@ -474,11 +446,10 @@ class _BalancedNativeStackTilePool(_TilePool):
         self.stats["native_groups_per_wave"].append(len(groups_by_rank[self.rank]))
 
 
-def _supported(model, latent, *, stack_tiling: bool | None = None, pad_tokens: int = 0):
-    if stack_tiling is None:
-        stack_tiling = getattr(model, "stack_tiling", False)
-    return (
+def _supported(model, latent, *, stack_tiling):
+    if not (
         latent.ndim == 5
+        and latent.shape[2] > 0
         and not getattr(model, "training", True)
         and getattr(model, "use_3d_conv", False)
         and getattr(model, "use_vit_decoder", False)
@@ -487,34 +458,30 @@ def _supported(model, latent, *, stack_tiling: bool | None = None, pad_tokens: i
         and not getattr(getattr(model, "decoder", None), "spatial_parallel", False)
         and not getattr(model, "isolated_first_frame", False)
         and not getattr(model, "isolated_last_frame", False)
-        and int(getattr(model, "tokens_chunk_size", 0)) > 0
-        and (int(latent.shape[2]) + pad_tokens + int(model.token_drop)) % int(model.tokens_chunk_size) == 0
-        and int(latent.shape[2]) + pad_tokens >= int(model.tokens_chunk_size) + int(model.token_overlap)
         and all(
             callable(getattr(model, name, None))
             for name in ("split_tiles", "decode", "tiled_decode", "_run_tile_tasks")
         )
-    )
+    ):
+        return False
+    step = int(getattr(model, "tokens_chunk_size", 0))
+    if step <= 0:
+        return False
+    tokens = int(latent.shape[2])
+    padding = -(tokens + int(model.token_drop)) % step
+    return tokens + padding >= step + int(model.token_overlap)
 
 
 @contextmanager
 def _cross_chunk_tiling(adapter, latent, *, all_outputs):
     model = adapter.model
-    original_tokens = int(latent.shape[2]) if latent.ndim == 5 else None
-    pad_tokens = 0
-    if (
-        latent.ndim == 5
-        and latent.shape[2] > 0
-        and not getattr(model, "training", True)
-        and not getattr(model, "isolated_first_frame", False)
-        and not getattr(model, "isolated_last_frame", False)
-        and int(getattr(model, "tokens_chunk_size", 0)) > 0
-    ):
-        pad_tokens = -(int(latent.shape[2]) + int(model.token_drop)) % int(model.tokens_chunk_size)
     stack_tiling = _native_stacking_enabled(adapter)
-    if not _supported(model, latent, stack_tiling=stack_tiling, pad_tokens=pad_tokens):
+    if not _supported(model, latent, stack_tiling=stack_tiling):
         reason = "unsupported native boundary/parallel mode"
-    elif _replaced_reference_projection(model):
+    elif any(
+        projection is not None and not isinstance(projection, torch.nn.Linear)
+        for _, projection in _reference_projections(model, stack_tiling=False)
+    ):
         reason = "replaced reference projection"
     else:
         reason = None
@@ -526,7 +493,7 @@ def _cross_chunk_tiling(adapter, latent, *, all_outputs):
         return
     pool_class = _BalancedNativeStackTilePool if stack_tiling else _TilePool
     pool = pool_class(adapter, latent, all_outputs=all_outputs)
-    pool.stats.update(original_latent_tokens=original_tokens, native_pad_tokens=pad_tokens)
+    pool.stats.update(original_latent_tokens=int(latent.shape[2]), native_pad_tokens=pool.pad_tokens)
     if not stack_tiling and pool.batch == 1:
         size = int(adapter._native_parallel_state()["sp_size"]) if model.parallel_tiling else 1
         waves = (pool.total + size - 1) // size
@@ -543,7 +510,6 @@ def _cross_chunk_tiling(adapter, latent, *, all_outputs):
     frame_plan = getattr(model, "_decode_temporal_output_frame_plan", None)
 
     def capture_native_latent(prepared, *args, **kwargs):
-        pool.raw = prepared
         pool.latent = prepared
         return frame_plan(prepared, *args, **kwargs)
 
@@ -551,115 +517,43 @@ def _cross_chunk_tiling(adapter, latent, *, all_outputs):
     if callable(frame_plan):
         bindings.append((model, "_decode_temporal_output_frame_plan", capture_native_latent))
     try:
-        with _temporary_bindings(bindings):
-            reference = (
-                (lambda: pool.reference_groups)
-                if isinstance(pool, _BalancedNativeStackTilePool)
-                else int(pool.raw.shape[0])
-            )
-            context = (
-                _reference_ffn_projection_outputs
-                if isinstance(pool, _BalancedNativeStackTilePool)
-                else _reference_ffn_projection_batches
-            )
-            with context(model, reference) as projections:
-                pool.stats["reference_projection_count"] = projections
-                pool.stats["reference_ffn_projections"] = sum(
-                    isinstance(getattr(getattr(block, "ff", None), "w1", None), torch.nn.Linear)
-                    for block in getattr(model.decoder, "transformer_blocks", ())
+        with _temporary_bindings(bindings), ExitStack() as scope:
+            if stack_tiling:
+                projections, activity = scope.enter_context(
+                    _reference_ffn_projection_outputs(model, lambda: pool.reference_groups)
                 )
-                pool.stats["reference_attention_output_projections"] = sum(
-                    isinstance(getattr(getattr(block, "attn", None), "to_out", None), torch.nn.Linear)
-                    for block in getattr(model.decoder, "transformer_blocks", ())
-                )
-                pool.stats["reference_final_output_projections"] = int(
-                    isinstance(getattr(model.decoder, "proj_out", None), torch.nn.Linear)
-                )
-                pool.stats["reference_attention_qkv_projections"] = (
-                    sum(
-                        isinstance(getattr(getattr(block, "attn", None), "to_qkv", None), torch.nn.Linear)
-                        for block in getattr(model.decoder, "transformer_blocks", ())
-                    )
-                    if not stack_tiling
-                    else 0
-                )
-                pool.stats["reference_ffn_contraction_projections"] = (
-                    sum(
-                        isinstance(getattr(getattr(block, "ff", None), "w2", None), torch.nn.Linear)
-                        for block in getattr(model.decoder, "transformer_blocks", ())
-                    )
-                    if not stack_tiling
-                    else 0
-                )
-                if isinstance(pool, _BalancedNativeStackTilePool):
-                    pool.stats["projection_out"] = model._h3_projection_out_activity
-                yield
-                if getattr(pool, "native_fallback", False):
-                    return
-                if pool.next_chunk == 0:
-                    pool.stats.update(active=False, status="native-rank-skip")
-                    return
-                if pool.next_chunk != pool.chunks or pool.next_item != pool.total or pool.pending:
-                    raise RuntimeError("H3 cross-chunk decode did not consume its complete native plan")
-                pool.stats["status"] = "complete"
-                pool.stats["idle_item_slots"] = (-pool.total) % pool.size
+                pool.stats["projection_out"] = activity
+            else:
+                projections = scope.enter_context(_reference_ffn_projection_batches(model, pool.reference_batch_size))
+            pool.stats["reference_projection_count"] = projections
+            pool.stats.update(dict.fromkeys((key for key, _, _ in _ALL_BLOCK_PROJECTIONS), 0))
+            for key, projection in _reference_projections(model, stack_tiling=stack_tiling):
+                pool.stats[key] = pool.stats.get(key, 0) + int(isinstance(projection, torch.nn.Linear))
+            yield
+            if getattr(pool, "native_fallback", False):
+                return
+            if pool.next_chunk == 0:
+                pool.stats.update(active=False, status="native-rank-skip")
+                return
+            if pool.next_chunk != pool.chunks or pool.next_item != pool.total or pool.pending:
+                raise RuntimeError("H3 cross-chunk decode did not consume its complete native plan")
+            pool.stats["status"] = "complete"
+            pool.stats["idle_item_slots"] = (-pool.total) % pool.size
     finally:
         model._h3_vae_reshape_last_stats = pool.stats
         logger.info("H3_VAE_RESHAPE %s", json.dumps(pool.stats, sort_keys=True))
 
 
-def install_cross_chunk_tiling(adapter: MiniMaxH3VideoVAE, *, tile_batch_size: int | None = None) -> None:
-    """Install cross-chunk decode for an explicit packing limit.
-
-    None keeps native scheduling; installation is NPU-only and restores bindings on exit.
-    """
-    if tile_batch_size is None:
-        return
-    target = getattr(adapter, "_device_target", None)
-    if target is None or target.type != "npu":
-        logger.info(
-            "H3_VAE_RESHAPE not installed: device %s is outside the validated npu envelope", target and target.type
-        )
-        return
-    if getattr(adapter, "_h3_vae_reshape_installed", False):
-        return
-    adapter._h3_decode_tile_batch_size = tile_batch_size
-    grid_is_uniform = getattr(adapter, "_decoder_tile_grid_uniform", None)
-    for name in ("decode_latent", "decode_with_chunks"):
-        original = getattr(adapter, name, None)
-        if original is None:
-            continue
-
-        def wrap(function, all_outputs):
-            def run(latent, *args, **kwargs):
-                if latent.ndim == 5 and grid_is_uniform is not None and not grid_is_uniform(latent):
-                    adapter.model._h3_vae_reshape_last_stats = {"active": False, "reason": "nonuniform tile grid"}
-                    logger.info("H3_VAE_RESHAPE inactive: nonuniform tile grid")
-                    return function(latent, *args, **kwargs)
-                original_denormalize = adapter._denormalize_latent
-                with ExitStack() as scope:
-
-                    def denormalize(value):
-                        prepared = original_denormalize(value)
-                        scope.enter_context(_cross_chunk_tiling(adapter, prepared, all_outputs=all_outputs))
-                        return prepared
-
-                    with _temporary_bindings([(adapter, "_denormalize_latent", denormalize)]):
-                        return function(latent, *args, **kwargs)
-
-            if all_outputs:
-
-                def decode(z, *args, **kwargs):
-                    return run(z, *args, **kwargs)
-            else:
-
-                def decode(latent, *args, **kwargs):
-                    return run(latent, *args, **kwargs)
-
-            return wraps(function)(torch.inference_mode()(decode))
-
-        setattr(adapter, name, wrap(original, name == "decode_with_chunks"))
-    adapter._h3_vae_reshape_installed = True
+def prepare_decode_latent_with_tiling(adapter, latent, decode_scope, *, all_outputs):
+    prepared = adapter._denormalize_latent(latent)
+    if getattr(adapter, "_h3_decode_tile_batch_size", None) is None:
+        return prepared
+    if latent.ndim == 5 and not adapter._decoder_tile_grid_uniform(latent):
+        adapter.model._h3_vae_reshape_last_stats = {"active": False, "reason": "nonuniform tile grid"}
+        logger.info("H3_VAE_RESHAPE inactive: nonuniform tile grid")
+        return prepared
+    decode_scope.enter_context(_cross_chunk_tiling(adapter, prepared, all_outputs=all_outputs))
+    return prepared
 
 
-__all__ = ["configure_video_decode_tiles", "install_cross_chunk_tiling"]
+__all__ = ["configure_video_decode_tiles", "prepare_decode_latent_with_tiling"]

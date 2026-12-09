@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-
-import importlib.util
+import logging
 import types
-from pathlib import Path
 
 import pytest
 import torch
@@ -12,13 +10,15 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn as nn
 
+from benchmarks.diffusion.minimax_h3_vae_precision import compare
+from tests.diffusion.models.minimax_h3.vae_decode_helpers import _NativeAdapter, make_decoder
 from vllm_omni.diffusion.models.minimax_h3 import vae_reshape as reshape_module
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
 
 class _FakeModel(nn.Module):
-    def __init__(self) -> None:
+    def __init__(self):
         super().__init__()
         self.tokens_chunk_size = 2
         self.token_overlap = 0
@@ -57,22 +57,14 @@ class _FakeModel(nn.Module):
         return False
 
 
-class _FakeAdapter:
-    def __init__(self) -> None:
+class _FakeAdapter(_NativeAdapter):
+    def __init__(self):
         self.model = _FakeModel()
         self.model.eval()
-        self.config_dict = {"latent_channels": 1, "latents_mean": [0.0], "latents_std": [1.0]}
-        self._device_target = types.SimpleNamespace(type="npu")
+        self.rank, self.size = 0, 1
         self._h3_decode_tile_batch_size = 4
 
-    def _native_parallel_state(self):
-        return {"sp_size": 1, "sp_rank": 0, "sp_process_group": None}
-
-    def _denormalize_latent(self, latent):
-        return latent
-
-    def _native_decode(self, latent):
-        denormalized = self._denormalize_latent(latent)
+    def _decode(self, denormalized):
         step = self.model.tokens_chunk_size
         chunks = (denormalized.shape[2] + self.model.token_drop) // step - int(self.model.token_drop > 0)
         outputs = []
@@ -81,15 +73,8 @@ class _FakeAdapter:
             outputs.append(self.model.tiled_decode(clip))
         return torch.cat(outputs)
 
-    def decode_latent(self, latent):
-        return self._native_decode(latent)
 
-    def decode_with_chunks(self, z, *, on_chunk):
-        result = self._native_decode(z)
-        on_chunk(result)
-
-
-def _expected_tile_sums(latent: torch.Tensor) -> list[float]:
+def _expected_tile_sums(latent):
     step = 2
     rows = [0, 2]
     cols = [0, 2]
@@ -103,23 +88,19 @@ def _expected_tile_sums(latent: torch.Tensor) -> list[float]:
     return expected
 
 
-def test_install_is_a_noop_when_disabled(monkeypatch):
-    adapter = _FakeAdapter()
-    original = adapter.decode_latent
-    reshape_module.install_cross_chunk_tiling(adapter)
-    assert getattr(adapter.decode_latent, "__func__") is getattr(original, "__func__")
-    assert getattr(adapter.decode_latent, "__self__") is getattr(original, "__self__")
-    assert getattr(adapter, "_h3_vae_reshape_installed", False) is False
+def test_disabled_decoder_keeps_native_entrypoints(monkeypatch):
+    adapter = make_decoder(monkeypatch, device_type="npu", config=None)
+    assert adapter.decode_latent.__func__ is type(adapter).decode_latent
+    assert adapter._h3_decode_tile_batch_size is None
 
 
-def test_install_wraps_entrypoints_and_completes_the_native_plan(monkeypatch):
+def test_configured_decoder_completes_the_native_plan():
     adapter = _FakeAdapter()
-    reshape_module.install_cross_chunk_tiling(adapter, tile_batch_size=4)
-    assert getattr(adapter, "_h3_vae_reshape_installed") is True
 
     latent = torch.arange(1, 65, dtype=torch.float32).reshape(1, 1, 4, 4, 4)
     output = adapter.decode_latent(latent)
-    torch.testing.assert_close(output, torch.tensor(_expected_tile_sums(latent)))
+    expected = torch.tensor(_expected_tile_sums(latent))
+    assert torch.equal(output.view(torch.uint8), expected.view(torch.uint8))
 
     stats = adapter.model._h3_vae_reshape_last_stats
     assert stats["active"] is True
@@ -134,21 +115,20 @@ def test_install_wraps_entrypoints_and_completes_the_native_plan(monkeypatch):
     assert "_run_tile_tasks" not in adapter.model.__dict__
 
 
-def test_decode_with_chunks_uses_the_same_scheduler(monkeypatch):
+def test_decode_with_chunks_uses_the_same_scheduler():
     adapter = _FakeAdapter()
-    reshape_module.install_cross_chunk_tiling(adapter, tile_batch_size=4)
     latent = torch.arange(1, 65, dtype=torch.float32).reshape(1, 1, 4, 4, 4)
     received: list[torch.Tensor] = []
     adapter.decode_with_chunks(latent, on_chunk=received.append)
     assert len(received) == 1
-    torch.testing.assert_close(received[0], torch.tensor(_expected_tile_sums(latent)))
+    expected = torch.tensor(_expected_tile_sums(latent))
+    assert torch.equal(received[0].view(torch.uint8), expected.view(torch.uint8))
     assert adapter.model._h3_vae_reshape_last_stats["status"] == "complete"
 
 
-def test_unsupported_geometry_keeps_the_native_path(monkeypatch):
+def test_unsupported_geometry_keeps_the_native_path():
     adapter = _FakeAdapter()
     adapter.model.isolated_first_frame = True
-    reshape_module.install_cross_chunk_tiling(adapter, tile_batch_size=4)
     latent = torch.arange(1, 65, dtype=torch.float32).reshape(1, 1, 4, 4, 4)
     adapter.decode_latent(latent)
     stats = adapter.model._h3_vae_reshape_last_stats
@@ -156,7 +136,7 @@ def test_unsupported_geometry_keeps_the_native_path(monkeypatch):
     assert "unsupported" in stats["reason"]
 
 
-def test_wrong_clip_length_is_rejected(monkeypatch):
+def test_wrong_clip_length_is_rejected():
     adapter = _FakeAdapter()
     pool = reshape_module._TilePool(adapter, torch.zeros(1, 1, 4, 4, 4), all_outputs=False)
     with pytest.raises(RuntimeError, match="native temporal plan"):
@@ -166,19 +146,18 @@ def test_wrong_clip_length_is_rejected(monkeypatch):
 def test_original_checkpoint_does_not_need_a_private_component_marker():
     adapter = _FakeAdapter()
     del adapter.model._h3_component_group_supported
-    assert reshape_module._supported(adapter.model, torch.zeros(1, 1, 4, 4, 4))
+    assert reshape_module._supported(adapter.model, torch.zeros(1, 1, 4, 4, 4), stack_tiling=False)
 
 
 def test_native_stacked_batches_keep_their_original_path():
     adapter = _FakeAdapter()
-    adapter.model.stack_tiling = True
-    assert not reshape_module._supported(adapter.model, torch.zeros(1, 1, 4, 4, 4))
+    assert not reshape_module._supported(adapter.model, torch.zeros(1, 1, 4, 4, 4), stack_tiling=True)
 
 
 class _BatchSensitiveProjection(nn.Linear):
     def __init__(self):
         super().__init__(1, 1)
-        self.calls: list[int] = []
+        self.calls = []
 
     def forward(self, value):
         self.calls.append(value.shape[0])
@@ -218,14 +197,9 @@ def test_ffn_projection_restores_forward_on_failure():
 
 
 def test_precision_comparator_checks_float_bits_including_signed_zero():
-    path = Path(__file__).resolve().parents[4] / "benchmarks/diffusion/minimax_h3_vae_precision.py"
-    spec = importlib.util.spec_from_file_location("h3_precision_benchmark", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    result = getattr(module, "compare")(torch.tensor([-0.0]), torch.tensor([0.0]))
+    result = compare(torch.tensor([-0.0]), torch.tensor([0.0]))
     assert result["different_values"] == 0
-    assert result["different_bytes"] > 0
+    assert result["different_bytes"] == 1
     assert result["bit_exact"] is False
 
 
@@ -249,16 +223,14 @@ def test_gather_restores_round_robin_order_with_empty_tail_ranks(tmp_path):
 
 
 @pytest.mark.parametrize("device", ["xpu", "cuda", "cpu", None])
-def test_install_is_a_noop_on_untested_devices(monkeypatch, device):
-    adapter = _FakeAdapter()
-    if device is None:
-        del adapter._device_target
-    else:
-        adapter._device_target = types.SimpleNamespace(type=device)
-    original = adapter.decode_latent
-    reshape_module.install_cross_chunk_tiling(adapter, tile_batch_size=4)
-    assert getattr(adapter.decode_latent, "__func__") is getattr(original, "__func__")
-    assert getattr(adapter, "_h3_vae_reshape_installed", False) is False
+@pytest.mark.parametrize("config", [None, {"tile_batch_size": 4}])
+def test_packing_is_disabled_on_untested_devices(monkeypatch, caplog, device, config):
+    caplog.set_level(logging.INFO)
+    adapter = make_decoder(monkeypatch, device_type=device, config=config)
+    assert adapter.decode_latent.__func__ is type(adapter).decode_latent
+    assert adapter._h3_decode_tile_batch_size is None
+    skipped = f"H3_VAE_RESHAPE not installed: device {device} is outside the validated npu envelope"
+    assert caplog.messages.count(skipped) == (1 if config else 0)
 
 
 def test_unstacked_path_consults_the_projection_check():
@@ -271,30 +243,3 @@ def test_unstacked_path_consults_the_projection_check():
     with reshape_module._cross_chunk_tiling(adapter, latent, all_outputs=False):
         assert "tiled_decode" not in adapter.model.__dict__
     assert adapter.model._h3_vae_reshape_last_stats["reason"] == "replaced reference projection"
-
-
-def test_active_packing_denormalizes_once(monkeypatch):
-    adapter = _FakeAdapter()
-    calls = []
-    adapter._denormalize_latent = (  # type: ignore[method-assign]
-        lambda latent: calls.append(1) or latent  # type: ignore[func-returns-value]
-    )
-    latent = torch.arange(1, 65, dtype=torch.float32).reshape(1, 1, 4, 4, 4)
-    adapter.decode_latent(latent)
-    native_calls = len(calls)
-    assert native_calls == 1
-    reshape_module.install_cross_chunk_tiling(adapter, tile_batch_size=4)
-    for entry in ("decode_latent", "decode_with_chunks"):
-        calls.clear()
-        if entry == "decode_latent":
-            actual = adapter.decode_latent(latent=latent)
-        else:
-            output: list[torch.Tensor] = []
-            adapter.decode_with_chunks(z=latent, on_chunk=output.append)
-            assert len(output) == 1
-            actual = output[0]
-        expected = torch.tensor(_expected_tile_sums(latent))
-        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
-        assert adapter.model._h3_vae_reshape_last_stats["active"] is True
-        assert adapter.model._h3_vae_reshape_last_stats["status"] == "complete"
-        assert len(calls) == 1

@@ -1627,6 +1627,7 @@ class MiniMaxH3Pipeline(
                 lightvae_decoder_path=lightvae_decoder_path,
                 stack_decode_tiles=od_config.vae_stack_tiles,
                 quantization_config=od_config.quantization_config,
+                decode_tiling=additional_config.get("video_vae_decode"),
                 allow_decoder_compile=vae_compile_allowed(
                     bool(od_config.enforce_eager),
                     current_omni_platform,
@@ -1758,6 +1759,7 @@ class MiniMaxH3Pipeline(
                     encode_only=True,
                     decode_only=False,
                     decoder_source=None,
+                    decode_tiling=None,
                     pin_memory=False,
                 )
                 if encode_audio:

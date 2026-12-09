@@ -103,6 +103,7 @@ class MiniMaxH3DecoderPipeline(
             lightvae_decoder_path=resolve_h3_lightvae_decoder_path(od_config.additional_config),
             stack_decode_tiles=od_config.vae_stack_tiles,
             quantization_config=quantization_config,
+            decode_tiling=(od_config.additional_config or {}).get("video_vae_decode"),
         )
         self.audio_vae = MiniMaxH3AudioVAE(
             str(model_path / "audio_vae"),

@@ -71,6 +71,7 @@ def test_file_backed_encode_only_vae_stages_audio_on_demand(encode_audio):
         encode_only=True,
         decode_only=False,
         decoder_source=None,
+        decode_tiling=None,
         pin_memory=False,
     )
     if encode_audio:
