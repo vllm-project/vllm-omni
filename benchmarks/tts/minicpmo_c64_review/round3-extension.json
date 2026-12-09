@@ -26,7 +26,7 @@
       "deploy_sha256": "973dd1a8e262f4337e0f22dc7f66aaaf97bca88fa26a0b7c5df3d2f0ddc16c73"
     },
     "r3extend": {
-      "commit": "f34d566c993734d3aa57b3b25b7983848875851d",
+      "commit": "325b78ce777f8aad2cb2db475cce4ac0a6271da3",
       "deploy_sha256": "973dd1a8e262f4337e0f22dc7f66aaaf97bca88fa26a0b7c5df3d2f0ddc16c73"
     }
   },
@@ -85,5 +85,6 @@
     },
     "candidate": "active reference owners plus singleton HiFT graph finalization"
   },
-  "pre_measurement_review": "Before the extension started, restricted waveform capture to service initialization so on-demand capture preserves the original allocation behavior. The incremental in-flight placement estimates for the two first-visit candidate timings are 294\u2192387 and 295\u2192397, using estimated stage admission times. No engine timing was collected on the earlier extension revision."
+  "pre_measurement_review": "Before the extension started, restricted waveform capture to the bulk precapture scan so on-demand capture preserves the original allocation behavior. The incremental in-flight placement estimates for the two first-visit candidate timings are 294\u2192387 and 295\u2192397, using estimated stage admission times. No engine timing was collected on the earlier extension revision.",
+  "reviewed_source": "The measured revision changes only documentation relative to f34d566c993734d3aa57b3b25b7983848875851d. The tracked engine and tests are identical. On-demand capture can also occur after initialization."
 }
