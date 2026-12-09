@@ -103,7 +103,10 @@ from vllm_omni.model_extras.ming_image import (
     build_text_to_image_prompt as build_ming_image_text_to_image_prompt,
 )
 from vllm_omni.model_extras.minimax_h3 import minimax_h3_transformer_subfolder
-from vllm_omni.model_extras.pan2 import get_pan2_video_generation_defaults
+from vllm_omni.model_extras.pan2 import (
+    get_pan2_checkpoint_video_generation_defaults,
+    get_pan2_video_generation_defaults,
+)
 from vllm_omni.model_extras.qwen_image_21 import (
     QWEN_IMAGE_21_EXTRA_BODY_PARAMS,
 )
@@ -319,6 +322,7 @@ _EXTRA_SPECS: dict[str, dict[str, Any]] = {
     "PAN2ModularPipeline": {
         "reference_image_size_resolver": _always_preserve_reference_image_size,
         "video_generation_defaults_builder": get_pan2_video_generation_defaults,
+        "checkpoint_video_generation_defaults_builder": get_pan2_checkpoint_video_generation_defaults,
     },
     **{
         model_class_name: {
@@ -457,11 +461,20 @@ def get_extra_output_params(model_class_name: str | None) -> frozenset[str]:
 def get_video_generation_defaults(
     model_class_name: str | None,
     extra_body: Mapping[str, Any] | None = None,
+    model: str | None = None,
+    revision: str | None = None,
 ) -> VideoGenerationDefaults | None:
-    """Return model-owned defaults for the shared video examples, if declared."""
+    """Return model-owned defaults for the shared video examples, if declared.
+
+    Given the served ``model`` (and ``revision``), a pipeline class whose checkpoints differ in their defaults
+    declares a ``checkpoint_video_generation_defaults_builder`` that reads them from the checkpoint.
+    """
     spec = _get_spec(model_class_name)
     if spec is None:
         return None
+    checkpoint_builder = spec.get("checkpoint_video_generation_defaults_builder")
+    if checkpoint_builder is not None and model is not None:
+        return checkpoint_builder(extra_body, model, revision)
     builder = spec.get("video_generation_defaults_builder")
     return builder(extra_body) if builder is not None else None
 

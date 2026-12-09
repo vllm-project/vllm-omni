@@ -1010,13 +1010,18 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             if not scheduler_ngram:
                 return
         for req_id, drafts in list(spec_tokens.items()):
-            num_dropped = len(drafts) - draft_limit
+            keep = min(len(drafts), draft_limit)
+            if scheduler_ngram and -1 in drafts:
+                # A full prefix hit can book placeholder drafts on admission.
+                # Scheduler-owned Ngram has no tokens to fill those slots.
+                keep = min(keep, drafts.index(-1))
+            num_dropped = len(drafts) - keep
             if num_dropped <= 0:
                 continue
             num_scheduled_tokens[req_id] -= num_dropped
             scheduler_output.total_num_scheduled_tokens -= num_dropped
-            if draft_limit:
-                spec_tokens[req_id] = drafts[:draft_limit]
+            if keep:
+                spec_tokens[req_id] = drafts[:keep]
             else:
                 del spec_tokens[req_id]
 
