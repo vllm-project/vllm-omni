@@ -3,8 +3,9 @@
 The default `minicpmo_4_5.yaml` uses the native runner for all three stages.
 CUDA selects FlashAttention for the Talker. All
 three duplex stages keep `async_chunk: true`. CUDA turn serving sends the
-completed Thinker payload to the Talker. Turn profiles inherit Thinker ngram
-speculation and disabled prefix caching. XPU and MUSA remain unqualified. The Thinker can restore cached outputs when an
+completed Thinker payload to the Talker. The CUDA Turn profile enables
+Thinker Ngram and native KV prefix caching. XPU and MUSA remain unqualified.
+The Thinker can restore cached outputs when an
 overlay disables speculation and enables caching. MRv2 restores `latent`,
 `latent_input_ids` and `latent_positions` together. Duplex profiles keep
 caching disabled for their mutable KV window.
@@ -197,7 +198,7 @@ To disable Thinker Ngram, set `speculative_config: null` for stage 0 under
 `platforms.npu.stages` in a deploy overlay. Use `async_scheduling: true` there
 to restore asynchronous scheduling for ordinary decoding.
 
-The Ascend `minicpmo_4_5_2gpu.yaml` profile puts Thinker on the second
+The Ascend `minicpmo_4_5_2device.yaml` profile puts Thinker on the second
 visible NPU and one replica of Talker and Code2Wav on each NPU. It inherits
 the common stage settings from `minicpmo_4_5.yaml`. The
 [Ascend deployment recipe](gh-file:recipes/OpenBMB/MiniCPM-o-4_5-Ascend.md)
@@ -668,13 +669,12 @@ and the CFM setup-cache capacity are unchanged.
 
 ## Seed-TTS experimental optimization bundle
 
-`vllm_omni/deploy/minicpmo_4_5.yaml` reproduces the latest
-CUDA development configuration: Thinker ngram speculation, 16-frame Talker
-K-step, two Code2Wav replicas on one GPU, grouped reference setup of four,
-HiFT continuation shapes 3/43, speaker/S3 graph replay, and Flow FP16.
+The measured CUDA Seed-TTS configuration used Thinker ngram speculation, 16-frame
+Talker K-step, two Code2Wav replicas on one GPU, grouped reference setup of
+four, HiFT continuation shapes 3/43, speaker/S3 graph replay, and Flow FP16.
 The turn and H200 deployments explicitly select four Code2Wav replicas.
-The shared duplex deployment uses two to reduce replicated weights, graphs and
-runtime allocations. This capacity split is not a hardware qualification or a
+The shared duplex deployment admits 16 live sessions and uses two replicas
+to reduce replicated weights, graphs and runtime allocations. This capacity split is not a hardware qualification or a
 guarantee of the same throughput on different GPUs. Connector tuning is scoped
 to `platforms.cuda.connectors` in the existing YAML; other platforms retain their
 shared defaults, including FP32 Flow for NPU cross-reference CFM batching.

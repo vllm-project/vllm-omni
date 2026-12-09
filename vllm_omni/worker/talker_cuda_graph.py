@@ -19,6 +19,7 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 NARROW_STATS: dict[str, int] = {}
 _Result = TypeVar("_Result")
+_State = TypeVar("_State")
 
 
 @contextmanager
@@ -89,6 +90,25 @@ class FlashAttentionKVTransaction:
         for name, cache in self.caches.items():
             slots = saved[name + ":slots"]
             cache[slots // cache.shape[2], :, slots % cache.shape[2], :] = saved[name]
+
+
+def capture_after_warmup(
+    device: torch.device, forward: Callable[[], _Result], restore: Callable[[_State], None], initial: _State
+) -> tuple[torch.cuda.CUDAGraph, _Result]:
+    """Warm up on a side stream, then capture from the original state."""
+    stream = torch.cuda.Stream(device=device)
+    current = torch.cuda.current_stream(device)
+    stream.wait_stream(current)
+    try:
+        with torch.cuda.stream(stream):
+            forward()
+    finally:
+        current.wait_stream(stream)
+    restore(initial)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = forward()
+    return graph, output
 
 
 @dataclass
@@ -165,19 +185,8 @@ class CUDANarrowStep:
             if snapshot is None or restore is None:
                 raise RuntimeError("CUDA graph capture requires snapshot/restore of mutable state including KV slots")
             initial = snapshot()
-            stream = torch.cuda.Stream(device=self.inputs_embeds.device)
-            current = torch.cuda.current_stream(self.inputs_embeds.device)
             try:
-                stream.wait_stream(current)
-                try:
-                    with torch.cuda.stream(stream):
-                        forward()
-                finally:
-                    current.wait_stream(stream)
-                restore(initial)
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
-                    output = forward()
+                graph, output = capture_after_warmup(self.inputs_embeds.device, forward, restore, initial)
             finally:
                 restore(initial)
             captured = self.graphs[graph_key] = _CapturedCall(graph, output, keepalive=(forward, snapshot, restore))

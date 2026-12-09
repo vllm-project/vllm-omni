@@ -57,6 +57,7 @@ from .host_registration import (
     HostRegistrationError,
     register_host_mappings,
 )
+from .offload_plan import BackingKind
 from .plan_resolver import BlockStack, ResolvedComponent, resolve_offload_plan
 from .tensor_utils import (
     OffloadTensorInventory,
@@ -861,12 +862,14 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         # overwritten by another group since our last forward.  If the
         # slot still contains our own data (from the tail hook's async
         # prefetch), skip the sync-prefetch and just wait for the event.
+        # A later offload_layer() can release that prefetch without clearing
+        # the group stamp, so an unmaterialized block must re-fetch.
         if self._is_group_first and self._prev_hook is not None:
             slot_contaminated = True
             if self._shared_slot_group is not None:
                 slot_contaminated = weights_overwritten or self._shared_slot_group[self.current_slot] != self._group_id
-            if slot_contaminated:
-                # Another group (or no group) wrote to our slot — re-fetch
+            if slot_contaminated or not self.is_materialized:
+                # Another group wrote this slot, or the stamped weights were released.
                 self._prev_hook.prefetch_layer(self.current_slot, non_blocking=False)
             elif not self.is_materialized:
                 # Component offload can clear the bindings while the tail's
@@ -1664,6 +1667,35 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         components = self.config.components or frozenset({DIT_COMPONENT})
         return self.dp_size > 1 and any(self.config.uses_allgather(component) for component in components)
 
+    @staticmethod
+    def _planned_dits(
+        dits: tuple[ResolvedComponent, ...],
+        plan: HostWeightPlan,
+    ) -> tuple[ResolvedComponent, ...]:
+        """DiTs whose checkpoint tensors the loader-owned plan actually realizes.
+
+        The plan can cover only some DiTs when another DiT resolves to
+        ``PINNED`` and keeps the ordinary loader. Converting every resolved
+        DiT to ``meta`` would discard that DiT's ordinary weights before the
+        plan replaces them.
+        """
+        return tuple(
+            component
+            for component in dits
+            if component.selected
+            and component.backing is BackingKind.CHECKPOINT_MMAP
+            and any(name.startswith(f"{component.path}.") for name in plan.bindings)
+        )
+
+    def _component_mmap_eligible(self, component: ResolvedComponent) -> bool:
+        """Whether a resolved component streams its checkpoint-mmap source rank-locally.
+
+        This selects the transport only.  The plan's checkpoint transforms are
+        required by every transport, because the loader skipped ordinary
+        loading for every planned tensor.
+        """
+        return component.selected and self._using_rank_local_mmap and component.backing is BackingKind.CHECKPOINT_MMAP
+
     def _install_hook_group(
         self,
         blocks: Sequence[nn.Module] | nn.ModuleList,
@@ -1671,7 +1703,15 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         *,
         use_dit_mmap: bool = False,
     ) -> list[DistributedLayerwiseOffloadHook]:
-        """Install one circular block ring with the shared slot protocol."""
+        """Install one circular block ring with the shared slot protocol.
+
+        ``use_dit_mmap`` selects rank-local staging from the checkpoint mmap
+        source.  Plan-owned transforms are passed for every transport: a
+        multi-rank AllGather still packs each rank's shard from the raw
+        checkpoint view, so it needs the same layout conversion as the
+        ordinary loader.  The map is keyed by tensor identity, so tensors
+        loaded by the ordinary loader are never transformed.
+        """
         block_list = list(blocks)
         if len(block_list) <= 1:
             raise ValueError("A distributed layerwise hook group requires at least two blocks")
@@ -1703,7 +1743,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                     self.config.pin_cpu_memory,
                     shared_buffers=[None, None],
                     rank_local_mmap=self._using_rank_local_mmap if use_dit_mmap else False,
-                    tensor_transforms=self._mmap_transforms_by_tensor_id if use_dit_mmap else None,
+                    tensor_transforms=self._mmap_transforms_by_tensor_id,
                     materialization_probe_tensor=probes[id(block)],
                     chunk_size_bytes=self.config.chunk_size_bytes,
                     tensor_inventory=self._tensor_inventory,
@@ -1734,7 +1774,13 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         module = component.module
         encoder_hooks: list[DistributedLayerwiseOffloadHook] = []
         for blocks in block_groups:
-            encoder_hooks.extend(self._install_hook_group(blocks, TEXT_ENCODER_COMPONENT))
+            encoder_hooks.extend(
+                self._install_hook_group(
+                    blocks,
+                    TEXT_ENCODER_COMPONENT,
+                    use_dit_mmap=self._component_mmap_eligible(component),
+                )
+            )
         # Track the module before placement, which may fail, so outer rollback
         # also removes its partially-installed block hooks and marker state.
         self._encoder_modules.append(module)
@@ -1779,7 +1825,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             self.device,
             tensor_inventory=self._tensor_inventory,
         )
-        self._install_hook_group(stack.blocks, DIT_COMPONENT, use_dit_mmap=True)
+        self._install_hook_group(stack.blocks, DIT_COMPONENT, use_dit_mmap=self._component_mmap_eligible(component))
 
     def _prepare_dit_non_block_modules(
         self,
@@ -1931,11 +1977,19 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                     self._host_weight_lease.provenance.resolution_id,
                 )
             elif host_weight_plan.backing_kind == "checkpoint_mmap":
-                self._load_weights_via_mmap(
-                    pipeline,
-                    resolved.dits,
-                    host_weight_plan,
-                )
+                planned_dits = self._planned_dits(resolved.dits, host_weight_plan)
+                if planned_dits:
+                    self._load_weights_via_mmap(
+                        pipeline,
+                        planned_dits,
+                        host_weight_plan,
+                    )
+                pinned_dits = [component.path for component in resolved.dits if component not in planned_dits]
+                if pinned_dits:
+                    logger.info(
+                        "Leaving %s on the ordinary loader; the checkpoint-mmap plan does not own their sources",
+                        pinned_dits,
+                    )
             else:
                 raise ValueError(f"Unsupported DLO host-weight backing: {host_weight_plan.backing_kind}")
             if self._using_rank_local_mmap:
@@ -1975,10 +2029,12 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             )
 
         # Apply hooks for each DiT module
+        resident_eligibility: set[bool] = set()
         for component, stack in iter_streamable_dits(resolved, self.device):
             streaming = list(stack.streaming)
             if stack.resident_head:
                 self._resident_blocks.extend(stack.resident)
+                resident_eligibility.add(self._component_mmap_eligible(component))
                 logger.info(
                     "Keeping %d leading blocks resident on %s; streaming %d tail blocks",
                     stack.resident_head,
@@ -1992,14 +2048,26 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 logger.info("All blocks for %s are resident; no streaming hooks required", component.path)
                 continue
 
-            self._install_hook_group(streaming, DIT_COMPONENT, use_dit_mmap=True)
+            self._install_hook_group(streaming, DIT_COMPONENT, use_dit_mmap=self._component_mmap_eligible(component))
         if self._resident_blocks:
+            if len(resident_eligibility) > 1:
+                # Residents with different host backings cannot share one
+                # pinned group: the group keeps either checkpoint views or
+                # pinned masters, not both. Fail closed instead of letting the
+                # resident head and the streamed tail of one DiT diverge.
+                raise RuntimeError(
+                    "DLO resident layers come from components with different host backings; "
+                    "a single PinnedResidentLayerGroup cannot serve both. Use one backing "
+                    "declaration for the resident components or keep them streamed."
+                )
             self._resident_layer_group = PinnedResidentLayerGroup(
                 self._resident_blocks,
                 self.device,
                 self.copy_stream,
                 self.config.pin_cpu_memory,
-                rank_local_mmap=self._using_rank_local_mmap,
+                rank_local_mmap=next(iter(resident_eligibility))
+                if resident_eligibility
+                else self._using_rank_local_mmap,
                 defer_staging=bool(self._all_hook_groups),
                 tensor_transforms=self._mmap_transforms_by_tensor_id,
                 tensor_inventory=self._tensor_inventory,
