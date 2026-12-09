@@ -25,9 +25,9 @@ with vLLM 0.34.0 in a fresh environment. On Ascend, use the matching
 vLLM-Ascend 0.34.0 image for your hardware. Follow the platform guides above
 for pinned installation commands.
 
-[Model Runner V2](../../configuration/stage_configs.md#stage-level-runner-selection)
-is required. Check custom deployments and platform overrides before upgrading:
-any stage that resolves to `model_runner: v1` fails at startup.
+LLM stages use [Model Runner V2](../../configuration/stage_configs.md#model-runner-v2).
+Remove retired `model_runner` settings from custom deployments, stages and platform
+overrides. The loader ignores these settings and logs a warning.
 
 ## Source development and demo dependencies
 
