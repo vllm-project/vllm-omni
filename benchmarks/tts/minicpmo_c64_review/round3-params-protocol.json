@@ -1,0 +1,21 @@
+{
+  "parent": "c679df33297e312410e36b4a63636bccf0e810bf",
+  "candidate": "ffe045a784ff58c4cb7e035b9d33b5d462769720",
+  "hypothesis": "A prior 1,088-request Talker trace counted 8,785 blocking per-row parameter uploads over 248 batches. The current PR parent still stages scalar values and dense stop masks with blocking copies. Test stream-ordered scalar fills and direct empty/singleton stop-mask writes on NVIDIA. Keep the previous path for other backends and multi-stop masks, and the existing row change detection. This direct PR child is independent of the native sampler candidate.",
+  "operator_gate": "Pass all CUDA state tests including changed row isolation and empty, one and multiple stop IDs. On a non-default CUDA stream compare the seven parameter fields bit-for-bit and time completed updates, using 12 loop samples per block in parent/candidate/candidate/parent order. Shapes (rows,changed rows,stop mask changes) are (32,1,false), (32,6,false), (32,6,true), (64,64,true). Require a median-pair reduction in all four cases and at least 10% in each case with six or more changed rows.",
+  "conditional_order": [
+    "r3balance",
+    "r3parent",
+    "r3extend",
+    "r3stock",
+    "r3talk",
+    "r3params",
+    "r3params-confirm",
+    "r3talk-confirm",
+    "r3stock-confirm",
+    "r3extend-confirm",
+    "r3parent-confirm",
+    "r3balance-confirm"
+  ],
+  "service_gate": "If the operator screen passes, use the same C64 English 1,088-request protocol with two full timings per fresh service, an independent full quality run, unchanged seeds and stock YAML. Report both matched-block RTF reductions, all successes, WER and SIM, and the 20% stock comparison. Close this comparison after the registered reverse visits."
+}
