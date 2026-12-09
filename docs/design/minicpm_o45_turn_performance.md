@@ -641,6 +641,14 @@ the first rows. Copying S3's int32 indices into the graph's int64 input
 preserves every index. Each request owns its returned tensors before the next
 replay can overwrite static graph storage.
 
+Each secondary CFM workspace owns one captured shape, its CUDA stream and its
+graph memory pool. The primary workspace processes other shapes. Concurrent
+micro-batches use the original request order when copying their mel and
+successor caches. The total graph count includes the secondary workspaces.
+Only the immutable prompt prefix can be shared: a continuation that outlives
+a replay must own its generated frames. HiFT follows the same lifetime rule
+for its waveform and source tails.
+
 ## Warm-reference retention validation
 
 Compared `4dc28a45f8` with only `token2wav_runtime_prompt_cache_size` changed

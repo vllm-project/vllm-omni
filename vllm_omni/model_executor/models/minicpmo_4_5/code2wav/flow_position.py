@@ -57,8 +57,6 @@ class FlowPositionLinear(nn.Linear):
         if cached is None:
             if torch.cuda.is_current_stream_capturing():
                 return F.linear(positions, self.weight)
-            # The cached tensor may be referenced by several captured graphs.
-            # Keep one immutable allocation for the lifetime of this layer.
             size = min(table.shape[1], 2047)
             low = (table.shape[1] - size) // 2
             self._projected = cached = F.linear(table[:, low : low + size], self.weight)

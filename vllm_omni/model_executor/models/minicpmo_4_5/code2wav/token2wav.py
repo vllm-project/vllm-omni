@@ -320,8 +320,6 @@ class BatchedToken2WavState:
     prompt_origin: BatchedToken2WavState | None = None
 
     def origin_for_history(self, history) -> BatchedToken2WavState | None:
-        # The request already owns this immutable device KV prefix. Keep its
-        # smaller initial CNN/encoder state only while that prefix is needed.
         origin = self.prompt_origin if self.prompt_origin is not None else self
         if isinstance(history, PromptBackedAttCache) and history.prompt is origin.flow_cache.get("estimator_att_cache"):
             return origin
@@ -1010,8 +1008,6 @@ class BatchedToken2Wav(nn.Module):
                         continue
                     if len(group) == 1:
                         continue
-                    # Compute only the references already admitted to this forward.
-                    # The FFT and Kaldi operations release the GIL.
                     if not hasattr(self, "_reference_frontend_workers"):
                         self._reference_frontend_workers = ThreadPoolExecutor(
                             max_workers=maximum, thread_name_prefix="minicpm-ref-frontend"
@@ -1021,8 +1017,12 @@ class BatchedToken2Wav(nn.Module):
                         or self._reference_frontend_workers.submit(core._prepare_prompt_cpu, key[1])
                         for key in group
                     ]
-                    inputs = [future.result() for future in futures]
-                    # Equal sizes keep both encoders' padding and attention masks unchanged.
+                    inputs = []
+                    for future, key in zip(futures, group, strict=True):
+                        cpu = future.result()
+                        if cpu is None:
+                            cpu = core._prepare_prompt_cpu(key[1])
+                        inputs.append(cpu)
                     shapes = {tuple(t.shape for t in item) for item in inputs}
                     if len(shapes) != 1 or inputs[0][0].shape[-1] > _S3_MAX_FRAMES:
                         for key, cpu in zip(group, inputs, strict=True):
@@ -1096,8 +1096,6 @@ class BatchedToken2Wav(nn.Module):
         if feature.projected_speaker is not None:
             return feature.projected_speaker
         projected = self._project_speakers(feature.speaker_embedding)
-        # Only retain projections of references owned by this backend. The
-        # existing prompt eviction releases both the embedding and projection.
         if self._prompt_features.get(feature.cache_key) is feature:
             self._prompt_features[feature.cache_key] = replace(feature, projected_speaker=projected)
         return projected
@@ -1526,8 +1524,6 @@ class BatchedToken2Wav(nn.Module):
             "cnn_dtype": cnn.dtype,
         }
         with self._autocast(att.device):
-            # One of the existing encoder graph slots can cover all short final
-            # widths. The other slots continue to serve exact continuation shapes.
             if (
                 att.is_cuda
                 and torch.version.hip is None
@@ -1554,8 +1550,6 @@ class BatchedToken2Wav(nn.Module):
                     keys = keys[:-1]
                     logger.info("MiniCPM-o reserved one existing encoder graph slot for terminal chunks")
             if getattr(self, "_terminal_flow_graph", None) is not None and len(keys) >= 2:
-                # setup_batch gives each voice a prompt with this exact token
-                # width. Preserve the original batch dimension and math.
                 prompt_width = int(features.speech_tokens.shape[1]) + lookahead
                 probe_prompt = torch.zeros((max(graph.rows), prompt_width), dtype=torch.long, device=att.device)
                 try:
@@ -3173,9 +3167,6 @@ class BatchedToken2Wav(nn.Module):
                     "ragged_rows": rows,
                 },
             )
-            # A HiFT group has one shape and one final flag. Snapshot its
-            # short successor tails before another graph replay reuses them.
-            # Neighbouring rows are disjoint views into owned storage.
             batch_snapshot = emitted.is_cuda and len(rows) > 1
             if batch_snapshot:
                 emitted = emitted.float()
@@ -3184,7 +3175,6 @@ class BatchedToken2Wav(nn.Module):
             for group_row, row in enumerate(rows):
                 audios[row] = emitted[group_row].reshape(-1).to(dtype=torch.float32)
                 if discard_final and last_chunk:
-                    # The streaming caller releases this state after emitting the final audio.
                     next_states[row] = states[row]
                     continue
                 next_states[row] = BatchedToken2WavState(

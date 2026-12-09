@@ -123,8 +123,6 @@ def _stage_layer_histories(blocks, cnn_cache, x):
     ):
         return None
     rows, frames = x.shape[:2]
-    # Short streaming blocks are launch-bound. Large reference blocks keep
-    # the per-layer workspace and avoid retaining their full activations.
     if frames > 128:
         return None
     first = blocks[0].conv.block
@@ -252,8 +250,6 @@ def blocks_forward_chunk_fused(
 
     x = estimator.in_proj(estimator_input.transpose(1, 2)).contiguous()
     rows, frames, _ = x.shape
-    # For NVIDIA FP16 use plain GEMMs and add the learned biases in the
-    # following pointwise kernels. This also avoids separate bias launches.
     defer_bias = x.is_cuda and torch.version.hip is None and x.dtype == torch.float16
     mask_summary = None
     if defer_bias and slots is None and attn_mask is not None:

@@ -540,7 +540,6 @@ def test_flat_generation_snapshot_partitions_ragged_audio_and_scalar_columns():
     rows[0]["meta.duplex_epoch"].fill_(9)
     assert rows[1]["meta.duplex_epoch"].item() == 2
 
-    # Broadcast and nested fields still follow the recursive materializer.
     snapshot["meta"] = {"broadcast": torch.tensor(17), "turn": epoch}
     rows = OmniGenerationModelRunner._build_pooler_output_from_cpu(snapshot, 3)
     assert [row["meta.turn"].item() for row in rows] == [9, 2, -1]

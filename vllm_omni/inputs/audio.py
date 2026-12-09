@@ -16,8 +16,6 @@ _UPSTREAM_LOAD_AUDIO = audio_io.load_audio
 
 
 def _native_mono_pcm16(path: BytesIO, max_duration_s, max_decode_bytes):
-    # Accept the canonical layout only; metadata, other formats and over-budget
-    # inputs use the original decoder, including its error and budget reporting.
     data = path.getvalue()
     size = len(data) - 44
     if not (0 < size <= 0xFFFFFFFF - 36) or size % 2 or data[:4] != b"RIFF":

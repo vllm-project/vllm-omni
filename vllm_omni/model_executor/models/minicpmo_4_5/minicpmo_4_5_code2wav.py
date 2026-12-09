@@ -1639,8 +1639,6 @@ class MiniCPMO45Code2Wav(nn.Module):
                 self._states[request_id] = state
 
         def metadata(values, dtype):
-            # MRv2 partitions batched host tensors after the async audio copy.
-            # Preserve the scalar-list payload for the other generation runners.
             if ids.is_cuda and len(items) > 1:
                 return torch.tensor(values, dtype=dtype, device="cpu")
             return [torch.tensor(value, dtype=dtype) for value in values]

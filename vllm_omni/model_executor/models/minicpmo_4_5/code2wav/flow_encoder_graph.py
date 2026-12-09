@@ -140,7 +140,6 @@ class TerminalFlowGraph:
         self.lengths[:count].copy_(index_to_device(lengths, self.tokens.device))
         self.offsets[:count].copy_(index_to_device(offsets, self.tokens.device))
         self.graph.replay()
-        # The next replay may immediately reuse all the static buffers.
         return [self.hidden[i : i + 1, : 2 * n].clone() for i, n in enumerate(lengths)]
 
 
@@ -665,8 +664,6 @@ class FlowEncoderGraphs:
 
     def _replay_prompt(self, tokens, key):
         capture_key = self._prompt_capture_key
-        # Compare the autocast and precision settings and held position tables.
-        # Streams are ordered explicitly, and token storage is checked below.
         if key[1:5] != capture_key[1:5] or key[-1] != capture_key[-1]:
             return None
         entry = self.exact_graphs.get(capture_key)
@@ -683,8 +680,6 @@ class FlowEncoderGraphs:
         ):
             return None
 
-        # S3 emits int32 indices. Copying into the existing int64 embedding
-        # input widens them exactly. Every row computes an independent prompt.
         caller = torch.cuda.current_stream(tokens.device)
         replay_stream = self._prompt_replay_stream
         with self._prompt_replay_lock:
@@ -733,8 +728,6 @@ class FlowEncoderGraphs:
         graph._capture_stream_owner = stream
         self.exact_graphs[key] = (graph, inputs, outputs, tuple(position_tables))
         self._prompt_capture_key = key
-        # The allocator can record events on a replay stream after the graph
-        # is released. Use PyTorch's process-lifetime pool for these events.
         self._prompt_replay_stream = torch.cuda.Stream(device=tokens.device)
         self.stats["captures"] += 1
         return True

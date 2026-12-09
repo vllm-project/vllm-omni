@@ -671,10 +671,6 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
         if not isinstance(multimodal_outputs, dict):
             return [None] * num_reqs
 
-        # An async copy already owns these CPU tensors. Split homogeneous
-        # columns once, keeping every request's waveform and scalar metadata
-        # in their original order. Nested and broadcast fields use the
-        # recursive materializer below.
         if multimodal_outputs and num_reqs > 1:
             columns = []
             for value in multimodal_outputs.values():

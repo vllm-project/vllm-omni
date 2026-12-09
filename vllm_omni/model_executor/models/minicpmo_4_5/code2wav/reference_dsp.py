@@ -27,8 +27,6 @@ def _sinc_24k_to_16k(
     taps: tl.constexpr,
     block: tl.constexpr,
 ):
-    # Torchaudio's polyphase resampler pads by width and applies a stride-3
-    # convolution with two filters. Keep its FP32 coefficients and avoid TF32.
     row = tl.program_id(1)
     index = tl.program_id(0) * block + tl.arange(0, block)
     first = index // 2 * 3 - width

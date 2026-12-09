@@ -473,8 +473,6 @@ class HiFTGraphWrapper:
         target_b = next((b for b in sorted(self.capture_batch_sizes) if b >= batch_size), None)
 
         if target_b is None:
-            # The vocoder is row-independent. A batch just above the largest
-            # existing CUDA capture can replay twice without capturing a new shape.
             buckets = sorted(self.capture_batch_sizes)
             if self.device.type == "cuda" and buckets and batch_size <= 2 * buckets[-1]:
                 split = buckets[-1]
@@ -846,8 +844,6 @@ def _copy_frame_segments(
     for start, length in segments:
         target = dst[..., position : position + length, :]
         source = src[..., start : start + length, :]
-        # A retained history segment at the same frame offset is already in
-        # place when the caller owns and reuses the original request buffer.
         if old_history_start is None or start - old_history_start != position:
             _copy_attention_cache(target, source, max_copy_bytes=max_copy_bytes)
         position += length
@@ -1387,7 +1383,6 @@ class PromptBackedAttCache:
     def prepend(cls, old, current):
         prompt = old.prompt if isinstance(old, cls) else old
         chunks = old.chunks if isinstance(old, cls) else ()
-        # A replay overwrites its graph arena on the next call. Own only this chunk.
         chunk = torch.empty(current.shape, dtype=current.dtype, device=current.device)
         _copy_attention_cache(chunk, current)
         return cls(prompt, (chunk, *chunks), old.shape[-2] + current.shape[-2])
@@ -1860,8 +1855,6 @@ class WholeEulerCFMGraphWrapper:
             )
         else:
             for row, source in enumerate(att_rows[start:stop]):
-                # Copy the ring directly into the arena's logical frame order.
-                # Short histories leave only masked columns beyond their last span.
                 spans = source.spans() if isinstance(source, (StreamingAttCache, PromptBackedAttCache)) else (source,)
                 position = 0
                 for span in spans:
@@ -2084,7 +2077,6 @@ class WholeEulerCFMGraphWrapper:
             self._stats["hits"] += 1
             return key
         if self._companions and self.stats_snapshot()["cache_size"] >= self.max_graphs:
-            # New ordinary shapes take precedence over parallel copies of already captured shapes.
             self._release_companions()
         if len(self._cache) + len(self._slot_graphs) >= self.max_graphs:
             self._unsupported.add(key)
@@ -2108,13 +2100,13 @@ class WholeEulerCFMGraphWrapper:
             peer._flush()
         del self._companions[start:]
 
-    def _new_companion(self, room):
+    def _new_companion(self):
         peer = WholeEulerCFMGraphWrapper(
             self.estimator,
             n_timesteps=self.n_timesteps,
             inference_cfg_rate=self.inference_cfg_rate,
             att_cache_dtype=self.att_cache_dtype,
-            max_graphs=room,
+            max_graphs=1,
             micro_batch_size=self.micro_batch_size,
             query_bucket_frames=self.query_widths,
             ragged_body=self.ragged_body,
@@ -2141,18 +2133,14 @@ class WholeEulerCFMGraphWrapper:
         for lane in range(min(len(groups) - 1, self._max_companions)):
             if groups[lane + 1][0] != self.micro_batch_size:
                 break
-            free = self.max_graphs - self.stats_snapshot()["cache_size"]
-            if lane < len(self._companions):
-                free += len(self._companions[lane]._cache)
-            if free <= 0:
-                break
             try:
                 if lane == len(self._companions):
-                    self._companions.append(self._new_companion(free))
+                    if self.stats_snapshot()["cache_size"] >= self.max_graphs:
+                        break
+                    self._companions.append(self._new_companion())
                 peer = self._companions[lane]
                 if not peer.enabled:
                     break
-                peer.max_graphs = free
                 peer._att_capacity = self._att_capacity
                 stream = peer._capture_stream
                 stream.wait_stream(main)
@@ -2190,8 +2178,6 @@ class WholeEulerCFMGraphWrapper:
                 for j, (stream, entry) in enumerate(parallel or (), 1):
                     if i + j >= len(groups) or groups[i + j][0] != self.micro_batch_size:
                         break
-                    # Request tensors stay live on main; collection waits for each
-                    # private workspace and copies back in original request order.
                     stream.wait_stream(main)
                     with torch.cuda.stream(stream):
                         fills[i + j](entry[0])
@@ -2215,9 +2201,6 @@ class WholeEulerCFMGraphWrapper:
 
     def _run_capture_widths(self, groups, fills, entries, caps, *, x, query_cap, offset, spk_dim):
         args = dict(x=x, query_cap=query_cap, offset=offset, spk_dim=spk_dim)
-        # A partial final group already has an exact graph on the main stream.
-        # Its full-sized neighbors can use the same private graphs as normal.
-        # Collect that wave in request order before any workspace is reused.
         if offset and self._max_companions and groups[-1][0] < self.micro_batch_size:
             neighbors = (len(groups) - 1) % (self._max_companions + 1)
             if neighbors and all(size == self.micro_batch_size for size, _ in groups[-neighbors - 1 : -1]):
@@ -2238,8 +2221,6 @@ class WholeEulerCFMGraphWrapper:
             parallel = self._parallel_entry(groups, fills, **args)
             yield from self._run_groups(groups, fills, entries, parallel)
             return
-        # Preserve the original micro-batches and output order. Each ready
-        # workspace needs the graph that matches its own input and mask.
         start = 0
         while start < len(groups):
             stop = start + self._max_companions + 1
@@ -2781,8 +2762,6 @@ class WholeEulerCFMGraphWrapper:
         cnn_pad = pad_frames if self.ragged_body is not None else query_cap - mel_frames
 
         def fills_for_width(width):
-            # The graph places history immediately after its current-frame
-            # block. Move that mask boundary together with the history.
             mask = (
                 mask_cap
                 if width == query_cap
@@ -2858,8 +2837,6 @@ class WholeEulerCFMGraphWrapper:
             else:
                 for row in range(rows):
                     if discard_history is not None and discard_history[start + row] and att_rows is not None:
-                        # The final mel still uses the complete old history. Only its
-                        # unobservable successor is omitted in the streaming path.
                         request_att.append(att_rows[start + row])
                         continue
                     keep = row_keeps[start + row]
@@ -2878,8 +2855,6 @@ class WholeEulerCFMGraphWrapper:
                                 request_att.append(PromptBackedAttCache.prepend(old, current))
                                 continue
                             if isinstance(old, PromptBackedAttCache):
-                                # The graph already holds the logically ordered old history. On the
-                                # first trim copy directly from it into the permanent, full ring.
                                 row_segments = segments_by_shape[width, row_offsets[start + row], keep, cap]
                                 request_att.append(
                                     StreamingAttCache.from_trimmed_graph(att_src[:, :, :, :, row], keep, row_segments)

@@ -83,8 +83,6 @@ class CAMLayer(nn.Module):
     def forward(self, x):
         y = self.linear_local(x)
         if getattr(self, "_segment_gates", False) and not self.training and not torch.is_grad_enabled() and x.is_cuda:
-            # Segment pooling broadcasts one context vector over 100 frames. Both
-            # following 1x1 convolutions are pointwise, so project each vector once.
             segment = 100
             context = x.mean(-1, keepdim=True) + F.avg_pool1d(x, segment, segment, ceil_mode=True)
             context = context.transpose(1, 2).contiguous()

@@ -257,3 +257,30 @@ def test_runtime_pcm_wave_matches_libsndfile_and_cpu_reference(tmp_path):
     np.testing.assert_array_equal(result.numpy(), samples)
     sf.write(expected, samples, 16000, format="WAV")
     assert read_normalized_references([(entry.cache_id, str(expected))]) is None
+
+
+@pytest.mark.cpu
+def test_batch_retries_an_unavailable_prefetched_reference(mocker):
+    from concurrent.futures import Future
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav
+
+    backend = object.__new__(BatchedToken2Wav)
+    keys = [("a", "first.wav"), ("b", "second.wav")]
+    small = (torch.zeros(1, 8),) * 4
+    large = (torch.zeros(1, 16),) * 4
+    backend.speech_window = SimpleNamespace(device=torch.device("cuda"))
+    backend._prompt_features = {}
+    backend._cpu_prompt_futures = {key: Future() for key in keys}
+    backend._cpu_prompt_futures[keys[0]].set_result(None)
+    backend._cpu_prompt_futures[keys[1]].set_result(large)
+    core = mocker.Mock(_s3_cuda_graph=object(), _spk_model=mocker.Mock(spec=SpeakerCudaGraph))
+    core._prepare_prompt_cpu.return_value = small
+    core._prepare_prompt.return_value = (small[0], None, small[0], small[0])
+    backend._token2wav = SimpleNamespace(_core=core)
+    mocker.patch.object(BatchedToken2Wav, "_prepare_normalized_cuda_references", return_value=False)
+    backend.prepare_prompt_batch(keys, 2)
+    core._prepare_prompt_cpu.assert_called_once_with("first.wav")
+    assert set(backend._prompt_features) == set(keys)
+    assert core._prepare_prompt.call_args_list[1].kwargs["cpu_features"] is large
+    backend._reference_frontend_workers.shutdown()

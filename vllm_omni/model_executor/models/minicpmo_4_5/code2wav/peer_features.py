@@ -74,8 +74,6 @@ class PeerFeatures:
                 return
             self.pending += 1
             token = self.owners[key] = object()
-        # These copies are small and stay ordered behind the producing CUDA
-        # stream. Only the background writer waits for them to reach the host.
         try:
             host = {}
             for name, value in zip(("tokens", "speaker", "mel"), tensors, strict=True):

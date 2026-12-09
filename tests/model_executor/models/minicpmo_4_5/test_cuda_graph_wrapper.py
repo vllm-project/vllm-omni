@@ -556,8 +556,6 @@ def test_importing_wrapper_does_not_resolve_platform(monkeypatch) -> None:
     name = "vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs"
     importlib.import_module(name)
     package = importlib.import_module(name.rsplit(".", 1)[0])
-    # importlib installs the fresh module in both places. Undo both
-    # bindings so subsequent tests use the original graph/cache classes.
     with monkeypatch.context() as patch:
         patch.delattr(package, "graphs")
         patch.delitem(sys.modules, name)
@@ -3118,10 +3116,10 @@ def test_parallel_cfm_groups_own_graph_buffers_and_keep_order(monkeypatch, insuf
     if insufficient_memory:
         original = par._new_companion
 
-        def allocate(room):
+        def allocate():
             if len(par._companions) == 2:
                 raise torch.OutOfMemoryError("simulated private arena exhaustion")
-            return original(room)
+            return original()
 
         monkeypatch.setattr(par, "_new_companion", allocate)
     seq = WholeEulerCFMGraphWrapper(**options)
@@ -3145,6 +3143,7 @@ def test_parallel_cfm_groups_own_graph_buffers_and_keep_order(monkeypatch, insuf
             results.append((mel, cnns[n], _materialize_att_rows(histories[n])))
         torch.testing.assert_close(results[0], results[1], rtol=0, atol=0)
         assert par.stats_snapshot()["cache_size"] <= options["max_graphs"]
+        assert all(len(peer._cache) <= 1 for peer in par._companions)
         if i == 1:
             assert len(par._companions) == (2 if insufficient_memory else 3)
             assert all(peer._cache for peer in par._companions)
@@ -3265,7 +3264,6 @@ def test_hift_singleton_replay_shares_no_buffers_with_multirow_graphs():
         right = wrapper.replay(*large)
         main.wait_stream(stream)
         for actual, reference in zip((left, right), expected, strict=True):
-            # FP32 cuFFT/overlap-add may differ in the last bits between streams.
             torch.testing.assert_close(actual[0], reference[0], rtol=1e-5, atol=1e-6)
             torch.testing.assert_close(actual[1], reference[1], rtol=0, atol=0)
 
