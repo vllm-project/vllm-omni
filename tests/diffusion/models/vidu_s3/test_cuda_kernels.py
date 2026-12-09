@@ -135,7 +135,7 @@ def test_avatar_block_gives_the_same_audio_stream_with_reused_caption_keys_and_v
     caption = torch.randn((9, hidden), generator=generator).to(device, dtype)
     audio = torch.randn((25, hidden), generator=generator).to(device, dtype)
     audio_rope = temporal_rotary(0, 25, hidden // heads, device, mode="pow")
-    arguments = (audio, None, [], audio_rope, None, None, None, (9,))
+    arguments: tuple = (audio, None, [], audio_rope, None, None, None, (9,))
 
     _, first_audio, _, first, first_raw = block.prepare_conditions(caption, *arguments)
     kept, reused_audio, _, reused, reused_raw = block.prepare_conditions(caption, *arguments, caption_kv=first.caption)
