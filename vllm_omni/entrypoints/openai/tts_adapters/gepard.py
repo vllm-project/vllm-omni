@@ -39,6 +39,7 @@ _UNSUPPORTED_OPTIONAL_FIELDS: tuple[tuple[str, str], ...] = (
     ("x_vector_only_mode", "x_vector_only_mode"),
     ("task_type", "task_type"),
     ("non_streaming_mode", "non_streaming_mode"),
+    ("text_lead", "text_lead"),
     ("instructions", "instructions"),
     ("language", "language"),
     ("ambient_sound", "ambient_sound"),
