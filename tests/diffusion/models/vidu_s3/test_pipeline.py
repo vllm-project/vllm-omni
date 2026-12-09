@@ -884,8 +884,10 @@ def test_a_failure_before_any_stage_keeps_resident_models_unless_memory_ran_out(
 @pytest.mark.parametrize(("world_size", "peers_fit", "resident"), [(1, 0, True), (4, 1, True), (4, 0, False)])
 def test_residency_default_needs_room_on_every_rank(od_config, monkeypatch, world_size, peers_fit, resident):
     pipeline = ViduS3Pipeline(od_config=od_config)
-    pipeline.device = torch.device("cpu")
+    pipeline.device = SimpleNamespace(type="cuda")
     monkeypatch.setattr(pipeline, "wan_vae_path", lambda: Path("vae.pth"))
+    make_tensor = torch.tensor
+    monkeypatch.setattr(pipeline_vidu_s3.torch, "tensor", lambda values, device=None: make_tensor(values))
     monkeypatch.setattr(pipeline_vidu_s3, "models_fit_resident", lambda checkpoint, device, vae: True)
     reductions = []
 
@@ -896,6 +898,17 @@ def test_residency_default_needs_room_on_every_rank(od_config, monkeypatch, worl
     group = SimpleNamespace(world_size=world_size, all_reduce=all_reduce)
     assert pipeline.agree_on_residency(group) is resident
     assert reductions == ([] if world_size == 1 else [torch.distributed.ReduceOp.MIN])
+
+
+def test_residency_default_skips_the_collective_off_cuda(od_config, monkeypatch):
+    pipeline = ViduS3Pipeline(od_config=od_config)
+    pipeline.device = torch.device("cpu")
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("no collective off CUDA")
+
+    monkeypatch.setattr(pipeline_vidu_s3, "models_fit_resident", unexpected)
+    assert pipeline.agree_on_residency(SimpleNamespace(world_size=4, all_reduce=unexpected)) is False
 
 
 def test_default_residency_is_agreed_on_the_first_request(od_config, monkeypatch):

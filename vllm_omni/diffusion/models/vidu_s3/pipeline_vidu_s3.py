@@ -359,8 +359,12 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         """Whether every rank's device has room for the resident stage models.
 
         The ranks run their collectives together, so one rank that reloads each
-        stage sets the pace for all of them: residency is all or none.
+        stage sets the pace for all of them: residency is all or none. Only
+        CUDA devices are measured; every rank shares the device type, so on
+        any other device all of them answer False without a collective.
         """
+        if self.device.type != "cuda":
+            return False
         fits = models_fit_resident(self.checkpoint, self.device, self.wan_vae_path())
         if group.world_size > 1:
             local = torch.tensor([int(fits)], device=self.device)
