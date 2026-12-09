@@ -2964,18 +2964,9 @@ async def async_request_openai_image_edits_omni(
 
 
 _BENCH_AUDIO_SAVE_INDEX = itertools.count(1)
-# One bench run regenerates the whole bench_*.wav set (the per-process index
-# restarts at 0001), so the manifest must describe exactly the current run:
-# the first save of a process truncates it, saves within the run append.
 _BENCH_AUDIO_MANIFEST_OPENED: set[str] = set()
 _BENCH_AUDIO_MANIFEST_LOCK = threading.Lock()
-# Scheduled-but-not-yet-finished WAV dumps. The request function schedules
-# them fire-and-forget so disk I/O never holds a concurrency slot or extends
-# the timed window; the timed run flushes this set right after the gather.
 _BENCH_AUDIO_SAVE_TASKS: set[asyncio.Task[None]] = set()
-# base save dir -> this run's working subfolder. Each benchmark() invocation
-# clears the cache, so every run gets a fresh folder and no manifest ever
-# lists (or misses) a leftover bench_*.wav from an earlier run.
 _BENCH_AUDIO_RUN_DIRS: dict[str, str] = {}
 
 
@@ -3195,11 +3186,7 @@ async def async_request_openai_audio_speech(
     capture_wer_pcm = _seed_tts_capture_pcm_for_wer() and getattr(request_func_input, "seed_tts_row", False)
     pcm_capture = bytearray() if capture_wer_pcm else None
     audio_dump = bytearray() if audio_save_dir else None
-    # A server WAV stream starts with a RIFF header; raw-PCM framing would
-    # count it as samples.
     server_wav_bytes: bytearray | None = None
-    # The 12-byte RIFF/"WAVE" magic may split across chunks; decide from the
-    # buffered prefix (which is the WAV file head, not a probe scrap).
     _WAV_PROBE_BYTES = 12
     wav_prefix = bytearray()
     wav_format_decided = False
@@ -3320,10 +3307,6 @@ async def async_request_openai_audio_speech(
                 output.audio_underrun_event_count = continuity.underrun_event_count
                 if pcm_capture is not None and pcm_capture:
                     try:
-                        # A captured WAV stream includes the RIFF header; the
-                        # WER normalizer expects PCM only. Detected WAV: pass
-                        # just the data chunk (the header would count as 22
-                        # s16 samples on a 44-byte header).
                         wer_pcm = bytes(pcm_capture)
                         if server_wav_bytes is not None:
                             data_payload = _wav_data_payload(pcm_capture)

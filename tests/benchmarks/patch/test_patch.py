@@ -888,7 +888,6 @@ async def test_audio_speech_stream_saves_wav_and_manifest(
         prompt_len=10,
         output_len=20,
     )
-    # 0.5 s of 48 kHz mono s16le quiet sine: rms ~0.007, far under the 0.09 floor.
     mock_response = MockResponse(
         200,
         [_pcm_s16le_sine(0.01, 0.5)],
@@ -900,7 +899,6 @@ async def test_audio_speech_stream_saves_wav_and_manifest(
     output = await async_request_openai_audio_speech(request_input, mock_session)
 
     assert output.success is True
-    # The dump is scheduled fire-and-forget: it lands only after the flush.
     run_dir = Path(patch._BENCH_AUDIO_RUN_DIRS[str(tmp_path)])
     assert not list(run_dir.glob("bench_*.wav"))
     await patch._await_pending_audio_saves()
@@ -915,7 +913,6 @@ async def test_audio_speech_stream_saves_wav_and_manifest(
     entry = json.loads(manifest_lines[0])
     assert entry["file"] == wavs[0].name
     assert entry["prompt"] == "小美播报下午三点的会议"
-    # ensure_ascii=False: the non-ASCII prompt is written as readable UTF-8, not \u-escapes.
     assert "小美播报下午三点的会议" in manifest_lines[0]
     assert entry["sample_rate"] == 48000
     assert entry["channels"] == 1
@@ -923,7 +920,6 @@ async def test_audio_speech_stream_saves_wav_and_manifest(
     assert entry["duration_s"] == pytest.approx(0.5)
     assert entry["ttfp_ms"] >= 0.0
     assert entry["rtf"] >= 0.0
-    # The quiet clip is gained up toward the uniform 0.09 RMS audition level.
     assert _wav_rms(wavs[0]) == pytest.approx(0.09, abs=0.01)
 
 
@@ -958,7 +954,6 @@ async def test_audio_speech_stream_without_save_dir_writes_nothing(
 async def test_audio_speech_stream_saves_off_the_request_slot(
     mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, tmp_path
 ):
-    # [linzeshi]: an inline await holds a concurrency slot and extends the
     # timed window; the queue must flush after the gather instead.
     import itertools
 
@@ -992,7 +987,6 @@ async def test_audio_speech_stream_saves_off_the_request_slot(
     output = await async_request_openai_audio_speech(request_input, mock_session)
 
     assert output.success is True
-    # Returned before the (deliberately slow) dump landed: no slot was held.
     run_dir = Path(patch._BENCH_AUDIO_RUN_DIRS[str(tmp_path)])
     assert not list(run_dir.glob("bench_*.wav"))
     await patch._await_pending_audio_saves()
@@ -1006,7 +1000,6 @@ def test_save_streamed_pcm_loud_clip_passes_through(tmp_path):
     path = patch._save_streamed_pcm_as_wav(
         str(tmp_path), pcm, sample_rate=48000, channels=1, sample_width=2, request_tag="req-1", prompt="loud"
     )
-    # A loud clip is already above the 0.09 RMS floor: normalization never touches it.
     assert _wav_rms(path) == pytest.approx(0.5 / (2**0.5), abs=0.01)
 
 
@@ -1020,7 +1013,6 @@ def test_save_streamed_pcm_manifest_describes_exactly_one_run(tmp_path):
     lines = manifest_path.read_text(encoding="utf-8").strip().splitlines()
     assert len(lines) == 2
 
-    # A fresh process restarts the index at 0001: the first save must
     # rewrite the manifest so stale lines never outlive their wav set.
     patch._BENCH_AUDIO_MANIFEST_OPENED.discard(str(tmp_path))
     patch._save_streamed_pcm_as_wav(str(tmp_path), b"\x00\x00", request_tag="c", prompt="new-run", **kwargs)
@@ -1055,7 +1047,6 @@ async def test_audio_speech_stream_gets_one_folder_per_run(
     mock_session.post = post
 
     async def one_run(seconds: float) -> Path:
-        # Simulate a fresh benchmark() invocation: the run-folder cache resets.
         patch._BENCH_AUDIO_SAVE_INDEX = itertools.count(1)
         patch._BENCH_AUDIO_MANIFEST_OPENED.clear()
         patch._BENCH_AUDIO_RUN_DIRS.clear()
@@ -1073,7 +1064,6 @@ async def test_audio_speech_stream_gets_one_folder_per_run(
     manifest_2 = json.loads((run_dir_2 / "manifest.jsonl").read_text(encoding="utf-8").strip())
     assert manifest_1["frames"] == 24000
     assert manifest_2["frames"] == 9600
-    # The shorter second run leaves no stale unlisted wav from the first run.
     assert [p.name for p in sorted(run_dir_2.glob("bench_*.wav"))] == [manifest_2["file"]]
 
 
@@ -1108,9 +1098,6 @@ async def test_audio_speech_stream_server_wav_is_handled_explicitly(
         prompt_len=10,
         output_len=20,
     )
-    # A complete 0.25 s / 48 kHz mono WAV (12000 frames). Contiguous: the
-    # whole 12-byte magic rides in the first chunk. Split at byte 8: the
-    # first chunk is exactly "RIFF" + size, "WAVE" opens the second one.
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wav_file:
         wav_file.setnchannels(1)
@@ -1129,7 +1116,6 @@ async def test_audio_speech_stream_server_wav_is_handled_explicitly(
     output = await async_request_openai_audio_speech(request_input, mock_session)
 
     assert output.success is True
-    # Metrics come from the RIFF header, not from raw-PCM framing of the bytes.
     assert output.audio_frames == 12000
     assert output.audio_duration == pytest.approx(0.25)
     assert output.audio_rtf == pytest.approx((output.audio_latency or 0.0) / 0.25)
@@ -1140,7 +1126,6 @@ async def test_audio_speech_stream_server_wav_is_handled_explicitly(
     wavs = list(run_dir.glob("bench_*.wav"))
     assert len(wavs) == 1
     assert wavs[0].read_bytes() == wav_bytes
-    # Reopening must agree with the manifest, not just with the bytes.
     with wave.open(wavs[0], "rb") as wav_file:
         assert wav_file.getnframes() == 12000
         assert wav_file.getframerate() == 48000
@@ -1182,7 +1167,6 @@ async def test_audio_speech_stream_streaming_wav_header_uses_received_payload(
         prompt_len=10,
         output_len=20,
     )
-    # Real serving header + 12000-frame payload, split after byte 8.
     header = _create_wav_header(48000, 1, 16)
     assert len(header) == 44
     wav_bytes = header + _pcm_s16le_sine(0.5, 0.25)
@@ -1195,7 +1179,6 @@ async def test_audio_speech_stream_streaming_wav_header_uses_received_payload(
     assert output.success is True
     assert output.audio_frames == 12000
     assert output.audio_duration == pytest.approx(0.25)
-    # The placeholder would make this divisor 44739.24 s instead of 0.25 s.
     assert output.audio_rtf == pytest.approx((output.audio_latency or 0.0) / 0.25)
     if not save_audio:
         return
@@ -1204,12 +1187,10 @@ async def test_audio_speech_stream_streaming_wav_header_uses_received_payload(
     wavs = list(run_dir.glob("bench_*.wav"))
     assert len(wavs) == 1
     saved = wavs[0].read_bytes()
-    # Only the two size fields are finalized; samples and layout untouched.
     assert saved[44:] == wav_bytes[44:]
     assert saved[:4] == wav_bytes[:4]
     assert saved[8:12] == wav_bytes[8:12]
     assert saved[12:40] == wav_bytes[12:40]
-    # ...but the size placeholders are finalized, so the QA copy reopens
     # with the same frame count its manifest row reports.
     data_offset, _ = patch._wav_data_chunk_extent(saved)
     assert int.from_bytes(saved[4:8], "little") == len(saved) - 8
@@ -1301,7 +1282,6 @@ async def test_continuity_starts_at_the_first_pcm_chunk_for_wav_streams(
     header = _create_wav_header(48000, 1, 16)
     assert len(header) == 44
     wav_bytes = header + _pcm_s16le_sine(0.5, 0.25)
-    # Header chunk arrives immediately; the first PCM chunk 0.3 s later.
     chunks = [wav_bytes[:44], wav_bytes[44:24044], wav_bytes[24044:]]
     mock_response = MockResponse(200, chunks, delays=[0.0, 0.3, 0.0])
     mock_session = mocker.AsyncMock()
@@ -1345,8 +1325,6 @@ async def test_continuity_and_ttfp_start_at_the_first_complete_frame(
     header = _create_wav_header(48000, 1, 16)
     assert len(header) == 44
     wav_bytes = header + _pcm_s16le_sine(0.5, 0.25)
-    # Chunk 1: header + the frame's FIRST byte. Chunk 2: the frame's
-    # second byte plus the rest of the audio, delayed 0.3 s.
     chunks = [wav_bytes[:45], wav_bytes[45:24046], wav_bytes[24046:]]
     mock_session = mocker.AsyncMock()
     mock_session.post = mocker.MagicMock(return_value=MockResponse(200, chunks, delays=[0.0, 0.3, 0.0]))
@@ -1401,7 +1379,6 @@ async def test_trailing_riff_metadata_chunk_is_not_playable_audio(
         wav_file.setframerate(48000)
         wav_file.writeframes(_pcm_s16le_sine(0.5, 0.25))
     clean = buf.getvalue()
-    # Append a RIFF LIST/INFO chunk after the data chunk (even-length
     # payload, word-aligned like real metadata chunks).
     info_payload = b"INFOIART" + b"vLLM-Omni replay"
     assert len(info_payload) % 2 == 0
@@ -1434,7 +1411,6 @@ async def test_trailing_riff_metadata_chunk_is_not_playable_audio(
             "underrun_events": out.audio_underrun_event_count,
             "manifest_frames": manifest["frames"],
         }
-        # Reset the run-dir bookkeeping so the second iteration gets its own.
         patch._BENCH_AUDIO_RUN_DIRS.clear()
 
     assert results["clean"]["frames"] == 12000
@@ -1511,10 +1487,7 @@ async def test_benchmark_duration_excludes_queued_wav_saves(monkeypatch, tmp_pat
         extra_body=None,
         ready_check_timeout_sec=0,
     )
-    # Two ~20 ms requests: ~0.05 s. Had the flush been timed, the two queued
-    # 0.4 s saves alone would push benchmark_duration past 0.4 s.
     assert result["duration"] < 0.3
-    # The dumps still land before the benchmark returns (flushed outside the
     # timed window), so the manifest on disk is complete.
     run_dir = Path(patch._BENCH_AUDIO_RUN_DIRS[str(tmp_path)])
     assert len(list(run_dir.glob("bench_*.wav"))) == 2
