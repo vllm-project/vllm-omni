@@ -72,6 +72,7 @@ from vllm_omni.diffusion.models.cosmos3_nano_sim_bimanual.utils import (
 )
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
+from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionKVBranchSpec, ARDiffusionKVCacheSpec
 from vllm_omni.experimental.ar_diffusion.streaming_decode import WanStreamingDecoder
 from vllm_omni.experimental.ar_diffusion.tick_protocol import (
     ARDiffusionChunkMetadata,
@@ -199,6 +200,7 @@ class Cosmos3NanoSimBimanualPipeline(Cosmos3OmniDiffusersPipeline):
     _transformer_cls_override: ClassVar[type[Cosmos3NanoSimBimanualTransformer]] = Cosmos3NanoSimBimanualTransformer
     _MAIN_BRANCH = "main"
     _SESSION_CAPACITY = 1
+    _ar_diffusion_kv_state = None
     clean_commit_mode: str = "batched"
     overlap_vae_decode: bool = True
     _decode_queue: CausalDecodeQueue | None = None
@@ -317,6 +319,44 @@ class Cosmos3NanoSimBimanualPipeline(Cosmos3OmniDiffusersPipeline):
         if getattr(self.transformer, "_inductor_cudagraphs", False):
             torch._dynamo.reset()
         self._dense_attention_cache = None
+
+    def ar_diffusion_kv_cache_spec(self) -> ARDiffusionKVCacheSpec:
+        geometry = self.resolution_policy.resolve(*self.resolution_policy.default_resolution)
+        page = geometry.tokens_per_frame(self.manifest.conditioning_tokens_per_frame)
+        options = deploy_option(self.od_config, "ar_diffusion_kv_config", {})
+        window = self.manifest.window_frames
+        if window is None:
+            window = options.get("window_chunks")
+            if not window:
+                raise ValueError("Paged full-history Cosmos requires ar_diffusion_kv_config.window_chunks capacity")
+        else:
+            window += self.manifest.chunk_size
+        return ARDiffusionKVCacheSpec(
+            num_layers=self.transformer.num_hidden_layers,
+            num_kv_heads=self.transformer.num_kv_heads_local,
+            head_size=self.transformer.head_dim,
+            tokens_per_frame=page,
+            frames_per_block=self.manifest.chunk_size,
+            window_frames=window,
+            sink_frames=self.manifest.sink_frames,
+            kv_branches=(ARDiffusionKVBranchSpec(self._MAIN_BRANCH, 0),),
+            session_capacity=self._SESSION_CAPACITY,
+            max_scratch_tokens_per_branch=self.manifest.text_cache_max_len,
+        )
+
+    @contextmanager
+    def bind_ar_diffusion_state(self, session_id, state):
+        self._ar_diffusion_kv_state = state
+        try:
+            yield
+        finally:
+            self._ar_diffusion_kv_state = None
+
+    def reset_ar_diffusion_session(self, session_id):
+        self._drop_session(session_id)
+
+    def close_ar_diffusion_session(self, session_id):
+        self._drop_session(session_id)
 
     def _drop_session(self, session_id: str) -> None:
         state = self._states.pop(str(session_id or "default"), None)
@@ -513,8 +553,20 @@ class Cosmos3NanoSimBimanualPipeline(Cosmos3OmniDiffusersPipeline):
     ) -> Cosmos3NanoSimBimanualTransformerOutput:
         tokens_per_frame = geometry.tokens_per_frame(self.manifest.conditioning_tokens_per_frame)
         seq_len = hidden_states.shape[2] * tokens_per_frame
+        paged_state = self._ar_diffusion_kv_state
+        paged_kv = None
         dense_cache = getattr(state, "dense_attention", None)
         dense_history = None if dense_cache is not None else state.dense_kv_by_branch.get(self._MAIN_BRANCH)
+        if paged_state is not None:
+            contexts = paged_state.get_kv_caches(self._MAIN_BRANCH, seq_len, commit_current)
+            context = contexts[0].forward_ctx
+            if self.manifest.window_frames is not None:
+                context.max_video_tokens = (
+                    self.manifest.sink_frames + self.manifest.window_frames + hidden_states.shape[2]
+                ) * tokens_per_frame
+            context.prepare(hidden_states.device, action_len=real_text_kv_len, query_len=seq_len)
+            paged_kv = [ctx.to_layer_inputs() for ctx in contexts]
+            dense_cache = dense_history = None
 
         output = self.transformer(
             hidden_states,
@@ -528,12 +580,15 @@ class Cosmos3NanoSimBimanualPipeline(Cosmos3OmniDiffusersPipeline):
             action_domain_ids=action_domain_ids,
             dense_history=dense_history,
             dense_attention=dense_cache,
+            paged_kv=paged_kv,
             condition_vision=condition_vision,
             null_action_frame_indexes=null_action_frame_indexes,
             frame_causal=frame_causal,
             history_window=(self.manifest.sink_frames, self.manifest.window_frames),
         )
-        if commit_current and dense_cache is not None:
+        if paged_state is not None:
+            paged_state.commit_paged_context(self._MAIN_BRANCH)
+        elif commit_current and dense_cache is not None:
             state.dense_kv_by_branch[self._MAIN_BRANCH] = dense_cache.commit(seq_len)
         elif commit_current:
             if dense_history is None and getattr(self.transformer, "_inductor_cudagraphs", False):
@@ -1093,6 +1148,25 @@ class Cosmos3NanoSimBimanualPipeline(Cosmos3OmniDiffusersPipeline):
                     "Cosmos3-Nano-Sim-Bimanual full rollout target precedes existing "
                     "session state; session reset required."
                 )
+        if self._ar_diffusion_kv_state is not None:
+            cache = self._ar_diffusion_kv_state.kv_cache
+            expected = self.resolution_policy.resolve(*self.resolution_policy.default_resolution)
+            if geometry != expected:
+                raise ARDiffusionRequestRejectedError(
+                    "Paged Cosmos resolution is fixed by model_config.default_resolution"
+                )
+            if cache.block_size != geometry.tokens_per_frame(self.manifest.conditioning_tokens_per_frame):
+                raise ValueError("Paged Cosmos requires one frame per physical page")
+            if cache.spec.sink_chunks != self.manifest.sink_frames or cache.spec.reset_at_boundary:
+                raise ValueError("Paged Cosmos requires checkpoint sinks and sliding eviction")
+            if self.manifest.window_frames is not None and (
+                cache.spec.window_chunks < self.manifest.window_frames + self.manifest.chunk_size
+            ):
+                raise ValueError("Paged Cosmos window_chunks must hold recent history and a complete chunk")
+            if real_text_kv_len > self.manifest.text_cache_max_len:
+                raise ARDiffusionRequestRejectedError("Prompt exceeds paged text_cache_max_len")
+            if self.manifest.window_frames is None and target_frame > cache.spec.window_chunks:
+                raise ARDiffusionRequestRejectedError("Rollout exceeds configured full-history window_chunks capacity")
         try:
             initial_latent = self._initial_condition_latent(prompt_data, sp, geometry)
         except (TypeError, ValueError) as exc:
@@ -1134,7 +1208,8 @@ class Cosmos3NanoSimBimanualPipeline(Cosmos3OmniDiffusersPipeline):
 
         domain_ids = frame_domains(0, 1)
         text_kv = self._ensure_text_kv(state, text_ids, text_mask)
-        self._prepare_dense_attention(state, text_kv, real_text_kv_len, geometry, target_frame)
+        if self._ar_diffusion_kv_state is None:
+            self._prepare_dense_attention(state, text_kv, real_text_kv_len, geometry, target_frame)
 
         terminal_request = close_session or not tick
         seed = self._resolve_seed(sp, sp.generator if isinstance(sp.generator, torch.Generator) else None)
@@ -1268,7 +1343,11 @@ class Cosmos3NanoSimBimanualPipeline(Cosmos3OmniDiffusersPipeline):
                         terminal_request=terminal_request,
                     )
                 )
-                if getattr(self, "clean_commit_mode", "batched") == "batched" and commit_frames:
+                if (
+                    self._ar_diffusion_kv_state is None
+                    and getattr(self, "clean_commit_mode", "batched") == "batched"
+                    and commit_frames
+                ):
                     # The helper returns a contiguous prefix, excluding only
                     # the global terminal frame when no continuation is needed.
                     count = len(commit_frames)

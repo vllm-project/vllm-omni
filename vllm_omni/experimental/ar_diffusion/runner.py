@@ -254,6 +254,8 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             )
         # Which pool to build. Request vs step execution is chosen by the caller.
         if isinstance(self.pipeline, SupportsARDiffusionNoisyKV):
+            if self.ar_diffusion_kv_config.attention_backend != "vllm":
+                raise ValueError("Noisy KV does not support attention_backend=flash_attn_4")
             self._preallocate_noisy_kv(self.pipeline, available_bytes=available_bytes)
             return
         max_num_seqs = int(getattr(self.od_config, "max_num_seqs", 1) or 1)
@@ -284,10 +286,15 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         self.ar_diffusion_kv_config = config
         self._ar_diffusion_capability = capability
         self._ar_diffusion_kv_cache_spec = spec
-        memory_bytes = self._available_memory_bytes() if available_bytes is None else available_bytes
-        if spec.segmented is not None:
-            memory_bytes = self._segmented_all_rank_min(memory_bytes)
-        block_size = paging_block_size(spec.segmented.block_size if spec.segmented else spec.tokens_per_frame)
+        from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import (
+            supported_kernel_block_sizes,
+            validate_flash_attn_4_paged,
+        )
+
+        supported = supported_kernel_block_sizes(config.attention_backend)
+        block_size = paging_block_size(
+            spec.segmented.block_size if spec.segmented else spec.tokens_per_frame, supported
+        )
         visibility_block_size = block_size
         if config.superpage_tokens:
             from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import _resolve_fa_version
@@ -296,7 +303,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             if (
                 page > 0
                 and page % block_size == 0
-                and paging_block_size(page) == page
+                and paging_block_size(page, supported) == page
                 and _resolve_fa_version(spec.head_size) in (3, 4)
             ):
                 block_size = page
@@ -306,6 +313,13 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                 )
                 config = dataclasses.replace(config, superpage_tokens=0)
                 self.ar_diffusion_kv_config = config
+        if config.attention_backend == "flash_attn_4":
+            validate_flash_attn_4_paged(
+                self.device, self.od_config.dtype, block_size, spec.num_kv_heads, spec.head_size
+            )
+        memory_bytes = self._available_memory_bytes() if available_bytes is None else available_bytes
+        if spec.segmented is not None:
+            memory_bytes = self._segmented_all_rank_min(memory_bytes)
         self.kv_cache = ARDiffusionKVCache(
             config,
             num_layers=spec.num_layers,
