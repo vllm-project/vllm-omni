@@ -10,6 +10,10 @@ installs a fast path on every loaded Wan VAE that fuses this data movement into
 a handful of Triton kernels. The opt-in `channels_last` level also specializes
 first-frame convolutions that have no history.
 
+The same fast path also covers image models whose VAE is a Wan VAE under other
+class names: Qwen-Image (and Edit, Anima, Krea2), Qwen-Image-Layered and
+Qwen-Image-2.1. See [Wan-family VAEs](#wan-family-vaes).
+
 ## Decoder levels
 
 The fast path is controlled by `--vae-fast-path` (engine argument
@@ -42,7 +46,7 @@ stages:
 
 ## Behavior and limitations
 
-- Only CUDA and XPU are supported. On other platforms the reference decoder runs.
+- Only CUDA, XPU and MUSA are supported. On other platforms the reference decoder runs.
 - The fast path is installed once per VAE instance when the pipeline is
   initialized. It rebinds the forwards of the loaded decoder modules; parameter
   names, `state_dict` keys and weight loading are unchanged.
@@ -57,8 +61,18 @@ stages:
   bit-identical to `F.silu` on the running toolkit; otherwise SiLU stays a
   separate operation. The startup log reports `fused_silu=...`.
 - Spatially sharded VAE decode (`--vae-parallel-mode spatial_shard_height` or
-  `spatial_shard_width`) is not combined with the fast path; the installer skips
-  the VAE and logs why. Tiled and tile-parallel decode work unchanged.
+  `spatial_shard_width`) supports both fast-path levels. Installation is deferred
+  until the spatial wrappers exist for active multi-GPU execution. With one GPU,
+  the normal decoder installs the selected fast path immediately, including the
+  default `lossless` level. Halo exchange and global boundary trimming
+  remain active; local block operations and convolution input assembly are
+  optimized, and only rank 0 retains the preallocated decoded video. Persistent
+  Conv2d buffers trade additional resident memory for fewer allocations; fused
+  Conv3d assembly uses transient buffers to avoid retaining every activation.
+  `lossless` is compared against spatial decode with `--vae-fast-path off`, not
+  against unsharded decode (which may choose different convolution algorithms).
+  Use `--vae-fast-path off --vae-spatial-temporal-chunk-size 1` for
+  reference spatial numerics and the original chunking.
 - The `channels_last` level changes the order in which cuDNN accumulates
   convolutions, so outputs differ from the reference in the last bits. Use
   `lossless` when bitwise reproducibility against diffusers matters.
@@ -75,6 +89,34 @@ stages:
   dominates the difference to the reference (about 1e-3). Set
   `torch.backends.cudnn.allow_tf32 = False` if full fp32 convolutions are
   required.
+- On XPU, the `channels_last` decoder also:
+    - adds the residual inside the second convolution of each single-frame
+      residual block (oneDNN `add` post-op, one rounding instead of two). The
+      post-op is probed once per device and dtype and falls back to the separate
+      add.
+    - keeps the last up block and the output head channels-first for families
+      that opt in (`qwen_image_21`), converting the activation once before that
+      block. oneDNN convolutions with few channels at full resolution are slower
+      on channels-last activations (144 channels at 1024x1024 on an Intel Arc
+      Pro B70: 8.2 instead of 5.3 ms per convolution).
+
+    The tail keeps the level's tolerance and fusions; only its activation layout
+    differs.
+
+    On one Arc Pro B70 (bf16, real weights), a Qwen-Image-2.1 VAE decode at the
+    `channels_last` level takes 211.5-211.7 instead of 238.1-238.8 ms at
+    1024x1024 and 497.6 instead of 556.5 ms at 1536x1536 (`lossless`:
+    237.3-237.8 and 543.3 ms). Measured by disabling each XPU change in turn,
+    the wider norm (the 1152-channel stages) accounts for about 10 / 24 ms, the
+    channels-first tail for 11 / 21 ms and the residual fusion for 6 / 15 ms.
+    Running the tail channels-first raises peak memory by one full-resolution
+    288-channel activation (576 MiB at 1024x1024, 1296 MiB at 1536x1536), to the
+    `lossless` peak. XPU users who chose `channels_last` for its lower peak
+    memory (about 20% below `lossless` before this change) no longer get that
+    advantage for Qwen-Image-2.1. Both XPU changes are off under multi-GPU
+    spatial-shard decode.
+- The single-pass channels-last RMSNorm handles up to 2048 channels on every
+  device, so the 1152-channel stages of Qwen-Image-2.1 also use it on CUDA.
 
 ## Cosmos3 encoder
 
@@ -213,6 +255,139 @@ videos, and investigate latency or peak-memory regressions above 5%. The new
 encoder kernel launch sizes are conservative defaults; architecture-specific
 tuning and the numerical gates require validation on those GPUs.
 
+## Wan-family VAEs
+
+The installer finds which registered *family* a VAE belongs to and binds the
+same replacement forwards to that family's classes
+(`vllm_omni/diffusion/distributed/autoencoders/wan_vae_fastpath/families.py`).
+`--vae-fast-path` (decoder) and `--vae-encode-fast-path` (encoder) apply to all
+of them:
+
+| Family | VAE class | Pipelines | Notes |
+| --- | --- | --- | --- |
+| `wan` | diffusers `AutoencoderKLWan` | Wan2.1/2.2, Cosmos3, LingBot, Helios, ... | Everything above; the Cosmos3 encoder path is Wan-only. |
+| `qwen_image` | diffusers `AutoencoderKLQwenImage` | Qwen-Image, Qwen-Image-Edit, Anima, Krea2 | The decoder's up blocks take no `first_chunk`. |
+| `qwen_image_layered` | vLLM-Omni `AutoencoderKLQwenImage` (`models/qwen_image/`) | Qwen-Image-Layered | Its RMS norm skips the fp32 upcast, so it keeps its own forward. |
+| `qwen_image_21` | vLLM-Omni `AutoencoderKLQwenImage21` | Qwen-Image-2.1 | Causal convs are `Conv2d` on a single frame; `channels_last` also replaces SDPA in the mid-block attention (head dim 768/1152; fp32 math on XPU, the memory-efficient kernel on CUDA) with faster chunked bf16 matmuls whose scores are rounded to bf16 before the fp32 softmax. |
+
+For the non-Wan families the encoder fast path binds the causal convolutions,
+residual blocks and RMS norms; the Cosmos3-specific encoder forwards are not
+used. A single-frame `Conv2d` convolution moves its zero padding into the
+convolution only for shapes where a first-use probe shows identical bits
+(otherwise it keeps `F.pad`), like the Conv3d paths.
+
+Another Wan-style VAE gets the fast path by registering its classes, without
+copying any forward:
+
+```python
+from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import WanVaeFamily, register_family
+
+register_family(
+    WanVaeFamily(
+        name="my_vae",
+        vaes=(MyAutoencoder,),
+        decoder=MyDecoder3d,
+        encoder=MyEncoder3d,
+        causal_conv=MyCausalConv3d,
+        rms_norm=MyRMSNorm,  # None if its numerics differ from WanRMS_norm
+        resample=MyResample,
+        upsample=MyUpsample,
+        residual_block=MyResidualBlock,
+        residual_up_block=MyResidualUpBlock,  # residual VAEs only
+        dup_up=MyDupUp3D,
+        attention_block=MyAttentionBlock,
+    )
+)
+```
+
+Module types are matched exactly, and a family's classes must have the Wan
+forwards' behavior up to names: add a bitwise `lossless` test, as
+`tests/diffusion/distributed/test_wan_vae_fastpath_families.py` does for the
+built-in families.
+
+A VAE gets the family registered for its most specific class (a family for a
+subclass of `AutoencoderKLWan` wins over `wan`), and the built-in families do
+not replace a family of the same name registered before them. Wan-style VAEs
+that are not registered, and so run their own forwards, include
+`models/lance/wan_vae.py` and `models/magi2/turbo_vae.py`.
+
+The first-use bitwise probes allocate full-size scratch tensors. A probe runs
+only when its scratch fits twice over in the free device memory (counting
+memory the allocator has reserved but not handed out); otherwise, or if it
+runs out of memory, that call uses the reference formulation, nothing is
+recorded, and the shape is probed again on a later call. A declined
+spatial-padding probe is decided before the time-assembled input is built, so
+the call never holds more memory than `off`. `probe_stats()` (from
+`wan_vae_fastpath`) counts recorded verdicts and declined probes.
+
+Measured on one Intel Arc Pro B70 (bf16, real weights, a natural image encoded
+at each size and its latent decoded; median of 5 after warmup;
+`benchmarks/diffusion/bench_wan_family_vae.py`), in ms:
+
+| VAE | Size | Decode `off` | `lossless` | `channels_last` | Encode `off` | `lossless` | `channels_last` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Qwen-Image | 1024x1024 | 251.8 | 170.7 | 81.0 (43.6 dB) | 153.0 | 105.3 | 148.5 |
+| Qwen-Image | 1328x1328 | 468.8 | 311.6 | 152.5 | 289.4 | 199.4 | 270.7 |
+| Qwen-Image-2.1 | 1024x1024 | 308.7 | 233.4 | 237.2 (63.5 dB) | 77.4 | 59.9 | 87.8 |
+| Qwen-Image-2.1 | 1328x1328 | 571.0 | 460.4 | 467.1 (64.0 dB) | 142.3 | 117.6 | 161.4 |
+| Qwen-Image-2.1 | 2048x2048 | 1286.0 | 986.5 | 942.9 (65.0 dB) | 333.9 | 280.6 | 394.5 |
+
+`lossless` is bitwise identical to `off` at 1024x1024 and for Qwen-Image-2.1 at
+every size. At 1328x1328 on this XPU stack (torch 2.14.0+xpu), the reference
+decode of the Wan 2.1-structured VAEs (Wan and Qwen-Image alike) is itself
+wrong: inside a full decode, the upsampler's fp32 round trip
+(`F.interpolate(x.float(), ...)` at 664x664 -> 1328x1328) writes wrong values
+into the first 524288 output elements, while the fast path's bf16 upsample
+matches ground truth (`repeat_interleave`). The same call in isolation is
+correct, so this is a state-dependent XPU issue outside the fast path.
+
+`channels_last` decode reaches only 43.6 dB for Qwen-Image on this image (58.7 dB
+for the Wan 2.1 VAE on the same image and card). The figure depends on the
+image: on `tests/assets/qwen_image_edit/qwen_image_edit_2511_test1.png` the same
+benchmark and card give 60.8 dB at 1024x1024 and 61.4 dB at 1328x1328. Prefer
+`lossless` for Qwen-Image where fidelity matters. On this card `channels_last`
+gives Qwen-Image-2.1 no decode gain and a slower encode.
+
+## Fast paths for other VAEs
+
+`--vae-fast-path` and `--vae-encode-fast-path` are not Wan-specific. At model
+load, `vllm_omni.diffusion.vae_fast_path.apply_vae_fast_paths` gives each
+pipeline VAE the most recently registered `VaeFastPath` that matches it, and
+installs its decoder and its encoder at the configured levels. The Wan-family
+fast path above is the built-in entry (`wan_family`, CUDA, XPU and MUSA). A VAE with
+a different architecture gets its own entry instead of its own switches:
+
+```python
+from vllm_omni.diffusion.vae_fast_path import VaeFastPathContext, register_vae_fast_path
+
+
+class MyVaeFastPath:
+    name = "my_vae"
+
+    def matches(self, vae) -> bool:
+        return isinstance(vae, MyVideoVAE)
+
+    def supported(self, ctx: VaeFastPathContext) -> bool:
+        return ctx.platform.is_xpu()
+
+    def install(self, vae, component, level, ctx):
+        # component is "decoder" or "encoder"; level is never "off".
+        # Return an object with `installed` and `reason`.
+        ...
+
+
+register_vae_fast_path(MyVaeFastPath())
+```
+
+Every entry keeps the level contract: `lossless` must be bitwise identical to
+the reference forwards, and anything that changes values (a different
+attention kernel, `torch.compile`, a lower-precision weight copy) belongs to
+`channels_last` or must stay off. An entry that cannot honour a level reports
+it as not installed. `ctx.compile_allowed()` applies the DiT's compile
+precedence (`--enforce-eager` vetoes it, then the platform must support torch
+inductor), so an entry that compiles must check it. An install failure is
+logged and leaves that component on its reference forwards.
+
 ## Measured decoder performance
 
 Cosmos3-Nano VAE, 1280x720 x 189 frames, bf16, one GB200 GPU, `bench_wan_vae_decode.py`
@@ -226,6 +401,69 @@ Cosmos3-Nano VAE, 1280x720 x 189 frames, bf16, one GB200 GPU, `bench_wan_vae_dec
 
 Peak decode memory was unchanged (about 13 GiB): it is set by the largest
 activations and the cuDNN workspace, not by the output assembly.
+
+### Spatial-sharded decode
+
+Wan spatial-shard decode supports both fast-path levels with height or width
+sharding. It reuses the single-GPU normalization, residual, upsampling, and
+causal-input kernels while keeping halo exchange inside distributed convolutions.
+Both Conv2d and Conv3d use shared halo exchange and output masking helpers.
+The channels-last path uses PyTorch tensor copies for halo exchange and retains
+channels-last NCCL buffers. It
+also computes attention only for local queries, with full-frame keys and values.
+For eligible BF16 channels-last inputs, nearest-2x upsampling writes directly
+into the padded Conv2d input before the existing halo exchange. Spatial 1x1
+shortcut bias is folded into residual addition while retaining BF16 rounding
+and invalid-tail masking. These fusions activate automatically without extra
+configuration; unsupported inputs and modules with forward hooks retain the
+existing path.
+
+Configure temporal batching with `--vae-spatial-temporal-chunk-size` (engine
+argument and per-stage deploy key `vae_spatial_temporal_chunk_size`). When omitted,
+`off` and `lossless` use **1 latent frame per chunk**. An installed `channels_last`
+path uses **min(4, SP GPU count)**: 2 for two GPUs and 4 for four or more.
+An explicit positive value overrides this policy for every level. The first frame is decoded separately to
+initialize causal upsampling; later chunks retain temporal cache history.
+All ranks must use the same value. This setting only affects spatial-shard
+VAE decode; single-GPU and tile decode keep their existing chunking.
+
+```bash
+vllm serve nvidia/Cosmos3-Nano --omni --vae-use-tiling \
+    --vae-patch-parallel-size 4 --vae-parallel-mode spatial_shard_width \
+    --vae-fast-path channels_last --vae-spatial-temporal-chunk-size 4
+```
+
+Larger chunks increase peak memory and can change convolution rounding, even
+with `lossless` or `off`. `lossless` means equality to spatial `off` **at the same
+chunk size**, not equality across chunk sizes or to single-GPU decoding.
+Use chunk size **1** with `--vae-fast-path off` for reference spatial numerics
+and the original chunking. Streaming callbacks receive one first-frame chunk followed by larger
+chunks; callback order and rank-0 delivery are preserved.
+
+Spatial input assembly, inference buffer reuse, and output masking are part of
+the distributed convolution implementation at every level; there are no
+per-optimization switches. Unsupported kernel inputs and autograd use PyTorch
+operations, and CPU/Gloo communication uses contiguous buffers. Channels-last local-query attention can change
+SDPA rounding; lossless keeps full-frame attention. Padded convolution outputs
+are masked in place only during inference, before any deferred bias
+can affect invalid positions.
+
+The following measurements use the Cosmos3-Nano VAE with vLLM-Omni revision
+`386caef06`. Four GB300 GPUs decoded a 1280×720, 189-frame video using BF16,
+width sharding and the eager `channels_last` fast path with Triton kernels
+(vLLM 0.34.0, PyTorch 2.14.0+cu130, Diffusers 0.40.0).
+
+| Latent frames per chunk | Median decode (min–max) | Peak allocated memory per GPU |
+| --- | --- | --- |
+| 4 (default) | 602 ms (600–605) | 8.44 GiB |
+| 8 | 581 ms (579–583) | 13.52 GiB |
+| 16 | 575 ms (573–576) | 23.67 GiB |
+
+Each size used the same seeded latents, one warmup and three timed decodes on
+the same node. Memory is the maximum across ranks. Repeating chunk 4 after
+chunk 16 gave a 605 ms median and the same output hash. Against chunk 4,
+chunks 8 and 16 both had an RMSE of 0.00112 and a maximum absolute difference
+of 0.02832 in the decoded pixels.
 
 ## Decoder benchmarking
 
@@ -264,4 +502,14 @@ the decode is timed across all ranks and rank 0 reports:
 ```bash
 torchrun --nproc-per-node 2 benchmarks/diffusion/bench_wan_vae_decode.py --model nvidia/Cosmos3-Nano \
     --vae-patch-parallel-size 2 --vae-parallel-mode tile
+```
+
+To benchmark spatial decode with an explicit four-frame chunk size for all levels:
+
+```bash
+PYTHONPATH="$PWD" torchrun --standalone --nproc-per-node=4 \
+    benchmarks/diffusion/bench_wan_vae_decode.py --model nvidia/Cosmos3-Nano \
+    --size 1280x720 --frames 189 --warmup 2 --iters 5 \
+    --vae-patch-parallel-size 4 --vae-parallel-mode spatial_shard_width \
+    --vae-spatial-temporal-chunk-size 4
 ```
