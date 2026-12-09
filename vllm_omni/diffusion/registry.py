@@ -36,6 +36,7 @@ def resolve_native_single_file(model_class_name: str | None) -> str | None:
 
 _DIFFUSION_MODELS = {
     # arch:(mod_folder, mod_relname, cls_name)
+    "ViduS3Pipeline": ("vidu_s3", "pipeline_vidu_s3", "ViduS3Pipeline"),
     "HyNomasPipeline": ("hy_nomas", "pipeline_hy_nomas", "HyNomasPipeline"),
     "HyNomasModularPipeline": ("hy_nomas", "pipeline_hy_nomas", "HyNomasPipeline"),
     "SeedVR2Pipeline": ("seedvr2", "pipeline_seedvr2", "SeedVR2Pipeline"),
@@ -264,6 +265,11 @@ _DIFFUSION_MODELS = {
         "pipeline_internvla_a1",
         "InternVLAA1Pipeline",
     ),
+    "Alpamayo2EdgePipeline": (
+        "alpamayo2_edge",
+        "pipeline_alpamayo2_edge",
+        "Alpamayo2EdgePipeline",
+    ),
     "Alpamayo2SuperPipeline": (
         "alpamayo2_super",
         "pipeline_alpamayo2_super",
@@ -302,6 +308,16 @@ _DIFFUSION_MODELS = {
         "video_depth_anything",
         "pipeline_video_depth_anything",
         "VideoDepthAnythingPipeline",
+    ),
+    "DepthAnything3Pipeline": (
+        "depth_anything_3",
+        "pipeline_depth_anything_3",
+        "DepthAnything3Pipeline",
+    ),
+    "Sam3DBodyPipeline": (
+        "sam3d_body",
+        "pipeline_sam3d_body",
+        "Sam3DBodyPipeline",
     ),
     "LongCatImageEditPipeline": (
         "longcat_image",
@@ -565,21 +581,18 @@ _NO_CACHE_ACCELERATION = {
     "NextStep11Pipeline",
     "AnimaPipeline",
     "LTX2TextToAudioPipeline",
+    "Alpamayo2EdgePipeline",
+    "Alpamayo2SuperPipeline",
     # π0 is a flow-matching VLA with a self-contained sample_actions loop and no
     # DiT-style ``.transformer`` block list, so cache_dit / tea_cache cannot apply
     # to it; list it here so a stray cache_backend override disables gracefully
     # instead of erroring.
     "Pi0Pipeline",
     "Pi05Pipeline",
-    # Alpamayo 2 Super's action expert likewise runs its own Euler loop over a
-    # transferred KV prefix, with no DiT block list.
-    "Alpamayo2SuperPipeline",
     # SAM3 is a single forward pass with no denoising steps to cache.
     "Sam3Model",
     "Sam3VideoModel",
     "LingBotWorldCausalDMDPipeline",
-    # Cache-DiT has not been validated with the model-local FlexAttention mask.
-    "Cosmos3MultiviewPipeline",
     "Cosmos3NanoSimBimanualPipeline",
     "TaoMateH3Pipeline",
     # PDD release: one fused output head per step, nothing to cache or skip.
@@ -701,7 +714,7 @@ def _apply_vae_fast_paths_if_enabled(model, od_config: OmniDiffusionConfig) -> N
 
     Controlled by ``vae_fast_path`` and ``vae_encode_fast_path`` (``off`` / ``lossless`` / ``channels_last``).
     Each VAE gets the fast path registered for it in :mod:`vllm_omni.diffusion.vae_fast_path` (built in: every
-    Wan-family VAE, on CUDA and XPU). Failures never abort model loading.
+    Wan-family VAE, on CUDA, XPU and MUSA). Failures never abort model loading.
     """
     from vllm_omni.diffusion.vae_fast_path import apply_vae_fast_paths
 
@@ -793,6 +806,7 @@ def _apply_mixfusion_if_enabled(model, od_config: OmniDiffusionConfig) -> None:
 
 
 _DIFFUSION_POST_PROCESS_FUNCS = {
+    "ViduS3Pipeline": "get_vidu_s3_post_process_func",
     "PhysisWanPipeline": "get_wan22_post_process_func",
     "PhysisH3Pipeline": "get_wan22_post_process_func",
     "PhysisLTXPipeline": "get_wan22_post_process_func",

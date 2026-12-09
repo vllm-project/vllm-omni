@@ -393,7 +393,7 @@ def _mrv2_frame(model, runner, functions, requests=("one",), *, partial=False):
 
 
 @pytest.mark.parametrize("use_function_head", [False, True])
-def test_mrv2_duplex_sample_reaches_next_frame_fusion(monkeypatch, use_function_head):
+def test_duplex_sample_reaches_next_frame_fusion(monkeypatch, use_function_head):
     model = sampler_shell(use_function_head=use_function_head)
     model._sessions.clear()
     monkeypatch.setattr(model, "_duplex_stable_frame", lambda *_: torch.zeros(1, 32))
@@ -422,7 +422,7 @@ def test_mrv2_duplex_sample_reaches_next_frame_fusion(monkeypatch, use_function_
     assert fallback == []
 
 
-def test_mrv2_duplex_function_feedback_stays_on_the_same_request_and_frame(monkeypatch):
+def test_duplex_function_feedback_stays_on_the_same_request_and_frame(monkeypatch):
     model = sampler_shell()
     runner, fallback = _mrv2_sampler(model, monkeypatch)
     model._sessions["one"].update(forced_function_token=30, forced_function_tokens=[30, 31])
