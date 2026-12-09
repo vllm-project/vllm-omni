@@ -159,6 +159,7 @@ def test_audio_and_vision_replay(npu_state, input_stride, monkeypatch):
             # between the audio and default paths.
             for lengths, grids in [
                 ([100, 100], [[1, 4, 4]]),
+                ([80, 250], [[1, 4, 4]]),
                 ([200], [[1, 2, 8], [1, 4, 4]]),
                 ([101], [[2, 4, 4]]),
                 ([201], [[1, 16, 16]]),
@@ -243,10 +244,12 @@ def test_audio_only_replay(npu_state):
     try:
         _capture(manager)
         with torch.inference_mode():
-            for lengths in ([200], [150, 100], [200]):
+            for lengths in ([200], [80, 250], [150, 100], [200]):
                 inputs = _audio_inputs(lengths, 1)
+                hits = manager.graph_hits
                 actual = manager.execute(inputs)
                 assert actual is not None
+                assert manager.graph_hits == hits + len(lengths)
                 for got, ref in zip(actual, _eager_audio(tower, inputs)):
                     torch.testing.assert_close(got, ref, rtol=0.016, atol=0.002)
     finally:
