@@ -3430,11 +3430,10 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             architectures=[llm_arch],
         )
 
+        extra = vllm_config.additional_config or {}
+        per_request_rope = extra.get("enable_per_request_rope", extra.get("minicpmo_request_rope", False))
         self.rope_row_offsets: torch.Tensor | None
-        if (
-            current_omni_platform.is_npu()
-            and (vllm_config.additional_config or {}).get("minicpmo_request_rope") is True
-        ):
+        if current_omni_platform.is_npu() and per_request_rope is True:
             self._init_request_rope(vllm_config)
         else:
             self.rope_row_offsets = None
@@ -3442,7 +3441,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         embed_dim = self.llm.config.hidden_size
 
         # Initialize 3D Resampler
-        self.resampler_max_frames = int((vllm_config.additional_config or {}).get("minicpmo_resampler_max_frames", 0))
+        self.resampler_max_frames = int(extra.get("minicpmo_resampler_max_frames", 0))
         if self.vpm is not None:
             vision_dim = self.vpm.embed_dim
             self.resampler = Resampler(
@@ -4004,6 +4003,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
                 cache_buckets=getattr(config, "duplex_audio_encoder_cuda_graph_cache_buckets", None),
                 page_positions=self._duplex_audio_kv_page_positions(),
                 pinned_h2d=getattr(config, "duplex_audio_encoder_pinned_h2d", False) is True,
+                isolated_pool=getattr(config, "duplex_overlap_encoders", False) is True,
             )
             wrapper.capture()
         except Exception:
@@ -4012,11 +4012,12 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         self._duplex_audio_cuda_graph_encoder = wrapper
         logger.info(
             "Captured MiniCPM-o streaming audio encoder CUDA graphs: unit_frames=%d batch_sizes=%s "
-            "cache_buckets=%s pinned_h2d=%s, took %.2f GiB",
+            "cache_buckets=%s pinned_h2d=%s isolated_pool=%s, took %.2f GiB",
             unit_frames,
             wrapper.batch_sizes,
             wrapper.cache_buckets,
             wrapper.pinned_h2d,
+            wrapper.isolated_pool,
             (torch.accelerator.memory_allocated(self.apm.conv1.weight.device) - allocated) / (1 << 30),
         )
         return True

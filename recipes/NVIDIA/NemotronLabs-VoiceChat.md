@@ -300,4 +300,6 @@ sessions fall back to eager stepping.
   active session and does not support barge-in. Tool execution remains
   client-owned: the server emits function-call events, accepts a validated
   `function_call_output`, and resumes the live model with the returned result;
-  it does not execute arbitrary tools itself.
+  it does not execute arbitrary tools itself. With `tool_input_policy: realtime`,
+  client audio is dropped while the call and the returned result are decoded.
+  The default buffered policy retains and replays that input instead.

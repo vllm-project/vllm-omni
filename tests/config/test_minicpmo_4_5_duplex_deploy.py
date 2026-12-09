@@ -7,9 +7,11 @@ from copy import deepcopy
 from pathlib import Path
 
 import pytest
+import yaml
 
 from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.config.omni_config import VllmOmniConfig
+from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
 from vllm_omni.config.stage_config import (
     _apply_platform_overrides,
     load_deploy_config,
@@ -54,6 +56,20 @@ def _resolve_stages(monkeypatch, platform: str, deploy_name: str = _DEPLOY):
 def test_duplex_cuda_profile(monkeypatch, deploy_name) -> None:
     config, stages = _resolve_stages(monkeypatch, "cuda", deploy_name)
     assert config.session_mode == "duplex"
+    assert config.duplex_session.max_sessions == 16
+    assert all(s.yaml_engine_args["duplex_max_sessions"] == 16 for s in stages)
+    thinker = stages[0].yaml_engine_args
+    assert thinker["speculative_config"]["prompt_lookup_min"] == 1
+    assert thinker["compilation_config"]["cudagraph_mode"] == "FULL"
+    assert thinker["additional_config"] == {
+        "ar_default_generation_min_batch_size": 4,
+        "generation_max_wait_ms": 8,
+        "generation_always_wait_target_batch": True,
+    }
+    assert stages[1].yaml_engine_args["hf_overrides"] == {
+        "duplex_talker_nonterminal_graph": True,
+        "duplex_talker_backbone_graph": True,
+    }
     assert [s.yaml_engine_args["use_v2_model_runner"] for s in stages] == [True, True, True]
     assert stages[1].yaml_engine_args["attention_backend"] == "FLASH_ATTN"
     assert [s.yaml_engine_args["async_chunk"] for s in stages] == [True, True, True]
@@ -63,18 +79,159 @@ def test_duplex_cuda_profile(monkeypatch, deploy_name) -> None:
     assert stages[1].yaml_engine_args["async_scheduling"] is False
     assert stages[2].yaml_engine_args.get("async_scheduling") is not False
     assert [s.yaml_engine_args["max_num_seqs"] for s in stages] == [64, 64, 64]
-    assert config.duplex_session.max_sessions == 16
     assert stages[1].yaml_engine_args["kv_cache_memory_bytes"] == 4 * 1024**3
     options = stages[0].yaml_engine_args.get("hf_overrides", {})
     if deploy_name == "minicpmo_4_5_duplex_h200.yaml":
-        for flag in (
-            "duplex_incremental_fbank",
-            "vision_fused_layers",
-            "vision_cuda_graph",
-            "duplex_audio_encoder_cuda_graph",
-            "duplex_audio_encoder_pinned_h2d",
-        ):
-            assert options[flag] is True
+        assert options == {
+            "duplex_incremental_fbank": True,
+            "vision_fused_layers": True,
+            "vision_cuda_graph": True,
+            "duplex_audio_encoder_cuda_graph": True,
+            "duplex_audio_encoder_pinned_h2d": True,
+        }
+    else:
+        assert options == {
+            "vision_cuda_graph": True,
+            "duplex_overlap_encoders": True,
+        }
+
+
+@pytest.mark.parametrize("platform", ["cpu", "cuda", "npu", "rocm", "xpu", "musa"])
+@pytest.mark.parametrize("path", sorted(Path(get_deploy_config_path(_DEPLOY)).parent.glob("minicpmo_4_5*.yaml")))
+def test_platform_hf_overrides_replace_the_shared_map(path, platform):
+    raw = resolve_deploy_yaml(path)
+    shared = {stage["stage_id"]: stage for stage in raw["stages"]}
+    platform_stages = raw.get("platforms", {}).get(platform, {}).get("stages", ())
+    overlays = {stage["stage_id"]: stage for stage in platform_stages}
+    resolved = _apply_platform_overrides(load_deploy_config(path), platform)
+    for stage in resolved.stages:
+        overlay = overlays.get(stage.stage_id, {})
+        expected = shared[stage.stage_id].get("hf_overrides", overlay.get("hf_overrides_defaults"))
+        expected = overlay.get("hf_overrides", expected)
+        assert stage.engine_extras.get("hf_overrides") == expected
+
+
+@pytest.mark.parametrize(
+    ("shared", "platform", "expected"),
+    [
+        ({}, None, {}),
+        ({"vision_cuda_graph": False}, None, {"vision_cuda_graph": False}),
+        ({"vision_cuda_graph": True}, {}, {}),
+        ({"vision_cuda_graph": True}, {"encoder_cuda_graph": False}, {"encoder_cuda_graph": False}),
+    ],
+)
+def test_custom_duplex_cuda_encoder_settings(tmp_path, monkeypatch, shared, platform, expected):
+    profile: dict[str, object] = {
+        "base_config": str(get_deploy_config_path(_DEPLOY)),
+        "stages": [{"stage_id": 0, "hf_overrides": shared}],
+    }
+    if platform is not None:
+        profile["platforms"] = {"cuda": {"stages": [{"stage_id": 0, "hf_overrides": platform}]}}
+    path = tmp_path / "derived.yaml"
+    path.write_text(yaml.safe_dump(profile))
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    config = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, deploy_config_path=str(path))
+    assert config.stage_by_id(0).model_config.hf_overrides == expected
+
+
+@pytest.mark.parametrize("shared_hf", [None, {"shared_only": True}])
+@pytest.mark.parametrize("clear", [False, True])
+def test_nested_cuda_engine_extras_override_duplex_defaults(tmp_path, monkeypatch, clear, shared_hf):
+    hf = {} if clear else {"vision_cuda_graph": False}
+    scheduling = {} if clear else {"generation_max_wait_ms": 0, "generation_min_batch_size": 1}
+    shared_stage: dict = {"stage_id": 0, "additional_config": {"shared_key": 2}}
+    if shared_hf is not None:
+        shared_stage["hf_overrides"] = shared_hf
+    profile = {
+        "base_config": str(get_deploy_config_path(_DEPLOY)),
+        "stages": [shared_stage],
+        "platforms": {
+            "cuda": {
+                "stages": [{"stage_id": 0, "engine_extras": {"hf_overrides": hf, "additional_config": scheduling}}]
+            }
+        },
+    }
+    path = tmp_path / "derived.yaml"
+    path.write_text(yaml.safe_dump(profile))
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    thinker = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, deploy_config_path=str(path)).stage_by_id(0)
+    assert thinker.model_config.hf_overrides == hf
+    assert thinker.runtime_config.additional_config == (
+        {}
+        if clear
+        else {
+            "ar_default_generation_min_batch_size": 4,
+            "generation_always_wait_target_batch": True,
+            "shared_key": 2,
+            **scheduling,
+        }
+    )
+
+
+@pytest.mark.parametrize("parent_nested", [False, True], ids=["flat-parent", "nested-parent"])
+@pytest.mark.parametrize("clear", [False, True], ids=["override", "clear"])
+def test_inherited_cuda_engine_extras(tmp_path, monkeypatch, parent_nested, clear):
+    parent_settings = {
+        "hf_overrides": {"vision_cuda_graph": True},
+        "additional_config": {"generation_min_batch_size": 4, "generation_max_wait_ms": 8},
+    }
+    parent_stage: dict = {"stage_id": 0, "engine_extras": {"max_model_len": 4096}}
+    if parent_nested:
+        parent_stage["engine_extras"].update(parent_settings)
+    else:
+        parent_stage.update(parent_settings)
+    parent = tmp_path / "parent.yaml"
+    parent.write_text(
+        yaml.safe_dump(
+            {
+                "base_config": str(get_deploy_config_path(_DEPLOY)),
+                "platforms": {"cuda": {"stages": [parent_stage]}},
+            }
+        )
+    )
+    hf = {} if clear else {"vision_cuda_graph": False}
+    scheduling = {} if clear else {"generation_max_wait_ms": 0}
+    child_stage = {"stage_id": 0, "engine_extras": {"hf_overrides": hf, "additional_config": scheduling}}
+    child = tmp_path / "child.yaml"
+    child.write_text(yaml.safe_dump({"base_config": parent.name, "platforms": {"cuda": {"stages": [child_stage]}}}))
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    child_config = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, deploy_config_path=str(child))
+    thinker = child_config.stage_by_id(0)
+    assert thinker.model_config.hf_overrides == hf
+    assert thinker.runtime_config.additional_config == (
+        {}
+        if clear
+        else {
+            "ar_default_generation_min_batch_size": 4,
+            "generation_always_wait_target_batch": True,
+            "generation_min_batch_size": 4,
+            "generation_max_wait_ms": 0,
+        }
+    )
+    assert thinker.scheduler_config.max_model_len == 4096
+
+
+@pytest.mark.parametrize("pipeline", ["minicpmo_4_5", "realtime_venus_omni", "sage_interaction"])
+@pytest.mark.parametrize("custom", [False, True], ids=["stock", "custom"])
+def test_turn_cuda_stage_settings(tmp_path, monkeypatch, pipeline, custom):
+    path = Path(get_deploy_config_path(f"{pipeline}_turn.yaml"))
+    thinker_hf = {"vision_cuda_graph": True} if custom else {}
+    scheduling = {"generation_min_batch_size": 1, "generation_max_wait_ms": 0} if custom else {}
+    talker_hf = {"duplex_talker_backbone_graph": False} if custom else {}
+    if custom:
+        stages = [
+            {"stage_id": 0, "hf_overrides": thinker_hf, "additional_config": scheduling},
+            {"stage_id": 1, "hf_overrides": talker_hf},
+        ]
+        profile = {"base_config": str(path), "stages": stages}
+        path = tmp_path / "turn.yaml"
+        path.write_text(yaml.safe_dump(profile))
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    config = VllmOmniConfig.from_pipeline_config(OMNI_PIPELINES[pipeline], deploy_config_path=str(path))
+    thinker = config.stage_by_id(0)
+    assert thinker.model_config.hf_overrides == thinker_hf
+    assert thinker.runtime_config.additional_config == scheduling
+    assert config.stage_by_id(1).model_config.hf_overrides == talker_hf
 
 
 def test_duplex_rocm_profile_preserves_shared_contract(monkeypatch) -> None:
@@ -91,9 +248,16 @@ def test_duplex_rocm_profile_preserves_shared_contract(monkeypatch) -> None:
     assert structured.stage_by_id(2).model_config.enforce_eager is True
 
 
-def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
-    config, stages = _resolve_stages(monkeypatch, "npu", "minicpmo_4_5_2gpu.yaml")
+@pytest.mark.parametrize(
+    ("deploy_name", "mode"), [("minicpmo_4_5_2device.yaml", "duplex"), ("minicpmo_4_5_2device_turn.yaml", "turn")]
+)
+def test_two_card_deploy_inherits_common_npu_settings(monkeypatch, deploy_name, mode) -> None:
+    config, stages = _resolve_stages(monkeypatch, "npu", deploy_name)
+    assert config.session_mode == mode
     thinker, talker, vocoder = stages
+    assert thinker.yaml_engine_args["enable_prefix_caching"] is (mode == "turn")
+    assert thinker.yaml_engine_args["additional_config"]["enable_per_request_rope"] is (mode == "duplex")
+    assert thinker.yaml_engine_args["additional_config"]["minicpmo_prefill_precapture"] is True
     assert thinker.yaml_engine_args["max_model_len"] == 40960
     assert thinker.yaml_runtime["env"]["MINICPMO_NPU_DSPARK_NATIVE_GATHER"] == "1"
     assert thinker.yaml_engine_args["interleave_mm_strings"] is True
@@ -128,6 +292,9 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
     }
     assert extra.keys().isdisjoint(coalescing)
     vocoder_options = vocoder.yaml_engine_args["additional_config"]
+    assert vocoder_options["minicpmo_vocoder_replica_route"] == "adaptive_secondary"
+    if mode == "turn":
+        assert vocoder_options["code2wav_secondary_max_inflight"] == 12
     assert {key: vocoder_options[key] for key in coalescing} == coalescing
 
 
@@ -138,7 +305,7 @@ def test_two_card_prefill_startup_uses_private_markers(monkeypatch) -> None:
     with npu_prefill_startup_environment(get_deploy_config_path(_DEPLOY)):
         assert all(key not in os.environ for key in keys)
 
-    with npu_prefill_startup_environment(get_deploy_config_path("minicpmo_4_5_2gpu.yaml")):
+    with npu_prefill_startup_environment(get_deploy_config_path("minicpmo_4_5_2device.yaml")):
         thinker, talker = (Path(os.environ[key]) for key in keys)
         assert thinker.parent == talker.parent and thinker != talker
         assert not thinker.exists() and not talker.exists()
@@ -148,9 +315,11 @@ def test_two_card_prefill_startup_uses_private_markers(monkeypatch) -> None:
     assert not talker.parent.exists()
 
 
-@pytest.mark.parametrize(("cards", "code2wav_device"), [(2, "1"), (3, "2")])
-def test_multigpu_deploy_inherits_cuda_serving_defaults(monkeypatch, cards, code2wav_device) -> None:
-    config, stages = _resolve_stages(monkeypatch, "cuda", f"minicpmo_4_5_{cards}gpu.yaml")
+@pytest.mark.parametrize(
+    ("deploy_name", "code2wav_device"), [("minicpmo_4_5_2device.yaml", "1"), ("minicpmo_4_5_3gpu.yaml", "2")]
+)
+def test_multigpu_deploy_inherits_cuda_serving_defaults(monkeypatch, deploy_name, code2wav_device) -> None:
+    config, stages = _resolve_stages(monkeypatch, "cuda", deploy_name)
     thinker, talker, vocoder = stages
     assert config.duplex_session.max_sessions == 16
     assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [64, 64, 16]
@@ -173,7 +342,7 @@ def test_two_card_deploy_accepts_single_vocoder_stage_override(monkeypatch) -> N
     monkeypatch.setattr(current_omni_platform, "device_name", "npu")
     config = VllmOmniConfig.from_pipeline_config(
         MINICPMO_4_5_PIPELINE,
-        user_deploy_config=load_deploy_config(get_deploy_config_path("minicpmo_4_5_2gpu.yaml")),
+        user_deploy_config=load_deploy_config(get_deploy_config_path("minicpmo_4_5_2device.yaml")),
         cli_overrides={"stage_2_devices": "0", "stage_2_num_replicas": 1},
     )
     assert [(s.runtime_config.devices, s.runtime_config.num_replicas) for s in config.stage_configs] == [
@@ -249,7 +418,7 @@ def test_platform_connector_overlay_preserves_inherited_options(tmp_path, monkey
         ("npu", _DEPLOY, {}, "mr1", False),
         ("npu", _DEPLOY, {"stage_0_additional_config": {COLOCATED_NPU_DUPLEX_KEY: False}}, "default", False),
         ("npu", _DEPLOY, {"stage_2_devices": "1"}, "default", False),
-        ("npu", "minicpmo_4_5_2gpu.yaml", {}, "default", False),
+        ("npu", "minicpmo_4_5_2device.yaml", {}, "default", False),
         ("cuda", _DEPLOY, {}, "default", False),
     ],
 )
