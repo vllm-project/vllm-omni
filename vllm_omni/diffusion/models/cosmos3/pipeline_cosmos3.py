@@ -1601,6 +1601,9 @@ class Cosmos3OmniDiffusersPipeline(
     # Checkpoint adapters use this hook before model-specific weight loading.
     remap_checkpoint_key = _remap_ckpt_key
 
+    supports_weight_reload = True
+    supports_inplace_weight_reload = True
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Stream-remap checkpoint weights and load via AutoWeightsLoader.
 
@@ -1653,7 +1656,7 @@ class Cosmos3OmniDiffusersPipeline(
                     f"the checkpoint is missing sound weights for {missing}. "
                     "Use a sound-capable transformer checkpoint."
                 )
-        if getattr(self.transformer, "action_gen", False):
+        if not getattr(self, "_initial_weights_loaded", False) and getattr(self.transformer, "action_gen", False):
             action_markers = ("action_proj_in.", "action_proj_out.", "action_modality_embed")
             missing = [
                 marker.rstrip(".")
@@ -1667,6 +1670,7 @@ class Cosmos3OmniDiffusersPipeline(
                     f"the checkpoint is missing action weights for {missing}. "
                     "Use an action-capable transformer checkpoint."
                 )
+        self._initial_weights_loaded = True
         return loaded
 
     def predict_noise(self, **kwargs) -> torch.Tensor | tuple[torch.Tensor, ...] | IntermediateTensors:

@@ -71,10 +71,14 @@ def eager_attention(
     and the later suffix pass without rebuilding it. The softmax is evaluated
     in float32, then cast back to the query dtype for reference parity.
     """
-    key_states = repeat_kv(key_states, num_kv_groups)
-    value_states = repeat_kv(value_states, num_kv_groups)
-    attn_weights = torch.matmul(query_states, key_states.transpose(2, 3)) * scaling
+    mask = None
     if attention_mask is not None:
-        attn_weights = attn_weights + attention_mask[:, :, :, : key_states.shape[-2]]
-    attn_weights = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query_states.dtype)
-    return torch.matmul(attn_weights, value_states)
+        mask = attention_mask[:, :, :, : key_states.shape[-2]].to(dtype=query_states.dtype)
+    return F.scaled_dot_product_attention(
+        query_states,
+        key_states,
+        value_states,
+        attn_mask=mask,
+        scale=scaling,
+        enable_gqa=(num_kv_groups > 1),
+    )

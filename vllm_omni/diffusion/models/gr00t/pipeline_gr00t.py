@@ -188,18 +188,38 @@ class Gr00tN1d7Pipeline(nn.Module):
     def reset(self) -> dict[str, Any]:
         return self.policy.reset() or {}
 
+    supports_weight_reload = True
+    supports_inplace_weight_reload = True
+
     @property
     def weights_sources(self) -> tuple[Any, ...]:
         return ()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         consumed = list(weights)
-        if consumed:
-            raise RuntimeError(
-                f"Gr00tN1d7Pipeline.load_weights received {len(consumed)} weight tensors; "
-                "weights_sources=() should prevent this. GR00T weights are loaded directly by Gr00tPolicy."
-            )
-        return set()
+        if not consumed:
+            return set()
+        target_model = getattr(self.policy, "model", self.policy)
+        params = dict(target_model.named_parameters())
+        buffers = dict(target_model.named_buffers())
+        loaded: set[str] = set()
+        for raw_name, tensor in consumed:
+            name = raw_name
+            for prefix in ("policy.model.", "policy.", "model."):
+                if name not in params and name not in buffers and name.startswith(prefix):
+                    cand = name[len(prefix) :]
+                    if cand in params or cand in buffers:
+                        name = cand
+                        break
+            if name in params:
+                with torch.no_grad():
+                    params[name].copy_(tensor.to(device=params[name].device, dtype=params[name].dtype))
+                loaded.add(name)
+            elif name in buffers:
+                with torch.no_grad():
+                    buffers[name].copy_(tensor.to(device=buffers[name].device, dtype=buffers[name].dtype))
+                loaded.add(name)
+        return loaded
 
     def _dummy_actions(self) -> dict[str, np.ndarray]:
         embodiment_value = self.policy.embodiment_tag.value
