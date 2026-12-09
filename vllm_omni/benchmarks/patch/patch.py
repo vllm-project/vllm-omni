@@ -3303,12 +3303,11 @@ async def async_request_openai_audio_speech(
                     if extent is not None:
                         data_offset, declared = extent
                         data_end = data_offset + min(declared, max(len(server_wav_bytes) - data_offset, 0))
-                        # Continuity measures playable PCM: intersect each
-                        # wire chunk with the WAV data range, so the RIFF
-                        # header and any trailing metadata chunk (a finalized
-                        # WAV may carry LIST/INFO after the data chunk) never
-                        # enter the playback accounting, and the clock starts
-                        # at the first playable byte.
+                        # Playable-PCM accounting for a WAV stream: each wire
+                        # chunk is intersected with the data range (header
+                        # and trailing metadata drop out), and both the
+                        # playback clock and TTFP start at the first playable
+                        # byte.
                         arrivals, sizes = [], []
                         pos = 0
                         for _ts, _size in zip(chunk_arrival_times_s, chunk_sizes):
@@ -3320,6 +3319,7 @@ async def async_request_openai_audio_speech(
                         if arrivals:
                             continuity_arrival_times_s = arrivals
                             continuity_chunk_sizes = sizes
+                            output.audio_ttfp = arrivals[0]
                 continuity = compute_continuity_stats(
                     chunk_arrival_times_s=continuity_arrival_times_s,
                     chunk_bytes=continuity_chunk_sizes,

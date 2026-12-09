@@ -1333,6 +1333,10 @@ async def test_continuity_starts_at_the_first_pcm_chunk_for_wav_streams(
     assert output.audio_underrun_event_count == 0
     assert output.audio_underrun_s == pytest.approx(0.0)
     assert output.audio_continuity_ok is True
+    # TTFP is the first playable byte's arrival, not the RIFF header's:
+    # the header chunk lands immediately and the first PCM chunk 0.3 s
+    # later, so the manifest-visible TTFP must carry that delay.
+    assert 0.25 <= output.audio_ttfp <= 0.45
     if not save_audio:
         return
     await patch._await_pending_audio_saves()
