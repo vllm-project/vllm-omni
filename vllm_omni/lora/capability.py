@@ -484,6 +484,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "HyNomasPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "InternVLAA1Pipeline": _not_capable("VLA action pipeline; no merged-LoRA contract"),
     "Kandinsky6TI2VAPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
+    "KandinskyImageSRPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "Krea2Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "LTX2DistilledOneStagePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "LTX2DistilledPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),

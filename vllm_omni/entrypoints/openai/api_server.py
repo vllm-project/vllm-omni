@@ -151,6 +151,7 @@ from vllm_omni.entrypoints.openai.images.helpers import (
     _get_max_edit_input_images,
     _load_input_images,
     _load_uploaded_image,
+    _max_generated_image_size_extra_args,
     _parse_json_list_form,
     _supports_segmentation,
     _update_if_not_none,
@@ -2911,6 +2912,7 @@ async def edit_images(
             system_prompt=system_prompt,
         )
         extra_args.update(edit_extra_args)
+        extra_args.update(_max_generated_image_size_extra_args(raw_request, engine_client, app_state_args))
         if extra_args:
             gen_params.extra_args = extra_args
 

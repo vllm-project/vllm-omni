@@ -55,6 +55,7 @@ from vllm_omni.model_extras.kandinsky6 import (
     get_kandinsky6_video_generation_defaults,
     preserve_kandinsky6_reference_image_size,
 )
+from vllm_omni.model_extras.kandinsky_image_sr import KANDINSKY_IMAGE_SR_EXTRA_BODY_PARAMS
 from vllm_omni.model_extras.lingbot_video import LINGBOT_VIDEO_EXTRA_BODY_PARAMS
 from vllm_omni.model_extras.ltx2 import (
     LTX_EXTRA_BODY_PARAMS,
@@ -295,6 +296,11 @@ _EXTRA_SPECS: dict[str, dict[str, Any]] = {
         # forward() returns uint8 frames already; declared for completeness.
         "output_tensor_range": "zero_to_one",
     },
+    "KandinskyImageSRPipeline": {
+        "extra_body_params": KANDINSKY_IMAGE_SR_EXTRA_BODY_PARAMS,
+        "output_tensor_range": "zero_to_one",
+        "enforces_max_generated_image_size": True,
+    },
     "HeliosPyramidPipeline": {
         "extra_body_params": HELIOS_EXTRA_BODY_PARAMS,
         "extra_output_params": HELIOS_EXTRA_OUTPUT_PARAMS,
@@ -506,6 +512,20 @@ def should_preserve_reference_image_size(
     spec = _get_spec(model_class_name)
     resolver: ReferenceImageSizeResolver | None = spec.get("reference_image_size_resolver") if spec else None
     return bool(resolver and resolver(model=model, revision=revision))
+
+
+MAX_GENERATED_IMAGE_SIZE_EXTRA_ARG = "max_generated_image_size"
+
+
+def enforces_max_generated_image_size(model_class_name: str | None) -> bool:
+    """Return whether the pipeline picks its own output size and applies ``--max-generated-image-size`` itself.
+
+    ``/v1/images/edits`` checks the limit against the requested size, which for ``size=auto`` is the input size. A
+    pipeline that then chooses a larger output (super-resolution) declares this, and the endpoint hands it the
+    limit in ``extra_args[MAX_GENERATED_IMAGE_SIZE_EXTRA_ARG]``; other pipelines never see that key.
+    """
+    spec = _get_spec(model_class_name)
+    return bool(spec and spec.get("enforces_max_generated_image_size", False))
 
 
 def should_init_extra_args_for_non_diffusion_stages(model_class_name: str | None) -> bool:
