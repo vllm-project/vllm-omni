@@ -74,6 +74,9 @@ RUN uv pip install --system -r requirements/cuda-runtime.txt --override requirem
     /tmp/gradio-pillow13/gradio-6.31.0+omni.pillow13-py3-none-any.whl \
     "vllm==${VLLM_VERSION}" \
     -e ".[dev]"
+# The v0.34 base carries FlashInfer 0.7.3 kernel wheels; match them to the
+# flashinfer-python installed above, as vLLM's own Dockerfile does.
+RUN flashinfer download-kernels
 # Rebuild LMCache against the selected Torch ABI instead of relying on a
 # precompiled connector wheel with the same Python package version.
 RUN uv pip install --system -r requirements/cuda-runtime.txt --override requirements/cuda-telemetry-overrides.txt \
