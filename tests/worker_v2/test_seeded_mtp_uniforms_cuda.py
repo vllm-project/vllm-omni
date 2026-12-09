@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """The fused noise must retain native values, stream positions and row identity."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -65,12 +67,43 @@ def test_resumed_large_rng_offset_keeps_high_counter_bits():
     assert torch.equal(native.get_state(), fused.get_state())
 
 
-def test_same_padded_batch_reuses_seeded_uniform_kernel():
+def test_one_row_warmup_covers_larger_and_padded_batches(monkeypatch):
+    from vllm_omni.worker_v2.model_states.mtp_model_state import MTPState
     from vllm_omni.worker_v2.model_states.seeded_mtp_uniforms import _seeded_uniform_kernel
 
-    output = torch.empty((8, 15, 2048), device="cuda", dtype=torch.float32)
-    metadata = torch.zeros((8, 2), device="cuda", dtype=torch.int64)
-    launch = _seeded_uniform_kernel[(8, 15, 8)]
-    compiled = launch(output, metadata, 7, 15, 256)
-    for active_rows in (8, 7, 8):
-        assert launch(output, metadata, active_rows, 15, 256) is compiled
+    compiled = []
+    run = _seeded_uniform_kernel.run
+
+    def record_launch(*args, **kwargs):
+        kernel = run(*args, **kwargs)
+        compiled.append(kernel)
+        return kernel
+
+    monkeypatch.setattr(_seeded_uniform_kernel, "run", record_launch)
+    model = SimpleNamespace(
+        mtp=lambda: None,
+        mtp_output_key="audio",
+        mtp_sample_uniforms=True,
+        mtp_sample_uniforms_preserve_eager_stream=True,
+        mtp_fused_seeded_uniforms=True,
+        mtp_sample_steps=15,
+        mtp_sample_vocab_size=2048,
+    )
+    device = torch.device("cuda:0")
+    owner = SimpleNamespace(
+        model=model,
+        device=device,
+        dtype=torch.float32,
+        _embed_dim=1,
+        scheduler_config=SimpleNamespace(max_num_seqs=8),
+        vllm_config=SimpleNamespace(compilation_config=None),
+    )
+    default_rng = torch.cuda.get_rng_state(device)
+    state = MTPState(owner)
+    (warmed,) = compiled
+    assert torch.equal(torch.cuda.get_rng_state(device), default_rng)
+    generators = [torch.Generator(device=device).manual_seed(i) for i in range(8)]
+    for active_rows, padded_rows in ((3, 4), (8, 8), (7, 8)):
+        compiled.clear()
+        state._prepare_mtp_sample_uniforms(generators[:active_rows], padded_rows)
+        assert len(compiled) == 1 and compiled[0] is warmed

@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from vllm_omni.model_executor.models.minicpmo_4_5 import minicpmo_4_5_omni as omni
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.duplex_prompt_snapshot import unpack_duplex_prompt_ids
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
 from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
 
@@ -296,8 +297,10 @@ def test_row_ledger_uses_live_batch_after_replay(mocker):
         torch.testing.assert_close(out.multimodal_outputs["latent_positions"], batch.positions[:, None])
 
 
-def test_mrv2_thinker_duplex_output_and_prompt_rows(mocker):
+@pytest.mark.parametrize("pack_prompt_ids", [False, True])
+def test_mrv2_thinker_duplex_output_and_prompt_rows(mocker, pack_prompt_ids):
     model = _model(mocker, session="duplex")
+    model._colocated_npu_duplex = pack_prompt_ids
     runner = OmniGPUModelRunner.__new__(OmniGPUModelRunner)
     runner._snapshot_prefix_cache_model_policy(model)
     assert runner._omni_cache_policy.native_kv_cache_only
@@ -321,6 +324,7 @@ def test_mrv2_thinker_duplex_output_and_prompt_rows(mocker):
                 "duplex_explicit_reply": True,
                 "text_input": True,
                 "data_plane": True,
+                "payload": {"realtime_item_id": "current-commit"},
                 "special_token_ids": {"tts_bos_token_id": 151703, "turn_start_token_id": 151644},
             }
         },
@@ -334,7 +338,10 @@ def test_mrv2_thinker_duplex_output_and_prompt_rows(mocker):
     )
     assert out.text_hidden_states is hidden
     assert out.multimodal_outputs["latent"] is hidden
-    assert out.multimodal_outputs["duplex_prompt_token_ids"] == [[1, 2, 3], None]
+    prompt, missing_prompt = out.multimodal_outputs["duplex_prompt_token_ids"]
+    assert isinstance(prompt, bytes if pack_prompt_ids else list)
+    assert unpack_duplex_prompt_ids(prompt) == [1, 2, 3]
+    assert missing_prompt is None
     assert out.multimodal_outputs["duplex_text_input"] == [True, False]
     assert out.multimodal_outputs["duplex_explicit_reply"] == [True, False]
     assert "tts_bos_token_id" in out.multimodal_outputs["meta"]
@@ -345,7 +352,7 @@ def test_mrv2_thinker_duplex_output_and_prompt_rows(mocker):
     # Host-only metadata: a device tensor would cost a blocking H2D per row and key.
     assert out.multimodal_outputs["meta"]["tts_bos_token_id"][0].device.type == "cpu"
     item_key = "duplex_input_item_id_utf8"
-    assert [row.numel() for row in out.multimodal_outputs["meta"][item_key]] == [0, 0]
+    assert [bytes(row.tolist()) for row in out.multimodal_outputs["meta"][item_key]] == [b"current-commit", b""]
 
     batch.is_prefilling_np = np.array([False, True])
     batch.num_computed_prefill_tokens_np[1] = 4

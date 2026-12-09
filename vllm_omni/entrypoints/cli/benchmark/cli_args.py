@@ -766,7 +766,7 @@ def preprocess_serve_args(args: argparse.Namespace) -> None:
             raise ValueError("Omni-DuplexEval requires --backend openai-realtime-duplex --endpoint /v1/realtime")
         if args.duplex_eval_evaluate and not args.duplex_eval_judge_model:
             raise ValueError("Omni-DuplexEval evaluation requires --duplex-eval-judge-model")
-        for name in ("ignore_eos", "profile", "skip_tokenizer_init", "probe_request_rate"):
+        for name in ("ignore_eos", "skip_tokenizer_init", "probe_request_rate"):
             if getattr(args, name, False):
                 raise ValueError(f"Omni-DuplexEval does not support --{name.replace('_', '-')}")
         if "num_prompts" not in getattr(args, "explicit_keys", ()):
