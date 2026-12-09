@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from vllm.config import VllmConfig
 from vllm.config.weight_transfer import WeightTransferConfig
 from vllm.distributed.weight_transfer.ipc_engine import IPCWeightTransferEngine
+from vllm.lora import lora_model
 
 from tests.diffusion.lora.test_merged_manager import _request
 from vllm_omni.diffusion.lora.manager import DiffusionLoRAManager
@@ -22,6 +25,7 @@ def _engine(model, monkeypatch):
     )
     engine.lora_manager = manager
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(lora_model, "PIN_MEMORY", False)
     return engine
 
 
@@ -170,12 +174,21 @@ def test_failed_session_cleanup_logs_warning_with_exc_info_without_masking_root_
     def receive(receiver, info):
         receiver.model.load_weights((name, request.lora_tensors[name]) for name in info.names)
 
+    def fail_close():
+        raise RuntimeError("cleanup close boom")
+
+    prepare = engine.lora_manager.prepare_merged_adapter
+
+    def prepare_with_pending_cleanup(adapter):
+        try:
+            return prepare(adapter)
+        except ValueError:
+            # Finish checks transfer completeness before preparing the adapter.
+            engine._packed_consumer = SimpleNamespace(close=fail_close)
+            raise
+
     monkeypatch.setattr(IPCWeightTransferEngine, "receive_weights", receive)
-    monkeypatch.setattr(
-        engine._packed_importer,
-        "close",
-        lambda: (_ for _ in ()).throw(RuntimeError("cleanup close boom")),
-    )
+    monkeypatch.setattr(engine.lora_manager, "prepare_merged_adapter", prepare_with_pending_cleanup)
 
     engine.start_weight_update()
     engine.update_weights(_payload(request, [next(iter(request.lora_tensors))]))
@@ -188,6 +201,7 @@ def test_failed_session_cleanup_logs_warning_with_exc_info_without_masking_root_
     assert cleanup_logs[0].exc_info is not None
     assert engine.model is model
     assert not engine._staged.tensors
+    assert engine._packed_consumer is None
 
 
 def test_post_commit_cleanup_failure_logs_warning_and_keeps_committed_policy_usable(pipeline, monkeypatch, caplog):
@@ -212,30 +226,35 @@ def test_post_commit_cleanup_failure_logs_warning_and_keeps_committed_policy_usa
 
         # Arm cleanup failures right before finish_weight_update so they trigger
         # strictly after commit_merged_adapter succeeds.
-        fail_once = {"close": True, "reset": True}
+        fail_reset = True
+        commit = engine.lora_manager.commit_merged_adapter
         orig_reset = engine.reset_weight_update_target
 
-        def flaky_close():
-            if fail_once["close"]:
-                fail_once["close"] = False
-                raise RuntimeError("post-commit close boom")
+        def fail_close():
+            raise RuntimeError("post-commit close boom")
+
+        def commit_with_pending_cleanup(*args, **kwargs):
+            commit(*args, **kwargs)
+            engine._packed_consumer = SimpleNamespace(close=fail_close)
 
         def flaky_reset():
+            nonlocal fail_reset
             orig_reset()
-            if fail_once["reset"]:
-                fail_once["reset"] = False
+            if fail_reset:
+                fail_reset = False
                 raise RuntimeError("post-commit worker reset boom")
 
-        monkeypatch.setattr(engine._packed_importer, "close", flaky_close)
-        monkeypatch.setattr(engine, "reset_weight_update_target", flaky_reset)
-
-        # Committed policy must not be falsely reported as aborted on cleanup failure.
-        worker.finish_weight_update()
+        with monkeypatch.context() as cleanup:
+            cleanup.setattr(engine.lora_manager, "commit_merged_adapter", commit_with_pending_cleanup)
+            cleanup.setattr(engine, "reset_weight_update_target", flaky_reset)
+            # Committed policy must not be falsely reported as aborted on cleanup failure.
+            worker.finish_weight_update()
 
     assert worker._weight_update_active is False
     assert not torch.equal(model.transformer.gate_up.weight, base)
     assert any("post-commit close boom" in rec.message and rec.exc_info is not None for rec in caplog.records)
     assert any("post-commit worker reset boom" in rec.message and rec.exc_info is not None for rec in caplog.records)
+    assert engine._packed_consumer is None
 
     # Engine and worker remain usable for the next session.
     worker.start_weight_update()

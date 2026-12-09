@@ -614,14 +614,13 @@ class OmniARModelRunner(OmniGPUModelRunner):
         return self._finalize_runner_output(output, idle=False)
 
     def _uses_scheduler_speculative_payload(self) -> bool:
+        if not getattr(self.model_config, "async_chunk", False):
+            return False
+        spec = self.speculative_config
         return (
-            bool(getattr(self.model_config, "async_chunk", False))
-            and (
-                (self._shares_drafter_aux_output() and self.speculative_config.use_dflash())
-                or self._uses_draft_free_speculative_payload()
-            )
-            and (self._omni_data_plane is None or uses_native_qwen3_omni_resumable(self.model_config))
-        )
+            (self._shares_drafter_aux_output() and spec is not None and spec.method == "dflash")
+            or self._uses_draft_free_speculative_payload()
+        ) and (self._omni_data_plane is None or uses_native_qwen3_omni_resumable(self.model_config))
 
     def _uses_draft_free_speculative_payload(self) -> bool:
         # The span is built from rejection-sampler output, so ngram_gpu needs

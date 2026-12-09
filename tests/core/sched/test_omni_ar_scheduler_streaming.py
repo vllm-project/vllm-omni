@@ -30,12 +30,12 @@ from vllm.config import CacheConfig, DeviceConfig, SchedulerConfig, VllmConfig
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler as VLLMScheduler
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
 from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
-from vllm.v1.engine import EngineCoreRequestType, FinishReason
+from vllm.v1.engine import EngineCoreOutput, EngineCoreRequestType, FinishReason
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARAsyncScheduler, OmniARScheduler
 from vllm_omni.core.sched.output import OmniNewRequestData
@@ -81,11 +81,24 @@ def _make_scheduler(*, stage_id: int = 0, session_mode: str = "turn") -> OmniARS
         model_config=SimpleNamespace(stage_id=stage_id, session_mode=session_mode),
     )
     sched.num_waiting_for_streaming_input = 0
-    sched.log_stats = False
+    sched.collect_stats = False
     # Upstream Scheduler.__init__ resolves hash_block_size = block_size (16 by
     # default); the super()._update_request_as_session call at the pinned
     # target truncates session.block_hashes with it.
     sched.hash_block_size = 16
+    # The pinned Scheduler.__init__ derives num_sampled_tokens_per_step from
+    # the runner type (0 only for pooling / diffusion); an AR stage-0 session
+    # samples one token per step and the session-update path reads it directly.
+    sched.num_sampled_tokens_per_step = 1
+    # The pinned Scheduler.__init__ wires the encoder-cache connector (None
+    # unless EC is configured); the inherited add_request path reads it.
+    sched.ec_connector = None
+    # Upstream _update_request_as_session reads max_model_len (and appends to
+    # dropped_streaming_updates on overflow) unguarded; tests that exercise
+    # overflow semantics override max_model_len after _make_scheduler.
+    sched.max_model_len = 512
+    sched.dropped_streaming_updates = []
+    sched.queued_workload_tally = None
     sched.chunk_transfer_adapter = None
     # vLLM 0.34 Scheduler state reached via the inherited upstream requeue /
     # cleanup paths; __new__ bypasses the __init__ that creates them.
@@ -96,6 +109,9 @@ def _make_scheduler(*, stage_id: int = 0, session_mode: str = "turn") -> OmniARS
     sched._free_request_blocks = MagicMock()
     sched.encoder_cache_manager = MagicMock()
     sched._inflight_prefills = set()
+    # Upstream _free_blocks discards the freed id from this set; it starts
+    # empty and stays so without a KV connector.
+    sched._kv_transfer_req_ids = set()
     sched._outputs_awaiting_stage_payload = {}
     return sched
 
@@ -341,6 +357,9 @@ def _run_resumable_segment_stop(
     model_runner_output.sampled_token_ids = [[42]]
     model_runner_output.logprobs = None
     model_runner_output.prompt_logprobs_dict = {}
+    # The pin added this field to ModelRunnerOutput; a spec'd mock must carry
+    # the real default or .get() returns a child mock instead of None.
+    model_runner_output.prompt_token_id_logprobs_dict = {}
     model_runner_output.pooler_output = None
     model_runner_output.num_nans_in_logits = None
     model_runner_output.kv_connector_output = None
@@ -522,6 +541,9 @@ def test_running_decode_step_without_inter_stage_payload_does_not_raise(
     model_runner_output.sampled_token_ids = [new_token_ids]
     model_runner_output.logprobs = None
     model_runner_output.prompt_logprobs_dict = {}
+    # The pin added this field to ModelRunnerOutput; a spec'd mock must carry
+    # the real default or .get() returns a child mock instead of None.
+    model_runner_output.prompt_token_id_logprobs_dict = {}
     model_runner_output.pooler_output = None
     model_runner_output.num_nans_in_logits = None
     model_runner_output.kv_connector_output = None
@@ -622,6 +644,9 @@ def test_stale_async_frame_is_dropped_before_output_processing() -> None:
     model_runner_output.sampled_token_ids = [[42]]
     model_runner_output.logprobs = None
     model_runner_output.prompt_logprobs_dict = {}
+    # The pin added this field to ModelRunnerOutput; a spec'd mock must carry
+    # the real default or .get() returns a child mock instead of None.
+    model_runner_output.prompt_token_id_logprobs_dict = {}
     model_runner_output.pooler_output = None
     model_runner_output.multimodal_outputs = None
     model_runner_output.inter_stage_outputs = [{"hidden": object()}]
@@ -699,6 +724,9 @@ def test_legacy_stale_async_marker_bypasses_real_placeholder_accounting() -> Non
     model_runner_output.sampled_token_ids = [[42]]
     model_runner_output.logprobs = None
     model_runner_output.prompt_logprobs_dict = {}
+    # The pin added this field to ModelRunnerOutput; a spec'd mock must carry
+    # the real default or .get() returns a child mock instead of None.
+    model_runner_output.prompt_token_id_logprobs_dict = {}
     model_runner_output.pooler_output = None
     model_runner_output.multimodal_outputs = None
     model_runner_output.inter_stage_outputs = None
@@ -2017,6 +2045,60 @@ def test_queued_streaming_update_that_overflows_does_not_return_to_admission() -
     sched._free_request.assert_not_called()
 
 
+def test_queued_overflow_discards_later_queued_append() -> None:
+    """Upstream's stop loop tries the next queued update whenever one is not
+    applied. An Omni overflow is terminal, so the append queued behind it must
+    be discarded without changing the finished session."""
+    sched = _make_admission_scheduler(max_model_len=5)
+    session = _make_request()
+    sched.requests[session.request_id] = session
+    session.num_computed_tokens = 3
+    later_append = _make_update([30])  # fits on its own: 3 + 1 + 1 sampled <= 5
+    _make_queued_stop(session, _make_update([10, 20]))
+    session.streaming_queue.append(later_append)
+
+    finished = sched._handle_stopped_request(session)
+
+    assert finished is True
+    assert not session.streaming_queue
+    assert session.prompt_token_ids == [1, 2, 3]
+    assert list(session._all_token_ids) == [1, 2, 3]
+    assert session.status == RequestStatus.FINISHED_ERROR
+    assert session.resumable is False
+    assert len(sched.waiting) == 0
+    assert len(sched.kv_holding_waiting) == 0
+    assert "context_length_exceeded: " in sched._streaming_context_overflow[session.request_id][1]
+    assert sched.dropped_streaming_updates == []
+    sched._free_request.assert_not_called()
+
+
+def test_upstream_rejected_append_preserves_live_turn_and_reply_generation(monkeypatch) -> None:
+    sched = _make_admission_scheduler(max_model_len=5)
+    monkeypatch.setattr(sched, "_streaming_update_overflows", lambda *args, **kwargs: False)
+    sched.collect_stats = True
+    session = _make_request()
+    session.num_computed_tokens = 3
+    session.model_intermediate_buffer = {"turn": "live"}
+    rejected = _make_update([10, 20, 30])
+    rejected.model_intermediate_buffer = {"turn": "rejected"}
+
+    assert sched._update_request_as_session(session, rejected) is False
+    assert list(session._all_token_ids) == [1, 2, 3]
+    assert session.num_computed_tokens == 3
+    assert session.model_intermediate_buffer == {"turn": "live"}
+
+    assert sched._update_request_as_session(session, _make_update([40])) is True
+    outputs: dict[int, list[EngineCoreOutput]] = {}
+    sched._emit_dropped_streaming_update_outputs(outputs)
+    (reply,) = outputs[session.client_index]
+    assert reply.finish_reason == FinishReason.LENGTH
+    assert reply.new_token_ids == []
+    assert reply.segment_generation + 1 == session._omni_segment_generation
+    assert not reply.events
+    assert session.take_events()
+    assert not sched.dropped_streaming_updates
+
+
 def test_queued_overflow_releases_carry_snapshot(tmp_path: Path) -> None:
     sched = make_engine_duplex_scheduler(tmp_path, max_model_len=64, sliding_window=64)
     policy = MiniCPMO45SchedulerWindowPolicy()
@@ -2109,14 +2191,20 @@ def route_scheduler_factory(tmp_path, monkeypatch):
         config.model_config.engine_output_type = "audio"
         config.model_config.model_arch = "Qwen3TTSTalkerForConditionalGeneration"
         config.model_config.hf_config.talker_config = SimpleNamespace(text_vocab_size=256)
-        register_all_kvcache_specs(config)
+        # The native Scheduler reads the release group shape (manager config,
+        # prefix_replay_tokens), so the group carries its manager explicitly.
+        layer = FullAttentionManager.layer_config(
+            AttentionSpec(block_size=4, num_kv_heads=1, head_size=16, dtype=torch.float32)
+        )
         cache = KVCacheConfig(
             num_blocks=num_blocks,
             kv_cache_tensors=[],
             kv_cache_groups=[
-                KVCacheGroupSpec(
-                    ["layer"],
-                    FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=16, dtype=torch.float32),
+                KVCacheGroup(
+                    dict.fromkeys(["layer"], layer.spec),
+                    layer.manager_config,
+                    layer.spec.block_size,
+                    layer.spec.dcp_sharded,
                 )
             ],
         )
