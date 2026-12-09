@@ -4874,16 +4874,14 @@ class TestStreamingResponse:
         """The SSE route forwards the request's own flag into the E2E log.
 
         stream=false with stream_format=sse routes here as SSE delivery; the
-        emitted [SpeechE2E] line must carry stream=false, not the hardcoded
-        true. Capture mechanics mirror test_speech_e2e_log_reports_real_
-        stream_flag: _log_request logs at DEBUG unless request_logger is set,
-        and the vllm logger chain sets propagate=False, so caplog.handler is
-        attached to the module logger at DEBUG level.
+        emitted [SpeechE2E] line must carry stream=false status=ok, and the
+        body must contain the audio delta and done events — an SSE failure
+        would also answer 200 while logging status=error.
         """
         import logging as _logging
 
         speech_server = streaming_app.state.speech_server
-        speech_server.request_logger = None  # force the DEBUG path
+        speech_server.request_logger = None
 
         async def fake_generate():
             yield SimpleNamespace(multimodal_output={"model_outputs": torch.zeros(320), "sr": 24000})
@@ -4909,9 +4907,11 @@ class TestStreamingResponse:
 
         assert response.status_code == 200
         assert "text/event-stream" in response.headers["content-type"]
+        body = response.text
+        assert "event: speech.audio.delta" in body, "the SSE body must carry audio deltas"
+        assert "event: speech.audio.done" in body, "the SSE body must carry the done event"
         e2e = [r.getMessage() for r in caplog.records if "[SpeechE2E]" in r.getMessage()]
-        assert e2e, "the real SSE path must emit the [SpeechE2E] log"
-        assert any("stream=false" in m for m in e2e), e2e
+        assert any("stream=false status=ok" in m for m in e2e), e2e
 
     def test_sse_streaming(self, streaming_app):
         """stream_format=sse without stream=True returns audio deltas as SSE."""
