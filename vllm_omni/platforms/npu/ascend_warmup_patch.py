@@ -68,12 +68,13 @@ def _probe_soc_name(device: int | None = None) -> str:
     try:
         import torch_npu
 
-        if device is None:
-            try:
-                device = torch_npu.npu.current_device()
-            except Exception:
-                device = 0
-        return str(torch_npu.npu.get_device_name(device))
+        if device is not None:
+            return str(torch_npu.npu.get_device_properties(device).name)
+        try:
+            current_device = torch_npu.npu.current_device()
+        except Exception:
+            current_device = 0
+        return str(torch_npu.npu.get_device_name(current_device))
     except Exception:
         return ""
 

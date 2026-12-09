@@ -20,7 +20,7 @@ from base64 import b64decode
 from binascii import Error as BinasciiError
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
@@ -1072,14 +1072,13 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             or not supports_colocated_npu_duplex_preparation(device)
         ):
             return
-        thinker.compilation_config = replace(
-            compilation,
-            cudagraph_mode=CUDAGraphMode.FULL,
-            prefill_cudagraph_capture_token_sizes=[80, 96, 160, 240, 320, 400],
-        )
+        compilation = deepcopy(compilation)
+        compilation.cudagraph_mode = CUDAGraphMode.FULL
+        compilation.prefill_cudagraph_capture_token_sizes = [80, 96, 160, 240, 320, 400]
+        thinker.compilation_config = compilation
         logger.info(
             "MiniCPM-o single-card Duplex Thinker: FULL graphs with prefill buckets %s",
-            thinker.compilation_config.prefill_cudagraph_capture_token_sizes,
+            compilation.prefill_cudagraph_capture_token_sizes,
         )
 
     def validate_client_extra_body(self, extra_body: object) -> None:
