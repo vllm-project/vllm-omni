@@ -82,6 +82,18 @@ serves that model with vLLM rather than SGLang Diffusion.
 MiniMax-H3-Image has official A3 vLLM rows, but issue 192 leaves the SGLang
 column empty. No NPU comparison job is scheduled for that model.
 
+MiniMax-H3 T2VA has an unscheduled SGLang candidate at
+`tests/dfx/perf/adapters/minimax_h3_t2va_npu_4.json`. The measured serve is
+4×910B1, `--model-variant fl2va`, TP 1, SP 4, Ulysses 4, ring 1,
+`--attention-backend laser_attn`, a resident DiT, text-encoder layerwise
+offload, online AdaLN, and tiled parallel VAE decode, with Cache-DiT off.
+The client stays the existing vLLM-Omni workload
+`test_minimax_h3_t2v_partial_hsdp_50step_4gpu` through `run_benchmark.py`.
+No source case here matches the measured vLLM resident serve;
+`test_minimax_h3_t2v_resident_50step_4npu_a3` is not in this checkout. The
+candidate is not a step in `test-sglang-omni.yml`. The A3 comparison image
+pin stays `lmsysorg/sglang:v0.5.23-cann9.1.0-a3`.
+
 CUDA steps in the same file are the issue 192 H100 rows that have a source
 JSON. They use `mirror_hardwares` and `resolve_comparison_config --adapter`,
 and stay skipped while the platform is `npu`. Rows without a matching source

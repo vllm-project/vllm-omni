@@ -5,9 +5,9 @@
 # --cache-dit-config is set, and this file does not set it.
 # The client request stays T2VA (task t2va), not a first-frame fl2va request.
 # The comparison adapter adds the SGLang target object; this file only launches
-# the server. NPU is not scheduled: the A3 comparison image is sglang-omni 0.5.23,
-# not SGLang Diffusion 1.0.0, so laser_attn / DiT-resident / text-encoder
-# layerwise offload from the issue 192 910C row are not run here.
+# the server. The measured 4x910B1 recipe is the unscheduled candidate
+# sgl_minimax_h3_t2va_npu_4.yaml. It is not scheduled: the A3 comparison
+# image is sglang-omni 0.5.23, not SGLang Diffusion 1.0.0.
 model_path: MiniMaxAI/MiniMax-H3
 serve_args:
   backend: sglang

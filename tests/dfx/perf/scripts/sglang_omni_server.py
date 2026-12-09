@@ -68,10 +68,23 @@ def _installed_revision(executable: str) -> str | None:
     return json.loads(direct_url).get("vcs_info", {}).get("commit_id")
 
 
+def _serve_flag(key: str) -> str:
+    """Turn a deploy key into a CLI flag.
+
+    Nested SGLang options keep the attribute after the dot. Replacing every
+    underscore would turn ``component-precisions.text_encoder`` into
+    ``text-encoder``, which is not the measured flag.
+    """
+    if "." in key:
+        head, tail = key.split(".", 1)
+        return f"--{head.replace('_', '-')}.{tail}"
+    return f"--{key.replace('_', '-')}"
+
+
 def _serve_args(values: dict[str, Any]) -> list[str]:
     args: list[str] = []
     for key, value in values.items():
-        flag = f"--{key.replace('_', '-')}"
+        flag = _serve_flag(key)
         if key == "config":
             path = Path(str(value))
             value = path if path.is_absolute() else _REPO_ROOT / path
