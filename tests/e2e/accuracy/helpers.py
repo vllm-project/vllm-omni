@@ -527,6 +527,8 @@ def _seed_tts_floor_errors(
     count = int(result.get(count_key, 0) or 0)
     failed_key = count_key.replace("_evaluated", "_failed")
     failed = int(result.get(failed_key, 0) or 0)
+    if mean is None:
+        return [f"{mean_key} is missing (evaluated={count}); check {enable_env} and scorer output"]
     if not isinstance(mean, (int, float)) or not math.isfinite(mean) or count <= 0:
         return [f"{mean_key} must be finite (evaluated={count}); check {enable_env} and scorer output"]
     errs: list[str] = []
