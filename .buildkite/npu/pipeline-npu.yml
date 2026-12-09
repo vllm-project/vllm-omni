@@ -1,15 +1,16 @@
 # Hook uploads this entry YAML; upload_pipeline.py --upload reads bootstrap-upload-steps.yml
-# and injects ``if`` by step ``key`` from skip-ci.
+# and injects ``if`` by step ``key`` from skip-ci, or selects one job for a PR comment.
 steps:
   - label: ":github: Resolve skip-ci & upload pipeline"
     key: upload-ci-pipeline
     # Honor the old label while existing PRs migrate to the neutral name.
     if: >-
-      (build.env("BACKEND_COMPARISON_PLATFORM") == null || build.env("BACKEND_COMPARISON_PLATFORM") == "") &&
+      build.source_event == "issue_comment" ||
+      ((build.env("BACKEND_COMPARISON_PLATFORM") == null || build.env("BACKEND_COMPARISON_PLATFORM") == "") &&
       (build.env("BACKEND_COMPARISON_ONLY") == null || build.env("BACKEND_COMPARISON_ONLY") == "") &&
       build.branch != "refs/pull/1994/head" &&
       (build.branch == "main" || !(build.pull_request.labels includes "backend-comparison-test" ||
-      build.pull_request.labels includes "sglang-omni-test"))
+      build.pull_request.labels includes "sglang-omni-test")))
     commands:
       - "python3 .buildkite/common/scripts/upload_pipeline.py --upload .buildkite/npu/bootstrap-upload-steps.yml"
     agents:
@@ -18,9 +19,10 @@ steps:
   - label: ":left_right_arrow: Upload Ascend Backend Comparison Smoke"
     key: upload-backend-comparison-npu
     if: >-
-      build.env("BACKEND_COMPARISON_PLATFORM") == "npu" ||
+      build.source_event != "issue_comment" &&
+      (build.env("BACKEND_COMPARISON_PLATFORM") == "npu" ||
       (build.branch != "main" && build.pull_request.labels includes "backend-comparison-test" &&
-      build.pull_request.labels includes "npu-test")
+      build.pull_request.labels includes "npu-test"))
     commands:
       - "python3 .buildkite/npu/scripts/comparison_pipeline.py --upload"
     agents:

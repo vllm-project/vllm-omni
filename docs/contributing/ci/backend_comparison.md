@@ -273,7 +273,10 @@ python -m pytest --noconftest -o addopts='' \
 pytest invocation starts `tests/dfx/perf/deploy/sgl_qwen3_omni.yaml` once and
 runs both concurrencies. The client stays `openai-chat-omni` on
 `/v1/chat/completions`, so the official Session deploy is not used. C16 and
-C32 are not selected. Read the adapter for the recorded gaps.
+C32 are not selected. Both selected workloads inherit `audio_icl` from the
+source. `mean_audio_icl_ms` is the mean interval between successive non-empty
+audio chunks received for successful requests. Read the adapter for the
+recorded gaps.
 
 The weekly image step runs `build_weekly_comparison.py`. It resolves
 SGLang-Omni main to a full SHA, stores it in build-scoped metadata, then reads
@@ -306,6 +309,14 @@ client's version, commit and benchmark imports on CPU. Comparison jobs use
 continues to check cuDNN and LMCache for ordinary vLLM jobs. The client sends
 requests to the independently installed SGLang runtime. The vLLM comparison
 data continues to come from existing nightly artifacts.
+
+The SGLang Diffusion image keeps that client in its own venv and installs
+`vllm[bench]` at the same version pin. Upstream `CustomDataset` reads custom
+JSONL, including MiniMax-H3 T2VA, through pandas from that extra. The
+diffusion image build runs `check_vllm_runtime.py --benchmark-client`, and
+that check imports pandas and `CustomDataset`, so a missing extra fails on
+the CPU image build before a GPU job starts. The SGLang server interpreter
+does not receive this vLLM install.
 
 Manual diagnostic selections retain explicit historical inputs for replay
 (SGLang-Omni `137eaa97b`, SGLang `0.5.22`, or the previously validated native
@@ -376,7 +387,8 @@ SGLang-Omni's audited `ec55779c82fd19cfb9efa6e767515b8e9216cef7` chat path
 does not propagate `cache_salt`. This candidate disables radix cache and marks
 that difference in result metadata. The existing vLLM async-prefix C64 baseline
 uses prefix caching and one Code2Wav replica; it cannot qualify this candidate
-as a matched comparison. Inter-chunk latency also remains unmeasured.
+as a matched comparison. The resolved workload does report client-side audio
+ICL as `mean_audio_icl_ms`.
 No weekly or Buildkite smoke route selects this configuration.
 
 Use an allocated two-H100 host with the comparison image/client environment

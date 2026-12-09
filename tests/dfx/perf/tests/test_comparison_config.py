@@ -289,6 +289,24 @@ def test_benchmark_addition_records_provenance_and_rejects_source_collision(reci
         resolve(recipe)
 
 
+@pytest.mark.parametrize(
+    "adapter",
+    [
+        "tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json",
+        "tests/dfx/perf/adapters/qwen3_omni_seed_tts_npu.json",
+        "tests/dfx/perf/adapters/qwen3_omni_seed_tts_replica2.json",
+    ],
+)
+def test_qwen3_seed_tts_comparisons_request_client_audio_icl(adapter):
+    cases = resolver.resolve_comparison_config(adapter)
+    assert cases
+    for case in cases:
+        for params in case["benchmark_params"]:
+            metrics = params["percentile-metrics"].split(",")
+            assert "audio_icl" in metrics
+            assert "icl" not in metrics
+
+
 def test_deploy_chain_tracks_parent_bytes_and_rejects_cycle(tmp_path):
     leaf, base = tmp_path / "turn.yaml", tmp_path / "base.yaml"
     leaf.write_text("base_config: base.yaml\nsession_mode: turn\n")

@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 # Bench-side stems (also used as RequestFuncOutput attribute names)
 # ============================================================================
 AUDIO_TTFP = "audio_ttfp"
+AUDIO_ICL = "audio_icl"
 AUDIO_DURATION = "audio_duration"
 AUDIO_RTF = "audio_rtf"
 AUDIO_FRAMES = "audio_frames"
@@ -44,6 +45,9 @@ MEAN_AUDIO_TTFP_MS = f"mean_{AUDIO_TTFP}_ms"
 MEDIAN_AUDIO_TTFP_MS = f"median_{AUDIO_TTFP}_ms"
 STD_AUDIO_TTFP_MS = f"std_{AUDIO_TTFP}_ms"
 PERCENTILES_AUDIO_TTFP_MS = f"percentiles_{AUDIO_TTFP}_ms"
+MEAN_AUDIO_ICL_MS = f"mean_{AUDIO_ICL}_ms"
+MEDIAN_AUDIO_ICL_MS = f"median_{AUDIO_ICL}_ms"
+PERCENTILES_AUDIO_ICL_MS = f"percentiles_{AUDIO_ICL}_ms"
 TOTAL_AUDIO_DURATION_S = f"total_{AUDIO_DURATION}_s"
 TOTAL_AUDIO_FRAMES = f"total_{AUDIO_FRAMES}"
 AUDIO_THROUGHPUT = "audio_throughput"

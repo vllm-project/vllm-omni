@@ -92,7 +92,7 @@
     "comparison_gaps": [
       "SGLang-Omni chat does not propagate cache_salt; radix cache is disabled, unlike the vLLM async-prefix baseline.",
       "The existing vLLM C64 baseline has one code2wav replica; this candidate has two.",
-      "Inter-chunk latency is not measured by this benchmark. WER and SIM are off. SEED_TTS_SIM_EVAL is not set."
+      "Client-side audio ICL is reported as mean_audio_icl_ms. WER and SIM are off. SEED_TTS_SIM_EVAL is not set."
     ],
     "thinker_prefix_caching": false,
     "prefix_cache_isolation": false,

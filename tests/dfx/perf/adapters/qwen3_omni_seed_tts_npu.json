@@ -135,7 +135,7 @@
       "SGLang has no cudagraph_mode, so main's PIECEWISE setting is not copied. Talker prefill is unchunked, so its max_num_batched_tokens 8192 is not set. Thinker chunked_prefill_size is 8192.",
       "sgl_qwen3_omni_seed_tts_npu_replica2.yaml still uses two Code2Wav processes and is not selected.",
       "SGLang chat does not propagate cache_salt, so radix cache is disabled. Main platforms.npu also turns Thinker prefix caching off. WER and SIM are off. SEED_TTS_SIM_EVAL is not set.",
-      "Inter-chunk latency is not measured by this benchmark. Device execution is not validated."
+      "Client-side audio ICL is reported as mean_audio_icl_ms. Device execution is not validated."
     ],
     "thinker_prefix_caching": false,
     "prefix_cache_isolation": false,

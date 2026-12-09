@@ -22,14 +22,16 @@ NJU_SGLANG_MIRROR = "quay.nju.edu.cn/ascend/sglang"
 # Same indexes as the NPU CI recipe: Huawei Cloud for PyPI, Ascend CANN for extras.
 PYPI_INDEX_URL = "https://mirrors.huaweicloud.com/repository/pypi/simple"
 PYPI_EXTRA_INDEX_URL = "https://ascend.devcloud.huaweicloud.com/cann/pypi/simple"
-PYPI_ENV = (
-    f"ENV PIP_EXTRA_INDEX_URL={PYPI_EXTRA_INDEX_URL} \\\n"
-    "    PIP_DEFAULT_TIMEOUT=60\n"
-).encode()
+PYPI_ENV = (f"ENV PIP_EXTRA_INDEX_URL={PYPI_EXTRA_INDEX_URL} \\\n    PIP_DEFAULT_TIMEOUT=60\n").encode()
+# Jammy removed libsndfile1 1.0.31-2ubuntu0.3 on 2026-12-08.
+# install_npu.sh still defaults to it and reads LIBSNDFILE_VERSION.
+# Its ffmpeg and sox defaults still match jammy-updates and jammy-security.
+LIBSNDFILE_VERSION = "1.0.31-2ubuntu0.4"
+LIBSNDFILE_ENV = f"ENV LIBSNDFILE_VERSION={LIBSNDFILE_VERSION}\n".encode()
 # SWR cache on the comparison repository. Official NPU CI uses
 # vllm-omni-ci-npu:build-cache-a3 and must not be written here.
 CACHE_TAG = "comparison-build-cache-a3"
-_SYNTAX_DIRECTIVE = re.compile(br"^[ \t]*#[ \t]*syntax[ \t]*=", re.IGNORECASE)
+_SYNTAX_DIRECTIVE = re.compile(rb"^[ \t]*#[ \t]*syntax[ \t]*=", re.IGNORECASE)
 RESULTS = Path("tests/dfx/perf/results")
 INSTALLATION = Path("/opt/comparison-npu-installation.json")
 RECIPES = ("pyproject_npu.toml", "docker/npu.Dockerfile", "scripts/npu/config.py", "scripts/npu/install_npu.sh")
@@ -148,12 +150,7 @@ def nju_sglang_pull(pin: str) -> str:
     """Pull the official A3 pin from the NJU quay mirror. The lock stays on Docker Hub."""
     image, separator, digest = pin.partition("@sha256:")
     name, colon, tag = image.rpartition(":")
-    if (
-        separator != "@sha256:"
-        or colon != ":"
-        or name != OFFICIAL_SGLANG_IMAGE
-        or not tag.endswith("-a3")
-    ):
+    if separator != "@sha256:" or colon != ":" or name != OFFICIAL_SGLANG_IMAGE or not tag.endswith("-a3"):
         raise ValueError("Refusing to rewrite a base image that is not a digest-pinned lmsysorg/sglang A3 pin")
     check_hex(digest, 64)
     return f"{NJU_SGLANG_MIRROR}:{tag}@sha256:{digest}"
@@ -165,11 +162,15 @@ def strip_frontend_syntax(dockerfile: bytes) -> bytes:
 
 
 def with_comparison_pypi_env(dockerfile: bytes) -> bytes:
-    """Apply the NPU CI pip indexes to every later RUN, including install_npu.sh."""
+    """Insert pip indexes and the jammy libsndfile pin immediately after FROM.
+
+    Both apply to every later RUN, including install_npu.sh.
+    """
     lines = dockerfile.splitlines(keepends=True)
     for index, line in enumerate(lines):
         if line.lstrip().upper().startswith(b"FROM "):
-            return b"".join(lines[: index + 1]) + PYPI_ENV + b"".join(lines[index + 1 :])
+            injected = PYPI_ENV + LIBSNDFILE_ENV
+            return b"".join(lines[: index + 1]) + injected + b"".join(lines[index + 1 :])
     raise ValueError("Comparison NPU Dockerfile has no FROM line for the PyPI mirror")
 
 
