@@ -590,6 +590,9 @@ class DiffusionWorker:
 
         # Setup device
         self.device = current_omni_platform.get_torch_device(self.local_rank)
+        from vllm_omni.diffusion.offloader.npu_cpu_affinity import maybe_bind_npu_offload_cpu
+
+        maybe_bind_npu_offload_cpu(self.od_config, self.device)
         current_omni_platform.set_device(self.device)
 
         hccl_mode = (getattr(self.od_config, "additional_config", None) or {}).get("hccl_expansion_mode")
