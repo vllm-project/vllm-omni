@@ -296,8 +296,7 @@ def test_config_keeps_the_vision_only_path_and_adds_an_audio_path():
     assert set(config.padding_logics) == {"cu_seqlens", "audio_cu_seqlens"}
 
 
-def _cpu_manager(model):
-    manager = SingleReplayEncoderCudaGraphManager(model.vllm_config, torch.device("cpu"), torch.float32, model)
+def _install_cpu_graphs(manager, model):
     manager.graph_pool = (0, 0)  # Stand in for the pool handle installed by capture().
     # Replace only CUDA launch/capture; keep production packing, selectors,
     # buffer copies, output slicing and ownership behavior.
@@ -324,6 +323,11 @@ def _cpu_manager(model):
                 output_buffer=output,
             )
     return manager
+
+
+def _cpu_manager(model):
+    manager = SingleReplayEncoderCudaGraphManager(model.vllm_config, torch.device("cpu"), torch.float32, model)
+    return _install_cpu_graphs(manager, model)
 
 
 @pytest.mark.parametrize("lengths", [[16], [17, 5], [33], [40, 9]])
@@ -515,3 +519,118 @@ def test_audio_output_lengths_accept_python_ints():
 
     for length in range(1, 3001):
         assert _get_feat_extract_output_lengths(length) == int(_get_feat_extract_output_lengths(torch.tensor(length)))
+
+
+def test_mrv2_runner_dispatches_audio_replay_and_sub_chunk_eager_fallback(monkeypatch):
+    from transformers.feature_extraction_utils import BatchFeature
+    from vllm.model_executor.models.qwen2_5_omni_thinker import (
+        create_qwen2_5_omni_thinker_field_factory,
+    )
+    from vllm.multimodal.inputs import (
+        MultiModalFeatureSpec,
+        MultiModalKwargsItems,
+        PlaceholderRange,
+    )
+    from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+
+    import vllm_omni.model_executor.models.qwen3_omni.qwen3_omni as outer_module
+    from vllm_omni.worker_v2.model_states import init_omni_model_state
+    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+
+    stage_model, cfg = _combined(monkeypatch, "thinker")
+    outer_module.current_omni_platform.is_npu = lambda: False
+    assert not hasattr(cfg, "use_v2_model_runner")
+    cfg.model_config.use_v2_model_runner = True
+    cfg.model_config.enforce_eager = False
+    cfg.model_config.dtype = torch.float32
+    cfg.model_config.get_inputs_embeds_size = lambda: 6
+    cfg.model_config.enable_prompt_embeds = False
+    cfg.model_config.uses_mrope = False
+    cfg.model_config.supports_multimodal_inputs = True
+    cfg.model_config.is_mm_prefix_lm = False
+    cfg.model_config.multimodal_config.is_multimodal_pruning_enabled = lambda: False
+    cfg.scheduler_config.max_num_seqs = 4
+    cfg.observability_config = None
+    cfg.compilation_config.encoder_cudagraph_token_budgets = [2, 8]
+
+    stage_model.thinker.audio_tower = _tower()
+    stage_model.thinker._enable_audio_encoder_cudagraph(cfg)
+    for name in outer_module._THINKER_ENCODER_CUDAGRAPH_MEMBERS:
+        setattr(stage_model, name, getattr(stage_model.thinker, name))
+
+    state = init_omni_model_state(cfg, stage_model, EncoderCache(), torch.device("cpu"))
+    assert type(state) is OmniModelState
+    manager = state.encoder_runner.cudagraph_manager
+    assert type(manager) is SingleReplayEncoderCudaGraphManager
+    assert manager.path_token_budgets["audio"] == [0, 2, 8]
+    _install_cpu_graphs(manager, stage_model)
+
+    eager_batches: list[list[int]] = []
+    real_embed_multimodal = stage_model.embed_multimodal
+
+    def spy_embed_multimodal(**kwargs):
+        eager_batches.append(kwargs["audio_feature_lengths"].tolist())
+        return real_embed_multimodal(**kwargs)
+
+    stage_model.embed_multimodal = spy_embed_multimodal
+    field_factory = create_qwen2_5_omni_thinker_field_factory(spatial_merge_size=2)
+
+    def _hf_audio(lengths: list[int], offset: float = 0.0) -> dict[str, object]:
+        return {
+            **_audio(lengths, offset=offset),
+            "feature_attention_mask": [torch.ones(n, dtype=torch.int32) for n in lengths],
+        }
+
+    def encode_request(req_id: str, lengths: list[int], offset: float = 0.0) -> list[torch.Tensor]:
+        raw = _hf_audio(lengths, offset=offset)
+        items = MultiModalKwargsItems.from_hf_inputs(BatchFeature(raw), field_factory(raw))["audio"]
+        specs = [
+            MultiModalFeatureSpec(
+                data=item,
+                modality="audio",
+                identifier=f"{req_id}:{i}",
+                mm_position=PlaceholderRange(offset=0, length=_tiny_output_lengths(length)),
+            )
+            for i, (item, length) in enumerate(zip(items, lengths))
+        ]
+        state.encoder_cache.add_request(req_id, specs)
+        state.execute_mm_encoder({req_id: list(range(len(lengths)))})
+        return [state.encoder_cache.encoder_outputs[f"{req_id}:{i}"] for i in range(len(lengths))]
+
+    def reference(lengths: list[int], offset: float = 0.0) -> list[torch.Tensor]:
+        with torch.no_grad():
+            return list(real_embed_multimodal(**_hf_audio(lengths, offset=offset)))
+
+    # Eligible batches: smallest budget boundary ([16] -> 2 tokens), mixed sub-chunk +
+    # multi-chunk in ascending order ([5, 17] -> [1, 3] tokens, 6 padded <= 8), and
+    # largest budget boundary ([64] -> 8 tokens).
+    retained: list[tuple[torch.Tensor, torch.Tensor]] = []
+    expected_hits = 0
+    for idx, (lengths, offset) in enumerate([([16], 0.0), ([5, 17], 1.0), ([64], 2.0)]):
+        actual = encode_request(f"graph-{idx}", lengths, offset=offset)
+        expected = reference(lengths, offset=offset)
+        expected_hits += len(lengths)
+        assert manager.graph_hits == expected_hits and manager.graph_misses == 0
+        assert eager_batches == []
+        assert [tuple(x.shape) for x in actual] == [(_tiny_output_lengths(n), 6) for n in lengths]
+        for out, ref in zip(actual, expected):
+            torch.testing.assert_close(out, ref)
+            retained.append((out, out.clone()))
+
+    # Cached outputs owned by EncoderCache must survive later replays of the same budgets.
+    for out, saved in retained:
+        torch.testing.assert_close(out, saved, rtol=0, atol=0)
+
+    # All-sub-chunk audio ([5, 9]), above-budget ([80]), and above-batch-limit ([16, 16, 16])
+    # must fall back to one eager embed_multimodal call per group with matching embeddings.
+    expected_misses = 0
+    for idx, lengths in enumerate([[5, 9], [80], [16, 16, 16]]):
+        before_calls = len(eager_batches)
+        actual = encode_request(f"eager-{idx}", lengths, offset=3.0 + idx)
+        expected = reference(lengths, offset=3.0 + idx)
+        expected_misses += len(lengths)
+        assert manager.graph_hits == expected_hits and manager.graph_misses == expected_misses
+        assert eager_batches[before_calls:] == [lengths]
+        assert [tuple(x.shape) for x in actual] == [(_tiny_output_lengths(n), 6) for n in lengths]
+        for out, ref in zip(actual, expected):
+            torch.testing.assert_close(out, ref, rtol=0, atol=0)
