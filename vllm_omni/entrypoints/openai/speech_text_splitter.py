@@ -141,15 +141,19 @@ def extract_complete_units(
             continue
 
         # Absorb the punctuation/closing-delimiter run so `Wait...` emits once.
+        boundary = ch
         run_end = i + 1
         while run_end < length and buffer[run_end] in _RUN_CHARS:
+            # An Urdu full stop must not mask the first existing boundary.
+            if boundary in _URDU_FULL_STOP and buffer[run_end] in terminators:
+                boundary = buffer[run_end]
             run_end += 1
 
         if run_end >= length and not flush:
             # The run may still grow; re-examine this terminator next feed.
             return units, buffer[last_split:], i - last_split
 
-        needs_whitespace = ch in _WHITESPACE_GATED_TERMINATORS
+        needs_whitespace = boundary in _WHITESPACE_GATED_TERMINATORS
         if run_end < length and needs_whitespace and not buffer[run_end].isspace():
             i = run_end
             continue

@@ -112,6 +112,14 @@ class TestSpeechTextSplitter:
         splitter = SpeechTextSplitter("sentence")
         assert splitter.feed("وہ ایم۔اے پاس ہے، قیمت 3۔5 روپے ہے۔ ٹھیک") == ["وہ ایم۔اے پاس ہے، قیمت 3۔5 روپے ہے۔"]
 
+    @pytest.mark.parametrize("granularity", ["sentence", "clause"])
+    @pytest.mark.parametrize("terminator", ["؟", "…"])
+    def test_urdu_full_stop_preserves_adjacent_terminator(self, granularity, terminator):
+        splitter = SpeechTextSplitter(granularity)
+        first = f"انٹرنیٹ بحال ہے۔{terminator}"
+        assert splitter.feed(first) == []
+        assert splitter.feed("کیا") == [first]
+
     def test_sentence_mode_incremental_words(self):
         splitter = SpeechTextSplitter("sentence")
         assert splitter.feed("Hello ") == []
