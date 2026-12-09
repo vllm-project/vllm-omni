@@ -101,6 +101,17 @@ class TestSpeechTextSplitter:
         assert splitter.flush() == ["Hello world."]
         assert splitter.flush() == []
 
+    @pytest.mark.parametrize("granularity", ["sentence", "clause"])
+    def test_urdu_full_stop_emits_before_flush(self, granularity):
+        splitter = SpeechTextSplitter(granularity)
+        assert splitter.feed("انٹرنیٹ بحال ہو گیا ہے۔ کیا") == ["انٹرنیٹ بحال ہو گیا ہے۔"]
+        assert splitter.feed(" میں مدد کروں؟") == []
+        assert splitter.flush() == ["کیا میں مدد کروں؟"]
+
+    def test_urdu_full_stop_inside_initialism_or_number_does_not_split(self):
+        splitter = SpeechTextSplitter("sentence")
+        assert splitter.feed("وہ ایم۔اے پاس ہے، قیمت 3۔5 روپے ہے۔ ٹھیک") == ["وہ ایم۔اے پاس ہے، قیمت 3۔5 روپے ہے۔"]
+
     def test_sentence_mode_incremental_words(self):
         splitter = SpeechTextSplitter("sentence")
         assert splitter.feed("Hello ") == []

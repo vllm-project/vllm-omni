@@ -7,8 +7,8 @@ Default serving still synthesizes one request per ``input.done`` (see
 per-boundary requests so incremental STT/LLM clients can start audio before
 the full utterance arrives.
 
-Terminators cover Latin, CJK, Indic danda, and Arabic question/semicolon marks
-so Hindi and similar scripts are not stuck waiting for ``.`` / ``?``.
+Terminators cover Latin, CJK, Indic danda, and Arabic-script marks (including
+the Urdu full stop) so Hindi, Urdu, and similar scripts are not stuck waiting for ``.`` / ``?``.
 """
 
 from __future__ import annotations
@@ -37,8 +37,11 @@ _SCRIPT_CLAUSE_TERMINATORS = _SCRIPT_SENTENCE_TERMINATORS | {
     "؛",  # Arabic semicolon
 }
 
-_SENTENCE_TERMINATORS = _ASCII_SENTENCE_TERMINATORS | _SCRIPT_SENTENCE_TERMINATORS
-_CLAUSE_TERMINATORS = _ASCII_CLAUSE_TERMINATORS | _SCRIPT_CLAUSE_TERMINATORS
+_URDU_FULL_STOP = frozenset("۔")
+_WHITESPACE_GATED_TERMINATORS = _ASCII_CLAUSE_TERMINATORS | _URDU_FULL_STOP
+
+_SENTENCE_TERMINATORS = _ASCII_SENTENCE_TERMINATORS | _SCRIPT_SENTENCE_TERMINATORS | _URDU_FULL_STOP
+_CLAUSE_TERMINATORS = _ASCII_CLAUSE_TERMINATORS | _SCRIPT_CLAUSE_TERMINATORS | _URDU_FULL_STOP
 
 # Trailing characters that belong to the unit they close, so `Wait...` and
 # `He said "Hello."` stay one TTS request instead of several.
@@ -146,8 +149,8 @@ def extract_complete_units(
             # The run may still grow; re-examine this terminator next feed.
             return units, buffer[last_split:], i - last_split
 
-        ascii_terminator = ch in _ASCII_CLAUSE_TERMINATORS
-        if run_end < length and ascii_terminator and not buffer[run_end].isspace():
+        needs_whitespace = ch in _WHITESPACE_GATED_TERMINATORS
+        if run_end < length and needs_whitespace and not buffer[run_end].isspace():
             i = run_end
             continue
 
