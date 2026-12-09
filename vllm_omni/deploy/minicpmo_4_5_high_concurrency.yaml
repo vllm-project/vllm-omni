@@ -1,0 +1,12 @@
+# Single-GPU CUDA Code2Wav tuning. The base profile supplies the stage
+# layout and MPS configuration. Other platforms inherit their base settings.
+base_config: minicpmo_4_5.yaml
+
+platforms:
+  cuda:
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          token2wav_async_ref_prepare: true
+          micro_batch_size: 8
+          cfm_onset_merge: true

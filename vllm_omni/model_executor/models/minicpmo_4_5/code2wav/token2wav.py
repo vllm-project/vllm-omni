@@ -57,6 +57,8 @@ from .graphs import (
 from .stats import Code2WavSolveStats
 from .watchdog import Code2WavWatchdog
 
+PromptHostFeatures = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+
 logger = init_logger(__name__)
 
 _SILENCE_TOKEN = 4218
@@ -882,7 +884,9 @@ class BatchedToken2Wav(nn.Module):
             self._cpu_prefetch_submitted_logged = True
         return True
 
-    def prepare_prompt(self, prompt_cache_id: str, prompt_wav: str) -> PromptFeatures:
+    def prepare_prompt(
+        self, prompt_cache_id: str, prompt_wav: str, *, cpu_features: PromptHostFeatures | None = None
+    ) -> PromptFeatures:
         cache_key = (prompt_cache_id, prompt_wav)
         cached = self._prompt_features.get(cache_key)
         if cached is None:
@@ -894,7 +898,8 @@ class BatchedToken2Wav(nn.Module):
                 torch.set_default_dtype(torch.float32)
                 with _autocast_disabled(self.speech_window.device):
                     pending = getattr(self, "_cpu_prompt_futures", {}).pop(cache_key, None)
-                    cpu_features = pending.result() if pending is not None else None
+                    if pending is not None and cpu_features is None:
+                        cpu_features = pending.result()
                     if cpu_features is None:
                         values = self._token2wav._prepare_prompt(prompt_wav)
                     else:
@@ -911,6 +916,48 @@ class BatchedToken2Wav(nn.Module):
                 mels=values[3],
             )
             self._prompt_features[cache_key] = cached
+        return cached
+
+    def has_prompt_features(self, prompt_cache_id: str, prompt_wav: str) -> bool:
+        """Whether :meth:`prepare_prompt` would hit its cache now; read-only."""
+        return (prompt_cache_id, prompt_wav) in self._prompt_features
+
+    def prepare_prompt_host(self, prompt_wav: str) -> PromptHostFeatures:
+        """The host half of :meth:`prepare_prompt`.
+
+        Touches no device, so a worker thread may run it while the device is
+        busy. :meth:`install_prompt` runs the device half.
+        """
+        return self._token2wav._prepare_prompt_cpu(prompt_wav)
+
+    def install_prompt(
+        self,
+        prompt_cache_id: str,
+        prompt_wav: str,
+        host: PromptHostFeatures,
+        stream: torch.cuda.Stream | None = None,
+    ) -> PromptFeatures:
+        """Queue the device half of :meth:`prepare_prompt` on ``stream`` and cache the result.
+
+        Returns as soon as the work is queued. Before using the features, the
+        calling stream must wait for ``stream`` (an event recorded after this
+        call). The features are marked as used by the calling stream, so the
+        allocator does not hand their memory to ``stream`` while the calling
+        stream may still read it. ``stream=None`` runs on the current stream.
+        The values equal those :meth:`prepare_prompt` computes for the same
+        prompt.
+        """
+        cache_key = (prompt_cache_id, prompt_wav)
+        cached = self._prompt_features.get(cache_key)
+        if cached is not None:
+            return cached
+        consumer = torch.cuda.current_stream() if stream is not None else None
+        with torch.cuda.stream(stream) if stream is not None else nullcontext():
+            cached = self.prepare_prompt(prompt_cache_id, prompt_wav, cpu_features=host)
+        if consumer is not None:
+            for tensor in (cached.speech_tokens, cached.speaker_embedding, cached.mels):
+                if tensor.is_cuda:
+                    tensor.record_stream(consumer)
         return cached
 
     def evict_prompt(self, prompt_cache_id: str, prompt_wav: str) -> None:

@@ -513,6 +513,20 @@ conservative default until cold and warm end-to-end TTFP/RTF measurements
 justify a change. Setup prefetch remains a separate opt-in; warming prompt
 features does not imply warming the CFM setup or achieving lower TTFP.
 
+## Asynchronous reference preparation
+
+On CUDA with an fp32 default dtype, `token2wav_async_ref_prepare` replaces the
+idle prefetch phases. Arrival of a turn reference starts normalization, WAV
+materialization and CPU feature extraction on a worker. A forward or idle step
+installs finished features on a side stream. Chunk 0 waits on its event before
+using those features and runs CFM setup on the forward path.
+
+Up to 32 requests may hold a reservation across running jobs, cancelled jobs
+awaiting cleanup and prepared references pinned until chunk 0. Excess arrivals,
+late workers and failed preparations fall back to the inline path. Cancellation
+releases the pin and the runtime prompt cache reclaims unowned references.
+The high-concurrency overlay enables this option and larger batches on CUDA.
+
 ## CPU-reference CUDA speaker extraction
 
 `token2wav_spk_cpu_reference: true` in connector `extra` selects a CUDA

@@ -147,6 +147,8 @@ dependencies and set the evaluation devices to match your GPU visibility.
   `hf_config.version="4.5"`):
     - Default single-GPU compatibility layout (auto-loaded):
     [`vllm_omni/deploy/minicpmo_4_5.yaml`](../../vllm_omni/deploy/minicpmo_4_5.yaml)
+    - Opt-in CUDA Code2Wav profile for concurrent voices, inheriting the default layout and MPS daemon:
+    [`vllm_omni/deploy/minicpmo_4_5_high_concurrency.yaml`](../../vllm_omni/deploy/minicpmo_4_5_high_concurrency.yaml)
     - Recommended 2-GPU continuous-batching layout:
     [`vllm_omni/deploy/minicpmo_4_5_2device.yaml`](../../vllm_omni/deploy/minicpmo_4_5_2device.yaml),
     - 3-GPU layout:
@@ -264,6 +266,13 @@ device memory is left available for runtime workspaces such as the HiFi-GAN
 vocoder's cuDNN kernels. All stages admit
 up to four sequences. Startup video profiling is bounded to 32 frames per
 video. Use the two-GPU profile for production throughput.
+
+On CUDA, `--deploy-config vllm_omni/deploy/minicpmo_4_5_high_concurrency.yaml`
+keeps this layout, including the default profile's MPS setting, and tunes
+Code2Wav for many concurrent voices. It prepares each new request's reference
+voice before its first audio chunk arrives and solves Code2Wav rows in larger
+batches (`token2wav_async_ref_prepare`, `micro_batch_size: 8`,
+`cfm_onset_merge`). Other platforms inherit the base connector settings.
 
 #### Environment
 
@@ -564,11 +573,14 @@ streamed speech, 100% streaming continuity, and no server errors.
   both when the stream ends.
 
 - **Reference prefetch** (turn requests with `async_chunk`): Stage 2 can
-  prepare a new reference voice in its idle steps before the first codec
-  chunk arrives, which shortens the first audio packet for a reference that
-  misses the prompt cache. It is a low-concurrency first-audio optimization,
-  not a batching or duplex throughput feature. Set these switches in the
-  connector's `extra` block:
+  prepare a new reference voice before the first codec chunk arrives. Configure
+  the preparation mode in the connector's `extra` block.
+    - `token2wav_async_ref_prepare` (default `false`): on CUDA with an fp32
+      default dtype, host workers extract reference features and Stage 2 queues
+      device preparation on a side stream even while other voices are live.
+      This replaces idle prefetch, including `token2wav_ref_prefetch_setup`.
+      CFM setup still runs at chunk 0. Requests beyond the 32 outstanding
+      reservations, or whose features are late or fail, prepare inline.
     - `token2wav_ref_prefetch` (default `true`): prefetch the reference WAV and
       prompt features. A prefetch step runs only when Stage 2 has no live
       stream and exactly one reference is waiting, so at higher concurrency it
