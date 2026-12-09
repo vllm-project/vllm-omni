@@ -30,6 +30,8 @@ logger = logging.getLogger(__name__)
 # ============================================================================
 # Bench-side stems (also used as RequestFuncOutput attribute names)
 # ============================================================================
+# Client-side delivery arrival (includes the initial-burst reserve hold);
+# the generation-side TTFP is reported separately as AUDIO_TTFPS.
 AUDIO_TTFP = "audio_ttfp"
 AUDIO_ICL = "audio_icl"
 AUDIO_DURATION = "audio_duration"

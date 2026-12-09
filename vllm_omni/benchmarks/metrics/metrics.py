@@ -548,7 +548,10 @@ def process_one_metric(
         "tpot": "Time per Output Token (excl. 1st token)",
         "itl": "Inter-token Latency",
         "e2el": "End-to-end Latency",
-        defs.AUDIO_TTFP: "Time to First Packet",
+        # Client-side delivery arrival: includes the initial-burst reserve
+        # hold and all upstream delivery stalls — NOT the generation-side
+        # TTFP (that one is printed as "Serving Time to First Packet").
+        defs.AUDIO_TTFP: "Time to First Packet (delivery-side)",
         defs.AUDIO_ICL: "Client Audio Inter-chunk Latency",
         defs.AUDIO_RTF: "Real Time Factor",
         defs.AUDIO_DURATION: "Audio Duration",
