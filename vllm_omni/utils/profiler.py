@@ -5,7 +5,22 @@ from __future__ import annotations
 
 import argparse
 import json
-from typing import Any
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from vllm_omni.entrypoints.omni import Omni
+
+
+@contextmanager
+def profile_generation(omni: Omni, *, enabled: bool, stages: list[int] | None) -> Iterator[None]:
+    """Stop profiling after the caller consumes all outputs. On failure the caller closes the engine."""
+    if enabled:
+        omni.start_profile(stages=stages)
+    yield
+    if enabled:
+        omni.stop_profile(stages=stages)
 
 
 def parse_json_object(value: str, flag_name: str = "argument") -> dict[str, Any]:

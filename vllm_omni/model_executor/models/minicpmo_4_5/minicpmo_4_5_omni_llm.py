@@ -3430,11 +3430,10 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             architectures=[llm_arch],
         )
 
+        extra = vllm_config.additional_config or {}
+        per_request_rope = extra.get("enable_per_request_rope", extra.get("minicpmo_request_rope", False))
         self.rope_row_offsets: torch.Tensor | None
-        if (
-            current_omni_platform.is_npu()
-            and (vllm_config.additional_config or {}).get("minicpmo_request_rope") is True
-        ):
+        if current_omni_platform.is_npu() and per_request_rope is True:
             self._init_request_rope(vllm_config)
         else:
             self.rope_row_offsets = None
@@ -3442,7 +3441,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         embed_dim = self.llm.config.hidden_size
 
         # Initialize 3D Resampler
-        self.resampler_max_frames = int((vllm_config.additional_config or {}).get("minicpmo_resampler_max_frames", 0))
+        self.resampler_max_frames = int(extra.get("minicpmo_resampler_max_frames", 0))
         if self.vpm is not None:
             vision_dim = self.vpm.embed_dim
             self.resampler = Resampler(

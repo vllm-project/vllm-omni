@@ -26,9 +26,13 @@ from vllm.triton_utils import tldevice as libdevice
 
 from vllm_omni.platforms import current_omni_platform
 
+from ..utils import is_gpu_tensor
+
 
 def _safe_block_k(device: torch.device) -> int:
-    """Return 64 on Blackwell (sm_120+) to work around a Triton 3.x compiler bug."""
+    """Return 64 on Blackwell (sm_120+) or MUSA (mp_31 SQMMA) for Triton compatibility."""
+    if device.type == "musa":
+        return 64
     if device.type == "cuda":
         major, _ = torch.cuda.get_device_capability(device)
         if major >= 12:
@@ -44,7 +48,9 @@ class ExpertRouting(NamedTuple):
     tile_offsets: Tensor  # [experts + 1], exclusive prefix of row tiles
 
 
-def expert_tile_rows(rows: int, experts: int) -> int:
+def expert_tile_rows(rows: int, experts: int, device: torch.device | None = None) -> int:
+    if device is not None and device.type == "musa":
+        return 16
     if rows >= 48 * experts:
         return 64
     return 32 if rows >= 16 * experts else 16
@@ -106,9 +112,13 @@ def _scatter_routes(
 
 
 def dispatch(indices: Tensor, num_experts: int) -> ExpertRouting:
-    """Group CUDA int32/int64 top-k IDs into a fixed-size expert-major buffer."""
-    if indices.ndim != 2 or not indices.is_cuda or indices.dtype not in (torch.int32, torch.int64):
-        raise ValueError("dispatch requires a CUDA int32 or int64 [tokens, top_k] tensor")
+    """Group accelerator int32/int64 top-k IDs into a fixed-size expert-major buffer."""
+    if (
+        indices.ndim != 2
+        or (indices.device.type != "npu" and not is_gpu_tensor(indices))
+        or indices.dtype not in (torch.int32, torch.int64)
+    ):
+        raise ValueError("dispatch requires an accelerator int32 or int64 [tokens, top_k] tensor")
     if num_experts <= 0:
         raise ValueError("num_experts must be positive")
     if indices.numel() > torch.iinfo(torch.int32).max:
@@ -116,6 +126,10 @@ def dispatch(indices: Tensor, num_experts: int) -> ExpertRouting:
     indices = indices.contiguous()
     tokens, top_k = indices.shape
     routes = tokens * top_k
+    if indices.device.type == "npu":
+        from vllm_omni.platforms.npu.models.vidu_s3 import dispatch_expert_routes
+
+        return ExpertRouting(*dispatch_expert_routes(indices, num_experts, expert_tile_rows(routes, num_experts)))
     counts = torch.zeros(num_experts, device=indices.device, dtype=torch.int32)
     cursors = torch.empty_like(counts)
     row_offsets = torch.empty(num_experts + 1, device=indices.device, dtype=torch.int32)
@@ -133,7 +147,7 @@ def dispatch(indices: Tensor, num_experts: int) -> ExpertRouting:
             cursors,
             num_experts,
             triton.next_power_of_2(num_experts),
-            expert_tile_rows(routes, num_experts),
+            expert_tile_rows(routes, num_experts, indices.device),
         )
         if routes:
             _scatter_routes[(triton.cdiv(routes, 256),)](
@@ -194,6 +208,7 @@ def _grouped_matmul(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    FP16_DOT: tl.constexpr = False,
 ):
     tile = tl.program_id(1 if BLOCK_M == 64 else 0)
     if tile < tl.load(TILE_OFFSETS + EXPERTS):
@@ -211,7 +226,8 @@ def _grouped_matmul(
         rows = first_row + local_tile * BLOCK_M + tl.arange(0, BLOCK_M)
         columns = tl.program_id(0 if BLOCK_M == 64 else 1) * BLOCK_N + tl.arange(0, BLOCK_N)
         lanes = tl.arange(0, BLOCK_K)
-        accumulator = tl.full((BLOCK_M, BLOCK_N), 0, tl.int32)
+        acc_dtype: tl.constexpr = tl.float32 if FP16_DOT else tl.int32
+        accumulator = tl.full((BLOCK_M, BLOCK_N), 0.0 if FP16_DOT else 0, acc_dtype)
         for start in range(0, PADDED_K, BLOCK_K):
             k = start + lanes
             a = tl.load(
@@ -233,7 +249,10 @@ def _grouped_matmul(
             ).to(tl.int32)
             magnitude = (nibble & 7) * scale
             b = tl.where((nibble & 8) != 0, -magnitude, magnitude).to(tl.int8)
-            accumulator = tl.dot(a, b, accumulator, out_dtype=tl.int32)
+            if FP16_DOT:
+                accumulator = tl.dot(a.to(tl.float16), b.to(tl.float16), accumulator)
+            else:
+                accumulator = tl.dot(a, b, accumulator, out_dtype=tl.int32)
         row_scale = tl.load(ROW_SCALE + rows, rows < last_row, other=0)
         channel_scale = tl.load(CHANNEL_SCALE + expert * N + columns, columns < N, other=0)
         result = (accumulator.to(tl.float32) * row_scale[:, None]) * channel_scale[None, :]
@@ -283,8 +302,12 @@ def grouped_w4a8_linear(
     gather: bool = False,
 ) -> Tensor:
     """Apply contiguous K128/G16 expert weights with routing returned by dispatch."""
-    if x.ndim != 2 or not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        raise ValueError("Grouped W4A8 requires a CUDA floating-point activation matrix")
+    if (
+        x.ndim != 2
+        or (x.device.type != "npu" and not is_gpu_tensor(x))
+        or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+    ):
+        raise ValueError("Grouped W4A8 requires an accelerator floating-point activation matrix")
     if weight.ndim != 3 or min(weight.shape) < 1 or x.shape[1] < 1:
         raise ValueError("Grouped W4A8 requires nonempty [experts, N, packed K] weights")
     experts, n, _ = weight.shape
@@ -310,8 +333,23 @@ def grouped_w4a8_linear(
             raise ValueError(f"Grouped W4A8 {name} must be contiguous, shape {shape}, dtype {dtype}, device {x.device}")
     x = x.contiguous()
     output = torch.empty((rows, n), device=x.device, dtype=x.dtype)
+    if x.device.type == "npu" and rows:
+        from vllm_omni.platforms.npu.models.vidu_s3 import grouped_w4a8_into
+
+        grouped_w4a8_into(
+            x,
+            weight,
+            group_scale,
+            channel_scale,
+            inv_smooth,
+            routing.row_offsets,
+            routing.token_indices if gather else None,
+            output,
+        )
+        return output
     if rows:
-        block_m = expert_tile_rows(rows, experts)
+        is_musa = x.device.type == "musa"
+        block_m = expert_tile_rows(rows, experts, x.device)
         row_tiles = min(rows, triton.cdiv(rows, block_m) + experts - 1)
         col_tiles = triton.cdiv(n, 64)
         grid = (col_tiles, row_tiles) if block_m == 64 else (row_tiles, col_tiles)
@@ -334,8 +372,9 @@ def grouped_w4a8_linear(
                 block_m,
                 64,
                 block_k,
+                is_musa,
                 num_warps=4,
-                num_stages=3,
+                num_stages=1 if is_musa else 3,
                 enable_fp_fusion=False,
             )
     return output
