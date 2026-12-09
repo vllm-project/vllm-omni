@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""A preempted MiniCPM-o length stop readmitted through a prefix hit.
+"""MiniCPM-o turn Thinker requests admitted through a prefix hit.
 
 Real OmniARAsyncScheduler, KV cache manager, schedule(), _preempt_request and
 update_from_output. A stale output commits the final token after preemption;
 the readmission then hits the prefix cache up to that token, where upstream
-admission pads a one-token decode row with draft slots.
+admission pads a one-token decode row with draft slots. A repeated prompt with
+assistant text after <|tts_bos|> must recompute that text's rows.
 """
 
 import types
@@ -428,3 +429,62 @@ def test_running_prefix_cache_reset_keeps_the_final_row(prefix_caching, stale_fi
     assert list(a.output_token_ids) == [111, FINAL]
     assert not scheduler.requests and not scheduler._minicpmo45_terminal_rows
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == NUM_BLOCKS - 1
+
+
+TTS_BOS = handoff.TURN_TTS_BOS_TOKEN_ID
+HISTORY = list(range(1001, 1009))
+PREFILLED = [*HISTORY, TTS_BOS, *range(2001, 2008)]
+OPENS_AT_END = [*range(1001, 1016), TTS_BOS]
+
+
+def _repeat(scheduler, prompt, **extra):
+    """A prefills ``prompt``; B repeats it once A's blocks are cached. Returns B, its booked start, its rows."""
+    a = _request("A", prompt, 4)
+    scheduler.add_request(a)
+    prefill = scheduler.schedule()
+    assert _booked(scheduler, prefill)["A"][0] == 0
+    _deliver(scheduler, prefill, _booked(scheduler, prefill), {"A": [111]})
+
+    b = OmniRequest("B", prompt, SamplingParams(max_tokens=4), None, client_index=0, block_hasher=_HASHER, **extra)
+    scheduler.add_request(b)
+    step = scheduler.schedule()
+    start, ids = _booked(scheduler, step)["B"]
+    payloads, _ = _deliver(scheduler, step, _booked(scheduler, step), {"A": [112], "B": [111]})
+    return b, start, payloads["B"]
+
+
+@pytest.mark.parametrize("num_spec", [NUM_SPEC, 0], ids=["draft", "no_draft"])
+def test_repeated_prefilled_speech_request_keeps_its_reply_rows(num_spec):
+    """A native hit must not cover assistant text after <|tts_bos|>: llm2tts needs those rows."""
+    from vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni import _turn_hidden_rows
+
+    scheduler = _scheduler(True, num_spec=num_spec)
+    b, start, payload = _repeat(scheduler, PREFILLED)
+    reply = PREFILLED.index(TTS_BOS) + 1
+    rows = _turn_hidden_rows(payload, payload["latent"], PREFILLED, reply, len(PREFILLED), "B")
+    if num_spec:
+        assert (b.prefix_cache_hit_limit, start) == (reply, reply // BLOCK * BLOCK)
+        assert rows.shape[0] == len(PREFILLED) - reply
+    else:
+        assert b.prefix_cache_hit_limit is None and start == (len(PREFILLED) - 1) // BLOCK * BLOCK
+
+
+@pytest.mark.parametrize(
+    "prompt,extra",
+    [(OPENS_AT_END, {}), (PREFILLED, {"additional_information": {"omni_final_stage_id": 0}})],
+    ids=["reply_opens_at_prompt_end", "text_only"],
+)
+def test_reply_bound_leaves_other_hits_alone(prompt, extra):
+    """The shipped templates and text-only requests keep the full native hit next to drafts."""
+    scheduler = _scheduler(True)
+    b, start, _ = _repeat(scheduler, prompt, **extra)
+    assert b.prefix_cache_hit_limit is None and start == (len(prompt) - 1) // BLOCK * BLOCK
+
+
+@pytest.mark.parametrize(
+    "prompt,expected",
+    [([], None), ([1, 2, 3], None), ([1, TTS_BOS], None), ([1, TTS_BOS, 5], None), ([1, TTS_BOS, 5, 6], 2),
+     ([TTS_BOS, 4, TTS_BOS, 5, 6, 7], 3)],
+)  # fmt: skip
+def test_turn_reply_hit_limit(prompt, expected):
+    assert handoff.turn_reply_hit_limit(prompt) == expected

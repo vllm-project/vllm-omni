@@ -30,6 +30,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import MiniCPMO4
 from vllm_omni.model_executor.models.minicpmo_4_5.handoff import (
     SPEECH_FLUSH_KEY,
     TEXT_WITHOUT_AUDIO_KEY,
+    TURN_TTS_BOS_TOKEN_ID,
     pack_handoff_tensor,
     unpack_handoff_tensor,
 )
@@ -1101,7 +1102,7 @@ def llm2tts(
         # Plain-chat (use_tts_template) fallback: non-duplex requests do not
         # surface special_token_ids, so use MiniCPM-o 4.5's fixed boundaries.
         if tts_bos_id is None and not is_native_duplex_handoff:
-            tts_bos_id = 151703
+            tts_bos_id = TURN_TTS_BOS_TOKEN_ID
             tts_end_ids = set(tts_end_ids) | {151704, 151645}
 
         tts_bos_idx = None

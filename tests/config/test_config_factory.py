@@ -1721,7 +1721,7 @@ class TestDeployConfigLoading:
         assert [stage.session_mode for stage in stages] == [mode] * 3
         assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [64, 64, 64]
         assert stages[2].yaml_runtime["devices"] == devices
-        assert stages[0].yaml_engine_args["enable_prefix_caching"] is False
+        assert stages[0].yaml_engine_args["enable_prefix_caching"] is (mode == "turn")
         assert stages[0].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 7
         assert stages[1].yaml_engine_args["additional_config"] == {
             "ar_prefill_admission_min_batch": 4,
@@ -2283,14 +2283,16 @@ stages:
             *(("qwen3_omni_moe.yaml", platform, False) for platform in ("npu", "rocm", "xpu", "musa")),
             ("qwen3_omni_moe_h200.yaml", "cuda", False),
             ("qwen3_omni_duplex.yaml", "cuda", False),
-            ("minicpmo_4_5_turn.yaml", "cuda", False),
+            ("minicpmo_4_5_turn.yaml", "cuda", True),
             *(("minicpmo_4_5_turn.yaml", platform, False) for platform in ("npu", "rocm", "xpu", "musa")),
+            ("sage_interaction_turn.yaml", "cuda", False),
+            ("realtime_venus_omni_turn.yaml", "cuda", False),
             ("minicpmo_4_5.yaml", "cuda", False),
             ("minicpmo_4_5_duplex_h200.yaml", "cuda", False),
         ],
     )
     def test_thinker_prefix_cache_defaults(self, monkeypatch, yaml_name: str, platform: str, enabled: bool):
-        """Only the default profile on CUDA enables stage-0 prefix caching.
+        """Stage-0 prefix caching of each deployment and platform.
 
         Checked on the final engine args: the stage value rides in
         ``engine_extras`` and must keep winning over the pipeline-wide flag.
@@ -2314,8 +2316,8 @@ stages:
         assert stage0.yaml_engine_args["enable_prefix_caching"] is enabled
 
     @pytest.mark.parametrize("disable_prefix_cache", [False, True])
-    def test_minicpmo_turn_cuda_prefix_cache_stays_disabled(self, monkeypatch, tmp_path, disable_prefix_cache):
-        """V2 keeps prefix caching off for ngram speculation."""
+    def test_minicpmo_turn_cuda_prefix_cache_follows_the_profile(self, monkeypatch, tmp_path, disable_prefix_cache):
+        """V2 keeps the Thinker prefix cache on next to ngram unless an overlay turns it off."""
         from vllm_omni import platforms
 
         monkeypatch.setattr(platforms.current_omni_platform, "device_name", "cuda")
@@ -2330,7 +2332,7 @@ stages:
         deploy = _apply_platform_overrides(load_deploy_config(overlay), platform="cuda")
         stages = merge_pipeline_deploy(resolve_pipeline_config(deploy.pipeline), deploy)
         assert [stage.yaml_engine_args["use_v2_model_runner"] for stage in stages] == [True] * 3
-        assert stages[0].yaml_engine_args["enable_prefix_caching"] is False
+        assert stages[0].yaml_engine_args["enable_prefix_caching"] is not disable_prefix_cache
 
     def test_step_audio2_online_ci_deploy_is_single_thinker(self):
         deploy = load_deploy_config(Path(get_deploy_config_path("step_audio2_ci.yaml")))

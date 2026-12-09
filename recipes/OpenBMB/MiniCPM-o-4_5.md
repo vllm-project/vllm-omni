@@ -34,8 +34,8 @@ also provided.
 Seed-TTS optimization settings are included in the default
 [`minicpmo_4_5.yaml`](../../vllm_omni/deploy/minicpmo_4_5.yaml)
 deployment. It places all three stages and two Code2Wav replicas
-on logical GPU 0, enables grouped reference setup and Flow FP16, and disables
-Thinker prefix caching for ngram speculation. Measurements used private CUDA
+on logical GPU 0, enables grouped reference setup and Flow FP16, and adds
+Thinker ngram speculation. Measurements used private CUDA
 MPS and one large-memory L20X; performance on other GPU models requires validation.
 The CUDA profile also drops unused upstream CFM attention buffers before
 placing Code2Wav on the device; its batched backend owns the active caches.
@@ -189,16 +189,22 @@ The default CUDA deployment runs all three stages on Model Runner V2. The
 Talker uses FlashAttention and decodes up to sixteen codec frames per K-step.
 `minicpmo_4_5_turn.yaml` inherits these settings for ordinary HTTP serving.
 
-CUDA turn serving inherits Thinker ngram speculation and disabled prefix
-caching, and passes the completed Thinker payload to the Talker. The Talker
+CUDA turn serving inherits Thinker ngram speculation, keeps the Thinker prefix
+cache on, and passes the completed Thinker payload to the Talker. The Talker
 streams codec chunks to Code2Wav. Model Runner V2 is the only supported runner
 with vLLM 0.34.
 
-Stage-0 speculative decoding (including n-gram) cannot be combined with the
-stage-output prefix cache. Existing CUDA turn overlays that enable speculation
-must also set stage 0 `enable_prefix_caching: false` under `platforms.cuda`;
-otherwise initialization raises an error asking to disable prefix caching.
-Setting it only at stage level does not override an explicit platform entry.
+With a Stage-0 `speculative_config` (the default ngram included) the Thinker
+reuses native KV only: a later turn skips the prefill of the history the
+previous turn computed, and no Thinker output rows are cached. The
+stage-output prefix cache is used only when an overlay sets stage 0
+`speculative_config: null` under `platforms.cuda.stages`. The checkpoint's chat template and `minicpmo45_native.jinja`
+both end the prompt where the reply starts, so a hit never covers reply tokens. With a custom
+template that puts assistant text after `<|tts_bos|>`, a hit stops before
+that text and the text is recomputed, so the reply keeps its audio. To keep
+the Thinker prefix cache off on CUDA, set stage 0 `enable_prefix_caching: false`
+under `platforms.cuda.stages`, as `sage_interaction_turn.yaml` does; a
+stage-level entry does not override the platform entry.
 
 The output cache also needs host RAM: its persistent CPU mirror has the same
 number of blocks as the Thinker KV pool, with no independent block limit.

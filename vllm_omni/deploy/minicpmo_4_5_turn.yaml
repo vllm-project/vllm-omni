@@ -2,15 +2,11 @@
 base_config: minicpmo_4_5.yaml
 session_mode: turn
 
-stages:
-  - stage_id: 0
-    # Inherit CUDA ngram speculation; it requires prefix caching disabled.
-    enable_prefix_caching: false
-
 platforms:
   cuda:
     stages:
       - stage_id: 0
+        enable_prefix_caching: true
         hf_overrides_defaults: {}
         additional_config_defaults: {}
         # Keep the turn engine's upstream kernel and compilation defaults.

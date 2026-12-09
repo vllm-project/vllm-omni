@@ -158,6 +158,14 @@ def test_venus_deploy_inherits_minicpm_settings(mode, suffix, platform):
     assert config.duplex_session.max_sessions == 16
     if platform == "cuda":
         thinker, talker, vocoder = expected.stages
+        if mode == "turn":
+            venus_thinker = next(stage for stage in config.stages if stage.stage_id == 0)
+            prefix_caching = (
+                venus_thinker.engine_extras.get("enable_prefix_caching"),
+                thinker.engine_extras.get("enable_prefix_caching"),
+            )
+            assert prefix_caching == (False, True)
+            thinker.engine_extras["enable_prefix_caching"] = False
         thinker.max_num_seqs = talker.max_num_seqs = 16
         vocoder.max_num_seqs = 8
         vocoder.num_replicas, vocoder.devices = 2, "0,0"

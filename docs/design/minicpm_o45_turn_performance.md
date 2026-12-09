@@ -4,8 +4,10 @@ The default `minicpmo_4_5.yaml` uses the native runner for all three stages.
 CUDA selects FlashAttention for the Talker. All
 three duplex stages keep `async_chunk: true`. CUDA turn serving sends the
 completed Thinker payload to the Talker. Turn profiles inherit Thinker ngram
-speculation and disabled prefix caching. XPU and MUSA remain unqualified. The Thinker can restore cached outputs when an
-overlay disables speculation and enables caching. MRv2 restores `latent`,
+speculation; the CUDA turn profile keeps the Thinker prefix cache on, which
+next to the drafts reuses native KV only (see "Thinker prefix cache with
+drafts" below). XPU and MUSA remain unqualified. MRv2 restores cached Thinker
+outputs when caching is on and an overlay removes Thinker speculation. MRv2 restores `latent`,
 `latent_input_ids` and `latent_positions` together. Duplex profiles keep
 caching disabled for their mutable KV window.
 
@@ -210,13 +212,16 @@ With a stage-0 `speculative_config` the MRv2 Thinker does not set
 `supports_mrv2_prefix_cache_outputs`, so it reuses native KV alone: no output
 rows are saved or merged and no host cache is allocated. `llm2tts` picks the
 Talker's rows from the row ledger (`latent_input_ids`, `latent_positions`).
-The reply starts after `<|tts_bos|>`, the last prompt token, and the prompt's
-last token is always forwarded, so a new request's hit never covers a reply
-row. A request resumed after preemption can hit on its earlier reply tokens,
-whose rows are already in the ledger. A template that opens the reply earlier
-in the prompt has no rows for the cached part of it: on a hit the request logs
-the "Thinker rows stop" warning and produces no audio, so with such a template
-a draft overlay also sets stage 0 `enable_prefix_caching: false`.
+The reply starts after the last `<|tts_bos|>`. With the shipped templates that
+is the last prompt token, which is always forwarded, so a new request's hit
+never covers a reply row. A request resumed after preemption can hit on its
+earlier reply tokens, whose rows are already in the ledger. A template that
+puts assistant text after `<|tts_bos|>` has reply rows in the prompt; for such
+a request the scheduler bounds the native hit at the reply start
+(`prefix_cache_hit_limit`, `turn_reply_hit_limit` in `handoff.py`), so that
+text is forwarded again and its rows reach the Talker. The history before it
+still hits. Text-only requests and Thinkers that use the output cache are not
+bounded.
 
 A hit changes which tokens share a prefill step, so greedy text on a hit can
 differ from a miss at near-tied tokens in BF16, as it does without drafts.
