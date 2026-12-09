@@ -31,6 +31,10 @@ def _conv_transpose1d_as_conv1d(
     stride: int,
     padding: int,
 ) -> torch.Tensor:
+    out_dtype = x.dtype
+    fp32_accum = out_dtype == torch.bfloat16 and bias is not None
+    if fp32_accum:
+        x, weight, bias = x.float(), weight.float(), bias.float()
     batch, _, length = x.shape
     kernel_size = weight.shape[-1]
     if kernel_size % stride:
@@ -49,6 +53,8 @@ def _conv_transpose1d_as_conv1d(
     out = out[..., padding : padding + output_length]
     if bias is not None:
         out = out + bias.reshape(1, -1, 1)
+    if fp32_accum:
+        out = out.to(out_dtype)
     return out
 
 
@@ -88,13 +94,14 @@ def _patched_conv_transpose_forward(
     if (
         _tconv_enabled_on_input(x)
         and x.dim() == 3
-        and self.weight.dtype == x.dtype
         and self.groups == 1
         and self.dilation[0] == 1
         and self.output_padding[0] == 0
         and output_size is None
     ):
-        return _conv_transpose1d_as_conv1d(x, self.weight, self.bias, self.stride[0], self.padding[0])
+        weight = self.weight
+        if weight.dtype == x.dtype:
+            return _conv_transpose1d_as_conv1d(x, weight, self.bias, self.stride[0], self.padding[0])
     return self._h3_orig_forward(x, output_size)
 
 
