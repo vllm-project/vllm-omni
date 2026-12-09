@@ -395,8 +395,19 @@ def get_cosmos3_multiview_post_process_func(od_config: OmniDiffusionConfig):
     return post_process_func
 
 
+def _validate_multiview_cache_backend(od_config: OmniDiffusionConfig) -> None:
+    """SeaCache is the only cache backend validated with the model-local sparse multiview attention."""
+    if od_config.cache_backend not in (None, "none", "sea_cache"):
+        raise ValueError(
+            f"Cosmos3-Nano-Transfer-Auto does not support cache_backend={od_config.cache_backend!r}. "
+            "Use --cache-backend sea_cache or remove --cache-backend."
+        )
+
+
 class Cosmos3MultiviewPipeline(MultiviewVaeMixin, Cosmos3OmniDiffusersPipeline):
     """Joint camera/LiDAR and camera-only generation with checkpoint-owned view layouts."""
+
+    attention_strategy_components = ()
 
     # The generic engine warmup has no per-camera WSM inputs and uses image
     # geometry that is invalid for this multiview pipeline. Compile the
@@ -439,6 +450,7 @@ class Cosmos3MultiviewPipeline(MultiviewVaeMixin, Cosmos3OmniDiffusersPipeline):
         )
         if od_config.enable_session_state_manager:
             raise ValueError("Cosmos3-Nano-Transfer-Auto does not support enable_session_state_manager.")
+        _validate_multiview_cache_backend(od_config)
         super().__init__(od_config=od_config, prefix=prefix)
         if self.device.type != "cuda":
             raise ValueError("Cosmos3-Nano-Transfer-Auto requires CUDA for multiview attention.")
@@ -706,6 +718,9 @@ class Cosmos3MultiviewPipeline(MultiviewVaeMixin, Cosmos3OmniDiffusersPipeline):
         seed = self._resolve_seed(sp, generator)
         if generator is None:
             generator = torch.Generator(device=self.device).manual_seed(seed)
+        # Multiview generates neither sound nor actions: reject noise supplied for them,
+        # as the single-view pipeline does, instead of dropping it.
+        self._check_request_noise(sp, sound_enabled=False, action_enabled=False)
         injected_latents = sp.latents if isinstance(sp.latents, torch.Tensor) else None
         latents, velocity_mask, condition_latents = self._prepare_multiview_latents(
             vision_latents=vision_latents,

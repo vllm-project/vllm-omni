@@ -39,7 +39,7 @@ from vllm_omni.worker.sampling_utils import get_tts_local_seed
 
 from .configuration_qwen3_tts import Qwen3TTSConfig, Qwen3TTSTalkerConfig
 from .first_audio import talker_first_audio_enabled
-from .input_stream import Qwen3TTSTextInput
+from .input_stream import Qwen3TTSTextInput, TextEndGate
 from .prompt_embeds_builder import (
     Qwen3TTSPromptEmbedsBuilder,
     has_tts_text_conditioning,
@@ -49,6 +49,7 @@ from .prompt_embeds_builder import (
 from .qwen3_tts_code_predictor_vllm import Qwen3TTSTalkerCodePredictorForConditionalGenerationVLLM
 from .sampling_policy import get_mtp_sampling_overrides as resolve_mtp_sampling_overrides
 from .stream_decode import stream_ref_context_frames, talker_stream_decode_enabled
+from .text_lead import text_lead
 from .tokenizer_12hz.configuration_qwen3_tts_tokenizer_v2 import Qwen3TTSTokenizerV2Config
 from .tokenizer_12hz.modeling_qwen3_tts_tokenizer_v2 import Qwen3TTSTokenizerV2Encoder
 
@@ -58,23 +59,16 @@ _TRAILING_TEXT_COMPACT_MIN_FRAMES = 64
 _ASYNC_REF_CODES_PUBLISHED_KEY = "_qwen3_tts_ref_codes_published"
 
 
-def _qwen3_tts_gpu_resident_buffer_keys(
-    use_v2_model_runner: bool,
-) -> set[tuple[str, str]]:
-    keys = {
+_QWEN3_TTS_GPU_RESIDENT_BUFFER_KEYS = frozenset(
+    {
         ("codes", "audio"),
         ("hidden_states", "last"),
         ("hidden_states", "trailing_text"),
+        ("codes", "ref"),
+        ("embed", "prefill"),
+        ("meta", "codec_frame_valid"),
     }
-    if use_v2_model_runner:
-        keys.update(
-            {
-                ("codes", "ref"),
-                ("embed", "prefill"),
-                ("meta", "codec_frame_valid"),
-            }
-        )
-    return keys
+)
 
 
 def _materialize_span_scalars(
@@ -200,17 +194,6 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
 
             apply_qwen3_tts_patches()
 
-        if (
-            current_omni_platform.is_npu()
-            and not getattr(vllm_config.model_config, "use_v2_model_runner", False)
-            and not vllm_config.model_config.enforce_eager
-            and vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
-        ):
-            raise ValueError(
-                "Qwen3-TTS on NPU with Model Runner V1 does not support full decode graphs. "
-                "Set stage 0 compilation_config.cudagraph_mode to PIECEWISE (or NONE), "
-                "or select model_runner: v2."
-            )
         self.vllm_config = vllm_config
         self.model_path = vllm_config.model_config.model
         self.config: Qwen3TTSConfig = vllm_config.model_config.hf_config  # type: ignore[assignment]
@@ -363,10 +346,6 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
         # The vocabulary is checkpoint-specific, so it is derived at load time in
         # :meth:`_init_silence_mask`; this is only the placeholder.
         self._silence_ban_frames = max(0, int(getattr(vllm_config.model_config, "silence_ban_frames", 0) or 0))
-        # vLLM only fills sampling_metadata.output_token_ids when penalties, bad
-        # words, or a logits processor need history. compute_logits reads it for
-        # the per-request decode step, so request it when the ban is on.
-        self.logitsprocs_need_output_token_ids = self._silence_ban_frames > 0
         self.register_buffer("_silence_mask", torch.zeros((vocab,), dtype=torch.bool), persistent=False)
 
         # Per-request generation mode for the silence ban (#4966). The ban is a
@@ -378,23 +357,23 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
         self._req_x_vector_only: dict[str, bool | None] = {}
         self._batch_req_ids: list[str] = []
         self._mrv2_silence_ban_mask: torch.Tensor | None = None
+        # MRV2's per-row sampled-frame counts while mrv2_sampling_context is open.
+        self._mrv2_num_output_tokens: torch.Tensor | None = None
 
         # Keys that should stay on GPU in model_intermediate_buffer to avoid
         # CPU-to-GPU round-trips on every decode step.
-        self._use_v2_model_runner = bool(getattr(vllm_config.model_config, "use_v2_model_runner", False))
-        self.gpu_resident_buffer_keys = _qwen3_tts_gpu_resident_buffer_keys(self._use_v2_model_runner)
+        self.gpu_resident_buffer_keys = set(_QWEN3_TTS_GPU_RESIDENT_BUFFER_KEYS)
 
-        if self._use_v2_model_runner:
-            # Align predictor warmup/capture buckets with the outer MRv2 MTP
-            # graph buckets so the compile cache covers every reachable size.
-            outer_max_bsz = int(vllm_config.scheduler_config.max_num_seqs)
-            outer_buckets = {
-                int(size)
-                for size in (vllm_config.compilation_config.cudagraph_capture_sizes or [])
-                if 0 < int(size) <= outer_max_bsz
-            }
-            outer_buckets.update({1, outer_max_bsz})  # eager fallback rows
-            self.code_predictor.configure_mtp_execution_buckets(sorted(outer_buckets))
+        # Align predictor warmup/capture buckets with the outer MRv2 MTP
+        # graph buckets so the compile cache covers every reachable size.
+        outer_max_bsz = int(vllm_config.scheduler_config.max_num_seqs)
+        outer_buckets = {
+            int(size)
+            for size in (vllm_config.compilation_config.cudagraph_capture_sizes or [])
+            if 0 < int(size) <= outer_max_bsz
+        }
+        outer_buckets.update({1, outer_max_bsz})  # eager fallback rows
+        self.code_predictor.configure_mtp_execution_buckets(sorted(outer_buckets))
 
         # ``text_proj(text_emb(tts_pad_token_id))`` is request-independent —
         # it depends only on frozen ``text_embedding`` / ``text_projection``
@@ -534,6 +513,10 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
         # Prompt logprobs share this entry point with sampling, so preserve
         # the codec vocabulary mask even when the fused sampler is installed.
         logits = logits.masked_fill(self._codec_disallowed_mask, float("-inf"))
+        # MRV2 sampling: an input stream samples no codec EOS before it has read its text END.
+        frames = getattr(self, "_mrv2_num_output_tokens", None)
+        if frames is not None and self._text_end_gate:
+            logits = self._text_end_gate.forbid_early_eos(logits, self._batch_req_ids, frames, self._codec_eos_token_id)
 
         # Suppress silence-region tokens for the first N decode frames (#4966). The
         # per-request decode step is the length of its generated-token history.
@@ -582,6 +565,28 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
                     logits = logits.masked_fill(early & self._silence_mask, float("-inf"))
 
         return logits
+
+    @property
+    def _text_end_gate(self) -> TextEndGate:
+        """The codec EOS check of input-streamed requests (input_stream.py); created on first use."""
+        gate = self.__dict__.get("_text_end_gate_state")
+        if gate is None:
+            gate = self.__dict__["_text_end_gate_state"] = TextEndGate()
+        return gate
+
+    @property
+    def logitsprocs_need_output_token_ids(self) -> bool:
+        """Whether compute_logits needs each row's decode step: for the silence ban or a live input stream's EOS check.
+
+        vLLM only fills sampling_metadata.output_token_ids when penalties, bad
+        words, or a logits processor need history, and MRV2 opens
+        :meth:`mrv2_sampling_context` only while this holds.
+        """
+        return self._silence_ban_frames > 0 or bool(self.__dict__.get("_text_end_gate_state"))
+
+    def on_requests_finished(self, finished_req_ids: Iterable[str]) -> None:
+        """Drop the codec EOS check's state of finished or aborted requests (the MRV2 runner calls this)."""
+        self._text_end_gate.release(finished_req_ids)
 
     # -------------------- Omni multimodal output plumbing --------------------
 
@@ -839,7 +844,6 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
         model_config = vllm_config.model_config
         if (
             request.resumable
-            or not model_config.use_v2_model_runner
             or vllm_config.num_speculative_tokens
             or vllm_config.cache_config.enable_prefix_caching
             or vllm_config.parallel_config.tensor_parallel_size != 1
@@ -849,12 +853,15 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
             raise ValueError(
                 "Input streaming requires MRv2, TP=PP=DP=1, no resumable prompt, prefix cache or speculation"
             )
-        capacity = min(request.max_tokens - 1, model_config.max_model_len - request.num_prompt_tokens - 1)
+        # The prompt reads `lead` more ids than the stock layout, so the END comes `lead` frames sooner.
+        lead = text_lead(info)
+        capacity = min(request.max_tokens - 1, model_config.max_model_len - request.num_prompt_tokens - 1) + lead
         return Qwen3TTSTextInput(
             tokens,
             capacity,
             final=stream.get("final", False),
             vocab_size=model_config.hf_config.talker_config.text_vocab_size,
+            lead=lead,
         )
 
     def apply_text_input_update(self, runtime: dict, payload: dict, *, replace: bool = False) -> None:
@@ -894,6 +901,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
                 "qwen3_tts_text_projected": len(stream["token_ids"]),
                 "qwen3_tts_text_eos_projected": stream["final"],
             }
+            self._text_end_gate.record(info, stream)
         return tail, offset, updates
 
     def preprocess(
@@ -950,10 +958,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
                 full_prompt_embeds, tailing_text_hidden, ref_code_len, ref_code = (
                     self._prompt_builder.build_prompt_embeds(task_type=task_type, info_dict=info_dict)
                 )
-                prompt_embeds_buffer = full_prompt_embeds.detach()
-                if not bool(getattr(self, "_use_v2_model_runner", False)):
-                    prompt_embeds_buffer = prompt_embeds_buffer.to("cpu")
-                prompt_embeds_buffer = prompt_embeds_buffer.contiguous()
+                prompt_embeds_buffer = full_prompt_embeds.detach().contiguous()
                 info_update: OmniPayload = {
                     "embed": {"prefill": prompt_embeds_buffer},
                     "hidden_states": {"trailing_text": tailing_text_hidden.detach()},
@@ -969,11 +974,9 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
                         qwen3_tts_text_projected=len(stream["token_ids"]),
                         qwen3_tts_text_eos_projected=stream["final"],
                     )
+                    self._text_end_gate.record(info_dict, stream)
                 if isinstance(ref_code, torch.Tensor) and ref_code.numel() > 0:
-                    ref_code_buffer = ref_code.detach()
-                    if not bool(getattr(self, "_use_v2_model_runner", False)):
-                        ref_code_buffer = ref_code_buffer.to("cpu")
-                    info_update.setdefault("codes", {})["ref"] = ref_code_buffer.contiguous()
+                    info_update.setdefault("codes", {})["ref"] = ref_code.detach().contiguous()
                     # The eager output scans for unpublished ref codes only while some are pending.
                     self._ref_codes_pending = True
                 if ref_code_len is not None:
@@ -1006,11 +1009,8 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
             info_update["meta"]["talker_prefill_offset"] = int(offset + span_len)
 
             # When inputs_embeds is set, token ids are ignored by the model but must stay in-vocab for vLLM bookkeeping.
-            if getattr(self, "_use_v2_model_runner", False):
-                # The MRv2 runner passes its own input-id rows: fill them in place, no copy back.
-                input_ids_out = input_ids.fill_(int(self.talker_config.codec_pad_id))
-            else:
-                input_ids_out = torch.full_like(input_ids, int(self.talker_config.codec_pad_id))
+            # The MRv2 runner passes its own input-id rows: fill them in place, no copy back.
+            input_ids_out = input_ids.fill_(int(self.talker_config.codec_pad_id))
 
             info_update.setdefault("codes", {})["audio"] = self._zero_codes(prompt_embeds.shape[0], input_ids.device)
             return input_ids_out, prompt_embeds, info_update
@@ -1427,9 +1427,10 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
 
     @contextmanager
     def mrv2_sampling_context(self, *, req_ids: list[str], num_output_tokens: torch.Tensor) -> Iterator[None]:
-        """Scope the silence gate to sampling, never prompt-logprob computation."""
+        """Scope the silence gate and the input-stream EOS check to sampling, never prompt-logprob computation."""
         self.set_batch_req_ids(req_ids)
         self._mrv2_silence_ban_mask = None
+        self._mrv2_num_output_tokens = num_output_tokens
         if self._silence_ban_frames > 0:
             in_scope = torch.tensor(
                 [self._req_x_vector_only.get(req_id) is True for req_id in req_ids],
@@ -1441,6 +1442,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
             yield
         finally:
             self._mrv2_silence_ban_mask = None
+            self._mrv2_num_output_tokens = None
 
     def set_batch_req_ids(self, req_ids: Sequence[str]) -> None:
         """Record the current batch's req_ids, in the order that indexes logits.
@@ -1551,7 +1553,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module):
         logger.info("Loaded %d weights for Qwen3TTSTalkerForConditionalGeneration", len(loaded))
         self._build_stacked_codec_embed()
         # The table costs ~0.6 GB at 1.7B and is used by the fused MRv2 prefill path.
-        if self._use_v2_model_runner and self.stream_decode:
+        if self.stream_decode:
             self._prompt_builder.build_projected_text_table()
         if talker_first_audio_enabled(self.vllm_config):
             from .first_frame_decoder import Qwen3TTSFirstFrameDecoder

@@ -1481,6 +1481,7 @@ steps:
           - diffusion_qwen_image_edit_weekly
           - .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
         env:
+          VLLM_CI_PREWARM_HF_MODELS: "Qwen/Qwen-Image-Edit-2511 Qwen/Qwen-Image-Layered"
           VLLM_ROCM_USE_AITER: "0"
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
         artifact_paths:
@@ -1651,6 +1652,7 @@ steps:
           - diffusion_boogu_weekly
           - rocm_diffusion_nightly_runner
         env:
+          VLLM_CI_PREWARM_HF_MODELS: "Boogu/Boogu-Image-0.1-Base Boogu/Boogu-Image-0.1-Edit"
           VLLM_ROCM_USE_AITER: "0"
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
         artifact_paths:
@@ -2274,7 +2276,6 @@ steps:
         env:
           # Match CUDA weekly's runner. The test-only deploy overlay selects the
           # native ROCm attention profile without changing production defaults.
-          VLLM_OMNI_CI_MODEL_RUNNER: "v2"
           OPENBLAS_NUM_THREADS: "1"
           OMP_NUM_THREADS: "1"
           MKL_NUM_THREADS: "1"
@@ -2302,8 +2303,6 @@ steps:
         timeout_in_minutes: 210
         source_file_dependencies: tts_voxtral_weekly
         env:
-          # Preserve the existing CUDA weekly runner contract on ROCm.
-          VLLM_OMNI_CI_MODEL_RUNNER: "v2"
           OPENBLAS_NUM_THREADS: "1"
           OMP_NUM_THREADS: "1"
           MKL_NUM_THREADS: "1"
