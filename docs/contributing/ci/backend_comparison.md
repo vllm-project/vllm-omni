@@ -87,8 +87,8 @@ The H100 MiniCPM and Qwen3-Omni DuplexEval C1 adapters use
 `--duplex-eval-protocol sglang-session` with an audiovisual Session server.
 The Session accepts separate timestamped video frames and PCM and confirms input
 drain. Frame receipts measure transport delivery. The Qwen Session retains up to
-four recent frames per VAD utterance. For Qwen, compare `p90_duplex_reply_rtf` and
-`num_duplex_reply_rtf_samples` on the same clips and concurrency. Each reply
+four recent frames per VAD utterance. For Qwen, compare `real_time_factor.p90` and
+`real_time_factor.count` on the same clips and concurrency. Each reply
 with at least two PCM packets contributes one value: the time from receiving
 its first packet to receiving its last, divided by the audio duration before
 the last packet. The per-response JSON includes both packet times relative to

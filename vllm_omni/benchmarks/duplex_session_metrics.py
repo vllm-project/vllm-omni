@@ -270,7 +270,7 @@ def _reply_audio_metrics(collector: EventCollector, *, stream_start: float) -> d
             "first_audio_from_stream_start_s": first - stream_start,
             "last_audio_from_stream_start_s": last - stream_start,
             "audio_before_last_packet_s": streamed_s,
-            "reply_rtf": (last - first) / streamed_s,
+            "real_time_factor": (last - first) / streamed_s,
         }
     return metrics
 
@@ -281,7 +281,7 @@ def collect_duplex_session_metrics(
     stream_start: float,
     session_id: str | None,
     session_stats: Mapping[str, object] | None = None,
-    measure_reply_rtf: bool = False,
+    measure_real_time_factor: bool = False,
 ) -> DuplexSessionMetricBundle:
     """Build per-response and session/stream metrics for one duplex session.
 
@@ -295,7 +295,7 @@ def collect_duplex_session_metrics(
 
     request_metrics: list[dict[str, object]] = []
     output_tokens = 0
-    reply_audio = _reply_audio_metrics(collector, stream_start=stream_start) if measure_reply_rtf else {}
+    reply_audio = _reply_audio_metrics(collector, stream_start=stream_start) if measure_real_time_factor else {}
     for request_index, response_id in enumerate(collector.response_ids):
         timing = collector.timing_summary(
             after_s=stream_start,
@@ -312,7 +312,8 @@ def collect_duplex_session_metrics(
             "request_index": request_index,
             "response_id": response_id,
         }
-        metric.update(reply_audio.get(response_id, {}))
+        if measure_real_time_factor:
+            metric.update(reply_audio.get(response_id, {"real_time_factor": None}))
         if timing.get("output_modality") == "text":
             # Classify the turn even when it ended before any text arrived.
             metric["output_modality"] = "text"
@@ -396,11 +397,11 @@ def _finite_nonnegative(rows: Sequence[Mapping[str, object]], field: str) -> lis
     ]
 
 
-def duplex_response_latency_metrics(request_metrics: Sequence[Mapping[str, object]]) -> dict[str, float | int]:
-    """Flatten per-response latencies into ``num_/mean_/median_/p99_<name>`` keys."""
+def duplex_response_latency_metrics(request_metrics: Sequence[Mapping[str, object]]) -> dict[str, object]:
+    """Aggregate per-response latency and turn-based audio delivery measurements."""
     from vllm_omni.clients.duplex import distribution_summary
 
-    result: dict[str, float | int] = {}
+    result: dict[str, object] = {}
     for field, name, _label, digits, _unit in DUPLEX_RESPONSE_LATENCY_FIELDS:
         summary = distribution_summary(_finite_nonnegative(request_metrics, field), digits=digits)
         if summary is None:
@@ -409,16 +410,22 @@ def duplex_response_latency_metrics(request_metrics: Sequence[Mapping[str, objec
         result[f"mean_{name}"] = summary["mean"]
         result[f"median_{name}"] = summary["p50"]
         result[f"p99_{name}"] = summary["p99"]
-    reply_rtfs = _finite_nonnegative(request_metrics, "reply_rtf")
-    if reply_rtfs:
+    if any("real_time_factor" in row for row in request_metrics):
         import numpy as np
 
-        result["num_duplex_reply_rtf_samples"] = len(reply_rtfs)
-        result["p90_duplex_reply_rtf"] = float(np.percentile(reply_rtfs, 90))
+        values = _finite_nonnegative(request_metrics, "real_time_factor")
+        percentiles = np.percentile(values, [50, 90, 99]).tolist() if values else [None, None, None]
+        result["real_time_factor"] = {
+            "count": len(values),
+            "p50": percentiles[0],
+            "p90": percentiles[1],
+            "p99": percentiles[2],
+            "max": max(values, default=None),
+        }
     return result
 
 
-def print_duplex_response_latency_metrics(metrics: Mapping[str, float | int]) -> None:
+def print_duplex_response_latency_metrics(metrics: Mapping[str, object]) -> None:
     """Print the per-response latency block of a benchmark summary."""
     if not metrics:
         return
@@ -430,10 +437,9 @@ def print_duplex_response_latency_metrics(metrics: Mapping[str, float | int]) ->
             heading = f"{title} {label} ({unit}):" if unit else f"{title} {label}:"
             printed_digits = 2 if unit == "ms" else digits
             print(f"{{:<40}} {{:<10.{printed_digits}f}}".format(heading, metrics[f"{stat}_{name}"]))
-    if "p90_duplex_reply_rtf" in metrics:
-        print(
-            f"P90 reply RTF: {metrics['p90_duplex_reply_rtf']:.4f} ({metrics['num_duplex_reply_rtf_samples']} replies)"
-        )
+    factor = metrics.get("real_time_factor")
+    if isinstance(factor, dict) and factor["p90"] is not None:
+        print(f"real_time_factor.p90: {factor['p90']:.4f} ({factor['count']} replies)")
     print("=" * 50)
 
 

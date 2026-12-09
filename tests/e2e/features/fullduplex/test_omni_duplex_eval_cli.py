@@ -686,7 +686,7 @@ async def test_generate_preserves_av_inputs(tmp_path, monkeypatch, turn_detectio
     )
     assert any(event["type"] == "input_audio_buffer.commit" for event in received) is not server_turns
     assert not result.error and result.metadata["response_done"]
-    assert ("reply_rtf" in result.request_metrics[0]) is server_turns
+    assert ("real_time_factor" in result.request_metrics[0]) is server_turns
     assert prepared.pcm == pcm  # Readiness, warmups and measurements reuse this object.
 
 

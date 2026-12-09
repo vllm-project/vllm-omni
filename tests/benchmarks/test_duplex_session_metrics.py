@@ -65,7 +65,7 @@ def _turn(collector: EventCollector, response_id: str, created_at_s: float, *, t
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("protocol", ["vllm-omni", "sglang-session"])
-async def test_reply_rtf_uses_received_pcm_and_pools_responses(protocol, monkeypatch, capsys):
+async def test_real_time_factor_uses_received_pcm_and_pools_responses(protocol, monkeypatch, capsys):
     if protocol == "sglang-session":
         client = SGLangEvalClient("ws://localhost", additional_headers=None, frame_times=[])
     else:
@@ -96,21 +96,27 @@ async def test_reply_rtf_uses_received_pcm_and_pools_responses(protocol, monkeyp
 
     def rows(enabled):
         return collect_duplex_session_metrics(
-            collector, stream_start=10.0, session_id="s", measure_reply_rtf=enabled
+            collector, stream_start=10.0, session_id="s", measure_real_time_factor=enabled
         ).request_metrics
 
     a, b, single = rows(True)
     assert (a["first_audio_from_stream_start_s"], a["last_audio_from_stream_start_s"]) == (1, 1.5)
     assert a["audio_before_last_packet_s"] == 1
-    assert a["reply_rtf"] == 0.5
-    assert b["reply_rtf"] == 1
-    assert "reply_rtf" not in single
+    assert a["real_time_factor"] == 0.5
+    assert b["real_time_factor"] == 1
+    assert single["real_time_factor"] is None
     stats = duplex_response_latency_metrics([a, b, single])
-    assert stats["p90_duplex_reply_rtf"] == pytest.approx(0.95)
-    assert stats["num_duplex_reply_rtf_samples"] == 2
+    assert stats["real_time_factor"] == pytest.approx({"count": 2, "p50": 0.75, "p90": 0.95, "p99": 0.995, "max": 1})
+    assert duplex_response_latency_metrics([single])["real_time_factor"] == {
+        "count": 0,
+        "p50": None,
+        "p90": None,
+        "p99": None,
+        "max": None,
+    }
     print_duplex_response_latency_metrics(stats)
-    assert "0.9500 (2 replies)" in capsys.readouterr().out
-    assert "p90_duplex_reply_rtf" not in duplex_response_latency_metrics(rows(False))
+    assert "real_time_factor.p90: 0.9500 (2 replies)" in capsys.readouterr().out
+    assert "real_time_factor" not in duplex_response_latency_metrics(rows(False))
 
 
 def test_client_latency_includes_what_the_server_ttft_leaves_out():
