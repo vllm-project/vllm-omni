@@ -259,6 +259,9 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         supports_multimodal_inputs=True,
         max_multimodal_image_inputs=1,
     ),
+    "BoundlessWorldModelPipeline": DiffusionModelMetadata(
+        final_output_type="video",
+    ),
 }
 
 _DIFFUSION_MODEL_METADATA_ALIASES = {
