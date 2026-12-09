@@ -3477,3 +3477,314 @@ def test_ar_text_projection_activates_offloaded_transformer(monkeypatch, fail):
     count = len(events)
     pipeline._ar_text_caches(embeds, invalidate=False, condition_revision="prompt")
     assert len(events) == count  # Cache hit must not reload transformer weights.
+
+
+def test_profiler_sync_guard_skips_unspecified_platform_and_not_implemented(monkeypatch) -> None:
+    import vllm_omni.diffusion.profiler.diffusion_pipeline_profiler as profiler_mod
+    from vllm_omni.platforms.interface import UnspecifiedOmniPlatform
+
+    monkeypatch.setattr(profiler_mod, "current_omni_platform", UnspecifiedOmniPlatform())
+    profiler_mod._sync_if_useful()
+
+    calls: list[str] = []
+
+    def _raise_not_impl() -> None:
+        calls.append("sync")
+        raise NotImplementedError
+
+    monkeypatch.setattr(
+        profiler_mod,
+        "current_omni_platform",
+        SimpleNamespace(
+            is_unspecified=lambda: False,
+            is_available=lambda: True,
+            is_graph_capturing=lambda: False,
+            synchronize=_raise_not_impl,
+        ),
+    )
+    profiler_mod._sync_if_useful()
+    assert calls == ["sync"]
+
+
+def test_stepwise_profiler_records_diffuse_and_commit_block_kv(monkeypatch) -> None:
+    module = _load_pipeline_module()
+    _capture_pixel_conversion(monkeypatch)
+    pipeline = _pipeline(
+        module,
+        transformer=_RecordingTransformer(),
+        od_config=_od_config(enable_diffusion_pipeline_profiler=True),
+    )
+    pipeline._ar_height = 16
+    pipeline._ar_width = 16
+    state = _stepwise_state(num_frames=21)
+    state.sampling.output_type = "np"
+
+    with pipeline.bind_ar_diffusion_state(state.request_id, _FakeARState(state.request_id)):
+        outputs = _run_stepwise(pipeline, state)
+
+    prefix = type(pipeline).__name__
+    durations = pipeline.stage_durations
+    assert f"{prefix}.diffuse" in durations and durations[f"{prefix}.diffuse"] > 0.0
+    assert f"{prefix}._dmd_blocks.commit_block_kv" in durations
+    assert durations[f"{prefix}._dmd_blocks.commit_block_kv"] > 0.0
+    assert f"{prefix}._streaming_decode_chunk" in durations
+    assert all(f"{prefix}.diffuse" in (output.stage_durations or {}) for output in outputs)
+    assert all(f"{prefix}._dmd_blocks.commit_block_kv" in (output.stage_durations or {}) for output in outputs)
+
+
+def test_unpaced_stepwise_runner_preserves_prepare_next_chunk_stage_durations(monkeypatch) -> None:
+    """Unpaced prepare_next_chunk timings must survive into the next chunk's snapshot."""
+    from vllm_omni.diffusion.data import DiffusionOutput
+    from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
+
+    class _FakeUnpacedPipeline:
+        enable_diffusion_pipeline_profiler = True
+
+        def __init__(self) -> None:
+            self._stage_durations: dict[str, float] = {}
+            self.chunk_calls = 0
+
+        @property
+        def stage_durations(self) -> dict[str, float]:
+            return dict(self._stage_durations)
+
+        def clear_profiler_records(self) -> None:
+            self._stage_durations.clear()
+
+        def prepare_encode(self, state: StepRequestState) -> None:
+            state.latents = torch.zeros(1, 1, 1, 1)
+            state.timesteps = torch.tensor([1000.0])
+            state.total_chunks = 2
+            state.chunk_num_steps = 1
+            state.chunk_index = 0
+            state.step_in_chunk = 0
+            state.step_index = 0
+            self._stage_durations["Fake.text_encoder.forward"] = 0.05
+
+        def apply_interaction_at_chunk_boundary(self, state: StepRequestState) -> None:
+            del state
+
+        def prepare_next_chunk(self, state: StepRequestState) -> None:
+            state.step_in_chunk = 0
+            state.step_index = 0
+            self._stage_durations["Fake._prepare_condition_chunk"] = (
+                self._stage_durations.get("Fake._prepare_condition_chunk", 0.0) + 0.02
+            )
+
+        def peek_chunk_media(self, state: StepRequestState):
+            del state
+            return SimpleNamespace(duration_s=0.75)
+
+        def denoise_step(self, input_batch, *, states=None, **kwargs):
+            del input_batch, kwargs
+            self._stage_durations["Fake.diffuse"] = self._stage_durations.get("Fake.diffuse", 0.0) + 0.1
+            return torch.zeros_like(states[0].latents)
+
+        def step_scheduler(self, state: StepRequestState, noise_pred: torch.Tensor) -> None:
+            del noise_pred
+            state.step_in_chunk += 1
+            state.step_index += 1
+
+        def post_decode(self, state: StepRequestState) -> DiffusionOutput:
+            self._stage_durations["Fake._dmd_blocks.commit_block_kv"] = 0.01
+            self._stage_durations["Fake._streaming_decode_chunk"] = 0.03
+            completed = state.chunk_index
+            state.chunk_index += 1
+            return DiffusionOutput(
+                output=torch.zeros(1, 3, 1, 1),
+                chunk_index=completed,
+                total_chunks=state.total_chunks,
+                finished=state.request_denoise_completed,
+            )
+
+    runner = object.__new__(DiffusionModelRunner)
+    runner.pipeline = _FakeUnpacedPipeline()
+    runner.od_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(use_hsdp=False),
+        streaming_output=True,
+        diffusion_kv_mode=None,
+        diffusion_attention_schedule=None,
+        kv_transfer_config=None,
+        cache_backend=None,
+    )
+    runner.vllm_config = None
+    runner.state_cache = {}
+    runner.kv_transfer_manager = None
+    runner._interaction_coordinator = SimpleNamespace(maybe_prepare_initial_session=lambda state, pipe: None)
+    runner._initialize_generator = lambda sampling: None
+    runner._maybe_recv_stage_payload = lambda req: None
+    runner._maybe_send_stage_payload = lambda reqs, results: None
+    runner._prepare_output_for_transport = lambda result, sampling: result
+    runner._sample_peak_memory_mb = lambda: 0.0
+
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.worker.diffusion_model_runner.supports_interaction_apply",
+        lambda pipe: True,
+    )
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.worker.diffusion_model_runner._dit_any_rank_failed",
+        lambda failed: failed,
+    )
+
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+    sampling = OmniDiffusionSamplingParams(streaming_buffer_seconds=None)
+    new_req = SimpleNamespace(
+        request_id="req-unpaced",
+        req=SimpleNamespace(
+            request_id="req-unpaced",
+            sampling_params=sampling,
+            prompt="test",
+            kv_sender_info=None,
+            mixfusion_info=None,
+        ),
+        diffusion_kv_metadata=None,
+    )
+    sched_chunk0 = SimpleNamespace(
+        scheduled_new_reqs=[new_req],
+        scheduled_cached_reqs=SimpleNamespace(request_ids=[]),
+        interaction_boundaries={},
+        use_mixfusion=False,
+    )
+    out0 = runner._execute_stepwise_core(sched_chunk0, record_output_peak_memory=False)
+    chunk0_durations = out0.runner_outputs[0].result.stage_durations
+    assert chunk0_durations["Fake._prepare_condition_chunk"] == pytest.approx(0.02)
+    assert chunk0_durations["Fake._streaming_decode_chunk"] == pytest.approx(0.03)
+    # Inline prepare_next_chunk ran after chunk 0 snapshot and merged chunk 1 prep into req state.
+    assert runner.state_cache["req-unpaced"].stage_durations["Fake._prepare_condition_chunk"] == pytest.approx(0.04)
+
+    sched_chunk1 = SimpleNamespace(
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(request_ids=["req-unpaced"]),
+        interaction_boundaries={},
+        use_mixfusion=False,
+    )
+    out1 = runner._execute_stepwise_core(sched_chunk1, record_output_peak_memory=False)
+    chunk1_durations = out1.runner_outputs[0].result.stage_durations
+    # Chunk 1 snapshot must preserve the inline prepare_next_chunk duration (not erased by clear_pipeline_stage_durations).
+    assert chunk1_durations["Fake._prepare_condition_chunk"] == pytest.approx(0.04)
+    assert chunk1_durations["Fake.diffuse"] == pytest.approx(0.2)
+    assert chunk1_durations["Fake._dmd_blocks.commit_block_kv"] == pytest.approx(0.02)
+    assert chunk1_durations["Fake._streaming_decode_chunk"] == pytest.approx(0.06)
+
+
+def test_unpaced_stepwise_runner_skips_prepare_next_chunk_consume_when_profiler_disabled(monkeypatch) -> None:
+    """With profiling off, unpaced nonterminal prepare_next_chunk must not call consume_pipeline_stage_durations."""
+    import vllm_omni.diffusion.worker.diffusion_model_runner as runner_mod
+    from vllm_omni.diffusion.data import DiffusionOutput
+    from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+    class _FakeDisabledPipeline:
+        enable_diffusion_pipeline_profiler = False
+
+        def prepare_encode(self, state: StepRequestState) -> None:
+            state.latents = torch.zeros(1, 1, 1, 1)
+            state.timesteps = torch.tensor([1000.0])
+            state.total_chunks = 2
+            state.chunk_num_steps = 1
+            state.chunk_index = 0
+            state.step_in_chunk = 0
+            state.step_index = 0
+
+        def apply_interaction_at_chunk_boundary(self, state: StepRequestState) -> None:
+            del state
+
+        def prepare_next_chunk(self, state: StepRequestState) -> None:
+            state.step_in_chunk = 0
+            state.step_index = 0
+
+        def peek_chunk_media(self, state: StepRequestState):
+            del state
+            return SimpleNamespace(duration_s=0.75)
+
+        def denoise_step(self, input_batch, *, states=None, **kwargs):
+            del input_batch, kwargs
+            return torch.zeros_like(states[0].latents)
+
+        def step_scheduler(self, state: StepRequestState, noise_pred: torch.Tensor) -> None:
+            del noise_pred
+            state.step_in_chunk += 1
+            state.step_index += 1
+
+        def post_decode(self, state: StepRequestState) -> DiffusionOutput:
+            completed = state.chunk_index
+            state.chunk_index += 1
+            return DiffusionOutput(
+                output=torch.zeros(1, 3, 1, 1),
+                chunk_index=completed,
+                total_chunks=state.total_chunks,
+                finished=state.request_denoise_completed,
+            )
+
+    runner = object.__new__(DiffusionModelRunner)
+    runner.pipeline = _FakeDisabledPipeline()
+    runner.od_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(use_hsdp=False),
+        streaming_output=True,
+        diffusion_kv_mode=None,
+        diffusion_attention_schedule=None,
+        kv_transfer_config=None,
+        cache_backend=None,
+    )
+    runner.vllm_config = None
+    runner.state_cache = {}
+    runner.kv_transfer_manager = None
+    runner._interaction_coordinator = SimpleNamespace(maybe_prepare_initial_session=lambda state, pipe: None)
+    runner._initialize_generator = lambda sampling: None
+    runner._maybe_recv_stage_payload = lambda req: None
+    runner._maybe_send_stage_payload = lambda reqs, results: None
+    runner._prepare_output_for_transport = lambda result, sampling: result
+    runner._sample_peak_memory_mb = lambda: 0.0
+
+    monkeypatch.setattr(runner_mod, "supports_interaction_apply", lambda pipe: True)
+    monkeypatch.setattr(runner_mod, "_dit_any_rank_failed", lambda failed: failed)
+
+    orig_consume = runner_mod.consume_pipeline_stage_durations
+    orig_apply = runner.pipeline.apply_interaction_at_chunk_boundary
+    orig_prepare = runner.pipeline.prepare_next_chunk
+    after_prepare_calls: list[bool] = []
+    saw_boundary_apply = False
+    in_after_boundary_prepare = False
+
+    def _wrapped_apply(state: StepRequestState) -> None:
+        nonlocal saw_boundary_apply
+        saw_boundary_apply = True
+        orig_apply(state)
+
+    def _wrapped_prepare(state: StepRequestState) -> None:
+        nonlocal in_after_boundary_prepare
+        orig_prepare(state)
+        if saw_boundary_apply:
+            in_after_boundary_prepare = True
+
+    def _spy_consume(pipe):
+        if in_after_boundary_prepare:
+            after_prepare_calls.append(True)
+        return orig_consume(pipe)
+
+    runner.pipeline.apply_interaction_at_chunk_boundary = _wrapped_apply  # type: ignore[method-assign]
+    runner.pipeline.prepare_next_chunk = _wrapped_prepare  # type: ignore[method-assign]
+    monkeypatch.setattr(runner_mod, "consume_pipeline_stage_durations", _spy_consume)
+
+    sampling = OmniDiffusionSamplingParams(streaming_buffer_seconds=None)
+    new_req = SimpleNamespace(
+        request_id="req-unpaced-disabled",
+        req=SimpleNamespace(
+            request_id="req-unpaced-disabled",
+            sampling_params=sampling,
+            prompt="test",
+            kv_sender_info=None,
+            mixfusion_info=None,
+        ),
+        diffusion_kv_metadata=None,
+    )
+    sched_chunk0 = SimpleNamespace(
+        scheduled_new_reqs=[new_req],
+        scheduled_cached_reqs=SimpleNamespace(request_ids=[]),
+        interaction_boundaries={},
+        use_mixfusion=False,
+    )
+    runner._execute_stepwise_core(sched_chunk0, record_output_peak_memory=False)
+    assert in_after_boundary_prepare is True
+    assert after_prepare_calls == []
