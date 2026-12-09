@@ -49,6 +49,8 @@ from .vdnh3 import VDNConfig, VDNH3HybridAttention
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
+    from vllm_omni.platforms.npu.models.minimax_h3_token_parallel import MiniMaxH3ImageTokenParallel
+
     from .reference_isolation import MiniMaxH3ReferenceIsolation
     from .reference_kv_cache import MiniMaxH3ReferenceKVTier2State
 
@@ -487,10 +489,18 @@ class MiniMaxH3Attention(nn.Module):
         ).squeeze(0)
 
     def _project_qkv(
-        self, x: torch.Tensor, rope_table: torch.Tensor | None, vdn_window: VDNLayout | None = None
+        self,
+        x: torch.Tensor,
+        rope_table: torch.Tensor | None,
+        vdn_window: VDNLayout | None = None,
+        *,
+        token_parallel: MiniMaxH3ImageTokenParallel | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Project/normalize/rotate QKV, retaining raw Q/K for the VDN branch."""
-        qkv, _ = self.qkv_proj(x)
+        if token_parallel is None:
+            qkv, _ = self.qkv_proj(x)
+        else:
+            qkv = token_parallel.column(x, self.qkv_proj)
         if self.vdn is not None and vdn_window is None:
             raise ValueError(f"{self._prefix} is VDN-H3 hybrid attention but received no VDN window")
         head_counts = [self.num_heads, self.num_kv_heads, self.num_kv_heads]
@@ -533,6 +543,7 @@ class MiniMaxH3Attention(nn.Module):
         reference_kv_compact: bool = False,
         reference_isolation: MiniMaxH3ReferenceIsolation | None = None,
         vdn_window: VDNLayout | None = None,
+        token_parallel: MiniMaxH3ImageTokenParallel | None = None,
     ) -> torch.Tensor:
         """x: [T, hidden] packed thd rows -> [T, hidden].
 
@@ -554,7 +565,10 @@ class MiniMaxH3Attention(nn.Module):
                 reference_kv_state.local_sequence_rows,
                 projected_rows=total,
             )
-        q, k, v, q_raw, k_raw = self._project_qkv(x, rope_table, vdn_window)
+        if token_parallel is None:
+            q, k, v, q_raw, k_raw = self._project_qkv(x, rope_table, vdn_window)
+        else:
+            q, k, v, q_raw, k_raw = self._project_qkv(x, rope_table, vdn_window, token_parallel=token_parallel)
 
         # The gate is projected from the same local rows as Q. Pure Ulysses
         # reshards it alongside Q/K/V in UlyssesParallelAttention so each VSA
@@ -590,6 +604,8 @@ class MiniMaxH3Attention(nn.Module):
         )
         if self.vdn is not None:
             out = self.vdn.gate_softmax(out, x)
+        if token_parallel is not None:
+            return token_parallel.row(out.reshape(q.shape[0], self.num_heads * self.head_dim), self.out_proj)
         out = out.reshape(total, self.num_heads * self.head_dim)
         out, _ = self.out_proj(out)
         if self.vdn is not None:
@@ -628,7 +644,10 @@ class MiniMaxH3MLP(nn.Module):
             prefix=f"{prefix}.fc2",
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, token_parallel: MiniMaxH3ImageTokenParallel | None = None) -> torch.Tensor:
+        if token_parallel is not None:
+            hidden = self.act_fn(token_parallel.column(x, self.fc1))
+            return token_parallel.row(hidden, self.fc2)
         if self._fuse_fc1_swiglu(x):
             hidden = fc1_swiglu(x, self.fc1.weight)
         else:
@@ -856,6 +875,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         vdn_window: VDNLayout | None = None,
         pending_gate: tuple[torch.Tensor, torch.Tensor] | None = None,
         defer_gate: bool = False,
+        token_parallel: MiniMaxH3ImageTokenParallel | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """x: [T, H]; t_emb: [M, t_dim]; combined_indices: [T]
         (= inverse_indices * modality_num + token_tags.clamp(min=0)).
@@ -909,6 +929,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             reference_kv_compact=reference_kv_compact,
             reference_isolation=reference_isolation,
             vdn_window=vdn_window,
+            **({"token_parallel": token_parallel} if token_parallel is not None else {}),
         )
         x, h = indexed_gate_rms_norm_scale_shift(
             residual,
@@ -921,7 +942,10 @@ class MiniMaxH3DiTBlock(nn.Module):
             self.norm2.variance_epsilon,
         )
         residual = x
-        h = self.mlp(h)
+        if token_parallel is None:
+            h = self.mlp(h)
+        else:
+            h = self.mlp(h, token_parallel=token_parallel)
         if defer_gate:
             return residual, (gate_mlp, h)
         return indexed_gate(residual, gate_mlp, h, combined_indices)

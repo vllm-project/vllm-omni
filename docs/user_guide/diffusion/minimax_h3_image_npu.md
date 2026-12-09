@@ -34,6 +34,23 @@ To keep AdaLN weights resident, pass
 does not disable the projection cache. Explicitly enabling it with quantization,
 DiT offload or HSDP remains an error.
 
+## BF16 DiT token parallelism
+
+With a resident BF16 DiT on two peer-accessible Ascend 910B3 devices on the
+same host, set `--tensor-parallel-size 2 --usp 1` and include
+`"npu_h3_dit_token_parallel": true` in `--additional-config`. Expose the same
+two devices in the same order to both workers and use an HCCS link.
+
+The default is `false`. For eligible single-request eager denoising steps,
+each TP rank keeps its own residual token rows. Column projections fuse
+AllGather with GEMM and row projections fuse GEMM with ReduceScatter.
+Attention still sees all valid token rows for the rank's local heads.
+
+Native TP is used for DiT weight offload, other hardware or topologies,
+runtime LoRA on DiT projections, replaced or hooked linear forwards, non-ND
+weights, and fewer than 2048 or an odd number of packed token rows. Both
+ranks agree on the path before issuing the fused collectives.
+
 ## VAE options
 
 Pass these options through `--additional-config`:

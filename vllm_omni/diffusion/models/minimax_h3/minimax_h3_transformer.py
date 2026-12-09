@@ -1873,6 +1873,27 @@ class MiniMaxH3DiTModel(nn.Module):
         if getattr(self, "adaln_cache", None) is not None:
             self.adaln_cache.prepare(t_emb, digest=adaln_step.digest if adaln_step is not None else None)
 
+        token_parallel = getattr(self, "_npu_token_parallel", None)
+        if token_parallel is not None and not token_parallel.should_shard(
+            self,
+            hidden,
+            eligible=(
+                hidden.shape[0] == seq_len
+                and num_requests == 1
+                and not hints
+                and reference_kv_state is None
+                and reference_isolation is None
+                and self.vdn_config is None
+                and not self.vsa_gates_enabled
+            ),
+        ):
+            token_parallel = None
+        parallel_args = {}
+        if token_parallel is not None:
+            hidden = token_parallel.split(hidden)
+            block_combined = token_parallel.split(block_combined)
+            parallel_args["token_parallel"] = token_parallel
+
         last_block = len(self.blocks) - 1
         handover = {}
         for block_index, block in enumerate(self.blocks):
@@ -1893,6 +1914,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 reference_isolation=reference_isolation,
                 vdn_window=vdn_window,
                 **handover,
+                **parallel_args,
                 **({"defer_gate": True} if defer_gate else {}),
             )
             handover = {}
@@ -1901,6 +1923,8 @@ class MiniMaxH3DiTModel(nn.Module):
                 handover = {"pending_gate": pending_gate}
             if block_index in hints:
                 hidden = hidden + hints.pop(block_index) * control_scale
+        if token_parallel is not None:
+            hidden = token_parallel.gather(hidden)
         if local_len == seq_len:
             hidden = self.sp_gather(hidden)
             final_inverse_indices = (
