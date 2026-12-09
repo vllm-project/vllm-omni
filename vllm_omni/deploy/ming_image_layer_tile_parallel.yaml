@@ -1,3 +1,4 @@
+# Ming-Image Design-Layer on three GPUs: stage 0 on GPU 0, stage 1 (2-GPU Ulysses DiT + tile-parallel VAE) on GPUs 1,2.
 pipeline: ming_image
 async_chunk: false
 

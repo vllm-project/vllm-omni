@@ -507,7 +507,9 @@ output masking as ordinary spatial Conv2d. Eligible spatial 1x1 shortcuts defer
 bias to residual addition while preserving BF16 rounding and invalid-tail
 masking. These fusions need no additional flag; see the
 [Wan VAE fast-path guide](../../user_guide/diffusion/vae_fast_path.md). Qwen-Image
-spatial-shard decode does not currently bind the decoder fast path.
+multi-rank spatial-shard decode does not currently bind the decoder fast path: the
+fast-path installer defers installation only when `vae_patch_parallel_size > 1`, so
+single-rank spatial decode still runs with the fast path bound to the decoder.
 
 ### Wiring
 
