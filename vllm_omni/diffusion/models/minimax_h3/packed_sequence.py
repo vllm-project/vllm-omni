@@ -64,7 +64,7 @@ _PATCH_H = 2
 _PATCH_W = 2
 
 
-def _resolve_padded_seq_len(used: int, seq_len: int | None) -> int:
+def _resolve_padded_seq_len(used: int, seq_len: int | None, alignment: int = MINIMAX_H3_SEQ_ALIGN) -> int:
     """Resolve the padded row count for a packed sequence.
 
     Without an explicit ``seq_len`` the used rows are rounded up to the next
@@ -72,7 +72,9 @@ def _resolve_padded_seq_len(used: int, seq_len: int | None) -> int:
     and must cover the used rows.
     """
     if seq_len is None:
-        return ((used + MINIMAX_H3_SEQ_ALIGN - 1) // MINIMAX_H3_SEQ_ALIGN) * MINIMAX_H3_SEQ_ALIGN
+        return ((used + alignment - 1) // alignment) * alignment
+    if alignment != MINIMAX_H3_SEQ_ALIGN and seq_len % alignment:
+        raise OmniClientError(f"MindIE Ring requires pad_seq_len to be a multiple of {alignment}, got {seq_len}")
     if seq_len < used:
         raise OmniClientError(f"seq_len {seq_len} < used rows {used}")
     return seq_len
@@ -158,6 +160,7 @@ def minimax_h3_packed_sequence(
     keyframe_frame_indices: list[int] | tuple[int, ...] | None = None,
     frame_count: int | None = None,
     seq_len: int | None = None,
+    alignment: int = MINIMAX_H3_SEQ_ALIGN,
 ) -> dict[str, object]:
     """Build the packed-sequence structural fields for one CFG branch.
 
@@ -181,7 +184,7 @@ def minimax_h3_packed_sequence(
     video_rows = latent_t * frame_rows
     audio_rows = audio_t * audio_channel
     used = text_len + cond_rows + audio_rows + video_rows
-    seq_len = _resolve_padded_seq_len(used, seq_len)
+    seq_len = _resolve_padded_seq_len(used, seq_len, alignment)
 
     text_sl = slice(0, text_len)
     cond_sl = slice(text_len, text_len + cond_rows)
@@ -348,6 +351,7 @@ def minimax_h3_packed_sequence_ref2va_blocks(
     ref_blocks: Sequence[Mapping[str, object]],
     audio_channel: int = 2,
     seq_len: int | None = None,
+    alignment: int = MINIMAX_H3_SEQ_ALIGN,
     guide_blocks: Sequence[Mapping[str, object]] | None = None,
     temporal_offset: float = 0.0,
     media_time_origin: int | None = None,
@@ -498,7 +502,7 @@ def minimax_h3_packed_sequence_ref2va_blocks(
     audio_rows = audio_t * audio_channel
     ref_rows = ref_visual_rows + ref_audio_rows
     used = text_len + ref_rows + audio_rows + video_rows
-    seq_len = _resolve_padded_seq_len(used, seq_len)
+    seq_len = _resolve_padded_seq_len(used, seq_len, alignment)
 
     text_sl = slice(0, text_len)
     cursor = text_len

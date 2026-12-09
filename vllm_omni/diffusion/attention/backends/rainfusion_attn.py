@@ -13,6 +13,8 @@ import torch
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import extract_layer_index
 
+from vllm_omni import platforms
+
 from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionBackend,
     AttentionImpl,
@@ -251,13 +253,26 @@ class RainFusionAttentionImpl(AttentionImpl):
             raise ValueError("RAINFUSION_ATTN with AllGather-KV requires block_sparse.parallel")
         ring_degree = getattr(parallel_config, "ring_degree", 1)
         if ring_degree > 1:
+            options = self.rainfusion.parallel
+            if (
+                platforms.current_omni_platform.is_npu()
+                and getattr(parallel_config, "ulysses_degree", 1) > 1
+                and getattr(parallel_config, "ulysses_mode", "strict") == "strict"
+                and getattr(parallel_config, "allgather_degree", 1) == 1
+                and self.rainfusion.sparse_type == "rf_v3"
+                and self.rainfusion.precision == "mix"
+                and options is not None
+                and options.quantized_comm
+                and options.rainfusion_reorder_hoist
+            ):
+                return
             # Ring gives each rank a slice of the sequence, so block selection
             # would score only local keys and the layer bypasses the backend
             # entirely (see Attention._run_ring_attention).
             raise ValueError(
                 "RAINFUSION_ATTN is not compatible with ring sequence parallelism "
-                f"(ring_degree={ring_degree}): rf_v2 needs the whole key sequence to rank "
-                "blocks. Use Ulysses SP (ring_degree=1) instead."
+                f"(ring_degree={ring_degree}) outside the NPU MindIE strict Ulysses x Ring path "
+                "with RF-v3 mix, quantized_comm and rainfusion_reorder_hoist."
             )
 
     def forward_cuda(
