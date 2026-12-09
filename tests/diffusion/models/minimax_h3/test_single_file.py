@@ -379,6 +379,7 @@ def test_pipeline_loads_selected_file_for_each_task(
     backend.device = torch.device("cpu")
     backend._using_rank_local_mmap = True
     backend._mmap_transforms_by_tensor_id = {}
+    backend._mmap_fused_by_tensor_id = {}
     backend._load_weights_via_mmap(
         pipeline,
         (ResolvedComponent(path="transformer", module=transformer, selected=True),),

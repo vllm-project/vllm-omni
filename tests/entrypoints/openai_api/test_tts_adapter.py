@@ -41,6 +41,7 @@ from vllm_omni.entrypoints.openai.tts_adapters import (
     resolve_adapter,
 )
 from vllm_omni.entrypoints.openai.tts_adapters import ming3_tts as ming3_tts_module
+from vllm_omni.entrypoints.openai.tts_adapters import qwen3_tts as qwen3_tts_module
 from vllm_omni.entrypoints.openai.tts_adapters.auk import AuKAdapter
 from vllm_omni.entrypoints.openai.tts_adapters.base import (
     IncrementalInputNotReadyError,
@@ -79,6 +80,7 @@ from vllm_omni.model_executor.models.moss_tts import processor_loading as moss_p
 from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import (
     PRECOMPUTED_TEXT_IDS_KEY,
     build_assistant_text,
+    build_instruct_text,
 )
 from vllm_omni.model_executor.stage_input_processors.auk import encoder2dit
 
@@ -972,6 +974,41 @@ class TestQwen3TTSIncrementalInput:
             [SamplingParams(max_tokens=1024)], adapter_context.request, prepared.prompt
         )
         assert params[0].max_tokens == 1024
+
+    async def test_initial_build_checks_max_model_len_before_placeholders(self, adapter_context, mocker):
+        adapter = adapter_context.adapter
+        adapter_context.engine.model_config = SimpleNamespace(
+            max_model_len=0,
+            hf_config=SimpleNamespace(
+                talker_config=SimpleNamespace(codec_language_id={"english": 2050}, spk_is_dialect={})
+            ),
+        )
+        adapter._estimate_prompt_len_async.side_effect = adapter._estimate_prompt_len
+        text = "自动驾驶系统正在运行"
+        instruct = "Hello"
+        adapter_context.request = OpenAICreateSpeechRequest(
+            input=text,
+            voice="vivian",
+            language="English",
+            instructions=instruct,
+            text_lead=3,
+        )
+        instruct_len = len(adapter_context.tokenizer.encode(build_instruct_text(instruct), add_special_tokens=False))
+        # Role (3) + English CustomVoice codec prefix (6) + instruction + lead (3) + first text row (1).
+        expected_len = instruct_len + 3 + 6 + 3 + 1
+
+        tokens_spy = mocker.spy(qwen3_tts_module, "tokens_input")
+        adapter_context.engine.model_config.max_model_len = expected_len
+        model_input = await adapter.create_incremental_input(adapter_context.request)
+        with pytest.raises(ValueError, match="limit"):
+            await model_input.build(text, final=False)
+        tokens_spy.assert_not_called()
+        assert not model_input._built
+
+        adapter_context.engine.model_config.max_model_len = expected_len + 1
+        prepared = await model_input.build(text, final=False)
+        tokens_spy.assert_called_once()
+        assert len(prepared.prompt["prompt_token_ids"]) == expected_len
 
     async def test_append_buffers_without_an_engine_update_and_flushes_at_eof(self, adapter_context):
         model_input = await adapter_context.adapter.create_incremental_input(adapter_context.request)
