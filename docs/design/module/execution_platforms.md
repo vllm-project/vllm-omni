@@ -98,17 +98,23 @@ checks enable later replay. See the [Ascend deployment recipe](gh-file:recipes/O
 ## MiniMax H3 image NPU adapter
 
 The NPU model-patch hook defaults the image pipeline to single-tile VAE decoder
-graphs and the native FP32 encoder. Reduced encoder precision and tile batching
-are approximate and require explicit configuration. Multiple decoder streams
-remain an alternative to batching. Graph disable/eager overrides retain native
-VAE execution, and explicit batching/stream or FP32/batching conflicts are rejected.
-Implicit graphs fall back to native VAE execution with a warning when NPUGraph
-APIs are unavailable, `TASK_QUEUE_ENABLE=2`, or `ASCEND_LAUNCH_BLOCKING=1`.
-Explicit graph enablement rejects these conditions before installing wrappers.
-Environment variables must be fixed before NPU runtime initialization.
-Other platforms and pipelines retain their existing behavior. Graph buffers
-belong to the VAE instance, and weight relocation invalidates its captures.
-User configuration and precision limits are documented in the
+graphs and the native FP32 encoder. Reduced encoder precision, decoder tile
+batching (up to 64 tiles with contiguous same-shape grouping), pure-BF16 Ascend
+2D-ViT VAE operators (`npu_vae_fused_ops`), and lossless `FRACTAL_NZ` decoder
+weight conversion (`npu_vae_bf16_nz`) require explicit configuration. Multiple
+decoder streams remain an alternative to batching. Graph disable/eager overrides
+disable graph capture and encoder graph batching while allowing explicitly
+configured eager decoder batching, fused ops, and `FRACTAL_NZ` weights; with
+those opt-in flags left at their defaults, native VAE execution is retained.
+Explicit batching/stream, FP32/encoder-batching, or `npu_vae_bf16_nz`/disabled-
+internal-format conflicts are rejected. Implicit graphs fall back to eager VAE
+execution with a warning when NPUGraph APIs are unavailable, `TASK_QUEUE_ENABLE=2`,
+or `ASCEND_LAUNCH_BLOCKING=1`. Explicit graph enablement rejects these conditions
+before installing wrappers. Environment variables must be fixed before NPU
+runtime initialization. Other platforms and pipelines retain their existing
+behavior. Graph buffers and bounded RoPE caches belong to the VAE instance, and
+weight relocation invalidates its captures and caches. User configuration and
+precision limits are documented in the
 [Ascend image guide](../../user_guide/diffusion/minimax_h3_image_npu.md).
 
 H3 deterministic execution defaults on and restores the caller's enabled and
