@@ -26,9 +26,11 @@ Per request:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
-from collections.abc import Iterable, Sequence
+import threading
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import replace
 from itertools import groupby
 from math import sqrt
@@ -102,6 +104,7 @@ _TEXT_TAG = 1
 _VISUAL_TAG = 0
 _LATENT_CHANNELS = 24
 _PATCH = (1, 2, 2)
+_TextInputs = tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor, int]
 
 
 # ---------------------------------------------------------------------------
@@ -344,6 +347,12 @@ class MiniMaxH3ImagePipeline(
         on_demand_component_paths=frozenset({"text_encoder"}),
     )
     _PROFILER_TARGETS: ClassVar[list[str]] = ["_encode_text", "_encode_references", "_denoise", "vae.decode_latent"]
+    _text_prep_overlap: bool = False
+    """Whether a helper thread prepares the Qwen inputs during the reference encode.
+
+    ``__init__`` sets it from ``minimax_h3_image_text_prep_overlap``. A pipeline built
+    without ``__init__`` keeps preparing the inputs on the calling thread.
+    """
 
     # The text-encoder TP group helpers are shared with the video pipeline.
     _build_text_encoder_group = MiniMaxH3Pipeline._build_text_encoder_group
@@ -513,7 +522,12 @@ class MiniMaxH3ImagePipeline(
         # False: same seed, same image across restarts, at a small cost in
         # agreement with the reference (MiniMaxH3Qwen3VLEncoder.cudnn_sdp).
         self.text_encoder.cudnn_sdp = cudnn_sdp
+        text_prep_overlap = additional.get("minimax_h3_image_text_prep_overlap", True)
+        if type(text_prep_overlap) is not bool:
+            raise ValueError(f"minimax_h3_image_text_prep_overlap must be a bool, got {text_prep_overlap!r}")
+        self._text_prep_overlap = text_prep_overlap
         self.vae = MiniMaxH3ImageVAE.from_pretrained(root / "vae").to(self.device)
+        self.vae.encoder_mode = additional.get("minimax_h3_image_vae_encoder")
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=od_config.enable_diffusion_pipeline_profiler
         )
@@ -689,8 +703,8 @@ class MiniMaxH3ImagePipeline(
         )
         return minimax_h3_patchify_video_latent(noise.cpu(), patch_size=list(_PATCH))
 
-    def _encode_text(self, prompt: str, references: list[Image.Image]) -> tuple[torch.Tensor, torch.Tensor]:
-        """Layer-50 Qwen states of the positive presentation, on every DiT rank."""
+    def _prepare_text_inputs(self, prompt: str, references: list[Image.Image]) -> _TextInputs:
+        """Host-side Qwen inputs of the positive presentation: vision tensors, ids, tags, text length."""
         vision: dict[str, torch.Tensor] = {}
         counts: list[int] = []
         if references:
@@ -700,6 +714,57 @@ class MiniMaxH3ImagePipeline(
             merge = int(self.processor.image_processor.merge_size) ** 2
             counts = [int(row.prod()) // merge for row in vision["image_grid_thw"]]
         ids, tags, text_len = minimax_h3_image_presentation(self.tokenizer, prompt=prompt, image_token_counts=counts)
+        return vision, ids, tags, text_len
+
+    def _start_text_inputs(self, prompt: str, references: list[Image.Image]) -> dict[str, Any]:
+        """Start preparing the Qwen inputs; ``_join_text_inputs`` returns them.
+
+        With the overlap on, a helper thread runs ``_prepare_text_inputs``. It does host work
+        only (PIL, image processor, tokenizer), and an error raised there is re-raised by the
+        join. With the overlap off, the inputs are prepared here before returning.
+        """
+        holder: dict[str, Any] = {}
+        if not self._text_prep_overlap:
+            holder["result"] = self._prepare_text_inputs(prompt, references)
+            return holder
+
+        def worker() -> None:
+            torch.set_grad_enabled(False)
+            try:
+                holder["result"] = self._prepare_text_inputs(prompt, references)
+            except BaseException as exc:
+                holder["error"] = exc
+
+        holder["thread"] = threading.Thread(target=worker, name="h3-text-inputs", daemon=True)
+        holder["thread"].start()
+        return holder
+
+    @contextlib.contextmanager
+    def _text_inputs(self, prompt: str, references: list[Image.Image]) -> Iterator[dict[str, Any]]:
+        """Prepare the Qwen inputs while the caller encodes the references.
+
+        Yields a holder for ``_join_text_inputs``. When the caller leaves the block with an
+        error, such as a failed reference encode or a cancelled request, the helper thread
+        is joined first, so it never outlives the request.
+        """
+        holder = self._start_text_inputs(prompt, references)
+        try:
+            yield holder
+        except BaseException:
+            if "thread" in holder:
+                holder["thread"].join()
+            raise
+
+    def _join_text_inputs(self, holder: dict[str, Any]) -> _TextInputs:
+        if "thread" in holder:
+            holder["thread"].join()
+        if "error" in holder:
+            raise holder["error"]
+        return holder["result"]
+
+    def _encode_text(self, prepared: _TextInputs) -> tuple[torch.Tensor, torch.Tensor]:
+        """Layer-50 Qwen states of the positive presentation, on every DiT rank."""
+        vision, ids, tags, text_len = prepared
         hidden = None
         if self._dit_rank < self.text_encoder_tp_size:
             if getattr(self, "_model_cpu_offload_modules", None):
@@ -812,24 +877,24 @@ class MiniMaxH3ImagePipeline(
         canvas_w, canvas_h = parsed["canvas"]
         latent_h, latent_w = canvas_h // 16, canvas_w // 16
         references = parsed["references"]
+        with self._text_inputs(parsed["prompt"], references) as text_inputs:
+            generator = torch.Generator(device=parsed["generator_device"]).manual_seed(parsed["seed"])
+            # Draw 1: target noise; draw 2: per-reference anchor noise; draw 3 (in
+            # the VAE encode): per-reference posterior samples.
+            target_noise = self._noise_rows(generator, latent_h, latent_w)
+            vae_refs = [_bound_reference(image, MINIMAX_H3_IMAGE_VAE_SHORT_EDGE) for image in references]
+            grids = [minimax_h3_image_reference_grid(*image.size) for image in vae_refs]
+            anchor_noise = [self._noise_rows(generator, h, w) for h, w in grids]
+            clean_rows = self._encode_references(vae_refs, grids, generator)
+            cond_t = torch.tensor(MINIMAX_H3_IMGVID_COND_TIMESTEP, dtype=torch.float32)
+            anchors = (
+                torch.cat([cond_t * clean + (1.0 - cond_t) * noise for clean, noise in zip(clean_rows, anchor_noise)])
+                if clean_rows
+                else torch.empty((0, _LATENT_CHANNELS * 4), dtype=torch.float32)
+            )
 
-        generator = torch.Generator(device=parsed["generator_device"]).manual_seed(parsed["seed"])
-        # Draw 1: target noise; draw 2: per-reference anchor noise; draw 3 (in
-        # the VAE encode): per-reference posterior samples.
-        target_noise = self._noise_rows(generator, latent_h, latent_w)
-        vae_refs = [_bound_reference(image, MINIMAX_H3_IMAGE_VAE_SHORT_EDGE) for image in references]
-        grids = [minimax_h3_image_reference_grid(*image.size) for image in vae_refs]
-        anchor_noise = [self._noise_rows(generator, h, w) for h, w in grids]
-        clean_rows = self._encode_references(vae_refs, grids, generator)
-        cond_t = torch.tensor(MINIMAX_H3_IMGVID_COND_TIMESTEP, dtype=torch.float32)
-        anchors = (
-            torch.cat([cond_t * clean + (1.0 - cond_t) * noise for clean, noise in zip(clean_rows, anchor_noise)])
-            if clean_rows
-            else torch.empty((0, _LATENT_CHANNELS * 4), dtype=torch.float32)
-        )
-
-        check_request_cancellation()
-        hidden, text_tags = self._encode_text(parsed["prompt"], references)
+            check_request_cancellation()
+        hidden, text_tags = self._encode_text(self._join_text_inputs(text_inputs))
         # DLO keeps resident DiT layers on the host outside the denoise loop.
         with self._resident_dit_layers_on_device():
             target = self._denoise(

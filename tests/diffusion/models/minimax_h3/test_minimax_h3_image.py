@@ -5,14 +5,16 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 import numpy as np
 import pytest
 import torch
+import torch.nn.functional as F
 from PIL import Image
 
-from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionOutput, DiffusionRequestAbortedError, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 from vllm_omni.diffusion.models.minimax_h3 import image_vae
 from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_image as h3i
@@ -303,6 +305,12 @@ def _tiny_vae_config() -> dict:
     }
 
 
+def _report_platform(monkeypatch, *, is_npu: bool, is_cuda: bool) -> None:
+    """Make the platform of the test host report the given NPU and CUDA flags."""
+    monkeypatch.setattr(image_vae.current_omni_platform, "is_npu", lambda: is_npu)
+    monkeypatch.setattr(image_vae.current_omni_platform, "is_cuda", lambda: is_cuda)
+
+
 def test_vae_round_trip_shapes_and_fp32_statistics(tmp_path):
     from PIL import Image
     from safetensors.torch import save_file
@@ -541,10 +549,101 @@ def test_offloaded_text_encoder_is_released_after_the_encode(monkeypatch, offloa
     monkeypatch.setattr(h3i, "_broadcast_tensor", lambda tensor, **k: tensor)
     monkeypatch.setattr(h3i.MiniMaxH3ImagePipeline, "_uses_manual_component_offload", lambda self, c: offloaded)
 
-    hidden, _ = pipe._encode_text("a prompt", [])
+    hidden, _ = pipe._encode_text(pipe._prepare_text_inputs("a prompt", []))
 
     assert hidden.shape == (3, 4)
     assert pipe.text_encoder.calls == (["load", "encode", "offload"] if offloaded else ["load", "encode"])
+
+
+class _FakeImageProcessor:
+    """Qwen image processor stand-in: two 16px patches per image edge, i.e. four merged tokens."""
+
+    merge_size = 2
+
+    def __init__(self) -> None:
+        self.batches: list[list[tuple[int, int]]] = []
+
+    def __call__(self, images, return_tensors):
+        assert return_tensors == "pt"
+        self.batches.append([image.size for image in images])
+        return {
+            "pixel_values": torch.arange(4 * len(images), dtype=torch.float32).view(len(images), 4),
+            "image_grid_thw": torch.tensor([[1, 4, 4]] * len(images)),
+        }
+
+
+class _FakeProcessor:
+    """Stands in for the Qwen3-VL processor; only its image processor is used."""
+
+    def __init__(self) -> None:
+        self.image_processor = _FakeImageProcessor()
+
+
+def _pipeline_with_fake_qwen_preprocessor():
+    """A pipeline without weights whose Qwen preprocessing records what it prepared."""
+    pipe = h3i.MiniMaxH3ImagePipeline.__new__(h3i.MiniMaxH3ImagePipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.tokenizer = None
+    pipe._text_prep_overlap = True
+    pipe.processor = _FakeProcessor()
+    presentations: list[tuple[str, list[int]]] = []
+
+    def presentation(tokenizer, *, prompt, image_token_counts):
+        presentations.append((prompt, list(image_token_counts)))
+        return torch.zeros(5, dtype=torch.long), torch.zeros(5), 3
+
+    return pipe, presentations, presentation
+
+
+def test_text_inputs_prepared_on_helper_thread_match_the_calling_thread(monkeypatch):
+    pipe, presentations, presentation = _pipeline_with_fake_qwen_preprocessor()
+    monkeypatch.setattr(h3i, "minimax_h3_image_presentation", presentation)
+    references = [Image.new("RGB", (64, 48), (i, 0, 0)) for i in range(2)]
+
+    inline = pipe._prepare_text_inputs("a prompt", references)
+    holder = pipe._start_text_inputs("a prompt", references)
+
+    overlapped = pipe._join_text_inputs(holder)
+
+    assert not holder["thread"].is_alive()
+    resized = h3i.minimax_h3_image_reference_size(64, 48, min_short_edge=1024, max_short_edge=1024)
+    assert presentations == [("a prompt", [4, 4])] * 2
+    assert pipe.processor.image_processor.batches == [[resized, resized]] * 2
+    for inline_part, overlapped_part in zip(inline, overlapped, strict=True):
+        if isinstance(inline_part, dict):
+            assert inline_part.keys() == overlapped_part.keys()
+            for key in inline_part:
+                torch.testing.assert_close(overlapped_part[key], inline_part[key], rtol=0, atol=0)
+        elif isinstance(inline_part, torch.Tensor):
+            torch.testing.assert_close(overlapped_part, inline_part, rtol=0, atol=0)
+        else:
+            assert inline_part == overlapped_part
+
+
+def test_text_inputs_overlap_can_be_disabled_and_reports_preprocessing_errors(monkeypatch):
+    pipe, _presentations, presentation = _pipeline_with_fake_qwen_preprocessor()
+    monkeypatch.setattr(h3i, "minimax_h3_image_presentation", presentation)
+    references = [Image.new("RGB", (64, 48))]
+
+    pipe._text_prep_overlap = False
+    holder = pipe._start_text_inputs("a prompt", references)
+    assert "thread" not in holder
+    torch.testing.assert_close(
+        pipe._join_text_inputs(holder)[0]["pixel_values"],
+        pipe._prepare_text_inputs("a prompt", references)[0]["pixel_values"],
+        rtol=0,
+        atol=0,
+    )
+
+    pipe._text_prep_overlap = True
+
+    def failing(images, return_tensors):
+        raise ValueError("unreadable reference")
+
+    pipe.processor.image_processor = failing
+    holder = pipe._start_text_inputs("a prompt", references)
+    with pytest.raises(ValueError, match="unreadable reference"):
+        pipe._join_text_inputs(holder)
 
 
 def test_reference_limit_matches_model_metadata():
@@ -587,3 +686,207 @@ def test_request_reference_limit_and_order(count):
         assert [image.getpixel((0, 0))[0] for image in parsed["references"]] == list(range(count))
         assert parsed["steps"] == 6
         assert parsed["canvas"] == (2048, 2048)
+
+
+@pytest.mark.parametrize(
+    ("kernel_size", "stride", "padding"),
+    [
+        pytest.param((3, 3, 3), (1, 1, 1), (1, 1, 1), id="input-resnet-output"),
+        pytest.param((1, 1, 1), (1, 1, 1), (0, 0, 0), id="resnet-shortcut"),
+        pytest.param((3, 3, 3), (2, 2, 2), (1, 0, 0), id="spatial-and-temporal-downsampling"),
+        pytest.param((3, 3, 3), (1, 2, 2), (1, 0, 0), id="spatial-downsampling"),
+    ],
+)
+def test_single_frame_conv2d_matches_causal_conv3d(kernel_size, stride, padding):
+    torch.manual_seed(0)
+    conv = image_vae._CausalConv3d(4, 6, kernel_size, stride=stride, padding=padding)
+    x = torch.randn(2, 4, 1, 12, 10)
+    padded = x
+    if sum(padding):
+        padded = F.pad(padded, (padding[2], padding[2], padding[1], padding[1], 0, 0), mode="reflect")
+        padded = F.pad(padded, (0, 0, 0, 0, kernel_size[0] - 1, 0))
+    expected = F.conv3d(padded, conv.weight, conv.bias, stride=stride)
+
+    torch.testing.assert_close(conv._forward_single_frame(x), expected, rtol=1e-5, atol=1e-5)
+
+
+def test_batched_encoder_matches_tile_by_tile():
+    with torch.device("cpu"):
+        vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config()).eval()
+    x = torch.randn(1, 3, 1, 96, 64)
+    y_starts, y_lengths, _ = image_vae._split_tiles(96, 32, 16)
+    x_starts, x_lengths, _ = image_vae._split_tiles(64, 32, 16)
+    tiles = [
+        x[..., top : top + height, left : left + width]
+        for top, height in zip(y_starts, y_lengths, strict=True)
+        for left, width in zip(x_starts, x_lengths, strict=True)
+    ]
+    single = [vae._encode_moments(tile) for tile in tiles]
+    assert len(tiles) > 3 and all(tuple(tile.shape) == (1, 3, 1, 32, 32) for tile in tiles)
+
+    for batch_size in (1, 3, len(tiles)):
+        batched = image_vae._BatchedEncoder(vae._encode_moments, batch_size).map(tiles)
+
+        assert [tuple(tile.shape) for tile in batched] == [tuple(tile.shape) for tile in single]
+        for got, want in zip(batched, single, strict=True):
+            torch.testing.assert_close(got, want, rtol=1e-3, atol=1e-5)
+
+
+def test_batched_encoder_encodes_tiles_of_different_shapes_one_per_forward():
+    with torch.device("cpu"):
+        vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config()).eval()
+    calls = []
+    original = vae._encode_moments
+
+    def encode(tile):
+        calls.append(tuple(tile.shape))
+        return original(tile)
+
+    tiles = [torch.randn(1, 3, 1, 32, 32), torch.randn(1, 3, 1, 32, 48), torch.randn(1, 3, 1, 32, 32)]
+
+    outputs = image_vae._BatchedEncoder(encode, 3).map(tiles)
+
+    assert calls == [tuple(tile.shape) for tile in tiles]
+    assert [tuple(output.shape) for output in outputs] == [tuple(original(tile).shape) for tile in tiles]
+
+
+def test_encode_image_latent_matches_the_released_path_with_and_without_batched_tiles():
+    with torch.device("cpu"):
+        vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config()).eval()
+    image = Image.fromarray((torch.rand(70, 50, 3) * 255).to(torch.uint8).numpy())
+
+    def encode():
+        return vae.encode_image_latent(image, generator=torch.Generator().manual_seed(0))
+
+    vae.encoder_mode = "conv3d"
+    released = encode()
+
+    for mode in ("conv2d", "conv2d_batched"):
+        vae.encoder_mode = mode
+        torch.testing.assert_close(encode(), released, rtol=1e-3, atol=1e-5)
+
+
+def _convolutions_are_2d(vae):
+    flags = {module.single_frame_2d for module in vae.encoder.modules() if isinstance(module, image_vae._CausalConv3d)}
+    assert flags
+    return flags
+
+
+@pytest.mark.parametrize(
+    ("is_npu", "is_cuda", "expected"),
+    [
+        (True, False, "conv2d_batched"),
+        (False, True, "conv2d"),
+        pytest.param(False, False, "conv3d", id="other-platforms"),
+    ],
+)
+def test_encoder_mode_defaults_per_platform(monkeypatch, is_npu, is_cuda, expected):
+    _report_platform(monkeypatch, is_npu=is_npu, is_cuda=is_cuda)
+    with torch.device("cpu"):
+        vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config()).eval()
+
+    assert vae.encoder_mode == expected
+    assert _convolutions_are_2d(vae) == {expected != "conv3d"}
+    assert isinstance(vae._tile_encoder(), image_vae._BatchedEncoder) is (expected == "conv2d_batched")
+
+
+@pytest.mark.parametrize("is_npu", [True, False])
+@pytest.mark.parametrize(("mode", "batched"), [("conv3d", False), ("conv2d", False), ("conv2d_batched", True)])
+def test_encoder_mode_selects_the_convolutions_and_the_tile_encoder(monkeypatch, is_npu, mode, batched):
+    _report_platform(monkeypatch, is_npu=is_npu, is_cuda=not is_npu)
+    with torch.device("cpu"):
+        vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config()).eval()
+
+    vae.encoder_mode = mode
+
+    assert _convolutions_are_2d(vae) == {mode != "conv3d"}
+    assert isinstance(vae._tile_encoder(), image_vae._BatchedEncoder) is batched
+
+
+def test_tile_encoder_leaves_a_batching_wrapper_to_the_npu_graph_adapter(monkeypatch):
+    _report_platform(monkeypatch, is_npu=True, is_cuda=False)
+    with torch.device("cpu"):
+        vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config()).eval()
+    original = vae._encode_moments
+
+    class Adapter:
+        """Stands in for the wrapper the NPU graph adapter installs with ``npu_vae_encoder_batch``."""
+
+        def __call__(self, tile):
+            return original(tile)
+
+        def map(self, tiles):
+            return [self(tile) for tile in tiles]
+
+    adapter = Adapter()
+    monkeypatch.setattr(vae, "_encode_moments", adapter)
+
+    assert vae.encoder_mode == "conv2d_batched" and vae._tile_encoder() is adapter
+    vae.encoder_mode = "conv3d"
+    assert vae._tile_encoder() is adapter
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError("reference encode failed"),
+        DiffusionRequestAbortedError("Request cancelled at a model execution boundary"),
+    ],
+)
+def test_text_inputs_thread_is_joined_when_the_request_ends_early(monkeypatch, error):
+    pipe, _presentations, presentation = _pipeline_with_fake_qwen_preprocessor()
+    monkeypatch.setattr(h3i, "minimax_h3_image_presentation", presentation)
+    references = [Image.new("RGB", (64, 48))]
+    prepare = pipe._prepare_text_inputs
+
+    def slow_prepare(prompt, images):
+        time.sleep(0.3)
+        return prepare(prompt, images)
+
+    monkeypatch.setattr(pipe, "_prepare_text_inputs", slow_prepare)
+
+    with pytest.raises(type(error), match=str(error)):
+        with pipe._text_inputs("a prompt", references) as holder:
+            raise error
+    assert not holder["thread"].is_alive()
+
+    monkeypatch.setattr(pipe, "_prepare_text_inputs", prepare)
+    with pipe._text_inputs("a prompt", references) as holder:
+        pass
+    fresh = pipe._join_text_inputs(holder)
+    assert not holder["thread"].is_alive()
+    torch.testing.assert_close(
+        fresh[0]["pixel_values"],
+        prepare("a prompt", references)[0]["pixel_values"],
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.parametrize(("frames", "enabled", "expected_calls"), [(1, True, 1), (1, False, 0), (3, True, 0)])
+def test_single_frame_convolution_takes_the_2d_form_for_one_frame_when_enabled(
+    monkeypatch, frames, enabled, expected_calls
+):
+    conv = image_vae._CausalConv3d(4, 6, (3, 3, 3), padding=(1, 1, 1))
+    calls = []
+    original = conv._forward_single_frame
+
+    def recording(value):
+        calls.append(value)
+        return original(value)
+
+    monkeypatch.setattr(conv, "_forward_single_frame", recording)
+    conv.single_frame_2d = enabled
+
+    conv(torch.randn(2, 4, frames, 12, 10))
+
+    assert len(calls) == expected_calls
+
+
+@pytest.mark.parametrize("value", [True, 1, "true", "Conv2d", "batched"])
+def test_encoder_mode_rejects_unknown_values(value):
+    with torch.device("cpu"):
+        vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config()).eval()
+
+    with pytest.raises(ValueError, match="MiniMax H3 image VAE encoder mode"):
+        vae.encoder_mode = value

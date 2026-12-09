@@ -111,6 +111,14 @@ belong to the VAE instance, and weight relocation invalidates its captures.
 User configuration and precision limits are documented in the
 [Ascend image guide](../../user_guide/diffusion/minimax_h3_image_npu.md).
 
+Outside those graph wrappers, the native image VAE encoder follows
+[Diffusion Model Integration](diffusion/diffusion_model_integration.md#minimax-h3-image-encoder-stage):
+it runs single-frame 2-D convolutions and encodes the reference tiles in batches
+of 16 on Ascend NPU by default, bitwise equal to single tiles, unless
+`additional_config.minimax_h3_image_vae_encoder` selects another path. A wrapper
+that already batches the tiles, such as the one installed above for
+`npu_vae_encoder_batch`, stays in charge.
+
 H3 deterministic execution defaults on and restores the caller's enabled and
 warn-only modes when forward returns or raises. NPU internal formats and JIT
 compilation are disabled for graph-enabled forwards and restored on exit as well;
