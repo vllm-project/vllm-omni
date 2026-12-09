@@ -1,10 +1,10 @@
 # Qwen2.5-Omni: Offline inference
 
-Deployment recipe: [`recipes/Qwen/Qwen2.5-Omni-H100.md`](../../../recipes/Qwen/Qwen2.5-Omni-H100.md).
-
 ## Setup
 
 See the [pipeline and deploy configuration documentation](https://docs.vllm.ai/projects/vllm-omni/en/latest/configuration/stage_configs/) to configure memory allocation for your hardware.
+
+Deployment recipe: [`recipes/Qwen/Qwen2.5-Omni-H100.md`](../../../recipes/Qwen/Qwen2.5-Omni-H100.md).
 
 ## Run examples
 
@@ -42,7 +42,7 @@ If you want to control output modalities, e.g. only output text, you can run the
 
 ```bash
 python end2end.py --output-wav output_audio \
-                  --query-type use_mixed_modalities \
+                  --query-type mixed_modalities \
                   --modalities text
 ```
 
@@ -56,8 +56,11 @@ python end2end.py --query-type use_image --image-path /path/to/image.jpg
 python end2end.py --query-type use_video --video-path /path/to/video.mp4
 python end2end.py --query-type use_audio --audio-path /path/to/audio.wav
 
-# Run a mixed query with the bundled video, image, and audio
-python end2end.py --query-type use_mixed_modalities
+# Combine multiple local media files
+python end2end.py --query-type mixed_modalities \
+    --video-path /path/to/video.mp4 \
+    --image-path /path/to/image.jpg \
+    --audio-path /path/to/audio.wav
 
 # Use audio from video file
 python end2end.py --query-type use_audio_in_video --video-path /path/to/video.mp4
@@ -69,7 +72,7 @@ If media file paths are not provided, the script will use default assets. Suppor
 - `use_image`: Image input only
 - `use_video`: Video input only
 - `use_audio`: Audio input only
-- `use_mixed_modalities`: Audio + image + video
+- `mixed_modalities`: Audio + image + video
 - `use_audio_in_video`: Extract audio from video
 - `text`: Text-only query
 
