@@ -148,8 +148,9 @@ class MRv2PrefixCacheMixin(PrefixCacheRunnerMixin, _RunnerBase):
         )
         if cfg is None:
             return
-        transfer = getattr(self.vllm_config, "kv_transfer_config", None)
-        mooncake = transfer is not None and transfer.kv_connector == "OmniMooncakeStoreConnector"
+        from vllm_omni.distributed.kv_transfer.mooncake.config import is_omni_mooncake_connector
+
+        mooncake = is_omni_mooncake_connector(getattr(self.vllm_config, "kv_transfer_config", None))
         if mooncake:
             self._omni_cache_policy = replace(self._omni_cache_policy, needs_full_hidden_states=False)
             self._prefix_cache_coalesce_mm_only = True

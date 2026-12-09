@@ -468,6 +468,11 @@ class OmniPrefixCacheManager:
         if (hk := policy.hidden_key) is not None:
             self._slot_status.init_table(hk)
 
+    @property
+    def num_blocks(self) -> int:
+        """KV block ids the CPU pool can address."""
+        return self._config.num_blocks
+
     @torch.inference_mode()
     def promote_blocks(self, block_ids: list[int], tensors: dict[str, torch.Tensor]) -> None:
         """Install validated external rows before their KV blocks become hits.
@@ -492,6 +497,10 @@ class OmniPrefixCacheManager:
                 if not self._pool.matches_layout(key, tensor.dtype, tensor.shape[1]):
                     raise ValueError(f"incompatible prefix promotion layout for {key}")
         self._wait_for_host_ready()
+        with self._state_lock:
+            # A sticky write failure must raise before a new key's pool storage
+            # is allocated.
+            self._commit_drained_writes()
         new_storage = {
             key: storage
             for key, tensor in tensors.items()
@@ -500,43 +509,46 @@ class OmniPrefixCacheManager:
         slots = self._get_hit_slots(n, block_ids)
         capacity = self._config.staging_capacity_tokens
         promoted_tids: list[int] = []
-        for start in range(0, n, capacity):
-            end = min(n, start + capacity)
-            chunk_slots = slots[start:end]
-            with self._state_lock:
-                step_id = self._next_step_id
-                self._next_step_id += 1
-            with self._controller.prepare_step(
-                step_id=step_id,
-                immediate={key: tensor[start:end] for key, tensor in tensors.items()},
-                deferred={},
-                slots=chunk_slots,
-                num_tokens=end - start,
-                freeze_event=None,
-            ) as write_ctx:
-                try:
-                    with self._state_lock:
-                        self._commit_drained_writes()
-                        for key, storage in new_storage.items():
-                            self._pool.install_key(key, storage)
-                            self._slot_status.init_table(key)
-                        new_storage.clear()
-                        tid = self._request_tasks.alloc_tid()
-                        write_ctx.register(
-                            tid=tid,
-                            req_id="",
-                            write_n=0,
-                            schedule=WriteSchedule.JOIN_NEXT_STEP,
-                            start=0,
-                            end=end - start,
-                        )
-                        self._claim_slots(chunk_slots, tuple(tensors), [(tid, 0, end - start)])
-                    write_ctx.start_writes()
-                    promoted_tids.append(tid)
-                finally:
-                    write_ctx.snapshot.release()
-
-        self._controller.join(promoted_tids)
+        try:
+            for start in range(0, n, capacity):
+                end = min(n, start + capacity)
+                chunk_slots = slots[start:end]
+                with self._state_lock:
+                    step_id = self._next_step_id
+                    self._next_step_id += 1
+                with self._controller.prepare_step(
+                    step_id=step_id,
+                    immediate={key: tensor[start:end] for key, tensor in tensors.items()},
+                    deferred={},
+                    slots=chunk_slots,
+                    num_tokens=end - start,
+                    freeze_event=None,
+                ) as write_ctx:
+                    try:
+                        with self._state_lock:
+                            self._commit_drained_writes()
+                            for key, storage in new_storage.items():
+                                self._pool.install_key(key, storage)
+                                self._slot_status.init_table(key)
+                            new_storage.clear()
+                            tid = self._request_tasks.alloc_tid()
+                            write_ctx.register(
+                                tid=tid,
+                                req_id="",
+                                write_n=0,
+                                schedule=WriteSchedule.JOIN_NEXT_STEP,
+                                start=0,
+                                end=end - start,
+                            )
+                            self._claim_slots(chunk_slots, tuple(tensors), [(tid, 0, end - start)])
+                        write_ctx.start_writes()
+                        promoted_tids.append(tid)
+                    finally:
+                        write_ctx.snapshot.release()
+        finally:
+            # Even when a later chunk fails, no submitted pool write may remain
+            # in flight after the caller regains its destination blocks.
+            self._controller.join(promoted_tids)
         with self._state_lock:
             self._commit_drained_writes()
 

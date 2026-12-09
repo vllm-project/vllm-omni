@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
+from vllm_omni.distributed.kv_transfer.mooncake.config import is_omni_mooncake_connector
 from vllm_omni.worker_v2.warmup import is_warmup_request
 
 if TYPE_CHECKING:
@@ -129,8 +130,7 @@ class MooncakeOutputRewrite:
 
 def snapshot_mooncake_output(runner: OmniARModelRunner, input_batch: InputBatch) -> MooncakeOutputRewrite | None:
     """Snapshot before sampling mutates counts; other deployments are a no-op."""
-    config = runner.vllm_config.kv_transfer_config
-    if config is None or config.kv_connector != "OmniMooncakeStoreConnector":
+    if not is_omni_mooncake_connector(runner.vllm_config.kv_transfer_config):
         return None
 
     if all(is_warmup_request(req_id) for req_id in input_batch.req_ids[: input_batch.num_reqs]):

@@ -194,12 +194,9 @@ def check_prefix_cache_kv_transfer(kv_transfer_config: object) -> None:
     KV loaded from a producer also shows up as ``num_computed_tokens``; the
     manager would read it as a local hit with no rows behind it.
     """
+    from vllm_omni.distributed.kv_transfer.mooncake.config import is_omni_mooncake_connector
 
-    if (
-        getattr(kv_transfer_config, "kv_connector", None) == "OmniMooncakeStoreConnector"
-        and getattr(kv_transfer_config, "kv_connector_module_path", None)
-        == "vllm_omni.distributed.kv_transfer.mooncake.connector"
-    ):
+    if is_omni_mooncake_connector(kv_transfer_config):
         return
     if kv_transfer_config is not None and getattr(kv_transfer_config, "is_kv_consumer", False):
         raise OmniPrefixCacheUnmatchError(

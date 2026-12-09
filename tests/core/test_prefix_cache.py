@@ -2293,11 +2293,70 @@ def test_external_promotion_writer_failure_remains_fatal(monkeypatch):
         return write(*args)
 
     monkeypatch.setattr(mgr._pool, "write", fail_second_write)
+    allocated: list[str] = []
+    alloc_key = mgr._pool.alloc_key
+
+    def record_alloc(key, *args):
+        allocated.append(key)
+        return alloc_key(key, *args)
+
+    monkeypatch.setattr(mgr._pool, "alloc_key", record_alloc)
     try:
         with pytest.raises(OmniPrefixCacheUnmatchError, match="failed"):
             mgr.promote_blocks([1, 2, 3, 4, 5], {"capture": torch.ones(20, 3)})
+        assert allocated == ["capture"]
+        # The sticky failure raises before a new key's pool storage exists.
         with pytest.raises(OmniPrefixCacheUnmatchError, match="failed"):
-            mgr.promote_blocks([1], {"capture": torch.ones(4, 3)})
+            mgr.promote_blocks([1], {"fresh": torch.ones(4, 3)})
+        assert allocated == ["capture"]
     finally:
         mgr.shutdown()
     assert not any(mgr._controller._staging_pool._busy)
+
+
+def test_failed_promotion_chunk_still_joins_every_submitted_write(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    mgr = _threaded_cpu_promotion_manager(monkeypatch)
+    block_ids = [5, 3, 7]
+    rows = torch.arange(36, dtype=torch.float32).reshape(12, 3)
+    first_write = threading.Event()
+    release = threading.Event()
+    original_write = mgr._pool.write
+    original_prepare = mgr._controller.prepare_step
+    prepared = 0
+
+    def held_write(*args):
+        first_write.set()
+        assert release.wait(timeout=5)
+        return original_write(*args)
+
+    def fail_second_chunk(**kwargs):
+        nonlocal prepared
+        prepared += 1
+        if prepared == 2:
+            assert first_write.wait(timeout=5)
+            raise OmniPrefixCacheUnmatchError("injected staging failure")
+        return original_prepare(**kwargs)
+
+    monkeypatch.setattr(mgr._pool, "write", held_write)
+    monkeypatch.setattr(mgr._controller, "prepare_step", fail_second_chunk)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as engine:
+            future = engine.submit(mgr.promote_blocks, block_ids, {"capture": rows})
+            try:
+                with pytest.raises(TimeoutError):
+                    future.result(timeout=0.2)
+            finally:
+                release.set()
+            with pytest.raises(OmniPrefixCacheUnmatchError, match="injected staging"):
+                future.result(timeout=5)
+        assert not any(mgr._controller._staging_pool._busy)
+        assert mgr._controller._staged_bytes == 0
+
+        # The caller's retry reclaims those slots and installs its own rows.
+        mgr.promote_blocks(block_ids, {"capture": rows + 100})
+        slots = mgr._get_hit_slots(12, block_ids)
+        torch.testing.assert_close(mgr._pool.rows("capture", slots), rows + 100, rtol=0, atol=0)
+    finally:
+        mgr.shutdown()

@@ -58,7 +58,7 @@ from vllm.v1.structured_output import StructuredOutputManager
 
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
 from vllm_omni.distributed.kv_transfer.mooncake import connector as connector_module
-from vllm_omni.distributed.kv_transfer.mooncake.config import MooncakeConfig
+from vllm_omni.distributed.kv_transfer.mooncake.config import MooncakeConfig, is_omni_mooncake_connector
 from vllm_omni.distributed.kv_transfer.mooncake.connector import (
     Attempt,
     JointMetadata,
@@ -144,6 +144,7 @@ class LookupClientSeam:
 class SchedulerSeam:
     load_specs: dict[str, LoadSpec] = field(default_factory=dict)
     client: LookupClientSeam = field(default_factory=LookupClientSeam)
+    reused_tokens: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -652,6 +653,33 @@ def test_hs_ready_waits_for_all_native_store_layout_shards(connector, shards):
     assert connector._save_hs(PendingSave(attempt, [(0, 4, captures(0, 4))], 0))
     assert store.records_before_late_kv == 0
     assert store.records == [hs_key(connector.namespace, attempt.hashes[0]) + ":ready"]
+
+
+def test_hs_save_without_native_kv_shards_publishes_nothing(connector):
+    attempt = install_attempt(connector)
+    db = token_database()
+    db.store_layout = SimpleNamespace(local_shard_ids=(), key_for=db.store_layout.key_for)
+    store = connector.connector_worker.store
+    connector.connector_worker = WorkerSeam(store, token_dbs=[db])
+    assert not connector._save_hs(PendingSave(attempt, [(0, 4, captures(0, 4))], 0))
+    key = hs_key(connector.namespace, attempt.hashes[0])
+    assert key not in store.objects
+    assert key + ":ready" not in store.objects
+
+
+@pytest.mark.parametrize(
+    ("name", "module", "expected"),
+    [
+        ("OmniMooncakeStoreConnector", "vllm_omni.distributed.kv_transfer.mooncake.connector", True),
+        ("OmniMooncakeStoreConnector", None, False),
+        ("OmniMooncakeStoreConnector", "custom.connector", False),
+        ("MooncakeStoreConnector", "vllm_omni.distributed.kv_transfer.mooncake.connector", False),
+    ],
+)
+def test_connector_identity_requires_its_name_and_module(name, module, expected):
+    config = KVTransferConfig(kv_connector=name, kv_connector_module_path=module, kv_role="kv_both")
+    assert is_omni_mooncake_connector(config) is expected
+    assert not is_omni_mooncake_connector(None)
 
 
 def test_hs_admission_failure_still_waits_for_native_gpu_copy(connector):
@@ -1862,6 +1890,51 @@ def test_build_connector_meta_saves_only_new_blocks_after_mixed_hit(
     assert (save.store_job_id is not None) == bool(expected_suffix)
 
 
+def test_failed_mixed_load_saves_recomputed_suffix_when_local_prefix_is_kept(connector, monkeypatch):
+    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    config.cache_config = CacheConfig(block_size=16, enable_prefix_caching=True)
+    config.kv_transfer_config = KVTransferConfig(kv_connector="OmniMooncakeStoreConnector", kv_role="kv_both")
+    config.kv_events_config = KVEventsConfig(enable_kv_cache_events=True)
+    register_all_kvcache_specs(config)
+    client = Mock(spec=LookupKeyClient)
+    client.lookup.return_value = MooncakeLookupResult(16)
+    monkeypatch.setattr(
+        "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.scheduler.LookupKeyClient", lambda _: client
+    )
+    connector.connector_scheduler = JointStoreScheduler(config, BLOCK16_KV_CONFIG)
+    connector.block_size = 16
+    connector.local_prefix_caching = True
+    pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
+    connector.bind_gpu_block_pool(pool)
+
+    prompt = list(range(49))
+    request = Request("mixed", prompt, SamplingParams(max_tokens=1), None)
+    request.block_hashes.extend([b"local", b"external", b"new"])
+    blocks = KVCacheBlocks((pool.get_new_blocks(4),))
+    assert connector.get_num_new_matched_tokens(request, 16) == (16, True)
+    connector.update_state_after_alloc(request, blocks, 16)
+    connector.build_connector_meta(SchedulerOutput.make_empty())
+    assert connector.connector_scheduler.reused_tokens == {"mixed": 32}
+
+    connector.update_connector_output(KVConnectorOutput(failed_recving={"mixed", "retired"}))
+    assert connector.connector_scheduler.reused_tokens == {"mixed": 16}
+
+    # A recovery that keeps the local prefix schedules the rest without a new
+    # lookup; the recomputed external block must be saved again.
+    request.num_computed_tokens = 16
+    block_ids = blocks.get_block_ids()
+    step = SchedulerOutput.make_empty()
+    step.scheduled_new_reqs = [NewRequestData.from_request(request, block_ids, prefill_token_ids=prompt)]
+    step.num_scheduled_tokens = {"mixed": 33}
+    step.total_num_scheduled_tokens = 33
+    step.kv_connector_block_state = KVConnectorBlockState({"mixed"}, lambda _: block_ids, {})
+    (save,) = connector.build_connector_meta(step).requests
+
+    assert (save.token_ids_start, save.token_len_chunk) == (16, 48)
+    assert save.token_ids == list(range(16, 48))
+    assert save.can_save
+
+
 def test_native_save_cursor_starts_after_reused_blocks_without_rewinding(monkeypatch):
     worker = JointStoreWorker.__new__(JointStoreWorker)
     worker.kv_send_thread = SimpleNamespace(done_task_lock=threading.Lock(), _saved_offset={"ongoing": 12})
@@ -2040,6 +2113,29 @@ def test_parallel_hs_read_assembles_exact_rows_across_batches(connector, monkeyp
     for name, tensor in expected.items():
         torch.testing.assert_close(actual[name], tensor, rtol=0, atol=0)
     assert sum(connector.connector_worker.store.batch_reads) == 2 * ((20 - local_tokens) // 4)
+
+
+@pytest.mark.parametrize(
+    ("blocks", "blocks_per_batch", "pools"),
+    [(1, 4, []), (2, 4, [2]), (2, 1, [1]), (3, 2, [1, 2])],
+    ids=["one-block", "one-batch", "single-block-batches", "mixed-batches"],
+)
+def test_hs_read_starts_only_pools_with_work_to_overlap(connector, monkeypatch, blocks, blocks_per_batch, pools):
+    attempt = install_attempt(connector, prompt_len=13)
+    save_prefix(connector, attempt, blocks)
+    batch_bytes = blocks_per_batch * connector.block_size * connector._row_bytes
+    monkeypatch.setattr(connector_module, "_READ_BATCH_BYTES", batch_bytes)
+    started = []
+
+    def executor_factory(**kwargs):
+        started.append(kwargs["max_workers"])
+        return ThreadPoolExecutor(**kwargs)
+
+    monkeypatch.setattr(connector_module, "ThreadPoolExecutor", executor_factory)
+    actual = connector._read_hs_blocks(attempt, 4 * blocks)
+    assert started == pools
+    for name, expected in captures(0, 4 * blocks).items():
+        torch.testing.assert_close(actual[name], expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("failure", ["decode", "submit_before_queue", "submit_after_queue"])

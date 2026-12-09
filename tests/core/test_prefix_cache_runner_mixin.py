@@ -407,6 +407,17 @@ def test_decode_batching_caches_capture_only_policy(decode_runners):
     assert torch.equal(mm["hidden_states.layer_0"]["b"], torch.arange(9.0)[:, None].expand(9, DECODE_WIDTH))
 
 
+def test_decode_step_without_cache_rows_takes_the_ordinary_save(decode_runners):
+    r = decode_runners()
+    r._omni_cache_policy = ModelCachePolicy(needs_full_hidden_states=False)
+    r.omni_prefix_cache.register_policy(r._omni_cache_policy)
+    r.step({"a": (A_BLOCKS, 0, 1)}, new=["a"])
+    for pos in range(1, 4):
+        r.step({"a": (A_BLOCKS, pos, 1)})
+        assert r._prefix_cache_decode_steps == []
+    assert r.save_sizes == [1, 1, 1, 1]
+
+
 @pytest.mark.parametrize(
     "config,expected_sizes",
     [

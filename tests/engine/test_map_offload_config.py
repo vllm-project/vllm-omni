@@ -12,7 +12,7 @@ import os
 
 import pytest
 
-from vllm_omni.distributed.kv_transfer.mooncake.config import MooncakeConfig
+from vllm_omni.distributed.kv_transfer.mooncake.config import MooncakeConfig, is_omni_mooncake_connector
 from vllm_omni.engine.arg_utils import (
     OmniEngineArgs,
     _build_lmcache_connector_config,
@@ -262,6 +262,7 @@ class TestMapMooncakeConfig:
         config = args.kv_transfer_config
         assert config.kv_connector == "OmniMooncakeStoreConnector"
         assert config.kv_connector_module_path == "vllm_omni.distributed.kv_transfer.mooncake.connector"
+        assert is_omni_mooncake_connector(config)
         assert config.kv_load_failure_policy == "recompute"
         assert config.kv_role == "kv_both"
         assert args.enable_prefix_caching is False

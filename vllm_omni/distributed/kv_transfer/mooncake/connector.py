@@ -38,6 +38,7 @@ import time
 import uuid
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack
 from copy import copy
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast
@@ -615,8 +616,15 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         super().update_connector_output(connector_output)
+        assert self.connector_scheduler is not None
+        reused = self.connector_scheduler.reused_tokens
         for req_id in connector_output.failed_recving or ():
             self._bypass.add(req_id)
+            if self.local_prefix_caching and req_id in reused:
+                # The pinned scheduler retries from zero and repeats the
+                # lookup. If recovery keeps the local prefix instead, only
+                # that prefix remains reused; save the recomputed suffix.
+                reused[req_id] = self._local_tokens.get(req_id, 0)
         for req_id in connector_output.finished_recving or ():
             if req_id not in self._bypass:
                 continue
@@ -797,21 +805,36 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
             keys = [hs_key(self.namespace, block_hash) for block_hash in batch]
             return store.get_batch([name for key in keys for name in (key, key + ":ready")])
 
-        with (
-            ThreadPoolExecutor(max_workers=1, thread_name_prefix="omni-mooncake-hs-prefetch") as reader,
-            ThreadPoolExecutor(max_workers=2, thread_name_prefix="omni-mooncake-hs-decode") as decoder,
-        ):
-            pending = reader.submit(read_batch, 0)
+        # Pools start only when there is work to overlap: a single batch is
+        # read on this worker, and a single block is decoded here. Leaving the
+        # stack still drains every started pool before the read returns.
+        with ExitStack() as pools:
+            reader: ThreadPoolExecutor | None = None
+            decoder: ThreadPoolExecutor | None = None
+            pending: Future[list[bytes]] | None = None
+            if len(hashes) > per_batch:
+                reader = pools.enter_context(
+                    ThreadPoolExecutor(max_workers=1, thread_name_prefix="omni-mooncake-hs-prefetch")
+                )
+                pending = reader.submit(read_batch, 0)
             for first in range(0, len(hashes), per_batch):
                 if attempt.cancelled:
                     raise ValueError("cancelled HS load")
                 batch = hashes[first : first + per_batch]
-                values = pending.result()
+                values = read_batch(first) if pending is None else pending.result()
                 if len(values) != 2 * len(batch):
                     raise ValueError("HS batch read failed")
                 next_first = first + per_batch
                 if next_first < len(hashes):
+                    assert reader is not None
                     pending = reader.submit(read_batch, next_first)
+                if len(batch) == 1:
+                    self._copy_hs_blocks(attempt, values, batch, first_block + first, outputs, first * self.block_size)
+                    continue
+                if decoder is None:
+                    decoder = pools.enter_context(
+                        ThreadPoolExecutor(max_workers=2, thread_name_prefix="omni-mooncake-hs-decode")
+                    )
                 group_size = (len(batch) + 1) // 2
                 futures = []
                 for offset in range(0, len(batch), group_size):
@@ -1030,6 +1053,11 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
         start, _, tensors = block
         index = start // self.block_size
         block_hash = attempt.hashes[index]
+        layout = self.connector_worker.token_dbs[0].store_layout
+        kv_keys = [layout.key_for(shard, block_hash) for shard in layout.local_shard_ids]
+        if not kv_keys:
+            # With no KV object to wait for, readiness would be vacuous.
+            return None
         key = hs_key(self.namespace, block_hash)
         spec = self._spec(block_hash, index)
         if store.put(key, encode_hs(spec, tensors)) != 0:
@@ -1040,8 +1068,6 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
         if not isinstance(actual, bytes) or not actual:
             return None
         decode_hs(actual, spec)
-        layout = self.connector_worker.token_dbs[0].store_layout
-        kv_keys = [layout.key_for(shard, block_hash) for shard in layout.local_shard_ids]
         return kv_keys, key + ":ready", hashlib.sha256(actual).digest()
 
     def _save_hs(self, save: PendingSave) -> bool:

@@ -37,14 +37,20 @@ class GPUARWorker(OmniWorkerMixin, OmniGPUWorkerBase):
     model_runner_cls = OmniARModelRunner
 
     def extend_kv_cache(self, num_blocks: int) -> None:
-        super().extend_kv_cache(num_blocks)
-        transfer = self.vllm_config.kv_transfer_config
-        if transfer is not None and transfer.kv_connector == "OmniMooncakeStoreConnector":
-            runner = self.model_runner
-            if runner.omni_prefix_cache is not None:
-                from vllm_omni.worker_v2.mooncake_capture import bind_mooncake_prefix_cache
+        from vllm_omni.distributed.kv_transfer.mooncake.config import is_omni_mooncake_connector
 
-                bind_mooncake_prefix_cache(runner)
+        mooncake = is_omni_mooncake_connector(self.vllm_config.kv_transfer_config)
+        cache = self.model_runner.omni_prefix_cache
+        if mooncake and cache is not None and num_blocks > cache.num_blocks:
+            # Promotion addresses the CPU pool by KV block id.
+            raise ValueError(
+                f"extensible KV cache has {num_blocks} blocks; the Mooncake local prefix pool has {cache.num_blocks}"
+            )
+        super().extend_kv_cache(num_blocks)
+        if mooncake and self.model_runner.omni_prefix_cache is not None:
+            from vllm_omni.worker_v2.mooncake_capture import bind_mooncake_prefix_cache
+
+            bind_mooncake_prefix_cache(self.model_runner)
 
     def weight_sharing_control(self, operation: str, messages: tuple[bytes, ...] = ()) -> dict[str, object]:
         from vllm_omni.distributed.weight_sharing.worker_session import control_runner

@@ -124,8 +124,10 @@ outputs and does not add prefix reuse.
 This implements milestone M1 (turn serving) of
 [RFC #9908](https://github.com/vllm-project/vllm-omni/issues/9908) and adds
 duplex sessions from milestone M2. Set `enable_prefix_caching: true` on the
-Thinker stage to combine local GPU KV reuse with Mooncake. Leaving it unset or
-setting it to `false` retains the Mooncake-only mode. Without `mooncake_config`,
+Thinker stage to combine local GPU KV reuse with Mooncake; the CUDA
+`qwen3_omni_moe.yaml` turn profile already sets it. Setting it to `false`, or
+leaving it unset in a profile that does not set it, retains the Mooncake-only
+mode. Without `mooncake_config`,
 local prefix caching behaves as before. The
 [design document](../design/feature/mooncake_kv_hs_cache.md) describes the
 request lifecycle and two-level cooperation.
@@ -195,11 +197,13 @@ checkpoint identifier for different weights.
 `max_hs_bytes` bounds temporary HS data, independently of Mooncake's configured
 store capacity. `max_pending_transfers` bounds queued HS reads and, separately,
 queued HS writes. Reads and writes also use separate worker threads, so a write
-waiting for its KV object cannot delay a load. HS batches use up to two CPU
-validation/decode tasks and one I/O worker per reader, bounded to six CPU
-workers across the two readers. At most one HS batch is read ahead. Each read
-drains both pools before its reservation is released; its output and lookahead
-buffers remain within that reservation. KV reads use a
+waiting for its KV object cannot delay a load. Each of the two HS readers adds
+at most one I/O prefetch worker, only when its prefix spans more than one batch,
+and at most two validation/decode workers, only when a batch holds more than
+one block: at most two I/O and four decode workers across both readers. A
+single-batch read or single-block batch runs on the reader itself. At most one
+HS batch is read ahead. Each read drains its pools before its reservation is
+released; its output and lookahead buffers remain within that reservation. KV reads use a
 96 MiB whole-object batch target on the native receiver's handle. `load_timeout_seconds` bounds
 each prefix lookup and each HS load, and sets the KV-readiness polling budget
 after HS writes finish. It does not bound the duration of blocking Store calls.

@@ -125,6 +125,7 @@ def test_mooncake_promotion_binds_after_native_connector_activation(monkeypatch,
     runner.cache_config = CacheConfig(enable_prefix_caching=True, enable_extensible_kv_cache=extensible)
     runner._omni_cache_policy = ModelCachePolicy(needs_full_hidden_states=True)
     runner.omni_prefix_cache = MagicMock(spec=OmniPrefixCacheManager)
+    runner.omni_prefix_cache.num_blocks = 8
     connector = MagicMock(spec=OmniMooncakeStoreConnector)
     active = ActiveKVConnector.__new__(ActiveKVConnector)
     active.kv_connector = connector
@@ -148,6 +149,25 @@ def test_mooncake_promotion_binds_after_native_connector_activation(monkeypatch,
 
     connector.set_prefix_cache_promoter.assert_called_once()
     assert runner._omni_cache_policy.needs_full_hidden_states is False
+
+
+def test_mooncake_kv_extension_beyond_local_pool_fails_before_commit(monkeypatch):
+    worker = GPUARWorker.__new__(GPUARWorker)
+    worker.vllm_config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="OmniMooncakeStoreConnector",
+            kv_connector_module_path="vllm_omni.distributed.kv_transfer.mooncake.connector",
+            kv_role="kv_both",
+            kv_load_failure_policy="recompute",
+        ),
+    )
+    worker.model_runner = SimpleNamespace(omni_prefix_cache=SimpleNamespace(num_blocks=8))
+    extend = MagicMock()
+    monkeypatch.setattr(GPUWorker, "extend_kv_cache", extend)
+    with pytest.raises(ValueError, match="local prefix pool has 8"):
+        worker.extend_kv_cache(9)
+    extend.assert_not_called()
 
 
 @pytest.mark.parametrize(

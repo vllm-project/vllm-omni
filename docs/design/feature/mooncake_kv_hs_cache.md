@@ -35,8 +35,9 @@ connector rejects `mm_processor_cache_gb: 0` when local prefix caching is off.
 With local prefix caching on, vLLM still computes content hashes.
 
 **Cache modes.** With `mooncake_config`, an explicit
-`enable_prefix_caching: true` selects local-first two-level caching. False or
-unset retains the external-only default. Without `mooncake_config`, the
+`enable_prefix_caching: true` selects local-first two-level caching; the CUDA
+`qwen3_omni_moe.yaml` turn profile sets it. False, or unset in a profile that
+does not set it, retains the external-only mode. Without `mooncake_config`, the
 existing local-cache behavior is unchanged. Online connector reset remains
 unsupported.
 
@@ -128,13 +129,14 @@ telemetry retains its existing outer-call boundaries; these subcalls do not
 add native records.
 
 The Omni connector reads HS objects and completion records on dedicated read
-workers, with a 16 MiB whole-object payload target per Store call. Each read
-uses one I/O worker and prefetches at most one batch while the current batch
-is validated and decoded. Each batch uses at most two CPU tasks
-to validate, decode, and copy disjoint row ranges into preallocated outputs.
-Each active read owns its I/O and two-worker decode pools, bounding this work
-to six CPU workers across the two readers. Leaving those pools waits for every
-task, even
+workers, with a 16 MiB whole-object payload target per Store call. A read that
+spans more than one batch uses one I/O worker and prefetches at most one batch
+while the current batch is validated and decoded. Each batch with more than one
+block uses at most two CPU tasks to validate, decode, and copy disjoint row
+ranges into preallocated outputs. A single-batch read and a single-block batch
+run on the reader itself, so short restores start no pool. Each active read
+owns any pools it starts: at most two I/O and four decode workers across the
+two readers. Leaving those pools waits for every task, even
 when a submission queued work before raising without returning its Future.
 The read cannot succeed or fail before all CPU access ends, so its memory
 reservation outlives every task. The current batch, one prefetched batch, and
@@ -245,8 +247,8 @@ have unexported records.
 | --- | --- |
 | Lookups | Native client: one worker, one request at a time |
 | HS reads | Two dedicated workers; at most `max_pending_transfers` admitted reads |
-| HS validation/decode | Two CPU workers per active read; at most four across the two readers |
-| HS lookahead | One I/O worker and at most one batch ahead per active read |
+| HS validation/decode | Two CPU workers per active read for batches of more than one block; at most four across the two readers |
+| HS lookahead | One I/O worker and at most one batch ahead per active multi-batch read |
 | HS writes | Two dedicated workers; at most `max_pending_transfers` queued saves |
 | Temporary HS memory | `max_hs_bytes` covers staging reservations and restored rows |
 
