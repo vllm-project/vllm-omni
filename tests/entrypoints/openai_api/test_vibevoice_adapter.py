@@ -63,6 +63,7 @@ def adapter(mocker):
         {"word_timestamps": True},
         {"x_vector_only_mode": False},
         {"non_streaming_mode": False},
+        {"text_lead": 0},
         {"initial_codec_chunk_frames": 0},
         {"speaker_embedding": [0.0]},
         {"duration_seconds": 1},

@@ -33,6 +33,7 @@ _UNSUPPORTED_FIELDS = (
     "x_vector_only_mode",
     "initial_codec_chunk_frames",
     "non_streaming_mode",
+    "text_lead",
 )
 
 

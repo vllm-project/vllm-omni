@@ -303,8 +303,10 @@ across all six cells.
 - Throughput scales 3.3–3.5× from `c=1` to `c=4` (matching `max_num_seqs: 4`)
   and saturates around 9.0 audio-s/s at `c=16`, where queued requests raise
   per-request RTF above 1.0.
-- Requests that specify a per-request `seed` are isolated to batch size 1 by
-  the shared seeded-isolation scheduler policy and do not batch concurrently.
+- Requests that opt into `seeded_isolation=true` with a per-request `seed` are
+  isolated to batch size 1 by the shared seeded-isolation scheduler policy and
+  do not batch concurrently (at the `2026-11-28` capture, `seed` alone
+  triggered isolation).
 
 ## Notes
 
