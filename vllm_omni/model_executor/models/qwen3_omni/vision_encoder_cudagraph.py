@@ -363,6 +363,8 @@ class Qwen3OmniVisionEncoderCudaGraphMixin:
     def select_encoder_cudagraph_items(self, mm_kwargs: dict[str, Any], indices: list[int]) -> dict[str, Any]:
         if self.get_input_modality(mm_kwargs) == "audio":
             lengths = self._audio_lengths(mm_kwargs)
+            if indices and indices == list(range(len(lengths))):
+                return dict(mm_kwargs)
             features = mm_kwargs["input_audio_features"]
             offsets = [0]
             for length in lengths:
@@ -377,6 +379,8 @@ class Qwen3OmniVisionEncoderCudaGraphMixin:
                 selected["feature_attention_mask"] = [mask[i] for i in indices]
             return selected
         grid = self._image_grid(mm_kwargs)
+        if indices and indices == list(range(len(grid))):
+            return dict(mm_kwargs)
         modality = self.get_input_modality(mm_kwargs)
         pixel_key = "pixel_values_videos" if modality == "video" else "pixel_values"
         pixels = mm_kwargs[pixel_key]

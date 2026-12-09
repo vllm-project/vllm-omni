@@ -467,6 +467,8 @@ def test_audio_selection_slices_frames_per_item():
     )
     empty = model.select_encoder_cudagraph_items(audio, [])
     assert empty["input_audio_features"].shape == (MEL, 0)
+    identity = model.select_encoder_cudagraph_items(audio, [0, 1, 2])
+    assert identity is not audio and identity["input_audio_features"] is audio["input_audio_features"]
 
 
 def test_audio_capture_keeps_the_window_bound_on_replay():

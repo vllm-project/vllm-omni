@@ -316,6 +316,8 @@ def test_empty_shard_is_valid():
     empty = model.select_encoder_cudagraph_items(inputs, [])
     assert empty["pixel_values"].shape == (0, 4)
     assert manager.execute(empty) == []
+    identity = model.select_encoder_cudagraph_items(inputs, [0])
+    assert identity is not inputs and identity["pixel_values"] is inputs["pixel_values"]
 
 
 def test_budget_range_follows_scheduler_and_model_limits():
