@@ -1953,8 +1953,13 @@ class StagePool:
         replica_id: int,
         raw_outputs: OmniEngineCoreOutputs,
         iteration_stats: IterationStats | None = None,
+        late_output: Callable[[OmniEngineCoreOutput], bool] | None = None,
     ) -> list[Any]:
-        """Run the shared LLM output processor on one raw poll result."""
+        """Run the shared LLM output processor on one raw poll result.
+
+        late_output returns True on outputs whose watermark status counts toward no period of their
+        request, e.g., a duplex session's output after its turn was cancelled.
+        """
         raw_client = self.clients[replica_id]
         if raw_client is None:
             return []
@@ -1965,7 +1970,7 @@ class StagePool:
                 self._stage_payloads[eco.request_id] = eco.stage_payload
 
         processor = self.output_processor
-        watermark_failed_request_ids = await self._process_watermark_outputs(raw_outputs.outputs)
+        watermark_failed_request_ids = await self._process_watermark_outputs(raw_outputs.outputs, late_output)
         # NOTE: Careful about ordering here, we need to be careful to take this after
         # processing watermarks since an abort could also land during it
         active_request_ids = self._active_request_ids(raw_outputs)
@@ -2169,7 +2174,28 @@ class StagePool:
             raise RuntimeError(f"Missing watermarking state for active request {request_id}")
         return False
 
-    async def _process_watermark_outputs(self, outputs: list[Any]) -> set[str]:
+    def _maybe_get_late_request_ids_for_wm_metrics(
+        self,
+        outputs: Sequence[OmniEngineCoreOutput | OmniRequestOutput],
+        late_output: Callable[[OmniEngineCoreOutput], bool] | None = None,
+    ) -> set[str]:
+        """Gets the set of request IDs to be omitted from watermarking metrics.
+        This is used for duplex sessions when we don't have strict watermarking
+        turned on so that we contaminate across replies.
+        """
+        if late_output is not None and not self._strict_watermarking:
+            return {
+                output.request_id
+                for output in outputs
+                if isinstance(output, OmniEngineCoreOutput) and late_output(output)
+            }
+        return set()
+
+    async def _process_watermark_outputs(
+        self,
+        outputs: Sequence[OmniEngineCoreOutput | OmniRequestOutput],
+        late_output: Callable[[OmniEngineCoreOutput], bool] | None = None,
+    ) -> set[str]:
         """Watermark outputs off-loop while serializing state access.
 
         Returns the request ids that must fail because their outputs could not be
@@ -2185,11 +2211,14 @@ class StagePool:
                 try:
                     results = await asyncio.shield(worker)
                     watermark_failed_request_ids = results.failed_request_ids
+                    # For now, we filter late outputs to prevent metric contamination
+                    late_request_ids = self._maybe_get_late_request_ids_for_wm_metrics(outputs, late_output)
+
                     # Update success / failure cases for requests meant to be watermarked
-                    for request_id in results.watermarked_request_ids:
+                    for request_id in results.watermarked_request_ids - late_request_ids:
                         if request_id in self._request_watermarking and request_id not in self._watermark_results:
                             self._watermark_results[request_id] = WatermarkStatus.WATERMARKED
-                    for request_id in watermark_failed_request_ids:
+                    for request_id in watermark_failed_request_ids - late_request_ids:
                         if request_id in self._request_watermarking:
                             self._watermark_results[request_id] = WatermarkStatus.SKIPPED
                 except asyncio.CancelledError:
