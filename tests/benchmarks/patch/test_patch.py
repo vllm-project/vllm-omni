@@ -46,6 +46,7 @@ from vllm_omni.benchmarks.patch.patch import (
     async_request_openai_image_edits_omni,
     async_request_openai_image_generations_omni,
     async_request_openai_realtime_duplex,
+    async_request_openai_videos_omni,
     should_request_stage_metrics,
 )
 from vllm_omni.clients.duplex import DuplexProtocolError, DuplexSessionClosedError, EventCollector
@@ -1959,6 +1960,74 @@ async def test_image_generations_e2el_includes_json_body_consume(mocker: MockerF
     output = await async_request_openai_image_generations_omni(request, mock_session, pbar=None)
     assert output.success is True
     assert output.latency >= 0.05
+
+
+@pytest.mark.asyncio
+async def test_text_only_video_request_is_sent_as_multipart_with_prompt() -> None:
+    """Text-only /v1/videos posts must be multipart and carry the dataset prompt.
+
+    MiniMax-H3 T2VA sends width, height, steps, and seed from extra_body and
+    the prompt from the JSONL row. No file part is attached. SGLang create_video
+    parses that form only when Content-Type contains multipart/form-data.
+    """
+    import aiohttp
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    prompt = "a red paper boat crossing a quiet harbor at dawn"
+    extra_params = '{"task":"t2va","duration":5.0,"aspect_ratio":"16:9","audio_flow_shift":3.0}'
+    captured: dict[str, object] = {}
+
+    async def handler(request: web.Request) -> web.Response:
+        captured["content_type"] = request.headers.get("Content-Type", "")
+        form = await request.post()
+        captured["prompt"] = form.get("prompt")
+        captured["model"] = form.get("model")
+        captured["size"] = form.get("size")
+        captured["num_inference_steps"] = form.get("num_inference_steps")
+        captured["seed"] = form.get("seed")
+        captured["flow_shift"] = form.get("flow_shift")
+        captured["extra_params"] = form.get("extra_params")
+        return web.json_response({"id": "vid_test", "status": "completed"})
+
+    app = web.Application()
+    app.router.add_post("/v1/videos", handler)
+    server = TestServer(app)
+    await server.start_server()
+    try:
+        request = RequestFuncInput(
+            model="MiniMaxAI/MiniMax-H3",
+            model_name="MiniMaxAI/MiniMax-H3",
+            prompt=prompt,
+            api_url=str(server.make_url("/v1/videos")),
+            prompt_len=10,
+            output_len=1,
+            extra_body={
+                "width": 1344,
+                "height": 768,
+                "num_inference_steps": 50,
+                "seed": 1101,
+                "flow_shift": 12.0,
+                "extra_params": extra_params,
+            },
+        )
+        async with aiohttp.ClientSession() as session:
+            output = await async_request_openai_videos_omni(request, session)
+    finally:
+        await server.close()
+
+    assert output.success, output.error
+    content_type = str(captured["content_type"])
+    assert content_type.startswith("multipart/form-data"), content_type
+    assert "boundary=" in content_type
+    assert "application/x-www-form-urlencoded" not in content_type
+    assert captured["prompt"] == prompt
+    assert captured["model"] == "MiniMaxAI/MiniMax-H3"
+    assert captured["size"] == "1344x768"
+    assert captured["num_inference_steps"] == "50"
+    assert captured["seed"] == "1101"
+    assert captured["flow_shift"] == "12.0"
+    assert captured["extra_params"] == extra_params
 
 
 def test_video_local_image_reference_not_forwarded_as_raw_extra_field(tmp_path, mocker: MockerFixture) -> None:

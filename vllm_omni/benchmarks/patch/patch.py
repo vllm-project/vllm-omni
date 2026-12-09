@@ -2675,7 +2675,11 @@ async def async_request_openai_videos_omni(
     if size is not None:
         request_body["size"] = str(size)
 
-    form = aiohttp.FormData()
+    # Text-only video bodies (MiniMax-H3 T2VA) have no file parts. Plain
+    # FormData() is then application/x-www-form-urlencoded. SGLang create_video
+    # reads these fields only when Content-Type contains multipart/form-data;
+    # otherwise it calls request.json() and treats a non-JSON body as {}.
+    form = aiohttp.FormData(default_to_multipart=True)
     form.add_field("model", str(model))
     form.add_field("prompt", str(request_func_input.prompt))
     if request_body.get("size") is not None:
