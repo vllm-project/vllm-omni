@@ -8,7 +8,6 @@ import json
 import os
 import tempfile
 import time
-import wave
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -684,10 +683,10 @@ class MiniCPMO45Code2Wav(nn.Module):
             try:
                 if isinstance(getattr(self, "backend", None), BatchedToken2Wav) and self.backend.speech_window.is_cuda:
                     from vllm_omni.utils.audio import float32_to_pcm16_bytes
+                    from vllm_omni.utils.pcm_wave import mono_pcm16_header
 
-                    with wave.open(str(temporary_path), "wb") as wav:
-                        wav.setparams((1, 2, sample_rate_hz, 0, "NONE", "not compressed"))
-                        wav.writeframes(float32_to_pcm16_bytes(samples))
+                    pcm = float32_to_pcm16_bytes(samples)
+                    temporary_path.write_bytes(mono_pcm16_header(sample_rate_hz, len(pcm)) + pcm)
                 else:
                     sf.write(temporary_path, samples, sample_rate_hz, format="WAV")
                 os.replace(temporary_path, prompt_path)

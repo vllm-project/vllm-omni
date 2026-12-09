@@ -36,7 +36,7 @@ from .dit_fused import (
     supports_fused_body,
     tiled_attention_supported,
 )
-from .flow_encoder_graph import FlowEncoderGraphs, TerminalFlowGraph
+from .flow_encoder_graph import FlowEncoderGraphs, TerminalFlowGraph, prepare_flow_positions
 from .graphs import (
     CFMGraphWrapper,
     HiFTGraphWrapper,
@@ -601,8 +601,6 @@ class BatchedToken2Wav(nn.Module):
         if encoder is not None:
             _undecorate_dynamo(encoder, "forward_chunk")
             if flow_parameter is not None and flow_parameter.device.type == "cuda" and torch.version.hip is None:
-                from .flow_position import prepare_flow_positions
-
                 prepare_flow_positions(encoder)
         self._encoder_graphs = self._build_encoder_graphs(encoder_graph_config or {}, connector_config or {})
         hift_parameter = next(self.hift.parameters(), None)
@@ -972,29 +970,25 @@ class BatchedToken2Wav(nn.Module):
         return cached
 
     def _prepare_normalized_cuda_references(self, keys):
-        from .reference_audio_graph import SpeakerCudaGraph
         from .reference_dsp import read_normalized_references, reference_dsp_24k
 
         device = self.speech_window.device
         core = self._token2wav._core
-        if core._s3_cuda_graph is None or not isinstance(core._spk_model, SpeakerCudaGraph):
-            return False
         if any(key in getattr(self, "_cpu_prompt_futures", {}) for key in keys):
             return False
         waves = read_normalized_references(keys)
         if waves is None:
             return False
-        with _autocast_disabled(device):
-            mel, lengths, speaker, prompt = reference_dsp_24k(waves, device)
-            codes, _, stream = core._s3_cuda_graph.submit(mel, lengths)
-            embeddings = core._spk_model.encode_batch(speaker)
-            if stream is not None:
-                torch.cuda.current_stream(device).wait_stream(stream)
-            prompt = F.pad(prompt, (0, 0, 0, codes.shape[1] * core.flow.up_rate - prompt.shape[1]), mode="replicate")
-            for row, key in enumerate(keys):
-                feature = PromptFeatures(key, codes[row : row + 1], embeddings[row : row + 1], prompt[row : row + 1])
-                self._prompt_features[key] = feature
-                self._publish_reference(key, feature)
+        mel, lengths, speaker, prompt = reference_dsp_24k(waves, device)
+        codes, _, stream = core._s3_cuda_graph.submit(mel, lengths)
+        embeddings = core._spk_model.encode_batch(speaker)
+        if stream is not None:
+            torch.cuda.current_stream(device).wait_stream(stream)
+        prompt = F.pad(prompt, (0, 0, 0, codes.shape[1] * core.flow.up_rate - prompt.shape[1]), mode="replicate")
+        for row, key in enumerate(keys):
+            feature = PromptFeatures(key, codes[row : row + 1], embeddings[row : row + 1], prompt[row : row + 1])
+            self._prompt_features[key] = feature
+            self._publish_reference(key, feature)
         return True
 
     def prepare_prompt_batch(self, keys: list[tuple[str, str]], maximum: int) -> None:
@@ -1056,11 +1050,11 @@ class BatchedToken2Wav(nn.Module):
                         prompts, (0, 0, 0, codes.shape[1] * core.flow.up_rate - prompts.shape[1]), mode="replicate"
                     )
                     for row, key in enumerate(group):
-                        self._prompt_features[key] = PromptFeatures(
+                        feature = PromptFeatures(
                             key, codes[row : row + 1], embeddings[row : row + 1], prompts[row : row + 1]
                         )
-                    for key in group:
-                        self._publish_reference(key, self._prompt_features[key])
+                        self._prompt_features[key] = feature
+                        self._publish_reference(key, feature)
         finally:
             torch.set_default_dtype(previous_dtype)
 

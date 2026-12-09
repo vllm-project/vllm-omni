@@ -942,7 +942,7 @@ def test_large_batch_rejects_incompatible_cache_rows(fake_capture):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA positional projection")
 def test_position_linear_uses_only_its_own_centered_table_and_keeps_graph_storage():
-    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.flow_position import FlowPositionLinear
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.flow_encoder_graph import FlowPositionLinear
 
     encoding = torch.nn.Module()
     encoding.register_buffer("pe", torch.randn(1, 3001, 32, device="cuda"))

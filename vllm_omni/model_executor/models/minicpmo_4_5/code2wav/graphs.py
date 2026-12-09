@@ -811,7 +811,7 @@ def _copy_attention_cache(target: torch.Tensor, source: torch.Tensor, *, max_cop
         and source.numel() >= 2**19
         and not (source.is_contiguous() and target.is_contiguous())
     ):
-        from .cache_copy import copy_kv_planes
+        from ..ops.fused_cnn_cache import copy_kv_planes
 
         copy_kv_planes(target, source)
         return
