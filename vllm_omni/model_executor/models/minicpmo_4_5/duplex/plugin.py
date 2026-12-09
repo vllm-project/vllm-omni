@@ -1065,6 +1065,7 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         compilation = thinker.compilation_config
         if (
             thinker.model_config.enforce_eager
+            or thinker.compilation_config_overridden
             or compilation is None
             or compilation.cudagraph_mode is not CUDAGraphMode.FULL_DECODE_ONLY
             or compilation.prefill_cudagraph_capture_token_sizes is not None

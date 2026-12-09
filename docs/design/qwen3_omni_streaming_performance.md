@@ -131,9 +131,28 @@ For a two-step ramp, use `codec_chunk_ramp: [1, 25]` at the same CUDA path.
 Set `talker_first_audio: false` there, or set
 `VLLM_OMNI_TALKER_FIRST_AUDIO=0` in the server environment, to send the first
 frame through Code2Wav. To also disable grouped window graphs or fused
-Snake kernels, set `codec_graph_batch_sizes: []` or `codec_fused_snake: false`,
-respectively, in the same connector settings. The Thinker prefix cache is
-configured on stage 0.
+Snake kernels, set `codec_graph_batch_sizes: []` or set both
+`codec_time_major_conv: false` and `codec_fused_snake: false`, respectively, in
+the same connector settings. The Thinker prefix cache is configured on stage 0.
+
+`codec_time_major_conv` (requires `codec_fused_snake`, CUDA with Triton only;
+enabled by default on CUDA in `qwen3_omni_moe.yaml` and inherited by
+`qwen3_omni_moe_h200.yaml`, off in `qwen3_omni_duplex.yaml`)
+runs Code2Wav's upsample and decoder convolutions through Qwen3-TTS's
+time-major conv stack (`tokenizer_12hz/time_major_stack.py`): one tensor-core
+GEMM per convolution on `[batch, time, channels]` activations. Off CUDA or
+without Triton it falls back automatically to the reference decoder. Decoding
+semantics are unchanged; the stack applies Code2Wav's two-sided transposed-conv
+trim, and arithmetic is not bitwise-equivalent to the NCT path. It keeps
+GEMM-layout weight copies outside `state_dict()` (~108 MiB in BF16, ~216 MiB
+in FP32; doubled when `talker_first_audio` is enabled). The copies survive
+`release_cudagraph()` and are dropped and rebuilt on weight reload. Like the
+other codec
+kernel options, the Talker's first-frame decoder must use the same setting as
+Code2Wav, so set it in the shared connector extra. Streaming requests admitted
+to a `codec_state_slots` slot are decoded by the stateful `CodecStream` and do
+not use the stack; non-streaming decodes, windowed fallback rows and the
+first-frame decoder do.
 
 ## Measured effect of the codec defaults
 
