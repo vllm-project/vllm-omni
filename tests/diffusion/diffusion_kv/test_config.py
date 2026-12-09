@@ -169,11 +169,18 @@ def test_dense_legacy_allows_attention_quantization(dtype) -> None:
 
 
 @pytest.mark.parametrize("config_cls", [OmniDiffusionConfig, _DiffusionConfigProjection])
-def test_unified_knob_conflicts_with_explicit_quant_spec(config_cls) -> None:
+@pytest.mark.parametrize(
+    "spec",
+    [
+        {"backend": "TRTLLM_ATTN", "quant": {"dtype_qk": "int8"}},
+        {"backend": "FLASH_ATTN", "quant": {"precision": "fp8"}},
+    ],
+)
+def test_unified_knob_conflicts_with_explicit_quant_spec(config_cls, spec) -> None:
     with pytest.raises(ValueError, match="conflicts with a diffusion_attention_config quant spec"):
         config_cls.from_kwargs(
             diffusion_kv_cache_dtype="fp8",
-            diffusion_attention_config={"default": {"backend": "TRTLLM_ATTN", "quant": {"dtype_qk": "int8"}}},
+            diffusion_attention_config={"default": spec},
         )
 
 
@@ -187,8 +194,121 @@ def test_unified_knob_allows_backend_pin_without_dtypes(config_cls) -> None:
 
 
 @pytest.mark.parametrize("config_cls", [OmniDiffusionConfig, _DiffusionConfigProjection])
-def test_explicit_quant_spec_without_knob_is_allowed(config_cls) -> None:
+@pytest.mark.parametrize(
+    "dtype, quant",
+    [
+        ("fp8", {"fp8_fa_mode": "C8V16_TILING512"}),
+        ("mxfp4", {"mxfp4_scale_alg": 0, "mxfp4_dst_type_max": 6.0}),
+    ],
+)
+@pytest.mark.parametrize("per_role", [False, True])
+@pytest.mark.parametrize("scheduled", [False, True])
+@pytest.mark.parametrize("explicit_precision", [False, True])
+def test_mindie_execution_options_match_resolved_precision(
+    config_cls, dtype, quant, per_role, scheduled, explicit_precision
+) -> None:
+    """Both precision selectors accept matching options before applying skip rules."""
+    quant = {**quant, **({"precision": dtype} if explicit_precision else {})}
+    spec = {"backend": "FLASH_ATTN", "quant": quant}
+    attention_config: dict[str, object] = {"per_role": {"self": spec}} if per_role else {"default": spec}
+    config_kwargs: dict[str, object] = (
+        {"diffusion_attention_schedule": {"profiles": {"quantized": attention_config}}}
+        if scheduled
+        else {"diffusion_attention_config": attention_config}
+    )
     config = config_cls.from_kwargs(
-        diffusion_attention_config={"default": {"backend": "TRTLLM_ATTN", "quant": {"dtype_qk": "int8"}}},
+        diffusion_kv_cache_dtype=None if explicit_precision else dtype,
+        diffusion_kv_cache_skip_steps="0-1",
+        diffusion_kv_cache_skip_layers="0",
+        **config_kwargs,
+    )
+    assert config.diffusion_kv_cache_dtype == (None if explicit_precision else dtype)
+    assert config.diffusion_kv_cache_skip_step_indices == {0, 1}
+    assert config.diffusion_kv_cache_skip_layer_indices == {0}
+    configured = (
+        config.diffusion_attention_schedule.profiles["quantized"] if scheduled else config.diffusion_attention_config
+    )
+    resolved, _ = configured.resolve_with_source("self")
+    assert resolved.backend_kwargs() == {"quant": quant}
+
+
+@pytest.mark.parametrize("config_cls", [OmniDiffusionConfig, _DiffusionConfigProjection])
+@pytest.mark.parametrize(
+    "precision, option, value, required_precision",
+    [
+        ("mxfp8", "fp8_fa_mode", "C8V16_TILING512", "fp8"),
+        ("mxfp4", "fp8_fa_mode", "HIGH_PRECISION", "fp8"),
+        ("fp8", "mxfp4_scale_alg", 0, "mxfp4"),
+        ("mxfp8", "mxfp4_dst_type_max", 0.0, "mxfp4"),
+    ],
+)
+@pytest.mark.parametrize("per_role", [False, True])
+@pytest.mark.parametrize("scheduled", [False, True])
+@pytest.mark.parametrize("explicit_precision", [False, True])
+def test_mindie_execution_options_reject_mismatched_precision(
+    config_cls, precision, option, value, required_precision, per_role, scheduled, explicit_precision
+) -> None:
+    """Reject ignored execution options through both public configuration constructors."""
+    quant = {option: value, **({"precision": precision} if explicit_precision else {})}
+    spec = {"backend": "FLASH_ATTN", "quant": quant}
+    attention_config: dict[str, object] = {"per_role": {"self": spec}} if per_role else {"default": spec}
+    config_kwargs: dict[str, object] = (
+        {"diffusion_attention_schedule": {"profiles": {"quantized": attention_config}}}
+        if scheduled
+        else {"diffusion_attention_config": attention_config}
+    )
+    with pytest.raises(ValueError, match=f"quant.{option} requires precision '{required_precision}'") as exc:
+        config_cls.from_kwargs(
+            diffusion_kv_cache_dtype=None if explicit_precision else precision,
+            **config_kwargs,
+        )
+    assert f"resolved precision is {precision!r}" in str(exc.value)
+    assert ("profile 'quantized'" if scheduled else "diffusion_attention_config") in str(exc.value)
+
+
+@pytest.mark.parametrize("config_cls", [OmniDiffusionConfig, _DiffusionConfigProjection])
+@pytest.mark.parametrize("dtype", [None, "auto", "float"])
+@pytest.mark.parametrize(
+    "option, value",
+    [("fp8_fa_mode", "C8V16_TILING512"), ("mxfp4_scale_alg", 0), ("mxfp4_dst_type_max", 0.0)],
+)
+def test_mindie_execution_options_require_selected_precision(config_cls, dtype, option, value) -> None:
+    """An execution option cannot silently leave attention in native precision."""
+    with pytest.raises(ValueError, match=f"quant.{option} requires precision"):
+        config_cls.from_kwargs(
+            diffusion_kv_cache_dtype=dtype,
+            diffusion_attention_config={"default": {"backend": "FLASH_ATTN", "quant": {option: value}}},
+        )
+
+
+@pytest.mark.parametrize("config_cls", [OmniDiffusionConfig, _DiffusionConfigProjection])
+def test_mindie_schedule_options_do_not_inherit_baseline_precision(config_cls) -> None:
+    """A profile needs its own precision selector or the global dtype."""
+    with pytest.raises(ValueError, match="profile 'quantized'.*resolved precision is None"):
+        config_cls.from_kwargs(
+            diffusion_attention_config={"default": {"backend": "FLASH_ATTN", "quant": {"precision": "fp8"}}},
+            diffusion_attention_schedule={
+                "profiles": {
+                    "quantized": {"default": {"backend": "FLASH_ATTN", "quant": {"fp8_fa_mode": "C8V16_TILING512"}}}
+                }
+            },
+        )
+
+
+@pytest.mark.parametrize("config_cls", [OmniDiffusionConfig, _DiffusionConfigProjection])
+@pytest.mark.parametrize(
+    "spec",
+    [
+        {"backend": "TRTLLM_ATTN", "quant": {"dtype_qk": "int8"}},
+        {"backend": "FLASH_ATTN", "quant": {"precision": "fp8", "fp8_fa_mode": "C8V16_TILING512"}},
+        {"backend": "FLASH_ATTN", "quant": {"precision": "mxfp8"}},
+        {"backend": "FLASH_ATTN", "quant": {"precision": "mxfp4", "mxfp4_scale_alg": 0}},
+    ],
+)
+def test_explicit_quant_spec_without_knob_is_allowed(config_cls, spec) -> None:
+    config = config_cls.from_kwargs(
+        diffusion_attention_config={"default": spec},
     )
     assert config.diffusion_kv_cache_dtype is None
+    backend_kwargs = config.diffusion_attention_config.default.backend_kwargs()
+    assert backend_kwargs["quant"].items() >= spec["quant"].items()

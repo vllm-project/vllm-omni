@@ -21,10 +21,10 @@ from contextlib import contextmanager
 from typing import Any
 
 import torch
-from vllm.utils.torch_utils import supports_xpu_graph
 
 from vllm_omni.diffusion.cuda_graph import GraphedForward
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.platforms.interface import supports_xpu_graph
 
 
 class XPUGraphedForward(GraphedForward):

@@ -4544,7 +4544,7 @@ class Orchestrator(OrchestratorBase):
             entry_spec_config = getattr(active_configs[0], "speculative_config", None)
             native_resume = (
                 entry_spec_config is not None
-                and entry_spec_config.use_dflash()
+                and entry_spec_config.method == "dflash"
                 and all(
                     uses_native_qwen3_omni_resumable(getattr(config, "model_config", None))
                     and not getattr(getattr(config, "scheduler_config", None), "async_scheduling", False)
@@ -4560,7 +4560,7 @@ class Orchestrator(OrchestratorBase):
                     spec_config = getattr(vllm_config, "speculative_config", None)
                     if getattr(hf_config, "model_type", None) != "qwen3_omni_moe":
                         continue
-                    if spec_config is None or not spec_config.use_dflash():
+                    if spec_config is None or spec_config.method != "dflash":
                         continue
                     if (
                         self.async_chunk

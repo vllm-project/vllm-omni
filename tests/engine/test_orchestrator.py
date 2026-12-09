@@ -5319,7 +5319,7 @@ async def test_qwen3_omni_dflash_resumable_admission(
                 supports_native_mrv2_data_plane=runner in {"v2-native", "v2-mixed"},
                 async_chunk=async_chunk,
             ),
-            speculative_config=SimpleNamespace(use_dflash=lambda: method == "dflash") if method else None,
+            speculative_config=SimpleNamespace(method=method) if method else None,
         ),
     )
     downstream_config = (

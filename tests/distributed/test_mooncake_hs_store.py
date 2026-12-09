@@ -17,7 +17,7 @@ from typing import Protocol
 
 import pytest
 import torch
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.metrics import MooncakeStoreConnectorStats
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.metrics import MooncakeStoreConnectorStats
 
 from vllm_omni.distributed.kv_transfer.mooncake import connector as connector_module
 from vllm_omni.distributed.kv_transfer.mooncake.config import MooncakeConfig
