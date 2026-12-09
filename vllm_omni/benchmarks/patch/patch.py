@@ -3303,19 +3303,25 @@ async def async_request_openai_audio_speech(
                     if extent is not None:
                         data_offset, declared = extent
                         data_end = data_offset + min(declared, max(len(server_wav_bytes) - data_offset, 0))
-                        # Playable-PCM accounting for a WAV stream: each wire
-                        # chunk is intersected with the data range (header
-                        # and trailing metadata drop out), and both the
-                        # playback clock and TTFP start at the first playable
-                        # byte.
                         arrivals, sizes = [], []
                         pos = 0
+                        playable = 0
+                        bytes_per_frame = max(sample_width * channels, 1)
                         for _ts, _size in zip(chunk_arrival_times_s, chunk_sizes):
                             overlap = min(pos + _size, data_end) - max(pos, data_offset)
                             pos += _size
-                            if overlap > 0:
+                            if overlap <= 0:
+                                continue
+                            prev = playable
+                            playable += overlap
+                            # Playback (and TTFP) starts at the first COMPLETE
+                            # frame: bytes before that cannot be played yet.
+                            if prev >= bytes_per_frame:
                                 arrivals.append(_ts)
                                 sizes.append(overlap)
+                            elif playable >= bytes_per_frame:
+                                arrivals.append(_ts)
+                                sizes.append(playable)
                         if arrivals:
                             continuity_arrival_times_s = arrivals
                             continuity_chunk_sizes = sizes

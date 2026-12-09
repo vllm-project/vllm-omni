@@ -1349,6 +1349,50 @@ async def test_continuity_starts_at_the_first_pcm_chunk_for_wav_streams(
 
 
 @pytest.mark.asyncio
+async def test_continuity_and_ttfp_start_at_the_first_complete_frame(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+):
+    """A partial PCM frame must not start the playback clock or TTFP.
+
+    The first data chunk carries exactly one byte of the first 16-bit
+    frame and arrives immediately; the rest of that frame arrives 0.3 s
+    later. Neither clock may start on the lone byte — both start when
+    cumulative payload reaches one complete frame (sample_width x
+    channels), i.e. on the delayed chunk that completes the frame.
+    """
+    from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
+
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="split frame check",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+    )
+    header = _create_wav_header(48000, 1, 16)
+    assert len(header) == 44
+    wav_bytes = header + _pcm_s16le_sine(0.5, 0.25)
+    # Chunk 1: header + the frame's FIRST byte. Chunk 2: the frame's
+    # second byte plus the rest of the audio, delayed 0.3 s.
+    chunks = [wav_bytes[:45], wav_bytes[45:24046], wav_bytes[24046:]]
+    mock_session = mocker.AsyncMock()
+    mock_session.post = mocker.MagicMock(return_value=MockResponse(200, chunks, delays=[0.0, 0.3, 0.0]))
+
+    output = await async_request_openai_audio_speech(request_input, mock_session)
+
+    assert output.success is True
+    assert output.audio_frames == 12000
+    assert output.audio_duration == pytest.approx(0.25)
+    # Pre-fix, the lone first byte started both clocks at ~0 s and booked a
+    # 0.3 s underrun; now both start on the completing chunk.
+    assert output.audio_underrun_event_count == 0
+    assert output.audio_underrun_s == pytest.approx(0.0)
+    assert output.audio_continuity_ok is True
+    assert 0.25 <= output.audio_ttfp <= 0.45
+
+
+@pytest.mark.asyncio
 async def test_trailing_riff_metadata_chunk_is_not_playable_audio(
     mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, tmp_path
 ):
