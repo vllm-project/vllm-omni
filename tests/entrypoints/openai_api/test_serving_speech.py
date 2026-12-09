@@ -446,6 +446,7 @@ def create_mock_audio_output_for_test(
     request_id: str = "speech-mock-123",
     metrics: dict | None = None,
     audio_sample_rate: int | None = None,
+    audio_tensor: torch.Tensor | None = None,
 ) -> OmniRequestOutput:
     class MockCompletionOutput:
         def __init__(self, index: int = 0):
@@ -471,7 +472,8 @@ def create_mock_audio_output_for_test(
             self.kv_transfer_params = None
 
     num_samples = 24000
-    audio_tensor = torch.sin(torch.linspace(0, 440 * 2 * torch.pi, num_samples))
+    if audio_tensor is None:
+        audio_tensor = torch.sin(torch.linspace(0, 440 * 2 * torch.pi, num_samples))
     mock_request_output = MockRequestOutput(request_id=request_id, audio_tensor=audio_tensor)
 
     if metrics is None:
@@ -7463,6 +7465,91 @@ class TestTTSAsyncOffloading:
         assert first_call.kwargs["request_id"] != retry_call.kwargs["request_id"]
         assert retry_call.args[0].seed is not None
         assert request.seed is None
+
+    @pytest.mark.asyncio
+    async def test_voxcpm2_badcase_guard_passes_healthy_chinese_audio(
+        self, qwen3_tts_server, mocker: MockerFixture
+    ) -> None:
+        """Healthy Chinese PCM flows through the badcase guard untouched."""
+        qwen3_tts_server._check_model = mocker.AsyncMock(return_value=None)
+        qwen3_tts_server._tts_model_type = "voxcpm2"
+
+        def render():
+            n = int(7 * 0.30 * 48000)
+            wave_form = torch.sin(torch.linspace(0, 220 * 2 * torch.pi, n)).float()
+            wave_form = (wave_form / wave_form.abs().max() * 0.09).float()
+            return create_mock_audio_output_for_test(
+                request_id="speech-healthy", audio_sample_rate=48000, audio_tensor=wave_form
+            )
+
+        async def fake_generate():
+            yield render()
+
+        mocker.patch.object(
+            qwen3_tts_server,
+            "_prepare_speech_generation",
+            new=mocker.AsyncMock(return_value=("speech-guard-ok", fake_generate(), {})),
+        )
+
+        request = OpenAICreateSpeechRequest(input="上海是科技中心。", task_type="Base")
+        response = await qwen3_tts_server.create_speech(request)
+
+        assert response.status_code == 200
+        qwen3_tts_server._prepare_speech_generation.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_voxcpm2_badcase_guard_retries_melodized_render_once(
+        self, qwen3_tts_server, mocker: MockerFixture
+    ) -> None:
+        """A melodized render is rejected by the guard and retried once.
+
+        The first engine render is 7 CJK chars stretched to 0.80 s/char
+        (past the 0.64 s + 0.4 s melodization threshold); the fresh-seed
+        retry renders the same text inside the healthy band. The endpoint
+        must answer 200 after exactly one re-render.
+        """
+        qwen3_tts_server._check_model = mocker.AsyncMock(return_value=None)
+        qwen3_tts_server._tts_model_type = "voxcpm2"
+
+        def melodized_render():
+            n = int(7 * 0.80 * 48000)
+            wave_form = torch.sin(torch.linspace(0, 220 * 2 * torch.pi, n)).float()
+            wave_form = (wave_form / wave_form.abs().max() * 0.05).float()
+            return create_mock_audio_output_for_test(
+                request_id="speech-melodized", audio_sample_rate=48000, audio_tensor=wave_form
+            )
+
+        def healthy_render():
+            n = int(7 * 0.30 * 48000)
+            wave_form = torch.sin(torch.linspace(0, 220 * 2 * torch.pi, n)).float()
+            wave_form = (wave_form / wave_form.abs().max() * 0.09).float()
+            return create_mock_audio_output_for_test(
+                request_id="speech-healthy-retry", audio_sample_rate=48000, audio_tensor=wave_form
+            )
+
+        async def gen_melodized():
+            yield melodized_render()
+
+        async def gen_healthy():
+            yield healthy_render()
+
+        mocker.patch.object(
+            qwen3_tts_server,
+            "_prepare_speech_generation",
+            new=mocker.AsyncMock(
+                side_effect=[
+                    ("speech-guard-bad", gen_melodized(), {}),
+                    ("speech-guard-good", gen_healthy(), {}),
+                ]
+            ),
+        )
+
+        request = OpenAICreateSpeechRequest(input="上海是科技中心。", task_type="Base")
+        response = await qwen3_tts_server.create_speech(request)
+
+        assert response.status_code == 200
+        # One badcase rejection + one fresh-seed re-render.
+        assert qwen3_tts_server._prepare_speech_generation.await_count == 2
 
     @pytest.mark.asyncio
     async def test_nonstream_does_not_retry_nonretryable_generation_error(

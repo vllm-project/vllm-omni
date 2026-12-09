@@ -26,12 +26,10 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 class _GuardHost:
-    """Bind the guard method with the calibrated class constants."""
+    """Bind the guard method only — the thresholds are module globals the
+    method reads directly, so the tests exercise the real production reads
+    (no test-host mirroring that could mask a serving failure)."""
 
-    _BADCASE_MAX_S_PER_CHAR = _BADCASE_MAX_S_PER_CHAR
-    _BADCASE_MARGIN_S = _BADCASE_MARGIN_S
-    _BADCASE_MIN_S_PER_CHAR = _BADCASE_MIN_S_PER_CHAR
-    _BADCASE_SILENCE_RMS = _BADCASE_SILENCE_RMS
     _voxcpm2_badcase_guard = OmniOpenAIServingSpeech._voxcpm2_badcase_guard
 
 

@@ -2932,12 +2932,15 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         rms = float(np.sqrt(np.mean(audio * audio))) if audio.size else 0.0
         s_per_char = duration_s / cjk
         reasons: list[str] = []
-        if duration_s > cjk * self._BADCASE_MAX_S_PER_CHAR + self._BADCASE_MARGIN_S:
-            reasons.append(f"melodization {s_per_char:.2f}s/char > {self._BADCASE_MAX_S_PER_CHAR}")
-        if cjk >= 3 and duration_s < cjk * self._BADCASE_MIN_S_PER_CHAR:
-            reasons.append(f"truncation {s_per_char:.2f}s/char < {self._BADCASE_MIN_S_PER_CHAR}")
-        if rms < self._BADCASE_SILENCE_RMS:
-            reasons.append(f"silence rms={rms:.4f} < {self._BADCASE_SILENCE_RMS}")
+        # Thresholds are module globals, read directly — the guard must work
+        # on a genuine serving instance, not only on test hosts that happen
+        # to mirror the constants onto themselves.
+        if duration_s > cjk * _BADCASE_MAX_S_PER_CHAR + _BADCASE_MARGIN_S:
+            reasons.append(f"melodization {s_per_char:.2f}s/char > {_BADCASE_MAX_S_PER_CHAR}")
+        if cjk >= 3 and duration_s < cjk * _BADCASE_MIN_S_PER_CHAR:
+            reasons.append(f"truncation {s_per_char:.2f}s/char < {_BADCASE_MIN_S_PER_CHAR}")
+        if rms < _BADCASE_SILENCE_RMS:
+            reasons.append(f"silence rms={rms:.4f} < {_BADCASE_SILENCE_RMS}")
         if reasons:
             logger.warning(
                 "VoxCPM2 badcase guard rejected audio for request: %.80s (%s); scheduling retry",
