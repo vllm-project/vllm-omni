@@ -89,6 +89,7 @@ def _uniform_dense_attention(
     Build the key mask on first use and retain it with the layout. Zero padded
     Q/K/V before attention so non-finite unused slots cannot contaminate valid
     outputs. Padded query outputs retain the packed zero-padding contract.
+    Contiguous outputs preserve the grouped layout for model projections.
     """
     num_rows = len(plan.request_chunk_ranges)
     widths = {name: max(lens) for name, lens in plan.request_stream_lens.items()}
@@ -137,7 +138,7 @@ def _uniform_dense_attention(
         width = widths[spec.name]
         rows = result[:, offset : offset + width]
         if spec.kind == "chunked":
-            outputs[spec.name] = rows.reshape(plan.num_chunks, plan.chunk_size, *result.shape[2:])
+            rows = rows.reshape(plan.num_chunks, plan.chunk_size, *result.shape[2:])
         else:
             if mask is not None:
                 rows = rows.masked_fill(~mask[:, offset : offset + width, None, None], 0)
@@ -146,7 +147,7 @@ def _uniform_dense_attention(
                 buffer = rows.new_zeros(num_rows, padded, *result.shape[2:])
                 buffer[:, :width] = rows
                 rows = buffer
-            outputs[spec.name] = rows
+        outputs[spec.name] = rows.contiguous()
         offset += width
     return outputs
 

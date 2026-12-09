@@ -131,13 +131,13 @@ def test_other_attention_routes_do_not_build_dense_mask(varlen, mask_capable):
 
 
 @pytest.mark.parametrize("chunks_per_row", [1, 2])
-@pytest.mark.parametrize("text_lens", [(2, 4, 1), (2, 2, 2), (0, 0, 0)])
+@pytest.mark.parametrize("text_lens", [(2, 4, 1), (2, 2, 2), (6, 6, 6), (0, 0, 0)])
 @pytest.mark.parametrize("stream_order", [("text", "image"), ("image", "text", "reference")])
 @pytest.mark.parametrize("padding_value", [None, float("nan"), float("inf"), float("-inf")])
 def test_uniform_dense_sdpa_matches_independent_attention(
     monkeypatch, mocker, chunks_per_row, text_lens, stream_order, padding_value
 ):
-    """Exercise the real attention layer and CUDA SDPA adapter with CPU tensors."""
+    """Exercise real Attention/SDPA on CPU and preserve contiguous stream outputs."""
     batch, chunk_size, dim = 3, 4, 8
     image_len = chunks_per_row * chunk_size
     layout = AttentionLayout(
@@ -207,6 +207,7 @@ def test_uniform_dense_sdpa_matches_independent_attention(
     for _ in range(2):
         actual = attn(*streams["image"], metadata)
         for name in stream_order:
+            assert actual[name].is_contiguous()
             torch.testing.assert_close(actual[name], expected[name], atol=1e-6, rtol=1e-5)
     assert backend_forward.call_count == 2
     first_mask = backend_forward.call_args_list[0].args[3].attn_mask
