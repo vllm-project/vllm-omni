@@ -2,18 +2,31 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 """
-Online serving smoke for ``robbyant/lingbot-video-dense-1.3b``.
+Online serving for ``robbyant/lingbot-video-dense-1.3b``.
 
 ``test_text_to_image_001`` and ``test_video_generation_modes_001`` are the
-baseline T2I / T2V+TI2V cases (``slow``) on one CUDA weekly E2E job.
+baseline T2I / T2V+TI2V cases. ``test_cfg_off`` and
+``test_batch_cfg_extra_params`` are the dense expansion cases. All four are
+``slow`` and run from one CUDA weekly E2E job. They share one module-scoped
+``omni_server``: pytest reuses that fixture while ``request.param`` compares
+equal, so the four cases cold-start the dense checkpoint once.
+
 ``--run-level=full_model`` loads real weights (same path as
-``advanced_model``) and does not change collection. Heavier MoE and World
-coverage stays on the ``full_model`` grade in ``test_lingbot_video_moe.py``
-/ ``test_lingbot_world_v2.py``.
+``advanced_model``) and does not change collection. MoE modes and MoE
+offload stay in their own files and weekly job: those deploys use different
+server flags. LingBot World stays ``full_model`` in
+``test_lingbot_world_v2.py``. AMD nightly still selects the expansion nodes
+here with ``-m slow``; the baseline cases have no ROCm mark.
+
+The shared dense server keeps ``--model-class-name LingBotVideoPipeline``
+and ``--default-sampling-params``
+(``num_frames=81`` / ``num_inference_steps=40`` / ``guidance_scale=6.0``).
+Every case below still sets all three fields on the request.
 
 From ``tests/``::
 
-    pytest -s -v e2e/online_serving/test_lingbot_video.py -m "slow and cuda and diffusion" --run-level=full_model
+    pytest -s -v e2e/online_serving/test_lingbot_video.py \
+        -m "slow and cuda and diffusion and cards_1" --run-level=full_model
 """
 
 import json
@@ -33,30 +46,29 @@ PROMPT = "a robotic arm picks up a red block"
 NEGATIVE_PROMPT = "low quality, blurry, watermark, text"
 DEFAULT_SAMPLING_PARAMS = '{"0":{"num_frames":81,"num_inference_steps":40,"guidance_scale":6.0}}'
 
-SINGLE_CARD_FEATURE_MARKS = hardware_marks(res={"cuda": ["H100", "B200"]})
+# One object so every case's indirect param compares equal.
+_DENSE_SERVER = OmniServerParams(
+    model=MODEL,
+    server_args=[
+        "--model-class-name",
+        "LingBotVideoPipeline",
+        "--default-sampling-params",
+        DEFAULT_SAMPLING_PARAMS,
+    ],
+)
+
+CUDA_SINGLE_CARD_MARKS = hardware_marks(res={"cuda": ["H100", "B200"]})
+# Expansion stays on ROCm MI325. Do not reuse the CUDA-only marks above.
+EXPANSION_SINGLE_CARD_MARKS = hardware_marks(res={"cuda": ["H100", "B200"], "rocm": "MI325"})
 
 
-def _get_diffusion_feature_cases(model: str):
-    return [
-        pytest.param(
-            OmniServerParams(
-                model=model,
-                server_args=[
-                    "--model-class-name",
-                    "LingBotVideoPipeline",
-                    "--default-sampling-params",
-                    DEFAULT_SAMPLING_PARAMS,
-                ],
-            ),
-            id="default",
-            marks=SINGLE_CARD_FEATURE_MARKS,
-        ),
-    ]
+def _dense_server_cases(marks):
+    return [pytest.param(_DENSE_SERVER, id="default", marks=marks)]
 
 
 @pytest.mark.slow
 @pytest.mark.diffusion
-@pytest.mark.parametrize("omni_server", _get_diffusion_feature_cases(MODEL), indirect=True)
+@pytest.mark.parametrize("omni_server", _dense_server_cases(CUDA_SINGLE_CARD_MARKS), indirect=True)
 def test_text_to_image_001(omni_server: OmniServer, openai_client: OpenAIClientHandler) -> None:
     openai_client.send_images_generations_http_request(
         {
@@ -80,7 +92,7 @@ def test_text_to_image_001(omni_server: OmniServer, openai_client: OpenAIClientH
 
 @pytest.mark.slow
 @pytest.mark.diffusion
-@pytest.mark.parametrize("omni_server", _get_diffusion_feature_cases(MODEL), indirect=True)
+@pytest.mark.parametrize("omni_server", _dense_server_cases(CUDA_SINGLE_CARD_MARKS), indirect=True)
 def test_video_generation_modes_001(omni_server: OmniServer, openai_client: OpenAIClientHandler) -> None:
     request_config = {
         "model": omni_server.model,
@@ -114,3 +126,49 @@ def test_video_generation_modes_001(omni_server: OmniServer, openai_client: Open
         synthetic_image["np_array"],
         max_mean_absolute_error=0.25,
     )
+
+
+@pytest.mark.slow
+@pytest.mark.diffusion
+@pytest.mark.parametrize("omni_server", _dense_server_cases(EXPANSION_SINGLE_CARD_MARKS), indirect=True)
+def test_cfg_off(omni_server: OmniServer, openai_client: OpenAIClientHandler) -> None:
+    request_config = {
+        "model": omni_server.model,
+        "form_data": {
+            "model": omni_server.model,
+            "prompt": PROMPT,
+            "height": 192,
+            "width": 192,
+            "num_frames": 9,
+            "fps": 24,
+            "num_inference_steps": 2,
+            "guidance_scale": 1.0,
+            "flow_shift": 3.0,
+            "seed": 42,
+        },
+    }
+    openai_client.send_video_diffusion_request(request_config)
+
+
+@pytest.mark.slow
+@pytest.mark.diffusion
+@pytest.mark.parametrize("omni_server", _dense_server_cases(EXPANSION_SINGLE_CARD_MARKS), indirect=True)
+def test_batch_cfg_extra_params(omni_server: OmniServer, openai_client: OpenAIClientHandler) -> None:
+    request_config = {
+        "model": omni_server.model,
+        "form_data": {
+            "model": omni_server.model,
+            "prompt": PROMPT,
+            "negative_prompt": NEGATIVE_PROMPT,
+            "height": 192,
+            "width": 320,
+            "num_frames": 9,
+            "fps": 24,
+            "num_inference_steps": 2,
+            "guidance_scale": 3.0,
+            "flow_shift": 3.0,
+            "seed": 42,
+            "extra_params": json.dumps({"batch_cfg": True}, separators=(",", ":")),
+        },
+    }
+    openai_client.send_video_diffusion_request(request_config)

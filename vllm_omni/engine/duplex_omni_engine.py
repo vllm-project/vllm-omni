@@ -108,6 +108,13 @@ class DuplexOmniEngine(AsyncOmniEngine):
         self.plugin.configure_server(self.duplex_session_config)
         validate_duplex_replica_policy(self.plugin, self.duplex_session_config)
 
+    def _initialize_stages(self, stage_init_timeout: int) -> None:
+        assert self.plugin is not None, "_validate_deployment() must run before the stages are initialized"
+        self.plugin.configure_resolved_stages(
+            self.stage_configs, local_full_pipeline=not self.single_stage_mode and self._single_stage_id_filter is None
+        )
+        super()._initialize_stages(stage_init_timeout)
+
     # Any: signature of the ``OmniEngineBase._create_orchestrator`` seam it overrides.
     def _create_orchestrator(self, **orchestrator_kwargs: Any) -> OrchestratorBase:
         from vllm_omni.engine.duplex_orchestrator import DuplexOrchestrator
