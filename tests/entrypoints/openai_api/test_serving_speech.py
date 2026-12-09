@@ -13,7 +13,7 @@ import os
 import struct
 import wave
 from collections import OrderedDict
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import FrozenInstanceError, replace
 from http import HTTPStatus
 from inspect import Signature, signature
@@ -163,6 +163,21 @@ async def test_moss_empty_stream_is_an_error(sse, payload):
         else:
             with pytest.raises(TTSGenerationError, match="no audio"):
                 await anext(chunks)
+
+
+@contextmanager
+def _capture_speech_e2e_log(caplog):
+    """Attach caplog to the speech module logger at DEBUG — the vllm logger
+    chain sets propagate=False, so caplog needs the direct handler."""
+    logger = logging.getLogger("vllm_omni.entrypoints.openai.serving_speech")
+    logger.addHandler(caplog.handler)
+    prev = logger.level
+    logger.setLevel(logging.DEBUG)
+    try:
+        yield
+    finally:
+        logger.removeHandler(caplog.handler)
+        logger.setLevel(prev)
 
 
 def _burst_serving():
@@ -359,8 +374,6 @@ async def test_speech_e2e_log_reports_real_stream_flag(caplog):
     unless request_logger is set, and vLLM sets propagate=False on the
     `vllm` logger parent chain — so caplog.handler must be attached to the
     module logger at DEBUG level (same pattern as the missing-file test)."""
-    import logging as _logging
-
     serving = _burst_serving()
     serving.request_logger = None
 
@@ -368,15 +381,11 @@ async def test_speech_e2e_log_reports_real_stream_flag(caplog):
         for _ in range(2):
             yield SimpleNamespace(multimodal_output={"model_outputs": torch.zeros(320), "sr": 24000})
 
-    target_logger = _logging.getLogger("vllm_omni.entrypoints.openai.serving_speech")
-    target_logger.addHandler(caplog.handler)
-    prev_level = target_logger.level
-    target_logger.setLevel(_logging.DEBUG)
+    with _capture_speech_e2e_log(caplog):
 
-    def e2e_lines():
-        return [r.getMessage() for r in caplog.records if "[SpeechE2E]" in r.getMessage()]
+        def e2e_lines():
+            return [r.getMessage() for r in caplog.records if "[SpeechE2E]" in r.getMessage()]
 
-    try:
         chunks = serving._generate_audio_chunks(results(), "flag-false", response_format="pcm", stream_flag="false")
         _ = [c async for c in chunks]
         assert any("stream=false" in m for m in e2e_lines()), e2e_lines()
@@ -384,9 +393,6 @@ async def test_speech_e2e_log_reports_real_stream_flag(caplog):
         chunks = serving._generate_audio_chunks(results(), "flag-true", response_format="pcm", stream_flag="true")
         _ = [c async for c in chunks]
         assert any("stream=true" in m for m in e2e_lines()), e2e_lines()
-    finally:
-        target_logger.removeHandler(caplog.handler)
-        target_logger.setLevel(prev_level)
 
 
 class TestAudioMixin:
@@ -2138,7 +2144,6 @@ class TestTTSMethods:
         stream=false + stream_format=audio routes here, and the [SpeechE2E]
         line must say stream=false (not the hardcoded true). Driven through
         create_speech so the call-site wiring is covered, not just formatting."""
-        import logging as _logging
 
         mocker.patch.object(speech_server, "_check_model", new=mocker.AsyncMock(return_value=None))
 
@@ -2161,11 +2166,7 @@ class TestTTSMethods:
 
         mocker.patch.object(speech_server, "_generate_audio_chunks", side_effect=recording_chunks)
 
-        target_logger = _logging.getLogger("vllm_omni.entrypoints.openai.serving_speech")
-        target_logger.addHandler(caplog.handler)
-        prev_level = target_logger.level
-        target_logger.setLevel(_logging.DEBUG)
-        try:
+        with _capture_speech_e2e_log(caplog):
             response = await speech_server.create_speech(
                 OpenAICreateSpeechRequest(input="Hello", stream=False, stream_format="audio", response_format="wav")
             )
@@ -2174,9 +2175,6 @@ class TestTTSMethods:
             async for chunk in response.body_iterator:
                 body += chunk
             assert body.startswith(b"RIFF")
-        finally:
-            target_logger.removeHandler(caplog.handler)
-            target_logger.setLevel(prev_level)
 
         e2e = [r.getMessage() for r in caplog.records if "[SpeechE2E]" in r.getMessage()]
         assert any("stream=false" in m for m in e2e), e2e
@@ -3018,18 +3016,11 @@ class TestTTSMethods:
         """A missing file falls back to the URI-string hash and emits a log
         so the stale-cache risk is visible."""
         file_uri = "file:///path/to/nonexistent/file.wav"
-        target_logger = logging.getLogger("vllm_omni.entrypoints.openai.serving_speech")
-        target_logger.addHandler(caplog.handler)
-        prev_level = target_logger.level
-        target_logger.setLevel(logging.DEBUG)
-        try:
+        with _capture_speech_e2e_log(caplog):
             key = OmniOpenAIServingSpeech._get_ref_audio_cache_key(
                 file_uri,
                 allowed_local_media_path="/path/to/nonexistent",
             )
-        finally:
-            target_logger.removeHandler(caplog.handler)
-            target_logger.setLevel(prev_level)
         expected_key = hashlib.sha1(file_uri.encode("utf-8")).hexdigest()
         assert key == expected_key, "Missing files should fallback to the string hash."
         assert any("stale cache" in r.getMessage() for r in caplog.records), (
@@ -4878,7 +4869,6 @@ class TestStreamingResponse:
         body must contain the audio delta and done events — an SSE failure
         would also answer 200 while logging status=error.
         """
-        import logging as _logging
 
         speech_server = streaming_app.state.speech_server
         speech_server.request_logger = None
@@ -4892,18 +4882,11 @@ class TestStreamingResponse:
             new=mocker.AsyncMock(return_value=("sse-flag", fake_generate(), {})),
         )
 
-        target_logger = _logging.getLogger("vllm_omni.entrypoints.openai.serving_speech")
-        target_logger.addHandler(caplog.handler)
-        prev_level = target_logger.level
-        target_logger.setLevel(_logging.DEBUG)
-        try:
+        with _capture_speech_e2e_log(caplog):
             response = TestClient(streaming_app).post(
                 "/v1/audio/speech",
                 json={"input": "Hello", "stream_format": "sse", "stream": False, "response_format": "pcm"},
             )
-        finally:
-            target_logger.removeHandler(caplog.handler)
-            target_logger.setLevel(prev_level)
 
         assert response.status_code == 200
         assert "text/event-stream" in response.headers["content-type"]
