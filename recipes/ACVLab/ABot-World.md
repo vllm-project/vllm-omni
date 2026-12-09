@@ -147,10 +147,12 @@ sets `use_relative_rope`, which switches on relative RoPE, up to five
 prompt row plus a 128-token local row, left empty for now. Iris is validated on
 AMD MI300X only.
 
-Iris uses 704x1280 (880 tokens per latent frame). It commits the source frame
-first, so every chunk adds 12 frames and a rollout has `1 + 12k` frames (13 for
-one chunk, 421 for 35). Offline requests pass `reference_images` (up to five
-images) in `multi_modal_data`; empty slots are masked.
+Iris uses 704x1280 (880 tokens per latent frame), the default when a request
+omits `height` and `width`. It commits the source frame first, so every chunk
+adds 12 frames and a rollout has `1 + 12k` frames (13 for one chunk, 421 for
+35). Offline requests pass `reference_images` in `multi_modal_data` as a list of
+up to five views in the order head, front, left, right, back; `None` leaves a
+view empty, and empty views are masked.
 
 ```bash
 vllm serve /path/to/ABot-World-0-5-5B-Iris \

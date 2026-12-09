@@ -68,7 +68,6 @@ def _rope_axis(max_seq_len: int, dim: int) -> tuple[torch.Tensor, torch.Tensor]:
     return phase.cos().float(), phase.sin().float()
 
 
-# local_attn_size is 21 frames, so the largest window-local temporal id is 20.
 _RELATIVE_MAX_FRAME_ID = 20
 
 
@@ -151,7 +150,6 @@ class ABotRelativeRope:
     frame_tokens: int
     video_rope: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
     ref_rope: tuple[torch.Tensor, torch.Tensor] | None = None
-    # Pool slots of the visible paged window; every layer shares one block table, so they are computed once a call.
     window_slots: torch.Tensor | None = None
 
 
@@ -359,8 +357,6 @@ class ABotCausalSelfAttention(nn.Module):
     ) -> torch.Tensor:
         ref = relative.ref_tokens
 
-        # fp32 cos/sin tables: the official path rotates at full precision and rounds to bf16 once.
-        # The CUDA rotary kernel requires one dtype for the input and the tables, so rotate in fp32 everywhere.
         def rotate(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
             return self.rotary_embedding(x.float(), cos, sin).to(x.dtype)
 
@@ -723,7 +719,6 @@ class ABotCausalAttentionBlock(nn.Module):
         )
         hidden_states = hidden_states + attn_output * gate_msa
 
-        # Cross-attention; reference tokens carried by this call do not attend to the text.
         text_start = relative.query_ref_tokens if relative is not None else 0
         norm_hidden = self.norm3(hidden_states[:, text_start:])
         attn_output, cross_cache = self.cross_attn(
@@ -1173,7 +1168,6 @@ class ABotWorldCausalTransformer3DModel(nn.Module):
                 ref_tokens = slots * tokens_per_slot
                 ref_rope = self._ref_rope(ref_latents, dtype=torch.float32, device=hidden_states.device)
                 if current_start == 0:
-                    # Reference tokens enter the stream once, at time 0, and stay in the cache as its sink.
                     query_ref_tokens = ref_tokens
                     ref_temb = self.time_embedding(
                         _sinusoidal_embedding(
@@ -1198,7 +1192,6 @@ class ABotWorldCausalTransformer3DModel(nn.Module):
                 ref_rope=ref_rope,
             )
             sink_tokens = ref_tokens
-            # Cache positions count the reference prefix; the call that carries it writes from position 0.
             current_start = 0 if query_ref_tokens else current_start + ref_tokens
 
         # Text embedding (cached across layers after first block)

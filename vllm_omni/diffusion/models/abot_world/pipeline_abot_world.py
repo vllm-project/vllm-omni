@@ -73,6 +73,8 @@ _REF_NUM_SLOTS = 5
 _MAX_SOURCE_IMAGE_PIXELS = 4096 * 4096
 _DEFAULT_HEIGHT = 512
 _DEFAULT_WIDTH = 832
+_IRIS_HEIGHT = 704
+_IRIS_WIDTH = 1280
 _PAGED_KV_BLOCK_ALIGNMENT = 16
 _SOURCE_IMAGE_ERROR = (
     "Unable to load multi_modal_data.image; expected a decodable image within 4096 * 4096 source pixels."
@@ -347,7 +349,6 @@ def get_abot_world_pre_process_func(
                 raise ValueError("multi_modal_data.reference_images must be a list.")
             for ref in reference_images:
                 if ref is None:
-                    # Slots are positional (head, front, left, right, back); None leaves one empty.
                     resolved_refs.append(None)
                 elif isinstance(ref, (str, os.PathLike)):
                     resolved_refs.append(_load_source_image(ref))
@@ -696,8 +697,8 @@ class ABotWorldCausalPipeline(
         camera_action_script = extra_args.get(PREPROCESSED_CAMERA_ACTION_SCRIPT_KEY)
         flow_shift = _positive_finite_flow_shift(extra_args.get("flow_shift", 5.0))
 
-        height = getattr(sampling, "height", None) or _DEFAULT_HEIGHT
-        width = getattr(sampling, "width", None) or _DEFAULT_WIDTH
+        height = getattr(sampling, "height", None) or (_IRIS_HEIGHT if relative else _DEFAULT_HEIGHT)
+        width = getattr(sampling, "width", None) or (_IRIS_WIDTH if relative else _DEFAULT_WIDTH)
         if isinstance(height, bool) or not isinstance(height, int) or height <= 0:
             raise ValueError(f"height must be a positive integer, got {height!r}.")
         if isinstance(width, bool) or not isinstance(width, int) or width <= 0:
@@ -712,7 +713,6 @@ class ABotWorldCausalPipeline(
         )
 
         num_frames = getattr(sampling, "num_frames", None)
-        # The shared default of 1 is the image-model sentinel and never a valid ABot length.
         if num_frames is None or num_frames == 1:
             num_frames = 13 if relative else 9
         if isinstance(num_frames, bool) or not isinstance(num_frames, int) or num_frames <= 0:
@@ -729,7 +729,6 @@ class ABotWorldCausalPipeline(
         rope_max_seq_len = int(getattr(self.transformer.config, "rope_max_seq_len", num_latent_frames))
         if num_latent_frames > rope_max_seq_len:
             raise ValueError(f"num_latent_frames must not exceed RoPE horizon {rope_max_seq_len}.")
-        # Relative-RoPE checkpoints prefill the source frame, then generate whole blocks.
         generated_frames = num_latent_frames - 1 if relative else num_latent_frames
         if generated_frames <= 0 or generated_frames % self._num_frame_per_block:
             raise ValueError(
@@ -778,7 +777,6 @@ class ABotWorldCausalPipeline(
                 method=PIL.Image.Resampling.BICUBIC if iris_source else PIL.Image.Resampling.LANCZOS,
             )
             if iris_source:
-                # The official Iris stream normalizes the source frame in bf16, unlike its reference images.
                 pixels = torch.from_numpy(np.asarray(image, dtype=np.uint8).copy()).permute(2, 0, 1).unsqueeze(0)
                 pixels = pixels.to(device=self.device, dtype=torch.bfloat16).mul_(2.0 / 255.0).sub_(1.0)
                 return pixels.to(dtype=torch.float32)
@@ -948,7 +946,6 @@ class ABotWorldCausalPipeline(
     def encode_prompt(self, prompt: str, *, max_sequence_length: int, dtype: torch.dtype) -> torch.Tensor:
         if not self.transformer.config.use_relative_rope:
             return self._encode_text(prompt, max_sequence_length=max_sequence_length, dtype=dtype)
-        # Iris conditions on a global row and an independently encoded local (event/action) row, left empty here.
         local_length = max_sequence_length - _IRIS_GLOBAL_TOKENS
         return torch.cat(
             [
@@ -986,7 +983,6 @@ class ABotWorldCausalPipeline(
         if state is None:
             raise RuntimeError("ABot AR text cache requested without a bound state.")
         if invalidate:
-            # Only the text entry: the reference entry is written once, before the first chunk.
             state.kv_cache.release_cross_attention_branch(state.session_id, self._AR_TEXT_CACHE, self._AR_BRANCH)
         if not state.is_cross_attention_populated(self._AR_BRANCH, self._AR_TEXT_CACHE):
             # These projections bypass transformer.forward and its offload hook.
@@ -1374,7 +1370,6 @@ class ABotWorldCausalPipeline(
         num_media_frames = num_latent_frames * self.vae_scale_factor_temporal
         if state.chunk_index == 0:
             if self.transformer.config.use_relative_rope:
-                # The prefilled source frame is decoded with the first chunk.
                 num_media_frames += 1
             else:
                 num_media_frames -= self.vae_scale_factor_temporal - 1
@@ -1456,7 +1451,6 @@ class ABotWorldCausalPipeline(
 
         script = inputs.camera_action_script
         if relative:
-            # The source frame enters the clean context before any block is denoised.
             _ = self.transformer(
                 hidden_states=first_frame_cond.to(dtype=self.transformer.dtype),
                 timestep=torch.zeros((1, 1), device=self.device, dtype=torch.float32),

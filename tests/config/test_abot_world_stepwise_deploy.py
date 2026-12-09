@@ -17,7 +17,6 @@ from vllm_omni.config.stage_config import load_deploy_config
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
-# Deploy file -> the fixed AR cache geometry (height, width) of its checkpoint.
 _DEPLOYS = {
     "abot_world_stepwise.yaml": (512, 832),
     "abot_world_iris_stepwise.yaml": (704, 1280),

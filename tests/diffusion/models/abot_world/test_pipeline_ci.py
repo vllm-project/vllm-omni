@@ -528,12 +528,10 @@ def _relative_transformer() -> ABotWorldCausalTransformer3DModel:
         use_relative_rope=True,
         local_attn_size=7,
     )
-    # vLLM parallel linear layers allocate uninitialized weights.
     generator = torch.Generator().manual_seed(0)
     with torch.no_grad():
         for parameter in model.parameters():
             parameter.copy_(torch.randn(parameter.shape, generator=generator) * 0.1)
-    # ROCm hosts dispatch rotary to a Triton kernel that cannot read CPU tensors.
     for block in model.blocks:
         rope = block.self_attn.rotary_embedding
         rope._forward_method = rope.forward_native
@@ -590,12 +588,17 @@ def test_masked_reference_slot_contributes_no_tokens() -> None:
 
 
 def _request_batch(
-    *, num_frames: int | None, refs: tuple | None, output_type: str = "np", script: tuple | None = None
+    *,
+    num_frames: int | None,
+    refs: tuple | None,
+    output_type: str = "np",
+    script: tuple | None = None,
+    size: tuple[int, int] | tuple[None, None] = (704, 1280),
 ) -> DiffusionRequestBatch:
     mm_data = {"image": torch.zeros(3, 64, 64), "reference_images": refs}
     sampling = OmniDiffusionSamplingParams(
-        height=704,
-        width=1280,
+        height=size[0],
+        width=size[1],
         num_frames=num_frames,
         output_type=output_type,
         generator=torch.Generator(),
@@ -655,6 +658,14 @@ def test_relative_rope_prefills_one_frame_then_whole_blocks(num_frames: int, ok:
 @pytest.mark.parametrize(("relative", "expected"), [(False, 9), (True, 13)])
 def test_default_frame_count_is_one_block(num_frames: int | None, relative: bool, expected: int) -> None:
     assert _parse(_parsing_pipeline(relative=relative), num_frames=num_frames, refs=None).num_frames == expected
+
+
+@pytest.mark.parametrize(("relative", "expected"), [(False, (512, 832)), (True, (704, 1280))])
+def test_default_geometry_follows_the_checkpoint(relative: bool, expected: tuple[int, int]) -> None:
+    batch = _request_batch(num_frames=None, refs=None, size=(None, None))
+    parsed = _parsing_pipeline(relative=relative)._parse_request(batch)
+
+    assert (parsed.height, parsed.width) == expected
 
 
 def test_camera_action_script_needs_one_chunk_per_generated_chunk() -> None:
@@ -842,7 +853,6 @@ def test_paged_relative_rope_matches_the_dense_cache_past_the_window() -> None:
     generator = torch.Generator().manual_seed(0)
     refs = torch.randn(1, 2, 4, 1, 4, 4, generator=generator)
     text = torch.randn(1, 5, 16, generator=generator)
-    # Source-frame prefill, then 1 + 18 frames: the 7-frame window slides twice.
     calls = [(1, 0, 0.0, True)] + [(3, 1 + 3 * block, t, t == 0.0) for block in range(6) for t in (750.0, 500.0, 0.0)]
     inputs = [torch.randn(1, 4, frames, 4, 4, generator=generator) for frames, *_ in calls]
 
@@ -952,7 +962,6 @@ def test_stepwise_publishes_reference_kv_beside_text_and_runs_the_first_chunk() 
         pipeline._ar_reference_caches()
     step.interaction_sessions["camera"] = ABotCameraSession(chunk_actions=(("w",), (), ()))
     with torch.no_grad():
-        # The first chunk's call prefills the source frame, then prepares the block.
         pipeline.prepare_next_chunk(step)
         assert built == [(("w",), (), ()), (("w",),)], "the source frame carries the chunk's first-frame action"
         assert state.is_cross_attention_populated("main", "text")
