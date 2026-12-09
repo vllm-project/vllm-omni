@@ -517,9 +517,11 @@ contexts therefore need an explicit smaller visual limit; noncompressing
 policies do not reserve visual summary output.
 Both visual paths apply `visual_summary_repetition_penalty` (default 1.05) to
 reduce repeated-token generation. The value must be finite and positive;
-1.0 disables the penalty for comparison. It does not change dialogue/audio
-summary sampling or foreground answer sampling. This decoding setting does
-not guarantee natural termination or factual accuracy; incomplete output
+1.0 disables the penalty on the first attempt for comparison. This visual
+setting does not change initial dialogue/audio summary sampling or foreground
+answer sampling. Length-failure recovery adjusts summary decoding separately,
+as described below. This decoding setting does not guarantee natural termination
+or factual accuracy; incomplete output
 remains rejected without advancing source coverage.
 
 A length rejection feeds back into the next compression attempt. Visual retries
