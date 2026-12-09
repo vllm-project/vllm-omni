@@ -122,7 +122,7 @@ class _VideoVAE:
         rows = (image.height // 32) * (image.width // 32)
         return torch.full((rows, 96), float(len(self.calls)))
 
-    def encode_video(self, frames):
+    def encode_video(self, frames, *, reference):
         self.calls.append(("video", frames.shape))
         return torch.full((2 * 6, 96), float(len(self.calls))), (2, 4, 6)
 

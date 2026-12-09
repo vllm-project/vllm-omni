@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Any
 
 import pytest
 import torch
@@ -59,7 +58,7 @@ def test_encoder_preparation_routes_edit_sources_without_qwen_inputs(
     audio_source[:, 0] = torch.tensor([1.0, 2.0, 11.0, 12.0])
     waveform = torch.zeros(3_200)
     frames = torch.zeros(22, 64, 96, 3, dtype=torch.uint8).numpy()
-    calls: dict[str, Any] = {}
+    calls = {}
 
     def prepare_video(value, **kwargs):
         calls["prepare"] = (value, kwargs)
@@ -78,7 +77,7 @@ def test_encoder_preparation_routes_edit_sources_without_qwen_inputs(
         return waveform, 32_000
 
     class VideoVAE:
-        def encode_video(self, value):
+        def encode_video(self, value, *, reference):
             calls["video_encode_shape"] = value.shape
             return video_clean.clone(), (latent_t, 4, 6)
 
