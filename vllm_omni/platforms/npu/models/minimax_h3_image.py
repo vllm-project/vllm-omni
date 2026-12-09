@@ -26,7 +26,7 @@ logger = init_logger(__name__)
 
 @contextmanager
 def _npu_runtime_settings(*, disable_internal_format: bool, disable_jit_compile: bool) -> Iterator[None]:
-    """Restore effective process settings after forward, including setup failures.
+    """Restore effective process settings after exit, including setup failures.
 
     TorchNPU's internal-format property is write-only. Its native option getter
     returns an empty value for the default (enabled). JIT's public getter resolves
@@ -47,9 +47,28 @@ def _npu_runtime_settings(*, disable_internal_format: bool, disable_jit_compile:
         yield
 
 
-def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConfig) -> None:
-    """Validate H3 graph admission and install forward-scoped runtime controls.
+def _wrap_vae_runtime_method(vae: nn.Module, method_name: str) -> None:
+    """Scope NPU graph runtime settings to a single VAE entrypoint call."""
+    original = getattr(vae, method_name)
+    if not callable(original):
+        raise TypeError(f"{type(vae).__name__}.{method_name} must be callable")
 
+    def scoped_call(module: nn.Module, *args: object, **kwargs: object) -> object:
+        with _npu_runtime_settings(disable_internal_format=True, disable_jit_compile=True):
+            return original(*args, **kwargs)
+
+    setattr(vae, method_name, MethodType(scoped_call, vae))
+
+
+def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConfig) -> None:
+    """Validate H3 graph admission and install scoped runtime controls.
+
+    Explicit ``npu_deterministic``, ``npu_disable_internal_format``, and
+    ``npu_disable_jit_compile`` flags remain scoped to ``model.forward``. When
+    VAE tile graphs are enabled without explicit forward-scoped disables,
+    disabling internal formats and JIT compilation is scoped strictly to
+    ``vae.decode_latent`` (and ``vae.encode_image_latent`` when reduced encoder
+    precision is enabled) so the DiT retains its worker-level runtime settings.
     Implicit graphs fall back to the native VAE when the runtime is incompatible;
     explicit graph enablement fails before model or process state is modified.
     Approximate precision and batching are opt-in. Other pipelines are unchanged.
@@ -105,7 +124,7 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
         if batch_size > 1 and stream_count > 1:
             raise ValueError("VAE tile batching and multiple streams must be evaluated independently")
 
-    if deterministic or enabled or disable_internal_format or disable_jit_compile:
+    if deterministic or disable_internal_format or disable_jit_compile:
         original_forward = model.forward
 
         def runtime_forward(module: nn.Module, request: DiffusionRequestBatch) -> DiffusionOutput:
@@ -118,8 +137,8 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
                     restore.callback(torch.use_deterministic_algorithms, previous, warn_only=warn_only)
                     torch.use_deterministic_algorithms(True)
                 with _npu_runtime_settings(
-                    disable_internal_format=enabled or disable_internal_format,
-                    disable_jit_compile=enabled or disable_jit_compile,
+                    disable_internal_format=disable_internal_format,
+                    disable_jit_compile=disable_jit_compile,
                 ):
                     return original_forward(request)
 
@@ -129,7 +148,9 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
     vae = model.vae
     if getattr(vae, "_h3_npu_tile_graph_installed", False):
         return
+    _wrap_vae_runtime_method(vae, "decode_latent")
     if encoder_precision != "fp32":
+        _wrap_vae_runtime_method(vae, "encode_image_latent")
         encoder_dtype = torch.float16 if encoder_precision == "fp16" else torch.bfloat16
         encoder_runner = None
         encoder_signature = None

@@ -112,15 +112,17 @@ User configuration and precision limits are documented in the
 [Ascend image guide](../../user_guide/diffusion/minimax_h3_image_npu.md).
 
 H3 deterministic execution defaults on and restores the caller's enabled and
-warn-only modes when forward returns or raises. NPU internal formats and JIT
-compilation are disabled for graph-enabled forwards and restored on exit as well;
-setup does not modify them. `npu_disable_internal_format` and
-`npu_disable_jit_compile` independently apply the same forward-scoped settings to
-graph-off controls. Both options default to false. All three settings apply to the
-worker's full forward, including the DiT; runtime controls also work with
-determinism disabled. This preserves caller settings after failed initialization
-and inline engine teardown. Graph replica outputs are copied on the producer
-stream before reuse, then joined to the consumer stream.
+warn-only modes when forward returns or raises. When VAE tile graphs are
+enabled, NPU internal formats and JIT compilation are disabled only for the
+graph-captured VAE calls (`vae.decode_latent`, plus `vae.encode_image_latent`
+when reduced encoder precision is enabled) and restored on exit; setup does not
+modify them, and the DiT retains its worker-level internal-format and JIT
+settings. `npu_disable_internal_format` and `npu_disable_jit_compile`
+independently apply forward-scoped disables across the full forward, including
+the DiT; both options default to false and also work with determinism disabled.
+This preserves caller settings after failed initialization and inline engine
+teardown. Graph replica outputs are copied on the producer stream before reuse,
+then joined to the consumer stream.
 
 AdaLN host staging defaults on only for the NPU H3 image pipeline when its
 projection cache is enabled, weights are unquantized and DiT offload/HSDP is

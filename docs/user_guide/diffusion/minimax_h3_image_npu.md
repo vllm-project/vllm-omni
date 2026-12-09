@@ -41,8 +41,8 @@ Pass these options through `--additional-config`:
 | Option | Default | Behavior |
 | --- | --- | --- |
 | `npu_deterministic` | `true` | Enable deterministic PyTorch algorithms during each forward; restore caller settings afterward. |
-| `npu_disable_internal_format` | `false` | Disable NPU internal formats even with VAE graphs off, for matched integration controls. Scoped to forward, including the DiT. |
-| `npu_disable_jit_compile` | `false` | Disable NPU JIT compilation even with VAE graphs off, for matched integration controls. Scoped to forward, including the DiT. |
+| `npu_disable_internal_format` | `false` | Explicitly disable NPU internal formats across the entire forward, including the DiT. |
+| `npu_disable_jit_compile` | `false` | Explicitly disable NPU JIT compilation across the entire forward, including the DiT. |
 | `npu_vae_tile_graph` | `true` | Replay VAE tile kernels using NPU graphs. Set false for native VAE execution. |
 | `npu_vae_tile_streams` | `1` | Independent decoder graph streams, from 1 to 8. |
 | `npu_vae_tile_batch` | `1` | Decode tiles in batches of 1, 2, 4, 8, 16 or 32. |
@@ -105,18 +105,16 @@ before any capture or runtime-setting change. Eager/graph-disable overrides take
 precedence. Set environment variables before starting the worker; changing them
 after the NPU runtime has initialized is unsupported.
 
-During each forward, the graph adapter disables NPU internal formats and JIT
-compilation for the worker, including the DiT. It restores their previous effective
-values on return or exception, including when determinism is opted out. Adapter
-setup does not change these process-wide settings, so failed initialization and
-inline engine teardown leave no adapter-owned global setting behind. A graph-off control must set `npu_disable_internal_format=true`
-and `npu_disable_jit_compile=true` to match those runtime settings before
-comparing VAE execution; toggling only the graph flag compares coupled runtime changes.
-Historical graph-on/off measurements without this match do not isolate the
-VAE's contribution.
+During VAE graph execution (`vae.decode_latent`, plus `vae.encode_image_latent`
+when reduced encoder precision is enabled), the graph adapter scopes disabling
+NPU internal formats and JIT compilation strictly to the VAE call and restores
+their previous effective values on return or exception. The DiT and text encoder
+retain their worker-level internal-format (`FRACTAL_NZ`) and JIT settings unless
+`npu_disable_internal_format=true` or `npu_disable_jit_compile=true` is explicitly
+configured. Adapter setup does not change these process-wide settings, so failed
+initialization and inline engine teardown leave no adapter-owned global setting
+behind.
 
-For a same-layout control, set `npu_vae_tile_graph=false` and
-`npu_disable_internal_format=true` and `npu_disable_jit_compile=true` while retaining the
-same parallelism, AdaLN offload and deterministic settings. Measure complete
-HTTP response receipt, with the same warmup and repetition policy, separately
-from profiling. No cross-hardware performance or quality guarantee is implied.
+Measure complete HTTP response receipt, with the same warmup and repetition
+policy, separately from profiling. No cross-hardware performance or quality
+guarantee is implied.
