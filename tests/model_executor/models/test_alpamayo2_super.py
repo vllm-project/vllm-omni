@@ -15,16 +15,16 @@ from vllm.model_executor.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
 from vllm_omni.config.stage_config import StageExecutionType
 from vllm_omni.diffusion.registry import _DIFFUSION_MODELS
+from vllm_omni.model_executor.models.alpamayo2_common.model_state import Alpamayo2ModelState
+from vllm_omni.model_executor.models.alpamayo2_common.processing import encode_history_tokens
 from vllm_omni.model_executor.models.alpamayo2_super import Alpamayo2SuperConfig
 from vllm_omni.model_executor.models.alpamayo2_super import openpi as alpamayo_openpi
 from vllm_omni.model_executor.models.alpamayo2_super.alpamayo2_super import (
     Alpamayo2SuperPolicyForConditionalGeneration,
 )
-from vllm_omni.model_executor.models.alpamayo2_super.model_state import Alpamayo2SuperModelState
 from vllm_omni.model_executor.models.alpamayo2_super.processing import (
     SPECIAL_TOKENS,
     build_trajectory_messages,
-    encode_history_tokens,
 )
 from vllm_omni.model_executor.models.registry import _OMNI_MODELS
 from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
@@ -145,7 +145,7 @@ def test_mrv2_state_feeds_the_trigger_to_the_kv_metadata(monkeypatch):
         "prepare_inputs",
         lambda self, input_batch, req_states: {"positions": torch.stack([torch.arange(4) + 10 * i for i in range(3)])},
     )
-    state = Alpamayo2SuperModelState.__new__(Alpamayo2SuperModelState)
+    state = Alpamayo2ModelState.__new__(Alpamayo2ModelState)
     state.model = model
     batch = SimpleNamespace(
         num_reqs=3,
@@ -164,10 +164,10 @@ def test_mrv2_state_feeds_the_trigger_to_the_kv_metadata(monkeypatch):
 
 
 def test_model_runs_on_its_mrv2_state(monkeypatch):
-    monkeypatch.setattr(Alpamayo2SuperModelState, "__init__", lambda self, *args: setattr(self, "args", args))
+    monkeypatch.setattr(Alpamayo2ModelState, "__init__", lambda self, *args: setattr(self, "args", args))
     model = _make_model()
     state = model.create_omni_model_state("vllm_config", "encoder_cache", "device")
-    assert isinstance(state, Alpamayo2SuperModelState) and state.args == (
+    assert isinstance(state, Alpamayo2ModelState) and state.args == (
         "vllm_config",
         model,
         "encoder_cache",

@@ -15,6 +15,7 @@ CHUNK_METADATA_KEYS: frozenset[str] = frozenset(
         "duplex_audio_chunk_seq",
         "duplex_epoch",
         "duplex_explicit_reply",
+        "duplex_input_item_id_utf8",
         "duplex_interruption",
         "duplex_text_input",
         "duplex_turn_id",
@@ -75,6 +76,23 @@ _NEMOTRON_SNAPSHOT_KEYS = frozenset(
 )
 
 
+# NemotronVoiceChat thinker per-frame client keys (its
+# ``omni_client_multimodal_output_keys``): each step carries that frame's
+# function-channel token, while a tool result is queued its consumed
+# generation, and while a call is decoded or a tool response is injected its
+# fast-path flag. None is a stream to concatenate, so a DELTA emission drains
+# them; otherwise every completion would repeat the session's history, a stale
+# acknowledgement, or a fast-path flag from a stretch that has already ended
+# (the thinker omits the flag on other frames).
+_NEMOTRON_PER_FRAME_KEYS = frozenset(
+    {
+        "nvc_function_token",
+        "nvc_function_response_consumed_generation",
+        "nvc_function_fast_path",
+    }
+)
+
+
 def _has_meta_marker(payload: MultimodalPayload, marker: str) -> bool:
     """Whether *payload* carries *marker* in nested or flattened form."""
     if marker in payload or f"meta.{marker}" in payload:
@@ -104,8 +122,7 @@ def replace_nemotron_snapshot_keys(
 
 def drain_delta_payload(payload: MultimodalPayload) -> None:
     """Remove client-facing delta data while retaining request-level state."""
-    for modality_key in DRAINABLE_MODALITIES:
-        key = str(modality_key)
+    for key in (*map(str, DRAINABLE_MODALITIES), *_NEMOTRON_PER_FRAME_KEYS):
         payload.tensors.pop(key, None)
         payload.metadata.pop(key, None)
 

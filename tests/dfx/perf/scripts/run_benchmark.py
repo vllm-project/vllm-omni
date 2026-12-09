@@ -26,7 +26,6 @@ from tests.dfx.conftest import (
     create_test_parameter_mapping,
     get_benchmark_params_for_server,
     get_runtime_resource_label,
-    is_diffusion_perf_config,
     load_benchmark_configs,
     prepare_dataset_benchmark,
     run_benchmark,
@@ -58,22 +57,13 @@ _PERF_TESTS_DIR = Path(__file__).resolve().parent.parent / "tests"
 
 CONFIG_FILE_PATH = _get_config_file_from_argv()
 if CONFIG_FILE_PATH is None:
-    _all_configs = load_benchmark_configs(config_dir=_PERF_TESTS_DIR)
-    BENCHMARK_CONFIGS = [cfg for cfg in _all_configs if not is_diffusion_perf_config(cfg)]
+    BENCHMARK_CONFIGS = load_benchmark_configs(config_dir=_PERF_TESTS_DIR)
     print(
-        f"No --test-config-file: loaded {len(BENCHMARK_CONFIGS)} omni/tts/generation case(s) from "
-        f"{_PERF_TESTS_DIR}/*.json (skipped {len(_all_configs) - len(BENCHMARK_CONFIGS)} diffusion; "
-        f"use -m to filter, e.g. -m tts)"
+        f"No --test-config-file: loaded {len(BENCHMARK_CONFIGS)} case(s) from "
+        f"{_PERF_TESTS_DIR}/*.json (use -m to filter, e.g. -m tts)"
     )
 else:
-    _loaded = load_benchmark_configs(CONFIG_FILE_PATH)
-    BENCHMARK_CONFIGS = [cfg for cfg in _loaded if not is_diffusion_perf_config(cfg)]
-    skipped = len(_loaded) - len(BENCHMARK_CONFIGS)
-    if skipped:
-        print(
-            f"--test-config-file: loaded {len(BENCHMARK_CONFIGS)} omni/tts/generation case(s); "
-            f"skipped {skipped} remaining diffusion case(s) (chat completions / custom jsonl)"
-        )
+    BENCHMARK_CONFIGS = load_benchmark_configs(CONFIG_FILE_PATH)
 
 DEPLOY_CONFIGS_DIR = Path(__file__).resolve().parents[4] / "vllm_omni" / "deploy"
 server_to_benchmark_mapping = create_test_parameter_mapping(BENCHMARK_CONFIGS)
@@ -477,6 +467,7 @@ def _assert_chat_accuracy(result: Mapping[str, object], params: Mapping[str, obj
         max_mean_wer=float(max_wer) if _is_finite_number(max_wer) else None,
         min_mean_sim=float(min_sim) if _is_finite_number(min_sim) else None,
         min_mean_utmos=float(min_utmos) if _is_finite_number(min_utmos) else None,
+        require_sim_coverage=params.get("require_seed_tts_sim_coverage") is True,
     )
     assert not errs, "; ".join(errs)
 
@@ -1388,6 +1379,7 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
         _MIN_SEED_TTS_MEAN_SIM,
         _MIN_SEED_TTS_MEAN_UTMOS,
         "require_speculative_stage",
+        "require_seed_tts_sim_coverage",
         "name",
         "enable_negative_prompt",
         "random_request_config",
