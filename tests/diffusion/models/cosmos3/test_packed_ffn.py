@@ -51,6 +51,27 @@ def test_load_packed_ffn_in_gate_up_order(packed_pipeline, up_first):
     packed_pipeline.transformer.validate_loaded_weights.assert_called_once_with(loaded)
 
 
+@torch.no_grad()
+def test_packed_ffn_matches_unfused_forward(packed_pipeline):
+    prefix = "transformer.gen_layers.0.mlp"
+    reference = model.Cosmos3GatedMLP(hidden_size=2, intermediate_size=3, prefix=prefix).float()
+    packed = packed_pipeline.transformer.gen_layers[0].mlp.float()
+    # Distinct, signed weights make applying SiLU to the wrong half observable.
+    gate = torch.tensor([[1.0, -0.5], [-0.25, 0.75], [0.5, 1.0]], dtype=torch.float32)
+    up = torch.tensor([[-0.5, 1.0], [1.5, -0.25], [0.25, 0.5]], dtype=torch.float32)
+    down = torch.tensor([[1.0, -0.5, 0.25], [-0.25, 0.75, 1.0]], dtype=torch.float32)
+    reference.gate_proj.weight.copy_(gate)
+    reference.up_proj.weight.copy_(up)
+    reference.down_proj.weight.copy_(down)
+    ckpt = "transformer.model.layers.0.mlp_moe_gen"
+    packed_pipeline.load_weights(
+        [(f"{ckpt}.gate_proj.weight", gate), (f"{ckpt}.up_proj.weight", up), (f"{ckpt}.down_proj.weight", down)]
+    )
+
+    x = torch.tensor([[[1.0, -2.0], [-1.5, 0.0], [0.25, 0.75]]], dtype=torch.float32)
+    torch.testing.assert_close(packed(x), reference(x), rtol=1e-5, atol=1e-6)
+
+
 @pytest.mark.parametrize("part,other", [("gate_proj", "up_proj"), ("up_proj", "gate_proj")])
 def test_load_packed_ffn_rejects_missing_shard(packed_pipeline, part, other):
     prefix = "transformer.gen_layers.0.mlp"
