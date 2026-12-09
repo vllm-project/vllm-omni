@@ -121,7 +121,10 @@ def _trim_streaming_cache(cache: torch.Tensor, prompt_len: int) -> torch.Tensor:
     if len(ranges) == 1:
         return cache
     if isinstance(cache, SegmentedAttCache):
-        return SegmentedAttCache(tuple(part for start, length in ranges for part in cache.frames(start, length)))
+        return SegmentedAttCache(
+            tuple(part for start, length in ranges for part in cache.frames(start, length)),
+            max_copy_bytes=cache.max_copy_bytes,
+        )
     return torch.cat([cache[..., start : start + length, :] for start, length in ranges], dim=-2)
 
 
@@ -712,6 +715,7 @@ class BatchedToken2Wav(nn.Module):
                         micro_batch_size=micro_batch_size,
                         query_bucket_frames=query_bucket_frames,
                         pad_max_rows=cfm_graph_cfg.get("pad_max_rows"),
+                        segmented_att_copy_max_bytes=int(cfm_graph_cfg.get("segmented_att_copy_max_bytes", 0)),
                         offset_bucket_frames=int(cfm_graph_cfg.get("offset_bucket_frames", 0)),
                         # Resident request caches, a slot per stream plus a few for streams
                         # that end while new ones start (``AttSlotPool``).
@@ -1996,7 +2000,7 @@ class BatchedToken2Wav(nn.Module):
             )
             attn_mask[:, :, mel_frames : mel_frames + pad_frames] = False
 
-        terminal_caches = att_rows if valid_lengths is not None and discard_att_rows is not None else None
+        terminal_caches = att_rows if discard_att_rows is not None else None
         discard_rows = discard_att_rows if terminal_caches is not None else [False] * batch_size
         assert discard_rows is not None
         segmented_input = att_rows is not None and any(isinstance(row, SegmentedAttCache) for row in att_rows)
@@ -2059,15 +2063,19 @@ class BatchedToken2Wav(nn.Module):
                         shape[2] = 2
                         shape[-2] = sum(length for _, length in segments)
                         next_att_rows = [
-                            torch.empty(
+                            terminal_caches[row]
+                            if terminal_caches is not None and discard_rows[row]
+                            else torch.empty(
                                 (self.n_timesteps, *shape),
                                 device=step_att.device,
                                 dtype=self._estimator_att_cache_dtype,
                             )
-                            for _ in range(batch_size)
+                            for row in range(batch_size)
                         ]
                     step_rows = step_att.unflatten(2, (2, batch_size))
                     for row, row_cache in enumerate(next_att_rows):
+                        if discard_rows[row]:
+                            continue
                         _copy_frame_segments(row_cache[step], step_rows[:, :, :, row], segments)
                     del step_att, step_rows
                     continue
@@ -2138,7 +2146,7 @@ class BatchedToken2Wav(nn.Module):
                     x,
                     torch.stack(next_cnn),
                     [
-                        SegmentedAttCache((current, *previous.parts))
+                        SegmentedAttCache((current, *previous.parts), max_copy_bytes=previous.max_copy_bytes)
                         if not discard_rows[row] and isinstance(previous, SegmentedAttCache)
                         else current
                         for row, (current, previous) in enumerate(zip(next_att_rows, att_rows, strict=True))
@@ -2634,6 +2642,7 @@ class BatchedToken2Wav(nn.Module):
         prompt_lengths, projected_speakers = self._batch_conditioning(features, batch_size)
         prompt_len = max(prompt_lengths)
         att_keep = (prompt_len, _CACHE_TRIM_SUFFIX)
+        discard_flow_cache = last_chunk and tokens.device.type == "npu"
         with self._autocast(tokens.device):
             self._watchdog.phase(
                 "decode/encoder",
@@ -2676,25 +2685,28 @@ class BatchedToken2Wav(nn.Module):
                 att_cache=[state.flow_cache["estimator_att_cache"] for state in states],
                 att_keep=att_keep,
                 prompt_lengths=prompt_lengths,
+                discard_att_rows=[True] * batch_size if discard_flow_cache else None,
             )
         self._watchdog.phase(
             "decode/cache_materialization",
             {"batch_size": batch_size, "prompt_frames": prompt_lengths},
         )
-        conformer_att = _trim_streaming_cache(conformer_att, prompt_len)
-        new_flow = self._split_flow_cache(
-            {
-                "conformer_cnn_cache": conformer_cnn,
-                "conformer_att_cache": conformer_att,
-                "estimator_cnn_cache": estimator_cnn,
-                "estimator_att_cache": estimator_att,
-            },
-            batch_size,
-            estimator_att_keep=att_keep,
-        )
-        for cache, row_prompt_len in zip(new_flow, prompt_lengths, strict=True):
-            for name in ("conformer_att_cache", "estimator_att_cache"):
-                cache[name] = _trim_streaming_cache(cache[name], row_prompt_len)
+        if discard_flow_cache:
+            new_flow = [state.flow_cache for state in states]
+        else:
+            new_flow = self._split_flow_cache(
+                {
+                    "conformer_cnn_cache": conformer_cnn,
+                    "conformer_att_cache": _trim_streaming_cache(conformer_att, prompt_len),
+                    "estimator_cnn_cache": estimator_cnn,
+                    "estimator_att_cache": estimator_att,
+                },
+                batch_size,
+                estimator_att_keep=att_keep,
+            )
+            for cache, row_prompt_len in zip(new_flow, prompt_lengths, strict=True):
+                for name in ("conformer_att_cache", "estimator_att_cache"):
+                    cache[name] = _trim_streaming_cache(cache[name], row_prompt_len)
         old_mel = self._hift_cache_batch(states, "mel")
         old_source = self._hift_cache_batch(states, "source")
         old_speech = self._hift_cache_batch(states, "speech")

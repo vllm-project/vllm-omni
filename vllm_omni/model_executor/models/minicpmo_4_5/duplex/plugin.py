@@ -1069,6 +1069,7 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             or compilation is None
             or compilation.cudagraph_mode is not CUDAGraphMode.FULL_DECODE_ONLY
             or compilation.prefill_cudagraph_capture_token_sizes is not None
+            or compilation.max_prefill_cudagraph_capture_tokens is not None
             or not supports_colocated_npu_duplex_preparation(device)
         ):
             return
