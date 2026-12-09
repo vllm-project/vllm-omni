@@ -144,8 +144,8 @@ class SubBlockTopK(BlockSelector):
 
     def prepare(self, block_size, head_size, device):
         self._validate_geometry(block_size)
-        if device.type != "cuda" or head_size <= 0:
-            raise ValueError("SubBlock top-k requires CUDA and a positive head dimension")
+        if device.type not in ("cuda", "xpu") or head_size <= 0:
+            raise ValueError("SubBlock top-k requires CUDA or XPU and a positive head dimension")
         self.block_size = block_size
 
     def validate_request(self, query, key, protected_prefix):
@@ -320,6 +320,7 @@ def _fused_scores(qp, kp, out, *, n_k, n_valid, n_q, m_valid, heads_per_kv=1):
     L, pooled_q_len, head_dim = qp.shape
     N = kp.shape[1]
     Mout, Nout = out.shape[1], out.shape[2]
+    num_warps = 32 if qp.device.type == "xpu" else 4
     grid = (triton.cdiv(pooled_q_len, block_m), triton.cdiv(N, block_n), L)
     _score_kernel[grid](
         qp,
@@ -344,7 +345,7 @@ def _fused_scores(qp, kp, out, *, n_k, n_valid, n_q, m_valid, heads_per_kv=1):
         head_dim=head_dim,
         block_d=max(16, triton.next_power_of_2(head_dim)),
         heads_per_kv=heads_per_kv,
-        num_warps=4,
+        num_warps=num_warps,
         num_stages=3,
     )
     return out

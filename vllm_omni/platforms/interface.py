@@ -186,10 +186,8 @@ class OmniPlatform(Platform):
             raise ValueError(f"Unknown diffusion attention method: {method}")
         if selected_backend is None:
             raise ValueError("block_sparse requires an explicit backend")
-        # The current shared selector/orchestration requires CUDA, independently
-        # of which provider executes its selected blocks.
-        if cls._omni_enum != OmniPlatformEnum.CUDA:
-            raise ValueError(f"block_sparse requires CUDA; current platform is {cls._omni_enum.value}")
+        if cls._omni_enum not in (OmniPlatformEnum.CUDA, OmniPlatformEnum.XPU):
+            raise ValueError(f"block_sparse requires CUDA or XPU; current platform is {cls._omni_enum.value}")
 
         from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
 
@@ -197,6 +195,12 @@ class OmniPlatform(Platform):
         adapter_cls = backend.get_class().get_block_sparse_adapter()
         if adapter_cls is None:
             raise ValueError(f"{backend.name}: no adapter for the shared block selection")
+        adapter_platforms = getattr(adapter_cls, "supported_platforms", ("cuda",))
+        if cls._omni_enum.value not in adapter_platforms:
+            raise ValueError(
+                f"{backend.name}: the shared block-sparse adapter supports {', '.join(adapter_platforms)} only, "
+                f"but the current platform is {cls._omni_enum.value}"
+            )
         adapter_cls.validate_selection(implementation, head_size)
         return backend.get_path()
 
