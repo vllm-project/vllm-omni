@@ -45,16 +45,15 @@ def test_invalid_graph_shape_rejected():
         Codec._decode_graph_shapes(SimpleNamespace(config=SimpleNamespace(codec_graph_batch_sizes=[0])))
 
 
-@pytest.mark.parametrize("use_v2", [False, True])
 @pytest.mark.parametrize("sampler", [None, False, True])
 @pytest.mark.parametrize("codec", [None, False, True])
-def test_graph_defaults_follow_runner_and_preserve_explicit_overrides(use_v2, sampler, codec):
+def test_graph_defaults_preserve_explicit_overrides(sampler, codec):
     from vllm_omni.transformers_utils.configs.higgs_audio_v3 import HiggsAudioV3Config
 
     config = HiggsAudioV3Config(audio_full_sample_graph=sampler, codec_cuda_graph=codec)
-    assert config.resolve_graph_defaults(use_v2_model_runner=use_v2) == (
-        use_v2 if sampler is None else sampler,
-        use_v2 if codec is None else codec,
+    assert config.resolve_graph_defaults() == (
+        True if sampler is None else sampler,
+        True if codec is None else codec,
     )
     # Resolving a stage must not bake its defaults into shared model config.
     assert config.audio_full_sample_graph is sampler
@@ -78,8 +77,8 @@ def test_sampler_replay_returns_owned_live_rows_and_refreshes_controls(mocker):
     static_controls = HiggsAudioSamplingParams(torch.ones(4), torch.full((4,), -1), torch.ones(4), False, {})
     output = torch.arange(4, dtype=torch.int32)[:, None]
     model = SimpleNamespace(
-        config=SimpleNamespace(audio_mrv2_sample_graph_buckets=True),
-        mrv2_options=SimpleNamespace(audio_mrv2_sample_graph_buckets=True),
+        config=SimpleNamespace(audio_sample_graph_buckets=True),
+        audio_options=SimpleNamespace(audio_sample_graph_buckets=True),
         num_codebooks=2,
         _ensure_decode_state_capacity=lambda *args: None,
         _finish_audio_staging=mocker.Mock(),

@@ -179,6 +179,11 @@ class StageEngineCoreProc(EngineCoreProc):
         config = self.vllm_config.model_config
         model_cls, _ = config.registry.resolve_model_cls(config.architectures, config)
         self._input_stream_factory = getattr(model_cls, "create_input_stream", None)
+        self._early_input_prefetch = None
+        if isinstance(self.model_executor, UniProcExecutor):
+            worker = getattr(getattr(self.model_executor, "driver_worker", None), "worker", None)
+            model = getattr(getattr(worker, "model_runner", None), "model", None)
+            self._early_input_prefetch = getattr(model, "early_input_prefetch", None)
         _bind_first_audio_sink(self.model_executor, self.output_queue, self.scheduler)
         if _bind_native_data_plane_ready_sink(self.model_executor, self.scheduler, self.input_queue):
             logger.info("Bound native MRv2 connector readiness directly to the scheduler inbox.")
@@ -281,7 +286,37 @@ class StageEngineCoreProc(EngineCoreProc):
             extra_args = getattr(getattr(request, "sampling_params", None), "extra_args", None)
             return_hidden_states = bool(isinstance(extra_args, dict) and extra_args.get("return_hidden_states"))
         scheduler_request.return_hidden_states = return_hidden_states
+        prefetch = getattr(self, "_early_input_prefetch", None)
+        buffer = getattr(request, "model_intermediate_buffer", None)
+        if callable(prefetch) and isinstance(buffer, dict):
+            try:
+                prefetch(buffer)
+            except Exception:  # noqa: BLE001
+                logger.debug("Native input prefetch failed for %s", request.request_id, exc_info=True)
         return scheduler_request, current_wave
+
+    def omni_update_dit_load(self, dit_load: dict) -> None:
+        """Receive DiT load snapshot via UTILITY ZMQ channel.
+
+        Called by ``EngineCore._handle_client_request`` when the Orchestrator
+        sends a UTILITY request with ``method_name="omni_update_dit_load"``.
+        vLLM's ``getattr(self, method_name)`` discovers this method via the
+        MRO (``StageEngineCoreProc`` -> ``EngineCoreProc`` -> ``EngineCore``),
+        so no vLLM patch is needed.
+        """
+        if isinstance(dit_load, dict):
+            for key in ("waiting_ids", "running_ids"):
+                ids = dit_load.get(key)
+                if ids is not None and not isinstance(ids, frozenset):
+                    dit_load[key] = frozenset(ids)
+
+        scheduler = getattr(self, "scheduler", None)
+        if scheduler is None:
+            logger.warning("[OmniDTPS] omni_update_dit_load dropped: engine has no scheduler yet")
+            return
+        update_fn = getattr(scheduler, "update_dit_load", None)
+        if update_fn is not None:
+            update_fn(dit_load)
 
     @staticmethod
     def run_stage_core(

@@ -15,7 +15,7 @@ from .install import SPATIAL_LEVEL_ATTR
 
 
 class WanFamilyVaeFastPath:
-    """Every VAE with a registered :class:`~.families.WanVaeFamily`, on CUDA and XPU.
+    """Every VAE with a registered :class:`~.families.WanVaeFamily`, on CUDA, XPU, MUSA and Ascend NPU.
 
     On Ascend only the decoder's lossless causal-Conv3D spatial-padding optimization is installed.
     """
@@ -27,7 +27,9 @@ class WanFamilyVaeFastPath:
 
     def supported(self, ctx: VaeFastPathContext) -> bool:
         platform = ctx.platform
-        return platform is not None and bool(platform.is_cuda() or platform.is_xpu() or platform.is_npu())
+        return platform is not None and bool(
+            platform.is_cuda() or platform.is_xpu() or platform.is_musa() or platform.is_npu()
+        )
 
     def install(self, vae: nn.Module, component: str, level: str, ctx: VaeFastPathContext):
         # Resolved through the package at call time, so the installers stay patchable there.
