@@ -75,6 +75,7 @@ steps:
             pytest -s -v
             tests/diffusion/layers/test_activation.py
             tests/diffusion/quantization/test_ascend_online_moe.py
+            tests/diffusion/models/vidu_s3/test_kernels.py
             -m 'core_model and npu and A2'
             --run-level 'core_model'
 
