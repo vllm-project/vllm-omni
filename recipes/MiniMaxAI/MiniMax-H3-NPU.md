@@ -650,7 +650,8 @@ ordinary preparation.
 `VLLM_OMNI_VAE_ENCODE_LEGACY_PREP=1` takes precedence. Workers log the reason
 when they skip the streamed path or fall back after a local encoding failure.
 
-The streamed path also falls back when a tile crosses the aligned crop.
+The streamed path also falls back when a tile crosses the aligned crop or
+when the checkpoint trim disagrees with its declared temporal overlap.
 All participating ranks agree before entering the next gather and after
 sampling. On fallback, the ordinary path samples from the original seeded
 state. Collective communication errors propagate.

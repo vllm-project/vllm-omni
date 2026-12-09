@@ -282,6 +282,42 @@ def test_tile_crossing_crop_boundary_falls_back(monkeypatch):
     assert vae.model.inputs == []
 
 
+@pytest.mark.parametrize("used", [5, 4])
+def test_checkpoint_temporal_trim_falls_back_before_tile_upload(monkeypatch, used):
+    vae, frames = _vae(), _frames()
+    device = torch.device("cpu")
+    prepared = vae._stream_prepare_video_tensor(frames, device)
+    assert prepared.shape[1] == 8
+    monkeypatch.setattr(vae.model.processor, "get_suitable_video_length", lambda length: used)
+    monkeypatch.setenv("VLLM_OMNI_H3_VAE_STREAM_TILE", "1")
+    monkeypatch.setenv("VLLM_OMNI_VAE_ENCODE_LEGACY_PREP", "0")
+
+    def encode_videos(videos, *, use_fp16_latent):
+        assert use_fp16_latent
+        (video,) = videos
+        torch.testing.assert_close(video, prepared, rtol=0, atol=0)
+        return [video[:, :used, :8, :10].half()]
+
+    monkeypatch.setattr(vae.model, "encode_videos", encode_videos, raising=False)
+    rows, shape = vae.encode_video(frames)
+    assert shape == (used, 8, 10)
+    assert rows.shape == (used * 4 * 5, 12)
+    assert not vae.model.inputs
+    assert DiagonalGaussianDistribution.calls == 0
+
+
+def test_native_overlap_preserves_trim_and_tail_padding(monkeypatch):
+    vae, frames = _vae(), _frames(7)
+    vae.model.frame_overlap = vae.model.processor.frame_overlap = 1
+    monkeypatch.setattr(vae.model.processor, "get_suitable_video_length", lambda length: length - (length - 1) % 4)
+    device = torch.device("cpu")
+    prepared = vae._stream_prepare_video_tensor(frames, device)[:, :5, :8, :10]
+    expected = torch.cat((prepared, prepared[:, -1:].expand(-1, 3, -1, -1)), dim=1)
+    latent = vae._stream_encode_video_tiles(frames, device)
+    torch.testing.assert_close(latent, expected.half(), rtol=0, atol=0)
+    assert DiagonalGaussianDistribution.calls == 1
+
+
 def test_missing_posterior_lookup_falls_back():
     vae = _vae()
     vae.model.encode_base = partial(vae.model.encode_base)

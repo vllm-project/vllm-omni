@@ -1165,11 +1165,26 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         if crop_mode not in ("top_left", "center"):
             logger.info_once("MiniMax H3 video tile streaming skipped: unsupported checkpoint crop mode.")
             return None
-        used = int(processor.get_suitable_video_length(len(frames) + prep_pad))
+        prepared_length = len(frames) + prep_pad
+        overlap = getattr(processor, "frame_overlap", 0)
+        if (
+            getattr(processor, "isolated_last_frame", False)
+            or not isinstance(overlap, int)
+            or not 0 <= overlap < clip_length
+            or overlap != getattr(model, "frame_overlap", 0)
+            or prepared_length < clip_length + overlap
+        ):
+            logger.info_once("MiniMax H3 video tile streaming skipped: unsupported temporal layout.")
+            return None
+        used = int(processor.get_suitable_video_length(prepared_length))
+        expected_length = prepared_length - (prepared_length - overlap) % clip_length
+        if used != expected_length:
+            logger.info_once("MiniMax H3 video tile streaming skipped: unsupported temporal alignment.")
+            return None
         height, width = frames.shape[1:3]
         aligned_h, aligned_w = processor._align_to_total_patch_size(height, width)
-        if used <= 0 or not (0 < aligned_h <= height and 0 < aligned_w <= width):
-            logger.info_once("MiniMax H3 video tile streaming skipped: invalid aligned video length or dimensions.")
+        if not (0 < aligned_h <= height and 0 < aligned_w <= width):
+            logger.info_once("MiniMax H3 video tile streaming skipped: invalid aligned video dimensions.")
             return None
         top, left = ((height - aligned_h) // 2, (width - aligned_w) // 2) if crop_mode == "center" else (0, 0)
         y_idx, y_len, y_overlap = model.split_tiles(aligned_h, False)
