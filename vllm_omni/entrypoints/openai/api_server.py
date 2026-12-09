@@ -251,7 +251,11 @@ from vllm_omni.entrypoints.openpi.serving import ServingRealtimeRobotOpenPI
 from vllm_omni.entrypoints.serve import weight_transfer_api
 from vllm_omni.entrypoints.serve.omni_control.protocol import OmniSleepRequest, OmniWakeupRequest
 from vllm_omni.entrypoints.serve.profile.protocol import ProfileRequest
-from vllm_omni.entrypoints.serve.profile.utils import _should_enable_profiler_endpoints
+from vllm_omni.entrypoints.serve.profile.utils import (
+    _should_enable_profiler_endpoints,
+    raise_for_profile_rpc_failures,
+    resolve_profile_stage_ids,
+)
 from vllm_omni.entrypoints.serve.utils.errors import (
     _create_engine_error_json_response,
     _register_omni_exception_handlers,
@@ -650,6 +654,11 @@ async def omni_run_server_worker(
             # One frontend retries a self-connect; multiple frontends warm
             # their owned replica groups through the local engine.
             warmup_task = asyncio.create_task(_warmup_duplex_realtime(app, args, duplex_warmup_frames))
+
+        if getattr(app.state, "openai_serving_realtime_robot", None) is not None:
+            from vllm_omni.protocol.numpy_msgpack import MAX_PAYLOAD_BYTES
+
+            uvicorn_kwargs.setdefault("ws_max_size", MAX_PAYLOAD_BYTES)
 
         shutdown_task = await serve_http(
             _TimestampMiddleware(app),
@@ -3468,7 +3477,7 @@ async def create_video(
     ref = None
     try:
         continue_from = await validate_latent_continuation_source(handler, request)
-        ref = video_response_from_request(effective_model_name, request)
+        ref = video_response_from_request(effective_model_name, request, handler.resolve_video_params(request))
         ref.remixed_from_video_id = continue_from
         await VIDEO_STORE.upsert(ref.id, ref)
         task = asyncio.create_task(
@@ -3776,16 +3785,18 @@ async def start_profile(raw_request: Request, request: ProfileRequest | None = N
 
     Args:
         request: Optional request body with stages to profile.
-            - stages: List of stage IDs to profile. If None, profiles all stages.
+            - stages: List of stage IDs to profile. Defaults to configured stages.
 
     Example:
         POST /start_profile
         {"stages": [0, 1]}  # Profile only stages 0 and 1
     """
     try:
-        stages = request.stages if request else None
-        logger.info("Starting profiler for stages: %s", stages if stages else "all")
         engine_client = raw_request.app.state.engine_client
+        stages = resolve_profile_stage_ids(
+            getattr(engine_client, "stage_configs", None), request.stages if request else None
+        )
+        logger.info("Starting profiler for stages: %s", stages if stages is not None else "all")
         # Forward only supplied per-session overrides. AsyncOmni.start_profile
         # already accepts these; a stages-only body stays a stages-only call.
         profile_kwargs: dict[str, Any] = {}
@@ -3798,7 +3809,8 @@ async def start_profile(raw_request: Request, request: ProfileRequest | None = N
                 profile_kwargs["max_iterations"] = request.max_iterations
             if request.profiler_kwargs is not None:
                 profile_kwargs["profiler_kwargs"] = request.profiler_kwargs
-        await engine_client.start_profile(stages=stages, **profile_kwargs)
+        results = await engine_client.start_profile(stages=stages, **profile_kwargs)
+        raise_for_profile_rpc_failures(results)
         logger.info("Profiler started.")
         return JSONResponse(content={"status": "SUCCESS"})
     except Exception as e:
@@ -3814,17 +3826,20 @@ async def stop_profile(raw_request: Request, request: ProfileRequest | None = No
 
     Args:
         request: Optional request body with stages to stop profiling.
-            - stages: List of stage IDs to stop profiling. If None, stops all stages.
+            - stages: List of stage IDs to stop profiling. Defaults to configured stages.
 
     Example:
         POST /stop_profile
         {"stages": [0, 1]}  # Stop profiling only stages 0 and 1
     """
     try:
-        stages = request.stages if request else None
-        logger.info("Stopping profiler for stages: %s", stages if stages else "all")
         engine_client = raw_request.app.state.engine_client
-        await engine_client.stop_profile(stages=stages)
+        stages = resolve_profile_stage_ids(
+            getattr(engine_client, "stage_configs", None), request.stages if request else None
+        )
+        logger.info("Stopping profiler for stages: %s", stages if stages is not None else "all")
+        results = await engine_client.stop_profile(stages=stages)
+        raise_for_profile_rpc_failures(results)
         logger.info("Profiler stopped.")
         return JSONResponse(content={"status": "SUCCESS"})
     except Exception as e:

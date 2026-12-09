@@ -13,11 +13,10 @@ import numpy as np
 import pytest
 import torch
 from torch import nn
-from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from tests.helpers.kv_layout import layout_for_backend
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionImpl
-from vllm_omni.diffusion.attention.layer import Attention
+from vllm_omni.diffusion.attention.layer import Attention, DiffusionFullAttentionSpec
 from vllm_omni.diffusion.diffusion_kv import paged_attention_adapter as adapter_module
 from vllm_omni.diffusion.diffusion_kv.paged_attention_adapter import (
     DiffusionPagedAttentionAdapter,
@@ -1300,7 +1299,7 @@ def test_layer_adapter_accepts_platform_native_backend_and_uses_rank_local_heads
         specialize_backend,
     )
     layer = SimpleNamespace(num_heads=8, softmax_scale=0.125)
-    spec = FullAttentionSpec(
+    spec = DiffusionFullAttentionSpec(
         block_size=16,
         num_kv_heads=4,
         head_size=8,
@@ -1349,6 +1348,7 @@ def test_omni_attention_wraps_paged_kernel_with_sp_hooks() -> None:
 
     class Strategy:
         name = "ulysses"
+        enabled = True
 
         def pre_attention(self, query, key, value, metadata):
             events.append("pre")
@@ -1399,6 +1399,7 @@ def test_omni_attention_strips_paged_ulysses_padding_around_kernel() -> None:
 
     class Strategy:
         name = "ulysses"
+        enabled = True
 
         def pre_attention(self, query, key, value, metadata):
             return query, key, value, metadata, SimpleNamespace(joint_len=0, joint_strategy="front")
@@ -1470,6 +1471,7 @@ def test_omni_attention_keeps_dense_kernel_without_active_adapter() -> None:
 
     class Strategy:
         name = "ulysses"
+        enabled = True
 
         def pre_attention(self, query, key, value, metadata):
             events.append("pre")
@@ -1507,6 +1509,7 @@ def test_omni_attention_rejects_scheduler_paged_forward_without_active_adapter()
     layer = Attention.__new__(Attention)
     nn.Module.__init__(layer)
     layer._explicit_cross_contract = False
+    layer.attn_spec = None
     layer._scheduler_paged_kv = True
     layer.paged_kv_cache_role = "primary"
     layer._get_active_parallel_strategy = lambda: object()

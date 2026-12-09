@@ -52,7 +52,7 @@ _PIPELINE_KEY = "minicpmo_4_5"
 _DEPLOY_DIR = Path(__file__).resolve().parents[4] / "vllm_omni" / "deploy"
 _DEPLOY_LAYOUTS = {
     "minicpmo_4_5.yaml": ["0", "0", "0"],
-    "minicpmo_4_5_2gpu.yaml": ["0", "1", "1"],
+    "minicpmo_4_5_2device.yaml": ["0", "1", "1"],
     "minicpmo_4_5_3gpu.yaml": ["0", "1", "2"],
     "minicpmo_4_5_8x4090.yaml": ["0,1,2,3", "4", "5"],
 }
@@ -173,7 +173,8 @@ class TestDeployTopology:
             "minicpmo_4_5.yaml",
             "minicpmo_4_5_3gpu_stage1_replicas.yaml",
             "minicpmo_4_5_4gpu_stage1_replicas.yaml",
-            "minicpmo_4_5_2gpu.yaml",
+            "minicpmo_4_5_2device.yaml",
+            "minicpmo_4_5_2device_turn.yaml",
             "minicpmo_4_5_3gpu.yaml",
             "minicpmo_4_5_turn.yaml",
             "minicpmo_4_5_duplex_h200.yaml",
@@ -195,7 +196,7 @@ class TestDeployTopology:
         stages = merge_pipeline_deploy(pipeline, deploy)
 
         cuda_replicas = platform == "cuda" and filename == "minicpmo_4_5.yaml"
-        npu_replicas = platform == "npu" and filename == "minicpmo_4_5_2gpu.yaml"
+        npu_replicas = platform == "npu" and filename == "minicpmo_4_5_2device.yaml"
         expected_devices = ["0", "0", "0,0"] if cuda_replicas else devices
         if npu_replicas:
             expected_devices = ["1", "1,0", "0,1"]
@@ -203,7 +204,13 @@ class TestDeployTopology:
         assert deploy.async_chunk is True
         assert [stage.stage_id for stage in stages] == [0, 1, 2]
         assert [stage.yaml_runtime["devices"] for stage in stages] == expected_devices
-        assert ("additional_config" in stages[1].yaml_engine_args) is npu_replicas
+        if platform == "cuda" and filename != "minicpmo_4_5_8x4090.yaml":
+            assert stages[1].yaml_engine_args["additional_config"] == {
+                "ar_prefill_admission_min_batch": 4,
+                "ar_prefill_admission_max_wait_ms": 100,
+            }
+        else:
+            assert ("additional_config" in stages[1].yaml_engine_args) is npu_replicas
         assert "skip_mm_profiling" not in stages[0].yaml_engine_args
         assert stages[1].yaml_engine_args["skip_mm_profiling"] is True
         assert stages[2].yaml_engine_args["skip_mm_profiling"] is True
@@ -220,11 +227,12 @@ class TestDeployTopology:
         assert connector["extra"]["connector_get_max_wait"] == 300
         expected_processor = "tts2code2wav_async_chunk" if deploy.async_chunk else "tts2code2wav_full_payload"
         assert stages[1].yaml_engine_args["custom_process_next_stage_input_func"].endswith(expected_processor)
-        assert "hf_overrides" not in stages[1].yaml_engine_args
+        if platform == "cuda" and filename != "minicpmo_4_5_8x4090.yaml":
+            assert stages[1].yaml_engine_args["hf_overrides"]["duplex_talker_backbone_graph"] is True
+        else:
+            assert "hf_overrides" not in stages[1].yaml_engine_args
         if filename == "minicpmo_4_5.yaml":
-            # CUDA uses two Code2Wav replicas with eight sequences each;
-            # NPU caps all stages at eight and CPU retains the base layout.
-            expected_seqs = {"cuda": [16, 16, 8], "npu": [8, 8, 8], "cpu": [16, 16, 16]}[platform]
+            expected_seqs = {"cuda": [64, 64, 64], "npu": [8, 8, 8], "cpu": [16, 16, 16]}[platform]
             assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == expected_seqs
             assert stages[2].yaml_runtime["num_replicas"] == (2 if platform == "cuda" else 1)
             memory_utilizations = [stage.yaml_engine_args["gpu_memory_utilization"] for stage in stages]
@@ -241,7 +249,7 @@ class TestDeployTopology:
                 "audio": 64,
                 "video": 1,
             }
-        elif platform == "cuda" and filename == "minicpmo_4_5_2gpu.yaml":
+        elif platform == "cuda" and filename == "minicpmo_4_5_2device.yaml":
             assert [stage.yaml_engine_args["gpu_memory_utilization"] for stage in stages] == [
                 0.9,
                 0.55,
@@ -252,7 +260,7 @@ class TestDeployTopology:
         "filename",
         [
             "minicpmo_4_5.yaml",
-            "minicpmo_4_5_2gpu.yaml",
+            "minicpmo_4_5_2device.yaml",
             "minicpmo_4_5_3gpu.yaml",
         ],
     )
@@ -275,14 +283,14 @@ class TestDeployTopology:
         expected_graph_config: dict[str, object] = {
             "code2wav_enable_npu_graph": True,
             "cfm_graph_batch_buckets": [1, 2, 4, 8],
-            "code2wav_max_npu_graphs": 96 if filename == "minicpmo_4_5_2gpu.yaml" else 32,
+            "code2wav_max_npu_graphs": 96 if filename == "minicpmo_4_5_2device.yaml" else 32,
         }
         stage_config = stages[2].yaml_engine_args["additional_config"]
         assert {key: stage_config[key] for key in expected_graph_config} == expected_graph_config
 
     @pytest.mark.parametrize(
         ("filename", "devices"),
-        [("minicpmo_4_5.yaml", ["0", "0", "0"]), ("minicpmo_4_5_2gpu.yaml", ["1", "1,0", "0,1"])],
+        [("minicpmo_4_5.yaml", ["0", "0", "0"]), ("minicpmo_4_5_2device.yaml", ["1", "1,0", "0,1"])],
     )
     def test_npu_default_uses_mrv2_with_thinker_ngram(self, filename, devices, monkeypatch):
         monkeypatch.setattr(current_omni_platform, "device_name", "npu")

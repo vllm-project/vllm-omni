@@ -49,6 +49,8 @@ from vllm.tokenizers import cached_tokenizer_from_config
 from vllm.transformers_utils.processor import cached_processor_from_config
 from vllm.v1.outputs import SamplerOutput
 
+from vllm_omni.config.model import load_outer_hf_config
+from vllm_omni.cudagraph.capture_errors import is_recoverable_capture_error
 from vllm_omni.data_entry_keys import Embeddings, HiddenStates, Ids, OmniPayload, OmniPayloadMeta
 from vllm_omni.metrics import definitions as defs
 from vllm_omni.model_executor.custom_process_mixin import CustomProcessMixin
@@ -250,7 +252,13 @@ class Qwen3OmniMoeForConditionalGeneration(
         self.has_preprocess = False
         self.has_postprocess = False
         self.use_async_omni_output = False
-        config: Qwen3OmniMoeConfig = vllm_config.model_config.hf_config
+        model_config = vllm_config.model_config
+        config: Qwen3OmniMoeConfig = getattr(model_config, "_qwen3_omni_handoff_config", None)
+        if config is None:
+            config = model_config.hf_config
+            if not hasattr(config, "thinker_config"):
+                # Upstream can unwrap the checkpoint to the bare Thinker config.
+                config = load_outer_hf_config(model_config)
         multimodal_config = vllm_config.model_config.multimodal_config
 
         # Keep vllm_config for later submodule init
@@ -305,7 +313,7 @@ class Qwen3OmniMoeForConditionalGeneration(
                 if self.is_staged_run and getattr(vllm_config.model_config, "async_chunk", False):
                     # Other methods would reach the Talker as multi-row decode
                     # chunks, which the async-chunk processor drops.
-                    if not (spec_config.use_dflash() or spec_config.method == "ngram_gpu"):
+                    if spec_config.method not in ("dflash", "ngram_gpu"):
                         raise ValueError(
                             "Qwen3-Omni async_chunk speech supports only DFlash and ngram_gpu speculation, "
                             f"got method={spec_config.method!r}; disable async_chunk or use a supported method"
@@ -318,7 +326,7 @@ class Qwen3OmniMoeForConditionalGeneration(
                             "Qwen3-Omni ngram_gpu with async_chunk does not support session_mode=duplex; "
                             "use session_mode=turn or disable speculation"
                         )
-                if spec_config.use_dflash():
+                if spec_config.method == "dflash":
                     if getattr(vllm_config.model_config, "session_mode", "turn") == "duplex":
                         raise ValueError(
                             "Qwen3-Omni DFlash does not support session_mode=duplex; "
@@ -419,6 +427,9 @@ class Qwen3OmniMoeForConditionalGeneration(
             # shapes so enabling that graph does not change any RNG stream.
             self.mtp_sample_uniforms = True
             self.mtp_sample_uniforms_preserve_eager_stream = True
+            self.mtp_fused_seeded_uniforms = (
+                self._get_codec_connector_extra().get("code_predictor_fused_seeded_uniforms") is True
+            )
             self.mrv2_custom_sampler = mrv2_talker_sampler
             self.mtp_sample_steps = max(0, int(talker_config.code_predictor_config.num_code_groups) - 1)
             self.mtp_sample_vocab_size = self._codec_codebook_size
@@ -432,6 +443,21 @@ class Qwen3OmniMoeForConditionalGeneration(
             self._init_special_tokens_embeddings()
             # suppress tokens by setting their probability to ~1e-9 (finite very small)
             self.suppressed_tokens = self._get_talker_suppressed_tokens()
+            self._projected_text = None
+            extra = self._get_codec_connector_extra()
+            if (
+                extra.get("talker_text_projection_cache") is True
+                and getattr(vllm_config.model_config, "use_v2_model_runner", False)
+                and vllm_config.lora_config is None
+            ):
+                max_mib = extra.get("talker_text_projection_cache_max_mib", 300)
+                if type(max_mib) is not int or max_mib < 0:
+                    raise ValueError("talker_text_projection_cache_max_mib must be a nonnegative integer")
+                self._projected_text = {}
+                self._text_cache_max_bytes = max_mib * 1024**2
+                self._text_cache_bytes = 0
+                self._text_cache_hits = self._text_cache_misses = 0
+                self._text_cache_verify_remaining = int(extra.get("talker_text_projection_verify_hits", 0))
             self.requires_raw_input_tokens = True
             # Keys that should stay on GPU in model_intermediate_buffer to avoid CPU↔GPU round-trips
             self.gpu_resident_buffer_keys: set[tuple[str, str]] = {
@@ -461,6 +487,26 @@ class Qwen3OmniMoeForConditionalGeneration(
                 architectures=["Qwen3OmniMoeCode2Wav"],
             )
             self.model = self.code2wav
+            extra = self._get_codec_connector_extra()
+            slots = extra.get("codec_state_slots", 0)
+            if type(slots) is not int or slots < 0:
+                raise ValueError("codec_state_slots must be a nonnegative integer")
+            # Incremental graphs carry state across fixed-width chunks. A
+            # ramp stays on the windowed decoder for the entire request.
+            if (
+                slots
+                and current_omni_platform.is_cuda()
+                and vllm_config.model_config.async_chunk
+                and not vllm_config.model_config.enforce_eager
+                and parse_chunk_ramp(dict(extra)) is None
+            ):
+                from vllm_omni.model_executor.models.qwen3_omni.codec_stream import CodecStream
+
+                self.codec_stream = CodecStream(
+                    slots, int(extra.get("initial_codec_chunk_frames") or 0), int(extra.get("codec_chunk_frames", 25))
+                )
+                self.requires_request_ids = True
+                self.on_requests_finished = self.codec_stream.release_requests
             self.requires_raw_input_tokens = True
             # torch.split below requires sum(counts) == input_ids.numel() (#6712)
             self.requires_exact_input_shape = True
@@ -886,7 +932,29 @@ class Qwen3OmniMoeForConditionalGeneration(
                         left_context_size.append(meta["left_context_size"])
             else:
                 logger.debug("No additional_information provided to code2wav stage.")
-            audio_tensors = self.generate_audio(codes, left_context_size, seq_token_counts)
+            stream = getattr(self, "codec_stream", None)
+            request_ids = kwargs.get("request_ids")
+            if (
+                stream is not None
+                and stream.graphs
+                and request_ids
+                and seq_token_counts
+                and len(request_ids) == len(left_context_size) == len(seq_token_counts) == codes.shape[0]
+            ):
+                seqs = [info.get("meta", {}).get("chunk_seq") for info in runtime_additional_information]
+                audio_tensors = stream.run(
+                    self.code2wav,
+                    codes.long(),
+                    [n // num_quantizers for n in seq_token_counts],
+                    left_context_size,
+                    request_ids,
+                    seqs,
+                    [info.get("meta", {}).get("is_segment_start", False) for info in runtime_additional_information],
+                )
+            else:
+                if stream is not None and request_ids:
+                    stream.release_requests(request_ids)
+                audio_tensors = self.generate_audio(codes, left_context_size, seq_token_counts)
 
             # Keep the skip decision attached to this forward's output, not
             # mutable model state: asynchronous materialization can overlap steps.
@@ -1427,6 +1495,9 @@ class Qwen3OmniMoeForConditionalGeneration(
             update_dict.setdefault("embed", {})["cached_decode"] = None
             update_dict.setdefault("meta", {})["eos_emitted"] = False
         self._talker_cache_thinker_decode_embeds(embed, update_dict)
+        if getattr(self, "_projected_text", None) is not None and not meta.get("resumable"):
+            update_dict["embed"]["pending_projection_keys"] = self._queued_projection_keys(embed)
+            update_dict["embed"]["decode_projection_keys"] = None
 
         return req_input_ids[start_index:end_index], req_embeds[start_index:end_index], update_dict
 
@@ -1558,6 +1629,22 @@ class Qwen3OmniMoeForConditionalGeneration(
 
         return talker_input_id, talker_input_embed, trailing_text_hidden_all
 
+    @staticmethod
+    def _queued_projection_keys(embed: Embeddings) -> list[str | None]:
+        """Match cache keys to pending and incoming rows, falling back for untagged tensors."""
+        keys = []
+        for data_field, id_field in (
+            ("cached_decode", "pending_projection_keys"),
+            ("decode", "decode_projection_keys"),
+        ):
+            rows = embed.get(data_field)
+            if rows is None or not rows.numel():
+                continue
+            n = rows.numel() // rows.shape[-1]
+            ids = embed.get(id_field)
+            keys.extend(ids if isinstance(ids, list) and len(ids) == n else [None] * n)
+        return keys
+
     def _thinker_decode_to_talker_decode(
         self,
         payload: OmniPayload,
@@ -1575,8 +1662,15 @@ class Qwen3OmniMoeForConditionalGeneration(
         cached_thinker_decode_embeds = embed.get("cached_decode", None)
         thinker_decode_embed = embed.get("decode", None)
         if not meta.get("resumable", False) or meta.get("decode_span", False):
+            projection_key = None
+            if getattr(self, "_projected_text", None) is not None and not meta.get("resumable", False):
+                keys = self._queued_projection_keys(embed)
+                projection_key = keys[0] if keys else None
+                update_dict.setdefault("embed", {}).update(
+                    pending_projection_keys=keys[1:], decode_projection_keys=None
+                )
             return self._next_thinker_decode_text_step(
-                cached_thinker_decode_embeds, thinker_decode_embed, meta, device, update_dict
+                cached_thinker_decode_embeds, thinker_decode_embed, meta, device, update_dict, projection_key
             )
         start_index = meta.get("num_processed_tokens", 0)
         if cached_thinker_decode_embeds is not None and start_index < cached_thinker_decode_embeds.shape[0]:
@@ -1608,6 +1702,7 @@ class Qwen3OmniMoeForConditionalGeneration(
         meta: OmniPayloadMeta,
         device: torch.device,
         update_dict: OmniPayload,
+        projection_key: str | None = None,
     ) -> torch.Tensor:
         """Take the oldest unconsumed Thinker decode row as this step's text.
 
@@ -1634,7 +1729,33 @@ class Qwen3OmniMoeForConditionalGeneration(
             return self.tts_eos_embed.to(device)
         pending = to_device_nonblocking(pending, device)
         embed_update["cached_decode"] = pending[1:] if pending.shape[0] > 1 else None
-        return self.talker.text_projection(pending[:1]).to(device)
+        if projection_key is None:
+            return self.talker.text_projection(pending[:1]).to(device)
+        value = self._projected_text.get(projection_key)
+        if value is None:
+            value = self.talker.text_projection(pending[:1]).to(device)
+            cache_bytes = self._text_cache_bytes + value.untyped_storage().nbytes()
+            if cache_bytes <= self._text_cache_max_bytes:
+                self._projected_text[projection_key] = value.detach()
+                self._text_cache_bytes = cache_bytes
+            self._text_cache_misses += 1
+        else:
+            if getattr(self, "_text_cache_verify_remaining", 0) > 0:
+                direct = self.talker.text_projection(pending[:1]).to(device)
+                if not torch.equal(direct, value):
+                    raise RuntimeError(f"Cached Talker text projection disagrees for embedding {projection_key}")
+                self._text_cache_verify_remaining -= 1
+                if not self._text_cache_verify_remaining:
+                    logger.info("Talker text projection warmup verification complete")
+            self._text_cache_hits += 1
+        if (self._text_cache_hits + self._text_cache_misses) % 1024 == 1:
+            logger.info(
+                "Talker text projection cache hits=%d misses=%d bytes=%d",
+                self._text_cache_hits,
+                self._text_cache_misses,
+                self._text_cache_bytes,
+            )
+        return value
 
     def talker_preprocess_decode(
         self, input_ids: torch.Tensor, input_embeds: torch.Tensor, update_dict: OmniPayload, payload: OmniPayload
@@ -1967,11 +2088,15 @@ class Qwen3OmniMoeForConditionalGeneration(
         """Capture the Code2Wav graphs, or fall back to eager outside NPU."""
         try:
             self._maybe_enable_code2wav_cudagraph()
-        except Exception:
-            if current_omni_platform.is_npu():
-                # A failed NPUGraph capture can leave torch-npu allocator
-                # state invalid, so eager fallback in this process is unsafe.
+        except Exception as error:
+            if current_omni_platform.is_npu() or (
+                getattr(self, "codec_stream", None) is not None and not is_recoverable_capture_error(error)
+            ):
                 raise
+            self.codec_stream = None
+            self.on_requests_finished = None
+            self.code2wav._cudagraph_enabled = False
+            self.code2wav._cudagraph_wrapper = None
             logger.warning(
                 "Failed to enable CUDA Graph for Code2Wav; falling back to eager.",
                 exc_info=True,
@@ -1993,13 +2118,25 @@ class Qwen3OmniMoeForConditionalGeneration(
         # ``codec_graph_batch_sizes``, e.g. [2, 3, 4, 6, 8, 12, 16]).
         batch_sizes = self._get_codec_connector_extra().get("codec_graph_batch_sizes") or ()
         max_batch_size = self.vllm_config.scheduler_config.max_num_seqs
+        streaming_batch_sizes = sorted({min(int(b), max_batch_size) for b in batch_sizes}) if streaming else []
         self.code2wav.enable_cudagraph(
             codec_chunk_frames=chunk_frames,
             codec_left_context_frames=left_frames,
             extra_capture_sizes=self._get_codec_ramp_windows() if streaming else (),
-            streaming_batch_sizes=[min(int(b), max_batch_size) for b in batch_sizes] if streaming else (),
+            streaming_batch_sizes=streaming_batch_sizes,
             npu_graph_shapes=self._plan_npu_code2wav_graph_shapes(streaming) if current_omni_platform.is_npu() else (),
         )
+
+        stream = getattr(self, "codec_stream", None)
+        if stream is not None:
+            try:
+                stream.warmup(self.code2wav, streaming_batch_sizes)
+            except RuntimeError as error:
+                if not is_recoverable_capture_error(error):
+                    raise
+                self.codec_stream = None
+                self.on_requests_finished = None
+                logger.warning("Incremental Code2Wav capture failed; using windowed decoding.", exc_info=True)
 
     def _plan_npu_code2wav_graph_shapes(self, streaming: bool) -> list[tuple[int, int]]:
         """Exact decode windows the Code2Wav stage sees, matching the talker chunker."""
@@ -2033,12 +2170,21 @@ class Qwen3OmniMoeForConditionalGeneration(
             max_batch_size=max_batch_size,
         )
 
+    def invalidate_weight_caches(self) -> None:
+        if getattr(self, "_projected_text", None) is not None:
+            self._projected_text.clear()
+            self._text_cache_bytes = 0
+            self._text_cache_hits = self._text_cache_misses = 0
+
     def process_weights_after_loading(self) -> None:
-        """Refresh codec caches after vLLM finalizes checkpoint or kernel-format parameters."""
-        if self.code2wav is None:
+        self.invalidate_weight_caches()
+        if getattr(self, "code2wav", None) is None:
             return
         # Release graphs that read the old Snake buffers before allocating replacements.
         self.code2wav.release_cudagraph()
+        self.code2wav.disable_time_major_conv()
+        if (stream := getattr(self, "codec_stream", None)) is not None:
+            stream.reset()
         self._code2wav_capture_pending = False
         try:
             self.code2wav.precompute_snake_caches()
@@ -2050,6 +2196,7 @@ class Qwen3OmniMoeForConditionalGeneration(
                 exc_info=True,
             )
         else:
+            self.code2wav.enable_time_major_conv()
             # NPU keeps capturing while the stage loads; vLLM's allocator
             # split limit does not apply there.
             if current_omni_platform.is_npu() or self._code2wav_warmup_done:

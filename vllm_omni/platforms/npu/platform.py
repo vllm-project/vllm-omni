@@ -9,7 +9,7 @@ import torch
 import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
-from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm_ascend.platform import NPUPlatform
 
 from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
@@ -46,7 +46,7 @@ def _get_strict_ulysses_paged_backend() -> type:
     return AscendStrictUlyssesPagedBackend
 
 
-def _requires_contiguous_kv_cache(layer: nn.Module | None, vllm_config: VllmConfig, spec: FullAttentionSpec) -> bool:
+def _requires_contiguous_kv_cache(layer: nn.Module | None, vllm_config: VllmConfig, spec: AttentionSpec) -> bool:
     # Preserve the unpadded K/V layout used in vLLM-Ascend 0.30.0 and earlier to avoid performance regressions.
     # Keep padded pages on the packed path: V2's separate K/V allocation requires unpadded pages.
     return spec.page_size_bytes == spec.real_page_size_bytes
@@ -428,8 +428,10 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
             logger.debug("Using diffusion attention backend '%s'", backend_upper)
             return backend.get_path()
 
-        # Try FLASH_ATTN if mindiesd is available, otherwise fall back to SDPA
-        if find_spec("mindiesd"):
+        # Try FLASH_ATTN if mindiesd is available on non-310P NPUs, otherwise
+        # fall back to TORCH_SDPA (310P routes diffusion SDPA through its
+        # _310p attention patch and does not support MindIE-SD kernels).
+        if cls.supports_diffusion_dense_flash_attention():
             # Configure ASCEND_CUSTOM_OPP_PATH for mindiesd custom ops upon import
             import mindiesd  # noqa: F401
 
@@ -442,9 +444,12 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
     @classmethod
     def supports_diffusion_dense_flash_attention(cls) -> bool:
         """Return whether MindIE-SD is installed for dense NPU FlashAttention."""
-
         from importlib.util import find_spec
 
+        from vllm_omni.platforms.npu._310p import is_310p
+
+        if is_310p():
+            return False
         return find_spec("mindiesd") is not None
 
     @classmethod
