@@ -40,6 +40,7 @@ from .graphs import (
     CFMGraphWrapper,
     HiFTGraphWrapper,
     ResidentAttCache,
+    SegmentedAttCache,
     WholeEulerCFMGraphWrapper,
     _att_keep_ranges,
     _copy_frame_segments,
@@ -119,6 +120,8 @@ def _trim_streaming_cache(cache: torch.Tensor, prompt_len: int) -> torch.Tensor:
     ranges = _att_keep_ranges(int(cache.shape[-2]), (prompt_len, _CACHE_TRIM_SUFFIX))
     if len(ranges) == 1:
         return cache
+    if isinstance(cache, SegmentedAttCache):
+        return SegmentedAttCache(tuple(part for start, length in ranges for part in cache.frames(start, length)))
     return torch.cat([cache[..., start : start + length, :] for start, length in ranges], dim=-2)
 
 
@@ -1823,6 +1826,7 @@ class BatchedToken2Wav(nn.Module):
         valid_lengths: list[int] | None = None,
         att_keep: tuple[int, int] | None = None,
         prompt_lengths: list[int] | None = None,
+        discard_att_rows: list[bool] | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -1953,6 +1957,7 @@ class BatchedToken2Wav(nn.Module):
                 valid_lengths=valid_lengths,
                 att_keep=att_keep,
                 prompt_lengths=prompt_lengths,
+                discard_att_rows=discard_att_rows,
             )
             if whole_euler_result is not None:
                 if solve_timing:
@@ -1990,13 +1995,14 @@ class BatchedToken2Wav(nn.Module):
             )
             attn_mask[:, :, mel_frames : mel_frames + pad_frames] = False
 
-        if row_offsets is not None and len(set(row_offsets)) > 1:
-            # The graph can decline a shape. Retain the batch in the eager
-            # fallback: old_keys above masks the right-padded history per row.
-            offset = max(row_offsets)
-            att_rows = [F.pad(row, (0, 0, 0, offset - int(row.shape[5]))) for row in _materialize_att_rows(att_rows)]
+        segmented_input = att_rows is not None and any(isinstance(row, SegmentedAttCache) for row in att_rows)
         if att_rows is not None:
-            att_rows = _materialize_att_rows(att_rows)
+            att_rows = [row.materialize() if isinstance(row, ResidentAttCache) else row for row in att_rows]
+        if row_offsets is not None:
+            offset = max(row_offsets)
+        if row_offsets is not None and len(set(row_offsets)) > 1 and not segmented_input:
+            att_rows = [F.pad(row, (0, 0, 0, offset - int(row.shape[5]))) for row in _materialize_att_rows(att_rows)]
+        ragged_segmented = [isinstance(row, SegmentedAttCache) for row in att_rows] if segmented_input else None
 
         next_cnn: list[torch.Tensor] = []
         next_att_cache: torch.Tensor | None = None
@@ -2007,7 +2013,11 @@ class BatchedToken2Wav(nn.Module):
                 # Eager execution reads one Euler step at a time. Stacking all
                 # timesteps duplicates several GiB of request-owned history.
                 if att_rows is not None:
-                    old_att = self._stack_estimator_att([row[step : step + 1] for row in att_rows])[0]
+                    old_att = (
+                        self._stack_segmented_att_step(att_rows, step, offset)
+                        if segmented_input
+                        else self._stack_estimator_att([row[step : step + 1] for row in att_rows])[0]
+                    )
                 else:
                     old_att = att_cache[step] if att_cache is not None else None
                 step_time = timeline[step].expand(2 * batch_size)
@@ -2067,7 +2077,12 @@ class BatchedToken2Wav(nn.Module):
                                     2,
                                     2,
                                     int(step_att.shape[3]),
-                                    valid_length + (offset if row_offsets is None else row_offsets[row]),
+                                    valid_length
+                                    + (
+                                        0
+                                        if ragged_segmented is not None and ragged_segmented[row]
+                                        else (offset if row_offsets is None else row_offsets[row])
+                                    ),
                                     int(step_att.shape[5]),
                                 ),
                                 device=step_att.device,
@@ -2081,7 +2096,7 @@ class BatchedToken2Wav(nn.Module):
                             row_cache[step, :, :, cfg_row, :, :valid_length].copy_(
                                 step_att[:, :, source_row, :, :valid_length]
                             )
-                            row_offset = offset if row_offsets is None else row_offsets[row]
+                            row_offset = int(row_cache.shape[-2]) - valid_length
                             if row_offset:
                                 row_cache[step, :, :, cfg_row, :, valid_length:].copy_(
                                     step_att[:, :, source_row, :, current_width : current_width + row_offset]
@@ -2108,6 +2123,17 @@ class BatchedToken2Wav(nn.Module):
         if pad_frames:
             x = x[:, :, :mel_frames]
         if next_att_rows is not None:
+            if valid_lengths is not None and segmented_input:
+                return (
+                    x,
+                    torch.stack(next_cnn),
+                    [
+                        SegmentedAttCache((current, *previous.parts))
+                        if isinstance(previous, SegmentedAttCache)
+                        else current
+                        for current, previous in zip(next_att_rows, att_rows, strict=True)
+                    ],
+                )
             return x, torch.stack(next_cnn), next_att_rows
         assert next_att_cache is not None
         return x, torch.stack(next_cnn), next_att_cache
@@ -2201,6 +2227,25 @@ class BatchedToken2Wav(nn.Module):
         rows = _materialize_att_rows(rows)
         return torch.cat((*[row[:, :, :, 0:1] for row in rows], *[row[:, :, :, 1:2] for row in rows]), dim=3)
 
+    @staticmethod
+    def _stack_segmented_att_step(rows: list[torch.Tensor | SegmentedAttCache], step: int, offset: int) -> torch.Tensor:
+        """Copy only the current solver step into the padded CFG batch."""
+        first = rows[0]
+        batch = len(rows)
+        shape = (1, *first.shape[1:3], 2 * batch, first.shape[4], offset, first.shape[-1])
+        stacked = torch.empty(shape, device=first.device, dtype=first.dtype)
+        targets = stacked.unflatten(3, (2, batch))
+        for i, row in enumerate(rows):
+            width = int(row.shape[-2])
+            target = targets[:, :, :, :, i, :, :width, :]
+            if isinstance(row, SegmentedAttCache):
+                row.copy_to(target, step=step)
+            else:
+                target.copy_(row[step : step + 1])
+            if width < offset:
+                targets[:, :, :, :, i, :, width:, :].zero_()
+        return stacked[0]
+
     def _stack_flow_cache(
         self,
         states: list[BatchedToken2WavState],
@@ -2254,7 +2299,7 @@ class BatchedToken2Wav(nn.Module):
         """Whether mixed onset/continuation rows fit ragged Whole-Euler."""
         caches = [state.flow_cache.get("estimator_att_cache") for state in states]
         return (
-            all(isinstance(cache, torch.Tensor) for cache in caches)
+            all(isinstance(cache, (torch.Tensor, SegmentedAttCache)) for cache in caches)
             and len({(tuple(cache.shape[:4]), cache.dtype, cache.device) for cache in caches}) == 1
             and self._ragged_merge_fits(states, token_counts)
         )
@@ -2836,6 +2881,7 @@ class BatchedToken2Wav(nn.Module):
 
         flow_cache = self._stack_flow_cache(states, include_conformer=False)
         prompt_lengths, projected_speakers = self._batch_conditioning(features, batch_size)
+        discard_att_rows = last_chunks if padded_hidden.device.type == "npu" else None
         with self._autocast(padded_hidden.device):
             cond = torch.zeros_like(padded_hidden).transpose(1, 2).contiguous()
             self._watchdog.phase(
@@ -2855,6 +2901,7 @@ class BatchedToken2Wav(nn.Module):
                 valid_lengths=hidden_lengths,
                 att_keep=(max(prompt_lengths), _CACHE_TRIM_SUFFIX),
                 prompt_lengths=prompt_lengths,
+                discard_att_rows=discard_att_rows,
             )
         self._watchdog.phase(
             "decode/cache_materialization",
@@ -2863,6 +2910,9 @@ class BatchedToken2Wav(nn.Module):
         assert isinstance(estimator_att, list)
         new_flow: list[dict[str, torch.Tensor]] = []
         for row, row_estimator_att in enumerate(estimator_att):
+            if discard_att_rows is not None and discard_att_rows[row]:
+                new_flow.append(states[row].flow_cache)
+                continue
             conformer_cnn = conformer_cnn_rows[row]
             conformer_att = conformer_att_rows[row]
             assert conformer_cnn is not None and conformer_att is not None

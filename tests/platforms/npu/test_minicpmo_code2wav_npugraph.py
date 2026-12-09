@@ -170,10 +170,15 @@ def test_minicpmo_cfm_estimator_npugraph_matches_eager():
 @pytest.mark.parametrize("precompute_modulation", [False, True])
 @pytest.mark.parametrize("fused_body", [False, True])
 @torch.inference_mode()
-def test_whole_euler_npugraph_matches_eager_and_owns_outputs(bucket_frames, precompute_modulation, fused_body):
+def test_whole_euler_npugraph_matches_eager_and_owns_outputs(
+    bucket_frames, precompute_modulation, fused_body, monkeypatch
+):
     """A whole solve, including masked padding and cached replay, uses one graph."""
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.dit_fused import dit_modulation
-    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import WholeEulerCFMGraphWrapper
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import (
+        SegmentedAttCache,
+        WholeEulerCFMGraphWrapper,
+    )
 
     # The fused tap-GEMM convolution has a different FP32 reduction order
     # from upstream Conv1d. Keep the original tolerance for the ragged body;
@@ -240,6 +245,47 @@ def test_whole_euler_npugraph_matches_eager_and_owns_outputs(bucket_frames, prec
         for row, length in enumerate((6, 4)):
             torch.testing.assert_close(actual[0][row, :, :length], expected[0][row, :, :length], rtol=rtol, atol=atol)
         torch.testing.assert_close(actual[1:], expected[1:], rtol=rtol, atol=atol)
+
+        assert caches[1] is not None
+        shared = caches[1].unflatten(3, (2, 2))[:, :, :, :, 0].contiguous()
+        snapshot = shared.clone()
+        args = dict(cnn_cache=caches[0], att_cache=[shared, shared], valid_lengths=[6, 4])
+        complete = adapter._decode_cfm(mu, speakers, cond, **args)
+        final = adapter._decode_cfm(mu, speakers, cond, **args, discard_att_rows=[True, False])
+        torch.testing.assert_close(final[0], complete[0], rtol=0, atol=0)
+        torch.testing.assert_close(final[2][1], complete[2][1], rtol=0, atol=0)
+        assert complete[2][0].data_ptr() != shared.data_ptr()
+        assert final[2][0] is shared
+        torch.testing.assert_close(shared, snapshot, rtol=0, atol=0)
+
+        keep = (shared.shape[5], 7)
+        dense_rows = segmented_rows = [shared, shared]
+        for _ in range(3):
+            adapter._whole_euler_graph_wrapper = wrapper
+            trim_args = dict(cnn_cache=caches[0], valid_lengths=[6, 6], att_keep=keep)
+            dense = adapter._decode_cfm(mu, speakers, cond, **trim_args, att_cache=dense_rows)
+            with monkeypatch.context() as env:
+                env.setenv("MINICPMO_CODE2WAV_SECONDARY_TIGHT_MEMORY", "1")
+                env.setenv("VLLM_OMNI_REPLICA_ID", "1")
+                segmented = adapter._decode_cfm(mu, speakers, cond, **trim_args, att_cache=segmented_rows)
+            torch.testing.assert_close(segmented[:2], dense[:2], rtol=0, atol=0)
+            dense_rows, segmented_rows = dense[2], segmented[2]
+            for row, reference in zip(segmented_rows, dense_rows, strict=True):
+                assert isinstance(row, SegmentedAttCache)
+                torch.testing.assert_close(row.materialize(), reference, rtol=0, atol=0)
+        torch.testing.assert_close(shared, snapshot, rtol=0, atol=0)
+
+        adapter._whole_euler_graph_wrapper = None
+        dense_rows[1] = dense_rows[1][..., :-2, :]
+        shorter = segmented_rows[1]
+        assert isinstance(shorter, SegmentedAttCache)
+        segmented_rows[1] = SegmentedAttCache(shorter.frames(0, shorter.shape[-2] - 2))
+        dense_eager = adapter._decode_cfm(mu, speakers, cond, **trim_args, att_cache=dense_rows)
+        segmented_eager = adapter._decode_cfm(mu, speakers, cond, **trim_args, att_cache=segmented_rows)
+        torch.testing.assert_close(segmented_eager[:2], dense_eager[:2], rtol=0, atol=0)
+        for row, reference in zip(segmented_eager[2], dense_eager[2], strict=True):
+            assert isinstance(row, SegmentedAttCache)
+            torch.testing.assert_close(row.materialize(), reference, rtol=0, atol=0)
 
 
 @torch.inference_mode()
