@@ -32,7 +32,7 @@ JOB_SPECS = {
         "source_group": "omni_qwen3_omni_function",
         "artifact": "artifacts/rocm-qwen3-omni-function-expansion/**/*",
         "gpus": "2",
-        "tests": "28",
+        "tests": "30",
         "results": "0",
         "marks": "full_model and rocm and MI325 and cards_2",
         "target": "tests/e2e/online_serving/test_qwen3_omni_expansion.py",
