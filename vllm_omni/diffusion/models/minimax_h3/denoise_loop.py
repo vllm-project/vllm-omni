@@ -293,7 +293,7 @@ class MiniMaxH3DenoiseBranch:
         audio_x = self.audio_x_base.clone()
         audio_x[0].index_copy_(0, self.audio_pos_dev, audio_rows)
         if video_target_timesteps is None and audio_target_timesteps is None:
-            unique_timesteps, inverse_indices = self._unique_step_timesteps(
+            unique_timesteps, inverse_indices = self.unique_step_timesteps(
                 t_video=t_video,
                 t_audio=t_audio,
                 imgvid_cond_timestep=imgvid_cond_timestep,
@@ -319,7 +319,7 @@ class MiniMaxH3DenoiseBranch:
             "inverse_indices": inverse_indices,
         }
 
-    def _unique_step_timesteps(
+    def unique_step_timesteps(
         self,
         *,
         t_video: float,

@@ -224,6 +224,13 @@ class _UlyssesCtx(ParallelAttentionContext):
     use_sync: bool
     joint_len: int = 0
     joint_strategy: str = "front"
+    # Joint q/k/v were sequence-sharded instead of replicated: the joint output must take the
+    # reverse all-to-all back to this rank's rows, not an all-gather over heads.
+    joint_sharded: bool = False
+    # True joint length vs. the padded chunk total the seq->head exchange returns, when a
+    # sequence-sharded joint pads its rows to an equal per-rank chunk.
+    joint_valid_len: int = 0
+    joint_padded_len: int = 0
     # UAA (Ulysses Anything Attention) metadata
     use_uaa: bool = False
     uaa_seq_lens: tuple[int, ...] = ()
@@ -241,7 +248,11 @@ class UlyssesParallelAttention:
     - If `AttentionMetadata.joint_*` is provided, joint_query/key/value are
       concatenated *after* all-to-all.
     - joint_key/value are assumed to be replicated across SP ranks and are sliced
-      by ulysses head rank before concatenation.
+      by ulysses head rank before concatenation. With
+      `AttentionMetadata.joint_sharded` they are instead sequence-sharded (this
+      rank owns its rows) and travel through the same seq->head all-to-all as the
+      query, which yields the full joint sequence on every rank; the joint output
+      then takes the reverse all-to-all back to this rank's rows.
     """
 
     def __init__(
@@ -332,6 +343,9 @@ class UlyssesParallelAttention:
 
         joint_tensor_query = joint_tensor_key = joint_tensor_value = None
         joint_strategy = "front"
+        joint_sharded = False
+        joint_valid_len = 0
+        joint_padded_len = 0
         joint_len = 0
         joint_orig_head_cnt = 0
 
@@ -340,6 +354,8 @@ class UlyssesParallelAttention:
             joint_tensor_key = attn_metadata.joint_key
             joint_tensor_value = attn_metadata.joint_value
             joint_strategy = attn_metadata.joint_strategy
+            joint_sharded = attn_metadata.joint_sharded
+            joint_valid_len = attn_metadata.joint_valid_len
 
         is_joint = False
         if joint_tensor_query is not None and joint_tensor_key is not None and joint_tensor_value is not None:
@@ -357,6 +373,16 @@ class UlyssesParallelAttention:
             joint_k_head_cnt = int(joint_tensor_key.shape[-2])
             joint_v_head_cnt = int(joint_tensor_value.shape[-2])
             joint_orig_head_cnt = joint_q_head_cnt
+
+            if joint_sharded and (
+                mode == "advanced_uaa" or self._ulysses_a2a_permute or self._sp_group.ring_world_size > 1
+            ):
+                # Only the plain strict-mode exchange is implemented for a sequence-sharded joint:
+                # the padded/permuted layouts have no matching reverse path here.
+                raise NotImplementedError(
+                    "joint_sharded (sequence-sharded joint q/k/v) requires ulysses_mode='strict', "
+                    "ulysses_degree-only SP and no permute-free all-to-all."
+                )
 
             if joint_k_head_cnt != joint_v_head_cnt or joint_q_head_cnt % joint_k_head_cnt != 0:
                 raise ValueError(
@@ -403,15 +429,35 @@ class UlyssesParallelAttention:
                             f"Try ulysses_degree in {supported}, or set ulysses_mode='advanced_uaa'."
                         )
 
-            attn_heads_per_ulysses_rank_q = joint_q_head_cnt // ulysses_world_size
+            if joint_sharded:
+                # This rank owns its rows of the joint sequence, so the joint tensors take the same
+                # seq->head all-to-all as the main query: every rank ends up with the full joint
+                # sequence for its own head slice, which is what the concatenation below expects.
+                joint_tensor_query, joint_tensor_key, joint_tensor_value = self._sequence_sharded_joint_all_to_all(
+                    joint_tensor_query,
+                    joint_tensor_key,
+                    joint_tensor_value,
+                    ulysses_world_size,
+                )
+                joint_padded_len = joint_tensor_query.shape[1]
+                if 0 < joint_valid_len < joint_padded_len:
+                    # Each rank padded its rows to an equal chunk, so the exchange returns
+                    # `chunk_len * SP` rows with the padding at the global tail. Drop it: the
+                    # attention then sees exactly the real joint sequence.
+                    joint_tensor_query = joint_tensor_query[:, :joint_valid_len]
+                    joint_tensor_key = joint_tensor_key[:, :joint_valid_len]
+                    joint_tensor_value = joint_tensor_value[:, :joint_valid_len]
+                joint_len = joint_tensor_query.shape[1]
+            else:
+                attn_heads_per_ulysses_rank_q = joint_q_head_cnt // ulysses_world_size
 
-            joint_tensor_query = joint_tensor_query[
-                ...,
-                attn_heads_per_ulysses_rank_q * ulysses_rank : attn_heads_per_ulysses_rank_q * (ulysses_rank + 1),
-                :,
-            ]
+                joint_tensor_query = joint_tensor_query[
+                    ...,
+                    attn_heads_per_ulysses_rank_q * ulysses_rank : attn_heads_per_ulysses_rank_q * (ulysses_rank + 1),
+                    :,
+                ]
 
-            joint_len = joint_tensor_query.shape[1]
+                joint_len = joint_tensor_query.shape[1]
 
             is_joint = True
         elif joint_tensor_query is None and joint_tensor_key is None and joint_tensor_value is None:
@@ -420,31 +466,32 @@ class UlyssesParallelAttention:
             raise ValueError("joint_query, joint_key, and joint_value should be None or not None simultaneously.")
 
         if is_joint:
-            # Slice joint key/value heads for this ulysses rank.
-            # Using the KV head count (post-pad in advanced_uaa) so the per-rank
-            # KV shape matches the main K/V slice and preserves the GQA ratio.
-            attn_heads_per_ulysses_rank_kv = joint_k_head_cnt // ulysses_world_size
+            if not joint_sharded:
+                # Slice joint key/value heads for this ulysses rank.
+                # Using the KV head count (post-pad in advanced_uaa) so the per-rank
+                # KV shape matches the main K/V slice and preserves the GQA ratio.
+                attn_heads_per_ulysses_rank_kv = joint_k_head_cnt // ulysses_world_size
 
-            joint_tensor_key = joint_tensor_key[
-                ...,
-                attn_heads_per_ulysses_rank_kv * ulysses_rank : attn_heads_per_ulysses_rank_kv * (ulysses_rank + 1),
-                :,
-            ]
-            joint_tensor_value = joint_tensor_value[
-                ...,
-                attn_heads_per_ulysses_rank_kv * ulysses_rank : attn_heads_per_ulysses_rank_kv * (ulysses_rank + 1),
-                :,
-            ]
+                joint_tensor_key = joint_tensor_key[
+                    ...,
+                    attn_heads_per_ulysses_rank_kv * ulysses_rank : attn_heads_per_ulysses_rank_kv * (ulysses_rank + 1),
+                    :,
+                ]
+                joint_tensor_value = joint_tensor_value[
+                    ...,
+                    attn_heads_per_ulysses_rank_kv * ulysses_rank : attn_heads_per_ulysses_rank_kv * (ulysses_rank + 1),
+                    :,
+                ]
 
-            # Update metadata with sliced tensors so Ring attention can use them if needed
-            if attn_metadata is not None:
-                attn_metadata.joint_key = joint_tensor_key
-                attn_metadata.joint_value = joint_tensor_value
-                # Also expose the head-sliced joint query unconditionally so the
-                # metadata stays q/k/v-consistent; the non-defer paths below
-                # concatenate the joint tensors into Q/K/V and never read this
-                # field back, so writing it is harmless there.
-                attn_metadata.joint_query = joint_tensor_query
+                # Update metadata with sliced tensors so Ring attention can use them if needed
+                if attn_metadata is not None:
+                    attn_metadata.joint_key = joint_tensor_key
+                    attn_metadata.joint_value = joint_tensor_value
+                    # Also expose the head-sliced joint query unconditionally so the
+                    # metadata stays q/k/v-consistent; the non-defer paths below
+                    # concatenate the joint tensors into Q/K/V and never read this
+                    # field back, so writing it is harmless there.
+                    attn_metadata.joint_query = joint_tensor_query
 
         ulysses_world_size = self._sp_group.ulysses_world_size
         if mode == "advanced_uaa":
@@ -642,6 +689,9 @@ class UlyssesParallelAttention:
             use_sync=self._use_sync,
             joint_len=joint_len,
             joint_strategy=joint_strategy,
+            joint_sharded=joint_sharded,
+            joint_valid_len=joint_len if joint_sharded else 0,
+            joint_padded_len=joint_padded_len,
             use_uaa=(mode == "advanced_uaa"),
             uaa_seq_lens=tuple(seq_lens) if mode == "advanced_uaa" else (),
             uaa_local_seq_len=local_seq_len if mode == "advanced_uaa" else 0,
@@ -689,6 +739,65 @@ class UlyssesParallelAttention:
                 attn_metadata.attn_mask = attn_metadata.attn_mask.bool().contiguous()
         return query, key, value, attn_metadata, ctx
 
+    def _sequence_sharded_joint_all_to_all(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        ulysses_world_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Forward exchange for sequence-sharded joint q/k/v.
+
+        The joint tensors hold this rank's own rows, so they need the same seq->head
+        all-to-all as the query to become (B, S_joint_global, H/P, D) on every rank.
+        """
+        if (
+            self._packed_qkv
+            and self._scatter_idx == 2
+            and self._gather_idx == 1
+            and packed_qkv_eligible(query, key, value, ulysses_world_size)
+        ):
+            return packed_qkv_all_to_all(self._ulysses_pg, query, key, value, self._use_sync)
+        return tuple(
+            SeqAllToAll4D.apply(self._ulysses_pg, tensor, self._scatter_idx, self._gather_idx, self._use_sync)
+            for tensor in (query, key, value)
+        )
+
+    def _reverse_seq_all_to_all(self, tensor: torch.Tensor, ctx: _UlyssesCtx) -> torch.Tensor:
+        """Ulysses reverse exchange: (B, S, H/P, D) -> (B, S/P, H, D).
+
+        SeqAllToAll4D handles: Scatter gather_idx, Gather scatter_idx.
+        Forward: Scatter 2 (H), Gather 1 (S). Reverse: Scatter 1 (S), Gather 2 (H).
+        """
+        if ctx.use_uaa:
+            return _ulysses_all_to_all_any_o(
+                ctx.ulysses_pg,
+                tensor,
+                seq_lens=list(ctx.uaa_seq_lens),
+                local_seq_len=ctx.uaa_local_seq_len,
+                orig_head_cnt=ctx.orig_head_cnt,
+                use_sync=ctx.use_sync,
+            )
+        if ctx.use_packed_qkv:
+            return packed_output_all_to_all(ctx.ulysses_pg, tensor, ctx.use_sync)
+        if _a2a_permute_enabled(
+            self._ulysses_a2a_permute,
+            ctx.scatter_idx,
+            ctx.gather_idx,
+            dist.get_world_size(ctx.ulysses_pg),
+        ):
+            from vllm_omni.diffusion.distributed.a2a_permute import ulysses_o_rev
+
+            output = ulysses_o_rev(
+                tensor,
+                ctx.ulysses_pg.group_name,
+                dist.get_world_size(ctx.ulysses_pg),
+            )
+            if ctx.use_sync:
+                current_omni_platform.synchronize()
+            return output
+        return SeqAllToAll4D.apply(ctx.ulysses_pg, tensor, ctx.gather_idx, ctx.scatter_idx, ctx.use_sync)
+
     def post_attention(self, attn_output: torch.Tensor, ctx: ParallelAttentionContext | None) -> torch.Tensor:
         assert isinstance(ctx, _UlyssesCtx), f"Unexpected ctx type: {type(ctx)!r}"
 
@@ -704,50 +813,29 @@ class UlyssesParallelAttention:
 
             # 1. Process Image part: Standard Ulysses Reverse (AllToAll)
             # (bs, seq_len, head_cnt/P, head_size) -> (bs, seq_len/P, head_cnt, head_size)
-            # SeqAllToAll4D handles: Scatter gather_idx, Gather scatter_idx.
-            # Forward: Scatter 2 (H), Gather 1 (S).
-            # Reverse: Scatter 1 (S), Gather 2 (H).
-            if ctx.use_uaa:
-                output_img = _ulysses_all_to_all_any_o(
-                    ctx.ulysses_pg,
-                    output_img,
-                    seq_lens=list(ctx.uaa_seq_lens),
-                    local_seq_len=ctx.uaa_local_seq_len,
-                    orig_head_cnt=ctx.orig_head_cnt,
-                    use_sync=ctx.use_sync,
-                )
-            elif ctx.use_packed_qkv:
-                output_img = packed_output_all_to_all(ctx.ulysses_pg, output_img, ctx.use_sync)
-            elif _a2a_permute_enabled(
-                self._ulysses_a2a_permute,
-                ctx.scatter_idx,
-                ctx.gather_idx,
-                dist.get_world_size(ctx.ulysses_pg),
-            ):
-                from vllm_omni.diffusion.distributed.a2a_permute import ulysses_o_rev
+            output_img = self._reverse_seq_all_to_all(output_img, ctx)
 
-                output_img = ulysses_o_rev(
-                    output_img,
-                    ctx.ulysses_pg.group_name,
-                    dist.get_world_size(ctx.ulysses_pg),
-                )
-                if ctx.use_sync:
-                    current_omni_platform.synchronize()
+            if ctx.joint_sharded:
+                # 2. Sequence-sharded joint part: the same reverse exchange brings the joint
+                # rows this rank owns back to (B, JointLen/P, H, D).
+                if 0 < ctx.joint_valid_len < ctx.joint_padded_len:
+                    # Restore the equal chunk length the reverse exchange expects; the trailing
+                    # padding rows are handed back to their owner, which never reads them.
+                    output_joint = F.pad(
+                        output_joint, (0, 0, 0, 0, 0, ctx.joint_padded_len - ctx.joint_valid_len)
+                    ).contiguous()
+                output_joint = self._reverse_seq_all_to_all(output_joint.contiguous(), ctx)
             else:
-                output_img = SeqAllToAll4D.apply(
-                    ctx.ulysses_pg, output_img, ctx.gather_idx, ctx.scatter_idx, ctx.use_sync
-                )
-
-            # 2. Process Joint part: AllGather on Heads
-            # Input: (B, JointLen, H/P, D). Output: (B, JointLen, H, D).
-            # AllGather along dim 2.
-            # Ensure tensor is contiguous for all_gather (slicing may create non-contiguous views)
-            output_joint = output_joint.contiguous()
-            gathered_joint = [torch.zeros_like(output_joint) for _ in range(dist.get_world_size(ctx.ulysses_pg))]
-            dist.all_gather(gathered_joint, output_joint, group=ctx.ulysses_pg)
-            output_joint = torch.cat(gathered_joint, dim=2)
-            if ctx.use_uaa and ctx.joint_orig_head_cnt > 0 and output_joint.shape[2] != ctx.joint_orig_head_cnt:
-                output_joint = output_joint[:, :, : ctx.joint_orig_head_cnt, :].contiguous()
+                # 2. Process replicated joint part: AllGather on Heads
+                # Input: (B, JointLen, H/P, D). Output: (B, JointLen, H, D).
+                # AllGather along dim 2.
+                # Ensure tensor is contiguous for all_gather (slicing may create non-contiguous views)
+                output_joint = output_joint.contiguous()
+                gathered_joint = [torch.zeros_like(output_joint) for _ in range(dist.get_world_size(ctx.ulysses_pg))]
+                dist.all_gather(gathered_joint, output_joint, group=ctx.ulysses_pg)
+                output_joint = torch.cat(gathered_joint, dim=2)
+                if ctx.use_uaa and ctx.joint_orig_head_cnt > 0 and output_joint.shape[2] != ctx.joint_orig_head_cnt:
+                    output_joint = output_joint[:, :, : ctx.joint_orig_head_cnt, :].contiguous()
 
             # 3. Recombine
             if ctx.joint_strategy == "front":
@@ -756,31 +844,4 @@ class UlyssesParallelAttention:
                 return torch.cat([output_img, output_joint], dim=1)
 
         # Standard Ulysses Reverse
-        if ctx.use_uaa:
-            return _ulysses_all_to_all_any_o(
-                ctx.ulysses_pg,
-                attn_output,
-                seq_lens=list(ctx.uaa_seq_lens),
-                local_seq_len=ctx.uaa_local_seq_len,
-                orig_head_cnt=ctx.orig_head_cnt,
-                use_sync=ctx.use_sync,
-            )
-        if ctx.use_packed_qkv:
-            return packed_output_all_to_all(ctx.ulysses_pg, attn_output, ctx.use_sync)
-        if _a2a_permute_enabled(
-            self._ulysses_a2a_permute,
-            ctx.scatter_idx,
-            ctx.gather_idx,
-            dist.get_world_size(ctx.ulysses_pg),
-        ):
-            from vllm_omni.diffusion.distributed.a2a_permute import ulysses_o_rev
-
-            output = ulysses_o_rev(
-                attn_output,
-                ctx.ulysses_pg.group_name,
-                dist.get_world_size(ctx.ulysses_pg),
-            )
-            if ctx.use_sync:
-                current_omni_platform.synchronize()
-            return output
-        return SeqAllToAll4D.apply(ctx.ulysses_pg, attn_output, ctx.gather_idx, ctx.scatter_idx, ctx.use_sync)
+        return self._reverse_seq_all_to_all(attn_output, ctx)
