@@ -320,7 +320,7 @@ async def test_visual_batch_still_fits_context_and_preserves_the_remaining_frame
 
 
 @pytest.mark.asyncio
-async def test_fitted_token_batch_keeps_retry_identity_and_rejects_changed_evidence():
+async def test_fitted_token_batch_keeps_retry_evidence_and_rejects_changed_sources():
     owner = runtime(recent_tokens=1000, chunk_tokens=230, summary_tokens=64)
     state = owner.create_state()
     history = [message for _ in range(10) for message in turn(300)]
@@ -329,11 +329,14 @@ async def test_fitted_token_batch_keeps_retry_identity_and_rejects_changed_evide
     request = await owner.prepare(state)
     assert request is not None and request.model_source.end == 4
     assert not owner.apply(state, request, completion("truncated", "length"))
+    retry_key = owner.policy_for(state, history, 1).source_key
+    assert retry_key != key
     history.append({"role": "system", "content": "unrelated later instruction"})
     sync_history(state, history)
-    assert owner.policy_for(state, history, 2).source_key == key
+    assert owner.policy_for(state, history, 2).source_key == retry_key
     retry = await owner.prepare(state)
     assert retry.model_source == request.model_source
+    assert retry.sampling_params.repetition_penalty > request.sampling_params.repetition_penalty
     history[0] = {"role": "user", "content": "corrected original fact " * 30}
     sync_history(state, history)
     assert not owner.apply(state, retry, completion("stale"))

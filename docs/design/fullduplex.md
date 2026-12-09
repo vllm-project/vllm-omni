@@ -522,6 +522,15 @@ summary sampling or foreground answer sampling. This decoding setting does
 not guarantee natural termination or factual accuracy; incomplete output
 remains rejected without advancing source coverage.
 
+A length rejection feeds back into the next compression attempt. Visual retries
+use a smaller source prefix, retaining the other frames for later work. Both
+visual and dialogue retries increase repetition penalty by 0.05 per rejection,
+starting from at least 1.0. The changed attempt gets a fresh scheduling identity.
+Eight consecutive length rejections for the same source mark compression as
+stalled and stop that source's retries until it changes. Original evidence and
+previous valid memory remain retained; this failure state does not establish
+successful compression or free history capacity.
+
 For experimental deployments, the server option
 `duplex_session.model_custom_options.history_summary_during_audio: true` lets
 private Thinker summaries begin after that request's Thinker stage finishes,
@@ -557,7 +566,15 @@ dialogue/audio batch, then their image-count or summary-group limits and the
 effective model context determine the actual visual batch. The full visual
 prompt plus `visual_summary_tokens` must fit the model context; remaining
 sources stay pending. `recent_tokens` still counts visual inputs when deciding
-whether retained history needs compression. Indivisible audio turns may exceed
+whether retained history needs compression. Visual planning also counts original
+images independently to retain a recent suffix within that token target rather
+than summarizing the entire eligible range. Image-count pressure can trigger
+below the token target; it compresses older images while preserving the recent
+suffix as far as the per-request image capacity permits. Camera observations
+already covered by visual memory are excluded from dialogue compression, so
+their timestamps and image-omission markers do not produce redundant dialogue
+summaries. A camera-only dialogue prefix advances using its published visual
+evidence without creating an empty dialogue summary. Indivisible audio turns may exceed
 the dialogue batch target when they fit the hard model/media limits. An oversized
 text turn uses the existing private excerpt-folding path, even when the whole
 turn would fit the model context. No partial excerpt publishes summary coverage.
@@ -602,7 +619,12 @@ capacity. Five intermediate summaries (`visual_mid_group`) trigger a long-term
 merge; at most 15 long-term summaries (`visual_max_long`) are retained. Each
 visual output is limited by `visual_summary_tokens`, default 4096. Oldest long-term
 summaries are retired beyond this bound. Source message positions label visual
-evidence; they are not video timestamps. Qwen installs visual limits when the
+evidence; they are not video timestamps. Frame-summary inputs also retain supplied
+video timestamp text, and visual-note consolidation and foreground memory include
+source video time ranges when the source boundaries have valid timestamps.
+Visual instructions distinguish source identifiers from elapsed video seconds;
+dialogue instructions preserve prior answers needed by follow-up references.
+Qwen installs visual limits when the
 Session model state is constructed; planning does not rewrite live limits.
 Both the history state and its deployment limits are required constructor
 arguments, so callers cannot silently fall back to default visual limits.

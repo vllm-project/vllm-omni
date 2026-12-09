@@ -41,6 +41,45 @@ async def append_camera(h, index):
     await wait_until(lambda: h.session.history_revision != previous)
 
 
+@pytest.mark.asyncio
+async def test_response_snapshot_excludes_a_camera_item_queued_after_response_create():
+    h = await open_qwen(history_policy="full_history", auto_response=False)
+    h.runner.plugin._history_runtime = runtime("full_history")
+    try:
+        await append_camera(h, 0)
+        await h.run(
+            CreateItem(
+                item={
+                    "id": "question",
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "What is visible now?"}],
+                }
+            )
+        )
+        h.submit(CreateResponse())
+        url = image_message()["content"][0]["image_url"]["url"]
+        h.submit(
+            CreateItem(
+                item={
+                    "id": "future",
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "<1.000 seconds>"},
+                        {"type": "input_image", "image_url": url},
+                    ],
+                }
+            )
+        )
+        await wait_until(lambda: bool(h.port.submissions))
+        prompt = h.port.submissions[0].prompt["prompt"]
+        assert "<0.000 seconds>" in prompt
+        assert "<1.000 seconds>" not in prompt
+    finally:
+        await h.manager.shutdown()
+
+
 async def open_running_camera_summary():
     h = await open_history()
     for index in range(4):
