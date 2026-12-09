@@ -39,3 +39,28 @@ unpack each archive into its own directory and run the InferRSI Seed-TTS
 validator with the gates and repetitions recorded in InferRSI issue #1233.
 
 The baseline and j39 archives include two original timing repetitions and two more after restarting the services in reverse order. j36 contains its original two timing repetitions. The separately committed main6 protocol pins a newer three-arm comparison.
+
+## Matched three-arm comparison
+
+The protocol was committed before the first service was timed. All three arms used the same client, stock single-GPU configuration, model weights, 1,088 English requests and peak concurrency of 64. Each archive includes four timed passes, a separate scored pass, both server source attestations, the client source digest and a generated example. The first pair was collected in the order upstream, Code2Wav, Code2Wav + Talker. The second pair was collected on fresh services in reverse order.
+
+| Archive | Service commit | First pair RTF | Reverse pair RTF | Mean RTF | WER | SIM |
+|---|---|---:|---:|---:|---:|---:|
+| [main6.zip](main6.zip) | `0d026222493b154be23a5ce806169faf572e9582` | 0.734296 | 0.736691 | 0.735494 | 2.284% | 0.86451 |
+| [k39.zip](k39.zip) | `0a5c0ee502e332ae44cdc2691d37d111d12d8728` | 0.648383 | 0.656814 | 0.652599 | 2.327% | 0.86428 |
+| [k46.zip](k46.zip) | `169907fdce0d2a6bada9911358209fe4682b7e95` | 0.638345 | 0.642872 | 0.640609 | 2.381% | 0.86437 |
+
+To reproduce a four-pass comparison with the InferRSI validator, unpack each ZIP into a directory named after its archive. Run the following command from the parent directory. Change the candidate directory to evaluate either implementation.
+
+```bash
+baseline=main6
+candidate=k46
+python -m inferrsi.benchmark.validators.seed_tts \
+  --manifest "$baseline/manifest.lst" --count 1088 --concurrency 64 --locale en \
+  --baseline "$baseline/perf-1.json" "$baseline/perf-2.json" "$baseline/confirm-perf-1.json" "$baseline/confirm-perf-2.json" \
+  --baseline-quality "$baseline/full.json" \
+  --candidate "$candidate/perf-1.json" "$candidate/perf-2.json" "$candidate/confirm-perf-1.json" "$candidate/confirm-perf-2.json" \
+  --candidate-quality "$candidate/full.json" --max-wer .05 --min-sim .80 --min-reduction .20
+```
+
+The exit status is 0 when the observations pass the gates, 1 when valid observations miss a gate, and 2 for invalid evidence.
