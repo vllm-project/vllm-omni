@@ -13,11 +13,22 @@ Frames with no annotated foreground are skipped, DAVIS void pixels (label 255)
 are ignored on both masks, and 255 is not counted as an object. The `Frames`
 column is the number of scored frames.
 
-It is **not** the standard DAVIS J&F: objects are merged (no identity
-matching), there is no boundary F-measure, and the prompt-to-object mapping is
-a judgment. A text-prompted API cannot compute standard semi-supervised J&F,
-which starts from a ground-truth first-frame mask. Use it to compare models or
-revisions on the same script, not against published DAVIS leaderboards.
+The data and the region-similarity J (mask IoU) come from the
+[DAVIS 2017 challenge](https://arxiv.org/abs/1704.00675). The protocol differs,
+so it is **not** the standard DAVIS J&F:
+
+- Input is one text prompt per sequence. The challenge's semi-supervised track
+  starts from a ground-truth first-frame mask of each object, which a
+  text-prompted API cannot use.
+- Objects are merged into one foreground union. The challenge matches objects
+  by identity and averages J per object.
+- Only J is reported, no boundary F-measure.
+- Frames with no annotated foreground are skipped, while the official
+  evaluator scores them 1.0.
+- Ten sequences, and the prompt-to-object mapping is a judgment.
+
+Use it to compare models or revisions on the same script, not against
+published DAVIS leaderboards.
 
 The script parses the HTTP response of `/v1/videos/segmentations` (each frame
 has `instances` with `id`, `score` and `mask`, see the
