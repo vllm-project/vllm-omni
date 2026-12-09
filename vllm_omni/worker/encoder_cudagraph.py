@@ -43,14 +43,14 @@ def install_single_replay_encoder_manager(model, vllm_config, device: torch.devi
 class SingleReplayEncoderCudaGraphManager(EncoderCudaGraphManager):
     """Replay an encoder group only when one captured graph holds all of it.
 
-    The upstream manager splits a group across several replays and gives each
-    item above the largest budget its own eager call. For a launch-bound vision
-    tower that is usually slower than one eager call over the whole group, so a
-    group that does not fit one graph goes back to the runner, which then
-    encodes it with a single ``embed_multimodal`` call. A group that fits is
-    replayed here once per path rather than through the upstream packing. A
-    video whose frames are independent replays that same graph on successive
-    frame chunks. Models opt in by setting ``encoder_cudagraph_single_replay``.
+    Upstream ``EncoderCudaGraphManager`` already executes a fitting batch in a
+    single replay per path, so fitting groups delegate to ``super().execute``.
+    When a group exceeds the captured bounds or is ineligible for graph replay,
+    returning ``None`` hands the whole group back to ``EncoderRunner`` for one
+    ``embed_multimodal`` call instead of per-path eager execution inside the
+    manager. A video whose frames are independent splits into frame chunks and
+    replays the captured graph on each chunk. Models opt in by setting
+    ``encoder_cudagraph_single_replay``.
     """
 
     def __init__(self, vllm_config, device: torch.device, dtype: torch.dtype, model):
@@ -98,10 +98,8 @@ class SingleReplayEncoderCudaGraphManager(EncoderCudaGraphManager):
         if group_eligible is not None and not group_eligible(mm_kwargs):
             self.graph_misses += len(specs)
             return None
-        if self.use_dp:
+        if self.use_dp or self._fits_one_replay(mm_kwargs, specs):
             return super().execute(mm_kwargs)
-        if self._fits_one_replay(mm_kwargs, specs):
-            return self._replay_group(mm_kwargs, specs)
         split = getattr(self.model, "get_encoder_cudagraph_replay_chunks", None)
         chunked = None
         if split is not None:
@@ -113,56 +111,9 @@ class SingleReplayEncoderCudaGraphManager(EncoderCudaGraphManager):
         chunk_kwargs, owners = chunked
         grouped: list[list[torch.Tensor]] = [[] for _ in specs]
         for kwargs, owner in zip(chunk_kwargs, owners):
-            chunk_specs = self._get_item_specs(kwargs)
-            chunk_outputs = self._replay_group(kwargs, chunk_specs)
-            if chunk_outputs is None or len(chunk_outputs) != 1:
-                self.graph_misses += len(specs)
+            misses_before = self.graph_misses
+            chunk_outputs = super().execute(kwargs)
+            if self.graph_misses != misses_before or len(chunk_outputs) != 1:
                 return None
             grouped[owner].append(chunk_outputs[0])
         return [torch.cat(parts, dim=0) if len(parts) > 1 else parts[0] for parts in grouped]
-
-    def _replay_group(self, mm_kwargs: dict[str, Any], specs: list[EncoderItemSpec]) -> list[torch.Tensor] | None:
-        # Upstream packing may still split a group that one graph holds (vLLM
-        # 0.32 defers an item whose own budget outweighs the current batch), so
-        # replay the whole group once per path here.
-        if not specs:
-            return []
-        indices = list(range(len(specs)))
-        # Without capture axes the whole group in its original order already is
-        # the selected batch, so skip slicing and re-concatenating every item.
-        if self._capture_axes:
-            batch_mm_kwargs, axis_keys = self._select_items(mm_kwargs, indices)
-        else:
-            batch_mm_kwargs, axis_keys = mm_kwargs, ()
-        outputs: dict[str, torch.Tensor] = {}
-        for path, budgets in self.path_token_budgets.items():
-            tokens = sum(spec.get_path_output_tokens(path) for spec in specs)
-            if tokens == 0:
-                continue
-            budget = self._find_smallest_fitting_budget_given_tokens(tokens, budgets)
-            assert budget is not None  # execute() checked that the group fits
-            output = self._run_budget_graph(batch_mm_kwargs, budget, path=path, axis_keys=axis_keys)
-            if output is None:
-                return None
-            outputs[path] = output
-        if not outputs:
-            self.graph_misses += len(specs)
-        dest: dict[int, torch.Tensor] = {}
-        self.model.postprocess_encoder_output(
-            outputs,
-            indices,
-            [spec.output_tokens for spec in specs],
-            dest,
-            clone=True,
-            batch_mm_kwargs=batch_mm_kwargs,
-        )
-        total = self.graph_hits + self.graph_misses
-        if total and total % self.log_stats_interval == 0:
-            stats = self.get_cumulative_stats()
-            logger.debug(
-                "Encoder CUDA graph cumulative stats: hits=%d, misses=%d, hit_rate=%.1f%%",
-                stats["graph_hits"],
-                stats["graph_misses"],
-                stats["hit_rate"] * 100,
-            )
-        return [dest[i] for i in indices]

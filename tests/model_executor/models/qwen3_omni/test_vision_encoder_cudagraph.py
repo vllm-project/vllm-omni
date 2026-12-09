@@ -242,17 +242,35 @@ def test_single_replay_model_without_chunk_support_falls_back_to_eager():
 
 
 def test_chunked_video_replay_preserves_pixels_for_each_video():
-    model = _thinker()
+    cfg = _config()
+    cfg.compilation_config.encoder_cudagraph_max_frames_per_batch = 2
+    model = _thinker(cfg)
+
+    # Real Qwen3-Omni vision positions repeat per frame.
+    def frame_pos(grid):
+        return torch.cat(
+            [
+                torch.arange(int(h * w)).float().unsqueeze(1).expand(-1, 4) + int(w)
+                for t, h, w in grid
+                for _ in range(int(t))
+            ]
+        )
+
+    model.visual.fast_pos_embed_interpolate = frame_pos
+    model.visual.rot_pos_emb = lambda grid: (frame_pos(grid) / 10, frame_pos(grid) / 20)
     manager = _cpu_manager(model)
-    manager.max_frames_per_batch = 2
     grids = [[6, 2, 2], [1, 2, 2]]
-    pixels = torch.arange(28 * 4).reshape(28, 4)
+    pixels = torch.arange(28 * 4).float().reshape(28, 4)
     inputs = {"video_grid_thw": grids, "pixel_values_videos": pixels}
     chunks, owners = model.get_encoder_cudagraph_replay_chunks(inputs, manager._get_item_specs(inputs), 4, 2)
     assert owners == [0, 0, 0, 1]
     for index, expected in enumerate(pixels.split([24, 4])):
         parts = [chunk["pixel_values_videos"] for chunk, owner in zip(chunks, owners) if owner == index]
         torch.testing.assert_close(torch.cat(parts), expected)
+    outputs = manager.execute(inputs)
+    assert outputs is not None and manager.graph_hits == 4 and manager.graph_misses == 0
+    for output, reference in zip(outputs, model.encoder_eager_forward(inputs).split([6, 1])):
+        torch.testing.assert_close(output, reference)
 
 
 def test_manager_preserves_item_order_deepstack_and_previous_outputs():

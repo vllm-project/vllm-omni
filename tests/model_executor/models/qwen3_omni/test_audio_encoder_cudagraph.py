@@ -360,12 +360,13 @@ def test_audio_replay_matches_eager_and_keeps_earlier_outputs(lengths):
     ],
 )
 def test_a_group_one_graph_holds_replays_once(inputs):
-    # vLLM 0.32's packing splits [17, 5], [5, 17] and the 2+3-token images across
-    # replays; the other groups also replay once on vLLM 0.31.
+    # Groups that fit the largest budget delegate to upstream execute(), which
+    # sorts largest-first once, runs a single replay, and restores caller order.
     kind, sizes = inputs
     model = _audio_thinker()
     manager = _cpu_manager(model)
     replays = []
+    selections: list[list[int]] = []
 
     def counted(inner):
         def replay():
@@ -379,13 +380,19 @@ def test_a_group_one_graph_holds_replays_once(inputs):
             meta.graph = SimpleNamespace(replay=counted(meta.graph.replay))
     group = _audio(sizes) if kind == "audio" else _images(sizes)
     selected = model.select_encoder_cudagraph_items
-    model.select_encoder_cudagraph_items = lambda kwargs, indices: pytest.fail("whole group re-selected")
+
+    def spy_select(kwargs, indices):
+        selections.append(list(indices))
+        return selected(kwargs, indices)
+
+    model.select_encoder_cudagraph_items = spy_select
     with torch.no_grad():
         outputs = manager.execute(group)
         model.select_encoder_cudagraph_items = selected
         expected = model.encoder_eager_forward(group)
     assert outputs is not None and len(outputs) == len(sizes)
     assert len(replays) == 1
+    assert len(selections) == 1 and sorted(selections[0]) == list(range(len(sizes)))
     torch.testing.assert_close(torch.cat(outputs), expected)
 
 
