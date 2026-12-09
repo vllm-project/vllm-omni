@@ -865,7 +865,6 @@ def test_a_failed_request_drops_resident_models_and_out_of_memory_ends_residency
 ):
     pipeline, _ = _pipeline_with_stage_doubles(od_config, monkeypatch, resident=True)
     pipeline.stage_model("backbone")
-    pipeline.conditioning.get(("text", "a"), lambda: "a")
 
     def fail(payload, group):
         pipeline.stage_model("refiner")
@@ -879,15 +878,18 @@ def test_a_failed_request_drops_resident_models_and_out_of_memory_ends_residency
         pipeline.forward(SimpleNamespace(is_dummy_run=lambda: False))
     assert pipeline.resident_models == {}
     assert pipeline.keep_models_resident is resident_after
-    assert bool(pipeline.conditioning.entries.get("text")) is resident_after
 
 
-def test_a_request_rejected_before_any_stage_keeps_the_resident_models(od_config, monkeypatch):
+@pytest.mark.parametrize(
+    ("error", "kept"),
+    [(ValueError("Editing accepts one static prompt segment"), True), (torch.OutOfMemoryError("out of memory"), False)],
+)
+def test_a_failure_before_any_stage_keeps_resident_models_unless_memory_ran_out(od_config, monkeypatch, error, kept):
     pipeline, _ = _pipeline_with_stage_doubles(od_config, monkeypatch, resident=True)
     backbone = pipeline.stage_model("backbone")
 
     def reject(payload, group):
-        raise ValueError("Editing accepts one static prompt segment")
+        raise error
 
     monkeypatch.setattr(pipeline, "ensure_loaded", lambda: None)
     monkeypatch.setattr(pipeline, "run", reject)
@@ -895,7 +897,8 @@ def test_a_request_rejected_before_any_stage_keeps_the_resident_models(od_config
     monkeypatch.setattr(pipeline_vidu_s3, "run_on_rank_zero", lambda group, compute, client_error: {})
     with pytest.raises(RuntimeError, match="Vidu S3 inference failed"):
         pipeline.forward(SimpleNamespace(is_dummy_run=lambda: False))
-    assert pipeline.resident_models == {"backbone": backbone}
+    assert pipeline.resident_models == ({"backbone": backbone} if kept else {})
+    assert pipeline.keep_models_resident is kept
 
 
 def test_mp4_encoder_copies_synchronously_without_a_transfer_ring(monkeypatch):

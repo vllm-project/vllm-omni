@@ -418,11 +418,11 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         try:
             result = self.run(payload, group)
         except Exception as exc:
-            if self.stage_reached:
+            exhausted = out_of_memory(exc)
+            if self.stage_reached or exhausted:
                 self.resident_models.clear()
-            if out_of_memory(exc):
+            if exhausted:
                 self.keep_models_resident = False
-                self.conditioning.entries.clear()
             self.release()
             raise RuntimeError(f"Vidu S3 inference failed: {exc}") from exc
 

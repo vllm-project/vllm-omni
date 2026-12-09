@@ -153,7 +153,7 @@ request peaks at its largest stage.
 On a card with room for all three beside the conditioning encoders (their
 weights plus 16 GiB free), Mini keeps them resident across stages and requests
 instead. A request that runs out of device memory fails, and the pipeline then
-returns to one stage at a time and drops its cached conditioning;
+returns to one stage at a time;
 `keep_models_resident` overrides the choice.
 The Mini text encoder is a separate 17 GiB encoder half and is not released
 between requests: it does not fit beside the Mini backbone on one 32 GiB card,
