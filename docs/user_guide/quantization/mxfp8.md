@@ -129,8 +129,8 @@ set it to `null`. Masked or packed attention uses the checkpoint's
 implementation.
 The video encoder, audio VAE, and decoder boundary projections retain their
 original precision. Global MXFP8 and the component map's default do not
-select the Video VAE. An explicit `video_vae` method other than `mxfp8` is
-rejected. Non-null `video_vae.*` child entries raise a configuration error.
+select the Video VAE. An explicit `video_vae` method other than `mxfp8` or
+online `fp8` (the CUDA decoder path in the [FP8 guide](fp8.md)) is rejected. Non-null `video_vae.*` child entries raise a configuration error.
 With Video VAE MXFP8 enabled, `null` child entries are also rejected.
 Serialized VAE weights, layer exclusions, and replacement decoders are
 unsupported for this path. Explicit Video VAE MXFP8 selection on other
