@@ -64,3 +64,45 @@ python -m inferrsi.benchmark.validators.seed_tts \
 ```
 
 The exit status is 0 when the observations pass the gates, 1 when valid observations miss a gate, and 2 for invalid evidence.
+
+## MiniCPM-o 4.5 English Seed-TTS at concurrency 64
+
+Each row uses one NVIDIA RTX 6000D (physical GPU 0), one pinned set of model weights, the stock YAML, seed 42 and all 1,088 English requests. Each fresh service warmed with 192 requests and then 1,088 requests. Two full timed passes followed. A fresh service repeated this procedure in reverse arm order. WER and SIM come from a separate 1,088-request streaming generation. Both official scorers ran on the same GPU after that service released its memory. RTF is the mean of per-request time to the last audio packet divided by the received audio duration.
+
+| Engine | Commit | First pair RTF | Reverse pair RTF | Four-run RTF | First audio packet (ms) | WER | SIM |
+|---|---|---:|---:|---:|---:|---:|---:|
+| [Upstream merge base](r3stock.zip) | `0d026222493b154be23a5ce806169faf572e9582` | 0.729896 | 0.744997 | 0.737447 | 1459 | 2.344% | 0.86436 |
+| [PR head at trial start](r3parent.zip) | `c679df33297e312410e36b4a63636bccf0e810bf` | 0.622620 | 0.608501 | 0.615561 | 1453 | 2.324% | 0.86412 |
+| [Consecutive reference routing](r3balance.zip) | `287ccc16b5f032321b57e2141581f70580b88349` | 0.625881 | 0.634939 | 0.630410 | 1553 | 2.295% | 0.86474 |
+| [Live reference routing + singleton HiFT](r3extend.zip) | `325b78ce777f8aad2cb2db475cce4ac0a6271da3` | 0.638325 | 0.638999 | 0.638662 | 1600 | 2.356% | 0.86431 |
+| [Native Talker sampling](r3talk.zip) | `4b47a4fd84bc84d2e3e67342e56a79fa40b8e0dc` | 0.651735 | 0.625233 | 0.638484 | 1604 | 2.392% | 0.86451 |
+| [CUDA Talker parameter updates](r3params.zip) | `ffe045a784ff58c4cb7e035b9d33b5d462769720` | 0.629830 | 0.636338 | 0.633084 | 1558 | 2.314% | 0.86430 |
+
+| Comparison | First pair RTF reduction | Reverse pair RTF reduction | Four-run reduction | Gate |
+|---|---:|---:|---:|---|
+| Consecutive reference routing vs PR head at trial start | -0.52% | -4.34% | -2.41% | 0%, miss |
+| Consecutive reference routing vs Upstream merge base | +14.25% | +14.77% | +14.51% | 20%, miss |
+| PR head at trial start vs Upstream merge base | +14.70% | +18.32% | +16.53% | 20%, miss |
+| Live reference routing + singleton HiFT vs PR head at trial start | -2.52% | -5.01% | -3.75% | 0%, miss |
+| Live reference routing + singleton HiFT vs Consecutive reference routing | -1.99% | -0.64% | -1.31% | 0%, miss |
+| Live reference routing + singleton HiFT vs Upstream merge base | +12.55% | +14.23% | +13.40% | 20%, miss |
+| Native Talker sampling vs PR head at trial start | -4.68% | -2.75% | -3.72% | 0%, miss |
+| Native Talker sampling vs Upstream merge base | +10.71% | +16.08% | +13.42% | 20%, miss |
+| CUDA Talker parameter updates vs PR head at trial start | -1.16% | -4.57% | -2.85% | 0%, miss |
+| CUDA Talker parameter updates vs Upstream merge base | +13.71% | +14.59% | +14.15% | 20%, miss |
+
+The client source was pinned to `c679df33297e312410e36b4a63636bccf0e810bf`. Model weights were `fb09628e98b1f55d8d5b863e0eccfcdd11bff499`. This comparison uses the PR merge base `0d026222493b154be23a5ce806169faf572e9582` as its stock reference. Upstream main at trial start was `ff276c73d507b318617a0bf43906a31711ed7308`. The four-run comparison uses fresh service processes in the same benchmark container with 4 GiB shared memory. The abandoned dedicated-container measurements were excluded after its quality scorer ran out of device memory. The host telemetry recorded 1537 observations with the abandoned container in its unstarted state.
+
+Each archive includes the four timing outputs, the independent quality output, ordered hashed utterance IDs, source and image digests, and a generated, redistributable streaming example. To rerun the validator command above on these archives, use InferRSI `0e952b8b1e13df12b607f16e29c2086600e6d061`, set the two directory variables to the desired arm names and append `--timing-block-size 2`. Use `--min-reduction 0` for comparisons against the original PR head.
+
+The orthogonal KV candidate `9af84532ff131c1dc075517497174e4ea3080c9d` measured -35.01% into the graph and -29.61% into request storage at the dominant 50-frame shape. The pre-registered operator screen missed its criteria. All measured copy shapes and directions are available in [the operator screen](round3-kv-screen.json).
+
+The native Talker candidate passed 34 state tests. Direct CUDA differential checks with the PR parent matched every workspace tensor and generator state after 16 frames. The sampler-only CUDA graph replay measured 1 row(s) +4.49%, 4 row(s) +3.87%, 16 row(s) +3.99%. The [operator measurements](round3-talker-screen.json) are separate from the table's end-to-end RTF.
+
+The CUDA parameter candidate passed 36 state tests. Isolated, synchronized parameter updates on a non-default CUDA stream reduced completed update time by 38.84% to 90.94%, depending on the number of changed rows and stop masks. See [the four operator cases](round3-params-screen.json).
+
+The [measurement helpers](round3-methods.zip) include the exact three operator probes and the scoring wrapper.
+
+The updated InferRSI PR head `ac394f2bab9643a4054407972b5daf4f99347b50` reproduced all original and public-archive comparisons and exit codes. The timing and scoring validation tests passed at that revision.
+
+Code2Wav telemetry covered 4,349 of 4,352 timed requests on each of the following two revisions. The current PR averaged 1,209.5 ms in decode and 908.0 ms in queue. With live reference routing and singleton HiFT, decode fell to 1,139.3 ms and queue time rose to 1,068.6 ms. The stage span rose from 2,559.1 to 2,585.6 ms. These stage measurements overlap. The end-to-end RTF includes all 4,352 timed requests per revision. [Machine-readable four-pass results and archive checksums](round3-results.json).
