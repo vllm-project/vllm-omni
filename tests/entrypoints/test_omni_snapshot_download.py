@@ -221,3 +221,36 @@ def test_modular_diffusers_defers_component_download(monkeypatch, download_backe
     )
 
     assert download_backend() == "none"
+
+
+def test_huggingface_subfolder_model_id_resolves_locally(monkeypatch, tmp_path):
+    monkeypatch.delenv("VLLM_USE_MODELSCOPE", raising=False)
+    envs.disable_envs_cache()
+    video_dir = tmp_path / "Lance_3B_Video"
+    video_dir.mkdir()
+    downloaded: list[str] = []
+
+    def fake_download(**kwargs):
+        downloaded.append(kwargs["model_name_or_path"])
+        return str(tmp_path)
+
+    monkeypatch.setattr(omni_base, "download_weights_from_hf_specific", fake_download)
+
+    result = omni_base.omni_snapshot_download("bytedance-research/Lance/Lance_3B_Video")
+
+    assert downloaded == ["bytedance-research/Lance"]
+    assert result == str(video_dir)
+
+
+def test_huggingface_subfolder_must_stay_in_snapshot(monkeypatch, tmp_path):
+    monkeypatch.delenv("VLLM_USE_MODELSCOPE", raising=False)
+    envs.disable_envs_cache()
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (snapshot / "linked").symlink_to(outside, target_is_directory=True)
+    monkeypatch.setattr(omni_base, "download_weights_from_hf_specific", lambda **kwargs: str(snapshot))
+
+    with pytest.raises(ValueError, match="outside the Hugging Face snapshot"):
+        omni_base.omni_snapshot_download("bytedance-research/Lance/linked")

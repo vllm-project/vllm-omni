@@ -27,6 +27,12 @@ class StopAfterVideoPreprocessError(Exception):
     pass
 
 
+@pytest.mark.parametrize("options, do_sample", [({}, False), ({"do_sample": True}, True)])
+def test_lance_decode_preserves_default_sampling(options, do_sample):
+    request = SimpleNamespace(sampling_params=SimpleNamespace())
+    assert LancePipeline._x2t_decode_params(request, options, default_max_tokens=128) == (128, do_sample, 0.3)
+
+
 def test_lance_load_weights_uses_canonical_name_for_shared_embedding():
     pipeline = object.__new__(LancePipeline)
     torch.nn.Module.__init__(pipeline)
