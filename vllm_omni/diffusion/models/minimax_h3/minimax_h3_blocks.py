@@ -742,6 +742,7 @@ class MiniMaxH3AdalnProj(nn.Module):
             self._host_signature = self._offload_signature()
 
     def _projection_input(self, embedding: torch.Tensor) -> torch.Tensor:
+        """Return the projection input: the FP32 curve value, or SiLU of the time embedding in BF16."""
         if self._use_adaln_curve:
             return embedding.to(_FP32_DTYPE)
         return nn.functional.silu(embedding).to(_BF16_DTYPE)

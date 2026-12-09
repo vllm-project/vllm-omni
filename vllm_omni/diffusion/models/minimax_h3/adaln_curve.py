@@ -22,6 +22,7 @@ class MiniMaxH3AdalnCurve(nn.Module):
         self.table = nn.Parameter(torch.empty(grid, width, dtype=torch.float32), requires_grad=False)
 
     def forward(self, timesteps: torch.Tensor) -> torch.Tensor:
+        """Linearly interpolate the curve table at timesteps in [0, 1]."""
         positions = timesteps.float().clamp(0.0, 1.0) * (self.table.shape[0] - 1)
         lower = positions.floor().long().clamp(max=self.table.shape[0] - 2)
         return torch.lerp(self.table[lower], self.table[lower + 1], (positions - lower).unsqueeze(-1))

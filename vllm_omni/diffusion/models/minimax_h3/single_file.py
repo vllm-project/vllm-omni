@@ -49,6 +49,7 @@ class MiniMaxH3SingleFileSpec:
                 shapes[name] = tuple(tensor.get_shape())
 
         def shape(name: str, ndim: int) -> tuple[int, ...]:
+            """Return the shape of a required tensor, checking its rank."""
             if name not in shapes:
                 raise ValueError(f"H3 single-file checkpoint is missing {name}")
             value = shapes[name]
@@ -57,6 +58,7 @@ class MiniMaxH3SingleFileSpec:
             return value
 
         def block_count(prefix: str) -> int:
+            """Count the numbered blocks under ``prefix``, rejecting non-numeric indices."""
             indices = set()
             for name in shapes:
                 if name.startswith(prefix):
