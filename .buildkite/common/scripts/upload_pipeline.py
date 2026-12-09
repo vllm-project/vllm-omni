@@ -1017,9 +1017,7 @@ def _render_comment_job(selector: str, bootstrap_path: Path) -> str:
     doc, path, step = matches[0]
     dependency = step.get("depends_on")
     branch = os.environ.get("BUILDKITE_BRANCH")
-    matches_build_branch = bool(
-        platform == "cuda" and branch and step.get("if") == f"build.branch == {json.dumps(branch)}"
-    )
+    matches_build_branch = bool(branch and step.get("if") == f"build.branch == {json.dumps(branch)}")
     if (
         not (step.get("command") or step.get("commands"))
         or "skip" in step
