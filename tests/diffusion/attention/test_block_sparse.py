@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import math
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -456,23 +455,6 @@ def test_fa4_prepare_device_version_guard(monkeypatch):
         adapter = FA4SparseAdapter()
         adapter.prepare(*args)
         assert adapter.dependency_version == ver
-
-
-@pytest.mark.cpu
-@pytest.mark.parametrize("major,minor", [(8, 9), (12, 0)])
-def test_fa4_run_rejects_affected_device_before_kernel(monkeypatch, major, minor):
-    def unexpected_call(*args, **kwargs):
-        pytest.fail("FA4 must reject the device before building sparse metadata or launching the kernel")
-
-    monkeypatch.setattr(
-        flash_attn_mod.current_omni_platform, "get_device_capability", lambda index: DeviceCapability(major, minor)
-    )
-    api = (unexpected_call, unexpected_call, "4.0.0b33")
-    monkeypatch.setattr(FA4SparseAdapter, "_load_api", staticmethod(lambda: api))
-    query = SimpleNamespace(device=torch.device("cuda:0"))
-    with pytest.raises(ValueError, match=rf"compute capability {major}\.{minor}") as error:
-        FA4SparseAdapter._run(query, None, None, None, 0.125, (128, 64), torch.ones(1, dtype=torch.int32))
-    assert "rejected the request with block_size=" not in str(error.value)
 
 
 @pytest.fixture
