@@ -1393,6 +1393,37 @@ async def test_continuity_and_ttfp_start_at_the_first_complete_frame(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream_len", [44, 45])
+async def test_zero_complete_frame_wav_streams_are_rejected(mocker: MockerFixture, monkeypatch, stream_len):
+    """A WAV stream that ends with zero complete frames must fail.
+
+    Header-only EOF and a single byte of a 16-bit frame both deliver
+    nothing playable: the request is marked failed with a "no complete
+    PCM frame" error instead of succeeding at 0 frames with a TTFP taken
+    from the RIFF header.
+    """
+    from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
+
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="zero frame check",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+    )
+    stream = _create_wav_header(48000, 1, 16) + _pcm_s16le_sine(0.5, 0.25)
+    mock_session = mocker.AsyncMock()
+    mock_session.post = mocker.MagicMock(return_value=MockResponse(200, [stream[:stream_len]]))
+
+    output = await async_request_openai_audio_speech(request_input, mock_session)
+
+    assert output.success is False
+    assert "no complete PCM frame" in output.error
+    assert output.audio_frames == 0
+
+
+@pytest.mark.asyncio
 async def test_trailing_riff_metadata_chunk_is_not_playable_audio(
     mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, tmp_path
 ):
