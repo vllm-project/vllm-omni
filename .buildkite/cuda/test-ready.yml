@@ -24,19 +24,6 @@ env:
   HF_HUB_ETAG_TIMEOUT: 60
 
 steps:
-  - label: "Temporary DFX baseline retry probe"
-    key: dfx-baseline-retry-probe
-    depends_on: upload-ready-pipeline
-    if: build.branch == "ci/retry-performance-baseline"
-    mirror_hardwares: l4_1
-    timeout_in_minutes: 10
-    commands:
-      - >-
-        pytest -sv tests/dfx/perf/tests/baseline_retry_probe.py::test_buildkite_baseline_retry_probe
-        --junitxml="artifacts/dfx-baseline-retry/$${BUILDKITE_JOB_ID}.xml"
-    artifact_paths:
-      - "artifacts/dfx-baseline-retry/*.xml"
-
   - group: ":card_index_dividers: Simple Test"
     depends_on: upload-ready-pipeline
     steps:
