@@ -134,6 +134,8 @@ def _plan_checkpoint_groups(
         raise ValueError("No DiT modules discovered for HSDP sharding")
     if int(getattr(loader.parallel_config, "tensor_parallel_size", 1)) != 1:
         raise ValueError("Pre-sharded checkpoint proxies require tensor_parallel_size=1")
+    if getattr(model, "lora_is_fused", False):
+        raise ValueError("Block-local pre_sharded weight loading does not support load-time weight fusion")
     sources = loader._get_weight_sources(model)
     expected_prefixes = {f"{name}." for name in root_names}
     available_prefixes = {source.prefix for source in sources}
@@ -188,6 +190,11 @@ def _plan_checkpoint_groups(
         if source_index is None:
             raise ValueError("Pre-sharded checkpoint proxies require dedicated DiT checkpoint sources")
         source = sources[source_index]
+        if not checkpoint_entries:
+            raise ValueError(
+                f"No compatible safetensors entries for pre_sharded source {source.prefix!r} "
+                f"in {source.model_or_path!r} with allow_patterns_overrides={source.allow_patterns_overrides!r}"
+            )
         source_names: dict[str, list[str]] = defaultdict(list)
         for name, bindings in checkpoint_entries.items():
             if group := owner(name):
