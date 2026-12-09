@@ -156,6 +156,11 @@ class Cosmos3MultiviewVFMTransformer(Cosmos3VFMTransformer):
 
     def __init__(self, *args, **kwargs) -> None:
         od_config = kwargs.get("od_config", args[0] if args else None)
+        attention_config = getattr(od_config, "diffusion_attention_config", None)
+        if getattr(attention_config, "strategy", None) is not None:
+            raise ValueError(
+                "Cosmos3 multiview uses checkpoint-defined attention and does not support attention strategies"
+            )
         deployment = _tf_config_get(od_config.tf_model_config, "multiview", {})
         super().__init__(*args, **kwargs)
         self.lidar_config = _tf_config_get(deployment, "lidar", None)
