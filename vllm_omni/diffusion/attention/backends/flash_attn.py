@@ -537,13 +537,8 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         self._kernel_variant = "fa4" if IS_FLASH_ATTN_4 else "aiter" if IS_AITER else None
         cfg = get_current_diffusion_config_or_none()
         self.fa_deterministic = bool(getattr(cfg, "fa_deterministic", False)) if cfg is not None else False
-        remaining_kwargs = dict(backend_kwargs) if backend_kwargs else {}
-        self.npu_fa_type: str | None = remaining_kwargs.pop("npu_fa_type", None)
-        if remaining_kwargs:
-            logger.warning("FlashAttentionImpl ignoring backend_kwargs: %s", list(remaining_kwargs.keys()))
-
-    def _resolved_npu_fa_type(self) -> str | None:
-        return self.npu_fa_type or os.environ.get("MINDIE_SD_FA_TYPE")
+        if backend_kwargs:
+            logger.warning("FlashAttentionImpl ignoring backend_kwargs: %s", list(backend_kwargs.keys()))
 
     def resolve_execution_path(
         self,
@@ -664,7 +659,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             if self._resolve_packed_seq_npu(query, key, extra, _packed_query_ranges(attn_metadata)) is not None:
                 path = (
                     "npu_prefix_kv_slice"
-                    if self._resolved_npu_fa_type() == "ascend_laser_attention"
+                    if os.environ.get("MINDIE_SD_FA_TYPE") == "ascend_laser_attention"
                     else "npu_packed_varlen"
                 )
             else:
@@ -1475,7 +1470,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         extra = attn_metadata.extra if attn_metadata else {}
         if extra.get("npu_attn_varlen", False):
             query_ranges = _packed_query_ranges(attn_metadata)
-            if self._resolved_npu_fa_type() == "ascend_laser_attention":
+            if os.environ.get("MINDIE_SD_FA_TYPE") == "ascend_laser_attention":
                 out = self._forward_prefix_kv_slice_npu(query, key, value, extra, query_ranges=query_ranges)
             else:
                 out = self._forward_varlen_packed_npu(query, key, value, extra, query_ranges=query_ranges)
@@ -1514,7 +1509,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             value,
             attn_mask=attention_mask,
             opt_mode="manual",
-            op_type=self._resolved_npu_fa_type() or "fused_attn_score",
+            op_type="fused_attn_score",
             layout=layout,
         )
 
@@ -1761,7 +1756,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
                 value,
                 attn_mask=None,
                 opt_mode="manual",
-                op_type=self._resolved_npu_fa_type() or "fused_attn_score",
+                op_type="fused_attn_score",  # MINDIE_SD_FA_TYPE env overrides this
                 layout=layout,
                 scale=scale,
             )

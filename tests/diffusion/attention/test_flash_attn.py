@@ -1125,27 +1125,6 @@ def test_npu_contract_prefix_dispatch(npu_contract, monkeypatch):
     torch.testing.assert_close(dense.call_args.args[1], query[:, :5])
     torch.testing.assert_close(dense.call_args.args[2], query[:, :5])
     assert dense.call_args.kwargs["attn_mask"] is None
-    assert dense.call_args.kwargs["op_type"] == "ascend_laser_attention"
-
-
-@pytest.mark.cpu
-def test_npu_contract_prefix_dispatch_via_backend_kwargs(npu_contract):
-    _, query, dense, packed = npu_contract
-    impl = FlashAttentionImpl(
-        num_heads=2,
-        head_size=4,
-        softmax_scale=0.5,
-        backend_kwargs={"npu_fa_type": "ascend_laser_attention"},
-    )
-    metadata = _real_pad_metadata()
-    _assert_platform_path(impl, "npu", query, metadata, "npu_prefix_kv_slice")
-    impl.forward_npu(query, query, query, metadata)
-    dense.assert_called_once()
-    packed.assert_not_called()
-    torch.testing.assert_close(dense.call_args.args[1], query[:, :5])
-    torch.testing.assert_close(dense.call_args.args[2], query[:, :5])
-    assert dense.call_args.kwargs["attn_mask"] is None
-    assert dense.call_args.kwargs["op_type"] == "ascend_laser_attention"
 
 
 @pytest.mark.cpu

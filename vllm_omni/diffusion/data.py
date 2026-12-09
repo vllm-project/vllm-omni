@@ -2593,7 +2593,6 @@ class AttentionSpec:
     fastvideo_vsa_precision: str = "bf16"
     sparge: SpargeAttnSpec | None = None
     block_sparse: BlockSparseSpec | None = None
-    npu_fa_type: str | None = None
     skip_calibration: dict | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
@@ -2647,15 +2646,6 @@ class AttentionSpec:
                 f"block_sparse is only supported by the {sorted(BLOCK_SPARSE_BACKENDS)} backends, but "
                 f"backend={self.backend!r}. Remove block_sparse or set a supported backend."
             )
-        if self.npu_fa_type is not None:
-            if self.backend.upper() != "FLASH_ATTN":
-                raise ValueError(
-                    f"npu_fa_type is only supported by the FLASH_ATTN backend, but backend={self.backend!r}. "
-                    "Remove npu_fa_type or set backend to FLASH_ATTN."
-                )
-            valid_npu_fa_types = ("prompt_flash_attn", "fused_attn_score", "ascend_laser_attention")
-            if self.npu_fa_type not in valid_npu_fa_types:
-                raise ValueError(f"npu_fa_type must be one of {valid_npu_fa_types}, got {self.npu_fa_type!r}.")
 
     @staticmethod
     def _coerce(value: Any, cls: type, field_name: str) -> Any:
@@ -2712,8 +2702,6 @@ class AttentionSpec:
             kw["precision"] = bs.precision
             if bs.skip_layer_indices:
                 kw["skip_layers"] = sorted(bs.skip_layer_indices)
-        if self.npu_fa_type is not None:
-            kw["npu_fa_type"] = self.npu_fa_type
 
         return kw or None
 

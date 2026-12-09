@@ -382,12 +382,7 @@
         "usp": 4,
         "ring": 1,
         "text-encoder-tp-size": 4,
-        "diffusion-attention-config": {
-          "default": {
-            "backend": "FLASH_ATTN",
-            "npu_fa_type": "ascend_laser_attention"
-          }
-        },
+        "diffusion-attention-backend": "FLASH_ATTN",
         "vae-patch-parallel-size": 4,
         "vae-parallel-mode": "tile",
         "vae-use-tiling": true,
