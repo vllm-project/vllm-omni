@@ -31,7 +31,7 @@ The AR-Diffusion runner reserves paged KV for the session.
 Install vLLM-Omni using the [installation guide](../../docs/getting_started/installation/README.md)
 and assemble the local Mini weights using [checkpoint preparation](Vidu-S3-RTX-5090.md#prepare-the-checkpoint).
 Keep `ffmpeg` and `ffprobe` on `PATH`. Put the [official sample inputs](https://github.com/shengshu-ai/Vidu-S3/tree/8bbc0e7fa769264212d85b4ab2eb1d3572b6bf85/assets)
-in `/media`, or replace that path in both the server and the client commands.
+in the locations used by the commands below.
 
 ## Avatar Mini
 
@@ -45,7 +45,7 @@ vllm serve /path/to/Vidu-S3 --omni --served-model-name vidu-s3-mini \
 ```
 
 In a second terminal on the same host, send a request and save the resulting
-audio and video.
+audio and video. The server reads the Avatar inputs from `/media`.
 
 ```bash
 python examples/online_serving/streaming_video_generation/streaming_video_client.py \
@@ -65,20 +65,26 @@ the server is started without local media access.
 
 Copy `vllm_omni/deploy/vidu_s3_mini_realtime.yaml` and set the stage's
 `model_config.model_variant` to `editing-mini`. Start the server with that copy
-as `--deploy-config` and pass the source video and the two reference images in
-the order used by the sample prompt.
+as `--deploy-config`. The client uploads the source video and reference images,
+so this command can run with the server's default media permissions. Provide
+the two reference images in the order used by the sample prompt.
 
 ```bash
 python examples/online_serving/streaming_video_generation/streaming_video_client.py \
   --model vidu-s3-mini --no-helios-distilled-preset \
   --fps 24 --num-frames 37 --width 832 --height 1248 --seed 42 \
-  --prompt "$(cat /media/editing_example_prompt.txt)" \
-  --extra-params '{"video_path":"/media/editing_example_source.mp4",
-                   "reference_image_paths":["/media/editing_example_subject.webp",
-                                            "/media/editing_example_background.png"],
-                   "backbone_resolution":"512"}' \
+  --prompt "$(cat /path/to/assets/editing_example_prompt.txt)" \
+  --source-video /path/to/assets/editing_example_source.mp4 \
+  --image-reference /path/to/assets/editing_example_subject.webp \
+  --image-reference /path/to/assets/editing_example_background.png \
+  --extra-params '{"backbone_resolution":"512"}' \
   --output editing.mp4
 ```
+
+For custom clients, set `source_video_size` in `session.start` to the size in
+bytes, then send that many bytes in binary WebSocket messages. Use
+`image_reference` for the reference images. Generation starts after the
+server receives the source video.
 
 ## Verification
 

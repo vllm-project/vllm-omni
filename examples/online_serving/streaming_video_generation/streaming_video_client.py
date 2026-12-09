@@ -200,7 +200,13 @@ def build_session_start(args: argparse.Namespace) -> dict[str, Any]:
         "prompt": args.prompt,
     }
 
-    _maybe_set(payload, "image_reference", args.image_reference)
+    source_video = getattr(args, "source_video", None)
+    image_reference = args.image_reference
+    if isinstance(image_reference, list) and image_reference and (source_video is None or len(image_reference) == 1):
+        image_reference = image_reference[-1]
+    _maybe_set(payload, "image_reference", image_reference)
+    if source_video is not None:
+        payload["source_video_size"] = source_video.stat().st_size
     _maybe_set(payload, "negative_prompt", args.negative_prompt)
     _maybe_set(payload, "width", args.width)
     _maybe_set(payload, "height", args.height)
@@ -659,6 +665,7 @@ async def receive_timeline(websocket: Any, payload: dict, commands: list[dict], 
 
 async def stream_video(args: argparse.Namespace) -> None:
     payload = build_session_start(args)
+    source_video = getattr(args, "source_video", None)
     output_path = Path(args.output)
     url = f"ws://{args.host}:{args.port}/v1/realtime/video"
     if commands_path := getattr(args, "timeline_commands", None):
@@ -690,8 +697,12 @@ async def stream_video(args: argparse.Namespace) -> None:
             heartbeat_task = asyncio.create_task(_send_heartbeats(websocket, send_lock))
             async with send_lock:
                 await websocket.send(json.dumps(payload))
+                if source_video is not None:
+                    with source_video.open("rb") as video:
+                        while chunk := video.read(1024 * 1024):
+                            await websocket.send(chunk)
             print(f"Connected: {url}")
-            print(f"Sent session.start: {json.dumps(payload, ensure_ascii=False)}")
+            print("Sent session.start")
             started_at = time.perf_counter()
             last_chunk_at = started_at
 
@@ -837,12 +848,14 @@ def parse_args() -> argparse.Namespace:
         help="Text prompt for video generation",
     )
     parser.add_argument("--output", default="streaming_video_output.mp4", help="Path for the received video bytes")
-    parser.add_argument(
+    input_mode = parser.add_mutually_exclusive_group()
+    input_mode.add_argument(
         "--timeline-commands",
         type=Path,
         metavar="FILE",
         help="Negotiate segment replacement and execute a JSON list of session.next and session.undo commands.",
     )
+    input_mode.add_argument("--source-video", type=Path, help="Upload a local source video for Vidu S3 Editing.")
     parser.add_argument("--width", type=int, default=640, help="Video width")
     parser.add_argument("--height", type=int, default=384, help="Video height")
     parser.add_argument("--size", default=None, help="Video size as WIDTHxHEIGHT; alternative to width/height")
@@ -853,8 +866,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--image-reference",
         type=_image_reference,
+        action="append",
         default=None,
-        help="First frame for image-conditioned models: a local image path or an http(s) URL.",
+        help="A local image path or http(s) URL. Repeat for two Vidu S3 Editing reference images.",
     )
     parser.add_argument("--negative-prompt", default=None, help="Negative prompt")
     parser.add_argument("--num-inference-steps", type=int, default=None, help="Number of diffusion steps")

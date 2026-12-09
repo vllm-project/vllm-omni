@@ -10,6 +10,7 @@ import queue
 import threading
 from collections.abc import AsyncGenerator, Callable
 from http import HTTPStatus
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import ANY, MagicMock
@@ -286,6 +287,65 @@ def _build_test_app(
         await handler.handle_session(websocket)
 
     return app, handler, engine_client
+
+
+def test_vidu_s3_streaming_uploads_source_video_and_ordered_references(mocker: MockerFixture):
+    parts = [b"a" * (2 * 1024**2), b"b" * (2 * 1024**2 + 1)]
+    uploaded_paths: list[Path] = []
+
+    async def generate(**kwargs):
+        path = Path(kwargs["sampling_params_list"][0].extra_args["video_path"])
+        uploaded_paths.append(path)
+        assert path.read_bytes() == b"".join(parts)
+        images = kwargs["prompt"]["multi_modal_data"]["image"]
+        assert [image.size for image in images] == [(8, 8), (16, 16)]
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"], images=[_fake_video_frames(2)], finished=True
+        )
+
+    app, _, engine = _build_test_app(mocker=mocker, streaming_chunks=[(b"encoded", True)], mock_generate=generate)
+    engine.get_diffusion_od_config.return_value = SimpleNamespace(model_class_name="ViduS3Pipeline")
+    mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video_output_stream.build_stage_sampling_params_list",
+        side_effect=lambda *args, diffusion_params, **kwargs: [diffusion_params],
+    )
+    references = [
+        {"image_url": f"data:image/jpeg;base64,{generate_synthetic_image(size, size)['base64']}"} for size in (8, 16)
+    ]
+
+    with TestClient(app) as client, client.websocket_connect("/v1/realtime/video") as ws:
+        ws.send_json(
+            {
+                "type": "session.start",
+                "prompt": "Edit this clip",
+                "source_video_size": sum(map(len, parts)),
+                "image_reference": references,
+            }
+        )
+        for part in parts:
+            ws.send_bytes(part)
+        start = ws.receive_json()
+        assert start["type"] == "video.start"
+        assert "video_path" not in start["config"].get("extra_params", {})
+        assert _receive_video_chunk(ws)[1] == b"encoded"
+        assert ws.receive_json()["type"] == "session.done"
+
+    assert len(uploaded_paths) == 1
+    assert not uploaded_paths[0].exists()
+
+
+def test_vidu_s3_streaming_rejects_upload_larger_than_declared(mocker: MockerFixture):
+    app, _, engine = _build_test_app(mocker=mocker, streaming_chunks=[], mock_generate=mocker.MagicMock())
+    engine.get_diffusion_od_config.return_value = SimpleNamespace(model_class_name="ViduS3Pipeline")
+
+    with TestClient(app) as client, client.websocket_connect("/v1/realtime/video") as ws:
+        ws.send_json({"type": "session.start", "prompt": "Edit this clip", "source_video_size": 1})
+        ws.send_bytes(b"two or more bytes")
+        error = ws.receive_json()
+
+    assert error["type"] == "error"
+    assert "source_video_size" in error["message"]
+    engine.generate.assert_not_called()
 
 
 @pytest.mark.parametrize(

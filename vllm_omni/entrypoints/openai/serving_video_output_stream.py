@@ -5,6 +5,7 @@
 Protocol:
     Client -> Server:
         {"type": "session.start", "model": "...", "prompt": "...", "format": "m4s", ...}
+        If session.start declares source_video_size, send that many source video bytes in binary messages.
         {
             "type": "session.interaction",
             "interaction": {
@@ -36,9 +37,10 @@ import time
 import uuid
 from collections.abc import AsyncGenerator, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import aclosing, suppress
+from contextlib import ExitStack, aclosing, suppress
 from http import HTTPStatus
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, cast
 
 import anyio
@@ -52,13 +54,18 @@ from vllm.logger import init_logger
 from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.async_omni_base import ABORT_TIMEOUT_S
 from vllm_omni.entrypoints.openai.errors import InvalidInputReferenceError
-from vllm_omni.entrypoints.openai.protocol.videos import VideoGenerationRequest, VideoParams
+from vllm_omni.entrypoints.openai.media_input import MAX_VIDEO_INPUT_BYTES
+from vllm_omni.entrypoints.openai.protocol.videos import ImageReference, VideoGenerationRequest, VideoParams
 from vllm_omni.entrypoints.openai.stage_params import (
     build_stage_sampling_params_list,
     get_default_sampling_params_list,
     resolve_diffusion_sampling_params,
 )
-from vllm_omni.entrypoints.openai.utils import is_video_generation_pipeline, parse_lora_requests
+from vllm_omni.entrypoints.openai.utils import (
+    is_video_generation_pipeline,
+    parse_lora_requests,
+    resolve_diffusion_od_config,
+)
 from vllm_omni.entrypoints.openai.video_api_utils import (
     FragmentedMP4VideoEncoder,
     StreamingVideoFormat,
@@ -176,6 +183,8 @@ class OmniStreamingVideoOutputHandler:
             try:
                 start = await self._receive_start(websocket)
                 if start is not None:
+                    if start[2] is not None:
+                        raise ValueError("Source video upload is unavailable in timeline sessions.")
                     await self._handle_timeline(websocket, start[0])
             except WebSocketDisconnect:
                 logger.debug("Timeline video client disconnected")
@@ -202,6 +211,8 @@ class OmniStreamingVideoOutputHandler:
         generation_done = False
         interaction_event_ids: set[str] = set()
         request: VideoGenerationRequest | None = None
+        session_files = ExitStack()
+        source_video_path: str | None = None
         # Single-slot stamp shared with the control loop: when session.stop was
         # received, so session.done can report the cancellation response latency.
         stop_received_at: list[float] = []
@@ -210,7 +221,7 @@ class OmniStreamingVideoOutputHandler:
             start = await self._receive_start(websocket)
             if start is None:
                 return
-            request, output_format = start
+            request, output_format, source_video_size = start
             pacing = request.streaming_pacing
             # Unpaced sessions keep the pre-backpressure unbounded sends.
             idle_timeout = pacing.idle_timeout_s if pacing is not None and pacing.enabled else None
@@ -222,6 +233,11 @@ class OmniStreamingVideoOutputHandler:
                     except ValueError as exc:
                         await self._send_error(websocket, str(exc))
                         return
+
+            if source_video_size is not None:
+                directory = session_files.enter_context(TemporaryDirectory(prefix="vidu-source-"))
+                source_video_path = str(Path(directory) / "source.mp4")
+                await self._receive_source_video(websocket, source_video_path, source_video_size)
 
             request_id = f"video_stream-{uuid.uuid4().hex}"
             progress = _SessionProgress()
@@ -270,7 +286,9 @@ class OmniStreamingVideoOutputHandler:
                     response_queue=response_queue,
                 )
             )
-            async for chunk, metadata in self._stream_video_bytes(request, request_id, output_format, progress):
+            async for chunk, metadata in self._stream_video_bytes(
+                request, request_id, output_format, progress, source_video_path=source_video_path
+            ):
                 if stop_event.is_set():
                     stopped = True
                     break
@@ -354,7 +372,7 @@ class OmniStreamingVideoOutputHandler:
             # ASGI disconnect cancellation can arrive after session.done, while
             # we await a child. Finish reaping every task and aborting unfinished
             # generation before leaving the session's cancellation scope.
-            with anyio.CancelScope(shield=True):
+            with anyio.CancelScope(shield=True), session_files:
                 stop_event.set()
                 if control_task is not None:
                     control_task.cancel()
@@ -459,7 +477,9 @@ class OmniStreamingVideoOutputHandler:
                 await session.close()
         await timeline.send("session.done", chunks=session.chunk_index, num_frames=timeline.frame_end, stopped=True)
 
-    async def _receive_start(self, websocket: WebSocket) -> tuple[VideoGenerationRequest, StreamingVideoFormat] | None:
+    async def _receive_start(
+        self, websocket: WebSocket
+    ) -> tuple[VideoGenerationRequest, StreamingVideoFormat, int | None] | None:
         try:
             raw = await asyncio.wait_for(websocket.receive_text(), timeout=self._start_timeout)
         except asyncio.TimeoutError:
@@ -490,10 +510,21 @@ class OmniStreamingVideoOutputHandler:
             await self._send_error(websocket, str(e))
             return None
 
+        source_video_size = msg.pop("source_video_size", None)
         request_data = self._coerce_request_data(msg)
         try:
             request = VideoGenerationRequest(**request_data)
             self._validate_local_media(request.extra_params)
+            if source_video_size is not None:
+                if type(source_video_size) is not int or source_video_size <= 0:
+                    raise ValueError("source_video_size must be a positive byte count.")
+                if MAX_VIDEO_INPUT_BYTES is not None and source_video_size > MAX_VIDEO_INPUT_BYTES:
+                    raise ValueError(f"Source video exceeds the {MAX_VIDEO_INPUT_BYTES}-byte limit.")
+                od_config = resolve_diffusion_od_config(self._engine_client)
+                if getattr(od_config, "model_class_name", None) != "ViduS3Pipeline":
+                    raise ValueError("Source video upload requires a Vidu S3 deployment.")
+                if request.video_reference is not None or (request.extra_params or {}).get("video_path"):
+                    raise ValueError("Provide source_video_size without video_reference or video_path.")
         except ValueError as e:
             await self._send_error(websocket, f"Invalid session.start: {e}")
             return None
@@ -506,7 +537,23 @@ class OmniStreamingVideoOutputHandler:
             )
             return None
 
-        return request, output_format
+        return request, output_format, source_video_size
+
+    async def _receive_source_video(self, websocket: WebSocket, path: str, size: int) -> None:
+        try:
+            with anyio.fail_after(self._stall_timeout):
+                async with await anyio.open_file(path, "wb") as output:
+                    while size:
+                        message = await websocket.receive()
+                        if message["type"] == "websocket.disconnect":
+                            raise WebSocketDisconnect(message.get("code", 1000))
+                        chunk = message.get("bytes")
+                        if not chunk or len(chunk) > size:
+                            raise ValueError("Send source video bytes matching source_video_size.")
+                        await output.write(chunk)
+                        size -= len(chunk)
+        except TimeoutError as exc:
+            raise ValueError("Timed out receiving the source video.") from exc
 
     def _validate_local_media(self, extra_params: dict[str, Any] | None) -> None:
         if not extra_params:
@@ -1037,9 +1084,13 @@ class OmniStreamingVideoOutputHandler:
         request_id: str,
         output_format: StreamingVideoFormat,
         progress: _SessionProgress,
+        *,
+        source_video_path: str | None = None,
     ) -> AsyncGenerator[tuple[bytes, dict[str, Any]], None]:
         """Yield encoded video bytes from diffusion streaming outputs."""
-        prompt, gen_params, vp = await self._build_prompt_and_sampling_params(request)
+        prompt, gen_params, vp = await self._build_prompt_and_sampling_params(
+            request, source_video_path=source_video_path
+        )
         video_codec_options = {"preset": "ultrafast", "threads": "0", "tune": "zerolatency"}
         if isinstance(request.extra_params, dict) and "video_codec_options" in request.extra_params:
             video_codec_options = request.extra_params["video_codec_options"]
@@ -1133,6 +1184,8 @@ class OmniStreamingVideoOutputHandler:
     async def _build_prompt_and_sampling_params(
         self,
         request: VideoGenerationRequest,
+        *,
+        source_video_path: str | None = None,
     ) -> tuple[OmniTextPrompt, OmniDiffusionSamplingParams, VideoParams]:
         """Build text-only diffusion inputs for the streaming endpoint."""
         prompt: OmniTextPrompt = OmniTextPrompt(prompt=request.prompt)
@@ -1145,9 +1198,19 @@ class OmniStreamingVideoOutputHandler:
             gen_params.streaming_max_output_bytes = request.streaming_pacing.max_output_bytes
             gen_params.streaming_idle_timeout_s = request.streaming_pacing.idle_timeout_s
         vp = request.resolve_video_params()
-        input_image = await self._decode_image_reference(request)
-        if input_image is not None:
-            prompt["multi_modal_data"] = {"image": input_image}
+        image_reference = request.image_reference
+        if isinstance(image_reference, list):
+            if source_video_path is None:
+                raise HTTPException(
+                    HTTPStatus.BAD_REQUEST.value, detail="image_reference must be a single image reference."
+                )
+            if not 1 <= len(image_reference) <= 2:
+                raise HTTPException(HTTPStatus.BAD_REQUEST.value, detail="Provide one or two reference images.")
+            prompt["multi_modal_data"] = {
+                "image": [await self._decode_image_reference(reference) for reference in image_reference]
+            }
+        elif image_reference is not None:
+            prompt["multi_modal_data"] = {"image": await self._decode_image_reference(image_reference)}
 
         if vp.width is not None and vp.height is not None:
             gen_params.width = vp.width
@@ -1192,15 +1255,15 @@ class OmniStreamingVideoOutputHandler:
                 )
             gen_params.extra_args.update(request.extra_params)
 
+        if source_video_path is not None:
+            gen_params.extra_args["video_path"] = source_video_path
+
         self._apply_lora(request.lora, gen_params)
         return prompt, gen_params, vp
 
     @staticmethod
-    async def _decode_image_reference(request: VideoGenerationRequest) -> Image.Image | None:
+    async def _decode_image_reference(image_reference: ImageReference) -> Image.Image:
         try:
-            image_reference = request.image_reference
-            if isinstance(image_reference, list):
-                raise InvalidInputReferenceError("image_reference must be a single image reference.")
             media_data = await decode_input_reference(
                 image_reference,
                 None,
@@ -1208,7 +1271,7 @@ class OmniStreamingVideoOutputHandler:
             )
         except InvalidInputReferenceError as exc:
             raise HTTPException(HTTPStatus.BAD_REQUEST.value, detail=str(exc)) from exc
-        if media_data is not None and not isinstance(media_data, Image.Image):
+        if not isinstance(media_data, Image.Image):
             raise HTTPException(
                 HTTPStatus.BAD_REQUEST.value,
                 detail="image_reference must resolve to an image.",
