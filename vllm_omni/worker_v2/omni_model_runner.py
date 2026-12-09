@@ -417,7 +417,12 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                     if self._omni_data_plane is not None:
                         self._omni_data_plane.close()
                 finally:
-                    super().shutdown()
+                    try:
+                        close_model = getattr(getattr(self, "model", None), "close", None)
+                        if callable(close_model):
+                            close_model()
+                    finally:
+                        super().shutdown()
 
     def _prepare_native_data_plane(self, scheduler_output: SchedulerOutput) -> None:
         plane = getattr(self, "_omni_data_plane", None)

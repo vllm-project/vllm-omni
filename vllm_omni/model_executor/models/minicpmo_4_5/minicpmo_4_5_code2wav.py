@@ -2188,6 +2188,12 @@ class MiniCPMO45Code2Wav(nn.Module):
             delta = _format_memory_delta(before, _memory_snapshot(device))
             logger.info("MiniCPM-o Code2Wav: emptied the allocator cache after precapture%s", delta)
 
+    def close(self) -> None:
+        backend = getattr(self, "backend", None)
+        close = getattr(backend, "close", None)
+        if callable(close):
+            close()
+
     def _precapture_default_prompt(self) -> None:
         """Capture the HiFT, default-voice Whole-Euler and flow-encoder graphs before serving.
 

@@ -259,6 +259,81 @@ def test_runtime_pcm_wave_matches_libsndfile_and_cpu_reference(tmp_path):
     assert read_normalized_references([(entry.cache_id, str(expected))]) is None
 
 
+def test_peer_features_blocked_publish_gc_teardown_cleans_active_link(tmp_path, monkeypatch):
+    import gc
+    import sys
+    import threading
+    from types import SimpleNamespace
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import peer_features as pf_mod
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class StubEvent:
+        def synchronize(self):
+            entered.set()
+            assert release.wait(timeout=5.0)
+
+    monkeypatch.setattr(
+        pf_mod.torch, "empty", lambda shape, dtype=None, pin_memory=False: torch.zeros(shape, dtype=dtype)
+    )
+    monkeypatch.setattr(pf_mod.torch.cuda, "current_stream", lambda _device: SimpleNamespace(record_event=StubEvent))
+    monkeypatch.setattr(pf_mod, "save_file", lambda _host, path: pf_mod.Path(path).write_bytes(b"ok"))
+
+    unraisable = []
+    old_hook = sys.unraisablehook
+    sys.unraisablehook = unraisable.append
+    try:
+        peer = pf_mod.PeerFeatures(tmp_path, 0, 2)
+        peer_dir = peer.directory
+        writer = peer.writer
+        active_link = tmp_path / "active-0"
+        assert active_link.is_symlink()
+
+        key = "runtime-ref-" + "b" * 24 + "-24000"
+        source = (torch.ones(1, 3, dtype=torch.long), torch.randn(1, 4), torch.randn(1, 2, 4))
+        peer.publish(key, source)
+        assert entered.wait(timeout=5.0)
+
+        # Drop the only external reference while _finish is running on the writer thread.
+        del peer
+        gc.collect()
+        release.set()
+        for thread in list(getattr(writer, "_threads", ())):
+            thread.join(timeout=5.0)
+        gc.collect()
+
+        assert unraisable == []
+        assert not active_link.is_symlink()
+        assert not active_link.exists()
+        assert not peer_dir.exists()
+    finally:
+        release.set()
+        sys.unraisablehook = old_hook
+
+
+def test_peer_features_explicit_close_via_code2wav(tmp_path):
+    from types import SimpleNamespace
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.peer_features import PeerFeatures
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import MiniCPMO45Code2Wav
+
+    peer = PeerFeatures(tmp_path, 0, 2)
+    active_link = tmp_path / "active-0"
+    peer_dir = peer.directory
+    assert active_link.is_symlink()
+
+    backend = SimpleNamespace(_peer_features=peer, _reference_frontend_workers=None, _cpu_prompt_pool=None)
+    backend.close = lambda: BatchedToken2Wav.close(backend)
+    model = SimpleNamespace(backend=backend)
+    MiniCPMO45Code2Wav.close(model)
+
+    assert not active_link.is_symlink()
+    assert not peer_dir.exists()
+
+
 @pytest.mark.cpu
 def test_batch_retries_an_unavailable_prefetched_reference(mocker):
     from concurrent.futures import Future

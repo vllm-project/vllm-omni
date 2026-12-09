@@ -25,7 +25,11 @@ def _cleanup_peer_features(
     directory: Path,
     local: tempfile.TemporaryDirectory,
 ) -> None:
-    writer.shutdown(wait=True, cancel_futures=True)
+    on_writer = threading.current_thread() in getattr(writer, "_threads", ())
+    try:
+        writer.shutdown(wait=not on_writer, cancel_futures=True)
+    except RuntimeError:
+        writer.shutdown(wait=False, cancel_futures=True)
     try:
         if active_link.is_symlink() and active_link.resolve() == directory.resolve():
             active_link.unlink(missing_ok=True)
