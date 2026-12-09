@@ -11,7 +11,7 @@ from vllm_omni.diffusion.layers import indexed_modulation as im
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
-_DEVICE = torch.device("npu:0")
+_DEVICE = torch.device("cpu:0")
 
 
 @pytest.fixture(autouse=True)
