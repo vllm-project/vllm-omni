@@ -16,11 +16,17 @@ from vllm_omni.engine.duplex.contracts import (
     duplex_resource_request_belongs_to_session,
 )
 from vllm_omni.engine.duplex.plugin import DuplexDataPlane, DuplexDataPlaneContext
-from vllm_omni.model_executor.common.request_outputs import coerce_int, first_completion, multimodal_output
+from vllm_omni.model_executor.common.request_outputs import (
+    coerce_int,
+    first_completion,
+    multimodal_output,
+    sample_rate_hz,
+)
 from vllm_omni.model_executor.common.request_outputs import coerce_int_list as _coerce_int_list
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import INTERRUPTION_KEY, MiniCPMO45DuplexPolicy
 from vllm_omni.model_executor.models.minicpmo_4_5.handoff import TEXT_WITHOUT_AUDIO_KEY
 from vllm_omni.outputs.duplex import get_duplex_output_decision
+from vllm_omni.sample_rate import MissingSampleRateError
 
 logger = init_logger(__name__)
 
@@ -368,17 +374,24 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
 
         raw_audio_samples = _audio_num_samples(raw_audio)
         offset_before = self.audio_offset(request_id)
-        sample_rate_hz = _sample_rate_hz(mm_output)
-        audio_chunks = list(
-            self._encode_audio_chunks_with_duration(
-                raw_audio,
-                sample_rate_hz=sample_rate_hz,
-                request_id=request_id,
-                turn_id=output_turn_id if output_turn_id is not None else context.turn_id,
-                response_format=context.response_format,
-                speed=context.speed,
+        # The rate is required only once audio actually ships; zero-audio
+        # sparse steps legally carry none.
+        if _ships_raw_audio(raw_audio):
+            # The rate is required only once audio actually ships; zero-audio
+            # sparse steps legally carry none.
+            sample_rate_hz = _require_sample_rate_hz(mm_output)
+            audio_chunks = list(
+                self._encode_audio_chunks_with_duration(
+                    raw_audio,
+                    sample_rate_hz=sample_rate_hz,
+                    request_id=request_id,
+                    turn_id=output_turn_id if output_turn_id is not None else context.turn_id,
+                    response_format=context.response_format,
+                    speed=context.speed,
+                )
             )
-        )
+        else:
+            audio_chunks = []
         stage_turn_end = _bool_metadata(mm_output, ("turn_end", "end_of_turn"), default=False)
         terminal_turn_state = request_state.turn(output_turn_id) if request_state is not None else None
         audio_cache_epoch = _first_metadata_int(mm_output, "duplex_audio_cache_epoch")
@@ -869,6 +882,8 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
         speed: float | None,
     ) -> Iterator[tuple[str, int]]:
         if isinstance(audio_data, list):
+            if not audio_data:
+                return
             for value in audio_data:
                 encoded = self._encode_audio(value, sample_rate_hz, response_format, speed)
                 if encoded:
@@ -1033,6 +1048,18 @@ def _token_ids_from(value: object, start: int) -> tuple[int, list[int]]:
     return len(ids), ids[start:]
 
 
+def _ships_raw_audio(audio: object) -> bool:
+    """Whether a raw audio payload carries samples (sparse steps stay False)."""
+    if audio is None:
+        return False
+    if isinstance(audio, (list, tuple)):
+        return bool(audio)
+    numel = getattr(audio, "numel", None)
+    if callable(numel):
+        return numel() > 0
+    return True
+
+
 def _audio_num_samples(audio_data: object) -> int | None:
     try:
         import torch
@@ -1090,21 +1117,19 @@ def _bool_metadata(
     return default
 
 
-def _sample_rate_hz(mm_output: dict[str, object]) -> int:
-    sr_raw = mm_output.get("sr")
-    if sr_raw is None:
-        sr_raw = mm_output.get("sample_rate_hz", mm_output.get("sample_rate"))
-    meta = mm_output.get("meta")
-    if sr_raw is None and isinstance(meta, dict):
-        sr_raw = meta.get("sr") or meta.get("sample_rate_hz") or meta.get("sample_rate")
-    if sr_raw is None:
-        sr_raw = mm_output.get("meta.sr") or mm_output.get("meta.sample_rate_hz") or mm_output.get("meta.sample_rate")
-    if hasattr(sr_raw, "item"):
-        try:
-            return int(sr_raw.item())
-        except Exception:
-            return 24000
-    return int(sr_raw) if isinstance(sr_raw, (int, float)) else 24000
+def _require_sample_rate_hz(mm_output: dict[str, object]) -> int:
+    """The advertised audio sample rate, raising when audio shipped without one.
+
+    Zero-audio sparse steps legally carry no rate, so this is resolved only
+    once the caller knows the output carries samples to encode; the flat
+    ``sr`` key is the MiniCPM code2wav contract (``minicpmo_4_5_code2wav.py``).
+    """
+    rate = sample_rate_hz(mm_output)
+    if rate is None:
+        raise MissingSampleRateError(
+            "MiniCPM-Omni duplex audio carried no sample rate; the model must emit 'sr' on its multimodal output"
+        )
+    return rate
 
 
 def _audio_text_marks(mm_output: dict[str, object]) -> list[dict[str, object]]:
