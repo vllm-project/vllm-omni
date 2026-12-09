@@ -253,7 +253,12 @@ def causal_conv_forward(self: WanCausalConv3d, x: torch.Tensor, cache_x: torch.T
         cache_frames = 0 if history is None else history.shape[2]
         key = _conv_verdict_key(self, x, cache_frames)
         verdicts = _SPATIAL_PAD_VERDICTS.setdefault(self, {})
-        if verdicts.get(key, True):
+        # Probe before assembling anything, as the kernel arm above does. An
+        # unverified shape whose probe is declined for memory, or fails, must not
+        # reach the temporal concat: those allocations sit outside the probe's OOM
+        # handler, so an OOM there would abort decode instead of falling back, and
+        # an unrecorded verdict would repeat them on every later call.
+        if _time_assembly_allowed(self, x, history, self.bias, verdicts, key):
             temporal_padding = list(padding)
             if history is not None:
                 x = torch.cat([history.to(x.device), x], dim=2)

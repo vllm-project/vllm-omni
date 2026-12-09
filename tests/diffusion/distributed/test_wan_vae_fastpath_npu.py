@@ -76,3 +76,46 @@ def test_causal_conv_internal_spatial_padding_is_bitwise_exact(
     assert len(verdicts) == 1
     assert next(iter(verdicts.values()))
     assert torch.equal(fp.causal_conv_forward(conv, x, cache), expected)
+
+
+@hardware_test(res={"npu": "A3"}, num_cards=1)
+@torch.no_grad()
+def test_declined_probe_assembles_nothing_and_falls_back(monkeypatch) -> None:
+    """A probe declined for memory must not reach the spatial-padding fast path.
+
+    The temporal concat and ``F.pad`` of that path sit outside the probe's OOM
+    handler, so assembling before the verdict is known would turn a shortage
+    into an aborted decode instead of a fall back to the reference formulation.
+    An unverified shape must also not be retried through the fast arm on every
+    later call, so nothing may be recorded when the probe does not run.
+    """
+    conv = WanCausalConv3d(2, 2, (3, 3, 3), padding=(1, 1, 1)).to(device="npu", dtype=torch.float32).eval()
+    x = torch.randn(1, 2, 2, 6, 8, device="npu", dtype=torch.float32)
+    history = torch.randn(1, 2, 2, 6, 8, device="npu", dtype=torch.float32)
+
+    monkeypatch.setattr(fp, "_probe_fits", lambda *a, **k: False)
+    fast_calls: list[bool] = []
+    real_fast = fp._conv_with_spatial_padding
+    monkeypatch.setattr(
+        fp,
+        "_conv_with_spatial_padding",
+        lambda *a, **k: (fast_calls.append(True), real_fast(*a, **k))[1],
+    )
+    # The reference formulation concatenates too, so count its allocations and
+    # require the declined call to make no more than that.
+    counts = {"n": 0}
+    real_cat = torch.cat
+    monkeypatch.setattr(
+        torch, "cat", lambda tensors, **kw: (counts.__setitem__("n", counts["n"] + 1), real_cat(tensors, **kw))[1]
+    )
+    fp._SPATIAL_PAD_VERDICTS.pop(conv, None)
+
+    expected = WanCausalConv3d.forward(conv, x, history)
+    reference_cats = counts["n"]
+    counts["n"] = 0
+    got = fp.causal_conv_forward(conv, x, history)
+
+    assert not fast_calls, "a declined shape must not reach the spatial-padding fast path"
+    assert counts["n"] == reference_cats, "the declined shape was assembled more than the reference formulation does"
+    assert not fp._SPATIAL_PAD_VERDICTS.get(conv), "a skipped probe must record no verdict"
+    assert torch.equal(got, expected)
