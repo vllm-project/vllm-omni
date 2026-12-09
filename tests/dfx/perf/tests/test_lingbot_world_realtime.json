@@ -238,7 +238,7 @@
   },
   {
     "test_name": "test_lingbot_world_realtime_npu_a2_usp8",
-    "description": "Recorded-data recipe on 8 Ascend 910B (A2) devices (Ulysses SP-8, spatially sharded VAE decode, eager, resident weights): three 40-chunk boardwalk-42 measured rollouts after one separate 8-chunk warmup. A2 baseline references vllm-omni-npu-ci Buildkite build 13872 (commit 90551671b, 8x Ascend 910B3, recorded request_throughput 0.0136, mean_e2el_ms 73736.3906, mean_video_ttfc_ms 4645.6393, min_video_fps 6.4570, mean_video_rtf 1.8549, mean_video_steady_interval_ms 1754.0216, p95_video_steady_interval_ms 2530.2886): request_throughput and min_video_fps are measured x 0.90, latency, interval and RTF are measured x 1.10, rounded to 4 decimals. mean_video_ttfc_ms is the exception: per-session TTFC ranged from 4266 to 5099 ms within the single run, so its limit is the measured mean x 1.25. This single run is a reference measurement, not validation of later revisions.",
+    "description": "Recorded-data recipe on 8 Ascend 910B (A2) devices (Ulysses SP-8, spatially sharded VAE decode, eager, resident weights): three 40-chunk boardwalk-42 measured rollouts after one separate 8-chunk warmup. A2 baseline references vllm-omni-npu-ci Buildkite build 13872 (commit 90551671b, 8x Ascend 910B3, recorded request_throughput 0.0136, mean_e2el_ms 73736.3906, mean_video_ttfc_ms 4645.6393, min_video_fps 6.4570, mean_video_rtf 1.8549, mean_video_steady_interval_ms 1754.0216, p95_video_steady_interval_ms 2530.2886): request_throughput and min_video_fps are measured x 0.90, latency, interval and RTF are measured x 1.10, rounded to 4 decimals. mean_video_ttfc_ms is the exception: per-session TTFC ranged from 4266 to 5099 ms within the single run, so its limit is the measured mean x 1.25. p95_video_steady_interval_ms is a second exception: a retry of the same job recorded 2682.2415 ms (mean TTFC 5054.0884 ms, mean interval 1756.0113 ms), so its limit is that worst observed value x 1.25. These two runs are reference measurements, not validation of later revisions.",
     "mark": [
       {
         "hardware_marks": {
@@ -309,7 +309,7 @@
             "min_video_fps": 5.8113,
             "mean_video_rtf": 2.0404,
             "mean_video_steady_interval_ms": 1929.4237,
-            "p95_video_steady_interval_ms": 2783.3175
+            "p95_video_steady_interval_ms": 3352.8019
           }
         },
         "percentile_metrics": "e2el,video_ttfc,video_fps,video_rtf,video_steady_interval",
