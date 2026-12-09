@@ -26,9 +26,11 @@ pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"np
 
 
 @pytest.mark.parametrize("mismatch", [None, "hidden", "kv"])
-@pytest.mark.parametrize("thinker", [False, True], ids=["talker", "thinker-ngram"])
-def test_prefill_qualifies_before_replay(monkeypatch, mismatch, thinker):
-    length = prefill_graph.THINKER_PREFILL_LENGTHS.start if thinker else 7
+@pytest.mark.parametrize(
+    ("thinker", "length", "bucket"),
+    [(False, 7, 32), (False, 33, 64), (True, prefill_graph.THINKER_PREFILL_LENGTHS.start, None)],
+)
+def test_prefill_qualifies_before_replay(monkeypatch, mismatch, thinker, length, bucket):
     output = torch.ones(length, 4, dtype=torch.bfloat16)
     cache = torch.zeros_like(output)
     metadata = Mock(
@@ -42,6 +44,7 @@ def test_prefill_qualifies_before_replay(monkeypatch, mismatch, thinker):
     )
 
     def reference(**kwargs):
+        assert context.skip_compiled is not thinker
         cache.fill_(2 if mismatch == "kv" else 1)
         return output
 
@@ -102,11 +105,12 @@ def test_prefill_qualifies_before_replay(monkeypatch, mismatch, thinker):
     options = {"thinker": thinker}
     first = prefill_graph.run_prefill(runner, inputs, batch, descriptor, **options)
     assert first is output and model.call_count == 1
-    assert captures == [32 if not thinker else None]
+    assert captures == [bucket]
+    assert context.skip_compiled is False
     second = prefill_graph.run_prefill(runner, inputs, batch, descriptor, **options)
     if mismatch:
         if not thinker:
-            assert runner._disabled_prefill_buckets == {32}
+            assert runner._disabled_prefill_buckets == {bucket}
         else:
             assert runner._exact_prefill_disabled
         assert second is None
@@ -124,13 +128,14 @@ def test_prefill_qualifies_before_replay(monkeypatch, mismatch, thinker):
             batch.num_tokens_after_padding = next_length
             output = torch.ones(next_length, 4, dtype=torch.bfloat16)
             cache = torch.zeros_like(output)
-            runner._exact_prefill_graphs[32].kv = [("layer", cache)]
+            runner._exact_prefill_graphs[bucket].kv = [("layer", cache)]
             inputs.update(inputs_embeds=output, positions=torch.arange(next_length))
             assert prefill_graph.run_prefill(runner, inputs, batch, descriptor, **options) is output
-            assert captures == [32]
+            assert captures == [bucket]
+            assert context.skip_compiled is False
             replay = prefill_graph.run_prefill(runner, inputs, batch, descriptor, **options)
             assert torch.equal(replay, output)
-            assert replay.data_ptr() != runner._exact_prefill_graphs[32].hidden.data_ptr()
+            assert replay.data_ptr() != runner._exact_prefill_graphs[bucket].hidden.data_ptr()
             assert model.call_count == 2
 
 
@@ -238,7 +243,7 @@ def test_compact_projection_uses_wide_frame_positions(rows, frame):
         (13, 256, True, None),
         (14, 256, False, None),
         (14, 256, True, None),
-        (16, 512, False, None),
+        (16, None, False, None),
         (8, 256, False, "hidden"),
         (16, 256, False, "kv"),
     ],
@@ -284,7 +289,7 @@ def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity,
             self.slots = torch.arange(rows)
             self.kv = kv
             if rows > 8:
-                assert args[-3:] == (rows, wide_capacity, tokens)
+                assert args[-3:] == (rows, wide_capacity or 512, tokens)
 
         def prepare_step(self, *args):
             pass

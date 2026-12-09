@@ -50,6 +50,23 @@ def _minicpmo_mixed_long_prefill(config: VllmConfig, batch: AscendInputBatch) ->
     return bool(long_prefill.any() and (~prefill).any())
 
 
+def _install_talker_static_kernel_blacklist() -> None:
+    from vllm_ascend.compilation import compiler_interface
+
+    set_blacklist = compiler_interface._set_static_kernel_blacklist
+    if getattr(set_blacklist, "_minicpmo_talker_blacklist", False) is True:
+        return
+
+    def set_talker_blacklist(blacklist):
+        if "ScatterPaKvCache" not in blacklist:
+            blacklist = [*blacklist, "ScatterPaKvCache"]
+        set_blacklist(blacklist)
+
+    setattr(set_talker_blacklist, "_minicpmo_talker_blacklist", True)
+    compiler_interface._set_static_kernel_blacklist = set_talker_blacklist
+    logger.info("MiniCPM-o Talker static kernel keeps ScatterPaKvCache on the default path")
+
+
 class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
     """Ascend Thinker and Talker execution policy."""
 
@@ -59,15 +76,7 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             install_minicpmo_shared_kv(cfg)
         architectures = getattr(getattr(cfg, "model_config", None), "architectures", None) or []
         if cfg is not None and is_minicpmo_talker(cfg):
-            from vllm_ascend.compilation import compiler_interface
-
-            set_blacklist = compiler_interface._set_static_kernel_blacklist
-
-            def set_talker_blacklist(blacklist):
-                set_blacklist([*blacklist, "ScatterPaKvCache"])
-                logger.info("MiniCPM-o Talker static kernel keeps ScatterPaKvCache on the default path")
-
-            compiler_interface._set_static_kernel_blacklist = set_talker_blacklist
+            _install_talker_static_kernel_blacklist()
         if (
             any("MiniCPMO45" in str(a) for a in architectures)
             and os.environ.get("VLLM_OMNI_STATIC_SHAPE_V2", "1") == "1"

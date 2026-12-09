@@ -416,19 +416,30 @@ def test_legacy_options_override_inherited_new_names(monkeypatch, tmp_path) -> N
     assert extra["secondary_vocoder_tight_memory"] is True
 
 
-def test_legacy_global_routing_options_keep_stage_ownership() -> None:
+@pytest.mark.parametrize(
+    ("stage_options", "expected_route"),
+    [
+        ({"generation_min_batch_size": 4}, "adaptive_secondary"),
+        ({"replica_routing_policy": "default"}, "default"),
+        ({"minicpmo_vocoder_replica_route": "default"}, "default"),
+    ],
+)
+def test_legacy_global_routing_options_keep_stage_ownership(stage_options, expected_route) -> None:
     overrides = normalize_pipeline_cli_overrides(
         MINICPMO_4_5_PIPELINE,
         {
             "additional_config": {
                 "minicpmo_talker_replica_route": "half",
                 "minicpmo_vocoder_replica_route": "adaptive_secondary",
+                "encoder_max_npu_graphs": 4,
             },
-            "stage_2_additional_config": {"replica_routing_policy": "default"},
+            "stage_2_additional_config": stage_options,
         },
     )
-    assert overrides["stage_1_additional_config"]["replica_routing_policy"] == "half"
-    assert overrides["stage_2_additional_config"]["replica_routing_policy"] == "default"
+    assert overrides["additional_config"] == {"encoder_max_npu_graphs": 4}
+    assert overrides["stage_1_additional_config"] == {"replica_routing_policy": "half", "encoder_max_npu_graphs": 4}
+    expected = {key: value for key, value in stage_options.items() if key == "generation_min_batch_size"}
+    assert overrides["stage_2_additional_config"] == {**expected, "replica_routing_policy": expected_route}
 
 
 @pytest.mark.parametrize(("cards", "code2wav_device"), [(2, "1"), (3, "2")])

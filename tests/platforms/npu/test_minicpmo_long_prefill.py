@@ -81,3 +81,19 @@ def test_kstep_talker_prefill_skips_compile_for_graph_reference_and_fallback(
     assert replay_graph.called is (not native_duplex and not enforce_eager)
     assert runner._kstep_ran_last is (expected is None)
     assert not context.skip_compiled
+
+
+def test_talker_static_kernel_blacklist_is_idempotent(monkeypatch):
+    from vllm_ascend.compilation import compiler_interface
+
+    setter = Mock()
+    monkeypatch.setattr(compiler_interface, "_set_static_kernel_blacklist", setter)
+    minicpmo_runner._install_talker_static_kernel_blacklist()
+    wrapped = compiler_interface._set_static_kernel_blacklist
+    minicpmo_runner._install_talker_static_kernel_blacklist()
+    assert compiler_interface._set_static_kernel_blacklist is wrapped
+    wrapped(["existing"])
+    setter.assert_called_once_with(["existing", "ScatterPaKvCache"])
+    setter.reset_mock()
+    wrapped(["ScatterPaKvCache"])
+    setter.assert_called_once_with(["ScatterPaKvCache"])

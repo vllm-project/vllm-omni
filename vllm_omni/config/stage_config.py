@@ -199,18 +199,26 @@ def normalize_pipeline_cli_overrides(
     """Translate pipeline-owned global CLI aliases into stage-scoped overrides."""
     normalized = dict(cli_overrides)
     if pipeline.deploy_config_key_aliases or pipeline.stage_deploy_config_key_aliases:
-        global_options = normalized.get("additional_config")
-        if isinstance(global_options, Mapping):
-            for stage_id, aliases in pipeline.stage_deploy_config_key_aliases.items():
-                stage_key = f"stage_{stage_id}_additional_config"
-                if normalized.get(stage_key) is None and any(legacy in global_options for legacy in aliases):
-                    normalized[stage_key] = global_options
         for key, value in normalized.items():
             match = _STAGE_OVERRIDE_PATTERN.fullmatch(key)
             override_name = match[2] if match else key
             if override_name == "additional_config" and isinstance(value, Mapping):
                 scoped_stage = int(match[1]) if match else None
                 normalized[key] = _normalize_stage_deploy_options(dict(value), pipeline, scoped_stage)
+        global_options = normalized.get("additional_config")
+        if isinstance(global_options, dict):
+            stage_options = {
+                stage_id: {legacy: global_options.pop(legacy) for legacy in aliases if legacy in global_options}
+                for stage_id, aliases in pipeline.stage_deploy_config_key_aliases.items()
+            }
+            for stage_id, options in stage_options.items():
+                if not options:
+                    continue
+                stage_key = f"stage_{stage_id}_additional_config"
+                explicit = normalized.get(stage_key)
+                if explicit is None or isinstance(explicit, Mapping):
+                    _normalize_stage_deploy_options(options, pipeline, stage_id)
+                    normalized[stage_key] = {**options, **(global_options if explicit is None else explicit)}
     selected_stage_id = normalized.get("stage_id") if normalized.get(SERVE_CLI_SCOPE_KEY) else None
     for source, (stage_id, target) in pipeline.stage_cli_aliases.items():
         invalid_stage_keys = [

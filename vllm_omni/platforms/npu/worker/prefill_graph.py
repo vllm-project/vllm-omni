@@ -210,12 +210,13 @@ def run_prefill(runner, model_inputs, batch, desc, *, thinker=False):
         or model_inputs.get("intermediate_tensors") is not None
     ):
         return None
-    metadata = get_forward_context().attn_metadata if thinker else runner.model_state.attn_metadata
+    context = get_forward_context()
+    metadata = context.attn_metadata if thinker else runner.model_state.attn_metadata
     if isinstance(metadata, list) and len(metadata) == 1:
         metadata = metadata[0]
     if not isinstance(metadata, dict) or not metadata:
         return None
-    if not isinstance(get_forward_context().slot_mapping, dict):
+    if not isinstance(context.slot_mapping, dict):
         return None
     if thinker:
         target_layers = getattr(runner, "_thinker_prefill_target_attention", None)
@@ -292,7 +293,7 @@ def run_prefill(runner, model_inputs, batch, desc, *, thinker=False):
                 bucket=bucket,
             )
         else:
-            if thinker and graph.skip_compiled != get_forward_context().skip_compiled:
+            if thinker and graph.skip_compiled != context.skip_compiled:
                 return None
             if any(x.attn_mask is not metadata[name].attn_mask for name, x in graph.metadata.items()):
                 return None
@@ -314,7 +315,15 @@ def run_prefill(runner, model_inputs, batch, desc, *, thinker=False):
         return tree_map(torch.clone, live_hidden)
     slot_indices = _read_indices(metadata)
     captured_kv = _kv_rows(graph.kv, slot_indices)
-    expected = runner.model(**model_inputs)
+    if thinker:
+        expected = runner.model(**model_inputs)
+    else:
+        previous = context.skip_compiled
+        context.skip_compiled = True
+        try:
+            expected = runner.model(**model_inputs)
+        finally:
+            context.skip_compiled = previous
     actual_leaves, expected_leaves = tree_leaves(live_hidden), tree_leaves(expected)
     hidden_match = len(actual_leaves) == len(expected_leaves) and all(
         torch.equal(actual, baseline) for actual, baseline in zip(actual_leaves, expected_leaves, strict=True)
