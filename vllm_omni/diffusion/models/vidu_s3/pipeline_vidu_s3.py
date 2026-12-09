@@ -71,6 +71,7 @@ from vllm_omni.diffusion.models.interface import (
     SupportImageInput,
 )
 from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.diffusion.utils.media_utils import ChunkedMP4Encoder
 from vllm_omni.diffusion.worker.input_batch import InputBatch
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.diffusion.worker.utils import StepRequestState
@@ -104,6 +105,7 @@ from .utils import (
     ViduS3AvatarRefinerRequest,
     ViduS3EditingBackboneRequest,
     ViduS3EditingRefinerRequest,
+    ascend_avatar_acceleration,
     parse_prompt_timeline,
     watermark_frames,
 )
@@ -262,6 +264,11 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         validate_parallelism(od_config, self.variant)
 
         self.device = get_local_device()
+        self.ascend_avatar_fast = False
+        if self.task == "avatar" and self.device.type == "npu" and not od_config.step_execution:
+            from vllm_omni.platforms.npu.models.vidu_s3 import supports_avatar_acceleration
+
+            self.ascend_avatar_fast = supports_avatar_acceleration(self.device)
         self.loaded = False
         self.ar_grid_tokens = cfg.get("ar_diffusion_max_grid_tokens", 1152)
         if od_config.step_execution and (type(self.ar_grid_tokens) is not int or self.ar_grid_tokens <= 0):
@@ -350,7 +357,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         # ── audio components (Avatar only) ────────────────────────────────────
         if self.task == "avatar" and conditioning_rank:
-            self.audio_vae = DacAudioVAE(self.model_root / "audio_vae")
+            audio_device = self.text_encoder_device if self.ascend_avatar_fast else torch.device("cpu")
+            self.audio_vae = DacAudioVAE(self.model_root / "audio_vae", device=audio_device)
             local_w2v = self.model_root / "local" / "wav2vec"
             w2v_path = str(local_w2v) if local_w2v.is_dir() else HF_WAV2VEC
             self.speech_encoder = Wav2Vec2Encoder(w2v_path, device=self.device)
@@ -491,6 +499,14 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
     # ── forward ──────────────────────────────────────────────────────────────
 
     def forward(self, request: DiffusionRequestBatch) -> DiffusionOutput:
+        if self.ascend_avatar_fast:
+            from vllm_omni.platforms.npu.models.vidu_s3 import fast_runtime_settings
+
+            with ascend_avatar_acceleration(), fast_runtime_settings():
+                return self._forward(request)
+        return self._forward(request)
+
+    def _forward(self, request: DiffusionRequestBatch) -> DiffusionOutput:
         self.ensure_loaded()
         if request.is_dummy_run():
             return DiffusionOutput(output=None)
@@ -625,11 +641,29 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             self.backbone = None
             self.release()
 
-        video_frames = self.refine_and_decode(windows=windows, rollout=rollout)
+        sample_rate = AUDIO_SAMPLE_RATE if self.task == "avatar" else None
+        encoder = None
+        if self.ascend_avatar_fast and rollout.output_rank:
+            w, h = canvas_size(float(RESOLUTION_PRESETS[payload["resolution"]]), payload["aspect"])
+            assert rollout.soundtrack is not None
+            encoder = ChunkedMP4Encoder(
+                width=2 * w,
+                height=2 * h,
+                fps=VIDEO_FPS,
+                crf="18",
+                audio_waveform=rollout.soundtrack.cpu().float().numpy(),
+                audio_sample_rate=AUDIO_SAMPLE_RATE,
+            )
+        try:
+            video_frames = self.refine_and_decode(windows=windows, rollout=rollout, encoder=encoder)
+            if encoder is not None:
+                return encoder.finish(), sample_rate
+        finally:
+            if encoder is not None:
+                encoder.abort()
         if not rollout.output_rank:
             return None, None
 
-        sample_rate = AUDIO_SAMPLE_RATE if self.task == "avatar" else None
         return (
             encode_mp4(
                 torch.cat(video_frames, dim=2),
@@ -645,6 +679,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         *,
         windows: list[torch.Tensor],
         rollout: _ViduS3Rollout,
+        encoder: ChunkedMP4Encoder | None = None,
     ) -> list[torch.Tensor]:
         """Refine and causally decode every backbone window.
 
@@ -659,7 +694,11 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             for index, lr in enumerate(windows):
                 frames = self._refine_window(rollout, lr, index, last=index + 1 == len(windows))
                 if rollout.output_rank and frames.size(2):
-                    video_frames.append(frames.cpu())
+                    if encoder is None:
+                        video_frames.append(frames.cpu())
+                    else:
+                        rgb = frames[0].permute(1, 2, 3, 0).clamp(-1, 1).mul(127.5).add(127.5).byte().cpu().numpy()
+                        encoder.push(rgb)
         finally:
             self.refiner = self.vae = None
             self.release()
@@ -916,8 +955,8 @@ def validate_parallelism(od_config: OmniDiffusionConfig, variant: str) -> None:
         if parallel.tensor_parallel_size != 4 or parallel.world_size != 4:
             raise ValueError(
                 "Vidu S3 Pro shards a request over its tensor-parallel group: run it with "
-                f"tensor_parallel_size=4 on 4 GPUs, got tensor_parallel_size="
-                f"{parallel.tensor_parallel_size} over {parallel.world_size} GPUs"
+                f"tensor_parallel_size=4 on 4 devices, got tensor_parallel_size="
+                f"{parallel.tensor_parallel_size} over {parallel.world_size} devices"
             )
         return
     if parallel.world_size != parallel.sequence_parallel_size:
@@ -925,7 +964,7 @@ def validate_parallelism(od_config: OmniDiffusionConfig, variant: str) -> None:
             "Vidu S3 Mini shards a request over its sequence-parallel group: keep tensor_parallel_size, "
             "pipeline_parallel_size, cfg_parallel_size and data_parallel_size at 1 and pass every GPU "
             f"to ulysses_degree, got a sequence group of {parallel.sequence_parallel_size} over "
-            f"{parallel.world_size} GPUs"
+            f"{parallel.world_size} devices"
         )
     if parallel.ring_degree != 1 or parallel.allgather_degree != 1:
         raise ValueError("Vidu S3 Mini supports ulysses_degree only: leave ring_degree and allgather_degree at 1")

@@ -31,24 +31,22 @@ only (see [Thinker-only full duplex](#thinker-only-full-duplex)); audio requests
 are rejected.
 
 The deploy config auto-loads via `--omni`.
-The default `vllm_omni/deploy/minicpmo_4_5.yaml` keeps all three stages on
-logical device 0 with memory budgets of 55%, 15%, and 18%, leaving headroom
-for runtime kernels such as the HiFi-GAN vocoder's cuDNN workspace. The
-profile admits at most four sequences per stage and bounds Talker context
-to 4096 tokens. For throughput,
-`minicpmo_4_5_2gpu.yaml` gives the Thinker
-GPU 0 (90%) and colocates the Talker (55%) and Code2Wav (35%) on GPU 1. That
-profile admits at most four concurrent sequences per stage.
+On CUDA, the default `vllm_omni/deploy/minicpmo_4_5.yaml` places all three
+stages on GPU 0. The two-device Duplex profile puts Thinker on GPU 0 and
+shares GPU 1 between Talker and Code2Wav. Its CUDA scheduling limits are
+64, 64 and 16 sequences per stage, respectively.
 
 | deploy config | GPUs | Notes |
 | --- | --- | --- |
 | `minicpmo_4_5.yaml` (default) | 1 | Memory-constrained compatibility layout. |
-| `minicpmo_4_5_2gpu.yaml` | 2 | Recommended continuous-batching layout; Talker and Code2Wav share GPU 1. |
+| `minicpmo_4_5_2device.yaml` | 2 | Recommended continuous-batching layout; Talker and Code2Wav share GPU 1. |
 | `minicpmo_4_5_3gpu.yaml` | 3 | One GPU per stage. |
 | `minicpmo_4_5_8x4090.yaml` | 8 | Full 8x4090 layout. |
 
-Every profile sets `session_mode: duplex`, so native full-duplex is served
-from the same process as `/v1/chat/completions`.
+The profiles above serve native Duplex and ordinary HTTP chat. For Turn-only
+HTTP serving, use `minicpmo_4_5_turn.yaml` on CUDA or
+`minicpmo_4_5_2device_turn.yaml` on two Ascend devices. Both enable Thinker
+Ngram and KV prefix caching on their respective platforms.
 
 The split pipeline preserves native-duplex epoch/turn identity, segment text,
 turn completion, reference voice, and terminal-audio metadata through
