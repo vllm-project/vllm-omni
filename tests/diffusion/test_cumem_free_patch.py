@@ -22,8 +22,23 @@ EMPTY_HANDLE: tuple[int, int, int, list[int]] = (*HANDLE[:3], [])
 PTR = HANDLE[2]
 
 
+@pytest.fixture(params=["module", "class"])
+def allocator_api(request, monkeypatch):
+    for name in ("unmap_and_release", "create_and_map", "release_cpu_backup"):
+        hook = getattr(CuMemAllocator, "_" + name, None)
+        if hook is None:
+            hook = getattr(cumem_module, name)
+        if request.param == "class":
+            monkeypatch.setattr(CuMemAllocator, "_" + name, staticmethod(hook), raising=False)
+            monkeypatch.delattr(cumem_module, name, raising=False)
+        else:
+            monkeypatch.setattr(cumem_module, name, hook, raising=False)
+            monkeypatch.delattr(CuMemAllocator, "_" + name, raising=False)
+    return (CuMemAllocator, "_") if request.param == "class" else (cumem_module, "")
+
+
 @pytest.fixture(params=[pytest.param(False, id="cuda"), pytest.param(True, id="rocm")])
-def allocator(request, monkeypatch):
+def allocator(request, monkeypatch, allocator_api):
     allocator = CuMemAllocator.__new__(CuMemAllocator)
     allocator.pointer_to_data = {}
     monkeypatch.setattr(CuMemAllocator, "instance", allocator)
@@ -31,6 +46,27 @@ def allocator(request, monkeypatch):
     calls = []
     monkeypatch.setattr(cumem_module, "python_unmap_and_release", lambda *h: calls.append(("unmap", h)))
     monkeypatch.setattr(cumem_module, "python_create_and_map", lambda *h: calls.append(("map", h)))
+    owner, prefix = allocator_api
+
+    def release_backup(backup):
+        calls.append(("release_backup", backup))
+
+    monkeypatch.setattr(
+        owner,
+        prefix + "release_cpu_backup",
+        staticmethod(release_backup) if prefix else release_backup,
+    )
+
+    def unpatched_free_callback(self, ptr):
+        raise AssertionError("The allocator patch did not install")
+
+    monkeypatch.setattr(CuMemAllocator, "_python_free_callback", unpatched_free_callback)
+    monkeypatch.setattr(cumem_module, "cumem_available", True)
+    allocator.synchronizations = []
+    monkeypatch.setattr(omni_patch.torch.accelerator, "synchronize", allocator.synchronizations.append)
+    omni_patch._patch_cumem_free_callback_cuda()
+
+    allocator.unmap_and_release = getattr(allocator, "_unmap_and_release") if prefix else cumem_module.unmap_and_release
     allocator.calls = calls
     return allocator, request.param
 
@@ -39,7 +75,7 @@ def test_swept_block_is_releasable_when_torch_frees_it(allocator):
     allocator, is_rocm = allocator
     allocator.pointer_to_data[PTR] = AllocationData(HANDLE, "weights")
     # use_memory_pool() exit sweep: untrack, then unmap the idle segment.
-    cumem_module.unmap_and_release(allocator._python_free_callback(PTR))
+    allocator.unmap_and_release(allocator._python_free_callback(PTR))
     assert PTR not in allocator.pointer_to_data
 
     # The MemPool still caches the block and frees it again on release.
@@ -64,7 +100,7 @@ def test_asleep_block_is_releasable_on_free(allocator):
 def test_sleep_unmap_of_tracked_block_is_not_recorded_as_swept(allocator):
     allocator, _ = allocator
     allocator.pointer_to_data[PTR] = AllocationData(HANDLE, "weights")
-    cumem_module.unmap_and_release(HANDLE)
+    allocator.unmap_and_release(HANDLE)
 
     assert not allocator.__dict__.get("_omni_swept_handles")
 
@@ -100,14 +136,19 @@ def test_shutdown_retirement_drains_mapped_and_asleep_blocks(allocator):
     assert allocator.calls == expected_calls
 
 
-def test_shutdown_retirement_keeps_failed_unmap_tracked(allocator, monkeypatch):
+def test_shutdown_retirement_keeps_failed_unmap_tracked(allocator, monkeypatch, allocator_api):
     allocator, _ = allocator
     allocator.pointer_to_data[PTR] = AllocationData(HANDLE, "weights")
 
     def fail_unmap(*_handle):
         raise RuntimeError("unmap failed")
 
-    monkeypatch.setattr(cumem_module, "unmap_and_release", fail_unmap)
+    owner, prefix = allocator_api
+    monkeypatch.setattr(
+        owner,
+        prefix + "unmap_and_release",
+        staticmethod(fail_unmap) if prefix else fail_unmap,
+    )
 
     with pytest.raises(RuntimeError, match="unmap failed"):
         omni_patch.release_cumem_allocations_for_shutdown(allocator)
@@ -120,3 +161,49 @@ def test_unknown_pointer_still_raises(allocator):
     allocator, _ = allocator
     with pytest.raises(KeyError):
         allocator._python_free_callback(PTR)
+
+
+def test_mapped_block_free_synchronizes_before_returning_handle(allocator):
+    allocator, _ = allocator
+    allocator.pointer_to_data[PTR] = AllocationData(HANDLE, "weights")
+
+    assert allocator._python_free_callback(PTR) == HANDLE
+    assert allocator.synchronizations == [HANDLE[0]]
+    assert PTR not in allocator.pointer_to_data
+    assert allocator.calls == []
+
+
+def test_free_releases_cpu_backup(allocator):
+    allocator, _ = allocator
+    backup = object()
+    data = AllocationData(HANDLE, "weights", cpu_backup_tensor=backup)
+    allocator.pointer_to_data[PTR] = data
+
+    assert allocator._python_free_callback(PTR) == HANDLE
+    assert allocator.calls == [("release_backup", backup)]
+    assert data.cpu_backup_tensor is None
+
+
+@pytest.mark.parametrize("is_asleep", [False, True])
+def test_shutdown_releases_cpu_backup(allocator, is_asleep):
+    allocator, _ = allocator
+    backup = object()
+    data = AllocationData(HANDLE, "weights", is_asleep=is_asleep, cpu_backup_tensor=backup)
+    allocator.pointer_to_data[PTR] = data
+
+    assert omni_patch.release_cumem_allocations_for_shutdown(allocator) == HANDLE[1]
+    expected_calls = [] if is_asleep else [("unmap", HANDLE)]
+    assert allocator.calls == [*expected_calls, ("release_backup", backup)]
+    assert data.cpu_backup_tensor is None
+    assert allocator.get_current_usage() == 0
+
+
+def test_patch_installation_is_idempotent(allocator, allocator_api):
+    owner, prefix = allocator_api
+    callback = CuMemAllocator._python_free_callback
+    unmap = getattr(owner, prefix + "unmap_and_release")
+
+    omni_patch._patch_cumem_free_callback_cuda()
+
+    assert CuMemAllocator._python_free_callback is callback
+    assert getattr(owner, prefix + "unmap_and_release") is unmap
