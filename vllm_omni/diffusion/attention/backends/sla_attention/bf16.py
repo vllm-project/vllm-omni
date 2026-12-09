@@ -7,6 +7,7 @@ from torch import nn
 from vllm.logger import init_logger
 
 from .block_map import protected_block_mask
+from .linear import linear_correction
 
 logger = init_logger(__name__)
 
@@ -57,10 +58,6 @@ class MindIESDBF16SLA(nn.Module):
         )
         q_feature = self.feature_map_q(q).contiguous().to(torch.bfloat16)
         k_feature = self.feature_map_k(k).contiguous().to(torch.bfloat16)
-        kv = k_feature.transpose(-1, -2) @ v
-        denominator = 1e-5 + (q_feature * k_feature.sum(dim=-2, keepdim=True)).sum(dim=-1, keepdim=True)
-        linear = (q_feature @ kv) / denominator
-        with torch.amp.autocast("npu", dtype=torch.bfloat16):
-            linear = self.proj_l(linear)
+        linear = linear_correction(q_feature, k_feature, v, self.proj_l)
         logger.info_once("Executed MindIE-SD BF16 SparseLinearAttention with explicit block mask")
         return (sparse + linear).to(q.dtype)
