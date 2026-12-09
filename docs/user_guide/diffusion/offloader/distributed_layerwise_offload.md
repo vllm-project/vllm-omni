@@ -138,7 +138,7 @@ transfer to be `rank-local`.
 ## MiniMax-H3-Image exact AdaLN staging
 
 Native, unquantized MiniMax-H3-Image can combine its existing exact AdaLN
-projection cache with rank-local DLO on CUDA at TP2, USP1 and DP1. Enable this
+projection cache with rank-local DLO on CUDA at TP1 or TP2, USP1 and DP1. Enable this
 combination explicitly:
 
 ```bash
@@ -151,15 +151,20 @@ headroom. The projection weights remain on CPU under model-owned staging.
 DLO transfers and retains the other block weights. Registered checkpoint
 names and the native BF16 projection on cache misses are preserved.
 
+At TP1, the image pipeline prepares missing AdaLN projections before denoising.
+Each needed projection is staged once for missing timestep groups that fit
+in the cache, using each group's original shape and precision. Text-to-image
+and editing use their actual timestep groups, including reference conditioning.
 Exact warm hits avoid projection weight transfers. A first request, changed
-weights or an uncovered timestep embedding can execute additional staging and
+weights, or an uncovered timestep embedding can execute additional staging and
 synchronization, so measure both first-request and warmed latency. Host RAM
 must accommodate the pinned projection masters. The ordinary image DiT stays
 eager while its VAE can retain CUDA graphs.
 
-This composition requires the exact cache and HWR disabled. AllGather, HSDP,
-quantization, ordinary layerwise DiT offload, loader-owned mmap plans and
-other model/topology combinations remain unsupported. Standalone AdaLN
+This composition uses ordinary CPU weight loading and requires the exact cache
+and HWR disabled. AllGather, HSDP, quantization, ordinary layerwise DiT offload,
+loader-owned mmap plans, and other model/topology combinations remain
+unsupported. Standalone AdaLN
 offload and its SM120 automatic default retain their existing policy.
 
 For the qualified CPU-AdaLN image configuration, retaining core device backing
