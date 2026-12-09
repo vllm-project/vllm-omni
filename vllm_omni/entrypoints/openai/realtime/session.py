@@ -123,6 +123,11 @@ class AudioFullDuplexSessionState:
         return float(speed) if isinstance(speed, int | float) else 1.0
 
     @property
+    def watermarking(self) -> bool | None:
+        value = (self.config.model_extra or {}).get("watermarking")
+        return value if isinstance(value, bool) else None
+
+    @property
     def reasoning_effort(self) -> str | None:
         reasoning = self.config.reasoning
         return reasoning.effort if reasoning is not None else None
