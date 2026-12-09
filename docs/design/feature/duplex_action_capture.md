@@ -137,7 +137,10 @@ response scope carries its index from its bind, so a response cancelled before
 its first payload still claims its late unit; a listening scope is opened in the
 ledger when its first append is submitted, so a bind that lands before that
 append's payload still seals it with its index and the late payload folds back.
-Beyond a set's first unit the straggler must continue that set's last unit.
+Beyond a set's first unit the straggler must continue that set's last unit. A
+late unit of a set already spilled is dropped and counted in the ledger's
+`dropped_stragglers` (once per unit) and one engine warning per dropped payload; it never folds into
+another scope, so the trainer sees the spilled set as it was sealed.
 
 Each record set carries flat token-level arrays (`token_ids`, `logprobs`,
 `action_kinds`, `reason_codes`, `stream_names`), per-unit columns
@@ -167,7 +170,7 @@ commit flush that submits buffered audio for the first time is `client`: the
 model has not seen it before. The trainer replays engine-injected units, so
 only the engine can report them.
 
-Retention is bounded and nothing is dropped. The ledger holds the open scope
+Retention is bounded and no sealed set is dropped. The ledger holds the open scope
 plus the most recently sealed one; before every non-forced seal the session
 spills the oldest sealed set into the manager-side terminal cache. The cache
 entry's deadline (300 s by default) is refreshed by every spill and by the
@@ -316,7 +319,8 @@ generator map is the sampling metadata's own.
   per-action provenance kept per action, a unit in flight when its scope seals
   folding back into that set (listening at a bind, response at a cancel, a
   response cancelled before its first payload, a listening payload landing after
-  a bind), the four seal statuses,
+  a bind), a late unit of a spilled scope dropped and counted, a payload whose
+  scope index matches no open or sealed scope rejected, the four seal statuses,
   retention overflow without a sink, the wire roundtrip.
 - `tests/engine/duplex/test_action_capture_session.py`: the real manager,
   runner and model channel against scripted stage outputs — capture off
@@ -324,7 +328,8 @@ generator map is the sampling metadata's own.
   listening scope's negative serial, a response's bind count) and the seed
   each drained set derives from it, records reach the post-close drain with
   forced kinds and engine-origin units, each forced action's own provenance,
-  validation failure closes the session, close
+  validation failure closes the session, a late unit of a spilled scope dropped
+  with one warning and never folded into the next response, close
   mid-response returns the partial set, a multi-turn episode spills and drains
   every set in order, the cancel and interruption funnels own their statuses,
   admission rejection, `session.update` immutability.

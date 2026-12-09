@@ -6,8 +6,9 @@
 Validation failure is session-fatal. The ledger retains one open plus one sealed
 scope; the engine spills older sealed sets into the manager's terminal cache
 before every non-forced seal. Close, interruption and cancel seal the partial
-set with the status of the funnel that ended it. Mutated only on the
-orchestrator loop, so no locking.
+set with the status of the funnel that ended it. A unit still in flight for a
+spilled scope is dropped and counted, never folded into another scope. Mutated
+only on the orchestrator loop, so no locking.
 """
 
 from __future__ import annotations
@@ -120,8 +121,9 @@ class SessionActionLedger:
         self._input_annotations: dict[int, deque[tuple[int, str, str, int | None]]] = {}
         # Sealed scope keys outlive collection: a payload for one is invalid.
         self._sealed_keys: set[str] = set()
-        # ``(last_seq, last_unit_index, response_index)`` of each sealed scope.
-        self._sealed_cursors: dict[str, tuple[int | None, int | None, int | None]] = {}
+        # ``(last_seq, last_unit_index, response_index, epoch)`` of each sealed scope.
+        self._sealed_cursors: dict[str, tuple[int | None, int | None, int | None, int]] = {}
+        self._dropped_stragglers = 0
         self._listening_seals = 0
 
     # ---- engine-side annotations (no payload involved) ----
@@ -232,7 +234,7 @@ class SessionActionLedger:
         input_modality: str = "",
         input_commit_ns: int | None = None,
     ) -> int:
-        """Validate and fold one capture payload into the scope's units; returns the scope unit index.
+        """Validate and fold one capture payload into the scope's units; returns the unit's index in its scope.
 
         ``decode_unit_payload`` owns schema validation; this method owns ordering: the
         model-asserted ``seq`` is strictly monotone per scope and ``unit_index`` monotone
@@ -240,6 +242,7 @@ class SessionActionLedger:
         decode steps: the first opens the unit's row, the rest extend its columns, and the
         unit keeps its first step's input annotation and emission time. Every check runs
         before any state changes, so a rejected payload leaves the ledger as it was.
+        Returns ``-1`` for a straggler of a spilled scope, which is dropped and counted.
         """
         record = decode_unit_payload(payload)
         if record["session_id"] != self._session_id:
@@ -257,6 +260,8 @@ class SessionActionLedger:
         unit_index = int(record["unit_index"])
         seed = record.get("effective_seed")
         seed = None if seed is None else int(seed)
+        payload_index = record.get("response_index")
+        scope_index = None if payload_index is None else int(payload_index)
         target = self._open
         if (
             target is not None
@@ -265,6 +270,10 @@ class SessionActionLedger:
         ):
             # The scope that will receive this payload exists: check against it before
             # anything is stored, so a rejected step cannot leave its tokens behind.
+            if scope_index is not None and target.response_index is not None and scope_index != target.response_index:
+                raise ActionLedgerError(
+                    f"capture payload scope index {scope_index} contradicts open scope index {target.response_index}"
+                )
             if target.last_seq is not None and seq <= target.last_seq:
                 raise ActionLedgerError(
                     f"capture payload seq {seq} is not after {target.last_seq} in scope "
@@ -278,9 +287,8 @@ class SessionActionLedger:
             if seed is not None and target.effective_seed is not None and target.effective_seed != seed:
                 raise ActionLedgerError(f"capture payload seed {seed} contradicts scope seed {target.effective_seed}")
         scope = self._require_open(epoch=epoch, response_id=response_id, turn_id=turn_id)
-        payload_index = record.get("response_index")
-        if payload_index is not None and scope.response_index is None:
-            scope.response_index = int(payload_index)
+        if scope_index is not None and scope.response_index is None:
+            scope.response_index = scope_index
         last = scope.units[-1] if scope.units else None
         scope.last_seq = seq
         offset = len(scope.token_ids)
@@ -343,7 +351,9 @@ class SessionActionLedger:
         not that of any scope now open. It continues the sealed scope's last
         unit, or opens the first unit of a scope that sealed before any payload
         landed. ``None`` means this payload is not that straggler. Only a sealed
-        set still in the retention window can be reached.
+        set still in the retention window can be extended; a straggler of a set
+        already spilled is dropped and counted, returning ``-1``: the spilled
+        set stays as it was sealed and no other scope takes the unit.
         """
         payload_index = record.get("response_index")
         if payload_index is None:
@@ -361,7 +371,7 @@ class SessionActionLedger:
         unit_index = int(record["unit_index"])
         for key in reversed(self._sealed):
             sealed = self._sealed[key]
-            last_seq, last_unit, scope_index = self._sealed_cursors.get(key, (None, None, None))
+            last_seq, last_unit, scope_index, _ = self._sealed_cursors[key]
             if sealed.epoch != epoch or scope_index != payload_index:
                 continue
             if seed is not None and sealed.effective_seed is not None and sealed.effective_seed != seed:
@@ -383,8 +393,16 @@ class SessionActionLedger:
                 last_unit=last_unit,
                 seed=seed,
             )
-            self._sealed_cursors[key] = (seq, unit_index, payload_index)
+            self._sealed_cursors[key] = (seq, unit_index, payload_index, epoch)
             return self._sealed[key].num_units() - 1
+        for key, (_last_seq, last_unit, scope_index, scope_epoch) in self._sealed_cursors.items():
+            if key in self._sealed or scope_epoch != epoch or scope_index != payload_index:
+                continue
+            if last_unit is None or unit_index != last_unit:
+                self.claim_input_unit(epoch)
+                self._dropped_stragglers += 1
+            self._sealed_cursors[key] = (seq, unit_index, payload_index, epoch)
+            return -1
         return None
 
     def _extend_sealed(
@@ -510,6 +528,7 @@ class SessionActionLedger:
             scope.last_seq,
             None if last is None else last.unit_index,
             scope.response_index,
+            scope.epoch,
         )
         self._sealed_keys.add(key)
 
@@ -569,6 +588,14 @@ class SessionActionLedger:
     @property
     def has_open_scope(self) -> bool:
         return self._open is not None
+
+    @property
+    def dropped_stragglers(self) -> int:
+        """Units that landed for a scope already spilled; each was dropped, not recorded.
+
+        A unit spans consecutive payload steps sharing one unit index; it counts once.
+        """
+        return self._dropped_stragglers
 
 
 __all__ = [

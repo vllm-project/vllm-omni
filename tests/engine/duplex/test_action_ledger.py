@@ -601,6 +601,52 @@ def test_first_payload_of_a_response_cancelled_before_any_payload_joins_its_seal
     )
 
 
+def test_straggler_of_a_spilled_scope_is_dropped_not_folded_into_the_open_scope() -> None:
+    """A late unit of a sealed set already spilled lands in no other scope.
+
+    Its scope index is still sealed, so it cannot seed the open response; its
+    input annotation leaves with it, so the response's own unit keeps its own.
+    """
+    ledger = SessionActionLedger(session_id="s1")
+    ledger.bind_response("r1", epoch=0, turn_id=1, response_index=1)
+    ledger.note_input_unit(0, 1, modality="audio", origin="client", commit_ns=1)
+    ledger.seal_for_cancel()
+    spilled = ledger.pop_oldest_sealed()
+    assert (spilled.response_id, spilled.status, spilled.num_units()) == ("r1", "truncated_cancel", 0)
+    ledger.open_listening_scope(-1, epoch=0, turn_id=2)
+    ledger.bind_response("r2", epoch=0, turn_id=2, response_index=2)
+    ledger.note_input_unit(0, 2, modality="audio", origin="client", commit_ns=2)
+    late = _payload(seq=1, seed=capture_seed(7, 0, 1), response_index=1, token_ids=(12,))
+    assert ledger.ingest(late, epoch=0, turn_id=2, response_id="r2", stage_id=0, input_modality="") == -1
+    assert ledger.has_open_scope is True
+    assert ledger.open_scope_response_id == "r2"
+    assert ledger.dropped_stragglers == 1
+    later_step = _payload(seq=2, unit_index=1, seed=capture_seed(7, 0, 1), response_index=1, token_ids=(14,))
+    assert ledger.ingest(later_step, epoch=0, turn_id=2, response_id="r2", stage_id=0, input_modality="") == -1
+    assert ledger.dropped_stragglers == 1
+    own = _payload(seq=3, seed=capture_seed(7, 0, 2), response_index=2, token_ids=(13,))
+    assert ledger.ingest(own, epoch=0, turn_id=2, response_id="r2", stage_id=0, input_modality="") == 0
+    ledger.seal_for_close()
+    [listening, response] = ledger.take_terminal_sets()
+    assert (listening.response_id, listening.num_units()) == (None, 0)
+    assert (response.response_id, response.token_ids, response.num_units()) == ("r2", (13,), 1)
+    assert (response.effective_seed, response.input_commit_ns) == (capture_seed(7, 0, 2), (2,))
+
+
+def test_payload_whose_scope_index_contradicts_the_open_scope_is_invalid() -> None:
+    """A payload stamped under a scope that is neither open nor sealed belongs to no scope the ledger knows."""
+    ledger = SessionActionLedger(session_id="s1")
+    ledger.bind_response("r2", epoch=0, turn_id=1, response_index=2)
+    with pytest.raises(ActionLedgerError, match="scope index 3 contradicts open scope index 2") as exc_info:
+        ledger.ingest(
+            _payload(seq=1, response_index=3), epoch=0, turn_id=1, response_id="r2", stage_id=0, input_modality=""
+        )
+    assert exc_info.value.code == "action_capture_invalid"
+    ledger.seal_active_response("r2")
+    [set_] = ledger.take_terminal_sets()
+    assert set_.num_units() == 0
+
+
 def test_late_listening_steps_keep_their_per_action_provenance() -> None:
     """A straggler folds into the sealed set's last unit or opens a new one; either way its entry lands on its own action."""
     ledger = SessionActionLedger(session_id="s1")

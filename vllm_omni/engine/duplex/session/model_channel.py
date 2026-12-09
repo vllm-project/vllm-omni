@@ -963,7 +963,8 @@ class ModelChannel:
 
         A step the producer marked as not unit-bearing may carry no payload. A
         unit-bearing step without one lost it in transit, terminal or not. An
-        invalid payload closes the session either way.
+        invalid payload closes the session either way. A unit that lands for a
+        scope already spilled is dropped with one warning; the session records on.
         """
         session = self._ctx.session
         actions = session.actions
@@ -986,7 +987,7 @@ class ModelChannel:
             )
             return
         try:
-            actions.ingest(
+            index = actions.ingest(
                 payload,
                 epoch=expected_epoch,
                 turn_id=item.context.identity.fence.turn_id,
@@ -996,6 +997,15 @@ class ModelChannel:
             )
         except (ActionLedgerError, ActionPayloadError) as exc:
             await self._fail_action_capture(str(exc))
+        else:
+            if index < 0:
+                logger.warning(
+                    "duplex action capture payload dropped: its sealed scope was spilled: "
+                    "session=%s stage=%s request=%s",
+                    session.session_id,
+                    item.stage_id,
+                    item.request_id,
+                )
 
     async def _fail_action_capture(self, message: str, *, code: str | None = None) -> None:
         error_code = code if code is not None else "action_capture_invalid"

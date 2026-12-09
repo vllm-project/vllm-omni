@@ -28,6 +28,7 @@ from typing import Any
 
 import pytest
 
+from tests.engine.duplex.test_minicpmo_window_plugin import _stub_tokenizer
 from tests.engine.duplex.test_session_runner import (
     LISTEN_TOKEN_ID,
     SESSION_ID,
@@ -423,6 +424,66 @@ async def test_cancel_before_the_first_response_payload_folds_that_payload_into_
         assert cancelled.num_units() == 1
         assert cancelled.unit_offsets == (0, 1)
         assert cancelled.input_origins == ("client",)
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_late_unit_of_a_spilled_scope_is_dropped_not_folded_into_the_next_response(
+    monkeypatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The cancel-before-first-payload case with one more seal in between.
+
+    A text append binds its response at submission; the cancel ends that response
+    before its first unit lands; the next text append's bind seals the cancel's
+    listening scope and spills the cancelled response's empty set. The late unit
+    then finds no retained set to fold into: it is dropped and counted, never
+    recorded as the next response's first unit.
+    """
+    _stub_tokenizer(monkeypatch)
+    h = await open_capture_harness()
+    try:
+        events = await h.run(commands.AppendText(text="First question."))
+        first_response = h.session.active_response_id
+        request_id = h.stage0_request_id()
+        events += await h.run(commands.CancelResponse(event_id="evt_cancel"))
+        events += await h.run(commands.AppendText(text="Second question."))
+        second_response = h.session.active_response_id
+        with caplog.at_level(logging.WARNING):
+            events += await h.deliver_and_settle(
+                _speak_output(request_id, token_id=20),
+                stage_id=0,
+                segment_finished=False,
+                capture_payload=_drawn_payload(h, seq=1, submission=0, token_ids=(20,)),
+            )
+            events += await h.deliver_and_settle(
+                listen_output(request_id),
+                stage_id=0,
+                segment_finished=True,
+                capture_payload=_drawn_payload(h, seq=2, submission=1, unit_index=2),
+            )
+            events += await h.deliver_and_settle(
+                _speak_output(request_id, token_id=21),
+                stage_id=0,
+                segment_finished=False,
+                capture_payload=_drawn_payload(h, seq=3, submission=2, unit_index=3, token_ids=(21,)),
+            )
+        assert "error" not in types(events), events
+        assert [_stamped_scope(h, i) for i in range(len(h.port.submissions))] == [1, -1, 2]
+        assert h.session.actions.dropped_stragglers == 1
+        dropped = [
+            record.getMessage()
+            for record in caplog.records
+            if SESSION_ID in record.getMessage() and "action capture payload dropped" in record.getMessage()
+        ]
+        assert len(dropped) == 1, caplog.records
+        sets = await drain_after_close(h)
+        assert [(set_.response_id, set_.status, set_.token_ids, set_.effective_seed) for set_ in sets] == [
+            (second_response, "truncated_close", (21,), capture_seed(7, 0, 2)),
+            (None, "completed", (11, LISTEN_TOKEN_ID), capture_seed(7, 0, -1)),
+            (first_response, "truncated_cancel", (), None),
+        ]
+        assert next(set_ for set_ in sets if set_.response_id == first_response).num_units() == 0
     finally:
         await close_harness(h)
 
