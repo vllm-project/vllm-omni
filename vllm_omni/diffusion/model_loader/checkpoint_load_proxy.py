@@ -25,10 +25,12 @@ from vllm_omni.diffusion.distributed.hsdp import (
     HSDPShardContext,
     _hsdp_mixed_precision_policy,
     _unshardable_parameters,
+    finalize_hsdp_root,
     prepare_hsdp_shard_context,
     shard_hsdp_module,
+    validate_hsdp_shard_layers,
 )
-from vllm_omni.diffusion.model_loader.host_weight_plan import _build_source_map, _record_binding
+from vllm_omni.diffusion.model_loader.host_weight_plan import build_checkpoint_source_plan
 from vllm_omni.diffusion.offloader.module_collector import PipelineModules
 
 if TYPE_CHECKING:
@@ -139,11 +141,8 @@ def _plan_checkpoint_groups(
         raise ValueError("Pre-sharded checkpoint proxies require dedicated DiT checkpoint sources")
     if missing := expected_prefixes - available_prefixes:
         raise ValueError(f"Pre-sharded checkpoint sources are missing DiT prefixes: {sorted(missing)}")
-    remap_fn = getattr(type(model), "_remap_ckpt_key", None)
-    if not callable(remap_fn):
-        remap_fn = getattr(model, "remap_checkpoint_key", None)
     groups: dict[str, _LoadGroup] = {}
-    for name, root in zip(root_names, roots):
+    for name, root in zip(root_names, roots, strict=True):
         conditions = getattr(root, "_hsdp_shard_conditions", None)
         if not conditions:
             raise ValueError(f"Model {type(root).__name__} has no _hsdp_shard_conditions defined")
@@ -179,18 +178,27 @@ def _plan_checkpoint_groups(
             )
     planned: frozenset[str] = frozenset().union(*(group.required_names for group in groups.values()))
     loader._check_no_unplanned_meta_tensors(model, planned)
-    for source in sources:
-        checkpoint_entries = _build_source_map(
-            sources=(source,),
-            model_path=None,
-            remap_fn=remap_fn if callable(remap_fn) else None,
-        )
+    _, source_maps = build_checkpoint_source_plan(
+        model,
+        dit_modules=tuple(zip(root_names, roots, strict=True)),
+        sources=sources,
+        model_path=None,
+    )
+    for source_index, checkpoint_entries in source_maps:
+        if source_index is None:
+            raise ValueError("Pre-sharded checkpoint proxies require dedicated DiT checkpoint sources")
+        source = sources[source_index]
         source_names: dict[str, list[str]] = defaultdict(list)
-        for name, (checkpoint_key, filename) in checkpoint_entries.items():
+        for name, bindings in checkpoint_entries.items():
             if group := owner(name):
+                if len(bindings) != 1:
+                    raise ValueError(f"Multiple checkpoint entries map to {name!r}: {bindings}")
                 # Keep the originating component, not just its files: adapter
                 # selection uses its prefix and component quantization config.
-                _record_binding(group.checkpoint_entries, name, checkpoint_key, filename)
+                binding = bindings[0]
+                previous = group.checkpoint_entries.setdefault(name, binding)
+                if previous != binding:
+                    raise ValueError(f"Multiple checkpoint entries map to {name!r}: {previous} and {binding}")
                 source_names[group.name].append(name)
         for name, tensor_names in source_names.items():
             groups[name].checkpoint_sources.append((source, sorted(tensor_names)))
@@ -392,9 +400,10 @@ def _process_and_shard_group(
         if callable(validate):
             prefix = f"{group.name}."
             validate({key.removeprefix(prefix) for key in loaded if key.startswith(prefix)})
-    shard_hsdp_module(module, context)
-    if module is root:
+        finalize_hsdp_root(root, context)
         root.eval()
+    else:
+        shard_hsdp_module(module, context)
 
 
 @torch.no_grad()
@@ -412,6 +421,11 @@ def load_with_checkpoint_proxies(
     loaders and backend postprocessing. Completed real shards replace proxies;
     the final group for each DiT handles weights outside its decoder blocks.
     """
+    _, roots = discovered.outermost_dits()
+    for root in roots:
+        validate_hsdp_shard_layers(root, hsdp_config)
+    if hsdp_config.hsdp_shard_layers > 0:
+        raise ValueError("Partial HSDP is unsupported with block-local pre_sharded weight loading")
     groups, planned = _plan_checkpoint_groups(loader, model, discovered)
     use_tqdm_on_load = loader.load_config.use_tqdm_on_load
     proxies, proxy_context = _load_checkpoint_shards(

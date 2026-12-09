@@ -1,54 +1,47 @@
 # Pre-sharded HSDP loading
 
 Use `--use-hsdp --hsdp-shard-size 8 --hsdp-weight-load-strategy pre_sharded`
-to load checkpoint values into sharded proxies before preparing each real
-transformer block. Set the shard size to the available GPU count (or configure replication explicitly).
-The default strategy, `full`, retains the existing load-then-shard behavior.
-The same `hsdp_weight_load_strategy` option is available through Python and stage
-engine configuration.
+to read rank-local slices from Hugging Face safetensors checkpoints. Set the
+shard size to the available GPU count (or configure replication explicitly).
+The default strategy, `full`, loads weights before sharding them. The same
+`hsdp_weight_load_strategy` option is available through Python and stage engine
+configuration.
 
-Each rank reads rank-local slices of checkpoint tensors, including packed integer
-weights such as NVFP4; only scalar tensors are replicated. This avoids
-materializing a full CPU copy of the checkpoint and redundant checkpoint I/O.
-Real transformer blocks are materialized, processed and sharded one at a time:
-during loading each rank holds its checkpoint slices for every DiT group plus
-at most one gathered block.
+Pre-sharded loading requires the default diffusion pipeline loader, supported
+checkpoint key mappings, and checkpoint access on every worker. Tensor
+parallelism and LoRA are unsupported. `num_weight_load_threads` controls the
+safetensors reader's threads per rank.
 
-The pre-sharded strategy reads rank-local slices from ordinary Hugging Face
-safetensors checkpoints into FSDP-owned proxy storage. No converted checkpoint is
-required. Cosmos 3 and Cosmos 3 Edge transformer blocks release their initialized
-parameter storage to meta as they are constructed; nonpersistent buffers retain
-their values.
-For construction-time memory optimization, use Cosmos 3/Edge's block-by-block
-meta release as the reference implementation. This is the model's responsibility;
-the loader does not release initial model storage before loading proxies.
-Encoders and VAEs follow their existing loading paths.
+Models that opt in to block-local loading, including the Cosmos 3 family, load
+checkpoint-layout weights through sharded proxies. Models that use the direct
+path read rank-local slices into the real model's sharded storage. That path
+requires an unquantized checkpoint with matching runtime shapes and dtypes.
 
-Checkpoint tensors are loaded into sharded proxies in checkpoint layout. For each
-block selected by `_hsdp_shard_conditions`, the loader gathers its proxy tensors,
-applies the ordinary loader's checkpoint adapters, loads and postprocesses the
-real block's weights, then applies FSDP sharding. Adapters use the component's
-quantization configuration and run before `convert_checkpoint_tensor`.
-Finally, it loads and processes the remaining DiT root weights and shards the root.
+## Block-local weight loading
 
-This strategy requires the default diffusion pipeline loader, complete dedicated
-transformer checkpoint sources, and supported checkpoint key mappings.
-Tensor parallelism and LoRA are unsupported. Every worker needs checkpoint access.
-`num_weight_load_threads` controls the safetensors reader's threads per rank.
+Each DiT root opts in with `_hsdp_pre_sharded_block_load = True` after its
+block-local loading has been verified. This path requires dedicated DiT
+checkpoint sources and the default HSDP layer layout (`hsdp_shard_layers=-1`).
 
-## Model-specific weight loading
+Each rank reads its checkpoint slices into proxies with the checkpoint's dtypes
+and shapes. The loader gathers one proxy group at a time, applies the source's
+checkpoint adapter and tensor conversions, loads the real weights, and runs
+post-load processing before sharding the real group. The adapter runs before
+`convert_checkpoint_tensor`. This order allows online FP8 to quantize the
+materialized BF16 block and allows a serialized quantization adapter to consume
+its checkpoint scales. The last group for each DiT holds its remaining weights.
 
-Each DiT root must opt in with `_hsdp_pre_sharded_block_load = True` once its
-block-local loading has been verified (Cosmos 3 and its Edge and Multiview
-variants do). Other models are rejected before any checkpoint read.
+Groups follow `_hsdp_shard_conditions`, then the remaining DiT root. Models can
+release initialized parameter storage to meta one block at a time during
+construction, as Cosmos 3 and Edge do. Nonpersistent buffers and initialized
+optional parameters keep their values. Encoders and VAEs follow their existing
+loading paths.
 
-Weights are loaded independently for each module selected by
-`_hsdp_shard_conditions` (typically transformer blocks), then for the remaining
-DiT root parameters. Keep model-specific loading logic local to these groups:
-for example, QKV fusion and its scale checks belong in the attention module's
-`load_weights()`, rather than only in the transformer root's loader.
-
-Each group uses its own load_weights() when defined, otherwise AutoWeightsLoader. Custom loaders receive group-local names and return loaded parameter names. The DiT root receives only remaining non-block weights; its loader must not require or modify already-sharded blocks.
+Each group uses its own `load_weights()` when defined, otherwise
+`AutoWeightsLoader`. Custom loaders receive group-local names and return the
+loaded parameter names. Keep transformations such as QKV fusion local to the
+appropriate group. The DiT root loader receives the remaining weights after its
+blocks have been loaded and sharded.
 
 ## Weight tensor transforms
 

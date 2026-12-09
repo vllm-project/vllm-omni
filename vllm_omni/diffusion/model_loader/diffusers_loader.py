@@ -17,6 +17,7 @@ import torch
 from torch import nn
 from vllm.config.load import LoadConfig
 from vllm.logger import init_logger
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.model_loader.weight_utils import (
     download_weights_from_hf,
@@ -35,7 +36,11 @@ from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.hsdp import (
     HSDPInferenceConfig,
+    HSDPShardContext,
     apply_hsdp_to_model,
+    finalize_hsdp_root,
+    prepare_hsdp_shard_context,
+    shard_hsdp_module,
 )
 from vllm_omni.diffusion.lora.manager import LoRABackend
 from vllm_omni.diffusion.model_loader.checkpoint_adapters import (
@@ -44,6 +49,8 @@ from vllm_omni.diffusion.model_loader.checkpoint_adapters import (
 from vllm_omni.diffusion.model_loader.host_weight_loader import HWRLoaderMixin, _HWRCommitError
 from vllm_omni.diffusion.model_loader.host_weight_plan import (
     HostWeightPlan,
+    TensorBinding,
+    build_checkpoint_binding_plan,
     build_checkpoint_mmap_plan,
     has_online_quantization,
 )
@@ -55,9 +62,10 @@ from vllm_omni.diffusion.offloader.config import (
     TEXT_ENCODER_COMPONENT,
     OffloadStrategy,
     resolve_offload,
+    validate_disk_backing,
 )
 from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery, PipelineModules
-from vllm_omni.diffusion.offloader.offload_plan import get_offload_plan
+from vllm_omni.diffusion.offloader.offload_plan import BackingKind, OffloadPlan, get_offload_plan
 from vllm_omni.diffusion.registry import DiffusionModelRegistry, initialize_model
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.transformers_utils.repo_utils import hf_api
@@ -155,6 +163,43 @@ def _is_distributed_rank_zero() -> bool:
         not torch.distributed.is_available()
         or not torch.distributed.is_initialized()
         or torch.distributed.get_rank() == 0
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class _HSDPLoadRoot:
+    name: str
+    module: nn.Module
+    context: HSDPShardContext
+
+
+@dataclasses.dataclass(frozen=True)
+class _HSDPModuleLoadGroup:
+    name: str
+    module: nn.Module
+    context: HSDPShardContext
+
+
+@dataclasses.dataclass(frozen=True)
+class _PreShardedHSDPLoadPlan:
+    roots: list[_HSDPLoadRoot]
+    groups: list[_HSDPModuleLoadGroup]
+    bindings: dict[str, TensorBinding]
+    binding_names: frozenset[str]
+
+
+def _dit_modules_for_mmap_plan(modules: PipelineModules, plan: OffloadPlan | None) -> tuple[tuple[str, nn.Module], ...]:
+    """DiTs whose resolved backing keeps the checkpoint-mmap plan.
+
+    A DiT declaring ``PINNED`` (or a reserved ``DISK`` declaration the resolver
+    degrades) keeps the ordinary loader and pinned staging; planning it from
+    the checkpoint would leave meta parameters behind.
+    """
+    declared = plan.component_backing if plan is not None else {}
+    return tuple(
+        (name, dit)
+        for name, dit in zip(modules.dit_names, modules.dits)
+        if declared.get(name, BackingKind.CHECKPOINT_MMAP) is BackingKind.CHECKPOINT_MMAP
     )
 
 
@@ -781,8 +826,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 dit_uses_allgather = dit_distributed_offload and resolved_offload.uses_allgather(DIT_COMPONENT)
                 tensor_parallel_size = int(self.parallel_config.tensor_parallel_size)
                 use_hsdp = bool(self.parallel_config.use_hsdp)
-                data_parallel_size = int(self.parallel_config.data_parallel_size)
-                sequence_parallel_size = int(self.parallel_config.sequence_parallel_size)
+                data_parallel_size = int(cast(int, self.parallel_config.data_parallel_size))
+                sequence_parallel_size = int(cast(int, self.parallel_config.sequence_parallel_size))
                 dlo_group_size = data_parallel_size if data_parallel_size > 1 else sequence_parallel_size
                 modules = ModuleDiscovery.discover(model)
                 plan = get_offload_plan(model)
@@ -824,6 +869,13 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     )
 
                 plan_result = None
+                # A DiT that resolves to PINNED (declared explicitly, or a
+                # reserved DISK declaration the resolver degrades) must keep the
+                # ordinary loader and its pinned staging. Planning it from the
+                # checkpoint would skip ordinary materialization while the
+                # backend's per-component eligibility keeps it out of mmap
+                # realization, leaving meta parameters behind.
+                dit_mmap_modules = _dit_modules_for_mmap_plan(modules, plan)
                 weight_sources = self._get_weight_sources(model)
                 hwr_state = None
                 if not self._force_canonical_load:
@@ -852,20 +904,45 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 hwr_active = hwr_state is not None
                 if hwr_active and hwr_state is not None:
                     self.host_weight_plan = cast(HostWeightPlan | None, hwr_state.get("plan"))
-                if dit_distributed_offload and not hwr_active and not self._force_canonical_load:
+                if (
+                    dit_distributed_offload
+                    and dit_mmap_modules
+                    and not hwr_active
+                    and not self._force_canonical_load
+                    and not (plan and plan.independently_managed_submodules)
+                ):
                     lora_backend = self.od_config.lora_backend
                     has_distilled_lora = lora_backend in (LoRABackend.DISTILL, "distill") and bool(
                         self.od_config.lora_path
                     )
                     plan_result = build_checkpoint_mmap_plan(
                         model,
-                        dit_modules=tuple(zip(modules.dit_names, modules.dits)),
+                        dit_modules=dit_mmap_modules,
                         sources=weight_sources,
                         model_path=str(self.od_config.model) or None,
                         tensor_parallel_size=tensor_parallel_size,
                         use_hsdp=use_hsdp,
-                        online_quantization=any(self._has_online_quant(dit) for dit in modules.dits),
+                        online_quantization=any(self._has_online_quant(dit) for _, dit in dit_mmap_modules),
                         has_distilled_lora=has_distilled_lora,
+                        encoder_modules=self._mmap_encoder_modules(
+                            modules,
+                            plan,
+                            selected=resolved_offload.offloads(TEXT_ENCODER_COMPONENT),
+                            use_hsdp=use_hsdp,
+                            # The backend transports an AllGather component over
+                            # the effective group, which is the data-parallel
+                            # group when present and the sequence-parallel group
+                            # otherwise. Using only ``data_parallel_size`` would
+                            # plan a rank-local encoder beside a DiT that still
+                            # AllGathers over SP, and the backend would then
+                            # release the mmap handles without realizing it.
+                            dp_size=dlo_group_size,
+                            uses_allgather=(
+                                resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+                                and resolved_offload.uses_allgather(TEXT_ENCODER_COMPONENT)
+                            ),
+                            dit_mmap_ready=not dit_uses_allgather or dlo_group_size <= 1,
+                        ),
                     )
                     self.host_weight_plan = plan_result.plan
 
@@ -1003,6 +1080,56 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         return has_online_quantization(model)
 
     @staticmethod
+    def _mmap_encoder_modules(
+        modules: PipelineModules,
+        plan: OffloadPlan | None,
+        *,
+        selected: bool,
+        use_hsdp: bool,
+        dp_size: int,
+        uses_allgather: bool,
+        dit_mmap_ready: bool = True,
+    ) -> tuple[tuple[str, nn.Module], ...]:
+        """Encoders whose declaration the loader can serve from checkpoint mmap.
+
+        The same fail-closed rule the resolver applies decides eligibility here,
+        so an encoder never joins the plan with a backing the backend will
+        refuse to stream; every other encoder keeps the ordinary loader.
+
+        The backend enables rank-local mmap from the DiT transport, and a
+        multi-rank AllGather DiT group releases the mmap handles after loading.
+        An encoder added to the plan in that topology would therefore skip its
+        ordinary weight source without anyone realizing it from the plan, so
+        ``dit_mmap_ready`` keeps the encoder on the ordinary loader instead.
+
+        A rank that owns no encoder shard holds a weight-less stub. It has no
+        weight source to plan from, and planning it would fail the whole plan,
+        the DiT included, so the stub stays on the ordinary loader.
+        """
+        if plan is None or not selected or not dit_mmap_ready:
+            return ()
+        selected_encoders: list[tuple[str, nn.Module]] = []
+        for name, encoder in zip(modules.encoder_names, modules.encoders):
+            if getattr(encoder, "is_loaded", True) is False:
+                continue
+            if encoder_component_type(name, plan) != TEXT_ENCODER_COMPONENT:
+                continue
+            requested = plan.component_backing.get(name)
+            if requested is None or requested is BackingKind.PINNED:
+                continue
+            unsupported = validate_disk_backing(
+                backing=requested,
+                one_shot=name in plan.one_shot_component_paths,
+                use_hsdp=use_hsdp,
+                dp_size=dp_size,
+                uses_allgather=uses_allgather,
+            )
+            if unsupported is not None:
+                continue
+            selected_encoders.append((name, encoder))
+        return tuple(selected_encoders)
+
+    @staticmethod
     def _unsupported_dlo_allgather_online_quant_methods(model: nn.Module) -> tuple[str, ...]:
         """Return unsupported online-quant methods for DLO AllGather.
 
@@ -1109,20 +1236,16 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         model: nn.Module,
         target_device: torch.device,
         *,
-        modules_to_process: Sequence[nn.Module] | None = None,
         preprocessed_module_names: frozenset[str] = frozenset(),
+        modules_to_process: Sequence[nn.Module] | None = None,
     ) -> None:
         """Process weights after loading for quantization methods.
 
         This handles vLLM's quantization methods that need to process weights
         after loading (e.g., FP8 online quantization from BF16/FP16 weights).
-
-        When provided, modules_to_process limits processing to these modules,
-        excluding child groups that were already processed and sharded.
-        Otherwise, traverse the whole model.
-
         Shared modules must pass the preprocessed-weight capability check before
         import; they initialize local kernels without transforming shared tensors.
+        Pre-sharded HSDP can limit processing to the current load group.
         """
         if preprocessed_module_names:
             from vllm.model_executor.utils import weights_already_processed
@@ -1337,7 +1460,6 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         backbone_meta: bool = False,
     ) -> nn.Module:
         """Initialize the model from a specified load format."""
-        hsdp_defer_to_cpu = is_hsdp and self.quant_config is None
         if load_format == "custom_pipeline":
             # NOTE: Custom pipelines call HuggingFace `from_pretrained(...).to(device)`
             # internally. If we construct them under `with target_device:` (CUDA),
@@ -1359,9 +1481,11 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             # kernels inside load_weights via the layerwise loader, so when a quant
             # config is set we initialize on the accelerator like the non-HSDP path;
             # apply_hsdp_to_model shards GPU-resident params equally well.
+            hsdp_defer_to_cpu = is_hsdp and self.quant_config is None
             if not hsdp_defer_to_cpu and target_device.type != "cpu":
                 model.to(target_device)
         else:
+            hsdp_defer_to_cpu = is_hsdp and self.quant_config is None
             device_ctx = contextlib.nullcontext() if hsdp_defer_to_cpu else target_device
             with device_ctx:
                 if load_format == "default":
@@ -1518,12 +1642,74 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         hsdp_config: HSDPInferenceConfig,
         target_device: torch.device,
     ) -> nn.Module:
-        """DCP-load checkpoint shards, then natively load/process/shard each block."""
-        from vllm_omni.diffusion.model_loader.checkpoint_load_proxy import load_with_checkpoint_proxies
+        """Shard meta DiT parameters before reading their rank-local checkpoint slices."""
+        from torch.distributed.checkpoint import load as dcp_load
+
+        from vllm_omni.diffusion.model_loader.checkpoint_load_proxy import _PlannedFilesReader
 
         if self.counter_before_loading_weights == 0.0:
             self.counter_before_loading_weights = time.perf_counter()
-        load_with_checkpoint_proxies(self, model, discovered_modules, hsdp_config, target_device)
+
+        load_plan = self._prepare_pre_sharded_hsdp_load(
+            model,
+            discovered_modules,
+            hsdp_config,
+            target_device,
+        )
+        self._check_no_unplanned_meta_tensors(model, load_plan.binding_names)
+        self._validate_pre_sharded_hsdp_bindings(load_plan)
+
+        self._process_pre_sharded_hsdp_groups_on_meta(load_plan)
+
+        for group in load_plan.groups:
+            logger.debug("Applying meta-first HSDP shard to %s", group.name)
+            shard_hsdp_module(group.module, group.context)
+        for root in load_plan.roots:
+            logger.debug("Finalizing meta-first HSDP root %s", root.name)
+            finalize_hsdp_root(root.module, root.context)
+
+        self._materialize_pre_sharded_hsdp_state(model, load_plan, target_device)
+
+        targets = self._get_pre_sharded_hsdp_targets(model, load_plan)
+        checkpoint_states, local_payload_bytes = self._prepare_pre_sharded_checkpoint_states(
+            load_plan,
+            targets,
+        )
+
+        thread_count = int(self.od_config.num_weight_load_threads)
+        if _is_distributed_rank_zero():
+            directory_label = "directory" if len(checkpoint_states) == 1 else "directories"
+            logger.info(
+                "Pre-sharded HSDP loading %.2f GiB of rank-local tensor slices directly into "
+                "FSDP-owned storage from %d HF safetensors %s with %d reader thread(s) per rank",
+                local_payload_bytes / 1024**3,
+                len(checkpoint_states),
+                directory_label,
+                thread_count,
+            )
+
+        checkpoint_files: dict[Path, dict[str, str]] = {}
+        for binding in load_plan.bindings.values():
+            checkpoint_dir = Path(binding.file_path).parent
+            checkpoint_files.setdefault(checkpoint_dir, {})[binding.checkpoint_key] = binding.file_path
+
+        for checkpoint_dir in sorted(checkpoint_states, key=str):
+            reader = _PlannedFilesReader(checkpoint_dir, checkpoint_files[checkpoint_dir], thread_count)
+            # Each worker has the full checkpoint available and each DTensor
+            # already describes its rank-local destination slice. Avoid DCP's
+            # coordinator collectives, which can leave rank 0 with less GPU
+            # memory headroom than the other HSDP workers.
+            dcp_load(checkpoint_states[checkpoint_dir], storage_reader=reader, no_dist=True)
+
+        remaining_meta = self._pre_sharded_meta_target_names(model, load_plan)
+        if remaining_meta:
+            raise ValueError(
+                "Pre-sharded HSDP checkpoint loading left tensors on meta; "
+                f"first missing tensors: {remaining_meta[:16]}"
+            )
+
+        self._finalize_pre_sharded_hsdp_loaded_weights(load_plan)
+
         self.counter_after_loading_weights = time.perf_counter()
         logger.info_once(
             "Loading weights took %.2f seconds",
@@ -1531,6 +1717,294 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         )
         self._move_non_hsdp_modules(discovered_modules, target_device)
         return model
+
+    @staticmethod
+    def _validate_pre_sharded_hsdp_bindings(load_plan: _PreShardedHSDPLoadPlan) -> None:
+        unsupported = [name for name, binding in load_plan.bindings.items() if binding.transform is not None]
+        if unsupported:
+            raise ValueError(
+                "Pre-sharded HSDP requires checkpoint tensors in runtime layout; "
+                f"tensor transforms are unsupported: {unsupported[:16]}"
+            )
+        non_safetensors = sorted(
+            {
+                binding.file_path
+                for binding in load_plan.bindings.values()
+                if not binding.file_path.endswith(".safetensors")
+            }
+        )
+        if non_safetensors:
+            raise ValueError(
+                f"Pre-sharded HSDP requires existing HF safetensors files; unsupported files: {non_safetensors[:8]}"
+            )
+
+    @staticmethod
+    def _get_pre_sharded_hsdp_targets(
+        model: nn.Module,
+        load_plan: _PreShardedHSDPLoadPlan,
+    ) -> dict[str, torch.Tensor]:
+        targets: dict[str, torch.Tensor] = {
+            **dict(model.named_buffers()),
+            **dict(model.named_parameters()),
+        }
+        missing_targets = sorted(load_plan.binding_names - targets.keys())
+        if missing_targets:
+            raise ValueError(
+                f"Pre-sharded HSDP changed checkpoint target names; first missing targets: {missing_targets[:16]}"
+            )
+        return targets
+
+    @staticmethod
+    def _materialize_pre_sharded_hsdp_state(
+        model: nn.Module,
+        load_plan: _PreShardedHSDPLoadPlan,
+        target_device: torch.device,
+    ) -> None:
+        """Materialize the installed FSDP rank-local state before checkpoint I/O.
+
+        ``fully_shard`` supports meta initialization through ``Module.to_empty``:
+        its registered ``_apply`` hooks update the internal sharded storage to
+        point at the newly allocated rank-local tensors. Modules are materialized
+        in the same HSDP-group order and child-first traversal used by ordinary
+        ``fully_shard`` initialization instead of the forward traversal used by
+        a recursive ``to_empty`` call.
+        PyTorch's swap-on-conversion mode preserves Parameter identity so that
+        post-load kernel objects created before sharding cannot retain stale
+        references to the original meta Parameters.
+
+        A complete checkpoint plan covers every parameter and persistent buffer
+        in each DiT.  Non-persistent buffers are not checkpoint entries, so keep
+        their initialized values across ``to_empty``.
+        """
+        unplanned_parameters: list[str] = []
+        saved_buffers: dict[str, torch.Tensor] = {}
+        for root in load_plan.roots:
+            prefix = f"{root.name}."
+            for local_name, _parameter in root.module.named_parameters():
+                full_name = prefix + local_name
+                if full_name not in load_plan.binding_names:
+                    unplanned_parameters.append(full_name)
+            for local_name, buffer in root.module.named_buffers():
+                full_name = prefix + local_name
+                if full_name in load_plan.binding_names:
+                    continue
+                if buffer.device.type == "meta":
+                    raise ValueError(f"Pre-sharded HSDP cannot preserve an unplanned meta buffer: {full_name}")
+                saved_buffers[full_name] = buffer.detach().cpu().clone()
+
+        if unplanned_parameters:
+            raise ValueError(
+                "Pre-sharded HSDP requires checkpoint coverage for every DiT parameter; "
+                f"first unplanned parameters: {unplanned_parameters[:16]}"
+            )
+
+        previous_swap_mode = torch.__future__.get_swap_module_params_on_conversion()
+        torch.__future__.set_swap_module_params_on_conversion(True)
+        try:
+            sharded_group_roots = {group.module for group in load_plan.groups}
+            materialized_modules: set[nn.Module] = set()
+            for group in load_plan.groups:
+                for module in DiffusersPipelineLoader._hsdp_managed_modules_post_order(
+                    group.module,
+                    nested_hsdp_roots=sharded_group_roots - {group.module},
+                ):
+                    if module not in materialized_modules:
+                        module.to_empty(device=target_device, recurse=False)
+                        materialized_modules.add(module)
+            for root in load_plan.roots:
+                for module in DiffusersPipelineLoader._hsdp_managed_modules_post_order(
+                    root.module,
+                    nested_hsdp_roots=sharded_group_roots,
+                ):
+                    if module not in materialized_modules:
+                        module.to_empty(device=target_device, recurse=False)
+                        materialized_modules.add(module)
+        finally:
+            torch.__future__.set_swap_module_params_on_conversion(previous_swap_mode)
+
+        if saved_buffers:
+            materialized_buffers = dict(model.named_buffers())
+            with torch.no_grad():
+                for name, value in saved_buffers.items():
+                    target = materialized_buffers[name]
+                    target.copy_(value.to(device=target.device, dtype=target.dtype))
+
+    @staticmethod
+    def _hsdp_managed_modules_post_order(
+        root: nn.Module,
+        *,
+        nested_hsdp_roots: set[nn.Module],
+    ) -> list[nn.Module]:
+        """Mirror FSDP's child-first managed-module traversal.
+
+        Nested FSDP roots own their own parameters and are materialized in their
+        corresponding load group, so the enclosing traversal must not descend
+        into them.
+        """
+        modules: list[nn.Module] = []
+        visited: set[nn.Module] = set()
+
+        def visit(module: nn.Module) -> None:
+            if module in visited:
+                return
+            visited.add(module)
+            for child in module.children():
+                if child not in nested_hsdp_roots:
+                    visit(child)
+            modules.append(module)
+
+        visit(root)
+        return modules
+
+    @staticmethod
+    def _prepare_pre_sharded_checkpoint_states(
+        load_plan: _PreShardedHSDPLoadPlan,
+        targets: dict[str, torch.Tensor],
+    ) -> tuple[dict[Path, dict[str, torch.Tensor]], int]:
+        from torch.distributed.tensor import DTensor
+
+        checkpoint_states: dict[Path, dict[str, torch.Tensor]] = {}
+        checkpoint_owners: dict[tuple[Path, str], str] = {}
+        local_payload_bytes = 0
+        for name, binding in load_plan.bindings.items():
+            target = targets[name]
+
+            checkpoint_dir = Path(binding.file_path).parent
+            owner_key = (checkpoint_dir, binding.checkpoint_key)
+            if previous_owner := checkpoint_owners.get(owner_key):
+                raise ValueError(
+                    "Pre-sharded HSDP cannot bind one checkpoint tensor to multiple runtime tensors: "
+                    f"{binding.checkpoint_key!r} maps to both {previous_owner!r} and {name!r}"
+                )
+            checkpoint_owners[owner_key] = name
+
+            if target.device.type == "meta":
+                raise ValueError(f"Pre-sharded HSDP target {name!r} was not materialized")
+
+            local_target = target.to_local() if isinstance(target, DTensor) else target
+            local_payload_bytes += local_target.numel() * local_target.element_size()
+            checkpoint_states.setdefault(checkpoint_dir, {})[binding.checkpoint_key] = target
+        return checkpoint_states, local_payload_bytes
+
+    @staticmethod
+    def _pre_sharded_meta_target_names(
+        model: nn.Module,
+        load_plan: _PreShardedHSDPLoadPlan,
+    ) -> list[str]:
+        from torch.distributed.tensor import DTensor
+
+        targets = {
+            **dict(model.named_buffers()),
+            **dict(model.named_parameters()),
+        }
+        return [
+            name
+            for name in load_plan.binding_names
+            if (target := targets[name]).device.type == "meta"
+            or (isinstance(target, DTensor) and target.to_local().device.type == "meta")
+        ]
+
+    @staticmethod
+    def _process_pre_sharded_hsdp_groups_on_meta(load_plan: _PreShardedHSDPLoadPlan) -> None:
+        modules_to_process: list[tuple[nn.Module, QuantizeMethodBase]] = []
+        for group in load_plan.groups:
+            for _, module in group.module.named_modules():
+                quant_method = getattr(module, "quant_method", None)
+                if quant_method is None or not isinstance(quant_method, QuantizeMethodBase):
+                    continue
+                modules_to_process.append((module, quant_method))
+
+        if not modules_to_process:
+            return
+        for root in load_plan.roots:
+            if not getattr(root.module, "_hsdp_pre_sharded_meta_post_load", False):
+                raise ValueError(
+                    f"Model {type(root.module).__name__} has not declared its post-load processing safe "
+                    "for pre-sharded meta initialization"
+                )
+        for module, quant_method in modules_to_process:
+            if type(quant_method) is not UnquantizedLinearMethod:
+                raise ValueError(
+                    "Pre-sharded HSDP does not support the selected post-load processing; "
+                    f"{type(module).__name__} uses {type(quant_method).__name__}"
+                )
+        for module, quant_method in modules_to_process:
+            quant_method.process_weights_after_loading(module)
+
+    def _prepare_pre_sharded_hsdp_load(
+        self,
+        model: nn.Module,
+        discovered_modules: PipelineModules,
+        hsdp_config: HSDPInferenceConfig,
+        target_device: torch.device,
+    ) -> _PreShardedHSDPLoadPlan:
+        outer_dit_names, outer_dits = discovered_modules.outermost_dits()
+        if not outer_dits:
+            raise ValueError("No DiT modules discovered for HSDP sharding")
+
+        sources = self._get_weight_sources(model)
+        plan_result = build_checkpoint_binding_plan(
+            model,
+            dit_modules=tuple(zip(outer_dit_names, outer_dits)),
+            sources=sources,
+            model_path=str(self.od_config.model) or None,
+            tensor_parallel_size=int(self.parallel_config.tensor_parallel_size),
+            online_quantization=False,
+        )
+        if plan_result.plan is None:
+            raise ValueError(f"Pre-sharded HSDP checkpoint loading is incompatible: {plan_result.fallback_reason}")
+        plan = plan_result.plan
+        unsupported_sources = [source.prefix for source in sources if source.prefix not in plan.planned_source_prefixes]
+        if unsupported_sources:
+            raise ValueError(
+                "Pre-sharded HSDP checkpoint loading requires dedicated DiT sources; "
+                f"unsupported source prefixes: {unsupported_sources}"
+            )
+
+        roots: list[_HSDPLoadRoot] = []
+        groups: list[_HSDPModuleLoadGroup] = []
+        for outer_name, outer_dit in zip(outer_dit_names, outer_dits):
+            conditions = getattr(outer_dit, "_hsdp_shard_conditions", None)
+            if not conditions:
+                raise ValueError(f"Model {type(outer_dit).__name__} has no _hsdp_shard_conditions defined")
+
+            context = prepare_hsdp_shard_context(
+                outer_dit,
+                hsdp_config,
+                target_device=target_device,
+            )
+            roots.append(_HSDPLoadRoot(outer_name, outer_dit, context))
+            for local_name, module in reversed(list(outer_dit.named_modules())):
+                if not any(condition(local_name, module) for condition in conditions):
+                    continue
+                if not local_name:
+                    raise ValueError("_hsdp_shard_conditions must not select the DiT root")
+                full_name = f"{outer_name}.{local_name}" if local_name else outer_name
+                groups.append(_HSDPModuleLoadGroup(full_name, module, context))
+
+        parameters = dict(model.named_parameters())
+        targets: dict[str, torch.Tensor] = {**dict(model.named_buffers()), **parameters}
+        preserved_params = {param for root in roots for param in root.context.ignored_params or ()}
+        # Pre-sharded HSDP streams one checkpoint slice per runtime tensor; a
+        # fused binding has no single slice, so it cannot join this plan.
+        dit_bindings = {name: binding for name, binding in plan.bindings.items() if isinstance(binding, TensorBinding)}
+        if len(dit_bindings) != len(plan.bindings):
+            raise ValueError("Pre-sharded HSDP cannot serve fused checkpoint bindings")
+        binding_names = frozenset(dit_bindings)
+        self._release_hsdp_checkpoint_targets_to_meta(
+            model,
+            targets,
+            parameters,
+            binding_names,
+            preserved_params,
+        )
+
+        return _PreShardedHSDPLoadPlan(
+            roots=roots,
+            groups=groups,
+            bindings=dit_bindings,
+            binding_names=binding_names,
+        )
 
     @staticmethod
     def _check_no_unplanned_meta_tensors(model: nn.Module, planned_names: frozenset[str]) -> None:
@@ -1546,6 +2020,35 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             )
 
     @staticmethod
+    def _release_hsdp_checkpoint_targets_to_meta(
+        model: nn.Module,
+        targets: dict[str, torch.Tensor],
+        parameters: dict[str, nn.Parameter],
+        binding_names: frozenset[str],
+        preserved_params: set[nn.Parameter],
+    ) -> None:
+        released: dict[str, tuple[int, float]] = {}
+        for name in binding_names:
+            target = targets[name]
+            if target in preserved_params or target.device.type == "meta":
+                continue
+            logical_gib = target.numel() * target.element_size() / 1024**3
+            device_type = target.device.type
+            count, gib = released.get(device_type, (0, 0.0))
+            released[device_type] = (count + 1, gib + logical_gib)
+            if name in parameters:
+                replacement = DiffusersPipelineLoader._make_parameter_like(
+                    target,
+                    torch.empty_like(target, device="meta"),
+                )
+                torch.utils.swap_tensors(target, replacement)
+            else:
+                replacement = torch.empty_like(target, device="meta")
+                torch.utils.swap_tensors(target, replacement)
+        if released:
+            logger.info("Released HSDP checkpoint-covered tensors to meta before pre-sharded load: %s", released)
+
+    @staticmethod
     def _make_parameter_like(template: nn.Parameter, tensor: torch.Tensor) -> nn.Parameter:
         """Create a Parameter on new storage while preserving loader metadata."""
         if type(template) is nn.Parameter:
@@ -1559,15 +2062,33 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         return replacement
 
     @staticmethod
+    def _finalize_pre_sharded_hsdp_loaded_weights(
+        load_plan: _PreShardedHSDPLoadPlan,
+    ) -> None:
+        """Run model post-load hooks for tensors materialized by pre-sharded loading."""
+        for root in load_plan.roots:
+            post_load = getattr(root.module, "post_load_weights", None)
+            if callable(post_load):
+                post_load()
+            root.module.eval()
+            validate = getattr(root.module, "validate_loaded_weights", None)
+            if callable(validate):
+                prefix = f"{root.name}."
+                validate({name.removeprefix(prefix) for name in load_plan.binding_names if name.startswith(prefix)})
+
+    @staticmethod
     def _move_non_hsdp_modules(
         discovered_modules: PipelineModules,
         target_device: torch.device,
     ) -> None:
-        for module in (
-            *(discovered_modules.vaes or ()),
-            *(discovered_modules.encoders or ()),
-            *(discovered_modules.resident_modules or ()),
-        ):
+        modules_to_move: list[nn.Module] = []
+        if discovered_modules.vaes is not None:
+            modules_to_move.extend(discovered_modules.vaes)
+        if discovered_modules.encoders is not None:
+            modules_to_move.extend(discovered_modules.encoders)
+        if discovered_modules.resident_modules is not None:
+            modules_to_move.extend(discovered_modules.resident_modules)
+        for module in modules_to_move:
             module.to(target_device)
 
     def _load_model_with_hsdp(
@@ -1589,6 +2110,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             enabled=True,
             hsdp_replicate_size=self.parallel_config.hsdp_replicate_size,
             hsdp_shard_size=self.parallel_config.hsdp_shard_size,
+            hsdp_shard_layers=self.parallel_config.hsdp_shard_layers,
             param_dtype=self.od_config.dtype,
         )
 
@@ -1613,6 +2135,25 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         if strategy == "pre_sharded":
             model = self._init_from_load_format(load_format, target_device, custom_pipeline_name, is_hsdp=True)
             discovered_modules = ModuleDiscovery.discover(model)
+            _, outer_dits = discovered_modules.outermost_dits()
+            if outer_dits and all(getattr(dit, "_hsdp_pre_sharded_block_load", False) for dit in outer_dits):
+                from vllm_omni.diffusion.model_loader.checkpoint_load_proxy import load_with_checkpoint_proxies
+
+                if self.counter_before_loading_weights == 0.0:
+                    self.counter_before_loading_weights = time.perf_counter()
+                load_with_checkpoint_proxies(self, model, discovered_modules, hsdp_config, target_device)
+                self.counter_after_loading_weights = time.perf_counter()
+                logger.info_once(
+                    "Loading weights took %.2f seconds",
+                    self.counter_after_loading_weights - self.counter_before_loading_weights,
+                )
+                self._move_non_hsdp_modules(discovered_modules, target_device)
+                return model
+            if self.quant_config is not None or self._has_online_quant(model):
+                raise ValueError(
+                    f"hsdp_weight_load_strategy={strategy!r} does not support quantization for models without "
+                    "block-local weight loading (_hsdp_pre_sharded_block_load)"
+                )
             return self._load_model_with_pre_sharded_hsdp(
                 model,
                 discovered_modules,
@@ -1713,6 +2254,15 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
         # HSDP only shards transformer modules. All other runtime modules must
         # be placed on the execution device explicitly after sharding.
-        self._move_non_hsdp_modules(discovered_modules, target_device)
+        modules_to_move: list[nn.Module] = []
+        if discovered_modules.vaes is not None:
+            modules_to_move.extend(discovered_modules.vaes)
+        if discovered_modules.encoders is not None:
+            modules_to_move.extend(discovered_modules.encoders)
+        if discovered_modules.resident_modules is not None:
+            modules_to_move.extend(discovered_modules.resident_modules)
+
+        for module in modules_to_move:
+            module.to(target_device)
 
         return model

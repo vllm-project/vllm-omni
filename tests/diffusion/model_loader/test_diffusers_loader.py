@@ -10,11 +10,13 @@ import os
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 import torch.nn as nn
+from safetensors import safe_open
 from safetensors.torch import save_file
 from vllm.config.load import LoadConfig
 
@@ -27,10 +29,14 @@ from vllm_omni.diffusion.model_loader.host_weight_plan import (
     HostWeightPlan,
     HostWeightPlanResult,
     TensorBinding,
+    build_checkpoint_binding_plan,
+    build_checkpoint_mmap_plan,
 )
 from vllm_omni.diffusion.model_loader.host_weights import source_identity as source_identity_module
 from vllm_omni.diffusion.models.helios import HeliosPipeline
 from vllm_omni.diffusion.models.host_weight_contract import FinalLayoutModelContract
+from vllm_omni.diffusion.offloader.module_collector import PipelineModules
+from vllm_omni.diffusion.offloader.offload_plan import BackingKind, OffloadPlan
 from vllm_omni.diffusion.registry import DiffusionModelRegistry, initialize_model
 from vllm_omni.quantization.component_config import ComponentQuantizationConfig
 from vllm_omni.transformers_utils.repo_utils import hf_api
@@ -1075,7 +1081,8 @@ def test_dlo_transfers_loader_plan_and_skips_ordinary_weight_loading(monkeypatch
     assert loader.take_host_weight_plan() is None
 
 
-def test_compact_rank_local_layer_offload_skips_dlo_mmap_planning(monkeypatch):
+@pytest.mark.parametrize("independent_projection", [False, True])
+def test_rank_local_offload_skips_incompatible_dlo_mmap_planning(monkeypatch, independent_projection):
     import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
     from vllm_omni.diffusion.offloader.config import materialize_legacy_offload_flags
 
@@ -1095,10 +1102,15 @@ def test_compact_rank_local_layer_offload_skips_dlo_mmap_planning(monkeypatch):
         pin_cpu_memory=True,
         model="unused",
     )
+    if independent_projection:
+        od_config.diffusion_offload_config["layer_options"] = {"dit": {"resident_layers": 1}}
     materialize_legacy_offload_flags(od_config)
     loader = DiffusersPipelineLoader(LoadConfig(), od_config)
     model = nn.Module()
     model.transformer = nn.Linear(2, 2, bias=False)
+    if independent_projection:
+        model.transformer.adaln_proj = nn.Linear(2, 2, bias=False)
+        model._offload_plan = OffloadPlan(independently_managed_submodules=frozenset({"transformer.adaln_proj"}))
     calls: list[str] = []
 
     loader._init_from_load_format = lambda *_args, **_kwargs: model  # type: ignore[method-assign]
@@ -1108,7 +1120,7 @@ def test_compact_rank_local_layer_offload_skips_dlo_mmap_planning(monkeypatch):
     monkeypatch.setattr(
         loader_mod,
         "build_checkpoint_mmap_plan",
-        lambda *_args, **_kwargs: pytest.fail("ordinary rank-local offload must not plan DLO mmap"),
+        lambda *_args, **_kwargs: pytest.fail("this rank-local offload configuration must not plan DLO mmap"),
     )
 
     assert loader.load_model(load_device="cpu") is model
@@ -1709,6 +1721,7 @@ def test_hsdp_enters_host_fallback_context_only_when_offloading_after_quant(mock
             use_hsdp=True,
             hsdp_replicate_size=1,
             hsdp_shard_size=2,
+            hsdp_shard_layers=-1,
         ),
         quantization_config=None,
     )
@@ -1808,6 +1821,7 @@ def test_hsdp_processes_quantized_weights_before_sharding(mocker):
             use_hsdp=True,
             hsdp_replicate_size=1,
             hsdp_shard_size=2,
+            hsdp_shard_layers=-1,
         ),
         quantization_config=None,
     )
@@ -1861,6 +1875,7 @@ def test_hsdp_fuses_distilled_lora_before_sharding(mocker):
             use_hsdp=True,
             hsdp_replicate_size=1,
             hsdp_shard_size=2,
+            hsdp_shard_layers=-1,
         ),
         quantization_config=None,
         lora_backend="distill",
@@ -1914,6 +1929,7 @@ def test_hsdp_fuses_multi_file_distilled_lora_wan22(mocker):
             use_hsdp=True,
             hsdp_replicate_size=1,
             hsdp_shard_size=2,
+            hsdp_shard_layers=-1,
         ),
         quantization_config=None,
         lora_backend="distill",
@@ -2047,6 +2063,7 @@ def test_hsdp_broadcast_weight_load_rank0(mocker):
             use_hsdp=True,
             hsdp_replicate_size=1,
             hsdp_shard_size=4,
+            hsdp_shard_layers=-1,
         ),
         enable_broadcast_weight_load=True,
         lora_backend=LoRABackend.DISTILL,
@@ -2094,6 +2111,63 @@ def test_hsdp_broadcast_weight_load_rank0(mocker):
     assert events == ["load", "fuse", "broadcast", "process", "shard"]
 
 
+def test_hsdp_config_carries_the_stage_shard_layer_count(mocker):
+    """Dropping the kwarg reverts every deployment to full sharding with a green suite."""
+    import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
+    from vllm_omni.diffusion.offloader.module_collector import PipelineModules
+
+    mocker.patch("torch.distributed.is_initialized", return_value=True)
+    mocker.patch("torch.distributed.get_world_size", return_value=4)
+    mocker.patch("torch.distributed.get_rank", return_value=0)
+
+    od_config = _loader_config(
+        dtype=torch.float32,
+        parallel_config=SimpleNamespace(
+            use_hsdp=True,
+            hsdp_replicate_size=1,
+            hsdp_shard_size=4,
+            hsdp_shard_layers=18,
+        ),
+        enable_broadcast_weight_load=True,
+        lora_backend=LoRABackend.DISTILL,
+        lora_path="/fake/lora.safetensors",
+        quantization_config=None,
+    )
+    loader = DiffusersPipelineLoader(LoadConfig(), od_config)
+
+    model = nn.Module()
+    model.transformer = nn.Linear(2, 2, bias=False)
+    loader._init_from_load_format = mocker.Mock(return_value=model)  # type: ignore[method-assign]
+    loader.load_weights = mocker.Mock()  # type: ignore[method-assign]
+    loader._maybe_fuse_distilled_lora = mocker.Mock()  # type: ignore[method-assign]
+    loader._broadcast_model_weights = mocker.Mock()  # type: ignore[method-assign]
+    loader._process_weights_after_loading = mocker.Mock()  # type: ignore[method-assign]
+    mocker.patch.object(
+        loader_mod.ModuleDiscovery,
+        "discover",
+        return_value=PipelineModules(
+            dits=[model.transformer],
+            dit_names=["transformer"],
+            vaes=[],
+            encoders=[],
+            encoder_names=[],
+            resident_modules=[],
+            resident_names=[],
+        ),
+    )
+    seen: list[object] = []
+    mocker.patch.object(
+        loader_mod,
+        "apply_hsdp_to_model",
+        side_effect=lambda _model, hsdp_config, **_kwargs: seen.append(hsdp_config),
+    )
+
+    loader._load_model_with_hsdp(torch.device("cpu"))
+
+    assert len(seen) == 1
+    assert getattr(seen[0], "hsdp_shard_layers") == 18
+
+
 def test_hsdp_broadcast_weight_load_rank_nonzero(mocker):
     """Ensure that on rank > 0 with enable_broadcast_weight_load=True, loading is skipped and broadcast is received."""
     import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
@@ -2109,6 +2183,7 @@ def test_hsdp_broadcast_weight_load_rank_nonzero(mocker):
             use_hsdp=True,
             hsdp_replicate_size=1,
             hsdp_shard_size=4,
+            hsdp_shard_layers=-1,
         ),
         enable_broadcast_weight_load=True,
         lora_backend=LoRABackend.DISTILL,
@@ -2309,6 +2384,7 @@ def test_hsdp_broadcast_weight_load_falls_back_when_online_quantization_enabled(
             use_hsdp=True,
             hsdp_replicate_size=1,
             hsdp_shard_size=4,
+            hsdp_shard_layers=-1,
         ),
         enable_broadcast_weight_load=True,
         lora_backend=None,
@@ -2382,6 +2458,7 @@ def _mp_worker_online_quant(rank: int, world_size: int, rendezvous: str, temp_di
                 use_hsdp=True,
                 hsdp_replicate_size=1,
                 hsdp_shard_size=world_size,
+                hsdp_shard_layers=-1,
             ),
             enable_broadcast_weight_load=True,
             lora_backend=None,
@@ -2445,26 +2522,27 @@ def test_hsdp_broadcast_weight_load_online_quant_multiprocess():
 
 
 @pytest.mark.parametrize("quantized", [False, True])
-def test_pre_sharded_hsdp_strategy_dispatches_without_using_full_loader(mocker, quantized):
-    import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
+@pytest.mark.parametrize("block_load_opt_in", [False, True])
+def test_pre_sharded_hsdp_strategy_dispatches_without_using_full_loader(mocker, quantized, block_load_opt_in):
     from vllm_omni.diffusion.distributed.hsdp import HSDPInferenceConfig
-    from vllm_omni.diffusion.offloader.module_collector import PipelineModules
+    from vllm_omni.diffusion.model_loader import checkpoint_load_proxy
 
     od_config = _loader_config(
         dtype=torch.float32,
         hsdp_weight_load_strategy="pre_sharded",
         lora_path=None,
         quantization_config=object() if quantized else None,
-        num_weight_load_threads=3,
         parallel_config=SimpleNamespace(
             use_hsdp=True,
             hsdp_replicate_size=1,
             hsdp_shard_size=2,
+            hsdp_shard_layers=-1,
         ),
     )
     loader = DiffusersPipelineLoader(LoadConfig(), od_config)
     model = nn.Module()
     model.transformer = nn.Linear(2, 2, bias=False)
+    model.transformer._hsdp_pre_sharded_block_load = block_load_opt_in
     discovered = PipelineModules(
         dits=[model.transformer],
         dit_names=["transformer"],
@@ -2474,14 +2552,197 @@ def test_pre_sharded_hsdp_strategy_dispatches_without_using_full_loader(mocker, 
         resident_modules=[],
         resident_names=[],
     )
-    loader._init_from_load_format = mocker.Mock(return_value=model)  # type: ignore[method-assign]
-    loader.load_weights = mocker.Mock(side_effect=AssertionError("full loader must not run"))  # type: ignore[method-assign]
-    mocker.patch.object(loader_mod.ModuleDiscovery, "discover", return_value=discovered)
-    proxy_load = mocker.patch("vllm_omni.diffusion.model_loader.checkpoint_load_proxy.load_with_checkpoint_proxies")
-
-    assert loader._load_model_with_hsdp(torch.device("cpu")) is model
+    device = torch.device("cpu")
     hsdp_config = HSDPInferenceConfig(enabled=True, hsdp_shard_size=2, param_dtype=torch.float32)
-    proxy_load.assert_called_once_with(loader, model, discovered, hsdp_config, torch.device("cpu"))
+    mocker.patch.object(loader, "_init_from_load_format", return_value=model)
+    mocker.patch.object(loader, "load_weights", side_effect=AssertionError("full loader must not run"))
+    mocker.patch.object(loader_module.ModuleDiscovery, "discover", return_value=discovered)
+    direct_load = mocker.patch.object(loader, "_load_model_with_pre_sharded_hsdp", return_value=model)
+    block_load = mocker.patch.object(checkpoint_load_proxy, "load_with_checkpoint_proxies")
+
+    if quantized and not block_load_opt_in:
+        with pytest.raises(ValueError, match="does not support quantization for models without"):
+            loader._load_model_with_hsdp(device)
+    else:
+        assert loader._load_model_with_hsdp(device) is model
+
+    if block_load_opt_in:
+        block_load.assert_called_once_with(loader, model, discovered, hsdp_config, device)
+    else:
+        block_load.assert_not_called()
+    if not quantized and not block_load_opt_in:
+        direct_load.assert_called_once_with(model, discovered, hsdp_config, device)
+    else:
+        direct_load.assert_not_called()
+
+
+def test_block_local_pre_sharded_rejects_partial_hsdp_before_source_planning() -> None:
+    from vllm_omni.diffusion.distributed.hsdp import HSDPInferenceConfig
+    from vllm_omni.diffusion.model_loader import checkpoint_load_proxy
+
+    model = nn.Module()
+    model.transformer = nn.Sequential(nn.Linear(2, 2), nn.Linear(2, 2))
+    model.transformer._hsdp_pre_sharded_block_load = True
+    model.transformer._shard_layer_limit = 1
+    model.transformer._is_sharded_block = lambda name, _module: name == "0"
+    model.transformer._hsdp_shard_conditions = [model.transformer._is_sharded_block]
+    model.transformer._hsdp_ignored_modules = ["1"]
+    discovered = PipelineModules(
+        dits=[model.transformer], dit_names=["transformer"], encoders=[], encoder_names=[], vaes=[]
+    )
+    config = HSDPInferenceConfig(enabled=True, hsdp_shard_size=2, hsdp_shard_layers=1)
+    loader = _make_loader_with_weights([])
+
+    with patch.object(checkpoint_load_proxy, "_plan_checkpoint_groups") as plan_groups:
+        with pytest.raises(ValueError, match="Partial HSDP is unsupported with block-local pre_sharded"):
+            checkpoint_load_proxy.load_with_checkpoint_proxies(loader, model, discovered, config, torch.device("cpu"))
+        plan_groups.assert_not_called()
+
+
+def test_pre_sharded_hsdp_rejects_tensor_transform():
+    def transform(tensor):
+        return tensor.transpose(-2, -1)
+
+    load_plan = SimpleNamespace(
+        bindings={
+            "transformer.weight": TensorBinding(
+                checkpoint_key="weight",
+                file_path="model.safetensors",
+                transform=transform,
+            )
+        }
+    )
+
+    with pytest.raises(ValueError, match="tensor transforms are unsupported"):
+        DiffusersPipelineLoader._validate_pre_sharded_hsdp_bindings(load_plan)
+
+
+def test_pre_sharded_hsdp_accepts_direct_safetensors_binding():
+    load_plan = SimpleNamespace(
+        bindings={
+            "transformer.weight": TensorBinding(
+                checkpoint_key="weight",
+                file_path="model.safetensors",
+            )
+        }
+    )
+
+    DiffusersPipelineLoader._validate_pre_sharded_hsdp_bindings(load_plan)
+
+
+def test_pre_sharded_hsdp_uses_fsdp_destination_directly():
+    target = torch.empty(8, 4, 3)
+    load_plan = SimpleNamespace(
+        bindings={
+            "transformer.weight": TensorBinding(
+                checkpoint_key="source_weight",
+                file_path="transformer/model.safetensors",
+            )
+        }
+    )
+
+    checkpoint_states, local_bytes = DiffusersPipelineLoader._prepare_pre_sharded_checkpoint_states(
+        load_plan,
+        {"transformer.weight": target},
+    )
+    checkpoint_target = checkpoint_states[Path("transformer")]["source_weight"]
+
+    assert checkpoint_target is target
+    assert checkpoint_target.shape == (8, 4, 3)
+    assert checkpoint_target.device.type == "cpu"
+    assert checkpoint_target.untyped_storage().data_ptr() == target.untyped_storage().data_ptr()
+    assert local_bytes == target.numel() * target.element_size()
+
+
+def test_pre_sharded_hsdp_checkpoint_writes_runtime_storage_directly():
+    runtime_target = torch.empty(2, 3)
+    load_plan = SimpleNamespace(
+        bindings={
+            "transformer.weight": TensorBinding(
+                checkpoint_key="source_weight",
+                file_path="transformer/model.safetensors",
+            )
+        }
+    )
+    checkpoint_tensor = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    checkpoint_states, _ = DiffusersPipelineLoader._prepare_pre_sharded_checkpoint_states(
+        load_plan,
+        {"transformer.weight": runtime_target},
+    )
+    checkpoint_states[Path("transformer")]["source_weight"].copy_(checkpoint_tensor)
+
+    assert torch.equal(runtime_target, checkpoint_tensor)
+
+
+def test_pre_sharded_hsdp_rejects_duplicate_checkpoint_destinations():
+    binding = TensorBinding(checkpoint_key="weight", file_path="transformer/model.safetensors")
+    load_plan = SimpleNamespace(
+        bindings={
+            "transformer.first": binding,
+            "transformer.second": binding,
+        }
+    )
+
+    with pytest.raises(ValueError, match="multiple runtime tensors"):
+        DiffusersPipelineLoader._prepare_pre_sharded_checkpoint_states(
+            load_plan,
+            {"transformer.first": torch.empty(2, 3), "transformer.second": torch.empty(2, 3)},
+        )
+
+
+def test_pre_sharded_hsdp_managed_module_traversal_is_child_first_and_skips_nested_roots():
+    root = nn.Module()
+    root.left = nn.Sequential(nn.Linear(2, 2), nn.ReLU())
+    root.right = nn.Sequential(nn.Linear(2, 2), nn.ReLU())
+
+    names = {module: name or "root" for name, module in root.named_modules()}
+    modules = DiffusersPipelineLoader._hsdp_managed_modules_post_order(
+        root,
+        nested_hsdp_roots={root.left},
+    )
+
+    assert [names[module] for module in modules] == ["right.0", "right.1", "right", "root"]
+
+
+@pytest.mark.parametrize("checkpoint_key", ["renamed", "unexpected"])
+def test_hsdp_checkpoint_plan_honors_remap_and_rejects_missing(tmp_path, checkpoint_key, monkeypatch):
+    import vllm_omni.diffusion.model_loader.host_weight_plan as plan_mod
+
+    monkeypatch.setattr(plan_mod, "get_direct_mmap_adapter", lambda _model: None)
+
+    class Pipeline(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.transformer = nn.Linear(2, 2, bias=False)
+
+        @staticmethod
+        def remap_checkpoint_key(name):
+            return "transformer.weight" if name == "transformer.renamed" else name
+
+    checkpoint = tmp_path / "model.safetensors"
+    save_file({checkpoint_key: torch.ones(2, 2)}, str(checkpoint))
+    source = SimpleNamespace(
+        model_or_path=str(tmp_path),
+        subfolder=None,
+        revision=None,
+        prefix="transformer.",
+    )
+    model = Pipeline()
+    result = build_checkpoint_binding_plan(
+        model,
+        dit_modules=(("transformer", model.transformer),),
+        sources=(source,),
+        model_path=None,
+        tensor_parallel_size=1,
+        online_quantization=False,
+    )
+
+    if checkpoint_key == "renamed":
+        assert result.plan is not None
+        assert result.plan.bindings["transformer.weight"].checkpoint_key == "renamed"
+    else:
+        assert result.plan is None
+        assert "no checkpoint binding" in result.fallback_reason
 
 
 @pytest.mark.parametrize(
@@ -2806,7 +3067,7 @@ def test_pre_sharded_groups_require_component_sources(mocker):
     discovered = PipelineModules(
         dits=[model.transformer], dit_names=["transformer"], encoders=[], encoder_names=[], vaes=[]
     )
-    index = mocker.patch.object(proxy_module, "_build_source_map")
+    index = mocker.patch.object(proxy_module, "build_checkpoint_source_plan")
 
     with pytest.raises(ValueError, match="checkpoint sources are missing DiT prefixes"):
         proxy_module._plan_checkpoint_groups(loader, model, discovered)
@@ -3046,3 +3307,335 @@ def test_pre_sharded_groups_plan_packed_sidecar_next_to_index(tmp_path):
         "transformer.blocks.0.attn.to_q::_nvfp4_alpha",
         "transformer.blocks.0.attn.to_q::_nvfp4_weight",
     ]
+
+
+def test_pinned_dit_keeps_the_ordinary_loader():
+    """A PINNED DiT must not enter the checkpoint-mmap plan."""
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.model_loader.diffusers_loader import _dit_modules_for_mmap_plan
+    from vllm_omni.diffusion.offloader.offload_plan import BackingKind, OffloadPlan
+
+    modules = SimpleNamespace(
+        dit_names=["transformer", "transformer_2"],
+        dits=[nn.Linear(2, 2, bias=False), nn.Linear(2, 2, bias=False)],
+    )
+    plan = OffloadPlan(component_backing={"transformer": BackingKind.PINNED})
+    assert [name for name, _ in _dit_modules_for_mmap_plan(modules, plan)] == ["transformer_2"]
+    assert len(_dit_modules_for_mmap_plan(modules, None)) == 2
+
+
+def _encoder_mmap_plan(backing: BackingKind) -> OffloadPlan:
+    return OffloadPlan(
+        encoder_component_types={"text_encoder": "text_encoder"},
+        one_shot_component_paths=frozenset({"text_encoder"}),
+        component_backing={"text_encoder": backing},
+    )
+
+
+def _encoder_modules(encoder: nn.Module) -> PipelineModules:
+    return PipelineModules(
+        dits=[],
+        dit_names=[],
+        encoders=[encoder],
+        encoder_names=["text_encoder"],
+        vaes=[],
+    )
+
+
+class _SplitQKVEncoder(nn.Module):
+    """An encoder whose checkpoint keeps Q, K and V as separate tensors."""
+
+    def __init__(self, *, is_loaded: bool = True, out_features: int = 2):
+        super().__init__()
+        # A USP rank that owns no encoder shard builds a stub with this False.
+        self.is_loaded = is_loaded
+        self.q = nn.Linear(2, out_features, bias=False)
+        self.k = nn.Linear(2, out_features, bias=False)
+        self.v = nn.Linear(2, out_features, bias=False)
+
+    @staticmethod
+    def map_checkpoint_weight_name(name, *args, **kwargs):
+        return name, None
+
+
+@pytest.mark.parametrize(
+    ("backing", "sequence_parallel_size", "planned", "requested", "loaded"),
+    [
+        (
+            BackingKind.DISK,
+            1,
+            frozenset({"transformer."}),
+            ["text_encoder."],
+            ["text_encoder.k.weight", "text_encoder.q.weight", "text_encoder.v.weight"],
+        ),
+        (BackingKind.CHECKPOINT_MMAP, 1, frozenset({"transformer.", "text_encoder."}), [], []),
+        # With DP=1 and SP>1 the DiT AllGathers over the sequence-parallel
+        # group, so the backend releases the mmap handles after loading. An
+        # encoder planned in that topology would never be realized; it must
+        # keep the ordinary loader even though its own transfer is rank-local.
+        (
+            BackingKind.CHECKPOINT_MMAP,
+            2,
+            frozenset({"transformer."}),
+            ["text_encoder."],
+            ["text_encoder.k.weight", "text_encoder.q.weight", "text_encoder.v.weight"],
+        ),
+    ],
+)
+def test_one_shot_encoder_joins_the_mmap_plan_only_with_a_served_backing(
+    monkeypatch, tmp_path: Path, backing, sequence_parallel_size, planned, requested, loaded
+):
+    """A one-shot DISK encoder with split Q/K/V keeps its ordinary weight source.
+
+    Only CHECKPOINT_MMAP is realized from the plan, so the DISK case must not
+    skip ordinary loading. The mmap case is the control that proves the
+    encoder is otherwise eligible to be planned.
+    """
+    import vllm_omni.diffusion.model_loader.host_weight_plan as plan_mod
+
+    monkeypatch.setattr(plan_mod, "get_direct_mmap_adapter", lambda _model: None)
+
+    def checkpoint(directory: str, tensors: dict[str, torch.Tensor]) -> Path:
+        root = tmp_path / directory
+        root.mkdir()
+        save_file(tensors, str(root / "model.safetensors"))
+        return root
+
+    dit_root = checkpoint("transformer", {"weight": torch.ones(2, 2)})
+    encoder_root = checkpoint(
+        "text_encoder",
+        {
+            f"{name}.weight": torch.arange(4, dtype=torch.float32).view(2, 2) + offset
+            for offset, name in enumerate(("q", "k", "v"))
+        },
+    )
+
+    class Pipeline(nn.Module):
+        _dit_modules: ClassVar[list[str]] = ["transformer"]
+        _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
+        _vae_modules: ClassVar[list[str]] = []
+        _resident_modules: ClassVar[list[str]] = []
+        _offload_plan = _encoder_mmap_plan(backing)
+
+        def __init__(self):
+            super().__init__()
+            self.transformer = nn.Linear(2, 2, bias=False)
+            self.text_encoder = _SplitQKVEncoder()
+            self.weights_sources = (
+                DiffusersPipelineLoader.ComponentSource(str(dit_root), None, None, prefix="transformer."),
+                DiffusersPipelineLoader.ComponentSource(str(encoder_root), None, None, prefix="text_encoder."),
+            )
+            self.loaded_weight_names: list[str] = []
+
+        def load_weights(self, weights):
+            self.loaded_weight_names = [name for name, _ in weights]
+            return set(self.loaded_weight_names)
+
+    od_config = _loader_config(
+        dtype=torch.float32,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1,
+            sequence_parallel_size=sequence_parallel_size,
+            use_hsdp=False,
+            tensor_parallel_size=1,
+        ),
+        quantization_config=None,
+        diffusion_attention_schedule=None,
+        # Select the encoder for offload as well. The AllGather transfer keeps
+        # the DiT on the distributed backend; with one rank it is a no-op.
+        diffusion_offload_config={
+            "mode": "layer",
+            "components": ["dit", "text_encoder"],
+            "layer_options": {"dit": {"weight_transfer": "allgather"}},
+        },
+        model="unused",
+    )
+    loader = DiffusersPipelineLoader(LoadConfig(), od_config)
+    model = Pipeline()
+    requested_prefixes: list[str] = []
+
+    def get_weights(source, model=None):
+        requested_prefixes.append(source.prefix)
+        with safe_open(Path(source.model_or_path) / "model.safetensors", framework="pt", device="cpu") as handle:
+            for key in handle.keys():
+                yield source.prefix + key, handle.get_tensor(key)
+
+    loader._init_from_load_format = lambda *_args, **_kwargs: model  # type: ignore[method-assign]
+    loader._get_weights_iterator = get_weights  # type: ignore[method-assign]
+    loader._apply_skip_softmax_calibration = lambda _model: None  # type: ignore[method-assign]
+
+    assert loader.load_model(load_device="cpu") is model
+    plan = loader.take_host_weight_plan()
+    assert plan is not None
+    assert plan.planned_source_prefixes == planned
+    assert requested_prefixes == requested
+    assert sorted(model.loaded_weight_names) == loaded
+
+
+def test_encoder_stub_rank_is_excluded_and_keeps_the_dit_mmap_plan(tmp_path: Path, monkeypatch):
+    """A rank that owns no encoder shard must not invalidate the DiT plan."""
+    import vllm_omni.diffusion.model_loader.host_weight_plan as plan_mod
+
+    monkeypatch.setattr(plan_mod, "get_direct_mmap_adapter", lambda _model: None)
+    (tmp_path / "transformer").mkdir()
+    save_file({"weight": torch.ones(2, 2)}, str(tmp_path / "transformer" / "model.safetensors"))
+    dit_source = SimpleNamespace(
+        model_or_path=str(tmp_path / "transformer"), subfolder=None, revision=None, prefix="transformer."
+    )
+
+    class Pipeline(nn.Module):
+        def __init__(self, is_loaded: bool):
+            super().__init__()
+            self.transformer = nn.Linear(2, 2, bias=False)
+            self.text_encoder = _SplitQKVEncoder(is_loaded=is_loaded)
+
+    def mmap_plan(is_loaded: bool):
+        model = Pipeline(is_loaded)
+        # A stub rank has no encoder weight source at all.
+        encoders = () if not is_loaded else (("text_encoder", model.text_encoder),)
+        return model, build_checkpoint_mmap_plan(
+            model,
+            dit_modules=(("transformer", model.transformer),),
+            sources=(dit_source,),
+            model_path=None,
+            tensor_parallel_size=1,
+            use_hsdp=False,
+            online_quantization=False,
+            encoder_modules=encoders,
+        )
+
+    def select(is_loaded: bool):
+        return DiffusersPipelineLoader._mmap_encoder_modules(
+            _encoder_modules(mmap_plan(is_loaded)[0].text_encoder),
+            _encoder_mmap_plan(BackingKind.CHECKPOINT_MMAP),
+            selected=True,
+            use_hsdp=False,
+            dp_size=2,
+            uses_allgather=False,
+        )
+
+    stub_model, stub_result = mmap_plan(is_loaded=False)
+    assert select(is_loaded=False) == ()
+    assert stub_result.plan is not None
+    assert stub_result.plan.planned_source_prefixes == frozenset({"transformer."})
+    assert set(stub_result.plan.bindings) == {"transformer.weight"}
+
+    _, loaded_result = mmap_plan(is_loaded=True)
+    assert [name for name, _encoder in select(is_loaded=True)] == ["text_encoder"]
+    # An encoder that is planned without a weight source is dropped from the
+    # plan instead of taking the DiT with it.
+    assert loaded_result.plan is not None
+    assert loaded_result.plan.planned_source_prefixes == frozenset({"transformer."})
+
+
+def test_encoder_incompatible_with_the_plan_keeps_the_dit_mmap_plan(tmp_path: Path, monkeypatch):
+    """An encoder failure must not send the DiT back to ordinary loading."""
+    import vllm_omni.diffusion.model_loader.host_weight_plan as plan_mod
+
+    monkeypatch.setattr(plan_mod, "get_direct_mmap_adapter", lambda _model: None)
+    full = torch.arange(4, dtype=torch.float32).view(2, 2)
+    (tmp_path / "transformer").mkdir()
+    save_file({"weight": full}, str(tmp_path / "transformer" / "model.safetensors"))
+    (tmp_path / "text_encoder").mkdir()
+    save_file(
+        {f"{name}.weight": full + offset for offset, name in enumerate(("q", "k", "v"))},
+        str(tmp_path / "text_encoder" / "model.safetensors"),
+    )
+    sources = tuple(
+        SimpleNamespace(model_or_path=str(tmp_path / name), subfolder=None, revision=None, prefix=f"{name}.")
+        for name in ("transformer", "text_encoder")
+    )
+
+    class Pipeline(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.transformer = nn.Linear(2, 2, bias=False)
+            # TP=2 keeps half of every encoder output feature at runtime.
+            self.text_encoder = _SplitQKVEncoder(out_features=1)
+
+    model = Pipeline()
+    result = build_checkpoint_mmap_plan(
+        model,
+        dit_modules=(("transformer", model.transformer),),
+        sources=sources,
+        model_path=None,
+        tensor_parallel_size=1,
+        use_hsdp=False,
+        online_quantization=False,
+        encoder_modules=(("text_encoder", model.text_encoder),),
+    )
+
+    assert result.plan is not None
+    assert result.plan.planned_source_prefixes == frozenset({"transformer."})
+    assert set(result.plan.bindings) == {"transformer.weight"}
+
+    # The DiT alone must still be validated; a broken DiT keeps the fallback.
+    save_file({"other": full}, str(tmp_path / "transformer" / "model.safetensors"))
+    failed = build_checkpoint_mmap_plan(
+        model,
+        dit_modules=(("transformer", model.transformer),),
+        sources=sources,
+        model_path=None,
+        tensor_parallel_size=1,
+        use_hsdp=False,
+        online_quantization=False,
+        encoder_modules=(("text_encoder", model.text_encoder),),
+    )
+    assert failed.plan is None
+    assert failed.fallback_reason is not None
+
+
+@pytest.mark.parametrize(
+    ("keys", "source_shapes", "target_rows", "expected_shapes"),
+    [
+        (
+            ("q_proj.weight", "k_proj.weight", "v_proj.weight"),
+            ((3, 2), (3, 2), (2, 2)),
+            8,
+            ((4, 2), (2, 2), (2, 2)),
+        ),
+        (
+            ("gate_proj.weight", "up_proj.weight"),
+            ((3, 2), (1, 2)),
+            4,
+            ((2, 2), (2, 2)),
+        ),
+    ],
+)
+def test_fused_source_shapes_must_match_each_projection(tmp_path, keys, source_shapes, target_rows, expected_shapes):
+    """A fusion that concatenates to the right total can still misalign rows."""
+    from safetensors.torch import save_file
+
+    from vllm_omni.diffusion.model_loader.host_weight_plan import (
+        FusedTensorBinding,
+        _validate_source_metadata,
+    )
+
+    path = tmp_path / "fused.safetensors"
+    save_file(
+        {key: torch.zeros(shape) for key, shape in zip(keys, source_shapes, strict=True)},
+        str(path),
+    )
+    target = torch.empty(target_rows, 2, device="meta")
+    binding = FusedTensorBinding(
+        checkpoint_keys=keys,
+        file_paths=(str(path),) * len(keys),
+        fuse=torch.cat,
+        expected_shapes=expected_shapes,
+    )
+    with pytest.raises(RuntimeError, match="shape mismatch for fused source"):
+        _validate_source_metadata({"encoder.proj.weight": target}, {"encoder.proj.weight": binding})
+
+    corrected = tmp_path / "corrected.safetensors"
+    save_file(
+        {key: torch.zeros(shape) for key, shape in zip(keys, expected_shapes, strict=True)},
+        str(corrected),
+    )
+    aligned = FusedTensorBinding(
+        checkpoint_keys=keys,
+        file_paths=(str(corrected),) * len(keys),
+        fuse=torch.cat,
+        expected_shapes=expected_shapes,
+    )
+    _validate_source_metadata({"encoder.proj.weight": target}, {"encoder.proj.weight": aligned})

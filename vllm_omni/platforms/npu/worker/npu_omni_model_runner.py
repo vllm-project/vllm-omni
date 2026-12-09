@@ -458,7 +458,10 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
             startup_path
             and input_batch.has_prefill
             and input_batch.num_reqs == 1
-            and input_batch.req_ids[0] in self._minicpmo_native_rope_reqs
+            and (
+                input_batch.req_ids[0] in self._minicpmo_native_rope_reqs
+                or (getattr(self.model_config, "session_mode", None) == "turn" and self._minicpmo_rope_model() is None)
+            )
         ):
             from vllm_omni.platforms.npu.worker.prefill_graph import run_prefill
 

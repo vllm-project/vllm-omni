@@ -45,6 +45,8 @@ class HSDPInferenceConfig:
     reduce_dtype: torch.dtype = torch.float32
     output_dtype: torch.dtype | None = None
     reshard_after_forward: bool = True
+    # Appended last so the existing positional order is unchanged.
+    hsdp_shard_layers: int = -1
 
 
 @dataclass
@@ -120,15 +122,15 @@ def apply_hsdp_to_model(
     Returns:
         HSDP-wrapped model ready for inference
     """
-    hsdp_shard_conditions = getattr(model, "_hsdp_shard_conditions", None)
-    if not hsdp_shard_conditions:
-        raise ValueError(f"Model {type(model).__name__} has no _hsdp_shard_conditions defined")
-
     context = prepare_hsdp_shard_context(
         model,
         hsdp_config,
         target_device=target_device,
     )
+
+    hsdp_shard_conditions = getattr(model, "_hsdp_shard_conditions", None)
+    if not hsdp_shard_conditions:
+        raise ValueError(f"Model {type(model).__name__} has no _hsdp_shard_conditions defined")
 
     # Apply HSDP sharding, this will automatically handle weight distribution
     shard_model(
@@ -159,6 +161,26 @@ def _hsdp_mixed_precision_policy(model: nn.Module, hsdp_config: HSDPInferenceCon
     )
 
 
+def validate_hsdp_shard_layers(model: nn.Module, hsdp_config: HSDPInferenceConfig) -> None:
+    """Check that the model applied the requested partial HSDP layout."""
+    requested_layers = hsdp_config.hsdp_shard_layers
+    if requested_layers <= 0:
+        return
+    if not hasattr(model, "_is_sharded_block"):
+        raise ValueError(
+            f"hsdp_shard_layers={requested_layers} is implemented only by models that define "
+            f"_is_sharded_block; {type(model).__name__} does not, so the blocks meant to stay resident "
+            "would be sharded anyway"
+        )
+    applied_layers = getattr(model, "_shard_layer_limit", None)
+    if applied_layers != requested_layers:
+        raise ValueError(
+            f"hsdp_shard_layers={requested_layers} was requested but {type(model).__name__} shards "
+            f"{applied_layers if applied_layers is not None else 'every'} block(s); build the model with "
+            "the same parallel config so the layout is applied before sharding"
+        )
+
+
 def prepare_hsdp_shard_context(
     model: nn.Module,
     hsdp_config: HSDPInferenceConfig,
@@ -172,6 +194,7 @@ def prepare_hsdp_shard_context(
     """
     if not hsdp_config.enabled:
         raise ValueError("HSDP is not enabled in config")
+    validate_hsdp_shard_layers(model, hsdp_config)
 
     world_group = get_world_group()
     world_size = world_group.world_size
@@ -283,16 +306,27 @@ def prepare_hsdp_shard_context(
 
 
 def shard_hsdp_module(module: nn.Module, context: HSDPShardContext) -> None:
-    """Shard a completed block or model root with a prepared HSDP context."""
+    """Shard one completed child module with a prepared HSDP context."""
     module_kwargs = dict(context.hsdp_kwargs)
     if context.ignored_params:
         module_ignored_params = context.ignored_params.intersection(module.parameters())
         if module_ignored_params:
             module_kwargs["ignored_params"] = module_ignored_params
     fully_shard(module, **module_kwargs)
-    for method_name in getattr(module, "_hsdp_forward_methods", ()):
-        register_fsdp_forward_method(module, method_name)
     for param in module.parameters():
+        param.requires_grad = False
+
+
+def finalize_hsdp_root(model: nn.Module, context: HSDPShardContext) -> None:
+    """Shard the model root after all selected child modules are sharded."""
+    root_kwargs = dict(context.hsdp_kwargs)
+    if context.ignored_params:
+        root_kwargs["ignored_params"] = context.ignored_params
+    fully_shard(model, **root_kwargs)
+    # Auxiliary entrypoints need root unshard hooks in both loading paths.
+    for method_name in getattr(model, "_hsdp_forward_methods", ()):
+        register_fsdp_forward_method(model, method_name)
+    for param in model.parameters():
         param.requires_grad = False
 
 
@@ -337,7 +371,7 @@ def shard_model(
     if num_sharded == 0:
         raise ValueError("No modules were sharded")
 
-    shard_hsdp_module(model, context)
+    finalize_hsdp_root(model, context)
     logger.info(
         "Sharded %d modules + root (ignored_params=%d)",
         num_sharded,

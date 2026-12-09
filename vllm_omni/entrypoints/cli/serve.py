@@ -701,8 +701,8 @@ class OmniServeCommand(CLISubcommand):
             default=None,
             help=(
                 "HSDP checkpoint loading strategy: 'full' loads then shards; "
-                "'pre_sharded' reads checkpoint shards into proxies, then gathers, processes, "
-                "and shards each real block one by one."
+                "'pre_sharded' reads rank-local checkpoint slices and supports block-local "
+                "postprocessing on opted-in models."
             ),
         )
         omni_config_group.add_argument(
@@ -947,6 +947,12 @@ class OmniServeCommand(CLISubcommand):
             help="Number of GPUs to shard weights across. -1 = auto (world_size / replicate_size).",
         )
         omni_config_group.add_argument(
+            "--hsdp-shard-layers",
+            type=int,
+            default=-1,
+            help=("Shard only the first N DiT blocks under HSDP and keep the rest resident. -1 = shard every block."),
+        )
+        omni_config_group.add_argument(
             "--hsdp-data-parallel",
             action="store_true",
             help=(
@@ -1044,6 +1050,11 @@ class OmniServeCommand(CLISubcommand):
             "--enable-cache-dit-summary",
             action="store_true",
             help="Enable cache-dit summary logging after diffusion forward passes.",
+        )
+        omni_config_group.add_argument(
+            "--enable-execution-summary",
+            action="store_true",
+            help="Log one [OmniExecution] JSON line per finished request with what it ran and the runtime.",
         )
         omni_config_group.add_argument(
             "--step-execution",

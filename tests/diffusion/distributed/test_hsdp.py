@@ -3,13 +3,14 @@
 """Unit tests for HSDP (Hybrid Sharded Data Parallel) configuration and utilities."""
 
 import gc
+import json
 from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.nn as nn
-from torch.distributed.fsdp import MixedPrecisionPolicy
+from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 from torch.distributed.tensor import DeviceMesh, DTensor
 from vllm.utils.network_utils import get_file_store_init_method
 
@@ -432,7 +433,39 @@ class TestHSDPShardConditions:
         assert "blocks.1" in matched
 
 
-def test_pre_sharded_load_restores_checkpoint_values(cpu_process_group, tmp_path, monkeypatch):
+def test_pre_sharded_to_empty_materializes_fsdp_internal_storage(cpu_process_group):
+    with torch.device("meta"):
+        model = nn.Module()
+        model.transformer = nn.Sequential(nn.Linear(2, 2, bias=False))
+    model.transformer.register_buffer("scratch", torch.tensor([3.0]), persistent=False)
+    shard_model(
+        model.transformer,
+        mesh=DeviceMesh("cpu", [0]),
+        hsdp_shard_conditions=[lambda name, _module: name == "0"],
+    )
+
+    load_plan = SimpleNamespace(
+        roots=[SimpleNamespace(name="transformer", module=model.transformer)],
+        groups=[SimpleNamespace(module=model.transformer[0])],
+        binding_names=frozenset({"transformer.0.weight"}),
+    )
+    sharded_weight = model.transformer[0].weight
+
+    DiffusersPipelineLoader._materialize_pre_sharded_hsdp_state(model, load_plan, torch.device("cpu"))
+
+    fsdp_param = fully_shard.state(model.transformer[0])._fsdp_param_group.fsdp_params[0]
+    assert model.transformer[0].weight is sharded_weight
+    assert model.transformer[0].weight.to_local().device.type == "cpu"
+    assert fsdp_param._sharded_param_data.device.type == "cpu"
+    assert (
+        fsdp_param._sharded_param_data.untyped_storage().data_ptr()
+        == model.transformer[0].weight.to_local().untyped_storage().data_ptr()
+    )
+    assert torch.equal(model.transformer.scratch, torch.tensor([3.0]))
+
+
+@pytest.mark.parametrize("block_load_opt_in", [False, True], ids=["direct", "block_local"])
+def test_pre_sharded_load_restores_checkpoint_values(cpu_process_group, tmp_path, monkeypatch, block_load_opt_in):
     from safetensors.torch import save_file
     from vllm.config.load import LoadConfig
 
@@ -441,7 +474,7 @@ def test_pre_sharded_load_restores_checkpoint_values(cpu_process_group, tmp_path
 
     class Transformer(nn.Module):
         _hsdp_shard_conditions = [lambda name, module: name == "block"]
-        _hsdp_pre_sharded_block_load = True
+        _hsdp_pre_sharded_block_load = block_load_opt_in
         _hsdp_ignored_modules = ["time_embedder"]
 
         def __init__(self):
@@ -449,8 +482,9 @@ def test_pre_sharded_load_restores_checkpoint_values(cpu_process_group, tmp_path
             self.block = nn.Linear(3, 4, bias=False)
             self.time_embedder = nn.Linear(2, 2, bias=False, dtype=torch.bfloat16)
             self.root_weight = nn.Parameter(torch.zeros(2))
-            self.packed_weight = nn.Parameter(torch.zeros(2, 3, dtype=torch.uint8), requires_grad=False)
-            self.w13_weight_scale = nn.Parameter(torch.zeros(2, 2), requires_grad=False)
+            if block_load_opt_in:
+                self.packed_weight = nn.Parameter(torch.zeros(2, 3, dtype=torch.uint8), requires_grad=False)
+                self.w13_weight_scale = nn.Parameter(torch.zeros(2, 2), requires_grad=False)
             self.register_buffer("scratch", torch.tensor([7.0]), persistent=False)
             release_module_parameters_to_meta(self.block)
 
@@ -463,11 +497,17 @@ def test_pre_sharded_load_restores_checkpoint_values(cpu_process_group, tmp_path
     tensors = {
         "block.weight": torch.arange(12, dtype=torch.float32).reshape(4, 3),
         "root_weight": torch.tensor([2.0, 3.0]),
-        "packed_weight": torch.tensor([[0, 17, 255], [128, 1, 254]], dtype=torch.uint8),
-        "w13_weight_scale": torch.tensor([[1.0, 2.0], [3.0, 4.0]]),
         "time_embedder.weight": torch.arange(4, dtype=torch.bfloat16).reshape(2, 2),
     }
+    if block_load_opt_in:
+        tensors["packed_weight"] = torch.tensor([[0, 17, 255], [128, 1, 254]], dtype=torch.uint8)
+        tensors["w13_weight_scale"] = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
     save_file(tensors, str(tmp_path / "model.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(tensors, "model.safetensors")})
+    )
+    # A same-key variant in the directory must not override the planned file.
+    save_file({"root_weight": torch.zeros_like(tensors["root_weight"])}, str(tmp_path / "zz-unplanned.safetensors"))
     model.weights_sources = [DiffusersPipelineLoader.ComponentSource(str(tmp_path), None, None, "transformer.", False)]
     config = SimpleNamespace(
         dtype=torch.float32,
@@ -477,7 +517,11 @@ def test_pre_sharded_load_restores_checkpoint_values(cpu_process_group, tmp_path
         num_weight_load_threads=1,
         model="",
         parallel_config=SimpleNamespace(
-            use_hsdp=True, hsdp_replicate_size=1, hsdp_shard_size=1, tensor_parallel_size=1
+            use_hsdp=True,
+            hsdp_replicate_size=1,
+            hsdp_shard_size=1,
+            hsdp_shard_layers=-1,
+            tensor_parallel_size=1,
         ),
     )
     loader = DiffusersPipelineLoader(LoadConfig(), config)

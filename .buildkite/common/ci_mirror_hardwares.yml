@@ -342,8 +342,13 @@ mirror_hardwares:
               - name: devshm
                 emptyDir:
                   medium: Memory
+              # H100 nodes have only ~204 GiB allocatable root ephemeral-storage
+              # (~50-100 GiB free after container images), so disk-backed emptyDir
+              # gets kubelet-evicted on large models like DeepSeek-V4-Flash.
+              # Back hf-cache with tmpfs using the node's 1.66 TiB host RAM.
               - name: hf-cache
-                emptyDir: {}
+                emptyDir:
+                  medium: Memory
 
   h100_2:
     agents:
@@ -390,8 +395,13 @@ mirror_hardwares:
               - name: devshm
                 emptyDir:
                   medium: Memory
+              # H100 nodes have only ~204 GiB allocatable root ephemeral-storage
+              # (~50-100 GiB free after container images), so disk-backed emptyDir
+              # gets kubelet-evicted on large models like DeepSeek-V4-Flash.
+              # Back hf-cache with tmpfs using the node's 1.66 TiB host RAM.
               - name: hf-cache
-                emptyDir: {}
+                emptyDir:
+                  medium: Memory
 
   h100_3:
     agents:
@@ -438,8 +448,13 @@ mirror_hardwares:
               - name: devshm
                 emptyDir:
                   medium: Memory
+              # H100 nodes have only ~204 GiB allocatable root ephemeral-storage
+              # (~50-100 GiB free after container images), so disk-backed emptyDir
+              # gets kubelet-evicted on large models like DeepSeek-V4-Flash.
+              # Back hf-cache with tmpfs using the node's 1.66 TiB host RAM.
               - name: hf-cache
-                emptyDir: {}
+                emptyDir:
+                  medium: Memory
 
   h100_4:
     agents:
@@ -486,8 +501,13 @@ mirror_hardwares:
               - name: devshm
                 emptyDir:
                   medium: Memory
+              # H100 nodes have only ~204 GiB allocatable root ephemeral-storage
+              # (~50-100 GiB free after container images), so disk-backed emptyDir
+              # gets kubelet-evicted on large models like DeepSeek-V4-Flash.
+              # Back hf-cache with tmpfs using the node's 1.66 TiB host RAM.
               - name: hf-cache
-                emptyDir: {}
+                emptyDir:
+                  medium: Memory
 
   # vLLM device: b200-k8s → agents.queue b200-k8s + Buildkite K8s agent-stack podSpec
   b200_1:
