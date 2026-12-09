@@ -241,9 +241,11 @@ def try_distributed_sparse_attention(
     if not spans:
         assert plan.latent_shape is not None
         spans = [{"start": plan.prefix_len, "latent_shape": list(plan.latent_shape)}]
+    cache_key = ("mindiesd", group, cp_group, query.device, rf.sparse_type, rf.precision, rf.bsa_backend)
+    if coordinator.ring_world_size > 1:
+        cache_key += ("ring", coordinator.ring_world_size)
     resource = coordinator.resources.get_or_create(
-        ("mindiesd", group, cp_group, coordinator.ring_world_size, query.device,
-         rf.sparse_type, rf.precision, rf.bsa_backend),
+        cache_key,
         lambda: MindIEParallelResource(group, query.device, rf, cp_group, coordinator.ring_world_size),
     )
     if resource.config != rf.parallel:
