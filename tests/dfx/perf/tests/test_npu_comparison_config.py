@@ -212,7 +212,10 @@ def test_h100_adapter_keeps_cuda_mark(name):
         assert "processes" not in deploy
         assert [deploy["stages"][stage]["gpu"] for stage in ("thinker", "talker_ar", "code2wav")] == [0, 1, 1]
         assert deploy["stages"]["audio_encoder"]["gpu"] == 0
-        assert deploy["stages"]["thinker"]["engine"]["disable_radix_cache"] is True
+        assert "engine" not in deploy["stages"]["thinker"]
+        assert deploy["stages"]["talker_ar"]["engine"] == {"max_running_requests": 64}
+        assert "factory" not in deploy["stages"]["talker_ar"]
+        assert "factory" not in deploy["stages"]["code2wav"]
         assert all(item["backend"] == "openai-chat-omni" for item in by_name.values())
         assert all(item["endpoint"] == "/v1/chat/completions" for item in by_name.values())
     elif name == "qwen3-omni-duplex":

@@ -182,6 +182,55 @@ def _qwen_speech_projection(
         raise ValueError(f"Unsupported Qwen target layout {layout}")
     if [target_stages[name].get("gpu") for name in ("thinker", "talker_ar", "code2wav")] != placement:
         raise ValueError("SGLang stage placement changed; review the adapter")
+    _audit_qwen_sglang_cache_and_codec(target_stages, actual, layout=layout)
+    return _talker_sampling(stages)
+
+
+# SGLang-Omni 137eaa97 ordinary speech defaults. Omitted YAML keys keep these:
+# ServerArgs.disable_radix_cache is false, talker FactoryArgs coalesce is
+# 0/10/10, and the Code2Wav scheduler signature is 0/10/25.
+_OFFICIAL_SGLANG_TALKER_COALESCE = {
+    "codec_coalesce_first_frames": 0,
+    "codec_coalesce_early_frames": 10,
+    "codec_coalesce_frames": 10,
+}
+_OFFICIAL_SGLANG_CODE2WAV_WINDOWS = {
+    "initial_codec_chunk_frames": 0,
+    "stream_chunk_size": 10,
+    "left_context_size": 25,
+}
+
+
+def _yaml_or_default(stage: dict, key: str, default: int) -> object:
+    factory = stage.get("factory") or {}
+    if key not in factory:
+        return default
+    return factory[key]
+
+
+def _audit_qwen_sglang_cache_and_codec(target_stages: dict, actual: dict, *, layout: str) -> None:
+    """Audit radix and codec windows.
+
+    The shared H100 one-replica YAML keeps SGLang-Omni ordinary speech defaults.
+    Other Qwen layouts still match the reviewed vLLM codec windows.
+    """
+    if layout == "h100-one-replica":
+        if any(
+            (target_stages[name].get("engine") or {}).get("disable_radix_cache") is True
+            for name in ("thinker", "talker_ar")
+        ):
+            raise ValueError("SGLang cache policy changed; review the adapter")
+        talker = target_stages["talker_ar"]
+        code2wav = target_stages["code2wav"]
+        if any(
+            _yaml_or_default(talker, key, default) != default
+            for key, default in _OFFICIAL_SGLANG_TALKER_COALESCE.items()
+        ) or any(
+            _yaml_or_default(code2wav, key, default) != default
+            for key, default in _OFFICIAL_SGLANG_CODE2WAV_WINDOWS.items()
+        ):
+            raise ValueError("SGLang codec windows differ from the official speech defaults")
+        return
     if any(
         target_stages[name].get("engine", {}).get("disable_radix_cache") is not True
         for name in ("thinker", "talker_ar")
@@ -198,7 +247,6 @@ def _qwen_speech_projection(
         talker_chunks.get("codec_coalesce_frames"),
     ] != [actual["codec_windows"][0], 0, actual["codec_windows"][1]]:
         raise ValueError("SGLang codec windows differ from the reviewed source")
-    return _talker_sampling(stages)
 
 
 def _talker_sampling(stages: list[dict]) -> dict:

@@ -27,11 +27,18 @@ def test_comparison_deployment_resolves_with_installed_sglang() -> None:
     assert plan.stages["code2wav"].gpu_ids == (1,)
     talker = resolve_stage_typed_kwargs(config.stage_named("talker_ar"))
     code2wav = resolve_stage_typed_kwargs(config.stage_named("code2wav"))
-    assert talker["codec_coalesce_first_frames"] == 4
-    assert talker["codec_coalesce_frames"] == 25
-    assert code2wav["initial_codec_chunk_frames"] == 4
-    assert code2wav["stream_chunk_size"] == 25
-    assert code2wav["left_context_size"] == 25
+    thinker = resolve_stage_typed_kwargs(config.stage_named("thinker"))
+    # Omitted YAML keys keep SGLang-Omni 137eaa97 speech defaults: talker
+    # coalesce 0/10/10 from the pipeline factory, and code2wav 0/10/25 from
+    # the scheduler signature (those keys stay unset here).
+    assert talker["codec_coalesce_first_frames"] == 0
+    assert talker["codec_coalesce_early_frames"] == 10
+    assert talker["codec_coalesce_frames"] == 10
+    assert "initial_codec_chunk_frames" not in code2wav
+    assert "stream_chunk_size" not in code2wav
+    assert "left_context_size" not in code2wav
+    assert talker.get("server_args_overrides", {}).get("disable_radix_cache") is not True
+    assert thinker.get("server_args_overrides", {}).get("disable_radix_cache") is not True
 
 
 @pytest.mark.parametrize("ignore_eos", [None, False, True])

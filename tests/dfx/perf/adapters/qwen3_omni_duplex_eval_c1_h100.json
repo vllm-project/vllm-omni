@@ -54,11 +54,11 @@
       "Issue 192 H100 row: 3 stages, stage 0 on one card and stages 1 and 2 on one card, duplexEval, chunk + prefix, concurrency 1, busy RTF. This job selects only c1_response_stats (16 prompts). The C8 / 120-prompt point is not a job.",
       "pytest num_cards 3 is the Qwen2.5-7B judge on device 2. sgl_qwen3_omni.yaml places Thinker on GPU 0 and Talker plus Code2Wav on GPU 1.",
       "The source deploy is qwen3_omni_duplex_mrv2.yaml. --enable-realtime mounts /v1/realtime. This job does not combine --variant session with that config.",
-      "The SGLang YAML disables Thinker radix cache. The vLLM case update turns Thinker prefix caching on.",
-      "The codec parent adds codec_chunk_ramp starting at 1 frame. The reused SGLang YAML keeps the 4/25/25 codec windows."
+      "The reused speech YAML leaves Thinker disable_radix_cache unset, so Thinker radix stays on. The vLLM case update also turns Thinker prefix caching on.",
+      "The codec parent adds codec_chunk_ramp starting at 1 frame. The reused SGLang YAML keeps official speech codec defaults (talker coalesce 0/10/10 and code2wav 0/10/25), not the vLLM 4/25/25 windows."
     ],
     "inference_devices": 2,
-    "thinker_prefix_caching": false,
+    "thinker_prefix_caching": true,
     "stage2_replicas": 1
   }
 }

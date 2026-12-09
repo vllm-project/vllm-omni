@@ -95,7 +95,7 @@ official benches, so the server starts once. The client stays
 `openai-chat-omni` on `/v1/chat/completions`. The server is the ordinary speech
 deploy `tests/dfx/perf/deploy/sgl_qwen3_omni.yaml`
 (`Qwen3OmniSpeechPipelineConfig`): image encoder, audio encoder, and Thinker
-on GPU 0, Talker and Code2Wav on GPU 1, with radix cache disabled. Official
+on GPU 0, Talker and Code2Wav on GPU 1, using official SGLang-Omni speech defaults for radix cache and codec windows. Official
 `examples/qwen3_omni/session_h100.yaml`
 (`tests/dfx/perf/deploy/sgl_qwen3_omni_session_h100.yaml`) stays in the tree
 and is not this job. Session stages have no `compute_fn` for ordinary chat.

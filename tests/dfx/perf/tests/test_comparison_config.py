@@ -307,6 +307,41 @@ def test_qwen3_seed_tts_comparisons_request_client_audio_icl(adapter):
             assert "icl" not in metrics
 
 
+def test_h100_speech_file_keeps_official_sglang_defaults():
+    for adapter in (
+        "tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json",
+        "tests/dfx/perf/adapters/qwen3_omni_duplex_eval_c1_h100.json",
+    ):
+        resolver.resolve_comparison_config(adapter)
+    deploy = yaml.safe_load((resolver.ROOT / "tests/dfx/perf/deploy/sgl_qwen3_omni.yaml").read_text())
+    assert "engine" not in deploy["stages"]["thinker"]
+    assert deploy["stages"]["talker_ar"]["engine"] == {"max_running_requests": 64}
+    assert "factory" not in deploy["stages"]["talker_ar"]
+    assert "factory" not in deploy["stages"]["code2wav"]
+    windows = {"codec_windows": [4, 25, 25]}
+    resolver._audit_qwen_sglang_cache_and_codec(deploy["stages"], windows, layout="h100-one-replica")
+    disabled = copy.deepcopy(deploy["stages"])
+    disabled["thinker"]["engine"] = {"disable_radix_cache": True}
+    with pytest.raises(ValueError, match="cache policy"):
+        resolver._audit_qwen_sglang_cache_and_codec(disabled, windows, layout="h100-one-replica")
+    aligned = copy.deepcopy(deploy["stages"])
+    aligned["talker_ar"]["factory"] = {
+        "codec_coalesce_first_frames": 4,
+        "codec_coalesce_early_frames": 0,
+        "codec_coalesce_frames": 25,
+    }
+    aligned["code2wav"]["factory"] = {
+        "initial_codec_chunk_frames": 4,
+        "stream_chunk_size": 25,
+        "left_context_size": 25,
+    }
+    with pytest.raises(ValueError, match="official speech defaults"):
+        resolver._audit_qwen_sglang_cache_and_codec(aligned, windows, layout="h100-one-replica")
+    metadata = json.loads((resolver.ROOT / "tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json").read_text())
+    assert metadata["result_metadata"]["thinker_prefix_caching"] is True
+    assert any("ordinary speech defaults" in gap for gap in metadata["result_metadata"]["comparison_gaps"])
+
+
 def test_deploy_chain_tracks_parent_bytes_and_rejects_cycle(tmp_path):
     leaf, base = tmp_path / "turn.yaml", tmp_path / "base.yaml"
     leaf.write_text("base_config: base.yaml\nsession_mode: turn\n")

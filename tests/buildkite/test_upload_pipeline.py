@@ -500,8 +500,10 @@ def test_qwen3_omni_comparison_matches_seed_tts_source() -> None:
         assert workload["seed_tts_wer_eval"] is False
         assert workload["result_validation"]["accuracy"] is False
         assert "min_seed_tts_mean_sim" not in workload["result_validation"].get("accuracy_baseline", {})
-    assert deploy["stages"]["thinker"]["engine"]["disable_radix_cache"] is True
-    assert deploy["stages"]["talker_ar"]["engine"]["disable_radix_cache"] is True
+    assert "engine" not in deploy["stages"]["thinker"]
+    assert deploy["stages"]["talker_ar"]["engine"] == {"max_running_requests": 64}
+    assert "factory" not in deploy["stages"]["talker_ar"]
+    assert "factory" not in deploy["stages"]["code2wav"]
     assert "async_chunk" not in deploy
     gaps = by_name["async-prefix-seed-tts-c64"]["result_metadata"]["comparison_gaps"]
     assert any("chat client was kept by request" in gap for gap in gaps)
