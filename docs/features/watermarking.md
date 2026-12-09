@@ -77,7 +77,13 @@ With stats logging on (the default when serving unless `--disable-log-stats` is 
 
 Note that a request is `skipped` if any of its outputs could not be watermarked, including strict-mode failures for post-processing watermarks. A request is `no_media` if it opted in to a post-processing watermark, but none of its outputs had media to watermark. Each finished request is counted once. Client aborts are not counted.
 
-In full-duplex sessions watermarking metrics are counted for each model response. As a result, models that stream one continuous response for the whole session currently only count strict-mode failures.
+### Additional Monitoring Details for Full Duplex
+
+In full-duplex sessions watermarking metrics are typically counted for each model response, and a cancelled or failed reply publishes any pending `skipped` status before clearing the period. Note that some models stream one continuous response without turn boundaries, and as a result, may produce limited metrics. Strict-mode failures are counted when they fail the request.
+
+For non-strict watermarking, the engine uses producer tags for epoch and turn ID to exclude late audio from reply accounting. If late audio fails watermarking, we immediately increment `skipped` for the affected request in that poll. Doing so ensures that we don't need to modify past emitted metrics for audio arriving late and also avoid swallowing failing calls to the watermarker.
+
+Note that full duplex watermarking metrics should be taken as a rough count using the guidelines above, as it's difficult to define clear metrics that apply to all models. As a general rule, we always try to emit failure cases, even in cases such as when the audio was cancelled and drained (i.e., watermarking failed but the unwatermarked audio was never emitted), since it allows us to identify brittleness in the model agnostic watermarker.
 
 ## Detection
 
