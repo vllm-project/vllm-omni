@@ -126,7 +126,8 @@ cap is a ceiling, not a target concurrency. Replace a queued partial with the
 latest snapshot instead of building a backlog; release the replaced snapshot.
 A running partial remains publishable until a newer result publishes or a
 final is admitted; do not abort it merely because a newer partial was queued.
-Obsolete running work still counts until released.
+Obsolete running work still counts until released. A partial superseded
+before its task starts skips backend dispatch, letting the queued final run.
 A final can replace a queued partial, but its outcome must be explicitly
 `ACCEPTED`; it is never coalesced away. If no slot is available, return
 `BACKPRESSURE` and leave audio, phase and revision counter untouched. Retry
@@ -199,7 +200,9 @@ contract and enforce their own engine-abort deadline.
 
 The memory ceiling is one live PCM buffer plus at most
 `max_pending_requests` immutable snapshots, each no larger than
-`2 * config.reset_samples` bytes. Each context snapshot has at most 16,384
+`2 * config.reset_samples` bytes. Coalescing releases the old queued snapshot
+before copying its replacement. An allocation failure ends the session,
+starts engine cleanup, and raises to the caller. Each context snapshot has at most 16,384
 characters by default. Stored history plus the current partial share that
 budget; partial replacement does not append old hypotheses. Oversized backend
 text is reported as an error rather than retained. Backend and transport

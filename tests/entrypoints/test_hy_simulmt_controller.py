@@ -4,6 +4,7 @@ import asyncio
 
 import pytest
 
+from vllm_omni.entrypoints import hy_simulmt_controller
 from vllm_omni.entrypoints.hy_simulmt import Admission, InferenceRequest, SessionPhase, StreamingConfig
 from vllm_omni.entrypoints.hy_simulmt_controller import ControllerEvent, StreamingSessionController
 
@@ -197,15 +198,14 @@ async def test_abort_failure_is_observable_and_buffers_are_cleared():
 
 async def test_out_of_order_sessions_and_unique_engine_ids():
     a, b = Harness(), Harness()
-    for h in (a, b):
-        h.controller.append_pcm(PCM)
-        h.controller.commit()
+    a.controller.append_pcm(PCM)
     old = await a.backend.take()
-    new = await b.backend.take()
-    assert old.request_id != new.request_id
-    b.backend.reply(new)
-    # Initial partial was superseded before it even reached inference.
+    a.controller.commit()
+    b.controller.append_pcm(PCM)
+    b.controller.commit()
     bfinal = await b.backend.take()
+    assert old.request_id != bfinal.request_id
+    assert bfinal.revision.status == "final"
     b.backend.reply(bfinal, "B")
     assert (await b.event()).hypothesis.text == "B"
     assert a.events.empty()
@@ -214,6 +214,57 @@ async def test_out_of_order_sessions_and_unique_engine_ids():
     a.backend.reply(afinal, "A")
     assert (await a.event()).hypothesis.text == "A"
     await asyncio.gather(a.controller.close(), b.controller.close())
+
+
+async def test_end_input_skips_partial_that_has_not_started():
+    h = Harness()
+    c = h.controller
+    c.append_pcm(PCM)
+    assert c.end_input() is Admission.ACCEPTED
+    try:
+        final = await h.backend.take()
+        assert final.revision.status == "final"
+        h.backend.reply(final, "final")
+        assert (await h.event()).hypothesis.text == "final"
+        await settle(c)
+        assert c.session.phase is SessionPhase.CLOSED
+        assert c.counters.stale_results == 1
+    finally:
+        await c.close()
+
+
+@pytest.mark.parametrize("fail_copy", [False, True])
+async def test_coalescing_releases_old_snapshot_before_allocating(monkeypatch, fail_copy):
+    h = Harness()
+    c = h.controller
+    c.append_pcm(PCM)
+    running = await h.backend.take()
+    c.append_pcm(PCM)
+    assert c.pending_depth == 2
+
+    def snapshot(audio):
+        # Only the running request may own a snapshot at allocation time.
+        assert c.pending_depth == 1
+        if fail_copy:
+            raise MemoryError("snapshot allocation failed")
+        return bytes(audio)
+
+    monkeypatch.setattr(hy_simulmt_controller, "bytes", snapshot, raising=False)
+    try:
+        if fail_copy:
+            with pytest.raises(MemoryError, match="snapshot allocation failed"):
+                c.commit()
+            assert c.session.phase is SessionPhase.CANCELLED
+            assert c.audio_bytes == 0
+            assert c.pending_depth == 1
+        else:
+            assert c.append_pcm(PCM) is Admission.COALESCED
+            assert c.pending_depth == 2
+            h.backend.reply(running)
+            latest = await h.backend.take()
+            assert latest.pcm16 == PCM * 3
+    finally:
+        await c.close()
 
 
 async def test_reset_boundaries_and_bounded_replacement_context():
@@ -365,9 +416,8 @@ async def test_final_delivery_remains_a_barrier():
     c = StreamingSessionController(h.controller.session.config, h.backend, emit)
     c.append_pcm(PCM)
     c.commit()
-    first = await h.backend.take()
-    h.backend.reply(first)
     final = await h.backend.take()
+    assert final.revision.status == "final"
     h.backend.reply(final)
     await entered.wait()
     for action in (lambda: c.append_pcm(PCM), c.commit, c.end_input):
@@ -457,9 +507,8 @@ async def test_cancelled_emitter_does_not_strand_final():
     c = StreamingSessionController(h.controller.session.config, h.backend, emit)
     c.append_pcm(PCM)
     c.commit()
-    first = await h.backend.take()
-    h.backend.reply(first)
     final = await h.backend.take()
+    assert final.revision.status == "final"
     h.backend.reply(final)
     with pytest.raises(asyncio.CancelledError):
         await settle(c)
@@ -475,9 +524,7 @@ async def test_long_session_bounds_context_and_resets_epoch():
         c.append_pcm(PCM)
         c.commit()
         request = await h.backend.take()
-        if request.revision.status == "partial":
-            h.backend.reply(request)
-            request = await h.backend.take()
+        assert request.revision.status == "final"
         assert len(request.context) <= 6
         assert request.revision.segment_id == segment
         h.backend.reply(request, "final")

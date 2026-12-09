@@ -145,20 +145,26 @@ class StreamingSessionController:
             self.counters.backpressured += 1
             return Admission.BACKPRESSURE
         admission = Admission.COALESCED if replace and not final else Admission.ACCEPTED
-        audio, context, queued_at = bytes(self._audio), self.context, self._clock()
-        revision = self.session.commit(admission, end_input=end_input) if final else self.session.partial(admission)
-        assert revision is not None
-        request = InferenceRequest(
-            f"{self._prefix}:{revision.epoch}:{revision.segment_id}:{revision.revision_id}",
-            revision,
-            audio,
-            self.session.config.language,
-            context,
-        )
         if replace:
+            # Drop the old PCM before allocating its replacement.
             self._pending.clear()
             self.counters.coalesced += 1
-        self._pending.append((request, queued_at))
+        try:
+            audio, context, queued_at = bytes(self._audio), self.context, self._clock()
+            revision = self.session.commit(admission, end_input=end_input) if final else self.session.partial(admission)
+            assert revision is not None
+            request = InferenceRequest(
+                f"{self._prefix}:{revision.epoch}:{revision.segment_id}:{revision.revision_id}",
+                revision,
+                audio,
+                self.session.config.language,
+                context,
+            )
+            self._pending.append((request, queued_at))
+        except MemoryError:
+            self.counters.errors += 1
+            self._start_cancel()
+            raise
         self.counters.accepted += 1
         self.counters.pending_high_water = max(self.counters.pending_high_water, self.pending_depth)
         self._kick()
@@ -189,6 +195,10 @@ class StreamingSessionController:
         self._kick()
 
     async def _run(self, request: InferenceRequest, queued_at: float) -> None:
+        # A final may have superseded this partial before its task first ran.
+        if not self.session.is_current(request.revision):
+            self.counters.stale_results += 1
+            return
         started = self._clock()
         error = None
         text = ""
@@ -315,7 +325,7 @@ class StreamingSessionController:
         self._cleanup.add_done_callback(self._cleanup_done)
         await asyncio.shield(self._cleanup)
 
-    async def cancel(self) -> None:
+    def _start_cancel(self) -> None:
         self.session.cancel()
         self._clear_buffers()
         if not self._cancelled:
@@ -323,6 +333,9 @@ class StreamingSessionController:
             if self._cleanup is None or self._cleanup.done():
                 self._cleanup = asyncio.create_task(self._abort())
                 self._cleanup.add_done_callback(self._cleanup_done)
+
+    async def cancel(self) -> None:
+        self._start_cancel()
         assert self._cleanup is not None
         await asyncio.shield(self._cleanup)
 
