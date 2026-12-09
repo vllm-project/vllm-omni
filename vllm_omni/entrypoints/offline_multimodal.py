@@ -134,7 +134,7 @@ def _save_output(output: OmniRequestOutput, directory: Path) -> None:
         path = directory / f"output_{output.request_id}.wav"
         try:
             sf.write(path, audio_to_waveform(mm["audio"]).detach().numpy(), samplerate=24000)
-        except OSError as error:
+        except (OSError, sf.LibsndfileError) as error:
             print(f"Failed writing audio file {path}: {error}")
             return
     else:

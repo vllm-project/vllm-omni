@@ -16,7 +16,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 @pytest.mark.parametrize("sample_rate", [None, 22050])
-def test_ming_profile_stops_after_saving_both_outputs(monkeypatch, tmp_path, sample_rate):
+def test_ming_profile_finishes_after_a_wav_write_fails(monkeypatch, tmp_path, sample_rate, capsys):
     from examples.offline_inference.ming_flash_omni import end2end
 
     processor = Mock(spec=end2end.MingFlashOmniProcessor)
@@ -39,13 +39,16 @@ def test_ming_profile_stops_after_saving_both_outputs(monkeypatch, tmp_path, sam
             tensors={"audio": torch.zeros(8)}, metadata={"sr": sample_rate} if sample_rate is not None else {}
         ),
     )
+    (tmp_path / "blocked.wav").mkdir()
     engine.generate.return_value = [
         OmniRequestOutput(request_id="req", final_output_type="text", prompt="prompt", outputs=[text]),
+        OmniRequestOutput(request_id="blocked", final_output_type="audio", outputs=[audio]),
         OmniRequestOutput(request_id="req", final_output_type="audio", outputs=[audio]),
     ]
 
     def check_files(*, stages):
         assert (tmp_path / "req.txt").read_text() == "Prompt:\nprompt\nText Output:\nanswer\n"
+        assert f"Failed writing audio file {tmp_path / 'blocked.wav'}" in capsys.readouterr().out
         info = sf.info(tmp_path / "req.wav")
         assert (info.frames, info.samplerate) == (8, sample_rate or 44100)
 

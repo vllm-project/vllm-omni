@@ -375,7 +375,11 @@ def _save_outputs(outputs: Iterable[OmniRequestOutput], output_dir: str) -> None
                 sample_rate = int(sr_raw.item() if hasattr(sr_raw, "item") else sr_raw)
                 audio_numpy = audio.float().squeeze().cpu().numpy()
                 output_wav = os.path.join(output_dir, f"{request_id}.wav")
-                sf.write(output_wav, audio_numpy, samplerate=sample_rate, format="WAV")
+                try:
+                    sf.write(output_wav, audio_numpy, samplerate=sample_rate, format="WAV")
+                except (OSError, sf.LibsndfileError) as error:
+                    print(f"Failed writing audio file {output_wav}: {error}")
+                    continue
                 print(
                     f"Request ID: {request_id}, audio saved to {output_wav} "
                     f"({len(audio_numpy) / sample_rate:.2f}s, {sample_rate}Hz)"

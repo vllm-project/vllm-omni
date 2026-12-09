@@ -180,7 +180,8 @@ def test_modalities_filters_empty_entries_and_rejects_blank():
         offline_multimodal.build_prompts(parser.parse_args(["--modalities", " , "]), "minicpmo")
 
 
-def test_audio_save_errors_do_not_skip_stop_profile(monkeypatch, tmp_path):
+@pytest.mark.parametrize("error_source", ["os", "libsndfile"])
+def test_audio_save_errors_do_not_skip_stop_profile(error_source, monkeypatch, tmp_path, capsys):
     parser = offline_multimodal.make_parser("Qwen/Qwen2.5-Omni-7B", ("text",), default_query="text")
     args = parser.parse_args(["--enable-profiler", "--output-dir", str(tmp_path)])
     missing_audio = MultimodalCompletionOutput(
@@ -203,10 +204,20 @@ def test_audio_save_errors_do_not_skip_stop_profile(monkeypatch, tmp_path):
     engine.generate.return_value = [
         OmniRequestOutput(request_id="empty", final_output_type="audio", outputs=[missing_audio]),
         OmniRequestOutput(request_id="fail", final_output_type="audio", outputs=[failing_audio]),
+        OmniRequestOutput(
+            request_id="after",
+            final_output_type="text",
+            outputs=[CompletionOutput(index=0, text="next", token_ids=[], cumulative_logprob=None, logprobs=None)],
+        ),
     ]
     monkeypatch.setattr(offline_multimodal, "Omni", Mock(return_value=engine))
-    monkeypatch.setattr(offline_multimodal.sf, "write", Mock(side_effect=OSError("disk full")))
+    if error_source == "os":
+        monkeypatch.setattr(offline_multimodal.sf, "write", Mock(side_effect=OSError("disk full")))
+    else:
+        (tmp_path / "output_fail.wav").mkdir()
     offline_multimodal.run_multimodal(args, "qwen2_5_omni", [Mock()])
+    assert "Failed writing audio file" in capsys.readouterr().out
+    assert (tmp_path / "after.txt").read_text().endswith("next\n")
     engine.start_profile.assert_called_once_with(stages=None)
     engine.stop_profile.assert_called_once_with(stages=None)
     engine.close.assert_called_once()
