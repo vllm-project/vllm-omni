@@ -46,6 +46,7 @@ from vllm_omni.platforms import current_omni_platform
 
 _KERNEL = 7
 _CUDA_SIN = current_omni_platform.is_cuda()
+_MAX_GRID_YZ = 65535
 
 
 # --------------------------------------------------------------------------- kernels
@@ -767,10 +768,13 @@ class StreamingCodecDecoder(nn.Module):
         out = torch.empty_like(x)
         bu, bc = 32, min(128, triton.next_power_of_2(c))
         one = torch.zeros(1, device=x.device, dtype=torch.int32)
-        _im2col_kernel[(1, triton.cdiv(n, bu), triton.cdiv(c, bc))](
-            x, bias, snake[0], snake[1], self._dummy, one, one, self.parity, out,
-            n, self.num_slots, C=c, K=1, D=1, H=0, HAS_BIAS=True, HAS_SNAKE=True, BU=bu, BC=bc,
-        )  # fmt: skip
+        step = _MAX_GRID_YZ * bu
+        for s in range(0, n, step):
+            e = min(n, s + step)
+            _im2col_kernel[(1, triton.cdiv(e - s, bu), triton.cdiv(c, bc))](
+                x[s:e], bias, snake[0], snake[1], self._dummy, one, one, self.parity, out[s:e],
+                e - s, self.num_slots, C=c, K=1, D=1, H=0, HAS_BIAS=True, HAS_SNAKE=True, BU=bu, BC=bc,
+            )  # fmt: skip
         return out
 
     # ------------------------------------------------------------------ forward
