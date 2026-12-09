@@ -5596,6 +5596,224 @@ def test_pipeline_parallel_rejects_cache_backends(pp_size, cache_backend, should
         _validate_cosmos3_pp_cache_backend(od_config)
 
 
+@pytest.mark.parametrize("cache_backend", ["cache_dit", "tea_cache", "mag_cache", "step_cache", "Sea_Cache", ""])
+def test_multiview_rejects_cache_backends_other_than_seacache(cache_backend) -> None:
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3_multiview import _validate_multiview_cache_backend
+
+    with pytest.raises(ValueError, match=f"cache_backend='{cache_backend}'"):
+        _validate_multiview_cache_backend(OmniDiffusionConfig(cache_backend=cache_backend))
+
+
+@pytest.mark.parametrize("cache_backend", ["sea_cache", "none", None])
+def test_multiview_accepts_seacache_and_no_cache(cache_backend) -> None:
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3_multiview import _validate_multiview_cache_backend
+
+    _validate_multiview_cache_backend(OmniDiffusionConfig(cache_backend=cache_backend))
+
+
+@pytest.mark.parametrize(("cache_backend", "loads"), [("cache_dit", False), ("sea_cache", True)])
+def test_multiview_pipeline_validates_cache_backend_before_loading(monkeypatch, cache_backend, loads) -> None:
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.cosmos3 import pipeline_cosmos3_multiview as multiview
+
+    class LoadedError(Exception):
+        pass
+
+    def load(self, *, od_config, prefix=""):
+        raise LoadedError
+
+    monkeypatch.setattr(multiview, "_validated_multiview_deployment_config", lambda config: {})
+    monkeypatch.setattr(multiview, "validate_multiview_parallel_config", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        multiview.Cosmos3MultiviewPipeline, "_resolve_attention_backend", staticmethod(lambda: "triton")
+    )
+    monkeypatch.setattr(multiview.Cosmos3OmniDiffusersPipeline, "__init__", load)
+
+    with pytest.raises(LoadedError if loads else ValueError):
+        multiview.Cosmos3MultiviewPipeline(od_config=OmniDiffusionConfig(cache_backend=cache_backend))
+
+
+@pytest.fixture
+def make_tiny_multiview_transformer(monkeypatch: pytest.MonkeyPatch):
+    """Build identical two-layer fp32 multiview transformers with random weights, runnable on CPU."""
+    from vllm.model_executor import parameter
+    from vllm.model_executor.layers import linear
+
+    from tests.diffusion.models.cosmos3.test_cosmos3_transformer import (
+        _tiny_cosmos3_config,
+        _tiny_multiview_deployment,
+    )
+    from vllm_omni.diffusion.attention import selector
+    from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
+    from vllm_omni.diffusion.data import OmniDiffusionConfig, TransformerConfig
+    from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3
+    from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3_multiview import Cosmos3MultiviewVFMTransformer
+    from vllm_omni.platforms import current_omni_platform
+
+    for module in (linear, parameter):
+        monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(transformer_cosmos3, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(transformer_cosmos3, "_get_ulysses_state", lambda: (1, 0, None))
+    monkeypatch.setattr(
+        current_omni_platform,
+        "resolve_diffusion_attn_backend",
+        lambda **kwargs: DiffusionAttentionBackendEnum.TORCH_SDPA.get_path(),
+    )
+    selector._cached_get_backend_cls.cache_clear()
+    config = _tiny_cosmos3_config(
+        num_hidden_layers=2,
+        latent_patch_size=2,
+        backbone_type="cosmos3_multiview",
+        multiview=_tiny_multiview_deployment(),
+    )
+
+    def make() -> nn.Module:
+        torch.manual_seed(0)
+        model = Cosmos3MultiviewVFMTransformer(
+            OmniDiffusionConfig(model=None, tf_model_config=TransformerConfig.from_dict(config), dtype=torch.float32)
+        ).eval()
+        with torch.no_grad():
+            for param in model.parameters():
+                param.normal_(0, 0.5)
+        return model
+
+    yield make
+    selector._cached_get_backend_cls.cache_clear()
+
+
+@pytest.mark.usefixtures("sequential_cfg_parallel")
+@torch.no_grad()
+def test_multiview_transfer_loop_runs_seacache_backend_per_cfg_branch(
+    make_cosmos3_pipeline, make_tiny_multiview_transformer
+) -> None:
+    from vllm_omni.diffusion.cache.seacache import SeaCacheBackend, SeaCacheRootHook
+    from vllm_omni.diffusion.data import DiffusionCacheConfig
+    from vllm_omni.diffusion.models.cosmos3.multiview_flex_attention import MaskItem, MultiviewLayout
+    from vllm_omni.diffusion.models.cosmos3.multiview_packing import pack_state
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3_multiview import Cosmos3MultiviewPipeline
+
+    num_steps = 6
+    torch.manual_seed(1)
+    camera, lidar = torch.randn(1, 2, 4, 4, 4), torch.randn(1, 4, 2, 1, 4)
+    control, lidar_control = torch.randn_like(camera), torch.randn_like(lidar)
+    cond_ids, uncond_ids = torch.tensor([[1, 2, 3, 4, 5]]), torch.tensor([[6, 7, 8]])
+    velocity_mask = torch.ones(1, 1, 4, 1, 1)
+    layout = MultiviewLayout(
+        items=(
+            MaskItem((4, 2, 2), 2, is_control=True, seconds_per_frame=0.2),
+            MaskItem((4, 2, 2), 2, seconds_per_frame=0.2),
+            MaskItem((2, 1, 4), 1, view_offset=2, is_control=True, is_lidar=True, seconds_per_frame=0.1),
+            MaskItem((2, 1, 4), 1, view_offset=2, is_lidar=True, seconds_per_frame=0.1),
+        ),
+        cross_view_past_window_seconds=0.4,
+        max_und_tokens=64,
+    )
+
+    def make_pipeline() -> tuple[Cosmos3MultiviewPipeline, list[int]]:
+        pipeline = make_cosmos3_pipeline()
+        pipeline.__class__ = Cosmos3MultiviewPipeline
+        pipeline.transformer = make_tiny_multiview_transformer()
+        pipeline.scheduler.timesteps = torch.linspace(900.0, 100.0, num_steps)
+        pipeline.scheduler.sigmas = pipeline.scheduler.timesteps / 1000
+        gen_calls: list[int] = []
+        pipeline.transformer.gen_layers[0].register_forward_hook(
+            lambda module, args, output: gen_calls.append(pipeline.current_step_index)
+        )
+        return pipeline, gen_calls
+
+    def denoise(pipeline: Cosmos3MultiviewPipeline) -> torch.Tensor:
+        return pipeline.diffuse_transfer(
+            latents=pack_state([camera.clone(), lidar.clone()]),
+            timesteps=pipeline.scheduler.timesteps,
+            cond_ids=cond_ids,
+            cond_mask=None,
+            uncond_ids=uncond_ids,
+            uncond_mask=None,
+            guidance_scale=3.0,
+            control_guidance=1.0,
+            control_guidance_interval=None,
+            control_latents=[control],
+            shared_kwargs={
+                "_multiview_caption_lengths": {cond_ids.data_ptr(): (2, 3), uncond_ids.data_ptr(): (1, 2)},
+                "noisy_frame_mask": velocity_mask,
+                "packed_shapes": (tuple(camera.shape[1:]), tuple(lidar.shape[1:])),
+                "lidar_control_latents": lidar_control,
+                "multiview_layout": layout,
+                "rig_view_ids": torch.tensor([0, 1]),
+                "lidar_condition_frames": 0,
+                "lidar_condition_latents": None,
+            },
+            velocity_mask=velocity_mask,
+            condition_latents=torch.zeros_like(camera),
+            open_guidance_interval=True,
+            text_cfg_below_one=True,
+        )
+
+    def enable(pipeline: Cosmos3MultiviewPipeline, threshold: float) -> tuple[SeaCacheBackend, SeaCacheRootHook]:
+        backend = SeaCacheBackend(DiffusionCacheConfig(sea_threshold=threshold, sea_max_consecutive_cached=2))
+        backend.enable(pipeline)
+        hook = pipeline.transformer._hook_registry.get_hook(SeaCacheRootHook._HOOK_NAME)
+        assert isinstance(hook, SeaCacheRootHook)
+        assert pipeline._cache_context_factory == hook.cache_context
+        assert pipeline._cache_begin_step == hook.begin_step
+        return backend, hook
+
+    uncached_pipeline, uncached_calls = make_pipeline()
+    uncached = denoise(uncached_pipeline)
+    assert uncached_calls == [step for step in range(num_steps) for _ in range(2)]
+    assert torch.isfinite(uncached).all()
+
+    miss_pipeline, miss_calls = make_pipeline()
+    miss_backend, miss_hook = enable(miss_pipeline, threshold=0.0)
+    miss_backend.refresh(miss_pipeline, num_steps)
+    assert torch.equal(denoise(miss_pipeline), uncached)
+    assert (miss_hook.full_count, miss_hook.skip_count) == (2 * num_steps, 0)
+    assert miss_calls == uncached_calls
+
+    pipeline, gen_calls = make_pipeline()
+    backend, hook = enable(pipeline, threshold=1e9)
+    backend.refresh(pipeline, num_steps)
+    begin_step, enter_context = pipeline._cache_begin_step, pipeline._cache_context_factory
+    begun: list[tuple[int, tuple[str, ...]]] = []
+    decisions: list[tuple[int, str, bool]] = []
+
+    def record_begin(branches: tuple[str, ...]) -> None:
+        begun.append((pipeline.current_step_index, branches))
+        begin_step(branches)
+
+    @contextmanager
+    def record_context(name: str):
+        skipped = hook.skip_count
+        with enter_context(name):
+            yield
+        decisions.append((pipeline.current_step_index, name, hook.skip_count > skipped))
+
+    pipeline._cache_begin_step = record_begin
+    pipeline._cache_context_factory = record_context
+    cached = denoise(pipeline)
+
+    assert begun == [(step, ("cond", "uncond")) for step in range(num_steps)]
+    assert [(step, name) for step, name, _ in decisions] == [
+        (step, name) for step in range(num_steps) for name in ("cond", "uncond")
+    ]
+    skipped_steps = {
+        name: [step for step, branch, skipped in decisions if branch == name and skipped] for name in ("cond", "uncond")
+    }
+    assert skipped_steps["cond"] == skipped_steps["uncond"] == [1, 2, 4]
+    assert (hook.full_count, hook.skip_count) == (6, 6)
+    assert gen_calls == [step for step in (0, 3, 5) for _ in range(2)]
+    assert cached.shape == uncached.shape and torch.isfinite(cached).all()
+    assert not torch.equal(cached, uncached)
+
+    backend.refresh(pipeline, num_steps)
+    assert (hook.full_count, hook.skip_count) == (0, 0)
+    assert pipeline._cache_context_factory == hook.cache_context
+    assert pipeline._cache_begin_step == hook.begin_step
+
+
 @pytest.mark.parametrize(
     ("cache_backend", "active"),
     [(None, False), ("none", False), ("None", False), ("", False), ("cache_dit", True), ("sea_cache", True)],

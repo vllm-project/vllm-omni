@@ -656,6 +656,232 @@ def test_multiview_transformer_builds_per_stream_lidar_patch_and_rig_table() -> 
     model.validate_loaded_weights(loaded | {"transformer.rig_view_embed.weight"})
 
 
+@pytest.mark.parametrize("with_control", [False, True])
+def test_multiview_cache_phases_match_forward_and_skip_gen_layers(monkeypatch, with_control) -> None:
+    from vllm_omni.diffusion.cache.teacache.extractors import extract_cosmos3_multiview_context
+    from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3_multiview as multiview
+    from vllm_omni.diffusion.models.cosmos3.multiview_flex_attention import MaskItem
+
+    torch.manual_seed(0)
+    config = _tiny_cosmos3_config(
+        latent_patch_size=2, backbone_type="cosmos3_multiview", multiview=_tiny_multiview_deployment()
+    )
+    model = multiview.Cosmos3MultiviewVFMTransformer(SimpleNamespace(tf_model_config=config, dtype=torch.float32))
+    camera, lidar = torch.randn(1, 2, 1, 4, 4), torch.randn(1, 4, 1, 1, 4)
+    items = [MaskItem((1, 2, 2), 1), MaskItem((1, 1, 4), 1, is_lidar=True)]
+    streams = [camera, lidar]
+    if with_control:
+        items.insert(0, MaskItem((1, 2, 2), 1, is_control=True))
+        streams.insert(0, torch.randn_like(camera))
+    embedding = torch.randn(1, sum(item.num_tokens for item in items), 8)
+    prep = multiview._PackedPrepared(tuple(items), streams, "context", "final-context", embedding.clone)
+    monkeypatch.setattr(model, "_packed_preprocess", lambda *args, **kwargs: prep)
+    monkeypatch.setattr(model, "_shard_gen_inputs", lambda hidden: (hidden, ("cos", "sin")))
+    monkeypatch.setattr(model, "gen_sp_gather", nn.Identity())
+    calls = []
+
+    def run_gen_layers(
+        hidden_gen, *, freqs_gen=None, gather_output=True, multiview_layout=None, final_multiview_layout=None
+    ):
+        assert final_multiview_layout == "final-context"
+        calls.append((freqs_gen, gather_output, multiview_layout))
+        return hidden_gen + 2.0
+
+    monkeypatch.setattr(model, "_run_gen_layers", run_gen_layers)
+    mask = torch.ones(1, 1, 1, 1, 1)
+    forward_args = (camera, torch.tensor([1.0]), torch.tensor([[1, 2]]), None, (), ())
+
+    with torch.no_grad():
+        full_output = model(*forward_args, noisy_frame_mask=mask)
+        assert calls == [(None, True, "context")]
+
+        ctx = extract_cosmos3_multiview_context(model, *forward_args, noisy_frame_mask=mask)
+        execution_output = ctx.run_transformer_blocks()[0]
+        assert calls[-1] == (("cos", "sin"), False, "context")
+        residual = execution_output - ctx.hidden_states
+        assert torch.equal(ctx.postprocess(execution_output), full_output)
+        assert [latent is camera for latent in ctx.extra_states["sea_cache_latents"]] == [True]
+
+        def fail_if_gen_layers_run(*args, **kwargs):
+            raise AssertionError("SeaCache hit unexpectedly executed GEN layers")
+
+        monkeypatch.setattr(model, "_run_gen_layers", fail_if_gen_layers_run)
+        cached_ctx = extract_cosmos3_multiview_context(model, *forward_args, noisy_frame_mask=mask)
+        assert torch.equal(cached_ctx.postprocess(cached_ctx.hidden_states + residual), full_output)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("lidar_width", [4, 5])
+@pytest.mark.parallel
+@torch.inference_mode()
+def test_multiview_seacache_keeps_residuals_rank_local_under_sp(monkeypatch, rank, lidar_width) -> None:
+    from vllm_omni.diffusion.attention import selector
+    from vllm_omni.diffusion.cache.seacache import SeaCacheConfig, apply_sea_cache_hook
+    from vllm_omni.diffusion.distributed import parallel_state, sp_sharding
+    from vllm_omni.diffusion.distributed.sp_plan import SequenceParallelConfig
+    from vllm_omni.diffusion.forward_context import get_forward_context, set_forward_context
+    from vllm_omni.diffusion.hooks import sequence_parallel
+    from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3
+    from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3_multiview as multiview
+    from vllm_omni.diffusion.models.cosmos3.multiview_flex_attention import MaskItem
+
+    world_size = 2
+    torch.manual_seed(0)
+    monkeypatch.setattr(transformer_cosmos3, "_get_ulysses_state", lambda: (1, 0, None))
+    config = _tiny_cosmos3_config(
+        latent_patch_size=2, backbone_type="cosmos3_multiview", multiview=_tiny_multiview_deployment()
+    )
+    model = multiview.Cosmos3MultiviewVFMTransformer(SimpleNamespace(tf_model_config=config, dtype=torch.float32))
+    camera, lidar = torch.randn(1, 2, 1, 4, 4), torch.randn(1, 4, 1, 1, lidar_width)
+    items = (MaskItem((1, 2, 2), 1), MaskItem((1, 1, lidar_width), 1, is_lidar=True))
+    total_length = sum(item.num_tokens for item in items)
+    shard_length = (total_length + world_size - 1) // world_size
+    embedding = torch.randn(1, total_length, 8)
+    prep = multiview._PackedPrepared(items, [camera, lidar], "context", None, embedding.clone)
+    monkeypatch.setattr(model, "_packed_preprocess", lambda *args, **kwargs: prep)
+    layer_inputs: list[tuple[int, ...]] = []
+
+    class AddOne(nn.Module):
+        def forward(self, hidden, *, freqs_cos, freqs_sin, **_):
+            layer_inputs.append(tuple(hidden.shape))
+            assert freqs_cos.shape[1] == freqs_sin.shape[1] == hidden.shape[1]
+            return hidden + 1
+
+    model.gen_layers = nn.ModuleList([AddOne(), AddOne()])
+    model.cached_kv = [(torch.empty(0), torch.empty(0)) for _ in model.gen_layers]
+    model.cached_freqs_gen = (torch.zeros(1, total_length, 1, 4), torch.zeros(1, total_length, 1, 4))
+    mask = torch.ones(1, 1, 1, 1, 1)
+    forward_args = (camera, torch.tensor([1.0]), torch.tensor([[1, 2]]), None, (), ())
+    stack_output = []
+    handle = model.gen_sp_gather.register_forward_pre_hook(lambda module, args: stack_output.append(args[0].clone()))
+    expected = model(*forward_args, noisy_frame_mask=mask)
+    handle.remove()
+    assert layer_inputs == [(1, total_length, 8)] * 2
+
+    class MaskBackend:
+        @staticmethod
+        def supports_attention_mask(spec):
+            return True
+
+    monkeypatch.setattr(transformer_cosmos3, "_get_ulysses_state", lambda: (world_size, rank, None))
+    monkeypatch.setattr(parallel_state, "get_sequence_parallel_world_size", lambda: world_size)
+    monkeypatch.setattr(parallel_state, "get_sequence_parallel_rank", lambda: rank)
+    monkeypatch.setattr(parallel_state, "get_ring_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(sp_sharding, "get_sequence_parallel_world_size", lambda: world_size)
+    monkeypatch.setattr(sp_sharding, "get_sequence_parallel_rank", lambda: rank)
+    monkeypatch.setattr(selector, "get_attn_backend_for_capability", lambda **kwargs: MaskBackend())
+
+    def gather(hidden, dim, validate):
+        assert hidden.shape == (1, shard_length, 8)
+        start = rank * shard_length
+        valid_length = min(shard_length, total_length - start)
+        torch.testing.assert_close(hidden[:, :valid_length], stack_output[0][:, start : start + valid_length])
+        return torch.nn.functional.pad(stack_output[0], (0, 0, 0, -total_length % world_size))
+
+    monkeypatch.setattr(sequence_parallel, "sp_gather", gather)
+    sequence_parallel.apply_sequence_parallel(model, SequenceParallelConfig(ulysses_degree=world_size), model._sp_plan)
+    metadata = SimpleNamespace(step=0)
+    sea_hook = apply_sea_cache_hook(
+        model,
+        SeaCacheConfig(threshold=100.0, residual_order=0),
+        current_step_callback=lambda: metadata.step,
+        current_sigma_callback=lambda: 1.0,
+        num_inference_steps_callback=lambda: 4,
+    )
+    sea_hook.state_manager.set_context("cond")
+    layer_inputs.clear()
+    for step in range(4):
+        metadata.step = step
+        with set_forward_context():
+            output = model(*forward_args, noisy_frame_mask=mask)
+            torch.testing.assert_close(output, expected)
+            assert get_forward_context()._sp_shard_depth == 0
+            residual = sea_hook.state_manager.get_state().history[-1][1]
+            assert residual.shape == (1, shard_length, 8)
+    assert layer_inputs == [(1, shard_length, 8)] * 4
+    assert sea_hook.full_count == sea_hook.skip_count == 2
+
+
+@pytest.mark.usefixtures("_cpu_sdpa_attention")
+@torch.no_grad()
+def test_multiview_seacache_runs_real_preprocess_and_matches_forward() -> None:
+    from vllm_omni.diffusion.cache.seacache import SeaCacheConfig, apply_sea_cache_hook
+    from vllm_omni.diffusion.data import OmniDiffusionConfig, TransformerConfig
+    from vllm_omni.diffusion.models.cosmos3.multiview_flex_attention import MaskItem, MultiviewLayout
+    from vllm_omni.diffusion.models.cosmos3.multiview_packing import pack_state
+    from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3_multiview import Cosmos3MultiviewVFMTransformer
+
+    torch.manual_seed(0)
+    config = _tiny_cosmos3_config(
+        num_hidden_layers=2,
+        latent_patch_size=2,
+        backbone_type="cosmos3_multiview",
+        multiview=_tiny_multiview_deployment(),
+    )
+    od_config = OmniDiffusionConfig(
+        model=None, tf_model_config=TransformerConfig.from_dict(config), dtype=torch.float32
+    )
+    model = Cosmos3MultiviewVFMTransformer(od_config).eval()
+    for param in model.parameters():
+        param.normal_(0, 0.5)
+    camera, lidar = torch.randn(1, 2, 4, 4, 4), torch.randn(1, 4, 2, 1, 4)
+    layout = MultiviewLayout(
+        items=(
+            MaskItem((4, 2, 2), 2, is_control=True, seconds_per_frame=0.2),
+            MaskItem((4, 2, 2), 2, seconds_per_frame=0.2),
+            MaskItem((2, 1, 4), 1, view_offset=2, is_control=True, is_lidar=True, seconds_per_frame=0.1),
+            MaskItem((2, 1, 4), 1, view_offset=2, is_lidar=True, seconds_per_frame=0.1),
+        ),
+        cross_view_past_window_seconds=0.4,
+        max_und_tokens=64,
+    )
+    packed = pack_state([camera, lidar])
+    forward_kwargs = dict(
+        hidden_states=packed,
+        timestep=torch.tensor([500.0]),
+        text_ids=torch.tensor([[1, 2, 3, 4, 5]]),
+        multiview_layout=layout,
+        packed_shapes=(tuple(camera.shape[1:]), tuple(lidar.shape[1:])),
+        caption_lengths=(2, 3),
+        control_latents=[torch.randn_like(camera)],
+        lidar_control_latents=torch.randn_like(lidar),
+        noisy_frame_mask=torch.tensor([0.0, 1.0, 0.0, 1.0]).reshape(1, 1, 4, 1, 1),
+        rig_view_ids=torch.tensor([0, 1]),
+    )
+    layer_calls: list[int] = []
+    for index, layer in enumerate(model.gen_layers):
+        layer.register_forward_hook(lambda module, args, output, index=index: layer_calls.append(index))
+
+    expected = model(**forward_kwargs)
+    assert layer_calls == [0, 1]
+    assert expected.shape == packed.shape
+
+    num_steps = 6
+    step = [0]
+    hook = apply_sea_cache_hook(
+        model,
+        SeaCacheConfig(threshold=1e9, max_consecutive_cached=2),
+        current_step_callback=lambda: step[0],
+        current_sigma_callback=lambda: 1.0 - step[0] / num_steps,
+        num_inference_steps_callback=lambda: num_steps,
+    )
+    model.reset_cache()
+    layer_calls.clear()
+    for index in range(num_steps):
+        step[0] = index
+        skipped = hook.skip_count
+        hook.begin_step(("cond",))
+        with hook.cache_context("cond"):
+            output = model(**forward_kwargs)
+        if hook.skip_count == skipped:
+            assert torch.equal(output, expected)
+        else:
+            torch.testing.assert_close(output, expected, rtol=1e-6, atol=1e-6)
+    assert hook.skip_count > 0
+    assert hook.full_count + hook.skip_count == num_steps
+    assert layer_calls == [0, 1] * hook.full_count
+
+
 @pytest.mark.parametrize(
     ("key", "value"),
     [
