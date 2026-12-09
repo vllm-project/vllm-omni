@@ -26,15 +26,15 @@ def test_invalid_dit_dtype(unsupported):
 
 def test_velocity_bridge():
     velocity = torch.tensor([65280.0, -65280.0, 0.25], dtype=torch.bfloat16)
-    torch.testing.assert_close(sr.velocity_to_fp16(velocity), velocity.half(), rtol=0, atol=0)
-    with pytest.raises(RuntimeError, match="BF16"):
-        sr.velocity_to_fp16(velocity.float())
+    torch.testing.assert_close(sr.velocity_to_fp16(velocity, torch.bfloat16), velocity.half(), rtol=0, atol=0)
+    with pytest.raises(RuntimeError, match="expected torch.bfloat16"):
+        sr.velocity_to_fp16(velocity.float(), torch.bfloat16)
 
 
 @pytest.mark.parametrize("invalid", [65536.0, -65536.0, float("nan"), float("inf"), -float("inf")])
 def test_reject_invalid_velocity(invalid):
     with pytest.raises(RuntimeError, match="non-finite"):
-        sr.velocity_to_fp16(torch.tensor([1.0, invalid], dtype=torch.bfloat16))
+        sr.velocity_to_fp16(torch.tensor([1.0, invalid], dtype=torch.bfloat16), torch.bfloat16)
 
 
 class TinyDiT(nn.Module):
@@ -118,37 +118,53 @@ def test_pipeline_component_dtypes(tmp_path, monkeypatch, additional_config, dty
     with torch.no_grad():
         pipeline.load_weights(
             [
-                ("transformer.scale", torch.tensor(256.0, dtype=torch.float16)),
+                ("transformer.scale", torch.tensor(128.0, dtype=torch.float16)),
                 ("transformer.rope.rope.freqs", freqs),
                 ("vae.weight", torch.ones(())),
             ]
         )
     torch.testing.assert_close(pipeline.transformer.rope.freqs, freqs.float(), rtol=0, atol=0)
+    assert pipeline.transformer.scale.item() == 128.0
 
     with torch.autocast("cpu", dtype=torch.float16):
-        pipeline(DiffusionRequestBatch([make_request("seedvr2-precision")]))
+        result = pipeline(DiffusionRequestBatch([make_request("seedvr2-precision")]))[0]
         assert torch.is_autocast_enabled("cpu")
+    assert result.error is None and result.output is not None
     assert pipeline.transformer.autocast_enabled is (not bf16)
     assert pipeline.vae.decoder_input.dtype == torch.float16
-    if bf16:
-        assert pipeline.vae.decoder_input.isfinite().all()
-    else:
-        assert pipeline.vae.decoder_input.isnan().all()
+    assert pipeline.vae.decoder_input.isfinite().all()
 
 
 @pytest.mark.parametrize("bad_index", [0, 1], ids=["invalid-first", "invalid-last"])
-def test_nonfinite_velocity_isolated_to_request(tmp_path, monkeypatch, bad_index):
+@pytest.mark.parametrize(
+    "additional_config, invalid, error_stage",
+    [
+        pytest.param({}, float("nan"), "FP16 DiT output", id="fp16-nan"),
+        pytest.param({"seedvr2_dit_compute_dtype": "bfloat16"}, 65536.0, "BF16-to-FP16 conversion", id="bf16-overflow"),
+        pytest.param({"seedvr2_dit_compute_dtype": "bfloat16"}, float("nan"), "BF16-to-FP16 conversion", id="bf16-nan"),
+    ],
+)
+def test_nonfinite_velocity_isolated_to_request(
+    tmp_path, monkeypatch, bad_index, additional_config, invalid, error_stage
+):
     monkeypatch.setattr(sr.current_platform, "check_if_supports_dtype", lambda dtype: None)
-    pipeline = make_tiny_pipeline(
-        tmp_path, monkeypatch, {"seedvr2_dit_compute_dtype": "bfloat16"}, torch.zeros(1, 5120)
-    )
+    pipeline = make_tiny_pipeline(tmp_path, monkeypatch, additional_config, torch.zeros(1, 5120))
+    if pipeline.dit_dtype == torch.bfloat16:
+        # The valid request exercises a DiT intermediate (256 squared) that only fits in BF16.
+        with torch.no_grad():
+            pipeline.transformer.scale.fill_(256.0)
     reference = pipeline(DiffusionRequestBatch([make_request("valid")]))[0]
-    # Inject a nonfinite value into the DiT output for just one of two requests.
+    assert reference.error is None
     bad_request = iter([bad_index == 0, bad_index == 1])
 
     def inject_nonfinite(module, args, output):
         if next(bad_request):
-            return NaDiTOutput(vid_sample=torch.full_like(output.vid_sample, float("nan")))
+            velocity = output.vid_sample.clone()
+            assert velocity.dtype == pipeline.dit_dtype
+            velocity[0, 0] = invalid
+            if invalid == 65536.0:
+                assert velocity.isfinite().all() and velocity[0, 0].half().isinf()
+            return NaDiTOutput(vid_sample=velocity)
         return output
 
     requests = [make_request("invalid" if i == bad_index else "valid") for i in range(2)]
@@ -160,9 +176,9 @@ def test_nonfinite_velocity_isolated_to_request(tmp_path, monkeypatch, bad_index
 
     assert len(outputs) == 2
     bad, good = outputs[bad_index], outputs[1 - bad_index]
-    assert bad.error and "non-finite" in bad.error
-    assert bad.output is None
+    assert bad.error and "non-finite" in bad.error and error_stage in bad.error
+    assert bad.output is None and bad.error_status_code is None and bad.error_type is None
     assert good.error is None
     assert isinstance(good.output, dict) and isinstance(reference.output, dict)
-    torch.testing.assert_close(good.output["payload"]["video"], reference.output["payload"]["video"])
+    torch.testing.assert_close(good.output["payload"]["video"], reference.output["payload"]["video"], rtol=0, atol=0)
     decode.assert_called_once()

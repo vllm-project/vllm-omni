@@ -593,16 +593,21 @@ class _NonFiniteVelocityError(RuntimeError):
     """The current request's DiT velocity cannot be used for an FP16 solver update."""
 
 
-def velocity_to_fp16(velocity: torch.Tensor) -> torch.Tensor:
-    """Check the BF16 DiT output at the FP16 Euler boundary."""
-    if velocity.dtype != torch.bfloat16:
-        raise RuntimeError(f"SeedVR2 expected BF16 DiT velocity, got {velocity.dtype}")
+def velocity_to_fp16(velocity: torch.Tensor, dit_dtype: torch.dtype) -> torch.Tensor:
+    """Check the velocity in the precision consumed by the Euler update."""
+    if velocity.dtype != dit_dtype:
+        raise RuntimeError(f"SeedVR2 expected {dit_dtype} DiT velocity, got {velocity.dtype}")
     velocity = velocity.to(torch.float16)
     # Casting first also catches finite BF16 values that overflow FP16.
     # aminmax propagates NaNs and avoids a clip-sized finiteness mask.
     low, high = torch.aminmax(velocity)
     if not (torch.isfinite(low) & torch.isfinite(high)).item():
-        raise _NonFiniteVelocityError("SeedVR2 DiT velocity is non-finite after conversion to FP16")
+        if dit_dtype == torch.float16:
+            raise _NonFiniteVelocityError(
+                "SeedVR2 detected non-finite velocity in FP16 DiT output. "
+                "On supported hardware, try seedvr2_dit_compute_dtype=bfloat16."
+            )
+        raise _NonFiniteVelocityError("SeedVR2 detected non-finite velocity after BF16-to-FP16 conversion")
     return velocity
 
 
@@ -699,14 +704,12 @@ class SeedVR2Pipeline(nn.Module):
             use_bf16 = self.dit_dtype == torch.bfloat16
             with torch.autocast(self.device.type, enabled=False) if use_bf16 else nullcontext():
                 velocity = self.transformer(video, self.text, shape, text_shape, timestep, runtime).vid_sample
-            if use_bf16:
-                # Window SP assembles the full velocity on every rank before
-                # returning, so all participants validate the same values.
-                try:
-                    velocity = velocity_to_fp16(velocity)
-                except _NonFiniteVelocityError as exc:
-                    outputs.append(DiffusionOutput.from_exception(exc))
-                    continue
+            # Window SP assembles the full velocity on every rank before returning.
+            try:
+                velocity = velocity_to_fp16(velocity, self.dit_dtype)
+            except _NonFiniteVelocityError as exc:
+                outputs.append(DiffusionOutput.from_exception(exc))
+                continue
             # Reference Euler returns fp32, then VAE casts to fp16 before scaling.
             restored = noise - velocity.reshape_as(noise)
             decoded = self.vae.decode((restored / 0.9152).permute(3, 0, 1, 2).unsqueeze(0))

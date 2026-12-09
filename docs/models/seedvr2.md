@@ -95,9 +95,9 @@ padded to nine and return six.
 
 ## DiT compute precision
 
-Some input windows can produce non-finite FP16 DiT outputs and leave black
-frames in an otherwise decodable video. On hardware with BF16 support, add
-the following startup option to either serving command above:
+Some input windows can overflow during FP16 DiT computation. On hardware
+with BF16 support, operators can run the DiT with a wider exponent range
+by adding the following startup option to either serving command above:
 
 ```bash
 --additional-config '{"seedvr2_dit_compute_dtype":"bfloat16"}'
@@ -106,9 +106,10 @@ the following startup option to either serving command above:
 Keep `--dtype float16` for the pipeline. SeedVR2 loads the same checkpoint
 into BF16 DiT parameters and uses BF16 text conditioning. RoPE frequency
 buffers retain FP32 precision. The VAE, sampled noise and Euler update use
-FP16. SeedVR2 checks that the DiT velocity is finite after conversion to FP16
-before passing it to the solver. If this check detects a NaN or infinity,
-only the affected request returns an error. Other requests in the batch continue.
+FP16. Before the Euler update, SeedVR2 checks the FP16 DiT output directly,
+or the BF16 output after casting it to FP16. If the velocity contains a NaN or
+infinity at that point, the affected request returns an error and skips VAE
+decoding. Other requests in the batch continue.
 Use the same option on all workers.
 
 The default is `float16`. Restart the service to change this setting. Both
