@@ -4747,7 +4747,7 @@ def test_minicpmo_accuracy_nightly_jobs_block_on_one_gpu() -> None:
             # test_prewarm_hf_weights.py owns the weight prewarm list.
             assert {k: v for k, v in step["env"].items() if k != "VLLM_CI_PREWARM_HF_MODELS"} == {
                 "ROCM_E2E_TIMEOUT_MINUTES": "165",
-                "SEED_TTS_WER_EVAL": "1",
+                "WER_EVAL": "1",
                 "SEED_TTS_SIM_EVAL": "1",
                 "VLLM_OMNI_CODE2WAV_WATCHDOG_TIMEOUT_S": "60",
             }

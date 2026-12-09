@@ -159,7 +159,7 @@ first-frame decoder do.
 One run per configuration on two NVIDIA L20X GPUs with the default stage
 placement with `Qwen/Qwen3-Omni-30B-A3B-Instruct`, the default
 deploy YAML and `vllm-omni bench serve --omni` on seed-tts English with
-`--seed-tts-wer-eval` (20 prompts at concurrency 1, 256 at concurrency 16).
+`--wer-eval` (20 prompts at concurrency 1, 256 at concurrency 16).
 The control is main at `67688ee17a`, which ran the regular Code2Wav path. The
 tuned defaults are this change at `ee0f38a38d`; that server logged in-stage
 first-frame decoding and captured decoder graphs for batch sizes `[1, 2, 4, 8]`.
@@ -182,7 +182,7 @@ vllm-omni bench serve --omni --port 28931 --model Qwen/Qwen3-Omni-30B-A3B-Instru
   --dataset-name seed-tts --dataset-path /path/to/seed-tts-eval \
   --disable-shuffle --no-oversample \
   --max-concurrency 16 --num-prompts 256 --num-warmups 3 \
-  --seed-tts-wer-eval --print-stage \
+  --wer-eval --print-stage \
   --percentile-metrics ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration \
   --extra-body '{"modalities":["text","audio"],"task_type":"Base"}' \
   --save-result --result-dir results --result-filename tuned_c16.json

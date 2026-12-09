@@ -196,7 +196,7 @@ failures also fail that gate; no performance thresholds are relaxed.
 
 #### Add WER / SIM / UTMOS to any of the above
 
-Append `--seed-tts-wer-eval` (and optionally `SEED_TTS_EVAL_DEVICE=cuda:0`
+Append `--wer-eval` (and optionally `SEED_TTS_EVAL_DEVICE=cuda:0`
 in the env, per PR #2558). This triggers the seed-tts-eval protocol:
 Whisper-large-v3 ASR → WER, WavLM embeddings → SIM, balacoon/utmos → UTMOS.
 

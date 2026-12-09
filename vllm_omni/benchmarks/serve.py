@@ -83,14 +83,10 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         from vllm_omni.benchmarks.realtime_video.eval import evaluate_from_args
 
         return await asyncio.to_thread(evaluate_from_args, args)
-    if getattr(args, "seed_tts_wer_eval", False):
-        os.environ["SEED_TTS_WER_EVAL"] = "1"
-    if getattr(args, "seed_tts_wer_save_items", False):
-        os.environ["SEED_TTS_WER_SAVE_ITEMS"] = "1"
-    if getattr(args, "daily_omni_save_eval_items", False):
-        os.environ["DAILY_OMNI_SAVE_EVAL_ITEMS"] = "1"
-    if getattr(args, "videomme_save_eval_items", False):
-        os.environ["VIDEOMME_SAVE_EVAL_ITEMS"] = "1"
+    if getattr(args, "wer_eval", False):
+        os.environ["WER_EVAL"] = "1"
+    if getattr(args, "save_eval_items", False):
+        os.environ["SAVE_EVAL_ITEMS"] = "1"
     request_timeout_s = getattr(args, "omni_request_timeout_s", None)
     if request_timeout_s is not None:
         set_request_timeout_s(request_timeout_s)

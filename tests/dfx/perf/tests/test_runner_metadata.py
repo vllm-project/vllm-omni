@@ -2705,7 +2705,7 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_service():
     assert default_server["update"]["duplex_session.max_sessions"] == 64
     (default_c64,) = default["benchmark_params"]
     assert (default_c64["max_concurrency"], default_c64["num_prompts"]) == ([64], [1088])
-    assert default_c64["seed_tts_wer_eval"] is True
+    assert default_c64["wer_eval"] is True
     assert default_c64["baseline"]["H100"]
 
     config = cuda_seed_tts["test_minicpmo_4_5_cuda_async_seed_tts"]
@@ -2713,8 +2713,8 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_service():
     assert (c1["max_concurrency"], c1["num_prompts"], c1["num_warmups"]) == ([1], [32], 4)
     assert (c64["max_concurrency"], c64["num_prompts"], c64["num_warmups"]) == ([64], [1088], 0)
     assert (mid["max_concurrency"], mid["num_prompts"]) == ([16, 32], [256, 512])
-    assert "seed_tts_wer_eval" not in c1 and "seed_tts_wer_eval" not in mid
-    assert c64["seed_tts_wer_eval"] is True
+    assert "wer_eval" not in c1 and "wer_eval" not in mid
+    assert c64["wer_eval"] is True
     assert c64["max_seed_tts_mean_wer"] == 0.05
     assert c64["min_seed_tts_mean_sim"] == 0.80
     assert all(not point.get("baseline") for point in (c1, c64, mid))
@@ -2781,7 +2781,7 @@ def test_minicpmo_npu_nightly_seed_tts_matrix():
     assert default_params["name"] == "default-seed-tts-c16"
     assert default_params["max_concurrency"] == [16]
     assert default_params["num_prompts"] == [1088]
-    assert default_params["seed_tts_wer_eval"] is True
+    assert default_params["wer_eval"] is True
     assert default_params["max_seed_tts_mean_wer"] == 0.05
     assert default_params["min_seed_tts_mean_sim"] == 0.80
     assert "tpot" in default_params["percentile-metrics"]
@@ -2796,10 +2796,10 @@ def test_minicpmo_npu_nightly_seed_tts_matrix():
     ]
     assert prefix_by_name["async-prefix-seed-tts-c1"]["max_concurrency"] == [1]
     assert prefix_by_name["async-prefix-seed-tts-c1"]["num_prompts"] == [32]
-    assert "seed_tts_wer_eval" not in prefix_by_name["async-prefix-seed-tts-c1"]
+    assert "wer_eval" not in prefix_by_name["async-prefix-seed-tts-c1"]
     assert prefix_by_name["async-prefix-seed-tts-c16"]["max_concurrency"] == [16]
     assert prefix_by_name["async-prefix-seed-tts-c16"]["num_prompts"] == [1088]
-    assert prefix_by_name["async-prefix-seed-tts-c16"]["seed_tts_wer_eval"] is True
+    assert prefix_by_name["async-prefix-seed-tts-c16"]["wer_eval"] is True
     assert prefix_by_name["async-prefix-seed-tts-c16"]["max_seed_tts_mean_wer"] == 0.05
     assert prefix_by_name["async-prefix-seed-tts-c16"]["min_seed_tts_mean_sim"] == 0.80
 
@@ -2849,7 +2849,7 @@ def test_chat_accuracy_gates_daily_omni_and_seed_tts():
             seed,
             {
                 "dataset_name": "seed-tts",
-                "seed_tts_wer_eval": True,
+                "wer_eval": True,
                 "max_seed_tts_mean_wer": 0.05,
                 "min_seed_tts_mean_sim": 0.80,
             },
@@ -2860,7 +2860,7 @@ def test_chat_accuracy_gates_daily_omni_and_seed_tts():
         seed,
         {
             "dataset_name": "seed-tts",
-            "seed_tts_wer_eval": True,
+            "wer_eval": True,
             "max_seed_tts_mean_wer": 0.05,
             "min_seed_tts_mean_sim": 0.80,
         },
