@@ -21,6 +21,7 @@ from vllm_omni.engine.duplex.plugin import DuplexDataPlaneContext
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.data_plane import (
     MiniCPMO45DataPlaneSession,
 )
+from vllm_omni.sample_rate import MissingSampleRateError
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -113,6 +114,7 @@ def test_resident_request_receives_exact_pcm_across_accumulators(kind, first_siz
         state.add_multimodal_tensor(
             {
                 "model_outputs": torch.tensor(samples),
+                "sr": [torch.tensor(24000, dtype=torch.int32)],
                 "meta.duplex_turn_id": torch.tensor(turn),
                 "meta.duplex_audio_cache_epoch": torch.tensor(turn),
                 "meta.duplex_audio_chunk_seq": torch.tensor(seq),
@@ -131,9 +133,34 @@ def test_resident_request_receives_exact_pcm_across_accumulators(kind, first_siz
     list(plane.project_output(late, context=context))
     # A retired accumulator can deliver its very first snapshot late.
     emit(delayed, 0, 0, [99] * 12, active_turn=1)
-    new.add_multimodal_tensor({"model_outputs": torch.tensor([21])}, "audio")
+    new.add_multimodal_tensor(
+        {"model_outputs": torch.tensor([21]), "sr": [torch.tensor(24000, dtype=torch.int32)]}, "audio"
+    )
     packet = emit(new, 1, 1, [21] * 2, active_turn=1)
     list(plane.project_output(packet, context=context))
     # Cache epochs can change while the same accumulator keeps growing.
     emit(new, 2, 0, [22] * 2, active_turn=2)
     assert pcm == [10] * 4 + [20] * first_size + [21] * 3 + [22] * 2
+
+
+def test_audio_without_a_rate_fails_loudly() -> None:
+    # Samples that ship without 'sr' are a producer bug; the projection must
+    # not fall back to a default rate.
+    plane = MiniCPMO45DataPlaneSession(lambda *args, **kwargs: "pcm")
+    state = _make_state(RequestOutputKind.CUMULATIVE)
+    state.add_multimodal_tensor({"model_outputs": torch.tensor(_snapshot(8))}, "audio")
+    output = state.make_request_output([1], None, None, None)
+    context = DuplexDataPlaneContext(auto_responds=True, turn_id=0)
+    with pytest.raises(MissingSampleRateError, match="must emit 'sr'"):
+        list(plane.project_output(output, context=context))
+
+
+def test_zero_audio_output_without_a_rate_stays_legal() -> None:
+    # A sparse step with neither audio nor rate encodes nothing and raises nothing.
+    plane = MiniCPMO45DataPlaneSession(lambda *args, **kwargs: "pcm")
+    state = _make_state(RequestOutputKind.CUMULATIVE)
+    state.add_multimodal_tensor({}, "audio")
+    output = state.make_request_output([1], None, None, None)
+    context = DuplexDataPlaneContext(auto_responds=True, turn_id=0)
+    results = list(plane.project_output(output, context=context))
+    assert not any("audio_data" in r for r in results)
