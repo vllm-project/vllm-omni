@@ -265,6 +265,11 @@ _DIFFUSION_MODELS = {
         "pipeline_internvla_a1",
         "InternVLAA1Pipeline",
     ),
+    "Alpamayo2EdgePipeline": (
+        "alpamayo2_edge",
+        "pipeline_alpamayo2_edge",
+        "Alpamayo2EdgePipeline",
+    ),
     "Alpamayo2SuperPipeline": (
         "alpamayo2_super",
         "pipeline_alpamayo2_super",
@@ -576,15 +581,14 @@ _NO_CACHE_ACCELERATION = {
     "NextStep11Pipeline",
     "AnimaPipeline",
     "LTX2TextToAudioPipeline",
+    "Alpamayo2EdgePipeline",
+    "Alpamayo2SuperPipeline",
     # π0 is a flow-matching VLA with a self-contained sample_actions loop and no
     # DiT-style ``.transformer`` block list, so cache_dit / tea_cache cannot apply
     # to it; list it here so a stray cache_backend override disables gracefully
     # instead of erroring.
     "Pi0Pipeline",
     "Pi05Pipeline",
-    # Alpamayo 2 Super's action expert likewise runs its own Euler loop over a
-    # transferred KV prefix, with no DiT block list.
-    "Alpamayo2SuperPipeline",
     # SAM3 is a single forward pass with no denoising steps to cache.
     "Sam3Model",
     "Sam3VideoModel",
