@@ -68,7 +68,7 @@ from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.worker_v2.omni_sampler import OmniSampler
 
 if TYPE_CHECKING:
-    from vllm_omni.v1_compat.sampling import SamplingMetadata
+    from vllm.v1.sample.metadata import SamplingMetadata
 
 logger = init_logger(__name__)
 

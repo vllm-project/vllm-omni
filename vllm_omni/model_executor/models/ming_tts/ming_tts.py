@@ -98,7 +98,7 @@ class MingTTSForConditionalGeneration(nn.Module, SupportsPP, CustomProcessMixin)
 
     @cached_property
     def sampler(self):
-        from vllm_omni.v1_compat.sampling import Sampler
+        from vllm.v1.sample.sampler import Sampler
 
         if hasattr(self.model, "sample"):
             return _ModelSampleAdapter(self.model)

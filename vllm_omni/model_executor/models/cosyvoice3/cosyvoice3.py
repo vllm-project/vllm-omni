@@ -75,7 +75,7 @@ from vllm_omni.transformers_utils.repo_utils import hf_api
 from vllm_omni.utils.speaker_cache import SpeakerEmbeddingCache, get_speaker_cache
 
 if TYPE_CHECKING:
-    from vllm_omni.v1_compat.sampling import SamplingMetadata
+    from vllm.v1.sample.metadata import SamplingMetadata
 
 logger = init_logger(__name__)
 
@@ -1164,7 +1164,7 @@ class CosyVoice3Model(
         per_req_sampling_params: list[SamplingParams | None] | None = None,
         defer_rng: bool = False,
     ) -> SamplerOutput | None:
-        from vllm_omni.v1_compat.sampling import Sampler
+        from vllm.v1.sample.sampler import Sampler
 
         if logits is None or logits.numel() == 0:
             return None

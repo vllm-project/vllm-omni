@@ -58,7 +58,7 @@ from vllm_omni.model_executor.models.mimo_audio.mimo_audio_code2wav import get_t
 from vllm_omni.model_executor.models.qwen2_5_omni.qwen2_5_omni import OmniOutput
 
 if TYPE_CHECKING:
-    from vllm_omni.v1_compat.sampling import SamplingMetadata
+    from vllm.v1.sample.metadata import SamplingMetadata
 
 logger = init_logger(__name__)
 
@@ -682,7 +682,7 @@ class MiMoAudioForConditionalGeneration(
 
     @cached_property
     def sampler(self):
-        from vllm_omni.v1_compat.sampling import Sampler
+        from vllm.v1.sample.sampler import Sampler
 
         if hasattr(self.model, "sampler"):
             return self.model.sampler

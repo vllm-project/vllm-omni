@@ -18,7 +18,7 @@ from .config_covo_audio import CovoAudioCode2WavConfig
 from .token2wav import JsonHParams, Token2WavDecoder
 
 if TYPE_CHECKING:
-    from vllm_omni.v1_compat.sampling import SamplingMetadata
+    from vllm.v1.sample.metadata import SamplingMetadata
 
 
 class CovoAudioCode2WavForConditionalGeneration(nn.Module):
@@ -118,7 +118,7 @@ class CovoAudioCode2WavForConditionalGeneration(nn.Module):
         logits: torch.Tensor,
         sampling_metadata: SamplingMetadata,
     ) -> SamplerOutput | None:
-        from vllm_omni.v1_compat.sampling import Sampler
+        from vllm.v1.sample.sampler import Sampler
 
         self._sampler = Sampler()
         if logits is None or logits.numel() == 0:

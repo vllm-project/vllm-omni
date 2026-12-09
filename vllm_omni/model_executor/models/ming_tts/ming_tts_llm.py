@@ -55,7 +55,7 @@ from .patch_emission import (
 )
 
 if TYPE_CHECKING:
-    from vllm_omni.v1_compat.sampling import SamplingMetadata
+    from vllm.v1.sample.metadata import SamplingMetadata
 
 logger = init_logger(__name__)
 

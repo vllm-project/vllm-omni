@@ -37,7 +37,7 @@ from vllm.v1.attention.backend import AttentionType
 from vllm.v1.outputs import SamplerOutput
 
 if TYPE_CHECKING:
-    from vllm_omni.v1_compat.sampling import SamplingMetadata
+    from vllm.v1.sample.metadata import SamplingMetadata
 
 logger = init_logger(__name__)
 
@@ -451,7 +451,7 @@ class Qwen2ForCausalLM(nn.Module, SupportsLoRA, SupportsPP):
         logits: torch.Tensor,
         sampling_metadata: SamplingMetadata,
     ) -> SamplerOutput | None:
-        from vllm_omni.v1_compat.sampling import Sampler
+        from vllm.v1.sample.sampler import Sampler
 
         self.sampler = Sampler()
         next_tokens = self.sampler(logits, sampling_metadata)

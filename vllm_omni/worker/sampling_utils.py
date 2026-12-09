@@ -11,13 +11,7 @@ from vllm.logger import init_logger
 from vllm.sampling_params import SamplingParams
 
 if TYPE_CHECKING:
-    # Structural stand-in for the retired V1 ``LogitsProcessors`` manager
-    # (``non_argmax_invariant`` list of per-step masking processors). Current
-    # pins fold min-token masking into LogitBiasState staged writes and no
-    # longer export the class, so the contract is described structurally.
-    class LogitsProcessors(Protocol):
-        non_argmax_invariant: list[Any]
-
+    from vllm.v1.sample.logits_processor import LogitsProcessors
 
 logger = init_logger(__name__)
 
@@ -163,19 +157,47 @@ def sanitize_min_tokens_stop_ids(logitsprocs: LogitsProcessors, logits_vocab: in
 
     Out-of-range ids are unreachable for the head, so dropping them never
     changes sampling or stopping behavior. The per-request stop-id set is
-    mutated in place (it is shared with the request's ``SamplingParams``), so
-    each request is sanitized at most once; the processor's device-side mask
-    slice is rebuilt only when an out-of-range id was found.
-
-    The V1 ``MinTokensLogitsProcessor`` stack is retired on this pin
-    (``vllm.v1.sample.logits_processor`` is gone upstream; min-token masking
-    moved into ``LogitBiasState`` staged writes in
-    ``vllm.v1.worker.gpu.sample.logit_bias``), so this entry point has no V1
-    state to sanitize and no-ops. The live guard on this pin is
-    ``sanitize_sampling_params_min_tokens_stop_ids``. The symbol is kept for
-    the import-compat test and for pins that still ship the V1 stack.
+    mutated in place (it is shared with the request's ``SamplingParams``),
+    so each request is sanitized at most once; the processor's device-side
+    mask slice is rebuilt only when an out-of-range id was found.
     """
-    logger.debug(
-        "vllm.v1.sample.logits_processor is retired on this pin; "
-        "min-tokens stop-id sanitization is handled at SamplingParams level."
-    )
+    from vllm.v1.sample.logits_processor import MinTokensLogitsProcessor
+
+    for proc in logitsprocs.non_argmax_invariant:
+        if not isinstance(proc, MinTokensLogitsProcessor):
+            continue
+        min_toks = getattr(proc, "min_toks", None)
+        if not min_toks:
+            continue
+        needs_rebuild = False
+        for _, _, stop_tok_ids, _ in min_toks.values():
+            oob = [tok for tok in stop_tok_ids if tok >= logits_vocab]
+            if not oob:
+                continue
+            stop_tok_ids.difference_update(oob)
+            needs_rebuild = True
+            logger.warning_once(
+                "min_tokens: dropped stop token ids %s that exceed the logits vocabulary (%d); "
+                "the model head cannot emit them.",
+                str(sorted(oob)),
+                logits_vocab,
+            )
+        if needs_rebuild:
+            reqs: list[int] = []
+            tok_ids: list[int] = []
+            restore_reqs: list[int] = []
+            restore_tok_ids: list[int] = []
+            for index, (_, _, stop_tok_ids, uses_structured_output) in min_toks.items():
+                reqs.extend([index] * len(stop_tok_ids))
+                tok_ids.extend(stop_tok_ids)
+                if uses_structured_output:
+                    restore_reqs.extend([index] * len(stop_tok_ids))
+                    restore_tok_ids.extend(stop_tok_ids)
+            proc.logits_slice = (
+                proc._device_tensor(reqs, torch.int32),
+                proc._device_tensor(tok_ids, torch.int32),
+            )
+            proc.restore_logits_slice = (
+                proc._device_tensor(restore_reqs, torch.int32),
+                proc._device_tensor(restore_tok_ids, torch.int32),
+            )

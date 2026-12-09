@@ -48,7 +48,7 @@ from vllm_omni.model_executor.models.utils import add_prefix_to_loaded_weights, 
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
-    from vllm_omni.v1_compat.sampling import SamplingMetadata
+    from vllm.v1.sample.metadata import SamplingMetadata
 
 # `get_llm_pos_ids_for_vision` was removed from upstream vLLM (commit
 # 0cf49a5d15); vllm-omni keeps an identical copy as a static method on
@@ -252,7 +252,7 @@ class Qwen2_5OmniForConditionalGeneration(
 
     @cached_property
     def sampler(self):
-        from vllm_omni.v1_compat.sampling import Sampler
+        from vllm.v1.sample.sampler import Sampler
 
         if hasattr(self.model, "sampler"):
             return self.model.sampler

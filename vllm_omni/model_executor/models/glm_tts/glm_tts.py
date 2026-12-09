@@ -67,7 +67,7 @@ from .voice_clone import (
 )
 
 if TYPE_CHECKING:
-    from vllm_omni.v1_compat.sampling import SamplingMetadata
+    from vllm.v1.sample.metadata import SamplingMetadata
 
 logger = init_logger(__name__)
 
@@ -1350,7 +1350,7 @@ class GLMTTSForConditionalGeneration(nn.Module, SupportsMultiModal):
         per-request nucleus+repetition-aware sampling; otherwise falls back
         to standard vLLM sampling.
         """
-        from vllm_omni.v1_compat.sampling import Sampler
+        from vllm.v1.sample.sampler import Sampler
 
         if logits is None or logits.numel() == 0:
             return None
