@@ -1710,6 +1710,7 @@ def test_hsdp_enters_host_fallback_context_only_when_offloading_after_quant(mock
             use_hsdp=True,
             hsdp_replicate_size=1,
             hsdp_shard_size=2,
+            hsdp_shard_layers=-1,
         ),
         quantization_config=None,
     )
@@ -1809,6 +1810,7 @@ def test_hsdp_processes_quantized_weights_before_sharding(mocker):
             use_hsdp=True,
             hsdp_replicate_size=1,
             hsdp_shard_size=2,
+            hsdp_shard_layers=-1,
         ),
         quantization_config=None,
     )
@@ -1862,6 +1864,7 @@ def test_hsdp_fuses_distilled_lora_before_sharding(mocker):
             use_hsdp=True,
             hsdp_replicate_size=1,
             hsdp_shard_size=2,
+            hsdp_shard_layers=-1,
         ),
         quantization_config=None,
         lora_backend="distill",
@@ -1915,6 +1918,7 @@ def test_hsdp_fuses_multi_file_distilled_lora_wan22(mocker):
             use_hsdp=True,
             hsdp_replicate_size=1,
             hsdp_shard_size=2,
+            hsdp_shard_layers=-1,
         ),
         quantization_config=None,
         lora_backend="distill",
@@ -2048,6 +2052,7 @@ def test_hsdp_broadcast_weight_load_rank0(mocker):
             use_hsdp=True,
             hsdp_replicate_size=1,
             hsdp_shard_size=4,
+            hsdp_shard_layers=-1,
         ),
         enable_broadcast_weight_load=True,
         lora_backend=LoRABackend.DISTILL,
@@ -2095,6 +2100,63 @@ def test_hsdp_broadcast_weight_load_rank0(mocker):
     assert events == ["load", "fuse", "broadcast", "process", "shard"]
 
 
+def test_hsdp_config_carries_the_stage_shard_layer_count(mocker):
+    """Dropping the kwarg reverts every deployment to full sharding with a green suite."""
+    import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
+    from vllm_omni.diffusion.offloader.module_collector import PipelineModules
+
+    mocker.patch("torch.distributed.is_initialized", return_value=True)
+    mocker.patch("torch.distributed.get_world_size", return_value=4)
+    mocker.patch("torch.distributed.get_rank", return_value=0)
+
+    od_config = _loader_config(
+        dtype=torch.float32,
+        parallel_config=SimpleNamespace(
+            use_hsdp=True,
+            hsdp_replicate_size=1,
+            hsdp_shard_size=4,
+            hsdp_shard_layers=18,
+        ),
+        enable_broadcast_weight_load=True,
+        lora_backend=LoRABackend.DISTILL,
+        lora_path="/fake/lora.safetensors",
+        quantization_config=None,
+    )
+    loader = DiffusersPipelineLoader(LoadConfig(), od_config)
+
+    model = nn.Module()
+    model.transformer = nn.Linear(2, 2, bias=False)
+    loader._init_from_load_format = mocker.Mock(return_value=model)  # type: ignore[method-assign]
+    loader.load_weights = mocker.Mock()  # type: ignore[method-assign]
+    loader._maybe_fuse_distilled_lora = mocker.Mock()  # type: ignore[method-assign]
+    loader._broadcast_model_weights = mocker.Mock()  # type: ignore[method-assign]
+    loader._process_weights_after_loading = mocker.Mock()  # type: ignore[method-assign]
+    mocker.patch.object(
+        loader_mod.ModuleDiscovery,
+        "discover",
+        return_value=PipelineModules(
+            dits=[model.transformer],
+            dit_names=["transformer"],
+            vaes=[],
+            encoders=[],
+            encoder_names=[],
+            resident_modules=[],
+            resident_names=[],
+        ),
+    )
+    seen: list[object] = []
+    mocker.patch.object(
+        loader_mod,
+        "apply_hsdp_to_model",
+        side_effect=lambda _model, hsdp_config, **_kwargs: seen.append(hsdp_config),
+    )
+
+    loader._load_model_with_hsdp(torch.device("cpu"))
+
+    assert len(seen) == 1
+    assert getattr(seen[0], "hsdp_shard_layers") == 18
+
+
 def test_hsdp_broadcast_weight_load_rank_nonzero(mocker):
     """Ensure that on rank > 0 with enable_broadcast_weight_load=True, loading is skipped and broadcast is received."""
     import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
@@ -2110,6 +2172,7 @@ def test_hsdp_broadcast_weight_load_rank_nonzero(mocker):
             use_hsdp=True,
             hsdp_replicate_size=1,
             hsdp_shard_size=4,
+            hsdp_shard_layers=-1,
         ),
         enable_broadcast_weight_load=True,
         lora_backend=LoRABackend.DISTILL,
@@ -2310,6 +2373,7 @@ def test_hsdp_broadcast_weight_load_falls_back_when_online_quantization_enabled(
             use_hsdp=True,
             hsdp_replicate_size=1,
             hsdp_shard_size=4,
+            hsdp_shard_layers=-1,
         ),
         enable_broadcast_weight_load=True,
         lora_backend=None,
@@ -2383,6 +2447,7 @@ def _mp_worker_online_quant(rank: int, world_size: int, rendezvous: str, temp_di
                 use_hsdp=True,
                 hsdp_replicate_size=1,
                 hsdp_shard_size=world_size,
+                hsdp_shard_layers=-1,
             ),
             enable_broadcast_weight_load=True,
             lora_backend=None,
@@ -2455,6 +2520,7 @@ def test_pre_sharded_hsdp_rejects_quantization_before_loading():
             use_hsdp=True,
             hsdp_replicate_size=1,
             hsdp_shard_size=2,
+            hsdp_shard_layers=-1,
         ),
     )
     loader = DiffusersPipelineLoader(LoadConfig(), od_config)
@@ -2475,6 +2541,7 @@ def test_pre_sharded_hsdp_strategy_dispatches_without_using_full_loader(mocker):
             use_hsdp=True,
             hsdp_replicate_size=1,
             hsdp_shard_size=2,
+            hsdp_shard_layers=-1,
         ),
     )
     loader = DiffusersPipelineLoader(LoadConfig(), od_config)

@@ -1,0 +1,182 @@
+# yaml-language-server: $schema=https://recipes.vllm.ai/recipe.schema.json
+meta:
+  title: "Vidu-S3"
+  slug: "vidu-s3"
+  provider: "Vidu (Shengshu Technology)"
+  description: >-
+    Vidu S3 audio-driven avatar video and reference-guided video editing.
+    Mini variant: Dense INT8 (19.2B logical params, 1–4 GPUs sequence-parallel).
+    Pro variant: MoE W4A8 (Editing 125B total / 15.8B active,
+    Avatar 133B total / 23.6B active; TP4).
+  date_added: "2026-12-06"
+  date_updated: "2026-12-07"
+  tasks:
+    - omni
+  related_recipes: []
+  hardware:
+    rtx_5090: verified
+    rtx_5090_2x: verified
+
+model:
+  model_id: "GensPI/Vidu-S3"
+  min_vllm_version: "0.34.0"
+  architecture: moe
+  # Pro parameters; Mini is a 19.2B dense subset.
+  parameter_count: "133B"
+  active_parameters: "23.6B"
+  context_length: 0
+  base_args: []
+  base_env: {}
+
+omni:
+  tasks:
+    - id: avatar
+      vram_minimum_gb: 28
+      description: >-
+        Audio-driven avatar video — portrait image + driving audio resampled to
+        48 kHz,
+        output MP4 with AAC audio track (Mini: 1 GPU / CP2 / CP4;
+        Pro: TP4, 4× ~28 GiB loaded)
+    - id: editing
+      vram_minimum_gb: 28
+      description: >-
+        Reference-guided video editing — source video + 1–2 reference images,
+        output 24 fps MP4 (Mini: 1 GPU / CP2 / CP4; Pro: TP4)
+
+dependencies:
+  - command: "uv pip install -e . 'av>=14.0.0' soundfile"
+    note: "vLLM-Omni from source (vllm>=0.34.0 required); install ffmpeg and keep it on PATH for media I/O"
+
+features: {}
+
+opt_in_features: []
+
+variants:
+  default:
+    precision: int8
+    vram_minimum_gb: 28
+    description: >-
+      Mini — Dense INT8 backbone (26.3 GB on disk). Runs on one GPU with the
+      T5Gemma text encoder on a second GPU or the host, or with
+      ulysses_degree 2 or 4 for sequence-parallel across the whole run.
+  pro:
+    precision: w4a8
+    vram_minimum_gb: 112
+    description: >-
+      Pro — MoE W4A8 backbone (Editing 81.7 GB / Avatar 88.9 GB on disk per
+      task). Requires tensor_parallel_size=4; each rank loads the backbone
+      shard and refiner one stage at a time, peaking at about 28 GiB.
+
+compatible_strategies: []
+
+hardware_overrides: {}
+
+strategy_overrides: {}
+
+guide: |
+  ## Overview
+
+  Vidu S3 is a commercial two-task video diffusion model served by
+  vLLM-Omni's `ViduS3Pipeline`.
+
+  - **Avatar**: a portrait image plus driving audio resampled to 48 kHz
+    produces a talking-head video. The output MP4 carries a 48 kHz AAC track.
+  - **Editing**: a source video plus 1–2 reference images are re-rendered
+    under a text prompt. The output is video only.
+
+  Each task has a **Mini** (Dense INT8) variant that runs on one GPU or with
+  CP2/CP4, and a **Pro** (MoE W4A8) variant that requires TP4.
+
+  ## Quick start
+
+  Pass the Hub repository to `Omni`. The generic entrypoint resolves the Hub
+  snapshot, and `model_config["model_variant"]` selects the task and backbone.
+  Pass a matching `task_type` for startup validation:
+
+  ```python
+  from vllm_omni.entrypoints.omni import Omni
+  from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+  omni = Omni(
+      model="GensPI/Vidu-S3",
+      model_config={"model_variant": "editing-mini", "text_encoder_device": "cuda:1"},
+      task_type="editing",
+      enforce_eager=True,
+  )
+  sp = OmniDiffusionSamplingParams()
+  sp.seed = 42
+  sp.extra_args = {
+      "video_path": "source.mp4",
+      "reference_image_paths": ["ref.png"],
+      "backbone_resolution": "512",
+  }
+  out = omni.generate("turn the speaker's jacket into a hiking shell", sp, use_tqdm=False)
+  open("editing.mp4", "wb").write(out[0].images[0])
+  omni.close()
+  ```
+
+  For **Avatar**, use `task_type="avatar"`, `model_variant="avatar-mini"`,
+  and pass `num_frames = 1 + 12*N` (25..1441, i.e. 1–60 s at 24 FPS) when
+  overriding the 25-frame default. Pass
+  `image_path` and `audio_path` in `extra_args`.
+
+  ## Offline setup (optional, for air-gapped hosts)
+
+  The generic `Omni` Hub path may materialize the full repository before the
+  pipeline selects a variant. Prefetch the required files when startup size or
+  network access matters.
+
+  ```bash
+  export VIDU_S3_ROOT=/path/to/Vidu-S3
+  # Editing Mini
+  hf download GensPI/Vidu-S3 --local-dir "$VIDU_S3_ROOT" \
+    --include 'model_index.json' 'lightvae/*' 'editing-mini/*' 'refiner/editing/*'
+  # Avatar Mini
+  hf download GensPI/Vidu-S3 --local-dir "$VIDU_S3_ROOT" \
+    --include 'avatar-mini/*' 'refiner/avatar/*' 'audio_vae/*'
+  hf download facebook/wav2vec2-base-960h \
+    --local-dir "$VIDU_S3_ROOT/local/wav2vec"
+  hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth \
+    --local-dir "$VIDU_S3_ROOT/local/video_vae"
+  # Optional pre-fetch (also resolved automatically from the Hub):
+  hf download google/t5gemma-9b-9b-prefixlm-it \
+    --local-dir "$VIDU_S3_ROOT/local/text_encoder"
+  ```
+
+  Then pass `model="$VIDU_S3_ROOT"` instead of the repo ID.
+
+  ## CP (Mini, sequence-parallel, 2–4 GPUs)
+
+  Pass `ulysses_degree=2` or `4` to `Omni`; it launches one rank per GPU.
+  Every GPU must be a Ulysses rank: ring/allgather degrees, TP, CFG, pipeline
+  and data parallelism are rejected when the pipeline is built.
+  Rank 0 alone runs the text encoder, so keep it on the host with
+  `"text_encoder_device": "cpu"`.
+
+  ## Pro TP4
+
+  Pass `tensor_parallel_size=4`; the Pro checkpoints ship four weight slices.
+  The text encoder shards over the same ranks, so `text_encoder_device` is
+  rejected with TP.
+
+  ## Key parameters
+
+  | Parameter | Default | Description |
+  |-----------|---------|-------------|
+  | `model_variant` | required | `model_config` value selecting the task and backbone |
+  | `text_encoder_device` | rank 0's device | `model_config` value for non-TP text encoder placement; omit under TP4 |
+  | `task_type` | — | Optional `Omni` startup check matching the variant task |
+  | `num_frames` | 1 at the framework boundary | Avatar treats 1 as omitted and uses 25; Editing treats 1 as whole source |
+  | `backbone_resolution` | `512` | Backbone area preset: `384`, `512`, `768`, `360p`, `480p`, `540p`, `720p`, `1080p` |
+  | `image_path`, `audio_path` | — | Avatar portrait and driving audio |
+  | `video_path` | — | Editing source video |
+  | `reference_image_paths` | — | Editing references (1 or 2) |
+
+  ## References
+
+  - [Model card](https://huggingface.co/GensPI/Vidu-S3)
+  - [Technical report](https://arxiv.org/abs/2612.05429)
+  - [Recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-RTX-5090.md)
+
+  Online serving and uploaded HTTP media are not supported. Use the offline
+  `Omni` entrypoint with local media paths in `extra_args`.
