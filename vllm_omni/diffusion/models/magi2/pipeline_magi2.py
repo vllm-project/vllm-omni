@@ -467,10 +467,6 @@ class _Magi2StagedComponent(nn.Module):
         self.module = module
         self._device = torch.device(device)
         self._pin_memory = pin_memory
-        # Snapshot the whole module only if a load happens with the layerwise
-        # hooks off. Installing those hooks later copies each decoder layer
-        # into its own pinned buffer, and an eager master would keep the 27B
-        # layers resident a second time.
         self._stager: PinnedModuleStager | None = None
 
     @property
@@ -478,7 +474,7 @@ class _Magi2StagedComponent(nn.Module):
         return not isinstance(self.module, nn.Identity)
 
     def _non_block_modules(self) -> list[nn.Module]:
-        # Backends publish tuples of blocks, not the ModuleList that owns them.
+        # Groups are tuples of blocks, not the owning ModuleList.
         block_ids = {id(block) for group in getattr(self, "_omni_layerwise_block_groups", ()) for block in group}
         text_model = getattr(self.module, "text_model", None)
         if text_model is None:
