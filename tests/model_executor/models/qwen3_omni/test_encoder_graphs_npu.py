@@ -186,7 +186,7 @@ def test_audio_and_vision_replay(npu_state, input_stride, monkeypatch):
                 else:
                     assert fia_updates == ["audio"]
                 previous["audio"] = lengths
-                for got, ref in zip(actual, expected):
+                for got, ref in zip(actual, expected, strict=True):
                     torch.testing.assert_close(got, ref, rtol=0.016, atol=0.002)
                     retained.append((got, got.clone()))
 
@@ -250,7 +250,7 @@ def test_audio_only_replay(npu_state):
                 actual = manager.execute(inputs)
                 assert actual is not None
                 assert manager.graph_hits == hits + len(lengths)
-                for got, ref in zip(actual, _eager_audio(tower, inputs)):
+                for got, ref in zip(actual, _eager_audio(tower, inputs), strict=True):
                     torch.testing.assert_close(got, ref, rtol=0.016, atol=0.002)
     finally:
         torch.npu.synchronize()
