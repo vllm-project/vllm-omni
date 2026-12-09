@@ -72,17 +72,25 @@ ACCEPTED_REGISTRY_MODULES: frozenset[str] = frozenset({"vllm_omni.diffusion.atte
 # Rule A debt: (neutral module, concrete platform module it imports) -> RFC #6691 item.
 NEUTRAL_IMPORT_ALLOWLIST: dict[tuple[str, str], str] = {
     (
-        "vllm_omni.core.sched.omni_ar_scheduler",
-        "vllm_omni.platforms.npu.worker.talker_multiframe",
-    ): "Not covered by an RFC #6691 group (new in #9733): the CUDA scheduler and runners call the Talker K-step frame loop in platforms/npu/worker; its owner is for the platform maintainers to decide",
-    (
         "vllm_omni.diffusion.attention.backends.flash_attn",
         "vllm_omni.platforms.npu.quant.kv_quant_npu",
     ): "NPU group 2: move kv_quant_npu (fused attention, not checkpoint quantization) to the NPU attention backend owner",
     (
+        "vllm_omni.diffusion.distributed.parallel_state",
+        "vllm_omni.platforms.npu",
+    ): "Not covered by an RFC #6691 group (new in #10352): the Ulysses HCCL overlap check asks platforms.npu.is_a5 for the SoC; expose the A5 check as a semantic capability on the platform interface instead",
+    (
         "vllm_omni.diffusion.models.cosyvoice3_audio.cosyvoice3_dit",
         "vllm_omni.platforms.npu.models.cosyvoice3_graph",
     ): "NPU group 1 (new module from #9619): move the CosyVoice3 NPUGraph capture next to its CosyVoice3 consumers",
+    (
+        "vllm_omni.diffusion.models.minimax_h3.ops.vae",
+        "vllm_omni.platforms.npu",
+    ): "Not covered by an RFC #6691 group (new in #10297): the MiniMax H3 VAE operator install imports platforms.npu.is_a5 at module level; expose the A5 check as a semantic capability on the platform interface instead",
+    (
+        "vllm_omni.diffusion.models.minimax_h3.vae_mxfp8",
+        "vllm_omni.platforms.npu",
+    ): "Not covered by an RFC #6691 group (new in #10298): the MiniMax H3 VAE MXFP8 gate imports platforms.npu.is_a5 at module level; expose the A5 check as a semantic capability on the platform interface instead",
     (
         "vllm_omni.distributed.omni_connectors",
         "vllm_omni.platforms.npu.omni_connectors.yuanrong_transfer_engine_connector",
@@ -95,6 +103,14 @@ NEUTRAL_IMPORT_ALLOWLIST: dict[tuple[str, str], str] = {
         "vllm_omni.distributed.omni_connectors.factory",
         "vllm_omni.platforms.npu.omni_connectors",
     ): "NPU group 3 / rollout step 9: the connector factory should resolve the consumer-owned module",
+    (
+        "vllm_omni.entrypoints.openai.api_server",
+        "vllm_omni.platforms.npu.worker.prefill_startup",
+    ): "Not covered by an RFC #6691 group (new in #10595): the API server lifespan calls the MiniCPM-o prefill precapture in platforms/npu/worker; start it through a platform hook instead",
+    (
+        "vllm_omni.model_executor.models.common.qwen3_code_predictor",
+        "vllm_omni.platforms.npu.layers.predictor_rope_cache",
+    ): "NPU group 2 (new module from #9068): move the code-predictor fused RoPE and KV-store kernel out of platforms/npu/layers to the owner of the shared Qwen3 code predictor",
     (
         "vllm_omni.model_executor.models.cosyvoice3.code2wav_core.cfm",
         "vllm_omni.platforms.npu.models.cosyvoice3_graph",
@@ -118,39 +134,55 @@ NEUTRAL_IMPORT_ALLOWLIST: dict[tuple[str, str], str] = {
     (
         "vllm_omni.model_executor.models.lfm3_omni.model",
         "vllm_omni.platforms.npu.graph_tools",
-    ): "NPU group 1 (new consumer from #9827): graph_tools is now shared by MiniCPM-o, LFM3 and MOSS-TTS, so it needs a neutral owner rather than one model package",
+    ): "NPU group 1 (new consumer from #9827): graph_tools is now shared by MiniCPM-o, LFM3, MOSS-TTS and VoxCPM2, so it needs a neutral owner rather than one model package",
     (
-        "vllm_omni.model_executor.models.minicpmo_4_5.batched_token2wav",
-        "vllm_omni.platforms.npu.models.step_audio2_token2wav",
-    ): "NPU group 1: move the StepAudio2/CosyVoice NPU adaptation next to the StepAudio2 consumer package",
+        "vllm_omni.model_executor.models.minicpmo_4_5.code2wav.flow_encoder_graph",
+        "vllm_omni.platforms.npu.graph_tools",
+    ): "NPU group 1 (new consumers from #8515): graph_tools is now shared by MiniCPM-o, LFM3, MOSS-TTS and VoxCPM2, so it needs a neutral owner rather than one model package",
     (
-        "vllm_omni.model_executor.models.minicpmo_4_5.batched_token2wav",
-        "vllm_omni.platforms.npu.models.cosyvoice2_dit_attn",
-    ): "NPU group 1 (new import from #8908): move the CosyVoice2 DiT NPU attention mask helper next to its MiniCPM-o consumer",
-    (
-        "vllm_omni.model_executor.models.minicpmo_4_5.batched_token2wav",
-        "vllm_omni.platforms.npu.models.minicpmo_fused",
-    ): "NPU group 1 (new module from #8908): minicpmo_fused is the MiniCPM-o single-consumer fused CFM DiT body the RFC moves to the MiniCPM-o package",
-    (
-        "vllm_omni.model_executor.models.minicpmo_4_5.cuda_graph_wrapper",
+        "vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs",
         "vllm_omni.platforms.npu.models.step_audio2_token2wav",
     ): "NPU group 1 (new consumer from #8735): move the StepAudio2/CosyVoice NPU adaptation next to the StepAudio2 consumer package",
     (
+        "vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav",
+        "vllm_omni.platforms.npu.graph_tools",
+    ): "NPU group 1 (new consumer from #10595): graph_tools is now shared by MiniCPM-o, LFM3, MOSS-TTS and VoxCPM2, so it needs a neutral owner rather than one model package",
+    (
+        "vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav",
+        "vllm_omni.platforms.npu.models.step_audio2_token2wav",
+    ): "NPU group 1: move the StepAudio2/CosyVoice NPU adaptation next to the StepAudio2 consumer package",
+    (
+        "vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav",
+        "vllm_omni.platforms.npu.models.cosyvoice2_dit_attn",
+    ): "NPU group 1 (new import from #8908): move the CosyVoice2 DiT NPU attention mask helper next to its MiniCPM-o consumer",
+    (
+        "vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav",
+        "vllm_omni.platforms.npu.models.minicpmo_fused",
+    ): "NPU group 1 (new module from #8908): minicpmo_fused is the MiniCPM-o single-consumer fused CFM DiT body the RFC moves to the MiniCPM-o package",
+    (
+        "vllm_omni.model_executor.models.minicpmo_4_5.config",
+        "vllm_omni.platforms.npu.ascend_warmup_patch",
+    ): "Not covered by an RFC #6691 group (new in #11743): the MiniCPM-o duplex placement check reads the SoC name through the private _probe_soc_name in platforms/npu; expose the 910B1 check as a semantic capability on the platform interface instead",
+    (
         "vllm_omni.model_executor.models.minicpmo_4_5.encoder_graph",
         "vllm_omni.platforms.npu.graph_tools",
-    ): "NPU group 1 (new consumers from #8515): graph_tools is now shared by MiniCPM-o, LFM3 and MOSS-TTS, so it needs a neutral owner rather than one model package",
+    ): "NPU group 1 (new consumers from #8515): graph_tools is now shared by MiniCPM-o, LFM3, MOSS-TTS and VoxCPM2, so it needs a neutral owner rather than one model package",
     (
-        "vllm_omni.model_executor.models.minicpmo_4_5.flow_encoder_graph",
-        "vllm_omni.platforms.npu.graph_tools",
-    ): "NPU group 1 (new consumers from #8515): graph_tools is now shared by MiniCPM-o, LFM3 and MOSS-TTS, so it needs a neutral owner rather than one model package",
+        "vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni",
+        "vllm_omni.platforms.npu.models.minicpmo_visual_precision",
+    ): "NPU group 1 (new module from #10595): move the MiniCPM-o Thinker BF16 visual-prefill linear method next to the MiniCPM-o consumer package",
     (
         "vllm_omni.model_executor.models.moss_tts.modeling_moss_tts_codec",
         "vllm_omni.platforms.npu.models.moss_tts_streaming_decode_wrapper",
     ): "NPU group 1 (added after the RFC inventory): move the MOSS-TTS NPU graph wrapper to the moss_tts package",
     (
+        "vllm_omni.model_executor.models.moss_tts.modeling_moss_tts_talker",
+        "vllm_omni.platforms.npu.models.moss_tts_local_model_state",
+    ): "NPU group 1 (new module from #9953): move the MOSS-TTS-Local NPU model state next to the moss_tts consumer package",
+    (
         "vllm_omni.model_executor.models.moss_tts.reference_encoder",
         "vllm_omni.platforms.npu.graph_tools",
-    ): "NPU group 1 (new consumer from #9271): graph_tools is now shared by MiniCPM-o, LFM3 and MOSS-TTS, so it needs a neutral owner rather than one model package",
+    ): "NPU group 1 (new consumer from #9271): graph_tools is now shared by MiniCPM-o, LFM3, MOSS-TTS and VoxCPM2, so it needs a neutral owner rather than one model package",
     (
         "vllm_omni.model_executor.models.moss_tts.reference_encoder",
         "vllm_omni.platforms.npu.models.moss_tts_reference_encoder_graphs",
@@ -168,9 +200,25 @@ NEUTRAL_IMPORT_ALLOWLIST: dict[tuple[str, str], str] = {
         "vllm_omni.platforms.npu.models.code2wav_graph",
     ): "NPU group 1 (new module from #9910): move the Qwen3-Omni NPU Code2Wav graph next to the qwen3_omni consumer package",
     (
+        "vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_code_predictor_vllm",
+        "vllm_omni.platforms.npu.layers.code_predictor_sampling",
+    ): "NPU group 2 (new module from #9068): move the fused top-k Gumbel sampling kernel out of platforms/npu/layers, next to the Qwen3-TTS code predictor's own code_predictor_sampling",
+    (
+        "vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_code_predictor_vllm",
+        "vllm_omni.platforms.npu.layers.predictor_frame_graph",
+    ): "NPU group 1 (new module from #9068, under platforms/npu/layers): move the Qwen3-TTS predictor frame NPUGraph capture to the Qwen3-TTS consumer package",
+    (
+        "vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_talker",
+        "vllm_omni.platforms.npu.models.qwen3_tts",
+    ): "NPU group 1 (new consumer import from #10707): the Talker now applies the Qwen3-TTS NPU patches itself; move the patch bodies to the Qwen3-TTS consumer package",
+    (
         "vllm_omni.model_executor.models.step_audio2.step_audio2_token2wav",
         "vllm_omni.platforms.npu.models.step_audio2_token2wav",
     ): "NPU group 1: move the StepAudio2 token2wav NPU patch body to the StepAudio2 consumer package",
+    (
+        "vllm_omni.model_executor.models.voxcpm2.voxcpm2_talker",
+        "vllm_omni.platforms.npu.graph_tools",
+    ): "NPU group 1 (new consumer from #8312): graph_tools is now shared by MiniCPM-o, LFM3, MOSS-TTS and VoxCPM2, so it needs a neutral owner rather than one model package",
     (
         "vllm_omni.model_executor.models.voxcpm2.voxcpm2_talker",
         "vllm_omni.platforms.npu.models.voxcpm2_model_state",
@@ -180,13 +228,13 @@ NEUTRAL_IMPORT_ALLOWLIST: dict[tuple[str, str], str] = {
         "vllm_omni.platforms.xpu",
     ): "XPU housekeeping: the detector sets XPUOmniPlatform.dist_backend during detection instead of in the platform's own setup",
     (
-        "vllm_omni.worker.gpu_ar_model_runner",
-        "vllm_omni.platforms.npu.worker.talker_multiframe",
-    ): "Not covered by an RFC #6691 group (new in #9733): the CUDA scheduler and runners call the Talker K-step frame loop in platforms/npu/worker; its owner is for the platform maintainers to decide",
+        "vllm_omni.quantization.int8_config",
+        "vllm_omni.platforms.npu.layers.moe.online_moe",
+    ): "Quant-provider follow-up (RFC step 9; new module from #11496): the Ascend online MoE quant method belongs with the quantization provider work, not platforms/npu/layers/moe",
     (
-        "vllm_omni.worker.gpu_model_runner",
-        "vllm_omni.platforms.npu.worker.talker_multiframe",
-    ): "Not covered by an RFC #6691 group (new in #9733): the CUDA scheduler and runners call the Talker K-step frame loop in platforms/npu/worker; its owner is for the platform maintainers to decide",
+        "vllm_omni.quantization.mxfp8_config",
+        "vllm_omni.platforms.npu.layers.moe.online_moe",
+    ): "Quant-provider follow-up (RFC step 9; new module from #11496): the Ascend online MoE quant method belongs with the quantization provider work, not platforms/npu/layers/moe",
     (
         "vllm_omni.worker_v2.model_states",
         "vllm_omni.platforms.npu.models.omni_model_state",
