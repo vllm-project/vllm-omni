@@ -67,6 +67,7 @@ from vllm_omni.diffusion.models.interface import SupportAudioInput, SupportAudio
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
+from vllm_omni.platforms import current_omni_platform
 
 from .conditioning import (
     DacAudioVAE,
@@ -718,8 +719,7 @@ def models_fit_resident(checkpoint: ViduS3Checkpoint, device: torch.device, wan_
         if directory == checkpoint.backbone and checkpoint.variant == "pro":
             size //= get_world_group().world_size
         weights += size
-    free, _ = torch.cuda.mem_get_info(device)
-    return free >= weights + RESIDENT_WORKING_BYTES
+    return current_omni_platform.get_free_memory(device) >= weights + RESIDENT_WORKING_BYTES
 
 
 def resolve_model_root(model: str, revision: str | None, model_variant: str) -> Path:

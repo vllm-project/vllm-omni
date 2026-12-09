@@ -763,8 +763,12 @@ def test_conditioning_cache_keeps_recent_results_per_kind():
     cache = pipeline_vidu_s3.ConditioningCache(capacity=2)
     calls: list[tuple] = []
 
+    def build(key):
+        calls.append(key)
+        return "/".join(key)
+
     def get(*key):
-        return cache.get(key, lambda: calls.append(key) or "/".join(key))
+        return cache.get(key, lambda: build(key))
 
     assert get("text", "a") == "text/a"
     assert get("text", "b") == "text/b"
