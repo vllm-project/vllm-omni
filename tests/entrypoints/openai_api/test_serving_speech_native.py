@@ -25,6 +25,7 @@ from vllm_omni.entrypoints.openai import serving_speech_stream as stream_module
 from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest, StreamingSpeechSessionConfig
 from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
 from vllm_omni.entrypoints.openai.serving_speech_stream import OmniStreamingSpeechHandler
+from vllm_omni.entrypoints.openai.tts_adapters import qwen3_tts as qwen3_tts_module
 from vllm_omni.entrypoints.openai.tts_adapters.base import (
     ARTTSAdapter,
     IncrementalInputNotReadyError,
@@ -807,6 +808,44 @@ def test_incremental_session_text_lead_reaches_the_model_request(native_app):
         ws.send_json({"type": "input.text", "text": "Hello "})
         assert "non_streaming_mode=false" in ws.receive_json()["message"]
     assert len(native_app.engine.submissions) == 1
+
+
+def test_incremental_session_enforces_talker_max_model_len_before_placeholders(streaming_native_app, mocker):
+    app = streaming_native_app
+    adapter = app.server._adapter
+    adapter._estimate_prompt_len_async.side_effect = adapter._estimate_prompt_len
+    app.engine.model_config.max_model_len = 16
+    tokens_spy = mocker.spy(qwen3_tts_module, "tokens_input")
+
+    # Role (3) + English CustomVoice codec prefix (6) + lead (6) + first text row (1) = 16 == max_model_len.
+    with TestClient(app.app) as client, client.websocket_connect("/v1/audio/speech/stream") as ws:
+        ws.send_json({**_NATIVE_CONFIG, "text_lead": 6})
+        ws.send_json({"type": "input.text", "text": "Get "})
+        error = ws.receive_json()
+        assert error["type"] == "error" and "limit" in error["message"]
+    tokens_spy.assert_not_called()
+    assert not app.engine.submissions
+
+    # Instruction rows count toward the same context budget.
+    with TestClient(app.app) as client, client.websocket_connect("/v1/audio/speech/stream") as ws:
+        ws.send_json({**_NATIVE_CONFIG, "instructions": "Get the trust now", "text_lead": 2})
+        ws.send_json({"type": "input.text", "text": "Get "})
+        error = ws.receive_json()
+        assert error["type"] == "error" and "limit" in error["message"]
+    tokens_spy.assert_not_called()
+    assert not app.engine.submissions
+
+    # Role (3) + codec prefix (6) + lead (4) + first text row (1) = 14 < 16 fits with room to decode.
+    with TestClient(app.app) as client, client.websocket_connect("/v1/audio/speech/stream") as ws:
+        ws.send_json({**_NATIVE_CONFIG, "text_lead": 4})
+        ws.send_json({"type": "input.text", "text": "Get"})
+        ws.send_json({"type": "input.done"})
+        events, audio = _finish_utterance(ws)
+        assert audio
+        assert not any(event["type"] == "error" or event.get("error") for event in events)
+    tokens_spy.assert_called_once()
+    assert len(app.engine.submissions) == 1
+    assert len(app.engine.submissions[0]["prompt"]["prompt_token_ids"]) == 14
 
 
 @pytest.mark.asyncio

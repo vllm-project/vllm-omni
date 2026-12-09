@@ -210,6 +210,9 @@ class _Qwen3TTSIncrementalInput:
         params["non_streaming_mode"] = [False]
         params["input_stream"] = {"token_ids": tokens, "final": final}
         prompt_len = await self.adapter._estimate_prompt_len_async(params)
+        max_model_len = self.adapter._talker_max_model_len()
+        if max_model_len is not None and prompt_len >= max_model_len:
+            raise ValueError(f"the prompt is {prompt_len} rows; the model's limit is {max(max_model_len - 1, 0)}")
         params[PRECOMPUTED_TEXT_IDS_KEY] = [encoding.token_ids + self._encoder.spec.footer_ids]
         prompt = tokens_input(prompt_token_ids=[1] * prompt_len)
         prompt["additional_information"] = params
@@ -635,6 +638,19 @@ class Qwen3TTSAdapter(ARTTSAdapter):
         assert self.ctx.engine_client is not None
         model_name = self.ctx.engine_client.model_config.model
         server._tts_tokenizer = AutoTokenizer.from_pretrained(model_name, **kwargs)
+
+    def _talker_max_model_len(self) -> int | None:
+        """Return the deployed Talker's configured ``max_model_len`` when available."""
+        stage = getattr(self.ctx.server, "_tts_stage", None)
+        engine_client = self.ctx.engine_client or getattr(self.ctx.server, "engine_client", None)
+        for config in (
+            getattr(stage, "model_config", None),
+            getattr(engine_client, "model_config", None),
+        ):
+            limit = getattr(config, "max_model_len", None)
+            if isinstance(limit, int) and not isinstance(limit, bool):
+                return limit
+        return None
 
     def _estimate_prompt_len(self, tts_params: dict[str, Any]) -> int:
         """Estimate prompt length so the placeholder matches model-side embeddings."""
