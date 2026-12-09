@@ -10,11 +10,14 @@ import pytest
 import torch
 from vllm.v1.worker.gpu.sample.logits_processor import LogitsContext, LogitsProcRequestState
 
+from tests.helpers.mark import hardware_marks
 from vllm_omni.model_executor.logits_processor import NoRepeatNGramLogitsProcessor, banned_tokens
+from vllm_omni.platforms import current_omni_platform
 
-pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+pytestmark = [pytest.mark.core_model]
 
 
+@pytest.mark.cpu
 class NoRepeatTests(unittest.TestCase):
     def _processor(self, history):
         tokens = torch.tensor(history)
@@ -82,16 +85,43 @@ class NoRepeatTests(unittest.TestCase):
         assert not p.add_request(1, S(extra_args={}))
         self.assertTrue(torch.isfinite(p.apply(torch.zeros(2, 10), context)).all())
 
-    def test_ten_token_repetition(self):
-        seq = [7] * 10
-        self.assertEqual(banned_tokens(seq, 10, 8192), {7})
-        self.assertEqual(banned_tokens(seq[:9], 10, 8192), set())
+
+@pytest.mark.parametrize(
+    "device",
+    [pytest.param("cpu", marks=pytest.mark.cpu), pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}))],
+)
+@pytest.mark.parametrize(
+    "sequence, banned",
+    [
+        pytest.param([7] * 9, [], id="below-window"),
+        pytest.param([7] * 10, [7], id="first-complete-window"),
+        # Token 10 follows both a matching nine-token prefix and an unrelated one.
+        pytest.param([*range(1, 10), 10, 0, 10, *range(1, 10)], [10], id="mixed-windows-for-same-token"),
+    ],
+)
+def test_ten_token_repetition(device, sequence, banned):
+    if device == "cuda" and not current_omni_platform.is_cuda():
+        pytest.skip("requires CUDA")
+    history = torch.tensor([sequence], device=device)
+    proc = NoRepeatNGramLogitsProcessor(S(speculative_config=None), S(all_token_ids=S(gpu=history)))
+    assert proc.add_request(0, S(extra_args={"no_repeat_ngram_size": 10}))
+    ctx = S(
+        idx_mapping_np=np.array([0]),
+        seq_lens_upper_bound_np=np.array([len(sequence)]),
+        input_ids=history[:, -1],
+    )
+
+    logits = torch.arange(11, dtype=torch.float32, device=device).unsqueeze(0)
+    expected = logits.clone()
+    expected[0, banned] = -torch.inf
+    assert torch.equal(proc.apply(logits, ctx), expected)
 
 
 if __name__ == "__main__":
     unittest.main()
 
 
+@pytest.mark.cpu
 def test_no_repeat_ngram_rejects_speculative_activation():
     proc = NoRepeatNGramLogitsProcessor(S(speculative_config=object()), None)
     assert not proc.add_request(0, S(extra_args={}))

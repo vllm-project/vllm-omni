@@ -346,7 +346,7 @@ backend-specific throughput measurements should use explicit overrides.
 
 ### Experimental Qwen3-TTS single-GPU throughput profile
 
-The opt-in `qwen3_tts_high_concurrency_mrv2_single_gpu.yaml` profile uses a
+The opt-in `qwen3_tts_high_concurrency_single_gpu.yaml` profile uses a
 Qwen3-TTS-specific execution path on CUDA with BF16 weights:
 
 - `code_predictor_kv_cache` reuses each layer's keys and values across the 15
@@ -389,7 +389,7 @@ for requirements and ownership. Startup includes compilation and graph capture.
 
 ```bash
 vllm serve Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice --omni \
-  --deploy-config vllm_omni/deploy/qwen3_tts_high_concurrency_mrv2_single_gpu.yaml \
+  --deploy-config vllm_omni/deploy/qwen3_tts_high_concurrency_single_gpu.yaml \
   --api-server-count 4 --stage-init-timeout 1800 --init-timeout 2400
 ```
 
@@ -773,14 +773,7 @@ Validate normal termination, ASR error and speaker similarity for the deployed
 model and workload rather than assuming byte-identical audio.
 
 This combination was exercised with Qwen3-TTS 1.7B CustomVoice and Base on
-Ascend 910B1. It does not qualify other Ascend SKUs or Model Runner V1. To use
-V1 on NPU, also set stage 0 `cudagraph_mode: PIECEWISE` in the NPU platform
-section of a copied deployment configuration. V1 full decode graphs can start
-and replay but exhaust generation limits: a matched short-input smoke test
-with `FULL_AND_PIECEWISE` reached the token ceiling, while `PIECEWISE` completed
-normally. The Talker now rejects NPU V1 full decode modes before loading
-weights. V1 `PIECEWISE`, `NONE` and eager execution remain available. This
-configuration check does not qualify V1 performance or audio quality.
+Ascend 910B1. The measurements apply to that SKU.
 
 ### NPU Model Runner V2 sampling inputs
 

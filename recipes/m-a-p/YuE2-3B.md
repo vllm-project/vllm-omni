@@ -111,7 +111,7 @@ chunked prefill disabled. Existing two-call ABC/semantic clients and external
 scores remain supported; pipeline, architecture and HTTP endpoint names stay
 `yue2`, `Yue2ForCausalLM` and `/v1/audio/speech`.
 
-The deploy YAML selects `model_runner: v2` and uses the standard AR worker and
+The deployment uses the standard AR worker and
 `OmniARModelRunner`. `Yue2ModelState` supplies request transitions and acoustic
 completion through the shared runner's lifecycle hooks, including idle steps.
 
@@ -198,7 +198,8 @@ masked for the preset's first 200 steps, so a 200-frame budget always
 truncates; a longer budget lets the song end on its own end token, and
 `truncated` in the report line says which happened. Serving follows the
 same rule: omit `max_new_tokens` (or set it above 200) for a natural
-ending.
+ending. The speech endpoint rejects `token_count`; it does not control
+YuE2's duration.
 
 ## Notes
 
