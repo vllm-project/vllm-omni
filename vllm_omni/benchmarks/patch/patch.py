@@ -3056,7 +3056,6 @@ def _save_streamed_pcm_as_wav(
         mode = "a" if save_dir in _BENCH_AUDIO_MANIFEST_OPENED else "w"
         _BENCH_AUDIO_MANIFEST_OPENED.add(save_dir)
         with open(os.path.join(save_dir, "manifest.jsonl"), mode, encoding="utf-8") as manifest:
-            # ensure_ascii=False keeps non-ASCII prompts greppable.
             manifest.write(
                 json.dumps(
                     {
@@ -3346,8 +3345,6 @@ async def async_request_openai_audio_speech(
                         channels=channels,
                         sample_width=sample_width,
                         request_tag=getattr(request_func_input, "request_id", None),
-                        # --extra-body may override the dataset's input; the
-                        # manifest must name the text the server received.
                         prompt=str(payload.get("input", request_func_input.prompt) or ""),
                         ttfp_ms=output.audio_ttfp * 1000.0,
                         rtf=output.audio_rtf,
@@ -4546,7 +4543,6 @@ async def benchmark(
         if _ISOLATE_PREFIX_CACHE and not all(output.success for output in warmup_outputs):
             await session.close()
             raise ValueError("Warmup requests failed; refusing to measure an unprepared workload")
-        # Warmup dumps must not bleed into the timed run that follows.
         await _await_pending_audio_saves()
 
         if warmup_pbar is not None:
@@ -4605,9 +4601,6 @@ async def benchmark(
         async with semaphore:
             return await request_func(request_func_input=request_func_input, session=session, pbar=pbar)
 
-    # Ported from upstream vLLM v0.27.0 (vllm/benchmarks/serve.py), which added
-    # the probe_request_rate background probe; this file is the patched copy of
-    # that module and tracks its upstream base.
     probe_outputs: list[MixRequestFuncOutput] = []
     probe_stop = asyncio.Event()
 
@@ -4634,8 +4627,7 @@ async def benchmark(
                 probe_task = asyncio.create_task(probe_loop())
 
             _prepare_omniinteract_batch(input_requests)
-            await _await_pending_audio_saves()  # readiness saves land pre-timer
-            # Each run gets its own save subfolder (see _resolve_audio_save_run_dir).
+            await _await_pending_audio_saves()
             _BENCH_AUDIO_RUN_DIRS.clear()
             benchmark_start_time = time.perf_counter()
             request_func_inputs: list[RequestFuncInput] = []

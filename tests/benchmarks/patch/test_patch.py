@@ -1182,8 +1182,7 @@ async def test_audio_speech_stream_streaming_wav_header_uses_received_payload(
         prompt_len=10,
         output_len=20,
     )
-    # Real serving header + 12000-frame payload; the stream also splits
-    # the 12-byte magic after byte 8.
+    # Real serving header + 12000-frame payload, split after byte 8.
     header = _create_wav_header(48000, 1, 16)
     assert len(header) == 44
     wav_bytes = header + _pcm_s16le_sine(0.5, 0.25)
@@ -1332,14 +1331,7 @@ async def test_continuity_starts_at_the_first_pcm_chunk_for_wav_streams(
 async def test_continuity_and_ttfp_start_at_the_first_complete_frame(
     mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
 ):
-    """A partial PCM frame must not start the playback clock or TTFP.
-
-    The first data chunk carries exactly one byte of the first 16-bit
-    frame and arrives immediately; the rest of that frame arrives 0.3 s
-    later. Neither clock may start on the lone byte — both start when
-    cumulative payload reaches one complete frame (sample_width x
-    channels), i.e. on the delayed chunk that completes the frame.
-    """
+    """A partial PCM frame must not start the playback clock or TTFP."""
     from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
 
     request_input = RequestFuncInput(
@@ -1373,13 +1365,7 @@ async def test_continuity_and_ttfp_start_at_the_first_complete_frame(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream_len", [44, 45])
 async def test_zero_complete_frame_wav_streams_are_rejected(mocker: MockerFixture, monkeypatch, stream_len):
-    """A WAV stream that ends with zero complete frames must fail.
-
-    Header-only EOF and a single byte of a 16-bit frame both deliver
-    nothing playable: the request is marked failed with a "no complete
-    PCM frame" error instead of succeeding at 0 frames with a TTFP taken
-    from the RIFF header.
-    """
+    """A WAV stream that ends with zero complete frames must fail."""
     from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
 
     request_input = RequestFuncInput(
@@ -1405,12 +1391,7 @@ async def test_zero_complete_frame_wav_streams_are_rejected(mocker: MockerFixtur
 async def test_trailing_riff_metadata_chunk_is_not_playable_audio(
     mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, tmp_path
 ):
-    """A finalized WAV with a trailing LIST chunk must match the clean WAV.
-
-    The data range ends at the declared data-chunk size; bytes after it
-    (LIST/INFO metadata) are not playable audio and must not enter the
-    frame count or continuity — both runs must report identical metrics.
-    """
+    """A finalized WAV with a trailing LIST chunk must match the clean WAV."""
     import itertools
 
     buf = io.BytesIO()
