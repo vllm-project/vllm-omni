@@ -1,7 +1,7 @@
 [
   {
     "test_name": "test_minicpmo_4_5_a3_2card",
-    "description": "Seed-TTS EN concurrency sweep for A3 two-card Thinker Ngram.",
+    "description": "A3 two-card Seed-TTS Turn. From #11863, TTFT measures the first streamed text delta. Earlier Duplex runs timed completed Thinker text.",
     "mark": [
       {
         "hardware_marks": {
@@ -18,7 +18,7 @@
       "model": "openbmb/MiniCPM-o-4_5",
       "extra_cli_args": [
         "--deploy-config",
-        "vllm_omni/deploy/minicpmo_4_5_2gpu.yaml",
+        "vllm_omni/deploy/minicpmo_4_5_2device_turn.yaml",
         "--trust-remote-code",
         "--stage-init-timeout",
         "1200",
@@ -27,10 +27,7 @@
         "--log-stats"
       ],
       "update": {
-        "platforms.npu.stages.0.kv_cache_memory_bytes": 12884901888,
-        "platforms.npu.stages.1.additional_config.minicpmo_talker_compact_near_full": true,
-        "platforms.npu.stages.2.additional_config.minicpmo_vocoder_primary_weight": 1.8,
-        "platforms.npu.stages.2.additional_config.minicpmo_vocoder_secondary_limit": 22
+        "platforms.npu.stages.0.kv_cache_memory_bytes": 12884901888
       }
     },
     "benchmark_params": [
@@ -42,15 +39,14 @@
         "num_prompts": [
           32,
           256,
-          512,
-          1088
+          512
         ],
         "max_concurrency": [
           1,
           16,
-          32,
-          64
+          32
         ],
+        "metadata": ["session_mode=turn", "ttft_event=first_streamed_text_delta"],
         "no_oversample": true,
         "disable_shuffle": true,
         "trust_remote_code": true,
@@ -67,6 +63,44 @@
         },
         "percentile-metrics": "ttft,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
         "require_speculative_stage": 0
+      },
+      {
+        "dataset_name": "seed-tts",
+        "dataset_path": "zhaochenyang20/seed-tts-eval",
+        "backend": "openai-chat-omni",
+        "endpoint": "/v1/chat/completions",
+        "num_prompts": [
+          1088
+        ],
+        "max_concurrency": [
+          64
+        ],
+        "metadata": ["session_mode=turn", "ttft_event=first_streamed_text_delta"],
+        "no_oversample": true,
+        "disable_shuffle": true,
+        "trust_remote_code": true,
+        "seed_tts_locale": "en",
+        "extra_body": {
+          "modalities": [
+            "text",
+            "audio"
+          ],
+          "chat_template_kwargs": {
+            "enable_thinking": false,
+            "use_tts_template": true
+          }
+        },
+        "percentile-metrics": "ttft,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
+        "require_speculative_stage": 0,
+        "seed_tts_wer_eval": true,
+        "require_seed_tts_sim_coverage": true,
+        "benchmark_env": {
+          "SEED_TTS_WER_EVAL": "1",
+          "SEED_TTS_SIM_EVAL": "1",
+          "SEED_TTS_UTMOS_EVAL": "0",
+          "SEED_TTS_EVAL_DEVICE": "npu:0",
+          "SEED_TTS_SIM_DEVICE": "npu:0"
+        }
       }
     ]
   }
