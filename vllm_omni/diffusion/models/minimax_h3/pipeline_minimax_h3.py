@@ -42,7 +42,7 @@ from vllm_omni.diffusion.cache.cachedit import (
 from vllm_omni.diffusion.cache.prompt_embed_cache import PromptEmbedCache
 from vllm_omni.diffusion.cache.teacache.hook import TeaCacheHook
 from vllm_omni.diffusion.cancellation import check_request_cancellation
-from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig, TransformerConfig
+from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.parallel_state import get_world_group, init_world_group
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.forward_context import (
@@ -221,7 +221,7 @@ from .regenerate import (
     resolve_regenerate_adapter,
 )
 from .sampling import MiniMaxH3Model, MiniMaxH3ModelBatch
-from .single_file import MiniMaxH3SingleFileSpec, resolve_minimax_h3_base_source
+from .single_file import resolve_minimax_h3_base_source
 from .time_request import (
     MINIMAX_H3_DEFAULT_NUM_INFERENCE_STEPS,
     MINIMAX_H3_SHAPE_PLANNER,
@@ -1299,8 +1299,6 @@ class MiniMaxH3Pipeline(
         checkpoint_path = None
         if single_file:
             checkpoint_path = Path(str(od_config.model)).absolute()
-            spec = MiniMaxH3SingleFileSpec.from_file(checkpoint_path)
-            od_config.set_tf_model_config(TransformerConfig.from_dict(spec.transformer_config))
             component_model, component_revision = resolve_minimax_h3_base_source(od_config.custom_pipeline_args)
         modular = not single_file and is_minimax_h3_modular(component_model, component_revision)
         self.partition = _minimax_h3_partition_for_task(
@@ -1734,7 +1732,7 @@ class MiniMaxH3Pipeline(
     def _remap_ckpt_key(name: str) -> str | None:
         """Expose curve keys to loader-owned host-weight binding plans."""
         prefix, _, key = name.partition(".")
-        if prefix in {"transformer", "transformers_ref"}:
+        if prefix == "transformer":
             if key == "adaln_t_table":
                 return f"{prefix}.time_embedder.table"
             if key in {"adaln_basis", "adaln_mean"}:

@@ -43,12 +43,8 @@ class DirectMmapAdapter(Protocol):
     ) -> DirectMmapTensorPolicy | None: ...
 
 
-def _restore_h3_fp32(
-    weight: torch.Tensor, *, transform: Callable[[torch.Tensor], torch.Tensor] | None = None
-) -> torch.Tensor:
-    """Apply ``transform`` and cast to FP32, as the ordinary loader does for single-file FP32 targets."""
-    if transform is not None:
-        weight = transform(weight)
+def _restore_h3_fp32(weight: torch.Tensor) -> torch.Tensor:
+    """Cast to FP32, as the ordinary loader does for single-file FP32 targets."""
     return weight.float()
 
 
@@ -104,7 +100,7 @@ class _MiniMaxH3DirectMmapAdapter:
                 fuse=_fuse_rows,
                 expected_shapes=gate_expected,
             )
-        transform = None
+        transform: Callable[[torch.Tensor], torch.Tensor] | None = None
         model = getattr(self.pipeline, runtime_name.split(".", 1)[0], None)
         single_file = not getattr(model, "_grouped_qkv_weights", True)
         suffix = ".qkv_proj.weight"
@@ -129,7 +125,7 @@ class _MiniMaxH3DirectMmapAdapter:
                     head_dim=attention.head_dim,
                 )
         if single_file and target.dtype == torch.float32:
-            transform = partial(_restore_h3_fp32, transform=transform)
+            transform = _restore_h3_fp32
         return DirectMmapTensorPolicy(
             allow_custom_loader=True,
             transform=transform,
