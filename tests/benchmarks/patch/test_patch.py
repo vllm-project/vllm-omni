@@ -1489,9 +1489,10 @@ async def test_trailing_riff_metadata_chunk_is_not_playable_audio(
 async def test_benchmark_duration_excludes_queued_wav_saves(monkeypatch, tmp_path):
     """A slow WAV save after the last response must not count as benchmark time.
 
-    The comment on the final flush says disk I/O never extends
-    benchmark_duration; that holds only because the duration is recorded
-    before the flush (and before the probe join).
+    Timing contract: benchmark_duration is recorded right after the request
+    gather — before the probe join and before the final save flush — so
+    neither teardown step extends it. This test pins the flush half; the
+    probe join happens after the duration snapshot for the same reason.
     """
     import itertools
 

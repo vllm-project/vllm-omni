@@ -4736,13 +4736,7 @@ async def benchmark(
             else:
                 outputs = await asyncio.gather(*tasks)
             fail_fast_triggered = any(getattr(output, "timed_out", False) for output in outputs)
-            # The timed window ends at the gather: record the duration before
-            # any teardown work, so neither the queued WAV dump flush nor the
-            # probe join extends benchmark_duration (linzeshi's request).
             benchmark_duration = time.perf_counter() - benchmark_start_time
-            # Capture the measurement boundary before metrics and accuracy
-            # evaluation. Upstream's result "date" is populated only after
-            # this function returns.
             benchmark_end_time = datetime.now().isoformat()
 
             if probe_task is not None:
@@ -4765,10 +4759,6 @@ async def benchmark(
             if pbar is not None:
                 pbar.close()
 
-    # Flush queued WAV dumps outside the timed window. The probe is fully
-    # stopped above, so its last responses' saves are already scheduled and
-    # land in this flush too (a save scheduled after this point would report
-    # a finished benchmark with a pending manifest row).
     await _await_pending_audio_saves()
 
     if endpoint_type == "realtime-video":
