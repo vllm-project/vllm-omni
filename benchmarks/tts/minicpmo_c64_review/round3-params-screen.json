@@ -1,0 +1,66 @@
+{
+  "admitted": true,
+  "measurements": [
+    {
+      "rows": 32,
+      "changed": 1,
+      "stops": false,
+      "baseline_ms": [
+        0.0999825,
+        0.09693199999999999
+      ],
+      "candidate_ms": [
+        0.060691499999999995,
+        0.059745000000000006
+      ],
+      "relative_reduction": 0.38838175959616983
+    },
+    {
+      "rows": 32,
+      "changed": 6,
+      "stops": false,
+      "baseline_ms": [
+        0.542378,
+        0.5400475
+      ],
+      "candidate_ms": [
+        0.30470200000000003,
+        0.314665
+      ],
+      "relative_reduction": 0.427797109362261
+    },
+    {
+      "rows": 32,
+      "changed": 6,
+      "stops": true,
+      "baseline_ms": [
+        4.0588145,
+        4.029483
+      ],
+      "candidate_ms": [
+        0.373279,
+        0.3760855
+      ],
+      "relative_reduction": 0.9073520107290811
+    },
+    {
+      "rows": 64,
+      "changed": 64,
+      "stops": true,
+      "baseline_ms": [
+        42.948707999999996,
+        43.5589285
+      ],
+      "candidate_ms": [
+        3.9098819999999996,
+        3.925019
+      ],
+      "relative_reduction": 0.9094311055417633
+    }
+  ],
+  "parent": "c679df33297e312410e36b4a63636bccf0e810bf",
+  "candidate": "ffe045a784ff58c4cb7e035b9d33b5d462769720",
+  "protocol_revision": "aac0ebb54b4762ac77cff08b9c9c1f98941fe7a2",
+  "hardware": "NVIDIA RTX 6000D, GPU 0",
+  "unit": "ms"
+}
