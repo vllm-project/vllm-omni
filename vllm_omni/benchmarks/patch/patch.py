@@ -3289,10 +3289,6 @@ async def async_request_openai_audio_speech(
                         channels=channels,
                     )
                 if server_wav_bytes is not None and total_samples <= 0:
-                    # A WAV stream with zero complete frames (header-only EOF,
-                    # or a single byte of a multi-byte frame) delivered nothing
-                    # playable - fail it instead of reporting success at 0
-                    # frames with a TTFP taken from the RIFF header.
                     raise ValueError(
                         "Audio stream returned no complete PCM frame "
                         f"(Content-Type={response.headers.get('Content-Type')!r})"
