@@ -3,8 +3,9 @@
 The default `minicpmo_4_5.yaml` uses the native runner for all three stages.
 CUDA selects FlashAttention for the Talker. All
 three duplex stages keep `async_chunk: true`. CUDA turn serving sends the
-completed Thinker payload to the Talker. The MiniCPM-o CUDA turn profile combines Thinker ngram
-speculation with native KV prefix caching. XPU and MUSA remain unqualified. The Thinker can restore cached outputs when an
+completed Thinker payload to the Talker. The CUDA Turn profile enables
+Thinker Ngram and native KV prefix caching. XPU and MUSA remain unqualified.
+The Thinker can restore cached outputs when an
 overlay disables speculation and enables caching. MRv2 restores `latent`,
 `latent_input_ids` and `latent_positions` together. Duplex profiles keep
 caching disabled for their mutable KV window.
@@ -197,7 +198,7 @@ To disable Thinker Ngram, set `speculative_config: null` for stage 0 under
 `platforms.npu.stages` in a deploy overlay. Use `async_scheduling: true` there
 to restore asynchronous scheduling for ordinary decoding.
 
-The Ascend `minicpmo_4_5_2gpu.yaml` profile puts Thinker on the second
+The Ascend `minicpmo_4_5_2device.yaml` profile puts Thinker on the second
 visible NPU and one replica of Talker and Code2Wav on each NPU. It inherits
 the common stage settings from `minicpmo_4_5.yaml`. The
 [Ascend deployment recipe](gh-file:recipes/OpenBMB/MiniCPM-o-4_5-Ascend.md)
@@ -692,7 +693,8 @@ CUDA MRv2 advances one codec frame per attention query. Turn inherits the
 25-frame Talker step from the shared CUDA profile. The audio chunk size and
 CFM step count are unchanged. NPU retains its 16-frame Talker step.
 Realtime-Venus inherits the CUDA step size. Sage-Interaction keeps K16 and
-prefix caching disabled after repeated speech in a K25 quality screen.
+prefix caching disabled. A short repetition occurred with K16 as well.
+The long repetition appeared only in the K25 screen with prefix caching enabled.
 The H200 profile selects four Code2Wav replicas.
 The shared duplex deployment admits 16 live sessions and uses two replicas
 to reduce replicated weights, graphs and runtime allocations. This capacity split is not a hardware qualification or a

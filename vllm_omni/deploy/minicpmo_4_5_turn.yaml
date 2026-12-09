@@ -10,10 +10,10 @@ platforms:
   cuda:
     stages:
       - stage_id: 0
+        enable_prefix_caching: true
         hf_overrides_defaults: {}
         additional_config_defaults: {}
         # Keep the turn engine's upstream kernel and compilation defaults.
-        enable_prefix_caching: true
         kernel_config: {}
         compilation_config: {}
       - stage_id: 1
