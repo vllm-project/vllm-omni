@@ -219,10 +219,20 @@ AllGather, HSDP, and loader-owned host plans fail before placement. Startup
 failure still releases any host lease already owned by the backend.
 
 Native MiniMax-H3-Image uses this boundary to compose its existing exact AdaLN
-cache with rank-local CUDA TP2 DLO. AdaLN projection masters stay on CPU and
-stage on cache misses. DLO owns the remaining block tensors. The qualified
-image path requires USP1, DP1, unquantized weights, exact caching, and disabled
-Host Weight Runtime. Other models and topologies keep their existing policy.
+cache with rank-local CUDA TP1 or TP2 DLO. AdaLN projection masters stay on CPU
+and stage on cache misses. DLO owns the remaining block tensors. The image path
+requires USP1, DP1, unquantized weights, exact caching, and disabled Host
+Weight Runtime. The loader uses ordinary CPU weights for independent roots.
+
+At TP1, the image pipeline derives all timestep groups from its denoise
+schedule and prefills the bounded exact cache. A projection stages its weights
+once for the missing groups that fit in the cache and restores CPU bindings
+before storing results. The denoise loop reuses each prepared timestep embedding
+and its exact cache digest. Prefill copies the embeddings to the host together
+and hashes each group with its original dtype and shape.
+The prefill preserves each group's projection shape and uses the existing cache
+checks for effective weights and numerical settings. Uncached outputs can still
+use the original projection path. The TP2 path stages on demand.
 
 ### Resident-core device storage
 

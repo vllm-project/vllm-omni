@@ -776,9 +776,10 @@ def test_talker_verifies_drafts_with_its_codec_sampler(mocker, monkeypatch):
     assert rejection.talker is talker
     # Any draft method is refused at load where draft codes can't be verified.
     monkeypatch.setattr(module.current_omni_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(module.current_omni_platform, "is_npu", lambda: False)
     for session, k_step, pattern in (
         ("duplex", 0, "turn sessions only"),
-        ("turn", 2, "K-step frames require session_mode: duplex"),
+        ("turn", 2, "K-step frames in turn sessions require CUDA or Ascend"),
     ):
         talker.vllm_config = SimpleNamespace(
             speculative_config=spec_config, model_config=SimpleNamespace(session_mode=session)
@@ -792,8 +793,10 @@ def test_talker_verifies_drafts_with_its_codec_sampler(mocker, monkeypatch):
         speculative_config=spec_config, model_config=SimpleNamespace(session_mode="turn")
     )
     talker._k_step_frames = 2
-    monkeypatch.setattr(module.current_omni_platform, "is_cuda", lambda: True)
-    assert talker.mrv2_custom_sampler(sampler) == ("talker-sampler", None)
+    for platform in ("cuda", "npu"):
+        monkeypatch.setattr(module.current_omni_platform, "is_cuda", lambda enabled=platform == "cuda": enabled)
+        monkeypatch.setattr(module.current_omni_platform, "is_npu", lambda enabled=platform == "npu": enabled)
+        assert talker.mrv2_custom_sampler(sampler) == ("talker-sampler", None)
 
 
 def test_drafter_loading_finds_the_codec_table_and_no_head(mocker):
