@@ -1,0 +1,21 @@
+{
+  "parent": "c679df33297e312410e36b4a63636bccf0e810bf",
+  "candidate": "4b47a4fd84bc84d2e3e67342e56a79fa40b8e0dc",
+  "kv_trial": "The short-KV candidate failed its pre-registered operator admission and is omitted from the service order.",
+  "hypothesis": "The tested PR service compiled the native CUDA Talker prelude. In that branch the sampler still reduced codec history and built per-group state that was never read after the fused prelude returned. The same-seed batched-noise, single-group path also built per-row views before consuming the complete batch. Move unused device and host work out of those branches while keeping the original scores, truncation, draws, generator ordering and state transitions.",
+  "correctness": "Pass the Talker CUDA state tests. Compare parent and candidate bit-for-bit after 16 frames at 1, 4 and 16 rows including histories, stop/emit masks, sample IDs, workspaces and generator states. Exercise mixed top-k/top-p settings, fixed batched exponential noise, individual generators, greedy rows, fused CUDA and fallback.",
+  "screen": "Capture the complete 16-frame homogeneous sampling graph on one free GPU, with 4 warm replays per graph, 32 replays per event pair, parent/candidate/candidate/parent repeated twice. Require lower median time at both 4 and 16 rows, and at most 2% slower at 1 row, before running any full service on this candidate.",
+  "conditional_order": [
+    "r3balance",
+    "r3parent",
+    "r3extend",
+    "r3stock",
+    "r3talk",
+    "r3talk-confirm",
+    "r3stock-confirm",
+    "r3extend-confirm",
+    "r3parent-confirm",
+    "r3balance-confirm"
+  ],
+  "service_comparison": "All original visits keep their relative order. If admitted, both Talker visits run on different fresh services with unchanged configuration, two warmups and two 1,088-request C64 timings each. Score a separate full generation for the first visit. Verify improvements against the direct parent in both forward/reverse blocks and the 20% gate against the stock merge base."
+}
