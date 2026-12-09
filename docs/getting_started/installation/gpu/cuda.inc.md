@@ -11,7 +11,7 @@
 vLLM-Omni depends on the matching major/minor release of vLLM. This source
 checkout targets the vLLM 0.35.0 release at commit
 `4cc0dd4cb95e7cbe783e2532778520cfda95b914` (tagged `v0.35.0`).
-This checkout requires Python `>=3.11,<3.14`; the current validation
+This checkout requires Python `>=3.11,<3.15`; the current validation
 environment uses Python 3.12.
 
 Two CUDA selections apply and are set separately:
@@ -233,8 +233,8 @@ docker run --runtime nvidia --gpus 2 \
 
 #### Build docker image
 
-The published `vllm/vllm-openai:v0.35.0` image ships Python 3.14, which this
-checkout (Python `>=3.11,<3.14`) does not support yet. The production
+The published `vllm/vllm-openai:v0.35.0` image ships Python 3.14, while
+Omni's Docker image pins still validate on Python 3.12. The production
 Dockerfile therefore keeps the published `vllm/vllm-openai:v0.34.0` CUDA 13
 image (Python 3.12) as its base and replaces vLLM with the 0.35.0 wheel from
 the commit-scoped `cu132` index:
