@@ -1,0 +1,44 @@
+{
+  "frozen_utc": "2026-12-09T04:12:44.242604+00:00",
+  "first": [
+    "main6",
+    "k39",
+    "k46"
+  ],
+  "confirmation": [
+    "k46",
+    "k39",
+    "main6"
+  ],
+  "commits": {
+    "main6": "0d026222493b154be23a5ce806169faf572e9582",
+    "k39": "0a5c0ee502e332ae44cdc2691d37d111d12d8728",
+    "k46": "169907fdce0d2a6bada9911358209fe4682b7e95"
+  },
+  "protocol": "Same physical RTX 6000D, stock equivalent deployment parameters, 192 plus 1088 warmup requests on every fresh service, two timings of 1088, then independent 1088 quality requests in first order. Equal-weight four timings. Require Talker increment over immediate parent in both orders before promotion.",
+  "gates": {
+    "count": 1088,
+    "concurrency": 64,
+    "max_wer": 0.05,
+    "min_sim": 0.8,
+    "target_relative_rtf_reduction": 0.2
+  },
+  "client": {
+    "commit": "0d026222493b154be23a5ce806169faf572e9582",
+    "python_sources": 2672,
+    "roots": [
+      "benchmarks",
+      "vllm_omni"
+    ],
+    "tree_sha256": "1ad17617ebaff09ce440d5fce43eca0a775a5d406077ba151b82817d0f078c96",
+    "matching_clean_tree": true
+  },
+  "deploy_sha256": "973dd1a8e262f4337e0f22dc7f66aaaf97bca88fa26a0b7c5df3d2f0ddc16c73",
+  "description": {
+    "main6": "Pinned upstream control",
+    "k39": "Code2Wav changes",
+    "k46": "Code2Wav and exact Talker codec filter"
+  },
+  "quality_pass": "One independent complete generation per arm, scored on Whisper large-v3 and WavLM base-plus.",
+  "weights_revision": "fb09628e98b1f55d8d5b863e0eccfcdd11bff499"
+}
