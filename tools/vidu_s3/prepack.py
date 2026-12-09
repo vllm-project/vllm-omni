@@ -18,9 +18,14 @@ from numpy.typing import NDArray
 # Convert each sign-magnitude nibble to its four-bit two's-complement code.
 _nibbles = np.arange(16, dtype=np.int16)
 _signed = np.where(_nibbles < 8, _nibbles, -(_nibbles & 7)) & 15
-_SIGNED_BYTES = ((_signed[:, None] << 4) | _signed[None, :]).astype(np.uint8)
-_SIGNED_BYTES = _SIGNED_BYTES.ravel()
-_CHANNEL_GROUPS_PER_TILE = 32
+_signed_bytes = ((_signed[:, None] << 4) | _signed[None, :]).astype(np.uint16).ravel()
+_pairs = np.arange(65536, dtype=np.uint16)
+_first, _second = _signed_bytes[_pairs & 255], _signed_bytes[_pairs >> 8]
+# Each entry packs two channels into one byte per K128 half, in low/high order.
+_PACKED_PAIR_CODES = ((_first & 15) | ((_second & 15) << 4) | ((_first & 240) << 4) | ((_second & 240) << 8)).astype(
+    "<u2"
+)
+_CHANNEL_GROUPS_PER_TILE = 16
 
 
 def header(mapping: mmap.mmap) -> tuple[dict, int]:
@@ -41,22 +46,16 @@ def tensor_range(mapping: mmap.mmap, start: int, tensor: dict) -> tuple[int, int
     return start + begin, start + end
 
 
-def _merge_nibbles(lanes: NDArray[np.uint64]) -> NDArray[np.uint32]:
-    # Compress the low nibble of each byte into its consecutive four-bit lane.
-    words = lanes & np.uint64(0x0F0F0F0F0F0F0F0F)
-    words = (words | (words >> np.uint64(4))) & np.uint64(0x00FF00FF00FF00FF)
-    words = (words | (words >> np.uint64(8))) & np.uint64(0x0000FFFF0000FFFF)
-    return (words | (words >> np.uint64(16))).astype(np.uint32)
-
-
 def _pack_matrix(source: NDArray[np.uint8], target: NDArray[np.uint32]) -> None:
-    groups, _, blocks, _ = source.shape
+    groups = source.shape[0]
+    target_bytes = target.view(np.uint8).reshape(*target.shape, 4)
     for start in range(0, groups, _CHANNEL_GROUPS_PER_TILE):
         stop = min(start + _CHANNEL_GROUPS_PER_TILE, groups)
         lanes = np.ascontiguousarray(source[start:stop].transpose(0, 2, 3, 1))
-        words = _SIGNED_BYTES[lanes].view("<u8")[..., 0]
-        target[:, 0, :, start:stop] = _merge_nibbles(words).transpose(1, 2, 0)
-        target[:, 1, :, start:stop] = _merge_nibbles(words >> np.uint64(4)).transpose(1, 2, 0)
+        # [group, K128 block, K64 position, channel pair, K128 half]
+        pairs = _PACKED_PAIR_CODES[lanes.view("<u2")].view(np.uint8).reshape(*lanes.shape[:-1], 4, 2)
+        # Write [K128 block, K128 half, K64 position, group, byte] directly.
+        target_bytes[..., start:stop, :] = pairs.transpose(1, 4, 2, 0, 3)
 
 
 def _write_packed(
@@ -83,7 +82,10 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("source", type=Path)
     p.add_argument("output", type=Path)
+    p.add_argument("--workers", type=int, default=16, help="number of CPU worker threads (default: 16)")
     args = p.parse_args()
+    if args.workers < 1:
+        p.error("--workers must be positive")
     index_bytes = (args.source / "model.safetensors.index.json").read_bytes()
     weight_map = json.loads(index_bytes)["weight_map"]
     weights = [
@@ -97,7 +99,7 @@ def main() -> None:
     entries = {}
     start = time.perf_counter()
     with ExitStack() as stack:
-        workers = stack.enter_context(ThreadPoolExecutor(max_workers=8))
+        workers = stack.enter_context(ThreadPoolExecutor(max_workers=args.workers))
         mapped = {}
         for name in weights:
             scale_key = name.removesuffix(".weight") + ".group_scale"

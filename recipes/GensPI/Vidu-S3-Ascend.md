@@ -166,7 +166,9 @@ export VIDU_ASCEND_FAST_MODE=1
 
 The cache is separate from the snapshot and needs approximately 67 GB for
 the released Avatar Pro weights. Use a new cache directory each time the
-checkpoint changes. The runtime can reuse the cache across process starts.
+checkpoint changes. The prepack tool defaults to 16 CPU threads. Set
+`--workers` to control CPU use on shared hosts. The runtime can reuse the
+cache across process starts.
 
 To reproduce the long Avatar benchmark with the
 [official example assets](https://github.com/shengshu-ai/Vidu-S3/tree/main/assets),
