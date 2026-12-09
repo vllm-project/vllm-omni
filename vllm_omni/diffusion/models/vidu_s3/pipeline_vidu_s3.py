@@ -488,8 +488,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self._active_session = None
         if self.backbone is not None:
             self.backbone.reset()
+            if self.stage_residency == "cpu_offload":
+                self.backbone.to("cpu")
         if self.refiner is not None:
             self.refiner.reset()
+            if self.stage_residency == "cpu_offload":
+                self.refiner.to("cpu")
         if self.vae is not None:
             self.vae.reset_causal_state()
 

@@ -59,32 +59,29 @@ python examples/online_serving/streaming_video_generation/streaming_video_client
 
 The server accepts local media only under `--allowed-local-media-path`. Avatar
 can also use an inline `image_reference` and `extra_params.audio_base64` when
-the server is started without local media access.
+the server is started without local media access; the full `session.start` JSON
+message is capped at 4 MiB, so longer uncompressed 48 kHz clips should use
+`audio_path` or a compressed audio container.
 
 ## Editing Mini
 
 Copy `vllm_omni/deploy/vidu_s3_mini_realtime.yaml` and set the stage's
 `model_config.model_variant` to `editing-mini`. Start the server with that copy
-as `--deploy-config`. The client uploads the source video and reference images,
-so this command can run with the server's default media permissions. Provide
-the two reference images in the order used by the sample prompt.
+as `--deploy-config` and `--allowed-local-media-path /media`. Pass the source
+video via `extra_params.video_path` under `/media` and provide the two
+reference images in the order used by the sample prompt (either via repeated
+`--image-reference` or `extra_params.reference_image_paths`).
 
 ```bash
 python examples/online_serving/streaming_video_generation/streaming_video_client.py \
   --model vidu-s3-mini --no-helios-distilled-preset \
   --fps 24 --num-frames 37 --width 832 --height 1248 --seed 42 \
   --prompt "$(cat /path/to/assets/editing_example_prompt.txt)" \
-  --source-video /path/to/assets/editing_example_source.mp4 \
   --image-reference /path/to/assets/editing_example_subject.webp \
   --image-reference /path/to/assets/editing_example_background.png \
-  --extra-params '{"backbone_resolution":"512"}' \
+  --extra-params '{"video_path":"/media/editing_example_source.mp4","backbone_resolution":"512"}' \
   --output editing.mp4
 ```
-
-For custom clients, set `source_video_size` in `session.start` to the size in
-bytes, then send that many bytes in binary WebSocket messages. Use
-`image_reference` for the reference images. Generation starts after the
-server receives the source video.
 
 ## Verification
 

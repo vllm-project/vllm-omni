@@ -199,3 +199,197 @@ def test_vidu_paged_avatar_keeps_sink_and_exact_audio_spans():
         history.append([(video, -video, audio, -audio)] * 2, sink_chunks=1, window_chunks=2)
     owner.close()
     assert not pool._adapters
+
+
+@pytest.mark.parametrize("task", ["avatar", "editing"])
+def test_vidu_moe_backbone_paged_kv_history_and_eviction(task, monkeypatch):
+    from torch import nn
+
+    from tests.diffusion.ar_diffusion.test_segmented_kv import make_cache, make_state
+    from vllm_omni.diffusion.models.vidu_s3 import moe_backbone as moe_mod
+    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import ViduS3MoEBackbone
+    from vllm_omni.diffusion.models.vidu_s3.utils import ViduS3AvatarBackboneRequest, ViduS3EditingBackboneRequest
+    from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionSegmentedKVSpec
+
+    monkeypatch.setattr(moe_mod, "video_rotary", lambda *_a, **_kw: None)
+    monkeypatch.setattr(moe_mod, "temporal_rotary", lambda *_a, **_kw: None)
+
+    hidden, heads, head_dim = 32, 2, 16
+    channels, text_dim, dac_ch, speech_ch = 4, 4, 2, 2
+
+    class _StubBlock(nn.Module):
+        def __init__(self, layer_index: int):
+            super().__init__()
+            self.layer_index = layer_index
+            self.seen_history_ids: list[list[int]] = []
+
+        def forward(self, operation, *args, **kwargs):
+            return operation(*args, **kwargs)
+
+        def avatar(self, x, audio, refs, caption, step, pos, history, **_kwargs):
+            self.seen_history_ids.append([int(key[0, 0, 0]) for key, _, _, _ in history])
+            tag = float(backbone.chunk_index + self.layer_index * 100)
+            vk = torch.full((len(x), heads, head_dim), tag, dtype=torch.float32)
+            ak = torch.full((len(audio), heads, head_dim), tag + 50.0, dtype=torch.float32)
+            return x, audio, refs, caption, (vk, -vk, ak, -ak)
+
+        def prefill_editing(self, refs, caption, *_args):
+            return refs, caption, "cond"
+
+        def editing(self, x, source, step, condition, pos, history, cache_sink, **_kwargs):
+            self.seen_history_ids.append([int(key[0, 0, 0]) for key, _ in history])
+            tag = float(backbone.chunk_index + self.layer_index * 100)
+            vk = torch.full((len(x), heads, head_dim), tag, dtype=torch.float32)
+            return x, source, (vk, -vk)
+
+    backbone = object.__new__(ViduS3MoEBackbone)
+    nn.Module.__init__(backbone)
+    backbone.task = task
+    backbone.device = torch.device("cpu")
+    backbone.dtype = torch.float32
+    backbone.tp_group = None
+    backbone.num_heads = heads
+    backbone.dac_channels = dac_ch
+    backbone.speech_channels = speech_ch
+    backbone.rope_interpolate_factor = 1.0
+    backbone.timesteps = (0.0, 0.5, 1.0)
+    backbone.timestep_indices = {0.0: 0, 0.5: 1, 1.0: 2}
+    backbone.sink_frames = 4 if task == "avatar" else 1
+    backbone.cache_frames = 10 if task == "avatar" else 3
+    backbone.patch_embed = nn.Sequential(nn.Linear(channels, hidden, bias=False))
+    backbone.c_embed = nn.Module()
+    backbone.c_embed.y_proj = nn.Linear(text_dim, hidden, bias=False)
+    backbone.c_embed.forward = backbone.c_embed.y_proj.forward
+    backbone.a_embed = nn.Linear(dac_ch + speech_ch, hidden, bias=False)
+    backbone.vidu_blocks = nn.ModuleList([_StubBlock(0), _StubBlock(1)])
+    backbone.final_layer = lambda x, _step: x[:, :channels]
+    backbone.reset()
+
+    if task == "avatar":
+        pool = make_cache(
+            num_layers=2,
+            num_kv_heads=heads,
+            head_size=head_dim,
+            dtype=torch.float32,
+            segmented=ARDiffusionSegmentedKVSpec(16, 120, 4, 32, 1, 160),
+        )
+    else:
+        pool = make_cache(
+            num_layers=2,
+            num_kv_heads=heads,
+            head_size=head_dim,
+            dtype=torch.float32,
+            segmented=ARDiffusionSegmentedKVSpec(16, 16, 3, 8, 1, 32),
+        )
+    owner = make_state(pool)
+    cache = owner.segmented("main")
+
+    prompt = torch.ones(1, 2, text_dim)
+    if task == "avatar":
+        audio_ref = torch.zeros(1, dac_ch, HEAD_AUDIO + 5 * BODY_AUDIO)
+        speech_cond = torch.zeros(1, speech_ch, HEAD_AUDIO + 5 * BODY_AUDIO)
+        for index in range(5):
+            req = ViduS3AvatarBackboneRequest(
+                resolution=(16, 16),
+                duration=2.5,
+                seed=7,
+                cond_video_latent=torch.zeros(1, channels, 1, 1, 1) if index == 0 else None,
+                audio_ref=audio_ref,
+                speech_cond=speech_cond,
+                mode="prefill" if index == 0 else "decode",
+                prompt=prompt if index == 0 else None,
+            )
+            out = backbone.infer(req, ar_kv=cache)
+            assert out.shape == (1, channels, 1 if index == 0 else BODY_FRAMES, 1, 1)
+        assert backbone.vidu_blocks[0].seen_history_ids[-1] == [0, 1, 2, 3]
+        assert len(cache.handles) == 4
+        assert [handle.num_tokens for handle in cache.handles] == [1 + HEAD_AUDIO] + [BODY_FRAMES + BODY_AUDIO] * 3
+    else:
+        src = torch.zeros(1, channels, 5, 1, 1)
+        ref = torch.zeros(1, channels, 1, 1, 1)
+        for index in range(5):
+            req = ViduS3EditingBackboneRequest(
+                source_latent=src,
+                reference_latents=(ref,),
+                seed=7,
+                mode="prefill" if index == 0 else "decode",
+                prompt=prompt,
+            )
+            out = backbone.infer(req, ar_kv=cache)
+            assert out.shape == (1, channels, 1, 1, 1)
+        assert backbone.vidu_blocks[0].seen_history_ids[-1] == [0, 2, 3]
+        assert len(cache.handles) == 3
+
+    assert backbone.history == ((), ())
+    owner.close()
+    assert not pool._adapters
+
+
+def test_vidu_realtime_cpu_offload_moves_stages_back_to_cpu_on_close(tmp_path, monkeypatch):
+    monkeypatch.setattr(vidu, "get_local_device", lambda: torch.device("cpu"))
+    config = _config_for(tmp_path, "avatar-mini")
+    config.step_execution = True
+    config.streaming_output = True
+    config.engine_backend = vidu.AR_ENGINE
+    config.model_config["stage_residency"] = "cpu_offload"
+    pipe = vidu.ViduS3Pipeline(od_config=config)
+
+    moves: list[tuple[str, str]] = []
+
+    class _Stage:
+        def __init__(self, name: str):
+            self.name = name
+            self.reset_calls = 0
+
+        def to(self, device):
+            moves.append((self.name, str(device)))
+            return self
+
+        def reset(self):
+            self.reset_calls += 1
+
+    pipe.backbone = _Stage("backbone")
+    pipe.refiner = _Stage("refiner")
+    pipe.vae = _Codec()
+    pipe.vae.started = True
+    pipe._active_session = "req-offload"
+
+    pipe.close_ar_diffusion_session("req-offload")
+
+    assert pipe._active_session is None
+    assert pipe.backbone.reset_calls == 1
+    assert pipe.refiner.reset_calls == 1
+    assert not pipe.vae.started
+    assert moves == [("backbone", "cpu"), ("refiner", "cpu")]
+
+
+def test_vidu_editing_inline_rgba_reference_composites_over_white(tmp_path, monkeypatch):
+    monkeypatch.setattr(vidu, "get_local_device", lambda: torch.device("cpu"))
+    config = _config_for(tmp_path, "editing-mini")
+    pipe = vidu.ViduS3Pipeline(od_config=config)
+    group = SimpleNamespace(world_size=1, rank_in_group=0)
+    monkeypatch.setattr(
+        pipe,
+        "_encode_text",
+        lambda texts, _: ([torch.ones(1, 2, 4)], [torch.ones(1, 2, dtype=torch.bool)]),
+    )
+    encoded_refs: list[torch.Tensor] = []
+
+    class _RecordingVAE:
+        def encode(self, pixels, *, image=False):
+            if image:
+                encoded_refs.append(pixels.clone())
+            return torch.zeros(1, 48, 1, 2, 2)
+
+    monkeypatch.setattr(pipe, "load_vae", _RecordingVAE)
+    req = _batch(tmp_path, task="editing", size=(16, 16), num_frames=3, extra_overrides={"backbone_resolution": "384"})
+    req.sampling_params.extra_args.pop("reference_image_paths")
+    req.requests[0].prompt = {
+        "prompt": req.requests[0].prompt,
+        "multi_modal_data": {"image": [Image.new("RGBA", (32, 32), (0, 0, 0, 0))]},
+    }
+    payload = vidu.build_payload(req, "editing")
+    pipe._prepare_rollout(payload, group)
+
+    assert len(encoded_refs) == 1
+    assert encoded_refs[0].eq(1).all()

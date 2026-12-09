@@ -289,63 +289,105 @@ def _build_test_app(
     return app, handler, engine_client
 
 
-def test_vidu_s3_streaming_uploads_source_video_and_ordered_references(mocker: MockerFixture):
-    parts = [b"a" * (2 * 1024**2), b"b" * (2 * 1024**2 + 1)]
-    uploaded_paths: list[Path] = []
+def test_realtime_ordered_image_references_preserve_alpha_with_allowlisted_video_path(
+    mocker: MockerFixture, tmp_path: Path
+):
+    import base64
+    import io
+
+    from PIL import Image
+
+    source_video = tmp_path / "source.mp4"
+    source_video.touch()
+    seen: dict[str, Any] = {}
 
     async def generate(**kwargs):
-        path = Path(kwargs["sampling_params_list"][0].extra_args["video_path"])
-        uploaded_paths.append(path)
-        assert path.read_bytes() == b"".join(parts)
-        images = kwargs["prompt"]["multi_modal_data"]["image"]
-        assert [image.size for image in images] == [(8, 8), (16, 16)]
+        seen["video_path"] = kwargs["sampling_params_list"][0].extra_args["video_path"]
+        seen["images"] = kwargs["prompt"]["multi_modal_data"]["image"]
         yield OmniRequestOutput.from_diffusion(
             request_id=kwargs["request_id"], images=[_fake_video_frames(2)], finished=True
         )
 
-    app, _, engine = _build_test_app(mocker=mocker, streaming_chunks=[(b"encoded", True)], mock_generate=generate)
-    engine.get_diffusion_od_config.return_value = SimpleNamespace(model_class_name="ViduS3Pipeline")
+    app, _, _ = _build_test_app(
+        mocker=mocker,
+        streaming_chunks=[(b"encoded", True)],
+        mock_generate=generate,
+        allowed_local_media_path=str(tmp_path),
+    )
     mocker.patch(
         "vllm_omni.entrypoints.openai.serving_video_output_stream.build_stage_sampling_params_list",
         side_effect=lambda *args, diffusion_params, **kwargs: [diffusion_params],
     )
-    references = [
-        {"image_url": f"data:image/jpeg;base64,{generate_synthetic_image(size, size)['base64']}"} for size in (8, 16)
-    ]
+    rgba_buf = io.BytesIO()
+    Image.new("RGBA", (8, 8), (0, 0, 0, 0)).save(rgba_buf, format="PNG")
+    rgba_url = f"data:image/png;base64,{base64.b64encode(rgba_buf.getvalue()).decode()}"
+    rgb_url = f"data:image/jpeg;base64,{generate_synthetic_image(16, 16)['base64']}"
 
     with TestClient(app) as client, client.websocket_connect("/v1/realtime/video") as ws:
         ws.send_json(
             {
                 "type": "session.start",
                 "prompt": "Edit this clip",
-                "source_video_size": sum(map(len, parts)),
-                "image_reference": references,
+                "image_reference": [{"image_url": rgba_url}, {"image_url": rgb_url}],
+                "extra_params": {"video_path": str(source_video)},
             }
         )
-        for part in parts:
-            ws.send_bytes(part)
         start = ws.receive_json()
         assert start["type"] == "video.start"
-        assert "video_path" not in start["config"].get("extra_params", {})
         assert _receive_video_chunk(ws)[1] == b"encoded"
         assert ws.receive_json()["type"] == "session.done"
 
-    assert len(uploaded_paths) == 1
-    assert not uploaded_paths[0].exists()
+    assert seen["video_path"] == str(source_video.resolve())
+    assert [image.size for image in seen["images"]] == [(8, 8), (16, 16)]
+    assert seen["images"][0].mode == "RGBA"
+    assert seen["images"][0].getpixel((0, 0)) == (0, 0, 0, 0)
+    assert seen["images"][1].mode == "RGB"
 
 
-def test_vidu_s3_streaming_rejects_upload_larger_than_declared(mocker: MockerFixture):
+def test_realtime_rejects_empty_image_reference_list(mocker: MockerFixture):
     app, _, engine = _build_test_app(mocker=mocker, streaming_chunks=[], mock_generate=mocker.MagicMock())
-    engine.get_diffusion_od_config.return_value = SimpleNamespace(model_class_name="ViduS3Pipeline")
 
     with TestClient(app) as client, client.websocket_connect("/v1/realtime/video") as ws:
-        ws.send_json({"type": "session.start", "prompt": "Edit this clip", "source_video_size": 1})
-        ws.send_bytes(b"two or more bytes")
+        ws.send_json({"type": "session.start", "prompt": "Edit this clip", "image_reference": []})
+        start = ws.receive_json()
+        assert start["type"] == "video.start"
         error = ws.receive_json()
 
     assert error["type"] == "error"
-    assert "source_video_size" in error["message"]
+    assert "image_reference" in error["message"]
     engine.generate.assert_not_called()
+
+
+def test_realtime_video_start_omits_inline_audio_base64(mocker: MockerFixture):
+    captured: dict[str, Any] = {}
+
+    async def generate(**kwargs):
+        captured["extra_args"] = dict(kwargs["sampling_params_list"][0].extra_args)
+        yield OmniRequestOutput.from_diffusion(
+            request_id=kwargs["request_id"], images=[_fake_video_frames(2)], finished=True
+        )
+
+    app, _, _ = _build_test_app(mocker=mocker, streaming_chunks=[(b"encoded", True)], mock_generate=generate)
+    mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video_output_stream.build_stage_sampling_params_list",
+        side_effect=lambda *args, diffusion_params, **kwargs: [diffusion_params],
+    )
+
+    with TestClient(app) as client, client.websocket_connect("/v1/realtime/video") as ws:
+        ws.send_json(
+            {
+                "type": "session.start",
+                "prompt": "Speak",
+                "extra_params": {"audio_base64": "UklGRg==", "backbone_resolution": "512"},
+            }
+        )
+        start = ws.receive_json()
+        assert start["type"] == "video.start"
+        assert start["config"]["extra_params"] == {"backbone_resolution": "512"}
+        assert _receive_video_chunk(ws)[1] == b"encoded"
+        assert ws.receive_json()["type"] == "session.done"
+
+    assert captured["extra_args"]["audio_base64"] == "UklGRg=="
 
 
 @pytest.mark.parametrize(
