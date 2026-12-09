@@ -79,6 +79,81 @@ def test_other_quantization_policies_keep_dit_offload(method):
     )
 
 
+@pytest.mark.parametrize(
+    "task_type,quantized_partition",
+    [("fl2va", "FL2VA"), ("ref2va", "Ref2VA"), ("combined", "FL2VA"), ("combined", "Ref2VA")],
+)
+@pytest.mark.parametrize(
+    "offload_options,rejected",
+    [
+        ({"enable_distributed_layerwise_offload": True}, True),
+        ({"enable_submodule_offload": True}, True),
+        ({"diffusion_offload_config": {"mode": "layer", "components": ["dit"]}}, True),
+        ({"diffusion_offload_config": {"mode": "layer", "components": ["text_encoder"]}}, False),
+    ],
+    ids=["distributed-dit", "submodule-dit", "layerwise-dit", "text-encoder-only"],
+)
+def test_pipeline_checkpoint_c7_offload_admission_before_model_construction(
+    tmp_path, mocker, task_type, quantized_partition, offload_options, rejected
+):
+    from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
+
+    for name, partition, tasks in (
+        ("FL2VA", "fl2va", ["t2va", "fl2va"]),
+        ("Ref2VA", "ref2va", ["ref2va"]),
+    ):
+        directory = tmp_path / name
+        (directory / "transformer").mkdir(parents=True)
+        (directory / "model_index.json").write_text(
+            json.dumps({"_minimax_h3": {"partition": partition, "tasks": tasks}})
+        )
+        metadata = (
+            {"quantization_config": {"quant_method": "mxfp4", "mxfp4_recipe": "mxfp4_c7"}}
+            if name == quantized_partition
+            else {}
+        )
+        (directory / "transformer" / "config.json").write_text(json.dumps(metadata))
+
+    mocker.patch.object(pipeline_module, "get_local_device", return_value=torch.device("cpu"))
+    dit = mocker.patch.object(pipeline_module, "MiniMaxH3DiTModel", side_effect=[nn.Module(), nn.Module()])
+    encoder = mocker.patch.object(pipeline_module, "MiniMaxH3Qwen3VLEncoder", return_value=nn.Module())
+    video_vae = mocker.patch.object(pipeline_module, "MiniMaxH3VideoVAE", return_value=nn.Module())
+    audio_vae = mocker.patch.object(pipeline_module, "MiniMaxH3AudioVAE", return_value=nn.Module())
+    tokenizer = mocker.patch.object(pipeline_module.Qwen2TokenizerFast, "from_pretrained")
+    processor = mocker.patch.object(pipeline_module.Qwen3VLProcessor, "from_pretrained")
+    config = OmniDiffusionConfig(
+        model=str(tmp_path),
+        task_type=task_type,
+        parallel_config=DiffusionParallelConfig(cfg_parallel_size=1, text_encoder_tp_size=1),
+        **offload_options,
+    )
+    assert config.quantization_config is None
+    if rejected:
+        with pytest.raises(ValueError, match="native C7 does not support transformer"):
+            pipeline_module.MiniMaxH3Pipeline(od_config=config)
+        for factory in (dit, encoder, video_vae, audio_vae, tokenizer, processor):
+            factory.assert_not_called()
+        return
+
+    pipeline = pipeline_module.MiniMaxH3Pipeline(od_config=config)
+    expected_partitions = ["FL2VA", "Ref2VA"] if task_type == "combined" else [quantized_partition]
+    assert dit.call_count == len(expected_partitions)
+    for name, call in zip(expected_partitions, dit.call_args_list, strict=True):
+        quant_config = call.kwargs["quant_config"]
+        if name == quantized_partition:
+            assert quant_config.get_name() == "mxfp4"
+            assert quant_config.mxfp4_recipe == "mxfp4_c7"
+        else:
+            assert quant_config is None
+    encoder.assert_called_once()
+    video_vae.assert_called_once()
+    audio_vae.assert_called_once()
+    tokenizer.assert_called_once()
+    processor.assert_called_once()
+    assert pipeline.text_encoder is encoder.return_value
+
+
 _WeightCall = tuple[str, torch.Tensor, tuple[int, ...]]
 
 

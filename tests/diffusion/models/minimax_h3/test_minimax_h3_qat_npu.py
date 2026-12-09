@@ -222,7 +222,7 @@ def test_h3_fake_linears_load_and_execute_without_sla(h3_npu_parallel, recipe, e
 @torch.inference_mode()
 def test_native_c7_fp8_sla_nonconstant_reference(h3_npu_parallel, monkeypatch, record_property, selector):
     pytest.importorskip(
-        "vllm_omni.diffusion.attention.backends.sla_fp8",
+        "vllm_omni.diffusion.attention.backends.sla_attn",
         reason="FP8 SLA composition requires PR #11089",
     )
     reference = pytest.importorskip(
