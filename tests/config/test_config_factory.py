@@ -767,6 +767,73 @@ class TestPipelineDiscovery:
         assert p.hf_architectures == ("SomeCollidingArch",)
 
 
+class TestModelIndexDiscovery:
+    """A shared HF model type must not hide a specific Diffusers pipeline."""
+
+    @pytest.mark.parametrize("load_hf_config", [True, False], ids=["hf-config", "raw-json"])
+    @pytest.mark.parametrize(
+        ("model_type", "model_index", "expected_model_type"),
+        [
+            ("cosmos3_omni", {"_class_name": "Cosmos3NanoSimAutoPipeline"}, "cosmos3_nano_sim_auto"),
+            ("cosmos3_omni", {"_class_name": "Cosmos3OmniDiffusersPipeline"}, "cosmos3_omni"),
+            ("cosmos3_omni", {"_class_name": "UnknownPipeline"}, "cosmos3_omni"),
+            ("cosmos3_omni", {"_class_name": None}, "cosmos3_omni"),
+            ("cosmos3_omni", {}, "cosmos3_omni"),
+            ("cosmos3_omni", None, "cosmos3_omni"),
+            ("step_audio_2", {"_class_name": "Cosmos3NanoSimAutoPipeline"}, "step_audio_2"),
+        ],
+    )
+    def test_model_index_complements_unregistered_root_type(
+        self, tmp_path, load_hf_config, model_type, model_index, expected_model_type
+    ):
+        # A matching directory name must not override explicit HF metadata.
+        model = tmp_path / "cosmos3_nano_sim_auto"
+        model.mkdir()
+        config_dict = {"model_type": model_type, "architectures": ["Cosmos3ForConditionalGeneration"]}
+        (model / "config.json").write_text(json.dumps(config_dict))
+        if model_index is not None:
+            (model / "model_index.json").write_text(json.dumps(model_index))
+        hf_config = PretrainedConfig(**config_dict) if load_hf_config else None
+
+        with patch.object(StageConfigFactory, "get_hf_config", return_value=hf_config):
+            assert StageConfigFactory.try_infer_model_type(str(model), False) == expected_model_type
+            pipeline = StageConfigFactory.get_pipeline_config(str(model), False)
+
+        assert pipeline is OMNI_PIPELINES.get(expected_model_type)
+
+    @pytest.mark.parametrize("load_hf_config", [True, False], ids=["hf-config", "raw-json"])
+    @pytest.mark.parametrize("tp_size", [1, 2, 4])
+    def test_sim_auto_discovery_loads_default_backend_and_honors_explicit_deploy(
+        self, tmp_path, load_hf_config, tp_size
+    ):
+        config_dict = {"model_type": "cosmos3_omni", "architectures": ["Cosmos3ForConditionalGeneration"]}
+        (tmp_path / "config.json").write_text(json.dumps(config_dict))
+        (tmp_path / "model_index.json").write_text(json.dumps({"_class_name": "Cosmos3NanoSimAutoPipeline"}))
+        hf_config = PretrainedConfig(**config_dict) if load_hf_config else None
+
+        with patch.object(StageConfigFactory, "get_hf_config", return_value=hf_config):
+            config = StageConfigFactory.create_from_model(
+                str(tmp_path),
+                trust_remote_code=False,
+                cli_overrides={"tensor_parallel_size": tp_size},
+                deploy_config_path=None,
+            )
+            explicit_pipeline = StageConfigFactory.get_pipeline_config(
+                str(tmp_path), False, deploy_config_path=get_deploy_config_path("cosmos3_omni.yaml")
+            )
+
+        assert config is not None
+        assert config.pipeline_config is OMNI_PIPELINES["cosmos3_nano_sim_auto"]
+        stage = config.stage_by_id(0)
+        assert stage.parallel_config.tensor_parallel_size == tp_size
+        assert stage.parallel_config.world_size == stage.runtime_config.num_gpus == tp_size
+        assert stage.runtime_config.devices is None
+        diffusion_config = stage.diffusion_config
+        assert diffusion_config.model_class_name == "Cosmos3NanoSimAutoPipeline"
+        assert diffusion_config.engine_backend == "vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine"
+        assert explicit_pipeline is OMNI_PIPELINES["cosmos3_omni_deploy"]
+
+
 class TestCosmos3PolicyPipeline:
     """Cosmos3 policy serving resolves via deploy yaml selection (π0 precedent)."""
 
@@ -896,7 +963,13 @@ class TestCosmos3OmniDeployPipeline:
 
         StageConfigFactory.get_hf_config.cache_clear()
         StageConfigFactory.try_infer_model_type.cache_clear()
-        with patch("vllm_omni.config.config_factory.get_config", return_value=fake_config):
+        with (
+            patch("vllm_omni.config.config_factory.get_config", return_value=fake_config),
+            patch(
+                "vllm_omni.config.config_factory.get_hf_file_to_dict",
+                return_value={"_class_name": "Cosmos3OmniDiffusersPipeline"},
+            ),
+        ):
             assert (
                 StageConfigFactory.get_pipeline_config(
                     model=model,
@@ -1051,7 +1124,7 @@ class TestPipelineRegistration:
                     deploy_config_path=str(deploy_path),
                 )
 
-    def test_resolve_pipeline_matches_hf_architecture_fallback(self, clean_pipeline_registry):
+    def test_resolve_pipeline_matches_hf_architecture_fallback(self, clean_pipeline_registry, tmp_path):
         pipeline_key = "architecture_fallback_pipeline"
         pipe_cfg = PipelineConfig(
             model_type=pipeline_key,
@@ -1067,14 +1140,14 @@ class TestPipelineRegistration:
         fake_config.architectures = ["ArchitectureFallbackForTest"]
         with patch("vllm_omni.config.config_factory.get_config", return_value=fake_config):
             pipeline_cfg = StageConfigFactory.get_pipeline_config(
-                "fake/model",
+                str(tmp_path),
                 trust_remote_code=True,
                 deploy_config_path=None,
             )
 
         assert pipeline_cfg is pipe_cfg
 
-    def test_resolve_pipeline_architecture_fallback_respects_predicates(self, clean_pipeline_registry):
+    def test_resolve_pipeline_architecture_fallback_respects_predicates(self, clean_pipeline_registry, tmp_path):
         shared_arch = "SharedPredicateArchitectureForTest"
 
         def rejecting_predicate(_hf_config):
@@ -1111,7 +1184,7 @@ class TestPipelineRegistration:
         fake_config.architectures = [shared_arch]
         with patch("vllm_omni.config.config_factory.get_config", return_value=fake_config):
             pipeline_cfg = StageConfigFactory.get_pipeline_config(
-                "fake/model",
+                str(tmp_path),
                 trust_remote_code=True,
                 deploy_config_path=None,
             )
@@ -1121,6 +1194,7 @@ class TestPipelineRegistration:
     def test_resolve_pipeline_architecture_fallback_rejects_non_matching_architecture(
         self,
         clean_pipeline_registry,
+        tmp_path,
     ):
         predicate_calls = []
 
@@ -1143,7 +1217,7 @@ class TestPipelineRegistration:
         fake_config.architectures = ["RequestedArchitectureForTest"]
         with patch("vllm_omni.config.config_factory.get_config", return_value=fake_config):
             pipeline_cfg = StageConfigFactory.get_pipeline_config(
-                "fake/model",
+                str(tmp_path),
                 trust_remote_code=True,
                 deploy_config_path=None,
             )
@@ -1151,7 +1225,7 @@ class TestPipelineRegistration:
         assert pipeline_cfg is None
         assert predicate_calls == [fake_config]
 
-    def test_resolve_pipeline_architecture_fallback_resolves_callable_pipeline(self, clean_pipeline_registry):
+    def test_resolve_pipeline_architecture_fallback_resolves_callable_pipeline(self, clean_pipeline_registry, tmp_path):
         pipeline_key = "callable_architecture_fallback"
         resolved_cfg = PipelineConfig(
             model_type="callable_resolved_pipeline",
@@ -1173,7 +1247,7 @@ class TestPipelineRegistration:
         fake_config.architectures = ["CallableArchitectureForTest"]
         with patch("vllm_omni.config.config_factory.get_config", return_value=fake_config):
             pipeline_cfg = StageConfigFactory.get_pipeline_config(
-                "fake/model",
+                str(tmp_path),
                 trust_remote_code=True,
                 deploy_config_path=None,
             )
@@ -1181,7 +1255,9 @@ class TestPipelineRegistration:
         assert pipeline_cfg is resolved_cfg
         assert seen_hf_configs == [fake_config]
 
-    def test_resolve_pipeline_returns_none_without_registry_or_architecture_match(self, clean_pipeline_registry):
+    def test_resolve_pipeline_returns_none_without_registry_or_architecture_match(
+        self, clean_pipeline_registry, tmp_path
+    ):
         class FakeConfig(PretrainedConfig):
             model_type = "unregistered_model_type"
 
@@ -1189,7 +1265,7 @@ class TestPipelineRegistration:
         fake_config.architectures = ["UnmatchedArchitectureForTest"]
         with patch("vllm_omni.config.config_factory.get_config", return_value=fake_config):
             pipeline_cfg = StageConfigFactory.get_pipeline_config(
-                "fake/model",
+                str(tmp_path),
                 trust_remote_code=True,
                 deploy_config_path=None,
             )
@@ -1590,7 +1666,7 @@ class TestDeployConfigLoading:
         ("filename", "max_sessions"),
         [
             ("minicpmo_4_5.yaml", 16),
-            ("minicpmo_4_5_2gpu.yaml", 16),
+            ("minicpmo_4_5_2device.yaml", 16),
             ("minicpmo_4_5_3gpu.yaml", 16),
             ("minicpmo_4_5_8x4090.yaml", 1),
             ("minicpmo_4_5_3gpu_stage1_replicas.yaml", 16),
@@ -1721,7 +1797,7 @@ class TestDeployConfigLoading:
         assert [stage.session_mode for stage in stages] == [mode] * 3
         assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [64, 64, 64]
         assert stages[2].yaml_runtime["devices"] == devices
-        assert stages[0].yaml_engine_args["enable_prefix_caching"] is False
+        assert stages[0].yaml_engine_args["enable_prefix_caching"] is (mode == "turn")
         assert stages[0].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 7
         assert stages[1].yaml_engine_args["additional_config"] == {
             "ar_prefill_admission_min_batch": 4,
@@ -2283,14 +2359,16 @@ stages:
             *(("qwen3_omni_moe.yaml", platform, False) for platform in ("npu", "rocm", "xpu", "musa")),
             ("qwen3_omni_moe_h200.yaml", "cuda", False),
             ("qwen3_omni_duplex.yaml", "cuda", False),
-            ("minicpmo_4_5_turn.yaml", "cuda", False),
+            ("minicpmo_4_5_turn.yaml", "cuda", True),
+            ("realtime_venus_omni_turn.yaml", "cuda", True),
+            ("sage_interaction_turn.yaml", "cuda", True),
             *(("minicpmo_4_5_turn.yaml", platform, False) for platform in ("npu", "rocm", "xpu", "musa")),
             ("minicpmo_4_5.yaml", "cuda", False),
             ("minicpmo_4_5_duplex_h200.yaml", "cuda", False),
         ],
     )
     def test_thinker_prefix_cache_defaults(self, monkeypatch, yaml_name: str, platform: str, enabled: bool):
-        """Only the default profile on CUDA enables stage-0 prefix caching.
+        """Stage-0 prefix caching follows the deploy profile and platform.
 
         Checked on the final engine args: the stage value rides in
         ``engine_extras`` and must keep winning over the pipeline-wide flag.
@@ -2314,8 +2392,8 @@ stages:
         assert stage0.yaml_engine_args["enable_prefix_caching"] is enabled
 
     @pytest.mark.parametrize("disable_prefix_cache", [False, True])
-    def test_minicpmo_turn_cuda_prefix_cache_stays_disabled(self, monkeypatch, tmp_path, disable_prefix_cache):
-        """V2 keeps prefix caching off for ngram speculation."""
+    def test_minicpmo_turn_cuda_prefix_cache_override(self, monkeypatch, tmp_path, disable_prefix_cache):
+        """CUDA Turn enables prefix caching by default and supports opting out."""
         from vllm_omni import platforms
 
         monkeypatch.setattr(platforms.current_omni_platform, "device_name", "cuda")
@@ -2330,7 +2408,7 @@ stages:
         deploy = _apply_platform_overrides(load_deploy_config(overlay), platform="cuda")
         stages = merge_pipeline_deploy(resolve_pipeline_config(deploy.pipeline), deploy)
         assert [stage.yaml_engine_args["use_v2_model_runner"] for stage in stages] == [True] * 3
-        assert stages[0].yaml_engine_args["enable_prefix_caching"] is False
+        assert stages[0].yaml_engine_args["enable_prefix_caching"] is (not disable_prefix_cache)
 
     def test_step_audio2_online_ci_deploy_is_single_thinker(self):
         deploy = load_deploy_config(Path(get_deploy_config_path("step_audio2_ci.yaml")))
@@ -3220,7 +3298,7 @@ class TestBaseConfigInheritance:
     def test_minicpmo_overlays_inherit_talker_sampling_params(self):
         """Overlays must keep the base Talker codec Sampler knobs."""
         for filename in (
-            "minicpmo_4_5_2gpu.yaml",
+            "minicpmo_4_5_2device.yaml",
             "minicpmo_4_5_3gpu.yaml",
             "minicpmo_4_5_3gpu_stage1_replicas.yaml",
             "minicpmo_4_5_4gpu_stage1_replicas.yaml",

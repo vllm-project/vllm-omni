@@ -174,7 +174,6 @@ x-duplex: &duplex
 
 x-minicpmo-4-5-duplex: &minicpmo_4_5_duplex
   - *duplex
-  - vllm_omni/deploy/minicpmo_4_5_duplex.yaml
   - vllm_omni/engine/omni_engine_base.py
   - vllm_omni/entrypoints/async_omni_base.py
   - vllm_omni/outputs/duplex.py
@@ -1062,9 +1061,13 @@ source_file_dependencies:
     - tests/dfx/perf/scripts/run_benchmark.py
     - tests/dfx/perf/tests/test_minicpmo_4_5_a3_2card.json
     - vllm_omni/core/sched/omni_ar_scheduler.py
-    - vllm_omni/deploy/minicpmo_4_5_2gpu.yaml
+    - vllm_omni/deploy/minicpmo_4_5_2device.yaml
+    - vllm_omni/deploy/minicpmo_4_5_2device_turn.yaml
+    - vllm_omni/engine/stage_pool.py
+    - vllm_omni/entrypoints/openai/serving_chat.py
     - vllm_omni/patch.py
     - vllm_omni/platforms/npu/worker/npu_omni_model_runner.py
+    - vllm_omni/platforms/npu/worker/talker_batched_decode.py
     - vllm_omni/worker_v2/ngram_adapter.py
 
   omni_minicpmo_4_5_doc:
