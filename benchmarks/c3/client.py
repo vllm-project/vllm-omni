@@ -34,34 +34,71 @@ from benchmarks.c3.prompts import (
     extract_visible_assistant_text,
     parse_c3_judge_verdict,
 )
+from benchmarks.duplex_mpe.semantic import (
+    DEFAULT_ASR_MODEL_ID,
+    is_retryable_http_status,
+)
+from benchmarks.duplex_mpe.semantic import (
+    validate_http_endpoint_url as _validate_strict_http_endpoint_url,
+)
 
 AudioContentWireFormat = Literal["audio_url", "input_audio"]
 ModelRequestProfile = Literal["auto", "standard", "minicpm_o", "qwen3_omni"]
 JudgeRequestProfile = Literal["auto", "standard", "qwen3"]
-DEFAULT_ASR_MODEL_ID = "Qwen/Qwen3-ASR-1.7B"
 DEFAULT_HTTP_TIMEOUT_SECONDS = 300.0
 MAX_HTTP_ATTEMPTS = 4
 
 
 def validate_http_endpoint_url(raw_url: str, label: str = "endpoint_url") -> str:
+    """Validate an HTTP(S) endpoint URL using the shared benchmark URL contract (no userinfo, query, or fragment)."""
     if not isinstance(raw_url, str) or not raw_url.strip():
         raise ValueError(f"{label} must be a non-empty http(s) URL")
-    parsed = urlsplit(raw_url.strip())
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise ValueError(f"{label} must be an http:// or https:// URL with a hostname: {raw_url!r}")
-    if parsed.username is not None or parsed.password is not None:
-        raise ValueError(f"Embedded URL credentials are not allowed in {label}; pass an API-key env var instead")
-    return raw_url.strip()
+    stripped = raw_url.strip()
+    is_valid = True
+    try:
+        _validate_strict_http_endpoint_url(stripped)
+    except ValueError:
+        is_valid = False
+    if not is_valid:
+        raise ValueError(
+            f"Invalid {label}: must be an http(s) URL with a valid port (1..65535) "
+            "and without embedded credentials, query string, or fragment"
+        ) from None
+    return stripped
 
 
 def sanitize_endpoint_origin(raw_url: str) -> str:
-    parsed = urlsplit(raw_url.strip())
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise ValueError(f"Invalid endpoint URL: {raw_url!r}")
-    host_display = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
-    netloc = f"{host_display}:{parsed.port}" if parsed.port is not None else host_display
-    clean_path = parsed.path.rstrip("/")
-    return urlunsplit((parsed.scheme, netloc, clean_path, "", ""))
+    """Canonicalize an HTTP(S) base URL while preserving base path prefixes (e.g. `/v1`).
+
+    Note: unlike `benchmarks.duplex_mpe.semantic.sanitize_endpoint_origin` (which strips the path
+    down to `scheme://host[:port]`), C3 preserves normalized path prefixes such as `/v1` or reverse-proxy
+    mounts in `run.json` and `judge_manifest.json` while still dropping userinfo, query, and fragment.
+    """
+    error_message: str | None = None
+    scheme = ""
+    hostname: str | None = None
+    port: int | None = None
+    clean_path = ""
+    try:
+        parsed = urlsplit(raw_url.strip())
+        scheme = parsed.scheme
+        hostname = parsed.hostname
+        if scheme not in ("http", "https") or not hostname:
+            error_message = "Invalid endpoint URL: must include an http(s) scheme and hostname"
+        else:
+            port = parsed.port
+            if port is not None and not (1 <= port <= 65535):
+                error_message = "Invalid port in endpoint URL: expected integer port in 1..65535"
+            clean_path = parsed.path.rstrip("/")
+    except ValueError:
+        error_message = "Invalid endpoint URL: malformed authority or port"
+
+    if error_message is not None or hostname is None:
+        raise ValueError(error_message or "Invalid endpoint URL") from None
+
+    host_display = f"[{hostname}]" if ":" in hostname else hostname
+    netloc = f"{host_display}:{port}" if port is not None else host_display
+    return urlunsplit((scheme, netloc, clean_path, "", ""))
 
 
 def resolve_openai_api_url(base_url: str, endpoint_suffix: str) -> str:
@@ -415,11 +452,16 @@ async def post_json_with_retries(
     payload: dict[str, JsonValue],
     max_attempts: int = MAX_HTTP_ATTEMPTS,
 ) -> dict[str, JsonValue]:
+    """POST JSON with bounded exponential backoff over `is_retryable_http_status` (`408`/`429`/`5xx`).
+
+    Uses `MAX_HTTP_ATTEMPTS = 4` (rather than `duplex_mpe`'s 3) to tolerate longer multimodal
+    prefill queueing bursts on multi-turn audio-chat turns while sharing `is_retryable_http_status`.
+    """
     last_exc: Exception | None = None
     for attempt in range(max_attempts):
         try:
             resp = await http_client.post(url, headers=headers, json=payload)
-            if resp.status_code in (429, 500, 502, 503, 504) and attempt + 1 < max_attempts:
+            if is_retryable_http_status(resp.status_code) and attempt + 1 < max_attempts:
                 await asyncio.sleep(min(8.0, 0.75 * (2**attempt)))
                 continue
             resp.raise_for_status()
@@ -431,7 +473,7 @@ async def post_json_with_retries(
             return body
         except (httpx.HTTPError, ValueError) as exc:
             last_exc = exc
-            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code not in (429, 500, 502, 503, 504):
+            if isinstance(exc, httpx.HTTPStatusError) and not is_retryable_http_status(exc.response.status_code):
                 body_preview = exc.response.text[:300]
                 raise RuntimeError(
                     f"HTTP {exc.response.status_code} from {sanitize_endpoint_origin(url)}: {body_preview}"
@@ -488,7 +530,7 @@ async def transcribe_audio_bytes_via_http(
                 data={"model": asr_model},
                 files={"file": (filename, audio_bytes, "audio/wav")},
             )
-            if resp.status_code in (429, 500, 502, 503, 504) and attempt + 1 < MAX_HTTP_ATTEMPTS:
+            if is_retryable_http_status(resp.status_code) and attempt + 1 < MAX_HTTP_ATTEMPTS:
                 await asyncio.sleep(min(8.0, 0.75 * (2**attempt)))
                 continue
             resp.raise_for_status()
@@ -498,6 +540,11 @@ async def transcribe_audio_bytes_via_http(
             raise ValueError(f"Malformed ASR response from {sanitize_endpoint_origin(url)}")
         except (httpx.HTTPError, ValueError) as exc:
             last_exc = exc
+            if isinstance(exc, httpx.HTTPStatusError) and not is_retryable_http_status(exc.response.status_code):
+                body_preview = exc.response.text[:300]
+                raise RuntimeError(
+                    f"ASR HTTP {exc.response.status_code} from {sanitize_endpoint_origin(url)}: {body_preview}"
+                ) from exc
             if attempt + 1 < MAX_HTTP_ATTEMPTS:
                 await asyncio.sleep(min(8.0, 0.75 * (2**attempt)))
     raise RuntimeError(f"ASR transcription failed after {MAX_HTTP_ATTEMPTS} attempts: {last_exc}") from last_exc

@@ -63,6 +63,7 @@ from benchmarks.c3.dataset import (
     read_json_file,
     resolve_safe_dataset_file,
     resolve_safe_output_path,
+    select_subtask_specs,
     validate_c3_dataset,
     validate_safe_task_key,
     verify_c3_dataset_against_inventory,
@@ -918,8 +919,27 @@ class C3EvalConfig:
         resolved_out = self.output_dir.expanduser().resolve()
         if resolved_out == resolved_ds or resolved_out.is_relative_to(resolved_ds):
             raise ValueError("output_dir must be outside dataset_root")
-        if self.scope == "full" and not self.retain_generated_audio:
-            raise ValueError("--scope full includes manual audio-generation tasks and cannot use --no-retain-audio")
+        if self.scope == "partial" and not (
+            self.mini or self.max_instances_per_subtask is not None or bool(self.categories_filter)
+        ):
+            raise ValueError(
+                "--scope partial requires at least one subset selector "
+                "(--mini, --categories, or --max-instances-per-subtask)"
+            )
+        selected_specs = select_subtask_specs(
+            language=self.language,
+            scope=self.scope,
+            categories_filter=self.categories_filter,
+        )
+        if (
+            self.phase in ("all", "generate")
+            and not self.retain_generated_audio
+            and any(spec.requires_manual_audio_judgment for spec in selected_specs)
+        ):
+            raise ValueError(
+                "--no-retain-audio is incompatible with the selected subtasks: "
+                "the selection includes manual audio-generation tasks"
+            )
         if self.phase in ("all", "generate"):
             if not self.base_url:
                 raise ValueError(f"--base-url is required for phase={self.phase!r}")
@@ -2196,6 +2216,12 @@ async def _run_c3_evaluation_locked(
         raise RuntimeError(f"No valid C3 predictions available in {predictions_path}")
 
     should_run_judge = config.phase == "judge" or (config.phase == "all" and bool(judge_configs))
+    if config.phase == "all" and not judge_configs:
+        logger.warning(
+            "--phase all without --judge-config skips LLM judging; scores will remain pending "
+            "(and CLI exit status will be 2) unless prior validated judgments exist in %s",
+            output_dir,
+        )
     if should_run_judge:
         verdict_rows, failed_judgments = await run_c3_judge_phase(
             config,
@@ -2569,15 +2595,34 @@ def build_cli_parser() -> argparse.ArgumentParser:
     )
     run_p.add_argument("--dataset-root", type=Path, required=True, help="Local C3 dataset root directory.")
     run_p.add_argument("--output-dir", type=Path, required=True, help="Output directory (outside dataset-root).")
-    run_p.add_argument("--phase", choices=("all", "generate", "judge", "score"), default="all")
+    run_p.add_argument(
+        "--phase",
+        choices=("all", "generate", "judge", "score"),
+        default="all",
+        help=(
+            "Pipeline phase (default: all = generate -> judge -> score; "
+            "pass --judge-config in 'all'/'judge' mode to run LLM judging)."
+        ),
+    )
     run_p.add_argument("--language", choices=("all", "english", "chinese"), default="all")
     run_p.add_argument(
         "--scope",
         choices=("automatic", "single_turn", "full", "partial"),
         default="automatic",
-        help="Evaluation scope (default: automatic = 21 auto subtasks / 1,045 instances).",
+        help=(
+            "Evaluation scope (default: automatic = 21 auto subtasks / 1,045 instances; "
+            "'partial' requires --mini, --categories, or --max-instances-per-subtask and "
+            "includes manual audio-generation subtasks unless filtered out)."
+        ),
     )
-    run_p.add_argument("--mini", action="store_true", help="Run the 2-per-subtask smoke subset (sets scope=partial).")
+    run_p.add_argument(
+        "--mini",
+        action="store_true",
+        help=(
+            "Cap each selected subtask to 2 instances "
+            "(42 instances under default --scope automatic; sets effective scope=partial)."
+        ),
+    )
     run_p.add_argument("--max-instances-per-subtask", type=int, default=None)
     run_p.add_argument(
         "--categories",

@@ -15,7 +15,7 @@ The benchmark pins [`ChengqianMa/C3`](https://huggingface.co/datasets/ChengqianM
 | **`automatic`** *(default)* | English + Chinese | `21` (`11` EN + `10` ZH) | **`1,045`** (`744` EN + `301` ZH) | Complete LLM-judged C3 benchmark (excludes the `34` phonological speech-generation items that require human listening). |
 | **`single_turn`** | English + Chinese | `19` (`10` EN + `9` ZH) | **`973`** (`710` EN + `263` ZH) | Automatic single-turn subset (excludes dynamic `multi-turn` conversations). |
 | **`full`** | English + Chinese | `25` (`12` EN + `13` ZH) | **`1,079`** (`756` EN + `323` ZH) | Full paper benchmark; includes `12` EN + `22` ZH phonological speech-generation items (accepts `--manual-annotations`). |
-| **`partial`** *(or `--mini`)* | Any subset | Selected | **`42`** (`--mini`, `2`/subtask) | Deterministic smoke subset (`22` EN + `20` ZH in automatic mode) or custom `--categories` / `--max-instances-per-subtask` runs. |
+| **`partial`** *(subset mode)* | Any subset | Selected | **`42`** (`--mini` on `automatic`, `2`/subtask) | Requires `--mini`, `--categories`, or `--max-instances-per-subtask`; explicit `--scope partial` includes manual speech-generation subtasks unless filtered out. |
 
 ### Metric Aggregation (`BENCH-INV-003`)
 
@@ -112,7 +112,10 @@ Each `--output-dir` contains:
 | --- | --- |
 | `run.json` | Frozen generation manifest, sanitized launch/endpoint config, `code_fingerprint`, and `generation_environment` snapshot. |
 | `predictions.json` | Per-instance single-turn or multi-turn model responses and source-audio SHA-256 digests. |
+| `judge_manifest.json` | Validated judge roster with canonical endpoint and decoding SHA-256 fingerprints, persisted before judging. |
 | `judgments.json` | Validated LLM judge verdicts tied to `prediction_sha256` and `prompt_sha256`. |
+| `failures.json` / `judge_failures.json` | Per-instance generation and judge failure ledgers (automatically removed once a phase succeeds with zero failures). |
+| `generated_audio/<key>/turn_*.wav` | Retained spoken outputs with SHA-256 digests recorded in `predictions.json` (mandatory for `full`-scope manual speech-generation items). |
 | `RESULTS.md` | Human-readable Markdown summary table across languages and phenomena. |
 | `c3_results.json` | Machine-readable category micro scores, phenomenon macro scores, coverage diagnostics, and separated `generation_environment` / `scoring_environment` provenance. |
 

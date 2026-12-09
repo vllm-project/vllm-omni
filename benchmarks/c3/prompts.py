@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 
 from pydantic import JsonValue
@@ -274,6 +275,26 @@ VERDICT_PATTERNS: dict[LanguageCode, re.Pattern[str]] = {
     "chinese": re.compile(r"(?:^|[\s，,。；;：:！!？?])最终答案为[：:]\s*(是|否)[。.!]?\s*\Z"),
 }
 
+# Pinned SHA-256 of the canonical JSON serialization of `step-out/C3/prompts.json`
+# (`{"evaluation_prompts": {"chinese": ..., "english": ...}, "system_prompts": ...}`,
+# UTF-8 `sort_keys=True, ensure_ascii=False, separators=(",", ":")` at upstream `step-out/C3@11ef0e404989`).
+C3_UPSTREAM_PROMPTS_COMMIT = "11ef0e404989b78e867c67bc4a0a74851c5001a3"
+C3_PINNED_PROMPT_BUNDLE_SHA256 = "8b08249cf1b6112dd54d6c9a8375d170c7a2a6020eec2e8b3e7faf4360d5c303"
+
+
+def compute_c3_prompt_bundle_sha256() -> str:
+    """Compute the canonical SHA-256 of the C3 judge system and evaluation prompt templates."""
+    canonical_bundle = {
+        "system_prompts": C3_JUDGE_SYSTEM_PROMPTS,
+        "evaluation_prompts": {
+            "english": C3_ENGLISH_EVALUATION_PROMPTS,
+            "chinese": C3_CHINESE_EVALUATION_PROMPTS,
+        },
+    }
+    return hashlib.sha256(
+        json.dumps(canonical_bundle, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
 
 def strip_reasoning_tags_strict(raw_text: str) -> str:
     """Strip balanced `<think>...</think>` blocks; raise ValueError on unclosed, nested, or stray tags."""
@@ -348,8 +369,8 @@ def parse_c3_judge_verdict(raw_judge_output: str, language: LanguageCode) -> boo
     pattern = VERDICT_PATTERNS.get(language)
     if pattern is None:
         raise ValueError(f"Unsupported language: {language!r}")
-    # Also strip trailing markdown bold/backtick wrappers around the final line if any?
-    # Keep upstream's exact strict terminal regex so `The answer is: yesterday.` or trailing text fails!
+    # Enforce a strict \Z-anchored terminal regex (without markdown bold/backtick stripping)
+    # so prefix collisions like `The answer is: yesterday.` or trailing text after the verdict fail closed.
     match = pattern.search(cleaned)
     if match is None:
         raise ValueError(f"Missing or malformed {language} C3 judge verdict in {raw_judge_output!r}")
@@ -361,7 +382,7 @@ def build_c3_judge_messages(
     instance: C3InstanceRecord,
     model_turn_responses: list[str] | tuple[str, ...],
 ) -> tuple[list[dict[str, str]], str]:
-    """Construct `(messages, prompt_sha256)` matching `step-out/C3/evaluate.py` byte-for-byte."""
+    """Construct `(messages, prompt_sha256)` from the pinned C3 prompt templates (`step-out/C3@11ef0e404989`)."""
     if instance.requires_manual_audio_judgment or instance.judge_template_key is None:
         raise ValueError(f"Instance {instance.key} requires manual audio judgment and has no LLM judge prompt")
 

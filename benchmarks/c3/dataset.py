@@ -504,13 +504,17 @@ def load_pinned_c3_inventory(inventory_path: Path | None = None) -> C3PinnedInve
     dataset_id = raw.get("dataset_id")
     dataset_revision = raw.get("dataset_revision")
     raw_json_sha = raw.get("json_sha256")
+    raw_audio_count = raw.get("audio_count")
     raw_audio_sha = raw.get("audio_inventory_sha256")
     raw_audio_files = raw.get("audio_files")
     if (
         not isinstance(dataset_id, str)
         or not isinstance(dataset_revision, str)
         or not isinstance(raw_json_sha, dict)
+        or type(raw_audio_count) is not int
+        or raw_audio_count <= 0
         or not isinstance(raw_audio_sha, str)
+        or len(raw_audio_sha) != 64
         or not isinstance(raw_audio_files, dict)
     ):
         raise ValueError(f"Incomplete C3 inventory metadata in {target}")
@@ -522,6 +526,7 @@ def load_pinned_c3_inventory(inventory_path: Path | None = None) -> C3PinnedInve
         json_sha256[rel] = digest
 
     audio_files: dict[str, C3AudioInventoryEntry] = {}
+    canonical_audio_manifest: dict[str, dict[str, int | str]] = {}
     for rel, meta in raw_audio_files.items():
         if not isinstance(rel, str) or not isinstance(meta, dict):
             raise ValueError(f"Invalid audio_files entry for {rel!r}")
@@ -530,6 +535,20 @@ def load_pinned_c3_inventory(inventory_path: Path | None = None) -> C3PinnedInve
         if type(size_val) is not int or size_val <= 0 or not isinstance(sha_val, str) or len(sha_val) != 64:
             raise ValueError(f"Invalid audio metadata for {rel!r}")
         audio_files[rel] = C3AudioInventoryEntry(relative_path=rel, bytes_size=size_val, sha256=sha_val)
+        canonical_audio_manifest[rel] = {"bytes": size_val, "sha256": sha_val}
+
+    if len(audio_files) != raw_audio_count:
+        raise ValueError(
+            f"C3 inventory audio_count mismatch in {target}: declared {raw_audio_count}, got {len(audio_files)} entries"
+        )
+    recomputed_audio_sha = hashlib.sha256(
+        json.dumps(canonical_audio_manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    if recomputed_audio_sha != raw_audio_sha:
+        raise ValueError(
+            f"C3 inventory audio_inventory_sha256 mismatch in {target}: "
+            f"recomputed {recomputed_audio_sha} != declared {raw_audio_sha}"
+        )
 
     return C3PinnedInventory(
         dataset_id=dataset_id,
@@ -788,8 +807,16 @@ def verify_c3_dataset_against_inventory(
         audio_file = resolve_safe_dataset_file(resolved_root, audio_rel, must_exist=True)
         if verify_audio_headers:
             header = soundfile.info(str(audio_file))
-            if header.frames <= 0 or header.samplerate <= 0 or header.channels < 1:
-                raise ValueError(f"Malformed or empty audio file: {audio_file}")
+            if (
+                header.frames <= 0
+                or header.samplerate != C3_EXPECTED_SAMPLE_RATE_HZ
+                or header.channels != C3_EXPECTED_CHANNELS
+            ):
+                raise ValueError(
+                    f"Audio {audio_file} must be non-empty {C3_EXPECTED_SAMPLE_RATE_HZ} Hz "
+                    f"{C3_EXPECTED_CHANNELS}-channel (got frames={header.frames}, "
+                    f"{header.samplerate} Hz x {header.channels} ch)"
+                )
         pinned_entry = pinned.audio_files.get(audio_rel)
         if (
             pinned_entry is not None

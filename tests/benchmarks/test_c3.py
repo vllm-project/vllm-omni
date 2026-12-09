@@ -42,7 +42,9 @@ from benchmarks.c3.dataset import (
 from benchmarks.c3.evaluate import exclusive_output_dir_lock, sanitize_launch_command
 from benchmarks.c3.metrics import compute_language_c3_metrics
 from benchmarks.c3.prompts import (
+    C3_PINNED_PROMPT_BUNDLE_SHA256,
     build_c3_judge_messages,
+    compute_c3_prompt_bundle_sha256,
     extract_visible_assistant_text,
     parse_c3_judge_verdict,
     strip_reasoning_tags_strict,
@@ -340,8 +342,29 @@ def test_allowlisted_launch_sanitizer_preserves_token_budgets_and_blocks_secrets
     )
     assert sanitize_endpoint_origin("http://127.0.0.1:8091/v1/?foo=bar") == "http://127.0.0.1:8091/v1"
 
-    with pytest.raises(ValueError, match="Embedded URL credentials"):
-        validate_http_endpoint_url("http://user:pass@127.0.0.1:8091/v1")
+    import traceback
+
+    secret_token = "".join(("super", "_secret_", "sentinel_99"))
+    for bad_fn, bad_input in (
+        (validate_http_endpoint_url, f"http://user:{secret_token}@127.0.0.1:8091/v1"),
+        (validate_http_endpoint_url, f"http://127.0.0.1:8091/v1?api_key={secret_token}"),
+        (validate_http_endpoint_url, f"https://user:{secret_token}?x@host/v1"),
+        (validate_http_endpoint_url, f"https://user:{secret_token}@host／/v1"),
+        (sanitize_endpoint_origin, f"http://user:{secret_token}@127.0.0.1:99999/v1"),
+        (sanitize_endpoint_origin, f"https://user:{secret_token}?x@host/v1"),
+        (sanitize_endpoint_origin, f"https://user:{secret_token}@host／/v1"),
+    ):
+        with pytest.raises(ValueError) as exc_info:
+            bad_fn(bad_input)
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+        formatted_tb = "".join(traceback.format_exception(type(exc_info.value), exc_info.value, exc_info.tb))
+        assert secret_token not in formatted_tb
+
+    with pytest.raises(ValueError, match="without embedded credentials, query string, or fragment"):
+        validate_http_endpoint_url("http://127.0.0.1:8091/v1#frag")
+    with pytest.raises(ValueError, match="valid port"):
+        validate_http_endpoint_url("http://127.0.0.1:99999/v1")
 
     # Positive & negative tests (Findings #5 & #17): redact opaque secrets AND preserve --max-num-batched-tokens / --tokenizer!
     sanitized = sanitize_launch_command(
@@ -1584,3 +1607,177 @@ async def test_enable_thinking_measured_forwarding_generation_fingerprint_and_pe
     results_md = (biling_out / "RESULTS.md").read_text(encoding="utf-8")
     assert "| english | 1 | 100.00% | 100.00% |" in results_md
     assert "| chinese [PARTIAL] | 1 | pending (1) | pending (1) |" in results_md
+
+
+async def test_review_bot_guards_scope_partial_retain_audio_prompt_sha_and_audio_headers(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Regressions for all 8 Omni ReviewBot findings:
+    1. Bare `--scope partial` rejected at config init without subset flags;
+    2. `--no-retain-audio` rejected at config init whenever selected subtasks include manual audio generation;
+    3. `--phase all` without `--judge-config` emits an explicit startup warning naming `--judge-config`;
+    4. Pinned SHA-256 of canonical `step-out/C3/prompts.json` templates verified in-repo;
+    5. Strict 24 kHz mono audio header enforcement and `audio_inventory.json` self-consistency checks.
+    """
+    assert compute_c3_prompt_bundle_sha256() == C3_PINNED_PROMPT_BUNDLE_SHA256
+
+    ds_root = create_synthetic_c3_dataset(tmp_path / "c3_bot_guards", per_subtask_count=1)
+    out_dir = tmp_path / "out_bot_guards"
+
+    # 1. Bare `--scope partial` without `--mini` / `--categories` / `--max-instances-per-subtask` fails fast:
+    with pytest.raises(ValueError, match="--scope partial requires at least one subset selector"):
+        C3EvalConfig(
+            dataset_root=ds_root,
+            output_dir=out_dir,
+            scope="partial",
+            base_url="http://127.0.0.1:8091",
+            strict_dataset_checksums=False,
+        )
+
+    # 2. `--no-retain-audio` fails fast on BOTH `--scope full` and `--scope partial` selecting manual subtasks
+    #    during generation phases (`all` / `generate`), while offline `judge` / `score` phases remain allowed:
+    for manual_cfg_kwargs in (
+        {"scope": "full"},
+        {"scope": "partial", "mini": True},
+        {"scope": "partial", "categories_filter": ("/ambiguity/phonological/generation",)},
+    ):
+        for gen_phase in ("all", "generate"):
+            with pytest.raises(ValueError, match="--no-retain-audio is incompatible"):
+                C3EvalConfig(
+                    dataset_root=ds_root,
+                    output_dir=out_dir,
+                    phase=gen_phase,  # type: ignore[arg-type]
+                    base_url="http://127.0.0.1:8091",
+                    retain_generated_audio=False,
+                    strict_dataset_checksums=False,
+                    **manual_cfg_kwargs,  # type: ignore[arg-type]
+                )
+
+    # Offline `--phase score` on a manual-containing `--scope partial` selection with `retain_generated_audio=False`
+    # succeeds when generation previously retained the required WAV on disk:
+    manual_partial_out = tmp_path / "out_manual_partial"
+    manual_wav_bytes = _make_wav_bytes()
+    manual_wav_b64 = base64.b64encode(manual_wav_bytes).decode("ascii")
+    manual_wav_sha = hashlib.sha256(manual_wav_bytes).hexdigest()
+
+    async def manual_gen_ok(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/v1/models"):
+            return httpx.Response(200, json={"data": [{"id": "Qwen/Qwen3-Omni-30B-A3B-Instruct"}]})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": "Spoken generation reply",
+                            "audio": {"data": manual_wav_b64},
+                        },
+                    }
+                ]
+            },
+        )
+
+    await run_c3_evaluation(
+        C3EvalConfig(
+            dataset_root=ds_root,
+            output_dir=manual_partial_out,
+            phase="generate",
+            language="english",
+            scope="partial",
+            categories_filter=("/ambiguity/phonological/generation",),
+            base_url="http://127.0.0.1:8091",
+            retain_generated_audio=True,
+            warmup_requests=0,
+            strict_dataset_checksums=False,
+        ),
+        generation_transport=httpx.MockTransport(manual_gen_ok),
+    )
+    manual_partial_ann = tmp_path / "manual_partial_ann.json"
+    write_json_atomic(
+        manual_partial_ann,
+        {
+            "annotator": "expert-1",
+            "annotations": {
+                "english/ambiguity/phonological/generation/0": {
+                    "audio_sha256": manual_wav_sha,
+                    "verdict": True,
+                }
+            },
+        },
+    )
+    for offline_retain_flag in (True, False):
+        offline_manual_score = await run_c3_evaluation(
+            C3EvalConfig(
+                dataset_root=ds_root,
+                output_dir=manual_partial_out,
+                phase="score",
+                language="english",
+                scope="partial",
+                categories_filter=("/ambiguity/phonological/generation",),
+                retain_generated_audio=offline_retain_flag,
+                manual_annotations_path=manual_partial_ann,
+                strict_dataset_checksums=False,
+            )
+        )
+        assert offline_manual_score["status"] == "complete"
+
+    # Automatic subsets (`--scope automatic --mini`) exclude manual subtasks and allow `--no-retain-audio`:
+    valid_no_retain = C3EvalConfig(
+        dataset_root=ds_root,
+        output_dir=out_dir,
+        phase="all",
+        language="english",
+        scope="automatic",
+        categories_filter=("/ambiguity/phonological/pause",),
+        base_url="http://127.0.0.1:8091",
+        retain_generated_audio=False,
+        warmup_requests=0,
+        strict_dataset_checksums=False,
+    )
+
+    # 3. `--phase all` without `--judge-config` logs an explicit warning naming `--judge-config`:
+    async def simple_gen(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/v1/models"):
+            return httpx.Response(200, json={"data": [{"id": "Qwen/Qwen3-Omni-30B-A3B-Instruct"}]})
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Direct reply"}}]},
+        )
+
+    with caplog.at_level("WARNING", logger="benchmarks.c3.evaluate"):
+        unjudged_res = await run_c3_evaluation(
+            valid_no_retain,
+            generation_transport=httpx.MockTransport(simple_gen),
+        )
+    assert unjudged_res["status"] == "incomplete"
+    assert any("--phase all without --judge-config skips LLM judging" in rec.message for rec in caplog.records)
+
+    # 4. Non-24kHz or stereo audio on `--no-strict-checksums` fixtures is rejected by `verify_c3_dataset_against_inventory`:
+    bad_sr_ds = create_synthetic_c3_dataset(tmp_path / "c3_bad_sr", per_subtask_count=1)
+    (bad_sr_ds / "english/speech/ambiguity/phonological/pause/0.mp3").write_bytes(
+        _make_wav_bytes(sample_rate_hz=16000, duration_s=0.1)
+    )
+    pause_insts = load_c3_instances(
+        bad_sr_ds,
+        language="english",
+        categories_filter=("/ambiguity/phonological/pause",),
+    )
+    with pytest.raises(ValueError, match="must be non-empty 24000 Hz 1-channel"):
+        verify_c3_dataset_against_inventory(bad_sr_ds, instances=pause_insts, verify_audio_headers=True)
+
+    # 5. Tampered `audio_count` or `audio_inventory_sha256` in inventory JSON is rejected:
+    raw_inv = json.loads(
+        (Path(__file__).resolve().parents[2] / "benchmarks/c3/audio_inventory.json").read_text(encoding="utf-8")
+    )
+    bad_count_inv = tmp_path / "bad_count_inv.json"
+    write_json_atomic(bad_count_inv, {**raw_inv, "audio_count": 999})
+    with pytest.raises(ValueError, match="audio_count mismatch"):
+        load_pinned_c3_inventory(bad_count_inv)
+
+    bad_sha_inv = tmp_path / "bad_sha_inv.json"
+    write_json_atomic(bad_sha_inv, {**raw_inv, "audio_inventory_sha256": "0" * 64})
+    with pytest.raises(ValueError, match="audio_inventory_sha256 mismatch"):
+        load_pinned_c3_inventory(bad_sha_inv)
