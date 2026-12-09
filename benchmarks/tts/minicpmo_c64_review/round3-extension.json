@@ -26,7 +26,7 @@
       "deploy_sha256": "973dd1a8e262f4337e0f22dc7f66aaaf97bca88fa26a0b7c5df3d2f0ddc16c73"
     },
     "r3extend": {
-      "commit": "7ea022c55ddfb986a8d5e74d9807d3f8037a4fbd",
+      "commit": "f34d566c993734d3aa57b3b25b7983848875851d",
       "deploy_sha256": "973dd1a8e262f4337e0f22dc7f66aaaf97bca88fa26a0b7c5df3d2f0ddc16c73"
     }
   },
@@ -84,5 +84,6 @@
       }
     },
     "candidate": "active reference owners plus singleton HiFT graph finalization"
-  }
+  },
+  "pre_measurement_review": "Before the extension started, restricted waveform capture to service initialization so on-demand capture preserves the original allocation behavior. The incremental in-flight placement estimates for the two first-visit candidate timings are 294\u2192387 and 295\u2192397, using estimated stage admission times. No engine timing was collected on the earlier extension revision."
 }
