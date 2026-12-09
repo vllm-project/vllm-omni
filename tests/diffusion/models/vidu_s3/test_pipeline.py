@@ -281,6 +281,17 @@ def test_pipeline_lazy_construction(od_config):
     assert list(pipeline.weights_sources) == []
 
 
+@pytest.mark.parametrize("size", ["mini", "pro"])
+def test_bf16_backbone_checkpoint_selection(tmp_path, size):
+    from vllm_omni.diffusion.models.vidu_s3.weights import ViduS3Checkpoint
+
+    checkpoint = ViduS3Checkpoint.from_snapshot(tmp_path, f"editing-{size}", backbone_precision="bf16", validate=False)
+    assert checkpoint.backbone == tmp_path / f"editing-{size}" / "backbone" / "bf16"
+    assert checkpoint.refiner == tmp_path / "refiner" / "editing" / "quantized"
+    with pytest.raises(ValueError, match="backbone_precision"):
+        ViduS3Checkpoint.from_snapshot(tmp_path, f"editing-{size}", backbone_precision="fp8", validate=False)
+
+
 @pytest.mark.parametrize(
     ("attribute", "value", "message"),
     [

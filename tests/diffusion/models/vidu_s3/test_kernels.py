@@ -10,18 +10,27 @@ from tests.helpers.mark import hardware_marks
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
-_ASCEND = pytest.param("npu", marks=hardware_marks(res={"npu": "A2"}, num_cards=1))
+_ASCEND = [
+    pytest.param("a2", marks=hardware_marks(res={"npu": "A2"}, num_cards=1)),
+    pytest.param("a5", marks=hardware_marks(res={"npu": "A5"}, num_cards=1)),
+]
 _CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1))
-_shared_devices = pytest.mark.parametrize("device", [_ASCEND, _CUDA], indirect=True)
+_shared_devices = pytest.mark.parametrize("device", [*_ASCEND, _CUDA], indirect=True)
 
 
 @pytest.fixture
 def device(request: pytest.FixtureRequest) -> torch.device:
-    if request.param == "npu":
+    if request.param in ("a2", "a5"):
         pytest.importorskip("torch_npu")
         if not torch.npu.is_available():
             pytest.skip("Requires an Ascend NPU")
-    elif torch.version.cuda is None or not torch.cuda.is_available():
+        from vllm_omni.platforms.npu import is_a5
+
+        device = torch.device("npu", 0)
+        if is_a5(device) != (request.param == "a5"):
+            pytest.skip(f"Requires {request.param.upper()} hardware")
+        return device
+    if torch.version.cuda is None or not torch.cuda.is_available():
         pytest.skip("Requires NVIDIA CUDA")
     return torch.device(request.param, 0)
 
@@ -59,7 +68,7 @@ def test_vidu_attention_noncausal(device: torch.device) -> None:
     torch.testing.assert_close(actual, expected, atol=0.005, rtol=0.02)
 
 
-@pytest.mark.parametrize("device", [_ASCEND], indirect=True)
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
 def test_vidu_int8_rounds_values_next_to_half_integer(device: torch.device) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear
 
@@ -73,7 +82,7 @@ def test_vidu_int8_rounds_values_next_to_half_integer(device: torch.device) -> N
     torch.testing.assert_close(output.cpu(), torch.zeros_like(output, device="cpu"), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("device", [_ASCEND], indirect=True)
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
 def test_vidu_int8_saturates_large_finite_activations(device: torch.device) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear
 
@@ -192,7 +201,7 @@ def test_vidu_pro_w4a8_unpack_preserves_signed_byte_wrapping(device: torch.devic
 
 
 @pytest.mark.parametrize(("width", "columns"), [(128, 128), (153, 29)])
-@pytest.mark.parametrize("device", [_ASCEND], indirect=True)
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
 def test_vidu_pro_w4a8_linear(device: torch.device, width: int, columns: int) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import w4a8_linear
 
@@ -206,7 +215,7 @@ def test_vidu_pro_w4a8_linear(device: torch.device, width: int, columns: int) ->
     torch.testing.assert_close(actual.cpu(), expected, rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.parametrize("device", [_ASCEND], indirect=True)
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
 def test_vidu_pro_routed_w4a8(device: torch.device) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import dispatch, grouped_w4a8_linear
     from vllm_omni.diffusion.models.vidu_s3.kernels.shuffle_weighted_sum import shuffle_weighted_sum
@@ -239,3 +248,28 @@ def test_vidu_pro_routed_w4a8(device: torch.device) -> None:
     actual = torch.empty(expected.shape, dtype=x.dtype, device=device)
     shuffle_weighted_sum(routed, actual, routing.reverse_indices, weights.to(device))
     torch.testing.assert_close(actual.cpu(), expected.to(x.dtype), rtol=0.008, atol=0.004)
+
+
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
+def test_vidu_bf16_expert_projections(device: torch.device) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import dispatch
+    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import GroupedBF16Linear
+
+    generator = torch.Generator().manual_seed(17)
+    x = torch.randn(4, 128, generator=generator, dtype=torch.bfloat16)
+    weights = torch.randn(4, 128, 96, generator=generator, dtype=torch.bfloat16)
+    indices = torch.tensor([[2, 0], [0, 3], [3, 2], [2, 3]])
+    routing = dispatch(indices.to(device), len(weights))
+    module = GroupedBF16Linear(4, 128, 96).to(device)
+    with torch.no_grad():
+        module.weight.copy_(weights)
+        out = module(x.to(device), routing, gather=True)
+        routed = x.index_select(0, routing.token_indices.cpu().long())
+        torch.testing.assert_close(module(routed.to(device), routing), out, rtol=0, atol=0)
+    expected = torch.stack(
+        [
+            row.float() @ weights[expert].float()
+            for row, expert in zip(routed, routing.expert_indices.cpu(), strict=True)
+        ]
+    )
+    torch.testing.assert_close(out.cpu(), expected.bfloat16(), rtol=0.01, atol=0.063)
