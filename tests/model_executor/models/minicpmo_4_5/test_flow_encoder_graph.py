@@ -1052,3 +1052,65 @@ def test_prompt_graph_widens_s3_indices_and_orders_multiple_streams():
         torch.testing.assert_close(actual, expected)
     assert runner.stats["prompt_hits"] == 3
     assert runner.stats["captures"] == 1
+
+
+@pytest.mark.parametrize("fail_at", ["warmup", "capture"])
+def test_terminal_flow_graph_joins_capture_stream_on_failure(monkeypatch, fail_at):
+    import contextlib
+    from unittest.mock import Mock
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import flow_encoder_graph as feg
+
+    caller = Mock()
+    side = Mock()
+    monkeypatch.setattr(feg.torch.cuda, "current_stream", lambda _device: caller)
+    monkeypatch.setattr(feg, "create_cuda_stream", lambda _device: side)
+    monkeypatch.setattr(feg.torch.cuda, "stream", lambda _s: contextlib.nullcontext())
+    monkeypatch.setattr(feg.torch, "autocast", lambda *_a, **_k: contextlib.nullcontext())
+    monkeypatch.setattr(feg.torch, "is_autocast_enabled", lambda *_a: False)
+    monkeypatch.setattr(feg.torch, "get_autocast_dtype", lambda *_a: torch.float16)
+    monkeypatch.setattr(feg.torch.cuda, "CUDAGraph", Mock)
+    monkeypatch.setattr(feg.torch.cuda, "graph", lambda *_a, **_k: contextlib.nullcontext())
+
+    calls = 0
+
+    def body(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if (fail_at == "warmup" and calls == 2) or (fail_at == "capture" and calls == 3):
+            raise torch.OutOfMemoryError("injected OOM")
+        return torch.zeros(2, 10, 2)
+
+    cnn = torch.zeros(1, 8, 6)
+    att = torch.zeros(2, 1, 1, 8, 4)
+    with pytest.raises(torch.OutOfMemoryError, match="injected OOM"):
+        feg.TerminalFlowGraph(body, cnn=cnn, att=att, split=1, rows=2, width=5, history=8, position_tables=lambda: ())
+    caller.wait_stream.assert_called_once_with(side)
+
+
+def test_capture_prompt_does_not_publish_key_when_replay_stream_fails(monkeypatch):
+    import contextlib
+    from unittest.mock import Mock
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import flow_encoder_graph as feg
+
+    caller = Mock()
+    side = Mock()
+    monkeypatch.setattr(feg.torch.cuda, "current_stream", lambda _device: caller)
+    monkeypatch.setattr(feg, "create_cuda_stream", lambda _device: side)
+    monkeypatch.setattr(feg.torch.cuda, "stream", lambda _s: contextlib.nullcontext())
+    monkeypatch.setattr(feg.torch, "autocast", lambda *_a, **_k: contextlib.nullcontext())
+    monkeypatch.setattr(feg.torch, "is_autocast_enabled", lambda *_a: False)
+    monkeypatch.setattr(feg.torch, "get_autocast_dtype", lambda *_a: torch.float16)
+    monkeypatch.setattr(feg.torch.cuda, "CUDAGraph", Mock)
+    monkeypatch.setattr(feg.torch.cuda, "graph", lambda *_a, **_k: contextlib.nullcontext())
+    monkeypatch.setattr(feg.torch.cuda, "Stream", Mock(side_effect=torch.OutOfMemoryError("stream OOM")))
+
+    runner = FlowEncoderGraphs(lambda ids, **_k: (ids.float(), ids.float(), ids.float()), max_graphs=1)
+    tokens = torch.zeros(2, 4, dtype=torch.long)
+    with pytest.raises(torch.OutOfMemoryError, match="stream OOM"):
+        runner.capture_prompt(tokens, ())
+    assert runner._prompt_capture_key is None
+    assert runner._prompt_replay_stream is None
+    assert runner.exact_graphs == {}
+    assert runner.stats["captures"] == 0

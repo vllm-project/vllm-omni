@@ -334,6 +334,106 @@ def test_peer_features_explicit_close_via_code2wav(tmp_path):
     assert not peer_dir.exists()
 
 
+def test_peer_features_cleanup_failures_stay_local_and_return_pending_slot(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import peer_features as pf_mod
+
+    monkeypatch.setattr(
+        pf_mod.torch, "empty", lambda shape, dtype=None, pin_memory=False: torch.zeros(shape, dtype=dtype)
+    )
+    monkeypatch.setattr(
+        pf_mod.torch.cuda,
+        "current_stream",
+        lambda _device: SimpleNamespace(record_event=lambda: SimpleNamespace(synchronize=lambda: None)),
+    )
+
+    fail_unlink = True
+    real_unlink = pf_mod.Path.unlink
+
+    def guarded_unlink(self, missing_ok=False):
+        if fail_unlink:
+            raise PermissionError("read-only peer directory")
+        return real_unlink(self, missing_ok=missing_ok)
+
+    peer = pf_mod.PeerFeatures(tmp_path, 0, 1)
+    try:
+        key = "runtime-ref-" + "c" * 24 + "-24000"
+        source = (torch.ones(1, 3, dtype=torch.long), torch.randn(1, 4), torch.randn(1, 2, 4))
+
+        # 1. evict() must swallow unlink PermissionError and still clear owners.
+        peer.owners[key] = object()
+        monkeypatch.setattr(pf_mod.Path, "unlink", guarded_unlink)
+        peer.evict(key)
+        assert key not in peer.owners
+
+        # 2. _finish() must still return the pending slot even if temporary.unlink() raises.
+        monkeypatch.setattr(pf_mod, "save_file", lambda _host, _path: (_ for _ in ()).throw(OSError("disk full")))
+        peer.publish(key, source)
+        peer.writer.submit(lambda: None).result(timeout=5.0)
+        assert peer.pending == 0
+        assert key not in peer.owners
+
+        # 3. Subsequent publication succeeds once permissions and save recover.
+        fail_unlink = False
+        monkeypatch.setattr(pf_mod, "save_file", lambda _host, path: pf_mod.Path(path).write_bytes(b"ok"))
+        peer.publish(key, source)
+        peer.writer.submit(lambda: None).result(timeout=5.0)
+        assert peer.pending == 0
+        assert (peer.directory / key).read_bytes() == b"ok"
+    finally:
+        fail_unlink = False
+        peer.close()
+
+
+def test_peer_features_four_replica_reuse_and_eviction(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import peer_features as pf_mod
+    from vllm_omni.model_executor.models.step_audio2 import step_audio2_token2wav as step_mod
+
+    monkeypatch.setattr(
+        pf_mod.torch, "empty", lambda shape, dtype=None, pin_memory=False: torch.zeros(shape, dtype=dtype)
+    )
+    monkeypatch.setattr(
+        pf_mod.torch.cuda,
+        "current_stream",
+        lambda _device: SimpleNamespace(record_event=lambda: SimpleNamespace(synchronize=lambda: None)),
+    )
+    monkeypatch.setattr(step_mod, "_h2d_async", lambda tensor, _device: tensor.clone())
+    monkeypatch.setenv("VLLM_OMNI_PRIVATE_MPS_ROOT", str(tmp_path))
+
+    replicas = []
+    try:
+        for replica in range(4):
+            monkeypatch.setenv("VLLM_OMNI_REPLICA_ID", str(replica))
+            peer = pf_mod.PeerFeatures.for_engine(str(tmp_path), ("rev", "tf32", 10, False), 2)
+            assert peer is not None
+            replicas.append(peer)
+
+        key = "runtime-ref-" + "d" * 24 + "-24000"
+        source = (
+            torch.ones(1, 3, dtype=torch.long),
+            torch.randn(1, 4),
+            torch.randn(1, 2, 4),
+        )
+        replicas[0].publish(key, source)
+        replicas[0].writer.submit(lambda: None).result(timeout=5.0)
+
+        for peer in replicas[1:]:
+            restored = peer.read(key, torch.device("cpu"))
+            assert restored is not None
+            for actual, expected in zip(restored, source, strict=True):
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+        replicas[0].evict(key)
+        for peer in replicas[1:]:
+            assert peer.read(key, torch.device("cpu")) is None
+    finally:
+        for peer in replicas:
+            peer.close()
+
+
 @pytest.mark.cpu
 def test_batch_retries_an_unavailable_prefetched_reference(mocker):
     from concurrent.futures import Future

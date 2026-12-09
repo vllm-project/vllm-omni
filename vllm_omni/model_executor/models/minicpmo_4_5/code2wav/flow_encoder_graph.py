@@ -85,16 +85,18 @@ class TerminalFlowGraph:
         args = (self.tokens, self.cnn, self.low, self.high, self.lengths, self.lengths, self.offsets)
         self.stream = create_cuda_stream(device)
         self.stream.wait_stream(self.caller)
-        with (
-            torch.cuda.stream(self.stream),
-            torch.autocast("cuda", enabled=self.amp[0], dtype=self.amp[1], cache_enabled=False),
-        ):
-            for _ in range(2):
-                body(*args, terminal_only=True)
-            self.graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self.graph, stream=self.stream):
-                self.hidden = body(*args, terminal_only=True)
-        self.caller.wait_stream(self.stream)
+        try:
+            with (
+                torch.cuda.stream(self.stream),
+                torch.autocast("cuda", enabled=self.amp[0], dtype=self.amp[1], cache_enabled=False),
+            ):
+                for _ in range(2):
+                    body(*args, terminal_only=True)
+                self.graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(self.graph, stream=self.stream):
+                    self.hidden = body(*args, terminal_only=True)
+        finally:
+            self.caller.wait_stream(self.stream)
         self.held = tuple(position_tables())
 
     def compatible(self):
@@ -728,10 +730,11 @@ class FlowEncoderGraphs:
                     outputs = self.forward(tokens, last_chunk=False, cnn_cache=None, att_cache=None)
         finally:
             main.wait_stream(stream)
+        replay_stream = torch.cuda.Stream(device=tokens.device)
         graph._capture_stream_owner = stream
+        self._prompt_replay_stream = replay_stream
         self.exact_graphs[key] = (graph, inputs, outputs, tuple(position_tables))
         self._prompt_capture_key = key
-        self._prompt_replay_stream = torch.cuda.Stream(device=tokens.device)
         self.stats["captures"] += 1
         return True
 

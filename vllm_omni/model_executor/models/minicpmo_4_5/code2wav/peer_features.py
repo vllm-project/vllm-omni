@@ -44,7 +44,6 @@ class PeerFeatures:
         self.local = tempfile.TemporaryDirectory(prefix=f"worker-{replica}-", dir=root)
         self.directory = Path(self.local.name)
         self.active_link = root / f"active-{replica}"
-        self.peer = root / f"active-{1 - replica}"
         link = self.directory / "new-link"
         link.symlink_to(self.directory)
         link.replace(self.active_link)
@@ -63,7 +62,7 @@ class PeerFeatures:
     def for_engine(cls, model, profile, limit):
         private = os.environ.get("VLLM_OMNI_PRIVATE_MPS_ROOT")
         replica = os.environ.get("VLLM_OMNI_REPLICA_ID")
-        if not private or replica not in {"0", "1"} or limit <= 0:
+        if not private or not replica or not replica.isdigit() or limit <= 0:
             return None
         scope = hashlib.sha256(repr((os.path.realpath(model), profile)).encode()).hexdigest()[:24]
         try:
@@ -78,11 +77,21 @@ class PeerFeatures:
         if not _RUNTIME.fullmatch(key):
             return None
         try:
-            values = load_file(str(self.peer / key), device="cpu")
-        except FileNotFoundError:
+            peers = sorted(p for p in self.root.glob("active-*") if p.name != self.active_link.name)
+        except OSError as exc:
+            logger.debug("Ignoring unavailable peer directory: %s", exc)
             return None
-        except Exception as exc:
-            logger.debug("Ignoring unavailable peer reference: %s", exc)
+        values = None
+        for peer in peers:
+            try:
+                values = load_file(str(peer / key), device="cpu")
+                break
+            except FileNotFoundError:
+                continue
+            except Exception as exc:
+                logger.debug("Ignoring unavailable peer reference: %s", exc)
+                continue
+        if values is None:
             return None
         from vllm_omni.model_executor.models.step_audio2.step_audio2_token2wav import _h2d_async
 
@@ -129,16 +138,23 @@ class PeerFeatures:
                     self.owners.pop(key, None)
             logger.debug("Could not publish peer reference: %s", exc)
         finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
-            with self.lock:
-                self.pending -= 1
+            try:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.debug("Could not remove temporary peer reference %s: %s", temporary, exc)
+            finally:
+                with self.lock:
+                    self.pending -= 1
 
     def evict(self, key):
         if _RUNTIME.fullmatch(key):
             with self.lock:
                 self.owners.pop(key, None)
-                (self.directory / key).unlink(missing_ok=True)
+                try:
+                    (self.directory / key).unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.debug("Could not unlink peer reference %s: %s", key, exc)
 
     def close(self) -> None:
         with self.lock:

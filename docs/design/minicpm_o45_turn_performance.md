@@ -629,9 +629,9 @@ Override `token2wav_runtime_prompt_cache_size` in connector `extra` to trade
 retention memory and temporary-file space for reuse. The backend default remains
 four; the CUDA deployment sets it to 16 in connector `extra`.
 
-With two local Code2Wav workers sharing the engine's private MPS directory, a
+With local Code2Wav workers sharing the engine's private MPS directory, a
 worker can also read a completed set of immutable reference features from its
-peer. The producing worker writes CPU tensors in safetensors format and makes
+peers. The producing worker writes CPU tensors in safetensors format and makes
 the file visible after all three feature copies complete. Eviction removes the
 worker's entry. A cache miss follows the existing reference extraction path.
 Per-request continuation state stays local to its worker.

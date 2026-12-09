@@ -763,6 +763,7 @@ class BatchedToken2Wav(nn.Module):
                         )
                         else None,
                         row_offsets=self._row_offset_merge,
+                        max_companions=int(cfm_graph_cfg.get("max_companions", 3)),
                     )
                     logger.info(
                         "Whole-Euler CFM device graph enabled "

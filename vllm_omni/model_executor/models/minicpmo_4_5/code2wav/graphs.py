@@ -1559,6 +1559,7 @@ class WholeEulerCFMGraphWrapper:
         modulation_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
         att_slots: int = 0,
         row_offsets: bool = False,
+        max_companions: int = 3,
     ) -> None:
         """``ragged_body(estimator, input, t_emb, mask, cnn, att, cnn_out, att_out, lengths)``
         replaces ``estimator.blocks_forward_chunk`` in the captured solve when
@@ -1650,7 +1651,7 @@ class WholeEulerCFMGraphWrapper:
         self._slot_arena = WholeEulerExecutionArena(**arena_args)
         self._slot_graphs: dict[tuple, tuple] = {}
         self._companions = []
-        self._max_companions = 3
+        self._max_companions = max(0, int(max_companions))
         self._capture_stream = None
         self._capture_pool = None
 
@@ -2115,6 +2116,7 @@ class WholeEulerCFMGraphWrapper:
             query_bucket_frames=self.query_widths,
             ragged_body=self.ragged_body,
             modulation_fn=self.modulation_fn,
+            max_companions=0,
         )
         peer._capture_stream = torch.cuda.Stream(device=self.device)
         peer._capture_pool = torch.cuda.graph_pool_handle()
