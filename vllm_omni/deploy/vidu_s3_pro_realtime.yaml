@@ -11,8 +11,7 @@ stages:
     engine_backend: vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine
     step_execution: true
     streaming_output: true
-    parallel_config:
-      tensor_parallel_size: 4
+    tensor_parallel_size: 4
     default_sampling_params:
       num_inference_steps: 1
       fps: 24
