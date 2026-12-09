@@ -133,7 +133,6 @@ def test_other_attention_routes_do_not_build_dense_mask(varlen, mask_capable):
 def test_uniform_dense_matches_independent_attention(
     monkeypatch, chunks_per_row, text_lens, stream_order, padding_value
 ):
-    # Two image rows belong to one request. Attention still isolates each row.
     batch, chunk_size, dim = 3, 4, 8
     image_len = chunks_per_row * chunk_size
     layout = AttentionLayout(
@@ -155,7 +154,6 @@ def test_uniform_dense_matches_independent_attention(
     streams = {}
     for name in stream_order:
         rows, width = (batch * chunks_per_row, chunk_size) if name == "image" else (batch, padded[name])
-        # Q/K/V views have the same non-contiguous strides as a fused projection.
         qkv = torch.randn(rows, width, 8, dim, generator=generator)
         if name != "image" and padding_value is not None:
             for row, length in enumerate(lengths[name]):
