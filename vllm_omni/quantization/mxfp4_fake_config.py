@@ -23,12 +23,6 @@ _MXFP4_BLOCK_SIZE = 32
 _MXFP4_TORCH_CHUNK_ROWS = 64
 
 
-def _mxfp4_c7_qdq_chunk(chunk: torch.Tensor) -> torch.Tensor:
-    elements, exponent = c7_elements_and_exponents(chunk)
-    blocks = elements.reshape(*exponent.shape, _MXFP4_BLOCK_SIZE)
-    return (blocks * torch.exp2(exponent).unsqueeze(-1)).reshape(chunk.shape)
-
-
 def _mxfp4_c7_qdq(x: torch.Tensor) -> torch.Tensor:
     """Per-32-block C7 QDQ without silently promoting BF16 to FP32.
 
@@ -47,7 +41,10 @@ def _mxfp4_c7_qdq(x: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(flat)
     for start in range(0, flat.shape[0], _MXFP4_TORCH_CHUNK_ROWS):
         stop = min(start + _MXFP4_TORCH_CHUNK_ROWS, flat.shape[0])
-        out[start:stop].copy_(_mxfp4_c7_qdq_chunk(flat[start:stop]))
+        chunk = flat[start:stop]
+        elements, exponent = c7_elements_and_exponents(chunk)
+        blocks = elements.reshape(*exponent.shape, _MXFP4_BLOCK_SIZE)
+        out[start:stop].copy_((blocks * torch.exp2(exponent).unsqueeze(-1)).reshape(chunk.shape))
     return out.reshape(x.shape).to(orig_dtype)
 
 
