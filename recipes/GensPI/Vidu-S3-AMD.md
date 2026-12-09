@@ -7,7 +7,8 @@ audio-driven character video and Editing for reference-guided editing of a
 source video. This recipe runs the Mini variants (`avatar-mini`,
 `editing-mini`, dense INT8 backbone) offline through `Omni` on one AMD
 Instinct MI325X (`gfx942`, 256 GiB). The T5Gemma text encoder stays on the
-same GPU. MI300X shares the `gfx942` code path but was not measured. The Pro
+same GPU. MI300X shares the `gfx942` code path; the end-to-end runs below
+were not repeated on it. The Pro
 variants (MoE W4A8, TP4) were not validated on ROCm.
 
 ROCm uses the same Triton kernels and PyTorch scaled dot-product attention as
@@ -97,16 +98,18 @@ ffmpeg -v error -xerror -i avatar.mp4 -f null -
 ```
 
 The GPU kernel tests compare the INT8 GEMM, attention, and rotary kernels with
-reference implementations:
+reference implementations. They need the `dev` extra of this checkout:
 
 ```bash
+pip install -e ".[dev]"
 pytest -v tests/diffusion/models/vidu_s3/test_kernels.py
 ```
 
 ## Validated output
 
-The runs used the public inputs of the MUSA validation
-([release assets](https://github.com/yeahdongcn/vllm-omni/releases/tag/vidu-s3-perf-evidence):
+The runs used the public A/B benchmark assets of
+[#11900](https://github.com/vllm-project/vllm-omni/pull/11900)
+([release](https://github.com/yeahdongcn/vllm-omni/releases/tag/vidu-s3-perf-evidence):
 `portrait.png`, `speech_48k.wav`, `source_24fps.mp4`, `reference.png`), the
 `384` backbone preset, and seed `42`. Each run produced a decodable H.264 MP4
 at 24 fps.
