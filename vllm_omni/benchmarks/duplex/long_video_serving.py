@@ -82,6 +82,7 @@ async def request_long_video(request, output, *, headers, pbar, total_timeout_s:
     output.start_time = time.perf_counter()
     output.tpot_measured = False
     output.long_video_events = []
+    result: dict = {}
     try:
         result = await asyncio.wait_for(
             run_video_question(
@@ -94,9 +95,19 @@ async def request_long_video(request, output, *, headers, pbar, total_timeout_s:
                 extra_body=dict(request.extra_body or {}),
                 headers=headers,
                 events=output.long_video_events,
+                completed_result=result,
             ),
             timeout=total_timeout_s,
         )
+    except TimeoutError:
+        if result:
+            result["session_stats_error"] = "TimeoutError: request deadline expired while collecting session stats"
+        else:
+            output.timed_out = True
+            output.error = traceback.format_exc()
+    except Exception:
+        output.error = traceback.format_exc()
+    if result and not output.error:
         output.generated_text = result["text"]
         output.output_tokens = result["output_tokens"]
         output.duplex_request_metrics = result["request_metrics"]
@@ -106,11 +117,6 @@ async def request_long_video(request, output, *, headers, pbar, total_timeout_s:
         output.ttft = (metric_mean(result["session_metrics"].get("ttft_ms")) or 0.0) / 1000
         output.success = True
         output.long_video_result = result
-    except TimeoutError:
-        output.timed_out = True
-        output.error = traceback.format_exc()
-    except Exception:
-        output.error = traceback.format_exc()
     output.latency = time.perf_counter() - output.start_time
     if pbar:
         pbar.update(1)

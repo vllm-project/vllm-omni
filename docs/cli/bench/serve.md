@@ -1077,8 +1077,9 @@ not be used as the corrected workload's performance reference.
 
 `ovo-bench` and `videomme-streaming` replay local videos into one persistent
 Realtime session per question. They use a session that accepts video without
-mandatory audio, such as JoyAI. Frames arrive at 1 FPS by default; each
-observation finishes before the next is submitted. Pacing lag remains visible
+mandatory audio, such as JoyAI. The default sampling target is 1 FPS. Selected
+frames are paced by their normalized source timestamps, including timestamp gaps;
+each observation finishes before the next is submitted. Pacing lag remains visible
 when inference takes longer than the input interval.
 
 Use the official [OVO annotations](https://github.com/JoeLeelyf/OVO-Bench/tree/main/data)
@@ -1117,7 +1118,12 @@ visual-only streaming QA protocol, with text answers and no subtitles or
 soundtrack; compare scores only under matching conditions.
 
 The saved benchmark JSON includes `long_video_qa`, shared duplex metrics and
-per-question results. Shared server timing fields remain unmeasured when the
+per-question results, including `input_frame_timestamps_s` for the selected frames.
+Optional session statistics are collected after the final answer completes.
+If statistics collection fails or reaches the request deadline, the completed
+answer and its client-measured timings are retained, with the failure recorded
+in `session_stats_error`. Unavailable server metrics remain unmeasured.
+Shared server timing fields remain unmeasured when the
 server supplies no timing snapshots for text-only observations.
 The standard serve-bench TTFT statistics aggregate each session's mean of
 available response timings, including per-frame observation responses.

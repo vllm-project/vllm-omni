@@ -26,6 +26,7 @@ class PreparedVideo:
     frames: tuple[Path, ...]
     duration_s: float
     sha256: str
+    timestamps_s: tuple[float, ...]
 
 
 def prepare_video(case: VideoQuestion, directory: Path, *, fps: float, max_edge: int) -> PreparedVideo:
@@ -37,6 +38,7 @@ def prepare_video(case: VideoQuestion, directory: Path, *, fps: float, max_edge:
         for block in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(block)
     paths: list[Path] = []
+    timestamps: list[float] = []
     with av.open(str(case.video)) as container:
         stream = container.streams.video[0]
         if stream.duration is not None and stream.time_base is not None:
@@ -64,9 +66,10 @@ def prepare_video(case: VideoQuestion, directory: Path, *, fps: float, max_edge:
             path = directory / f"{len(paths):06d}.png"
             image.save(path)
             paths.append(path)
+            timestamps.append(timestamp)
     if not paths or len(paths) < math.floor(end * fps):
         raise ValueError(f"Incomplete video: decoded {len(paths)} frames for {end}s at {fps} FPS")
-    return PreparedVideo(tuple(paths), end, digest.hexdigest())
+    return PreparedVideo(tuple(paths), end, digest.hexdigest(), tuple(timestamps))
 
 
 async def replay_video(
@@ -75,11 +78,11 @@ async def replay_video(
     *,
     url: str,
     model: str,
-    fps: float,
     timeout_s: float,
     extra_body: dict[str, Any],
     headers: dict[str, str] | None = None,
     events: list[dict[str, Any]] | None = None,
+    completed_result: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """At most one observation response is in flight; record any pacing lag.
 
@@ -161,8 +164,8 @@ async def replay_video(
         started = time.monotonic()
         lags: list[float] = []
         try:
-            for index, frame in enumerate(prepared.frames):
-                target = started + index / fps
+            for frame, timestamp in zip(prepared.frames, prepared.timestamps_s, strict=True):
+                target = started + timestamp
                 await asyncio.sleep(max(0, target - time.monotonic()))
                 lags.append(max(0, time.monotonic() - target))
                 await step(frame)
@@ -181,30 +184,50 @@ async def replay_video(
                 ),
                 None,
             )
-            stats = await client.get_session_stats() if capabilities.get("supports_session_stats") else None
             metrics = collect_duplex_session_metrics(
                 collector,
                 stream_start=started,
                 session_id=client.session_id,
-                session_stats=stats,
             )
-            return {
-                "text": collector.response_text(response_id),
-                "response_id": response_id,
-                "session_id": client.session_id,
-                "input_frames": len(prepared.frames),
-                "query_frame_repeated": True,
-                "input_duration_s": prepared.duration_s,
-                "video_sha256": prepared.sha256,
-                "elapsed_s": question_done - started,
-                "query_completion_ms": (question_done - question_sent) * 1000,
-                "query_ttft_ms": (first_text - question_sent) * 1000 if first_text is not None else None,
-                "pacing_max_lag_s": max(lags),
-                "pacing_mean_lag_s": sum(lags) / len(lags),
-                "request_metrics": metrics.request_metrics,
-                "session_metrics": metrics.session_metrics,
-                "output_tokens": metrics.output_tokens,
-            }
+            result = completed_result if completed_result is not None else {}
+            result.update(
+                {
+                    "text": collector.response_text(response_id),
+                    "response_id": response_id,
+                    "session_id": client.session_id,
+                    "input_frames": len(prepared.frames),
+                    "input_frame_timestamps_s": list(prepared.timestamps_s),
+                    "query_frame_repeated": True,
+                    "input_duration_s": prepared.duration_s,
+                    "video_sha256": prepared.sha256,
+                    "elapsed_s": question_done - started,
+                    "query_completion_ms": (question_done - question_sent) * 1000,
+                    "query_ttft_ms": (first_text - question_sent) * 1000 if first_text is not None else None,
+                    "pacing_max_lag_s": max(lags),
+                    "pacing_mean_lag_s": sum(lags) / len(lags),
+                    "request_metrics": metrics.request_metrics,
+                    "session_metrics": metrics.session_metrics,
+                    "output_tokens": metrics.output_tokens,
+                }
+            )
+            if capabilities.get("supports_session_stats"):
+                try:
+                    stats = await client.get_session_stats()
+                    metrics = collect_duplex_session_metrics(
+                        collector,
+                        stream_start=started,
+                        session_id=client.session_id,
+                        session_stats=stats,
+                    )
+                except Exception as exc:
+                    result["session_stats_error"] = f"{type(exc).__name__}: {str(exc) or 'session.stats.get failed'}"
+                else:
+                    result.update(
+                        request_metrics=metrics.request_metrics,
+                        session_metrics=metrics.session_metrics,
+                        output_tokens=metrics.output_tokens,
+                    )
+            return result
         finally:
             reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)
@@ -228,6 +251,7 @@ async def run_video_question(
     extra_body: dict[str, Any],
     headers: dict[str, str] | None = None,
     events: list[dict[str, Any]] | None = None,
+    completed_result: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     # This temporary directory lives until the session closes, including on
     # cancellation. Decode/resize and file IO stay off the websocket event loop.
@@ -244,11 +268,11 @@ async def run_video_question(
         return await replay_video(
             case,
             prepared,
-            fps=fps,
             url=url,
             model=model,
             timeout_s=timeout_s,
             extra_body=extra_body,
             headers=headers,
             events=events,
+            completed_result=completed_result,
         )

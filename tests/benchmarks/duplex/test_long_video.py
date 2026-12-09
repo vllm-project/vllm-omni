@@ -213,6 +213,7 @@ def test_prefix_decoder_never_exposes_future_frames(tmp_path):
     prepared = prepare_video(replace(case, end_s=1.0), directory, fps=4, max_edge=16)
     assert prepared.duration_s == 1
     assert len(prepared.frames) == 4
+    assert prepared.timestamps_s == pytest.approx((0, 0.3, 0.5, 0.8))
     for path in prepared.frames:
         with Image.open(path) as image:
             assert image.size == (16, 16)
@@ -236,15 +237,45 @@ def test_accuracy_file_failure_preserves_measurements(tmp_path, monkeypatch):
     assert report["artifact_error"] == "disk full"
 
 
-@pytest.mark.parametrize(("fail", "response_delay"), [(False, 0), (True, 0), (False, 0.6)])
+@pytest.mark.parametrize(
+    ("fail", "response_delay", "pts_gap"),
+    [(False, 0, False), (True, 0, False), (False, 0.6, False), (False, 0, True)],
+)
 @pytest.mark.parametrize("text_event", ["response.output_text.delta", "response.output_audio_transcript.delta"])
-def test_real_websocket_replay_and_cleanup(tmp_path, monkeypatch, fail, response_delay, text_event):
+def test_real_websocket_replay_and_cleanup(tmp_path, monkeypatch, fail, response_delay, pts_gap, text_event):
     annotation, _ = _annotation(tmp_path)
     (case,) = load_video_questions(annotation, tmp_path, dataset="ovo-bench")
     frame = tmp_path / "frame.png"
     Image.new("RGB", (16, 16), "red").save(frame)
-    prepared = PreparedVideo((frame, frame), 0.12, "test-digest")
-    monkeypatch.setattr("vllm_omni.benchmarks.duplex.long_video_runner.prepare_video", lambda *args, **kwargs: prepared)
+    if pts_gap:
+        from dataclasses import replace
+        from fractions import Fraction
+
+        import av
+
+        with av.open(str(case.video), "w") as container:
+            stream = container.add_stream("mpeg4", rate=80)
+            stream.width = stream.height = 32
+            stream.pix_fmt = "yuv420p"
+            stream.time_base = Fraction(1, 8000)
+            for pts in (0, 4800, 4900, 6800, 7900):
+                video_frame = av.VideoFrame.from_image(Image.new("RGB", (32, 32), "red"))
+                video_frame.pts = pts
+                video_frame.time_base = Fraction(1, 8000)
+                for packet in stream.encode(video_frame):
+                    container.mux(packet)
+            for packet in stream.encode():
+                container.mux(packet)
+        case = replace(case, end_s=1)
+        directory = tmp_path / "frames"
+        directory.mkdir()
+        prepared = prepare_video(case, directory, fps=4, max_edge=16)
+        assert prepared.timestamps_s == pytest.approx((0, 0.6, 0.6125, 0.85))
+    else:
+        prepared = PreparedVideo((frame, frame), 0.12, "test-digest", (0, 0.05))
+        monkeypatch.setattr(
+            "vllm_omni.benchmarks.duplex.long_video_runner.prepare_video", lambda *args, **kwargs: prepared
+        )
     commands = []
     events: list[dict] = []
 
@@ -294,7 +325,7 @@ def test_real_websocket_replay_and_cleanup(tmp_path, monkeypatch, fail, response
                 case,
                 url=f"http://127.0.0.1:{port}/v1/realtime",
                 model="test",
-                fps=20,
+                fps=4 if pts_gap else 20,
                 max_edge=16,
                 timeout_s=1,
                 extra_body={},
@@ -307,13 +338,16 @@ def test_real_websocket_replay_and_cleanup(tmp_path, monkeypatch, fail, response
     else:
         result = asyncio.run(exercise())
         assert result["text"] == "C"
-        assert result["input_frames"] == 2
+        assert result["input_frames"] == len(prepared.frames)
+        assert result["input_frame_timestamps_s"] == list(prepared.timestamps_s)
         if response_delay:
             assert result["elapsed_s"] > prepared.duration_s + 1
         assert 0 <= result["query_ttft_ms"] <= result["query_completion_ms"]
         appends = [when for when, event in commands if event["type"] == "input_audio_buffer.append"]
+        for sent_at, timestamp in zip(appends[:-1], prepared.timestamps_s, strict=True):
+            assert sent_at - appends[0] + 0.025 >= timestamp
         question_at = next(when for when, event in commands if event["type"] == "conversation.item.create")
-        assert question_at - appends[0] >= 0.1
+        assert question_at - appends[0] + 0.025 >= prepared.duration_s
     assert commands[-1][1]["type"] == "session.close"
     assert any(event["type"] == ("error" if fail else "response.done") for event in events)
 
@@ -346,6 +380,130 @@ def test_request_timeout_marks_failure_and_joins_cleanup(tmp_path, monkeypatch):
     assert output.timed_out
     assert "TimeoutError" in output.error
     assert cleaned == [True]
+
+
+@pytest.mark.parametrize("stats_reply", ["missing", "error", "disconnect", "ok", "deadline", "cancel"])
+def test_completed_answer_survives_session_stats_failure(tmp_path, monkeypatch, stats_reply):
+    from functools import partialmethod
+    from types import SimpleNamespace
+
+    from vllm_omni.benchmarks.duplex.long_video_serving import request_long_video
+    from vllm_omni.clients.duplex import DuplexClient
+
+    annotation, _ = _annotation(tmp_path)
+    (case,) = load_video_questions(annotation, tmp_path, dataset="ovo-bench")
+    frame = tmp_path / "frame.png"
+    Image.new("RGB", (16, 16), "red").save(frame)
+    prepared = PreparedVideo((frame,), 0.01, "test-digest", (0,))
+    monkeypatch.setattr("vllm_omni.benchmarks.duplex.long_video_runner.prepare_video", lambda *args, **kwargs: prepared)
+    monkeypatch.setattr(
+        DuplexClient,
+        "get_session_stats",
+        partialmethod(DuplexClient.get_session_stats, timeout_s=2 if stats_reply in {"deadline", "cancel"} else 0.05),
+    )
+    commands = []
+    sample = LongVideoSampleRequest(prompt="", prompt_len=0, expected_output_len=0, case=case, output_dir=tmp_path)
+
+    async def exercise():
+        stats_requested = asyncio.Event()
+
+        async def handler(socket):
+            async for raw in socket:
+                event = json.loads(raw)
+                commands.append(event["type"])
+                if event["type"] == "session.update":
+                    await socket.send(
+                        json.dumps(
+                            {
+                                "type": "session.created",
+                                "session": {
+                                    "id": "stats-test",
+                                    "capabilities": {
+                                        "optional_input_modalities": ["video", "text"],
+                                        "supports_session_stats": True,
+                                    },
+                                },
+                            }
+                        )
+                    )
+                elif event["type"] == "input_audio_buffer.commit":
+                    rid = f"response-{len(commands)}"
+                    for reply in [
+                        {"type": "response.created", "response": {"id": rid}},
+                        {"type": "response.output_text.delta", "response_id": rid, "delta": "C"},
+                        {"type": "response.done", "response": {"id": rid, "status": "completed"}},
+                    ]:
+                        await socket.send(json.dumps(reply))
+                elif event["type"] == "session.stats.get":
+                    stats_requested.set()
+                    if stats_reply == "error":
+                        await socket.send(
+                            json.dumps(
+                                {
+                                    "type": "error",
+                                    "related_event_id": event["event_id"],
+                                    "error": {"message": "stats unavailable"},
+                                }
+                            )
+                        )
+                    elif stats_reply == "disconnect":
+                        await socket.close()
+                    elif stats_reply == "ok":
+                        await socket.send(
+                            json.dumps(
+                                {
+                                    "type": "session.stats",
+                                    "request_event_id": event["event_id"],
+                                    "stats": {"turns": []},
+                                }
+                            )
+                        )
+                elif event["type"] == "session.close":
+                    await socket.send(json.dumps({"type": "session.closed"}))
+
+        async with websockets.serve(handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            request = SimpleNamespace(
+                long_video_sample=sample,
+                api_url=f"http://127.0.0.1:{port}/v1/realtime",
+                model="test",
+                model_name=None,
+                extra_body={},
+            )
+            task = asyncio.create_task(
+                request_long_video(
+                    request,
+                    MixRequestFuncOutput(),
+                    headers={},
+                    pbar=None,
+                    total_timeout_s=0.5 if stats_reply == "deadline" else 5,
+                )
+            )
+            if stats_reply == "cancel":
+                await asyncio.wait_for(stats_requested.wait(), timeout=2)
+                task.cancel()
+            return await task
+
+    if stats_reply == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(exercise())
+        assert "session.stats.get" in commands
+        return
+    output = asyncio.run(exercise())
+    assert output.success and not output.timed_out
+    assert output.generated_text == "C"
+    assert "session.stats.get" in commands
+    result = output.long_video_result
+    assert 0 <= result["query_ttft_ms"] <= result["query_completion_ms"]
+    if stats_reply == "ok":
+        assert "session_stats_error" not in result
+    else:
+        assert result["session_stats_error"]
+    report = finalize_long_video([sample], [output])
+    assert report["completed"] == report["valid_answers"] == report["correct"] == 1
+    saved = json.loads((tmp_path / "ovo-bench/0000-37/result.json").read_text())
+    assert saved.get("session_stats_error") == result.get("session_stats_error")
+    assert (tmp_path / "ovo-bench/0000-37/.done").is_file()
 
 
 @pytest.mark.parametrize("dataset", ["ovo-bench", "videomme-streaming"])
