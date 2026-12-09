@@ -31,6 +31,7 @@ from .utils import (
     ViduS3EditingBackboneRequest,
     gather_sequence,
     heads_to_sequence,
+    resolve_gpu_device,
     sequence_counts,
     sequence_to_heads,
     split_sequence,
@@ -67,7 +68,7 @@ class ViduS3DenseBackbone(nn.Module):
         if gemm_backend not in self.ALLOWED_GEMM_BACKENDS:
             raise ValueError(f"Mini gemm_backend must be 'int8' or 'bf16', got {gemm_backend!r}")
         self.task, self.gemm_backend = task, gemm_backend
-        self.device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device or "cuda")
+        self.device = resolve_gpu_device(device)
         if dtype != torch.bfloat16 and not (isinstance(dtype, str) and dtype.lower() == "bf16"):
             raise ValueError("Mini requires BF16 activations")
         self.dtype = torch.bfloat16
@@ -190,12 +191,20 @@ class ViduS3DenseBackbone(nn.Module):
         self.reset()
 
     @torch.inference_mode()
-    @torch.autocast("cuda", enabled=False)
     def infer(
         self,
         request: ViduS3AvatarBackboneRequest | ViduS3EditingBackboneRequest,
         *,
         ar_kv: ARDiffusionSegmentedKVState | None = None,
+    ) -> Tensor:
+        with torch.autocast(self.device.type, enabled=False):
+            return self._infer_impl(request, ar_kv=ar_kv)
+
+    def _infer_impl(
+        self,
+        request: ViduS3AvatarBackboneRequest | ViduS3EditingBackboneRequest,
+        *,
+        ar_kv: ARDiffusionSegmentedKVState | None,
     ) -> Tensor:
         if self.task == "editing":
             return self.infer_editing(request, ar_kv=ar_kv)

@@ -36,6 +36,7 @@ from .utils import (
     gather_sequence,
     heads_to_sequence,
     reduce_scatter_sequence,
+    resolve_gpu_device,
     sequence_counts,
     split_sequence,
 )
@@ -70,7 +71,7 @@ class ViduS3MoEBackbone(nn.Module):
         if dtype != torch.bfloat16 and not (isinstance(dtype, str) and dtype.lower() == "bf16"):
             raise ValueError("Pro requires BF16 activations")
         self.task, self.dtype = task, torch.bfloat16
-        self.device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device or "cuda")
+        self.device = resolve_gpu_device(device)
         avatar = task == "avatar"
         if timesteps is None:
             timesteps = (0.0, 0.75, 0.953125, 1.0) if avatar else (0.0, 0.75, 1.0)
