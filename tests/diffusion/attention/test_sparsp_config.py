@@ -25,7 +25,7 @@ def test_sparsp_parses_routing(routing):
         "demand_planner": "torch",
         "placement": "none",
     }
-    assert attention.resolve_with_source("ltx2.audio_self", "self")[0] is None
+    assert attention.resolve_with_source("self", "self")[0] is None
 
 
 def test_sparsp_requires_its_backend():

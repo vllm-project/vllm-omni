@@ -171,6 +171,15 @@ class TestPipelineArgumentsHandling:
 
         assert calls == []
 
+    def test_default_sparsp_points_to_per_role_config(self):
+        calls: list[str] = []
+        adapter = self._make_adapter("SPARSP_ATTN", calls.append)
+
+        with pytest.raises(ValueError, match="per_role for ltx.video_self or hunyuan_video.video_joint"):
+            adapter._set_attention_backend()
+
+        assert calls == []
+
     def test_failed_explicit_backend_does_not_fallback_to_native(self):
         calls: list[str] = []
 

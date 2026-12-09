@@ -442,6 +442,17 @@ def test_ltx_rejects_unsupported_sp_before_component_initialization(pipeline_cls
         pipeline_cls(od_config=od_config)
 
 
+def test_ltx_default_sparsp_points_to_per_role_config():
+    od_config = SimpleNamespace(
+        model="unused",
+        parallel_config=SimpleNamespace(ring_degree=2),
+        diffusion_attention_config={"default": {"backend": "SPARSP_ATTN"}},
+    )
+
+    with pytest.raises(ValueError, match="per_role for ltx2.video_self"):
+        LTX2Pipeline(od_config=od_config)
+
+
 def test_ltx23_checkpoint_selects_version_specific_one_stage_profile(tmp_path, monkeypatch):
     from vllm_omni.diffusion.models.ltx2 import ltx2_runtime
 

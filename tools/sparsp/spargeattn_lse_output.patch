@@ -80,7 +80,7 @@ index 3e6b13b..4fb6af7 100644
 +++ b/setup.py
 @@ -52 +52 @@ def get_instantiations(src_dir: str):
 -SUPPORTED_ARCHS = {"8.0", "8.6", "8.7", "8.9", "9.0"}
-+SUPPORTED_ARCHS = {"8.0", "8.6", "8.7", "8.9", "9.0", "12.0"}
++SUPPORTED_ARCHS = {"8.0", "8.6", "8.7", "8.9"}
 @@ -55 +55 @@ SUPPORTED_ARCHS = {"8.0", "8.6", "8.7", "8.9", "9.0"}
 -CXX_FLAGS = ["-g", "-O3", "-fopenmp", "-lgomp", "-std=c++17", "-DENABLE_BF16"]
 +CXX_FLAGS = ["-g", "-O3", "-fopenmp", "-lgomp", "-DENABLE_BF16"]

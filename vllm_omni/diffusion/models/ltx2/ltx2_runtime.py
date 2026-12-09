@@ -266,6 +266,11 @@ class LTXRuntime(
         ring_degree = getattr(parallel_config, "ring_degree", 1)
         allgather_degree = getattr(parallel_config, "allgather_degree", 1)
         attention = parse_attention_config(getattr(od_config, "diffusion_attention_config", None))
+        if attention.default is not None and attention.default.backend.upper() == "SPARSP_ATTN":
+            raise ValueError(
+                "SPARSP_ATTN cannot be the default attention backend. Set it in "
+                "diffusion_attention_config.per_role for ltx2.video_self."
+            )
         video_spec = attention.per_role.get("ltx2.video_self")
         use_sparsp = video_spec is not None and video_spec.backend.upper() == "SPARSP_ATTN"
         if use_sparsp:

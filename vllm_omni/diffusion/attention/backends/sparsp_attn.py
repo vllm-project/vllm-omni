@@ -163,7 +163,9 @@ class SparSPAttentionImpl(AttentionImpl):
             raise ValueError("SparSP configured Ring degree does not match the process-group owner")
         executor = owner.resources.get_or_create(
             self._key,
-            lambda: SparseRingExecutor(self.config, owner.ring_group, self.num_heads, self.head_size, query.device),
+            lambda: SparseRingExecutor(
+                self.config, owner.ring_group, owner.cpu_group, self.num_heads, self.head_size, query.device
+            ),
         )
         if executor.device != query.device:
             raise ValueError("SparSP executor cannot change its owning CUDA device")

@@ -443,6 +443,11 @@ class DiffusersAdapterPipeline(nn.Module, DiffusionPipelineProfilerMixin):
                     f"{attention_backend_config} was explicitly selected, but Diffusers adapters do not "
                     "provide a binding for this vLLM-Omni backend. Select TORCH_SDPA or a Diffusers-native backend."
                 )
+            case "SPARSP_ATTN":
+                raise ValueError(
+                    "SPARSP_ATTN cannot be the default attention backend. Set it in "
+                    "diffusion_attention_config.per_role for ltx.video_self or hunyuan_video.video_joint."
+                )
             case _:
                 raise ValueError(f"Invalid Diffusers attention backend: {attention_backend_config}.")
 

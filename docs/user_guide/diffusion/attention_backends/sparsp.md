@@ -38,7 +38,8 @@ contiguous ownership at 384×768 and periodic ownership at 768×1536.
 
 Set `parallel_config.ring_degree` to the number of ranks and
 `enforce_eager` to true. In `diffusion_attention_config`, configure the
-role for the pipeline you are running.
+role for the pipeline you are running. `SPARSP_ATTN` is per-role only: do not
+pass it to `--diffusion-attention-backend`, which sets the default for every role.
 
 | Pipeline | Attention role | Token handling |
 | --- | --- | --- |
@@ -73,7 +74,8 @@ Build the pinned Apache-2.0
 [SpargeAttn revision](https://github.com/thu-ml/SpargeAttn/tree/bdad543f15cd8e437852fbf10fa6bcf73d923e02)
 against Omni's PyTorch and CUDA installation. The patch builds a separate
 `spas_sparsp` package with caller-owned LSE and current-stream launches.
-Set the architecture to match your GPU.
+The backend runs only on compute capability 8.x GPUs, so set
+`TORCH_CUDA_ARCH_LIST` to 8.0, 8.6, 8.7 or 8.9 to match yours.
 
 ```bash
 git clone --branch return_lse https://github.com/thu-ml/SpargeAttn.git

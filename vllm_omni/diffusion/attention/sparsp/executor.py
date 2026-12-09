@@ -12,6 +12,7 @@ from vllm_omni.diffusion.attention.sparsp.kernels import kv_block_bytes, merge_p
 from vllm_omni.diffusion.attention.sparsp.provider import SpargeProvider
 from vllm_omni.diffusion.attention.sparsp.selection import cdf_block_mask
 from vllm_omni.diffusion.distributed.comm import RingComm
+from vllm_omni.diffusion.distributed.utils import sync_stage_errors
 from vllm_omni.platforms import current_omni_platform
 
 
@@ -28,8 +29,16 @@ def peer_hops(rank: int, world: int, slots: int) -> tuple[PeerHop, ...]:
 class SparseRingExecutor:
     """Own one geometry's scratch and peer slots within a Ring group."""
 
-    def __init__(self, config: SparSPSpec, group: dist.ProcessGroup, heads: int, dim: int, device: torch.device):
-        self.config, self.group, self.device = config, group, device
+    def __init__(
+        self,
+        config: SparSPSpec,
+        group: dist.ProcessGroup,
+        cpu_group: dist.ProcessGroup,
+        heads: int,
+        dim: int,
+        device: torch.device,
+    ):
+        self.config, self.group, self.cpu_group, self.device = config, group, cpu_group, device
         self.heads, self.dim = heads, dim
         self.world, self.rank = dist.get_world_size(group), dist.get_rank(group)
         self.provider = SpargeProvider(config, heads, device)
@@ -47,7 +56,26 @@ class SparseRingExecutor:
     def _buffers(self, tokens: int, wire_dtype: torch.dtype) -> None:
         if tokens == self.tokens and wire_dtype == self.wire_dtype:
             return
-        current_omni_platform.synchronize()
+        try:
+            # Agree on the result: a peer that allocated must not enter the K/V exchange alone.
+            status = torch.zeros(1, dtype=torch.int32)
+            with sync_stage_errors("SparSP buffer allocation", self.cpu_group, status):
+                current_omni_platform.synchronize()
+                self._release_buffers()
+                self._allocate_buffers(tokens, wire_dtype)
+        except BaseException:
+            self._release_buffers()
+            raise
+        self.tokens = tokens
+        self.wire_dtype = wire_dtype
+
+    def _release_buffers(self) -> None:
+        for name in ("partials", "lses", "key", "key_scale", "value", "send", "receive", "_sent", "rotations"):
+            self.__dict__.pop(name, None)
+        self.tokens = 0
+        self.wire_dtype = None
+
+    def _allocate_buffers(self, tokens: int, wire_dtype: torch.dtype) -> None:
         shape = (1, self.heads, tokens, self.dim)
         self.partials = torch.empty((self.world, *shape), device=self.device, dtype=torch.float16)
         self.lses = torch.empty((self.world, 1, self.heads, tokens), device=self.device, dtype=torch.float32)
@@ -64,8 +92,6 @@ class SparseRingExecutor:
                 tuple(torch.empty(shape, device=self.device, dtype=wire_dtype) for _ in range(2))
                 for _ in range(min(2, self.world - 1))
             ]
-        self.tokens = tokens
-        self.wire_dtype = wire_dtype
 
     def _select(self, q: torch.Tensor, k: torch.Tensor, scale: float) -> torch.Tensor:
         blocks = self.tokens // 64
@@ -221,14 +247,16 @@ class SparseRingExecutor:
 
     def __call__(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, scale: float) -> torch.Tensor:
         if self._closed or self._poisoned:
-            raise RuntimeError("SparSP executor is closed or poisoned")
+            raise RuntimeError("SparSP executor is closed or failed in an earlier call; restart the workers")
         current = torch.cuda.current_stream(self.device)
         self.compute.wait_stream(current)
         for tensor in (query, key, value):
             tensor.record_stream(self.compute)
+        buffers_ready = False
         try:
             with torch.cuda.stream(self.compute):
                 self._buffers(query.shape[1], key.dtype)
+                buffers_ready = True
                 q = self._compute_input(query.transpose(1, 2))
                 k, v = key.transpose(1, 2), value.transpose(1, 2)
                 local_k = self._compute_input(k)
@@ -247,8 +275,10 @@ class SparseRingExecutor:
             current.wait_stream(self.compute)
             result.record_stream(current)
             return result
-        except BaseException:
-            self._poisoned = True
+        except BaseException as error:
+            # Every rank reports a buffer OOM before any K/V exchange, so the next call can retry.
+            # Later failures may leave peers mid-exchange on this group, which a new executor would reuse.
+            self._poisoned = buffers_ready or not isinstance(error, torch.OutOfMemoryError)
             raise
 
     def close(self) -> None:
