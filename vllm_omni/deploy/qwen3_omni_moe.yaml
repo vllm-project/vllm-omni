@@ -116,6 +116,7 @@ platforms:
           code_predictor_fused_sampling: true
           code_predictor_fused_seeded_uniforms: true
           codec_cudnn_benchmark: true
+          codec_time_major_conv: true
           codec_state_slots: 32
           talker_text_projection_cache: true
           talker_text_projection_verify_hits: 64

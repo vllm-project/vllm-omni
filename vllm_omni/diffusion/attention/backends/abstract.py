@@ -324,6 +324,7 @@ class VideoTokenLayout:
     latent_grid: tuple[int, int, int] | None = None
     used_len: int | None = None
     video_spans: tuple[VideoTokenSpan, ...] = ()
+    pre_rearranged: bool = False
 
 
 @dataclass(frozen=True, slots=True)
