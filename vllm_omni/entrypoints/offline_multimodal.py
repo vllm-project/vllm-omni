@@ -137,6 +137,7 @@ def _save_output(output: OmniRequestOutput, directory: Path) -> str | None:
     elif output.final_output_type == "audio":
         mm = output.multimodal_output
         if not mm or "audio" not in mm:
+            print(f"Request ID: {output.request_id}, produced no audio to save")
             return None
         path = directory / f"output_{output.request_id}.wav"
         sample_rate = resolve_audio_sample_rate(mm)

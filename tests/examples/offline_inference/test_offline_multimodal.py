@@ -217,7 +217,9 @@ def test_audio_save_errors_do_not_skip_stop_profile(error_source, monkeypatch, t
         (tmp_path / "output_fail.wav").mkdir()
     with pytest.raises(OSError, match="output_fail.wav"):
         offline_multimodal.run_multimodal(args, "qwen2_5_omni", [Mock()])
-    assert "Failed writing audio file" in capsys.readouterr().out
+    captured_out = capsys.readouterr().out
+    assert "Request ID: empty, produced no audio to save" in captured_out
+    assert "Failed writing audio file" in captured_out
     assert (tmp_path / "after.txt").read_text().endswith("next\n")
     engine.start_profile.assert_called_once_with(stages=None)
     engine.stop_profile.assert_called_once_with(stages=None)

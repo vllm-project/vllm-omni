@@ -373,22 +373,24 @@ def _save_outputs(outputs: Iterable[OmniRequestOutput], output_dir: str) -> list
         elif output.final_output_type == "audio":
             request_id = output.request_id
             mm = output.outputs[0].multimodal_output
-            if mm and "audio" in mm:
-                audio = mm["audio"]
-                sr_raw = mm.get("sr", 44100)
-                sample_rate = int(sr_raw.item() if hasattr(sr_raw, "item") else sr_raw)
-                audio_numpy = audio.float().squeeze().cpu().numpy()
-                output_wav = os.path.join(output_dir, f"{request_id}.wav")
-                try:
-                    sf.write(output_wav, audio_numpy, samplerate=sample_rate, format="WAV")
-                except (OSError, sf.LibsndfileError) as error:
-                    print(f"Failed writing audio file {output_wav}: {error}")
-                    failures.append(f"{output_wav}: {error}")
-                    continue
-                print(
-                    f"Request ID: {request_id}, audio saved to {output_wav} "
-                    f"({len(audio_numpy) / sample_rate:.2f}s, {sample_rate}Hz)"
-                )
+            if not mm or "audio" not in mm:
+                print(f"Request ID: {request_id}, produced no audio to save")
+                continue
+            audio = mm["audio"]
+            sr_raw = mm.get("sr", 44100)
+            sample_rate = int(sr_raw.item() if hasattr(sr_raw, "item") else sr_raw)
+            audio_numpy = audio.float().squeeze().cpu().numpy()
+            output_wav = os.path.join(output_dir, f"{request_id}.wav")
+            try:
+                sf.write(output_wav, audio_numpy, samplerate=sample_rate, format="WAV")
+            except (OSError, sf.LibsndfileError) as error:
+                print(f"Failed writing audio file {output_wav}: {error}")
+                failures.append(f"{output_wav}: {error}")
+                continue
+            print(
+                f"Request ID: {request_id}, audio saved to {output_wav} "
+                f"({len(audio_numpy) / sample_rate:.2f}s, {sample_rate}Hz)"
+            )
     return failures
 
 
