@@ -1,0 +1,20 @@
+{
+  "parent": "c679df33297e312410e36b4a63636bccf0e810bf",
+  "candidate": "b1ef063a03da6f8d42d4794b8ae5e9796317ba23",
+  "hypothesis": "A previous full Seed-TTS C64 CFM trace records 4,261 valid rows with 50 frames. PyTorch CUDA direct-copy kernels account for about 16% and 18% of summed device kernel durations in two diagnostic snapshots. Individual copy kernels were not attributed to a specific callsite. Screen the existing checked, strided KV plane copy on shorter spans with the FP16 and head dimension used by this model.",
+  "controlled_shapes": "5 Euler steps, 16 DiT layers, split K/V and CFG rows, 8 heads, 64 FP16 elements per head. Measure copying into the graph and back into request-owned storage at 8, 16, 24, 32, 42, 50, 64, 80, 94, 96, 100 and 300 frames, in native, Triton, Triton, native order. Record the median of 24 CUDA-event observations per measurement.",
+  "admission": "Require exact equality and all 5 targeted CUDA boundary and neighboring-storage tests to pass. Require positive mean-pair reduction in each direction for all 8 sampled widths between 16 and 94. At the dominant 50-frame width, require at least 5% reduction in both directions. A failing screen is recorded without running a service on this arm.",
+  "conditional_service_order": [
+    "r3balance",
+    "r3parent",
+    "r3extend",
+    "r3kv",
+    "r3stock",
+    "r3stock-confirm",
+    "r3kv-confirm",
+    "r3extend-confirm",
+    "r3parent-confirm",
+    "r3balance-confirm"
+  ],
+  "measurement": "If admitted, insert the copy-only candidate in the reserved symmetric positions. All other visits and comparisons keep their original relative order. Apply the same warmups, client, configuration, hardware, count, C64, scoring and forward/reverse quality and timing gates. The candidate is an independent direct child of the PR head with no affinity or HiFT changes. Report a miss as well as a gain."
+}
