@@ -150,8 +150,8 @@ Packing preserves each parameter and buffer's physical layout, including
 strides. Loader-provided transforms may change strides but must preserve shape.
 A transform that changes dtype is applied when the plan is realized, so that
 tensor is a materialized host copy rather than an mmap view and costs host
-memory for its full size (about 0.17 GB in FP32 for the rank-8 AdaLN tensors
-of a MiniMax-H3 single file); transforms that keep the dtype stay deferred to
+memory for its full size (for a MiniMax-H3 single file, the FP32 targets are
+mainly the rank-8 AdaLN tensors, about 0.17 GB); transforms that keep the dtype stay deferred to
 bounded staging. Invalid transforms raise before the source weights are
 released.
 

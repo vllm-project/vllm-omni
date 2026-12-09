@@ -655,9 +655,9 @@ vllm-omni serve /models/10eros-max/10Eros_Max_h3_TURBO-hybrid_beta5.safetensors 
   rejected at load time. The exact AdaLN sidecar cache (below) is disabled for
   single files; the runtime AdaLN cache still applies.
 - Validated profiles: TP2 + distributed layerwise offload (the command above),
-  and one GPU with `--num-gpus 1 --diffusion-offload-config
+  and one GPU with `--num-gpus 1 --enforce-eager --diffusion-offload-config
   '{"mode":"layer","components":["dit","text_encoder"]}'` (about 13 GiB peak
-  HBM at 640×352). File-backed DiT offload is rejected at startup for single
+  HBM for T2VA and FL2VA at 640×352). File-backed DiT offload is rejected at startup for single
   files.
 
 In the [disaggregated deployments](MiniMax-H3-Disaggregated.md), the DiT
