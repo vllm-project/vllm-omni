@@ -265,15 +265,24 @@ def test_duplex_mrv2_profile_npu_full_mrv2(monkeypatch) -> None:
     assert vocoder.yaml_engine_args["async_scheduling"] is False
 
 
-def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
-    config, stages = _resolve_stages(monkeypatch, "npu", "minicpmo_4_5_2gpu.yaml")
+@pytest.mark.parametrize(
+    ("deploy_name", "mode"), [("minicpmo_4_5_2device.yaml", "duplex"), ("minicpmo_4_5_2device_turn.yaml", "turn")]
+)
+def test_two_card_deploy_inherits_common_npu_settings(monkeypatch, deploy_name, mode) -> None:
+    config, stages = _resolve_stages(monkeypatch, "npu", deploy_name)
+    assert config.session_mode == mode
     thinker, talker, vocoder = stages
+    assert thinker.yaml_engine_args["enable_prefix_caching"] is (mode == "turn")
     assert thinker.yaml_engine_args["max_model_len"] == 40960
     assert thinker.yaml_engine_args["kv_cache_memory_bytes"] == 16 * 2**30
     thinker_options = thinker.yaml_engine_args["additional_config"]
     assert thinker_options["encoder_max_npu_graphs"] == 4
     assert thinker.yaml_engine_args["hf_overrides"]["rope_parameters"]["rope_type"] == "yarn"
-    assert "per_request_rope" not in thinker_options
+    if mode == "turn":
+        assert thinker_options["per_request_rope"] is False
+        assert talker.yaml_engine_args["additional_config"]["replica_routing_policy"] == "alternate"
+    else:
+        assert "per_request_rope" not in thinker_options
     assert thinker_options["vision_resampler_max_frames"] == 16
     assert thinker.yaml_engine_args["interleave_mm_strings"] is True
     assert thinker.yaml_engine_args["media_io_kwargs"]["video"] == {"fps": 1, "num_frames": 128}
@@ -304,6 +313,8 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch) -> None:
     assert extra.keys().isdisjoint(coalescing)
     vocoder_options = vocoder.yaml_engine_args["additional_config"]
     assert vocoder_options["replica_routing_policy"] == "adaptive_secondary"
+    if mode == "turn":
+        assert vocoder_options["code2wav_secondary_max_inflight"] == 12
     assert {key: vocoder_options[key] for key in coalescing} == coalescing
 
 
@@ -384,7 +395,7 @@ def test_single_card_code2wav_allows_async_scheduling_override(monkeypatch) -> N
 
 def test_legacy_options_override_inherited_new_names(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(current_omni_platform, "device_name", "npu")
-    base = Path(get_deploy_config_path("minicpmo_4_5_2gpu.yaml"))
+    base = Path(get_deploy_config_path("minicpmo_4_5_2device.yaml"))
     deploy = tmp_path / "legacy-options.yaml"
     deploy.write_text(
         f"base_config: {base.as_posix()}\n"
@@ -394,7 +405,7 @@ def test_legacy_options_override_inherited_new_names(monkeypatch, tmp_path) -> N
         "      - stage_id: 0\n"
         "        engine_extras:\n"
         "          additional_config:\n"
-        "            minicpmo_request_rope: false\n"
+        "            enable_per_request_rope: false\n"
         "      - stage_id: 2\n"
         "        additional_config:\n"
         "          minicpmo_talker_replica_route: half\n"
@@ -421,6 +432,7 @@ def test_legacy_options_override_inherited_new_names(monkeypatch, tmp_path) -> N
     [
         ({"generation_min_batch_size": 4}, "adaptive_secondary"),
         ({"replica_routing_policy": "default"}, "default"),
+        ({"replica_routing_policy": None}, "adaptive_secondary"),
         ({"minicpmo_vocoder_replica_route": "default"}, "default"),
     ],
 )
@@ -442,9 +454,20 @@ def test_legacy_global_routing_options_keep_stage_ownership(stage_options, expec
     assert overrides["stage_2_additional_config"] == {**expected, "replica_routing_policy": expected_route}
 
 
-@pytest.mark.parametrize(("cards", "code2wav_device"), [(2, "1"), (3, "2")])
-def test_multigpu_deploy_inherits_cuda_serving_defaults(monkeypatch, cards, code2wav_device) -> None:
-    config, stages = _resolve_stages(monkeypatch, "cuda", f"minicpmo_4_5_{cards}gpu.yaml")
+@pytest.mark.parametrize(("canonical", "expected"), [(None, "half"), ("alternate", "alternate")])
+def test_global_legacy_route_falls_back_from_null_canonical(canonical, expected) -> None:
+    overrides = normalize_pipeline_cli_overrides(
+        MINICPMO_4_5_PIPELINE,
+        {"additional_config": {"minicpmo_talker_replica_route": "half", "replica_routing_policy": canonical}},
+    )
+    assert overrides["stage_1_additional_config"] == {"replica_routing_policy": expected}
+
+
+@pytest.mark.parametrize(
+    ("deploy_name", "code2wav_device"), [("minicpmo_4_5_2device.yaml", "1"), ("minicpmo_4_5_3gpu.yaml", "2")]
+)
+def test_multigpu_deploy_inherits_cuda_serving_defaults(monkeypatch, deploy_name, code2wav_device) -> None:
+    config, stages = _resolve_stages(monkeypatch, "cuda", deploy_name)
     thinker, talker, vocoder = stages
     assert config.duplex_session.max_sessions == 16
     assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [64, 64, 16]
@@ -467,7 +490,7 @@ def test_two_card_deploy_accepts_single_vocoder_stage_override(monkeypatch) -> N
     monkeypatch.setattr(current_omni_platform, "device_name", "npu")
     config = VllmOmniConfig.from_pipeline_config(
         MINICPMO_4_5_PIPELINE,
-        user_deploy_config=load_deploy_config(get_deploy_config_path("minicpmo_4_5_2gpu.yaml")),
+        user_deploy_config=load_deploy_config(get_deploy_config_path("minicpmo_4_5_2device.yaml")),
         cli_overrides={"stage_2_devices": "0", "stage_2_num_replicas": 1},
     )
     assert [(s.runtime_config.devices, s.runtime_config.num_replicas) for s in config.stage_configs] == [
@@ -543,7 +566,7 @@ def test_platform_connector_overlay_preserves_inherited_options(tmp_path, monkey
         ("npu", _DEPLOY, {}, "mr1", False),
         ("npu", _DEPLOY, {"stage_0_additional_config": {COLOCATED_NPU_DUPLEX_KEY: False}}, "default", False),
         ("npu", _DEPLOY, {"stage_2_devices": "1"}, "default", False),
-        ("npu", "minicpmo_4_5_2gpu.yaml", {}, "default", False),
+        ("npu", "minicpmo_4_5_2device.yaml", {}, "default", False),
         ("cuda", _DEPLOY, {}, "default", False),
     ],
 )

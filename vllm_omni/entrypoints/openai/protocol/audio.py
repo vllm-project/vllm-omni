@@ -26,6 +26,12 @@ _MAX_EMBEDDING_DIM = 8192
 # the adapter checks the deployed model's exact codebook count and lengths.
 _MAX_REF_AUDIO_CODEBOOKS = 64
 _MAX_REF_AUDIO_CODE_FRAMES = 1 << 16
+# The speech request and the WebSocket session config share the Qwen3-TTS text_lead field.
+_TEXT_LEAD_DESCRIPTION = (
+    "Qwen3-TTS CustomVoice with non_streaming_mode=false only: place the first k text "
+    "tokens before codec BOS, the prompt layout of checkpoints trained with a text lead. "
+    "At most the text's token count plus one. 0 or null keeps the stock streaming layout."
+)
 
 SUPPORTED_AUDIO_FORMATS: frozenset[str] = frozenset({"wav", "pcm", "flac", "mp3", "opus"})
 SUPPORTED_CHAT_AUDIO_FORMATS: frozenset[str] = SUPPORTED_AUDIO_FORMATS | {"pcm16"}
@@ -222,10 +228,17 @@ class OpenAICreateSpeechRequest(BaseModel):
         default=None,
         ge=_INT64_MIN,
         le=_INT64_MAX,
-        description="Random seed for reproducible generation. An explicitly set seed isolates the "
-        "request from other batched work: it waits for the engine to drain and runs alone, which makes "
-        "its output byte-reproducible but lowers throughput while it runs. A seed copied from a stage's "
-        "default_sampling_params does not trigger this.",
+        description="Random seed for reproducible generation. A seed controls this request's "
+        "sampling randomness only; it keeps normal continuous-batching admission.",
+    )
+    seeded_isolation: bool = Field(
+        default=False,
+        description=(
+            "Explicit opt-in to scheduler isolation for a seeded request: it waits for the "
+            "engine to drain and runs alone, which makes its output byte-reproducible under "
+            "concurrency but lowers throughput while it runs. Requires a seed: the request "
+            "is rejected if the flag is set without one. A seed alone does not isolate."
+        ),
     )
     initial_codec_chunk_frames: int | None = Field(
         default=None,
@@ -233,6 +246,17 @@ class OpenAICreateSpeechRequest(BaseModel):
         le=_INT64_MAX,
         description="Per-request initial chunk size override. If null, computed dynamically based on server load.",
     )
+
+    @model_validator(mode="after")
+    def _seeded_isolation_requires_seed(self) -> "OpenAICreateSpeechRequest":
+        """The isolation flag without a seed can never isolate (#11246)."""
+        if self.seeded_isolation and self.seed is None:
+            raise ValueError(
+                "seeded_isolation requires a seed: the flag opts a seeded request into "
+                "scheduler isolation, so there is nothing to isolate without one."
+            )
+        return self
+
     non_streaming_mode: bool | None = Field(
         default=None,
         description=(
@@ -240,6 +264,12 @@ class OpenAICreateSpeechRequest(BaseModel):
             "control HTTP response streaming or async-chunk pipelining. "
             "When null, use model defaults: Base=False, CustomVoice/VoiceDesign=True."
         ),
+    )
+    text_lead: StrictInt | None = Field(
+        default=None,
+        ge=0,
+        le=_INT64_MAX,
+        description=_TEXT_LEAD_DESCRIPTION,
     )
     extra_params: dict[str, Any] | None = Field(
         default=None,
@@ -737,6 +767,12 @@ class StreamingSpeechSessionConfig(BaseModel):
             "When null, use model defaults: Base=False, CustomVoice/VoiceDesign=True."
         ),
     )
+    text_lead: StrictInt | None = Field(
+        default=None,
+        ge=0,
+        le=_INT64_MAX,
+        description=_TEXT_LEAD_DESCRIPTION,
+    )
     ref_audio: str | None = None
     ref_text: str | None = None
     x_vector_only_mode: bool | None = None
@@ -779,6 +815,15 @@ class StreamingSpeechSessionConfig(BaseModel):
         le=_INT64_MAX,
         description="Random seed forwarded to /v1/audio/speech for this session.",
     )
+    seeded_isolation: bool = Field(
+        default=False,
+        description=(
+            "Explicit opt-in to scheduler isolation for a seeded session: its requests "
+            "wait for the engine to drain and run alone, which makes their output "
+            "byte-reproducible under concurrency but lowers throughput while they run. "
+            "Requires a seed. A seed alone does not isolate."
+        ),
+    )
     watermarking: bool = Field(
         default=True,
         description="Whether the server's configured watermarking applies to this session's audio.",
@@ -798,6 +843,11 @@ class StreamingSpeechSessionConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_streaming_constraints(self) -> "StreamingSpeechSessionConfig":
+        if self.seeded_isolation and self.seed is None:
+            raise ValueError(
+                "seeded_isolation requires a seed: the flag opts a seeded session into "
+                "scheduler isolation, so there is nothing to isolate without one."
+            )
         if self.model_input_mode == "incremental":
             if self.text_input_mode != "commitment":
                 raise ValueError("Incremental model input requires text_input_mode='commitment'")

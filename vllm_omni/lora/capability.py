@@ -456,6 +456,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "QwenImage21Pipeline": _not_capable("pending supports_weight_reload validation and SupportsMergedLoRA migration"),
     # Remaining registered diffusion pipelines (explicitly tracked)
     "ABotWorldCausalPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
+    "Alpamayo2EdgePipeline": _not_capable("action-expert Euler pipeline; no merged-LoRA contract"),
     "Alpamayo2SuperPipeline": _not_capable("action-expert Euler pipeline; no merged-LoRA contract"),
     "AnimaPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "AuKPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
@@ -570,6 +571,7 @@ AR_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "Qwen2_5OmniToken2WavDiTModel": _not_capable(_NON_LLM_STAGE),
     "Qwen2_5OmniToken2WavModel": _not_capable(_NON_LLM_STAGE),
     # Remaining registered omni AR stage models
+    "Alpamayo2EdgePolicy": _not_capable(_PENDING_AR_MAPPING),
     "Alpamayo2SuperPolicy": _not_capable(_PENDING_AR_MAPPING),
     "AuKForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "AudexCode2Wav": _not_capable(_NON_LLM_STAGE),

@@ -3488,7 +3488,11 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         self.make_empty_intermediate_tensors = self.llm.make_empty_intermediate_tensors
 
     def _use_request_rope(self, vllm_config: VllmConfig, options: Mapping[str, Any]) -> bool:
-        configured = options.get("per_request_rope", options.get("minicpmo_request_rope"))
+        configured = options.get("per_request_rope")
+        if configured is None:
+            configured = options.get("enable_per_request_rope")
+        if configured is None:
+            configured = options.get("minicpmo_request_rope")
         if configured is not None:
             return configured is True
         rope = getattr(self.llm.config, "rope_parameters", None) or {}

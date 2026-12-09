@@ -97,3 +97,32 @@ def test_talker_static_kernel_blacklist_is_idempotent(monkeypatch):
     setter.reset_mock()
     wrapped(["ScatterPaKvCache"])
     setter.assert_called_once_with(["ScatterPaKvCache"])
+
+
+@pytest.mark.parametrize(
+    ("mode", "request_rope", "native_request", "expected_graph"),
+    [
+        ("turn", False, False, True),
+        ("turn", True, False, False),
+        ("duplex", True, True, True),
+        ("duplex", False, False, False),
+    ],
+)
+def test_thinker_prefill_graph_accepts_fixed_rope_turn(monkeypatch, mode, request_rope, native_request, expected_graph):
+    runner = object.__new__(MiniCPMONPUARModelRunner)
+    runner.model_config = SimpleNamespace(model_stage="llm", enforce_eager=False, session_mode=mode)
+    runner.vllm_config = SimpleNamespace(model_config=runner.model_config)
+    runner._visual_a16_prefill = False
+    runner._minicpmo_native_rope_reqs = {"request"} if native_request else set()
+    runner.model = SimpleNamespace(
+        thinker=SimpleNamespace(
+            rope_row_offsets=object() if request_rope else None,
+            llm=SimpleNamespace(config=SimpleNamespace(rope_parameters={"rope_type": "yarn"})),
+        ),
+    )
+    monkeypatch.setattr(runner, "_kstep_active", lambda: False)
+    monkeypatch.setattr(minicpmo_runner, "_minicpmo_mixed_long_prefill", lambda *_: False)
+    monkeypatch.setattr(OmniGPUModelRunner, "_call_model", lambda *_args, **_kwargs: "ordinary")
+    monkeypatch.setattr(prefill_graph, "run_prefill", lambda *_args, **_kwargs: "graph")
+    batch = SimpleNamespace(has_prefill=True, num_reqs=1, req_ids=["request"])
+    assert runner._call_model({}, input_batch=batch, batch_desc=None) == ("graph" if expected_graph else "ordinary")

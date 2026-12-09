@@ -217,8 +217,8 @@ def normalize_pipeline_cli_overrides(
                 stage_key = f"stage_{stage_id}_additional_config"
                 explicit = normalized.get(stage_key)
                 if explicit is None or isinstance(explicit, Mapping):
-                    _normalize_stage_deploy_options(options, pipeline, stage_id)
-                    normalized[stage_key] = {**options, **(global_options if explicit is None else explicit)}
+                    combined = {**options, **(global_options if explicit is None else explicit)}
+                    normalized[stage_key] = _normalize_stage_deploy_options(combined, pipeline, stage_id)
     selected_stage_id = normalized.get("stage_id") if normalized.get(SERVE_CLI_SCOPE_KEY) else None
     for source, (stage_id, target) in pipeline.stage_cli_aliases.items():
         invalid_stage_keys = [

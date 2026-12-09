@@ -22,6 +22,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.config import MINICPMO_NPU_AR_
 
 _PROC = "vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni"
 _DEPLOY_CONFIG_KEY_ALIASES = {
+    "enable_per_request_rope": "per_request_rope",
     "minicpmo_request_rope": "per_request_rope",
     "minicpmo_resampler_max_frames": "vision_resampler_max_frames",
     "minicpmo_talker_refill_coalesce": "coalesce_kstep_refill",

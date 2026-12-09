@@ -116,6 +116,8 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
         thinker = getattr(self.model, "thinker", None)
         if thinker is None or thinker.rope_row_offsets is not None:
             return False
+        if self.model_config.session_mode == "turn":
+            return True
         config = thinker.llm.config
         rope = getattr(config, "rope_parameters", None) or getattr(config, "rope_scaling", None) or {}
         return rope.get("rope_type", rope.get("type", "default")) == "default"
