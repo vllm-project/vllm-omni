@@ -534,3 +534,50 @@ def test_token2wav_core_fp16_flow_to_fp32_hift_contract(monkeypatch):
     assert all(w.dtype == torch.float32 for w in batch_wavs)
     assert autocast_entries == 7
     assert hift_input_dtypes == [torch.float32] * 5
+
+
+def test_step_audio2_token2wav_on_requests_finished_cleans_cancelled_stream(monkeypatch):
+    model = _build_model()
+    monkeypatch.setattr("os.path.exists", lambda _: True)
+
+    def _setup_stream_for(prompt_wav, state):
+        state.setup_done = True
+        state.stream_cache = {"flow_cache": torch.ones(1, 4)}
+        state.hift_cache_dict = {"mel": torch.ones(1, 80, 4)}
+
+    def _stream_chunk_for(audio_tokens, *, prompt_wav, last_chunk, state):
+        return torch.full((4,), float(audio_tokens[0].item()), dtype=torch.float32)
+
+    monkeypatch.setattr(model.token2wav, "setup_stream_for", _setup_stream_for)
+    monkeypatch.setattr(model.token2wav, "stream_chunk_for", _stream_chunk_for)
+
+    out_a = model.forward(
+        input_ids=torch.tensor([10, 11]),
+        positions=torch.tensor([0, 1]),
+        runtime_additional_information=[{"meta": {"left_context_size": 0}}],
+        request_ids=["req-cancelled"],
+        seq_token_counts=[2],
+    )
+    assert torch.allclose(out_a.multimodal_outputs["model_outputs"][0], torch.full((4,), 10.0))
+    assert "req-cancelled" in model._stream_states_by_req
+    cancelled_state = model._stream_states_by_req["req-cancelled"]
+    assert cancelled_state.finished is False
+    assert cancelled_state.stream_cache is not None
+
+    model.on_requests_finished({"req-cancelled"})
+    assert "req-cancelled" not in model._stream_states_by_req
+    assert cancelled_state.stream_cache is None
+    assert cancelled_state.hift_cache_dict == {}
+    assert cancelled_state.finished is True
+
+    out_b = model.forward(
+        input_ids=torch.tensor([20, 21]),
+        positions=torch.tensor([0, 1]),
+        runtime_additional_information=[{"meta": {"left_context_size": 1}}],
+        request_ids=["req-next"],
+        seq_token_counts=[2],
+    )
+    assert torch.allclose(out_b.multimodal_outputs["model_outputs"][0], torch.full((4,), 20.0))
+    assert model._stream_states_by_req["req-next"].finished is True
+    model.on_requests_finished({"req-next"})
+    assert model._stream_states_by_req == {}

@@ -1295,6 +1295,13 @@ class StepAudio2Token2WavForConditionalGeneration(nn.Module, SupportsPP):
         """Legacy view of tracked per-request streaming states."""
         return list(self._stream_states_by_req.values())
 
+    def on_requests_finished(self, finished_req_ids: Iterable[str]) -> None:
+        """Release per-request streaming caches for finished or aborted requests."""
+        for req_id in finished_req_ids:
+            state = self._stream_states_by_req.pop(str(req_id), None)
+            if state is not None:
+                self.token2wav.reset_stream_for(state)
+
     @staticmethod
     def _resolve_prompt_wav(model_root: str) -> str:
         """Find the default prompt wav, searching model assets directory."""
