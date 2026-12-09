@@ -865,8 +865,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 dit_uses_allgather = dit_distributed_offload and resolved_offload.uses_allgather(DIT_COMPONENT)
                 tensor_parallel_size = int(self.parallel_config.tensor_parallel_size)
                 use_hsdp = bool(self.parallel_config.use_hsdp)
-                data_parallel_size = int(self.parallel_config.data_parallel_size or 1)
-                sequence_parallel_size = int(self.parallel_config.sequence_parallel_size or 1)
+                data_parallel_size = int(cast(int, self.parallel_config.data_parallel_size))
+                sequence_parallel_size = int(cast(int, self.parallel_config.sequence_parallel_size))
                 dlo_group_size = data_parallel_size if data_parallel_size > 1 else sequence_parallel_size
                 modules = ModuleDiscovery.discover(model)
                 plan = get_offload_plan(model)
@@ -947,7 +947,12 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     self.host_weight_plan = cast(HostWeightPlan | None, hwr_state.get("plan"))
                 plan_result = None
                 encoder_mmap_modules: tuple[tuple[str, nn.Module], ...] = ()
-                if distributed_offload and not hwr_active and not self._force_canonical_load:
+                if (
+                    distributed_offload
+                    and not hwr_active
+                    and not self._force_canonical_load
+                    and not (plan and plan.independently_managed_submodules)
+                ):
                     lora_backend = self.od_config.lora_backend
                     has_distilled_lora = lora_backend in (LoRABackend.DISTILL, "distill") and bool(
                         self.od_config.lora_path

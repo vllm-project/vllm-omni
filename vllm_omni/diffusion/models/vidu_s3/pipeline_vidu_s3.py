@@ -304,13 +304,12 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         )
 
     def load_backbone(self) -> nn.Module:
-        device = self.device.index or 0
         if self.variant == "pro":
             from .moe_backbone import ViduS3MoEBackbone
 
             return ViduS3MoEBackbone(
                 path=self.checkpoint.backbone,
-                device=device,
+                device=self.device,
                 task=self.task,
                 tp_group=get_world_group().device_group,
             )
@@ -320,7 +319,7 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         cp_group = sp_group.device_group if sp_group.world_size > 1 else None
         return ViduS3DenseBackbone(
             path=self.checkpoint.backbone,
-            device=device,
+            device=self.device,
             task=self.task,
             cp_group=cp_group,
         )
@@ -333,7 +332,7 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         # over the whole world.
         return ViduS3DenseRefiner(
             path=self.checkpoint.refiner,
-            device=self.device.index or 0,
+            device=self.device,
             task=self.task,
             cp_group=get_world_group().device_group,
         )
