@@ -12,7 +12,7 @@ from vllm_omni.diffusion.attention.backends.abstract import (
     VideoTokenLayout,
     VideoTokenSpan,
 )
-from vllm_omni.diffusion.attention.backends.sla_attention.block_map import _prefix_block_mask
+from vllm_omni.diffusion.attention.backends.sla_attention.block_map import _prefix_block_mask, protected_block_mask
 from vllm_omni.diffusion.attention.backends.sla_attention.config import SLASpec
 from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec
 
@@ -166,6 +166,67 @@ def test_missing_provider_is_actionable(monkeypatch):
     monkeypatch.setitem(sys.modules, "mindiesd.layers", ModuleType("mindiesd.layers"))
     with pytest.raises(ImportError, match="requires MindIE-SD"):
         sla_attn.SLAAttentionBackend.validate_available()
+
+
+@pytest.fixture
+def mindiesd_helpers(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    ops = ModuleType("mindiesd.layers._custom_ops")
+    triton = ModuleType("mindiesd.layers.flash_attn.sparse_linear_attn_triton")
+    platform = ModuleType("mindiesd.utils.get_platform")
+    monkeypatch.setattr(ops, "block_sparse_attention", lambda **kwargs: None, raising=False)
+    monkeypatch.setattr(triton, "get_block_map", lambda *args: None, raising=False)
+    monkeypatch.setattr(triton, "mean_pool", lambda *args: None, raising=False)
+    monkeypatch.setattr(platform, "is_a5_device", lambda: True, raising=False)
+    for module in (ops, triton, platform):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(sla_attn, "_mindiesd_sla_cls", lambda: RecordingSLA)
+    return {
+        export: module
+        for module, export in (
+            (ops, "block_sparse_attention"),
+            (triton, "get_block_map"),
+            (triton, "mean_pool"),
+            (platform, "is_a5_device"),
+        )
+    }
+
+
+@pytest.mark.parametrize("precision,path", [("bf16", "BF16 SLA prefix protection"), ("fp8", "FP8 SLA")])
+@pytest.mark.parametrize("export", ["block_sparse_attention", "get_block_map"])
+def test_missing_sparse_helper_reports_sla_path(monkeypatch, mindiesd_helpers, precision, path, export):
+    module = mindiesd_helpers[export]
+    monkeypatch.delattr(module, export)
+    with pytest.raises(ImportError, match=path) as error:
+        make_impl(
+            head_size=64,
+            softmax_scale=0.125,
+            backend_kwargs={"sla": {"precision": precision, "protect_prefix_kv": precision == "bf16"}},
+        )
+    assert f"{module.__name__}.{export}" in str(error.value)
+    assert isinstance(error.value.__cause__, ImportError)
+
+
+def test_missing_a5_probe_reports_bf16_prefix_path(monkeypatch, mindiesd_helpers):
+    monkeypatch.delattr(mindiesd_helpers["is_a5_device"], "is_a5_device")
+    with pytest.raises(ImportError, match="BF16 SLA prefix protection.*is_a5_device"):
+        make_impl(head_size=64, softmax_scale=0.125, backend_kwargs={"sla": {"protect_prefix_kv": True}})
+
+
+def test_missing_mean_pool_reports_prefix_path(monkeypatch, mindiesd_helpers):
+    monkeypatch.delattr(mindiesd_helpers["mean_pool"], "mean_pool")
+    q = torch.zeros(1, 1, 64, 64, dtype=torch.bfloat16)
+    with pytest.raises(ImportError, match="SLA prefix KV protection.*mean_pool"):
+        protected_block_mask(q, q, topk=0.5, blkq=64, blkk=64, prefix_tokens=32)
+
+
+@pytest.mark.parametrize("op", [lambda **kwargs: None, object()], ids=["missing-scale", "uninspectable"])
+def test_incompatible_fp8_operator_reports_required_signature(monkeypatch, mindiesd_helpers, op):
+    monkeypatch.setattr(mindiesd_helpers["block_sparse_attention"], "block_sparse_attention", op)
+    with pytest.raises(RuntimeError, match="FP8 SLA.*BlockSparseAttentionV3.*q_dequant_scale"):
+        make_impl(head_size=64, softmax_scale=0.125, backend_kwargs={"sla": {"precision": "fp8"}})
 
 
 @pytest.mark.parametrize(

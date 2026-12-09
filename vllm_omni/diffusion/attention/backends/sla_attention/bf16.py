@@ -6,7 +6,7 @@ import torch
 from torch import nn
 from vllm.logger import init_logger
 
-from .block_map import protected_block_mask
+from .block_map import load_block_sparse_ops, protected_block_mask
 from .linear import linear_correction
 
 logger = init_logger(__name__)
@@ -15,9 +15,14 @@ logger = init_logger(__name__)
 class MindIESDBF16SLA(nn.Module):
     def __init__(self, provider: nn.Module) -> None:
         super().__init__()
-        from mindiesd.layers._custom_ops import block_sparse_attention
-        from mindiesd.layers.flash_attn.sparse_linear_attn_triton import get_block_map
-        from mindiesd.utils.get_platform import is_a5_device
+        block_sparse_attention, get_block_map = load_block_sparse_ops("BF16 SLA prefix protection")
+        try:
+            from mindiesd.utils.get_platform import is_a5_device
+        except (ImportError, AttributeError) as exc:
+            raise ImportError(
+                "BF16 SLA prefix protection requires MindIE-SD exporting mindiesd.utils.get_platform.is_a5_device. "
+                "Use a compatible MindIE-SD and Ascend runtime."
+            ) from exc
 
         if not is_a5_device() or provider.proj_l.in_features not in (64, 128):
             raise ValueError("BF16 SLA prefix protection requires Ascend A5 and head dimension 64 or 128.")

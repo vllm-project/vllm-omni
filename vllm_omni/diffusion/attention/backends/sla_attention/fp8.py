@@ -14,7 +14,7 @@ import torch.nn.functional as F
 from torch import nn
 from vllm.logger import init_logger
 
-from .block_map import protected_block_mask
+from .block_map import load_block_sparse_ops, protected_block_mask
 from .linear import linear_correction
 
 logger = init_logger(__name__)
@@ -34,11 +34,18 @@ class MindIESDFP8SLA(nn.Module):
 
     def __init__(self, provider: nn.Module) -> None:
         super().__init__()
-        from mindiesd.layers._custom_ops import block_sparse_attention
-        from mindiesd.layers.flash_attn.sparse_linear_attn_triton import get_block_map
+        block_sparse_attention, get_block_map = load_block_sparse_ops("FP8 SLA")
 
-        if "q_dequant_scale" not in inspect.signature(block_sparse_attention).parameters:
-            raise RuntimeError("FP8 SLA requires MindIE-SD BlockSparseAttentionV3 with FP8/scales support")
+        fp8_requirement = (
+            "FP8 SLA requires MindIE-SD BlockSparseAttentionV3 with FP8/scales support "
+            "and an inspectable q_dequant_scale parameter. Use a compatible MindIE-SD and torch-npu stack."
+        )
+        try:
+            parameters = inspect.signature(block_sparse_attention).parameters
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(fp8_requirement) from exc
+        if "q_dequant_scale" not in parameters:
+            raise RuntimeError(fp8_requirement)
         sla_provider = cast(_SLAProvider, provider)
         if sla_provider.proj_l.in_features not in (64, 128):
             raise ValueError("FP8 SLA requires head dimension 64 or 128")

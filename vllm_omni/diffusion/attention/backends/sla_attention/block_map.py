@@ -2,11 +2,27 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import math
+from collections.abc import Callable
 
 import torch
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+
+def load_block_sparse_ops(
+    path: str,
+) -> tuple[Callable[..., tuple[torch.Tensor, object]], Callable[..., tuple[torch.Tensor, object, object]]]:
+    try:
+        from mindiesd.layers._custom_ops import block_sparse_attention
+        from mindiesd.layers.flash_attn.sparse_linear_attn_triton import get_block_map
+    except (ImportError, AttributeError) as exc:
+        raise ImportError(
+            f"{path} requires MindIE-SD exporting mindiesd.layers._custom_ops.block_sparse_attention "
+            "and mindiesd.layers.flash_attn.sparse_linear_attn_triton.get_block_map. "
+            "Use a compatible MindIE-SD, torch-npu and triton-ascend stack."
+        ) from exc
+    return block_sparse_attention, get_block_map
 
 
 def _prefix_block_mask(scores: torch.Tensor, prefix_blocks: int, topk: float) -> tuple[torch.Tensor, int]:
@@ -34,7 +50,14 @@ def protected_block_mask(
     blkk: int,
     prefix_tokens: int,
 ) -> torch.Tensor:
-    from mindiesd.layers.flash_attn.sparse_linear_attn_triton import mean_pool
+    try:
+        from mindiesd.layers.flash_attn.sparse_linear_attn_triton import mean_pool
+    except (ImportError, AttributeError) as exc:
+        raise ImportError(
+            "SLA prefix KV protection requires MindIE-SD exporting "
+            "mindiesd.layers.flash_attn.sparse_linear_attn_triton.mean_pool. "
+            "Use a compatible MindIE-SD and triton-ascend stack."
+        ) from exc
 
     pooled_q = mean_pool(q, blkq)
     pooled_k = mean_pool(k - k.mean(dim=-2, keepdim=True), blkk)

@@ -22,6 +22,9 @@ BlockSparseAttention with FP8 operands and dequantization-scale support.
 The FP8 path accepts head dimensions 64 or 128. Missing dependencies,
 unsupported shapes or unavailable FP8 support raise an error; the backend
 does not fall back to dense attention.
+If a MindIE-SD sparse-attention helper is unavailable, the error identifies
+the affected SLA path and required export. Check that MindIE-SD, torch-npu
+and triton-ascend are installed as a compatible stack.
 
 Use a transformer checkpoint containing the learned projection parameters
 listed under [Projection weights](#projection-weights).
@@ -166,20 +169,34 @@ FP8 uses head dimension 64 or 128 with or without prefix protection.
 
 ## Verify execution
 
-A successful provider call emits this log once, with the configured values:
+After a successful SLA dispatch, both precisions log the configured block
+sizes and top-k fraction. For example, the default BF16 configuration logs
+the following message once.
 
 ```text
 Executed MindIE-SD SparseLinearAttention: topk=0.05 BLKQ=64 BLKK=64
 ```
 
-FP8 execution also emits:
+BF16 with prefix KV protection also logs the explicit block-mask path once.
+
+```text
+Executed MindIE-SD BF16 SparseLinearAttention with explicit block mask
+```
+
+FP8 logs the quantized sparse branch once, with or without prefix KV
+protection.
 
 ```text
 Executed MindIE-SD FP8 SparseLinearAttention sparse branch; linear correction is BF16
 ```
 
-The first log is shared by both precisions. Check the FP8-specific log when
-verifying that the quantized sparse path actually executed.
+When prefix KV protection builds the mask, either precision also logs how
+many KV blocks it retained. For example, a mask with 20 KV blocks could log
+the following counts.
+
+```text
+SLA prefix KV protected: kv_blocks=20 protected_blocks=2 video_kept=1 kept_blocks=3
+```
 
 ## Validation
 
