@@ -79,11 +79,11 @@ _NEMOTRON_SNAPSHOT_KEYS = frozenset(
 # NemotronVoiceChat thinker per-frame client keys (its
 # ``omni_client_multimodal_output_keys``): each step carries that frame's
 # function-channel token, while a tool result is queued its consumed
-# generation, and while a call is being decoded its fast-path flag. None is a
-# stream to concatenate, so a DELTA emission drains them; otherwise every
-# completion would repeat the session's history, a stale acknowledgement, or a
-# fast-path flag from a call that has already ended (the thinker omits the flag
-# on frames outside a call).
+# generation, and while a call is decoded or a tool response is injected its
+# fast-path flag. None is a stream to concatenate, so a DELTA emission drains
+# them; otherwise every completion would repeat the session's history, a stale
+# acknowledgement, or a fast-path flag from a stretch that has already ended
+# (the thinker omits the flag on other frames).
 _NEMOTRON_PER_FRAME_KEYS = frozenset(
     {
         "nvc_function_token",
