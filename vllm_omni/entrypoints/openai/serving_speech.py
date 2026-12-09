@@ -2463,7 +2463,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         # list() makes a copy to avoid mutating the params.
         sampling_params_list = list(self.engine_client.default_sampling_params_list)
         async_chunk = getattr(self.model_config, "async_chunk", True)
-        full_payload_tts = self._tts_model_type in {"qwen3_tts", "step_audio2"} and not bool(async_chunk)
+        full_payload_tts = adapter is not None and adapter.sequential_full_payload and not bool(async_chunk)
         is_streaming_request = request.is_streaming() and not full_payload_tts
         sampling_params_list = coerce_param_message_types(sampling_params_list, is_streaming_request)
 
