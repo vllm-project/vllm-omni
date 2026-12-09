@@ -628,6 +628,19 @@ Override `token2wav_runtime_prompt_cache_size` in connector `extra` to trade
 retention memory and temporary-file space for reuse. The backend default remains
 four; the CUDA deployment sets it to 16 in connector `extra`.
 
+With two local Code2Wav workers sharing the engine's private MPS directory, a
+worker can also read a completed set of immutable reference features from its
+peer. The producing worker writes CPU tensors in safetensors format and makes
+the file visible after all three feature copies complete. Eviction removes the
+worker's entry. A cache miss follows the existing reference extraction path.
+Per-request continuation state stays local to its worker.
+
+On CUDA, the reference encoder can replay a startup graph when the prompt
+width, device, precision and position tables match. A partial batch occupies
+the first rows. Copying S3's int32 indices into the graph's int64 input
+preserves every index. Each request owns its returned tensors before the next
+replay can overwrite static graph storage.
+
 ## Warm-reference retention validation
 
 Compared `4dc28a45f8` with only `token2wav_runtime_prompt_cache_size` changed

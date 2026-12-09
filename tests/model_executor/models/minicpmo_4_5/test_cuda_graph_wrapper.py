@@ -554,8 +554,8 @@ def test_importing_wrapper_does_not_resolve_platform(monkeypatch) -> None:
     import vllm_omni.platforms as platforms_module
 
     name = "vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs"
-    original = importlib.import_module(name)
-    package = importlib.import_module(original.__package__)
+    importlib.import_module(name)
+    package = importlib.import_module(name.rsplit(".", 1)[0])
     # importlib installs the fresh module in both places. Undo both
     # bindings so subsequent tests use the original graph/cache classes.
     with monkeypatch.context() as patch:
