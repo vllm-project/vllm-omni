@@ -650,6 +650,14 @@ Only the immutable prompt prefix can be shared: a continuation that outlives
 a replay must own its generated frames. HiFT follows the same lifetime rule
 for its waveform and source tails.
 
+For contiguous NVIDIA FP32 rows of 6,562 codec scores and k up to 32, the
+Talker builds the full-width sorted distribution from the native top-k values
+and the number of ties at the kth value. PyTorch computes the same full-width
+softmax and cumulative sum. A prefix count over vocabulary IDs resolves ties
+at the nucleus boundary in the stable CUDA sort order. Only discarded logits
+are overwritten. Rows with an undefined softmax keep the native top-k mask.
+The sampler uses the existing per-request random draws.
+
 ## Warm-reference retention validation
 
 Compared `4dc28a45f8` with only `token2wav_runtime_prompt_cache_size` changed
