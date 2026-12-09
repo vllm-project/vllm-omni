@@ -48,12 +48,12 @@ class _GraphOwner:
         self.cycle = self
 
 
-@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325", "xpu": "B60"}, num_cards=1)
 def test_capture_defers_collection_of_dead_graph_owners(restore_gc) -> None:
     from vllm_omni.platforms import current_omni_platform
 
     gc.enable()
-    static = torch.zeros(4, device="cuda")
+    static = torch.zeros(4, device=current_omni_platform.device_type)
     owner = _GraphOwner(current_omni_platform.capture_graph(lambda: static.add_(1)))
     dead = weakref.ref(owner)
     del owner
