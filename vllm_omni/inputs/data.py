@@ -245,6 +245,8 @@ class OmniDiffusionSamplingParams:
     seed: int | None = None
     generator: torch.Generator | list[torch.Generator] | None = None
     generator_device: str | None = None
+    # Stage transport preserves this provenance when it drops the generator object.
+    generator_provided: bool = field(default=False, kw_only=True, repr=False)
 
     # layered info
     layers: int = 4

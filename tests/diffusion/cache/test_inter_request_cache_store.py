@@ -11,6 +11,7 @@ Covers the defect classes found in review:
 - persistence round-trip (save_to_disk / load_from_disk)
 """
 
+import asyncio
 import hashlib
 import json
 from dataclasses import asdict
@@ -189,6 +190,59 @@ class TestRequestTrajectoryIdentity:
             assert build_cache_key_from_request(req, pipeline) is None
             torch.randn(1, generator=generator)
             assert build_cache_key_from_request(req, pipeline) is None
+
+    @pytest.mark.parametrize("as_dict", [False, True], ids=["dataclass", "dict"])
+    @pytest.mark.parametrize(
+        ("seed", "generator_kind", "expected_seed"),
+        [
+            (42, None, 42),
+            (None, None, None),
+            (None, "single", 142),
+            (None, "advanced", 142),
+            (42, "single", 42),
+            (None, "list", 142),
+        ],
+        ids=["explicit-seed", "unseeded", "generator", "advanced-generator", "seed-and-generator", "generator-list"],
+    )
+    def test_stage_transport_preserves_cache_seed_provenance(self, seed, generator_kind, expected_seed, as_dict):
+        from vllm_omni.diffusion.stage_diffusion_client import StageDiffusionClient
+        from vllm_omni.diffusion.stage_diffusion_proc import StageDiffusionProc
+        from vllm_omni.distributed.omni_connectors.utils.serialization import OmniMsgpackDecoder, OmniMsgpackEncoder
+        from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+        from vllm_omni.outputs import OmniRequestOutput
+
+        requests = []
+
+        class CaptureEngine:
+            async def step_streaming(self, request):
+                requests.append(request)
+                yield [OmniRequestOutput.from_diffusion(request_id=request.request_id, images=[])]
+
+        stage = object.__new__(StageDiffusionProc)
+        stage._engine = CaptureEngine()
+        generator = torch.Generator().manual_seed(142) if generator_kind is not None else None
+        if generator_kind == "advanced":
+            torch.randn(1, generator=generator)
+        if generator_kind == "list":
+            generator = [generator, torch.Generator().manual_seed(143)]
+        params = OmniDiffusionSamplingParams(seed=seed, generator=generator)
+        wire_params = StageDiffusionClient._sampling_params_to_dict(vars(params) if as_dict else params)
+        payload = OmniMsgpackDecoder().decode(OmniMsgpackEncoder().encode(wire_params))
+
+        assert payload["seed"] == expected_seed
+        assert "generator" not in payload
+        asyncio.run(stage._process_request("key-regression", "a cat", payload))
+        (request,) = requests
+        key = build_cache_key_from_request(request, FakePipeline())
+
+        if seed is not None and generator is None:
+            assert key is not None
+            assert (
+                key.to_hash()
+                == build_cache_key_from_request(_request(prompt="a cat", seed=seed), FakePipeline()).to_hash()
+            )
+        else:
+            assert key is None
 
     def test_worker_created_rng_preserves_the_seed_identity(self):
         from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner

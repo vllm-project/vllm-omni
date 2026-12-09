@@ -309,9 +309,10 @@ class StageDiffusionClient(StageClientBase):
         to avoid deep-copying large tensors, and skips fields that
         cannot cross process boundaries.
 
-        When a ``torch.Generator`` is present but ``seed`` is not set,
-        the generator's initial seed is extracted so the subprocess can
-        recreate an equivalent generator via ``diffusion_model_runner``.
+        Mark caller-supplied generators before dropping them so the subprocess
+        can distinguish their seeds from explicit request seeds. If no seed
+        was supplied, send the generator's initial seed to initialize the
+        generator in the subprocess.
         """
         if is_dataclass(sampling_params) and not isinstance(sampling_params, type):
             result = {
@@ -326,15 +327,14 @@ class StageDiffusionClient(StageClientBase):
                 k: v for k, v in sampling_params.items() if k not in StageDiffusionClient._NON_SERIALIZABLE_FIELDS
             }
 
-        # Preserve the generator's seed across the process boundary so
-        # the subprocess can recreate deterministic random state.
-        if result.get("seed") is None:
-            generator = (
-                getattr(sampling_params, "generator", None)
-                if not isinstance(sampling_params, dict)
-                else sampling_params.get("generator")
-            )
-            if generator is not None:
+        generator = (
+            sampling_params.get("generator")
+            if isinstance(sampling_params, dict)
+            else getattr(sampling_params, "generator", None)
+        )
+        if generator is not None:
+            result["generator_provided"] = True
+            if result.get("seed") is None:
                 if isinstance(generator, list) and generator:
                     generator = generator[0]
                 if hasattr(generator, "initial_seed"):

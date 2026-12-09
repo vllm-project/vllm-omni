@@ -100,7 +100,11 @@ class OmniDiffusionRequest:
 
         # When neither a generator nor a seed is provided, assign a random seed
         # so that all ranks derive the same generator state.
-        self.uses_request_seed = self.sampling_params.seed is not None and self.sampling_params.generator is None
+        self.uses_request_seed = (
+            self.sampling_params.seed is not None
+            and self.sampling_params.generator is None
+            and not self.sampling_params.generator_provided
+        )
         if self.sampling_params.generator is None and self.sampling_params.seed is None:
             self.sampling_params.seed = random.randint(0, 2**31 - 1)
 
