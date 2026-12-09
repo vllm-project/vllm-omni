@@ -78,7 +78,7 @@
     reconnectEachTurn: false,
     readyEvent: 'session.updated',
     instructions: true,
-    sendIntervalMs: vad ? 500 : 200,
+    sendIntervalMs: 200,
     presets: {
       omni: 'You are a real-time multimodal AI companion in a live video conversation with the user. You are receiving a live video stream where the final frame is the present moment. Decide whether a response is needed based on the user\'s message or the visual context. If a response is needed, output `<|respond|>` followed immediately by the response content. If no response is needed, output exactly `<|silent|>` to signify silence.',
     },
