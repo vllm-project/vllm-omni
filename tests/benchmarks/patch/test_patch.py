@@ -954,7 +954,6 @@ async def test_audio_speech_stream_without_save_dir_writes_nothing(
 async def test_audio_speech_stream_saves_off_the_request_slot(
     mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, tmp_path
 ):
-    # timed window; the queue must flush after the gather instead.
     import itertools
 
     from vllm_omni.benchmarks.patch import patch
@@ -1013,7 +1012,6 @@ def test_save_streamed_pcm_manifest_describes_exactly_one_run(tmp_path):
     lines = manifest_path.read_text(encoding="utf-8").strip().splitlines()
     assert len(lines) == 2
 
-    # rewrite the manifest so stale lines never outlive their wav set.
     patch._BENCH_AUDIO_MANIFEST_OPENED.discard(str(tmp_path))
     patch._save_streamed_pcm_as_wav(str(tmp_path), b"\x00\x00", request_tag="c", prompt="new-run", **kwargs)
     lines = manifest_path.read_text(encoding="utf-8").strip().splitlines()
@@ -1191,7 +1189,6 @@ async def test_audio_speech_stream_streaming_wav_header_uses_received_payload(
     assert saved[:4] == wav_bytes[:4]
     assert saved[8:12] == wav_bytes[8:12]
     assert saved[12:40] == wav_bytes[12:40]
-    # with the same frame count its manifest row reports.
     data_offset, _ = patch._wav_data_chunk_extent(saved)
     assert int.from_bytes(saved[4:8], "little") == len(saved) - 8
     assert int.from_bytes(saved[data_offset - 4 : data_offset], "little") == len(saved) - data_offset
@@ -1379,7 +1376,6 @@ async def test_trailing_riff_metadata_chunk_is_not_playable_audio(
         wav_file.setframerate(48000)
         wav_file.writeframes(_pcm_s16le_sine(0.5, 0.25))
     clean = buf.getvalue()
-    # payload, word-aligned like real metadata chunks).
     info_payload = b"INFOIART" + b"vLLM-Omni replay"
     assert len(info_payload) % 2 == 0
     with_metadata = clean + b"LIST" + len(info_payload).to_bytes(4, "little") + info_payload
@@ -1488,7 +1484,6 @@ async def test_benchmark_duration_excludes_queued_wav_saves(monkeypatch, tmp_pat
         ready_check_timeout_sec=0,
     )
     assert result["duration"] < 0.3
-    # timed window), so the manifest on disk is complete.
     run_dir = Path(patch._BENCH_AUDIO_RUN_DIRS[str(tmp_path)])
     assert len(list(run_dir.glob("bench_*.wav"))) == 2
 
