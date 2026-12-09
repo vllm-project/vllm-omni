@@ -1817,7 +1817,10 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         the resolver-side ``backing`` declaration, while single-rank transfer
         must hold for this component's own transport group. A rank-local
         encoder therefore stays eligible even when the DiT streams via a
-        multi-rank AllGather.
+        multi-rank AllGather, but only if the loader planned it: the loader's
+        ``dit_mmap_ready`` gate keeps that topology on the ordinary loader in
+        this release, so the mixed case is reachable only through a plan built
+        outside the loader (the direct backend test does that).
 
         An encoder additionally requires the loader's checkpoint-mmap plan to
         own its weights: the loader only plans the components its own
