@@ -1290,6 +1290,21 @@ async def _parse_video_form(
             detail=f"Video generation setup failed: {str(e)}",
         )
 
+    stage_configs = (
+        handler.stage_configs
+        or app_stage_configs
+        or getattr(getattr(handler, "_engine_client", None), "stage_configs", None)
+    )
+    for stage in stage_configs or ():
+        if _stage_diffusion_model_class_name(stage) != "ViduS3Pipeline":
+            continue
+        config = _config_get(stage, "diffusion_config") or _config_get(stage, "engine_args")
+        if _config_get(config, "step_execution") is True:
+            raise HTTPException(
+                status_code=HTTPStatus.BAD_REQUEST.value,
+                detail="Use /v1/realtime/video with the Vidu S3 realtime deployment.",
+            )
+
     resources = VideoRequestResources()
     parsed_timeline_guides = _parse_timeline_guides(handler, timeline_guides, guide_files or [])
 
@@ -1380,11 +1395,6 @@ async def _parse_video_form(
 
         decode_spec = ReferenceVideoDecodeSpec()
         if not input_references and (parsed_video_reference is not None or input_reference_bytes is not None):
-            stage_configs = (
-                handler.stage_configs
-                or app_stage_configs
-                or getattr(getattr(handler, "_engine_client", None), "stage_configs", None)
-            )
             decode_spec = _reference_video_decode_spec(request, stage_configs)
         reference_image = None
         reference_video = None
