@@ -159,7 +159,7 @@
   },
   {
     "test_name": "test_lingbot_world_realtime_cuda_usp4",
-    "description": "Recorded-data recipe on 4 H100 devices (Ulysses SP-4, spatially sharded VAE decode, compiled): three 40-chunk boardwalk-42 measured rollouts after one separate 8-chunk warmup. H100 baseline references vllm-omni Buildkite build 21993 (commit 90551671b, recorded request_throughput 0.0300, mean_e2el_ms 33295.4167, mean_video_ttfc_ms 2339.1407, min_video_fps 12.7188, mean_video_rtf 0.8375, mean_video_steady_interval_ms 776.4676, p95_video_steady_interval_ms 1272.0007): request_throughput and min_video_fps are measured x 0.90, latency, interval and RTF are measured x 1.10, rounded to 4 decimals. This single run is a reference measurement, not validation of later revisions.",
+    "description": "Recorded-data recipe on 4 H100 devices (Ulysses SP-4, spatially sharded VAE decode, compiled): three 40-chunk boardwalk-42 measured rollouts after one separate 8-chunk warmup. H100 baseline references vllm-omni Buildkite build 21993 (commit 90551671b, recorded request_throughput 0.0300, mean_e2el_ms 33295.4167, mean_video_ttfc_ms 2339.1407, min_video_fps 12.7188, mean_video_rtf 0.8375, mean_video_steady_interval_ms 776.4676, p95_video_steady_interval_ms 1272.0007): request_throughput and min_video_fps are measured x 0.90, latency, interval and RTF are measured x 1.10, rounded to 4 decimals. mean_video_ttfc_ms is the exception: run means ranged from 1825 to 2349 ms across builds 21993, 22017 and 22051 because the first measured session is slower, so its limit is the worst observed mean (2348.6348) x 1.25. This single run is a reference measurement, not validation of later revisions.",
     "mark": [
       {
         "hardware_marks": {
@@ -224,7 +224,7 @@
           "H100": {
             "request_throughput": 0.027,
             "mean_e2el_ms": 36624.9584,
-            "mean_video_ttfc_ms": 2573.0547,
+            "mean_video_ttfc_ms": 2935.7935,
             "min_video_fps": 11.4469,
             "mean_video_rtf": 0.9213,
             "mean_video_steady_interval_ms": 854.1143,
@@ -238,7 +238,7 @@
   },
   {
     "test_name": "test_lingbot_world_realtime_npu_a2_usp8",
-    "description": "Recorded-data recipe on 8 Ascend 910B (A2) devices (Ulysses SP-8, spatially sharded VAE decode, eager, resident weights): three 40-chunk boardwalk-42 measured rollouts after one separate 8-chunk warmup. A2 baseline references vllm-omni-npu-ci Buildkite build 13872 (commit 90551671b, 8x Ascend 910B3, recorded request_throughput 0.0136, mean_e2el_ms 73736.3906, mean_video_ttfc_ms 4645.6393, min_video_fps 6.4570, mean_video_rtf 1.8549, mean_video_steady_interval_ms 1754.0216, p95_video_steady_interval_ms 2530.2886): request_throughput and min_video_fps are measured x 0.90, latency, interval and RTF are measured x 1.10, rounded to 4 decimals. This single run is a reference measurement, not validation of later revisions.",
+    "description": "Recorded-data recipe on 8 Ascend 910B (A2) devices (Ulysses SP-8, spatially sharded VAE decode, eager, resident weights): three 40-chunk boardwalk-42 measured rollouts after one separate 8-chunk warmup. A2 baseline references vllm-omni-npu-ci Buildkite build 13872 (commit 90551671b, 8x Ascend 910B3, recorded request_throughput 0.0136, mean_e2el_ms 73736.3906, mean_video_ttfc_ms 4645.6393, min_video_fps 6.4570, mean_video_rtf 1.8549, mean_video_steady_interval_ms 1754.0216, p95_video_steady_interval_ms 2530.2886): request_throughput and min_video_fps are measured x 0.90, latency, interval and RTF are measured x 1.10, rounded to 4 decimals. mean_video_ttfc_ms is the exception: per-session TTFC ranged from 4266 to 5099 ms within the single run, so its limit is the measured mean x 1.25. This single run is a reference measurement, not validation of later revisions.",
     "mark": [
       {
         "hardware_marks": {
@@ -305,7 +305,7 @@
           "A2": {
             "request_throughput": 0.0122,
             "mean_e2el_ms": 81110.0297,
-            "mean_video_ttfc_ms": 5110.2032,
+            "mean_video_ttfc_ms": 5807.0491,
             "min_video_fps": 5.8113,
             "mean_video_rtf": 2.0404,
             "mean_video_steady_interval_ms": 1929.4237,
