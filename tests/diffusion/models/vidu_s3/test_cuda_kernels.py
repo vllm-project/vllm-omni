@@ -67,3 +67,80 @@ def test_int8_linear_does_not_depend_on_the_tile(monkeypatch, dtype, group_size)
         outputs.append(gemm.int8_linear(x, weight, scale))
     assert all(torch.equal(outputs[0], other) for other in outputs[1:])
     assert outputs[0].float().abs().mean().item() > 0.05
+
+
+def _fill(module: torch.nn.Module, generator: torch.Generator) -> None:
+    tensors = [*module.named_parameters(), *module.named_buffers()]
+    for name, tensor in tensors:
+        if tensor.dtype == torch.int8:
+            values = torch.randint(-64, 64, tensor.shape, generator=generator, dtype=torch.int8)
+        elif name.endswith("weight_scale"):
+            values = torch.rand(tensor.shape, generator=generator) * 0.02 + 1e-3
+        else:
+            values = torch.randn(tensor.shape, generator=generator) * 0.5
+        tensor.data.copy_(values.to(tensor.dtype))
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("step", [1, 2])
+def test_editing_block_gives_the_same_target_with_reused_source_keys_and_values(step):
+    from vllm_omni.diffusion.models.vidu_s3.dense_backbone import KV, DenseBlock, EditingConditions, EditingPositions
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import temporal_rotary, video_rotary
+
+    generator = torch.Generator().manual_seed(0)
+    device, dtype = torch.device("cuda", 0), torch.bfloat16
+    hidden, heads, height, width = 256, 4, 6, 8
+    block = DenseBlock(hidden, heads, 512, avatar=False, last=False, quantized=True, dtype=dtype)
+    block.register_buffer("x_modulation", torch.empty(3, 4, hidden, dtype=dtype), persistent=False)
+    _fill(block, generator)
+    block.to(device)
+
+    def tokens(count: int, *shape: int) -> torch.Tensor:
+        return torch.randn((count, *shape), generator=generator).to(device, dtype)
+
+    head_dim = hidden // heads
+    conditions = EditingConditions(
+        KV(tokens(5, heads, head_dim), tokens(5, heads, head_dim)),
+        KV(tokens(7, heads, head_dim), tokens(7, heads, head_dim)),
+    )
+    video = video_rotary([(1, height, width)], 0, head_dim, device, mode="pow")
+    segment = temporal_rotary(1, 1, head_dim, device, mode="pow", dtype=dtype)
+    pos = EditingPositions(video, video, segment, 0)
+    target, source = tokens(height * width, hidden), tokens(height * width, hidden)
+
+    full, _, full_kv, source_kv = block.forward_editing(target, source, step, conditions, [], pos, cache_sink=True)
+    reused, _, reused_kv, _ = block.forward_editing(
+        target, None, step, conditions, [], pos, cache_sink=True, source_kv=source_kv
+    )
+    assert full.float().abs().mean().item() > 0.05
+    assert torch.equal(full, reused)
+    assert torch.equal(full_kv.key, reused_kv.key) and torch.equal(full_kv.value, reused_kv.value)
+
+
+@torch.inference_mode()
+def test_avatar_block_gives_the_same_audio_stream_with_reused_caption_keys_and_values():
+    from vllm_omni.diffusion.models.vidu_s3.dense_backbone import DenseBlock
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import temporal_rotary
+
+    generator = torch.Generator().manual_seed(0)
+    device, dtype = torch.device("cuda", 0), torch.bfloat16
+    hidden, heads = 256, 4
+    block = DenseBlock(hidden, heads, 512, avatar=True, last=False, quantized=True, dtype=dtype)
+    block.register_buffer("x_modulation", torch.empty(3, 4, hidden, dtype=dtype), persistent=False)
+    block.register_buffer("a_modulation", torch.empty(4, hidden, dtype=dtype), persistent=False)
+    block.register_buffer("c_modulation", torch.empty(4, hidden, dtype=dtype), persistent=False)
+    _fill(block, generator)
+    block.to(device)
+
+    caption = torch.randn((9, hidden), generator=generator).to(device, dtype)
+    audio = torch.randn((25, hidden), generator=generator).to(device, dtype)
+    audio_rope = temporal_rotary(0, 25, hidden // heads, device, mode="pow")
+    arguments = (audio, None, [], audio_rope, None, None, None, (9,))
+
+    _, first_audio, _, first, first_raw = block.prepare_conditions(caption, *arguments)
+    kept, reused_audio, _, reused, reused_raw = block.prepare_conditions(caption, *arguments, caption_kv=first.caption)
+    assert kept is caption
+    assert first_audio.float().abs().mean().item() > 0.05
+    assert torch.equal(first_audio, reused_audio)
+    for one, other in ((first.audio, reused.audio), (first.caption, reused.caption), (first_raw, reused_raw)):
+        assert torch.equal(one.key, other.key) and torch.equal(one.value, other.value)

@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import threading
 import wave
 from dataclasses import dataclass
 from pathlib import Path
@@ -536,7 +537,7 @@ def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
     monkeypatch.setattr(
         pipeline,
         "refine_and_decode",
-        lambda **kwargs: kwargs["encoder"].put(torch.zeros(1, 16, 16, 3, dtype=torch.uint8)),
+        lambda **kwargs: kwargs["encoder"].push(np.zeros((1, 576, 1024, 3), dtype=np.uint8)),
     )
 
     portrait = tmp_path / "portrait.png"
@@ -724,35 +725,6 @@ def test_validate_export_accepts_gemm_backend_metadata(tmp_path):
         validate_export(directory, "editing", "mini")
 
 
-def test_streamed_mp4_matches_a_single_mux():
-    """Windows encoded as they arrive give the file a single mux of all frames gives."""
-    from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
-
-    generator = torch.Generator().manual_seed(0)
-    video = torch.rand((1, 3, 13, 32, 48), generator=generator) * 2.4 - 1.2
-    audio = torch.rand((2, 26_000), generator=generator) - 0.5
-    frames = pipeline_vidu_s3.rgb24_frames(video)
-
-    encoder = pipeline_vidu_s3.Mp4Encoder(fps=24, audio=audio)
-    for window in (frames[:1], frames[1:7], frames[7:]):
-        encoder.put(window)
-    streamed = encoder.finish()
-    encoder.close()
-
-    expected = video[0].permute(1, 2, 3, 0).clamp(-1.0, 1.0).mul(127.5).add(127.5).byte().numpy()
-    single = mux_video_audio_bytes(expected, audio.numpy(), fps=24, audio_sample_rate=48_000, crf="18")
-    assert streamed == single
-
-
-def test_mp4_encoder_reports_a_failed_window():
-    encoder = pipeline_vidu_s3.Mp4Encoder(fps=24)
-    encoder.put(torch.zeros(1, 16, 16, 3, dtype=torch.uint8))
-    encoder.put(torch.zeros(1, 16, 24, 3, dtype=torch.uint8))
-    with pytest.raises(ValueError, match="consistent frame size"):
-        encoder.put(torch.zeros(1, 16, 16, 3, dtype=torch.uint8))
-    encoder.close()
-
-
 def test_conditioning_cache_keeps_recent_results_per_kind():
     cache = pipeline_vidu_s3.ConditioningCache(capacity=2)
     calls: list[tuple] = []
@@ -762,7 +734,7 @@ def test_conditioning_cache_keeps_recent_results_per_kind():
         return "/".join(key)
 
     def get(*key):
-        return cache.get(key, lambda: build(key))
+        return cache.get(key[0], lambda: key[1:], lambda: build(key))
 
     assert get("text", "a") == "text/a"
     assert get("text", "b") == "text/b"
@@ -776,15 +748,20 @@ def test_conditioning_cache_keeps_recent_results_per_kind():
 
 def test_conditioning_cache_of_size_zero_keeps_nothing():
     cache = pipeline_vidu_s3.ConditioningCache(capacity=0)
-    calls: list[tuple] = []
+    calls: list[str] = []
+
+    def key():
+        calls.append("key")
+        return ("a",)
 
     def build():
-        calls.append(("text", "a"))
+        calls.append("build")
         return "a"
 
-    assert cache.get(("text", "a"), build) == "a"
-    assert cache.get(("text", "a"), build) == "a"
-    assert len(calls) == 2
+    assert cache.get("text", key, build) == "a"
+    assert cache.get("text", key, build) == "a"
+    assert calls == ["build", "build"]
+    assert cache.entries == {}
 
 
 @pytest.mark.parametrize(
@@ -901,22 +878,6 @@ def test_a_failure_before_any_stage_keeps_resident_models_unless_memory_ran_out(
     assert pipeline.keep_models_resident is kept
 
 
-def test_mp4_encoder_copies_synchronously_without_a_transfer_ring(monkeypatch):
-    from vllm_omni.diffusion.utils import chunked_video
-    from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
-
-    def unavailable(**kwargs):
-        raise RuntimeError("no stream on this device")
-
-    monkeypatch.setattr(chunked_video, "PinnedChunkRing", unavailable)
-    frames = pipeline_vidu_s3.rgb24_frames(torch.rand((1, 3, 9, 32, 48), generator=torch.Generator().manual_seed(0)))
-    encoder = pipeline_vidu_s3.Mp4Encoder(fps=24)
-    for window in (frames[:1], frames[1:]):
-        encoder.put(window)
-    assert encoder.finish() == mux_video_audio_bytes(frames.numpy(), None, fps=24, crf="18")
-    encoder.close()
-
-
 @pytest.mark.parametrize(("device", "free", "fits"), [("cuda", 25, True), ("cuda", 24, False), ("cpu", 25, False)])
 def test_models_fit_resident_compares_free_memory_with_the_weights(tmp_path, monkeypatch, device, free, fits):
     sizes = {"backbone": 5, "refiner": 7}
@@ -947,3 +908,90 @@ def test_int8_tile_follows_the_product_size_and_the_card(monkeypatch, capability
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
     assert gemm._int8_tile(m, n, 64, torch.device("cuda", 0)) == expected
     assert gemm._int8_tile(m, n, 64, _DeviceDouble("musa", 0)) == (16, 128, 64, 4, 1)
+
+
+class _RefinerDouble:
+    def reset(self) -> None:
+        pass
+
+    def infer(self, request):
+        return request.video_latent
+
+
+class _CollectiveVAE:
+    """VAE double whose calls are collectives: every rank must make each one."""
+
+    def __init__(self, barrier: threading.Barrier) -> None:
+        self.barrier = barrier
+
+    def reset(self) -> None:
+        pass
+
+    def decode_chunk(self, latent):
+        self.barrier.wait()
+        return torch.zeros(1, 3, 4, 16, 16)
+
+    def encode(self, pixels, image=False):
+        self.barrier.wait()
+        return torch.zeros(1, 4, 1, 2, 2)
+
+
+class _EncoderDouble:
+    def __init__(self, fail_on: int | None = None) -> None:
+        self.fail_on = fail_on
+        self.pushed = 0
+
+    def push(self, frames) -> None:
+        self.pushed += 1
+        if self.pushed - 1 == self.fail_on:
+            raise RuntimeError("encoder worker failed")
+
+
+def _refine_on_two_ranks(pipelines, barrier, encoder):
+    """Run one request's refine loop on both ranks; return each rank's error."""
+    errors: list[BaseException | None] = [None, None]
+
+    def run(rank: int) -> None:
+        try:
+            pipelines[rank].refine_and_decode(
+                task="editing",
+                windows=[torch.zeros(1, 4, 1, 2, 2) for _ in range(3)],
+                reference=None,
+                audio_ref=None,
+                seed=0,
+                num_frames=12,
+                encoder=encoder if rank == 0 else None,
+            )
+        except BaseException as error:
+            errors[rank] = error
+
+    threads = [threading.Thread(target=run, args=(rank,)) for rank in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert not any(thread.is_alive() for thread in threads)
+    return errors
+
+
+def test_an_encoder_failure_on_the_output_rank_waits_for_the_last_collective(tmp_path, monkeypatch):
+    barrier = threading.Barrier(2, timeout=5)
+    pipelines = []
+    for rank in range(2):
+        (tmp_path / str(rank)).mkdir()
+        pipeline = ViduS3Pipeline(od_config=_config_for(tmp_path / str(rank), "editing-mini"))
+        pipeline.device = torch.device("cpu")
+        monkeypatch.setattr(pipeline, "load_refiner", _RefinerDouble)
+        monkeypatch.setattr(pipeline, "load_vae", lambda: _CollectiveVAE(barrier))
+        pipelines.append(pipeline)
+
+    failing = _EncoderDouble(fail_on=0)
+    errors = _refine_on_two_ranks(pipelines, barrier, failing)
+    assert str(errors[0]) == "encoder worker failed"
+    assert errors[1] is None
+    assert failing.pushed == 1
+    assert not barrier.broken
+
+    working = _EncoderDouble()
+    assert _refine_on_two_ranks(pipelines, barrier, working) == [None, None]
+    assert working.pushed == 3

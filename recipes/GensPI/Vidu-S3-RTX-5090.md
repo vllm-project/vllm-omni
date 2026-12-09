@@ -143,7 +143,7 @@ The snapshot ships the agreement and the release's own notices.
 | Accelerator | NVIDIA GeForce RTX 5090 |
 | Per-device memory | 32,607 MiB (about 31.8 GiB) |
 | Device count | 1 to 4, one per rank |
-| Host memory | Decoded windows leave the device as 8-bit RGB, about 3.2 MB per 1376x768 frame, and are encoded while later windows are refined; up to four windows wait in pinned host memory |
+| Host memory | Decoded windows leave the device as 8-bit RGB, about 3.2 MB per 1376x768 frame, and are encoded while later windows are refined; at most two windows wait for the encoder |
 
 The video stack does not fit resident: a Mini backbone is 26.3 GB, an Avatar
 refiner 16.7 GB, an Editing refiner 8.5 GB, and the Wan2.2 encoder plus LightVAE
@@ -265,7 +265,7 @@ Startup configuration uses `model_config`:
 | `text_encoder_device` | Non-TP text encoder placement; omit under TP4 |
 | `task_type` | Optional startup check matching the variant task |
 | `keep_models_resident` | Keep the VAE, backbone and refiner loaded between stages and requests; Mini defaults to whether the card has room, Pro to `false` |
-| `conditioning_cache_size` | Recent prompts, soundtracks, portraits, Editing sources and reference images whose conditioning is kept, per kind, so a request repeating one skips its encoder; `0` keeps none; default `4` for Mini, `0` for Pro |
+| `conditioning_cache_size` | Recent prompts, soundtracks, portraits, Editing sources and reference images whose conditioning is kept, per kind, so a request repeating one skips its encoder; `0` keeps none; default `4` for Mini, `0` for Pro. Pro's sharded text encoder is never cached, so there the option covers media only |
 
 `OmniDiffusionSamplingParams` carries request sampling values:
 
