@@ -108,7 +108,10 @@ def test_editing_block_gives_the_same_target_with_reused_source_keys_and_values(
     pos = EditingPositions(video, video, segment, 0)
     target, source = tokens(height * width, hidden), tokens(height * width, hidden)
 
-    full, _, full_kv, source_kv = block.forward_editing(target, source, step, conditions, [], pos, cache_sink=True)
+    arguments: tuple = (conditions, [], pos)
+    _, _, _, source_kv = block.forward_editing(target, source, 3 - step, *arguments, cache_sink=True)
+    full, _, full_kv, same_source_kv = block.forward_editing(target, source, step, *arguments, cache_sink=True)
+    assert torch.equal(source_kv.key, same_source_kv.key) and torch.equal(source_kv.value, same_source_kv.value)
     reused, _, reused_kv, _ = block.forward_editing(
         target, None, step, conditions, [], pos, cache_sink=True, source_kv=source_kv
     )

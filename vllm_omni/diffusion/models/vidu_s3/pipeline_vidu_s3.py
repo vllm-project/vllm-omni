@@ -351,6 +351,7 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
 
         if self.keep_models_resident is None:
             self.keep_models_resident = models_fit_resident(self.checkpoint, self.device, self.wan_vae_path())
+            logger.info("Vidu S3 stage models stay resident on %s: %s", self.device, self.keep_models_resident)
         self.loaded = True
 
     def load_vae(self) -> ViduS3VideoCodec:
@@ -434,8 +435,9 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
             exhausted = out_of_memory(exc)
             if self.stage_reached or exhausted:
                 self.resident_models.clear()
-            if exhausted:
+            if exhausted and self.keep_models_resident:
                 self.keep_models_resident = False
+                logger.warning("Vidu S3 ran out of memory on %s: stage models now load one at a time", self.device)
             self.release()
             raise RuntimeError(f"Vidu S3 inference failed: {exc}") from exc
 
@@ -1043,6 +1045,10 @@ class ConditioningCache:
         self.entries: dict[str, OrderedDict[tuple, object]] = {}
 
     def get(self, kind: str, key: Callable[[], tuple], compute: Callable[[], object]):
+        """Return the *kind* entry for the inputs *key* gives, computing it on a miss.
+
+        *key* is called only when entries are kept.
+        """
         if not self.capacity:
             return compute()
         entries = self.entries.setdefault(kind, OrderedDict())
