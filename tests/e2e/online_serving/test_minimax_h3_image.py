@@ -67,13 +67,11 @@ DLO_ARGS = [
     "--diffusion-offload-config",
     '{"mode":"layer","components":["dit","text_encoder"]}',
 ]
-DLO_CUDA_SERVER = OmniServerParams(model=MODEL, server_args=DLO_ARGS, startup_timeout=1200)
+DLO_CUDA_SERVER = OmniServerParams(model=MODEL, server_args=DLO_ARGS, init_timeout=1800)
 DLO_NPU_SERVER = OmniServerParams(
     model=MODEL,
     server_args=[*DLO_ARGS, "--enforce-eager"],
-    # A3 READY build #13301 spent 858 s loading weights before offload setup.
-    init_timeout=1200,
-    startup_timeout=1500,
+    init_timeout=1800,
 )
 DLO_CASES = [
     pytest.param(
@@ -93,7 +91,7 @@ TP2_CASE = pytest.param(
     OmniServerParams(
         model=MODEL,
         server_args=["--num-gpus", "2", "--tensor-parallel-size", "2", "--text-encoder-tp-size", "2"],
-        startup_timeout=1200,
+        init_timeout=1800,
     ),
     id="two-h100-tp2",
     marks=[pytest.mark.advanced_model, *hardware_marks(res={"cuda": "H100"}, num_cards=2)],
