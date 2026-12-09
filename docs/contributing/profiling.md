@@ -339,12 +339,15 @@ Recommended viewers:
 
 For upstream background on the underlying vLLM profiling infrastructure, see the [vLLM profiling guide](https://docs.vllm.ai/en/stable/contributing/profiling/).
 
-## 6. Profiling Omni AR/TTS stages
+## 7. Profiling Omni AR/TTS stages
 
 For Omni AR and TTS stages, put `profiler_config` under each stage that should
 be captured. The serving API then controls a narrow window with
 `POST /start_profile` and `POST /stop_profile`; model initialization and
 warmup stay outside the trace.
+Requests without a stage list target the stages with a configured profiler.
+If a profiling RPC fails on a selected replica, the endpoint returns an HTTP
+error after the stage calls finish.
 
 Example stage override for a host-stack torch trace:
 
@@ -385,7 +388,7 @@ wrapper and uses `cudaProfilerStart/Stop`; the report is only valid if the
 CUDA API, GPU kernel, OS runtime, and NVTX summaries. Treat profiler latency as
 diagnostic only; use a separate no-profiler run for performance numbers.
 
-## 7. Orchestrator Monitor
+## 8. Orchestrator Monitor
 
 > **Warning:** Diagnostic only. Adds lightweight counters on the orchestrator poll loop and per-replica queue depth. Disable in production unless you are actively debugging orchestrator saturation.
 
@@ -421,6 +424,12 @@ Each 1-second window records:
 | `replicas.<stage,replica>.inflight` | Requests currently bound/routed to the replica |
 
 On shutdown the server also logs a short summary (`loop_active_pct`, per-replica queue averages/maxima).
+
+If a request also sets `return_stage_metrics=true`, each finished-stage snapshot
+includes a bounded `orchestrator_snapshot` with current and run-high-water
+dispatch depth plus per-replica output-queue and inflight values. This makes the
+same signals available in serving benchmark result JSON without parsing the
+shutdown file.
 
 `loop_idle` and `loop_active` count loop iterations, so their absolute scale is
 tied to which orchestration loop is running. Under the legacy poll loop
