@@ -189,6 +189,23 @@ def test_fast_path_flag_is_published_per_request():
     assert published_fast_paths(envelope, ("two", "one")) == [0, 1]
 
 
+def test_fast_path_flag_stays_on_while_a_tool_response_is_injected():
+    model = sampler_shell()
+    session = model._sessions["one"]
+    runtime = {
+        "nvc_function_response_generation": 1,
+        "nvc_function_response_batches": [{"generation": 1, "token_ids": [30, 31]}],
+    }
+    flags = []
+    for raw in (EOTC, SOTC, 7):
+        model._sync_forced_function_response(session, runtime)
+        published = published_fast_paths(publish_then_sample(model, [raw]))
+        flags.append(0 if published is None else published[0])
+    assert flags == [2, 2, 0]
+    assert session["forced_function_tokens"] == []
+    assert session["function_call_active"] is False
+
+
 def test_fast_path_flag_is_absent_while_no_call_is_open():
     model = sampler_shell()
     envelope = publish_then_sample(model, [7])
@@ -428,7 +445,7 @@ def test_duplex_function_feedback_stays_on_the_same_request_and_frame(monkeypatc
     model._sessions["one"].update(forced_function_token=30, forced_function_tokens=[30, 31])
     output, wire = _mrv2_frame(model, runner, [EOTC, SOTC], ("one", "two"))
     assert output.sampled_token_ids.tolist() == [[PAD], [PAD]]
-    assert published_fast_paths(wire, ("one", "two")) == [0, 1]
+    assert published_fast_paths(wire, ("one", "two")) == [2, 1]
     assert [int(t) for t in wire.multimodal_outputs["nvc_function_token"]] == [30, SOTC]
     assert [model._sessions[r]["func_token"] for r in ("one", "two")] == [30, SOTC]
     assert model._sessions["one"]["forced_function_tokens"] == [31]
@@ -436,7 +453,7 @@ def test_duplex_function_feedback_stays_on_the_same_request_and_frame(monkeypatc
     model._sessions["one"]["forced_function_token"] = 31
     output, wire = _mrv2_frame(model, runner, [EOTC, SOTC], ("two", "one"))
     assert output.sampled_token_ids.tolist() == [[TEXT], [PAD]]
-    assert published_fast_paths(wire, ("two", "one")) is None
+    assert published_fast_paths(wire, ("two", "one")) == [0, 2]
     assert [int(t) for t in wire.multimodal_outputs["nvc_function_token"]] == [EOTC, 31]
     assert model._sessions["one"]["forced_function_tokens"] == []
     assert model._duplex_previous_text_tokens == {"one": PAD, "two": TEXT}
