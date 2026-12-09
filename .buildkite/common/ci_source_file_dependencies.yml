@@ -587,6 +587,15 @@ source_file_dependencies:
     - vllm_omni/diffusion/hooks/sequence_parallel.py
     - vllm_omni/diffusion/models/
 
+  diffusion_ring_ce:
+    - tests/diffusion/attention/test_ring_ce_transport.py
+    - tests/helpers/mark.py
+    - tests/conftest.py
+    - vllm_omni/diffusion/attention/backends/ring/
+    - vllm_omni/diffusion/attention/backends/ring_flash_attn.py
+    - vllm_omni/diffusion/distributed/a2a_permute.py
+    - vllm_omni/diffusion/executor/multiproc_executor.py
+
   diffusion_flux_mossimage_parallel:
     - tests/diffusion/distributed/test_merged_row_parallel_tp2.py
     - tests/diffusion/distributed/test_mossimage_sp.py
