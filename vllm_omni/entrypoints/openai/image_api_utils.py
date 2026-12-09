@@ -71,14 +71,20 @@ def parse_size(size_str: str) -> tuple[int, int]:
     return width, height
 
 
-def encode_image_base64(image: PIL.Image.Image) -> str:
+def _png_compress_level(output_compression: int) -> int:
+    return max(0, min(9, 9 - output_compression // 11))
+
+
+def encode_image_base64(image: PIL.Image.Image, *, output_compression: int | None = None) -> str:
     """Encode a generated image as a base64 PNG for a Chat response."""
-    if image.mode in _UNCOMPRESSED_PNG_MODES and not image.info:
+    compress_level = _png_compress_level(output_compression) if output_compression is not None else None
+    if compress_level == 0 and image.mode in _UNCOMPRESSED_PNG_MODES and not image.info:
         return base64.b64encode(encode_png_uncompressed(image)).decode("utf-8")
 
     # Pillow handles palette images and ancillary chunks such as tRNS and iCCP.
+    save_kwargs = {} if compress_level is None else {"compress_level": compress_level}
     with io.BytesIO() as buffer:
-        image.save(buffer, format="PNG")
+        image.save(buffer, format="PNG", **save_kwargs)
         return base64.b64encode(buffer.getbuffer()).decode("utf-8")
 
 
@@ -120,7 +126,7 @@ def encode_image_base64_with_compression(
     if format in ("jpg", "jpeg", "webp"):
         save_kwargs["quality"] = output_compression
     elif format == "png":
-        save_kwargs["compress_level"] = max(0, min(9, 9 - output_compression // 11))
+        save_kwargs["compress_level"] = _png_compress_level(output_compression)
 
     if save_kwargs.get("compress_level") == 0 and image.mode in _UNCOMPRESSED_PNG_MODES:
         # Level 0 stores the image uncompressed; PIL still runs per-row

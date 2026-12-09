@@ -38,6 +38,7 @@ from vllm_omni.entrypoints.openai.diffusion_request_utils import (
     normalize_diffusion_request_args,
 )
 from vllm_omni.entrypoints.openai.protocol.chat_completion import (
+    OmniChatCompletionRequest,
     OmniChatCompletionResponse,
     OmniChatCompletionResponseChoice,
     OmniChatCompletionResponseStreamChoice,
@@ -3250,8 +3251,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
         # Convert images to base64
         image_contents = []
+        output_compression = request.output_compression if isinstance(request, OmniChatCompletionRequest) else None
         for img in images:
-            img_base64 = encode_image_base64(img)
+            img_base64 = encode_image_base64(img, output_compression=output_compression)
             image_contents.append(
                 {
                     "type": "image_url",
@@ -4236,8 +4238,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     else:
                         flat_images.append(item)
 
+                output_compression = (
+                    request.output_compression if isinstance(request, OmniChatCompletionRequest) else None
+                )
                 for img in flat_images:
-                    img_base64 = encode_image_base64(img)
+                    img_base64 = encode_image_base64(img, output_compression=output_compression)
                     image_contents.append(
                         {
                             "type": "image_url",

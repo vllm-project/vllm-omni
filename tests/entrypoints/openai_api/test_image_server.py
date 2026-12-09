@@ -134,7 +134,7 @@ def test_encode_image_base64_preserves_png_transparency(mode):
         img.putdata([(255, 0, 0), (0, 255, 0)])
         img.info["transparency"] = (255, 0, 0)
 
-    payload = base64.b64decode(encode_image_base64(img), validate=True)
+    payload = base64.b64decode(encode_image_base64(img, output_compression=100), validate=True)
     with Image.open(io.BytesIO(payload)) as decoded:
         assert decoded.mode == mode
         assert decoded.info["transparency"] == img.info["transparency"]
