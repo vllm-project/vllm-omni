@@ -287,6 +287,24 @@ def test_whole_euler_npugraph_matches_eager_and_owns_outputs(
             assert isinstance(row, SegmentedAttCache)
             torch.testing.assert_close(row.materialize(), reference, rtol=0, atol=0)
 
+        def decline_replay(**kwargs):
+            assert kwargs["discard_att_rows"] == [True, False]
+            return None
+
+        adapter._whole_euler_graph_wrapper = wrapper
+        monkeypatch.setattr(wrapper, "replay", decline_replay)
+        for rows, reference in ((dense_rows, dense_eager), (segmented_rows, segmented_eager)):
+            mel, cnn, att = adapter._decode_cfm(
+                mu, speakers, cond, **trim_args, att_cache=rows, discard_att_rows=[True, False]
+            )
+            torch.testing.assert_close((mel, cnn), reference[:2], rtol=0, atol=0)
+            assert att[0] is rows[0]
+            continuing, expected = att[1], reference[2][1]
+            if isinstance(expected, SegmentedAttCache):
+                assert isinstance(continuing, SegmentedAttCache)
+                continuing, expected = continuing.materialize(), expected.materialize()
+            torch.testing.assert_close(continuing, expected, rtol=0, atol=0)
+
 
 @torch.inference_mode()
 def test_encoder_npugraph_shared_arena_replays_exact_shapes():

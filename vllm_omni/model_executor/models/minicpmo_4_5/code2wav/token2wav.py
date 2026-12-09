@@ -1838,7 +1838,8 @@ class BatchedToken2Wav(nn.Module):
         request. A Whole-Euler solve returns the new
         cache in the same form, already trimmed by ``att_keep``. Eager also
         retains per-request history when supplied; stacked input stays stacked.
-        Ragged eager output remains per request and untrimmed.
+        Ragged eager output remains per request and untrimmed. Terminal rows
+        with per-request caches return their original cache as a placeholder.
         """
         # The solve's true wall time, start to finish across every return:
         # the duty figure must count work actually spent inside the solve,
@@ -1995,6 +1996,9 @@ class BatchedToken2Wav(nn.Module):
             )
             attn_mask[:, :, mel_frames : mel_frames + pad_frames] = False
 
+        terminal_caches = att_rows if valid_lengths is not None and discard_att_rows is not None else None
+        discard_rows = discard_att_rows if terminal_caches is not None else [False] * batch_size
+        assert discard_rows is not None
         segmented_input = att_rows is not None and any(isinstance(row, SegmentedAttCache) for row in att_rows)
         if att_rows is not None:
             att_rows = [row.materialize() if isinstance(row, ResidentAttCache) else row for row in att_rows]
@@ -2069,29 +2073,35 @@ class BatchedToken2Wav(nn.Module):
                     continue
                 if valid_lengths is not None:
                     if next_att_rows is None:
-                        next_att_rows = [
-                            torch.empty(
-                                (
-                                    self.n_timesteps,
-                                    int(step_att.shape[0]),
-                                    2,
-                                    2,
-                                    int(step_att.shape[3]),
-                                    valid_length
-                                    + (
-                                        0
-                                        if ragged_segmented is not None and ragged_segmented[row]
-                                        else (offset if row_offsets is None else row_offsets[row])
+                        next_att_rows = []
+                        for row, valid_length in enumerate(valid_lengths):
+                            if terminal_caches is not None and discard_rows[row]:
+                                next_att_rows.append(terminal_caches[row])
+                                continue
+                            next_att_rows.append(
+                                torch.empty(
+                                    (
+                                        self.n_timesteps,
+                                        int(step_att.shape[0]),
+                                        2,
+                                        2,
+                                        int(step_att.shape[3]),
+                                        valid_length
+                                        + (
+                                            0
+                                            if ragged_segmented is not None and ragged_segmented[row]
+                                            else (offset if row_offsets is None else row_offsets[row])
+                                        ),
+                                        int(step_att.shape[5]),
                                     ),
-                                    int(step_att.shape[5]),
-                                ),
-                                device=step_att.device,
-                                dtype=self._estimator_att_cache_dtype,
+                                    device=step_att.device,
+                                    dtype=self._estimator_att_cache_dtype,
+                                )
                             )
-                            for row, valid_length in enumerate(valid_lengths)
-                        ]
                     current_width = int(mu.shape[2])
                     for row, (valid_length, row_cache) in enumerate(zip(valid_lengths, next_att_rows, strict=True)):
+                        if discard_rows[row]:
+                            continue
                         for cfg_row, source_row in enumerate((row, batch_size + row)):
                             row_cache[step, :, :, cfg_row, :, :valid_length].copy_(
                                 step_att[:, :, source_row, :, :valid_length]
@@ -2129,9 +2139,9 @@ class BatchedToken2Wav(nn.Module):
                     torch.stack(next_cnn),
                     [
                         SegmentedAttCache((current, *previous.parts))
-                        if isinstance(previous, SegmentedAttCache)
+                        if not discard_rows[row] and isinstance(previous, SegmentedAttCache)
                         else current
-                        for current, previous in zip(next_att_rows, att_rows, strict=True)
+                        for row, (current, previous) in enumerate(zip(next_att_rows, att_rows, strict=True))
                     ],
                 )
             return x, torch.stack(next_cnn), next_att_rows
