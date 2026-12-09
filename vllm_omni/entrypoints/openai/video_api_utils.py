@@ -179,12 +179,10 @@ def positive_float(value: Any) -> float | None:
     return result
 
 
-def _decode_image_bytes(image_bytes: bytes, *, source: str, preserve_alpha: bool = False) -> Image.Image:
+def _decode_image_bytes(image_bytes: bytes, *, source: str) -> Image.Image:
     try:
         with open_image(BytesIO(image_bytes)) as image:
             _validate_image_pixel_limit(image)
-            if preserve_alpha and ("A" in image.getbands() or "transparency" in image.info):
-                return image.convert("RGBA")
             return image.convert("RGB")
     except _ImagePixelLimitError:
         raise
@@ -278,7 +276,7 @@ def _decode_media_bytes(
             ) from video_exc
 
 
-def _decode_base64_image(input_reference: str, *, source: str, preserve_alpha: bool = False) -> Image.Image:
+def _decode_base64_image(input_reference: str, *, source: str) -> Image.Image:
     if input_reference:
         if input_reference.startswith("data:image"):
             _, b64_data = input_reference.split(",", 1)
@@ -286,13 +284,13 @@ def _decode_base64_image(input_reference: str, *, source: str, preserve_alpha: b
             b64_data = input_reference
 
         image_bytes = decode_base64_media(b64_data, max_bytes=MAX_IMAGE_INPUT_BYTES, source=source)
-        return _decode_image_bytes(image_bytes, source=source, preserve_alpha=preserve_alpha)
+        return _decode_image_bytes(image_bytes, source=source)
     raise InvalidInputReferenceError(f"Invalid {source}: image data is empty.")
 
 
-async def decode_image_url(image_url: str, *, preserve_alpha: bool = False) -> Image.Image:
+async def decode_image_url(image_url: str) -> Image.Image:
     if image_url.startswith("data:image"):
-        return _decode_base64_image(image_url, source="image_reference.image_url", preserve_alpha=preserve_alpha)
+        return _decode_base64_image(image_url, source="image_reference.image_url")
 
     if image_url.startswith(("http://", "https://")):
         allow_redirects = envs.VLLM_MEDIA_URL_ALLOW_REDIRECTS
@@ -314,7 +312,7 @@ async def decode_image_url(image_url: str, *, preserve_alpha: bool = False) -> I
             ) from exc
         except httpx.RequestError as exc:
             raise InvalidInputReferenceError("Invalid image_reference.image_url: failed to download image.") from exc
-        return _decode_image_bytes(image_bytes, source="image_reference.image_url", preserve_alpha=preserve_alpha)
+        return _decode_image_bytes(image_bytes, source="image_reference.image_url")
 
     raise InvalidInputReferenceError("Invalid image_reference.image_url: must be an http(s) URL or data URL.")
 
@@ -455,7 +453,6 @@ async def decode_input_reference(
     *,
     max_video_frames: int | None = None,
     video_keep: Literal["first", "last"] = "first",
-    preserve_alpha: bool = False,
 ) -> Image.Image | VideoFrames | None:
     """Decode media input from multipart bytes, data URLs, or typed references."""
 
@@ -472,7 +469,7 @@ async def decode_input_reference(
         )
 
     if isinstance(image_reference, UrlImageReference):
-        return await decode_image_url(image_reference.image_url, preserve_alpha=preserve_alpha)
+        return await decode_image_url(image_reference.image_url)
     elif isinstance(image_reference, FileImageReference):
         raise InvalidInputReferenceError("Invalid image_reference: file_id is not supported yet.")
 

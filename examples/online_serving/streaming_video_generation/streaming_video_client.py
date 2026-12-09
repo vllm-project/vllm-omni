@@ -200,10 +200,7 @@ def build_session_start(args: argparse.Namespace) -> dict[str, Any]:
         "prompt": args.prompt,
     }
 
-    image_reference = args.image_reference
-    if isinstance(image_reference, list) and len(image_reference) == 1:
-        image_reference = image_reference[0]
-    _maybe_set(payload, "image_reference", image_reference)
+    _maybe_set(payload, "image_reference", args.image_reference)
     _maybe_set(payload, "negative_prompt", args.negative_prompt)
     _maybe_set(payload, "width", args.width)
     _maybe_set(payload, "height", args.height)
@@ -694,7 +691,7 @@ async def stream_video(args: argparse.Namespace) -> None:
             async with send_lock:
                 await websocket.send(json.dumps(payload))
             print(f"Connected: {url}")
-            print("Sent session.start")
+            print(f"Sent session.start: {json.dumps(payload, ensure_ascii=False)}")
             started_at = time.perf_counter()
             last_chunk_at = started_at
 
@@ -856,9 +853,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--image-reference",
         type=_image_reference,
-        action="append",
         default=None,
-        help="A local image path or http(s) URL. Repeat for two Vidu S3 Editing reference images.",
+        help="First frame for image-conditioned models: a local image path or an http(s) URL.",
     )
     parser.add_argument("--negative-prompt", default=None, help="Negative prompt")
     parser.add_argument("--num-inference-steps", type=int, default=None, help="Number of diffusion steps")

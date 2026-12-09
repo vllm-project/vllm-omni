@@ -263,7 +263,7 @@ The following tables show which models support each feature:
 > distributed layerwise offload combine with all three; HSDP does not reduce memory
 > together with distributed layerwise offload, so use one or the other.
 >
-> 1. Vidu S3 supports one topology per variant: Mini uses Ulysses only
+> 7\. Vidu S3 supports one topology per variant: Mini uses Ulysses only
 > (`ulysses_degree` 1, 2 or 4, no ring or allgather), Pro uses TP4 over four
 > GPUs, and any other parallel axis is rejected at construction. Both variants
 > ship pre-quantized checkpoints (Mini INT8 W8A8, Pro W4A8), so the Quantization

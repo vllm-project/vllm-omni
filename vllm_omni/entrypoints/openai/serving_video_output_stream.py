@@ -52,7 +52,7 @@ from vllm.logger import init_logger
 from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.async_omni_base import ABORT_TIMEOUT_S
 from vllm_omni.entrypoints.openai.errors import InvalidInputReferenceError
-from vllm_omni.entrypoints.openai.protocol.videos import ImageReference, VideoGenerationRequest, VideoParams
+from vllm_omni.entrypoints.openai.protocol.videos import VideoGenerationRequest, VideoParams
 from vllm_omni.entrypoints.openai.stage_params import (
     build_stage_sampling_params_list,
     get_default_sampling_params_list,
@@ -119,8 +119,6 @@ class OmniStreamingVideoOutputHandler:
         self._stall_timeout = stall_timeout
         self._start_timeout = start_timeout
         self._local_media_root = Path(allowed_local_media_path).resolve() if allowed_local_media_path else None
-        if self._local_media_root is not None and not self._local_media_root.is_dir():
-            raise ValueError("--allowed-local-media-path must point to a directory.")
 
     async def warmup(self, request_path: str, *, timeout: float = 180.0) -> None:
         """Drain a configured generation and its encoder before HTTP admission.
@@ -270,7 +268,9 @@ class OmniStreamingVideoOutputHandler:
                     response_queue=response_queue,
                 )
             )
-            async for chunk, metadata in self._stream_video_bytes(request, request_id, output_format, progress):
+            async for chunk, metadata in self._stream_video_bytes(
+                request, request_id, output_format, progress, stop_event=stop_event
+            ):
                 if stop_event.is_set():
                     stopped = True
                     break
@@ -535,6 +535,8 @@ class OmniStreamingVideoOutputHandler:
         root = self._local_media_root
         if root is None:
             raise ValueError("Server-local media requires --allowed-local-media-path.")
+        if not root.is_dir():
+            raise ValueError("--allowed-local-media-path must point to a directory.")
         if not isinstance(value, str) or not value.strip():
             raise ValueError("Local media paths must be non-empty strings.")
         try:
@@ -1049,9 +1051,27 @@ class OmniStreamingVideoOutputHandler:
         request_id: str,
         output_format: StreamingVideoFormat,
         progress: _SessionProgress,
+        *,
+        stop_event: asyncio.Event | None = None,
     ) -> AsyncGenerator[tuple[bytes, dict[str, Any]], None]:
         """Yield encoded video bytes from diffusion streaming outputs."""
-        prompt, gen_params, vp = await self._build_prompt_and_sampling_params(request)
+        if stop_event is None:
+            prompt, gen_params, vp = await self._build_prompt_and_sampling_params(request)
+        else:
+            if stop_event.is_set():
+                return
+            prep_task = asyncio.create_task(self._build_prompt_and_sampling_params(request))
+            stop_task = asyncio.create_task(stop_event.wait())
+            try:
+                done, _ = await asyncio.wait({prep_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+                if stop_event.is_set() or stop_task in done:
+                    return
+                prompt, gen_params, vp = await prep_task
+            finally:
+                for task in (prep_task, stop_task):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(prep_task, stop_task, return_exceptions=True)
         video_codec_options = {"preset": "ultrafast", "threads": "0", "tune": "zerolatency"}
         if isinstance(request.extra_params, dict) and "video_codec_options" in request.extra_params:
             video_codec_options = request.extra_params["video_codec_options"]
@@ -1157,15 +1177,9 @@ class OmniStreamingVideoOutputHandler:
             gen_params.streaming_max_output_bytes = request.streaming_pacing.max_output_bytes
             gen_params.streaming_idle_timeout_s = request.streaming_pacing.idle_timeout_s
         vp = request.resolve_video_params()
-        image_reference = request.image_reference
-        if isinstance(image_reference, list):
-            if not image_reference:
-                raise HTTPException(HTTPStatus.BAD_REQUEST.value, detail="image_reference list must not be empty.")
-            prompt["multi_modal_data"] = {
-                "image": [await self._decode_image_reference(reference) for reference in image_reference]
-            }
-        elif image_reference is not None:
-            prompt["multi_modal_data"] = {"image": await self._decode_image_reference(image_reference)}
+        input_image = await self._decode_image_reference(request)
+        if input_image is not None:
+            prompt["multi_modal_data"] = {"image": input_image}
 
         if vp.width is not None and vp.height is not None:
             gen_params.width = vp.width
@@ -1214,17 +1228,19 @@ class OmniStreamingVideoOutputHandler:
         return prompt, gen_params, vp
 
     @staticmethod
-    async def _decode_image_reference(image_reference: ImageReference) -> Image.Image:
+    async def _decode_image_reference(request: VideoGenerationRequest) -> Image.Image | None:
         try:
+            image_reference = request.image_reference
+            if isinstance(image_reference, list):
+                raise InvalidInputReferenceError("image_reference must be a single image reference.")
             media_data = await decode_input_reference(
                 image_reference,
                 None,
                 None,
-                preserve_alpha=True,
             )
         except InvalidInputReferenceError as exc:
             raise HTTPException(HTTPStatus.BAD_REQUEST.value, detail=str(exc)) from exc
-        if not isinstance(media_data, Image.Image):
+        if media_data is not None and not isinstance(media_data, Image.Image):
             raise HTTPException(
                 HTTPStatus.BAD_REQUEST.value,
                 detail="image_reference must resolve to an image.",

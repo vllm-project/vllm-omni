@@ -362,34 +362,70 @@ def test_vidu_realtime_cpu_offload_moves_stages_back_to_cpu_on_close(tmp_path, m
     assert not pipe.vae.started
     assert moves == [("backbone", "cpu"), ("refiner", "cpu")]
 
+    def _fail_to(_device):
+        raise RuntimeError("offload failed")
 
-def test_vidu_editing_inline_rgba_reference_composites_over_white(tmp_path, monkeypatch):
-    monkeypatch.setattr(vidu, "get_local_device", lambda: torch.device("cpu"))
-    config = _config_for(tmp_path, "editing-mini")
-    pipe = vidu.ViduS3Pipeline(od_config=config)
-    group = SimpleNamespace(world_size=1, rank_in_group=0)
-    monkeypatch.setattr(
-        pipe,
-        "_encode_text",
-        lambda texts, _: ([torch.ones(1, 2, 4)], [torch.ones(1, 2, dtype=torch.bool)]),
-    )
-    encoded_refs: list[torch.Tensor] = []
+    pipe.backbone.to = _fail_to
+    pipe.vae.started = True
+    pipe._active_session = "req-fail"
+    with pytest.raises(RuntimeError, match="offload failed"):
+        pipe.close_ar_diffusion_session("req-fail")
+    assert pipe.backbone.reset_calls == 2
+    assert pipe.refiner.reset_calls == 2
+    assert not pipe.vae.started
 
-    class _RecordingVAE:
-        def encode(self, pixels, *, image=False):
-            if image:
-                encoded_refs.append(pixels.clone())
-            return torch.zeros(1, 48, 1, 2, 2)
 
-    monkeypatch.setattr(pipe, "load_vae", _RecordingVAE)
-    req = _batch(tmp_path, task="editing", size=(16, 16), num_frames=3, extra_overrides={"backbone_resolution": "384"})
-    req.sampling_params.extra_args.pop("reference_image_paths")
-    req.requests[0].prompt = {
-        "prompt": req.requests[0].prompt,
-        "multi_modal_data": {"image": [Image.new("RGBA", (32, 32), (0, 0, 0, 0))]},
-    }
-    payload = vidu.build_payload(req, "editing")
-    pipe._prepare_rollout(payload, group)
+@pytest.mark.parametrize("mode", ["RGBA", "LA", "P"])
+def test_vidu_editing_transparent_references_composite_over_white(tmp_path, mode):
+    from vllm_omni.diffusion.models.vidu_s3.conditioning import load_editing_reference
 
-    assert len(encoded_refs) == 1
-    assert encoded_refs[0].eq(1).all()
+    path = tmp_path / f"ref_{mode}.png"
+    if mode == "RGBA":
+        img = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+    elif mode == "LA":
+        img = Image.new("LA", (32, 32), (0, 0))
+    else:
+        img = Image.new("P", (32, 32), 0)
+        img.putpalette([0, 0, 0, 255, 0, 0] + [0] * (256 * 3 - 6))
+        img.info["transparency"] = 0
+    img.save(path, format="PNG", **({"transparency": 0} if mode == "P" else {}))
+
+    from_disk = load_editing_reference(str(path), (16, 16))
+    with Image.open(path) as opened:
+        opened.load()
+        from_pil = load_editing_reference(opened, (16, 16))
+
+    assert from_disk.eq(1).all()
+    torch.testing.assert_close(from_disk, from_pil)
+
+
+def test_vidu_editing_realtime_max_frames_checked_before_full_scan(tmp_path, monkeypatch):
+    from vllm_omni.errors import OmniClientError
+
+    probed: list[tuple[int | None, int | None]] = []
+
+    def fake_probe(_path, frame_limit, *, max_frames=None):
+        probed.append((frame_limit, max_frames))
+        return 64, 64, (max_frames + 1 if max_frames is not None else 10)
+
+    monkeypatch.setattr(vidu, "probe_editing_source", fake_probe)
+
+    req_explicit = _batch(tmp_path, task="editing", size=(16, 16), num_frames=100)
+    with pytest.raises(OmniClientError, match="at most 10 frames"):
+        vidu.build_payload(req_explicit, "editing", max_frames=10)
+    assert probed == []
+
+    req_auto = _batch(tmp_path, task="editing", size=(16, 16), num_frames=1)
+    with pytest.raises(OmniClientError, match="at most 10 frames"):
+        vidu.build_payload(req_auto, "editing", max_frames=10)
+    assert probed == [(None, 10)]
+
+
+def test_vidu_prompt_interaction_rejects_negative_transition_chunks():
+    pipe = SimpleNamespace(encode_prompt=lambda *_a, **_kw: (torch.ones(1, 2, 4), None), device="cpu", task="avatar")
+    handler = ViduS3PromptInteractionHandler.from_pipeline(pipe)
+    state = StepRequestState(request_id="req-1", prompt="hi", sampling=OmniDiffusionSamplingParams())
+    state.prompt_embeds = torch.ones(1, 2, 4)
+
+    with pytest.raises(ValueError, match="transition_chunks must be >= 0"):
+        handler.enqueue(state, event_id="e1", received_at=1.0, payload={"prompt": "wave"}, transition_chunks=-1)

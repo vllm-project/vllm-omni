@@ -129,15 +129,17 @@ def _iter_pyav_24fps_frames(path: Path, frame_limit: int | None):
         raise OSError(f"Could not decode Editing source video {resolved}: {exc}") from exc
 
 
-def probe_editing_source(path: Path, frame_limit: int | None) -> tuple[int, int, int]:
+def probe_editing_source(path: Path, frame_limit: int | None, *, max_frames: int | None = None) -> tuple[int, int, int]:
     """Probe an Editing source at 24 fps: ``(width, height, frames)``.
 
-    Counts at most ``frame_limit`` frames, or the whole source when it is ``None``.
+    Counts at most ``frame_limit`` frames, or the whole source when it is ``None``
+    (stopping after ``max_frames + 1`` frames when ``max_frames`` is set).
     """
+    read_limit = frame_limit if frame_limit is not None else (max_frames + 1 if max_frames is not None else None)
     if shutil.which("ffmpeg") is None:
         frames = 0
         dims: tuple[int, int] | None = None
-        for frame in _iter_pyav_24fps_frames(path, frame_limit):
+        for frame in _iter_pyav_24fps_frames(path, read_limit):
             if dims is None:
                 dims = (int(frame.width), int(frame.height))
             frames += 1
@@ -147,7 +149,7 @@ def probe_editing_source(path: Path, frame_limit: int | None) -> tuple[int, int,
         return dims[0], dims[1], frames
 
     records = (
-        read_video(path, EDITING_FPS, frame_limit, ["-c:v", "wrapped_avframe", "-f", "framecrc"])
+        read_video(path, EDITING_FPS, read_limit, ["-c:v", "wrapped_avframe", "-f", "framecrc"])
         .decode("ascii")
         .splitlines()
     )
@@ -215,7 +217,8 @@ def load_editing_reference(image: str | Image.Image, size: tuple[int, int]) -> t
     image_context = nullcontext(image) if isinstance(image, Image.Image) else Image.open(image)
     with image_context as source:
         reference = ImageOps.exif_transpose(source)
-        if reference.mode == "RGBA":
+        if "A" in reference.getbands() or "transparency" in reference.info:
+            reference = reference.convert("RGBA")
             background = Image.new("RGB", reference.size, "white")
             background.paste(reference, mask=reference.getchannel("A"))
             reference = background

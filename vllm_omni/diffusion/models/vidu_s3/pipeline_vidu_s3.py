@@ -488,14 +488,15 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self._active_session = None
         if self.backbone is not None:
             self.backbone.reset()
-            if self.stage_residency == "cpu_offload":
-                self.backbone.to("cpu")
         if self.refiner is not None:
             self.refiner.reset()
-            if self.stage_residency == "cpu_offload":
-                self.refiner.to("cpu")
         if self.vae is not None:
             self.vae.reset_causal_state()
+        if self.stage_residency == "cpu_offload":
+            if self.backbone is not None:
+                self.backbone.to("cpu")
+            if self.refiner is not None:
+                self.refiner.to("cpu")
 
     def reset_ar_diffusion_session(self, session_id: str) -> None:
         self.close_ar_diffusion_session(session_id)
@@ -582,14 +583,18 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 cond_latent = vae.encode(load_request_image(portrait, (w, h)).to(self.device), image=True)
                 reference = vae.encode(load_request_image(portrait, (2 * w, 2 * h)).to(self.device), image=True)
 
+                soundtrack_holder: list[torch.Tensor] = []
+
                 def encode_audio():
                     wave = load_request_audio(payload, duration)
                     conditions = build_avatar_audio(
                         wave, duration, self.audio_vae, self.speech_encoder, device=self.device
                     )
-                    return conditions.cpu(), F.pad(wave[0], (SAMPLES_PER_FRAME, 0))
+                    soundtrack_holder.append(F.pad(wave[0], (SAMPLES_PER_FRAME, 0)))
+                    return conditions.cpu()
 
-                conditions, soundtrack = run_on_rank_zero(group, encode_audio, client_error=OmniClientError)
+                conditions = run_on_rank_zero(group, encode_audio, client_error=OmniClientError)
+                soundtrack = soundtrack_holder[0] if soundtrack_holder else None
                 audio_ref, speech_cond = conditions.to(self.device).split((64, conditions.shape[1] - 64), dim=1)
             else:
                 src = load_video(
@@ -795,7 +800,11 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             requests=[OmniDiffusionRequest(state.prompt, state.sampling, request_id=state.request_id)]
         )
         try:
-            payload = run_on_rank_zero(group, lambda: build_payload(batch, self.task), client_error=OmniClientError)
+            payload = run_on_rank_zero(
+                group,
+                lambda: build_payload(batch, self.task, max_frames=MAX_REALTIME_FRAMES),
+                client_error=OmniClientError,
+            )
             rollout = self._prepare_rollout(payload, group)
         except INPUT_ERRORS as exc:
             raise OmniClientError(str(exc)) from exc
@@ -976,7 +985,7 @@ def validate_parallelism(od_config: OmniDiffusionConfig, variant: str) -> None:
         raise ValueError(f"Vidu S3 Mini supports ulysses_degree 1, 2 or 4, got {parallel.ulysses_degree}")
 
 
-def build_payload(request: DiffusionRequestBatch, task: str) -> dict:
+def build_payload(request: DiffusionRequestBatch, task: str, *, max_frames: int | None = None) -> dict:
     if len(request.prompts) != 1:
         raise OmniClientError("Vidu S3 supports one request at a time")
     prompt_obj = request.prompts[0]
@@ -1059,8 +1068,14 @@ def build_payload(request: DiffusionRequestBatch, task: str) -> dict:
             images = [ImageOps.exif_transpose(image) for image in images]
             ref_sizes = [image.size for image in images]
             reference_input = {"reference_images": images}
+        if max_frames is not None and num_frames > max_frames:
+            raise OmniClientError(f"Vidu S3 realtime supports at most {max_frames} frames")
         # num_frames above 1 edits that many leading source frames; the default edits the whole source.
-        width, height, num_frames = probe_editing_source(video_path, num_frames if num_frames > 1 else None)
+        width, height, num_frames = probe_editing_source(
+            video_path, num_frames if num_frames > 1 else None, max_frames=max_frames
+        )
+        if max_frames is not None and num_frames > max_frames:
+            raise OmniClientError(f"Vidu S3 realtime supports at most {max_frames} frames")
         return {
             "task": "editing",
             "text": text,

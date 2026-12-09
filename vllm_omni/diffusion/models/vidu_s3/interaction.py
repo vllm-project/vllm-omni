@@ -38,4 +38,5 @@ class ViduS3PromptInteractionHandler(PromptInteractionHandler):
         payload: InteractionPayload,
         transition_chunks: int | None,
     ) -> None:
+        self.validate_payload(state, event_id=event_id, payload=payload, transition_chunks=transition_chunks)
         super().enqueue(state, event_id=event_id, received_at=received_at, payload=payload, transition_chunks=0)
