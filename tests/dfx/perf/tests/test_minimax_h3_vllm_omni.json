@@ -358,7 +358,7 @@
       }
     ]
   },
-{
+  {
     "test_name": "test_minimax_h3_t2v_resident_50step_4npu_a3",
     "mark": [
       {
@@ -372,7 +372,7 @@
       "full_model",
       "diffusion"
     ],
-    "description": "MiniMax-H3 T2VA at 50 steps and 5 s of video requested by duration (1344x768, no frame count in the request) on 4 cards with the DiT resident, the adaLN weights kept on the host and the text encoder layer-offloaded, USP4, encoder-TP4 and VAE-PP4 tile on Ascend, serving through the MindIE-SD (mindiesd) operator path",
+    "description": "MiniMax-H3 T2VA at 50 steps and 5 s of video requested by duration (1344x768, no frame count in the request) on 4 cards with the DiT resident, the adaLN weights kept on the host and the text encoder layer-offloaded, USP4, encoder-TP4 and VAE-PP4 tile on Ascend, serving through the MindIE-SD (mindiesd) ascend_laser_attention operator path",
     "server_params": {
       "model": "MiniMaxAI/MiniMax-H3",
       "serve_args": {
@@ -382,7 +382,12 @@
         "usp": 4,
         "ring": 1,
         "text-encoder-tp-size": 4,
-        "diffusion-attention-backend": "FLASH_ATTN",
+        "diffusion-attention-config": {
+          "default": {
+            "backend": "FLASH_ATTN",
+            "npu_fa_type": "ascend_laser_attention"
+          }
+        },
         "vae-patch-parallel-size": 4,
         "vae-parallel-mode": "tile",
         "vae-use-tiling": true,
