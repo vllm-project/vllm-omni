@@ -20,6 +20,7 @@ import vllm_omni.benchmarks.patch.patch  # noqa: F401
 from vllm_omni.benchmarks.omniinteract import omniinteract_output_lock
 from vllm_omni.benchmarks.patch.patch import (
     CAPTURE_AUDIO_STREAM_DETAILS,
+    PROFILER_STAGES,
     maybe_enable_stage_metrics,
     set_duplex_metric_aggregation,
     set_fail_fast_on_timeout,
@@ -77,6 +78,9 @@ def _validate_fail_fast_on_timeout(args: argparse.Namespace) -> None:
 
 async def main_async(args: argparse.Namespace) -> dict[str, Any]:
     """Run the common serving lifecycle from async protocol/CI callers too."""
+    profiler_stages = getattr(args, "profiler_stages", None)
+    if profiler_stages is not None and not getattr(args, "profile", False):
+        raise ValueError("--profiler-stages requires --profile")
     if getattr(args, "realtime_video_evaluate", None):
         # Saved outputs are scored after the generation server has released its
         # devices; no server discovery, tokenizer or benchmark traffic is needed.
@@ -110,6 +114,7 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         else contextlib.nullcontext()
     )
     token = CAPTURE_AUDIO_STREAM_DETAILS.set(bool(getattr(args, "save_detailed", False)))
+    profiler_token = PROFILER_STAGES.set(tuple(profiler_stages) if profiler_stages is not None else None)
     try:
         with lock:
             result = await vllm_main_async(args)
@@ -117,6 +122,7 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
                 raise RuntimeError(f"Failed to stop profiler: {result['profile_stop_error']}")
             return result
     finally:
+        PROFILER_STAGES.reset(profiler_token)
         CAPTURE_AUDIO_STREAM_DETAILS.reset(token)
 
 

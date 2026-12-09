@@ -133,6 +133,7 @@ logger = init_logger(__name__)
 _AUDIO_CONTINUITY_THRESHOLD_ENV = "VLLM_OMNI_BENCH_AUDIO_CONTINUITY_THRESHOLD_S"
 RETURN_STAGE_METRICS_FIELD = "return_stage_metrics"
 CAPTURE_AUDIO_STREAM_DETAILS: ContextVar[bool] = ContextVar("capture_audio_stream_details", default=False)
+PROFILER_STAGES: ContextVar[tuple[int, ...] | None] = ContextVar("profiler_stages", default=None)
 _IMAGE_STAGE_METRICS_BACKENDS = frozenset(
     {
         "/v1/images/generations",
@@ -4068,7 +4069,9 @@ _PROFILE_CLEANUP_TIMEOUT_S = 120
 
 async def _request_profile(url: str, session: aiohttp.ClientSession, extra_headers: dict | None) -> str | None:
     """Return a rejection reason when the server confirms the request failed."""
-    async with session.post(url, headers=_get_headers() | (extra_headers or {})) as response:
+    stages = PROFILER_STAGES.get()
+    payload = {"stages": list(stages)} if stages is not None else None
+    async with session.post(url, json=payload, headers=_get_headers() | (extra_headers or {})) as response:
         if response.status >= 500 or response.status == 408:
             response.raise_for_status()
         return None if response.status == 200 else f"{response.status} {response.reason or ''}".strip()

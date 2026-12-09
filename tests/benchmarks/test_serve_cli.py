@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import argparse
+import asyncio
+import io
 import json
 import os
 import subprocess
@@ -9,7 +11,11 @@ import textwrap
 import time
 from pathlib import Path
 
+import aiohttp
+import pybase64
 import pytest
+from aiohttp import web
+from PIL import Image
 from vllm.benchmarks import serve as vllm_benchmark_serve
 
 import vllm_omni.benchmarks.patch.patch  # noqa: F401
@@ -22,6 +28,153 @@ from vllm_omni.entrypoints.cli.benchmark.cli_args import (
 from vllm_omni.utils.tracking_parser import TrackingArgumentParser
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.benchmark]
+
+
+@pytest.mark.parametrize(
+    "stages,outcome",
+    [
+        (None, "success"),
+        ([0], "success"),
+        ([0, 2], "success"),
+        ([0, 2], "request_failure"),
+        ([0, 2], "cancel"),
+        ([0, 2], "cancel_start"),
+        ([0, 2], "start_failure"),
+        ([0, 2], "stop_failure"),
+        (None, "disabled"),
+    ],
+)
+def test_profiler_stages_reach_http_start_and_cleanup(tmp_path, stages, outcome):
+    """Use the real CLI, dataset and HTTP backend, including cancellation cleanup."""
+    from vllm_omni.benchmarks import serve
+    from vllm_omni.entrypoints.cli.benchmark.serve import OmniBenchmarkServingSubcommand
+
+    image = Image.new("RGB", (1, 1))
+    image_path = tmp_path / "input.png"
+    image.save(image_path)
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    response_image = pybase64.b64encode(buffer.getvalue()).decode()
+    dataset_path = tmp_path / "requests.jsonl"
+    dataset_path.write_text(json.dumps({"prompt": "A square", "image_files": [str(image_path)]}) + "\n")
+    events = []
+
+    async def scenario():
+        reached_cancel_point = asyncio.Event()
+        release_request = asyncio.Event()
+
+        async def handler(request):
+            body = await request.json() if request.can_read_body else None
+            action = request.path.rsplit("/", 1)[-1]
+            events.append((action, body))
+            measured = action == "generations" and sum(event == action for event, _ in events) > 1
+            if (outcome == "cancel" and measured) or (outcome == "cancel_start" and action == "start_profile"):
+                reached_cancel_point.set()
+                await release_request.wait()
+            if (
+                (outcome == "start_failure" and action == "start_profile")
+                or (outcome == "stop_failure" and action == "stop_profile")
+                or (outcome == "request_failure" and measured)
+            ):
+                return web.json_response({"error": "injected HTTP failure"}, status=503)
+            if action == "generations":
+                return web.json_response({"data": [{"b64_json": response_image}]})
+            return web.json_response({"status": "SUCCESS"})
+
+        app = web.Application()
+        for path in ("/start_profile", "/stop_profile", "/v1/images/generations"):
+            app.router.add_post(path, handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        task = None
+        try:
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            port = runner.addresses[0][1]
+            parser = argparse.ArgumentParser()
+            OmniBenchmarkServingSubcommand.add_cli_args(parser)
+            argv = [
+                "--base-url",
+                f"http://127.0.0.1:{port}",
+                "--model",
+                "test-model",
+                "--endpoint",
+                "/v1/images/generations",
+                "--dataset-name",
+                "custom_image",
+                "--dataset-path",
+                str(dataset_path),
+                "--skip-tokenizer-init",
+                "--disable-shuffle",
+                "--disable-tqdm",
+                "--num-prompts",
+                "1",
+                "--num-warmups",
+                "1",
+                "--max-concurrency",
+                "1",
+                "--ready-check-timeout-sec",
+                "0",
+                "--percentile-metrics",
+                "e2el",
+            ]
+            if outcome != "disabled":
+                argv.append("--profile")
+            if stages is not None:
+                argv.extend(["--profiler-stages", *map(str, stages)])
+            args = parser.parse_args(argv)
+            preprocess_serve_args(args)
+            task = asyncio.create_task(serve.main_async(args))
+            if outcome in {"cancel", "cancel_start"}:
+                await asyncio.wait_for(reached_cancel_point.wait(), timeout=10)
+                task.cancel()
+                release_request.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            elif outcome == "start_failure":
+                with pytest.raises(aiohttp.ClientResponseError) as error:
+                    await task
+                assert error.value.status == 503
+            elif outcome == "stop_failure":
+                with pytest.raises(RuntimeError, match="Failed to stop profiler: 503"):
+                    await task
+            else:
+                result = await task
+                assert result["completed"] == (0 if outcome == "request_failure" else 1)
+        finally:
+            release_request.set()
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            await runner.cleanup()
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=20))
+    actions = [action for action, _ in events]
+    if outcome == "disabled":
+        assert actions == ["generations", "generations"]
+    else:
+        expected = ["generations", "start_profile"]
+        if outcome not in {"start_failure", "cancel_start"}:
+            expected.append("generations")
+        assert actions == [*expected, "stop_profile"]
+        assert [body for action, body in events if action.endswith("_profile")] == [
+            {"stages": stages} if stages is not None else None,
+        ] * 2
+
+
+@pytest.mark.parametrize("stages", [[], ["-1"]])
+def test_profiler_stages_reject_invalid_cli_values(stages):
+    parser = TrackingArgumentParser()
+    add_omni_args(parser)
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--profiler-stages", *stages])
+
+
+def test_profiler_stages_require_profile():
+    from vllm_omni.benchmarks import serve
+
+    with pytest.raises(ValueError, match="--profiler-stages requires --profile"):
+        serve.main(argparse.Namespace(profiler_stages=[0], profile=False))
 
 
 def test_it2i_dataset_uses_upstream_warmups(monkeypatch, tmp_path):
