@@ -232,6 +232,8 @@ def offload_model_config(monkeypatch):
     for name in ("ColumnParallelLinear", "RowParallelLinear", "MergedColumnParallelLinear", "QKVParallelLinear"):
         monkeypatch.setattr(blocks, name, _FakeLinear)
     monkeypatch.setattr(blocks, "Attention", _FakeAttention)
+    # These constructor-only placement tests do not need vendor activation kernels.
+    monkeypatch.setattr(blocks, "SiluAndMul", torch.nn.Identity)
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 3)
@@ -240,6 +242,182 @@ def offload_model_config(monkeypatch):
     config.enforce_eager = True
     config.cache_config = {"minimax_h3_adaln_offload": True}
     return config
+
+
+@pytest.fixture
+def image_dlo_adaln_config(offload_model_config, monkeypatch):
+    config = offload_model_config
+    config.model_class_name = "MiniMaxH3ImagePipeline"
+    config.tf_model_config["audio_enabled"] = False
+    config.diffusion_offload_config = {
+        "mode": "layer",
+        "components": ["dit"],
+        "layer_options": {"dit": {"resident_layers": 1}},
+    }
+    monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 2)
+    return config
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_image_dlo_cpu_adaln_requires_explicit_opt_in(
+    image_dlo_adaln_config,
+    explicit,
+    tp_size,
+    monkeypatch,
+):
+    config = image_dlo_adaln_config
+    monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: tp_size)
+    config.cache_config = {"minimax_h3_adaln_offload": True} if explicit else {}
+    with torch.device("meta"):
+        model = h3.MiniMaxH3DiTModel(config)
+    assert model.adaln_cache.offload_weights is explicit
+    paths = model.independently_managed_offload_paths()
+    expected = {"blocks.0.adaln_proj", "final_layer.adaln_proj"}
+    assert paths == (expected if explicit else set())
+    for path in paths:
+        parameters = model.get_submodule(path).parameters()
+        assert all(p.device.type == "cpu" for p in parameters)
+
+
+@pytest.mark.parametrize("setting", ["hwr", "cache_disabled", "video", "tp4", "npu"])
+def test_image_dlo_cpu_adaln_rejects_unqualified_compositions(
+    image_dlo_adaln_config,
+    monkeypatch,
+    setting,
+):
+    config = image_dlo_adaln_config
+    if setting == "hwr":
+        config.host_weight_runtime_mode = "preferred"
+    elif setting == "cache_disabled":
+        config.cache_config["minimax_h3_adaln_cache"] = False
+    elif setting == "video":
+        config.model_class_name = "MiniMaxH3Pipeline"
+    elif setting == "npu":
+        monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: False)
+        monkeypatch.setattr(h3.current_omni_platform, "is_npu", lambda: True)
+    else:
+        monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 4)
+    with pytest.raises(ValueError):
+        h3.MiniMaxH3DiTModel(config)
+
+
+def test_image_adaln_prefill_stages_only_missing_projections_once(mocker):
+    class Linear(torch.nn.Linear):
+        def forward(self, x):
+            return super().forward(x), None
+
+    cache = MiniMaxH3RuntimeAdalnCache(max_bytes=4 * 144 * torch.bfloat16.itemsize, offload_weights=True)
+    arch = h3.MiniMaxH3DiTArchConfig(hidden_size=8, time_embed_dim=4)
+    mocker.patch.object(blocks, "ColumnParallelLinear", return_value=Linear(4, 144, dtype=torch.bfloat16))
+    projection = h3.MiniMaxH3AdalnProj(
+        arch, 144, None, expand_ratio=6, modality_num=3, prefix="blocks.0.adaln_proj", adaln_cache=cache
+    )
+    weight = projection.linear.weight.data
+
+    def load():
+        projection.linear.weight.data = weight.clone()
+
+    def offload():
+        projection.linear.weight.data = weight
+
+    stager = mocker.Mock()
+    stager.load.side_effect = load
+    stager.offload.side_effect = offload
+    projection._weight_stager = stager
+    mocker.patch.object(projection, "_prepare_weight_stager")
+    calls = mocker.spy(projection.linear, "forward")
+    embeddings = (torch.arange(4.0).reshape(1, 4), torch.arange(8.0).reshape(2, 4))
+    inputs = {tensor_digest(embedding): embedding for embedding in embeddings}
+
+    with torch.no_grad():
+        expected = [projection.linear(torch.nn.functional.silu(x).to(torch.bfloat16))[0] for x in embeddings]
+        calls.reset_mock()
+        projection.prefill_projections(inputs)
+        stager.load.assert_called_once()
+        stager.offload.assert_called_once()
+        assert [tuple(call.args[0].shape) for call in calls.call_args_list] == [(1, 4), (2, 4)]
+        assert projection.linear.weight.data_ptr() == weight.data_ptr()
+
+        for embedding, result in zip(embeddings, expected, strict=True):
+            cache.prepare(embedding)
+            assert torch.equal(projection._project(embedding), result)
+        projection.prefill_projections(inputs)
+        stager.load.assert_called_once()
+        assert calls.call_count == 2
+
+        new_embedding = embeddings[0] + 1
+        oversized = embeddings[1] + 1
+        projection.prefill_projections(
+            inputs | {tensor_digest(oversized): oversized, tensor_digest(new_embedding): new_embedding}
+        )
+        assert stager.load.call_count == stager.offload.call_count == 2
+        assert calls.call_count == 3
+        assert torch.equal(calls.call_args.args[0], torch.nn.functional.silu(new_embedding).to(torch.bfloat16))
+
+        projection.prefill_projections({tensor_digest(oversized): oversized})
+        assert stager.load.call_count == stager.offload.call_count == 2
+        assert calls.call_count == 3
+
+        projection.linear.weight.add_(1)
+        projection.prefill_projections(inputs | {tensor_digest(new_embedding): new_embedding})
+        assert stager.load.call_count == stager.offload.call_count == 3
+        assert calls.call_count == 6
+        assert cache._bytes == cache.max_bytes
+
+
+@torch.no_grad()
+def test_image_adaln_reuses_prepared_embeddings_and_exact_digests(mocker):
+    model = h3.MiniMaxH3DiTModel.__new__(h3.MiniMaxH3DiTModel)
+    torch.nn.Module.__init__(model)
+    model.adaln_cache = MiniMaxH3RuntimeAdalnCache()
+    model.time_embedder = torch.nn.Identity()
+    model.blocks = torch.nn.ModuleList()
+    projection = mocker.Mock()
+    model.final_layer = SimpleNamespace(adaln_proj=projection)
+    model.eval()
+
+    short = torch.arange(4.0).reshape(1, 4)
+    long = torch.arange(8.0).reshape(2, 4)
+    embeddings = (short, long, short)
+    steps = model.prefill_adaln_projections(embeddings)
+    expected = [tensor_digest(embedding) for embedding in embeddings]
+    assert [step.digest for step in steps] == expected
+    assert all(step.embedding is embedding for step, embedding in zip(steps, embeddings, strict=True))
+    projection.prefill_projections.assert_called_once_with({expected[0]: short, expected[1]: long})
+
+    rehash = mocker.patch("vllm_omni.diffusion.cache.exact_projection_cache.tensor_digest")
+    for step in steps:
+        model.adaln_cache.prepare(step.embedding, digest=step.digest)
+        assert model.adaln_cache._key == step.digest
+        assert model.adaln_cache._input() is step.embedding
+    rehash.assert_not_called()
+
+    handle = model.time_embedder.register_forward_pre_hook(lambda *_: None)
+    try:
+        assert model.prefill_adaln_projections(embeddings) == ()
+    finally:
+        handle.remove()
+
+
+@pytest.mark.parametrize(("tp_size", "compiling"), [(1, True), (2, False)], ids=["compiling", "tp2"])
+def test_image_adaln_prefill_skips_unsupported_execution(mocker, tp_size, compiling):
+    mocker.patch("vllm.distributed.get_tensor_model_parallel_world_size", return_value=tp_size)
+    mocker.patch("torch.compiler.is_compiling", return_value=compiling)
+    cache = MiniMaxH3RuntimeAdalnCache()
+    linear = torch.nn.Linear(4, 8, dtype=torch.bfloat16)
+    embedding = torch.zeros(1, 4)
+    compute = mocker.Mock()
+
+    with torch.no_grad():
+        cache.prefill_projection(
+            "test.linear",
+            linear,
+            {tensor_digest(embedding): embedding},
+            compute,
+            output_bytes_per_row=8 * torch.bfloat16.itemsize,
+        )
+    compute.assert_not_called()
 
 
 def test_compiled_h3_projection_keeps_cache_and_tensor_graphs(monkeypatch, mocker):
@@ -323,17 +501,20 @@ def test_adaln_offload_can_be_disabled_without_disabling_cache(offload_model_con
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["default", "explicit"])
-@pytest.mark.parametrize("setting", ["module", "layer", "hsdp", "quantized", "non_cuda"])
+@pytest.mark.parametrize("setting", ["module", "layer", "file_backed", "hsdp", "quantized", "non_cuda"])
 def test_adaln_offload_preserves_incompatible_modes(offload_model_config, monkeypatch, setting, explicit):
     config = offload_model_config
     config.cache_config = {"minimax_h3_adaln_offload": True} if explicit else {}
     quant = None
     if setting in {"module", "layer"}:
         config.diffusion_offload_config = {"mode": setting, "components": ["dit"]}
+    elif setting == "file_backed":
+        config.additional_config = {"minimax_h3_file_backed_offload": True}
     elif setting == "hsdp":
         config.parallel_config.use_hsdp = True
     elif setting == "non_cuda":
         monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: False)
+        monkeypatch.setattr(h3.current_omni_platform, "is_npu", lambda: False)
     else:
         quant = object()
     if explicit:
@@ -384,6 +565,44 @@ def test_disabling_adaln_cache_keeps_weights_resident_by_default(offload_model_c
     model = h3.MiniMaxH3DiTModel(offload_model_config)
     assert not model.adaln_cache.offload_weights
     assert model.adaln_cache.max_bytes == 0
+
+
+@pytest.mark.parametrize("config_type", [dict, SimpleNamespace], ids=["mapping", "attributes"])
+@pytest.mark.parametrize("pipeline", ["MiniMaxH3ImagePipeline", "MiniMaxH3Pipeline", None])
+def test_npu_adaln_offload_default_is_image_only(offload_model_config, monkeypatch, mocker, config_type, pipeline):
+    monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(h3.current_omni_platform, "is_npu", lambda: True)
+    capability = mocker.patch.object(h3.current_omni_platform, "get_device_capability")
+    offload_model_config.model_class_name = pipeline
+    offload_model_config.cache_config = config_type()
+    with torch.device("meta"):
+        model = h3.MiniMaxH3DiTModel(offload_model_config)
+    enabled = pipeline == "MiniMaxH3ImagePipeline"
+    assert model.adaln_cache.offload_weights is enabled
+    assert model.blocks[0].adaln_proj.linear.weight.device.type == ("cpu" if enabled else "meta")
+    capability.assert_not_called()
+
+
+@pytest.mark.parametrize("setting", ["disabled", "cache_disabled", "module", "layer", "hsdp", "quantized"])
+def test_npu_adaln_default_preserves_opt_out_and_incompatible_modes(offload_model_config, monkeypatch, setting):
+    monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(h3.current_omni_platform, "is_npu", lambda: True)
+    config = offload_model_config
+    config.model_class_name = "MiniMaxH3ImagePipeline"
+    config.cache_config = {}
+    if setting == "disabled":
+        config.cache_config["minimax_h3_adaln_offload"] = False
+    elif setting == "cache_disabled":
+        config.cache_config["minimax_h3_adaln_cache"] = False
+    elif setting in {"module", "layer"}:
+        config.diffusion_offload_config = {"mode": setting, "components": ["dit"]}
+    elif setting == "file_backed":
+        config.additional_config = {"minimax_h3_file_backed_offload": True}
+    elif setting == "hsdp":
+        config.parallel_config.use_hsdp = True
+    with torch.device("meta"):
+        model = h3.MiniMaxH3DiTModel(config, quant_config=object() if setting == "quantized" else None)
+    assert not model.adaln_cache.offload_weights
 
 
 def test_optional_sidecar_seeds_runtime_projection(tmp_path, mocker):

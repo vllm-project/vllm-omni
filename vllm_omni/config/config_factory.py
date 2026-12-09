@@ -172,26 +172,33 @@ class StageConfigFactory:
 
     @classmethod
     @functools.cache
-    def get_hf_config(cls, model: str, trust_remote_code: bool) -> PretrainedConfig | None:
+    def get_hf_config(
+        cls, model: str, trust_remote_code: bool, *, revision: str | None = None
+    ) -> PretrainedConfig | None:
         """Fetch the HF config (if it exists) from the model directory.
 
         Args:
             model: Model name or path.
             trust_remote_code: Whether to trust remote code for HF config loading.
+            revision: Model revision to use for config discovery.
 
         Returns:
             the model's config or None.
         """
         hf_config = None
         try:
-            return get_config(_materialize_object_storage_configs(model), trust_remote_code=trust_remote_code)
+            return get_config(
+                _materialize_object_storage_configs(model),
+                trust_remote_code=trust_remote_code,
+                revision=revision,
+            )
         except Exception as e:
             logger.debug(f"`get_config` failed with exception {e}; inferred HF config is None")
         return hf_config
 
     @classmethod
     @functools.cache
-    def try_infer_model_type(cls, model: str, trust_remote_code: bool) -> str | None:
+    def try_infer_model_type(cls, model: str, trust_remote_code: bool, *, revision: str | None = None) -> str | None:
         """Auto-detect model_type from model directory and apply any model
         specific patches to get the correct model_type str. If we are unable
         to infer it from the model directory, we fall back to the PipelineConfig.
@@ -199,6 +206,7 @@ class StageConfigFactory:
         Args:
             model: Model name or path.
             trust_remote_code: Whether to trust remote code for HF config loading.
+            revision: Model revision to use for config discovery.
 
         Returns:
             model_type as a string; may be None on failure.
@@ -206,19 +214,20 @@ class StageConfigFactory:
         model_type = cls._try_infer_model_type(
             model=model,
             trust_remote_code=trust_remote_code,
+            revision=revision,
         )
-        if model_type == "vla":
-            if _looks_like_dreamzero(model):
-                model_type = "dreamzero"
+        if model_type == "vla" and _looks_like_dreamzero(model, revision=revision):
+            model_type = "dreamzero"
         return model_type
 
     @classmethod
-    def _try_infer_model_type(cls, model: str, trust_remote_code: bool) -> str | None:
+    def _try_infer_model_type(cls, model: str, trust_remote_code: bool, *, revision: str | None = None) -> str | None:
         """Auto-detect model_type from model directory.
 
         Args:
             model: Model name or path.
             trust_remote_code: Whether to trust remote code for HF config loading.
+            revision: Model revision to use for config discovery.
 
         Returns:
             model_type as a string; may be None on failure.
@@ -226,34 +235,41 @@ class StageConfigFactory:
         hf_config = cls.get_hf_config(
             model=model,
             trust_remote_code=trust_remote_code,
+            revision=revision,
         )
-        if hf_config is not None:
-            return hf_config.model_type
+        model_type = hf_config.model_type if hf_config is not None else None
+        if model_type in OMNI_PIPELINES:
+            return model_type
 
         config_source = _materialize_object_storage_configs(model)
 
         # Fallback: read config.json directly for custom model types that
         # are not registered with transformers (e.g. qwen3_tts).
-        try:
-            config_dict = get_hf_file_to_dict("config.json", config_source, revision=None)
-            if config_dict:
-                if "model_type" in config_dict:
-                    return config_dict["model_type"]
-                # VoxCPM2-style configs use singular ``architecture`` rather
-                # than HF's standard ``model_type`` / ``architectures``. Accept
-                # it as a fallback so the pipeline registry can still match.
-                if "architecture" in config_dict and isinstance(config_dict["architecture"], str):
-                    return config_dict["architecture"]
-        except Exception as e:
-            logger.debug(f"Failed to auto-detect model type for {model}: {e}")
+        if hf_config is None:
+            try:
+                config_dict = get_hf_file_to_dict("config.json", config_source, revision=revision)
+                if config_dict:
+                    if "model_type" in config_dict:
+                        model_type = config_dict["model_type"]
+                    # VoxCPM2-style configs use singular ``architecture`` rather
+                    # than HF's standard ``model_type`` / ``architectures``. Accept
+                    # it as a fallback so the pipeline registry can still match.
+                    elif "architecture" in config_dict and isinstance(config_dict["architecture"], str):
+                        model_type = config_dict["architecture"]
+            except Exception as e:
+                logger.debug(f"Failed to auto-detect model type for {model}: {e}")
+            if model_type in OMNI_PIPELINES:
+                return model_type
 
         # Fallback for diffusers-style models: check model_index.json.
         # Some models (e.g. GLM-Image) have no root config.json but ship a
         # model_index.json with _class_name that maps to a pipeline key via
         # PipelineConfig.diffusers_class_name.
+        # Others (e.g. Cosmos3-Nano-Sim-Auto) have an unregistered shared HF
+        # model_type but identify their specific pipeline in model_index.json.
         try:
-            model_index = get_hf_file_to_dict("model_index.json", config_source, revision=None)
-            if model_index and "_class_name" in model_index:
+            model_index = get_hf_file_to_dict("model_index.json", config_source, revision=revision)
+            if model_index and isinstance(model_index.get("_class_name"), str):
                 class_name = model_index["_class_name"]
                 matches: list[PipelineConfig] = []
                 for obj in OMNI_PIPELINES.values():
@@ -278,6 +294,11 @@ class StageConfigFactory:
         except Exception as e:
             logger.debug(f"Failed to detect model type for diffusers-style models: {e}")
 
+        # Preserve explicit HF metadata when no pipeline class matches. Model
+        # directory names must not override an unregistered root model_type.
+        if model_type is not None:
+            return model_type
+
         # Final fallback: some models (e.g. CosyVoice3) ship an empty
         # config.json and rely on naming conventions. Match the model path
         # basename against registered pipeline keys — longest match wins
@@ -293,10 +314,12 @@ class StageConfigFactory:
         trust_remote_code: bool,
         deploy_config_path: str | None = None,
         user_deploy_config: DeployConfig | None = None,
+        *,
+        revision: str | None = None,
     ) -> PipelineConfig | None:
         """Resolve the PipelineConfig for a model path/name."""
-        model_type = cls.try_infer_model_type(model=model, trust_remote_code=trust_remote_code)
-        hf_config = cls.get_hf_config(model=model, trust_remote_code=trust_remote_code)
+        model_type = cls.try_infer_model_type(model=model, trust_remote_code=trust_remote_code, revision=revision)
+        hf_config = cls.get_hf_config(model=model, trust_remote_code=trust_remote_code, revision=revision)
 
         # Resolve the deploy config & check if the user set the pipeline;
         # If the pipeline is explicitly set, it takes highest priority
@@ -409,6 +432,7 @@ class StageConfigFactory:
             trust_remote_code=bool(trust_remote_code),
             deploy_config_path=deploy_config_path,
             user_deploy_config=user_deploy_config,
+            revision=cli_overrides.get("revision"),
         )
         if pipeline_cfg is None:
             return None
@@ -465,6 +489,7 @@ class StageConfigFactory:
             trust_remote_code=bool(trust_remote_code),
             deploy_config_path=deploy_config_path,
             user_deploy_config=user_deploy_config,
+            revision=cli_overrides.get("revision"),
         )
         if pipeline_cfg is None:
             return None, None
@@ -575,7 +600,9 @@ class StageConfigFactory:
             return None
         from vllm_omni.config.composable_parallel import apply_strategy_specs
 
-        applied = apply_strategy_specs(stages, strategy_specs)
+        # Device counts are checked in _reconcile_strategy_with_cli, after CLI
+        # overrides (e.g. --stage-overrides devices) are merged.
+        applied = apply_strategy_specs(stages, strategy_specs, check_devices=False)
         if applied.omni_lb_policy is not None:
             logger.info(
                 "[composable_parallel] strategy derived omni_lb_policy=%r; it will be applied "
