@@ -251,9 +251,9 @@ def test_cudnn_conv_refuses_an_output_over_its_input(monkeypatch: pytest.MonkeyP
 
 
 @cuda_test
-def test_cudnn_conv_keeps_a_workspace_and_handle_per_stream(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+def test_cudnn_conv_keeps_a_workspace_per_stream(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     """Two streams running the same conv shape back to back, neither waiting for the other: each has its own
-    scratch and handle, and both get the right result."""
+    scratch, the thread's one handle is pointed at each in turn, and both get the right result."""
     import torch.nn.functional as F
 
     from vllm_omni.diffusion.distributed.autoencoders.wino_vae import cudnn_conv
@@ -280,11 +280,41 @@ def test_cudnn_conv_keeps_a_workspace_and_handle_per_stream(monkeypatch: pytest.
         assert set(entry.workspaces) == set(ids)
         assert entry.workspaces[ids[0]].data_ptr() != entry.workspaces[ids[1]].data_ptr()
         device = torch.accelerator.current_device_index()
-        assert cudnn_conv._handle(device, ids[0]) is not cudnn_conv._handle(device, ids[1])
+        assert cudnn_conv._handle(device, ids[0]) is cudnn_conv._handle(device, ids[1])
         for xi, gi in zip(x, got):
             ref = F.conv3d(xi.float(), w.float(), None, 1, (0, 1, 1))
             assert ((gi.float() - ref).norm() / ref.norm()).item() < 5e-3
     finally:
+        cudnn_conv.clear_plans()
+
+
+@cuda_test
+def test_cudnn_conv_captures_into_a_cuda_graph(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """A conv that ran eagerly once captures into a CUDA graph: the capture runs on a stream of its own, and no
+    cuDNN handle is created for it (that would invalidate the capture). The replay writes the eager result."""
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae import cudnn_conv
+
+    if not cudnn_conv.cudnn_frontend_available():
+        pytest.fail("nvidia-cudnn-frontend (a declared requirement) does not import", pytrace=False)
+    monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path))
+    monkeypatch.setattr(cudnn_conv, "_plan_choices", None)
+    cudnn_conv.clear_plans()
+    torch.manual_seed(0)
+    cl = torch.channels_last_3d
+    x = _bf16(1, 64, 3, 32, 32).contiguous(memory_format=cl)
+    w = (0.1 * torch.randn(64, 64, 3, 3, 3, device="cuda")).to(torch.bfloat16).contiguous(memory_format=cl)
+    args = (w, None, (1, 1, 1), (0, 1, 1), (1, 1, 1))
+    graph = torch.cuda.CUDAGraph()
+    try:
+        eager = cudnn_conv.conv_frontend(x, *args).clone()
+        with torch.cuda.graph(graph):
+            captured = cudnn_conv.conv_frontend(x, *args)
+        captured.zero_()
+        graph.replay()
+        torch.accelerator.synchronize()
+        assert torch.equal(captured, eager)
+    finally:
+        del graph
         cudnn_conv.clear_plans()
 
 

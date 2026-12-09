@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import pathlib
+import threading
 import time
 
 import torch
@@ -46,16 +47,26 @@ def _cache_file() -> pathlib.Path:
     return pathlib.Path(base) / "vllm_omni" / "wino_vae_cudnn_plans.json"
 
 
-@functools.cache
+# Per thread: {device: [handle, the stream it points at]}.
+_handles = threading.local()
+
+
 def _handle(device: int, stream: int):
-    """A cuDNN handle bound to one stream of ``device`` for good. A handle carries its stream, so sharing one
-    between streams would mean re-pointing it per launch; one per stream needs no such step."""
+    """This thread's cuDNN handle for ``device``, pointed at ``stream``. One handle per thread and device,
+    re-pointed when the stream changes (as torch does with its own): creating a handle is not allowed while a
+    stream captures a CUDA graph, and a capture runs on a stream of its own, so a handle per stream would be
+    created inside the capture and invalidate it. The handle of a thread's first launch on a device is still
+    created there: capture after an eager call (the plan selection needs one anyway)."""
     import cudnn
 
-    with torch.cuda.device(device):
-        handle = cudnn.create_handle()
-    cudnn.set_stream(handle=handle, stream=stream)
-    return handle
+    entry = _handles.__dict__.setdefault("by_device", {}).get(device)
+    if entry is None:
+        with torch.cuda.device(device):
+            entry = _handles.by_device[device] = [cudnn.create_handle(), None]
+    if entry[1] != stream:
+        cudnn.set_stream(handle=entry[0], stream=stream)
+        entry[1] = stream
+    return entry[0]
 
 
 @functools.cache
@@ -172,8 +183,8 @@ class _Conv:
         return torch.cuda.current_stream(self.device).cuda_stream
 
     def _run(self, index: int, workspace: torch.Tensor, x, w, b, y) -> None:
-        """Plan ``index`` on the current stream of the conv's device, through that stream's own handle;
-        ``workspace`` must belong to that stream as well."""
+        """Plan ``index`` on the current stream of the conv's device (the thread's handle pointed at it);
+        ``workspace`` must belong to that stream."""
         feeds = {self.x: x, self.w: w, self.y: y}
         if self.b is not None:
             feeds[self.b] = b
