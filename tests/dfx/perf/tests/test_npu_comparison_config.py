@@ -197,17 +197,11 @@ def test_h100_adapter_keeps_cuda_mark(name):
     if name == "qwen3-omni":
         by_name = {item["name"]: item for item in case["benchmark_params"]}
         assert list(by_name) == ["async-prefix-seed-tts-c1", "async-prefix-seed-tts-c64"]
-        assert (
-            by_name["async-prefix-seed-tts-c1"]["num_prompts"],
-            by_name["async-prefix-seed-tts-c1"]["max_concurrency"],
-        ) == (
+        assert (by_name["async-prefix-seed-tts-c1"]["num_prompts"], by_name["async-prefix-seed-tts-c1"]["max_concurrency"]) == (
             [32],
             [1],
         )
-        assert (
-            by_name["async-prefix-seed-tts-c64"]["num_prompts"],
-            by_name["async-prefix-seed-tts-c64"]["max_concurrency"],
-        ) == (
+        assert (by_name["async-prefix-seed-tts-c64"]["num_prompts"], by_name["async-prefix-seed-tts-c64"]["max_concurrency"]) == (
             [1088],
             [64],
         )
