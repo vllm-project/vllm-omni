@@ -204,7 +204,7 @@ def test_editing_payload_valid(tmp_path):
     assert len(payload["reference_image_paths"]) == 2
     # The pipeline sizes each reference canvas from these, so they must survive
     # the payload as the reference images' own aspect ratios.
-    assert payload["reference_aspects"] == [16 / 9, 16 / 9]
+    assert payload["reference_sizes"] == [(640, 360), (640, 360)]
 
 
 def test_editing_default_frames_cover_the_whole_source(tmp_path):
@@ -528,6 +528,8 @@ def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
     class _VAE:
         def encode(self, pixels, image=False):
             encoded["reference" if image else "source"].append(tuple(pixels.shape))
+            if image:
+                assert pixels.eq(1).all()
             return torch.zeros(1, 4, 1, 2, 2)
 
     monkeypatch.setattr(pipeline, "load_vae", _VAE)
@@ -537,7 +539,7 @@ def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline_vidu_s3, "encode_mp4", lambda *args, **kwargs: b"")
 
     portrait = tmp_path / "portrait.png"
-    Image.new("RGB", (480, 640)).save(portrait)
+    Image.new("RGBA", (480, 640), (0, 0, 0, 0)).save(portrait)
     batch = _batch(
         tmp_path,
         task="editing",
@@ -545,10 +547,8 @@ def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
     )
     pipeline.run(build_payload(batch, "editing"), _Group(0, {}))
 
-    # Preset 384 at the 640x360 source is 512x288 for the eight frames plus the
-    # VAE grid padding frame; the 3:4 reference is one 336x448 image.
     assert encoded["source"] == [(1, 3, 9, 288, 512)]
-    assert encoded["reference"] == [(1, 3, 1, 448, 336)]
+    assert encoded["reference"] == [(1, 3, 1, 432, 320)]
 
 
 @dataclass(frozen=True)
@@ -602,6 +602,24 @@ def test_rope_accepts_musa_device_and_rejects_cpu():
     with pytest.raises(ValueError, match="GPU device"):
         temporal_rotary(0, 4, 16, torch.device("cpu"), mode="exp2")
     assert is_gpu_device(_DeviceDouble("musa", 0))
+
+
+@pytest.mark.parametrize(
+    ("capability", "m", "n", "expected"),
+    [
+        ((8, 9), 64, 4096, (16, 64, 64, 4, 2)),
+        ((8, 9), 2048, 4096, (64, 128, 64, 4, 2)),
+        ((8, 9), 8192, 4096, (128, 128, 64, 8, 2)),
+        ((9, 0), 64, 4096, (16, 64, 64, 4, 3)),
+        ((9, 0), 8192, 4096, (64, 128, 64, 4, 3)),
+    ],
+)
+def test_int8_tile_follows_the_product_size_and_the_card(monkeypatch, capability, m, n, expected):
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
+    assert gemm._int8_tile(m, n, 64, torch.device("cuda", 0)) == expected
+    assert gemm._int8_tile(m, n, 64, _DeviceDouble("musa", 0)) == (16, 128, 64, 4, 1)
 
 
 def test_editing_probe_and_load_video_fallback_to_pyav_without_ffmpeg(tmp_path, monkeypatch):
@@ -743,6 +761,8 @@ class _Stage:
     def reset(self) -> None:
         self.resets += 1
 
+    reset_causal_state = reset
+
 
 def _pipeline_with_stage_doubles(od_config, monkeypatch, *, resident: bool, by_default: bool = False):
     od_config.model_config["keep_models_resident"] = resident
@@ -759,11 +779,12 @@ def _pipeline_with_stage_doubles(od_config, monkeypatch, *, resident: bool, by_d
     return pipeline, built
 
 
-def test_a_resident_stage_model_is_built_once_and_reset_for_each_use(od_config, monkeypatch):
+@pytest.mark.parametrize(("name", "other"), [("vae", "backbone"), ("backbone", "refiner"), ("refiner", "vae")])
+def test_a_resident_stage_model_is_built_once_and_reset_for_each_use(od_config, monkeypatch, name, other):
     pipeline, built = _pipeline_with_stage_doubles(od_config, monkeypatch, resident=True)
-    first = pipeline.stage_model("backbone")
-    assert pipeline.stage_model("backbone") is first
-    assert pipeline.stage_model("refiner") is not first
+    first = pipeline.stage_model(name)
+    assert pipeline.stage_model(name) is first
+    assert pipeline.stage_model(other) is not first
     assert len(built) == 2
     assert first.resets == 1
 
