@@ -16,11 +16,14 @@ import hashlib
 import json
 import math
 import time
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+import anyio
 import pybase64 as base64
 from vllm.logger import init_logger
 from websockets.exceptions import ConnectionClosed
@@ -73,6 +76,7 @@ _FINAL_ACK_TIMEOUT_S = 20.0
 # Same bound for the closing write path: the send itself has no deadline, so
 # this one has to cover the send too (see ``_close_duplex_session``).
 _FINAL_CLOSE_TIMEOUT_S = 20.0
+_ADMISSION_RETRY_WINDOW_S = 120.0
 # Optional session.stats fetch: the deadline covers the send as well as the reply.
 _SESSION_STATS_TIMEOUT_S = 5.0
 # How long a cancelled close may take to unwind before the transport goes down.
@@ -852,6 +856,61 @@ async def _commit_clip_then_pad(client, period_ms: int, stop: asyncio.Event) -> 
     return asyncio.create_task(_pad_silence_until_stopped(client, period_ms, stop)), commit_timeout
 
 
+@dataclass
+class AdmissionMetrics:
+    retry_count: int = 0
+    wait_ms: float = 0.0
+
+
+@asynccontextmanager
+async def _admitted_session(
+    url: str,
+    model: str,
+    additional_headers: dict[str, str] | None,
+    *,
+    admission: AdmissionMetrics | None = None,
+    **session_options: Any,
+) -> AsyncIterator[RealtimeDuplexClient]:
+    """Wait for a released slot when the server explicitly rejects the open."""
+    from vllm_omni.clients.duplex import DuplexProtocolError
+    from vllm_omni.clients.realtime import RealtimeDuplexClient
+
+    async with AsyncExitStack() as session:
+        # Bound connect, configure and retry backoff together. Once admitted,
+        # streaming the clip has its own deadlines.
+        started = time.monotonic()
+        try:
+            with anyio.fail_after(_ADMISSION_RETRY_WINDOW_S):
+                while True:
+                    client = await session.enter_async_context(
+                        RealtimeDuplexClient(url, additional_headers=additional_headers)
+                    )
+                    try:
+                        await client.configure(model, **session_options)
+                    except (ConnectionError, DuplexProtocolError, TimeoutError):
+                        events = client.events.events
+                        capacity_rejected = any(
+                            event.get("type") == "error"
+                            and isinstance(error := event.get("error"), dict)
+                            and error.get("code") == "resource_exhausted"
+                            and error.get("retryable") is True
+                            for event in events
+                        )
+                        if not capacity_rejected or any(e.get("type") == "session.created" for e in events):
+                            raise
+                    else:
+                        break
+                    await session.aclose()
+                    await asyncio.sleep(1.0)
+                    logger.debug("DuplexEval session admission is at capacity; retrying before sending input")
+                    if admission is not None:
+                        admission.retry_count += 1
+        finally:
+            if admission is not None:
+                admission.wait_ms += (time.monotonic() - started) * 1000
+        yield client
+
+
 async def generate_sample(
     sample: DuplexSample,
     *,
@@ -872,6 +931,7 @@ async def generate_sample(
     extra_body: dict[str, object] | None = None,
     instructions: str | None = DEFAULT_INSTRUCTIONS,
     turn_detection: str = TURN_DETECTION_NONE,
+    admission: AdmissionMetrics | None = None,
 ) -> GenerateSampleResult:
     """Generate one sample's timed sentences and collect duplex session metrics.
 
@@ -888,7 +948,7 @@ async def generate_sample(
     # The CLI imports this module while composing the server. Load client
     # libraries only when a benchmark session actually runs.
     from vllm_omni.clients.duplex import PCM16_BYTES_PER_SAMPLE, PCM16_SAMPLE_RATE, wait_for_condition
-    from vllm_omni.clients.realtime import RealtimeDuplexClient, build_realtime_url
+    from vllm_omni.clients.realtime import build_realtime_url
 
     if pace not in {"realtime", "as-fast-as-possible"}:
         raise ValueError("pace must be realtime or as-fast-as-possible")
@@ -932,9 +992,6 @@ async def generate_sample(
         # No final commit: trailing silence lets the VAD close the last turn.
         pcm += bytes(round(SERVER_VAD_TAIL_S * PCM16_SAMPLE_RATE) * PCM16_BYTES_PER_SAMPLE)
     realtime = pace == "realtime"
-    client = RealtimeDuplexClient(
-        build_realtime_url(url, model, autostart=False), additional_headers=additional_headers
-    )
     response_done = False
     drain_timeout = None
     drain_timeout_state: dict[str, object] | None = None
@@ -951,17 +1008,21 @@ async def generate_sample(
     stream_start: float | None = None
     if collect_stage_metrics:
         extra_body = {**(extra_body or {}), "return_stage_metrics": True}
-    async with client:
-        await client.configure(
-            model,
-            ref_audio=prepared.ref_audio,
-            instructions=instructions,
-            extra_body=extra_body,
-            auto_response=not server_turns,
-            turn_detection=session_turn_detection(turn_detection),
-            # Use the deployment default; a text-only deployment rejects audio.
-            modalities=None,
-        )
+    if admission is None:
+        admission = AdmissionMetrics()
+    async with _admitted_session(
+        build_realtime_url(url, model, autostart=False),
+        model,
+        additional_headers,
+        admission=admission,
+        ref_audio=prepared.ref_audio,
+        instructions=instructions,
+        extra_body=extra_body,
+        auto_response=not server_turns,
+        turn_detection=session_turn_detection(turn_detection),
+        # Use the deployment default; a text-only deployment rejects audio.
+        modalities=None,
+    ) as client:
         frame_transport = select_frame_transport(_session_capabilities(client))
         if not server_turns:
             from vllm_omni.clients.duplex import chunk_period_ms, has_residual_model_unit
@@ -1152,6 +1213,8 @@ async def generate_sample(
         "model": model,
         "turn_detection": turn_detection,
         "frame_transport": frame_transport,
+        "admission_retry_count": admission.retry_count,
+        "admission_wait_ms": admission.wait_ms,
         "instructions": instructions,
         "response_done": response_done,
         "input_committed": input_committed,

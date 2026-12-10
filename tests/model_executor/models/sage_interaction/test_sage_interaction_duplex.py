@@ -436,7 +436,7 @@ def test_stage0_prefill_wraps_audio_markers_and_prepends_tool_tokens() -> None:
         config=SimpleNamespace(),
     )
     runtime = MiniCPMO45Stage0DuplexRuntime(stage_model, device="cpu")
-    runtime._stage_audio_embeddings_batch = lambda reqs: [torch.ones(10, 8) for _ in reqs]
+    runtime._stage_audio_embeddings_batch = lambda reqs, *, streams=None: [torch.ones(10, 8) for _ in reqs]
 
     state = _MiniCPMO45Stage0SessionState(session_id="s1")
     runtime._prepare_session_context(

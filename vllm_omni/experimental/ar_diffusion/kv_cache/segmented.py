@@ -127,6 +127,15 @@ class ARDiffusionSegmentedKVState:
         self._prepared = (int(media_tokens), int(condition_tokens))
         self._assembled.clear()
 
+    def retained_layer_views(self) -> tuple[tuple[torch.Tensor, torch.Tensor], ...]:
+        """Borrow prepared history rows for models that position cached keys in attention."""
+        self._check_open()
+        staging = self._staging()
+        if self._prepared is None or staging.owner is not self or staging.revision != self._revision:
+            raise RuntimeError("prepare_layer_views() must precede reading segmented history")
+        count = self.history_tokens
+        return tuple((key[:count], value[:count]) for key, value in staging.layers)
+
     def assemble(
         self,
         layer_idx: int,

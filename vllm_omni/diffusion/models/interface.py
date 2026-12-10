@@ -100,6 +100,14 @@ class SupportsStepExecution(Protocol):
     that owns the scheduling decision chooses whether to group steps). It is
     optional so it does not become part of the runtime protocol check.
 
+    A streaming pipeline may also hold a request at a chunk boundary through
+    two optional hooks. After a clean, nonterminal chunk the runner calls
+    ``ar_diffusion_step_wait(state)``; a returned ``StepWait`` asks the
+    scheduler to suspend the request until an interaction or its timeout. When
+    the scheduler wakes the request, the runner calls
+    ``ar_diffusion_resume_step(state, reason)`` with ``"interaction"`` or
+    ``"timeout"`` before the next step builds its batch.
+
     Likewise, a pipeline may set the optional class attribute
     ``supports_mixfusion = True`` to declare that it can denoise a batch of
     mixed-resolution requests (ragged/packed latents), which lets the

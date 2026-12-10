@@ -1782,6 +1782,27 @@ vision CUDA graphs and the fused scaled softmax remain enabled in that profile.
 Selecting SDPA explicitly allows fused encoder layers, but can change BF16 vision
 outputs and requires rechecking long-video recognition for the workload.
 
+On Ascend, the default MiniCPM-o 4.5 duplex deployment prepares compatible
+camera frames in an affinity-aware CPU pool when the three native MRv2 stages
+share one 910B1 device and each stage has one replica. The two CPU pools share a
+budget of up to eight workers, bounded by process CPU affinity and the
+visible Linux cgroup CPU quota.
+The MiniCPM-o plugin authorizes the path after checking the resolved placement.
+The Thinker checks the device after receiving that decision. Operators can set
+`_minicpmo_colocated_npu_duplex: false` in the Thinker stage's `additional_config`
+to disable this preparation path. A Thinker-only or headless launch has no
+placement decision for the full local pipeline.
+It matches ready results by session, epoch, append sequence, and frame payload.
+An unfinished prefetch falls back to ordinary frame preparation.
+The frame path qualifies BF16 preprocessing per layout against the checkpoint processor.
+The same deployment encodes compatible, ready audio units in pairs through Whisper SDPA.
+It keeps each session's native KV cache so a unit can go back to the single-session path at any time.
+
+Entirely zero PCM windows use the guarded log-mel shortcut, with
+nonzero windows still processed by the checkpoint. The Thinker can pass prompt
+IDs as a little-endian byte snapshot. The Talker accepts both packed snapshots
+and legacy lists.
+
 MiniCPM-o deployments select `TRITON_ATTN` for CUDA stage 0, including the
 standalone 2-GPU, 3-GPU and 8x4090 layouts and inherited replica and turn-mode
 profiles. Talker and NPU attention settings are unchanged. This aligns the
@@ -1862,19 +1883,25 @@ can expose function tokens. Model-local postprocess feedback alone does not
 expose a client tool call. Forced feedback remains queued until an eligible
 frame's postprocess consumes it once.
 
-Inside a call, Nemotron decodes back to back. The thinker publishes
-`nvc_function_fast_path` on frames decoded while its function head is inside a
-tool call, using the current frame's function decision before MRv2 sampling
-commits the call state. The session's plugin reports `fast_path_active` only
+Inside a call, and while a tool response is injected, Nemotron decodes back to
+back. The thinker publishes `nvc_function_fast_path` on frames decoded while its
+function head is inside a tool call, using the current frame's function decision
+before MRv2 sampling commits the call state (value 1), and on frames that
+inject a forced tool-response token (value 2). The session's plugin reports
+`fast_path_active` only
 for continuation scheduling. When synthetic silence continuation is permitted,
 the session then
 answers each such frame with its own silence unit at once instead of waiting for
 the client's next 80 ms unit. One token per append still holds; only the frame
-that feeds it changes. Client appends that arrive meanwhile are dropped and
-are never buffered, appended or replayed. Disabling
+that feeds it changes. Client appends that arrive meanwhile, including during
+a response injection, are dropped and are never buffered, appended or replayed.
+Disabling
 `silence_continuation`, using the input clock, or failing to schedule the next
 synthetic unit preserves client-paced decoding instead. Session updates invalidate
 queued fast appends, including an off/on update before that append runs.
+The model's acknowledgement of a consumed tool-response batch also replaces
+the runtime config, so it is applied before the frame's fast-path state is
+recorded and does not invalidate the next fast append.
 Stage-2 suppression follows each originating Stage-0 acoustic frame, not the
 current scheduling flag: delayed call audio remains silent after `EOTC`, while
 earlier speech still plays during a call. Suppressed frames still count toward
@@ -1883,6 +1910,10 @@ call's frames. Fast steps do not
 count against the response continuation limit: the plugin caps them
 (`_FAST_PATH_MAX_STEPS`, like NVIDIA's `MAX_TOOL_TOKENS`) and the frame that
 decodes `EOTC` clears the flag, after which client-paced continuation resumes.
+Injection frames do not count toward that cap, since the queued response bounds
+them; the first frame after the response clears their flag. Client audio is
+therefore dropped for the whole injection of a long tool response, bounded by
+the `_MAX_PENDING_FUNCTION_RESPONSE_BATCHES` (8) pending batches.
 A finished or failed call request ends the fast path even when its last frame
 still carried the flag, so the session returns to appending client frames.
 

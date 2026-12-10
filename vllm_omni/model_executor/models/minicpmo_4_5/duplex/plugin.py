@@ -18,7 +18,7 @@ import json
 import math
 from base64 import b64decode
 from binascii import Error as BinasciiError
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 from numpy.typing import NDArray
 from tokenizers import Tokenizer
+from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
 from vllm.multimodal.media import MediaConnector
 from vllm.sampling_params import SamplingParams
@@ -55,6 +56,11 @@ from vllm_omni.model_executor.common.request_outputs import coerce_int as _coerc
 from vllm_omni.model_executor.common.request_outputs import coerce_int_list as _coerce_int_list
 from vllm_omni.model_executor.common.request_outputs import first_completion as _first_completion
 from vllm_omni.model_executor.common.request_outputs import multimodal_output as _multimodal_output
+from vllm_omni.model_executor.models.minicpmo_4_5.config import (
+    COLOCATED_NPU_DUPLEX_KEY,
+    COLOCATED_NPU_DUPLEX_PLACEMENT_KEY,
+    MiniCPMODuplexPlacement,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.capabilities import (
     minicpmo45_native_capabilities,
 )
@@ -73,12 +79,16 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import (
     load_default_prompt_audio,
 )
+from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
     from vllm.config import ModelConfig
 
+    from vllm_omni.config.omni_config import StageConfigType
     from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig, PipelineConfig
+
+logger = init_logger(__name__)
 
 
 @dataclass(slots=True)
@@ -1050,9 +1060,52 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         self._token_log = TokenLogConfig(max_ids=runtime_config.token_log_max_ids) if runtime_config.token_log else None
         self.data_plane.token_log = self._token_log
 
+    def action_capture_stage_ids(self) -> frozenset[int]:
+        """Stage 0 (the duplex Thinker) samples the units action capture records."""
+        return frozenset({0})
+
     def configure_pipeline(self, pipeline_config: PipelineConfig) -> None:
         super().configure_pipeline(pipeline_config)
         self.data_plane.thinker_only = not self.deployment_capabilities(max_sessions=1).emits_audio
+
+    def configure_resolved_stages(self, stages: Sequence[StageConfigType], *, local_full_pipeline: bool) -> None:
+        thinker = next((stage for stage in stages if stage.model_stage == "llm"), None)
+        if thinker is None:
+            logger.info("MiniCPM-o duplex preparation disabled: no Thinker stage")
+            return
+        extra = dict(thinker.runtime_config.additional_config or {})
+        extra.pop(COLOCATED_NPU_DUPLEX_PLACEMENT_KEY, None)
+        device = (thinker.runtime_config.devices or "").strip()
+        if extra.get(COLOCATED_NPU_DUPLEX_KEY) is False:
+            reason = "disabled in the Thinker additional_config"
+        elif not current_omni_platform.is_npu():
+            reason = "requires Ascend"
+        elif (
+            self._pipeline_config is None
+            or self._pipeline_config.model_type != "minicpmo_4_5"
+            or not local_full_pipeline
+            or len(stages) != 3
+            or {stage.model_stage for stage in stages} != {"llm", "tts", "code2wav"}
+        ):
+            reason = "requires all three local stages"
+        elif not device.isdecimal() or any(
+            stage.runtime_config.num_replicas != 1
+            or (stage.runtime_config.devices or "").strip() != device
+            or stage.parallel_config.tensor_parallel_size != 1
+            or stage.parallel_config.pipeline_parallel_size != 1
+            or stage.parallel_config.data_parallel_size != 1
+            or not stage.model_config.use_v2_model_runner
+            for stage in stages
+        ):
+            reason = "requires local single-replica MRv2 stages sharing one device without parallel sharding"
+        else:
+            extra[COLOCATED_NPU_DUPLEX_PLACEMENT_KEY] = MiniCPMODuplexPlacement.COLOCATED_SINGLE_NPU
+            reason = None
+        thinker.runtime_config.additional_config = extra or None
+        if reason is None:
+            logger.info("MiniCPM-o duplex preparation eligible on device %s; the Thinker checks for 910B1", device)
+        else:
+            logger.info("MiniCPM-o duplex preparation disabled: %s", reason)
 
     def validate_client_extra_body(self, extra_body: object) -> None:
         reject_private_runtime_keys(

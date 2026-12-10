@@ -499,6 +499,9 @@ refuses to reuse a proactive-reminder response that has no `chunks`; RTD
 responses are reused from their sentences. Publication occurs after benchmark timing, alongside
 `duplex_metrics.json`; artifact errors are recorded in the saved result's
 `omni_duplex_eval` summary without discarding service measurements.
+If `--profile` cannot stop the profiler after replay, the benchmark still
+publishes the completed samples and metrics. With `--save-result`, the result
+JSON includes `profile_stop_error` before the command exits with an error.
 
 Accuracy scoring is optional. To score immediately after the performance run,
 add these flags to the `vllm bench serve` command above:
@@ -740,6 +743,17 @@ prompt preparation; for Qwen3-Omni that is decoding the retained images, the cha
 preprocessing. `duplex_client_ttft_ms` starts when `response.created` is received, after the server detects the end of
 the turn, so Qwen3-Omni's prompt preparation after that event is included. OmniInteract and Omni-DuplexEval record
 append sends, so `duplex_client_ttfp_ms` starts at the last append in that turn window rather than at `response.created`.
+
+Omni-DuplexEval reports each sample's `admission_retry_count` and
+`admission_wait_ms`. The count increases when the client starts another
+connection attempt after a capacity rejection. The wait covers connection,
+configuration and capacity backoff before input, across all attempts for that
+sample. The run totals are
+`duplex_admission_retry_count` and `duplex_admission_wait_ms_total`.
+Sessions that fail before returning a sample result appear under
+`admission_without_result` with their split, ID, retry count and wait time.
+Client time to first audio starts after admission.
+
 On a continuous stream with server VAD, the turn closes after `silence_duration_ms` of trailing silence (500 ms by
 default), so that last append is typically the chunk in which server VAD closed the turn, and
 `duplex_client_ttfp_ms` is about `response_created_to_first_audio_ms` plus a phase in `[0, chunk_ms)`. The phase
