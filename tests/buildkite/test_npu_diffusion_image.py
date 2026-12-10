@@ -44,6 +44,13 @@ def test_dockerfile_locks_official_a3_and_checks_diffusion(builder):
     assert "comparison_image.py" not in text
     assert "python -m pip install" not in text
     assert "--force-reinstall --no-deps" in text
+    attentions = (
+        "python3 -m pip install --no-deps \\\n"
+        "        /tmp/sgl-kernel-npu/attentions-0.2-cp312-cp312-linux_aarch64.whl"
+    )
+    assert attentions in text
+    assert text.index('python3 -c "import attentions"') < text.index('python -m venv "${VLLM_OMNI_VENV}"')
+    assert "laser_attn" in (ROOT / "tests/dfx/perf/deploy/sgl_minimax_h3_t2va_npu_4.yaml").read_text()
     omni = (ROOT / "docker/Dockerfile.comparison-npu").read_text()
     marker = 'python -m venv "${VLLM_OMNI_VENV}"'
     assert text[text.index(marker) : text.index('ENV PATH="${VLLM_OMNI_VENV}/bin:${PATH}"')] == omni[

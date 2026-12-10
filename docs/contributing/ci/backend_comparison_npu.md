@@ -64,6 +64,10 @@ official A3 image
 SGLang v1.0.0 `docker/npu.Dockerfile` installs `.[all_npu]`, and
 `python/pyproject_npu.toml` sets `all_npu = ["sglang[diffusion]"]`. The image
 build checks `import sglang.multimodal_gen` and that `sgl-omni` is absent.
+It also installs `attentions` 0.2 from the sgl-kernel-npu `2026.11.0.post8`
+A3 aarch64 zip with `--no-deps` and checks `import attentions`, so
+`laser_attn` can load. That wheel's torch and torch_npu requirements stay
+on the base image.
 Air-gapped BuildKit pulls the same tag and digest from
 `quay.nju.edu.cn/ascend/sglang`. The commit tag is
 `sglang-omni-comparison-npu:${BUILDKITE_COMMIT}-a3-sglang-diffusion`.

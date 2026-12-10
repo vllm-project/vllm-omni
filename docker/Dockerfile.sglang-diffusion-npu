@@ -56,8 +56,8 @@ RUN command -v sglang >/dev/null \
 # CPU index. vllm._C may warn that this base lacks CXXABI_1.3.15; bench help
 # still runs. requirements/npu.txt pins torchaudio==2.10.0, which cannot sit
 # next to torch 2.14, so the editable install uses the CPU requirement set.
-# The dev extra is omitted. Nothing here pip-installs into the official
-# sglang interpreter.
+# The dev extra is omitted. The attentions wheel below is the only install
+# into the official sglang interpreter.
 # The case image is the Buildkite job image. Its trust store must verify the
 # artifact upload, and the NPU runtime expects libjemalloc.so.2 to preload.
 RUN apt-get update && \
@@ -68,6 +68,34 @@ RUN apt-get update && \
 ENV LD_PRELOAD=libjemalloc.so.2
 ENV VLLM_OMNI_VENV=/opt/vllm-omni-benchmark
 COPY --from=vllm-omni . /opt/vllm-omni
+# Official v1.0.0 docker/npu.Dockerfile installs sgl_kernel_npu, deep_ep, and
+# torch_memory_saver from this zip and leaves attentions unpacked. laser_attn
+# imports attentions when the server process starts. The wheel declares torch
+# and torch_npu; --no-deps keeps the base image's NPU stack.
+RUN python3 /opt/vllm-omni/docker/scripts/resume_download.py \
+        --url https://github.com/sgl-project/sgl-kernel-npu/releases/download/2026.11.0.post8/sgl-kernel-npu-2026.11.0.post8-torch2.10.0-py312-cann9.1.0-a3-aarch64.zip \
+        --output /tmp/sgl-kernel-npu-a3.zip \
+        --sha256 20232fdd9d9c0a8e5e319096093e14cd543f414b800321beb5a30d202b187e9d \
+        --size 61141401 \
+    && python3 - <<'PY'
+import zipfile
+from pathlib import Path
+
+archive = zipfile.ZipFile("/tmp/sgl-kernel-npu-a3.zip")
+wheels = [
+    name
+    for name in archive.namelist()
+    if Path(name).name.startswith("attentions-") and name.endswith(".whl")
+]
+expected = ["attentions-0.2-cp312-cp312-linux_aarch64.whl"]
+if wheels != expected:
+    raise SystemExit(f"unexpected attentions wheel: {wheels}")
+archive.extract(wheels[0], "/tmp/sgl-kernel-npu")
+PY
+    && python3 -m pip install --no-deps \
+        /tmp/sgl-kernel-npu/attentions-0.2-cp312-cp312-linux_aarch64.whl \
+    && python3 -c "import attentions" \
+    && rm -rf /tmp/sgl-kernel-npu /tmp/sgl-kernel-npu-a3.zip
 RUN python -m venv "${VLLM_OMNI_VENV}" \
     && python /opt/vllm-omni/docker/scripts/resume_download.py \
         --url https://github.com/vllm-project/vllm/releases/download/v0.34.0/vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl \
