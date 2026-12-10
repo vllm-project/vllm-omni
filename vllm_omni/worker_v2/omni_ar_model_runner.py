@@ -43,6 +43,7 @@ from vllm_omni.model_executor.models.interfaces import SupportsMRv2MultiFrameDec
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.utils.mm_outputs import partition_flat_payload, snapshot_mm_payload
+from vllm_omni.worker.action_capture import encode_action_capture_step
 from vllm_omni.worker.sparse_audio import resolve_sparse_mm_routing
 from vllm_omni.worker_v2.mooncake_capture import snapshot_mooncake_output
 from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
@@ -154,6 +155,22 @@ def _guard_graph_replay_for_pooler_copy(
         main_stream.wait_event(copy_event)
 
 
+def _client_multimodal_output_keys(model: object) -> tuple[str, ...]:
+    """Flattened payload keys the model requires on the client channel.
+
+    The async-chunk split sends only fixed allowlisted roots to the client.
+    A model whose client-side consumer reads other per-step outputs (for
+    example Nemotron VoiceChat's function-call tokens) declares them in
+    ``omni_client_multimodal_output_keys``.
+    """
+    raw = getattr(model, "omni_client_multimodal_output_keys", ())
+    if not isinstance(raw, tuple) or any(not isinstance(key, str) or not key for key in raw):
+        raise TypeError("omni_client_multimodal_output_keys must be a tuple of non-empty strings")
+    if len(raw) != len(set(raw)):
+        raise ValueError("omni_client_multimodal_output_keys must not contain duplicates")
+    return raw
+
+
 class OmniARModelRunner(OmniGPUModelRunner):
     """AR stage runner. Produces per-request hidden states + multimodal outputs."""
 
@@ -166,6 +183,10 @@ class OmniARModelRunner(OmniGPUModelRunner):
         self._async_mm_snapshot_pending = [False] * 4
         self._async_mm_snapshot_cursor = 0
         self._last_multimodal_snapshot_slot: int | None = None
+        # Per-step capture payloads keyed by request id, and the ids that sampled a
+        # unit this step; consumed when the model-runner output is built.
+        self._action_capture_step: dict[str, bytes] = {}
+        self._action_capture_expected_ids: set[str] = set()
 
     def _dummy_run(self, num_tokens: int, *args: Any, **kwargs: Any) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         # Upstream autotuning uses the batch token budget even when one dummy
@@ -340,15 +361,33 @@ class OmniARModelRunner(OmniGPUModelRunner):
         # --- Standard v2 sampling ---
         sampling_context = nullcontext()
         model_sampling_context = getattr(self.model, "mrv2_sampling_context", None)
-        if callable(model_sampling_context) and getattr(self.model, "logitsprocs_need_output_token_ids", False):
+        needs_runtime_info = getattr(self.model, "mrv2_sampling_needs_runtime_info", False) is True
+        if callable(model_sampling_context) and (
+            needs_runtime_info or getattr(self.model, "logitsprocs_need_output_token_ids", False)
+        ):
             # seq_lens includes this forward's input, but not its sampled token:
             # final prefill has zero prior outputs; the first decode has one.
+            num_reqs = input_batch.num_reqs
+            request_slots = input_batch.idx_mapping[:num_reqs]
+            sequence_lengths = input_batch.seq_lens[:num_reqs]
+            runtime_kwargs = {}
+            if needs_runtime_info:
+                runtime_kwargs["runtime_additional_information"] = self.model_state.intermediate_buffer.gather(
+                    input_batch
+                )
+                if input_batch.num_draft_tokens:
+                    # Verification produces one logit row per candidate position.
+                    # Use the positions and request slots selected by the sampler.
+                    sequence_lengths = input_batch.positions[input_batch.logits_indices] + 1
+                    request_slots = input_batch.expanded_idx_mapping
+                    # Adaptive verification can reassign rows on the device
+                    # even when admitted draft counts are not copied to the host.
+                    runtime_kwargs["num_logits_per_req"] = input_batch.cu_num_logits.diff().tolist()
+            num_output_tokens = sequence_lengths - self.req_states.prompt_len.gpu[request_slots]
             sampling_context = model_sampling_context(
                 req_ids=input_batch.req_ids,
-                num_output_tokens=(
-                    input_batch.seq_lens[: input_batch.num_reqs]
-                    - self.req_states.prompt_len.gpu[input_batch.idx_mapping]
-                ),
+                num_output_tokens=num_output_tokens,
+                **runtime_kwargs,
             )
         with sampling_context:
             sampling_output = sample_with_output(
@@ -388,6 +427,15 @@ class OmniARModelRunner(OmniGPUModelRunner):
             multimodal_outputs = self._retain_multimodal_outputs(multimodal_outputs)
             snapshot_slot = self._last_multimodal_snapshot_slot
             self._last_multimodal_snapshot_slot = None
+
+        if sampling_output.action_capture is not None:
+            self._action_capture_step, self._action_capture_expected_ids = encode_action_capture_step(
+                sampling_output.action_capture, input_batch.req_ids
+            )
+        else:
+            self._action_capture_step = {}
+            self._action_capture_expected_ids = set()
+
         post_sample = getattr(self.model_state, "post_sample", None)
         if post_sample is not None:
             post_sample(
@@ -438,6 +486,10 @@ class OmniARModelRunner(OmniGPUModelRunner):
         # --- Omni: pooler_output ---
         engine_output_type = getattr(self.vllm_config.model_config, "engine_output_type", "text")
         need_pooler = engine_output_type != "text"
+        client_output_keys = _client_multimodal_output_keys(self.model)
+        # A text stage still publishes model-declared client keys (as V1 did),
+        # without hidden states or an inter-stage payload.
+        publish_multimodal = need_pooler or bool(client_output_keys)
         # The model's output contract applies independently of the sampler.
         # Keep text_hidden for logits above even when downstream only needs codes.
         include_hidden = sampling_output.include_hidden_states and bool(
@@ -445,7 +497,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
         )
 
         # --- Build base output ---
-        model_runner_output = OmniModelRunnerOutput._from_components(
+        model_runner_output = OmniModelRunnerOutput(
             req_ids=input_batch.req_ids,
             sampled_token_ids=None,  # type: ignore[arg-type]
             prompt_logprobs_dict=prompt_logprobs_dict,
@@ -454,6 +506,14 @@ class OmniARModelRunner(OmniGPUModelRunner):
         )
         model_runner_output.kv_extracted_req_ids = kv_extracted
         model_runner_output._async_chunk = bool(getattr(self.model_config, "async_chunk", False))
+        # Expected ids are the requests that sampled a capture unit, fixed before encoding.
+        step = self._action_capture_step
+        expected_ids = self._action_capture_expected_ids
+        self._action_capture_step = {}
+        self._action_capture_expected_ids = set()
+        if step:
+            model_runner_output.action_capture_payloads = [step.get(req_id) for req_id in input_batch.req_ids]
+            model_runner_output.action_capture_expected = [req_id in expected_ids for req_id in input_batch.req_ids]
 
         prepare_streaming = getattr(self.model_state, "prepare_streaming_audio_output", None)
         streaming_audio = (
@@ -492,8 +552,8 @@ class OmniARModelRunner(OmniGPUModelRunner):
             main_stream=self.main_stream,
             copy_stream=self.output_copy_stream,
             text_hidden=text_hidden if need_pooler and include_hidden else None,
-            multimodal_outputs=multimodal_outputs if need_pooler else None,
-            input_batch=input_batch if need_pooler else None,
+            multimodal_outputs=multimodal_outputs if publish_multimodal else None,
+            input_batch=input_batch if publish_multimodal else None,
             async_chunk=async_chunk,
             engine_output_type=engine_output_type,
             # Connector senders drop the orchestrator pooler. Stage 0 still
@@ -501,6 +561,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
             # through pooling_output for llm2tts.
             partition_async_payload=async_chunk and stage_sends_async_output(self.model_config),
             defer_full_payload_d2h=defer_full_payload_d2h,
+            client_output_keys=client_output_keys,
             finalize_output=finalize_output,
             finalize_multimodal=finalize_multimodal,
             finalize_pooler_payload=finalize_pooler_payload,
@@ -516,9 +577,10 @@ class OmniARModelRunner(OmniGPUModelRunner):
         _guard_graph_replay_for_pooler_copy(
             self.main_stream,
             async_output.copy_event,
-            need_pooler=need_pooler
-            and not defer_full_payload_d2h
-            and (include_hidden or not sampling_output.owns_multimodal_outputs),
+            need_pooler=(
+                (need_pooler and include_hidden) or (publish_multimodal and not sampling_output.owns_multimodal_outputs)
+            )
+            and not defer_full_payload_d2h,
             async_chunk=async_chunk,
         )
         if hidden_state_slices is not None:
@@ -552,14 +614,13 @@ class OmniARModelRunner(OmniGPUModelRunner):
         return self._finalize_runner_output(output, idle=False)
 
     def _uses_scheduler_speculative_payload(self) -> bool:
+        if not getattr(self.model_config, "async_chunk", False):
+            return False
+        spec = self.speculative_config
         return (
-            bool(getattr(self.model_config, "async_chunk", False))
-            and (
-                (self._shares_drafter_aux_output() and self.speculative_config.use_dflash())
-                or self._uses_draft_free_speculative_payload()
-            )
-            and (self._omni_data_plane is None or uses_native_qwen3_omni_resumable(self.model_config))
-        )
+            (self._shares_drafter_aux_output() and spec is not None and spec.method == "dflash")
+            or self._uses_draft_free_speculative_payload()
+        ) and (self._omni_data_plane is None or uses_native_qwen3_omni_resumable(self.model_config))
 
     def _uses_draft_free_speculative_payload(self) -> bool:
         # The span is built from rejection-sampler output, so ngram_gpu needs
@@ -826,8 +887,14 @@ class OmniARModelRunner(OmniGPUModelRunner):
         req_ids: list[str] | None = None,
         engine_output_type: str = "audio",
         finalize_pooler_payload: Any | None = None,
+        client_output_keys: tuple[str, ...] = (),
     ) -> tuple[list[dict[str, Any] | None] | None, list[dict[str, Any] | None] | None]:
-        """Build async-chunk payloads without materializing hidden on CPU."""
+        """Build async-chunk payloads without materializing hidden on CPU.
+
+        ``client_output_keys`` are model-declared flattened keys copied onto
+        the client channel in addition to the fixed allowlist (see
+        :func:`partition_flat_payload`).
+        """
         if not mm_outputs:
             return None, None
 
@@ -863,7 +930,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
             flat = flatten_payload(payload)
             if finalize_pooler_payload is not None:
                 flat = flatten_payload(finalize_pooler_payload(flat, multimodal_outputs=mm_outputs, idx=i))
-            inter_stage, client_mm = partition_flat_payload(flat)
+            inter_stage, client_mm = partition_flat_payload(flat, client_output_keys)
             inter_stage_list.append(inter_stage or None)
             client_mm_list.append(client_mm or None)
 
@@ -881,7 +948,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
         if not finished:
             return
 
-        kv_caches = getattr(self, "kv_caches", None)
+        kv_caches = getattr(self, "_omni_kv_caches_for_transfer", getattr(self, "kv_caches", None))
         if kv_caches is None:
             return
 
@@ -1187,6 +1254,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         engine_output_type: str = "audio",
         partition_async_payload: bool | None = None,
         defer_full_payload_d2h: bool = False,
+        client_output_keys: tuple[str, ...] = (),
         finalize_output: Any | None = None,
         finalize_multimodal: Any | None = None,
         finalize_pooler_payload: Any | None = None,
@@ -1211,6 +1279,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
             self._async_chunk if partition_async_payload is None else bool(partition_async_payload)
         )
         self._defer_full_payload_d2h = bool(defer_full_payload_d2h)
+        self._client_output_keys = client_output_keys
         self._finalize_output = finalize_output
         self._finalize_multimodal = finalize_multimodal
         self._finalize_pooler_payload = finalize_pooler_payload
@@ -1469,6 +1538,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                     self._req_ids,
                     self._engine_output_type,
                     self._finalize_pooler_payload,
+                    self._client_output_keys,
                 )
             if self._streaming_audio is not None:
                 pooler_inter, pooler_client = None, self._streaming_audio.get_output()
@@ -1514,6 +1584,8 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
             token_ranges = self._full_payload_token_ranges(num_output_rows)
             if token_ranges is not None:
                 self.model_runner_output.full_payload_token_ranges = token_ranges
+        if self._need_pooler and self._engine_output_type == "text":
+            self._restrict_text_stage_output()
 
         if self._hidden_state_payloads:
             _merge_hidden_state_payloads(self.model_runner_output, self._hidden_state_payloads)
@@ -1538,6 +1610,22 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         if self._finalize_output is not None:
             return self._finalize_output(self.model_runner_output)
         return self.model_runner_output
+
+    def _restrict_text_stage_output(self) -> None:
+        """Publish only model-declared client keys from a text stage.
+
+        Text stages have no inter-stage payload; their multimodal outputs reach
+        the runner only because the model declared client keys.
+        """
+        output = self.model_runner_output
+        output.pooler_output = None
+        output.inter_stage_outputs = None
+        output.full_payload_token_ranges = None
+        keys = self._client_output_keys
+        client = [
+            {key: value for key, value in payload.items() if key in keys} for payload in output.multimodal_outputs or ()
+        ]
+        output.multimodal_outputs = client if any(client) else None
 
     def _full_payload_token_ranges(self, num_output_rows: np.ndarray | None) -> dict[str, tuple[int, int]] | None:
         """Input-token span of each request's full-payload rows."""

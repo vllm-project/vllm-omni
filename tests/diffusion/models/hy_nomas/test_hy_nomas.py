@@ -219,11 +219,11 @@ def test_public_defaults(architecture):
 
 @pytest.mark.parametrize("text_encoder_override", [None, "local-text-encoder"])
 @pytest.mark.parametrize(
-    ("decoder_parallel_mode", "sp_size"),
-    [("none", 1), ("window", 2)],
+    ("decoder_parallel_mode", "sp_size", "fp8"),
+    [("none", 1, False), ("window", 2, False), ("none", 1, True)],
 )
 def test_pipeline_loads_diffusers_components(
-    checkpoint, monkeypatch, mocker, text_encoder_override, decoder_parallel_mode, sp_size
+    checkpoint, monkeypatch, mocker, text_encoder_override, decoder_parallel_mode, sp_size, fp8
 ):
     download = Mock(return_value=str(checkpoint))
     transformer = nn.Linear(2, 2, bias=False)
@@ -268,6 +268,13 @@ def test_pipeline_loads_diffusers_components(
         ),
     )
     monkeypatch.setattr("huggingface_hub.constants.HF_HUB_OFFLINE", False)
+    fp8_path = checkpoint / "weights[1]" / "external.safetensors"
+    if fp8:
+        fp8_path.parent.mkdir()
+        save_file({"decoder.example": torch.zeros(1), "encoder.example": torch.ones(1)}, str(fp8_path))
+        sibling = checkpoint / "weights1" / fp8_path.name
+        sibling.parent.mkdir()
+        save_file({"decoder.example": torch.ones(1)}, str(sibling))
     config = OmniDiffusionConfig(
         model=MODEL_ID,
         revision="test-revision",
@@ -276,6 +283,7 @@ def test_pipeline_loads_diffusers_components(
         parallel_config=DiffusionParallelConfig(ulysses_degree=sp_size),
         custom_pipeline_args={
             "decoder_parallel_mode": decoder_parallel_mode,
+            **({"pixelumm_fp8_checkpoint": str(fp8_path)} if fp8 else {}),
             **({} if text_encoder_override is None else {"text_encoder": text_encoder_override}),
         },
     )
@@ -286,14 +294,21 @@ def test_pipeline_loads_diffusers_components(
         vae.configure_distributed_decode.assert_called_once_with(group, output_rank=0)
     else:
         vae.configure_distributed_decode.assert_not_called()
-    assert [(source.subfolder, source.prefix) for source in pipeline.weights_sources] == [
-        ("transformer", "transformer."),
-        ("decoder", "vae."),
-    ]
-    assert all(
-        source.model_or_path == MODEL_ID and source.revision == "test-revision" for source in pipeline.weights_sources
-    )
-    assert all(source.allow_patterns_overrides is None for source in pipeline.weights_sources)
+    transformer_source, decoder_source = pipeline.weights_sources
+    assert (transformer_source.subfolder, transformer_source.prefix) == ("transformer", "transformer.")
+    assert (transformer_source.model_or_path, transformer_source.revision) == (MODEL_ID, "test-revision")
+    assert decoder_source.prefix == "vae."
+    if fp8:
+        assert decoder_source.subfolder is None and decoder_source.revision is None
+        assert decoder_source.model_or_path == str(fp8_path.parent)
+        loader = DiffusersPipelineLoader(LoadConfig(), config)
+        entries = list(loader._get_weights_iterator(decoder_source))
+        [(key, tensor)] = entries
+        assert key == "vae.decoder.example" and torch.equal(tensor, torch.zeros(1))
+    else:
+        assert (decoder_source.model_or_path, decoder_source.revision) == (MODEL_ID, "test-revision")
+        assert decoder_source.subfolder == "decoder" and decoder_source.allow_patterns_overrides is None
+    assert pipeline_hy_nomas.build_decoder.call_args.kwargs["fp8_checkpoint"] == (fp8_path if fp8 else None)
     assert load_text.call_args.kwargs["text_encoder_path"] == (
         text_encoder_override or str(checkpoint / "text_encoder")
     )
@@ -662,6 +677,7 @@ def test_module_offload_rejects_unsupported_components(components, mocker):
         ({"quantization_config": "int8"}, "unquantized"),
         ({"lora_path": "adapter"}, "LoRA"),
         ({"custom_pipeline_args": {"arbitrary": True}}, "custom_pipeline_args"),
+        ({"custom_pipeline_args": {"pixelumm_fp8_checkpoint": False}}, "pixelumm_fp8_checkpoint"),
         ({"custom_pipeline_args": {"decoder_parallel_mode": "unknown"}}, "decoder_parallel_mode"),
         ({"custom_pipeline_args": {"decoder_parallel_mode": "window"}}, "requires more than one Ulysses rank"),
         ({"custom_pipeline_args": {"decoder_backend": "reference"}}, "Unsupported Hy-Nomas custom_pipeline_args"),

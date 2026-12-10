@@ -1414,6 +1414,7 @@ class WholeEulerCFMGraphWrapper:
         self.pad_max_rows = max(0, int(pad_max_rows))
         # Largest steady cache length a caller announced; sizes the arena storage.
         self._att_capacity = 0
+        self._reserved_frames = 0
         parameter = next(estimator.parameters(), None)
         if parameter is not None:
             self.device = parameter.device
@@ -1482,6 +1483,7 @@ class WholeEulerCFMGraphWrapper:
             self._stats["flushes"] += 1
             logger.info("Whole-Euler CFM graph cache flushed; stats=%s", self.stats_snapshot())
         self.arena.clear()
+        self._reserved_frames = 0
 
     def _disable(self, reason: str, key: tuple) -> None:
         logger.warning(
@@ -1493,6 +1495,9 @@ class WholeEulerCFMGraphWrapper:
         self.enabled = False
         self._flush()
         self._retire(self._slot_graphs)
+        self._slot_arena.clear()
+        self.slot_pool = None
+        self._capture_key_masks.clear()
 
     def _run_euler_loop(
         self,
@@ -1724,38 +1729,53 @@ class WholeEulerCFMGraphWrapper:
             # Streaming chunks run from the slot pool; the arena only holds
             # what reaches it (the prompt solve or fallback), not a steady batch.
             capacity, rows = max(capacity, offset + query_cap), max(rows, graph_batch)
+        capacity = _align_up(capacity, _ATT_FRAME_ALIGN)
         if self._cache and not arena.att_cache_fits(max(graph_batch, rows), offset + query_cap):
             # The captured graphs hold views of the current storage: retire
             # them, or they keep it alive beside the larger replacement.
             self._flush()
-        try:
-            statics = self._statics(
-                arena,
+            reserve = _align_up(offset + 2 * query_cap, _ATT_FRAME_ALIGN)
+            if self.device.type == "cuda" and reserve > capacity:
+                self._reserved_frames = reserve
+
+        def capture_at(frames: int, *, retry_oom: bool = False) -> tuple | None:
+            try:
+                statics = self._statics(
+                    arena,
+                    graph_batch=graph_batch,
+                    channels=channels,
+                    query_cap=query_cap,
+                    spk_dim=spk_dim,
+                    att_cache=arena.att_cache_view(graph_batch, offset, start=query_cap, capacity=frames, rows=rows),
+                    key_frames=offset + query_cap,
+                )
+                out_cnn_cache = arena.get_cnn_cache_out(graph_batch)
+                out_att_cache = arena.att_cache_view(graph_batch, offset + query_cap, capacity=frames, rows=rows)
+                fill(statics)
+            except Exception as error:
+                if retry_oom and isinstance(error, torch.OutOfMemoryError):
+                    raise
+                logger.warning("Failed to allocate static buffers for Whole-Euler graph key: %s", key, exc_info=True)
+                self._unsupported.add(key)
+                return None
+            storage = arena._att
+            return self._record(
+                key,
+                statics,
+                out_cnn_cache,
+                out_att_cache,
                 graph_batch=graph_batch,
-                channels=channels,
-                query_cap=query_cap,
-                spk_dim=spk_dim,
-                # Right behind the current chunk in the output view below.
-                att_cache=arena.att_cache_view(graph_batch, offset, start=query_cap, capacity=capacity, rows=rows),
-                key_frames=offset + query_cap,
+                where=f"att storage rows/frames={int(storage.shape[3]) // 2}/{int(storage.shape[5])}",
+                retry_pre_capture_oom=retry_oom,
             )
-            out_cnn_cache = arena.get_cnn_cache_out(graph_batch)
-            # The output view aliases the input view; see WholeEulerExecutionArena.
-            out_att_cache = arena.att_cache_view(graph_batch, offset + query_cap, capacity=capacity, rows=rows)
-            fill(statics)
-        except Exception:
-            logger.warning("Failed to allocate static buffers for Whole-Euler graph key: %s", key, exc_info=True)
-            self._unsupported.add(key)
-            return None
-        storage = arena._att
-        return self._record(
-            key,
-            statics,
-            out_cnn_cache,
-            out_att_cache,
-            graph_batch=graph_batch,
-            where=f"att storage rows/frames={int(storage.shape[3]) // 2}/{int(storage.shape[5])}",
-        )
+
+        if self._reserved_frames > capacity:
+            try:
+                return capture_at(self._reserved_frames, retry_oom=True)
+            except torch.OutOfMemoryError:
+                pass
+            self._flush()
+        return capture_at(capacity)
 
     def _record(
         self,
@@ -1766,27 +1786,43 @@ class WholeEulerCFMGraphWrapper:
         *,
         graph_batch: int,
         where: str,
+        retry_pre_capture_oom: bool = False,
     ) -> tuple | None:
-        """Warm up and capture one graph over filled ``statics``; ``None`` (and disabled) on failure."""
+        """Return a captured graph or decline replay so the caller can fall back."""
         static_x = statics.x
-        # The fused Euler step integrates static_x in place, so every warmup
-        # and the capture itself start from the same initial state.
-        initial_x = static_x.clone()
         loop_args = (statics, out_cnn_cache, out_att_cache)
         memory_before = _memory_snapshot(self.device)
         warmup_started = time.perf_counter()
         try:
+            initial_x = static_x.clone()
+        except torch.OutOfMemoryError:
+            if retry_pre_capture_oom:
+                raise
+            if self.device.type == "cuda":
+                self._disable("input clone ran out of memory", key)
+            else:
+                logger.warning("Skipping Whole-Euler graph %s after input clone OOM", key)
+            return None
+        capture_entered = False
+        try:
             current_stream = _graph_api(self.device).current_stream(self.device)
             warmup_stream = _graph_api(self.device).Stream(device=self.device)
             warmup_stream.wait_stream(current_stream)
-            with _graph_api(self.device).stream(warmup_stream), torch.no_grad(), _graph_execution_context(self.device):
-                for _ in range(3):
-                    static_x.copy_(initial_x)
-                    self._run_euler_loop(*loop_args, batch_size=graph_batch)
-            current_stream.wait_stream(warmup_stream)
+            try:
+                with (
+                    _graph_api(self.device).stream(warmup_stream),
+                    torch.no_grad(),
+                    _graph_execution_context(self.device),
+                ):
+                    for _ in range(3):
+                        static_x.copy_(initial_x)
+                        self._run_euler_loop(*loop_args, batch_size=graph_batch)
+            finally:
+                current_stream.wait_stream(warmup_stream)
             warmup_host_s = time.perf_counter() - warmup_started
             static_x.copy_(initial_x)
             graph = _new_graph(self.device)
+            capture_entered = True
             capture_started = time.perf_counter()
             with (
                 torch.no_grad(),
@@ -1795,7 +1831,9 @@ class WholeEulerCFMGraphWrapper:
             ):
                 static_final_x = self._run_euler_loop(*loop_args, batch_size=graph_batch)
             capture_host_s = time.perf_counter() - capture_started
-        except Exception:
+        except Exception as error:
+            if retry_pre_capture_oom and not capture_entered and isinstance(error, torch.OutOfMemoryError):
+                raise
             _raise_npu_capture_failure(self)
             self._disable("capture failed", key)
             return None
@@ -1816,7 +1854,7 @@ class WholeEulerCFMGraphWrapper:
         )
         return (statics, static_final_x, out_cnn_cache, out_att_cache, graph)
 
-    def _entry(
+    def _ensure_graph(
         self,
         *,
         graph_batch: int,
@@ -1831,10 +1869,9 @@ class WholeEulerCFMGraphWrapper:
         key = ("whole_euler", graph_batch, query_cap, offset, str(x.dtype), str(x.device))
         if key in self._unsupported:
             return None
-        entry = self._cache.get(key)
-        if entry is not None:
+        if key in self._cache:
             self._stats["hits"] += 1
-            return entry
+            return key
         if len(self._cache) + len(self._slot_graphs) >= self.max_graphs:
             self._unsupported.add(key)
             return None
@@ -1847,30 +1884,33 @@ class WholeEulerCFMGraphWrapper:
             offset=offset,
             fill=fill,
         )
-        if entry is not None:
-            self._cache[key] = entry
-        return entry
+        if entry is None:
+            return None
+        self._cache[key] = entry
+        return key
 
     def _group_entries(
-        self, entry_fn: Callable[..., tuple | None], groups: list[tuple[int, int]], fills: list, **entry_args
+        self,
+        cache: dict[tuple, tuple],
+        ensure: Callable[..., tuple | None],
+        groups: list[tuple[int, int]],
+        fills: list,
+        **entry_args,
     ) -> list[tuple] | None:
-        """Every group's graph, acquired before any of them replays.
+        """Acquire every group before replay changes request state in place.
 
-        A replay may update request caches in place, so no group may fall back
-        to eager after an earlier one ran. Capturing a later group can flush the
-        cache (``max_graphs``, arena growth) and retire an earlier group's
-        graph; the groups are then acquired once more, and fit this time.
+        Hold only keys so a later capture can release the old arena. If it
+        retires an earlier group, acquire that group again before replay.
         """
         for _ in range(2):
-            flushes = self._stats["flushes"]
-            entries = []
+            keys = []
             for (graph_batch, _), fill in zip(groups, fills, strict=True):
-                entry = entry_fn(graph_batch=graph_batch, fill=fill, **entry_args)
-                if entry is None:
+                key = ensure(graph_batch=graph_batch, fill=fill, **entry_args)
+                if key is None:
                     return None
-                entries.append(entry)
-            if self._stats["flushes"] == flushes:
-                return entries
+                keys.append(key)
+            if all(key in cache for key in keys):
+                return [cache[key] for key in keys]
         return None
 
     def _ensure_slot_pool(self, keep: tuple[int, int]) -> AttSlotPool | None:
@@ -1896,13 +1936,14 @@ class WholeEulerCFMGraphWrapper:
             logger.info("Whole-Euler slot pool: %d x %d frames, %.2f GiB", pool.slots, pool.frames, gib)
         return pool if pool.suffix == suffix else None
 
-    def _slot_entry(self, *, graph_batch: int, query_cap: int, channels: int, spk_dim: int, fill) -> tuple | None:
-        """The slot-pool graph of ``graph_batch`` rows at width ``query_cap``, captured on first use."""
+    def _ensure_slot_graph(
+        self, *, graph_batch: int, query_cap: int, channels: int, spk_dim: int, fill
+    ) -> tuple | None:
+        """Return the slot graph key, capturing on first use."""
         key = ("whole_euler_slots", graph_batch, query_cap)
-        entry = self._slot_graphs.get(key)
-        if entry is not None:
+        if key in self._slot_graphs:
             self._stats["hits"] += 1
-            return entry
+            return key
         if key in self._unsupported:
             return None
         if len(self._cache) + len(self._slot_graphs) >= self.max_graphs:
@@ -1934,9 +1975,10 @@ class WholeEulerCFMGraphWrapper:
             return None
         where = f"slot pool {pool.slots} x {pool.frames} frames"
         entry = self._record(key, statics, out_cnn_cache, pool.rows(), graph_batch=graph_batch, where=where)
-        if entry is not None:
-            self._slot_graphs[key] = entry
-        return entry
+        if entry is None:
+            return None
+        self._slot_graphs[key] = entry
+        return key
 
     def _replay_slots(
         self,
@@ -2053,7 +2095,8 @@ class WholeEulerCFMGraphWrapper:
             lengths=lengths,
         )
         entries = self._group_entries(
-            self._slot_entry,
+            self._slot_graphs,
+            self._ensure_slot_graph,
             groups,
             fills,
             query_cap=query_cap,
@@ -2100,7 +2143,7 @@ class WholeEulerCFMGraphWrapper:
             )
             keys = keys[: max(0, room)]
         for graph_batch, query_cap in keys:
-            if self._slot_entry(graph_batch=graph_batch, query_cap=query_cap, **shape) is None:
+            if self._ensure_slot_graph(graph_batch=graph_batch, query_cap=query_cap, **shape) is None:
                 break
         return self._stats["captures"] - before
 
@@ -2152,12 +2195,11 @@ class WholeEulerCFMGraphWrapper:
             )
             keys = keys[: max(0, room)]
         x = torch.empty((1, int(channels), 1), device=self.device, dtype=self.dtype)
-        entry_fn = functools.partial(self._entry, x=x, spk_dim=int(spk_dim), fill=self._precapture_fill)
+        ensure = functools.partial(self._ensure_graph, x=x, spk_dim=int(spk_dim), fill=self._precapture_fill)
         before = self._stats["captures"]
         for graph_batch, query_cap, offset in keys:
             memory_before, arena_before = _memory_snapshot(self.device), self.arena.att_bytes()
-            entry = entry_fn(graph_batch=graph_batch, query_cap=query_cap, offset=offset)
-            if entry is None:
+            if ensure(graph_batch=graph_batch, query_cap=query_cap, offset=offset) is None:
                 break
             memory_after = _memory_snapshot(self.device)
             if memory_before is not None and memory_after is not None:
@@ -2304,6 +2346,8 @@ class WholeEulerCFMGraphWrapper:
                     for cache, length in zip(slotted[2], prompt_lengths, strict=True):
                         cache.layout = cache.layout[:length]
                 return slotted
+            if not self.enabled:
+                return None
         # NPU mixed-offset arena replay is controlled by the NPU batching configuration.
         if mixed_offsets and x.device.type != "cuda" and not (x.device.type == "npu" and self.npu_mixed_history):
             return None
@@ -2371,7 +2415,8 @@ class WholeEulerCFMGraphWrapper:
             lengths=lengths,
         )
         entries = self._group_entries(
-            self._entry,
+            self._cache,
+            self._ensure_graph,
             groups,
             fills,
             query_cap=query_cap,

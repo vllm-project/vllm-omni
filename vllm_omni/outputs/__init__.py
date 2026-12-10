@@ -111,17 +111,15 @@ class OmniModelRunnerOutput(ModelRunnerOutput):
     # Keys replaced by the prefix-cache merge for each request. Only those
     # tensors may contain rows from before this step.
     full_payload_prefix_cache_keys: dict[str, frozenset[str]] | None = None
-
-    @classmethod
-    def _from_components(cls, **kwargs) -> "OmniModelRunnerOutput":
-        """Supply the legacy vLLM 0.33 index only when the base declares it."""
-        if "req_id_to_index" in ModelRunnerOutput.__dataclass_fields__:
-            kwargs.setdefault("req_id_to_index", {rid: i for i, rid in enumerate(kwargs["req_ids"])})
-        return cls(**kwargs)
+    # Per-request serialized capture payloads, indexed by req_index; ``None`` = off.
+    action_capture_payloads: list[bytes | None] | None = None
+    # Parallel to ``req_ids``: True when this step sampled a unit for that request.
+    # A False entry with no payload sampled nothing; True with no payload is a transit loss.
+    action_capture_expected: list[bool] | None = None
 
     @classmethod
     def with_kv_conn_output_only(cls, kv_connector_output: Any) -> "OmniModelRunnerOutput":
-        return cls._from_components(
+        return cls(
             req_ids=[],
             sampled_token_ids=[],
             logprobs=None,

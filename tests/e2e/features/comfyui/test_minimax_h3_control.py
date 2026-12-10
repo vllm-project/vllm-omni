@@ -120,8 +120,8 @@ async def _generate_with_control(
         prompt="Control test",
         width=32,
         height=32,
-        fps=8,
-        duration=5 / 8,
+        fps=24,
+        duration=5 / 24,
         model_params=_h3_model_params(),
         control=control,
     )
@@ -215,8 +215,8 @@ async def test_pose_control_uses_t2va_multipart_and_type_routing(
         prompt="Animate the subject using the pose sequence.",
         width=32,
         height=32,
-        fps=8,
-        duration=5 / 8,
+        fps=24,
+        duration=5 / 24,
         model_params=_h3_model_params(),
         control=control,
     )
@@ -314,7 +314,7 @@ async def test_control_rejects_extra_params_mode_namespace_before_post(
             width=32,
             height=32,
             num_frames=5,
-            fps=8,
+            fps=24,
             model_params=_h3_model_params(),
             control={
                 "control_type": "pose",
@@ -630,7 +630,7 @@ async def test_failed_video_job_keeps_runtime_error_context(
             width=32,
             height=32,
             num_frames=5,
-            fps=8,
+            fps=24,
             model_params=_h3_model_params(),
             control={
                 "control_type": "pose",
@@ -771,7 +771,7 @@ async def test_control_accepts_minimax_h3_served_name_without_params_type(
         width=32,
         height=32,
         num_frames=5,
-        fps=8,
+        fps=24,
         control={
             "control_type": "pose",
             "control_context_scale": 1.0,
@@ -780,6 +780,114 @@ async def test_control_accepts_minimax_h3_served_name_without_params_type(
     )
     assert captured["post_count"] == 1
     assert captured["fields"]["control_type"] == "pose"
+
+
+@pytest.fixture
+def control_media_encodes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    calls: list[str] = []
+    for name in ("image_tensor_to_png_bytes", "video_to_bytes", "audio_to_bytes"):
+
+        def record(*args, _name=name, _original=getattr(api_client_module, name), **kwargs):
+            calls.append(_name)
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(api_client_module, name, record)
+    return calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fps", [8, 16, 30])
+async def test_control_rejects_non_24_fps_before_encoding(
+    multipart_video_server: tuple[str, dict[str, Any]],
+    control_media_encodes: list[str],
+    fps: int,
+) -> None:
+    api_server, captured = multipart_video_server
+    with pytest.raises(ValueError, match="MiniMax-H3 control requires 24 FPS"):
+        await VLLMOmniClient(api_server).generate_video(
+            model="custom-h3",
+            prompt="invalid output fps",
+            width=32,
+            height=32,
+            num_frames=5,
+            fps=fps,
+            model_params=_h3_model_params(),
+            control={
+                "control_type": "pose",
+                "control_context_scale": 1.0,
+                "control_video": VideoInput(b"control"),  # type: ignore[reportAbstractUsage]
+            },
+        )
+    assert control_media_encodes == []
+    assert captured["post_count"] == 0
+
+
+def _control_timeline_guide(kind: str) -> dict[str, Any]:
+    guide: dict[str, Any] = {"frame_index": 0}
+    if kind == "image":
+        guide["image"] = torch.zeros((1, 32, 32, 3))
+    if kind in ("video", "video_audio"):
+        guide["video"] = VideoInput(b"guide")  # type: ignore[reportAbstractUsage]
+    if kind in ("audio", "video_audio"):
+        guide["audio"] = {"waveform": torch.zeros((1, 1, 2400)), "sample_rate": 24000}
+    return guide
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guide_kind", ["image", "video", "video_audio"])
+async def test_active_control_rejects_visual_guides_before_encoding(
+    multipart_video_server: tuple[str, dict[str, Any]],
+    control_media_encodes: list[str],
+    guide_kind: str,
+) -> None:
+    api_server, captured = multipart_video_server
+    with pytest.raises(ValueError, match="nonzero strength cannot be combined with image or video timeline guides"):
+        await VLLMOmniClient(api_server).generate_video(
+            model="MiniMaxAI/MiniMax-H3",
+            prompt="conflicting visual guide",
+            width=32,
+            height=32,
+            num_frames=5,
+            fps=24,
+            control={
+                "control_type": "pose",
+                "control_context_scale": 1.0,
+                "control_video": VideoInput(b"control"),  # type: ignore[reportAbstractUsage]
+            },
+            timeline_guides=[_control_timeline_guide(guide_kind)],
+        )
+    assert control_media_encodes == []
+    assert captured["post_count"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guide_kind,strength", [("audio", 1.0), ("image", 0.0), ("video", 0.0), ("video_audio", 0.0)])
+async def test_control_keeps_supported_guide_combinations(
+    multipart_video_server: tuple[str, dict[str, Any]],
+    guide_kind: str,
+    strength: float,
+) -> None:
+    api_server, captured = multipart_video_server
+    await VLLMOmniClient(api_server).generate_video(
+        model="MiniMaxAI/MiniMax-H3",
+        prompt="supported guide",
+        width=32,
+        height=32,
+        num_frames=5,
+        fps=24,
+        control={
+            "control_type": "pose",
+            "control_context_scale": strength,
+            "control_video": VideoInput(b"control"),  # type: ignore[reportAbstractUsage]
+        },
+        timeline_guides=[_control_timeline_guide(guide_kind)],
+    )
+    assert captured["post_count"] == 1
+    assert captured["fields"]["control_type"] == "pose"
+    assert json.loads(captured["fields"]["extra_params"])["pose"] == {"control_context_scale": strength}
+    manifest = json.loads(captured["fields"]["timeline_guides"])
+    assert len(manifest) == 1
+    assert set(manifest[0]) == {"frame_index", *guide_kind.split("_")}
 
 
 @pytest.mark.asyncio

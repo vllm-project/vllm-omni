@@ -5,11 +5,8 @@ attention on Ascend NPU. It pools 128-token key blocks, ranks them per query
 block, and attends to the highest-scoring blocks after arranging video tokens
 in `(t, h, w)` order.
 
-By default, RainFusion applies sparsity to the video segment. Prefix rows such as text, visual conditions,
-and audio, plus first-frame blocks, remain dense by default. MiniMax-H3 can
-apply block sparsity to reference-image keys with `block_sparse.image_sparsity`.
-This also works with MindIE-SD Ulysses overlap and token reordering when the
-installed SDK supports reference-image sparsity. Unsupported calls—including
+Only the video segment is sparse. Prefix rows such as text, visual conditions,
+and audio, plus first-frame blocks, remain dense. Unsupported calls—including
 warmup steps, skipped layers, missing video geometry, and video segments below
 32 blocks—delegate to `FLASH_ATTN`, so compatible models can select RainFusion
 globally.
@@ -21,7 +18,10 @@ globally.
 | `sparsity` | finite, `[0, 1]` | Nominal dropped-key-block fraction; default `0.8`; `0` disables sparsity |
 | `start_step` | integer, `>= 0` | Number of early denoise steps kept dense |
 | `end_step` | integer, `>= 0` | Number of final denoise steps kept dense (tail fallback) |
-| `precision` | `"bf16"`, `"fp8"`, `"mix"` | Kernel precision mode; default `"bf16"`. Requires MindIE-SD with `sparse_attention(precision=...)` |
+| `precision` | `"bf16"`, `"fp16"`, `"fp8"`, `"mix"`, `"mxfp8"` | Kernel precision mode; default `"bf16"`. The distributed executor supports only the combinations below |
+| `sparse_type` | `"rf_v2"`, `"rf_v3"` | BF16 sparse algorithm; default `"rf_v2"`; quantized modes use `"rf_v3"` |
+| `bsa_backend` | `"cann"`, `"eagle"`, optional | Sparse provider; the distributed executor resolves and validates it from algorithm and precision |
+| `parallel` | typed object, optional | MiniMax-H3 full MindIE-SD distributed executor controls |
 | `skip_layers` | selector such as `"0-3,38"` | DiT blocks kept dense |
 
 ```bash
@@ -81,6 +81,7 @@ Protected video tails require a compatible MindIE-SD release.
 For common configuration and selector behavior, see the
 [attention backend overview](../attention_backends.md) and the
 [backend selection design](../../../design/feature/attention_backend_selection.md).
+For MiniMax-H3, `block_sparse.parallel` selects the [MindIE-SD executor](../parallelism/mindiesd.md).
 
 ## Wan2.2 T2V quantization on Ascend
 

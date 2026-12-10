@@ -610,6 +610,19 @@ def build_ulysses_allgather_rank_groups(
     return ulysses_groups, allgather_groups
 
 
+def validate_hccl_overlap_config(mode: int | None, chunks: int, device: torch.device) -> None:
+    """Reject the A5 AIV/chunking combination before creating communicators."""
+    if type(mode) is not int or mode != 3 or chunks <= 0 or not current_omni_platform.is_npu():
+        return
+    from vllm_omni.platforms.npu import is_a5
+
+    if is_a5(device):
+        raise ValueError(
+            "A5 hccl_expansion_mode=3 (AIV) is not performance-qualified with ulysses_overlap_chunks>0; "
+            "use mode 2 or disable native Ulysses chunking"
+        )
+
+
 def _new_sequence_parallel_group(ranks: list[int], kind: str, mode: int | None):
     """Apply the selected HCCL engine to both Ulysses and AllGather-KV."""
     if mode is None:
@@ -620,15 +633,8 @@ def _new_sequence_parallel_group(ranks: list[int], kind: str, mode: int | None):
 
     options = torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options()
     options.hccl_config = {"hccl_op_expansion_mode": mode}
-    group = torch.distributed.new_group(ranks, backend="hccl", pg_options=options)
-    logger.debug(
-        "%s HCCL group ranks=%s expansion_mode=%d",
-        kind,
-        ranks,
-        mode,
-        extra={"parallel_kind": kind, "group_ranks": ranks, "hccl_expansion_mode": mode},
-    )
-    return group
+    logger.debug("Creating %s HCCL group ranks=%s expansion_mode=%d", kind, ranks, mode)
+    return torch.distributed.new_group(ranks, backend="hccl", pg_options=options)
 
 
 def _set_ulysses_allgather_pg(

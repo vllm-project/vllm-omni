@@ -91,7 +91,8 @@ def test_deployment_handshake_matches_worker(name):
     assert handshake["tile_size"] == contract["tile_size"]
     assert handshake["fps"] == single_arm.FPS
     assert handshake["action_dim"] == contract["action_dim"]
-    assert handshake["action_horizon"] == config["exec_horizon"] == 24
+    assert "action_horizon" not in handshake
+    assert handshake["max_action_horizon"] == handshake["default_action_horizon"] == config["exec_horizon"] == 24
     assert handshake["first_action_horizon"] == 21
     assert handshake["control_mode"] == config["control_mode"] == contract["control_mode"]
     assert handshake["policy"] == "praxis" and handshake["model_id"] == contract["model_id"]

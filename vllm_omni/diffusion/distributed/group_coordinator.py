@@ -1018,11 +1018,7 @@ R = TypeVar("R", bound=ParallelResource)
 
 
 class SequenceParallelResources:
-    """Coordinator-owned executor state, shared by layers on one group/device.
-
-    Construction and close order must agree across ranks. Execution is
-    serialized by the worker; a failed close retains storage for shutdown retry.
-    """
+    """Coordinator-owned state; ordered teardown retains failed resources for retry."""
 
     def __init__(self) -> None:
         self._resources: dict[tuple, ParallelResource] = {}

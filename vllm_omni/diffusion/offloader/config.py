@@ -4,11 +4,12 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, TypeVar
+
+from .offload_plan import BackingKind
 
 DIT_COMPONENT = "dit"
 TEXT_ENCODER_COMPONENT = "text_encoder"
@@ -128,19 +129,6 @@ _LEGACY_STRATEGY_PRIORITY = (
     OffloadStrategy.LAYER_WISE,
     OffloadStrategy.MODEL_LEVEL,
 )
-
-
-def validate_adaln_cache_options(config: object, strategy: OffloadStrategy, components: Collection[str]) -> None:
-    """Validate optional rank-local AdaLN residency before model loading."""
-    enabled = getattr(config, "enable_adaln_cache", False)
-    if type(enabled) is not bool:
-        raise TypeError("enable_adaln_cache must be a bool")
-    for name, default in (("adaln_cache_max_gib", 25.0), ("adaln_cache_reserve_gib", 8.0)):
-        value = getattr(config, name, default)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
-            raise ValueError(f"{name} must be a finite non-negative number")
-    if enabled and (strategy is not OffloadStrategy.LAYER_WISE or DIT_COMPONENT not in components):
-        raise ValueError("enable_adaln_cache requires ordinary layerwise offload of the 'dit' component")
 
 
 _EnumT = TypeVar("_EnumT", bound=Enum)
@@ -336,7 +324,6 @@ def resolve_offload(config: Any) -> ResolvedOffload:
             resident_layers=0 if dit_options is None else dit_options.resident_layers,
         )
 
-    validate_adaln_cache_options(config, resolved.strategy, resolved.components)
     parallel_config = getattr(config, "parallel_config", None)
     data_parallel_size = int(getattr(parallel_config, "data_parallel_size", 1))
     cache_backend = getattr(config, "cache_backend", None)
@@ -460,3 +447,38 @@ def should_offload_component(config: Any, component: str) -> bool:
 def any_selected_component_uses_allgather(config: Any) -> bool:
     """Return whether an enabled layer backend requires weight collectives."""
     return resolve_offload(config).any_allgather
+
+
+def validate_disk_backing(
+    *,
+    backing: BackingKind,
+    one_shot: bool,
+    use_hsdp: bool,
+    dp_size: int,
+    uses_allgather: bool,
+) -> str | None:
+    """Return a fail-closed reason when a disk-streaming backing cannot be served.
+
+    HSDP needs the ordinary loader, and a component the loader will not plan
+    from the checkpoint must not keep its mmap declaration. That planning gate
+    is per component: the loader always plans a selected DiT, but it plans an
+    encoder only when that encoder's own transfer is rank-local, so
+    ``dp_size > 1`` with AllGather transport leaves no sequential mmap source
+    for an encoder and ``PINNED`` is the only safe answer. The loader-side
+    preflight in ``build_checkpoint_mmap_plan`` separately rejects TP>1 and
+    online quantization, so those constraints do not surface here.
+
+    ``DISK`` is a reserved declaration kind in this release: no backend can
+    serve it yet, so it always reports a reason and callers degrade to
+    ``PINNED``. ``one_shot`` is kept for that future disk-streaming backend;
+    it does not affect validation today.
+    """
+    if backing not in (BackingKind.CHECKPOINT_MMAP, BackingKind.DISK):
+        return None
+    if backing is BackingKind.DISK:
+        return "DISK backing is reserved and not servable in this release"
+    if use_hsdp:
+        return "HSDP requires the ordinary loader"
+    if dp_size > 1 and uses_allgather:
+        return "disk backing requires rank-local transfer"
+    return None

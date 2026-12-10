@@ -79,12 +79,16 @@ def _make_safe_get_rope(orig_get_rope):
     from vllm.v1.worker.gpu.mm.rope import RopeState
 
     def _safe_get_rope(model_config: Any, mdl: Any, **kwargs: Any) -> Any:
+        needs_mrope = bool(getattr(model_config, "uses_mrope", False))
+        if needs_mrope and getattr(mdl, "precomputed_mrope_decode", False) is True:
+            from vllm_omni.worker_v2.model_states.precomputed_rope import PrecomputedDecodeRopeState
+
+            return PrecomputedDecodeRopeState(num_dims=model_config.mrope_num_dims, **kwargs)
         try:
             result = orig_get_rope(model_config, mdl, **kwargs)
         except AssertionError:
             result = None
 
-        needs_mrope = bool(getattr(model_config, "uses_mrope", False))
         if result is not None and (not needs_mrope or getattr(result, "num_dims", 0) >= 3):
             return result
         if not needs_mrope:
@@ -121,6 +125,7 @@ class OmniModelState(DefaultModelState):
     _has_mtp = False
     preprocess_keeps_mm_inputs = False
     _supports_prefill_token_mask = False
+    _forward_metadata_names: frozenset[str] | None = None
 
     def get_request_lifecycle(self, scheduler_output: SchedulerOutput) -> RequestLifecycleUpdate | None:
         """Translate model-specific scheduling metadata without accessing the runner."""
@@ -176,6 +181,27 @@ class OmniModelState(DefaultModelState):
                 super().__init__(vllm_config, model, encoder_cache, device)
             finally:
                 _default_mod.get_rope_state = orig_get_rope
+        # Resolve the model contract before capture_model temporarily wraps
+        # forward with *args/**kwargs. Both real and dummy inputs use it.
+        try:
+            forward = getattr(model, "forward", None)
+            parameters = None if forward is None else inspect.signature(forward).parameters.values()
+        except Exception:
+            # Signature probing is optional, including for raising descriptors.
+            # Preserve passthrough here; exceptions from model execution still
+            # propagate normally.
+            self._forward_metadata_names = None
+        else:
+            self._forward_metadata_names = (
+                None
+                if parameters is None
+                or any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters)
+                else frozenset(
+                    parameter.name
+                    for parameter in parameters
+                    if parameter.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+                )
+            )
         max_num_reqs = self.scheduler_config.max_num_seqs
         self.intermediate_buffer = OmniIntermediateBuffer(max_num_reqs)
         self.has_preprocess: bool = getattr(model, "has_preprocess", False)
@@ -225,9 +251,16 @@ class OmniModelState(DefaultModelState):
         self._mtp_state.set_first_audio_sink(sink)
 
     def close_first_audio_sender(self) -> None:
+        # An aborted request may still be decoding on the side stream.
+        stream = self._mtp_state.first_audio_stream
+        if stream is not None:
+            stream.synchronize()
+            self._mtp_state.first_audio_stream = None
         sender = self._mtp_state.first_audio_sender
         if sender is not None:
             sender.close()
+            self._mtp_state.first_audio_sender = None
+        self._mtp_state._first_audio_valid = None
 
     def post_sample(
         self,
@@ -318,7 +351,18 @@ class OmniModelState(DefaultModelState):
     # ------------------------------------------------------------------
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
-        super().add_request(req_index, new_req_data)
+        if getattr(self.model, "precomputed_mrope_decode", False) is True:
+            from vllm_omni.worker_v2.model_states.precomputed_rope import use_request_target_size
+
+            rope_req = new_req_data
+            prompt = new_req_data.prompt_token_ids
+            if prompt is not None and len(new_req_data.prefill_token_ids) > len(prompt):
+                # Replayed output tokens already have positions in the original decode grid.
+                rope_req = replace(new_req_data, prefill_token_ids=prompt)
+            with use_request_target_size(new_req_data.sampling_params):
+                super().add_request(req_index, rope_req)
+        else:
+            super().add_request(req_index, new_req_data)
         self.intermediate_buffer.add_request(req_index, new_req_data)
         self._mtp_state.resume_audio(new_req_data.req_id, req_index)
         self._initialize_upstream_warmup_buffer(req_index, new_req_data.req_id)
@@ -460,6 +504,26 @@ class OmniModelState(DefaultModelState):
             self.prompt_embeds_state.apply(input_batch, req_states.num_computed_tokens.gpu, inputs_embeds)
         return inputs_embeds[: input_batch.num_tokens_after_padding]
 
+    def _add_forward_metadata(
+        self,
+        model_inputs: dict[str, Any],
+        buffers: list[dict[str, Any]],
+        seq_token_counts: list[int],
+    ) -> None:
+        # PIECEWISE replay and graph capture call the model directly, bypassing
+        # the runner's eager filter. Restrict only metadata owned by this state;
+        # upstream inputs and preprocess/postprocess buffer ownership stay intact.
+        metadata = {
+            "model_intermediate_buffer": buffers,
+            "runtime_additional_information": buffers,
+            "seq_token_counts": seq_token_counts,
+        }
+        model_inputs.update(
+            (name, value)
+            for name, value in metadata.items()
+            if self._forward_metadata_names is None or name in self._forward_metadata_names
+        )
+
     def prepare_inputs(self, input_batch: InputBatch, req_states: RequestState) -> dict[str, Any]:
         # Forward-only stages have no preprocess hook. Honor their declared
         # GPU inputs before gathering the model's runtime view, so payload
@@ -471,9 +535,9 @@ class OmniModelState(DefaultModelState):
             )
         base = super().prepare_inputs(input_batch, req_states)
         buffer_list = self.intermediate_buffer.gather(input_batch)
-        base["model_intermediate_buffer"] = buffer_list
-        base["runtime_additional_information"] = buffer_list
-        base["seq_token_counts"] = np.asarray(input_batch.num_scheduled_tokens[: input_batch.num_reqs]).tolist()
+        self._add_forward_metadata(
+            base, buffer_list, np.asarray(input_batch.num_scheduled_tokens[: input_batch.num_reqs]).tolist()
+        )
         # Return static inputs_embeds so FULL graph replay uses the same
         # tensor address that was captured.  Preprocess fills it in-place.
         if self._static_inputs_embeds is not None:
@@ -483,16 +547,14 @@ class OmniModelState(DefaultModelState):
     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
         base = super().prepare_dummy_inputs(num_reqs, num_tokens)
         dummy_buffer: list[dict[str, Any]] = [{} for _ in range(num_reqs)]
-        base["model_intermediate_buffer"] = dummy_buffer
-        base["runtime_additional_information"] = dummy_buffer
         if num_reqs > 0:
             per_req = num_tokens // num_reqs
             remainder = num_tokens % num_reqs
             counts = [per_req] * num_reqs
             counts[-1] += remainder
-            base["seq_token_counts"] = counts
         else:
-            base["seq_token_counts"] = []
+            counts = []
+        self._add_forward_metadata(base, dummy_buffer, counts)
         # Return static inputs_embeds for FULL graph capture so the graph
         # captures this tensor's address.
         if self._static_inputs_embeds is not None:
