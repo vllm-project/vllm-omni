@@ -16,6 +16,7 @@ import subprocess
 import wave
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -614,6 +615,24 @@ def test_rope_accepts_musa_device_and_rejects_cpu():
     assert is_gpu_device(_DeviceDouble("musa", 0))
 
 
+@pytest.mark.parametrize(
+    ("capability", "m", "n", "expected"),
+    [
+        ((8, 9), 64, 4096, (16, 64, 64, 4, 2)),
+        ((8, 9), 2048, 4096, (64, 128, 64, 4, 2)),
+        ((8, 9), 8192, 4096, (128, 128, 64, 8, 2)),
+        ((9, 0), 64, 4096, (16, 64, 64, 4, 3)),
+        ((9, 0), 8192, 4096, (64, 128, 64, 4, 3)),
+    ],
+)
+def test_int8_tile_follows_the_product_size_and_the_card(monkeypatch, capability, m, n, expected):
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
+    assert gemm._int8_tile(m, n, 64, torch.device("cuda", 0)) == expected
+    assert gemm._int8_tile(m, n, 64, _DeviceDouble("musa", 0)) == (16, 128, 64, 4, 1)
+
+
 def test_editing_probe_and_load_video_fallback_to_pyav_without_ffmpeg(tmp_path, monkeypatch):
     pytest.importorskip("av")
     from vllm_omni.diffusion.models.vidu_s3.conditioning import load_video, probe_editing_source
@@ -726,3 +745,203 @@ def test_validate_export_accepts_gemm_backend_metadata(tmp_path):
     (directory / "config.json").write_text('{"task": "editing", "gemm_backend": "w4a8"}')
     with pytest.raises(ValueError, match="expected editing mini int8 weights"):
         validate_export(directory, "editing", "mini")
+
+
+@pytest.mark.parametrize(
+    ("variant", "parallel", "resident"),
+    [
+        ("avatar-mini", None, None),
+        ("avatar-pro", DiffusionParallelConfig(tensor_parallel_size=4), False),
+    ],
+)
+def test_residency_default_follows_the_variant(tmp_path, variant, parallel, resident):
+    pipeline = ViduS3Pipeline(od_config=_config_for(tmp_path, variant, parallel))
+    assert pipeline.keep_models_resident is resident
+
+
+def test_pipeline_rejects_a_non_boolean_residency_option(od_config):
+    od_config.model_config["keep_models_resident"] = "yes"
+    with pytest.raises(ValueError, match="keep_models_resident must be a boolean"):
+        ViduS3Pipeline(od_config=od_config)
+
+
+class _Stage:
+    def __init__(self) -> None:
+        self.resets = 0
+
+    def reset(self) -> None:
+        self.resets += 1
+
+    reset_causal_state = reset
+
+
+def _pipeline_with_stage_doubles(od_config, monkeypatch, *, resident: bool, by_default: bool = False):
+    od_config.model_config["keep_models_resident"] = resident
+    pipeline = ViduS3Pipeline(od_config=od_config)
+    pipeline.resident_by_default = by_default
+    built: list[_Stage] = []
+
+    def load() -> _Stage:
+        built.append(_Stage())
+        return built[-1]
+
+    for loader in ("load_vae", "load_backbone", "load_refiner"):
+        monkeypatch.setattr(pipeline, loader, load)
+    return pipeline, built
+
+
+@pytest.mark.parametrize(("name", "other"), [("vae", "backbone"), ("backbone", "refiner"), ("refiner", "vae")])
+def test_a_resident_stage_model_is_built_once_and_reset_for_each_use(od_config, monkeypatch, name, other):
+    pipeline, built = _pipeline_with_stage_doubles(od_config, monkeypatch, resident=True)
+    first = pipeline.stage_model(name)
+    assert pipeline.stage_model(name) is first
+    assert pipeline.stage_model(other) is not first
+    assert len(built) == 2
+    assert first.resets == 1
+
+
+def test_stage_models_are_rebuilt_without_residency(od_config, monkeypatch):
+    pipeline, built = _pipeline_with_stage_doubles(od_config, monkeypatch, resident=False)
+    assert pipeline.stage_model("backbone") is not pipeline.stage_model("backbone")
+    assert len(built) == 2
+    assert pipeline.resident_models == {}
+
+
+@pytest.mark.parametrize(
+    ("error", "by_default", "resident_after"),
+    [
+        (torch.OutOfMemoryError("CUDA out of memory"), True, False),
+        (RuntimeError("cuDNN error: out of memory"), True, False),
+        (torch.OutOfMemoryError("CUDA out of memory"), False, True),
+        (ValueError("bad window"), True, True),
+    ],
+)
+def test_a_failed_request_drops_resident_models_and_out_of_memory_ends_default_residency(
+    od_config, monkeypatch, error, by_default, resident_after
+):
+    pipeline, _ = _pipeline_with_stage_doubles(od_config, monkeypatch, resident=True, by_default=by_default)
+    pipeline.stage_model("backbone")
+
+    def fail(payload, group):
+        pipeline.stage_model("refiner")
+        raise error
+
+    monkeypatch.setattr(pipeline, "ensure_loaded", lambda: None)
+    monkeypatch.setattr(pipeline, "run", fail)
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: None)
+    monkeypatch.setattr(pipeline_vidu_s3, "run_on_rank_zero", lambda group, compute, client_error: {})
+    with pytest.raises(RuntimeError, match="Vidu S3 inference failed"):
+        pipeline.forward(SimpleNamespace(is_dummy_run=lambda: False))
+    assert pipeline.resident_models == {}
+    assert pipeline.keep_models_resident is resident_after
+
+
+@pytest.mark.parametrize(
+    ("error", "kept"),
+    [(ValueError("Editing accepts one static prompt segment"), True), (torch.OutOfMemoryError("out of memory"), False)],
+)
+def test_a_failure_before_any_stage_keeps_resident_models_unless_memory_ran_out(od_config, monkeypatch, error, kept):
+    pipeline, _ = _pipeline_with_stage_doubles(od_config, monkeypatch, resident=True, by_default=True)
+    backbone = pipeline.stage_model("backbone")
+
+    def reject(payload, group):
+        raise error
+
+    monkeypatch.setattr(pipeline, "ensure_loaded", lambda: None)
+    monkeypatch.setattr(pipeline, "run", reject)
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: None)
+    monkeypatch.setattr(pipeline_vidu_s3, "run_on_rank_zero", lambda group, compute, client_error: {})
+    with pytest.raises(RuntimeError, match="Vidu S3 inference failed"):
+        pipeline.forward(SimpleNamespace(is_dummy_run=lambda: False))
+    assert pipeline.resident_models == ({"backbone": backbone} if kept else {})
+    assert pipeline.keep_models_resident is kept
+
+
+def _vote(od_config, monkeypatch, world_size, peers_fit, fits, wan_vae_path=lambda: Path("vae.pth")):
+    pipeline = ViduS3Pipeline(od_config=od_config)
+    pipeline.device = SimpleNamespace(type="cuda")
+    monkeypatch.setattr(pipeline, "wan_vae_path", wan_vae_path)
+    make_tensor = torch.tensor
+    monkeypatch.setattr(pipeline_vidu_s3.torch, "tensor", lambda values, device=None: make_tensor(values))
+    monkeypatch.setattr(pipeline_vidu_s3, "models_fit_resident", fits)
+    votes = []
+
+    def all_reduce(local, op):
+        votes.append((int(local.item()), op))
+        return torch.minimum(local, torch.tensor([peers_fit]))
+
+    group = SimpleNamespace(world_size=world_size, all_reduce=all_reduce)
+    return pipeline.agree_on_residency(group), votes
+
+
+@pytest.mark.parametrize(("world_size", "peers_fit", "resident"), [(1, 0, True), (4, 1, True), (4, 0, False)])
+def test_residency_default_needs_room_on_every_rank(od_config, monkeypatch, world_size, peers_fit, resident):
+    agreed, votes = _vote(od_config, monkeypatch, world_size, peers_fit, lambda checkpoint, device, vae: True)
+    assert agreed is resident
+    assert votes == ([] if world_size == 1 else [(1, torch.distributed.ReduceOp.MIN)])
+
+
+def _raise(error: Exception):
+    def fail(*args):
+        raise error
+
+    return fail
+
+
+@pytest.mark.parametrize(
+    ("fits", "wan_vae_path"),
+    [
+        (_raise(OSError("export manifest missing")), lambda: Path("vae.pth")),
+        (lambda checkpoint, device, vae: True, _raise(RuntimeError("Hub download of Wan2.2_VAE.pth failed"))),
+    ],
+    ids=["measurement", "hub-download"],
+)
+def test_a_rank_that_cannot_measure_its_room_still_votes(od_config, monkeypatch, fits, wan_vae_path):
+    agreed, votes = _vote(od_config, monkeypatch, 4, 1, fits, wan_vae_path)
+    assert agreed is False
+    assert votes == [(0, torch.distributed.ReduceOp.MIN)]
+
+
+def test_residency_default_skips_the_collective_off_cuda(od_config, monkeypatch):
+    pipeline = ViduS3Pipeline(od_config=od_config)
+    pipeline.device = torch.device("cpu")
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("no collective off CUDA")
+
+    monkeypatch.setattr(pipeline_vidu_s3, "models_fit_resident", unexpected)
+    assert pipeline.agree_on_residency(SimpleNamespace(world_size=4, all_reduce=unexpected)) is False
+
+
+def test_default_residency_is_agreed_on_the_first_request(od_config, monkeypatch):
+    pipeline = ViduS3Pipeline(od_config=od_config)
+    agreed = []
+
+    def agree(group) -> bool:
+        agreed.append(group)
+        return True
+
+    monkeypatch.setattr(pipeline, "ensure_loaded", lambda: None)
+    monkeypatch.setattr(pipeline, "agree_on_residency", agree)
+    monkeypatch.setattr(pipeline, "run", lambda payload, group: (b"mp4", None))
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: "world")
+    monkeypatch.setattr(pipeline_vidu_s3, "run_on_rank_zero", lambda group, compute, client_error: {})
+    assert pipeline.keep_models_resident is None
+    for _ in range(2):
+        pipeline.forward(SimpleNamespace(is_dummy_run=lambda: False))
+    assert pipeline.keep_models_resident is True
+    assert agreed == ["world"]
+
+
+@pytest.mark.parametrize(("device", "free", "fits"), [("cuda", 25, True), ("cuda", 24, False), ("cpu", 25, False)])
+def test_models_fit_resident_compares_free_memory_with_the_weights(tmp_path, monkeypatch, device, free, fits):
+    sizes = {"backbone": 5, "refiner": 7}
+    for name, size in sizes.items():
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "model.safetensors").write_bytes(bytes(size))
+        (tmp_path / name / "export_manifest.json").write_text('{"shards": ["model.safetensors"]}')
+    (tmp_path / "vae.pth").write_bytes(bytes(3))
+    checkpoint = SimpleNamespace(backbone=tmp_path / "backbone", refiner=tmp_path / "refiner")
+    monkeypatch.setattr(pipeline_vidu_s3, "RESIDENT_WORKING_BYTES", 10)
+    monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", SimpleNamespace(get_free_memory=lambda device: free))
+    assert pipeline_vidu_s3.models_fit_resident(checkpoint, SimpleNamespace(type=device), tmp_path / "vae.pth") is fits

@@ -14,7 +14,7 @@ _ASCEND = [
     pytest.param("a2", marks=hardware_marks(res={"npu": "A2"}, num_cards=1)),
     pytest.param("a5", marks=hardware_marks(res={"npu": "A5"}, num_cards=1)),
 ]
-_CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1))
+_CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1))
 _shared_devices = pytest.mark.parametrize("device", [*_ASCEND, _CUDA], indirect=True)
 
 
@@ -30,8 +30,8 @@ def device(request: pytest.FixtureRequest) -> torch.device:
         if is_a5(device) != (request.param == "a5"):
             pytest.skip(f"Requires {request.param.upper()} hardware")
         return device
-    if torch.version.cuda is None or not torch.cuda.is_available():
-        pytest.skip("Requires NVIDIA CUDA")
+    if not torch.cuda.is_available():
+        pytest.skip("Requires a CUDA or ROCm GPU")
     return torch.device(request.param, 0)
 
 
@@ -201,7 +201,7 @@ def _pro_reference(x: torch.Tensor, weight: torch.Tensor, channel: torch.Tensor,
     return ((quantized @ weight.T).float() * scale * channel).to(x.dtype)
 
 
-@pytest.mark.parametrize("device", [_ASCEND], indirect=True)
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
 def test_vidu_pro_w4a8_unpack_preserves_signed_byte_wrapping(device: torch.device) -> None:
     from vllm_omni.platforms.npu.models.vidu_s3 import _unpack_w4a8_weights
 
