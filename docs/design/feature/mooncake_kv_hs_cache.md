@@ -119,12 +119,12 @@ fails if the pinned client no longer does.
 ### Load
 
 When the scheduler admits a hit, the native connector copies KV into the
-allocated GPU blocks. Its receiver-only Store handle splits KV reads at whole
+allocated GPU blocks. Its receivers' Store service splits KV reads at whole
 object boundaries with a 96 MiB payload target; a single larger object remains
 intact. Each call finishes before the next begins, and the native receiver
 retains destination block ownership until the entire restore returns. This
 lets HS copies enter the pinned Store's shared local memcpy queue between KV
-batches when that same-node path is enabled. Lookup, HS, and save Store handles are unchanged. Native `load_get`
+batches when that same-node path is enabled. Lookup, HS, and save Store calls are unchanged. Native `load_get`
 telemetry retains its existing outer-call boundaries; these subcalls do not
 add native records.
 

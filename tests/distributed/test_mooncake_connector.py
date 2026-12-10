@@ -40,6 +40,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.metrics import MooncakeStoreConnectorStats
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import MooncakeStoreScheduler
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.store_service import MooncakeStoreService
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (
     KVCacheStoreSendingThread,
     LookupKeyClient,
@@ -386,6 +387,15 @@ def test_lookup_caps_read_memory_at_complete_block(monkeypatch):
         worker.store.objects[hs_key("ns", block_hash) + ":ready"] = b"ready"
     monkeypatch.setattr(MooncakeStoreWorker, "lookup", lambda *_: MooncakeLookupResult(8, (TailKeyBoundary(0, 8),)))
     assert worker.lookup(8, [b"a", b"b"]).hit_length == 4
+
+
+def test_failed_native_lookup_stays_a_failure(monkeypatch):
+    worker = joint_worker(max_hs_tokens=20)
+    worker.store.batch_is_exist = Mock()
+    monkeypatch.setattr(MooncakeStoreWorker, "lookup", lambda *_: None)
+    assert worker.lookup(12, [b"a", b"b", b"c"]) is None
+    worker.store.batch_is_exist.assert_not_called()
+    assert recorded(worker, "joint_lookup") == []
 
 
 def test_lookup_rpc_hash_views_match_scheduler_byte_keys(monkeypatch):
@@ -2089,51 +2099,49 @@ def test_missing_local_pool_binding_is_a_configuration_error(connector):
 
 def test_kv_read_batches_keep_objects_addresses_and_failure_statuses_aligned():
     class Store:
-        marker = object()
-
         def __init__(self):
             self.calls = []
 
-        def batch_get_into_multi_buffers(self, keys, pointers, sizes, prefer_alloc_in_same_node=False):
-            self.calls.append((keys, pointers, sizes, prefer_alloc_in_same_node))
+        def batch_get_into_multi_buffers(self, keys, pointers, sizes):
+            self.calls.append((keys, pointers, sizes))
             return [int(key) if key != "2" else -7 for key in keys]
 
     raw = Store()
-    store = connector_module._KVReadStore(raw, max_bytes=10)
+    shared = MooncakeStoreService(raw)
+    service = connector_module._KVReadService(shared, max_bytes=10)
     keys = [str(i) for i in range(5)]
     pointers = [[100 + i, 200 + i] for i in range(5)]
     sizes = [[3, 3], [2, 2], [4, 4], [7, 8], [0, 1]]
-    assert store.batch_get_into_multi_buffers(keys, pointers, sizes, True) == [0, 1, -7, 3, 4]
+    assert service.get(keys, pointers, sizes) == [0, 1, -7, 3, 4]
     assert [call[0] for call in raw.calls] == [["0", "1"], ["2"], ["3"], ["4"]]
     assert [row for call in raw.calls for row in call[1]] == pointers
     assert [row for call in raw.calls for row in call[2]] == sizes
-    assert all(call[3] is True for call in raw.calls)
-    assert store.marker is raw.marker
+    assert service.load_queue is shared.load_queue
 
 
-def test_kv_read_rejects_a_short_batch_result():
-    raw = SimpleNamespace(batch_get_into_multi_buffers=lambda *args: [0])
-    store = connector_module._KVReadStore(raw, max_bytes=10)
-    with pytest.raises(ValueError, match="incomplete status"):
-        store.batch_get_into_multi_buffers(["a", "b"], [[1], [2]], [[1], [1]])
+def test_kv_read_short_result_fails_only_its_batch():
+    raw = SimpleNamespace(batch_get_into_multi_buffers=lambda keys, pointers, sizes: [0])
+    service = connector_module._KVReadService(MooncakeStoreService(raw), max_bytes=10)
+    assert service.get(["a", "b", "c"], [[1], [2], [3]], [[8], [3], [5]]) == [0, -1, -1]
 
 
 def test_kv_batching_wraps_only_native_receivers(monkeypatch):
-    raw = object()
+    shared = MooncakeStoreService(object())
     worker = JointStoreWorker.__new__(JointStoreWorker)
-    worker.store = raw
+    worker.store_service = shared
     worker.kv_recv_threads = []
-    worker.kv_send_thread = SimpleNamespace(store=raw)
+    worker.kv_send_thread = SimpleNamespace(store_service=shared)
 
     def register(owner, caches):
-        owner.kv_recv_threads = [SimpleNamespace(store=owner.store), SimpleNamespace(store=owner.store)]
+        owner.kv_recv_threads = [SimpleNamespace(store_service=owner.store_service) for _ in range(2)]
 
     monkeypatch.setattr(MooncakeStoreWorker, "register_kv_caches", register)
     worker.register_kv_caches({})
-    assert worker.store is raw
-    assert worker.kv_send_thread.store is raw
-    assert all(isinstance(receiver.store, connector_module._KVReadStore) for receiver in worker.kv_recv_threads)
-    assert all(receiver.store._store is raw for receiver in worker.kv_recv_threads)
+    assert worker.store_service is shared
+    assert worker.kv_send_thread.store_service is shared
+    receivers = [receiver.store_service for receiver in worker.kv_recv_threads]
+    assert all(isinstance(service, connector_module._KVReadService) for service in receivers)
+    assert all(service._service is shared for service in receivers)
 
 
 @pytest.mark.parametrize("local_tokens", [0, 4, 12])

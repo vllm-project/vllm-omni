@@ -204,7 +204,7 @@ one block: at most two I/O and four decode workers across both readers. A
 single-batch read or single-block batch runs on the reader itself. At most one
 HS batch is read ahead. Each read drains its pools before its reservation is
 released; its output and lookahead buffers remain within that reservation. KV reads use a
-96 MiB whole-object batch target on the native receiver's handle. `load_timeout_seconds` bounds
+96 MiB whole-object batch target on the native receivers' Store service. `load_timeout_seconds` bounds
 each prefix lookup and each HS load, and sets the KV-readiness polling budget
 after HS writes finish. It does not bound the duration of blocking Store calls.
 Lookups run asynchronously; one that

@@ -149,51 +149,38 @@ class JointStoreScheduler(MooncakeStoreScheduler):
         super()._reference_save_blocks(requests)
 
 
-class _KVReadStore:
-    """Keep whole KV objects within a byte target on a receiver-only handle.
+class _KVReadService:
+    """Keep whole KV objects within a byte target on the receivers' Store service.
 
     The pinned Store waits for each batch before returning. The native receiver
     retains the destination block references until this complete call returns.
-    Other Store operations retain the original handle and behavior.
+    Lookups and saves keep the shared service and its behavior.
     """
 
-    def __init__(self, store: Any, max_bytes: int = _KV_READ_BATCH_BYTES) -> None:
+    def __init__(self, service: Any, max_bytes: int = _KV_READ_BATCH_BYTES) -> None:
         if max_bytes <= 0:
             raise ValueError("KV read batch target must be positive")
-        self._store = store
+        self._service = service
         self._max_bytes = max_bytes
 
     def __getattr__(self, name: str) -> Any:
-        return getattr(self._store, name)
+        return getattr(self._service, name)
 
-    def batch_get_into_multi_buffers(
-        self,
-        keys: list[str],
-        pointers: list[list[int]],
-        sizes: list[list[int]],
-        prefer_alloc_in_same_node: bool = False,
-    ) -> list[int]:
-        if not len(keys) == len(pointers) == len(sizes):
+    def get(self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]) -> list[int]:
+        if not len(keys) == len(addrs) == len(sizes):
             raise ValueError("KV read keys, pointers, and sizes must align")
+        # The native service checks each batch's result count, so a short
+        # result fails only the keys of its own batch.
         result: list[int] = []
         first, used = 0, 0
-
-        def read(end: int) -> None:
-            statuses = self._store.batch_get_into_multi_buffers(
-                keys[first:end], pointers[first:end], sizes[first:end], prefer_alloc_in_same_node
-            )
-            if len(statuses) != end - first:
-                raise ValueError("KV batch read returned an incomplete status list")
-            result.extend(statuses)
-
         for index, parts in enumerate(sizes):
             nbytes = sum(parts)
             if index > first and used + nbytes > self._max_bytes:
-                read(index)
+                result.extend(self._service.get(keys[first:index], addrs[first:index], sizes[first:index]))
                 first, used = index, 0
             used += nbytes
         if first < len(keys):
-            read(len(keys))
+            result.extend(self._service.get(keys[first:], addrs[first:], sizes[first:]))
         return result
 
 
@@ -211,8 +198,8 @@ class JointStoreWorker(MooncakeStoreWorker):
         super().register_kv_caches(kv_caches)
 
         for receiver in self.kv_recv_threads:
-            if not isinstance(receiver.store, _KVReadStore):
-                receiver.store = _KVReadStore(receiver.store)
+            if not isinstance(receiver.store_service, _KVReadService):
+                receiver.store_service = _KVReadService(receiver.store_service)
 
     def wait_for_save(self, metadata: MooncakeStoreConnectorMetadata) -> None:
         if self.kv_send_thread is not None:
@@ -232,8 +219,12 @@ class JointStoreWorker(MooncakeStoreWorker):
             num_failed_keys=found - matched,
         )
 
-    def lookup(self, num_tokens: int, block_hashes: Sequence[BlockHash]) -> MooncakeLookupResult:
+    def lookup(self, num_tokens: int, block_hashes: Sequence[BlockHash]) -> MooncakeLookupResult | None:
         result = super().lookup(num_tokens, block_hashes)
+        if result is None:
+            # The native lookup failed and recorded it; the server reports an
+            # error reply, which the client counts as a failure and a miss.
+            return None
         started = time.perf_counter()
         found = result.hit_length // self.block_size
         end = min(result.hit_length, self.max_hs_tokens)
@@ -630,9 +621,9 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
         for req_id in connector_output.failed_recving or ():
             self._bypass.add(req_id)
             if self.local_prefix_caching and req_id in reused:
-                # The pinned scheduler retries from zero and repeats the
-                # lookup. If recovery keeps the local prefix instead, only
-                # that prefix remains reused; save the recomputed suffix.
+                # A failed load is not looked up again. If recovery keeps
+                # the local prefix, only that prefix remains reused; save the
+                # recomputed suffix.
                 reused[req_id] = self._local_tokens.get(req_id, 0)
         for req_id in connector_output.finished_recving or ():
             if req_id not in self._bypass:
