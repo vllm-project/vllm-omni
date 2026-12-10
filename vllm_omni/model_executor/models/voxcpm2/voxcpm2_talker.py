@@ -468,6 +468,17 @@ def _encode_raw_audio(
 # ===================================================================
 
 
+def _patch_cap_enabled_from_env() -> bool:
+    """Resolve ``VLLM_OMNI_SPEECH_PATCH_CAP`` with the usual truthy spellings."""
+    return os.environ.get("VLLM_OMNI_SPEECH_PATCH_CAP", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _max_audio_patches_for(text_tokens: int, cap_enabled: bool) -> int:
+    """Upstream VoxCPM2 retry_badcase clamps max_len at text_len * 6 + 10
+    patches; 0 disables the cap (attribution use)."""
+    return text_tokens * 6 + 10 if (text_tokens and cap_enabled) else 0
+
+
 @dataclasses.dataclass
 class _RequestState:
     request_id: str
@@ -489,6 +500,10 @@ class _RequestState:
     # Shape (n_pad_frames, feat_dim) on GPU. None before first decode.
     decode_pad: torch.Tensor | None = None
     decode_step_count: int = 0
+    # Upstream VoxCPM2 retry_badcase: bound the generated patch count at
+    # text_len * 6 + 10 so a melodized/humming generation cannot run away
+    # (mirrors voxcpm.model._generate_with_prompt_cache). 0 = uncapped.
+    max_audio_patches: int = 0
     request_start_time: float = 0.0
     prefill_completed: bool = False
     is_last_prefill_chunk: bool = False
@@ -2396,6 +2411,8 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
                 state.decode_step_count += 1
                 if state.decode_step_count >= self._max_decode_steps:
                     state.is_stopping = True
+                elif state.max_audio_patches and state.decode_step_count >= state.max_audio_patches:
+                    state.is_stopping = True
 
         self._perf.start("unified.copy_inputs")
         model_state = getattr(self, "_mrv2_model_state", None)
@@ -3020,6 +3037,13 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         if state.decode_step_count >= self._max_decode_steps:
             logger.warning("MAX_DECODE_STEPS for %s (%d), forcing stop", state.request_id, state.decode_step_count)
             state.is_stopping = True
+        elif state.max_audio_patches and state.decode_step_count >= state.max_audio_patches:
+            logger.warning(
+                "BADCASE_LENGTH_CAP for %s (%d patches >= text_len*6+10), forcing stop",
+                state.request_id,
+                state.decode_step_count,
+            )
+            state.is_stopping = True
 
         h = base_lm_out.unsqueeze(0) if base_lm_out.ndim == 1 else base_lm_out
         lm_h = tts.fsq_layer(h)
@@ -3046,6 +3070,13 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
             if state.decode_step_count >= self._max_decode_steps:
                 logger.warning(
                     "MAX_DECODE_STEPS for %s (%d), forcing stop",
+                    state.request_id,
+                    state.decode_step_count,
+                )
+                state.is_stopping = True
+            elif state.max_audio_patches and state.decode_step_count >= state.max_audio_patches:
+                logger.warning(
+                    "BADCASE_LENGTH_CAP for %s (%d patches >= text_len*6+10), forcing stop",
                     state.request_id,
                     state.decode_step_count,
                 )
@@ -4319,6 +4350,11 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
                 state.precomputed_is_stopping = None
                 self._discard_pending_stop_mask(state)
                 state.last_audio_patch_gpu = None
+                # Upstream VoxCPM2 retry_badcase clamps max_len at
+                # text_len*6+10 patches; the streaming integration does not
+                # inherit it, so the cap here stops a melodized/humming
+                # render at the same bound (VLLM_OMNI_SPEECH_PATCH_CAP).
+                state.max_audio_patches = _max_audio_patches_for(len(token_ids), _patch_cap_enabled_from_env())
                 # SamplingParams.seed reaches vLLM's own sampler but never the
                 # CFM noise draws below, so a seeded request threads its seed
                 # into a dedicated generator here (same pattern as gepard).
