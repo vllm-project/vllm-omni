@@ -101,7 +101,24 @@ def _render(changed_files: list[str]) -> str:
             "perf-sglang-minimax-h3-t2va-h100-4",
             "image-build-sglang-diffusion",
         ),
-        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda perf-sglang-npu-minicpm-o-seed-tts", None, None),
+        (
+            CUDA_BOOTSTRAP_STEPS,
+            "/ci-cuda perf-sglang-npu-minicpm-o-seed-tts",
+            "perf-sglang-npu-minicpm-o-seed-tts",
+            "image-build-sglang-omni-npu",
+        ),
+        (
+            CUDA_BOOTSTRAP_STEPS,
+            "/ci-cuda perf-sglang-npu-qwen3-tts-base-c64",
+            "perf-sglang-npu-qwen3-tts-base-c64",
+            "image-build-sglang-omni-npu",
+        ),
+        (
+            CUDA_BOOTSTRAP_STEPS,
+            "/ci-cuda :frame_with_picture: SGLang Diffusion · MiniMax-H3 T2VA · 4 A3 · 50 steps",
+            "perf-sglang-npu-minimax-h3-t2va-4",
+            "image-build-sglang-diffusion-npu",
+        ),
         (
             NPU_BOOTSTRAP_STEPS,
             "/ci-npu perf-sglang-npu-minicpm-o-seed-tts",

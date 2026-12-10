@@ -1026,11 +1026,15 @@ def _sglang_comment_matches(platform: str, selector: str) -> tuple[dict, list[di
     if not SGLANG_COMPARISON_PIPELINE.is_file():
         return {}, []
     doc = yaml.safe_load(SGLANG_COMPARISON_PIPELINE.read_text(encoding="utf-8"))
+    # GPU and A3 comparison steps both live in the CUDA comparison YAML and
+    # are uploaded by the CUDA pipeline. A CUDA comment must be able to select
+    # an A3 step even when that step's if names BACKEND_COMPARISON_PLATFORM=npu.
+    # The NPU bootstrap still selects only steps classified as npu.
     matches = [
         step
         for step in doc["steps"]
         if isinstance(step, dict)
-        and _comparison_step_platform(step) == platform
+        and (platform == "cuda" or _comparison_step_platform(step) == platform)
         and selector in (step.get("key"), step.get("label"))
     ]
     return doc, matches
