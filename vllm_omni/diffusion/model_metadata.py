@@ -210,7 +210,14 @@ def _flux3_profile(profile: CapabilityProfile) -> CapabilityProfile:
 
 
 _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
-    "ViduS3Pipeline": DiffusionModelMetadata(final_output_type="video"),
+    "ViduS3Pipeline": DiffusionModelMetadata(
+        final_output_type="video",
+        serving_capabilities=declare_capabilities(
+            unknown_operations=("video_generation",),
+            unknown_reason="variant_specific_video_inputs",
+            sources=("vllm_omni/diffusion/models/vidu_s3/pipeline_vidu_s3.py",),
+        ),
+    ),
     "Praxis1Pipeline": DiffusionModelMetadata(
         final_output_type="actions",
         serving_capabilities=declare_capabilities(
@@ -423,6 +430,10 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         supports_multimodal_inputs=True,
         max_multimodal_image_inputs=1,
         final_output_type="video",
+        serving_capabilities=declare_capabilities(
+            replace(IMAGE_TO_VIDEO, required_inputs=("image", "audio"), outputs=("video", "audio")),
+            sources=("vllm_omni/diffusion/models/kyutai_aura/pipeline_kyutai_aura.py",),
+        ),
     ),
     # Joint text/image-to-video-and-audio, same shape as MiniMaxH3Pipeline
     # above (an MP4 with both tracks) — declared "video" for the same reason:
@@ -644,6 +655,11 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         supports_multiview_reference_inputs=True,
         uses_model_fps_for_video_duration=True,
         final_output_type="video",
+        serving_capabilities=declare_capabilities(
+            unknown_operations=("video_generation",),
+            unknown_reason="requires_multiview_conditioning",
+            sources=("vllm_omni/diffusion/models/cosmos3_nano_sim_auto/pipeline_cosmos3_nano_sim_auto.py",),
+        ),
     ),
     "SanaWmPipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,
@@ -664,6 +680,12 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         serving_capabilities=declare_capabilities(
             unsupported_reason="outside_standard_operations",
             sources=("vllm_omni/diffusion/models/alpamayo2_super/pipeline_alpamayo2_super.py",),
+        ),
+    ),
+    "Alpamayo2EdgePipeline": DiffusionModelMetadata(
+        serving_capabilities=declare_capabilities(
+            unsupported_reason="outside_standard_operations",
+            sources=("vllm_omni/diffusion/models/alpamayo2_edge/pipeline_alpamayo2_edge.py",),
         ),
     ),
     "AnimaPipeline": DiffusionModelMetadata(

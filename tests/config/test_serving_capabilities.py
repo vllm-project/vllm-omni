@@ -7,7 +7,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
-from transformers import Qwen3OmniMoeConfig
+from transformers import Qwen3OmniMoeConfig, Qwen3OmniMoeThinkerConfig
 
 from vllm_omni.config.omni_config import VllmOmniConfig
 from vllm_omni.config.pipeline_registry import OMNI_PIPELINES, resolve_pipeline_config
@@ -53,6 +53,8 @@ def _assert_owned_declaration(capabilities):
 @pytest.mark.parametrize("model_type", sorted(OMNI_PIPELINES))
 def test_all_registered_native_entrypoints_declare_contracts(model_type):
     hf_config = Qwen3OmniMoeConfig() if model_type == "qwen3_omni_moe" else None
+    if model_type == "qwen3_omni_moe_thinker":
+        hf_config = Qwen3OmniMoeThinkerConfig()
     pipeline = resolve_pipeline_config(model_type, hf_config)
     assert pipeline is not None
     _assert_owned_declaration(pipeline.serving_capabilities)
@@ -65,7 +67,13 @@ def test_all_diffusion_registry_aliases_reach_a_declaration(architecture):
 
 @pytest.mark.parametrize(
     "architecture",
-    ["VideoDepthAnythingPipeline", "DepthAnything3Pipeline", "Sam3DBodyPipeline", "Motubrain2Pipeline"],
+    [
+        "VideoDepthAnythingPipeline",
+        "DepthAnything3Pipeline",
+        "Sam3DBodyPipeline",
+        "Motubrain2Pipeline",
+        "Alpamayo2EdgePipeline",
+    ],
 )
 def test_estimation_and_robot_outputs_do_not_declare_standard_generation(architecture):
     declaration = get_diffusion_model_metadata(architecture).serving_capabilities
@@ -75,6 +83,51 @@ def test_estimation_and_robot_outputs_do_not_declare_standard_generation(archite
         assert declaration.get(operation).reason_code == "outside_standard_operations"
     if architecture == "Motubrain2Pipeline":
         assert resolve_pipeline_config("motubrain2").serving_capabilities is declaration
+    if architecture == "Alpamayo2EdgePipeline":
+        assert resolve_pipeline_config("alpamayo2_edge").serving_capabilities is declaration
+
+
+@pytest.mark.parametrize(
+    "architecture,reason",
+    [
+        ("Cosmos3NanoSimAutoPipeline", "requires_multiview_conditioning"),
+        ("ViduS3Pipeline", "variant_specific_video_inputs"),
+    ],
+)
+def test_specialized_video_inputs_do_not_advertise_standard_generation(architecture, reason):
+    declaration = get_diffusion_model_metadata(architecture).serving_capabilities
+    _assert_owned_declaration(declaration)
+    video = declaration.get("video_generation")
+    assert video.support == "unknown"
+    assert video.reason_code == reason
+    assert all(profile.support == "unknown" for profile in video.profiles)
+    assert all(operation.support == "unsupported" for operation in declaration.operations if operation.id != video.id)
+    if architecture == "Cosmos3NanoSimAutoPipeline":
+        assert resolve_pipeline_config("cosmos3_nano_sim_auto").serving_capabilities is declaration
+
+
+def test_kyutai_aura_requires_both_portrait_and_speech():
+    metadata = get_diffusion_model_metadata("KyutaiAuraPipeline")
+    declaration = metadata.serving_capabilities
+    _assert_owned_declaration(declaration)
+    image_to_video = _profile(declaration, "video_generation", "image_to_video")
+    assert image_to_video.support == "supported"
+    assert image_to_video.required_inputs == ("image", "audio")
+    assert image_to_video.outputs == ("video", "audio")
+    assert metadata.max_multimodal_image_inputs == 1
+    assert _profile(declaration, "video_generation", "text_to_video").support == "unsupported"
+    assert _profile(declaration, "video_generation", "video_to_video").support == "unsupported"
+    assert declaration.get("speech").support == "unsupported"
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_qwen3_thinker_alias_keeps_checkpoint_audio_selection(tmp_path, enabled):
+    (tmp_path / "config.json").write_text(json.dumps({"enable_audio_output": enabled}))
+    config = Qwen3OmniMoeThinkerConfig()
+    config.name_or_path = str(tmp_path)
+    declaration = resolve_pipeline_config("qwen3_omni_moe_thinker", config).serving_capabilities
+    assert _profile(declaration, "chat", "text_response").support == "supported"
+    assert _profile(declaration, "chat", "audio_response").support == ("supported" if enabled else "unsupported")
 
 
 def test_confucius_aliases_share_speech_without_assuming_chat_inputs():
