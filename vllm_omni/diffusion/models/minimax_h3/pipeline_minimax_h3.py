@@ -133,6 +133,7 @@ from vllm_omni.quantization.component_config import (
     resolve_encoder_quant_config as _resolve_encoder_quant_config,
 )
 
+from .adaln_curve import curve_runtime_key
 from .condition_noise import (
     minimax_h3_audio_cond_noise_aug_rows,
     minimax_h3_imgvid_cond_noise_aug_rows,
@@ -1732,12 +1733,10 @@ class MiniMaxH3Pipeline(
     def _remap_ckpt_key(name: str) -> str | None:
         """Expose curve keys to loader-owned host-weight binding plans."""
         prefix, _, key = name.partition(".")
-        if prefix == "transformer":
-            if key == "adaln_t_table":
-                return f"{prefix}.time_embedder.table"
-            if key in {"adaln_basis", "adaln_mean"}:
-                return None
-        return name
+        if prefix != "transformer":
+            return name
+        runtime_key = curve_runtime_key(key)
+        return None if runtime_key is None else f"{prefix}.{runtime_key}"
 
     def prepare_file_backed_offload(self) -> None:
         """Claim checkpoint sources after their manifests have been validated."""

@@ -46,7 +46,7 @@ from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, OffloadStrategy,
 from vllm_omni.platforms import current_omni_platform
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache
-from .adaln_curve import MiniMaxH3AdalnCurve
+from .adaln_curve import MiniMaxH3AdalnCurve, curve_runtime_key
 from .controlnet import MiniMaxH3ControlNet
 from .fasth3 import _resolve_native_target
 from .minimax_h3_blocks import (
@@ -1265,10 +1265,10 @@ class MiniMaxH3DiTModel(nn.Module):
         for name, loaded_weight in weights:
             layout = "plain"
             if curve_weights:
-                if name in {"adaln_basis", "adaln_mean"}:
+                runtime_name = curve_runtime_key(name)
+                if runtime_name is None:
                     continue
-                if name == "adaln_t_table":
-                    name = "time_embedder.table"
+                name = runtime_name
             if diffusers_weights:
                 if name in source_names:
                     raise ValueError(f"duplicate Diffusers H3 weight: {name}")

@@ -43,11 +43,6 @@ class DirectMmapAdapter(Protocol):
     ) -> DirectMmapTensorPolicy | None: ...
 
 
-def _restore_h3_fp32(weight: torch.Tensor) -> torch.Tensor:
-    """Cast to FP32, as the ordinary loader does for single-file FP32 targets."""
-    return weight.float()
-
-
 class _MiniMaxH3DirectMmapAdapter:
     """TP1 runtime-layout contract already enforced by MiniMax-H3's loader."""
 
@@ -125,7 +120,7 @@ class _MiniMaxH3DirectMmapAdapter:
                     head_dim=attention.head_dim,
                 )
         if single_file and target.dtype == torch.float32:
-            transform = _restore_h3_fp32
+            transform = torch.Tensor.float
         return DirectMmapTensorPolicy(
             allow_custom_loader=True,
             transform=transform,

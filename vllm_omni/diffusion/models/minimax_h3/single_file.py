@@ -147,3 +147,32 @@ class MiniMaxH3SingleFileSpec:
             if shapes[name] != dimensions:
                 raise ValueError(f"H3 tensor shape mismatch for {name}: {shapes[name]} != {dimensions}")
         return cls(transformer_config=config)
+
+
+_DISAGGREGATED_MODEL_TYPES = frozenset({"minimax_h3_disaggregated", "minimax_h3_disaggregated_decode"})
+_BASE_COMPONENT_STAGES = frozenset({"encoder", "vae_decode"})
+
+
+def single_file_transformer_config(path: str | Path) -> dict[str, Any]:
+    """Registry hook: the DiT config of a single-file checkpoint."""
+    return MiniMaxH3SingleFileSpec.from_file(path).transformer_config
+
+
+def rewrite_single_file_stage_sources(structured_config: Any, custom_pipeline_args: Mapping[str, Any] | None) -> None:
+    """Registry hook: point disaggregated encoder and VAE-decode stages at the base components."""
+    from vllm_omni.config.omni_config import VllmOmniDiffusionStageConfig
+
+    pipeline = structured_config.pipeline_config
+    if pipeline is None or pipeline.model_type not in _DISAGGREGATED_MODEL_TYPES:
+        return
+    base_model, base_revision = resolve_minimax_h3_base_source(custom_pipeline_args)
+    for stage in structured_config.stage_configs:
+        if stage.model_stage not in _BASE_COMPONENT_STAGES:
+            continue
+        configs = [stage.model_config]
+        if stage.model_stage == "vae_decode" and isinstance(stage, VllmOmniDiffusionStageConfig):
+            configs.append(stage.diffusion_config)
+        for config in configs:
+            config.model = base_model
+            config.revision = base_revision
+            config.task_type = "fl2va"

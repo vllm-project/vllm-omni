@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import importlib
+from types import ModuleType
 
 import torch.nn as nn
 from vllm.logger import init_logger
@@ -33,6 +34,21 @@ def resolve_native_single_file(model_class_name: str | None) -> str | None:
         if model_class_name == canonical or model_class_name in aliases:
             return canonical
     return None
+
+
+_NATIVE_SINGLE_FILE_HOOKS = {
+    "MiniMaxH3Pipeline": "vllm_omni.diffusion.models.minimax_h3.single_file",
+}
+
+
+def native_single_file_hooks(canonical: str | None) -> ModuleType | None:
+    """Return the module that configures a native single-file model, if it has one.
+
+    The module provides ``single_file_transformer_config(path)`` and
+    ``rewrite_single_file_stage_sources(structured_config, custom_pipeline_args)``.
+    """
+    module = _NATIVE_SINGLE_FILE_HOOKS.get(canonical) if canonical is not None else None
+    return importlib.import_module(module) if module is not None else None
 
 
 _DIFFUSION_MODELS = {

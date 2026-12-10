@@ -6,6 +6,15 @@ import torch
 from torch import nn
 
 
+def curve_runtime_key(name: str) -> str | None:
+    """Map a single-file DiT key to its runtime name; ``None`` drops the unused dense AdaLN basis."""
+    if name in {"adaln_basis", "adaln_mean"}:
+        return None
+    if name == "adaln_t_table":
+        return "time_embedder.table"
+    return name
+
+
 class MiniMaxH3AdalnCurve(nn.Module):
     """Interpolate stored coordinates, without reconstructing dense embeddings.
 
