@@ -17,10 +17,11 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 @pytest.mark.parametrize(
     "strategy",
     [
+        SimpleNamespace(head_policy=object()),
         SimpleNamespace(_ulysses_a2a_permute=True, ce_overlap_chunks=0),
         SimpleNamespace(_ulysses_a2a_permute=True, ce_overlap_chunks=2),
     ],
-    ids=["native-ce", "chunked-ce"],
+    ids=["head-policy", "native-ce", "chunked-ce"],
 )
 def test_compiled_attention_executes_parallel_boundary_on_each_real_call(strategy):
     attention = Attention.__new__(Attention)

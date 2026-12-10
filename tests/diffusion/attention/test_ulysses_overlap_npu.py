@@ -64,6 +64,33 @@ def _gate(attention, strategy, tensor, metadata) -> int:
     return layer.Attention._ulysses_ce_overlap_chunks(attention, strategy, tensor, tensor, tensor, metadata, False)
 
 
+@pytest.mark.parametrize(
+    "prefix, spans, strategy, heads, expected",
+    [
+        (2, [[(2, 24578)]], "front", 8, 2),
+        (2, [[(0, 24578)]], "front", 8, 0),
+        (2, [[(2, 24576)]], "front", 8, 0),
+        (2, [[(2, 24578), (24578, 24580)]], "front", 8, 0),
+        (2, [[(2, 24578)], [(2, 24578)]], "front", 8, 0),
+        (2, None, "front", 8, 0),
+        (2, [[(2, 24578)]], "rear", 8, 0),
+        (2, [[(2, 24578)]], "front", 4, 0),
+        (0, [[(0, 24576)]], "front", 8, 0),
+    ],
+)
+def test_npu_joint_prefix_eligibility(prefix, spans, strategy, heads, expected):
+    attention, parallel, tensor, _ = _case(12288)
+    joint = torch.empty(1, prefix, heads, 64, dtype=torch.bfloat16)
+    metadata = AttentionMetadata(
+        joint_query=joint,
+        joint_key=joint,
+        joint_value=joint,
+        joint_strategy=strategy,
+        full_attn_spans=spans,
+    )
+    assert _gate(attention, parallel, tensor, metadata) == expected
+
+
 @pytest.mark.parametrize("seq, expected", [(12287, 0), (12288, 2), (12289, 2)])
 def test_npu_gate_three_mib_boundary(seq, expected):
     # Per peer and chunk: seq * (heads / (world * chunks)) * head_dim * 2 bytes.

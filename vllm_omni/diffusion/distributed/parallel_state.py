@@ -32,6 +32,7 @@ If you only need to use the distributed environment without model parallelism,
 import inspect
 import sys
 from math import prod
+from typing import Literal
 
 import torch
 import torch.distributed
@@ -610,15 +611,17 @@ def build_ulysses_allgather_rank_groups(
     return ulysses_groups, allgather_groups
 
 
-def validate_hccl_overlap_config(mode: int | None, chunks: int, device: torch.device) -> None:
+def validate_hccl_overlap_config(mode: int | None, chunks: int | Literal["auto"], device: torch.device) -> None:
     """Reject the A5 AIV/chunking combination before creating communicators."""
-    if type(mode) is not int or mode != 3 or chunks <= 0 or not current_omni_platform.is_npu():
+    if type(mode) is not int or mode != 3 or not current_omni_platform.is_npu():
+        return
+    if chunks != "auto" and chunks <= 0:
         return
     from vllm_omni.platforms.npu import is_a5
 
     if is_a5(device):
         raise ValueError(
-            "A5 hccl_expansion_mode=3 (AIV) is not performance-qualified with ulysses_overlap_chunks>0; "
+            "A5 hccl_expansion_mode=3 (AIV) is not performance-qualified with Ulysses head overlap enabled; "
             "use mode 2 or disable native Ulysses chunking"
         )
 

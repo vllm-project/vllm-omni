@@ -232,7 +232,7 @@ In `DiffusionParallelConfig`:
 | `allgather_degree` | int | 1 | Number of GPUs for AllGather-KV sequence parallelism. Gathers K/V in an orthogonal group so every rank runs local-Q/global-KV attention. May be combined with `ulysses_degree`, but not with `ring_degree > 1`. |
 | `ulysses_mode` | str | `"strict"` | Ulysses attention mode. Set to `"advanced_uaa"` to handle arbitrary sequence lengths and head counts without padding. |
 | `ulysses_a2a_backend` | str | `"auto"` | Strict Ulysses all-to-all transport: `auto`, `nccl` or `copy_engine` (see below). On NPU, `copy_engine` selects platform SHMEM. |
-| `ulysses_overlap_chunks` | int | `0` | Overlap the copy-engine exchange with attention in this many head chunks; `0` disables. |
+| `ulysses_overlap_chunks` | int or `"auto"` | `0` | Fixed head chunks, or select a partition from a startup-calibrated cost model; `0` disables. |
 | `mask_sp_padding` | bool | `False` | When the sequence length is not divisible by the SP size, tokens are auto-padded with zeros. Set to `True` to mask those padding tokens (strict, but uses the slower varlen attention path); the default `False` leaves them unmasked, keeping the fast path with negligible numerical impact. |
 
 **Notes:**
@@ -261,6 +261,36 @@ the group creation debug logs for the effective override.
 
 On A5, mode 3 requires `ulysses_overlap_chunks=0`. Use mode 2 for native
 Ulysses chunking. The worker checks this before creating process groups.
+
+### Kernel-aware Ulysses head overlap
+
+On a homogeneous SM90 node using BF16 FA3 with head dimension 128, enable
+selection with `--ulysses-degree 2 --ulysses-a2a-backend copy_engine
+--ulysses-overlap-chunks auto` (four ranks are also supported). This also works
+with `Omni(..., ulysses_overlap_chunks="auto")`.
+
+At model load, synthetic attention and transfer measurements fit a cost model
+and validate held-out complete plans. All ranks share the finalized profile.
+The selector uses query/KV lengths, kernel tile scheduling, staging and transfer
+costs to compare native, uniform and uneven partitions. Width costs are computed
+once, then a bounded CPU search ranks ordered pairs and triples. The final set
+retains uniform controls and at most eight splits; serving forwards do not run
+candidate trials, record timing events or negotiate a winner. Untrusted profiles and
+unsupported layouts stay unsplit. Predicted gains must exceed the policy's
+minimum saving; model residuals are not confidence intervals for that saving.
+
+All policy-prepared plans share the CE executor and fused local staging. Its
+16-entry resource cache includes actual lengths, strides and prefix geometry.
+New layouts are prepared before capture. Prefix capacity buckets do not allow
+a captured graph to replay arbitrary prompt lengths. Qwen decode graphs retain
+their existing lifecycle; this does not add generic denoise-graph support to CE.
+
+Replicated nonempty query prefixes and piecewise layouts remain unsplit;
+KV-only prefixes are modeled at their actual length, up to 8192 rows. Supported
+producer-validated `[real, pad]` packed metadata retains its document boundaries.
+Unsupported masks, prefix dependencies, compilation and stateful cache hooks
+keep native attention. Numerical and full-request performance validation remains
+workload-specific; no universal speedup or bitwise-equivalence claim is implied.
 
 ## Best Practices
 

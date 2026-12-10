@@ -29,6 +29,7 @@ from __future__ import annotations
 import ctypes
 import sys
 from collections.abc import Callable
+from copy import copy
 from functools import cache
 from itertools import accumulate
 from typing import cast
@@ -149,9 +150,12 @@ class CEOverlapUlysses:
         defer_rendezvous=False,
     ) -> None:
         n, rank = self.n, self.rank
-        if type(chunks) is not int or chunks <= 0 or heads % (n * chunks):
-            raise ValueError(f"heads {heads} must divide evenly across {n} ranks and {chunks} chunks")
-        widths = (heads // (n * chunks),) * chunks
+        if isinstance(chunks, int):
+            if chunks <= 0 or heads % (n * chunks):
+                raise ValueError(f"heads {heads} must divide evenly across {n} ranks and {chunks} chunks")
+            widths = (heads // (n * chunks),) * chunks
+        else:
+            widths = tuple(chunks)
         if not widths or min(widths) <= 0 or sum(widths) * n != heads or not 0 <= tail <= seq_local:
             raise ValueError("Head widths must cover each rank's heads and the tail must fit its local query")
         if min(prefix, query_prefix) < 0 or (tail and query_prefix):
@@ -300,6 +304,31 @@ class CEOverlapUlysses:
         self.handle = symm_mem.rendezvous(self.alloc, self.group.group_name)
         self.peer_base = tuple(self.handle.buffer_ptrs)
         self.connected_alloc = self.alloc
+
+    def partition_view(self, widths):
+        """Prepare another partition on the same allocation, streams and flags.
+
+        Views are used serially on the same compute stream. run()'s READY and
+        final joins protect reuse even when the next call has different widths.
+        All ranks must switch partitions at the same logical invocation.
+        """
+        if len(widths) > self.max_chunks or sum(widths) != self.h // self.n:
+            raise ValueError("A partition view must fit the existing workspace")
+        plan = copy(self)
+        plan.layout = None
+        plan._configure(
+            self.s,
+            self.h,
+            self.d,
+            widths,
+            self.dtype,
+            prefix=self.prefix,
+            query_prefix=self.query_prefix,
+            front=self.front,
+            tail=self.tail,
+            direct_output=self.direct_output,
+        )
+        return plan
 
     def _slot(self, kind: str, writer: int, chunk: int = 0) -> int:
         n = self.n
@@ -557,6 +586,10 @@ def run_ulysses_ce_overlap(
     attn_fn,
     *,
     chunks: int,
+    auto: bool = False,
+    tail: bool = False,
+    joint_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+    joint_front: bool = True,
 ) -> torch.Tensor:
     """One runner per (group, device), grown to the largest shape seen; growth is collective and happens in lockstep
     on all ranks."""
@@ -564,7 +597,22 @@ def run_ulysses_ce_overlap(
         # Ascend has no copy engines, so the same pipeline is built from asynchronous HCCL collectives.
         from vllm_omni.diffusion.attention.parallel.ulysses_overlap_npu import run_ulysses_overlap_npu
 
-        return run_ulysses_overlap_npu(pg, query, key, value, attn_fn, chunks=chunks)
+        return run_ulysses_overlap_npu(
+            pg,
+            query,
+            key,
+            value,
+            attn_fn,
+            chunks=chunks,
+            auto=auto,
+            tail=tail,
+            joint_kv=joint_kv,
+            joint_front=joint_front,
+        )
+    if joint_kv is not None:
+        raise ValueError("the replicated joint K/V prefix is not supported by the CUDA copy-engine overlap")
+    if auto or tail:
+        raise ValueError("auto width selection and the query tail are NPU-only for the chunked overlap")
     _, s, h, d = query.shape
     cache_key = (pg.group_name, query.device)
     runner = _RUNNERS.get(cache_key)

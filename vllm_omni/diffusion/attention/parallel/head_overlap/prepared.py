@@ -18,7 +18,7 @@ def tensor_spec(value):
     return tuple(value.shape), canonical_strides(value), str(value.dtype), value.device.type
 
 
-def prepare_plan(key, chunks: int, device, pg, control):
+def prepare_plan(key, widths, device, pg, control):
     """Prepare local buffers/kernels, agree allocation success, then connect.
 
     This agreement prevents a rank-local OOM from stranding peers in transport
@@ -36,7 +36,7 @@ def prepare_plan(key, chunks: int, device, pg, control):
             rows,
             heads,
             dim,
-            chunks,
+            widths,
             torch.bfloat16,
             prefix=joint[1][0][1] if joint else 0,
             query_prefix=joint[0][0][1] if joint else 0,

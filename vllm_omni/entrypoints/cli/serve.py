@@ -874,13 +874,15 @@ class OmniServeCommand(CLISubcommand):
         )
         omni_config_group.add_argument(
             "--ulysses-overlap-chunks",
-            type=int,
+            type=lambda value: value if value == "auto" else int(value),
+            metavar="N|auto",
             default=None,
             help=(
-                "Split each rank's attention heads into this many chunks and overlap their exchange with attention "
-                "(must divide num_heads / ulysses_degree; 0 disables). On CUDA it uses copy engines on the "
-                "copy-engine transport and is ignored when auto resolves to nccl; on NPU it uses chunked HCCL "
-                "collectives over the default transport. Requires strict pure Ulysses. Defaults to disabled."
+                "Overlap strict pure Ulysses communication with attention. A positive chunk count must divide "
+                "num_heads / ulysses_degree. CUDA uses the copy-engine transport; supported GPUs also accept "
+                "auto to select a partition from startup-calibrated kernel and transfer costs. "
+                "NPU uses head chunks over HCCL "
+                "with the default transport. 0 disables overlap (default)."
             ),
         )
         omni_config_group.add_argument(
