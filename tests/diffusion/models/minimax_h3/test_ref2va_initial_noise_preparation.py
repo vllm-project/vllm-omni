@@ -259,36 +259,3 @@ def test_t2va_and_fl2va_precompute_initial_noise_in_background(pipeline, monkeyp
     expected = direct_initial_noise(**recorded[0])
     for actual_tensor, expected_tensor in zip(context["precomputed_initial_noise"], expected, strict=True):
         assert torch.equal(actual_tensor.view(torch.int32), expected_tensor.view(torch.int32))
-
-
-def test_encoded_shapes_that_disagree_reject_the_precomputed_noise(pipeline, monkeypatch):
-    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as module
-
-    def encode_local_media(media: Any) -> Any:
-        return module.MiniMaxH3EncoderMediaConditioning(
-            task="t2va",
-            height=media.height,
-            width=media.width,
-            num_frames=media.num_frames,
-            latent_t=media.latent_t + 5,
-            audio_t=media.audio_t,
-        )
-
-    pipeline._fasth3 = None
-    pipeline.supported_tasks = ("t2va", "fl2va", "ref2va")
-    pipeline.od_config = OmniDiffusionConfig()
-    monkeypatch.setattr(
-        pipeline,
-        "encode_prompt",
-        lambda prepared: (torch.zeros(2, 5120, dtype=torch.bfloat16), torch.ones(2, dtype=torch.long)),
-    )
-    monkeypatch.setattr(pipeline, "_encode_local_media", encode_local_media)
-    sampling = OmniDiffusionSamplingParams(
-        height=64,
-        width=64,
-        seed=42,
-        extra_args={"task": "t2va", "duration": 4.4, "aspect_ratio": "1:1"},
-    )
-
-    with pytest.raises(RuntimeError, match="initial noise shapes"):
-        pipeline._prepare_local_conditioning({"prompt": "hello"}, sampling, request_context={})

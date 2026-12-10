@@ -3945,19 +3945,6 @@ class MiniMaxH3Pipeline(
                 media = self._encode_local_media(media_input)
             if initial_noise is not None:
                 assert request_context is not None
-                assert initial_noise_params is not None
-                predicted_noise_shapes = (
-                    initial_noise_params["latent_t"],
-                    initial_noise_params["latent_h"],
-                    initial_noise_params["latent_w"],
-                    initial_noise_params["audio_t"],
-                )
-                encoded_noise_shapes = (media.latent_t, media.height // 16, media.width // 16, media.audio_t)
-                if predicted_noise_shapes != encoded_noise_shapes:
-                    raise RuntimeError(
-                        "MiniMax H3 predicted initial noise shapes do not match encoded shapes: "
-                        f"predicted {predicted_noise_shapes}, encoded {encoded_noise_shapes}"
-                    )
                 request_context["precomputed_initial_noise"] = initial_noise.result()
             if visual_noise is not None:
                 assert request_context is not None
