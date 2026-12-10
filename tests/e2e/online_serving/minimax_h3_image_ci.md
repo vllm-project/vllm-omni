@@ -33,23 +33,21 @@ with `cards_4` and requires `H3_IMAGE_TEST_BASE_URL`.
 ## Performance
 
 Nightly measures 2048² text-to-image and single-reference editing at six steps,
-concurrency one, two warmups, and ten measured requests. The benchmark records
-latency and throughput in Buildkite artifacts. Profiling and baseline assertions
-are disabled.
+with two warmups and two measured sweeps per endpoint: ten requests at concurrency
+one and 32 at concurrency 16. Buildkite retains the latency and throughput results.
+AMD NIGHTLY requires both cases to execute successfully. These measurement jobs
+have no device-specific performance thresholds.
 
 | CI device | Deployment | Pytest device count |
 | --- | --- | ---: |
-| H100, 1 card | DiT and text-encoder layer offload | 1 |
-| H100, 2 cards | Resident DiT TP2 and text-encoder TP2 | 2 |
-| H100, 4 cards | Resident DiT TP4 and text-encoder TP4 | 4 |
+| H100 or MI325, 1 card | DiT and text-encoder layer offload | 1 |
+| H100 or MI325, 4 cards | Resident DiT TP4 and text-encoder TP4 | 4 |
 | Atlas 800T A3, 1 card | Ulysses SP2, text-encoder TP2, DiT layer offload with AllGather | 2 |
-| Atlas 800T A3, 2 cards | Ulysses SP4, text-encoder TP4, DiT layer offload with AllGather | 4 |
 | Atlas 800T A3, 4 cards | Resident DiT TP8 and text-encoder TP8 | 8 |
 
 A3 exposes two dies per card. Its pytest selector and `--num-gpus` count dies.
-Each performance job has a 60-minute timeout. The benchmark harness can wait
-up to 40 minutes for the server, leaving 20 minutes for requests, teardown,
-and artifact upload when startup reaches its limit.
+The CUDA performance jobs have a 60-minute timeout. AMD jobs budget 165 minutes
+for pytest within a 180-minute job.
 
 ```bash
 export BENCHMARK_DIR=tests/dfx/perf/results

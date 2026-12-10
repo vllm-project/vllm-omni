@@ -5,7 +5,8 @@
       {
         "hardware_marks": {
           "res": {
-            "cuda": "H100"
+            "cuda": "H100",
+            "rocm": "MI325"
           },
           "num_cards": 1
         }
@@ -13,7 +14,7 @@
       "full_model",
       "diffusion"
     ],
-    "description": "MiniMax-H3-Image H100 measurement: single_gpu_dlo; 2048x2048 generation and editing.",
+    "description": "MiniMax-H3-Image H100/MI325 measurement: single_gpu_dlo; 2048x2048 generation and editing.",
     "server_params": {
       "model": "MiniMaxAI/MiniMax-H3-Image",
       "serve_args": {
@@ -96,7 +97,8 @@
       {
         "hardware_marks": {
           "res": {
-            "cuda": "H100"
+            "cuda": "H100",
+            "rocm": "MI325"
           },
           "num_cards": 4
         }
@@ -104,7 +106,7 @@
       "full_model",
       "diffusion"
     ],
-    "description": "MiniMax-H3-Image H100 measurement: tp4; 2048x2048 generation and editing.",
+    "description": "MiniMax-H3-Image H100/MI325 measurement: tp4; 2048x2048 generation and editing.",
     "server_params": {
       "model": "MiniMaxAI/MiniMax-H3-Image",
       "serve_args": {
