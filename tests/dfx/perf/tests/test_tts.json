@@ -129,7 +129,7 @@
           64
         ],
         "seed_tts_locale": "en",
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
+        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_icl",
         "baseline_confirmation": {
           "MI300": {
             "metrics": [
@@ -196,74 +196,74 @@
             "median_audio_ttfp_ms": [
               130.2628,
               74.8594,
-              596.889
+              553.1387
             ],
             "median_audio_rtf": [
               0.2057,
               0.1344,
-              0.3753
+              0.4374
             ],
             "audio_throughput": [
               40.7791,
               98.0287,
-              159.1806
+              134.741
             ],
             "request_throughput": [
               9.4583,
               22.9114,
-              37.1243
+              31.2806
             ],
             "mean_e2el_ms": [
               828.2049,
               667.4215,
-              1579.9485
+              1916.8104
             ],
             "mean_audio_ttfp_ms": [
               140.3161,
               102.533,
-              629.0015
+              699.5666
             ],
             "mean_audio_rtf": [
               0.1946,
               0.161,
-              0.3847
+              0.4644
             ]
           },
           "A3": {
             "median_audio_ttfp_ms": [
               345.5784,
               424.197,
-              1140.1605
+              1263.9491
             ],
             "median_audio_rtf": [
               0.6414,
               0.7981,
-              1.7064
+              0.9928
             ],
             "audio_throughput": [
               12.2961,
               18.9478,
-              31.6908
+              62.8932
             ],
             "request_throughput": [
               2.2676,
               3.6742,
-              7.0458
+              14.6497
             ],
             "mean_e2el_ms": [
               3567.9805,
               4214.6533,
-              7559.9614
+              4007.255
             ],
             "mean_audio_ttfp_ms": [
               366.4724,
               451.8776,
-              1336.6221
+              1305.2979
             ],
             "mean_audio_rtf": [
               0.8344,
               0.9881,
-              1.7718
+              0.9641
             ]
           }
         }
@@ -289,6 +289,96 @@
           "H100": {
             "mean_audio_rtf": [
               0.45
+            ]
+          }
+        }
+      }
+    ]
+  },
+  {
+    "test_name": "test_qwen3_tts_base_single_card_c1",
+    "mark": [
+      {
+        "hardware_marks": {
+          "res": {
+            "cuda": "H100",
+            "npu": "A3"
+          },
+          "num_cards": 1
+        }
+      },
+      "full_model",
+      "tts"
+    ],
+    "server_params": {
+      "model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+      "stage_overrides": {
+        "0": {
+          "devices": "0"
+        },
+        "1": {
+          "devices": "0"
+        }
+      }
+    },
+    "benchmark_params": [
+      {
+        "task": "voice_clone",
+        "eval_phase": "latency",
+        "dataset_name": "seed-tts",
+        "backend": "openai-audio-speech",
+        "endpoint": "/v1/audio/speech",
+        "dataset_path": "linyueqian/seed-tts-eval-subset",
+        "num_prompts": [20],
+        "num_warmups": 2,
+        "max_concurrency": [1],
+        "seed_tts_locale": "en",
+        "percentile-metrics": "e2el,audio_rtf,audio_ttfp,audio_icl,audio_duration",
+        "baseline": {
+          "H100": {
+            "median_audio_ttfp_ms": [
+              78.9463
+            ],
+            "median_audio_rtf": [
+              0.0959
+            ],
+            "request_throughput": [
+              2.2861
+            ],
+            "mean_e2el_ms": [
+              437.0467
+            ],
+            "mean_audio_ttfp_ms": [
+              81.316
+            ],
+            "mean_audio_rtf": [
+              0.0978
+            ],
+            "audio_throughput": [
+              10.4248
+            ]
+          },
+          "A3": {
+            "median_audio_ttfp_ms": [
+              153.2067
+            ],
+            "median_audio_rtf": [
+              0.2301
+            ],
+            "request_throughput": [
+              0.9085
+            ],
+            "mean_e2el_ms": [
+              1100.2351
+            ],
+            "mean_audio_ttfp_ms": [
+              149.8961
+            ],
+            "mean_audio_rtf": [
+              0.2331
+            ],
+            "audio_throughput": [
+              4.3318
             ]
           }
         }

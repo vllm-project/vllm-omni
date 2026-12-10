@@ -67,6 +67,7 @@ async def test_audio_details_preserve_transport_reads_and_pcm_format(
 
     assert output.success
     assert output.audio_ttfp == pytest.approx(0.1)
+    assert output.audio_chunk_intervals_s == pytest.approx([0.2])
     assert output.latency == pytest.approx(0.8)
     assert output.audio_duration == pytest.approx(8 / (48_000 * 2 * 2))
     if not enabled:

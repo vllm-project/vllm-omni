@@ -182,6 +182,21 @@ steps:
           - export VLLM_MOE_USE_DEEP_GEMM="0"
           - pytest -s -v tests/e2e/ -m "full_model and L4 and B200 and tts and cards_1" --run-level "full_model" --ignore=tests/e2e/accuracy
 
+      - label: ":full_moon: TTS · Qwen3-TTS Base C1 Perf Test · Single-H100"
+        source_file_dependencies: tts_qwen3_tts_perf
+        key: nightly-tts-performance-qwen3-tts-base-c1
+        mirror_hardwares: h100_1
+        timeout_in_minutes: 60
+        artifact_paths:
+          - tests/dfx/perf/results/*.json
+        commands:
+          - export BENCHMARK_DIR=tests/dfx/perf/results
+          - >-
+            pytest -sv tests/dfx/perf/scripts/run_benchmark.py --assert-baseline
+            --test-config-file tests/dfx/perf/tests/test_tts.json
+            -k qwen3_tts_base_single_card_c1
+            -m "full_model and tts and cuda and H100 and cards_1" --run-level full_model
+
       - label: ":full_moon: TTS · Perf Test · 2-GPU"
         source_file_dependencies: tts_qwen3_tts_perf
         key: nightly-tts-performance-2gpu
