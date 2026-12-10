@@ -67,7 +67,7 @@ DLO_ARGS = [
     "--diffusion-offload-config",
     '{"mode":"layer","components":["dit","text_encoder"]}',
 ]
-DLO_CUDA_SERVER = OmniServerParams(model=MODEL, server_args=DLO_ARGS, init_timeout=1800)
+DLO_SERVER = OmniServerParams(model=MODEL, server_args=DLO_ARGS, init_timeout=1800)
 DLO_NPU_SERVER = OmniServerParams(
     model=MODEL,
     server_args=[*DLO_ARGS, "--enforce-eager"],
@@ -75,9 +75,9 @@ DLO_NPU_SERVER = OmniServerParams(
 )
 DLO_CASES = [
     pytest.param(
-        DLO_CUDA_SERVER,
+        DLO_SERVER,
         id="single-gpu-dlo",
-        marks=[pytest.mark.core_model, *hardware_marks(res={"cuda": ["H100", "B200"]}, num_cards=1)],
+        marks=[pytest.mark.core_model, *hardware_marks(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=1)],
     ),
     pytest.param(
         DLO_NPU_SERVER,
@@ -94,7 +94,7 @@ TP2_CASE = pytest.param(
         init_timeout=1800,
     ),
     id="two-h100-tp2",
-    marks=[pytest.mark.advanced_model, *hardware_marks(res={"cuda": "H100"}, num_cards=2)],
+    marks=[pytest.mark.advanced_model, *hardware_marks(res={"cuda": "H100", "rocm": "MI325"}, num_cards=2)],
 )
 
 
@@ -141,9 +141,9 @@ def test_image_edit(omni_server, online_client, tmp_path):
     "omni_server",
     [
         pytest.param(
-            DLO_CUDA_SERVER,
+            DLO_SERVER,
             id="single-gpu-dlo",
-            marks=hardware_marks(res={"cuda": ["H100", "B200"]}, num_cards=1),
+            marks=hardware_marks(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=1),
         ),
         pytest.param(
             DLO_NPU_SERVER,
