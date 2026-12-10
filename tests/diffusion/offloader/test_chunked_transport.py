@@ -10,7 +10,11 @@ from tests.diffusion.offloader.helpers import patch_offload_runtime
 from vllm_omni.diffusion.offloader import chunked_transport
 from vllm_omni.diffusion.offloader import distributed_layerwise_backend as dist_backend
 from vllm_omni.diffusion.offloader.chunked_transport import WeightLayout, build_part_manifest, pack_local_shard
-from vllm_omni.diffusion.offloader.tensor_utils import flatten_physical_storage, physical_storage_numel
+from vllm_omni.diffusion.offloader.tensor_utils import (
+    flatten_physical_storage,
+    physical_storage_numel,
+    restore_tensor_storage,
+)
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.cpu, pytest.mark.core_model]
 
@@ -113,6 +117,34 @@ def test_chunk_manifest_uses_physical_storage_helpers():
         flatten_physical_storage(sliced),
         sliced.new_tensor([1.0, 0.0, 3.0, 0.0, 5.0, 0.0, 7.0, 0.0, 9.0]),
     )
+
+
+def test_physical_storage_helpers_handle_broadcast_stride_zero():
+    base = torch.arange(8, dtype=torch.bfloat16)
+    expanded = base.unsqueeze(0).expand(4, 8)
+    assert expanded.stride() == (0, 1)
+
+    flat = flatten_physical_storage(expanded)
+    assert flat.numel() == physical_storage_numel(expanded) == 8
+    reconstructed = torch.as_strided(flat, size=expanded.shape, stride=expanded.stride())
+    assert torch.equal(reconstructed, expanded)
+
+    target = torch.empty(0, dtype=torch.bfloat16)
+    restore_tensor_storage(target, expanded, device="cpu")
+    assert target.shape == expanded.shape
+    assert target.stride() == (0, 1)
+    assert target.data_ptr() != expanded.data_ptr()
+    assert torch.equal(target, expanded)
+
+    # Scalar expanded across all dimensions: stride == (0, 0)
+    scalar_expanded = torch.tensor(3.5, dtype=torch.float32).expand(3, 4)
+    flat_scalar = flatten_physical_storage(scalar_expanded)
+    assert flat_scalar.numel() == 1
+    target_scalar = torch.empty(0, dtype=torch.float32)
+    restore_tensor_storage(target_scalar, scalar_expanded, device="cpu")
+    assert target_scalar.shape == (3, 4)
+    assert target_scalar.stride() == (0, 0)
+    assert torch.equal(target_scalar, scalar_expanded)
 
 
 @pytest.mark.parametrize("kind", ["parameter", "buffer"])
