@@ -29,14 +29,24 @@ from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.cache.base import CachedTransformer
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.hsdp_utils import is_transformer_block_module
+from vllm_omni.diffusion.distributed.parallel_state import (
+    get_sequence_parallel_rank,
+    get_sequence_parallel_world_size,
+)
 from vllm_omni.diffusion.distributed.sp_plan import (
     SequenceParallelInput,
     SequenceParallelOutput,
 )
-from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
+from vllm_omni.diffusion.distributed.sp_sharding import sp_gather
+from vllm_omni.diffusion.forward_context import (
+    get_forward_context,
+    get_ulysses_mode,
+    is_forward_context_available,
+)
 from vllm_omni.diffusion.layers.exact_bf16_pointwise import eligible as pointwise_eligible
 from vllm_omni.diffusion.layers.exact_bf16_pointwise import residual, rotary, silu_mul
 from vllm_omni.diffusion.layers.exact_bf16_qk_norm_rope import qk_rotary
+from vllm_omni.diffusion.layers.exact_bf16_rope_musa import musa_qk_rotary, musa_rotary
 from vllm_omni.diffusion.models.qwen_image_21.decode_graph import QwenImage21DecodeGraphManager
 from vllm_omni.diffusion.models.qwen_image_21.npu_attention import QwenImage21SDPAImpl
 from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload_strategy
@@ -100,13 +110,14 @@ def _apply_qwen_image21_rotary_emb(x: torch.Tensor, freqs: torch.Tensor) -> torc
     """Rotate interleaved pairs with complex FP32 multiplication.
 
     Same contract as the reference `apply_rotary_emb_qwen(..., use_real=False)`:
-    `x` is [B, S, H, D], `freqs` is the complex frequency tensor [S, D // 2].
+    `x` is [B, S, H, D]; `freqs` is [S, D // 2] or [B, S, D // 2].
     """
     fused = rotary(x, freqs)
     if fused is not None:
         return fused
     paired = torch.view_as_complex(x.float().reshape(*x.shape[:-1], -1, 2))
-    return torch.view_as_real(paired * freqs.unsqueeze(1)).flatten(3).to(x.dtype)
+    freqs = freqs.unsqueeze(1) if freqs.ndim == 2 else freqs.unsqueeze(2)
+    return torch.view_as_real(paired * freqs).flatten(3).to(x.dtype)
 
 
 # Hold the freqs object so its id cannot be recycled into a different table.
@@ -116,8 +127,10 @@ _NPU_ROPE: dict[str, object] = {"freqs": None, "tables": None}
 def _npu_rope_tables(freqs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     if _NPU_ROPE["freqs"] is freqs:
         return _NPU_ROPE["tables"]  # type: ignore[return-value]
-    cos = torch.real(freqs).float().repeat_interleave(2, dim=-1).unsqueeze(0).unsqueeze(2)
-    sin = torch.imag(freqs).float().repeat_interleave(2, dim=-1).unsqueeze(0).unsqueeze(2)
+    # Interleaved npu_rotary_mul requires [1, tokens, 1, D] tables.
+    table_freqs = freqs.reshape(1, -1, 1, freqs.shape[-1])
+    cos = torch.real(table_freqs).float().repeat_interleave(2, dim=-1)
+    sin = torch.imag(table_freqs).float().repeat_interleave(2, dim=-1)
     tables = (cos, sin)
     _NPU_ROPE["freqs"] = freqs
     _NPU_ROPE["tables"] = tables
@@ -133,8 +146,23 @@ def _apply_qwen_image21_rotary_emb_npu(x: torch.Tensor, freqs: torch.Tensor) -> 
     import torch_npu
 
     rot_cos, rot_sin = _npu_rope_tables(freqs)
-    rotated = torch_npu.npu_rotary_mul(x.float(), rot_cos, rot_sin, rotary_mode="interleave")
-    return rotated.to(dtype=x.dtype)
+    values = x.float()
+    if freqs.ndim == 3:
+        # Fold batch and sequence together so each token uses its own row's frequencies.
+        values = values.reshape(1, -1, *x.shape[2:])
+    rotated = torch_npu.npu_rotary_mul(values, rot_cos, rot_sin, rotary_mode="interleave")
+    return rotated.reshape_as(x).to(dtype=x.dtype)
+
+
+def _apply_qwen_image21_rotary_emb_musa(x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
+    """Interleaved RoPE through a Triton kernel with the native rotation's rounding.
+
+    Inputs the kernel does not take use ``_apply_qwen_image21_rotary_emb_native``.
+    """
+    rotated = musa_rotary(x, freqs)
+    if rotated is not None:
+        return rotated
+    return _apply_qwen_image21_rotary_emb_native(x, freqs)
 
 
 def _apply_qwen_image21_rotary_emb_native(x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
@@ -143,8 +171,9 @@ def _apply_qwen_image21_rotary_emb_native(x: torch.Tensor, freqs: torch.Tensor) 
     Algebraically identical to the complex multiplication, computed in fp32:
     (x1 + i x2)(cos + i sin) interleaved back as [x1 cos - x2 sin, x1 sin + x2 cos, ...].
     """
-    cos = torch.real(freqs).float().unsqueeze(1)
-    sin = torch.imag(freqs).float().unsqueeze(1)
+    head_dim = 1 if freqs.ndim == 2 else 2
+    cos = torch.real(freqs).float().unsqueeze(head_dim)
+    sin = torch.imag(freqs).float().unsqueeze(head_dim)
     x_pairs = x.float().unflatten(-1, (-1, 2))
     x1, x2 = x_pairs.unbind(-1)
     out = torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1)
@@ -416,7 +445,11 @@ class QwenImage21Rope(nn.Module):
         return torch.polar(torch.ones_like(freqs), freqs)
 
     def forward(
-        self, img_shapes: list[tuple[int, int, int]], image_pad_mask: torch.Tensor, device: torch.device
+        self,
+        img_shapes: list[tuple[int, int, int]],
+        image_pad_mask: torch.Tensor,
+        device: torch.device,
+        text_valid_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         self.freqs = [freq.to(device) for freq in self.freqs]
 
@@ -450,11 +483,22 @@ class QwenImage21Rope(nn.Module):
 
         height_index = torch.where(height_index < 0, height_index + self.freqs[1].shape[0], height_index)
         width_index = torch.where(width_index < 0, width_index + self.freqs[2].shape[0], width_index)
+        height_freqs = self.freqs[1].index_select(0, height_index)
+        width_freqs = self.freqs[2].index_select(0, width_index)
+        if text_valid_mask is None:
+            return torch.cat([self.freqs[0].index_select(0, frame_index), height_freqs, width_freqs], dim=-1)
+
+        # Text padding can precede valid tokens. Each request's frame position
+        # must exclude its own padded text positions; padded slots are masked.
+        padded_text = ~text_valid_mask.bool() & ~image_pad_mask.unsqueeze(0)
+        frame_by_request = (frame_index.unsqueeze(0) - padded_text.long().cumsum(dim=1)).clamp_min_(0)
+        batch_size = text_valid_mask.shape[0]
+        frame_freqs = self.freqs[0].index_select(0, frame_by_request.flatten()).view(batch_size, total_len, -1)
         return torch.cat(
             [
-                self.freqs[0].index_select(0, frame_index),
-                self.freqs[1].index_select(0, height_index),
-                self.freqs[2].index_select(0, width_index),
+                frame_freqs,
+                height_freqs.unsqueeze(0).expand(batch_size, -1, -1),
+                width_freqs.unsqueeze(0).expand(batch_size, -1, -1),
             ],
             dim=-1,
         )
@@ -563,6 +607,8 @@ class QwenImage21Attention(nn.Module):
             return _apply_qwen_image21_rotary_emb(x, freqs)
         if x.device.type == "npu":
             return _apply_qwen_image21_rotary_emb_npu(x, freqs)
+        if x.device.type == "musa":
+            return _apply_qwen_image21_rotary_emb_musa(x, freqs)
         # Platform fallback without complex-tensor kernels (the CustomOp rope layer
         # dispatches by platform, not tensor device, so it cannot serve CPU tensors).
         return _apply_qwen_image21_rotary_emb_native(x, freqs)
@@ -620,6 +666,7 @@ class QwenImage21Attention(nn.Module):
         attn_metadata: AttentionMetadata | None = None,
         sp_prefix_len: int = 0,
         sp_decode: bool = False,
+        sp_prefix_sharded: bool = False,
         kv_cache: dict[str, dict[str, torch.Tensor]] | None = None,
         cache_branch: str = "cond",
         cache_write_len: int | None = None,
@@ -628,7 +675,7 @@ class QwenImage21Attention(nn.Module):
         Args:
             hidden_states (`torch.Tensor` of shape `(batch_size, seq_len, dim)`):
                 Modulated tokens. The layout is the full joint sequence normally; under sequence parallelism it is
-                `[replicated prefix, local target shard]`, and in KV-cache decode it is target tokens only.
+                `[prefix (shard), local target shard]`, and in KV-cache decode it is target tokens only.
             freqs (`torch.Tensor`): Complex RoPE frequencies matching the local `hidden_states` layout.
             attn_metadata (`AttentionMetadata`, *optional*): Mask/span metadata for the attention backend. This module
                 takes a shallow copy before attaching SP joint tensors, so callers may share one metadata object
@@ -637,6 +684,9 @@ class QwenImage21Attention(nn.Module):
                 handed to the `Attention` layer as joint (front) tensors and only the trailing shard is all-to-all'd.
             sp_decode (`bool`): KV-cache decode under sequence parallelism: the cached prefix K/V are replicated
                 and join through the Ulysses joint mechanism with an empty joint query.
+            sp_prefix_sharded (`bool`): The leading `sp_prefix_len` tokens are this rank's shard of the prefix
+                instead of the replicated prefix. They still join as front tensors, but the joint q/k/v are
+                all-to-all'd with the target so every rank attends over the full joint sequence.
             kv_cache (dict, *optional*): Per-block cache keyed by CFG branch (`"cond"` / `"uncond"`); each branch
                 stores `{"key", "value"}` of the timestep-independent prefix (text + condition images). With
                 FP8 cache storage enabled, the branch additionally carries `{"key_scale", "value_scale"}`.
@@ -657,7 +707,10 @@ class QwenImage21Attention(nn.Module):
 
         fused_qk = None
         if self.norm_q.bias is None and self.norm_k.bias is None and self.norm_q.eps == self.norm_k.eps:
-            fused_qk = qk_rotary(query, key, self.norm_q.weight, self.norm_k.weight, freqs, self.norm_q.eps)
+            if query.device.type == "musa":
+                fused_qk = musa_qk_rotary(query, key, self.norm_q.weight, self.norm_k.weight, freqs, self.norm_q.eps)
+            else:
+                fused_qk = qk_rotary(query, key, self.norm_q.weight, self.norm_k.weight, freqs, self.norm_q.eps)
         if fused_qk is not None:
             query, key = fused_qk
         else:
@@ -707,14 +760,16 @@ class QwenImage21Attention(nn.Module):
         if sp_prefix_len > 0 and self.prefix_attn is not None and block_causal:
             attn_output = self._ring_prefill(query, key, value, metadata, sp_prefix_len)
         elif sp_prefix_len > 0:
-            # Ulysses joint attention: the prefix is replicated across SP ranks, so it is
-            # concatenated (front) after the all-to-all instead of being sharded.
+            # Ulysses joint attention: the prefix joins as front tensors, so the full sequence is only
+            # assembled after the all-to-all. It is replicated across SP ranks normally; when the model
+            # sharded it, each rank holds its own rows and the joint tensors take the all-to-all too.
             if metadata is None:
                 metadata = AttentionMetadata()
             metadata.joint_query = query[:, :sp_prefix_len]
             metadata.joint_key = key[:, :sp_prefix_len]
             metadata.joint_value = value[:, :sp_prefix_len]
             metadata.joint_strategy = "front"
+            metadata.joint_sharded = sp_prefix_sharded
             attn_output = self.attn(
                 query[:, sp_prefix_len:], key[:, sp_prefix_len:], value[:, sp_prefix_len:], metadata
             )
@@ -797,6 +852,7 @@ class QwenImage21TransformerBlock(nn.Module):
         attn_metadata: AttentionMetadata | None = None,
         sp_prefix_len: int = 0,
         sp_decode: bool = False,
+        sp_prefix_sharded: bool = False,
         kv_cache: dict[str, dict[str, torch.Tensor]] | None = None,
         cache_branch: str = "cond",
         cache_write_len: int | None = None,
@@ -816,6 +872,7 @@ class QwenImage21TransformerBlock(nn.Module):
             attn_metadata=attn_metadata,
             sp_prefix_len=sp_prefix_len,
             sp_decode=sp_decode,
+            sp_prefix_sharded=sp_prefix_sharded,
             kv_cache=kv_cache,
             cache_branch=cache_branch,
             cache_write_len=cache_write_len,
@@ -887,6 +944,7 @@ class QwenImage21SequencePrepare(nn.Module):
         img_shapes: list[tuple[int, int, int]],
         img_mask: torch.Tensor,
         is_decode: bool,
+        encoder_hidden_states_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         r"""
         Returns:
@@ -901,7 +959,17 @@ class QwenImage21SequencePrepare(nn.Module):
             rotary_emb = geometry["rotary_emb"]
         else:
             image_pad_mask = self.expand_image_pad_mask(img_mask[0])
-            rotary_emb = self.pos_embed(img_shapes, image_pad_mask, device=hidden_states.device)
+            text_valid_mask = None
+            if encoder_hidden_states_mask is not None and not bool(encoder_hidden_states_mask.all()):
+                text_valid_mask = torch.ones(
+                    batch_size, image_pad_mask.shape[0], dtype=torch.bool, device=hidden_states.device
+                )
+                text_positions = (~image_pad_mask).nonzero(as_tuple=True)[0]
+                vlm_text_positions = ~img_mask[0][: encoder_hidden_states_mask.shape[1]]
+                text_valid_mask[:, text_positions] = encoder_hidden_states_mask.bool()[:, vlm_text_positions]
+            rotary_emb = self.pos_embed(
+                img_shapes, image_pad_mask, device=hidden_states.device, text_valid_mask=text_valid_mask
+            )
             if geometry is not None:
                 geometry.update(image_pad_mask=image_pad_mask, rotary_emb=rotary_emb)
 
@@ -913,7 +981,7 @@ class QwenImage21SequencePrepare(nn.Module):
             target_hidden_states = self.img_in(hidden_states[:, -target_tokens:])
             dim = target_hidden_states.shape[-1]
             prefix_hidden_states = target_hidden_states.new_zeros(batch_size, 0, dim)
-            return prefix_hidden_states, target_hidden_states, rotary_emb[:0], rotary_emb[prefix_len:]
+            return prefix_hidden_states, target_hidden_states, rotary_emb[..., :0, :], rotary_emb[..., prefix_len:, :]
 
         hidden_states = self.img_in(hidden_states)
 
@@ -931,9 +999,24 @@ class QwenImage21SequencePrepare(nn.Module):
         return (
             joint_hidden_states[:, :prefix_len],
             joint_hidden_states[:, prefix_len:],
-            rotary_emb[:prefix_len],
-            rotary_emb[prefix_len:],
+            rotary_emb[..., :prefix_len, :],
+            rotary_emb[..., prefix_len:, :],
         )
+
+
+def _qwen_image21_rope_text_mask(
+    text_mask: torch.Tensor | None, device: torch.device, sp_active: bool
+) -> torch.Tensor | None:
+    if text_mask is None:
+        return None
+    if sp_active or device.type not in ("cuda", "npu"):
+        if not bool(text_mask.all()):
+            raise ValueError(
+                "Qwen-Image-2.1 mixed-length text padding requires CUDA or NPU without sequence parallelism "
+                "for per-request image RoPE."
+            )
+        return None
+    return text_mask
 
 
 class QwenImage21Transformer2DModel(CachedTransformer):
@@ -968,6 +1051,12 @@ class QwenImage21Transformer2DModel(CachedTransformer):
 
     _hsdp_shard_conditions = [is_transformer_block_module]
 
+    # Opt-in for sharding the prefill prefix across Ulysses ranks (`_can_shard_prefix`).
+    # The mechanism is platform-neutral, but it is only measured and validated on Ascend
+    # 310P, so the 310P patch sets this on the instance; every other platform keeps the
+    # replicated prefix.
+    shard_prefill_prefix: bool = False
+
     # Sequence Parallelism plan (corresponds to diffusers' _cp_plan).
     #
     # The joint sequence is `[prefix (text + condition images) | target image]`. The prefix is
@@ -977,9 +1066,11 @@ class QwenImage21Transformer2DModel(CachedTransformer):
     # positions sit at the very end of the joint sequence (the target is the tail block) and
     # are masked out through the 4D-mask path built in `forward`.
     #
-    # Limitation: prefix tokens are recomputed redundantly on every rank through all blocks
-    # (their K/V are needed by the joint attention); only the target image is actually
-    # sequence-parallel.
+    # Limitation: unless `shard_prefill_prefix` is opted in (the 310P patch does), prefix tokens
+    # are recomputed redundantly on every rank through all blocks (their K/V are needed by the
+    # joint attention); only the target image is actually sequence-parallel. When opted in,
+    # `_can_shard_prefix` also splits the prefix over ranks during prefill and rebuilds the
+    # replicated decode-time prefix cache afterwards.
     _sp_plan = {
         # Shard sequence_prepare outputs: target hidden_states and target RoPE freqs.
         # Indices 0 (prefix hidden_states) and 2 (prefix freqs) stay replicated.
@@ -1009,6 +1100,7 @@ class QwenImage21Transformer2DModel(CachedTransformer):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "transformer",
         cuda_graph_max_decode_graphs: int = 8,
+        cuda_graph_persistent_decode: bool = False,
     ):
         super().__init__()
         self.parallel_config = od_config.parallel_config
@@ -1112,8 +1204,17 @@ class QwenImage21Transformer2DModel(CachedTransformer):
         # on this top-level module rather than on individual blocks; graphs
         # stay eligible only when that hook keeps weights on persistent
         # staging storage (see QwenImage21DecodeGraphManager._offload_reason).
+        # Idle entries are dropped each request by default (#8831 reclaim).
+        # Opt-in retention (cuda_graph_persistent_decode=True, #8586 A2) keeps
+        # them for re-adoption so a repeated key replays without recapture,
+        # trading VRAM for recapture latency. The operator-facing knob
+        # (od_config.cuda_graph_persistent_decode, set via CLI or stage YAML)
+        # overrides the checkpoint-level constructor default when not None.
         self._enforce_eager = bool(od_config.enforce_eager)
         self.enable_cuda_graph_decode = getattr(od_config, "enable_cuda_graph_decode", True) and not self._enforce_eager
+        persistent_decode = getattr(od_config, "cuda_graph_persistent_decode", None)
+        if persistent_decode is None:
+            persistent_decode = cuda_graph_persistent_decode
         # Ascend does not torch.compile this transformer. CUDA graph capture
         # also refuses non-CUDA devices, so a default graph manager still
         # executes eagerly on NPU. NZ eligibility uses this fact directly.
@@ -1124,6 +1225,7 @@ class QwenImage21Transformer2DModel(CachedTransformer):
             QwenImage21DecodeGraphManager(
                 self,
                 max_entries=cuda_graph_max_decode_graphs,
+                persistent_entries=persistent_decode,
                 model_level_offload=resolve_offload_strategy(od_config)
                 in {OffloadStrategy.MODEL_LEVEL, OffloadStrategy.DISTRIBUTED_LAYER_WISE},
             )
@@ -1197,6 +1299,92 @@ class QwenImage21Transformer2DModel(CachedTransformer):
         if joint_key_valid is not None:
             mask = mask & joint_key_valid.view(batch_size, 1, 1, -1)
         return mask.contiguous()
+
+    def _can_shard_prefix(
+        self,
+        prefix_hidden_states: torch.Tensor,
+        prefix_freqs: torch.Tensor,
+        sp_active: bool,
+        is_decode: bool,
+    ) -> bool:
+        r"""Whether this prefill can shard the prefix across SP ranks instead of replicating it.
+
+        Only for models that opted in through ``shard_prefill_prefix``: the 310P patch sets it
+        because the replicated prefix is what makes its prefill step expensive. Requires a
+        strict-mode, pure-Ulysses topology (a sequence-sharded joint has no reverse exchange
+        under Ring, AllGather-KV, ``advanced_uaa`` or the copy-engine all-to-all) and the
+        unquantized prefix cache (FP8 entries would be quantized per shard and cannot be
+        replicated by concatenation). Any prefix length works: the shard is zero-padded to an
+        equal all-to-all chunk and the padding is dropped again in attention.
+        """
+        # Check the opt-in and per-call state before touching global SP state: this helper is
+        # called from ``forward`` even when no diffusion SP group exists (single device or a
+        # direct model call), where ``get_sequence_parallel_world_size`` would raise.
+        if not (self.shard_prefill_prefix and sp_active and not is_decode):
+            return False
+        config = self.parallel_config
+        sp_world = get_sequence_parallel_world_size()
+        prefix_len = int(prefix_hidden_states.shape[1])
+        # Mirror the strategy's guard exactly: ``advanced_uaa`` and the copy-engine transport
+        # have no reverse exchange for a sequence-sharded joint and raise in ``pre_attention``.
+        ulysses_mode = get_ulysses_mode(default=str(getattr(config, "ulysses_mode", "strict")))
+        return (
+            self.prefix_kv_cache_dtype is None
+            and sp_world > 1
+            and prefix_len >= sp_world
+            and int(prefix_freqs.shape[-2]) == prefix_len
+            and getattr(config, "ring_degree", 1) == 1
+            and getattr(config, "allgather_degree", 1) == 1
+            and ulysses_mode == "strict"
+            and getattr(config, "ulysses_a2a_backend", "auto") != "copy_engine"
+        )
+
+    def _shard_prefix(
+        self,
+        prefix_hidden_states: torch.Tensor,
+        prefix_freqs: torch.Tensor,
+    ) -> tuple[int, torch.Tensor, torch.Tensor]:
+        r"""Take this rank's contiguous row chunk of the prefix, zero-padded to an equal chunk.
+
+        Rows are chunked as `[rank * chunk, (rank + 1) * chunk)`, so the all-to-all concatenation
+        (which is ordered by source rank) reconstructs the global prefix order. Trailing ranks
+        can own padding (an uneven, short prefix can leave the last ranks with an empty chunk),
+        which therefore sits at the global tail of the prefix and is dropped by the attention
+        strategy (`joint_valid_len`). Returning the same shard length on every rank keeps the
+        local sequence layout uniform for the exchange and the cache gather.
+        """
+        sp_world = get_sequence_parallel_world_size()
+        prefix_len = int(prefix_hidden_states.shape[1])
+        chunk = -(-prefix_len // sp_world)
+        # Clamp the start: ``narrow`` rejects a start past the dimension even for an empty slice,
+        # and the last ranks can be entirely past the prefix when it does not tile the chunk size.
+        start = min(get_sequence_parallel_rank() * chunk, prefix_len)
+        rows = min(chunk, prefix_len - start)
+        hidden = prefix_hidden_states.narrow(1, start, rows)
+        freqs = prefix_freqs.narrow(prefix_freqs.dim() - 2, start, rows)
+        pad = chunk - rows
+        if pad:
+            hidden = F.pad(hidden, (0, 0, 0, pad))
+            freqs = F.pad(freqs, (0, 0, 0, pad) if freqs.dim() == 2 else (0, 0, 0, pad, 0, 0))
+        return start, hidden, freqs
+
+    def _replicate_prefix_cache(self, kv_cache: list[dict], cache_branch: str, shard_len: int, prefix_len: int) -> None:
+        r"""Restore the replicated prefix K/V cache from this rank's prefill shard.
+
+        A sharded prefill caches only its own `shard_len` prefix rows per rank; decode reads the
+        full `[prefix, heads]` cache on every rank, so one all-gather per layer and branch rebuilds
+        it from the rank-ordered `[shard_len, heads]` shards. Chunks are contiguous and in rank
+        order, so the padding appended by the last rank lands at the tail and is sliced off.
+        """
+        for block_cache in kv_cache:
+            entry = block_cache.get(cache_branch)
+            if entry is None or "key" not in entry:
+                continue
+            for name in ("key", "value"):
+                tensor = entry[name]
+                if int(tensor.shape[1]) != shard_len:
+                    raise ValueError(f"Prefix K/V shard has {int(tensor.shape[1])} rows, expected {shard_len}.")
+                entry[name] = sp_gather(tensor, dim=1)[:, :prefix_len]
 
     def _resolve_attn_path(
         self,
@@ -1325,9 +1513,29 @@ class QwenImage21Transformer2DModel(CachedTransformer):
             )
             geometry = self._geometry_for_request(kv_cache, img_mask, signature)
         self.sequence_prepare._request_geometry = geometry
+        per_request_mask = _qwen_image21_rope_text_mask(encoder_hidden_states_mask, hidden_states.device, sp_active)
         prefix_hidden_states, target_hidden_states, prefix_freqs, target_freqs = self.sequence_prepare(
-            hidden_states, txt_hidden_states, layout, img_mask, is_decode
+            hidden_states,
+            txt_hidden_states,
+            layout,
+            img_mask,
+            is_decode,
+            per_request_mask,
         )
+        # The prefix is replicated across SP ranks by default: it only reaches attention through the
+        # joint (front) tensors, which are assembled after the all-to-all. Sharding it by rows gives
+        # each rank 1/SP of the prefix GEMM work in the prefill; the joint q/k/v then take the same
+        # all-to-all as the target (`joint_sharded`), so every rank still attends over the full
+        # sequence. The rank-local prefix also needs the replicated prefix K/V cache for decode, so
+        # it is exchanged once at the end of the prefill.
+        sp_prefix_sharded = False
+        sp_prefix_offset = 0
+        full_prefix_len = int(prefix_hidden_states.shape[1])
+        if self._can_shard_prefix(prefix_hidden_states, prefix_freqs, sp_active, is_decode):
+            sp_prefix_offset, prefix_hidden_states, prefix_freqs = self._shard_prefix(
+                prefix_hidden_states, prefix_freqs
+            )
+            sp_prefix_sharded = True
         # Read SP pad size after sequence_prepare: the auto-pad hook only writes
         # ctx.sp_padding_size during the split inside that call (and once per
         # context). Reading earlier always sees 0 while the local shard is already
@@ -1343,7 +1551,7 @@ class QwenImage21Transformer2DModel(CachedTransformer):
             sp_padding = int(ctx.sp_padding_size)
         # Local layout is always [prefix, target (shard)]: full sequence when SP is off.
         joint_hidden_states = torch.cat([prefix_hidden_states, target_hidden_states], dim=1)
-        freqs = torch.cat([prefix_freqs, target_freqs], dim=0)
+        freqs = torch.cat([prefix_freqs, target_freqs], dim=-2)
         prefix_len = prefix_hidden_states.shape[1]
         sp_prefix_len = prefix_len if sp_active and not is_decode else 0
 
@@ -1370,11 +1578,17 @@ class QwenImage21Transformer2DModel(CachedTransformer):
         temb = self.time_text_embed(timestep, joint_hidden_states)
         modulation = self.modulation(temb)
 
-        # Align the modulation mask with the local [prefix, target shard] layout.
+        # Align the modulation mask with the local [prefix (shard), target shard] layout.
         if modulation_mask is not None:
+            prefix_mask = modulation_mask[
+                sp_prefix_offset : min(sp_prefix_offset + prefix_len, modulation_mask.shape[0])
+            ]
+            if prefix_mask.shape[0] < prefix_len:
+                # Rows the shard pad-owns past the real prefix only use the sampled timestep.
+                prefix_mask = F.pad(prefix_mask, (0, prefix_len - prefix_mask.shape[0]), value=False)
             local_mask = torch.cat(
                 [
-                    modulation_mask[:prefix_len],
+                    prefix_mask,
                     torch.ones(target_hidden_states.shape[1], dtype=torch.bool, device=modulation_mask.device),
                 ]
             )
@@ -1455,11 +1669,17 @@ class QwenImage21Transformer2DModel(CachedTransformer):
                 )
             elif joint_key_valid is not None:
                 attn_metadata = AttentionMetadata(attn_mask=joint_key_valid)
+            if sp_prefix_sharded:
+                # The sharded joint carries padding past the real prefix; attention drops it
+                # after the all-to-all so the sequence matches the global `joint_key_valid`.
+                if attn_metadata is None:
+                    attn_metadata = AttentionMetadata()
+                attn_metadata.joint_valid_len = full_prefix_len
 
         prepared_modulation = None
         pointwise_validated = False
         if (
-            joint_hidden_states.device.type in {"cuda", "npu"}
+            joint_hidden_states.device.type in {"cuda", "npu", "musa"}
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
         ):
@@ -1469,7 +1689,7 @@ class QwenImage21Transformer2DModel(CachedTransformer):
             # its token selection/scale/tanh once per step, using the same ops.
             scale1, gate1, scale2, gate2 = modulation.chunk(4, dim=-1)
             decode_broadcast = (
-                joint_hidden_states.device.type == "npu"
+                joint_hidden_states.device.type in ("npu", "musa")
                 and joint_hidden_states.dtype == torch.bfloat16
                 and batch_size == 1
                 and is_decode
@@ -1502,12 +1722,19 @@ class QwenImage21Transformer2DModel(CachedTransformer):
                 attn_metadata=attn_metadata,
                 sp_prefix_len=sp_prefix_len,
                 sp_decode=sp_active and is_decode,
+                sp_prefix_sharded=sp_prefix_sharded,
                 kv_cache=block_kv_cache,
                 cache_branch=cache_branch,
                 cache_write_len=cache_write_len,
                 prepared_modulation=prepared_modulation,
                 _pointwise_validated=pointwise_validated,
             )
+
+        if sp_prefix_sharded and kv_cache is not None:
+            # Decode reads the replicated prefix cache on every rank; rebuild it from this
+            # request's rank-local shard before anything else touches the cache.
+            self._replicate_prefix_cache(kv_cache, cache_branch, cache_write_len, full_prefix_len)
+            cache_write_len = full_prefix_len
 
         if (
             not is_decode
@@ -1527,8 +1754,9 @@ class QwenImage21Transformer2DModel(CachedTransformer):
             )
 
         if sp_active and not is_decode:
-            # Only target tokens feed proj_out under SP: the prefix is replicated on every
-            # rank and gathering it would duplicate it. Output is the (gathered) target image.
+            # Only target tokens feed proj_out under SP: the leading `prefix_len` rows are a
+            # rank-local copy (replicated or sharded, never gathered), so the output is the
+            # gathered target image either way.
             joint_hidden_states = joint_hidden_states[:, prefix_len:]
             if local_mask is not None:
                 local_mask = local_mask[prefix_len:]

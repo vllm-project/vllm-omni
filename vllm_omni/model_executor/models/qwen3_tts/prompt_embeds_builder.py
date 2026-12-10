@@ -41,8 +41,12 @@ from transformers import AutoTokenizer
 from vllm.logger import init_logger
 from vllm.multimodal.audio import AudioResampler
 
+from vllm_omni.config.stage_config import on_streaming_updates
+from vllm_omni.core.sched.utils import streaming_update_replaces_prompt
 from vllm_omni.utils.audio import mel_filter_bank
 from vllm_omni.utils.device_copy import index_to_device, to_device_nonblocking
+
+from .text_lead import TEXT_LEAD_KEY, TextLeadError, lead_layout, non_streaming_mode, text_lead, text_lead_error
 
 if TYPE_CHECKING:
     from .configuration_qwen3_tts import Qwen3TTSConfig, Qwen3TTSTalkerConfig
@@ -72,6 +76,19 @@ PRECOMPUTED_REF_IDS_KEY = "_qwen3_tts_ref_ids"
 
 def build_assistant_text(text: str) -> str:
     return f"<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n"
+
+
+def assistant_text_ids(ids: Any) -> Any:
+    """The text's own ids in tokenized :func:`build_assistant_text` output (3 role ids, the text, 5 closing ids).
+
+    ``ids`` is a sequence or ``[batch, n]`` ids; the slice reads the last axis.
+    """
+    return ids[..., 3:-5] if getattr(ids, "ndim", 1) > 1 else ids[3:-5]
+
+
+def num_assistant_text_ids(num_assistant_ids: int) -> int:
+    """How many text ids a tokenized :func:`build_assistant_text` output of this length holds."""
+    return max(0, num_assistant_ids - 8)
 
 
 def build_ref_text(text: str) -> str:
@@ -124,6 +141,132 @@ def first_value(value: object, default: object = None) -> object:
     if isinstance(value, list):
         return value[0] if value else default
     return value if value is not None else default
+
+
+def text_input_is_complete(info_dict: Mapping[str, Any]) -> bool:
+    """Read the validated input lifecycle; ordinary requests have complete text."""
+    stream = info_dict.get("input_stream")
+    return stream.get("final", False) if isinstance(stream, Mapping) else True
+
+
+def has_tts_text_conditioning(
+    info_dict: dict[str, Any], hidden_states: object = None, *, allow_blank_text: bool = True
+) -> bool:
+    """Whether a request carries the text the Talker conditions on.
+
+    That is incremental ``input_stream.token_ids``, ``text`` as a non-empty
+    list with a truthy first item, precomputed text ids, or a trailing-text
+    hidden state. The Talker's ``preprocess`` raises when this is false.
+    ``allow_blank_text=False`` also rejects whitespace-only text and precomputed
+    ids that :func:`coerce_token_ids` would discard, for the stage-0 check.
+    """
+    stream = info_dict.get("input_stream")
+    if isinstance(stream, dict) and stream.get("token_ids"):
+        return True
+    text_list = info_dict.get("text")
+    if isinstance(text_list, list) and text_list and text_list[0]:
+        first = text_list[0]
+        if allow_blank_text or not isinstance(first, str) or first.strip():
+            return True
+    text_ids = info_dict.get(PRECOMPUTED_TEXT_IDS_KEY)
+    if text_ids is not None and (
+        allow_blank_text or coerce_token_ids(text_ids, device=torch.device("cpu")) is not None
+    ):
+        return True
+    return isinstance(hidden_states, dict) and isinstance(hidden_states.get("trailing_text"), torch.Tensor)
+
+
+_TEXT_ERROR = (
+    "Qwen3-TTS requests need `additional_information` with `text` as a list whose first item is "
+    "non-blank (e.g. ['Hello.']), or precomputed text token ids, and no `model_intermediate_buffer` "
+    "value that blanks them"
+)
+
+
+def check_text_update(prompt: Any, sampling_params_list: Sequence[Any]) -> Any:
+    """Reject streaming-input updates that would blank a request's text (stage-0 update transform).
+
+    A plain stage-0 update keeps the first chunk's ``additional_information``
+    but installs its own ``model_intermediate_buffer``, which Model Runner V2
+    lays over it when it re-admits the request. An update that sets
+    ``meta.replace_streaming_prompt`` in either payload replaces both, so it
+    gets the first-submission check; the scheduler decides this with the same
+    ``streaming_update_replaces_prompt``. ``AsyncOmni`` closes every stream with
+    a text-less ``TokensPrompt([0])`` update, which passes.
+    """
+    for item in prompt if isinstance(prompt, list) else (prompt,):
+        if not isinstance(item, dict):
+            continue
+        buffer = item.get("model_intermediate_buffer")
+        if streaming_update_replaces_prompt((buffer, item.get("additional_information"))):
+            check_text_prompt(item, sampling_params_list)
+        elif isinstance(buffer, dict):
+            if ("text" in buffer or PRECOMPUTED_TEXT_IDS_KEY in buffer) and not has_tts_text_conditioning(
+                buffer, allow_blank_text=False
+            ):
+                raise ValueError(_TEXT_ERROR)
+            # The first chunk's mode is not visible here; a malformed lead would raise in the Talker.
+            if TEXT_LEAD_KEY in buffer:
+                try:
+                    text_lead(buffer)
+                except ValueError as exc:
+                    raise TextLeadError(str(exc)) from exc
+    return prompt
+
+
+def _check_text_lead(view: Mapping[str, Any]) -> None:
+    """Refuse a lead the Talker cannot lay out, bounded by the precomputed text ids it would consume."""
+    if TEXT_LEAD_KEY not in view:
+        return
+    # An input stream's text has no length yet; without precomputed ids, stage 0 has no tokenizer.
+    num_text_ids = None if "input_stream" in view else _precomputed_num_text_ids(view)
+    if (error := text_lead_error(view, num_text_ids)) is not None:
+        raise TextLeadError(error)
+
+
+def _precomputed_num_text_ids(info: Mapping[str, Any]) -> int | None:
+    """Text ids in the request's precomputed template ids, which the builder uses over ``text``; else ``None``."""
+    ids = coerce_token_ids(info.get(PRECOMPUTED_TEXT_IDS_KEY), device=torch.device("cpu"))
+    return None if ids is None else num_assistant_text_ids(int(ids.shape[-1]))
+
+
+@on_streaming_updates(check_text_update)
+def check_text_prompt(prompt: Any, sampling_params_list: Sequence[Any]) -> Any:
+    """Reject requests without usable text before submission (stage-0 prompt transform).
+
+    The speech API validates input in its adapter, but offline callers pass
+    ``additional_information`` and ``model_intermediate_buffer`` straight to the
+    engine. There, blank text is synthesized, and text that
+    :func:`has_tts_text_conditioning` rejects raises inside the Talker's
+    ``preprocess``, which stops the engine. Rejecting here fails only the
+    caller's request.
+
+    ``additional_information`` must carry the text itself: a plain streaming
+    update replaces the first chunk's ``model_intermediate_buffer`` with its
+    own, often none, and Model Runner V2 then re-admits the request from the
+    first chunk's ``additional_information`` and that buffer. Laying the
+    buffer over it, as Model Runner V2 does
+    (``OmniIntermediateBuffer.add_request``), must keep the text too; the V1
+    runner applies ``additional_information`` last. A client ``trailing_text``
+    hidden state does not count, since the Talker writes its own at first
+    prefill. A ``text_lead`` that the prompt cannot lay out raises
+    :class:`TextLeadError` here for the same reason.
+
+    Streaming-input updates run :func:`check_text_update` instead: a plain
+    update keeps the first chunk's ``additional_information``, though its own
+    buffer is laid over it on Model Runner V2, and ``AsyncOmni`` closes the
+    stream with a text-less ``TokensPrompt([0])`` update.
+    """
+    for item in prompt if isinstance(prompt, list) else (prompt,):
+        fields = item if isinstance(item, dict) else {}
+        info, buffer = fields.get("additional_information"), fields.get("model_intermediate_buffer")
+        info = info if isinstance(info, dict) else {}
+        views = (info, {**info, **buffer} if isinstance(buffer, dict) else info)
+        if not all(has_tts_text_conditioning(view, allow_blank_text=False) for view in views):
+            raise ValueError(_TEXT_ERROR)
+        for view in views:
+            _check_text_lead(view)
+    return prompt
 
 
 def coerce_ref_code_tensor(value: object, *, device: torch.device) -> torch.Tensor | None:
@@ -468,7 +611,7 @@ class Qwen3TTSPromptEmbedsBuilder:
         """Where the rows of a cached non-streaming CustomVoice prompt come from, or ``None`` for the full path.
 
         For the requests :meth:`_cached_custom_voice_prompt` serves, the prompt
-        is ``prefix + (table[ids[3:-5]] + pad_row) + eos_row + tail``. Returns
+        is ``prefix + (table[assistant_text_ids(ids)] + pad_row) + eos_row + tail``. Returns
         the rows of those constant pieces in :meth:`prompt_row_table`
         (``prefix_start, prefix_len, pad_row, eos_row, tail``) and the request's
         full template ids, so a batch of prompts can be assembled by row
@@ -927,15 +1070,7 @@ class Qwen3TTSPromptEmbedsBuilder:
 
     @staticmethod
     def _non_streaming_mode(info_dict: dict[str, Any], task_type: str) -> bool:
-        value = info_dict.get("non_streaming_mode")
-        if isinstance(value, list):
-            value = value[0] if value else None
-        if isinstance(value, bool):
-            return value
-        # Match official inference defaults:
-        # - CustomVoice/VoiceDesign: non_streaming_mode=True
-        # - Base: non_streaming_mode=False
-        return task_type in ("CustomVoice", "VoiceDesign")
+        return non_streaming_mode(info_dict, task_type)
 
     @staticmethod
     def _needs_initial_prompt_preprocess(info_dict: dict[str, Any]) -> bool:
@@ -1140,7 +1275,7 @@ class Qwen3TTSPromptEmbedsBuilder:
         if not items:
             return {}
         full_ids = [ids for _info, _req_id, ids in items]
-        text_ids = [ids[3:-5] for ids in full_ids]
+        text_ids = [assistant_text_ids(ids) for ids in full_ids]
         num_full = sum(ids.size for ids in full_ids)
         packed = to_device_nonblocking(torch.from_numpy(np.concatenate(full_ids + text_ids)), self._device())
         projected = self._project_text_ids(packed[num_full:].view(1, -1))
@@ -1207,6 +1342,26 @@ class Qwen3TTSPromptEmbedsBuilder:
 
     # -------------------- main entry point --------------------
 
+    def build_streaming_text_update(
+        self,
+        text_token_ids: list[int],
+        *,
+        input_complete: bool,
+    ) -> torch.Tensor:
+        """Project validated body tokens without introducing another codec BOS.
+
+        Args:
+            text_token_ids: Already-tokenized TTS text body, without chat wrappers.
+            input_complete: Append text EOS only for the final input update.
+
+        Returns:
+            Text conditioning rows, shaped ``[tokens, hidden]``.
+
+        """
+        token_ids = text_token_ids + ([self._config.tts_eos_token_id] if input_complete else [])
+        ids = to_device_nonblocking(torch.tensor(token_ids, dtype=torch.long), self._device())
+        return self._project_text_ids(ids)
+
     def build_prompt_embeds(
         self,
         *,
@@ -1222,7 +1377,9 @@ class Qwen3TTSPromptEmbedsBuilder:
                 (``PRECOMPUTED_TEXT_IDS_KEY``, ``PRECOMPUTED_REF_IDS_KEY``,
                 ``PRECOMPUTED_REF_CODE_KEY``, ``NORMALIZED_REF_AUDIO_KEY``).
                 Consumed keys are popped so the caller doesn't re-feed them
-                on subsequent prefill chunks.
+                on subsequent prefill chunks. Incomplete CustomVoice text
+                uses the interleaved layout without appending text EOS;
+                execution must pause once the available text is exhausted.
 
         Returns:
             ``(talker_prompt, trailing_text_hidden, ref_code_len, ref_code)``:
@@ -1251,18 +1408,22 @@ class Qwen3TTSPromptEmbedsBuilder:
                 return fast
 
         # Text ids for assistant template (always).
-        tok = self.get_text_tokenizer()
         dev = self._device()
         input_ids = coerce_token_ids(info_dict.pop(PRECOMPUTED_TEXT_IDS_KEY, None), device=dev)
         if input_ids is None:
+            tok = self.get_text_tokenizer()
             input_ids = to_device_nonblocking(
                 tok(build_assistant_text(text), return_tensors="pt", padding=False)["input_ids"], dev
             )
-
+        stream = info_dict.get("input_stream")
+        if isinstance(stream, dict):
+            body = to_device_nonblocking(torch.tensor(stream["token_ids"], dtype=torch.long), dev).reshape(1, -1)
+            input_ids = torch.cat((input_ids[:, :3], body, input_ids[:, -5:]), dim=1)
         # Optional instruct prefix.
         instruct = (info_dict.get("instruct") or [""])[0]
         instruct_embed = None
         if isinstance(instruct, str) and instruct.strip():
+            tok = self.get_text_tokenizer()
             instruct_ids = tok(build_instruct_text(instruct), return_tensors="pt", padding=False)["input_ids"].to(
                 device=input_ids.device
             )
@@ -1578,6 +1739,7 @@ class Qwen3TTSPromptEmbedsBuilder:
                     if (not isinstance(ref_text, str) or not ref_text.strip()) and voice_clone_prompt is not None:
                         ref_text = _as_singleton(voice_clone_prompt.get("ref_text"))
                     if isinstance(ref_text, str) and ref_text.strip():
+                        tok = self.get_text_tokenizer()
                         ref_ids = tok(
                             build_ref_text(ref_text),
                             return_tensors="pt",
@@ -1588,7 +1750,7 @@ class Qwen3TTSPromptEmbedsBuilder:
                         in_context_mode = False
             if in_context_mode:
                 icl_input_embed, trailing_text_hidden = self._generate_icl_prompt(
-                    text_id=input_ids[:, 3:-5],
+                    text_id=assistant_text_ids(input_ids),
                     ref_id=ref_ids[:, 3:-2],
                     ref_code=ref_code_t,  # type: ignore[arg-type]
                     tts_pad_embed=tts_pad_embed,
@@ -1601,7 +1763,7 @@ class Qwen3TTSPromptEmbedsBuilder:
                 if non_streaming_mode:
                     # Official non-streaming mode: put the full text into the
                     # prefill prompt and use PAD for decode steps.
-                    text_all = text_projection(text_embedding(input_ids[:, 3:-5]))
+                    text_all = text_projection(text_embedding(assistant_text_ids(input_ids)))
                     text_all = torch.cat([text_all, tts_eos_embed], dim=1)
                     pad_ids = torch.full(
                         (1, int(text_all.shape[1])),
@@ -1624,7 +1786,7 @@ class Qwen3TTSPromptEmbedsBuilder:
                     talker_prompt = torch.cat([talker_prompt, first_text], dim=1)
                     trailing_text_hidden = torch.cat(
                         (
-                            text_projection(text_embedding(input_ids[:, 4:-5])),
+                            text_projection(text_embedding(assistant_text_ids(input_ids)[:, 1:])),
                             tts_eos_embed,
                         ),
                         dim=1,
@@ -1687,20 +1849,46 @@ class Qwen3TTSPromptEmbedsBuilder:
             if non_streaming_mode:
                 text_all = self._batched_text_embeds.pop(str(info_dict.get("req_id")), None)
                 if text_all is None:
-                    text_all = text_projection(text_embedding(input_ids[:, 3:-5]))
+                    text_all = text_projection(text_embedding(assistant_text_ids(input_ids)))
                 # (text + eos) + pad row, with the constant eos row added once per speaker.
                 talker_prompt = torch.cat([talker_prompt, text_all + pad_row, eos_row, tail], dim=1)
                 trailing_text_hidden = tts_pad_embed
-            else:
-                first_text = text_projection(text_embedding(input_ids[:, 3:4])) + codec_input[:, -1:]
-                talker_prompt = torch.cat([talker_prompt, first_text], dim=1)
-                trailing_text_hidden = torch.cat(
-                    (
-                        text_projection(text_embedding(input_ids[:, 4:-5])),
-                        tts_eos_embed,
-                    ),
-                    dim=1,
+            elif (lead := text_lead(info_dict)) > 0:
+                text_ids = assistant_text_ids(input_ids)
+                num_text_ids = int(text_ids.shape[1])
+                if lead > num_text_ids + 1 and not isinstance(stream, dict):
+                    # A whole text sent without the prompt length estimate, which refuses this lead. Raising
+                    # here would stop the engine: lay out the largest lead, the whole text and its END.
+                    logger.warning_once(
+                        "Qwen3-TTS request %s: text_lead %d exceeds its %d text tokens plus the END; using %d",
+                        info_dict.get("req_id"),
+                        lead,
+                        num_text_ids,
+                        num_text_ids + 1,
+                    )
+                    lead = num_text_ids + 1
+                talker_prompt, trailing_text_hidden = lead_layout(
+                    talker_prompt,
+                    text_ids,
+                    project=self._project_text_ids,
+                    ended=text_input_is_complete(info_dict),
+                    lead=lead,
+                    pad_row=pad_row,
+                    bos_row=codec_input[:, -1:],
+                    tts_eos_embed=tts_eos_embed,
+                    tts_pad_embed=tts_pad_embed,
                 )
+            else:
+                if isinstance(stream, dict):
+                    first_text = self._project_text_ids(input_ids[:, 3:4])
+                    trailing_text_hidden = self._project_text_ids(assistant_text_ids(input_ids)[:, 1:])
+                else:
+                    first_text = text_projection(text_embedding(input_ids[:, 3:4]))
+                    trailing_text_hidden = text_projection(text_embedding(assistant_text_ids(input_ids)[:, 1:]))
+                first_text = first_text + codec_input[:, -1:]
+                talker_prompt = torch.cat([talker_prompt, first_text], dim=1)
+                if text_input_is_complete(info_dict):
+                    trailing_text_hidden = torch.cat((trailing_text_hidden, tts_eos_embed), dim=1)
 
         elif task_type == "VoiceDesign":
             # No known speaker identity; only codec tags + text.
@@ -1714,7 +1902,7 @@ class Qwen3TTSPromptEmbedsBuilder:
             if non_streaming_mode:
                 text_all = self._batched_text_embeds.pop(str(info_dict.get("req_id")), None)
                 if text_all is None:
-                    text_all = text_projection(text_embedding(input_ids[:, 3:-5]))
+                    text_all = text_projection(text_embedding(assistant_text_ids(input_ids)))
                 text_all = torch.cat([text_all, tts_eos_embed], dim=1)
                 pad_ids = torch.full(
                     (1, int(text_all.shape[1])),
@@ -1736,7 +1924,7 @@ class Qwen3TTSPromptEmbedsBuilder:
                 talker_prompt = torch.cat([talker_prompt, first_text], dim=1)
                 trailing_text_hidden = torch.cat(
                     (
-                        text_projection(text_embedding(input_ids[:, 4:-5])),
+                        text_projection(text_embedding(assistant_text_ids(input_ids)[:, 1:])),
                         tts_eos_embed,
                     ),
                     dim=1,
@@ -1832,11 +2020,24 @@ class Qwen3TTSPromptEmbedsBuilder:
         assistant_len = len(tokenize_prompt(build_assistant_text(text)))
         if assistant_len < 8:
             raise ValueError(f"Unexpected assistant prompt length: {assistant_len}")
+        # A lead the prompt cannot lay out is a client error, raised here before the request runs. It is bounded
+        # by the ids the builder lays out: precomputed template ids over the tokenized text. An input stream's
+        # text has no length yet: its scheduler text input refuses a final text too short for the lead.
+        num_text_ids = None
+        if TEXT_LEAD_KEY in info and "input_stream" not in info:
+            num_text_ids = _precomputed_num_text_ids(info)
+            if num_text_ids is None:
+                num_text_ids = num_assistant_text_ids(assistant_len)
+        if (lead_error := text_lead_error(info, num_text_ids, task_type=task_type)) is not None:
+            raise TextLeadError(lead_error)
 
         if task_type in ("CustomVoice", "VoiceDesign"):
-            if non_streaming_mode:
-                # model: full text ids (input_ids[:, 3:-5]) + eos + codec_bos step
-                prompt_len += assistant_len - 6
+            if lead := text_lead(info):
+                # model: the lead's text ids + codec pad, then the next text token + codec_bos
+                prompt_len += lead + 1
+            elif non_streaming_mode:
+                # model: full text ids (assistant_text_ids(input_ids)) + eos + codec_bos step
+                prompt_len += num_assistant_text_ids(assistant_len) + 2
             else:
                 # model: only first text token in prefill
                 prompt_len += 1
@@ -1920,9 +2121,9 @@ class Qwen3TTSPromptEmbedsBuilder:
                     else:
                         ref_ids_len = 0
 
-                    # model uses ref_ids[:, 3:-2] (strip 5 tokens) and text_id=input_ids[:, 3:-5] (strip 8).
+                    # model uses ref_ids[:, 3:-2] (strip 5 tokens) and text_id=assistant_text_ids(input_ids).
                     ref_id_len = max(0, int(ref_ids_len) - 5)
-                    text_id_len = max(0, int(assistant_len) - 8)
+                    text_id_len = num_assistant_text_ids(int(assistant_len))
                     text_embed_len = ref_id_len + text_id_len + 1  # + eos
                     prompt_len += text_embed_len + codec_lens
                 else:
@@ -1932,7 +2133,7 @@ class Qwen3TTSPromptEmbedsBuilder:
             else:
                 # Base without ICL behaves like CustomVoice.
                 if non_streaming_mode:
-                    prompt_len += assistant_len - 6
+                    prompt_len += num_assistant_text_ids(assistant_len) + 2
                 else:
                     prompt_len += 1
 

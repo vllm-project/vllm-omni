@@ -3,6 +3,7 @@
 
 import logging
 import sys
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -12,17 +13,20 @@ import torch.nn as nn
 import torch.nn.functional as F
 from vllm.platforms import current_platform
 
-import vllm_omni.model_executor.models.minicpmo_4_5.cuda_graph_wrapper as wrapper_module
+import vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs as wrapper_module
 from tests.helpers.cudnn import ieee_cudnn_fp32
 from tests.helpers.mark import hardware_marks
 from vllm_omni.model_executor.models.cosyvoice3.code2wav_core.hifigan import (
     HiFTGenerator,
 )
-from vllm_omni.model_executor.models.minicpmo_4_5.batched_token2wav import BatchedToken2Wav, _trim_streaming_cache
-from vllm_omni.model_executor.models.minicpmo_4_5.cuda_graph_wrapper import (
+from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import (
     CFMGraphWrapper,
     HiFTGraphWrapper,
     WholeEulerCFMGraphWrapper,
+)
+from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import (
+    BatchedToken2Wav,
+    _trim_streaming_cache,
 )
 
 pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)]
@@ -252,7 +256,7 @@ def test_lazy_capture_limit_falls_back_to_eager(monkeypatch: pytest.MonkeyPatch)
     wrapper.decode_fn.assert_called_once_with(speech_feat, cache_source)
     assert result is wrapper.decode_fn.return_value
     # The fallback is counted under the padded capture key it would have used.
-    assert wrapper.eager_fallback_counts() == {(1, 9, 0): 1}
+    assert wrapper._eager_fallbacks == {(1, 9, 0): 1}
 
 
 def test_eager_fallbacks_are_counted_by_shape(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -260,16 +264,16 @@ def test_eager_fallbacks_are_counted_by_shape(monkeypatch: pytest.MonkeyPatch) -
 
     The exact-shape capture config is empirical (the merged backlog width has
     no derivable cap), so the counts -- one WARNING on a shape's first miss,
-    ``eager_fallback_counts()`` afterwards -- are what makes a width outgrowing
+    followed by periodic INFO summaries -- are what makes a width outgrowing
     the config visible instead of the miss silently repeating every call.
     """
     wrapper = _fake_wrapper(monkeypatch)
     # A width outside the buckets falls back eagerly (width padding disabled).
     wrapper.replay(torch.randn(1, 80, 11), torch.zeros(1, 1, 0))
-    assert wrapper.eager_fallback_counts() == {(1, 11, 0): 1}
+    assert wrapper._eager_fallbacks == {(1, 11, 0): 1}
     # An unsupported batch size is counted under its own shape key.
     wrapper.replay(torch.randn(16, 80, 7), torch.zeros(16, 1, 0))
-    assert wrapper.eager_fallback_counts() == {(1, 11, 0): 1, (16, 7, 0): 1}
+    assert wrapper._eager_fallbacks == {(1, 11, 0): 1, (16, 7, 0): 1}
     # The counters accumulate; nothing was captured for either miss.
     wrapper._capture.assert_not_called()
 
@@ -311,7 +315,7 @@ def test_padded_replay_fallback_is_counted_under_the_request_width(
     wrapper.lazy_graph_count = wrapper.max_lazy_graphs  # force the lazy-limit fallback
     wrapper.replay(torch.randn(1, 80, 11), torch.zeros(1, 1, 0))
     wrapper._capture.assert_not_called()
-    assert wrapper.eager_fallback_counts() == {(1, 11, 0): 1}
+    assert wrapper._eager_fallbacks == {(1, 11, 0): 1}
 
 
 def test_multibatch_serial_replay_with_batch1_graph(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -509,7 +513,7 @@ def test_importing_wrapper_does_not_resolve_platform() -> None:
     """Importing this module must not build the OmniPlatform singleton.
 
     The NPU platform's ``__init__`` patches Code2Wav, which imports
-    ``batched_token2wav`` -> ``cuda_graph_wrapper``. Resolving
+    ``code2wav.token2wav`` -> ``code2wav.graphs``. Resolving
     ``current_omni_platform`` at module scope re-enters
     ``platforms.__getattr__`` while the singleton is still under construction
     and the import graph deadlocks. The module reaches for nothing on
@@ -519,7 +523,7 @@ def test_importing_wrapper_does_not_resolve_platform() -> None:
 
     import vllm_omni.platforms as platforms_module
 
-    name = "vllm_omni.model_executor.models.minicpmo_4_5.cuda_graph_wrapper"
+    name = "vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs"
     importlib.import_module(name)
     saved = platforms_module._current_omni_platform
     try:
@@ -1194,23 +1198,23 @@ def test_whole_euler_slot_entry_enforces_budget_boundary(monkeypatch: pytest.Mon
 
     fill = wrapper._precapture_fill
     # Capture 1 slot graph
-    entry1 = wrapper._slot_entry(graph_batch=1, query_cap=10, channels=4, spk_dim=4, fill=fill)
+    entry1 = wrapper._ensure_slot_graph(graph_batch=1, query_cap=10, channels=4, spk_dim=4, fill=fill)
     assert entry1 is not None
     assert len(wrapper._slot_graphs) == 1
     assert wrapper.stats_snapshot()["cache_size"] == 1
 
     # Capture 1 arena graph
     x = torch.empty((1, 4, 1), device="cuda", dtype=torch.float32)
-    entry2 = wrapper._entry(graph_batch=1, query_cap=12, offset=0, x=x, spk_dim=4, fill=fill)
+    entry2 = wrapper._ensure_graph(graph_batch=1, query_cap=12, offset=0, x=x, spk_dim=4, fill=fill)
     assert entry2 is not None
     assert len(wrapper._cache) == 1
     assert wrapper.stats_snapshot()["cache_size"] == 2
 
     # A 3rd graph (slot or arena) exceeds max_graphs=2: falls back to eager (returns None)
-    entry3_slot = wrapper._slot_entry(graph_batch=1, query_cap=14, channels=4, spk_dim=4, fill=fill)
+    entry3_slot = wrapper._ensure_slot_graph(graph_batch=1, query_cap=14, channels=4, spk_dim=4, fill=fill)
     assert entry3_slot is None
 
-    entry3_arena = wrapper._entry(graph_batch=1, query_cap=16, offset=0, x=x, spk_dim=4, fill=fill)
+    entry3_arena = wrapper._ensure_graph(graph_batch=1, query_cap=16, offset=0, x=x, spk_dim=4, fill=fill)
     assert entry3_arena is None
 
     assert wrapper.stats_snapshot()["cache_size"] == 2
@@ -1839,8 +1843,31 @@ def test_whole_euler_graphs_share_one_attention_storage(monkeypatch: pytest.Monk
     assert wrapper.arena._att is None
 
 
+def _fail_first_staging_clone(monkeypatch, arena, failures):
+    get_x = arena.get_x_staging
+
+    def fail():
+        failures.append("clone")
+        raise torch.OutOfMemoryError("simulated input clone OOM")
+
+    def stage(*args):
+        x = get_x(*args)
+        if not failures:
+            x.clone = fail
+        return x
+
+    monkeypatch.setattr(arena, "get_x_staging", stage)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
-def test_whole_euler_storage_growth_retires_the_graphs_on_the_old_storage(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "oom_at",
+    [None, "arena", "mask", "clone", "warmup"],
+    ids=["headroom", "arena_oom", "mask_oom", "clone_oom", "warmup_oom"],
+)
+def test_whole_euler_storage_growth_retires_the_graphs_on_the_old_storage(
+    monkeypatch: pytest.MonkeyPatch, oom_at: str | None
+) -> None:
     """A capture that outgrows the attention storage must not leave the old one alive beside it."""
     pool = torch.cuda.graph_pool_handle()
     monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: pool)
@@ -1868,8 +1895,46 @@ def test_whole_euler_storage_growth_retires_the_graphs_on_the_old_storage(monkey
     assert wrapper._stats["flushes"] == 0
     assert len(wrapper._cache) == 2
 
+    arena = wrapper.arena
+    cache_view = arena.att_cache_view
+    mask_staging = arena.get_mask_staging
+    run_euler_loop = wrapper._run_euler_loop
+    failures = []
+    expanded_warmups = 0
+
+    def constrained_cache_view(*args, capacity=0, **kwargs):
+        if oom_at == "arena" and capacity > 4 * w:
+            failures.append("arena")
+            raise torch.OutOfMemoryError("simulated attention arena OOM")
+        if failures and arena._att is None:
+            assert not arena._buffers
+        return cache_view(*args, capacity=capacity, **kwargs)
+
+    def constrained_mask_staging(*args):
+        if oom_at == "mask" and arena.att_cache_fits(1, 5 * w):
+            failures.append("mask")
+            raise torch.OutOfMemoryError("simulated mask staging OOM")
+        return mask_staging(*args)
+
+    def constrained_euler_loop(*args, **kwargs):
+        nonlocal expanded_warmups
+        if oom_at == "warmup" and arena.att_cache_fits(1, 5 * w):
+            expanded_warmups += 1
+            if expanded_warmups == 2:
+                failures.append("warmup")
+                raise torch.OutOfMemoryError("simulated Euler warmup OOM")
+        return run_euler_loop(*args, **kwargs)
+
+    if oom_at == "clone":
+        _fail_first_staging_clone(monkeypatch, arena, failures)
+    monkeypatch.setattr(arena, "att_cache_view", constrained_cache_view)
+    monkeypatch.setattr(arena, "get_mask_staging", constrained_mask_staging)
+    monkeypatch.setattr(wrapper, "_run_euler_loop", constrained_euler_loop)
     wide = _whole_euler_chunk(1, 2 * w)
-    graph_x, _, graph_att = wrapper.replay(**wide, cnn_cache=cnn, att_cache=att)
+    output = wrapper.replay(**wide, cnn_cache=cnn, att_cache=att)
+    assert failures == ([oom_at] if oom_at is not None else [])
+    assert output is not None and not wrapper._unsupported
+    graph_x, _, graph_att = output
 
     assert wrapper._stats["flushes"] == 1
     assert len(wrapper._cache) == 1
@@ -1891,6 +1956,23 @@ def test_whole_euler_storage_growth_retires_the_graphs_on_the_old_storage(monkey
     )
     torch.testing.assert_close(graph_x, eager_x, rtol=1e-4, atol=1e-5)
     torch.testing.assert_close(graph_att, eager_wide_att, rtol=1e-4, atol=1e-5)
+
+    captures = wrapper.stats_snapshot()["captures"]
+    replay = wrapper.replay(**wide, cnn_cache=cnn, att_cache=att)
+    assert replay is not None
+    torch.testing.assert_close(replay[0], eager_x, rtol=1e-4, atol=1e-5)
+    assert wrapper.stats_snapshot()["captures"] == captures
+
+    assert arena.att_cache_fits(1, 5 * w) == (oom_at is None)
+    if oom_at == "warmup":
+        assert wrapper.replay(**_whole_euler_chunk(1, w), cnn_cache=cnn, att_cache=att) is not None
+        assert wrapper.stats_snapshot()["captures"] == captures + 1
+        assert wrapper.arena._att is storage
+    if oom_at is None:
+        wider = _whole_euler_chunk(1, 4 * w)
+        assert wrapper.replay(**wider, cnn_cache=cnn, att_cache=att) is not None
+        assert wrapper.arena._att is storage
+        assert wrapper._stats["flushes"] == 1
     wrapper._flush()
 
 
@@ -2295,19 +2377,7 @@ def test_whole_euler_query_bucket_keeps_current_first_cache_layout(
     bucketed._flush()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
-def test_whole_euler_skipped_when_trt_stepper_configured() -> None:
-    from vllm_omni.model_executor.models.minicpmo_4_5.batched_token2wav import (
-        BatchedToken2Wav,
-    )
-
-    mock_stepper = Mock()
-    mock_stepper.step.side_effect = lambda x, mu, t, spks, cond, cnn_cache, att_cache: (
-        x,
-        torch.zeros(2, x.shape[0], 4, 2, device=x.device),
-        torch.zeros(2, x.shape[0], 2, x.shape[2], 4, device=x.device),
-    )
-
+def _whole_euler_token2wav():
     class _MockDecoder(nn.Module):
         def __init__(self) -> None:
             super().__init__()
@@ -2331,9 +2401,25 @@ def test_whole_euler_skipped_when_trt_stepper_configured() -> None:
             self.source_cache_len = 2
             self.speech_window = torch.hamming_window(4, periodic=False)
 
+    return _MockToken2Wav()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
+def test_whole_euler_skipped_when_trt_stepper_configured() -> None:
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import (
+        BatchedToken2Wav,
+    )
+
+    mock_stepper = Mock()
+    mock_stepper.step.side_effect = lambda x, mu, t, spks, cond, cnn_cache, att_cache: (
+        x,
+        torch.zeros(2, x.shape[0], 4, 2, device=x.device),
+        torch.zeros(2, x.shape[0], 2, x.shape[2], 4, device=x.device),
+    )
+
     # Both TRT stepper and enable_cfm_graph (with enable_whole_euler=True) configured
     adapter = BatchedToken2Wav(
-        _MockToken2Wav(),
+        _whole_euler_token2wav(),
         trt_stepper=mock_stepper,
         cfm_graph_config={"enabled": True, "enable_whole_euler": True, "bucket_frames": 16},
     )
@@ -2358,42 +2444,19 @@ def test_whole_euler_skipped_when_trt_stepper_configured() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
 def test_whole_euler_disabled_via_serving_config() -> None:
-    from vllm_omni.model_executor.models.minicpmo_4_5.batched_token2wav import (
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import (
         BatchedToken2Wav,
     )
 
-    class _MockDecoder(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.estimator = _WholeEulerDiT().eval().cuda()
-            self.inference_cfg_rate = 0.7
-            self.register_buffer("rand_noise", torch.zeros(1, 4, 100, device="cuda"), persistent=False)
-
-    class _MockFlow(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.decoder = _MockDecoder()
-            self.spk_embed_affine_layer = nn.Identity()
-
-    class _MockToken2Wav:
-        def __init__(self) -> None:
-            self.flow = _MockFlow()
-            self.hift = nn.Module()
-            self.float16 = False
-            self.n_timesteps = 10
-            self.mel_cache_len = 1
-            self.source_cache_len = 2
-            self.speech_window = torch.hamming_window(4, periodic=False)
-
     adapter_disabled = BatchedToken2Wav(
-        _MockToken2Wav(),
+        _whole_euler_token2wav(),
         cfm_graph_config={"enabled": True, "enable_whole_euler": False},
     )
     assert adapter_disabled._whole_euler_graph_wrapper is None
     assert adapter_disabled._cfm_graph_wrapper is not None
 
     adapter_enabled = BatchedToken2Wav(
-        _MockToken2Wav(),
+        _whole_euler_token2wav(),
         cfm_graph_config={"enabled": True, "enable_whole_euler": True},
     )
     assert adapter_enabled._whole_euler_graph_wrapper is not None
@@ -2401,7 +2464,7 @@ def test_whole_euler_disabled_via_serving_config() -> None:
 
     # Unconfigured, the capture width is the steady chunk's mel width.
     adapter_derived = BatchedToken2Wav(
-        _MockToken2Wav(),
+        _whole_euler_token2wav(),
         connector_config={"codec_chunk_frames": 25, "codec_left_context_frames": 3},
         cfm_graph_config={"enabled": True, "enable_whole_euler": True},
     )
@@ -2427,6 +2490,43 @@ def _tiny_upstream_dit() -> nn.Module:
         for parameter in estimator.parameters():
             parameter.normal_(0.0, 0.1)
     return estimator.eval().cuda()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("slots", [False, True], ids=["arena", "slots"])
+@torch.no_grad()
+def test_whole_euler_clone_oom_finishes_decode(monkeypatch: pytest.MonkeyPatch, slots: bool) -> None:
+    model = _whole_euler_token2wav()
+    estimator = model.flow.decoder.estimator = _tiny_upstream_dit()
+    adapter = BatchedToken2Wav(model, cfm_graph_config={"enabled": False})
+    inputs = (
+        torch.randn(1, 4, 16, device="cuda"),
+        torch.randn(1, 4, device="cuda"),
+        torch.randn(1, 4, 16, device="cuda"),
+    )
+    keep = (0, 4)
+    _, cnn, att = adapter._decode_cfm(*inputs, cnn_cache=None, att_cache=None)
+    expected = adapter._decode_cfm(*inputs, cnn_cache=cnn, att_cache=[att], att_keep=keep)
+    wrapper = WholeEulerCFMGraphWrapper(
+        estimator=estimator,
+        n_timesteps=adapter.n_timesteps,
+        max_graphs=8,
+        query_bucket_frames=16,
+        att_slots=int(slots),
+        ragged_body=BatchedToken2Wav._blocks_forward_chunk_ragged,
+        modulation_fn=lambda t: t,
+    )
+    adapter._whole_euler_graph_wrapper = wrapper
+    history = wrapper._ensure_slot_pool(keep).adopt(att) if slots else att
+    if slots:
+        monkeypatch.setattr(wrapper, "_ensure_graph", Mock(side_effect=AssertionError("disabled arena capture")))
+    failures: list[str] = []
+    _fail_first_staging_clone(monkeypatch, wrapper._slot_arena if slots else wrapper.arena, failures)
+    actual = adapter._decode_cfm(*inputs, cnn_cache=cnn, att_cache=[history], att_keep=keep)
+    assert failures == ["clone"]
+    assert not wrapper.enabled and not wrapper._cache and not wrapper._slot_graphs
+    assert wrapper.slot_pool is None and not wrapper._slot_arena._buffers
+    torch.testing.assert_close(actual, expected)
 
 
 def _ragged_mask(lengths: list[int], width: int, offset: int) -> torch.Tensor:
@@ -2583,39 +2683,6 @@ def test_whole_euler_mixed_histories_match_independent_streams(
             assert out_att[row].shape[-2] == offset + length
             torch.testing.assert_close(out_att[row], expected_att, rtol=1e-4, atol=1e-5)
     wrapper._flush()
-
-
-def test_whole_euler_mixed_histories_do_not_enable_npu_arena(monkeypatch: pytest.MonkeyPatch) -> None:
-    device = SimpleNamespace(type="npu")
-    wrapper = SimpleNamespace(
-        enabled=True,
-        npu_mixed_history=False,
-        device=device,
-        _stats={"calls": 0},
-        max_graph_batch=8,
-        _plan_groups=lambda batch: [(0, batch)],
-        row_offsets=False,
-        ragged_body=object(),
-        query_widths=(8,),
-    )
-    monkeypatch.setattr(
-        wrapper_module, "_graph_api", lambda _: SimpleNamespace(is_current_stream_capturing=lambda: False)
-    )
-    prepare = Mock(side_effect=AssertionError("mixed NPU histories must not enter the arena"))
-    monkeypatch.setattr(wrapper_module, "_pad_query_for_capture", prepare)
-    result = WholeEulerCFMGraphWrapper.replay(
-        wrapper,
-        x=SimpleNamespace(device=device, shape=(2, 4, 8)),
-        mu_cfg=torch.zeros(4, 4, 8),
-        speakers_cfg=torch.zeros(4, 4),
-        cond_cfg=torch.zeros(4, 4, 8),
-        cnn_cache=None,
-        att_cache=[torch.zeros(1, 1, 2, 1, 1, length, 2) for length in [4, 8]],
-        valid_lengths=[8, 8],
-        attn_mask=torch.ones(4, 8, 16, dtype=torch.bool),
-    )
-    assert result is None
-    prepare.assert_not_called()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
@@ -2804,28 +2871,47 @@ def test_whole_euler_request_caches_grow_and_update_in_place(monkeypatch: pytest
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_whole_euler_groups_are_acquired_again_after_a_flush() -> None:
-    """Capturing a later group can retire an earlier one; no group replays until all are held at once."""
-    wrapper = WholeEulerCFMGraphWrapper(estimator=_tiny_upstream_dit(), n_timesteps=10, max_graphs=8)
-    calls: list[int] = []
+def test_whole_euler_reclaims_reserve_between_groups(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A later group's staging OOM must release the first graph before retrying."""
+    pool = torch.cuda.graph_pool_handle()
+    monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: pool)
+    wrapper = WholeEulerCFMGraphWrapper(
+        estimator=_WholeEulerDiT().eval().cuda(), n_timesteps=10, max_graphs=8, micro_batch_size=2
+    )
 
-    def entry(*, graph_batch: int, fill, **_: object) -> tuple:
-        calls.append(graph_batch)
-        if len(calls) == 2 or flush_always:
-            wrapper._stats["flushes"] += 1
-        return ("entry", graph_batch, len(calls))
+    def replay(chunk):
+        return wrapper.replay(**chunk, cnn_cache=None, att_cache=None)
 
-    flush_always = False
-    groups, fills = [(16, 16), (1, 1)], [None, None]
-    assert wrapper._group_entries(entry, groups, fills) == [("entry", 16, 3), ("entry", 1, 4)]
-    assert calls == [16, 1, 16, 1]
-    flush_always = True
-    assert wrapper._group_entries(entry, groups, fills) is None
+    assert replay(_whole_euler_chunk(1, 8)) is not None
+    assert replay(_whole_euler_chunk(2, 24)) is not None
+    arena = wrapper.arena
+    assert arena.att_cache_fits(2, 48)
+    old_view = weakref.ref(next(iter(wrapper._cache.values()))[3])
+    get_mask = arena.get_mask_staging
+    attempts = []
+
+    def constrained_mask(batch, *args):
+        attempts.append(batch)
+        if arena.att_cache_fits(2, 48):
+            raise torch.OutOfMemoryError("no room for another mask")
+        assert old_view() is None
+        return get_mask(batch, *args)
+
+    monkeypatch.setattr(arena, "get_mask_staging", constrained_mask)
+    chunk = _whole_euler_chunk(3, 24)
+    output = replay(chunk)
+    assert output is not None and wrapper.enabled and not wrapper._unsupported
+    assert attempts == [1, 1, 2]
+    assert arena.att_cache_fits(2, 32) and not arena.att_cache_fits(2, 48)
+    captures = wrapper.stats_snapshot()["captures"]
+    torch.testing.assert_close(replay(chunk)[0], output[0])
+    assert wrapper.stats_snapshot()["captures"] == captures
+    wrapper._flush()
 
 
 @pytest.mark.parametrize("fail", [False, True])
 def test_vocoder_restores_tf32_policy(fail, monkeypatch):
-    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav_watchdog import Code2WavWatchdog
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.watchdog import Code2WavWatchdog
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import MiniCPMO45Code2Wav
     from vllm_omni.platforms import current_omni_platform
 

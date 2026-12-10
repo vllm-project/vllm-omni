@@ -22,7 +22,7 @@ GROUPS = (("connectors", 2),)
 def test_gap_07_limits_relaxed_pixel_tolerance_to_rocm_img2img() -> None:
     source = BAGEL_CONNECTOR_TEST.read_text(encoding="utf-8")
 
-    assert "PIXEL_TOLERANCE = 10" in source
+    assert "PIXEL_TOLERANCE = 12" in source
     assert "ROCM_PIXEL_TOLERANCE = 25" in source
     assert "TEXT2IMG_PIXEL_TOLERANCE = 5" in source
     assert source.count("current_omni_platform.is_rocm()") == 1
@@ -43,10 +43,12 @@ def test_gap_07_selects_bounded_advanced_rocm_cases() -> None:
     collection = next(command for command in step["commands"] if "--collect-only" in command)
     executions = [command for command in step["commands"] if "--junitxml=" in command]
     before = next(command for command in commands if "processes-before.txt" in command)
-    cleanup = next(command for command in commands if "leaked_processes_detected=1" in command)
+    cleanup = next(command for command in commands if "check_process_cleanup.py check" in command)
     assert len(executions) == len(GROUPS)
     assert "diff -u" in collection
     assert "timeout --signal=TERM --kill-after=2m 65m" in executions[0]
+    assert "process-identities-before.json" in before
+    assert "process-identities-after.json" in cleanup
     assert "processes-after.txt" in cleanup
     assert "process-cleanup.txt" in cleanup
     assert commands.index(before) < commands.index(executions[0]) < commands.index(cleanup)

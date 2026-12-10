@@ -8,6 +8,7 @@ import math
 import time
 from collections import Counter
 from collections.abc import Mapping
+from copy import copy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -18,7 +19,9 @@ from vllm.distributed.kv_transfer.kv_transfer_state import ensure_kv_transfer_in
 from vllm.logger import init_logger
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, KVConnectorOutput
+
+from vllm_omni.diffusion.diffusion_kv.layout import adopt_kv_cache_layout
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
@@ -66,6 +69,35 @@ def native_prefetch_enabled(od_config: OmniDiffusionConfig) -> bool:
     return True
 
 
+def _post_forward(active_connector: ActiveKVConnector, finished_req_ids: set[str]) -> KVConnectorOutput:
+    """Run ``post_forward`` and collect the transfer results it produced.
+
+    With ``supports_transfer_polling`` connectors, vLLM 0.35 holds completions
+    inside ``ActiveKVConnector`` and returns a virtually empty output; the
+    step's ``ModelRunnerOutput`` takes them later. Omni's synchronous callers
+    have no such output, so take the held results here through the public
+    ``transfer_results_taker()`` API.
+    """
+    output = active_connector.post_forward(finished_req_ids)
+    if output is None:  # disabled connector
+        output = KVConnectorOutput()
+    make_taker = getattr(active_connector, "transfer_results_taker", None)
+    take = make_taker() if callable(make_taker) else None
+    if take is None:  # not polling, or a pre-0.35 connector
+        return output
+    # Never hand the shared empty singleton to the taker: it writes to it.
+    holder = copy(EMPTY_MODEL_RUNNER_OUTPUT)
+    holder.kv_connector_output = output
+    take(holder)
+    return output if holder.kv_connector_output is None else holder.kv_connector_output
+
+
+def _failed_receives(output: KVConnectorOutput) -> set[str]:
+    # Absent on connector outputs older than vLLM 0.35 and on loose fakes.
+    failed = getattr(output, "failed_recving", None)
+    return set(failed) if isinstance(failed, (set, frozenset, list, tuple)) else set()
+
+
 @dataclass
 class KVReceiveProgress:
     """Rank-local state survives consumption of Mooncake completion events."""
@@ -94,7 +126,11 @@ class KVReceiveProgress:
         while True:
             # post_forward also consumes get_finished(); always retain its
             # events, including completions for a request not required yet.
-            result = active_connector.post_forward(output.kv_finished_request_ids)
+            result = _post_forward(active_connector, output.kv_finished_request_ids)
+            # A failed receive is also reported as finished; never credit it.
+            failed = self.submitted & _failed_receives(result)
+            if failed:
+                raise RuntimeError(f"Diffusion KV connector failed to receive remote pages for {sorted(failed)}")
             # Cancelling a request before admission can send a zero-page
             # notification to release its producer. Its late acknowledgement
             # has no receive reservation and must not become a leaked record.
@@ -239,6 +275,8 @@ def init_worker_kv_connector(vllm_config: VllmConfig, kv_cache_config: KVCacheCo
 
     if vllm_config.kv_transfer_config is None:
         return
+    # Native connectors read the layout before the runner allocates KV pages.
+    adopt_kv_cache_layout(vllm_config, kv_cache_config)
     import vllm.distributed.parallel_state as parallel_state
 
     from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
@@ -276,8 +314,10 @@ def shutdown_kv_connector(*, scheduler_connector: KVConnectorBase_V1 | None = No
 def prepare_kv_requests(requests: tuple[DiffusionKVRequest, ...], params: Mapping[str, Any]) -> None:
     for request in requests:
         request.kv_transfer_params = dict(params)
-        num_tokens = min(len(request.prompt_token_ids), params["num_transfer_tokens"])
-        request.prompt_token_ids = request.prompt_token_ids[:num_tokens]
+        token_ids = request.prompt_token_ids
+        assert token_ids is not None, "Native KV transfer requires prompt token IDs"
+        num_tokens = min(len(token_ids), params["num_transfer_tokens"])
+        request.prompt_token_ids = token_ids[:num_tokens]
         request.num_prompt_tokens = num_tokens
 
 
@@ -297,6 +337,11 @@ def install_mooncake_cfg_fanout(connector: KVConnectorBase_V1) -> None:
     if worker is None or worker.is_kv_consumer or getattr(worker, "_omni_cfg_fanout_installed", False):
         return
     build_transfer_params = worker._build_transfer_params
+    # SendBlockMeta is a slots dataclass at this pin, so the per-ticket row
+    # marker can no longer ride on it. Keep it in a side dict keyed by the
+    # transfer id and prune entries whose ticket upstream no longer tracks
+    # (completion or expiry), matching the lifecycle the attribute had.
+    marked_rows: dict[str, int] = {}
 
     async def build_with_fanout(ready_reqs, agent_meta, local_regions, remote_regions):
         # commit_kv_load registers all rows before build_connector_meta. Thus
@@ -307,7 +352,7 @@ def install_mooncake_cfg_fanout(connector: KVConnectorBase_V1) -> None:
         tickets = {send_meta.transfer_id: send_meta for _, send_meta in ready_reqs}
         for transfer_id, send_meta in tickets.items():
             rows = rows_per_ticket[transfer_id]
-            previous = getattr(send_meta, "_omni_cfg_rows", None)
+            previous = marked_rows.get(transfer_id)
             if rows < 1 or (previous is not None and previous != rows):
                 # Use the upstream transfer-error path: it decrements sending
                 # without incrementing sent, so a malformed rank cannot free
@@ -316,10 +361,12 @@ def install_mooncake_cfg_fanout(connector: KVConnectorBase_V1) -> None:
         # No await between checking and updating: all handlers run on the
         # sender loop. The marker belongs to the ticket, not to a request-global
         # variable; it disappears with the upstream ticket on completion/expiry.
+        for transfer_id in [tid for tid in marked_rows if tid not in worker.reqs_need_send and tid not in tickets]:
+            del marked_rows[transfer_id]
         for transfer_id, send_meta in tickets.items():
-            if getattr(send_meta, "_omni_cfg_rows", None) is None:
+            if transfer_id not in marked_rows:
                 send_meta.need_send *= rows_per_ticket[transfer_id]
-                send_meta._omni_cfg_rows = rows_per_ticket[transfer_id]
+                marked_rows[transfer_id] = rows_per_ticket[transfer_id]
         return await build_transfer_params(ready_reqs, agent_meta, local_regions, remote_regions)
 
     worker._build_transfer_params = build_with_fanout  # type: ignore[method-assign]
@@ -365,8 +412,8 @@ def commit_kv_load(
             transfer_tokens = request.kv_transfer_params["num_transfer_tokens"]
         prefix_blocks = KVCacheBlocks(
             tuple(
-                group[: (transfer_tokens + spec.kv_cache_spec.block_size - 1) // spec.kv_cache_spec.block_size]
-                for group, spec in zip(blocks.blocks, manager.kv_cache_config.kv_cache_groups, strict=True)
+                group[: (transfer_tokens + kv_cache_group.block_size - 1) // kv_cache_group.block_size]
+                for group, kv_cache_group in zip(blocks.blocks, manager.kv_cache_config.kv_cache_groups, strict=True)
             )
         )
         allocations.append((request, prefix_blocks, num_tokens))
@@ -405,12 +452,15 @@ def wait_for_kv_load(
     pending = set(scheduler_output.kv_transfer_request_ids)
     finished_ids = scheduler_output.kv_finished_request_ids
     if not pending:
-        output = active_connector.post_forward(finished_ids)
+        output = _post_forward(active_connector, finished_ids)
+        if failed := _failed_receives(output):
+            raise RuntimeError(f"Diffusion KV connector failed to receive remote pages for {sorted(failed)}")
         if output.invalid_block_ids:
             raise RuntimeError("Diffusion KV connector reported invalid remote pages")
         return output
 
-    received, sent = set(), set()
+    received: set[str] = set()
+    sent: set[str] = set()
     deadline = time.monotonic() + timeout
     while True:
         finished_sending, finished_recving = connector.get_finished(finished_ids)
@@ -426,7 +476,11 @@ def wait_for_kv_load(
             # completion; Scheduler quarantines the remaining destination pages.
             break
         time.sleep(0.001)
-    output = active_connector.post_forward(finished_ids)
+    output = _post_forward(active_connector, finished_ids)
+    # get_finished() above reports a failed receive as finished; the failure
+    # itself only arrives with the transfer results collected here.
+    if failed := _failed_receives(output):
+        raise RuntimeError(f"Diffusion KV connector failed to receive remote pages for {sorted(failed)}")
     output.finished_sending = sent | (output.finished_sending or set())
     output.finished_recving = received | (output.finished_recving or set())
     if output.invalid_block_ids:

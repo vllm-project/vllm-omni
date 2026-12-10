@@ -108,6 +108,26 @@ def _prompt_builder() -> Qwen3TTSPromptEmbedsBuilder:
 
 
 @pytest.mark.cpu
+def test_precomputed_text_ids_skip_tokenizer_load(mocker):
+    builder = _prompt_builder()
+    builder._text_tokenizer = None
+    ids = list(range(12))
+    tokenizer = mocker.Mock(return_value={"input_ids": torch.tensor([ids])})
+    load = mocker.patch("transformers.AutoTokenizer.from_pretrained", return_value=tokenizer)
+    request = {"text": ["hello"], "speaker": ["Vivian"]}
+
+    precomputed = builder.build_prompt_embeds(
+        task_type="CustomVoice", info_dict={**request, PRECOMPUTED_TEXT_IDS_KEY: [ids]}
+    )
+    load.assert_not_called()
+
+    from_text = builder.build_prompt_embeds(task_type="CustomVoice", info_dict=request)
+    load.assert_called_once()
+    tokenizer.assert_called_once()
+    torch.testing.assert_close(precomputed, from_text)
+
+
+@pytest.mark.cpu
 @pytest.mark.parametrize("task_type", ["CustomVoice", "VoiceDesign"])
 @pytest.mark.parametrize("non_streaming", [False, True])
 @pytest.mark.parametrize("instruct", ["Speak calmly", ""])

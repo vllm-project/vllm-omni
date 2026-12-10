@@ -28,7 +28,7 @@ def _runner_output(sampled_token_ids: list[list[int]]) -> SimpleNamespace:
         num_nans_in_logits=None,
         kv_connector_output=None,
         cudagraph_stats=None,
-        req_id_to_index={req_id: i for i, req_id in enumerate(req_ids)},
+        req_ids=req_ids,
         routed_experts=None,
     )
 
@@ -44,7 +44,12 @@ def test_spec_decode_bookkeeping_keeps_per_request_accepted_counts() -> None:
     scheduler = _make_scheduler_stub(requests)
     _bind_request_lifecycle(scheduler, update_request=lambda _request, token_ids: (token_ids, False))
     stats = []
-    scheduler.make_spec_decoding_stats = lambda _stats, **kwargs: (stats.append(kwargs), _stats)[1]
+
+    def record_stats(current_stats, **kwargs):
+        stats.append(kwargs)
+        return current_stats
+
+    scheduler.make_spec_decoding_stats = record_stats
 
     scheduler_output = SimpleNamespace(
         num_scheduled_tokens={"r0": 4, "r1": 2},
@@ -57,10 +62,11 @@ def test_spec_decode_bookkeeping_keeps_per_request_accepted_counts() -> None:
         _runner_output([[10, 11, 12, 13], [20, 21]]),
     )
 
-    assert [(item["request_id"], item["num_accepted_tokens"]) for item in stats] == [
-        ("r0", 3),
-        ("r1", 1),
-    ]
+    # Pinned upstream (eff4de9be3) retired the ``request_id`` kwarg of
+    # ``make_spec_decoding_stats``; per-request bookkeeping is preserved by
+    # calling it once per request inside the update loop, so assert the
+    # per-request accepted-count sequence instead.
+    assert [item["num_accepted_tokens"] for item in stats] == [3, 1]
     assert [output.new_token_ids for output in outputs[0].outputs] == [[10, 11, 12, 13], [20, 21]]
 
 

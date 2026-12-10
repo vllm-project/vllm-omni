@@ -3,6 +3,7 @@
 # Copyright 2025 The Qwen team.
 """Stage input processor for Qwen3 Omni MoE: Thinker → Talker transition."""
 
+import hashlib
 import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -36,13 +37,9 @@ from vllm_omni.model_executor.stage_input_processors.tts_utils import (
 
 logger = logging.getLogger(__name__)
 
-# Pooling output layer indices (semantic names for clarity)
-# Actual layer indices are integers; these functions provide semantic access
-# Per-model REPLACE-keys for the full-payload accumulator.  Keys in this
-# set use REPLACE semantics (subsequent emissions discard prior chunks)
-# instead of CONCAT.  qwen3-omni currently has none — model_outputs is
-# not emitted by the thinker/talker forward.
-_FULL_PAYLOAD_REPLACE_KEYS: frozenset[str] = frozenset()
+# The Thinker emits one request-scoped embedding for each TTS special token.
+# Keep a single value per key when replaying or appending Thinker outputs.
+_FULL_PAYLOAD_REPLACE_KEYS: frozenset[str] = frozenset({"embed.tts_bos", "embed.tts_eos", "embed.tts_pad"})
 
 _QWEN3_CODEC_CODEBOOK_SIZE = 2048
 _QWEN3_CODEC_PAD_TOKEN_ID = 4196
@@ -72,11 +69,17 @@ def _get_embedding_layer_index() -> int:
 
 
 def _get_hf_config(transfer_manager: Any) -> PretrainedConfig:
-    if hasattr(transfer_manager, "_get_model_config"):
-        mc = transfer_manager._get_model_config()
-    else:
+    get_model_config = getattr(transfer_manager, "_get_model_config", None)
+    mc = get_model_config() if callable(get_model_config) else None
+    if mc is None:
         mc = getattr(transfer_manager, "config", None)
-    return mc.hf_config
+    for name in ("hf_config", "_qwen3_omni_handoff_config"):
+        config = getattr(mc, name, None)
+        talker = getattr(config, "talker_config", None)
+        accept_layer = getattr(talker, "accept_hidden_layer", None)
+        if isinstance(accept_layer, int) and not isinstance(accept_layer, bool):
+            return config
+    raise ValueError("Qwen3-Omni Talker handoff config is missing talker_config with an integer accept_hidden_layer")
 
 
 def _get_accept_hidden_layer_index(transfer_manager: Any) -> int:
@@ -504,6 +507,85 @@ def _get_streaming_codec_delta_len(
 # =========================
 
 
+def _resumable_dflash_talker_chunk(
+    manager: Any,
+    request: OmniEngineCoreRequest,
+    embed: Mapping[str, Any],
+    rows: torch.Tensor,
+    hidden: torch.Tensor | None,
+    *,
+    decode_span: bool,
+    committed_ids: list[int],
+    new_token_ids: Iterable[int] | None,
+    is_finished: bool,
+) -> OmniPayloadStruct | None:
+    """Translate inline verifier rows using the active segment's prompt boundary."""
+    req_id = request.external_req_id
+    pending = manager._pending_streaming_prefills
+    if not decode_span:
+        assert hidden is not None
+        saved = pending.get(req_id)
+        if saved is None:
+            _clear_tool_speech_cut(manager, req_id)
+            saved = OmniPayloadStruct(
+                embed=EmbeddingsStruct(
+                    prefill=rows.detach().cpu(),
+                    tts_bos=_as_tensor_or_none(embed.get("tts_bos")),
+                    tts_eos=_as_tensor_or_none(embed.get("tts_eos")),
+                    tts_pad=_as_tensor_or_none(embed.get("tts_pad")),
+                ),
+                hidden_states=HiddenStatesStruct(output=hidden.detach().cpu()),
+                speaker=extract_speaker_from_request(request),
+                language=extract_language_from_request(request),
+            )
+            pending[req_id] = saved
+        else:
+            saved.embed.prefill = torch.cat((saved.embed.prefill, rows.detach().cpu()))
+            saved.hidden_states.output = torch.cat((saved.hidden_states.output, hidden.detach().cpu()))
+        if is_finished:
+            # No decode step follows a segment that ends on its prefill sample.
+            pending.pop(req_id, None)
+        return None
+
+    if rows.shape[0] != len(committed_ids):
+        raise RuntimeError(f"Committed token/embedding mismatch for request {req_id}")
+    saved = pending.pop(req_id, None)
+    if _tool_speech_is_cut(manager, req_id):
+        return None
+    kept = len(_token_id_list(new_token_ids)) + (saved is not None)
+    if is_finished:
+        # The segment's final sampled token is dropped at resume.
+        kept = max(0, kept - 1)
+    ids = committed_ids[:kept]
+    end = spoken_span_end(ids, 0, len(ids))
+    if end < len(ids):
+        _mark_tool_speech_cut(manager, req_id)
+    ids = ids[:end]
+    rows = rows[:end].detach().cpu()
+    if not ids:
+        return None
+    if saved is not None:
+        prompt = list(request.prompt_token_ids[-saved.embed.prefill.shape[0] :])
+        saved.embed.prefill = torch.cat((saved.embed.prefill, rows[:1]))
+        saved.embed.decode = rows[1:]
+        saved.ids = IdsStruct(prompt=prompt, all=prompt + ids[:1])
+        saved.meta = MetaStruct(
+            resumable=True,
+            replace_streaming_prompt=True,
+            num_processed_tokens=0,
+            decode_flag=False,
+            decode_span=True,
+            committed_token_count=len(ids),
+            next_stage_prompt_len=_compute_talker_prompt_ids_length(cast(OmniPayload, to_dict(saved)), device="cpu"),
+        )
+        return saved
+    return OmniPayloadStruct(
+        meta=MetaStruct(resumable=True, decode_span=True, committed_token_count=len(ids)),
+        embed=EmbeddingsStruct(decode=rows),
+        ids=IdsStruct(output=ids),
+    )
+
+
 def thinker2talker_async_chunk(
     transfer_manager: Any,
     multimodal_output: OmniPayload | dict[str, Any],
@@ -545,7 +627,8 @@ def thinker2talker_async_chunk(
             )
 
     embedding_idx = _get_embedding_layer_index()
-    accept_hidden_idx = _get_accept_hidden_layer_index(transfer_manager)
+    hf_config = _get_hf_config(transfer_manager)
+    accept_hidden_idx = int(hf_config.talker_config.accept_hidden_layer)
 
     # Remap numeric layer indices to semantic keys; use explicit None checks
     # because multi-element tensors raise on boolean evaluation.
@@ -573,6 +656,19 @@ def thinker2talker_async_chunk(
             thinker_hid is not None,
         )
         return None
+    if getattr(transfer_manager, "uses_dflash", False) is True and request.resumable:
+        return _resumable_dflash_talker_chunk(
+            transfer_manager,
+            request,
+            thinker_embed,
+            thinker_emb,
+            thinker_hid,
+            decode_span=decode_span,
+            committed_ids=committed_ids,
+            new_token_ids=new_token_ids,
+            is_finished=is_finished,
+        )
+
     speaker = extract_speaker_from_request(request)
     language = extract_language_from_request(request)
 
@@ -597,13 +693,17 @@ def thinker2talker_async_chunk(
             committed_ids = expected
             thinker_emb = thinker_emb[: len(expected)]
         else:
-            # The scheduler may cut a verifier result at EOS or the length limit.
+            # The scheduler or native worker ledger can end a verifier span
+            # early. Native snapshots omit the full history after the first put.
+            if new_token_ids is None:
+                new_token_ids = getattr(request, "sampled_token_ids", None)
             if new_token_ids is not None:
                 scheduled_count = len(_token_id_list(new_token_ids)) + (chunk_id == 0)
                 committed_ids = committed_ids[:scheduled_count]
                 thinker_emb = thinker_emb[:scheduled_count]
-            token_start = max(0, len(output_ids) - len(committed_ids)) if output_ids else 0
-            if is_finished and not getattr(request, "resumable", False):
+            output_count = int(getattr(request, "output_token_count", len(output_ids)))
+            token_start = max(0, output_count - len(committed_ids))
+            if (is_finished or getattr(request, "output_stopped", False)) and not request.resumable:
                 committed_ids = committed_ids[:-1]
                 thinker_emb = thinker_emb[:-1]
         spoken_end = spoken_span_end(committed_ids, 0, len(committed_ids))
@@ -636,6 +736,8 @@ def thinker2talker_async_chunk(
                     embed=EmbeddingsStruct(
                         prefill=torch.cat((saved_prefill, thinker_emb[:1].detach().cpu()), dim=0),
                         decode=thinker_emb[1:].detach().cpu(),
+                        decode_token_start=token_start + 1,
+                        decode_token_end=token_end,
                         tts_bos=saved["embed"].get("tts_bos"),
                         tts_eos=saved["embed"].get("tts_eos"),
                         tts_pad=saved["embed"].get("tts_pad"),
@@ -668,6 +770,7 @@ def thinker2talker_async_chunk(
         )
 
     if chunk_id == 0:
+        assert thinker_hid is not None
         all_token_ids = _ensure_list(request.all_token_ids)
         prompt_token_ids = _ensure_list(request.prompt_token_ids)
         payload = OmniPayloadStruct(
@@ -733,7 +836,7 @@ def thinker2talker_async_chunk(
                 payload.embed.prefill,
                 payload.hidden_states.output,
                 prompt_token_ids,
-                _get_hf_config(transfer_manager),
+                hf_config,
             )
             payload.hidden_states = None
             payload.meta.prefill_holds_accept_hidden = True
@@ -783,9 +886,29 @@ def thinker2talker_async_chunk(
             )
             return None
         meta = MetaStruct(finished=torch.tensor(is_finished, dtype=torch.bool))
+        # Only the explicitly published sample is a static text embedding
+        # for the ID sampled on this step. Layer captures can refer to the
+        # preceding token, prompt data, or a speculative span.
+        decode = thinker_emb.detach().cpu()
+        cache_keys = None
+        producer_config = getattr(transfer_manager, "vllm_config", None)
+        if (
+            sampled_stream
+            and producer_config is not None
+            and producer_config.weight_transfer_config is None
+            and producer_config.lora_config is None
+        ):
+            connector_cfg = getattr(getattr(transfer_manager, "connector", None), "config", {}) or {}
+            extra = connector_cfg.get("extra", connector_cfg) if isinstance(connector_cfg, dict) else {}
+            sample_ids = getattr(request, "sampled_token_ids", None)
+            if extra.get("talker_text_projection_cache") is True and isinstance(sample_ids, list):
+                if len(sample_ids) == 1 and sample_ids[0] == getattr(request, "last_output_token_id", None):
+                    # A stage-local reload can change this row without notifying the Talker.
+                    raw = decode.contiguous().view(torch.uint8).numpy()
+                    cache_keys = [f"{decode.dtype}:{hashlib.sha256(raw).hexdigest()}"]
         payload = OmniPayloadStruct(
             meta=meta,
-            embed=EmbeddingsStruct(decode=thinker_emb.detach().cpu()),
+            embed=EmbeddingsStruct(decode=decode, decode_projection_keys=cache_keys),
             speaker=speaker,
             language=language,
         )
@@ -842,28 +965,14 @@ def thinker2talker_full_payload(
     if pooling_output.get("meta.decode_span", False):
         # Inline verifier payloads include all accepted samples, even those
         # past EOS/stop/length limits. Full-payload flush supplies the final
-        # scheduler history; fence rows to it before removing the terminal row.
+        # scheduler history; fence rows to it.
         thinker_emb = thinker_emb[: len(all_token_ids)]
 
-    model_config = (
-        transfer_manager._get_model_config()
-        if hasattr(transfer_manager, "_get_model_config")
-        else getattr(transfer_manager, "config", None)
-    )
     # MRv2 fences outputs at the step that samples the stop token. Captured
     # rows describe that step's INPUT, so its last row is still spoken text,
-    # not the sampled stop. V1's full-payload path retains its terminal row.
-    # Preserve V1's trimming, but do not delete MRv2's last word (or its only
-    # word for a one-token answer).
-    trim_terminal_row = not getattr(model_config, "use_v2_model_runner", False)
-    if trim_terminal_row and isinstance(thinker_emb, torch.Tensor) and thinker_emb.shape[0] > 1:
-        thinker_emb_prefill = thinker_emb[:-1]
-    else:
-        thinker_emb_prefill = thinker_emb
-    if trim_terminal_row and isinstance(thinker_hid, torch.Tensor) and thinker_hid.shape[0] > 1:
-        thinker_hid_prefill = thinker_hid[:-1]
-    else:
-        thinker_hid_prefill = thinker_hid
+    # not the sampled stop; keep it.
+    thinker_emb_prefill = thinker_emb
+    thinker_hid_prefill = thinker_hid
 
     emb_rows = int(thinker_emb_prefill.shape[0]) if isinstance(thinker_emb_prefill, torch.Tensor) else 0
     hid_rows = int(thinker_hid_prefill.shape[0]) if isinstance(thinker_hid_prefill, torch.Tensor) else 0
@@ -1063,13 +1172,18 @@ def talker2code2wav_async_chunk(
             codes=CodesStruct(audio=codes),
             meta=MetaStruct(
                 first_audio=torch.tensor(first_audio and chunk_id == 0),
+                chunk_seq=chunk_id if cfg.get("codec_state_slots") else None,
                 left_context_size=left_context_size,
                 finished=torch.tensor(is_finished, dtype=torch.bool),
             ),
         )
 
+    # Codec history and the ramp cursor both restart at each input segment.
+    # The transport chunk ID stays monotonic for the lifetime of the request.
+    segment_counts = getattr(transfer_manager, "ramp_chunk_count", None)
+    segment_chunk_id = chunk_id if segment_counts is None else segment_counts.get(request_id, 0)
     if configured_initial_chunk_size > 0:
-        if chunk_id == 0:
+        if segment_chunk_id == 0:
             chunk_size_config = configured_initial_chunk_size
         else:
             length -= configured_initial_chunk_size
@@ -1083,7 +1197,7 @@ def talker2code2wav_async_chunk(
 
     context_length = chunk_length if chunk_length != 0 else chunk_size_config
     # ensure left context does not exceed available length
-    if configured_initial_chunk_size > 0 and chunk_id == 1:
+    if configured_initial_chunk_size > 0 and segment_chunk_id == 1:
         left_context_size = configured_initial_chunk_size
         end_index = length + configured_initial_chunk_size
     else:
@@ -1098,6 +1212,8 @@ def talker2code2wav_async_chunk(
         codes=CodesStruct(audio=codes),
         meta=MetaStruct(
             first_audio=torch.tensor(first_audio and chunk_id == 0),
+            chunk_seq=chunk_id if cfg.get("codec_state_slots") else None,
+            is_segment_start=segment_chunk_id == 0 if cfg.get("codec_state_slots") else None,
             left_context_size=left_context_size,
             finished=torch.tensor(is_finished, dtype=torch.bool),
         ),

@@ -191,6 +191,9 @@ def install() -> None:
         orig_init(self, size, dtype, device, max_concurrency, uva_instead_of_gpu)
         self._np_dtype = torch.empty((), dtype=dtype).numpy().dtype
         self._staged_len = 0
+        # Upstream stages contents into an array.array; omni's stage_write
+        # appends list/ndarray chunks, so restore the list shape here.
+        self._staged_write_contents = []
         if self.write_contents is None:
             self.write_contents = pool_cls(1, dtype=dtype, max_concurrency=self.max_concurrency)
 
@@ -316,11 +319,16 @@ def install() -> None:
         for t in tensors:
             t.clear_staged_writes()
 
-    def init_prefill_positions(self, req_idx, model, prefill_token_ids, mm_features) -> None:
+    def init_prefill_positions(self, req_idx, model, prefill_token_ids, mm_features, position_delta=None) -> None:
         prefill_positions, delta = model.get_mrope_input_positions(prefill_token_ids, mm_features)
-        self.prefill_delta.np[req_idx] = delta
         if isinstance(prefill_positions, torch.Tensor):
             prefill_positions = prefill_positions.detach().cpu().numpy()
+        if position_delta is not None and not mm_features:
+            # Same as upstream RopeState.init_prefill_positions: shift text-only
+            # positions by the delta a P/D prefill instance reported (clamped at zero).
+            prefill_positions = np.clip(prefill_positions + position_delta, 0, None)
+            delta = position_delta
+        self.prefill_delta.np[req_idx] = delta
         for i in range(self.num_dims):
             self.prefill_positions.stage_write(self.num_dims * req_idx + i, 0, prefill_positions[i])
 

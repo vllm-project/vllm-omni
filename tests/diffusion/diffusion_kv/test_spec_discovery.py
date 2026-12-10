@@ -8,11 +8,14 @@ from unittest.mock import Mock
 import pytest
 import torch
 from torch import nn
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.config import CacheConfig, KVTransferConfig, VllmConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 import vllm_omni.diffusion.worker.diffusion_worker as diffusion_worker_module
+from tests.helpers.kv_groups import full_attention_group
 from tests.helpers.kv_layout import build_kv_cache_tensor, layout_for_backend
-from vllm_omni.diffusion.attention.layer import Attention
+from vllm_omni.diffusion.attention.layer import Attention, DiffusionFullAttentionSpec
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
@@ -59,7 +62,7 @@ def _attention(*, enabled: bool, prefix: str = "image_attention") -> Attention:
 
 def _runner(attention: Attention) -> DiffusionModelRunner:
     runner = object.__new__(DiffusionModelRunner)
-    runner.od_config = SimpleNamespace(diffusion_kv_mode=DiffusionKVCacheMode.PAGED_SCHEDULER)
+    runner.od_config = SimpleNamespace(diffusion_kv_mode=DiffusionKVCacheMode.PAGED_SCHEDULER, kv_transfer_config=None)
     runner.vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(block_size=4),
         model_config=SimpleNamespace(dtype=torch.float16),
@@ -76,7 +79,9 @@ def test_runner_discovers_native_spec_from_loaded_attention() -> None:
 
     assert set(specs) == {"image_attention"}
     spec = specs["image_attention"]
-    assert isinstance(spec, FullAttentionSpec)
+    # Upstream #61452 retired DiffusionFullAttentionSpec; an opted-in diffusion layer
+    # resolves the omni-local full-attention geometry instead.
+    assert isinstance(spec, DiffusionFullAttentionSpec)
     assert spec.block_size == 4
     assert spec.num_kv_heads == 2
     assert spec.head_size == 8
@@ -117,7 +122,7 @@ def test_runner_retains_matching_rank_local_config() -> None:
     config = KVCacheConfig(
         num_blocks=8,
         kv_cache_tensors=[build_kv_cache_tensor(spec, 8, ["image_attention"])],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["image_attention"], kv_cache_spec=spec)],
+        kv_cache_groups=[full_attention_group(["image_attention"], spec)],
     )
 
     runner.set_kv_cache_config(config)
@@ -131,34 +136,52 @@ def test_runner_rejects_rank_local_config_for_different_layers() -> None:
     config = KVCacheConfig(
         num_blocks=8,
         kv_cache_tensors=[build_kv_cache_tensor(spec, 8, ["other_attention"])],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["other_attention"], kv_cache_spec=spec)],
+        kv_cache_groups=[full_attention_group(["other_attention"], spec)],
     )
 
     with pytest.raises(ValueError, match="layer mismatch"):
         runner.set_kv_cache_config(config)
 
 
-def test_worker_selects_its_rank_local_config(monkeypatch) -> None:
+@pytest.mark.parametrize("worker_layout", [None, "LBNHC"])
+def test_worker_selects_its_rank_local_config(mocker, worker_layout) -> None:
     worker = object.__new__(DiffusionWorker)
     worker.rank = 1
-    worker.od_config = SimpleNamespace(num_gpus=2)
-    worker.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(max_model_len=None),
-        cache_config=SimpleNamespace(num_gpu_blocks=None),
-        kv_transfer_config=SimpleNamespace(kv_connector="MooncakeConnector", engine_id="dit-engine-1"),
+    worker.od_config = mocker.Mock(num_gpus=2)
+    worker.vllm_config = mocker.Mock(
+        spec=VllmConfig,
+        model_config=mocker.Mock(max_model_len=None),
+        cache_config=CacheConfig(),
+        parallel_config=mocker.Mock(prefill_context_parallel_size=1),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MooncakeConnector", kv_role="kv_consumer", engine_id="dit-engine-1"
+        ),
     )
+    worker.vllm_config.cache_config.kv_cache_layout = worker_layout
     worker._maybe_get_memory_pool_context = lambda _tag: nullcontext()
-    worker.model_runner = SimpleNamespace(set_kv_cache_config=lambda config: setattr(worker, "installed", config))
-    configs = [SimpleNamespace(num_blocks=4), SimpleNamespace(num_blocks=8)]
-    ensure_initialized = Mock()
-    monkeypatch.setattr(
-        "vllm_omni.diffusion.diffusion_kv.kv_connector.ensure_kv_transfer_initialized",
-        ensure_initialized,
+    worker.model_runner = mocker.Mock(spec=DiffusionModelRunner)
+    configs = [KVCacheConfig(num_blocks=n, kv_cache_tensors=[], kv_cache_groups=[]) for n in (4, 8)]
+    for config in configs:
+        config.kv_cache_layout = "LBHNC"
+
+    def initialize(vllm_config, kv_cache_config):
+        # vLLM 0.34 Mooncake reads this before the runner allocates KV pages.
+        assert vllm_config.cache_config.get_resolved_kv_cache_layout() is KVCacheLayout.LBHNC
+
+    ensure_initialized = mocker.patch(
+        "vllm_omni.diffusion.diffusion_kv.kv_connector.ensure_kv_transfer_initialized", side_effect=initialize
     )
+
+    if worker_layout is not None:
+        with pytest.raises(ValueError, match="disagrees with the layout resolved by the control plane"):
+            worker.set_kv_cache_configs(configs, 64)
+        ensure_initialized.assert_not_called()
+        worker.model_runner.set_kv_cache_config.assert_not_called()
+        return
 
     worker.set_kv_cache_configs(configs, 64)
 
-    assert worker.installed is configs[1]
+    worker.model_runner.set_kv_cache_config.assert_called_once_with(configs[1])
     ensure_initialized.assert_called_once_with(worker.vllm_config, configs[1])
     assert worker.vllm_config.model_config.max_model_len == 64
     assert worker.vllm_config.cache_config.num_gpu_blocks == 8

@@ -9,7 +9,7 @@ import math
 import os
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Iterable, Iterator, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -25,10 +25,11 @@ from transformers import AutoTokenizer, UMT5EncoderModel
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import AutoWeightsLoader
 
-from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.data import ARDiffusionChunkMetadata, DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
 from vllm_omni.diffusion.distributed.autoencoders.wan_decoder_fast_path import install_wan_decoder_fast_path
 from vllm_omni.diffusion.distributed.autoencoders.wan_spatial_shard import install_wan_spatial_shard_decode
+from vllm_omni.diffusion.distributed.ulysses_transport import require_default_ulysses_transport
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.interaction.mixin import InteractionMixin
 from vllm_omni.diffusion.interaction.modality_handlers.camera import CameraSession
@@ -69,7 +70,9 @@ from vllm_omni.diffusion.models.schedulers import FlowUniPCMultistepScheduler
 from vllm_omni.diffusion.models.utils import _load_json
 from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import load_transformer_config, retrieve_latents
 from vllm_omni.diffusion.offloader.config import (
+    TEXT_ENCODER_COMPONENT,
     OffloadStrategy,
+    resolve_offload,
     resolve_offload_strategy,
 )
 from vllm_omni.diffusion.offloader.sequential_backend import sequential_offload_component
@@ -90,7 +93,6 @@ from vllm_omni.experimental.ar_diffusion.streaming_decode import (
     WanStreamingDecoder,
 )
 from vllm_omni.experimental.ar_diffusion.tick_protocol import (
-    ARDiffusionChunkMetadata,
     ARDiffusionTickRequest,
 )
 
@@ -271,20 +273,18 @@ def _validate_parallel_config(od_config: OmniDiffusionConfig) -> None:
     ring_degree = getattr(parallel_config, "ring_degree", 1) or 1
     allgather_degree = getattr(parallel_config, "allgather_degree", 1) or 1
     ulysses_mode = getattr(parallel_config, "ulysses_mode", "strict")
-    ulysses_a2a_permute = bool(getattr(parallel_config, "ulysses_a2a_permute", False))
     if (
         sequence_parallel_size != ulysses_degree
         or ring_degree != 1
         or allgather_degree != 1
         or ulysses_mode != "strict"
-        or ulysses_a2a_permute
     ):
         raise NotImplementedError(
-            "LingBot World sequence parallelism requires pure Ulysses with ulysses_a2a_permute disabled: "
+            "LingBot World sequence parallelism requires pure Ulysses in strict mode: "
             f"sequence_parallel_size={sequence_parallel_size}, ulysses_degree={ulysses_degree}, "
-            f"ring_degree={ring_degree}, allgather_degree={allgather_degree}, ulysses_mode={ulysses_mode!r}, "
-            f"ulysses_a2a_permute={ulysses_a2a_permute}."
+            f"ring_degree={ring_degree}, allgather_degree={allgather_degree}, ulysses_mode={ulysses_mode!r}."
         )
+    require_default_ulysses_transport(parallel_config, "LingBot World", NotImplementedError)
     if getattr(parallel_config, "use_hsdp", False):
         raise NotImplementedError("LingBot World v1 does not support HSDP.")
     if getattr(parallel_config, "enable_expert_parallel", False):
@@ -1624,7 +1624,16 @@ class LingBotWorldCausalDMDPipeline(
         )
         input_ids = text_inputs.input_ids.to(self.device)
         attention_mask = text_inputs.attention_mask.to(self.device)
-        prompt_embeds = self.text_encoder(input_ids, attention_mask).last_hidden_state
+        offload = resolve_offload(getattr(self, "od_config", None))
+        encoder_context: AbstractContextManager[None] = nullcontext()
+        if offload.strategy is OffloadStrategy.MODEL_LEVEL and offload.offloads(TEXT_ENCODER_COMPONENT):
+            from vllm_omni.diffusion.offloader.sequential_backend import sequential_offload_component
+
+            # Release selected text weights before VAE conditioning/DiT work,
+            # including failed encodes; cache hits never restage the encoder.
+            encoder_context = sequential_offload_component(self.text_encoder)
+        with encoder_context:
+            prompt_embeds = self.text_encoder(input_ids, attention_mask).last_hidden_state
         prompt_embeds = prompt_embeds.to(device=self.device, dtype=dtype)
         prompt_embeds = prompt_embeds * attention_mask.unsqueeze(-1).to(dtype=prompt_embeds.dtype)
         self._prompt_embeds_cache[key] = prompt_embeds

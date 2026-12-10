@@ -19,9 +19,9 @@ from vllm.v1.worker.workspace import init_workspace_manager
 
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.worker.base import OmniGPUWorkerBase
-from vllm_omni.worker.gpu_generation_model_runner import GPUGenerationModelRunner
 from vllm_omni.worker.memory_utils import request_memory_tolerant
 from vllm_omni.worker.mixins import OmniWorkerMixin
+from vllm_omni.worker_v2.omni_generation_model_runner import OmniGenerationModelRunner
 
 logger = init_logger(__name__)
 
@@ -33,7 +33,7 @@ class GPUGenerationWorker(OmniWorkerMixin, OmniGPUWorkerBase):
     ``execution_type=StageExecutionType.LLM_GENERATION``.
     """
 
-    model_runner_cls = GPUGenerationModelRunner
+    model_runner_cls = OmniGenerationModelRunner
 
     @instrument(span_name="Init device")
     def init_device(self):
@@ -92,6 +92,11 @@ class GPUGenerationWorker(OmniWorkerMixin, OmniGPUWorkerBase):
 
             # take current memory snapshot
             self.init_snapshot = init_snapshot = MemorySnapshot(device=self.device)
+            if self.cache_config.enable_extensible_kv_cache:
+                # Upstream GPUWorker reads this back in
+                # _compile_or_warm_up_model's extensible-KV-cache sizing; take it
+                # here so the attribute always exists when the cache is enabled.
+                self.init_free_memory = current_platform.free_device_memory(self.device)
             self.requested_memory = request_memory_tolerant(init_snapshot, self.cache_config)
             logger.debug("worker init memory snapshot: %r", self.init_snapshot)
             logger.debug("worker requested memory: %sGiB", format_gib(self.requested_memory))
@@ -102,16 +107,8 @@ class GPUGenerationWorker(OmniWorkerMixin, OmniGPUWorkerBase):
         num_ubatches = 2 if self.vllm_config.parallel_config.enable_dbo else 1
         init_workspace_manager(self.device, num_ubatches)
 
-        self.use_v2_model_runner = bool(getattr(self.model_config, "use_v2_model_runner", False))
-        if self.use_v2_model_runner:
-            from vllm_omni.worker_v2.omni_generation_model_runner import (
-                OmniGenerationModelRunner,
-            )
-
-            logger.info("Using MR v2 OmniGenerationModelRunner for generation stage.")
-            self.model_runner = OmniGenerationModelRunner(self.vllm_config, self.device)
-        else:
-            self.model_runner = self.model_runner_cls(self.vllm_config, self.device)
+        logger.info("Using MR v2 OmniGenerationModelRunner for generation stage.")
+        self.model_runner = self.model_runner_cls(self.vllm_config, self.device)
 
         if self.rank == 0:
             # If usage stat is enabled, collect relevant info.
@@ -120,8 +117,6 @@ class GPUGenerationWorker(OmniWorkerMixin, OmniGPUWorkerBase):
     @instrument(span_name="Compile/warmup")
     def compile_or_warm_up_model(self) -> CompilationTimes:
         """Generation stages have no KV cache or sampler — skip warmup_kernels."""
-        if not self.use_v2_model_runner:
-            return super().compile_or_warm_up_model()
         import time
 
         start = time.perf_counter()

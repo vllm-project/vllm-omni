@@ -52,20 +52,21 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.connector import MooncakeStoreConnector
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.connector import MooncakeStoreConnector
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
     MooncakeLookupResult,
     MooncakeStoreConnectorMetadata,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.metrics import MooncakeStoreConnectorStats
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.scheduler import MooncakeStoreScheduler
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.worker import MooncakeStoreWorker
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.metrics import MooncakeStoreConnectorStats
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import MooncakeStoreScheduler
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import MooncakeStoreWorker
 from vllm.forward_context import ForwardContext
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 
@@ -100,7 +101,7 @@ def cache_namespace(
     hf_config: PretrainedConfig,
     hidden_layer: int,
     dtype: torch.dtype,
-    kv_spec: FullAttentionSpec,
+    kv_spec: AttentionSpec,
     kv_cache_layout: str,
 ) -> str:
     """Digest every setting that can change stored KV or HS values."""
@@ -271,7 +272,7 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
         self.hidden_layer = model.hf_config.talker_config.accept_hidden_layer
         self.hidden_size = model.hf_text_config.hidden_size
         self.hs_dtype = model.dtype
-        spec = kv_cache_config.kv_cache_groups[0].kv_cache_spec
+        spec = next(iter(kv_cache_config.kv_cache_groups[0].kv_cache_specs.values()))
         self.block_size = spec.block_size
         self._row_bytes = 2 * self.hidden_size * torch.empty((), dtype=self.hs_dtype).element_size()
         self.namespace = cache_namespace(
@@ -326,7 +327,7 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
             scheduler.lookup_async is not True
             or not isinstance(executor, ThreadPoolExecutor)
             or executor._max_workers != 1
-            or not isinstance(getattr(client, "futures", None), dict)
+            or not isinstance(getattr(client, "_lookups", None), dict)
             or not callable(getattr(client, "discard", None))
         ):
             raise ValueError(
@@ -339,8 +340,8 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
     def _validate_supported(config: VllmConfig, kv_config: KVCacheConfig | None) -> None:
         model = config.model_config
         parallel = config.parallel_config
-        if not current_platform.is_cuda() or not config.use_v2_model_runner:
-            raise ValueError("Mooncake KV/HS requires CUDA and Model Runner V2")
+        if not current_platform.is_cuda():
+            raise ValueError("Mooncake KV/HS requires CUDA")
         if any(
             size != 1
             for size in (
@@ -376,7 +377,15 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
             raise ValueError("Mooncake KV/HS requires Thinker capture outputs for Talker")
         if kv_config is None or len(kv_config.kv_cache_groups) != 1:
             raise ValueError("Mooncake KV/HS requires one full-attention KV group")
-        if type(kv_config.kv_cache_groups[0].kv_cache_spec) is not FullAttentionSpec:
+        # Upstream #61452: the group's spec(s) live in ``kv_cache_specs`` and the
+        # allocation policy in ``manager_config``. "Ordinary full attention" is a
+        # FullAttentionManager group whose specs are exactly AttentionSpec —
+        # excluding MLA (attention but not ordinary) and omni's chunk-window
+        # spec (a different AttentionSpec subclass).
+        group = kv_config.kv_cache_groups[0]
+        if group.manager_config.manager_cls is not FullAttentionManager or any(
+            type(spec) is not AttentionSpec for spec in group.kv_cache_specs.values()
+        ):
             raise ValueError("Mooncake KV/HS requires ordinary full attention")
         if kv_config.kv_cache_layout is None:
             raise ValueError("Mooncake KV/HS requires a resolved physical KV cache layout")

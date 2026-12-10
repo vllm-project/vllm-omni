@@ -9,6 +9,7 @@ embeddings or depformer; PersonaPlex feeds temporal `inputs_embeds` directly.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from itertools import islice
 
 import torch
@@ -33,6 +34,8 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backend import AttentionType
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
 from vllm_omni.model_executor.models.personaplex.configuration_helium import (
     HeliumConfig,
@@ -102,6 +105,93 @@ class HeliumMLP(nn.Module):
         x = self.act_fn(x)
         x, _ = self.down_proj(x)
         return x
+
+
+def moshi_attention_window(context: int) -> int:
+    """How many keys, counting its own, a Moshi streaming query attends to.
+
+    Moshi's ``RingKVCache`` holds ``context`` cells but labels the oldest as the
+    next write position, so once it wraps a query attends to the last
+    ``context - 1`` keys (``personaplex_temporal._ringkv_positions`` keeps the
+    same convention). vLLM's sliding window counts the query too, so this is
+    the window that matches Moshi at every position.
+    """
+    return context - 1
+
+
+def check_rope_covers_context(max_model_len: int, max_position_embeddings: int) -> None:
+    """Refuse a context that would read RoPE past Helium's table.
+
+    vllm-omni lets an explicit max_model_len exceed the config's
+    max_position_embeddings (it sets VLLM_ALLOW_LONG_MAX_MODEL_LEN), and vLLM
+    then only warns. Helium's rotary table has one row per position, so a
+    sequence that grows past it would index out of range mid-call.
+    """
+    if max_model_len > max_position_embeddings:
+        raise ValueError(
+            f"max_model_len {max_model_len} exceeds Helium's RoPE table of {max_position_embeddings} "
+            "positions; raise max_position_embeddings with it (PersonaPlex Stage 0: "
+            "hf_overrides.temporal_config.max_position_embeddings)."
+        )
+
+
+def check_window_bounds_kv_cache(
+    max_model_len: int, context: int, kv_cache_layer_config: KVCacheLayerConfig | None
+) -> None:
+    """Refuse a context past Helium's window unless the layer's KV cache is windowed.
+
+    A call longer than the window relies on the attention layer resolving to
+    a ``SlidingWindowManager`` whose params carry the window: only then does
+    the KV manager free the pages behind the window. (Upstream #61452 moved
+    window reach out of the spec — a windowed layer's spec is a plain
+    ``AttentionSpec`` now — so the manager policy is what to check.) With any
+    other policy a long call keeps every page until the pool runs out, so
+    fail at startup instead.
+    """
+    if max_model_len <= context:
+        return
+    window = moshi_attention_window(context)
+    params = getattr(getattr(kv_cache_layer_config, "manager_config", None), "params", None)
+    if isinstance(params, SlidingWindowManager.Params) and params.sliding_window == window:
+        return
+    resolved = type(kv_cache_layer_config).__name__
+    if kv_cache_layer_config is not None:
+        resolved = kv_cache_layer_config.manager_config.manager_cls.__name__
+        if isinstance(params, SlidingWindowManager.Params):
+            resolved += f"(sliding_window={params.sliding_window})"
+    raise ValueError(
+        f"max_model_len {max_model_len} runs past Helium's {context}-frame window, which needs a "
+        f"SlidingWindowManager of {window} keys so the KV behind the window is freed, but the attention "
+        f"backend resolved {resolved}. Use a backend with sliding-window support, or keep "
+        f"max_model_len within {context}."
+    )
+
+
+def check_window_bounds_kv_caches(
+    max_model_len: int,
+    context: int,
+    kv_cache_layer_configs: Iterable[KVCacheLayerConfig | None],
+    *,
+    num_layers: int,
+) -> None:
+    """Check the resolved KV config of every attention layer on this rank.
+
+    ``kv_cache_layer_configs`` is only consumed when the context exceeds the
+    window. A rank that holds layers but yields no config was not checked at
+    all, so it is refused too; a rank with no layers (an empty
+    pipeline-parallel slice) holds no Helium KV and has nothing to check.
+    """
+    if max_model_len <= context:
+        return
+    checked = 0
+    for kv_cache_layer_config in kv_cache_layer_configs:
+        check_window_bounds_kv_cache(max_model_len, context, kv_cache_layer_config)
+        checked += 1
+    if checked == 0 and num_layers > 0:
+        raise ValueError(
+            f"max_model_len {max_model_len} runs past Helium's {context}-frame window, but none of this "
+            f"rank's {num_layers} layers exposed an attention layer whose KV cache spec could be checked."
+        )
 
 
 def _get_helium_rope(config: HeliumConfig):
@@ -178,7 +268,7 @@ class HeliumAttention(nn.Module):
             num_kv_heads=self.num_kv_heads,
             cache_config=cache_config,
             quant_config=quant_config,
-            per_layer_sliding_window=config.sliding_window,
+            per_layer_sliding_window=moshi_attention_window(config.sliding_window),
             prefix=f"{prefix}.attn",
             attn_type=attn_type,
         )
@@ -306,6 +396,7 @@ class HeliumModel(nn.Module):
         # Helium backbone from its temporal sub-config while the engine's top-level
         # hf_config is the composite PersonaPlexConfig. Defaults to the engine's.
         config = config or vllm_config.model_config.hf_config
+        check_rope_covers_context(vllm_config.model_config.max_model_len, config.max_position_embeddings)
         self.config = config
         self.quant_config = vllm_config.quant_config
         self.vocab_size = config.vocab_size
@@ -314,6 +405,17 @@ class HeliumModel(nn.Module):
             config.num_hidden_layers,
             lambda prefix: layer_type(vllm_config=vllm_config, prefix=prefix, config=config),
             prefix=f"{prefix}.layers",
+        )
+        check_window_bounds_kv_caches(
+            vllm_config.model_config.max_model_len,
+            config.sliding_window,
+            (
+                kv_config
+                for module in self.modules()
+                if isinstance(module, Attention)
+                for kv_config in (module.get_kv_cache_config(vllm_config),)
+            ),
+            num_layers=self.end_layer - self.start_layer,
         )
         if get_pp_group().is_last_rank:
             self.norm = HeliumRMSNorm(config.hidden_size, eps=config.rms_norm_eps)

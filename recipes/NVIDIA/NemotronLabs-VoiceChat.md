@@ -46,7 +46,7 @@ NeMo modules (`nemo_vendored/`), so no `nemo_toolkit` install is needed.
 ## Pipeline
 
 | stage | arch | dtype | role |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 0 thinker | `NemotronVoiceChatThinkerForConditionalGeneration` (LLM_AR) | bf16 (PARITY: fp32) | WAV + system prompt -> frame-locked text-token timeline (+ function channel) |
 | 1 talker | `NemotronVoiceChatTalker` (LLM_AR) | fp32 | text timeline -> 31-quantizer RVQ code stacks (one per 80 ms frame) |
 | 2 code2wav | `NemotronVoiceChatCode2Wav` (LLM_GENERATION) | fp32 | RVQ-VAE decode -> 22.05 kHz PCM |
@@ -198,6 +198,12 @@ complete every turn before the commit lands (use
 `--allow-incomplete-response` when measuring latency rather than protocol
 completion).
 
+#### Duplex perception batching
+
+Compatible audio frames in the same thinker step are batched automatically. Waveform windows are grouped by length, and encoder chunks by width and stream-start drop count. Each request retains its own caches. Session admission limits are unchanged.
+
+Batching is enabled through the shared runner hook without a platform gate; NPU/XPU runners that inherit this hook also use it when running this model. Validation covers CPU regressions and real-weight CUDA runs on an A800. NPU/XPU execution has not been validated.
+
 #### Duplex performance profile
 
 `nemotron_labs_voicechat_duplex.yaml` defaults to the fast profile: the
@@ -261,4 +267,5 @@ sessions fall back to eager stepping.
   active session and does not support barge-in. Tool execution remains
   client-owned: the server emits function-call events, accepts a validated
   `function_call_output`, and resumes the live model with the returned result;
-  it does not execute arbitrary tools itself.
+  it does not execute arbitrary tools itself. While the call and the returned
+  result are decoded, client audio is dropped.
