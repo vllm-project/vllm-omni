@@ -179,6 +179,11 @@ platforms:
           # Seed-TTS tuning; retain shared connector options on every platform.
           hift_graph_continuation_frames: [3, 43]
           hift_graph_capture_batch_sizes: [1, 2, 4, 8, 16]
+          # TF32 for HiFT's upsampling transposed convolutions only; the f0
+          # predictor, source module and input/output convolutions stay FP32.
+          # Measured as a throughput win at every concurrency with the mel
+          # error still inside the FP16 bound. Set false to restore IEEE FP32.
+          hift_upsample_tf32: true
           token2wav_spk_cpu_reference: false
           token2wav_spk_cuda_graph: true
           token2wav_s3_cuda_graph: true

@@ -595,6 +595,10 @@ class HiFTGenerator(nn.Module):
         self.istft_params = istft_params
         self.lrelu_slope = lrelu_slope
         self.audio_limit = audio_limit
+        # Opt-in TF32 for the upsampling transposed convolutions. Off by default
+        # so every existing recipe keeps IEEE FP32 rounding; the streaming
+        # deployment enables it through ``enable_upsample_tf32``.
+        self._hift_upsample_tf32 = False
 
         self.num_kernels = len(resblock_kernel_sizes)
         self.num_upsamples = len(upsample_rates)
@@ -691,6 +695,16 @@ class HiFTGenerator(nn.Module):
     def enable_cached_istft(self) -> None:
         """Opt into CUDA ISTFT with a cached overlap envelope."""
         self._use_cached_istft = True
+
+    def enable_upsample_tf32(self) -> None:
+        """Opt into TF32 for the upsampling transposed convolutions only.
+
+        The f0 predictor, source module and the input/output convolutions stay
+        FP32. Measured as a throughput win at every concurrency with the mel
+        error still inside the FP16 bound, so it is a per-deployment choice
+        rather than a default.
+        """
+        self._hift_upsample_tf32 = True
 
     def enable_npu_graph_stft(self) -> None:
         """Use a real-valued DFT projection in the captured HiFT body.
@@ -863,9 +877,24 @@ class HiFTGenerator(nn.Module):
 
         streams = getattr(self, "_resblock_streams", ()) if x.is_cuda and x.shape[0] <= 8 and not self.training else ()
         x = self.conv_pre(x)
+        # Optional TF32 for the upsampling transposed convolutions only. The f0
+        # predictor, source module and input/output convolutions stay FP32: this
+        # is the exact scope measured to stay inside the mel error bound while
+        # still buying throughput at every concurrency. Windows that replay a
+        # CUDA graph keep whatever policy the capture pinned, so a graph replay
+        # is unaffected by the flag flipping around it.
+        tf32_upsample = self._hift_upsample_tf32 and x.is_cuda
         for i in range(self.num_upsamples):
             x = F.leaky_relu(x, self.lrelu_slope)
-            x = self.ups[i](x)
+            if tf32_upsample:
+                previous_tf32 = torch.backends.cudnn.allow_tf32
+                torch.backends.cudnn.allow_tf32 = True
+                try:
+                    x = self.ups[i](x)
+                finally:
+                    torch.backends.cudnn.allow_tf32 = previous_tf32
+            else:
+                x = self.ups[i](x)
 
             if i == self.num_upsamples - 1:
                 x = self.reflection_pad(x)
@@ -977,6 +1006,9 @@ class CausalHiFTGenerator(HiFTGenerator):
         self.istft_params = istft_params
         self.lrelu_slope = lrelu_slope
         self.audio_limit = audio_limit
+        # This subclass does not run HiFTGenerator.__init__, so the TF32 opt-in
+        # is initialized here too.
+        self._hift_upsample_tf32 = False
 
         self.num_kernels = len(resblock_kernel_sizes)
         self.num_upsamples = len(upsample_rates)

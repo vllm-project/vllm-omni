@@ -18,6 +18,7 @@ from torch.cuda import CUDAGraph
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
+from vllm_omni.model_executor.models.minicpmo_4_5.config import read_bool_flag
 from vllm_omni.utils.device_copy import index_to_device, to_device_nonblocking
 
 logger = init_logger(__name__)
@@ -141,6 +142,13 @@ class HiFTGraphWrapper:
         enable_cached_istft = getattr(token2wav.hift, "enable_cached_istft", None)
         if callable(enable_cached_istft):
             enable_cached_istft()
+        # TF32 on the upsampling transposed convolutions only. Off unless the
+        # deployment asks for it; the f0 predictor, source module and the
+        # input/output convolutions keep FP32 rounding either way.
+        if read_bool_flag(connector_config, "hift_upsample_tf32", False):
+            enable_upsample_tf32 = getattr(token2wav.hift, "enable_upsample_tf32", None)
+            if callable(enable_upsample_tf32):
+                enable_upsample_tf32()
         self.codec_chunk_frames = connector_config["codec_chunk_frames"]
         self.initial_codec_chunk_frames = int(connector_config.get("initial_codec_chunk_frames", 0))
         self.codec_left_context_frames = connector_config["codec_left_context_frames"]
