@@ -561,3 +561,39 @@ stages:
         "replica_routing_policy": None,
         "generation_max_regular_batch": 16,
     }
+
+
+def test_child_legacy_route_null_clears_nested_engine_args_defaults(tmp_path):
+    (tmp_path / "parent.yaml").write_text(
+        """stages:
+  - stage_id: 2
+    devices: "0,1"
+platforms:
+  npu:
+    stages:
+      - stage_id: 2
+        engine_args:
+          additional_config_defaults:
+            replica_routing_policy: adaptive_secondary
+            generation_max_regular_batch: 16
+""",
+        encoding="utf-8",
+    )
+    child = tmp_path / "child.yaml"
+    child.write_text(
+        """base_config: parent.yaml
+platforms:
+  npu:
+    stages:
+      - stage_id: 2
+        engine_args:
+          additional_config_defaults:
+            minicpmo_vocoder_replica_route: null
+""",
+        encoding="utf-8",
+    )
+
+    vocoder = _apply_platform_overrides(load_deploy_config(child), platform="npu").stages[0]
+    options = vocoder.engine_extras["additional_config"]
+    assert "minicpmo_vocoder_replica_route" not in options
+    assert options == {"replica_routing_policy": None, "generation_max_regular_batch": 16}

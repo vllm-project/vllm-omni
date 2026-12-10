@@ -1221,18 +1221,29 @@ def _normalize_replica_route_aliases(settings: dict | None) -> dict | None:
     return normalized
 
 
+_ROUTE_ALIAS_SETTINGS_KEYS = ("additional_config", "additional_config_defaults")
+_ROUTE_ALIAS_NESTED_KEYS = ("engine_extras", "engine_args")
+
+
 def _normalize_stage_route_aliases(stage: dict) -> dict:
-    """Normalize both spellings of a stage's additional_config in place-copy."""
+    """Normalize both spellings of a stage's additional_config in place-copy.
+
+    Every ``additional_config`` / ``additional_config_defaults`` layer -- the
+    stage top level and the same keys nested in ``engine_extras`` or
+    ``engine_args`` -- is normalized on its own, so each layer is clean before
+    inheritance merges it into another.
+    """
     stage = dict(stage)
-    if "additional_config" in stage:
-        stage["additional_config"] = _normalize_replica_route_aliases(stage["additional_config"])
-    for key in ("engine_extras", "engine_args"):
-        nested = stage.get(key)
-        if isinstance(nested, dict) and "additional_config" in nested:
-            stage[key] = {
-                **nested,
-                "additional_config": _normalize_replica_route_aliases(nested["additional_config"]),
-            }
+    for settings_key in _ROUTE_ALIAS_SETTINGS_KEYS:
+        if settings_key in stage:
+            stage[settings_key] = _normalize_replica_route_aliases(stage[settings_key])
+        for key in _ROUTE_ALIAS_NESTED_KEYS:
+            nested = stage.get(key)
+            if isinstance(nested, dict) and settings_key in nested:
+                stage[key] = {
+                    **nested,
+                    settings_key: _normalize_replica_route_aliases(nested[settings_key]),
+                }
     return stage
 
 
