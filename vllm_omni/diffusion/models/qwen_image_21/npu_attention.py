@@ -8,7 +8,7 @@ import torch
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl, _maybe_reshape_attn_mask
 from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
-from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload_strategy
+from vllm_omni.diffusion.offloader.config import OffloadStrategy, offload_streams_blocks
 
 
 def _npu_fusion_attention(query, key, value, attn_metadata, softmax_scale, inner_precise: int):
@@ -70,7 +70,7 @@ class QwenImage21SDPAImpl(SDPAImpl):
             and config.enforce_eager
             and config.parallel_config.tensor_parallel_size == 1
             and config.parallel_config.sequence_parallel_size == 1
-            and resolve_offload_strategy(config) == OffloadStrategy.NONE
+            and not offload_streams_blocks(config)
         )
 
     def forward_npu(
