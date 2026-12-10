@@ -8,7 +8,7 @@ import pytest
 from transformers import LlamaConfig
 from vllm.config import ParallelConfig, SpeculativeConfig
 
-import vllm_omni  # noqa: F401  # applies the Omni patches
+import vllm_omni  # noqa: F401
 from vllm_omni.config import OmniModelConfig
 from vllm_omni.model_executor.models.ming3_audio import mtp
 from vllm_omni.transformers_utils.configs.ming3_audio import (
