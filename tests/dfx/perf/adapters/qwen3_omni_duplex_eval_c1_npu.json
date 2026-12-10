@@ -44,31 +44,11 @@
       "speech": {
         "model_runner": "v2",
         "async_chunk": true,
-        "stage_devices": [
-          "0",
-          "1",
-          "1"
-        ],
-        "stage_replicas": [
-          1,
-          1,
-          1
-        ],
-        "stage_tp": [
-          1,
-          1,
-          1
-        ],
-        "prefix_cache": [
-          true,
-          false,
-          false
-        ],
-        "codec_windows": [
-          4,
-          25,
-          25
-        ]
+        "stage_devices": ["0", "1", "1"],
+        "stage_replicas": [1, 1, 1],
+        "stage_tp": [1, 1, 1],
+        "prefix_cache": [true, false, false],
+        "codec_windows": [4, 25, 25]
       }
     }
   },
@@ -79,7 +59,7 @@
     "comparison_gaps": [
       "Issue 192 NPU C1 comparison: 16 fixed Omni-DuplexEval questions, real_time_factor.p90 and measured-reply coverage. The vLLM C1 Busy RTF remains a server-specific diagnostic; C8 keeps its existing checks.",
       "Thinker TP2 uses devices 0,1; Talker and Code2Wav share device 2. The fourth device is reserved for the judge.",
-      "Session VAD uses threshold 0.5, 300 ms prefix and 500 ms trailing silence. Each utterance retains at most eight recent frames. Transport acceptance is distinct from model conditioning.",
+      "Session VAD uses threshold 0.5, 300 ms prefix and 500 ms trailing silence. SGLang selects up to eight frames from the current utterance; the vLLM client keeps the latest eight session image items. These temporal windows can differ. Transport acceptance is distinct from model conditioning.",
       "Output lead budget is 1000 seconds, above benchmark reply lengths, to keep playback pacing out of the measured RTF. Inspect reply coverage and durations with the result.",
       "AR pools reserve at most 65536 tokens each for the 32768-token context. NPU graph execution is disabled. Thinker radix caching is off; the vLLM source enables prefix caching and uses a codec chunk ramp."
     ],

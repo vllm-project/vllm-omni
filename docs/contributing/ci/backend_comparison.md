@@ -87,7 +87,10 @@ The H100 and A3 MiniCPM and Qwen3-Omni DuplexEval C1 adapters use
 `--duplex-eval-protocol sglang-session` with an audiovisual Session server.
 The Session accepts separate timestamped video frames and PCM and confirms input
 drain. Frame receipts measure transport delivery. The Qwen Session retains up to
-eight recent frames per VAD utterance. Its output lead budget is 1000 seconds,
+eight recent frames from each VAD utterance. The vLLM client keeps the latest
+eight session image items, which can include frames before speech starts.
+Equal limits therefore do not imply identical model conditioning.
+SGLang's output lead budget is 1000 seconds,
 above these benchmark replies, so playback pacing does not cap the delivery rate.
 For Qwen, compare `real_time_factor.p90` and
 `real_time_factor.count` on the same clips and concurrency. Each reply

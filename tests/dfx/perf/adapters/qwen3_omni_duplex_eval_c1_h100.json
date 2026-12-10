@@ -74,7 +74,7 @@
     "comparison_gaps": [
       "This adapter selects c1_response_stats (16 prompts). Compare Qwen real_time_factor.p90 across backends using the shared PCM arrival measurements. The SGLang Session API does not publish the stage spans used for busy RTF.",
       "Thinker uses GPU 0, Talker and Code2Wav use GPU 1; the inherited three-card mark reserves GPU 2 for the judge. The Session config admits 4 sessions versus 8 in the source. Both run C1 here.",
-      "The Session conditions each VAD utterance on at most its latest eight visual frames. Frame receipts count transport acceptance, not model conditioning. The 1000-second output lead budget exceeds benchmark reply lengths and avoids playback pacing in the RTF.",
+      "The SGLang Session selects up to eight frames from the current utterance; the vLLM client keeps the latest eight session image items. These temporal windows can differ. Frame receipts count transport acceptance, not model conditioning. The 1000-second output lead budget exceeds benchmark reply lengths and avoids playback pacing in the RTF.",
       "The source enables Thinker prefix caching and uses 4/25/25 codec windows with a ramp. The SGLang Session profile uses its codec coalescing defaults."
     ],
     "inference_devices": 2
