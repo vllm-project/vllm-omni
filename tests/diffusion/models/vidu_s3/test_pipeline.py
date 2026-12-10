@@ -205,7 +205,7 @@ def test_editing_payload_valid(tmp_path):
     assert len(payload["reference_image_paths"]) == 2
     # The pipeline sizes each reference canvas from these, so they must survive
     # the payload as the reference images' own aspect ratios.
-    assert payload["reference_aspects"] == [16 / 9, 16 / 9]
+    assert payload["reference_sizes"] == [(640, 360), (640, 360)]
 
 
 def test_editing_default_frames_cover_the_whole_source(tmp_path):
@@ -529,6 +529,8 @@ def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
     class _VAE:
         def encode(self, pixels, image=False):
             encoded["reference" if image else "source"].append(tuple(pixels.shape))
+            if image:
+                assert pixels.eq(1).all()
             return torch.zeros(1, 4, 1, 2, 2)
 
     monkeypatch.setattr(pipeline, "load_vae", _VAE)
@@ -537,25 +539,22 @@ def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
     monkeypatch.setattr(
         pipeline,
         "refine_and_decode",
-        lambda **kwargs: kwargs["encoder"].push(np.zeros((1, 576, 1024, 3), dtype=np.uint8)),
+        lambda **kwargs: kwargs["encoder"].push(np.zeros((1, 64, 64, 3), dtype=np.uint8)),
     )
 
     portrait = tmp_path / "portrait.png"
-    Image.new("RGB", (480, 640)).save(portrait)
+    Image.new("RGBA", (480, 640), (0, 0, 0, 0)).save(portrait)
     batch = _batch(
         tmp_path,
         task="editing",
         extra_overrides={"reference_image_paths": [str(portrait)], "backbone_resolution": "384"},
     )
-    digest = pipeline_vidu_s3.file_digest
-    pipeline.run(build_payload(batch, "editing", digest=digest), _Group(0, {}))
+    pipeline.run(build_payload(batch, "editing", cache=pipeline.conditioning), _Group(0, {}))
 
-    # Preset 384 at the 640x360 source is 512x288 for the eight frames plus the
-    # VAE grid padding frame; the 3:4 reference is one 336x448 image.
     assert encoded["source"] == [(1, 3, 9, 288, 512)]
-    assert encoded["reference"] == [(1, 3, 1, 448, 336)]
+    assert encoded["reference"] == [(1, 3, 1, 432, 320)]
 
-    pipeline.run(build_payload(batch, "editing", probe=pipeline.probe_source, digest=digest), _Group(0, {}))
+    pipeline.run(build_payload(batch, "editing", cache=pipeline.conditioning), _Group(0, {}))
     assert len(encoded["source"]) == 1 and len(encoded["reference"]) == 1
 
     probes = []
@@ -566,7 +565,7 @@ def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
         return probe(*args)
 
     monkeypatch.setattr(pipeline_vidu_s3, "probe_editing_source", counted_probe)
-    build_payload(batch, "editing", probe=pipeline.probe_source, digest=digest)
+    build_payload(batch, "editing", cache=pipeline.conditioning)
     assert probes == []
 
 
@@ -585,7 +584,7 @@ def test_a_repeated_avatar_request_encodes_its_prompt_portrait_and_soundtrack_on
     monkeypatch.setattr(pipeline_vidu_s3, "encode_portrait", count("portrait", (None, None)))
     monkeypatch.setattr(pipeline_vidu_s3, "encode_prompts", count("text", (None, None)))
     monkeypatch.setattr(pipeline_vidu_s3, "build_avatar_audio", count("audio", torch.zeros(1, 128, 25)))
-    monkeypatch.setattr(pipeline, "load_vae", lambda: None)
+    monkeypatch.setattr(pipeline, "load_vae", object)
     monkeypatch.setattr(pipeline, "load_backbone", lambda: None)
     monkeypatch.setattr(pipeline, "run_backbone", lambda **kwargs: [])
     monkeypatch.setattr(pipeline, "refine_to_mp4", lambda **kwargs: b"mp4")
@@ -598,7 +597,7 @@ def test_a_repeated_avatar_request_encodes_its_prompt_portrait_and_soundtrack_on
         file.writeframes(bytes(2 * 72_000))
     batch = _batch(tmp_path, task="avatar", extra_overrides={"audio_path": str(speech)})
     for _ in range(2):
-        pipeline.run(build_payload(batch, "avatar", digest=pipeline_vidu_s3.file_digest), _Group(0, {}))
+        pipeline.run(build_payload(batch, "avatar", cache=pipeline.conditioning), _Group(0, {}))
     assert encoded == {"text": 1, "audio": 1, "portrait": 1}
 
 
@@ -653,6 +652,24 @@ def test_rope_accepts_musa_device_and_rejects_cpu():
     with pytest.raises(ValueError, match="GPU device"):
         temporal_rotary(0, 4, 16, torch.device("cpu"), mode="exp2")
     assert is_gpu_device(_DeviceDouble("musa", 0))
+
+
+@pytest.mark.parametrize(
+    ("capability", "m", "n", "expected"),
+    [
+        ((8, 9), 64, 4096, (16, 64, 64, 4, 2)),
+        ((8, 9), 2048, 4096, (64, 128, 64, 4, 2)),
+        ((8, 9), 8192, 4096, (128, 128, 64, 8, 2)),
+        ((9, 0), 64, 4096, (16, 64, 64, 4, 3)),
+        ((9, 0), 8192, 4096, (64, 128, 64, 4, 3)),
+    ],
+)
+def test_int8_tile_follows_the_product_size_and_the_card(monkeypatch, capability, m, n, expected):
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
+    assert gemm._int8_tile(m, n, 64, torch.device("cuda", 0)) == expected
+    assert gemm._int8_tile(m, n, 64, _DeviceDouble("musa", 0)) == (16, 128, 64, 4, 1)
 
 
 def test_editing_probe_and_load_video_fallback_to_pyav_without_ffmpeg(tmp_path, monkeypatch):
@@ -794,6 +811,8 @@ class _Stage:
     def reset(self) -> None:
         self.resets += 1
 
+    reset_causal_state = reset
+
 
 def _pipeline_with_stage_doubles(od_config, monkeypatch, *, resident: bool, by_default: bool = False):
     od_config.model_config["keep_models_resident"] = resident
@@ -810,11 +829,12 @@ def _pipeline_with_stage_doubles(od_config, monkeypatch, *, resident: bool, by_d
     return pipeline, built
 
 
-def test_a_resident_stage_model_is_built_once_and_reset_for_each_use(od_config, monkeypatch):
+@pytest.mark.parametrize(("name", "other"), [("vae", "backbone"), ("backbone", "refiner"), ("refiner", "vae")])
+def test_a_resident_stage_model_is_built_once_and_reset_for_each_use(od_config, monkeypatch, name, other):
     pipeline, built = _pipeline_with_stage_doubles(od_config, monkeypatch, resident=True)
-    first = pipeline.stage_model("backbone")
-    assert pipeline.stage_model("backbone") is first
-    assert pipeline.stage_model("refiner") is not first
+    first = pipeline.stage_model(name)
+    assert pipeline.stage_model(name) is first
+    assert pipeline.stage_model(other) is not first
     assert len(built) == 2
     assert first.resets == 1
 
@@ -1046,13 +1066,17 @@ def _on_two_ranks(run):
     return results, errors
 
 
-_WINDOWS = {
-    "task": "editing",
-    "reference": None,
-    "audio_ref": None,
-    "seed": 0,
-    "num_frames": 12,
-}
+def _rollout(output_rank: bool):
+    return pipeline_vidu_s3._ViduS3Rollout(
+        seed=0,
+        num_frames=12,
+        duration=0.5,
+        cond=torch.zeros(1, 4, 1, 1, 1),
+        prompt_embeds=[],
+        prompt_masks=[],
+        prompt_starts=[],
+        output_rank=output_rank,
+    )
 
 
 def test_an_encoder_failure_on_the_output_rank_waits_for_the_last_collective(tmp_path, monkeypatch):
@@ -1062,8 +1086,8 @@ def test_an_encoder_failure_on_the_output_rank_waits_for_the_last_collective(tmp
     def refine(encoder):
         return lambda rank: pipelines[rank].refine_and_decode(
             windows=[torch.zeros(1, 4, 1, 2, 2) for _ in range(3)],
+            rollout=_rollout(rank == 0),
             encoder=encoder if rank == 0 else None,
-            **_WINDOWS,
         )
 
     failing = _EncoderDouble(fail_on=0)
@@ -1094,10 +1118,7 @@ def test_an_encoder_that_fails_to_start_waits_for_the_last_collective(tmp_path, 
     results, errors = _on_two_ranks(
         lambda rank: pipelines[rank].refine_to_mp4(
             windows=[torch.zeros(1, 4, 1, 2, 2) for _ in range(3)],
-            output_rank=rank == 0,
-            size=(32, 32),
-            soundtrack=None,
-            **_WINDOWS,
+            rollout=_rollout(rank == 0),
         )
     )
     assert not barrier.broken
@@ -1167,29 +1188,53 @@ def test_pipeline_rejects_an_invalid_conditioning_cache_size(od_config, value):
         ViduS3Pipeline(od_config=od_config)
 
 
-def test_payload_carries_one_digest_per_media_file(tmp_path):
-    digests: list[Path] = []
-    probed: list[str | None] = []
+def test_payload_carries_one_digest_per_media_input(tmp_path, monkeypatch):
+    hashed: list[str] = []
+    probed: list[tuple] = []
 
-    def digest(path: Path) -> str:
-        digests.append(path)
-        return f"sha-{path.name}"
+    def digest(media) -> str:
+        name = f"{media.size}" if isinstance(media, Image.Image) else Path(media).name
+        hashed.append(name)
+        return f"sha-{name}"
 
-    def probe(path, frame_limit, source_digest):
-        probed.append(source_digest)
+    def probe(path, frame_limit, *, max_frames=None):
+        probed.append((Path(path).name, frame_limit))
         return 640, 360, 8
 
-    avatar = build_payload(_batch(tmp_path, task="avatar"), "avatar", digest=digest)
-    assert avatar["digests"] == {avatar["image_path"]: f"sha-{Path(avatar['image_path']).name}"}
+    monkeypatch.setattr(pipeline_vidu_s3, "media_digest", digest)
+    monkeypatch.setattr(pipeline_vidu_s3, "probe_editing_source", probe)
+    cache = pipeline_vidu_s3.ConditioningCache(4)
 
-    digests.clear()
-    editing = build_payload(_batch(tmp_path, task="editing"), "editing", probe=probe, digest=digest)
-    media = [editing["video_path"], *editing["reference_image_paths"]]
-    assert list(editing["digests"]) == media
-    assert [str(path) for path in digests] == media
-    assert probed == [editing["digests"][editing["video_path"]]]
+    avatar = build_payload(_batch(tmp_path, task="avatar"), "avatar", cache=cache)
+    assert avatar["digests"] == {"portrait": f"sha-{Path(avatar['image_path']).name}"}
 
-    assert build_payload(_batch(tmp_path, task="editing"), "editing")["digests"] == {}
+    batch = _batch(tmp_path, task="editing")
+    hashed.clear()
+    editing = build_payload(batch, "editing", cache=cache)
+    names = [Path(path).name for path in (editing["video_path"], *editing["reference_image_paths"])]
+    assert hashed == names
+    assert editing["digests"] == {"source": f"sha-{names[0]}", "references": [f"sha-{name}" for name in names[1:]]}
+    assert build_payload(batch, "editing", cache=cache)["num_frames"] == 8
+    assert len(probed) == 1
+
+    hashed.clear()
+    assert build_payload(batch, "editing")["digests"] == {}
+    assert hashed == [] and len(probed) == 2
+
+    inline = _batch(
+        tmp_path, task="editing", prompt={"prompt": "edit", "multi_modal_data": {"image": [Image.new("RGB", (8, 6))]}}
+    )
+    inline.sampling_params.extra_args.pop("reference_image_paths")
+    assert build_payload(inline, "editing", cache=cache)["digests"]["references"] == ["sha-(8, 6)"]
+
+
+def test_an_inline_image_digest_follows_its_pixels():
+    image = Image.new("RGB", (4, 2), "white")
+    same = pipeline_vidu_s3.media_digest(image.copy())
+    assert pipeline_vidu_s3.media_digest(image) == same
+    image.putpixel((0, 0), (0, 0, 0))
+    assert pipeline_vidu_s3.media_digest(image) != same
+    assert pipeline_vidu_s3.media_digest(Image.new("RGB", (2, 4), "white")) != same
 
 
 @pytest.mark.parametrize(
@@ -1202,11 +1247,11 @@ def test_ascend_streams_the_mp4_only_on_the_accelerated_avatar_path(
     pipeline = ViduS3Pipeline(od_config=_config_for(tmp_path, "editing-mini"))
     pipeline.device = SimpleNamespace(type=device)
     pipeline.ascend_avatar_fast = ascend_avatar_fast
-    built: list[str] = []
+    built: list[tuple[str, int | None, int | None]] = []
 
     def encoder(kind: str):
         def build(**settings):
-            built.append(kind)
+            built.append((kind, settings.get("width"), settings.get("height")))
             return _EncoderDouble()
 
         return build
@@ -1214,9 +1259,10 @@ def test_ascend_streams_the_mp4_only_on_the_accelerated_avatar_path(
     monkeypatch.setattr(pipeline_vidu_s3, "ChunkedMP4Encoder", encoder("chunked"))
     monkeypatch.setattr(pipeline_vidu_s3, "BufferedMP4Encoder", encoder("buffered"))
     monkeypatch.setattr(pipeline, "refine_and_decode", lambda **kwargs: None)
-    mp4 = pipeline.refine_to_mp4(windows=[], output_rank=True, size=(32, 32), soundtrack=None, **_WINDOWS)
-    assert mp4 == b"mp4"
-    assert built == ["chunked" if streams else "buffered"]
+    rollout = _rollout(True)
+    rollout.cond = torch.zeros(1, 4, 1, 2, 3)
+    assert pipeline.refine_to_mp4(windows=[], rollout=rollout) == b"mp4"
+    assert built == [("chunked", 96, 64) if streams else ("buffered", None, None)]
 
 
 @pytest.mark.parametrize("with_audio", [False, True])
