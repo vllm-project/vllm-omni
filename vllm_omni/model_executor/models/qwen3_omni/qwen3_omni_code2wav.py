@@ -22,6 +22,7 @@ from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import (
     Qwen3OmniMoeConvNeXtBlock,
     Qwen3OmniMoeSnakeBeta,
 )
+from vllm import envs  # type: ignore
 from vllm.config import VllmConfig  # type: ignore
 from vllm.logger import init_logger  # type: ignore
 from vllm.model_executor.models.utils import (  # type: ignore
@@ -167,6 +168,12 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
         self._cudnn_benchmark = kernel_options["codec_cudnn_benchmark"]
         if not isinstance(self._cudnn_benchmark, bool):
             raise ValueError("codec_cudnn_benchmark must be a boolean")
+        if self._cudnn_benchmark and envs.VLLM_BATCH_INVARIANT:
+            # Autotuning picks cuDNN algorithms by measured time, so separate
+            # processes can decode the same codes into different audio.
+            # Batch-invariant mode requires reproducible output.
+            logger.info("Code2Wav ignores codec_cudnn_benchmark under VLLM_BATCH_INVARIANT=1")
+            self._cudnn_benchmark = False
         cudnn_fp32_fallback = kernel_options["codec_cudnn_fp32_fallback"]
         if not isinstance(cudnn_fp32_fallback, bool):
             raise ValueError("codec_cudnn_fp32_fallback must be a boolean")

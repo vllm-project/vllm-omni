@@ -14,6 +14,7 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm_omni.config.model import OmniModelConfig
 from vllm_omni.distributed.omni_connectors.utils.config import ConnectorSpec
 from vllm_omni.model_executor.models.common.snake_activation import SnakeBeta
+from vllm_omni.model_executor.models.qwen3_omni import qwen3_omni_code2wav
 from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_code2wav import Qwen3OmniMoeCode2Wav
 from vllm_omni.platforms import current_omni_platform
 
@@ -117,6 +118,15 @@ def test_opt_out_preserves_requested_dtype_and_caches(mocker, blackwell_cudnn, t
 def test_invalid_fallback_option_fails_before_model_construction(mocker, value):
     with pytest.raises(ValueError, match="codec_cudnn_fp32_fallback must be a boolean"):
         _codec(mocker, torch.float32, device="cpu", connector={"extra": {"codec_cudnn_fp32_fallback": value}})
+
+
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_batch_invariant_mode_disables_cudnn_autotuning(mocker, monkeypatch, batch_invariant):
+    # Autotuned algorithms depend on measured time, so separate processes
+    # could decode different audio.
+    monkeypatch.setattr(qwen3_omni_code2wav.envs, "VLLM_BATCH_INVARIANT", batch_invariant)
+    model = _codec(mocker, torch.float32, device="cpu", connector={"extra": {"codec_cudnn_benchmark": True}})
+    assert model._cudnn_benchmark is not batch_invariant
 
 
 @pytest.mark.parametrize("first_frame_enabled", [False, True])

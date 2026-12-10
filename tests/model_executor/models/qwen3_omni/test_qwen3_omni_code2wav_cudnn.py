@@ -11,6 +11,7 @@ from vllm.platforms.interface import DeviceCapability
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from tests.helpers.mark import hardware_marks
+from vllm_omni.model_executor.models.qwen3_omni import qwen3_omni_code2wav
 from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_code2wav import Qwen3OmniMoeCode2Wav
 from vllm_omni.platforms import current_omni_platform
 
@@ -133,3 +134,22 @@ def test_codec_failure_restores_cudnn_settings(mocker, enabled):
     with pytest.raises(RuntimeError, match="decode failed"):
         model(codes)
     assert _flags() == original
+
+
+@torch.inference_mode()
+def test_batch_invariant_codec_skips_cudnn_search(mocker, monkeypatch):
+    # vLLM's batch-invariant mode also sets per-operator TF32 precision. On
+    # PyTorch 2.14, cudnn.flags() then fails while saving the legacy flag.
+    monkeypatch.setattr(qwen3_omni_code2wav.envs, "VLLM_BATCH_INVARIANT", True)
+    cudnn = torch.backends.cudnn
+    saved = cudnn.conv.fp32_precision, cudnn.rnn.fp32_precision
+    try:
+        cudnn.conv.fp32_precision = "ieee"
+        cudnn.rnn.fp32_precision = "ieee"
+        search = mocker.spy(cudnn, "flags")
+        model = _codec(True)
+        codes = torch.randint(0, 16, (2, 2, 8), device="cuda")
+        assert torch.isfinite(model(codes)).all()
+        search.assert_not_called()
+    finally:
+        cudnn.conv.fp32_precision, cudnn.rnn.fp32_precision = saved
