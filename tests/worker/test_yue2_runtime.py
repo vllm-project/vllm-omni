@@ -233,7 +233,7 @@ def test_v2_initializes_the_existing_acoustic_runtime(mocker):
     model = Yue2ForCausalLM(vllm_config=config)
     initialize.assert_called_once_with(model, vllm_config=config, prefix="")
     assert model.acoustic_started == []
-    assert len(model._synthesis.slots) == 1
+    assert model._synthesis.nar_batch_size == 1
 
 
 def test_speculative_decoding_is_rejected_before_backbone_initialization(mocker):
@@ -252,9 +252,9 @@ def test_speculative_decoding_is_rejected_before_backbone_initialization(mocker)
 
 def test_acoustic_payload_owns_audio_after_job_release():
     audio = torch.arange(12, dtype=torch.float32).reshape(2, 6)[:, ::2]
-    from vllm_omni.model_executor.models.yue2.batched_synthesis import FixedBatchSynthesisQueue
+    from vllm_omni.model_executor.models.yue2.batched_synthesis import BatchedSynthesisQueue
 
-    payload = FixedBatchSynthesisQueue._payload(audio, False, True)
+    payload = BatchedSynthesisQueue._payload(audio, False, True)
     torch.testing.assert_close(payload["audio"], audio)
     assert payload["audio"].is_contiguous() and payload["audio"]._base is None
     assert payload["audio"].untyped_storage().data_ptr() != audio.untyped_storage().data_ptr()
@@ -320,6 +320,19 @@ def test_detach_and_delayed_completion_with_coalesced_tokens(mocker, outcome, pa
     assert first.new_token_ids == [151853]
     assert step(151854) == []
     assert scheduler._held_token_ids == {"song": [151854]}
+    # Recompute invalidated the original in-flight EOS. It must neither
+    # start the acoustic lifecycle nor flush the held semantic token.
+    request.num_in_flight_tokens = 1
+    request.async_tokens_to_discard = 1
+    assert step(MUSIC_END) == []
+    assert request.async_tokens_to_discard == 0
+    assert request.num_in_flight_tokens == 0
+    assert MUSIC_END not in request.output_token_ids
+    assert getattr(request, "yue2_acoustic_phase", None) is None
+    assert request in scheduler.running
+    assert scheduler._held_token_ids == {"song": [151854]}
+    scheduler._free_request_blocks.assert_not_called()
+
     if lookahead:
         request.sampling_params.extra_args = {
             "yue2_prefix_ids": [1, 2, 3],

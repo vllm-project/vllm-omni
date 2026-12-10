@@ -48,21 +48,11 @@ class BatchedCachedNAR(CachedNAR):
         self.graph = None
         self.last_use = None
 
-    def prefill_iter(self, prepared=None):
+    def prefill_iter(self):
         members = []
         views = self.paged_views or [None] * len(self.chunks)
-        for row, (chunk, start, end, view) in enumerate(
-            zip(self.chunks, self.key_offsets, self.key_offsets[1:], views)
-        ):
-            if prepared is not None and prepared[row] is not None:
-                member = prepared[row]
-                if view is None:
-                    stop = start + member.ar_length
-                    self.keys[:, start:stop].copy_(member.keys[:, : member.ar_length])
-                    self.values[:, start:stop].copy_(member.values[:, : member.ar_length])
-                    member.keys = self.keys[:, start:end]
-                    member.values = self.values[:, start:end]
-            elif view is not None:
+        for chunk, start, end, view in zip(self.chunks, self.key_offsets, self.key_offsets[1:], views):
+            if view is not None:
                 view.wait_ready()
                 member = CachedNAR(self.model, chunk, self.pool, paged_kv=view)
             else:
@@ -101,7 +91,6 @@ class BatchedCachedNAR(CachedNAR):
         cos, sin = self.model.rotary(absolute[None])
         self.cos, self.sin = cos[0], sin[0]
         self.pos_emb = self.model.latent_pos_embed(local.clamp(max=self.model.max_latent_frames - 1))
-        self.query_lengths = torch.tensor([n + 2 for n in self.lengths], device=self.device)
         self.bounds_q = torch.tensor(self.query_offsets, dtype=torch.int32, device=self.device)
         self.bounds_k = torch.tensor(self.key_offsets, dtype=torch.int32, device=self.device)
         self.batch_flash = None
@@ -113,13 +102,6 @@ class BatchedCachedNAR(CachedNAR):
             if flash_attn_interface.is_fa_version_supported(self.flash_version):
                 self.batch_flash = flash_attn_varlen_func
 
-    def velocity(self, state, raw_t):
-        if not isinstance(state, torch.Tensor):
-            state = torch.cat(state)
-        if isinstance(raw_t, list):
-            raw_t = torch.tensor(raw_t, dtype=self.dtype, pin_memory=state.is_cuda).to(self.device, non_blocking=True)
-        return super().velocity(state, raw_t)
-
     def _velocity(self, state, raw_t):
         model, config = self.model, self.model.config
         pre, post = _nar_kernels()
@@ -127,8 +109,6 @@ class BatchedCachedNAR(CachedNAR):
         heads, kv_heads = int(config.num_attention_heads), int(config.num_key_value_heads)
         x_nar = state.new_zeros((self.nar_length, state.shape[-1]))
         x_nar.index_copy_(0, self.frame_indices, state)
-        if raw_t.ndim:
-            raw_t = raw_t.repeat_interleave(self.query_lengths, output_size=self.nar_length)
         t = torch.sigmoid(raw_t)
         shift = model._timestep_shift
         shifted = shift * t / (1 + (shift - 1) * t)

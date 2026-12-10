@@ -19,7 +19,7 @@ from vllm_omni.engine import OmniEngineCoreOutput
 from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.request import OmniRequest
 
-from .batched_synthesis import FixedBatchSynthesisQueue
+from .batched_synthesis import BatchedSynthesisQueue
 from .request import AUTO_ABC, SEMANTIC_ARGS
 from .yue2 import (
     ABC_END,
@@ -102,7 +102,7 @@ class Yue2ForCausalLM(Yue2Backbone):
         batch_max_tokens = getattr(config, "yue2_nar_batch_max_tokens", 0)
         if isinstance(batch_max_tokens, bool) or not isinstance(batch_max_tokens, int) or batch_max_tokens < 0:
             raise ValueError("YuE2 NAR batch token budget must be a nonnegative integer")
-        self._synthesis = FixedBatchSynthesisQueue(
+        self._synthesis = BatchedSynthesisQueue(
             self, *sizes, batch_wait_ms=batch_wait_ms, batch_max_tokens=batch_max_tokens
         )
         if isinstance(vllm_config.model_config.max_model_len, int):

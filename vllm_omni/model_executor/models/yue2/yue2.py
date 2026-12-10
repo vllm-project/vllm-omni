@@ -824,7 +824,7 @@ class CachedNAR:
             x = x + _linear(layer.mlp, layer.post_attention_layernorm(x))
 
     @torch.inference_mode()
-    def velocity(self, state: torch.Tensor, raw_t: float | torch.Tensor) -> torch.Tensor:
+    def velocity(self, state: torch.Tensor, raw_t: float) -> torch.Tensor:
         """One ODE evaluation; from the second call on, a CUDA graph replay.
 
         After one eager call (compilation, cuBLAS/FA3 setup) the evaluation is
@@ -837,11 +837,9 @@ class CachedNAR:
         if self.graph is None:
             if not hasattr(self, "state_in"):
                 self.state_in = torch.empty_like(state)
-                self.time_in = torch.empty(
-                    raw_t.shape if isinstance(raw_t, torch.Tensor) else (), dtype=self.dtype, device=self.device
-                )
+                self.time_in = torch.empty((), dtype=self.dtype, device=self.device)
                 self.state_in.copy_(state)
-                self._stage_velocity_time(raw_t)
+                self.time_in.fill_(raw_t)
                 return self._velocity(self.state_in, self.time_in)
             try:
                 self._capture_velocity()
@@ -870,18 +868,9 @@ class CachedNAR:
         if state.shape != self.state_in.shape:
             raise ValueError("NAR state length changed after graph initialization")
         self.state_in.copy_(state)
-        self._stage_velocity_time(raw_t)
+        self.time_in.fill_(raw_t)
         self.graph.replay()
         return self.velocity_out
-
-    def _stage_velocity_time(self, raw_t: float | torch.Tensor) -> None:
-        shape = raw_t.shape if isinstance(raw_t, torch.Tensor) else ()
-        if self.time_in.shape != shape:
-            raise ValueError("NAR timestep shape changed after graph initialization")
-        if isinstance(raw_t, torch.Tensor):
-            self.time_in.copy_(raw_t, non_blocking=True)
-        else:
-            self.time_in.fill_(raw_t)
 
     def _capture_velocity(self) -> None:
         self.graph = torch.cuda.CUDAGraph()
@@ -2100,6 +2089,21 @@ class _SynthesisJob:
             logger.error("YuE2 synthesis produced non-finite audio for req=%s", self.request_id)
             return torch.zeros((2, 0)), True
         return self.audio, False
+
+
+class _SynthesisQueue:
+    """Own the synthesis stream, graph pool, and active job."""
+
+    def __init__(self) -> None:
+        self._stream: torch.cuda.Stream | None = None
+        self.graph_pool = _NARGraphPool()
+        self.active: _SynthesisJob | None = None
+
+    def stream(self) -> torch.cuda.Stream:
+        """Return the synthesis side stream at the highest available priority."""
+        if self._stream is None:
+            self._stream = torch.cuda.Stream(priority=torch.cuda.Stream.priority_range()[1])
+        return self._stream
 
 
 class Yue2Backbone(nn.Module):

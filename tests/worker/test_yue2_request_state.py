@@ -186,11 +186,20 @@ def test_discarded_terminal_draw_does_not_start_synthesis(model, mocker, token: 
     model._step_rows = []
     _sample_with_runner_history(model, logits[:0])
     model._step_rows = [("r", 0, 5)]
-    _sample_with_runner_history(model, logits, consume=False)
+    replayed = _sample_with_runner_history(model, logits, consume=False)
     assert state.history == [y.CODEC_OFFSET + 2] * 2
     assert not state.finish_ready and not state.truncated and not state.end_drawn
     assert not state.finished
     model._finish_request_safely.assert_not_called()
+
+    # Only the resumed worker output may commit the terminal draw.
+    model.commit_legacy_draws(
+        model.take_legacy_draws(),
+        SimpleNamespace(req_ids=["r"], sampled_token_ids=replayed.sampled_token_ids.tolist()),
+    )
+    assert state.finish_ready
+    assert state.end_drawn is (token == y.MUSIC_END)
+    assert state.truncated is (token != y.MUSIC_END)
 
 
 def test_recompute_clears_terminal_state(model):
