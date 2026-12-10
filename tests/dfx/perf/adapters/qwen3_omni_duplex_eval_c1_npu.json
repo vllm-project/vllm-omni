@@ -4,11 +4,7 @@
     "test_name": "test_qwen3_omni_duplex_omni_duplex_eval_npu",
     "benchmark_name": "c1_response_stats",
     "model": "Qwen/Qwen3-Omni-30B-A3B-Instruct",
-    "hardware": {
-      "platform": "npu",
-      "resource": "A3",
-      "num_cards": 4
-    },
+    "hardware": {"platform": "npu", "resource": "A3", "num_cards": 4},
     "backend": "openai-realtime-duplex",
     "endpoint": "/v1/realtime"
   },
