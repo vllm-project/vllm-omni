@@ -13,7 +13,6 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from vllm.benchmarks.lib.endpoint_request_func import RequestFuncInput
 from vllm.benchmarks.serve import TaskType
 
 from benchmarks.music import bench_music
@@ -129,7 +128,7 @@ def test_wildsong_backend_requests_non_streaming_wav_and_saves_audio(tmp_path: P
         request_overrides={"instructions": "style", "stream": False, "response_format": "wav"},
         audio_path=str(audio_path),
     )
-    request = RequestFuncInput(
+    request = patch.MixRequestFuncInput(
         prompt=sample.prompt,
         prompt_len=0,
         output_len=0,
@@ -161,8 +160,8 @@ def test_music_benchmark_counts_complete_wav_and_saves_only_measured_audio(tmp_p
     warmup_audio = _wav_bytes(frames=2400)
     measured_audio = _wav_bytes(frames=4800)
     audio_path = tmp_path / "0000.wav"
-    session = mocker.Mock()
-    session.close = mocker.AsyncMock()
+    session = mocker.MagicMock()
+    session.__aenter__.return_value = session
 
     def post(url, *, json, headers):
         assert json["input"] == "lyrics"
