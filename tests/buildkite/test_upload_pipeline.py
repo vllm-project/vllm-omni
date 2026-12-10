@@ -133,6 +133,170 @@ def test_comment_job_upload(monkeypatch, capsys, bootstrap, body, expected, imag
         assert job["timeout_in_minutes"] == source["timeout_in_minutes"]
 
 
+def _comment_upload(monkeypatch, bootstrap: Path, body: str) -> tuple[int, list[str], str]:
+    monkeypatch.setenv("BUILDKITE_GITHUB_EVENT", "issue_comment")
+    monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "123")
+    monkeypatch.delenv("BUILDKITE_PULL_REQUEST_LABELS", raising=False)
+    monkeypatch.delenv("MIRROR_HW", raising=False)
+    monkeypatch.setattr(sys, "argv", ["upload_pipeline.py", "--upload", str(bootstrap)])
+
+    def read_webhook(args, **kwargs):
+        assert args == ["buildkite-agent", "meta-data", "get", "buildkite:webhook"]
+        return json.dumps({"action": "created", "comment": {"body": body}})
+
+    uploads: list[str] = []
+    monkeypatch.setattr(upload_pipeline, "_upload_shard_file_lists", lambda: None)
+    monkeypatch.setattr(runtime_shard, "_write_file_shards", lambda root, slug, bins: None)
+    monkeypatch.setattr(upload_pipeline, "_shard_timings", lambda: None)
+    monkeypatch.setattr(upload_pipeline.subprocess, "check_output", read_webhook)
+    monkeypatch.setattr(upload_pipeline, "_upload_to_buildkite", uploads.append)
+    # Capture stderr by calling main; tests that need it use capsys themselves.
+    code = upload_pipeline.main()
+    return code, uploads, ""
+
+
+@pytest.mark.parametrize(
+    ("bootstrap", "body", "tier", "image_keys", "forbidden_labels"),
+    [
+        (
+            CUDA_BOOTSTRAP_STEPS,
+            "/ci-cuda ready",
+            "ready",
+            {"image-build"},
+            set(),
+        ),
+        (
+            CUDA_BOOTSTRAP_STEPS,
+            "/ci-cuda merge-test",
+            "merge",
+            {"image-build"},
+            set(),
+        ),
+        (
+            CUDA_BOOTSTRAP_STEPS,
+            "/ci-cuda merge",
+            "merge",
+            {"image-build"},
+            set(),
+        ),
+        (
+            CUDA_BOOTSTRAP_STEPS,
+            "/ci-cuda nightly-test",
+            "nightly",
+            {"image-build"},
+            {"Simple · CPU Coverage Test", ":email: Nightly Collection & Email"},
+        ),
+        (
+            CUDA_BOOTSTRAP_STEPS,
+            "/ci-cuda nightly",
+            "nightly",
+            {"image-build"},
+            {"Simple · CPU Coverage Test", ":email: Nightly Collection & Email"},
+        ),
+        (
+            CUDA_BOOTSTRAP_STEPS,
+            "/ci-cuda weekly-test",
+            "weekly",
+            {"image-build"},
+            set(),
+        ),
+        (
+            CUDA_BOOTSTRAP_STEPS,
+            "/ci-cuda weekly",
+            "weekly",
+            {"image-build"},
+            set(),
+        ),
+        (
+            NPU_BOOTSTRAP_STEPS,
+            "/ci-npu ready",
+            "ready",
+            {"image-build-a2", "image-build-a3", "image-build-a5", "image-build-310p"},
+            set(),
+        ),
+        (
+            NPU_BOOTSTRAP_STEPS,
+            "/ci-npu nightly-test",
+            "nightly",
+            {"image-build-a2", "image-build-a3"},
+            set(),
+        ),
+        (
+            NPU_BOOTSTRAP_STEPS,
+            "/ci-npu nightly",
+            "nightly",
+            {"image-build-a2", "image-build-a3"},
+            set(),
+        ),
+    ],
+)
+def test_comment_tier_upload(monkeypatch, bootstrap, body, tier, image_keys, forbidden_labels):
+    code, uploads, _ = _comment_upload(monkeypatch, bootstrap, body)
+    assert code == 0
+    assert len(uploads) == 1
+    doc = yaml.safe_load(uploads[0])
+    steps = doc["steps"]
+    leading = [step["key"] for step in steps if isinstance(step, dict) and step.get("key") in image_keys]
+    assert set(leading) == image_keys
+    assert [step["key"] for step in steps[: len(leading)]] == leading
+
+    platform = "npu" if bootstrap == NPU_BOOTSTRAP_STEPS else "cuda"
+    yaml_name = f"test-npu-{tier}.yml" if platform == "npu" else f"test-{tier}.yml"
+    source = yaml.safe_load((bootstrap.parent / yaml_name).read_text(encoding="utf-8"))
+    group_dependency = None if platform == "npu" else f"upload-{tier}-pipeline"
+    expected_groups = []
+    expected_standalone = []
+    for entry in source["steps"]:
+        if not isinstance(entry, dict) or entry.get("depends_on") != group_dependency:
+            continue
+        condition = entry.get("if")
+        if condition and condition.rsplit(" || ", 1)[-1] != f'build.pull_request.labels includes "{tier}-test"':
+            continue
+        if "group" in entry:
+            expected_groups.append(entry["group"])
+        elif platform == "cuda":
+            expected_standalone.append(entry.get("label") or entry.get("key"))
+
+    uploaded_groups = [step["group"] for step in steps if isinstance(step, dict) and "group" in step]
+    assert uploaded_groups == expected_groups
+
+    def _base_name(step: dict) -> str:
+        name = step.get("label") or step.get("key") or ""
+        return name.removesuffix(" · Shard %N/%t")
+
+    uploaded_labels = {_base_name(step) for step in _leaf_steps(steps) if isinstance(step, dict)}
+    assert forbidden_labels.isdisjoint(uploaded_labels)
+    for label in expected_standalone:
+        assert label in uploaded_labels
+    for step in steps:
+        if isinstance(step, dict) and "group" in step:
+            assert "if" not in step
+            if platform == "cuda":
+                assert step.get("depends_on") == "image-build"
+    # Weekly PR label uploads exclude the NON_CRITICAL-only E2E sweep.
+    if tier == "weekly":
+        assert ":card_index_dividers: E2E Tests" not in uploaded_groups
+
+
+@pytest.mark.parametrize(
+    ("bootstrap", "body"),
+    [
+        (NPU_BOOTSTRAP_STEPS, "/ci-npu merge"),
+        (NPU_BOOTSTRAP_STEPS, "/ci-npu merge-test"),
+        (NPU_BOOTSTRAP_STEPS, "/ci-npu weekly"),
+        (NPU_BOOTSTRAP_STEPS, "/ci-npu weekly-test"),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda retry"),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda retry fail"),
+    ],
+)
+def test_comment_tier_rejects_unsupported(monkeypatch, capsys, bootstrap, body):
+    code, uploads, _ = _comment_upload(monkeypatch, bootstrap, body)
+    assert code == 1
+    assert not uploads
+    err = capsys.readouterr().err
+    assert err
+
+
 @pytest.mark.parametrize("bootstrap", [CUDA_BOOTSTRAP_STEPS, NPU_BOOTSTRAP_STEPS])
 def test_label_event_uses_regular_bootstrap(monkeypatch, bootstrap):
     monkeypatch.setenv("BUILDKITE_GITHUB_EVENT", "pull_request")
