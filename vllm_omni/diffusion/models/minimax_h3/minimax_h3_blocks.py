@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -739,18 +739,30 @@ class MiniMaxH3AdalnProj(nn.Module):
             self._weight_stager = PinnedModuleStager(self.linear, device, cache_retention=BoundedAllocatorCache(device))
             self._host_signature = self._offload_signature()
 
+    def _project_many(self, embeddings: Sequence[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        stager = self._weight_stager
+        if stager is not None:
+            stager.load()
+        try:
+            return tuple(self.linear(nn.functional.silu(embedding).to(_BF16_DTYPE))[0] for embedding in embeddings)
+        finally:
+            if stager is not None:
+                stager.offload()
+
+    def prefill_projections(self, embeddings: Mapping[str, torch.Tensor]) -> None:
+        if not embeddings or self._adaln_cache is None or not self._offload_weights:
+            return
+        self._prepare_weight_stager(next(iter(embeddings.values())).device)
+        output_bytes_per_row = self.modality_num * self.expand_ratio * self.hidden_size * _BF16_DTYPE.itemsize
+        self._adaln_cache.prefill_projection(
+            self._cache_name, self.linear, embeddings, self._project_many, output_bytes_per_row=output_bytes_per_row
+        )
+
     def _project(self, t_emb: torch.Tensor) -> torch.Tensor:
         self._prepare_weight_stager(t_emb.device)
 
         def project() -> torch.Tensor:
-            x = nn.functional.silu(t_emb)
-            if self._weight_stager is None:
-                return self.linear(x.to(_BF16_DTYPE))[0]
-            self._weight_stager.load()
-            try:
-                return self.linear(x.to(_BF16_DTYPE))[0]
-            finally:
-                self._weight_stager.offload()
+            return self._project_many((t_emb,))[0]
 
         return (
             project()

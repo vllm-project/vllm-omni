@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Literal
 
@@ -28,6 +30,68 @@ import torch
 import torch.distributed as dist
 from PIL import Image, ImageDraw, ImageFont
 from torch import Tensor
+
+from vllm_omni.platforms import current_omni_platform
+
+_GPU_DEVICE_TYPES = frozenset({"cuda", "musa"})
+_ASCEND_AVATAR_ACCELERATION = ContextVar("vidu_ascend_avatar_acceleration", default=False)
+
+
+def resolve_gpu_device(
+    device: str | int | torch.device | None = None,
+    *,
+    default: str | None = None,
+) -> torch.device:
+    """Resolve *device* to a ``torch.device``, honoring the active Omni platform."""
+    if isinstance(device, torch.device):
+        return device
+    if isinstance(device, int):
+        if current_omni_platform is not None:
+            return current_omni_platform.get_torch_device(device)
+        return torch.device("cuda", device)
+    if device is None:
+        if default is not None:
+            return torch.device(default)
+        if current_omni_platform is not None:
+            return current_omni_platform.get_torch_device()
+        return torch.device("cuda")
+    return torch.device(device)
+
+
+@contextmanager
+def ascend_avatar_acceleration() -> Iterator[None]:
+    """Select the accelerated Ascend kernels for the current Avatar request."""
+    token = _ASCEND_AVATAR_ACCELERATION.set(True)
+    try:
+        yield
+    finally:
+        _ASCEND_AVATAR_ACCELERATION.reset(token)
+
+
+def ascend_fast_mode(device: torch.device) -> bool:
+    return device.type == "npu" and _ASCEND_AVATAR_ACCELERATION.get()
+
+
+def is_gpu_device(device: torch.device) -> bool:
+    """Return True for supported Triton GPU accelerator devices (CUDA/ROCm and MUSA)."""
+    return device.type in _GPU_DEVICE_TYPES
+
+
+def is_gpu_tensor(tensor: Tensor) -> bool:
+    """Return True when *tensor* resides on a supported Triton GPU accelerator."""
+    return tensor.is_cuda or is_gpu_device(tensor.device)
+
+
+def is_gpu_collective_backend(backend: str) -> bool:
+    """Return True for supported GPU distributed collective backends (NCCL/RCCL and MCCL)."""
+    allowed = {str(dist.Backend.NCCL)}
+    mccl = getattr(dist.Backend, "MCCL", None)
+    if mccl is not None:
+        allowed.add(str(mccl))
+    else:
+        allowed.add("mccl")
+    return str(backend).lower() in {b.lower() for b in allowed}
+
 
 # ===========================================================================
 # Collectives

@@ -11,9 +11,13 @@ indexes, so they need no checkpoint files.
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
+import wave
+from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 from PIL import Image
@@ -58,22 +62,28 @@ def _batch(tmp_path, *, task, extra_overrides=None, num_frames=None, prompt="A t
         extra = {"image_path": str(image), "audio_path": str(audio)}
     else:
         video = tmp_path / "video.mp4"
-        subprocess.run(
-            [
-                "ffmpeg",
-                "-y",
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                f"color=c=black:s={width}x{height}:r=24:d=1",
-                "-frames:v",
-                "10",
-                str(video),
-            ],
-            check=True,
-        )
+        if shutil.which("ffmpeg") is not None:
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    f"color=c=black:s={width}x{height}:r=24:d=1",
+                    "-frames:v",
+                    "10",
+                    str(video),
+                ],
+                check=True,
+            )
+        else:
+            from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
+
+            frames = np.zeros((10, height, width, 3), dtype=np.uint8)
+            video.write_bytes(mux_video_audio_bytes(frames, None, fps=24.0))
         refs = [tmp_path / "ref1.png", tmp_path / "ref2.png"]
         for r in refs:
             Image.new("RGB", (width, height)).save(r)
@@ -193,7 +203,7 @@ def test_editing_payload_valid(tmp_path):
     assert len(payload["reference_image_paths"]) == 2
     # The pipeline sizes each reference canvas from these, so they must survive
     # the payload as the reference images' own aspect ratios.
-    assert payload["reference_aspects"] == [16 / 9, 16 / 9]
+    assert payload["reference_sizes"] == [(640, 360), (640, 360)]
 
 
 def test_editing_default_frames_cover_the_whole_source(tmp_path):
@@ -517,6 +527,8 @@ def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
     class _VAE:
         def encode(self, pixels, image=False):
             encoded["reference" if image else "source"].append(tuple(pixels.shape))
+            if image:
+                assert pixels.eq(1).all()
             return torch.zeros(1, 4, 1, 2, 2)
 
     monkeypatch.setattr(pipeline, "load_vae", _VAE)
@@ -526,7 +538,7 @@ def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline_vidu_s3, "encode_mp4", lambda *args, **kwargs: b"")
 
     portrait = tmp_path / "portrait.png"
-    Image.new("RGB", (480, 640)).save(portrait)
+    Image.new("RGBA", (480, 640), (0, 0, 0, 0)).save(portrait)
     batch = _batch(
         tmp_path,
         task="editing",
@@ -534,7 +546,190 @@ def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
     )
     pipeline.run(build_payload(batch, "editing"), _Group(0, {}))
 
-    # Preset 384 at the 640x360 source is 512x288 for the eight frames plus the
-    # VAE grid padding frame; the 3:4 reference is one 336x448 image.
     assert encoded["source"] == [(1, 3, 9, 288, 512)]
-    assert encoded["reference"] == [(1, 3, 1, 448, 336)]
+    assert encoded["reference"] == [(1, 3, 1, 432, 320)]
+
+
+@dataclass(frozen=True)
+class _DeviceDouble:
+    type: str
+    index: int | None = None
+
+
+@dataclass(frozen=True)
+class _TensorDouble:
+    device: _DeviceDouble
+    is_cuda: bool = False
+
+
+def test_gpu_device_and_collective_helpers_support_cuda_and_musa(monkeypatch):
+    from vllm_omni.diffusion.models.vidu_s3.utils import (
+        is_gpu_collective_backend,
+        is_gpu_device,
+        is_gpu_tensor,
+        resolve_gpu_device,
+    )
+
+    assert is_gpu_device(_DeviceDouble("cuda"))
+    assert is_gpu_device(_DeviceDouble("musa"))
+    assert not is_gpu_device(torch.device("cpu"))
+    assert is_gpu_tensor(_TensorDouble(_DeviceDouble("musa", 0)))
+    assert not is_gpu_tensor(torch.zeros(2, 2, device="cpu"))
+
+    assert is_gpu_collective_backend("nccl")
+    assert is_gpu_collective_backend("mccl")
+    assert not is_gpu_collective_backend("gloo")
+
+    class _FakeMusaPlatform:
+        @staticmethod
+        def get_torch_device(index: int | None = None) -> _DeviceDouble:
+            return _DeviceDouble("musa", index)
+
+    monkeypatch.setattr("vllm_omni.diffusion.models.vidu_s3.utils.current_omni_platform", _FakeMusaPlatform())
+    assert resolve_gpu_device(2) == _DeviceDouble("musa", 2)
+    assert resolve_gpu_device(None) == _DeviceDouble("musa")
+    assert resolve_gpu_device(None, default="cpu") == torch.device("cpu")
+    assert resolve_gpu_device(torch.device("cuda", 1)) == torch.device("cuda", 1)
+
+
+def test_rope_accepts_musa_device_and_rejects_cpu():
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import temporal_rotary, video_rotary
+    from vllm_omni.diffusion.models.vidu_s3.utils import is_gpu_device
+
+    with pytest.raises(ValueError, match="GPU device"):
+        video_rotary([(1, 2, 2)], 0, 64, torch.device("cpu"), mode="exp2")
+    with pytest.raises(ValueError, match="GPU device"):
+        temporal_rotary(0, 4, 16, torch.device("cpu"), mode="exp2")
+    assert is_gpu_device(_DeviceDouble("musa", 0))
+
+
+@pytest.mark.parametrize(
+    ("capability", "m", "n", "expected"),
+    [
+        ((8, 9), 64, 4096, (16, 64, 64, 4, 2)),
+        ((8, 9), 2048, 4096, (64, 128, 64, 4, 2)),
+        ((8, 9), 8192, 4096, (128, 128, 64, 8, 2)),
+        ((9, 0), 64, 4096, (16, 64, 64, 4, 3)),
+        ((9, 0), 8192, 4096, (64, 128, 64, 4, 3)),
+    ],
+)
+def test_int8_tile_follows_the_product_size_and_the_card(monkeypatch, capability, m, n, expected):
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
+    assert gemm._int8_tile(m, n, 64, torch.device("cuda", 0)) == expected
+    assert gemm._int8_tile(m, n, 64, _DeviceDouble("musa", 0)) == (16, 128, 64, 4, 1)
+
+
+def test_editing_probe_and_load_video_fallback_to_pyav_without_ffmpeg(tmp_path, monkeypatch):
+    pytest.importorskip("av")
+    from vllm_omni.diffusion.models.vidu_s3.conditioning import load_video, probe_editing_source
+    from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
+
+    video_path = tmp_path / "synthetic_24fps.mp4"
+    raw_frames = np.zeros((10, 360, 640, 3), dtype=np.uint8)
+    for idx in range(10):
+        raw_frames[idx, :, :, 0] = idx * 20
+        raw_frames[idx, :, :, 1] = 100
+    video_path.write_bytes(mux_video_audio_bytes(raw_frames, None, fps=24.0))
+
+    has_ffmpeg = shutil.which("ffmpeg") is not None
+    if has_ffmpeg:
+        ref_w, ref_h, ref_n = probe_editing_source(video_path, None)
+        ref_tensor = load_video(video_path, (320, 180), ref_n, (ref_w, ref_h))
+
+    real_which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda cmd: None if cmd == "ffmpeg" else real_which(cmd))
+
+    av_w, av_h, av_n = probe_editing_source(video_path, None)
+    av_tensor = load_video(video_path, (320, 180), av_n, (av_w, av_h))
+
+    assert (av_w, av_h, av_n) == (640, 360, 10)
+    assert av_tensor.shape == (1, 3, 10, 180, 320)
+    if has_ffmpeg:
+        assert (ref_w, ref_h, ref_n) == (640, 360, 10)
+        assert torch.allclose(av_tensor, ref_tensor, atol=2e-2)
+
+    corrupt_path = tmp_path / "corrupt.mp4"
+    corrupt_path.write_bytes(b"not-a-valid-mp4")
+    with pytest.raises(OSError, match="Could not open Editing source video"):
+        probe_editing_source(corrupt_path, None)
+
+    audio_only = tmp_path / "audio_only.wav"
+    with wave.open(str(audio_only), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(48_000)
+        wf.writeframes(b"\x00\x00" * 4800)
+    with pytest.raises(OSError, match="no video stream"):
+        probe_editing_source(audio_only, None)
+
+
+def test_t5_gemma_attention_cpu_falls_back_to_forward_native(monkeypatch):
+    from vllm_omni.diffusion.models.t5_encoder import t5_gemma_encoder
+
+    called = {"native": 0, "oot": 0}
+
+    class _FakeRotary(torch.nn.Module):
+        def forward_native(self, positions, q, k):
+            called["native"] += 1
+            return q, k
+
+        def forward(self, positions, q, k):
+            called["oot"] += 1
+            raise NotImplementedError("PrivateUse1 rotary custom op does not accept CPU tensors")
+
+    monkeypatch.setattr(t5_gemma_encoder, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(t5_gemma_encoder, "get_rope", lambda *args, **kwargs: _FakeRotary())
+
+    class _PlainQKV(torch.nn.Module):
+        def __init__(self, hidden_size, head_size, total_num_heads, total_num_kv_heads, bias=False):
+            super().__init__()
+            out = (total_num_heads + 2 * total_num_kv_heads) * head_size
+            self.proj = torch.nn.Linear(hidden_size, out, bias=bias)
+
+        def forward(self, x):
+            return self.proj(x), None
+
+    class _PlainRow(torch.nn.Module):
+        def __init__(self, input_size, output_size, bias=False, input_is_parallel=True):
+            del input_is_parallel
+            super().__init__()
+            self.proj = torch.nn.Linear(input_size, output_size, bias=bias)
+
+        def forward(self, x):
+            return self.proj(x), None
+
+    monkeypatch.setattr(t5_gemma_encoder, "QKVParallelLinear", _PlainQKV)
+    monkeypatch.setattr(t5_gemma_encoder, "RowParallelLinear", _PlainRow)
+
+    attn = t5_gemma_encoder.T5GemmaAttention(
+        hidden_size=32,
+        num_heads=2,
+        num_kv_heads=1,
+        head_dim=16,
+        max_position_embeddings=64,
+        rope_theta=10000.0,
+    )
+    x = torch.randn(1, 5, 32)
+    pos = torch.arange(5).unsqueeze(0)
+    out = attn(pos, x)
+    assert out.shape == (1, 5, 32)
+    assert called == {"native": 1, "oot": 0}
+
+
+def test_validate_export_accepts_gemm_backend_metadata(tmp_path):
+    from vllm_omni.diffusion.models.vidu_s3.weights import validate_export
+
+    directory = tmp_path / "editing-mini" / "backbone" / "quantized"
+    directory.mkdir(parents=True)
+    (directory / "model.safetensors").write_bytes(b"weights")
+    (directory / "config.json").write_text('{"task": "editing", "gemm_backend": "int8"}')
+    (directory / "export_manifest.json").write_text(
+        '{"task": "editing", "kind": "mini", "gemm_backend": "int8", "shards": ["model.safetensors"]}'
+    )
+    validate_export(directory, "editing", "mini")
+
+    (directory / "config.json").write_text('{"task": "editing", "gemm_backend": "w4a8"}')
+    with pytest.raises(ValueError, match="expected editing mini int8 weights"):
+        validate_export(directory, "editing", "mini")

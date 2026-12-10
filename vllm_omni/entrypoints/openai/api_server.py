@@ -44,7 +44,6 @@ from vllm.entrypoints.launchers.utils.server_utils import get_uvicorn_log_config
 from vllm.entrypoints.mcp.tool_server import DemoToolServer, MCPToolServer, ToolServer
 from vllm.entrypoints.openai.chat_completion.protocol import (
     BatchChatCompletionRequest,
-    ChatCompletionRequest,
     ChatCompletionResponse,
 )
 
@@ -162,6 +161,7 @@ from vllm_omni.entrypoints.openai.protocol.audio import (
     OpenAICreateAudioGenerateRequest,
     OpenAICreateSpeechRequest,
 )
+from vllm_omni.entrypoints.openai.protocol.chat_completion import OmniChatCompletionRequest
 from vllm_omni.entrypoints.openai.protocol.images import (
     ImageData,
     ImageGenerationRequest,
@@ -654,6 +654,11 @@ async def omni_run_server_worker(
             # One frontend retries a self-connect; multiple frontends warm
             # their owned replica groups through the local engine.
             warmup_task = asyncio.create_task(_warmup_duplex_realtime(app, args, duplex_warmup_frames))
+
+        if getattr(app.state, "openai_serving_realtime_robot", None) is not None:
+            from vllm_omni.protocol.numpy_msgpack import MAX_PAYLOAD_BYTES
+
+            uvicorn_kwargs.setdefault("ws_max_size", MAX_PAYLOAD_BYTES)
 
         shutdown_task = await serve_http(
             _TimestampMiddleware(app),
@@ -1202,6 +1207,7 @@ async def omni_init_app_state(
                 engine_client=engine_client,
                 model_name=model_name,
                 stage_configs=diffusion_stage_configs,
+                allowed_local_media_path=getattr(args, "allowed_local_media_path", "") or "",
             )
             if "x2v" in supported_tasks
             else None
@@ -1598,7 +1604,7 @@ def _validate_chat_completion_raw_body(raw_body: dict[str, Any]) -> None:
 )
 @with_cancellation
 @load_aware_call
-async def create_chat_completion(request: ChatCompletionRequest, raw_request: Request):
+async def create_chat_completion(request: OmniChatCompletionRequest, raw_request: Request):
     raw_body = await raw_request.json()
     _validate_chat_completion_raw_body(raw_body)
     metrics_header_format = raw_request.headers.get(ENDPOINT_LOAD_METRICS_FORMAT_HEADER_LABEL, "")
@@ -2930,16 +2936,6 @@ async def edit_images(
                     detail="openai_serving_chat is not initialized for multi-stage image editing.",
                 )
 
-            # Encode input images to base64 for generate_diffusion_images.
-            import base64
-            import io as _io
-
-            ref_b64_list: list[str] = []
-            for _img in pil_images:
-                buf = _io.BytesIO()
-                _img.save(buf, format="PNG")
-                ref_b64_list.append(base64.b64encode(buf.getvalue()).decode())
-
             extra_body: dict[str, Any] = {
                 **({"seed": seed} if seed is not None else {}),
                 **({"num_outputs_per_prompt": n} if n is not None else {}),
@@ -2985,7 +2981,7 @@ async def edit_images(
             generation_result = await chat_handler.generate_diffusion_images(
                 prompt=prompt_text,
                 extra_body=extra_body,
-                reference_images=ref_b64_list,
+                reference_images=pil_images,
                 request_id=request_id,
                 arrival_time=request_timestamp,
                 stream=stream,
@@ -3472,7 +3468,7 @@ async def create_video(
     ref = None
     try:
         continue_from = await validate_latent_continuation_source(handler, request)
-        ref = video_response_from_request(effective_model_name, request)
+        ref = video_response_from_request(effective_model_name, request, handler.resolve_video_params(request))
         ref.remixed_from_video_id = continue_from
         await VIDEO_STORE.upsert(ref.id, ref)
         task = asyncio.create_task(

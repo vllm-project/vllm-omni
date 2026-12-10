@@ -2,11 +2,12 @@
 
 > **Warning:** Profiling is for development and debugging only. It adds significant overhead and should not be enabled in production.
 
-## Offline Qwen2.5-Omni and CosyVoice3 examples
+## Offline multimodal and speech examples
 
-Both examples accept `--profiler-config` as a JSON object and forward the parsed
-dictionary to `Omni`. Omitting the flag leaves profiling disabled; setting
-`VLLM_TORCH_PROFILER_DIR` alone does not enable it. Invalid JSON and non-object
+Qwen2.5-Omni, Qwen3-Omni, MiniCPM-o and CosyVoice3 accept `--profiler-config`
+as a JSON object and forward the parsed dictionary to `Omni`. Profiling is
+disabled by default. The Qwen and MiniCPM-o examples also accept
+`--enable-profiler` when the deploy config already defines a profiler. Invalid JSON and non-object
 values such as `[]` or `null` are rejected by the argument parser before engine
 initialization. Backend-specific fields are validated by the engine configuration.
 
@@ -23,8 +24,9 @@ python examples/offline_inference/text_to_speech/cosyvoice3/end2end.py \
 ```
 
 The scripts start profiling before generation and stop it after the requested
-outputs have been processed. Qwen2.5-Omni profiles stage 0; CosyVoice3 uses the
-engine's default stage selection. For Nsight Systems, use `{"profiler":"cuda"}`
+outputs have been processed. Qwen2.5-Omni defaults to stage 0. Qwen3-Omni,
+MiniCPM-o and CosyVoice3 use the engine's default stage selection. For
+Nsight Systems, use `{"profiler":"cuda"}`
 and launch the example under `nsys profile` as described below.
 
 ### Shared argument-parser API

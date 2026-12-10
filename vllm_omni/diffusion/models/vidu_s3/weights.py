@@ -114,8 +114,11 @@ def validate_export(directory: Path, task: str, kind: str) -> None:
         manifest.get("task") != task
         or manifest.get("kind") != kind
         or config.get("task") != task
-        or config.get("precision") != precision
-        or manifest.get("precision") != precision
+        or any(
+            metadata.get("precision", metadata.get("gemm_backend")) != precision
+            or metadata.get("gemm_backend", precision) != precision
+            for metadata in (config, manifest)
+        )
     ):
         raise ValueError(f"{directory}: expected {task} {kind} {precision} weights")
 
