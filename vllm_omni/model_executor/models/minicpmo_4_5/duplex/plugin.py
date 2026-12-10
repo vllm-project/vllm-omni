@@ -1013,6 +1013,10 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
     def capabilities(self, *, max_sessions: int) -> DuplexCapabilities:
         return minicpmo45_native_capabilities(max_sessions=max_sessions)
 
+    def action_capture_stage_ids(self) -> frozenset[int]:
+        """Stage 0 (the duplex Thinker) samples the units action capture records."""
+        return frozenset({0})
+
     def configure_pipeline(self, pipeline_config: PipelineConfig) -> None:
         super().configure_pipeline(pipeline_config)
         self.data_plane.thinker_only = not self.deployment_capabilities(max_sessions=1).emits_audio
