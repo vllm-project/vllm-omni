@@ -641,12 +641,17 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
         sampled = logits.argmax(dim=-1).to(dtype=torch.int32)
         for row_idx, request_id, session, active, forced, pad_id in decisions:
             pending_ack = session.get("nvc_tool_ack_pending")
-            if isinstance(pending_ack, list) and pending_ack:
+            if forced:
+                # A queued tool result is authoritative.  A fast tool may
+                # return while the fixed on-hold token tail is still draining.
+                session.pop("nvc_tool_ack_pending", None)
+                sampled[row_idx] = pad_id
+            elif isinstance(pending_ack, list) and pending_ack:
                 # Speak the client's on-hold message in place of this frame's
                 # text token: the phrase reaches the talker and the transcript
                 # through the ordinary sampled-token path.
                 sampled[row_idx] = pending_ack.pop(0)
-            elif active or forced:
+            elif active:
                 sampled[row_idx] = pad_id
             session["function_call_active"] = active
             # PAD must also reach the next frame's text fusion, not just the wire.
@@ -1107,6 +1112,10 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
         queue = session.get("forced_function_tokens")
         if session.get("forced_function_token") is None and isinstance(queue, list) and queue:
             session["forced_function_token"] = int(queue[0])
+        if session.get("forced_function_token") is not None:
+            # A result arrived; any unfinished on-hold phrase must not be
+            # spoken over the frame-locked tool response.
+            session.pop("nvc_tool_ack_pending", None)
 
     # ------------------------------------------------------------------
     # Per-request session.

@@ -166,6 +166,50 @@ def test_retire_without_ack_batch_is_unchanged() -> None:
     assert _plugin().retire_pending_function_output(None, runtime) is None
 
 
+def test_queueing_a_function_result_discards_the_ack_batch() -> None:
+    plugin = _plugin()
+    plugin._tokenizers = {"tok": (None, _Tokenizer())}
+    runtime = {
+        "nvc_tokenizer_ref": "tok",
+        "nvc_tool_ack_batch": {"generation": 1, "name": "tool", "tokens": [1, 2]},
+    }
+
+    updated = plugin._queue_function_response(runtime, "20")
+    assert updated is not None
+    assert "nvc_tool_ack_batch" not in updated
+    assert updated["nvc_function_response_generation"] == 1
+    assert updated["nvc_function_response_batches"][0]["generation"] == 1
+
+
+def test_syncing_a_forced_response_drops_pending_ack() -> None:
+    session: dict[str, object] = {"nvc_tool_ack_pending": [70, 71]}
+    runtime = {
+        "nvc_function_response_generation": 1,
+        "nvc_function_response_floor_generation": 0,
+        "nvc_function_response_batches": [{"generation": 1, "token_ids": [30]}],
+    }
+
+    NemotronVoiceChatThinkerForConditionalGeneration._sync_forced_function_response(session, runtime)
+    assert session["forced_function_token"] == 30
+    assert "nvc_tool_ack_pending" not in session
+
+
+def test_sampler_prefers_a_forced_result_over_pending_ack() -> None:
+    import torch
+
+    session = _sampler_session([101, 102])
+    session["forced_function_token"] = 30
+    session["forced_function_tokens"] = [30]
+    model = _sampler_model(session)
+    logits = torch.zeros(1, 1000)
+    logits[0, 999] = 10.0
+
+    out = model.sample(logits, None)
+    assert int(out.sampled_token_ids[0, 0].item()) == 12
+    assert "nvc_tool_ack_pending" not in session
+    assert session["func_token"] == 30
+
+
 def test_sampler_speaks_the_ack_token_in_place_of_pad() -> None:
     import torch
 

@@ -677,6 +677,10 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
                 code="invalid_function_call_output",
             )
         runtime = deepcopy(dict(current))
+        # The acknowledgement describes waiting for this result.  Once the
+        # result is queued, keeping the batch risks a later epoch adopting it
+        # again and replaying the wait phrase over the completed tool call.
+        runtime.pop("nvc_tool_ack_batch", None)
         generation = int(runtime.get("nvc_function_response_generation", 0)) + 1
         token_ids = [int(token_id) for token_id in response_token_ids]
         batches = runtime.get("nvc_function_response_batches")
