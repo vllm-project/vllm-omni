@@ -86,6 +86,7 @@ PRIVATE_RUNTIME_CONFIG_KEYS = frozenset(
         "nvc_tools_signature",
         "nvc_function_response_generation",
         "nvc_function_response_batches",
+        "nvc_function_response_token_count",
         "nvc_function_response_floor_generation",
         "nvc_tool_input_policy",
     }
@@ -447,6 +448,9 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
     def native_tool_input_step_finished(self, metadata: Mapping[str, object]) -> bool:
         return metadata.get("nvc_function_token") is not None
 
+    def native_tool_input_injection_units(self, runtime_config: Mapping[str, object]) -> int:
+        return int(runtime_config.get("nvc_function_response_token_count", 0))
+
     def capabilities(self, *, max_sessions: int) -> DuplexCapabilities:
         return nemotron_voicechat_capabilities(max_sessions=max_sessions)
 
@@ -619,6 +623,7 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         batches = [*batches, {"generation": generation, "token_ids": token_ids}]
         runtime["nvc_function_response_generation"] = generation
         runtime["nvc_function_response_batches"] = batches
+        runtime["nvc_function_response_token_count"] = self.native_tool_input_injection_units(current) + len(token_ids)
         return runtime
 
     def runtime_config_after_model_output(

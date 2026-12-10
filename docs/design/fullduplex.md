@@ -1884,7 +1884,8 @@ expose a client tool call. Forced feedback remains queued until an eligible
 frame's postprocess consumes it once.
 
 Nemotron's Realtime E2E follow-up check waits for the matching tool-result
-acceptance item, then requires audio, the configured expected text and a
+acceptance item, then requires non-silent PCM (RMS at least the configured
+minimum), the configured expected text and a
 successful completion on the same response. An unrelated response or an
 `incomplete` continuation-limit ending cannot satisfy the check. Checking the
 returned value is stronger than checking a generic phrase such as "random
@@ -1924,12 +1925,19 @@ does not release it: a speech boundary must cover content produced after that
 result, so an older acknowledgement finishing in the codec cannot release
 later microphone audio. Cancellation and teardown release retained charges;
 input-buffer clear discards queued input without cancelling the tool.
-The existing input-byte/commit limits bound retained commands. Call/reply
-decoding is bounded at 512 units; failure to finish closes with
+The existing input-byte/commit limits bound retained commands. Call generation
+and reply decoding each have a 512-unit allowance. Accepted forced result tokens
+receive their own exact frame allowance, retained after worker queue retirement;
+they do not consume the generated reply allowance. Failure to finish closes with
 `tool_reply_stalled`. Idle draining keeps the model's existing continuation
 allowance and incomplete status. The model clock pauses during external tool
 execution, matching the reference's two-phase call policy; queued speech adds
 latency. No packet is dropped or compressed in this mode.
+
+Rejected call registration and abandonment without a replacement result release
+the input barrier once all ledger settlements have been applied in mailbox order.
+An unapplied abandonment remains pending until its recovery hook runs, so queued
+audio cannot overtake a replacement result.
 
 `tool_input_policy: realtime` retains the previous streaming policy below.
 An explicit `silence_continuation: false` defaults to this client-only policy;

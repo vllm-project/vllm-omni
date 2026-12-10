@@ -704,6 +704,11 @@ class DuplexModelPlugin(ABC):
         del metadata
         return False
 
+    def native_tool_input_injection_units(self, runtime_config: Mapping[str, object]) -> int:
+        """Cumulative accepted result frames, independent of queue retirement."""
+        del runtime_config
+        return 0
+
     def fast_path_active(self, request_id: str, output_metadata: Mapping[str, object]) -> bool:
         """Whether this decoded Stage-0 frame opens a back-to-back stretch.
 

@@ -778,7 +778,8 @@ def test_retirement_names_the_generation_even_when_no_batch_is_left_to_drop():
     )
 
 
-def test_a_client_cannot_inject_the_runtime_owned_function_response_floor():
+@pytest.mark.parametrize("key", ["nvc_function_response_floor_generation", "nvc_function_response_token_count"])
+def test_a_client_cannot_inject_runtime_owned_function_response_accounting(key):
     """The floor is the server's checkpoint, not a client knob.
 
     A client that could raise its own floor could excuse a batch the runtime
@@ -786,15 +787,13 @@ def test_a_client_cannot_inject_the_runtime_owned_function_response_floor():
     that names it before it can reach a live session.
     """
     plugin = load_duplex_plugin(NEMOTRON_VOICECHAT_PIPELINE.duplex_plugin, _fake_encode_audio)
-    assert "nvc_function_response_floor_generation" in plugin.private_runtime_config_keys
+    assert key in plugin.private_runtime_config_keys
     config = DuplexSessionConfig(
         model="nemotron",
         instructions="hi",
-        extra_body={"auto_response": True, "nvc_function_response_floor_generation": 9},
+        extra_body={"auto_response": True, key: 9},
     )
-    with pytest.raises(
-        plugin_module.NemotronVoiceChatClientRuntimeConfigError, match="nvc_function_response_floor_generation"
-    ):
+    with pytest.raises(plugin_module.NemotronVoiceChatClientRuntimeConfigError, match=key):
         plugin.runtime_config_for_update(config, {"nvc_function_response_generation": 1})
 
 
