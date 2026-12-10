@@ -1514,14 +1514,15 @@ steps:
             pytest -sv -rs tests/e2e/accuracy/minimax_h3_image/test_diffusers_similarity.py::test_diffusers_similarity \
               -m 'full_model and diffusion and rocm and MI325 and cards_1' --run-level full_model \
               --junitxml="$$H3_IMAGE_ARTIFACT_DIR/pytest.xml"
-            # Calibration deliberately reports a skip after writing both comparisons.
-            # A fixture skip or an earlier attempt must not satisfy this job.
             python - "$$H3_IMAGE_ARTIFACT_DIR" <<'PY'
             import json
             import sys
             from pathlib import Path
 
-            (metrics_path,) = Path(sys.argv[1]).glob("*/metrics.json")
+            results = list(Path(sys.argv[1]).glob("*/metrics.json"))
+            if len(results) != 1:
+                sys.exit(f"Expected one completed calibration from this attempt, found {len(results)}")
+            metrics_path = results[0]
             metrics = json.loads(metrics_path.read_text())
             assert set(metrics) == {"t2i", "edit"}, f"Missing calibration cases in {metrics_path}"
             for case, scores in metrics.items():
