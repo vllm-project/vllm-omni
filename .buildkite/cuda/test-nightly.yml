@@ -291,12 +291,11 @@ steps:
         key: nightly-diffusion-qwen-image-21-turbo-single
         mirror_hardwares: h100_1
         timeout_in_minutes: 180
-        env:
-          DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
         artifact_paths:
           - tests/dfx/perf/results/*.json
         commands:
           - export BENCHMARK_DIR=tests/dfx/perf/results
+          - unset DIFFUSION_ATTENTION_BACKEND
           - pytest -sv tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_qwen_image_21_turbo_vllm_omni.json -m "full_model and diffusion and cuda and H100 and cards_1" --run-level full_model
 
       - label: ":full_moon: Diffusion X2I(&A&T) · Perf Test · Qwen-Image-2.1 · 4-GPU"
