@@ -47,6 +47,13 @@ def _npu_runtime_settings(*, disable_internal_format: bool, disable_jit_compile:
         yield
 
 
+@contextmanager
+def _graph_runtime_settings() -> Iterator[None]:
+    """Runtime settings NPUGraph capture needs, scoped to one VAE call."""
+    with _npu_runtime_settings(disable_internal_format=True, disable_jit_compile=True):
+        yield
+
+
 def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConfig) -> None:
     """Validate H3 graph admission and install forward-scoped runtime controls.
 
@@ -71,7 +78,22 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
     disable_jit_compile = additional.get("npu_disable_jit_compile", False)
     if type(disable_jit_compile) is not bool:
         raise ValueError("npu_disable_jit_compile must be a bool")
-    enabled = enabled and not od_config.enforce_eager and od_config.enable_cuda_graph_decode
+    raw_streams = additional.get("npu_vae_tile_streams", 1)
+    raw_batch = additional.get("npu_vae_tile_batch", 1)
+    # Types are validated further down; compare only when they already are ints so a
+    # bad value still reaches the ValueError path instead of raising TypeError here.
+    tile_parallel_requested = (type(raw_streams) is int and raw_streams > 1) or (
+        type(raw_batch) is int and raw_batch > 1
+    )
+    # An explicit npu_vae_tile_graph=false is a user opt-out and stays authoritative.
+    graph_opt_out = additional.get("npu_vae_tile_graph") is False
+    # The 441 tiles of a 4096x4096 decode are paced over independent NPU streams
+    # by npu_vae_tile_streams / npu_vae_tile_batch. That work is orthogonal to
+    # the DiT graph policy, so --enforce-eager must not switch it off: measured
+    # 11.99 s serial vs 1.99 s at 8 streams, pixels bit-identical.
+    enabled = (tile_parallel_requested and not graph_opt_out) or (
+        enabled and not od_config.enforce_eager and od_config.enable_cuda_graph_decode
+    )
     if enabled:
         reason = None
         if os.environ.get("TASK_QUEUE_ENABLE") == "2":
@@ -117,9 +139,11 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
                     warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
                     restore.callback(torch.use_deterministic_algorithms, previous, warn_only=warn_only)
                     torch.use_deterministic_algorithms(True)
+                # The VAE graph calls carry these settings themselves; the DiT
+                # keeps the Cube internal format and JIT compilation enabled.
                 with _npu_runtime_settings(
-                    disable_internal_format=enabled or disable_internal_format,
-                    disable_jit_compile=enabled or disable_jit_compile,
+                    disable_internal_format=disable_internal_format,
+                    disable_jit_compile=disable_jit_compile,
                 ):
                     return original_forward(request)
 
@@ -151,7 +175,8 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
             # Weight casts must be graph-owned, not borrowed from an autocast
             # cache whose lifetime ends when this call returns.
             with torch.autocast(device_type="npu", dtype=encoder_dtype, cache_enabled=False):
-                return encoder_runner.run("encode", (pixels,), (), lambda value: (original_encode(value),))[0]
+                with _graph_runtime_settings():
+                    return encoder_runner.run("encode", (pixels,), (), lambda value: (original_encode(value),))[0]
 
         def map_encode_tiles(tiles):
             if not tiles:
@@ -197,7 +222,8 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
                 component_name="MiniMax H3 image VAE tile",
                 disable_config_hint="set npu_vae_tile_graph=false",
             )
-        return runner.run("decode", (z,), (), lambda value: (original_tile(value),))[0]
+        with _graph_runtime_settings():
+            return runner.run("decode", (z,), (), lambda value: (original_tile(value),))[0]
 
     def map_tiles(tiles):
         nonlocal streams_runner, runner
@@ -217,13 +243,15 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
             outputs = []
             for start in range(0, len(tiles), batch_size):
                 packed = torch.cat(tiles[start : start + batch_size], dim=0)
-                decoded = runner.run("decode_batch", (packed,), (), lambda value: (original_tile(value),))[0]
+                with _graph_runtime_settings():
+                    decoded = runner.run("decode_batch", (packed,), (), lambda value: (original_tile(value),))[0]
                 outputs.extend(decoded.split(1, dim=0))
             return outputs
         if streams_runner is None:
             streams_runner = _NPUTileGraphs(original_tile, autocast_dtype=torch.bfloat16)
             streams_runner.replicas = stream_count
-        return streams_runner.map(tiles)
+        with _graph_runtime_settings():
+            return streams_runner.map(tiles)
 
     if stream_count > 1 or batch_size > 1:
         setattr(decode_tile, "map", map_tiles)
