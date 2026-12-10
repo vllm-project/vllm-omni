@@ -2300,6 +2300,24 @@ def test_lingbot_override_cases_launch_the_recorded_topology(
     assert (model_config["ar_diffusion_height"], model_config["ar_diffusion_width"]) == (480, 832)
     assert model_config["ar_diffusion_kv_config"]["gpu_memory_fraction"] == kv_fraction
     assert model_config["ar_diffusion_kv_config"]["warmup_cudagraph"] is kv_warmup_cudagraph
+    quantization = stage.diffusion_config.quantization_config
+    if test_name == "test_lingbot_world_realtime_cuda_usp4":
+        # The H100 case enables the four opt-in, output-changing LingBot options.
+        assert model_config["lingbot_reuse_last_step_kv"] is True
+        assert model_config["lingbot_vae_decode_fast_path"] == "fused"
+        assert model_config["ar_diffusion_kv_config"]["superpage_tokens"] == 160
+        assert quantization["method"] == "fp8"
+        camera_layers = [f"transformer.blocks.{i}.cam_injector_layer{j}" for i in range(40) for j in (1, 2)]
+        assert quantization["ignored_layers"] == [
+            *camera_layers,
+            "transformer.c2ws_hidden_states_layer1",
+            "transformer.c2ws_hidden_states_layer2",
+        ]
+        assert record["stage_overrides"]["0"]["quantization_config"] == quantization
+    else:
+        assert quantization is None
+        assert not {"lingbot_reuse_last_step_kv", "lingbot_vae_decode_fast_path"} & set(model_config)
+        assert "superpage_tokens" not in model_config["ar_diffusion_kv_config"]
 
 
 def test_result_record_applies_stage_overrides_to_the_base_topology(tmp_path):

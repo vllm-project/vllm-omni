@@ -360,15 +360,15 @@ tested commit.
 ### Multi-card realtime perf-test deployments
 
 Two DFX realtime perf cases cover the larger topologies. Each has one recorded
-Buildkite measurement at commit `90551671b` (three 40-chunk sessions at
-concurrency 1 after an 8-chunk warmup session), and the case baselines derive
-from these single runs. Treat them as reference measurements for that commit
-and hardware, not as a guarantee for later revisions.
+Buildkite measurement (three 40-chunk sessions at concurrency 1 after an
+8-chunk warmup session), and the case baselines derive from these single runs.
+Treat them as reference measurements for that commit and hardware, not as a
+guarantee for later revisions.
 
 | Case | Build | Mean TTFC | Mean video RTF | Mean steady chunk interval | Mean e2e |
 | --- | --- | --- | --- | --- | --- |
-| `test_lingbot_world_realtime_cuda_usp4` (4x H100) | `vllm-omni` 21993 | 2339 ms | 0.838 | 776 ms | 33.3 s |
-| `test_lingbot_world_realtime_npu_a2_usp8` (8x Ascend 910B3) | `vllm-omni-npu-ci` 13872 | 4646 ms | 1.855 | 1754 ms | 73.7 s |
+| `test_lingbot_world_realtime_cuda_usp4` (4x H100), default path before the four optimizations below were enabled | `vllm-omni` 21993 (`90551671b`) | 2339 ms | 0.838 | 776 ms | 33.3 s |
+| `test_lingbot_world_realtime_npu_a2_usp8` (8x Ascend 910B3) | `vllm-omni-npu-ci` 13872 (`90551671b`) | 4646 ms | 1.855 | 1754 ms | 73.7 s |
 
 Both cases start from the stepwise deploy
 `vllm_omni/deploy/lingbot_world_v2_stepwise.yaml` and set their topology with
@@ -377,7 +377,7 @@ server as `--stage-overrides`:
 
 | Case | Hardware | Stage overrides on the stepwise deploy | Resulting settings |
 | --- | --- | --- | --- |
-| `test_lingbot_world_realtime_cuda_usp4` | 4x H100 | `devices: "0,1,2,3"`, `enforce_eager: false`, `parallel_config: {sequence_parallel_size: 4, ulysses_degree: 4}` | Ulysses SP=4, TP=1, compiled, `lingbot_vae_spatial_sharding: true`, KV `gpu_memory_fraction: 0.6`, BF16, resident weights |
+| `test_lingbot_world_realtime_cuda_usp4` | 4x H100 | `devices: "0,1,2,3"`, `enforce_eager: false`, `parallel_config: {sequence_parallel_size: 4, ulysses_degree: 4}`, `quantization_config: {method: fp8, ignored_layers: [<80 camera injectors and 2 C2WS projections>]}`, `model_config: {lingbot_reuse_last_step_kv: true, lingbot_vae_decode_fast_path: fused, ar_diffusion_kv_config: {superpage_tokens: 160}}` | Ulysses SP=4, TP=1, compiled, `lingbot_vae_spatial_sharding: true`, KV `gpu_memory_fraction: 0.6`, BF16 with online FP8 linears (camera/C2WS layers kept BF16), last-step KV reuse, fused VAE decode, 160-token KV superpages, resident weights |
 | `test_lingbot_world_realtime_npu_a2_usp8` | 8x Ascend 910B (A2) | `devices: "0,...,7"`, `enable_multithread_weight_load: false`, `parallel_config: {sequence_parallel_size: 8, ulysses_degree: 8}`, `model_config.ar_diffusion_kv_config: {gpu_memory_fraction: 0.1, warmup_cudagraph: false}` | Ulysses SP=8, TP=1, eager, `lingbot_vae_spatial_sharding: true`, BF16, resident weights |
 
 `devices` is the rank-to-card map inside the reserved set, so it stays
@@ -385,9 +385,27 @@ server as `--stage-overrides`:
 pure Ulysses parallelism (`sequence_parallel_size == ulysses_degree`, ring 1),
 and `vae_patch_parallel_size` is not set because the pipeline rejects values
 above 1; the VAE decode is sharded across the SP ranks instead. Both use the
-default checkpoint revision without quantization and the existing workload:
-832x480, concurrency 1, three prompts of 40 measured chunks after an 8-chunk
-session warmup, seed 42.
+default checkpoint revision and the existing workload: 832x480, concurrency 1,
+three prompts of 40 measured chunks after an 8-chunk session warmup, seed 42.
+
+The 4x H100 case also enables four opt-in options that change the generated
+output, so its video is not bit-identical to the default path and its numbers
+measure the optimized configuration, not the default one:
+
+- online FP8 linear layers (`quantization_config.method: fp8`), with the 80
+  `transformer.blocks.<i>.cam_injector_layer1/2` layers and
+  `transformer.c2ws_hidden_states_layer1/2` listed in `ignored_layers` so the
+  camera path stays BF16 (the exclusion list from
+  [Online FP8 linear layers](#online-fp8-linear-layers-experimental));
+- last-step KV reuse (`lingbot_reuse_last_step_kv: true`, see
+  [Experimental KV writeback reuse](#experimental-kv-writeback-reuse));
+- the fused VAE decode fast path (`lingbot_vae_decode_fast_path: fused`);
+- 160-token KV superpages (`ar_diffusion_kv_config.superpage_tokens: 160`, the
+  FlashAttention 3 key tile on H100).
+
+The perf case checks speed only; it does not gate output quality for these
+options. The 8x910B case keeps all four at their defaults: the FP8 path uses a
+CUDA kernel and superpages require FlashAttention 3/4.
 
 On 4x H100, `enforce_eager: false` selects the compiled block runner (regional
 `torch.compile` with CUDA graph step marking), so the first session pays the
@@ -411,6 +429,8 @@ The 8x910B overrides differ from the CUDA case for these reasons:
   `"diffusion_offload_config": {"mode": "module", "components": ["text_encoder"], "pin_memory": false}`.
 - The experimental NPU options `lingbot_npu_pixel_output_mode` and
   `lingbot_npu_leased_post_attention` keep their pipeline defaults.
+- No quantization, last-step KV reuse, fused VAE decode or KV superpages
+  (see above).
 
 To serve a topology outside the perf runner, pass the same overrides, for
 example for 8x910B:
@@ -435,7 +455,8 @@ Each result record reports `dataset_name: test_lingbot_world_realtime.json`
 the card count, platform, parallel sizes, dtype, step count, and VAE sharding
 flag as typed fields. These fields describe the launched topology: the record
 applies the case's `stage_overrides` to the deploy file before reading them,
-and stores the overrides next to `deploy_config`.
+and stores the overrides (including the 4x H100 case's `quantization_config`
+and option flags) next to `deploy_config`.
 
 ## Current limitations
 
@@ -452,8 +473,11 @@ and stores the overrides next to `deploy_config`.
   AR blocks in one request. `max_num_seqs` must be one in both cases.
 - Stateful streaming VAE decode is not implemented; the realtime example emits
   latent chunks.
-- SP/USP, pipeline/CFG parallelism, HSDP, VAE parallelism, quantization methods other than online FP8,
-  Cache-DiT, TeaCache, causal-pretrain, and the 1.3B checkpoint are not claimed.
+- Pipeline/CFG parallelism, HSDP, VAE parallelism (`vae_patch_parallel_size` above 1),
+  quantization methods other than online FP8, Cache-DiT, TeaCache,
+  causal-pretrain, and the 1.3B checkpoint are not claimed. Ulysses SP is
+  exercised by the multi-card perf cases above; online FP8 is measured for speed
+  on 4x H100 only, with no quality gate.
 - No AMD GPU, Ascend NPU, or Intel GPU support is claimed.
 
 ## References
