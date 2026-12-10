@@ -288,7 +288,7 @@ def test_resolve_audio_vae_fast_options_validation_and_gating(monkeypatch):
     cuda = torch.device("cuda:0")
 
     assert resolve_audio_vae_fast_options(torch.device("cpu"), additional_config={}) is False
-    assert resolve_audio_vae_fast_options(cuda, additional_config={}) is False
+    assert resolve_audio_vae_fast_options(cuda, additional_config={}) is True
     assert resolve_audio_vae_fast_options(cuda, additional_config={AUDIO_VAE_FAST_OPS_CONFIG: True}) is True
     assert resolve_audio_vae_fast_options(cuda, additional_config={AUDIO_VAE_FAST_OPS_CONFIG: False}) is False
     assert resolve_audio_vae_fast_options(cuda, additional_config={AUDIO_VAE_FAST_OPS_CONFIG: 1}) is True
@@ -368,7 +368,7 @@ def test_resolve_audio_vae_fast_options_reads_the_ambient_diffusion_config(monke
     device = torch.device("cpu")
 
     assert get_current_diffusion_config_or_none() is None
-    assert resolve_audio_vae_fast_options(device) is False
+    assert resolve_audio_vae_fast_options(device) is True
 
     with set_current_diffusion_config(OmniDiffusionConfig(additional_config={AUDIO_VAE_FAST_OPS_CONFIG: "yes"})):
         with pytest.raises(ValueError, match=AUDIO_VAE_FAST_OPS_CONFIG):

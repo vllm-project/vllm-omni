@@ -42,8 +42,8 @@ logger = init_logger(__name__)
 AUDIO_VAE_FAST_OPS_CONFIG = "minimax_h3_audio_vae_fast_ops"
 
 
-def _parse_bool_option(additional_config: dict[str, Any] | None, key: str) -> bool:
-    value = (additional_config or {}).get(key, False)
+def _parse_bool_option(additional_config: dict[str, Any] | None, key: str, default: bool) -> bool:
+    value = (additional_config or {}).get(key, default)
     if not _is_boolean_flag(value):
         raise ValueError(f"MiniMax H3 additional_config.{key} must be a boolean")
     return bool(value)
@@ -56,17 +56,17 @@ def resolve_audio_vae_fast_options(
 ) -> bool:
     """Return whether the fused fast path is enabled for the audio decoder.
 
-    The switch is opt-in: it defaults to ``False`` so existing decodes keep
-    their eager path until real-model GPU parity is proven for a deployment.
-    A device without an operator set resolves to the reference path without
-    reading the option.
+    The path is enabled by default wherever an operator set exists; set
+    ``additional_config.minimax_h3_audio_vae_fast_ops`` to ``false`` to keep
+    the eager decode. A device without an operator set resolves to the
+    reference path without reading the option.
     """
     if resolve_audio_vae_operators(device) is None:
         return False
     if additional_config is None:
         config = get_current_diffusion_config_or_none()
         additional_config = config.additional_config if config is not None else None
-    return _parse_bool_option(additional_config, AUDIO_VAE_FAST_OPS_CONFIG)
+    return _parse_bool_option(additional_config, AUDIO_VAE_FAST_OPS_CONFIG, True)
 
 
 if HAS_TRITON:
