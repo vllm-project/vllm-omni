@@ -22,6 +22,7 @@ from vllm_omni.diffusion.attention.backends.abstract import (
 )
 from vllm_omni.diffusion.attention.block_selection.abstract import BlockSelection
 from vllm_omni.diffusion.attention.capabilities import CompilationMode
+from vllm_omni.diffusion.attention.contracts import MethodCapabilities
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
@@ -301,8 +302,23 @@ class FlashInferSparseAdapter(BlockSparseAdapter):
 
 
 class FlashInferAttentionBackend(AttentionBackend):
+    strategy_capabilities = MethodCapabilities(local_execution=True)
     accept_output_buffer: bool = True
     supports_prefix_kv_slicing: bool = True
+
+    @classmethod
+    def validate_strategy_preset(cls, spec) -> None:
+        from vllm_omni.diffusion.data import AttnQuantSpec
+
+        quant = spec.quant
+        if quant is None:
+            return
+        variant = quant.flashinfer_backend
+        if variant is not None and (not isinstance(variant, str) or not variant.strip()):
+            raise ValueError("flashinfer_backend must be a nonempty kernel name")
+        defaults = AttnQuantSpec()
+        if (quant.q_block_size, quant.k_block_size) != (defaults.q_block_size, defaults.k_block_size):
+            raise ValueError("FlashInfer uses per-tensor scaling and does not support quantization block sizes")
 
     @classmethod
     def get_block_sparse_adapter(cls) -> type[FlashInferSparseAdapter]:

@@ -365,15 +365,33 @@ class OmniARModelRunner(OmniGPUModelRunner):
         # --- Standard v2 sampling ---
         sampling_context = nullcontext()
         model_sampling_context = getattr(self.model, "mrv2_sampling_context", None)
-        if callable(model_sampling_context) and getattr(self.model, "logitsprocs_need_output_token_ids", False):
+        needs_runtime_info = getattr(self.model, "mrv2_sampling_needs_runtime_info", False) is True
+        if callable(model_sampling_context) and (
+            needs_runtime_info or getattr(self.model, "logitsprocs_need_output_token_ids", False)
+        ):
             # seq_lens includes this forward's input, but not its sampled token:
             # final prefill has zero prior outputs; the first decode has one.
+            num_reqs = input_batch.num_reqs
+            request_slots = input_batch.idx_mapping[:num_reqs]
+            sequence_lengths = input_batch.seq_lens[:num_reqs]
+            runtime_kwargs = {}
+            if needs_runtime_info:
+                runtime_kwargs["runtime_additional_information"] = self.model_state.intermediate_buffer.gather(
+                    input_batch
+                )
+                if input_batch.num_draft_tokens:
+                    # Verification produces one logit row per candidate position.
+                    # Use the positions and request slots selected by the sampler.
+                    sequence_lengths = input_batch.positions[input_batch.logits_indices] + 1
+                    request_slots = input_batch.expanded_idx_mapping
+                    # Adaptive verification can reassign rows on the device
+                    # even when admitted draft counts are not copied to the host.
+                    runtime_kwargs["num_logits_per_req"] = input_batch.cu_num_logits.diff().tolist()
+            num_output_tokens = sequence_lengths - self.req_states.prompt_len.gpu[request_slots]
             sampling_context = model_sampling_context(
                 req_ids=input_batch.req_ids,
-                num_output_tokens=(
-                    input_batch.seq_lens[: input_batch.num_reqs]
-                    - self.req_states.prompt_len.gpu[input_batch.idx_mapping]
-                ),
+                num_output_tokens=num_output_tokens,
+                **runtime_kwargs,
             )
         with sampling_context:
             sampling_output = sample_with_output(
@@ -600,14 +618,13 @@ class OmniARModelRunner(OmniGPUModelRunner):
         return self._finalize_runner_output(output, idle=False)
 
     def _uses_scheduler_speculative_payload(self) -> bool:
+        if not getattr(self.model_config, "async_chunk", False):
+            return False
+        spec = self.speculative_config
         return (
-            bool(getattr(self.model_config, "async_chunk", False))
-            and (
-                (self._shares_drafter_aux_output() and self.speculative_config.use_dflash())
-                or self._uses_draft_free_speculative_payload()
-            )
-            and (self._omni_data_plane is None or uses_native_qwen3_omni_resumable(self.model_config))
-        )
+            (self._shares_drafter_aux_output() and spec is not None and spec.method == "dflash")
+            or self._uses_draft_free_speculative_payload()
+        ) and (self._omni_data_plane is None or uses_native_qwen3_omni_resumable(self.model_config))
 
     def _uses_draft_free_speculative_payload(self) -> bool:
         # The span is built from rejection-sampler output, so ngram_gpu needs

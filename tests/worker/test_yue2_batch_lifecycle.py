@@ -197,6 +197,9 @@ def test_waiting_semantic_cfg_pair_releases_its_old_abc_slot(mocker, monkeypatch
     runner.model = mocker.Mock(spec=Yue2ForCausalLM)
     runner.model_state = object.__new__(Yue2ModelState)
     runner.model_state.model = runner.model
+    # Upstream DefaultModelState.add_request reads mm_prefix_ranges (None is
+    # the disabled-feature default; only mm-prefix-LM models build a dict).
+    runner.model_state.mm_prefix_ranges = None
     runner.model_state.intermediate_buffer = OmniIntermediateBuffer(4)
     runner.model_state._mtp_state = mocker.Mock(spec=MTPState)
     runner.model_state.rope_state = runner.model_state.prompt_embeds_state = None

@@ -56,6 +56,7 @@ from vllm_omni.entrypoints.openai.protocol.videos import (
     VideoGenerationRequest,
     VideoGenerationStatus,
     VideoLidarArtifact,
+    VideoParams,
     VideoResponse,
 )
 from vllm_omni.entrypoints.openai.serving_video import (
@@ -294,8 +295,9 @@ def _reference_video_decode_spec(
     return ReferenceVideoDecodeSpec(max_frames=video_params.num_frames, keep="first")
 
 
-def video_response_from_request(model_name: str, req: VideoGenerationRequest) -> VideoResponse:
-    video_params = req.resolve_video_params()
+def video_response_from_request(
+    model_name: str, req: VideoGenerationRequest, video_params: VideoParams
+) -> VideoResponse:
     duration_s = None
     if req.seconds is not None:
         duration_s = float(req.seconds)

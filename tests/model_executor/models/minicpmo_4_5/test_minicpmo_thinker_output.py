@@ -9,10 +9,42 @@ import pytest
 import torch
 
 from vllm_omni.model_executor.models.minicpmo_4_5 import minicpmo_4_5_omni as omni
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.duplex_prompt_snapshot import unpack_duplex_prompt_ids
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
 from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+def test_native_input_item_identity_is_per_row_and_cleared_by_next_unit():
+    from vllm_omni.utils.mm_outputs import partition_flat_payload, to_payload_element
+    from vllm_omni.worker_v2.omni_ar_model_runner import _ensure_tensor_values
+
+    first = omni._duplex_row_outputs(
+        [
+            {"duplex": {"data_plane": True, "payload": {"realtime_item_id": "first"}}},
+            {"duplex": {"data_plane": True, "payload": {"realtime_item_id": "second"}}},
+        ],
+        completes_prefill=[True, True],
+    )
+    for index, expected in enumerate(["first", "second"]):
+        payload = to_payload_element(first["meta"], idx=index, start=index, end=index + 1)
+        inter_stage, client = partition_flat_payload({f"meta.{key}": value for key, value in payload.items()})
+        # A client payload would make the output processor drop the Thinker's
+        # pooling_output, including the latent llm2tts needs.
+        assert client == {}
+        wire = _ensure_tensor_values(inter_stage)
+        encoded = wire["meta.duplex_input_item_id_utf8"]
+        assert encoded.device.type == "cpu"
+        assert bytes(encoded.tolist()).decode("utf-8") == expected
+    following = omni._duplex_row_outputs(
+        [
+            {"duplex": {"data_plane": True, "payload": {}}},
+            {"duplex": {"data_plane": True, "payload": {}}},
+        ],
+        completes_prefill=[True, True],
+    )
+    assert [value.numel() for value in following["meta"]["duplex_input_item_id_utf8"]] == [0, 0]
 
 
 def test_cuda_turn_inherits_mrv2_talker_kstep(monkeypatch):
@@ -31,7 +63,7 @@ def test_cuda_turn_inherits_mrv2_talker_kstep(monkeypatch):
     assert config.session_mode == "turn"
     assert [s.yaml_engine_args["use_v2_model_runner"] for s in stages] == [True, True, True]
     assert [s.yaml_engine_args["async_chunk"] for s in stages] == [True, True, True]
-    assert stages[0].yaml_engine_args["enable_prefix_caching"] is False
+    assert stages[0].yaml_engine_args["enable_prefix_caching"] is True
     assert stages[0].yaml_engine_args["speculative_config"] == {
         "method": "ngram",
         "num_speculative_tokens": 7,
@@ -264,8 +296,10 @@ def test_row_ledger_uses_live_batch_after_replay(mocker):
         torch.testing.assert_close(out.multimodal_outputs["latent_positions"], batch.positions[:, None])
 
 
-def test_mrv2_thinker_duplex_output_and_prompt_rows(mocker):
+@pytest.mark.parametrize("pack_prompt_ids", [False, True])
+def test_mrv2_thinker_duplex_output_and_prompt_rows(mocker, pack_prompt_ids):
     model = _model(mocker, session="duplex")
+    model._colocated_npu_duplex = pack_prompt_ids
     runner = OmniGPUModelRunner.__new__(OmniGPUModelRunner)
     runner._snapshot_prefix_cache_model_policy(model)
     assert runner._omni_cache_policy.native_kv_cache_only
@@ -288,10 +322,12 @@ def test_mrv2_thinker_duplex_output_and_prompt_rows(mocker):
                 "duplex_prompt_token_ids": [1, 2, 3],
                 "duplex_explicit_reply": True,
                 "text_input": True,
+                "data_plane": True,
+                "payload": {"realtime_item_id": "current-commit"},
                 "special_token_ids": {"tts_bos_token_id": 151703, "turn_start_token_id": 151644},
             }
         },
-        {},
+        {"duplex": {"data_plane": True, "payload": {"realtime_item_id": "next-commit"}}},
     ]
     out = model.make_omni_output_mrv2(
         hidden,
@@ -301,7 +337,10 @@ def test_mrv2_thinker_duplex_output_and_prompt_rows(mocker):
     )
     assert out.text_hidden_states is hidden
     assert out.multimodal_outputs["latent"] is hidden
-    assert out.multimodal_outputs["duplex_prompt_token_ids"] == [[1, 2, 3], None]
+    prompt, missing_prompt = out.multimodal_outputs["duplex_prompt_token_ids"]
+    assert isinstance(prompt, bytes if pack_prompt_ids else list)
+    assert unpack_duplex_prompt_ids(prompt) == [1, 2, 3]
+    assert missing_prompt is None
     assert out.multimodal_outputs["duplex_text_input"] == [True, False]
     assert out.multimodal_outputs["duplex_explicit_reply"] == [True, False]
     assert "tts_bos_token_id" in out.multimodal_outputs["meta"]
@@ -311,6 +350,13 @@ def test_mrv2_thinker_duplex_output_and_prompt_rows(mocker):
     assert out.multimodal_outputs["meta"]["tts_bos_token_id"][1].item() == 151703
     # Host-only metadata: a device tensor would cost a blocking H2D per row and key.
     assert out.multimodal_outputs["meta"]["tts_bos_token_id"][0].device.type == "cpu"
+    item_key = "duplex_input_item_id_utf8"
+    assert [bytes(row.tolist()) for row in out.multimodal_outputs["meta"][item_key]] == [b"current-commit", b""]
+
+    batch.is_prefilling_np = np.array([False, True])
+    batch.num_computed_prefill_tokens_np[1] = 4
+    out = model.make_omni_output_mrv2(hidden, input_batch=batch, req_states=None, model_intermediate_buffer=buffers)
+    assert [bytes(row.tolist()) for row in out.multimodal_outputs["meta"][item_key]] == [b"", b"next-commit"]
 
     # Pure decode steps leave the accumulated prompt/meta snapshot untouched.
     batch.is_prefilling_np = np.array([False, False])
