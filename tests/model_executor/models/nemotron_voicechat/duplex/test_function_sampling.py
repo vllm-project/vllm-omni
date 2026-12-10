@@ -379,6 +379,8 @@ def _mrv2_sampler(model, monkeypatch):
     runner.sampler = custom[0] if custom else stock_sampler
     runner.rejection_sampler = None
     runner.batch_sharder = runner.pp_handler = None
+    # Real disabled default of upstream's masked_token_ids (model_config.masked_token_ids empty).
+    runner.masked_token_ids = None
     return runner, fallback_calls
 
 
