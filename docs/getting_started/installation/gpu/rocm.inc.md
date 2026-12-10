@@ -11,9 +11,9 @@
 For ROCm, vLLM-Omni currently recommends the setup steps through Docker Images.
 
 vLLM-Omni depends on the matching major/minor release of vLLM. This source
-checkout targets the official vLLM 0.34.0 release. The Dockerfile uses the
-published `vllm/vllm-openai-rocm:v0.34.0` base image by default. This runtime
-still requires Omni model validation on ROCm.
+checkout targets vLLM 0.35.0. The Dockerfile builds the target vLLM from
+source using the digest-pinned `vllm/vllm-openai-rocm:v0.34.0` base image.
+Omni model validation on this ROCm runtime is pending.
 The pre-built Omni wheel instructions below retain the published 0.30.0
 release with its matching vLLM dependency.
 
@@ -91,7 +91,7 @@ If you want to check, modify or debug with source code of vLLM, install the libr
 ```bash
 git clone https://github.com/vllm-project/vllm.git
 cd vllm
-git checkout v0.34.0
+git checkout v0.35.0
 python3 -m pip install -r requirements/rocm.txt
 python3 setup.py develop
 ```
@@ -103,15 +103,14 @@ python3 setup.py develop
 #### Build docker image
 
 The Dockerfile starts from the published `vllm/vllm-openai-rocm:v0.34.0`
-image, pinned by digest, and defaults to `USE_NIGHTLY_BUILD=0` to retain its
-release runtime. For an optional source rebuild, `USE_NIGHTLY_BUILD=1` selects
-release commit `62d4bc3c7e33b1b6c906e233e6af2d3506c482ca` by default.
+image, pinned by digest. The default `USE_NIGHTLY_BUILD=1` builds vLLM from
+release commit `4cc0dd4cb95e7cbe783e2532778520cfda95b914`.
 Its development dependency install builds the hash-pinned temporary Gradio
 source backport and installs the resulting local wheel with the normal resolver.
 ROCm model validation remains pending.
 
 ```bash
-git clone --depth 1 --branch v0.34.0 https://github.com/vllm-project/vllm-omni.git
+git clone --depth 1 https://github.com/vllm-project/vllm-omni.git
 cd vllm-omni
 DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile.rocm -t vllm-omni-rocm .
 ```
@@ -168,8 +167,8 @@ vllm-omni-rocm
 
 vLLM-Omni offers an official docker image for deployment. These images are built on top of vLLM docker images and available on Docker Hub as [vllm/vllm-omni-rocm](https://hub.docker.com/r/vllm/vllm-omni-rocm/tags). The version of vLLM-Omni indicates which release of vLLM it is based on.
 
-These prebuilt examples are for v0.28.0 only. For v0.34.0, build from the
-release tag as shown above. See [#7405](https://github.com/vllm-project/vllm-omni/issues/7405)
+These prebuilt examples are for v0.28.0 only. For the current source checkout,
+build the ROCm image as shown above. See [#7405](https://github.com/vllm-project/vllm-omni/issues/7405)
 for prebuilt image availability.
 
 #### Launch vLLM-Omni Server
