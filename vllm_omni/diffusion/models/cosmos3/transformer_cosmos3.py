@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import inspect
 import math
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
 from functools import wraps
@@ -46,6 +46,7 @@ from vllm_omni.diffusion.attention.layer import Attention as FrameworkAttention
 from vllm_omni.diffusion.attention.layer import build_attention
 from vllm_omni.diffusion.attention.strategy import AttentionOperation, finalize_attention_strategy
 from vllm_omni.diffusion.cache.cachedit import CacheDiTAdapterConfig
+from vllm_omni.diffusion.cuda_graph import GraphedForward
 from vllm_omni.diffusion.data import BlockSparseAttentionSpec, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.parallel_state import (
     get_pipeline_parallel_world_size,
@@ -550,9 +551,9 @@ def _apply_rotary_pos_emb(
 
 
 def _broadcast_und_kv(
-    cached_kv: list[tuple[torch.Tensor, torch.Tensor]],
+    cached_kv: Sequence[tuple[torch.Tensor, torch.Tensor]],
     batch_size: int,
-) -> list[tuple[torch.Tensor, torch.Tensor]]:
+) -> Sequence[tuple[torch.Tensor, torch.Tensor]]:
     """Expand batch-1 UND K/V to the GEN batch as views; return other caches unchanged.
 
     T2I ``num_outputs_per_prompt > 1`` encodes the shared prompt once, so
@@ -1741,6 +1742,9 @@ class Cosmos3VFMTransformer(nn.Module):
         self.gen_sp_gather = nn.Identity()
 
         # Cached state (populated on first forward, reused across denoising steps)
+        self._und_graph: GraphedForward | None = None
+        self._gen_graph: GraphedForward | None = None
+        self._embed_graph: GraphedForward | None = None
         self.cached_kv: list[tuple[torch.Tensor, torch.Tensor]] | None = None
         self.cached_freqs_gen: tuple[torch.Tensor, torch.Tensor] | None = None
 
@@ -1993,7 +1997,10 @@ class Cosmos3VFMTransformer(nn.Module):
             freqs_und = cos_und.unsqueeze(2), sin_und.unsqueeze(2)
 
         with self._offload_context("reasoner"):
-            full_kv = self.language_model(text_ids, freqs_und)
+            if self._und_graph is None:
+                full_kv = self.language_model(text_ids, freqs_und)
+            else:
+                full_kv = self._und_graph(text_ids=text_ids, freqs=freqs_und)
         # K/V stay replicated; framework Attention head-slices them through
         # joint_key/value when tensor parallelism is active.
         trimmed_kv = [(key[:, :max_real_len], value[:, :max_real_len]) for key, value in full_kv]
@@ -2187,11 +2194,55 @@ class Cosmos3VFMTransformer(nn.Module):
             embedding = self.time_embedder((timestep * self.timestep_scale).float())
         return embedding.to(dtype)
 
+    def enable_cuda_graphs(self, device: torch.device) -> None:
+        """Capture UND, packed GEN, and vision embedding for a resident single-GPU model."""
+        graph_cls = current_omni_platform.get_graphed_forward_cls()
+        self._und_graph = graph_cls(self.language_model, device=device, name="Cosmos3 UND")
+        self._gen_graph = graph_cls(
+            self._graph_gen_forward,
+            device=device,
+            name="Cosmos3 GEN",
+            max_entries=8,
+            batch_input_copies=True,
+        )
+        self._embed_graph = graph_cls(self._graph_embed_forward, device=device, name="Cosmos3 embedding")
+
+    def _graph_gen_forward(
+        self,
+        *,
+        hidden: torch.Tensor,
+        kv: list[tuple[torch.Tensor, torch.Tensor]],
+        freqs: tuple[torch.Tensor, torch.Tensor],
+        control_token_sizes: tuple[int, ...] | None = None,
+        control_weights: tuple[float, ...] | None = None,
+        gather_output: bool = True,
+    ) -> torch.Tensor:
+        # Conditioning and control metadata are explicit graph inputs so replay
+        # cannot reuse another CFG branch's K/V or another request's controls.
+        return self.norm_moe_gen(
+            self._run_gen_layers(
+                hidden,
+                cached_kv=kv,
+                freqs_gen=freqs,
+                control_token_sizes=control_token_sizes,
+                control_weights=control_weights,
+                gather_output=gather_output,
+            )
+        )
+
+    def _graph_embed_forward(
+        self, *, hidden: torch.Tensor, step: torch.Tensor, shape: tuple[int, int, int]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        video = self.proj_in(self.patchify(hidden, *shape))
+        time_embed = self._embed_timestep(step, hidden.dtype)
+        return video + time_embed.unsqueeze(1), time_embed
+
     def _run_gen_layers(
         self,
         hidden_gen: torch.Tensor,
         *,
         freqs_gen: tuple[torch.Tensor, torch.Tensor] | None = None,
+        cached_kv: Sequence[tuple[torch.Tensor, torch.Tensor]] | None = None,
         gather_output: bool = True,
         control_token_sizes: tuple[int, ...] | None = None,
         control_weights: tuple[float, ...] | None = None,
@@ -2209,7 +2260,8 @@ class Cosmos3VFMTransformer(nn.Module):
         """
         # UND K/V stay replicated; Cosmos3CrossAttention supplies them as
         # joint_key/value for Ulysses head-slicing in the attention backend.
-        cached_kv = self.cached_kv if attention_context is None else attention_context.cached_kv
+        if cached_kv is None:
+            cached_kv = self.cached_kv if attention_context is None else attention_context.cached_kv
         if cached_kv is None:
             raise RuntimeError("Cosmos3 GEN cache was not initialized before running GEN layers.")
         # A local view: the stored cache (CFG branches, session state, PP
@@ -2362,6 +2414,9 @@ class Cosmos3VFMTransformer(nn.Module):
             )
             prep = self._shard_gen_prep(prep, attention_context=attention_context)
 
+        if self._gen_graph is not None and is_pp_first and is_pp_last:
+            hidden_gen = self._run_gen_stack(prep)
+            return self._gen_postprocess(hidden_gen, prep)
         hidden_gen = self._run_gen_layers_from_prep(prep, attention_layout, attention_context)
         if not is_pp_last:
             # First / middle PP ranks stop before the final norm and head, and
@@ -2687,6 +2742,47 @@ class Cosmos3VFMTransformer(nn.Module):
             Packed GEN inputs and metadata consumed by the shared execution and
             postprocessing helpers.
         """
+        t, h, w = video_shape
+        if (
+            self._embed_graph is not None
+            and self.cached_kv is not None
+            and self.cached_freqs_gen is not None
+            and hidden_states.shape[0] == 1
+            and all(
+                value is None
+                for value in (
+                    action_latents,
+                    action_domain_ids,
+                    action_noisy_mask,
+                    sound_latents,
+                    noisy_frame_mask,
+                    control_latents,
+                    control_weights,
+                )
+            )
+        ):
+            # Each CFG branch's first forward builds K/V and validates text
+            # lengths below. Subsequent steps reuse that conditioning unchanged.
+            hidden_gen, time_embed = self._embed_graph(hidden=hidden_states, step=timestep, shape=video_shape)
+            return _GenPrepared(
+                hidden_gen=hidden_gen,
+                time_embed=time_embed,
+                t=t,
+                h=h,
+                w=w,
+                s_video=hidden_gen.shape[1],
+                s_control=0,
+                s_action=0,
+                s_sound=0,
+                has_control=False,
+                has_action=False,
+                has_sound=False,
+                action_domain_ids=None,
+                ulysses_size=1,
+                use_multi_control_attention=False,
+                multi_control_token_sizes=None,
+                multi_control_weights=None,
+            )
         if attention_context is None:
             attention_context = self._prepare_gen_request(
                 hidden_states=hidden_states,
@@ -2706,7 +2802,6 @@ class Cosmos3VFMTransformer(nn.Module):
                 control_weights=control_weights,
                 transfer_share_vision_temporal_positions=transfer_share_vision_temporal_positions,
             )
-        t, h, w = video_shape
         hp, wp, _, _ = self._pad_to_patch_size(h, w)
         has_action = action_latents is not None
         has_sound = sound_latents is not None
@@ -2847,10 +2942,33 @@ class Cosmos3VFMTransformer(nn.Module):
     def _run_gen_stack(
         self, prep: _GenPrepared, attention_layout: int | None = None, attention_context: _GenRequest | None = None
     ) -> torch.Tensor:
-        """Execute the cacheable GEN stack, including final norm."""
+        """Execute the cacheable GEN stack, including final norm.
+
+        Cache hooks call this boundary only on full executions. Keeping graph
+        dispatch here lets cache hits skip GEN without capturing cache decisions
+        or residual history inside the graph.
+        """
         runner = getattr(self, "_attention_strategy_runner", None)
         if runner is not None and attention_layout is None:
             return runner.run_cached_stack(self._run_gen_stack, prep, attention_context=attention_context)
+        if self._gen_graph is not None:
+            if prep.freqs_gen is None:
+                raise RuntimeError("Cosmos3 GEN inputs must go through _shard_gen_prep before the stack.")
+            return self._gen_graph(
+                # The precision schedule changes Python dispatch inside the
+                # linears. Replay needs a separate graph for each active mode.
+                variant=(
+                    self.mixed_precision_runtime.use_high_precision("generation")
+                    if self.mixed_precision_runtime is not None
+                    else None
+                ),
+                hidden=prep.hidden_gen,
+                kv=self.cached_kv,
+                freqs=prep.freqs_gen,
+                control_token_sizes=prep.multi_control_token_sizes,
+                control_weights=prep.multi_control_weights,
+                gather_output=not prep.use_multi_control_attention and not prep.defer_gen_gather,
+            )
         return self.norm_moe_gen(self._run_gen_layers_from_prep(prep, attention_layout, attention_context))
 
     def _gen_postprocess(
