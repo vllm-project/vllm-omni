@@ -159,7 +159,7 @@
   },
   {
     "test_name": "test_lingbot_world_realtime_cuda_usp4",
-    "description": "Recorded-data recipe on 4 H100 devices (Ulysses SP-4, spatially sharded VAE decode, compiled): three 40-chunk boardwalk-42 measured rollouts after one separate 8-chunk warmup. This case enables four opt-in options that change the output, so it is not bit-identical to the default path: online FP8 linear layers with the 80 camera-injector layers and both C2WS projections kept BF16 (quantization_config.ignored_layers), last-step KV reuse (lingbot_reuse_last_step_kv), the fused VAE decode fast path (lingbot_vae_decode_fast_path: fused) and 160-token KV superpages (ar_diffusion_kv_config.superpage_tokens). It checks speed only, not output quality. The H100 baseline below still comes from the default path without these options; it references vllm-omni Buildkite build 21993 (commit 90551671b, recorded request_throughput 0.0300, mean_e2el_ms 33295.4167, mean_video_ttfc_ms 2339.1407, min_video_fps 12.7188, mean_video_rtf 0.8375, mean_video_steady_interval_ms 776.4676, p95_video_steady_interval_ms 1272.0007): request_throughput and min_video_fps are measured x 0.90, latency, interval and RTF are measured x 1.10, rounded to 4 decimals. mean_video_ttfc_ms is the exception: run means ranged from 1825 to 2349 ms across builds 21993, 22017 and 22051 because the first measured session is slower, so its limit is the worst observed mean (2348.6348) x 1.25. This single run is a reference measurement, not validation of later revisions.",
+    "description": "Recorded-data recipe on 4 H100 devices (Ulysses SP-4, spatially sharded VAE decode, compiled): three 40-chunk boardwalk-42 measured rollouts after one separate 8-chunk warmup. This case enables four opt-in options that change the output, so it is not bit-identical to the default path: online FP8 linear layers with the 80 camera-injector layers and both C2WS projections kept BF16 (quantization_config.ignored_layers), last-step KV reuse (lingbot_reuse_last_step_kv), the fused VAE decode fast path (lingbot_vae_decode_fast_path: fused) and 160-token KV superpages (ar_diffusion_kv_config.superpage_tokens). It checks speed only, not output quality. H100 baseline references vllm-omni Buildkite build 22179 with these options active (commit ddc5b6add, recorded request_throughput 0.0394, mean_e2el_ms 25410.0409, mean_video_ttfc_ms 2045.4397, min_video_fps 16.6199, mean_video_rtf 0.6392, mean_video_steady_interval_ms 580.3918, p95_video_steady_interval_ms 955.1222): request_throughput and min_video_fps are measured x 0.90, latency, interval and RTF are measured x 1.10, rounded to 4 decimals. mean_video_ttfc_ms is the exception: it uses measured x 1.25 because the first measured session is slower and the run mean varied from 1825 to 2349 ms across earlier default-path builds 21993, 22017 and 22051. This single run is a reference measurement, not validation of later revisions.",
     "mark": [
       {
         "hardware_marks": {
@@ -326,13 +326,13 @@
         },
         "baseline": {
           "H100": {
-            "request_throughput": 0.027,
-            "mean_e2el_ms": 36624.9584,
-            "mean_video_ttfc_ms": 2935.7935,
-            "min_video_fps": 11.4469,
-            "mean_video_rtf": 0.9213,
-            "mean_video_steady_interval_ms": 854.1143,
-            "p95_video_steady_interval_ms": 1399.2008
+            "request_throughput": 0.0354,
+            "mean_e2el_ms": 27951.045,
+            "mean_video_ttfc_ms": 2556.7996,
+            "min_video_fps": 14.9579,
+            "mean_video_rtf": 0.7031,
+            "mean_video_steady_interval_ms": 638.431,
+            "p95_video_steady_interval_ms": 1050.6344
           }
         },
         "percentile_metrics": "e2el,video_ttfc,video_fps,video_rtf,video_steady_interval",

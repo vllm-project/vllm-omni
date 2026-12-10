@@ -359,15 +359,16 @@ tested commit.
 
 ### Multi-card realtime perf-test deployments
 
-Two DFX realtime perf cases cover the larger topologies. Each has one recorded
-Buildkite measurement (three 40-chunk sessions at concurrency 1 after an
-8-chunk warmup session), and the case baselines derive from these single runs.
-Treat them as reference measurements for that commit and hardware, not as a
-guarantee for later revisions.
+Two DFX realtime perf cases cover the larger topologies. Each case baseline
+derives from one recorded Buildkite measurement (three 40-chunk sessions at
+concurrency 1 after an 8-chunk warmup session): build 22179 for 4x H100 and
+build 13872 for 8x910B. Treat them as reference measurements for those
+commits and hardware, not as a guarantee for later revisions.
 
 | Case | Build | Mean TTFC | Mean video RTF | Mean steady chunk interval | Mean e2e |
 | --- | --- | --- | --- | --- | --- |
-| `test_lingbot_world_realtime_cuda_usp4` (4x H100), default path before the four optimizations below were enabled | `vllm-omni` 21993 (`90551671b`) | 2339 ms | 0.838 | 776 ms | 33.3 s |
+| `test_lingbot_world_realtime_cuda_usp4` (4x H100), with the four optimizations below | `vllm-omni` 22179 (`ddc5b6add`) | 2045 ms | 0.639 | 580 ms | 25.4 s |
+| `test_lingbot_world_realtime_cuda_usp4` (4x H100), earlier default-path run for comparison (no baseline) | `vllm-omni` 21993 (`90551671b`) | 2339 ms | 0.838 | 776 ms | 33.3 s |
 | `test_lingbot_world_realtime_npu_a2_usp8` (8x Ascend 910B3) | `vllm-omni-npu-ci` 13872 (`90551671b`) | 4646 ms | 1.855 | 1754 ms | 73.7 s |
 
 Both cases start from the stepwise deploy
