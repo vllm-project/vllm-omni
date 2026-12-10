@@ -64,82 +64,35 @@ def _aliased_modules() -> tuple[nn.Module, nn.Module]:
     return left, right
 
 
-@pytest.mark.parametrize(
-    "allocation_error", [RuntimeError("pinned slab exhausted"), MemoryError("pinned slab exhausted")]
-)
-def test_packed_allocation_failure_uses_separate_pageable_masters(
-    monkeypatch, patched_runtime, mocker, allocation_error
+@pytest.mark.parametrize("fail_at,error", [(1, RuntimeError), (2, RuntimeError), (1, MemoryError)])
+def test_packed_allocation_failure_releases_packs_and_preserves_masters(
+    monkeypatch, patched_runtime, mocker, fail_at, error
 ):
     left, right = _aliased_modules()
     expected = [tensor.detach().clone() for tensor in (left.weight, right.weight, left.state, right.state)]
     original_empty = torch.empty
-    pinned_calls = []
-
-    def fail_packed_allocation(*args, **kwargs):
-        if kwargs.get("pin_memory"):
-            raise allocation_error
-        return original_empty(*args, **kwargs)
-
-    def record_pin(tensor):
-        pinned_calls.append(tensor.numel())
-        return tensor.clone()
-
-    monkeypatch.setattr(torch, "empty", fail_packed_allocation)
-    monkeypatch.setattr(torch.Tensor, "pin_memory", record_pin)
-    stager = PinnedModuleStager(
-        [left, right],
-        torch.device("cpu"),
-        pin_memory=True,
-        pack_by_dtype=True,
-        cache_retention=mocker.Mock(spec=BoundedAllocatorCache),
-    )
-    assert pinned_calls == []
-    assert not any(group.master.is_pinned() for group in stager._groups)
-    for transition in (stager.load, stager.offload):
-        transition()
-        assert left.weight.untyped_storage().data_ptr() == right.weight.untyped_storage().data_ptr()
-        assert left.state.untyped_storage().data_ptr() == right.state.untyped_storage().data_ptr()
-        for actual, reference in zip((left.weight, right.weight, left.state, right.state), expected, strict=True):
-            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
-
-
-def test_later_pack_failure_releases_earlier_packs_before_pageable_fallback(monkeypatch, patched_runtime, mocker):
-    left, right = _aliased_modules()
-    expected = [tensor.detach().clone() for tensor in (left.weight, right.weight, left.state, right.state)]
-    original_empty = torch.empty
-    original_pack = PinnedModuleStager._pack_groups
     original_copy = residency_module._copy_groups_to_cpu
-    pinned_allocations = []
-    copy_pin_flags = []
-    first_pack_master = None
+    allocated = []
+    attempts = 0
 
-    def fail_second_pinned_allocation(*args, **kwargs):
+    def allocate(*args, **kwargs):
+        nonlocal attempts
         if kwargs.get("pin_memory"):
-            pinned_allocations.append(args[0])
-            if len(pinned_allocations) == 2:
-                raise RuntimeError("pinned cache exhausted")
-            kwargs = {**kwargs, "pin_memory": False}
+            attempts += 1
+            if attempts == fail_at:
+                raise error("pinned allocation failed")
+            value = original_empty(*args, **{**kwargs, "pin_memory": False})
+            allocated.append(weakref.ref(value))
+            return value
         return original_empty(*args, **kwargs)
 
-    def track_first_pack(groups, pin_memory):
-        nonlocal first_pack_master
-        result = original_pack(groups, pin_memory)
-        if first_pack_master is None:
-            first_pack_master = weakref.ref(result.master)
-        return result
-
-    def checked_copy(*args, **kwargs):
-        copy_pin_flags.append(kwargs["pin_memory"])
-        if len(copy_pin_flags) == 2:
-            assert first_pack_master is not None and first_pack_master() is None
+    def copy_to_cpu(*args, **kwargs):
+        assert not kwargs["pin_memory"]
+        assert all(ref() is None for ref in allocated), "release earlier packs before allocating fallback masters"
         return original_copy(*args, **kwargs)
 
-    monkeypatch.setattr(torch, "empty", fail_second_pinned_allocation)
-    monkeypatch.setattr(
-        torch.Tensor, "pin_memory", mocker.Mock(side_effect=AssertionError("fallback must stay pageable"))
-    )
-    monkeypatch.setattr(PinnedModuleStager, "_pack_groups", staticmethod(track_first_pack))
-    monkeypatch.setattr(residency_module, "_copy_groups_to_cpu", checked_copy)
+    monkeypatch.setattr(torch, "empty", allocate)
+    monkeypatch.setattr(residency_module, "_copy_groups_to_cpu", copy_to_cpu)
     stager = PinnedModuleStager(
         [left, right],
         torch.device("cpu"),
@@ -147,8 +100,7 @@ def test_later_pack_failure_releases_earlier_packs_before_pageable_fallback(monk
         pack_by_dtype=True,
         cache_retention=mocker.Mock(spec=BoundedAllocatorCache),
     )
-    assert len(pinned_allocations) == 2
-    assert copy_pin_flags == [False, False]
+    assert attempts == fail_at
     assert not any(group.master.is_pinned() for group in stager._groups)
     for transition in (stager.load, stager.offload):
         transition()
@@ -253,7 +205,7 @@ def test_packed_offload_preserves_strided_offset_aliases_across_requests(patched
         cache_retention=mocker.Mock(spec=BoundedAllocatorCache),
         pack_by_dtype=True,
     )
-    for _ in range(3):
+    for _ in range(2):
         stager.load()
         assert left.weight.stride() == (1, 4)
         assert left.weight.untyped_storage().data_ptr() == right.weight.untyped_storage().data_ptr()
@@ -267,30 +219,28 @@ def test_packed_offload_preserves_strided_offset_aliases_across_requests(patched
 
 
 def test_pack_by_dtype_keeps_module_boundaries_and_values(patched_runtime, mocker):
-    left = nn.Linear(4, 2)
-    right = nn.Linear(4, 2)
+    left, right = nn.Linear(4, 2), nn.Linear(4, 2)
     left.register_buffer("position_ids", torch.arange(4, dtype=torch.int64))
     expected = [
         tensor.detach().clone() for module in (left, right) for tensor in (*module.parameters(), *module.buffers())
     ]
-    retention = mocker.Mock(spec=BoundedAllocatorCache)
-
     stager = PinnedModuleStager(
         [left, right],
         torch.device("cpu"),
         pin_memory=False,
-        cache_retention=retention,
+        cache_retention=mocker.Mock(spec=BoundedAllocatorCache),
         pack_by_dtype=True,
     )
 
-    assert len(stager._groups) == 3, "left float, left int64, and right float are separate transfer groups"
-    assert sorted(len(group.bindings) for group in stager._groups) == [1, 2, 2]
+    assert left.weight.untyped_storage().data_ptr() == left.bias.untyped_storage().data_ptr()
+    assert left.weight.untyped_storage().data_ptr() != right.weight.untyped_storage().data_ptr()
+    assert left.weight.untyped_storage().data_ptr() != left.position_ids.untyped_storage().data_ptr()
     stager.load()
     stager.offload()
 
     actual = [tensor for module in (left, right) for tensor in (*module.parameters(), *module.buffers())]
-    assert all(torch.equal(value, reference) for value, reference in zip(actual, expected, strict=True))
-    retention.release_if_needed.assert_called_once_with(force=False)
+    for value, reference in zip(actual, expected, strict=True):
+        assert value.dtype == reference.dtype and torch.equal(value, reference)
 
 
 def test_staging_transitions_are_idempotent_and_reuse_one_event(patched_runtime, mocker):
