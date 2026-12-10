@@ -24,7 +24,7 @@ def test_delivery_bits_and_fused_mapping_are_preserved(monkeypatch):
         monkeypatch.setattr(f"{mod}.get_tensor_model_parallel_rank", lambda: 0)
         monkeypatch.setattr(f"{mod}.get_tensor_model_parallel_world_size", lambda: 1)
     desc = {f"transformer_blocks.2.attn.to_{r}.weight": "W4A4_MXFP4_DUALSCALE" for r in "qkv"}
-    desc.update({"transformer_blocks.2.ff.net.2.weight": "W8A8_MXFP8", "proj_in.weight": "FLOAT"})
+    desc |= {"transformer_blocks.2.ff.net.2.weight": "W8A8_MXFP8", "proj_in.weight": "FLOAT"}
     cfg = native_mx.H3NativeMXConfig.from_checkpoint(_cp(desc))
     assert cfg.targets == {"blocks.2.attn.qkv_proj": 4, "blocks.2.mlp.fc2": 8}
     for prefix, bits in (("blocks.2.attn.qkv_proj", 4), ("transformer.blocks.2.mlp.fc2", 8)):
@@ -74,10 +74,9 @@ def test_native_kernel_guards_and_target_validation(monkeypatch):
         native_mx.native_mx_linear(torch.ones(2, 64), w, s, 8, None)
 
     assert torch.float32 in native_mx.H3NativeMXConfig({}).get_supported_act_dtypes()
-    model = nn.Module()
+    model, cfg = nn.Module(), native_mx.H3NativeMXConfig({"a": 4, "b": 8})
     model.a, model.b, model.c = nn.Module(), nn.Module(), nn.Module()
     model.a.quant_method, model.b.quant_method = native_mx.NativeMXLinearMethod(4), native_mx.NativeMXLinearMethod(8)
-    cfg = native_mx.H3NativeMXConfig({"a": 4, "b": 8})
     cfg.validate_model_targets(model)
     with pytest.raises(ValueError, match=r"'a': \(8, 4\)"):
         native_mx.H3NativeMXConfig({"a": 8, "b": 8}).validate_model_targets(model)
@@ -85,10 +84,11 @@ def test_native_kernel_guards_and_target_validation(monkeypatch):
     with pytest.raises(ValueError, match=r"'a': \(4, None\)"):
         cfg.validate_model_targets(model)
 
+    def no_q(*_a, **_kw):
+        pytest.fail("must not quantize non-finite")
+
     fake_npu = SimpleNamespace(
-        float8_e4m3fn=torch.float8_e4m3fn,
-        float4_e2m1fn_x2=torch.uint8,
-        npu_dynamic_mx_quant=lambda *_a, **_kw: pytest.fail("must not quantize non-finite"),
+        float8_e4m3fn=torch.float8_e4m3fn, float4_e2m1fn_x2=torch.uint8, npu_dynamic_mx_quant=no_q
     )
     monkeypatch.setitem(sys.modules, "torch_npu", fake_npu)
     monkeypatch.setattr(native_mx, "require_native_mx_device", lambda _d=None: None)

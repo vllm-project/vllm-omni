@@ -46,13 +46,11 @@ def test_component_reader_keeps_prefix_and_closes_on_error(tmp_path, monkeypatch
     loader = object.__new__(DiffusersPipelineLoader)
     loader.counter_before_loading_weights = 0.0
     monkeypatch.setattr(loader, "_prepare_weights", lambda *_: pytest.fail("custom reader must own file loading"))
-    weight = torch.tensor([[1, -2]], dtype=torch.int8)
-    src = DiffusersPipelineLoader.ComponentSource(
-        "unused", None, None, "transformer.", weight_iterator_factory=lambda: iter([("proj.weight", weight)])
-    )
+    weight, closed = torch.tensor([[1, -2]], dtype=torch.int8), [False]
+    src_cls = DiffusersPipelineLoader.ComponentSource
+    src = src_cls("unused", None, None, "transformer.", weight_iterator_factory=lambda: iter([("proj.weight", weight)]))
     assert list(loader._get_weights_iterator(src)) == [("transformer.proj.weight", weight)]
     assert loader.counter_before_loading_weights > 0
-    closed = [False]
 
     def tracked():
         try:
@@ -61,11 +59,7 @@ def test_component_reader_keeps_prefix_and_closes_on_error(tmp_path, monkeypatch
             closed[0] = True
 
     model = nn.Module()
-    model.weights_sources = [
-        DiffusersPipelineLoader.ComponentSource(
-            str(tmp_path), None, None, "transformer.", weight_iterator_factory=tracked
-        )
-    ]
+    model.weights_sources = [src_cls(str(tmp_path), None, None, "transformer.", weight_iterator_factory=tracked)]
     model.load_weights = lambda w: (_ for _ in ()).throw(ValueError(f"reject {next(w)[0]}"))
     with pytest.raises(ValueError, match=r"reject transformer\.bad\.weight"):
         DiffusersPipelineLoader(LoadConfig(), OmniDiffusionConfig(model=str(tmp_path))).load_weights(model)
@@ -1258,18 +1252,14 @@ def test_video_vae_mxfp8_cpu_offload_load_device(
 def test_offline_component_reader_bypasses_dlo_direct_mmap(monkeypatch):
     from vllm_omni.diffusion.models.minimax_h3.native_mx import NativeMXLinearMethod
 
-    loader = DiffusersPipelineLoader(
-        LoadConfig(), _compact_layer_offload_config(["dit"], {"dit": {"weight_transfer": "allgather"}})
-    )
-    model = _DummyPipelineModel(source_prefix="transformer.")
+    cfg = _compact_layer_offload_config(["dit"], {"dit": {"weight_transfer": "allgather"}})
+    loader, model = DiffusersPipelineLoader(LoadConfig(), cfg), _DummyPipelineModel(source_prefix="transformer.")
     expected = torch.tensor([[1.25, -2.5], [3.75, 0.5]], dtype=torch.float32)
     model.weights_sources[0].weight_iterator_factory = lambda: iter([("weight", expected.clone())])
     loader._init_from_load_format = lambda *_a, **_kw: model  # type: ignore[method-assign]
     loader._process_weights_after_loading = lambda *_a: None  # type: ignore[method-assign]
     loader._apply_skip_softmax_calibration = lambda _m: None  # type: ignore[method-assign]
-    monkeypatch.setattr(
-        loader_module, "build_checkpoint_mmap_plan", lambda *_a, **_kw: pytest.fail("direct mmap must be bypassed")
-    )
+    monkeypatch.setattr(loader_module, "build_checkpoint_mmap_plan", lambda *_a, **_kw: pytest.fail("must bypass mmap"))
     assert loader.load_model(load_device="cpu") is model and loader.take_host_weight_plan() is None
     torch.testing.assert_close(model.transformer.weight, expected, rtol=0, atol=0)
     model.transformer.quant_method = NativeMXLinearMethod(8)

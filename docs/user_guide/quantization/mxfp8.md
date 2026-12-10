@@ -280,12 +280,8 @@ On Ascend A5 (`Ascend950*`), MiniMax H3 can override transformer weights with Mo
 
 ```python
 omni = Omni(
-    model="/path/to/original/FL2VA",
-    trust_remote_code=True,
-    quantization_config=None,
-    additional_config={
-        "offline_quantization": {"components": {"transformer": "/path/to/mx/transformer"}, "execution_mode": "native_mx"},
-    },
+    model="/path/to/original/FL2VA", trust_remote_code=True, quantization_config=None,
+    additional_config={"offline_quantization": {"components": {"transformer": "/path/to/mx/transformer"}, "execution_mode": "native_mx"}},
 )
 ```
 
