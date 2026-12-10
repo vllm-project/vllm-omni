@@ -33,9 +33,10 @@ Timeline contract (verified against NeMo ``_init_inference``/``_step_zero``/
 * The function channel is load-bearing for numerical correctness (fusion
   weight 2.0), emits tool calls, and accepts client tool results while keeping
   the text channel padded during forced response injection.
-* Inside a tool call the thinker can be driven back to back: a fast-path append
-  carries a silence frame where client audio would go, and one token per append
-  still holds, so the call completes without waiting on the 80 ms client frame.
+* Inside a tool call, and while a tool response is injected, the thinker can be
+  driven back to back: a fast-path append carries a silence frame where client
+  audio would go, and one token per append still holds, so neither the call nor
+  the response injection waits on the 80 ms client frame.
 """
 
 from __future__ import annotations
@@ -61,6 +62,8 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput as MRv2SamplerOutput
 from vllm_omni.model_executor.duplex_sampling import DuplexSamplingRow
 from vllm_omni.model_executor.models.nemotron_voicechat.duplex.input import decode_pcm_f32le
 from vllm_omni.model_executor.models.nemotron_voicechat.runtime_info import (
+    FAST_PATH_CALL,
+    FAST_PATH_RESPONSE,
     merge_runtime_info,
     require_request_id,
 )
@@ -550,14 +553,17 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                 session = self._sessions.get(info.get("request_id"), {}) if isinstance(info, dict) else {}
                 active = bool(session.get("function_call_active", False))
                 if token is None:
-                    active = False
-                elif not isinstance(session.get("forced_function_token"), int):
+                    flag = 0
+                elif isinstance(session.get("forced_function_token"), int):
+                    flag = FAST_PATH_RESPONSE
+                else:
                     decision = int(token.item())
                     if decision == session.get("nvc_function_sotc_id"):
                         active = True
                     elif decision == session.get("nvc_function_eotc_id"):
                         active = False
-                fast_path.append(torch.tensor([int(active)], dtype=torch.int64))
+                    flag = FAST_PATH_CALL if active else 0
+                fast_path.append(torch.tensor([flag], dtype=torch.int64))
             if any(bool(flag.item()) for flag in fast_path):
                 multimodal_outputs["nvc_function_fast_path"] = fast_path
             if len(info_dicts) == 1:

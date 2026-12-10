@@ -155,7 +155,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         )
         self._native_resumable = uses_native_qwen3_omni_resumable(model_config)
         spec_config = getattr(vllm_config, "speculative_config", None)
-        self.uses_dflash = spec_config is not None and spec_config.use_dflash()
+        self.uses_dflash = spec_config is not None and spec_config.method == "dflash"
         self._pending_streaming_prefills: dict[str, Any] = {}
         self._paused_chunk_receivers: set[str] = set()
         self._chunk_receiver_handles: dict[str, Any] = {}

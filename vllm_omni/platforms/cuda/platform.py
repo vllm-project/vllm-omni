@@ -451,6 +451,11 @@ class CudaOmniPlatform(OmniPlatform, CudaPlatformBase):
         if envs.VLLM_USE_OINK_OPS:
             rms_norm = ["oink"] + default
 
+        cc = vllm_config.compilation_config
+        rotary_embedding = default
+        if cc.uses_rope_kernel():
+            rotary_embedding = ["vllm_c", *(p for p in default if p != "vllm_c")]
+
         # Mirrors upstream CudaPlatformBase defaults: `gelu_and_mul_sparse` is
         # implemented by `triton` and `native` only, so it must not fall back to
         # `default` (which contains `vllm_c`) via IrOpPriorityConfig.with_default.
@@ -459,4 +464,6 @@ class CudaOmniPlatform(OmniPlatform, CudaPlatformBase):
             rms_norm=rms_norm,
             fused_add_rms_norm=rms_norm,
             gelu_and_mul_sparse=["triton", "native"],
+            rotary_embedding=rotary_embedding,
+            rotary_embedding_query_only=rotary_embedding,
         )

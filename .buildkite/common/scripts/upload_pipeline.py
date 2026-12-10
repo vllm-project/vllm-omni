@@ -105,6 +105,7 @@ from tests.helpers.mark import (  # noqa: E402
 # --- Constants ---
 
 LOG = "upload_pipeline"
+CUDA_RUNTIME_SETUP = ". .buildkite/cuda/scripts/setup_cuda_compat.sh"
 CUDA_RUNTIME_CHECK = "python3 .buildkite/cuda/scripts/check_vllm_runtime.py"
 
 # --- Logging ---
@@ -601,12 +602,13 @@ def _expand_mirror_hardwares(step: dict[str, Any]) -> dict[str, Any] | None:
     # alias; restore the conventional name after Buildkite has merged env.
     if any(preset_name == chip or preset_name.startswith(f"{chip}_") for chip in _cuda_mirror_chips()):
         commands = merged.get("commands")
+        setup = [CUDA_HF_TOKEN_EXPORT, CUDA_RUNTIME_SETUP, CUDA_RUNTIME_CHECK]
         if isinstance(commands, list):
-            merged["commands"] = [CUDA_HF_TOKEN_EXPORT, CUDA_RUNTIME_CHECK, *commands]
+            merged["commands"] = [*setup, *commands]
         elif commands is None:
-            merged["commands"] = [CUDA_HF_TOKEN_EXPORT, CUDA_RUNTIME_CHECK]
+            merged["commands"] = setup
         else:
-            merged["commands"] = [CUDA_HF_TOKEN_EXPORT, CUDA_RUNTIME_CHECK, commands]
+            merged["commands"] = [*setup, commands]
     # A step-level retry fully replaces the preset retry. It is not merged, so a
     # step that sets only automatic drops manual.permit_on_passed.
     if "retry" in step:

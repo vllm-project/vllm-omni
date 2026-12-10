@@ -54,6 +54,9 @@ def minicpmo45_native_capabilities(*, max_sessions: int = 1) -> DuplexCapabiliti
         # Barge-in latency depends on client chunking and lacks hardware E2E
         # measurement, so do not advertise an invented target.
         target_barge_in_latency_ms=None,
+        # The stage-0 sampler emits per-step capture payloads with
+        # pre-truncation log-probabilities on demand.
+        supports_action_capture=True,
     )
 
 

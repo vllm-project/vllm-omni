@@ -25,10 +25,12 @@ from .layers import (
     TimestepEmbedding,
     ViduS3BackboneBlock,
     W4A8Linear,
+    move_adaln_to_device,
 )
 from .utils import (
     ViduS3AvatarBackboneRequest,
     ViduS3EditingBackboneRequest,
+    ascend_fast_mode,
     gather_heads,
     gather_sequence,
     heads_to_sequence,
@@ -156,19 +158,25 @@ class ViduS3MoEBackbone(nn.Module):
             self.final_layer = FinalLayer(hidden, config["video_channels"])
         tp_rank = dist.get_rank(tp_group) if tp_group is not None else 0
         load_weights(self, self.path, tp_rank=tp_rank, tp_size=tp_size)
-        # Load the unchanged checkpoint on CPU, then release its large modulation
-        # matrices before moving the remaining weights and small tables to CUDA.
+        if ascend_fast_mode(self.device):
+            from vllm_omni.platforms.npu.models.vidu_s3 import load_native_w4_cache
+
+            load_native_w4_cache(self, self.path, tp_rank=tp_rank, tp_size=tp_size)
+
+        precompute_device = self.device if ascend_fast_mode(self.device) else torch.device("cpu")
+        if precompute_device.type == "npu":
+            move_adaln_to_device(self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer))
         with torch.no_grad(), torch.autocast("cpu", enabled=False):
             times = torch.tensor(self.timesteps, dtype=torch.float32, device="cpu")
             self.timestep_indices = {time: index for index, time in enumerate(times.tolist())}
-            embeddings = tuple(self.timestep_embed(time.reshape(1).to(self.dtype)) for time in times)
+            embeddings = tuple(
+                self.timestep_embed(time.reshape(1).to(device=precompute_device, dtype=self.dtype)) for time in times
+            )
             for block in self.vidu_blocks:
                 block.precompute_adaln(embeddings)
             self.final_layer.precompute_adaln(embeddings)
         self.timestep_embed = None
-        # load_weights() assigns CPU tensors; AdaLN precompute runs on CPU on
-        # purpose, then the finished module moves to its device as a whole.
-        self.to(self.device).eval().requires_grad_(False)
+        self.to(self.device, non_blocking=precompute_device.type == "npu").eval().requires_grad_(False)
         self.reset()
 
     def reset(self) -> None:

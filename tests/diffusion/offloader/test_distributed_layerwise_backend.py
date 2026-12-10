@@ -30,6 +30,7 @@ from tests.diffusion.offloader.helpers import (
 )
 from vllm_omni.diffusion.data import validate_dlo_host_registration_options
 from vllm_omni.diffusion.model_loader.host_weight_plan import (
+    FusedTensorBinding,
     HostWeightPlan,
     TensorBinding,
     build_checkpoint_mmap_plan,
@@ -3686,6 +3687,40 @@ class TestDistributedComponentSelection:
         )
         backend.disable()
 
+    def test_fused_checkpoint_binding_is_rejected_on_a_collective_transport(self, patched_offload_runtime):
+        """A fused binding packed by AllGather would ship the empty placeholder.
+
+        Only rank-local staging assembles fused runtime tensors, so the
+        collective transport must fail closed instead of silently packing the
+        uninitialized placeholder the mmap loader leaves behind.
+        """
+        pipeline = _GenericDistributedEncoderPipeline()
+        backend = DistributedLayerwiseOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                pin_cpu_memory=False,
+                dp_size=2,
+                components=frozenset({"dit", "text_encoder"}),
+                dlo_transfers={"dit": "allgather", "text_encoder": "rank-local"},
+            ),
+            torch.device("cpu"),
+            host_weight_plan=HostWeightPlan(
+                backing_kind="checkpoint_mmap",
+                bindings={
+                    "transformer.blocks.0.weight": FusedTensorBinding(
+                        checkpoint_keys=("a", "b"),
+                        file_paths=("a.safetensors", "b.safetensors"),
+                        fuse=torch.cat,
+                    ),
+                },
+                planned_source_prefixes=frozenset({"transformer."}),
+            ),
+        )
+        backend.dp_group = object()
+
+        with pytest.raises(RuntimeError, match="rank-local transport"):
+            backend.enable(pipeline)
+
     def test_partial_dit_enable_failure_restores_weights_and_hooks(
         self,
         patched_offload_runtime,
@@ -3853,7 +3888,7 @@ class TestDistributedComponentSelection:
         with pytest.raises(RuntimeError, match="recreate the backend and reload the pipeline"):
             backend.enable(nn.Module())
 
-    def test_worker_shutdown_skips_allgather_restore(self, patched_offload_runtime, mocker):
+    def test_worker_shutdown_skips_allgather_and_rank_local_restore(self, patched_offload_runtime, mocker):
         # Restoring AllGather blocks rebuilds the full DiT on every rank's host,
         # which outlived the executor's shutdown grace period (issue 8081).
         backend = DistributedLayerwiseOffloadBackend(
@@ -3877,7 +3912,7 @@ class TestDistributedComponentSelection:
         worker.shutdown()
 
         allgather_hook.restore_next_block_to_cpu.assert_not_called()
-        rank_local_hook.restore_next_block_to_cpu.assert_called_once_with()
+        rank_local_hook.restore_next_block_to_cpu.assert_not_called()
         assert not backend.enabled
         assert not backend._all_hook_groups
 

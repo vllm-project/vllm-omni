@@ -52,7 +52,7 @@ bash run_single_prompt_tp.sh
 If you want to control output modalities, e.g. only output text, you can run the command below:
 
 ```bash
-python end2end.py --output-wav output_audio \
+python end2end.py --output-dir output_audio \
                   --query-type use_audio \
                   --modalities text
 ```
@@ -72,7 +72,7 @@ python end2end.py --query-type use_image --image-path /path/to/image.jpg
 python end2end.py --query-type use_audio --audio-path /path/to/audio.wav
 
 # Combine multiple local media files
-python end2end.py --query-type mixed_modalities \
+python end2end.py --query-type use_mixed_modalities \
     --video-path /path/to/video.mp4 \
     --image-path /path/to/image.jpg \
     --audio-path /path/to/audio.wav
@@ -84,8 +84,9 @@ If media file paths are not provided, the script will use default assets. Suppor
 - `use_image`: Image input
 - `use_audio`: Audio input
 - `text`: Text-only query
-- `multi_audios`: Multiple audio inputs
-- `mixed_modalities`: Combination of video, image, and audio inputs
+- `use_multi_audios`: Two audio clips. Use `--audio-path` to replace the first clip.
+- `use_mixed_modalities`: Combination of video, image, and audio inputs
+- `use_audio_in_video`: Video frames and the audio track from the same video
 
 ### Async-chunk (offline)
 

@@ -54,24 +54,24 @@ def _patch_pp(monkeypatch, is_last: bool) -> None:
 def _full_attention_groups():
     """A single-group config that passes check_prefix_cache_kv_groups.
 
-    Real FullAttentionSpec when vllm is installed; otherwise a stand-in
+    Real AttentionSpec when vllm is installed; otherwise a stand-in
     registered under the import path the check resolves at call time.
     """
     try:
-        from vllm.v1.kv_cache_interface import FullAttentionSpec
+        from vllm.v1.kv_cache_interface import AttentionSpec
     except ModuleNotFoundError:
         iface = sys.modules.get("vllm.v1.kv_cache_interface")
         if iface is None:
             iface = ModuleType("vllm.v1.kv_cache_interface")
 
-            class _FullAttentionSpecStub:
+            class _AttentionSpecStub:
                 pass
 
-            setattr(iface, "FullAttentionSpec", _FullAttentionSpecStub)
+            setattr(iface, "AttentionSpec", _AttentionSpecStub)
             sys.modules["vllm.v1"] = ModuleType("vllm.v1")
             sys.modules["vllm.v1.kv_cache_interface"] = iface
-        FullAttentionSpec = getattr(iface, "FullAttentionSpec")
-    return [SimpleNamespace(kv_cache_spec=FullAttentionSpec.__new__(FullAttentionSpec))]
+        AttentionSpec = getattr(iface, "AttentionSpec")
+    return [SimpleNamespace(kv_cache_spec=AttentionSpec.__new__(AttentionSpec))]
 
 
 class _FakeBlockTables:

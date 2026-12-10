@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import pytest
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.metrics import MooncakeStoreConnectorStats
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.metrics import MooncakeStoreConnectorStats
 from vllm.v1.engine import EngineCoreOutputs
 
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
@@ -19,7 +19,7 @@ def _records(tokens):
 
 def test_throttled_connector_records_are_emitted_once():
     scheduler = OmniARScheduler.__new__(OmniARScheduler)
-    scheduler.log_stats = True
+    scheduler.collect_stats = True
     scheduler.make_stats = lambda *args: None
     outputs: dict[int, EngineCoreOutputs] = {}
     attach = OmniSchedulerMixin._attach_scheduler_stats
@@ -45,7 +45,7 @@ def test_throttled_connector_records_are_emitted_once():
 
 def test_disabled_statistics_do_not_retain_connector_records():
     scheduler = OmniARScheduler.__new__(OmniARScheduler)
-    scheduler.log_stats = False
+    scheduler.collect_stats = False
     scheduler.make_stats = lambda *args: None
     OmniSchedulerMixin._attach_scheduler_stats(scheduler, {}, None, _records(16), None, None)
     assert scheduler._pending_kv_connector_stats is None

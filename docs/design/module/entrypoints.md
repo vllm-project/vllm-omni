@@ -284,3 +284,18 @@ stage lifecycle ownership in the parent composition root.
   import boundaries enforce it.
 - Obtain approval from a technical owner and an independent validation
   reviewer.
+
+## Robot transport boundary
+
+Robot transports share `ServingRealtimeRobotOpenPI`: `build_request` creates
+an engine request, `generate_result` returns the final structured policy output,
+and `close_sessions` releases worker state. `get_policy_model_config` resolves
+the model-owned configuration; adapters must not reach into engine internals to
+resolve it again. `await_policy` handles disconnects while policy work runs.
+OpenPI `infer` additionally extracts and validates actions against the declared
+shape contract. Control requests such as reservation and cleanup may have no
+actions, so `generate_result` does not apply OpenPI action extraction.
+
+Praxis deployments advertise a maximum/default horizon rather than an exact
+horizon because the first chunk is shorter. The shared action validator retains
+its exact-horizon semantics for policies that declare `action_horizon`.

@@ -12,18 +12,19 @@ pytest.importorskip("vllm_ascend")
 
 import vllm.v1.worker.gpu.spec_decode.speculator  # noqa: F401 -- Populate the module referenced by Ascend V2.
 import vllm_ascend.ops  # noqa: F401 -- Register Ascend operations before importing runners.
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec, KVCacheTensor
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheTensor
 from vllm_ascend.attention import utils
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.worker.v2 import attn_utils
 
+from tests.helpers.kv_groups import full_attention_group
 from tests.helpers.mark import hardware_marks
 from vllm_omni.platforms.npu.platform import apply_contiguous_kv_patch
 
 pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"npu": "A3"}, num_cards=1)]
 
 
-def make_kv_cache_config(name: str, spec: FullAttentionSpec) -> KVCacheConfig:
+def make_kv_cache_config(name: str, spec: AttentionSpec) -> KVCacheConfig:
     return KVCacheConfig(
         num_blocks=2,
         kv_cache_tensors=[
@@ -35,7 +36,7 @@ def make_kv_cache_config(name: str, spec: FullAttentionSpec) -> KVCacheConfig:
                 offset=0,
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
+        kv_cache_groups=[full_attention_group([name], spec)],
     )
 
 
@@ -48,7 +49,7 @@ def test_contiguous_kv_cache_layout_v2(monkeypatch: pytest.MonkeyPatch, padded: 
     assert utils.requires_contiguous_pa_kv_cache is original
     assert attn_utils.requires_contiguous_pa_kv_cache is original
     name = "model.layers.0.self_attn.attn"
-    spec = FullAttentionSpec(block_size=128, num_kv_heads=2, head_size=64, dtype=torch.bfloat16)
+    spec = AttentionSpec(block_size=128, num_kv_heads=2, head_size=64, dtype=torch.bfloat16)
     if padded:
         spec = replace(spec, page_size_padded=spec.real_page_size_bytes + 256)
     assert original(None, None, spec) is (not padded)

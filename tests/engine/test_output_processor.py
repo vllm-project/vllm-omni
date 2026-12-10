@@ -78,7 +78,7 @@ _DEFAULT_STATE_KWARGS = dict(
     max_tokens_param=None,
     arrival_time=0.0,
     queue=None,
-    log_stats=False,
+    collect_stats=False,
     stream_interval=1,
 )
 
@@ -1766,7 +1766,7 @@ def test_cumulative_audio_terminal_output_supplies_full_aligner_waveform():
 @pytest.mark.parametrize("watermarked,skipped", [(True, False), (False, True), (False, False)])
 def test_native_finished_stats_preserve_watermark_status(watermarked, skipped, streaming_update):
     processor = MultimodalOutputProcessor(tokenizer=None, log_stats=True, engine_core_output_type=AUDIO)
-    kwargs = {**_NO_DETOK_STATE_KWARGS, "log_stats": True}
+    kwargs = {**_NO_DETOK_STATE_KWARGS, "collect_stats": True}
     state = OmniRequestState(**kwargs, output_kind=RequestOutputKind.CUMULATIVE)
     assert state.stats is not None
     state.stats.is_watermarked = watermarked

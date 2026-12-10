@@ -169,8 +169,9 @@ def check_prefix_cache_block_layout(block_table: object, block_size: int) -> Non
 def check_prefix_cache_kv_groups(kv_cache_groups: Iterable[Any] | None) -> None:
     """Reject hybrid / multi-group models at kv-cache init, not first step.
 
-    Only needs ``kv_cache_config.kv_cache_groups``. ``FullAttentionSpec``
-    is imported here so ``tests/core`` can load this module without vllm.
+    Only needs ``kv_cache_config.kv_cache_groups``. ``AttentionSpec`` /
+    ``FullAttentionManager`` are imported here so ``tests/core`` can load
+    this module without vllm.
     """
     groups = list(cast(Iterable[object], kv_cache_groups or ()))
     if len(groups) != 1:
@@ -178,10 +179,27 @@ def check_prefix_cache_kv_groups(kv_cache_groups: Iterable[Any] | None) -> None:
             "omni prefix caching requires a single full-attention kv-cache group; "
             f"found {len(groups)}. disable enable_prefix_caching for this model"
         )
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
-    spec = getattr(groups[0], "kv_cache_spec", None)
-    if not isinstance(spec, FullAttentionSpec):
+    group = groups[0]
+    # Upstream #61452 moved the group's specs into ``KVCacheGroup.kv_cache_specs``
+    # and manager selection into ``manager_config``; hand-built groups and test
+    # fakes may still carry the pre-refactor scalar ``kv_cache_spec``.
+    specs = getattr(group, "kv_cache_specs", None)
+    if specs is None:
+        spec = getattr(group, "kv_cache_spec", None)
+        specs = {"layer": spec} if spec is not None else {}
+    manager_config = getattr(group, "manager_config", None)
+    if manager_config is not None and manager_config.manager_cls is not FullAttentionManager:
+        raise OmniPrefixCacheUnmatchError(
+            "omni prefix caching requires a single full-attention kv-cache group; "
+            f"found {manager_config.manager_cls.__name__}. disable enable_prefix_caching for this model"
+        )
+    specs = dict(cast(Iterable[tuple[str, object]], specs.items()))
+    windowed = [spec for spec in specs.values() if getattr(spec, "sliding_window", None) is not None]
+    if windowed or not all(isinstance(spec, AttentionSpec) for spec in specs.values()):
+        spec = next(iter(specs.values()), None)
         raise OmniPrefixCacheUnmatchError(
             "omni prefix caching requires a single full-attention kv-cache group; "
             f"found {type(spec).__name__}. disable enable_prefix_caching for this model"

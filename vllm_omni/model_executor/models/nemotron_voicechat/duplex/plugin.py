@@ -56,6 +56,7 @@ from vllm_omni.model_executor.models.nemotron_voicechat.duplex.input import (
     NemotronVoiceChatPcmAppendBuffer,
     decode_pcm_f32le,
 )
+from vllm_omni.model_executor.models.nemotron_voicechat.runtime_info import FAST_PATH_CALL, FAST_PATH_RESPONSE
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -98,7 +99,7 @@ class NemotronVoiceChatClientRuntimeConfigError(DuplexRuntimeConfigError):
 
 #: Bound batches awaiting worker ownership so per-append runtime snapshots
 #: stay bounded. Once acknowledged, their tokens remain in the model-owned
-#: queue and drain at one forced token per 80 ms frame.
+#: queue and drain back to back on the fast path.
 _MAX_PENDING_FUNCTION_RESPONSE_BATCHES = 8
 
 #: Back-to-back silence frames one tool call may decode, like NVIDIA's
@@ -378,7 +379,7 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         )
 
     def fast_path_active(self, request_id: str, output_metadata: Mapping[str, object]) -> bool:
-        """Decode back to back on silence frames while the function head is inside a tool call.
+        """Decode back to back on silence frames inside a tool call or its response injection.
 
         The thinker publishes ``nvc_function_fast_path`` as the call state the
         frame was decoded in, so the first frame inside the call opens the
@@ -386,7 +387,10 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         issue at most ``_FAST_PATH_MAX_STEPS`` such frames: a model that never
         leaves the call degrades to one token per client frame again instead of
         spinning unbounded. The count is per request and resets when the flag
-        drops, which is also the frame that ends the stretch.
+        drops, which is also the frame that ends the stretch. Frames that inject
+        a forced tool-response token carry ``FAST_PATH_RESPONSE`` instead: the
+        queued response already bounds them, so they decode back to back
+        without counting toward the budget.
         """
         flag = output_metadata.get("nvc_function_fast_path")
         if isinstance(flag, list | tuple):
@@ -395,10 +399,12 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         if callable(item):
             flag = item()
         try:
-            active = int(flag) == 1
+            value = int(flag)
         except (TypeError, ValueError):
-            active = False
-        if not active:
+            value = 0
+        if value == FAST_PATH_RESPONSE:
+            return True
+        if value != FAST_PATH_CALL:
             self._fast_path_steps.pop(request_id, None)
             return False
         steps = self._fast_path_steps.get(request_id, 0)

@@ -49,6 +49,7 @@ from vllm.tokenizers import cached_tokenizer_from_config
 from vllm.transformers_utils.processor import cached_processor_from_config
 from vllm.v1.outputs import SamplerOutput
 
+from vllm_omni.config.model import load_outer_hf_config
 from vllm_omni.cudagraph.capture_errors import is_recoverable_capture_error
 from vllm_omni.data_entry_keys import Embeddings, HiddenStates, Ids, OmniPayload, OmniPayloadMeta
 from vllm_omni.metrics import definitions as defs
@@ -251,7 +252,13 @@ class Qwen3OmniMoeForConditionalGeneration(
         self.has_preprocess = False
         self.has_postprocess = False
         self.use_async_omni_output = False
-        config: Qwen3OmniMoeConfig = vllm_config.model_config.hf_config
+        model_config = vllm_config.model_config
+        config: Qwen3OmniMoeConfig = getattr(model_config, "_qwen3_omni_handoff_config", None)
+        if config is None:
+            config = model_config.hf_config
+            if not hasattr(config, "thinker_config"):
+                # Upstream can unwrap the checkpoint to the bare Thinker config.
+                config = load_outer_hf_config(model_config)
         multimodal_config = vllm_config.model_config.multimodal_config
 
         # Keep vllm_config for later submodule init
@@ -306,7 +313,7 @@ class Qwen3OmniMoeForConditionalGeneration(
                 if self.is_staged_run and getattr(vllm_config.model_config, "async_chunk", False):
                     # Other methods would reach the Talker as multi-row decode
                     # chunks, which the async-chunk processor drops.
-                    if not (spec_config.use_dflash() or spec_config.method == "ngram_gpu"):
+                    if spec_config.method not in ("dflash", "ngram_gpu"):
                         raise ValueError(
                             "Qwen3-Omni async_chunk speech supports only DFlash and ngram_gpu speculation, "
                             f"got method={spec_config.method!r}; disable async_chunk or use a supported method"
@@ -319,7 +326,7 @@ class Qwen3OmniMoeForConditionalGeneration(
                             "Qwen3-Omni ngram_gpu with async_chunk does not support session_mode=duplex; "
                             "use session_mode=turn or disable speculation"
                         )
-                if spec_config.use_dflash():
+                if spec_config.method == "dflash":
                     if getattr(vllm_config.model_config, "session_mode", "turn") == "duplex":
                         raise ValueError(
                             "Qwen3-Omni DFlash does not support session_mode=duplex; "

@@ -364,7 +364,7 @@ in the current output, never on `turn_end` alone.
 
 ### Duplex allocation bounds and attention visibility
 
-The duplex KV spec derives from `SlidingWindowSpec` to bound admission,
+The duplex KV group uses a sliding-window manager config to bound admission,
 while its manager owns eviction, sink retention and position reanchoring.
 The attention kernel must see the manager's complete dense block table,
 including when the client selects windowing `off`.
@@ -377,7 +377,7 @@ the following decode at 8,200 replaced the first five 16-token blocks with
 zero. This discarded live instructions/context and caused later scene loss.
 V1 did not apply this worker-side mask.
 
-`MiniCPMO45DuplexWindowSpec.num_retained_tokens` returns zero, MRv2's sentinel
+`MiniCPMO45DuplexWindowManager.sliding_window_reach` returns zero, MRv2's sentinel
 for disabling this mask. Admission sizing remains unchanged; only the duplex
 manager may remove history. Ordinary sliding-window specs retain their mask.
 The CUDA block-table regression covers both cache groups past the bound and

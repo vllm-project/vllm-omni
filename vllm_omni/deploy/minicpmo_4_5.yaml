@@ -99,6 +99,9 @@ stages:
     tensor_parallel_size: 1
     max_num_batched_tokens: 16384
     devices: "0"
+    # vLLM 0.35 defaults to 4 renderer workers, so the pooled tokenizer holds 5
+    # copies and every HF processor build (warmup, first request) deep-copies them.
+    renderer_num_workers: 1
     # Required for MiniCPM interleaved image/audio Daily-Omni packs (~78% recipe).
     # Keep these in YAML so they are applied through --deploy-config.
     interleave_mm_strings: true
