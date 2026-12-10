@@ -54,6 +54,16 @@ prefix-cache hit lacks rows of that step's tensor and raises instead of
 returning a partial payload: engines serving the opt-in run with chunked
 prefill and prefix caching disabled.
 
+Async-chunk output splits each request payload between the inter-stage and
+client channels using fixed allowlists of final-output roots in
+`vllm_omni/utils/mm_outputs.py`. A model whose client-side consumer reads other
+per-step outputs declares them in `omni_client_multimodal_output_keys`, a tuple
+of unique, non-empty, complete flattened keys (`codes.audio`, not `codes`).
+Those keys are copied to the client channel for every request and remain in
+the inter-stage payload. Nemotron
+VoiceChat declares its function-call token and tool-result acknowledgement
+this way; without the declaration, the duplex data plane never sees a call.
+
 The MRv2 generation runner has its own control-only fast path. Both its
 control-only and cached-request zero-token paths deliver pending request
 prewarms after finished-request cleanup and run optional idle prefetch only on
@@ -90,7 +100,7 @@ and [validation report](../qwen3_omni_dflash_validation.md).
 - `vllm_omni/worker_v2/omni_generation_model_runner.py`: Generation output and idle steps.
 - `vllm_omni/worker_v2/native_output_worker.py`: Native output worker lifecycle.
 - `vllm_omni/worker_v2/omni_data_plane.py`: Payload publication and delivery ownership.
-- `vllm_omni/platforms/npu/worker/npu_generation_model_runner_v2.py`: NPU generation outputs.
+- `vllm_omni/platforms/npu/worker/npu_generation_model_runner.py`: NPU generation outputs.
 - `tests/worker_v2/test_omni_ar_model_runner.py`: AR output ownership tests.
 - `tests/worker_v2/test_omni_generation_model_runner.py`: Generation and idle-step tests.
 - [Async Chunk](async_chunk.md): Inter-stage chunking and scheduling design.

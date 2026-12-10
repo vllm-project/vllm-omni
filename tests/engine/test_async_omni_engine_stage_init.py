@@ -1237,6 +1237,8 @@ def test_stage_runtime_launches_shared_engines_with_per_client_addresses(monkeyp
         )
         plan.replicas[0].engine_args_dict = {}
         stage_plans.append(plan)
+    if len(stage_ids) > 1:
+        stage_plans[0].replicas[0].stage_connector_spec["first_frame_codec_stage_id"] = 1
     stage_plans[0].replicas[0].metadata.runtime_cfg = {"env": {"VLLM_OMNI_TEST_STAGE_RUNTIME_ENV": "enabled"}}
 
     monkeypatch.setattr(runtime, "_prepare_stage_plans", lambda: stage_plans)
@@ -1273,6 +1275,7 @@ def test_stage_runtime_launches_shared_engines_with_per_client_addresses(monkeyp
         for client_index, config in enumerate(launch.client_configs):
             assert config["client_count"] == client_count
             assert config["client_index"] == client_index
+            assert config["first_frame_codec_stages"] == ({"0": 1} if len(stage_ids) > 1 else {})
             for stage_id in stage_ids:
                 assert config["stage_addresses"][stage_id][0] == {
                     "input_address": f"ipc://stage{stage_id}-input-{client_index}",
@@ -1550,7 +1553,8 @@ def test_stage_runtime_rejects_invalid_output_type_during_initialization(mocker,
     assert runtime.stage_pools == []
 
 
-def test_stage_runtime_passes_log_stats_to_output_processor(monkeypatch):
+@pytest.mark.parametrize("launched_codecs, expected", [(None, 2), ({}, None), ({"0": 1}, 1)])
+def test_stage_runtime_passes_log_stats_to_output_processor(monkeypatch, launched_codecs, expected):
     import vllm_omni.engine.stage_runtime as runtime_mod
 
     runtime = StageRuntime(
@@ -1560,9 +1564,11 @@ def test_stage_runtime_passes_log_stats_to_output_processor(monkeypatch):
         stage_init_timeout=1,
         async_chunk=False,
         log_stats=True,
+        client_config={"first_frame_codec_stages": launched_codecs} if launched_codecs is not None else None,
     )
     cfg = types.SimpleNamespace(model_config=types.SimpleNamespace(max_model_len=64))
     stage_plan = _make_llm_plan(0, stage_id=0, vllm_config=cfg)
+    stage_plan.replicas[0].stage_connector_spec["first_frame_codec_stage_id"] = 2
     stage_client = types.SimpleNamespace(
         stage_type="llm",
         is_comprehension=False,
@@ -1587,6 +1593,7 @@ def test_stage_runtime_passes_log_stats_to_output_processor(monkeypatch):
 
     pools = runtime._assemble_stage_pools([stage_plan], {0: [stage_client]})
 
+    assert pools[0].first_frame_codec_stage_id == expected
     assert pools[0].output_processor is output_processor
     assert captured == {
         "plan": stage_plan,

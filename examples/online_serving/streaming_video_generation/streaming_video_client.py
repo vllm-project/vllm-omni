@@ -691,7 +691,12 @@ async def stream_video(args: argparse.Namespace) -> None:
             async with send_lock:
                 await websocket.send(json.dumps(payload))
             print(f"Connected: {url}")
-            print(f"Sent session.start: {json.dumps(payload, ensure_ascii=False)}")
+            logged_payload = dict(payload)
+            extra = logged_payload.get("extra_params")
+            if isinstance(extra, dict) and "audio_base64" in extra:
+                logged_payload["extra_params"] = {k: v for k, v in extra.items() if k != "audio_base64"}
+                logged_payload["extra_params"]["audio_base64"] = "<redacted>"
+            print(f"Sent session.start: {json.dumps(logged_payload, ensure_ascii=False)}")
             started_at = time.perf_counter()
             last_chunk_at = started_at
 

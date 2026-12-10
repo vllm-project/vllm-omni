@@ -1,9 +1,7 @@
 # Installation
 
 !!! important
-    This source checkout targets the official [vLLM 0.34.0 release](https://github.com/vllm-project/vllm/releases/tag/v0.34.0), at commit `62d4bc3c7e33b1b6c906e233e6af2d3506c482ca`. CUDA uses PyTorch 2.14.0 and CUDA 13.0; ROCm and XPU retain their upstream platform runtimes. The CUDA, ROCm and XPU Dockerfiles use published upstream 0.34.0 images. Install the platform runtime that matches the Omni release.
-
-    CI results obtained with vLLM 0.34.0rc3 do not qualify the final 0.34.0 artifacts. Final-release model validation and ROCm/XPU runtime qualification remain pending.
+    The CUDA, ROCm and XPU source builds target [vLLM 0.35.0](https://github.com/vllm-project/vllm/releases/tag/v0.35.0) at commit `4cc0dd4cb95e7cbe783e2532778520cfda95b914`. CUDA uses the commit-scoped CUDA 13.2 wheel. The ROCm Dockerfile builds vLLM from the same source revision. The XPU Dockerfile installs the commit-scoped `0.35.0+xpu` wheel over the published vLLM 0.34.0 XPU image, which has the same Torch and Triton builds, and verifies the installed version and commit; XPU runtime qualification is pending. Published 0.34.0 install recipes still pair with vLLM 0.34.0. See the platform guides for runtime requirements.
 
 The CUDA Dockerfiles rebuild LMCache 0.5.6 against the selected Torch 2.14
 runtime to preserve the extension's native ABI. They retain its CUDA architecture
@@ -25,13 +23,13 @@ with vLLM 0.34.0 in a fresh environment. On Ascend, use the matching
 vLLM-Ascend 0.34.0 image for your hardware. Follow the platform guides above
 for pinned installation commands.
 
-[Model Runner V2](../../configuration/stage_configs.md#stage-level-runner-selection)
-is required. Check custom deployments and platform overrides before upgrading:
-any stage that resolves to `model_runner: v1` fails at startup.
+LLM stages use [Model Runner V2](../../configuration/stage_configs.md#model-runner-v2).
+Remove retired `model_runner` settings from custom deployments, stages and platform
+overrides. The loader ignores these settings and logs a warning.
 
 ## Source development and demo dependencies
 
-For this 0.34 source checkout, the `[dev]` and `[demo]` extras need a temporary
+For a source installation, the `[dev]` and `[demo]` extras need a temporary
 Gradio source backport to satisfy vLLM's Pillow 13 requirement. From the repository
 root, after installing the matching vLLM runtime for your platform. The builder
 requires Git and uv 0.11.8 or newer:

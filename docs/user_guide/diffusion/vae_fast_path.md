@@ -46,7 +46,7 @@ stages:
 
 ## Behavior and limitations
 
-- Only CUDA and XPU are supported. On other platforms the reference decoder runs.
+- Only CUDA, XPU and MUSA are supported. On other platforms the reference decoder runs.
 - The fast path is installed once per VAE instance when the pipeline is
   initialized. It rebinds the forwards of the loaded decoder modules; parameter
   names, `state_dict` keys and weight loading are unchanged.
@@ -89,6 +89,34 @@ stages:
   dominates the difference to the reference (about 1e-3). Set
   `torch.backends.cudnn.allow_tf32 = False` if full fp32 convolutions are
   required.
+- On XPU, the `channels_last` decoder also:
+    - adds the residual inside the second convolution of each single-frame
+      residual block (oneDNN `add` post-op, one rounding instead of two). The
+      post-op is probed once per device and dtype and falls back to the separate
+      add.
+    - keeps the last up block and the output head channels-first for families
+      that opt in (`qwen_image_21`), converting the activation once before that
+      block. oneDNN convolutions with few channels at full resolution are slower
+      on channels-last activations (144 channels at 1024x1024 on an Intel Arc
+      Pro B70: 8.2 instead of 5.3 ms per convolution).
+
+    The tail keeps the level's tolerance and fusions; only its activation layout
+    differs.
+
+    On one Arc Pro B70 (bf16, real weights), a Qwen-Image-2.1 VAE decode at the
+    `channels_last` level takes 211.5-211.7 instead of 238.1-238.8 ms at
+    1024x1024 and 497.6 instead of 556.5 ms at 1536x1536 (`lossless`:
+    237.3-237.8 and 543.3 ms). Measured by disabling each XPU change in turn,
+    the wider norm (the 1152-channel stages) accounts for about 10 / 24 ms, the
+    channels-first tail for 11 / 21 ms and the residual fusion for 6 / 15 ms.
+    Running the tail channels-first raises peak memory by one full-resolution
+    288-channel activation (576 MiB at 1024x1024, 1296 MiB at 1536x1536), to the
+    `lossless` peak. XPU users who chose `channels_last` for its lower peak
+    memory (about 20% below `lossless` before this change) no longer get that
+    advantage for Qwen-Image-2.1. Both XPU changes are off under multi-GPU
+    spatial-shard decode.
+- The single-pass channels-last RMSNorm handles up to 2048 channels on every
+  device, so the 1152-channel stages of Qwen-Image-2.1 also use it on CUDA.
 
 ## Cosmos3 encoder
 
@@ -326,7 +354,7 @@ gives Qwen-Image-2.1 no decode gain and a slower encode.
 load, `vllm_omni.diffusion.vae_fast_path.apply_vae_fast_paths` gives each
 pipeline VAE the most recently registered `VaeFastPath` that matches it, and
 installs its decoder and its encoder at the configured levels. The Wan-family
-fast path above is the built-in entry (`wan_family`, CUDA and XPU). A VAE with
+fast path above is the built-in entry (`wan_family`, CUDA, XPU and MUSA). A VAE with
 a different architecture gets its own entry instead of its own switches:
 
 ```python

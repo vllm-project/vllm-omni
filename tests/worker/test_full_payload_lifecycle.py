@@ -298,7 +298,6 @@ def _ar_scheduler() -> OmniARScheduler:
     sched._discarded_req_ids = set()
     sched._pending_data_plane_terminal_req_ids = set()
     sched._pending_request_prewarms = {}
-    sched._finished_req_output_token_ids = {}
     sched.input_coordinator = None
     return sched
 
