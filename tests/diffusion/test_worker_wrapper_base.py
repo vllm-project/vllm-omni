@@ -93,7 +93,7 @@ class TestWorkerWrapperBaseInitialization:
         )
         init_device = mocker.patch.object(DiffusionWorker, "init_device")
         mocker.patch(
-            "vllm_omni.diffusion.worker.diffusion_worker.resolve_obj_by_qualname",
+            "vllm_omni.diffusion.diffusion_engine.resolve_obj_by_qualname",
             return_value=FakeRunner,
         )
         mocker.patch.object(DiffusionWorker, "_create_profiler", return_value=None)
