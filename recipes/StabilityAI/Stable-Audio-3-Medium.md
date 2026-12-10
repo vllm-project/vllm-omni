@@ -17,7 +17,7 @@ Use this recipe to generate stereo 44.1 kHz audio (music / SFX / ambient) from a
 text prompt with Stable Audio 3 medium -- a 1.4B-parameter DiT diffusion model
 that scales to long clips (up to 380 s). It is the direct successor to
 stable-audio-open-1.0. The small variants (`-small-music`, `-small-sfx`) are
-CPU-targeted and lower quality, and load from their bare Hub IDs the same way;
+CPU-targeted and lower quality, and load from their bare Hub IDs (spelled as above) the same way;
 Large (2.7B) is API-only and out of scope.
 
 ## References
