@@ -26,7 +26,6 @@ def _text_backbone_config(hf_config: PretrainedConfig) -> PretrainedConfig:
     quantization_config = getattr(hf_config, "quantization_config", None)
     if quantization_config is not None and getattr(text_config, "quantization_config", None) is None:
         text_config.quantization_config = copy.deepcopy(quantization_config)
-    # The upstream Bailing-v3 branch keys on the text-only architecture.
     text_config.architectures = ["BailingMoeV3ForCausalLM"]
     return text_config
 
@@ -43,6 +42,4 @@ def hf_config_override(
 
 
 def apply_ming3_audio_mtp_patch() -> None:
-    # The draft hf_overrides is a functools.partial over this attribute and is
-    # pickled to engine-core processes, so it must stay a module-level function.
     SpeculativeConfig.hf_config_override = staticmethod(hf_config_override)

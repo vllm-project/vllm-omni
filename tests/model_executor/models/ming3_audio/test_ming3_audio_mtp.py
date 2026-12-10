@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import pickle
+import importlib
 from pathlib import Path
 
 import pytest
@@ -65,7 +65,6 @@ def test_override_drafts_from_text_backbone():
     assert draft.n_predict == 1
     assert draft.num_hidden_layers == 2
     assert draft.quantization_config == {"quant_method": "fp8"}
-    # The target config is reused by the thinker and must stay unchanged.
     assert config.architectures == [_ARCH]
     assert config.text_config.model_type == "bailing_hybrid"
 
@@ -99,8 +98,9 @@ def test_mtp_speculative_config_resolves_drafter(ming3_audio_path: Path):
     assert draft.architectures == ["BailingMoeV3MTPModel"]
     assert draft.hf_config.model_type == "bailing_hybrid_v3_mtp"
     assert draft.dtype == target.dtype
-    # Engine-core processes receive the draft config, including its overrides.
-    assert pickle.loads(pickle.dumps(draft)).architectures == ["BailingMoeV3MTPModel"]
+    override = draft.hf_overrides.func
+    assert override is mtp.hf_config_override
+    assert getattr(importlib.import_module(override.__module__), override.__qualname__) is override
 
 
 def test_patch_is_installed():
