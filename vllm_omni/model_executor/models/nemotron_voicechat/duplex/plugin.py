@@ -181,9 +181,10 @@ def _tool_on_hold_messages(definition: Mapping[str, object]) -> tuple[str, ...]:
 
 
 #: A spoken on-hold message is padded so the phrase is followed by silence while
-#: the client's tool is still running. NeMo-Speech.cpp uses the same shape
-#: (``max(17, ceil(0.5 * len))`` pad tokens) so the wait sounds the same here.
-_MIN_ACK_PAD_TOKENS = 17
+#: the client's tool is still running. A five-second delayed tool needs a longer
+#: hold window than NeMo's original 17-frame pause; 64 frames keep the sampler
+#: on silence until the tool result can arrive.
+_MIN_ACK_PAD_TOKENS = 64
 _ACK_PAD_RATIO = 0.5
 
 
