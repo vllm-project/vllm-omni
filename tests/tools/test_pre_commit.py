@@ -1,11 +1,73 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import ast
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 
-from tools.pre_commit import check_marks
+from tools.pre_commit import check_marks, check_tts_adapter
 
-pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+REMOVED_CONFIG_CHECKER = REPO_ROOT / "tools" / "pre_commit" / "check_removed_config.py"
+
+
+def _count(src: str) -> int:
+    return len(check_tts_adapter._model_type_branches(ast.parse(src)))
+
+
+@pytest.mark.parametrize(
+    ("label", "src", "expected"),
+    [
+        ("direct comparison", 'if self._tts_model_type == "foo": pass', 1),
+        ("negated comparison", 'if self._tts_model_type != "foo": pass', 1),
+        ("membership test", 'if self._tts_model_type in ("a", "b"): pass', 1),
+        ("local alias", 'kind = self._tts_model_type\nif kind == "foo": pass', 1),
+        ("getattr read", 'if getattr(self, "_tts_model_type") == "foo": pass', 1),
+        ("getattr with default", 'if getattr(self, "_tts_model_type", None) == "foo": pass', 1),
+        ("match statement counts each case", 'match self._tts_model_type:\n case "a": pass\n case _: pass', 2),
+        ("alias then match", 'k = getattr(self, "_tts_model_type")\nmatch k:\n case "a": pass', 1),
+        ("unrelated attribute is ignored", 'if self._other == "foo": pass', 0),
+        ("unrelated local is ignored", 'kind = self._backend\nif kind == "foo": pass', 0),
+    ],
+)
+def test_branch_detection(label, src, expected):
+    assert _count(src) == expected, label
+
+
+def test_dict_dispatch_is_a_known_gap():
+    """Documented limitation, asserted so it is a decision and not a surprise.
+
+    Table dispatch keyed on the model type reads as zero branches. The ratchet
+    guards against drift in the shape people actually write; catching every
+    indirection is a review question, not a lint one.
+    """
+    assert _count('TABLE = {"foo": 1}\nvalue = TABLE[self._tts_model_type]') == 0
+
+
+def test_gate_passes_on_current_tree():
+    """The recorded budgets must match reality, or the ratchet is decorative."""
+    assert check_tts_adapter.main([]) == 0
+
+
+def test_budgets_are_not_exceeded():
+    """Budgets are a ceiling, not a target.
+
+    This used to assert equality, which re-imposed through pytest exactly what
+    #6008 removed from the checker: a PR that deleted branches failed CI unless
+    it also hand-edited the constant. That is what broke `main` for 5h19m in
+    #5746. The checker reports an under-budget count as a passing notice
+    (check_tts_adapter.py:140); the test must agree.
+    """
+    serving = REPO_ROOT / "vllm_omni" / "entrypoints" / "openai" / "serving_speech.py"
+    assert (
+        len(check_tts_adapter._model_type_branches(ast.parse(serving.read_text())))
+        <= check_tts_adapter.MAX_MODEL_TYPE_BRANCHES
+    )
 
 
 @pytest.mark.parametrize("kind", ["offline", "online"])
@@ -228,3 +290,16 @@ def test_existing_mixed_cpu_cuda_params_remain_per_item():
     source = check_marks.read_test_file("tests/model_executor/models/ming_tts/test_fused_istft.py")
     assert source is not None
     assert "Conflicting CPU/accelerator marks" not in check_marks.hardware_contract_errors(source)
+
+
+@pytest.mark.parametrize("separator", [" ", "="], ids=["separate-value", "equals-value"])
+def test_rejects_removed_flag_with_unclosed_quote(tmp_path: Path, separator: str) -> None:
+    script = tmp_path / "serve.sh"
+    script.write_text(f'vllm serve model --stage-configs-path{separator}"unclosed\n', encoding="utf-8")
+
+    result = subprocess.run(
+        [sys.executable, str(REMOVED_CONFIG_CHECKER), str(script)], capture_output=True, text=True, check=False
+    )
+
+    assert result.returncode == 1
+    assert "Replace --stage-configs-path with --deploy-config" in result.stdout
