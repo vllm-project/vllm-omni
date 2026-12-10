@@ -8,6 +8,11 @@ both resident. Rounds alternate the levels (rotating which goes first) with L2 f
 call; a call's time is rank 0's GPU span (first kernel start to last kernel end, from ``torch.profiler``). A level's
 peak memory is the most one call allocates on rank 0 above what was allocated before it.
 
+``--graph`` replays a CUDA graph of each level's call, captured on every rank, instead of eager calls: the call
+without the host work of launching its kernels one by one. A level whose call does not capture on every rank reports
+it and runs eagerly on all of them. A captured level's peak is its capture's, the allocations every replay reuses,
+and its output is a replay's.
+
     torchrun --nproc-per-node 2 -m benchmarks.diffusion.bench_wan_vae_sharded --model /path/to/Cosmos3-Nano \\
         --split height --op decode --size 1280x720 --frames 189
 """
@@ -19,6 +24,7 @@ import contextlib
 import copy
 import os
 import statistics
+from collections.abc import Callable
 
 import torch
 import torch.distributed as dist
@@ -35,6 +41,7 @@ from benchmarks.diffusion.bench_wan_vae_levels import (
     run_fn,
     size_text,
     span_us,
+    try_graph,
     video_size,
 )
 from vllm_omni.diffusion import vae_fast_path as vfp
@@ -42,6 +49,7 @@ from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
 from vllm_omni.diffusion.distributed.autoencoders.wino_vae import entry as wino_entry
 from vllm_omni.diffusion.distributed.autoencoders.wino_vae.sharding import WinoVaeSharding
+from vllm_omni.diffusion.distributed.autoencoders.wino_vae.wino_vae_shard import all_ranks_agree
 from vllm_omni.diffusion.distributed.parallel_state import init_distributed_environment, initialize_model_parallel
 from vllm_omni.platforms import current_omni_platform
 
@@ -77,6 +85,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--warmup", type=nonnegative_int, default=2)
     parser.add_argument("--iters", type=positive_int, default=5)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--graph", action="store_true", help="Replay a captured CUDA graph per level, one per rank")
     return parser.parse_args()
 
 
@@ -104,45 +113,71 @@ def build_levels(
     return vaes
 
 
-def first_outputs(vaes: dict[str, DistributedAutoencoderKLWan], op: str, x: torch.Tensor) -> dict[str, torch.Tensor]:
-    """Each level's output (on the CPU). Stops every rank when the wino call did not go through the sharded WinoVae
-    (same shapes on every rank, so the same route), so the wino row cannot measure the reference path."""
-    outputs = {}
+def first_calls(
+    vaes: dict[str, DistributedAutoencoderKLWan], op: str, x: torch.Tensor, graph: bool, device: torch.device
+) -> tuple[dict[str, Callable[[], object]], dict[str, torch.Tensor], dict[str, float], dict[str, str]]:
+    """Each level's first call, then: the call the timed rounds repeat, its output (on the CPU), the peak allocation
+    of a captured call, and why a level that was to replay a graph runs eagerly. Stops every rank when the wino call
+    did not go through the sharded WinoVae (same shapes on every rank, so the same route), so the wino row cannot
+    measure the reference path.
+
+    With ``graph`` every rank captures the call as a CUDA graph. A capture records the collectives without running
+    them, so the ranks vote after it: they replay only when every rank captured (the wino capture through the
+    sharded WinoVae); otherwise every rank keeps the eager call."""
+    calls: dict[str, Callable[[], object]] = {}
+    outputs: dict[str, torch.Tensor] = {}
+    peaks: dict[str, float] = {}
+    notes: dict[str, str] = {}
     with torch.inference_mode():
         for level, vae in vaes.items():
-            if level != "wino":
-                outputs[level] = run_fn(vae, op, x)().float().cpu()
-                continue
+            fn = run_fn(vae, op, x)
             with _counting(WinoVaeSharding, op) as sharded:
-                outputs[level] = run_fn(vae, op, x)().float().cpu()
-            if not sharded:
+                out = fn()
+            if level == "wino" and not sharded:
                 raise SystemExit(
                     f"the sharded WinoVae did not serve this {op} (the shape takes the reference "
                     "spatial-shard path); the wino row would measure the reference"
                 )
-    return outputs
+            outputs[level] = out.float().cpu()
+            del out
+            calls[level] = fn
+            if not graph:
+                continue
+            with _counting(WinoVaeSharding, op) as sharded:
+                replay, graph_out, peak, why = try_graph(fn, device)
+            if why is None and level == "wino" and not sharded:
+                why = "the capture did not go through the sharded WinoVae"
+            if not all_ranks_agree(why is None, dist.group.WORLD):
+                notes[level] = f"graph capture failed ({why or 'on another rank'}); eager"
+                continue
+            assert graph_out is not None
+            replay()
+            torch.accelerator.synchronize()
+            calls[level], outputs[level], peaks[level] = replay, graph_out.float().cpu(), peak
+    return calls, outputs, peaks, notes
 
 
 def timed_rounds(
-    vaes: dict[str, DistributedAutoencoderKLWan], op: str, x: torch.Tensor, warmup: int, iters: int, device
-) -> tuple[dict[str, list[float]], dict[str, float]]:
+    calls: dict[str, Callable[[], object]], warmup: int, iters: int, device: torch.device, peaks: dict[str, float]
+) -> dict[str, list[float]]:
     """Rank 0's GPU spans (us) per level over ``iters`` rounds after ``warmup`` (the levels alternate which goes
-    first; L2 flushed and a barrier before every call), then each level's call peak (GiB)."""
+    first; L2 flushed and a barrier before every call). Then ``peaks`` gets the call peak (GiB) of each level it
+    does not hold yet (the eager ones)."""
     l2 = torch.empty(128 * 1024 * 1024 // 4, dtype=torch.float32, device=device)
     spans: dict[str, list[float]] = {level: [] for level in LEVELS}
-    peaks = {}
     with torch.inference_mode():
         for r in range(warmup + iters):
             for level in LEVELS[r % 2 :] + LEVELS[: r % 2]:
                 flush_l2(l2)
                 dist.barrier()
-                span = span_us(run_fn(vaes[level], op, x))
+                span = span_us(calls[level])
                 if r >= warmup:
                     spans[level].append(span)
         for level in LEVELS:
-            dist.barrier()
-            peaks[level] = call_peak_gib(run_fn(vaes[level], op, x), device)
-    return spans, peaks
+            if level not in peaks:
+                dist.barrier()
+                peaks[level] = call_peak_gib(calls[level], device)
+    return spans
 
 
 def report(
@@ -153,6 +188,7 @@ def report(
     outputs: dict[str, torch.Tensor],
     spans: dict[str, list[float]],
     peaks: dict[str, float],
+    notes: dict[str, str],
 ) -> None:
     """Rank 0: accuracy against a fresh fp32 load (the measured VAEs are already retired), then the table."""
     env = environment(args.model, args.subfolder)
@@ -163,7 +199,8 @@ def report(
         expected = run_fn(reference.eval(), args.op, x_cpu.to(device, torch.float32))().float().cpu()
     print(
         f"\n{args.op} {size_text(args.size)} {args.frames} frames, {world}x {torch.cuda.get_device_name(device)}, "
-        f"spatial_shard_{args.split}, bf16, {args.iters} timed rounds, profiler GPU span on rank 0"
+        f"spatial_shard_{args.split}, bf16, {'graph' if args.graph else 'eager'}, {args.iters} timed rounds, "
+        "profiler GPU span on rank 0"
     )
     print("  " + ", ".join(f"{k} {v}" for k, v in env.items()))
     base_ms = statistics.median(spans[LEVELS[0]])
@@ -175,6 +212,8 @@ def report(
             f"{level:14} {med / 1e3:9.1f} ms  (min {lo:.1f}, max {hi:.1f})  {base_ms / med:5.2f}x  "
             f"peak {peaks[level]:.2f} GiB  rel L2 fp32 {acc['rel_l2']:.2e}  PSNR {acc['psnr_db']:.1f} dB"
         )
+    for level, note in notes.items():
+        print(f"  {level}: {note}")
 
 
 def main() -> None:
@@ -195,16 +234,17 @@ def main() -> None:
     vaes = build_levels(base, args.op, args.split, world)
     del base
 
-    outputs = first_outputs(vaes, args.op, x)
-    spans, peaks = timed_rounds(vaes, args.op, x, args.warmup, args.iters, device)
-    # Every rank frees the measured VAEs (symmetric halo buffers included) before rank 0 loads the reference.
-    del x
+    calls, outputs, peaks, notes = first_calls(vaes, args.op, x, args.graph, device)
+    spans = timed_rounds(calls, args.warmup, args.iters, device, peaks)
+    # Every rank frees the measured VAEs (symmetric halo buffers and graph pools included) before rank 0 loads the
+    # reference.
+    del x, calls
     left = retire(vaes, device)
     if rank == 0:
         print(f"after retiring the measured VAEs: {left:.3f} GiB allocated on rank 0")
     dist.barrier()
     if rank == 0:
-        report(args, world, device, x_cpu, outputs, spans, peaks)
+        report(args, world, device, x_cpu, outputs, spans, peaks, notes)
     dist.barrier()
 
 

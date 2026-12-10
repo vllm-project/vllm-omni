@@ -218,7 +218,10 @@ torchrun --nproc-per-node 2 -m benchmarks.diffusion.bench_wan_vae_sharded \
     --model /path/to/Cosmos3-Nano --split height --op decode --size 1280x720 --frames 189
 ```
 
-Both benchmarks time each call by its GPU span as `torch.profiler` records it.
+Both benchmarks time each call by its GPU span as `torch.profiler` records it. The commands above
+call eagerly. Add `--graph` to either to replay a captured CUDA graph of each call
+instead (one graph per rank when sharded), which times the call without the host
+work of launching its kernels one by one.
 
 ## Cosmos3 encoder
 
