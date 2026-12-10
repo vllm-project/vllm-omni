@@ -37,7 +37,7 @@ def test_provenance_uses_actual_checkout_and_files(monkeypatch):
     assert isinstance(runners, list) and isinstance(patches, list)
     assert len(runners) == 4
     assert all(len(item["sha256"]) == 64 for item in runners)
-    assert patches[0]["path"] == "docker/patches/sglang-omni-ignore-eos.patch"
+    assert patches == []
     assert "HF_TOKEN" not in json.dumps(metadata)
 
 

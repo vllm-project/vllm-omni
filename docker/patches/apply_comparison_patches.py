@@ -13,7 +13,6 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 PATCHES = (
-    ("sglang_omni", "sglang-omni-ignore-eos.patch", "test_sglang_sampling.py"),
     ("sglang", "sglang-diffusion-config-only-guider.patch", "test_sglang_diffusion_loader.py"),
     ("sglang", "sglang-diffusers-revision.patch", "test_sglang_diffusers_revision.py"),
     ("sglang", "sglang-video-image-reference.patch", "test_sglang_video_api.py"),

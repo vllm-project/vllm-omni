@@ -108,9 +108,7 @@ def comparison_provenance(
         if os.environ.get("COMPARISON_DIFFUSERS_PATCHES") == "1":
             runner_paths.append("tests/dfx/perf/scripts/audit_diffusers_snapshot.py")
     server_patches = []
-    if server_type == "sglang-omni":
-        server_patches.append(file_fingerprint("docker/patches/sglang-omni-ignore-eos.patch"))
-    elif server_type == "sglang-diffusion" and os.environ.get("COMPARISON_VIDEO_PATCH") == "1":
+    if server_type == "sglang-diffusion" and os.environ.get("COMPARISON_VIDEO_PATCH") == "1":
         server_patches.append(file_fingerprint("docker/patches/sglang-video-image-reference.patch"))
         if os.environ.get("COMPARISON_DIFFUSERS_PATCHES") == "1":
             server_patches.extend(
