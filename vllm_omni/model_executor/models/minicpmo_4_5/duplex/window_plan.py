@@ -63,7 +63,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import INTERRUPTION_KEY
+try:
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import INTERRUPTION_KEY
+except (ImportError, ModuleNotFoundError):
+    INTERRUPTION_KEY = "duplex_interruption"
 
 if TYPE_CHECKING:
     from vllm.v1.request import Request, StreamingUpdate
@@ -248,6 +251,216 @@ def stage0_unit_closure_tokens(duplex: dict[str, object]) -> int:
     )
 
 
+def closed_unit_record(
+    *,
+    session: object,
+    current_duplex: dict[str, object],
+    runtime_config: dict[str, object],
+    open_start: int,
+    unit_len: int,
+    generated_ids: list[int],
+    completed_terminator: int | None,
+    special_ids: set[int],
+) -> dict[str, object]:
+    """Build the scheduler-side window unit record when closing the previous open unit."""
+    prev_info = getattr(session, "model_intermediate_buffer", None)
+    prev_duplex = prev_info.get("duplex") if isinstance(prev_info, dict) else None
+    prev_duplex = prev_duplex if isinstance(prev_duplex, dict) else {}
+    cur_seq = int(current_duplex.get("seq", 0) or 0)
+    raw_prev_seq = prev_duplex.get("seq")
+    prev_seq = int(raw_prev_seq) if isinstance(raw_prev_seq, int) and raw_prev_seq > 0 else max(0, cur_seq - 1)
+    prev_payload = prev_duplex.get("payload")
+    prev_cfg = prev_duplex.get("runtime_config")
+    prev_cfg = prev_cfg if isinstance(prev_cfg, dict) else {}
+    is_interruption = isinstance(prev_payload, dict) and prev_payload.get(INTERRUPTION_KEY) is True
+    is_silence = bool(prev_duplex.get("silence_continuation", False))
+    has_audio = isinstance(prev_payload, dict) and bool(prev_payload.get("audio") or prev_payload.get("data"))
+    has_speech_context = (
+        not is_silence
+        and not is_interruption
+        and isinstance(prev_payload, dict)
+        and bool(
+            prev_payload.get("is_speech") is True
+            or (bool(prev_payload.get("video_frames")) and not has_audio)
+            or bool(prev_payload.get("text"))
+            or bool(prev_payload.get("text_token_ids"))
+            or bool(prev_cfg.get("duplex_append_text_token_ids"))
+        )
+    )
+    old_prompt_tokens = int(getattr(session, "num_prompt_tokens", 0) or 0)
+    input_length = max(0, old_prompt_tokens - int(open_start))
+
+    ids = runtime_config.get("duplex_boundary_token_ids")
+    ids = ids if isinstance(ids, dict) else {}
+    turn_eos = int(ids.get("turn_eos_token_id", 151717))
+    listen = int(ids.get("listen_token_id", 151705))
+    current_payload = current_duplex.get("payload")
+    closed_by_interruption = isinstance(current_payload, dict) and current_payload.get(INTERRUPTION_KEY) is True
+    turn_closed = bool(
+        closed_by_interruption
+        or is_interruption
+        or (generated_ids and generated_ids[-1] == turn_eos)
+        or (not generated_ids and completed_terminator == listen)
+    )
+    return {
+        "seq": prev_seq,
+        "length": int(unit_len),
+        "input_length": input_length,
+        "raw_generated_count": len(generated_ids),
+        "sampled_token_count": len(generated_ids) + int(completed_terminator is not None),
+        "generated_token_ids": [int(token_id) for token_id in generated_ids if token_id not in special_ids],
+        "silence_continuation": is_silence,
+        "has_speech_context": has_speech_context,
+        "turn_closed": turn_closed,
+        "is_interruption": is_interruption,
+    }
+
+
+@dataclass(frozen=True)
+class TailRollbackPlan:
+    """In-place tail KV truncation and media-as-listen replay plan on interruption."""
+
+    keep_seq: int
+    cut_pos: int
+    kept_unit_count: int
+    reclose_last_kept: bool
+    replayed_media_units: tuple[dict[str, object], ...]
+    dropped_unit_seqs: tuple[int, ...]
+    dropped_generated_tokens: int
+    new_tail_len: int
+    resulting_units: tuple[dict[str, object], ...]
+    new_open_start: int
+    replayed_has_speech_context: bool = False
+
+
+def plan_tail_rollback(
+    *,
+    keep_seq: int,
+    first_unit_start: int,
+    closed_units: list[dict[str, object]],
+    open_unit: dict[str, object],
+) -> TailRollbackPlan | None:
+    """Plan unit-level tail KV truncation past ``keep_seq``.
+
+    Unplayed ``silence_continuation`` units are dropped outright. Unplayed real
+    media units keep their pure input span (``input_length``) and are closed with
+    ``<|listen|></unit>`` (``input_length + 2``) so user speech/video during an
+    interruption is never lost while unplayed assistant speech leaves the KV.
+    """
+    keep = max(0, int(keep_seq))
+    open_seq = open_unit.get("seq")
+    open_input_len = open_unit.get("input_length")
+    if (
+        not isinstance(open_seq, int)
+        or open_seq <= 0
+        or not isinstance(open_input_len, int)
+        or open_input_len <= 0
+        or open_unit.get("is_interruption") is True
+    ):
+        return None
+
+    for u in closed_units:
+        u_seq = u.get("seq")
+        if u.get("is_interruption") is True and isinstance(u_seq, int):
+            keep = max(keep, u_seq)
+
+    if keep >= open_seq:
+        return None
+
+    split_idx = len(closed_units)
+    for idx, u in enumerate(closed_units):
+        u_seq = u.get("seq")
+        if not isinstance(u_seq, int) or u_seq <= 0:
+            continue
+        if u_seq > keep:
+            split_idx = idx
+            break
+
+    rolled_closed = closed_units[split_idx:]
+    for u in rolled_closed:
+        u_seq = u.get("seq")
+        u_in = u.get("input_length")
+        if not isinstance(u_seq, int) or not isinstance(u_in, int) or u_in <= 0:
+            return None
+
+    kept_closed = [dict(u) for u in closed_units[:split_idx]]
+    kept_span_end = int(first_unit_start) + sum(int(u["length"]) for u in kept_closed)
+    reclose_last_kept = False
+    cut_pos = kept_span_end
+    if kept_closed:
+        last_kept = kept_closed[-1]
+        if last_kept.get("turn_closed") is not True:
+            if int(last_kept["length"]) <= 2:
+                return None
+            cut_pos = kept_span_end - 2
+            reclose_last_kept = True
+            kept_closed[-1] = {
+                **last_kept,
+                "length": int(last_kept["length"]) + 1,
+                "turn_closed": True,
+            }
+
+    if cut_pos < int(first_unit_start):
+        return None
+
+    rolled_all = [*rolled_closed, open_unit]
+    replayed_media: list[dict[str, object]] = []
+    dropped_seqs: list[int] = []
+    dropped_gen = 0
+    for u in rolled_all:
+        sampled_cnt = u.get("sampled_token_count")
+        raw_gen = u.get("raw_generated_count")
+        gen_list = u.get("generated_token_ids")
+        if isinstance(sampled_cnt, int) and sampled_cnt >= 0:
+            dropped_gen += sampled_cnt
+        elif isinstance(raw_gen, int) and raw_gen > 0:
+            dropped_gen += raw_gen
+        elif isinstance(gen_list, list | tuple):
+            dropped_gen += len(gen_list)
+        raw_seq = u.get("seq")
+        u_seq_int = int(raw_seq) if isinstance(raw_seq, int) else 0
+        if u.get("silence_continuation") is True:
+            dropped_seqs.append(u_seq_int)
+            continue
+        raw_in = u.get("input_length")
+        in_len = int(raw_in) if isinstance(raw_in, int) else 0
+        replayed_media.append(
+            {
+                "seq": u_seq_int,
+                "length": in_len + 2,
+                "input_length": in_len,
+                "raw_generated_count": 0,
+                "generated_token_ids": [],
+                "silence_continuation": False,
+                "has_speech_context": bool(u.get("has_speech_context", False)),
+                "turn_closed": True,
+                "is_interruption": False,
+            }
+        )
+
+    reclose_tokens = 3 if reclose_last_kept else 0
+    replayed_tokens = sum(int(u["length"]) for u in replayed_media if isinstance(u.get("length"), int))
+    control_open_tokens = 1
+    new_tail_len = reclose_tokens + replayed_tokens + control_open_tokens
+    resulting_units = tuple([*kept_closed, *replayed_media])
+    new_open_start = int(first_unit_start) + sum(
+        int(u["length"]) for u in resulting_units if isinstance(u.get("length"), int)
+    )
+    return TailRollbackPlan(
+        keep_seq=keep,
+        cut_pos=cut_pos,
+        kept_unit_count=len(kept_closed),
+        reclose_last_kept=reclose_last_kept,
+        replayed_media_units=tuple(replayed_media),
+        dropped_unit_seqs=tuple(dropped_seqs),
+        dropped_generated_tokens=dropped_gen,
+        new_tail_len=new_tail_len,
+        resulting_units=resulting_units,
+        new_open_start=new_open_start,
+        replayed_has_speech_context=any(bool(u.get("has_speech_context")) for u in replayed_media),
+    )
+
+
 def prepare_stage0_window(
     session: Request,
     update: StreamingUpdate,
@@ -331,10 +544,16 @@ def prepare_stage0_window(
     }
     units = list(getattr(session, "_minicpmo45_window_units", ()))
     units.append(
-        {
-            "length": unit_len,
-            "generated_token_ids": [int(token_id) for token_id in generated_ids if token_id not in special_ids],
-        }
+        closed_unit_record(
+            session=session,
+            current_duplex=duplex,
+            runtime_config=runtime_config,
+            open_start=open_start,
+            unit_len=unit_len,
+            generated_ids=generated_ids,
+            completed_terminator=completed_terminator,
+            special_ids=special_ids,
+        )
     )
     projected_len = base_len + len(update.prompt_token_ids)
     carried_units: list[dict[str, Any]] = []

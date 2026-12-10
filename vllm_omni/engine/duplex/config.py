@@ -422,6 +422,32 @@ def resolve_tool_result_timeout_s(extra_body: Mapping[str, object] | None) -> fl
     return timeout
 
 
+SILENCE_CONTINUATION_MAX_LEAD_UNITS_KEY = "silence_continuation_max_lead_units"
+DEFAULT_SILENCE_CONTINUATION_MAX_LEAD_UNITS = 2
+
+
+def resolve_silence_continuation_max_lead_units(extra_body: Mapping[str, object] | None) -> int | None:
+    """Resolve the optional silence-continuation lookahead cap in units.
+
+    Returns ``None`` when unconfigured (adaptive once ``playback.ack`` arrives),
+    ``0`` when explicitly disabled (``0`` or ``False``), or a positive integer cap.
+    """
+    if not extra_body:
+        return None
+    value = extra_body.get(SILENCE_CONTINUATION_MAX_LEAD_UNITS_KEY)
+    if value is None:
+        return None
+    if value is False:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise DuplexConfigError(
+            f"{SILENCE_CONTINUATION_MAX_LEAD_UNITS_KEY} must be a non-negative integer or false, got {value!r}",
+            code="invalid_silence_continuation_max_lead_units",
+            param=SILENCE_CONTINUATION_MAX_LEAD_UNITS_KEY,
+        )
+    return int(value)
+
+
 #: ``extra_body`` keys of the tool-call policies. Like the deadline above, they
 #: are set when the session opens, because pending calls were made under them.
 FUNCTION_CALL_RETRY_POLICY_KEY = "function_call_retry_policy"
@@ -537,6 +563,7 @@ class DuplexSessionConfig:
         # validated here; the Realtime path assigns ``extra_body`` after
         # construction and re-validates in ``from_event``.
         resolve_tool_result_timeout_s(self.extra_body)
+        resolve_silence_continuation_max_lead_units(self.extra_body)
         validate_function_call_policies(self.extra_body)
 
     def as_dict(self) -> dict[str, object]:
@@ -657,6 +684,7 @@ class DuplexSessionConfig:
             if isinstance(playback_commit_policy, str):
                 config.playback_commit_policy = cls._normalize_playback_commit_policy(playback_commit_policy)
         resolve_tool_result_timeout_s(config.extra_body)
+        resolve_silence_continuation_max_lead_units(config.extra_body)
         validate_function_call_policies(config.extra_body)
         return config
 
@@ -944,6 +972,7 @@ class DuplexSessionConfig:
                     param=TOOL_RESULT_TIMEOUT_KEY,
                 )
         if isinstance(extra_body_patch, dict):
+            resolve_silence_continuation_max_lead_units(extra_body_patch)
             for key in _FUNCTION_CALL_POLICIES:
                 if key in extra_body_patch and resolve_function_call_policy(
                     extra_body_patch, key

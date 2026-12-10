@@ -41,6 +41,20 @@ _OffloadT = TypeVar("_OffloadT")
 
 
 @dataclass(slots=True)
+class SubmittedUnitAudioSpan:
+    """Per-unit submission and audio playback window for resident KV rollback."""
+
+    epoch: int
+    seq: int
+    turn_id: int
+    silence_continuation: bool = False
+    audio_start_ms: int | None = None
+    audio_end_ms: int | None = None
+    audio_completed: bool = False
+    listened_only: bool = False
+
+
+@dataclass(slots=True)
 class DuplexRunState:
     """Mutable per-run flags shared by the runner and its components.
 
@@ -77,6 +91,8 @@ class DuplexRunState:
     fast_path_config_generation: int | None = None
     #: Client frames dropped because the model was on the fast path.
     fast_path_dropped_frames: int = 0
+    unvoiced_silence_units: int = 0
+    submitted_unit_ledger: list[SubmittedUnitAudioSpan] = field(default_factory=list)
 
     @property
     def interruption_pending(self) -> bool:

@@ -1391,16 +1391,17 @@ request replays the voice/persona prefill).
 ### Session options that control model time
 
 A few `extra_body` keys change how the server advances the model between
-client inputs. They are model-neutral. `silence_continuation` can be changed
-with any `session.update` and is on by default; turning it off also stops a
-silence unit that was already waiting for its slot. `clock` and the two
-`input_clock_unit_*` timeouts are set when the session is created and cannot
-be changed afterwards, and `clock` requires a model that supports it (see
-below).
+client inputs. They are model-neutral. `silence_continuation` and
+`silence_continuation_max_lead_units` can be changed with any `session.update`;
+turning `silence_continuation` off also stops a silence unit that was already
+waiting for its slot. `clock` and the two `input_clock_unit_*` timeouts are set
+when the session is created and cannot be changed afterwards, and `clock`
+requires a model that supports it (see below).
 
 | `extra_body` key | Default | Effect |
 | --- | --- | --- |
 | `silence_continuation` | `true` | `false` stops the server from feeding the model silence units of its own while a response is running. Use it when the client streams its microphone continuously (silence included), so the model only ever hears audio the client sent. |
+| `silence_continuation_max_lead_units` | `2` (once `playback.ack` is received) | Bounds how many unacknowledged audio units synthetic silence continuation may run ahead of client `playback.ack` before pausing until `playback.ack` advances. Sessions that never send `playback.ack` remain uncapped when omitted; set a positive integer to enforce an explicit cap immediately, or `0` / `false` to disable lookahead backpressure. |
 | `clock` | unset | `"input"` makes the session *input-clocked*: model time advances only with client input, and every client input is acknowledged once its outputs are out (see below). Set it when the session is created. |
 | `input_clock_unit_timeout_s` | `15` | Input-clocked sessions only: liveness valve, see [Timeouts](#timeouts). Set it when the session is created. |
 | `input_clock_unit_max_s` | `60` | Input-clocked sessions only: maximum unit age, see [Timeouts](#timeouts). Set it when the session is created. |
@@ -1840,7 +1841,7 @@ Semantic divergences hidden behind shared names:
 | Session lifetime | `session.heartbeat` / `session.heartbeat_ack`, `session.event_ack`, `session.close` / `session.closed`, `session.resume` / `session.resumed` / `session.replaced` / `session.expired` / `session.resync_required`; `server_event_seq`, `resume_token`, `attachment_generation`; query params `?duplex=1`, `autostart`, `resume` |
 | Turn-taking | `response.speak`, `response.listen`, `overlap.decision`, `overlap_policy`, `barge_in`, `turn.signal`, `input.cancel`, `input.text.append`, `epoch` / `turn_id` fencing, `force_listen` |
 | Playback truth | `playback.ack` / `playback.acknowledged`, `playback_commit_policy` (`ack_only` \| `commit_all_on_done`), `playback{generated_ms, sent_ms, played_ms, committed_ms}`, `history_committed`, `audio_text_marks` |
-| Model time | `input_audio_buffer.processed`, `extra_body` (`silence_continuation`, `clock`, `input_clock_unit_timeout_s`, `input_clock_unit_max_s`), `session.input_index` on `session.resumed` (see [Session options that control model time](#session-options-that-control-model-time)) |
+| Model time | `input_audio_buffer.processed`, `extra_body` (`silence_continuation`, `silence_continuation_max_lead_units`, `clock`, `input_clock_unit_timeout_s`, `input_clock_unit_max_s`), `session.input_index` on `session.resumed` (see [Session options that control model time](#session-options-that-control-model-time)) |
 | Model negotiation | `capabilities{implementation_level, supports_input_append, supports_barge_in, supports_session_resume, chunk_period_ms, input_modes, …}`, `ref_audio`, `extra_body` (`auto_response`, `force_listen_count`, `duplex_initial_user_text`) |
 | Diagnostics | `duplex.function_call.done`, the full error-code vocabulary (`REALTIME_ERROR_TYPES_BY_CODE` in `vllm_omni/engine/duplex/events.py`) |
 

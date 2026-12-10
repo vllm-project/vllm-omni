@@ -15,9 +15,11 @@ try:
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_plan import (
         DuplexWindowGeometry,
         PositionReanchor,
+        TailRollbackPlan,
         align_up,
         cdiv,
         plan_position_reanchor,
+        plan_tail_rollback,
         unit_starts,
     )
 except (ImportError, ModuleNotFoundError):
@@ -40,9 +42,11 @@ except (ImportError, ModuleNotFoundError):
 
     DuplexWindowGeometry = _wp.DuplexWindowGeometry
     PositionReanchor = _wp.PositionReanchor
+    TailRollbackPlan = _wp.TailRollbackPlan
     align_up = _wp.align_up
     cdiv = _wp.cdiv
     plan_position_reanchor = _wp.plan_position_reanchor
+    plan_tail_rollback = _wp.plan_tail_rollback
     unit_starts = _wp.unit_starts
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -322,3 +326,88 @@ def test_paged_retention_policy_vs_unpaged_reference():
     assert plan.moved_from == 128
     assert plan.sink_blocks == 7
     assert plan.sink_end == 112
+
+
+def _unit_rec(
+    seq: int,
+    *,
+    input_len: int = 11,
+    gen_len: int = 4,
+    silence: bool = False,
+    turn_closed: bool = False,
+    interruption: bool = False,
+) -> dict:
+    return {
+        "seq": seq,
+        "length": input_len + gen_len + 2,
+        "input_length": input_len,
+        "raw_generated_count": gen_len,
+        "sampled_token_count": gen_len + 1,
+        "generated_token_ids": list(range(100, 100 + gen_len)),
+        "silence_continuation": silence,
+        "turn_closed": turn_closed,
+        "is_interruption": interruption,
+    }
+
+
+def test_plan_tail_rollback_drops_silence_and_replays_real_media_as_listen():
+    """Unplayed silence units disappear; unplayed real media units keep input_length + <|listen|></unit>."""
+    u1 = _unit_rec(1, input_len=11, gen_len=3, silence=False, turn_closed=False)
+    u2 = _unit_rec(2, input_len=11, gen_len=4, silence=True, turn_closed=False)
+    u3_open = _unit_rec(3, input_len=11, gen_len=5, silence=False, turn_closed=False)
+
+    plan = plan_tail_rollback(
+        keep_seq=1,
+        first_unit_start=20,
+        closed_units=[u1, u2],
+        open_unit=u3_open,
+    )
+    assert isinstance(plan, TailRollbackPlan)
+    assert plan.cut_pos == 34
+    assert plan.kept_unit_count == 1
+    assert plan.reclose_last_kept is True
+    assert plan.dropped_unit_seqs == (2,)
+    assert [u["seq"] for u in plan.replayed_media_units] == [3]
+    assert [u["length"] for u in plan.replayed_media_units] == [13]
+    assert plan.new_tail_len == 17
+    assert plan.dropped_generated_tokens == 11
+    assert [u["length"] for u in plan.resulting_units] == [17, 13]
+    assert all(u["turn_closed"] is True for u in plan.resulting_units)
+    assert plan.new_open_start == 20 + 17 + 13
+
+
+def test_plan_tail_rollback_to_zero_preserves_initial_real_input_as_listen():
+    """When playback.ack reports 0 ms heard, cut_pos returns to prefix end and real unit 1 replays as listen."""
+    u1 = _unit_rec(1, input_len=11, gen_len=6, silence=False, turn_closed=False)
+    u2_open = _unit_rec(2, input_len=11, gen_len=4, silence=True, turn_closed=False)
+
+    plan = plan_tail_rollback(
+        keep_seq=0,
+        first_unit_start=20,
+        closed_units=[u1],
+        open_unit=u2_open,
+    )
+    assert plan is not None
+    assert plan.cut_pos == 20
+    assert plan.kept_unit_count == 0
+    assert plan.reclose_last_kept is False
+    assert plan.dropped_unit_seqs == (2,)
+    assert [u["seq"] for u in plan.replayed_media_units] == [1]
+    assert plan.new_tail_len == 14
+    assert plan.new_open_start == 20 + 13
+
+
+def test_plan_tail_rollback_respects_already_heard_and_interruption_barriers():
+    """No rollback when keep_seq covers open_unit or when bounded by an earlier interruption barrier."""
+    u1 = _unit_rec(1, input_len=11, gen_len=2, turn_closed=True)
+    u2_ctrl = _unit_rec(2, input_len=1, gen_len=0, turn_closed=True, interruption=True)
+    u3_open = _unit_rec(3, input_len=11, gen_len=4)
+
+    assert plan_tail_rollback(keep_seq=3, first_unit_start=20, closed_units=[u1, u2_ctrl], open_unit=u3_open) is None
+
+    plan = plan_tail_rollback(keep_seq=0, first_unit_start=20, closed_units=[u1, u2_ctrl], open_unit=u3_open)
+    assert plan is not None
+    assert plan.keep_seq == 2
+    assert plan.kept_unit_count == 2
+    assert plan.reclose_last_kept is False
+    assert plan.cut_pos == 20 + u1["length"] + u2_ctrl["length"]
