@@ -1433,6 +1433,7 @@ class MiniMaxH3AudioVAE(nn.Module):
         decode_only: bool = False,
         pin_memory: bool = True,
         trust_remote_code: bool = False,
+        additional_config: dict[str, Any] | None = None,
     ) -> None:
         super().__init__()
         self._device_target = device
@@ -1454,21 +1455,26 @@ class MiniMaxH3AudioVAE(nn.Module):
         self.remote.eval().to(device=initial_device, dtype=torch.float32)
         self.model = self.remote.model
         self._cudagraph_runner: Any | None = None
-        if not self.encode_only and device.type == "cuda":
+        if not self.encode_only:
             from .ops.vae.audio_fast import (
                 AudioVAECUDAGraphRunner,
                 install_audio_vae_fast_ops,
                 resolve_audio_vae_fast_options,
             )
 
-            # Install before PinnedModuleStager snapshots the module: the
-            # installer registers buffers on the activation layers, and only
-            # tensors captured by the snapshot move on load_to_device().
-            enable_fast, enable_cg = resolve_audio_vae_fast_options(device)
-            if enable_fast:
-                install_audio_vae_fast_ops(self.remote)
-            if enable_cg and initial_device.type == "cuda":
-                self._cudagraph_runner = AudioVAECUDAGraphRunner()
+            options = resolve_audio_vae_fast_options(device, additional_config=additional_config)
+            if options.enable_fast_ops:
+                folded, patched = install_audio_vae_fast_ops(self.remote, device=device)
+                logger.info(
+                    "MiniMax-H3 audio VAE fast ops installed: weight_norms_folded=%d activations_patched=%d",
+                    folded,
+                    patched,
+                )
+            if options.enable_cudagraph and initial_device.type == "cuda":
+                self._cudagraph_runner = AudioVAECUDAGraphRunner(
+                    self.remote,
+                    max_shapes=options.max_cudagraph_shapes,
+                )
         self._stager = None
         if initial_device.type == "cpu" and device.type not in ("cpu", "meta"):
             self._stager = PinnedModuleStager(
@@ -1494,6 +1500,9 @@ class MiniMaxH3AudioVAE(nn.Module):
         runner = getattr(self, "_cudagraph_runner", None)
         if runner is not None:
             runner.clear()
+        stats_cache = getattr(self, "_stats_cache", None)
+        if stats_cache is not None:
+            stats_cache.clear()
         if self._stager is not None:
             self._stager.offload()
         else:
@@ -1585,8 +1594,6 @@ class MiniMaxH3AudioVAE(nn.Module):
         mean, std = self._latent_stats(latent.device, latent.dtype)
 
         def _decode_eager(z_in: torch.Tensor) -> torch.Tensor:
-            # The remote decoder's TorchScript activations round differently on
-            # their first (unfused) call; keep every request on the same path.
             with torch.jit.optimized_execution(False):
                 waveform = self.remote.decode(z_in * std + mean)
             if waveform.ndim != 3 or waveform.shape[1] != 1:
