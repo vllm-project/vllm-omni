@@ -45,6 +45,23 @@ the model plugins.
 The optional process runtime isolates the orchestrator from the frontend GIL
 and serves sessions only. See [process runtime usage, ownership, and limits](../serving/full_duplex_api.md#run-the-duplex-runtime-in-a-separate-process).
 
+## Deployment turn detection defaults
+
+`duplex_session.default_turn_detection` supplies the Realtime turn-detection
+object when a new session has no explicit turn-detection setting. Session
+admission applies it before constructing the runner, so Python and WebSocket
+sessions use the same default and advertise it in `session.created`.
+Explicit client settings, including `null` and the nested
+`audio.input.turn_detection` spelling, take precedence. Later session updates
+continue to control the session's detector.
+
+The Qwen3-Omni duplex deployment selects `semantic_vad` with `eagerness: high`:
+Silero detects a candidate pause after approximately 300 ms, Smart Turn checks
+whether the utterance is complete, and an incomplete turn can wait for up to
+2 seconds of silence. Both models load lazily on CPU and require the pinned
+artifacts and runtime dependencies. Other deployment profiles retain their
+existing turn-detection defaults.
+
 ## Incremental text input
 
 `AppendText` is admitted only when the model advertises `text` as an input

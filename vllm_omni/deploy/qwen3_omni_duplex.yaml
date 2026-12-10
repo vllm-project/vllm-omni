@@ -8,6 +8,11 @@ base_config: qwen3_omni_moe.yaml
 
 session_mode: duplex
 
+duplex_session:
+  default_turn_detection:
+    type: semantic_vad
+    eagerness: high
+
 stages:
   - stage_id: 0
     enable_prefix_caching: false

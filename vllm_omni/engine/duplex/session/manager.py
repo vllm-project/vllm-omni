@@ -75,7 +75,11 @@ from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession, 
 from vllm_omni.engine.duplex.session.input_clock import check_input_clock_supported
 from vllm_omni.engine.duplex.session.lease import DuplexLeaseActivity, DuplexLeaseConfig, DuplexLeaseState
 from vllm_omni.engine.duplex.session.perf_ledger import SessionPerfLedger
-from vllm_omni.engine.duplex.turn_detection import SileroVADBackendProvider, SmartTurnBackendProvider
+from vllm_omni.engine.duplex.turn_detection import (
+    SileroVADBackendProvider,
+    SmartTurnBackendProvider,
+    validate_realtime_turn_detection,
+)
 from vllm_omni.engine.duplex.vad_batcher import TurnDetectionBatcher
 from vllm_omni.inputs.data import disable_watermarking
 from vllm_omni.protocol.duplex.action_records import DuplexActionRecordSet
@@ -175,6 +179,10 @@ class DuplexSessionManager:
         self._output_sink = output_sink
         self._result_sink = result_sink
         self._clock = clock or time.monotonic
+        if runtime_config.default_turn_detection is not None:
+            error = validate_realtime_turn_detection({"turn_detection": runtime_config.default_turn_detection})
+            if error is not None:
+                raise ValueError(f"duplex_session.default_turn_detection: {error}")
         self.executor = executor or concurrent.futures.ThreadPoolExecutor(
             max_workers=4,
             thread_name_prefix="duplex-session",
@@ -762,7 +770,9 @@ class DuplexSessionManager:
                 message.session_config.extra_body,
                 input_modalities=self.plugin.input_clock_input_modalities,
             )
-            config = message.session_config.with_output_capabilities(capabilities)
+            config = message.session_config.with_turn_detection_defaults(
+                self.runtime_config.default_turn_detection
+            ).with_output_capabilities(capabilities)
             if config.action_capture and not capabilities.supports_action_capture:
                 raise DuplexRuntimeConfigError(
                     "This duplex model/deployment does not support action capture "
