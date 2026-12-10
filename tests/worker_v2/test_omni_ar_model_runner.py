@@ -261,6 +261,25 @@ def _async_output(req_ids=("req-0",), **overrides) -> OmniAsyncOutput:
     return OmniAsyncOutput(**(kwargs | overrides))
 
 
+@pytest.mark.cpu
+def test_async_output_applies_per_request_failure_reasons(monkeypatch) -> None:
+    # A model state reporting one reason per failed request must not flatten
+    # them into a shared message, and the healthy row keeps its output.
+    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    flags = torch.tensor([True, True, False])
+    reasons = {"bad-a": "GLM-TTS lost its voice-clone conditioning", "bad-b": "decode produced no tokens"}
+    sampler_output = SamplerOutput(
+        torch.tensor([[123], [124], [125]]), None, None, torch.tensor([1, 1, 1]), torch.tensor([0, 0, 0])
+    )
+    pending = _async_output(
+        req_ids=("bad-a", "bad-b", "good"), sampler_output=sampler_output, request_errors=(flags, reasons)
+    )
+
+    output = pending.get_output()
+    assert output.request_errors == reasons
+    assert output.sampled_token_ids == [[], [], [125]]
+
+
 @pytest.mark.parametrize("compact_width", [1, 2])
 @pytest.mark.cpu
 def test_async_output_blocking_event_preserves_masks_and_aux_output(monkeypatch, compact_width) -> None:

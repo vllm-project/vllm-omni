@@ -562,6 +562,31 @@ def test_glm_tts_preprocess_reports_audio_without_conditioning() -> None:
     assert "prompt_speech_token" not in info
 
 
+def test_glm_tts_preprocess_reports_length_only_audio_feature() -> None:
+    model = object.__new__(GLMTTSForConditionalGeneration)
+    model._pad = 0
+    model._ats = 1000
+    model._ate = 2000
+    model._eoa = 3000
+    model._model_dtype = lambda: torch.float32
+
+    # Length metadata alone does not rebuild the reference prefix stage 1
+    # conditions on, so it must not bypass the missing-conditioning guard.
+    feature = _audio_mm_feature(
+        prompt_speech_token_len=[torch.tensor([3])],
+        glm_tts_text_token_len=[torch.tensor([7])],
+    )
+    _, _, info = model.preprocess(
+        torch.tensor([11, 12]),
+        torch.tensor([[1.0], [2.0]]),
+        mm_features=[feature],
+    )
+
+    assert info["request_error"] == _GLM_TTS_MISSING_CONDITIONING_ERROR
+    for key in ("prompt_speech_token", "prompt_feat", "embedding"):
+        assert key not in info
+
+
 def test_glm_tts_preprocess_keeps_conditioning_on_later_prefill_spans() -> None:
     model = object.__new__(GLMTTSForConditionalGeneration)
     model._pad = 0
@@ -581,6 +606,15 @@ def test_glm_tts_preprocess_keeps_conditioning_on_later_prefill_spans() -> None:
     # conditioning copied on the first span stays valid in the request buffer.
     assert "request_error" not in info
     assert "prompt_speech_token" not in info
+
+    # The same holds for a feature whose data still carries only lengths.
+    _, _, length_only = model.preprocess(
+        torch.tensor([13, 14]),
+        torch.tensor([[1.0], [2.0]]),
+        mm_features=[_audio_mm_feature(prompt_speech_token_len=[torch.tensor([3])])],
+        prompt_feat=torch.zeros(2, 4),
+    )
+    assert "request_error" not in length_only
 
 
 def test_glm_tts_preprocess_ignores_text_only_mm_features() -> None:

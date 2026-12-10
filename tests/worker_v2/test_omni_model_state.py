@@ -45,9 +45,10 @@ class _DummyInputBatch:
     logits_indices: torch.Tensor
     query_start_loc: torch.Tensor
 
-    def __init__(self, indices, *, num_computed_tokens_cpu=None):
+    def __init__(self, indices, *, num_computed_tokens_cpu=None, req_ids=None):
         self.idx_mapping_np = indices
         self.num_reqs = len(indices)
+        self.req_ids = list(req_ids) if req_ids is not None else [f"req{idx}" for idx in indices]
         self.logits_indices = torch.arange(self.num_reqs)
         self.num_scheduled_tokens = [1] * len(indices)
         self.query_start_loc_np = list(range(len(indices)))
@@ -568,6 +569,28 @@ def test_glm_tts_stage0_reuses_encoder_embeds(monkeypatch):
 
     assert state.preprocess_keeps_mm_inputs is True
     assert state._static_inputs_embeds is state.encoder_runner.inputs_embeds
+
+
+def test_run_preprocess_carries_each_requests_own_failure_reason() -> None:
+    # A model-scoped prefill failure must reach its own request with the
+    # model's reason; the healthy row keeps running.
+    state = _make_state(max_num_reqs=2, has_preprocess=True)
+    _fill_buffers(state, "stripped", "valid")
+
+    def preprocess(input_ids, input_embeds, **info):
+        if info["req_id"] == "stripped":
+            return input_ids, input_embeds, {"request_error": "GLM-TTS lost its voice-clone conditioning"}
+        return input_ids, input_embeds, {}
+
+    state.model.preprocess = preprocess
+    state.run_preprocess(
+        _DummyInputBatch([0, 1], num_computed_tokens_cpu=[0, 0], req_ids=["stripped", "valid"]),
+        {"input_ids": torch.tensor([1, 2]), "inputs_embeds": torch.zeros(2, 4)},
+    )
+
+    flags, reason = state.get_request_errors()
+    assert flags.tolist() == [True, False]
+    assert reason == {"stripped": "GLM-TTS lost its voice-clone conditioning"}
 
 
 def test_preprocess_on_encoder_embeddings_keeps_media_rows():

@@ -74,6 +74,7 @@ logger = init_logger(__name__)
 _GLM_TTS_TOKENIZER_SUBDIR = "vq32k-phoneme-tokenizer"
 _GLM_TTS_MAX_PROMPT_SPEECH_TOKENS = 1024
 
+# Keys the processor carries for voice cloning; all are forwarded to stage 1.
 _GLM_TTS_VOICE_CLONE_KEYS = (
     "prompt_speech_token",
     "prompt_speech_token_len",
@@ -81,6 +82,13 @@ _GLM_TTS_VOICE_CLONE_KEYS = (
     "prompt_feat",
     "embedding",
     "glm_tts_text_token_len",
+)
+# The subset stage 1 actually conditions on.  Length metadata alone does not
+# rebuild a reference prefix, so a prefill carrying only lengths is broken.
+_GLM_TTS_CONDITIONING_KEYS = (
+    "prompt_speech_token",
+    "prompt_feat",
+    "embedding",
 )
 _GLM_TTS_MISSING_CONDITIONING_ERROR = (
     "GLM-TTS prefill lost its voice-clone conditioning: the request carries an audio multimodal "
@@ -1617,9 +1625,16 @@ class GLMTTSForConditionalGeneration(nn.Module, SupportsMultiModal):
                 conditioning = _glm_tts_mm_conditioning(mm_features)
                 if conditioning:
                     info_update.update(conditioning)
-                elif any(getattr(feature, "modality", None) == "audio" for feature in mm_features) and (
-                    info_dict.get("prompt_speech_token") is None
-                ):
+                # Lengths alone do not rebuild the reference prefix: stage 1
+                # ignores them without a conditioning tensor, so a length-only
+                # feature must fail like a stripped one.  Conditioning copied on
+                # an earlier span is still valid in the request buffer.
+                has_audio_feature = any(getattr(feature, "modality", None) == "audio" for feature in mm_features)
+                has_conditioning = any(
+                    info_update.get(key) is not None or info_dict.get(key) is not None
+                    for key in _GLM_TTS_CONDITIONING_KEYS
+                )
+                if has_audio_feature and not has_conditioning:
                     info_update["request_error"] = _GLM_TTS_MISSING_CONDITIONING_ERROR
             return input_ids_out, input_embeds.to(dtype=self._model_dtype()), info_update
 
