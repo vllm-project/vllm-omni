@@ -65,6 +65,6 @@ def apply_ming3_audio_mtp_patch() -> None:
 
     The draft ``hf_overrides`` is a ``functools.partial`` over this attribute
     and is pickled to engine-core processes, so the override is a module-level
-    function. It can be removed once vLLM maps this architecture itself.
+    function.
     """
     SpeculativeConfig.hf_config_override = staticmethod(hf_config_override)

@@ -281,7 +281,9 @@ vllm serve inclusionAI/Ming-3.0-audio-tiny --omni \
 The drafter loads the MTP weights from the same checkpoint and needs no extra
 download. It is validated on the Tiny thinker-only profile with one draft token.
 Greedy replies can differ from the run without MTP where two tokens are nearly
-tied in bf16.
+tied in bf16. The ASR profiles block repeated n-grams, which requires
+non-speculative decoding, so they reject requests when MTP is enabled. Use MTP
+with the thinker-only profile.
 
 ## Verification
 

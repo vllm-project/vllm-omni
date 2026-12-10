@@ -69,6 +69,26 @@ def test_override_drafts_from_text_backbone():
     assert config.text_config.model_type == "bailing_hybrid"
 
 
+def test_override_keeps_text_backbone_quantization():
+    config = _ming3_audio_config()
+    config.quantization_config = {"quant_method": "fp8"}
+    config.text_config.quantization_config = {"quant_method": "awq"}
+
+    draft = SpeculativeConfig.hf_config_override(config)
+
+    assert draft.quantization_config == {"quant_method": "awq"}
+
+
+def test_override_passes_transformers_mtp_overrides_to_upstream():
+    config = _ming3_audio_config()
+
+    draft = SpeculativeConfig.hf_config_override(config, {"n_predict": 1})
+
+    assert draft is config
+    assert draft.architectures == [_ARCH]
+    assert draft.n_predict == 1
+
+
 def test_override_leaves_other_architectures_to_upstream():
     config = LlamaConfig(architectures=["LlamaForCausalLM"])
 
