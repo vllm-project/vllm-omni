@@ -135,9 +135,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default=None)
     args = ap.parse_args(argv)
+    # Accept an IPv6 literal with or without URL brackets.
+    host = args.host.strip("[]")
     sample_local_gpu = args.sample_local_gpu
     if sample_local_gpu is None:
-        sample_local_gpu = is_loopback_host(args.host)
+        sample_local_gpu = is_loopback_host(host)
 
     import websockets.sync.client as ws_client
     from openpi_client import msgpack_numpy
@@ -145,7 +147,8 @@ def main(argv: list[str] | None = None) -> int:
     rng = np.random.default_rng(args.seed)
     packer = msgpack_numpy.Packer()
     session_id = str(uuid.uuid4())
-    uri = f"ws://{args.host}:{args.port}{OPENPI_PATH}"
+    url_host = f"[{host}]" if ":" in host else host
+    uri = f"ws://{url_host}:{args.port}{OPENPI_PATH}"
 
     sampler: MemorySampler | None = None
     conn = ws_client.connect(uri, compression=None, max_size=None, ping_interval=300, ping_timeout=3600)

@@ -28,9 +28,10 @@ def _module(name: str, **attributes) -> types.ModuleType:
     return module
 
 
-def _run(monkeypatch, tmp_path, argv: list[str]) -> tuple[dict, int]:
+def _run(monkeypatch, tmp_path, argv: list[str]) -> tuple[dict, int, list[str]]:
     """Run the client against a fake OpenPI server, with a local nvidia-smi that always succeeds."""
     smi_calls = 0
+    uris: list[str] = []
     sampled = threading.Event()
 
     def fake_smi(cmd, **kwargs):
@@ -50,7 +51,12 @@ def _run(monkeypatch, tmp_path, argv: list[str]) -> tuple[dict, int]:
         return reply
 
     conn = types.SimpleNamespace(recv=recv, send=lambda blob: None, close=lambda: None)
-    client = _module("websockets.sync.client", connect=lambda uri, **kwargs: conn)
+
+    def connect(uri, **kwargs):
+        uris.append(uri)
+        return conn
+
+    client = _module("websockets.sync.client", connect=connect)
     msgpack_numpy = _module(
         "openpi_client.msgpack_numpy",
         Packer=lambda: types.SimpleNamespace(pack=lambda payload: b""),
@@ -65,11 +71,11 @@ def _run(monkeypatch, tmp_path, argv: list[str]) -> tuple[dict, int]:
 
     out = tmp_path / "e2e.json"
     assert e2e_latency_pi05.main([*argv, "--warmup", "1", "--iters", "2", "--out", str(out)]) == 0
-    return json.loads(out.read_text()), smi_calls
+    return json.loads(out.read_text()), smi_calls, uris
 
 
 def test_remote_host_does_not_report_the_client_gpu(monkeypatch, tmp_path):
-    result, smi_calls = _run(monkeypatch, tmp_path, ["--host", "10.1.2.3"])
+    result, smi_calls, _ = _run(monkeypatch, tmp_path, ["--host", "10.1.2.3"])
 
     assert smi_calls == 0
     assert result["device_peak_mib"] is None
@@ -78,9 +84,18 @@ def test_remote_host_does_not_report_the_client_gpu(monkeypatch, tmp_path):
 
 
 def test_remote_host_samples_the_local_gpu_only_when_asked(monkeypatch, tmp_path):
-    result, smi_calls = _run(monkeypatch, tmp_path, ["--host", "10.1.2.3", "--sample-local-gpu", "--gpu-index", "1"])
+    result, smi_calls, _ = _run(monkeypatch, tmp_path, ["--host", "10.1.2.3", "--sample-local-gpu", "--gpu-index", "1"])
 
     assert smi_calls > 0
     assert result["device_peak_mib"] == 1234
     assert result["device_memory_host"] == socket.gethostname()
     assert result["device_memory_gpu_index"] == 1
+
+
+@pytest.mark.parametrize("host", ["::1", "[::1]"])
+def test_ipv6_loopback_connects_and_samples_with_or_without_brackets(monkeypatch, tmp_path, host):
+    result, smi_calls, uris = _run(monkeypatch, tmp_path, ["--host", host])
+
+    assert uris == ["ws://[::1]:8000/v1/realtime/robot/openpi"]
+    assert smi_calls > 0
+    assert result["device_peak_mib"] == 1234
