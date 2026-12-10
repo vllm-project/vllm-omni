@@ -76,7 +76,6 @@ class MageVLTransformersBackend:
                 trust_remote_code=True,
                 dtype=torch.bfloat16,
                 attn_implementation=self.attn_impl,
-                use_kernels=False,
             )
             .to(self.device)
             .eval()

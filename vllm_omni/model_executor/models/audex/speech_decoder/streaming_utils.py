@@ -1,6 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -39,7 +36,7 @@ def load_audex_causal_speech_decoder(
     device: torch.device | str = "cuda",
     dtype: torch.dtype | str | None = None,
 ) -> AudexCausalSpeechDecoderModel:
-    kwargs: dict[str, Any] = {"trust_remote_code": True, "use_kernels": False}
+    kwargs = {"trust_remote_code": True}
     if dtype is not None:
         kwargs["torch_dtype"] = dtype
     model = AutoModel.from_pretrained(model_path, **kwargs)

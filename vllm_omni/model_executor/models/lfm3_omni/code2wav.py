@@ -31,7 +31,6 @@ class Lfm3OmniCode2Wav(nn.Module):
                 subfolder="audio_tokenizer",
                 revision=self.model_config.revision,
                 dtype="auto",
-                use_kernels=False,
             ).eval()
         self.codec.to(device)
         self._streams = {}

@@ -276,7 +276,7 @@ def _ensure_wavlm_sim() -> None:
             _wavlm_device,
         )
         _wavlm_processor = AutoFeatureExtractor.from_pretrained(mid)
-        _wavlm_model = AutoModel.from_pretrained(mid, use_kernels=False).to(_wavlm_device)
+        _wavlm_model = AutoModel.from_pretrained(mid).to(_wavlm_device)
         _wavlm_model.eval()
 
 
@@ -612,9 +612,7 @@ def _ensure_en_asr() -> None:
         # ``openai/whisper-large-v3`` ships ``torch_dtype: float16`` in its config —
         # without this override conv1 raises
         # ``RuntimeError: Input type (float) and bias type (c10::Half) should be the same``.
-        _en_model = WhisperForConditionalGeneration.from_pretrained(
-            mid, torch_dtype=torch.float32, use_kernels=False
-        ).to(_device)
+        _en_model = WhisperForConditionalGeneration.from_pretrained(mid, torch_dtype=torch.float32).to(_device)
         _en_model.eval()
 
 

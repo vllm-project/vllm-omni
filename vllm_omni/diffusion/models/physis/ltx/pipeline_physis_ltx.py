@@ -108,7 +108,6 @@ class PhysisLTXPipeline(CausVidWanPipeline):
                         root / "text_encoder",
                         dtype=torch.bfloat16,
                         local_files_only=True,
-                        use_kernels=False,
                     )
                     .eval()
                     .requires_grad_(False)

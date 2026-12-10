@@ -194,10 +194,7 @@ class PhysisWanPipeline(CausVidWanPipeline):
             self.tokenizer = AutoTokenizer.from_pretrained(Path(model_path) / "tokenizer", local_files_only=True)
             with torch.device("cpu"):
                 self.text_encoder = UMT5EncoderModel.from_pretrained(
-                    Path(model_path) / "text_encoder",
-                    torch_dtype=torch.bfloat16,
-                    local_files_only=True,
-                    use_kernels=False,
+                    Path(model_path) / "text_encoder", torch_dtype=torch.bfloat16, local_files_only=True
                 ).eval()
             self.vae = (
                 DistributedAutoencoderKLWan.from_pretrained(

@@ -468,7 +468,6 @@ class SanaWmPipeline(
                 text_encoder_model_id,
                 torch_dtype=dtype,
                 local_files_only=self._component_local_files_only(text_encoder_model_id),
-                use_kernels=False,
             )
 
     def _ensure_stage1_text_encoder(self, *, device: torch.device, dtype: torch.dtype) -> None:

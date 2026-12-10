@@ -99,7 +99,6 @@ def load_wav2vec2(model_path: str, device: torch.device):
             model = Wav2Vec2BertModel.from_pretrained(
                 local_dir,
                 local_files_only=True,
-                use_kernels=False,
             )
         except Exception as exc:
             raise RuntimeError(f"Failed to load local IndexTTS Wav2Vec2-BERT assets from {local_dir!r}") from exc
@@ -117,7 +116,7 @@ def load_wav2vec2(model_path: str, device: torch.device):
             )
             try:
                 processor = AutoFeatureExtractor.from_pretrained(**src_args)
-                model = Wav2Vec2BertModel.from_pretrained(**src_args, use_kernels=False)
+                model = Wav2Vec2BertModel.from_pretrained(**src_args)
                 break
             except Exception:
                 processor = None
@@ -127,7 +126,7 @@ def load_wav2vec2(model_path: str, device: torch.device):
             with _repo_prefetch_lock("facebook/w2v-bert-2.0"):
                 src_args = dict(pretrained_model_name_or_path="facebook/w2v-bert-2.0")
                 processor = AutoFeatureExtractor.from_pretrained(**src_args)
-                model = Wav2Vec2BertModel.from_pretrained(**src_args, use_kernels=False)
+                model = Wav2Vec2BertModel.from_pretrained(**src_args)
         except Exception:
             pass
     if model is None or processor is None:
