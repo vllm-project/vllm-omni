@@ -7,14 +7,9 @@ from typing import Any
 
 import torch
 
-from vllm_omni.diffusion.sampler import euler_eta0_step
+from vllm_omni.diffusion.sampler import euler_eta0_step, require_finite_tensor
 
 minimax_h3_euler_eta0_step = euler_eta0_step
-
-
-def _require_finite_tensor(tensor: torch.Tensor, name: str) -> None:
-    if not bool(torch.isfinite(tensor).all().item()):
-        raise ValueError(f"{name} must be finite")
 
 
 def _validate_unit_timestep(timestep: torch.Tensor, name: str) -> None:
@@ -22,7 +17,7 @@ def _validate_unit_timestep(timestep: torch.Tensor, name: str) -> None:
         raise ValueError(f"{name} must be a torch.Tensor")
     if not torch.is_floating_point(timestep):
         raise ValueError(f"{name} must be a floating point tensor")
-    _require_finite_tensor(timestep, name)
+    require_finite_tensor(timestep, name)
     out_of_range = (timestep < 0) | (timestep > 1)
     if bool(out_of_range.any().item()):
         raise ValueError(f"{name} must be in [0, 1]")
@@ -56,21 +51,26 @@ def minimax_h3_rf_v_to_x0(
     v: torch.Tensor,
     timestep: torch.Tensor,
 ) -> torch.Tensor:
+    """Convert the flow-matching velocity to x0.
+
+    Inputs are validated here, but the result is not: the sampler's evaluation
+    step checks the model prediction that carries it. Direct callers must
+    validate the returned tensor themselves.
+    """
     if xt.shape != v.shape:
         raise ValueError(f"xt and v shapes must match, got {xt.shape} vs {v.shape}")
     if not torch.is_floating_point(xt):
         raise ValueError("xt must be a floating point tensor")
     if not torch.is_floating_point(v):
         raise ValueError("v must be a floating point tensor")
-    _require_finite_tensor(xt, "xt")
-    _require_finite_tensor(v, "v")
+    if not bool((torch.isfinite(xt) & torch.isfinite(v)).all().item()):
+        raise ValueError("xt and v must be finite")
     _validate_unit_timestep(timestep, "timestep")
     cond_t = timestep.to(device=xt.device, dtype=xt.dtype)
     while cond_t.ndim < xt.ndim:
         cond_t = cond_t.unsqueeze(-1)
     sigma_t = 1 - cond_t
     x0 = xt + sigma_t * v
-    _require_finite_tensor(x0, "x0")
     return x0
 
 

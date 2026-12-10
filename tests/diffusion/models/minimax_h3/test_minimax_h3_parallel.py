@@ -525,6 +525,7 @@ def test_sp_output_boundary_preserves_logits_and_minimizes_gather(
     monkeypatch,
     local_projection,
 ):
+    from vllm_omni.diffusion.distributed import parallel_state
     from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_transformer as h3
 
     class _StaticRope(nn.Module):
@@ -557,13 +558,17 @@ def test_sp_output_boundary_preserves_logits_and_minimizes_gather(
             return torch.cat((tensor, self.remote_rows), dim=0)
 
     class _FinalLayer(nn.Module):
-        def forward(self, hidden, *, t_emb, inverse_indices, pdd_step=None):
+        audio_out = object()
+
+        def forward(self, hidden, *, t_emb, inverse_indices, pdd_step=None, audio_row_indices=None):
             del t_emb
             assert pdd_step is None
             inverse = inverse_indices.to(torch.float32).unsqueeze(-1)
+            audio_rows = hidden if audio_row_indices is None else hidden.index_select(0, audio_row_indices)
+            audio_inverse = inverse if audio_row_indices is None else inverse.index_select(0, audio_row_indices)
             return (
                 hidden[:, :2].to(torch.float32) + inverse,
-                hidden[:, 2:3].to(torch.float32) - inverse,
+                audio_rows[:, 2:3].to(torch.float32) - audio_inverse,
             )
 
     seq_len = 8
@@ -576,11 +581,21 @@ def test_sp_output_boundary_preserves_logits_and_minimizes_gather(
         inverse_indices=inverse_indices[seq_len // 2 :],
     )
     if local_projection:
-        remote_rows = torch.cat((remote_video, remote_audio), dim=-1)
+        remote_rows = remote_video
     else:
         remote_rows = full_hidden
     gather = _Gather(remote_rows, replace=not local_projection)
 
+    class _SpGroup:
+        device_group = None
+
+    monkeypatch.setattr(parallel_state, "get_sp_group", lambda: _SpGroup())
+    remote_audio_rows = remote_audio[torch.tensor([1, 3])]
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_reduce",
+        lambda tensor, group=None: tensor.index_add_(0, torch.tensor([2, 3]), remote_audio_rows.to(tensor.dtype)),
+    )
     model = object.__new__(h3.MiniMaxH3DiTModel)
     nn.Module.__init__(model)
     model.arch = h3.MiniMaxH3DiTArchConfig(
@@ -646,7 +661,7 @@ def test_sp_output_boundary_preserves_logits_and_minimizes_gather(
     )
     torch.testing.assert_close(video, expected_video.index_select(0, img_pos))
     torch.testing.assert_close(audio, expected_audio.index_select(0, audio_pos))
-    expected_gather_width = 3 if local_projection else full_hidden.shape[-1]
+    expected_gather_width = 2 if local_projection else full_hidden.shape[-1]
     expected_rope_rows = seq_len // 2 if local_projection else seq_len
     assert gather.input_width == expected_gather_width
     assert rope.input_rows == expected_rope_rows
