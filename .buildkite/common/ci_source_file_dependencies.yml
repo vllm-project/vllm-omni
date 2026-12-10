@@ -1967,7 +1967,7 @@ source_file_dependencies:
     - tests/e2e/online_serving/test_flux2_expansion.py
     - tests/e2e/online_serving/test_sd3_expansion.py
     - tests/e2e/online_serving/test_z_image.py
-    - tests/e2e/online_serving/test_zimage_expansion.py
+    - tests/e2e/online_serving/test_diffusion_expansion.py
     - tests/helpers/
     - tests/conftest.py
 
@@ -2186,7 +2186,7 @@ source_file_dependencies:
   diffusion_z_image_function:
     - *z_image
     - tests/e2e/online_serving/test_z_image.py
-    - tests/e2e/online_serving/test_zimage_expansion.py
+    - tests/e2e/online_serving/test_diffusion_expansion.py
 
   diffusion_stable_audio_function:
     - *stable_audio

@@ -912,11 +912,11 @@ _SOURCE_FILTER_DOC = {
         {
             "label": "Z-Image Function",
             "source_file_dependencies": [
-                "tests/e2e/online_serving/test_zimage_expansion.py",
+                "tests/e2e/online_serving/test_diffusion_expansion.py",
                 "vllm_omni/diffusion/models/z_image/",
             ],
             "mirror_hardwares": "l4_4",
-            "commands": ["pytest -sv tests/e2e/online_serving/test_zimage_expansion.py"],
+            "commands": ["pytest -sv tests/e2e/online_serving/test_diffusion_expansion.py"],
         },
         {
             "label": "Tiny Model",
@@ -958,7 +958,7 @@ def test_source_filter_ignores_unrelated_e2e_file() -> None:
 
 
 def test_source_filter_selects_job_by_listed_script_not_sibling() -> None:
-    labels = _surviving_labels(_SOURCE_FILTER_DOC, ["tests/e2e/online_serving/test_zimage_expansion.py"])
+    labels = _surviving_labels(_SOURCE_FILTER_DOC, ["tests/e2e/online_serving/test_diffusion_expansion.py"])
     assert labels == {"Dedicated E2E", "Z-Image Function"}
 
 
@@ -984,7 +984,7 @@ def test_source_filter_strips_deps_and_expands_hardware(monkeypatch: pytest.Monk
     monkeypatch.setattr("upload_pipeline._get_mirror_hw_selector", lambda: "")
     rendered = _render_test_pipeline(
         _SOURCE_FILTER_DOC,
-        changed_files=["tests/e2e/online_serving/test_zimage_expansion.py"],
+        changed_files=["tests/e2e/online_serving/test_diffusion_expansion.py"],
     )
     dumped = yaml.safe_dump(rendered)
     assert "source_file_dependencies" not in dumped

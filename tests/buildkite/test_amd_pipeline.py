@@ -3348,11 +3348,11 @@ _PORTABLE_DIFFUSION_4GPU_NODES = (
     "tests/e2e/online_serving/test_sd3_expansion.py::test_sd3_medium[omni_server1]",
     "tests/e2e/online_serving/test_z_image.py::test_basic_001[default]",
     "tests/e2e/online_serving/test_z_image.py::test_different_sizes_001[default]",
-    "tests/e2e/online_serving/test_zimage_expansion.py::test_zimage[parallel_cachedit_fp8_ring2_tp2]",
-    "tests/e2e/online_serving/test_zimage_expansion.py::test_zimage[parallel_teacache_fp8_ulysses2_ring2]",
-    "tests/e2e/online_serving/test_zimage_expansion.py::test_zimage[layerwise_ulysses2_ring2]",
-    "tests/e2e/online_serving/test_zimage_expansion.py::test_zimage[layerwise_tp2]",
-    "tests/e2e/online_serving/test_zimage_expansion.py::test_zimage[layerwise_hsdp]",
+    "tests/e2e/online_serving/test_diffusion_expansion.py::test_text_to_image_expansion[zimage-parallel_cachedit_fp8_ring2_tp2]",
+    "tests/e2e/online_serving/test_diffusion_expansion.py::test_text_to_image_expansion[zimage-parallel_teacache_fp8_ulysses2_ring2]",
+    "tests/e2e/online_serving/test_diffusion_expansion.py::test_text_to_image_expansion[zimage-layerwise_ulysses2_ring2]",
+    "tests/e2e/online_serving/test_diffusion_expansion.py::test_text_to_image_expansion[zimage-layerwise_tp2]",
+    "tests/e2e/online_serving/test_diffusion_expansion.py::test_text_to_image_expansion[zimage-layerwise_hsdp]",
 )
 _FINAL_DIFFUSION_PARITY_WEEKLY_JOBS = (
     (
@@ -3580,7 +3580,7 @@ def test_final_diffusion_parity_weekly_jobs_are_exact_blocking_owners() -> None:
             "vllm_omni/diffusion/models/flux2/",
             "vllm_omni/diffusion/models/sd3/",
             "vllm_omni/diffusion/models/z_image/",
-            "tests/e2e/online_serving/test_zimage_expansion.py",
+            "tests/e2e/online_serving/test_diffusion_expansion.py",
         },
     }
     for dependency, required in dependency_contracts.items():
@@ -3610,7 +3610,7 @@ def test_final_diffusion_parity_weekly_jobs_are_exact_blocking_owners() -> None:
         "tests/e2e/online_serving/test_sd3_expansion.py": (
             'hardware_marks(res={"cuda": "L4", "rocm": "MI300"}, num_cards=4)',
         ),
-        "tests/e2e/online_serving/test_zimage_expansion.py": (
+        "tests/e2e/online_serving/test_diffusion_expansion.py": (
             'hardware_marks(res={"cuda": "L4", "rocm": "MI300"}, num_cards=4)',
         ),
     }
