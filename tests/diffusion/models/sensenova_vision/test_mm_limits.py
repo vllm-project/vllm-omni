@@ -170,6 +170,29 @@ def test_model_class_registered_with_sensenova_info():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("num_images", [1, 2, 10])
+def test_img2img_embedding_mask_accepts_token_list_only(num_images, hf_config):
+    """Current vLLM calls is_embed(tokens), without a tokenizer argument."""
+    fim_id = 42
+    tokenizer = SimpleNamespace(get_vocab=lambda: {"<|fim_middle|>": fim_id})
+    proc = object.__new__(OmniSenseNovaVisionMultiModalProcessor)
+    proc.info = SimpleNamespace(get_tokenizer=lambda: tokenizer, get_hf_config=lambda: hf_config)
+    images = [Image.new("RGB", (300, 200)) for _ in range(num_images)]
+    mm_items = MultiModalDataItems({"img2img": bagel_module.Img2ImgProcessorItems(images)})
+
+    (update,) = proc._get_prompt_updates(mm_items, {}, MultiModalKwargsItems())
+    replacement = update.replacement(0)
+    mask = replacement.is_embed(replacement.full)
+
+    num_vae, num_vit, _, _ = _sensenova_img2img_token_counts(200, 300, num_images=num_images)
+    assert replacement.full == [fim_id] * (num_vae + 1 + num_vit)
+    assert mask.dtype == torch.bool
+    assert mask.shape == (len(replacement.full),)
+    assert mask[:num_vae].all()
+    assert not mask[num_vae]
+    assert mask[num_vae + 1 :].all()
+
+
 def test_sensenova_img2img_expansion_is_upstream_exact(tokenizer, hf_config, info_ctx):
     """SenseNova placeholder counts must lockstep with ``_sensenova_*_resize_dims``.
 
