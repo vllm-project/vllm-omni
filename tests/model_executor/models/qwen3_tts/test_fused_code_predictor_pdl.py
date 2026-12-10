@@ -135,14 +135,29 @@ def _predictor(dev: str):
 
 @_require_sm90
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
+@pytest.mark.parametrize("force_small_smem", [False, True])
 @torch.inference_mode()
-def test_pdl_predictor_matches_cublas_path_and_replays_in_graphs(monkeypatch):
+def test_pdl_predictor_matches_cublas_path_and_replays_in_graphs(monkeypatch, force_small_smem: bool):
     from vllm_omni.model_executor.models.qwen3_tts import fused_code_predictor as fcp
 
     dev = "cuda"
+    real_smem_limit = getattr(torch.cuda.get_device_properties(0), "shared_memory_per_block_optin", 0)
+    is_small_smem_gpu = 0 < real_smem_limit < fcp._PDL_SMEM_LARGE_THRESHOLD
+    if force_small_smem:
+        if is_small_smem_gpu:
+            pytest.skip("already exercises _PDL_CONFIGS_SMALL_SMEM natively when force_small_smem=False")
+        monkeypatch.setattr(
+            fcp,
+            "_pdl_configs_for_device",
+            lambda *_: fcp._PDL_CONFIGS_SMALL_SMEM if fcp._PDL_CONFIGS else (),
+        )
     pred = _predictor(dev)
     pdl = fcp.FusedCodePredictor(pred, 128)
     assert pdl._pdl_configs, "sm90+ must take the PDL chain"
+    if force_small_smem or is_small_smem_gpu:
+        assert pdl._pdl_configs is fcp._PDL_CONFIGS_SMALL_SMEM
+    else:
+        assert pdl._pdl_configs is fcp._PDL_CONFIGS
     # Every config bucket at its limit and just above the previous one, read before the configs are cleared.
     limits = [limit for limit, _ in pdl._pdl_configs]
     max_pdl_batch = limits[-1]
