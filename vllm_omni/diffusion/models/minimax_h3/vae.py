@@ -1452,16 +1452,7 @@ class MiniMaxH3AudioVAE(nn.Module):
         # encoding and waveform decoding.
         initial_device = load_device or device
         self.remote.eval().to(device=initial_device, dtype=torch.float32)
-        self._stager = None
-        if initial_device.type == "cpu" and device.type not in ("cpu", "meta"):
-            self._stager = PinnedModuleStager(
-                self.remote,
-                device,
-                pin_memory=pin_memory,
-            )
         self.model = self.remote.model
-        self.sample_rate = int(self.config_dict["sample_rate"])
-        self._stats_cache: dict[tuple[torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
         self._cudagraph_runner: Any | None = None
         if not self.encode_only and device.type == "cuda":
             from .ops.vae.audio_fast import (
@@ -1470,11 +1461,23 @@ class MiniMaxH3AudioVAE(nn.Module):
                 resolve_audio_vae_fast_options,
             )
 
+            # Install before PinnedModuleStager snapshots the module: the
+            # installer registers buffers on the activation layers, and only
+            # tensors captured by the snapshot move on load_to_device().
             enable_fast, enable_cg = resolve_audio_vae_fast_options(device)
             if enable_fast:
                 install_audio_vae_fast_ops(self.remote)
             if enable_cg and initial_device.type == "cuda":
                 self._cudagraph_runner = AudioVAECUDAGraphRunner()
+        self._stager = None
+        if initial_device.type == "cpu" and device.type not in ("cpu", "meta"):
+            self._stager = PinnedModuleStager(
+                self.remote,
+                device,
+                pin_memory=pin_memory,
+            )
+        self.sample_rate = int(self.config_dict["sample_rate"])
+        self._stats_cache: dict[tuple[torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
 
     def load_to_device(self) -> None:
         if self._stager is not None:

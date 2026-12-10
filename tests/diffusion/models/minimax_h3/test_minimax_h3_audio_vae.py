@@ -5,6 +5,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
 from vllm_omni.diffusion.models.minimax_h3.ops.vae import audio_fast
 from vllm_omni.diffusion.models.minimax_h3.ops.vae.audio_fast import (
     AUDIO_VAE_CUDAGRAPH_CONFIG,
@@ -237,7 +238,12 @@ def test_resolve_audio_vae_fast_options_validation_and_gating(monkeypatch):
     monkeypatch.setattr(torch.version, "hip", None)
 
     assert resolve_audio_vae_fast_options(torch.device("cpu"), additional_config={}) == (False, False)
-    assert resolve_audio_vae_fast_options(torch.device("cuda:0"), additional_config={}) == (True, True)
+    # Both flags are opt-in until real-model GPU parity is proven.
+    assert resolve_audio_vae_fast_options(torch.device("cuda:0"), additional_config={}) == (False, False)
+    assert resolve_audio_vae_fast_options(
+        torch.device("cuda:0"),
+        additional_config={AUDIO_VAE_FAST_OPS_CONFIG: True, AUDIO_VAE_CUDAGRAPH_CONFIG: True},
+    ) == (True, True)
     assert resolve_audio_vae_fast_options(
         torch.device("cuda:0"),
         additional_config={AUDIO_VAE_FAST_OPS_CONFIG: False, AUDIO_VAE_CUDAGRAPH_CONFIG: True},
@@ -247,6 +253,35 @@ def test_resolve_audio_vae_fast_options_validation_and_gating(monkeypatch):
         resolve_audio_vae_fast_options(torch.device("cuda:0"), additional_config={AUDIO_VAE_FAST_OPS_CONFIG: "yes"})
     with pytest.raises(ValueError, match=AUDIO_VAE_CUDAGRAPH_CONFIG):
         resolve_audio_vae_fast_options(torch.device("cuda:0"), additional_config={AUDIO_VAE_CUDAGRAPH_CONFIG: 1})
+
+
+def test_audio_vae_installs_fast_ops_before_the_stager_snapshot(monkeypatch):
+    """A CPU-staged CUDA decode must move the fast-op buffers with the module."""
+
+    class _Remote(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = nn.Module()
+            self.model.act = Activation1d(4)
+
+    remote = _Remote().eval()
+    snapshots: list[bool] = []
+
+    class _RecordingStager:
+        def __init__(self, module, device, pin_memory=True):
+            snapshots.append(hasattr(module.model.act, "_omni_w_even"))
+
+    monkeypatch.setattr(audio_fast, "HAS_TRITON", True)
+    monkeypatch.setattr(audio_fast, "resolve_audio_vae_fast_options", lambda device, **kwargs: (True, False))
+    monkeypatch.setattr(vae_module, "_load_component_config", lambda path: {"sample_rate": 16000})
+    monkeypatch.setattr(vae_module, "_check_trust_remote_code", lambda *args, **kwargs: None)
+    monkeypatch.setattr(vae_module, "_load_remote_component", lambda *args, **kwargs: remote)
+    monkeypatch.setattr(vae_module, "PinnedModuleStager", _RecordingStager)
+
+    MiniMaxH3AudioVAE("unused", device=torch.device("cuda"), load_device=torch.device("cpu"))
+
+    assert snapshots == [True]
+    assert hasattr(remote.model.act, "_omni_w_even")
 
 
 def test_cudagraph_runner_runs_eager_on_cpu_and_clears_on_offload():

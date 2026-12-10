@@ -52,13 +52,17 @@ def resolve_audio_vae_fast_options(
     *,
     additional_config: dict[str, Any] | None = None,
 ) -> tuple[bool, bool]:
-    """Return ``(enable_fast_ops, enable_cudagraph)`` for the audio decoder."""
+    """Return ``(enable_fast_ops, enable_cudagraph)`` for the audio decoder.
+
+    Both flags are opt-in: they default to ``False`` so existing decodes keep
+    their eager path until real-model GPU parity is proven for a deployment.
+    """
     if additional_config is None:
         config = get_current_diffusion_config_or_none()
         additional_config = config.additional_config if config is not None else None
     cuda_supported = HAS_TRITON and device.type == "cuda" and torch.version.hip is None
-    enable_fast = _parse_bool_option(additional_config, AUDIO_VAE_FAST_OPS_CONFIG, default=cuda_supported)
-    enable_cg = _parse_bool_option(additional_config, AUDIO_VAE_CUDAGRAPH_CONFIG, default=cuda_supported)
+    enable_fast = _parse_bool_option(additional_config, AUDIO_VAE_FAST_OPS_CONFIG, default=False)
+    enable_cg = _parse_bool_option(additional_config, AUDIO_VAE_CUDAGRAPH_CONFIG, default=False)
     if not cuda_supported:
         return False, False
     return enable_fast, enable_cg
