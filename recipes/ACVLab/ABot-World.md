@@ -145,7 +145,9 @@ replaced before any chunk used it is reported in `coalesced_event_ids`.
 sets `use_relative_rope`, which switches on relative RoPE, up to five
 512 px reference-image slots, and Iris's prompt layout: a 384-token global
 prompt row plus a 128-token local row, left empty for now. Iris is validated on
-AMD MI300X only.
+AMD MI300X and MI325X with the SDPA attention backend: vLLM 0.34.0
+(`vllm/vllm-openai-rocm:v0.34.0-rocm100`), and the stepwise WebSocket path
+again on vLLM 0.35.0.
 
 Iris uses 704x1280 (880 tokens per latent frame), the default when a request
 omits `height` and `width`. It commits the source frame first, so every chunk
@@ -346,8 +348,8 @@ by the existing Buildkite `tests/diffusion -m 'core_model and cpu'` sweep.
   must be one.
 - SP/USP, pipeline/CFG parallelism, HSDP, VAE parallelism, quantization, Cache-DiT, and TeaCache are not supported.
 - `ABot-World-0-5B-LF` claims no AMD GPU support; `ABot-World-0-5-5B-Iris` is
-  validated on AMD MI300X only, offline and over WebSocket. No Ascend NPU or
-  Intel GPU support is claimed.
+  validated on AMD MI300X and MI325X only, offline and over WebSocket. No
+  Ascend NPU or Intel GPU support is claimed.
 - DiT, clean-context KV commit, and VAE decode are serial; no asynchronous
   decode speedup is claimed.
 - Reference images (5-view surround) apply to `ABot-World-0-5-5B-Iris` through
