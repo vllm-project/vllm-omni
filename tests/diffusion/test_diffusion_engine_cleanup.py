@@ -420,7 +420,6 @@ async def test_real_stream_records_output_wait_and_excludes_it_from_execution() 
     clock = [0.0]
     materialized = DiffusionOutput(output="materialized", finished=True, stage_durations={"denoise": 10.0})
     ready: concurrent.futures.Future[DiffusionOutput] = concurrent.futures.Future()
-    ready.set_result(materialized)
     formatted = SimpleNamespace(metrics={})
     engine._check_and_start_background_loop = AsyncMock()
     engine._prepare_request_for_admission = Mock(return_value=request)
@@ -434,8 +433,13 @@ async def test_real_stream_records_output_wait_and_excludes_it_from_execution() 
 
     def wait_output_ready(output_id):
         assert output_id == "aid-timed"
+
+        def finish_ready() -> None:
+            clock[0] = 14.0
+            ready.set_result(materialized)
+
         # Advance after the real stream starts its await, without wall-clock sleep.
-        asyncio.get_running_loop().call_soon(lambda: clock.__setitem__(0, 14.0))
+        asyncio.get_running_loop().call_soon(finish_ready)
         return ready
 
     engine._add_prepared_request = Mock(side_effect=admit)

@@ -366,6 +366,7 @@ def test_cancel_during_final_drain_marks_count_unknown(client, fragments, monkey
         finish_task = asyncio.create_task(counter.finish())
         try:
             assert await asyncio.to_thread(entered.wait, 3)
+            await asyncio.sleep(0)
             finish_task.cancel()
             await asyncio.sleep(0)
             assert counter.count is None

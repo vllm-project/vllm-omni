@@ -67,6 +67,7 @@ _FALLBACK_TP_PLANS: dict[str, dict[str, str]] = {
 _COLWISE = "colwise"
 _ROWWISE = "rowwise"
 _COLWISE_GATHER = "colwise_gather_output"
+_SUPPORTED_STYLES = (_COLWISE, _ROWWISE, _COLWISE_GATHER)
 _REPLICATED_PREFIX = "replicated"
 _KV_PROJECTIONS = ("k_proj", "v_proj")
 
@@ -152,7 +153,12 @@ def _find_tp_plan(model: nn.Module) -> tuple[dict[str, str], Any]:
         candidates.append(config.get_text_config(decoder=True))
     candidates.append(config)
     for cfg in candidates:
-        plan = getattr(cfg, "base_model_tp_plan", None) or _FALLBACK_TP_PLANS.get(getattr(cfg, "model_type", ""))
+        plan = getattr(cfg, "base_model_tp_plan", None)
+        if plan and any(style in _SUPPORTED_STYLES for style in plan.values()):
+            return dict(plan), cfg
+        fallback = _FALLBACK_TP_PLANS.get(getattr(cfg, "model_type", ""))
+        if fallback:
+            return dict(fallback), cfg
         if plan:
             return dict(plan), cfg
     raise ValueError(
@@ -189,12 +195,11 @@ def shard_text_encoder(model: nn.Module, group: GroupCoordinator, *, replicate_k
     plan, plan_config = _find_tp_plan(model)
     # Replicated entries (per-head norms) stay whole: there is nothing to shard.
     plan = {pattern: style for pattern, style in plan.items() if not style.startswith(_REPLICATED_PREFIX)}
-    supported = (_COLWISE, _ROWWISE, _COLWISE_GATHER)
-    unsupported = sorted({style for style in plan.values() if style not in supported})
+    unsupported = sorted({style for style in plan.values() if style not in _SUPPORTED_STYLES})
     if unsupported:
         raise NotImplementedError(
             f"{type(model).__name__} TP plan uses unsupported styles {unsupported}; "
-            f"text encoder TP supports only {list(supported)}"
+            f"text encoder TP supports only {list(_SUPPORTED_STYLES)}"
         )
     _validate_tp_size(plan_config, tp_size, replicate_kv)
     num_heads = plan_config.num_attention_heads
