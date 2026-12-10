@@ -1754,7 +1754,7 @@ class HunYuanSparseMoeBlock(nn.Module):
             hidden_size=config.hidden_size,
             intermediate_size=intermediate_size,
             renormalize=top_k > 1,
-            quant_config=quant_config,
+            quant_config=current_omni_platform.resolve_expert_quant_config(quant_config, f"{prefix}.experts"),
             prefix=f"{prefix}.experts",
             enable_eplb=self.enable_eplb,
             num_redundant_experts=self.n_redundant_experts,

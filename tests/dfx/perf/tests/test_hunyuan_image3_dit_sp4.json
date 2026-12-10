@@ -85,5 +85,95 @@
         }
       }
     ]
+  },
+  {
+    "test_name": "test_hunyuan_image3_distil_int8_dit_sp4_a3",
+    "mark": [
+      {
+        "hardware_marks": {
+          "res": {
+            "npu": "A3"
+          },
+          "num_cards": 4
+        }
+      },
+      "diffusion",
+      "full_model"
+    ],
+    "description": "A3 INT8 routed experts and supported dense linears; DiT TP=1 SP=4 EP=4 VAE patch=4 on devices 0,1,2,3; concurrency 1,4",
+    "server_params": {
+      "model": "tencent/HunyuanImage-3.0-Instruct-Distil",
+      "serve_args": {
+        "trust-remote-code": true,
+        "enable-diffusion-pipeline-profiler": true,
+        "stage-init-timeout": 900,
+        "init-timeout": 1800,
+        "deploy-config": "vllm_omni/deploy/hunyuan_image3_dit.yaml"
+      },
+      "stage_overrides": {
+        "0": {
+          "devices": "0,1,2,3",
+          "parallel_config": {
+            "tensor_parallel_size": 1,
+            "sequence_parallel_size": 4,
+            "ulysses_degree": 4,
+            "ring_degree": 1,
+            "allgather_degree": 1,
+            "vae_patch_parallel_size": 4,
+            "enable_expert_parallel": true,
+            "cfg_parallel_size": 1
+          },
+          "vae_use_tiling": true,
+          "gpu_memory_utilization": 0.65,
+          "quantization_config": {
+            "method": "int8",
+            "quantize_experts": true
+          }
+        }
+      }
+    },
+    "benchmark_params": [
+      {
+        "name": "random_1024x1024_steps8",
+        "endpoint": "/v1/images/generations",
+        "num_prompts": [
+          16,
+          32
+        ],
+        "max_concurrency": [
+          1,
+          4
+        ],
+        "percentile_metrics": "e2el",
+        "baseline": {
+          "A3": {
+            "mean_e2el_ms": [
+              2616.758229312836,
+              9376.739924453432
+            ],
+            "request_throughput": [
+              0.38122133070352915,
+              0.40633773756308106
+            ]
+          }
+        },
+        "dataset_name": "random",
+        "tokenizer": "gpt2",
+        "random_input_len": 8,
+        "random_output_len": 1,
+        "extra_body": {
+          "guidance_scale": 2.5,
+          "sys_type": "en_unified",
+          "bot_task": "none",
+          "width": 1024,
+          "height": 1024,
+          "num_inference_steps": 8,
+          "seed": 42,
+          "return_stage_metrics": true
+        },
+        "num_warmups": 2,
+        "seed": 42
+      }
+    ]
   }
 ]

@@ -14,9 +14,9 @@ import time
 from pathlib import Path
 
 import soundfile as sf
-import torch
 
 from vllm_omni import Omni
+from vllm_omni.outputs.utils import extract_audio
 from vllm_omni.utils.tracking_parser import TrackingArgumentParser
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -63,30 +63,6 @@ def parse_args():
         help="Optional transcript of --ref-audio (enables continuation mode).",
     )
     return parser.parse_args()
-
-
-def extract_audio(multimodal_output: dict) -> torch.Tensor:
-    """Extract the final complete audio tensor from multimodal output.
-
-    The output processor concatenates per-step delta tensors under
-    ``model_outputs``.  Falls back to ``audio`` for backwards compat.
-    """
-    audio = multimodal_output.get("model_outputs")
-    if audio is None:
-        audio = multimodal_output.get("audio")
-    if audio is None:
-        raise ValueError(f"No audio key in multimodal_output: {list(multimodal_output.keys())}")
-
-    if isinstance(audio, list):
-        # Defensive: usually the output processor consolidates into a single
-        # tensor at request completion, but concatenate here too in case the
-        # caller consumes intermediate (pre-consolidation) outputs.
-        valid = [torch.as_tensor(a).float().cpu().reshape(-1) for a in audio if a is not None]
-        if not valid:
-            raise ValueError("Audio list is empty or all elements are None.")
-        return torch.cat(valid, dim=0) if len(valid) > 1 else valid[0]
-
-    return torch.as_tensor(audio).float().cpu().reshape(-1)
 
 
 def main():

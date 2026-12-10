@@ -28,6 +28,9 @@ from pytest_mock import MockerFixture
 from vllm import envs
 
 from vllm_omni.diffusion.data import DIFFUSION_REQUEST_LIFECYCLE_KEY, DIFFUSION_REQUEST_STARTED
+from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
+from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
+from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
 from vllm_omni.entrypoints.openai import api_server, video_api_utils
 from vllm_omni.entrypoints.openai.api_server import router
@@ -48,6 +51,8 @@ from vllm_omni.entrypoints.openai.video.generation.helpers import (
     _reference_video_decode_spec,
 )
 from vllm_omni.errors import GuardrailViolationError
+from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionRequestRejectedError
+from vllm_omni.experimental.ar_diffusion.runner import ARDiffusionModelRunner
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -241,6 +246,7 @@ def test_preencode_opt_out_skips_batch_frame_validation(mocker: MockerFixture):
     request = VideoGenerationRequest(prompt="test", extra_params={"preencode_mp4": False, "preencode_batch_frames": 0})
     try:
         asyncio.run(handler.generate_video_bytes(request, "opt-out"))
+        assert engine.captured_sampling_params_list is not None
         assert engine.captured_sampling_params_list[0].extra_args["preencode_mp4"] is False
     finally:
         handler.shutdown()
@@ -312,6 +318,7 @@ def test_h3_default_preencode_skips_frame_interpolation_requests(mocker: MockerF
     request = VideoGenerationRequest(prompt="test", enable_frame_interpolation=interpolate)
     try:
         asyncio.run(handler.generate_video_bytes(request, "interp"))
+        assert engine.captured_sampling_params_list is not None
         assert engine.captured_sampling_params_list[0].extra_args.get("preencode_mp4") is (
             None if interpolate else True
         )
@@ -533,6 +540,9 @@ class BlockingVideoHandler:
     def set_stage_configs_if_missing(self, stage_configs):
         if self.stage_configs is None:
             self.stage_configs = stage_configs
+
+    def resolve_video_params(self, request):
+        return request.resolve_video_params()
 
     async def generate_video_bytes(
         self,
@@ -2371,6 +2381,32 @@ def test_seconds_defaults_fps_and_frames(test_client, mocker: MockerFixture):
     assert captured.fps is None
     assert captured.frame_rate is None
     assert fps_values == [24]
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected_frames", "expected_fps"),
+    [({}, 1, 30), ({"fps": "20"}, 40, 20), ({"num_frames": "13"}, 13, 30)],
+)
+def test_sim_auto_video_duration_and_encoding_fps(
+    test_client, mocker: MockerFixture, fields, expected_frames, expected_fps
+):
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "Cosmos3NanoSimAutoPipeline"
+    engine.default_sampling_params_list[0].num_frames = 201
+    encoder = mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-mp4")
+
+    async def generate(prompt, request_id, sampling_params_list):
+        sp = sampling_params_list[0]
+        assert sp.num_frames == expected_frames
+        assert sp.fps == (float(fields["fps"]) if "fps" in fields else None)
+        assert sp.extra_args["duration"] == 2.0
+        yield MockVideoResult([], multimodal_output={"video": [object()], "fps": expected_fps})
+
+    mocker.patch.object(engine, "generate", side_effect=generate)
+    response = test_client.post("/v1/videos/sync", data={"prompt": "Driving.", "seconds": "2", **fields})
+
+    assert response.status_code == 200, response.text
+    assert encoder.call_args.kwargs["fps"] == expected_fps
 
 
 def test_model_reported_fps_wins_when_request_fps_omitted(test_client, mocker: MockerFixture):
@@ -4410,6 +4446,35 @@ def test_sync_guardrail_error_returns_400(test_client, mocker: MockerFixture):
     assert response.json()["detail"] == "Input was blocked by Cosmos3 guardrails."
 
 
+def test_sync_null_ar_diffusion_tick_returns_400(test_client, mocker: MockerFixture):
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "Cosmos3NanoSimAutoPipeline"
+    runner = object.__new__(ARDiffusionModelRunner)
+    runner._ar_diffusion_noisy_kv_capability = None
+    runner.kv_cache = mocker.Mock()
+    runner._ar_diffusion_capability = mocker.Mock()
+    diffusion_engine = object.__new__(DiffusionEngine)
+
+    async def generate(prompt, request_id, sampling_params_list):
+        request = OmniDiffusionRequest(prompt=prompt, request_id=request_id, sampling_params=sampling_params_list[0])
+        try:
+            output = runner.execute_model(request)
+        except ARDiffusionRequestRejectedError as exc:
+            # Model an exception escaping the worker's typed output envelope.
+            MultiprocDiffusionExecutor._raise_for_rpc_error_dict({"status": "error", "error": str(exc)})
+            raise
+        yield diffusion_engine.postprocess_output(request, output)[0]
+
+    mocker.patch.object(engine, "generate", side_effect=generate)
+    response = test_client.post(
+        "/v1/videos/sync",
+        data={"prompt": "Driving.", "extra_params": '{"ar_diffusion_tick": null}'},
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"] == "ar_diffusion_tick must be a mapping."
+
+
 def test_sync_does_not_create_store_entry(test_client, mocker: MockerFixture):
     """The sync endpoint should NOT leave any record in VIDEO_STORE — it is
     stateless by design."""
@@ -4699,6 +4764,73 @@ def test_h3_control_upload_contract(endpoint, mode, test_client, mocker):
             path = captured[key]
             assert isinstance(path, str)
             assert not Path(path).exists()
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+@pytest.mark.parametrize("path_source", ["filename", "extra_params"])
+def test_h3_control_cleanup_preserves_client_named_file(endpoint, path_source, test_client, mocker, tmp_path):
+    _mock_encode_video_bytes(mocker)
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "MiniMaxH3Pipeline"
+    engine.controlnet_model_path = "/configured/control.safetensors"
+    sentinel = tmp_path / "keep.mp4"
+    sentinel.write_bytes(b"unrelated server file")
+    fields = {"prompt": "Follow the control.", "control_type": "canny"}
+    if path_source == "extra_params":
+        fields["extra_params"] = json.dumps({"canny": {"control_path": str(sentinel)}})
+    response = test_client.post(
+        endpoint,
+        data=fields,
+        files={"control_reference": (str(sentinel), _make_test_video_bytes(), "video/mp4")},
+    )
+    if path_source == "extra_params":
+        assert response.status_code == 400
+        assert "server-local" in response.json()["detail"]
+        assert engine.captured_prompt is None
+        assert asyncio.run(api_server.VIDEO_STORE.list_values()) == []
+    else:
+        assert response.status_code == 200, response.text
+        if not endpoint.endswith("/sync"):
+            _wait_for_status(test_client, response.json()["id"], VideoGenerationStatus.COMPLETED.value)
+        path = engine.captured_prompt["multi_modal_data"]["minimax_h3_control"]["control_path"]
+        assert path != str(sentinel)
+        assert not Path(path).exists()
+    assert sentinel.read_bytes() == b"unrelated server file"
+
+
+def test_h3_control_cleanup_when_task_cancelled_before_start(test_client, mocker):
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "MiniMaxH3Pipeline"
+    engine.controlnet_model_path = "/configured/control.safetensors"
+    created = []
+    original_mkstemp = video_generation_helpers.tempfile.mkstemp
+    original_upsert = api_server.VIDEO_TASKS.upsert
+
+    def track(*args, **kwargs):
+        result = original_mkstemp(*args, **kwargs)
+        created.append(Path(result[1]))
+        return result
+
+    async def cancel_before_start(video_id, task):
+        task.cancel()
+        await original_upsert(video_id, task)
+
+    mocker.patch.object(video_generation_helpers.tempfile, "mkstemp", side_effect=track)
+    mocker.patch.object(api_server.VIDEO_TASKS, "upsert", side_effect=cancel_before_start)
+    video_bytes = _make_test_video_bytes()
+    response = test_client.post(
+        "/v1/videos",
+        data={"prompt": "Cancel before generation.", "control_type": "canny"},
+        files={
+            "control_reference": ("hint.mp4", video_bytes, "video/mp4"),
+            "source_reference": ("source.mp4", video_bytes, "video/mp4"),
+            "mask_reference": ("mask.png", _make_test_image_bytes(), "image/png"),
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert len(created) == 3
+    _wait_until(lambda: all(not path.exists() for path in created))
+    assert engine.captured_prompt is None
 
 
 @pytest.mark.parametrize(("endpoint", "with_hint"), [("/v1/videos/sync", False), ("/v1/videos", True)])

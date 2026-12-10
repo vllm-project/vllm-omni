@@ -606,7 +606,31 @@ _patch_inductor_factorable_divisibility()
 # its empty-chunk-list path).
 #
 # FRAGILITY: Relies on ``_python_free_callback`` being a regular method and on
-# ``use_memory_pool()`` resolving ``unmap_and_release`` from the module globals.
+# the unmap helper being reachable through ``CuMemAllocator._unmap_and_release``
+# (a module global before upstream #66518; the staticmethod the pool sweep
+# ``_trim`` and the sleep path call on ``self`` afterwards).
+
+
+def _cumem_allocator_helpers(cumem_module):
+    """Resolve the CuMemAllocator helper trio.
+
+    Upstream #66518 moved the module-level helpers to ``CuMemAllocator``
+    staticmethods; module globals win when present.
+    """
+    from vllm.device_allocator.cumem import CuMemAllocator
+
+    unmap_and_release = getattr(cumem_module, "unmap_and_release", None)
+    create_and_map = getattr(cumem_module, "create_and_map", None)
+    release_backup = getattr(cumem_module, "release_cpu_backup", None)
+    if unmap_and_release is None:
+        unmap_and_release = CuMemAllocator._unmap_and_release
+    if create_and_map is None:
+        create_and_map = CuMemAllocator._create_and_map
+    if release_backup is None:
+        release_backup = getattr(CuMemAllocator, "_release_cpu_backup", None)
+    return unmap_and_release, create_and_map, release_backup
+
+
 def _cumem_platform_is_rocm() -> bool:
     from vllm.platforms import current_platform
 
@@ -634,7 +658,7 @@ def release_cumem_allocations_for_shutdown(allocator) -> int:
     # create_cpu_backup() and must be unregistered (release_cpu_backup, the
     # pin's own release-then-null order) before the last reference is dropped;
     # a stale registration poisons later host mappings in this process.
-    release_backup = getattr(cumem_module, "release_cpu_backup", None)
+    unmap_and_release, _, release_backup = _cumem_allocator_helpers(cumem_module)
     if release_backup is None:
         _PATCH_LOGGER.debug("[cumem-cuda] release_cpu_backup unavailable; backup drop keeps legacy semantics")
 
@@ -644,7 +668,7 @@ def release_cumem_allocations_for_shutdown(allocator) -> int:
         if not data.is_asleep:
             # Keep the entry visible until the physical unmap succeeds. If it
             # fails, get_current_usage() must continue to report the leak.
-            cumem_module.unmap_and_release(data.handle)
+            unmap_and_release(data.handle)
         if data.cpu_backup_tensor is not None and release_backup is not None:
             release_backup(data.cpu_backup_tensor)
         data.cpu_backup_tensor = None
@@ -670,12 +694,14 @@ def _patch_cumem_free_callback_cuda() -> None:
     if getattr(CuMemAllocator._python_free_callback, "_omni_cumem_cuda_patched", False):
         return
 
-    original_unmap_and_release = cumem_module.unmap_and_release
+    # Resolve before overwriting anything: the tracking closure must wrap the
+    # pristine helper, never itself. At the #66518+ pins the class staticmethod
+    # is the binding the pool sweep (_trim) and the sleep path actually call.
+    original_unmap_and_release, create_and_map, release_backup = _cumem_allocator_helpers(cumem_module)
 
     # v0.34-pin backups are cudaHostRegister'd; unregister them exactly like
     # the pin's own _python_free_callback does (release, then null) instead of
     # dropping the last reference to a still-registered mmap.
-    release_backup = getattr(cumem_module, "release_cpu_backup", None)
     if release_backup is None:
         _PATCH_LOGGER.debug("[cumem-cuda] release_cpu_backup unavailable; backup drop keeps legacy semantics")
 
@@ -692,7 +718,7 @@ def _patch_cumem_free_callback_cuda() -> None:
         if _cumem_platform_is_rocm():
             device, size, d_mem, _ = allocation_handle
             return (device, size, d_mem, [])
-        cumem_module.create_and_map(allocation_handle)
+        create_and_map(allocation_handle)
         return allocation_handle
 
     def _patched_free_callback(self, ptr: int) -> tuple:
@@ -714,7 +740,12 @@ def _patch_cumem_free_callback_cuda() -> None:
 
     setattr(_patched_free_callback, "_omni_cumem_cuda_patched", True)
     CuMemAllocator._python_free_callback = _patched_free_callback
-    cumem_module.unmap_and_release = _tracking_unmap_and_release
+    if hasattr(cumem_module, "unmap_and_release"):
+        cumem_module.unmap_and_release = _tracking_unmap_and_release
+    else:
+        # #66518 pins resolve the sweep through the class staticmethod; patch
+        # that binding instead of the (removed) module global.
+        CuMemAllocator._unmap_and_release = staticmethod(_tracking_unmap_and_release)
     _PATCH_LOGGER.info("[cumem-cuda] CuMemAllocator free path patched: swept and asleep blocks are released safely.")
 
 
@@ -832,7 +863,7 @@ _patch_mrv2_stop_token_capacity()
 
 def _patch_ascend_ngram() -> None:
     # Runner selection happens here. Both speculator factory bindings are
-    # handled in platforms/npu/worker/npu_omni_v2_model_runner.py.
+    # handled in platforms/npu/worker/npu_omni_model_runner.py.
     from vllm_omni.worker_v2.ngram_adapter import allow_ascend_scheduler_ngram
 
     allow_ascend_scheduler_ngram()

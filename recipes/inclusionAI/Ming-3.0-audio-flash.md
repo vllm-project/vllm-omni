@@ -181,6 +181,50 @@ Increasing `max_num_seqs` also increases memory requirements. Revalidate both
 stages and the full context on the target GPUs before raising their capacity;
 reducing the Thinker's memory budget can leave too little KV cache for 128K.
 
+#### Short audio clips on the Tiny Thinker
+
+The Tiny ASR and thinker-only profiles use async scheduling with up to 32
+sequences. They enable multi-stream audio encoder replay in stage 0 with the
+settings below. Within a single encoder call, clips of up to 1000 mel frames
+(about 10 seconds) can replay their encoder graphs on separate CUDA streams.
+
+```yaml
+additional_config:
+  ming3_audio_encoder_graph:
+    num_streams: 4
+    max_clips_per_group: 8
+    max_aux_graph_mel_frames: 1000
+```
+
+`num_streams` includes the caller's stream. Omitting this setting or setting it
+to 1 keeps single-stream CUDA Graph replay for each clip. Set it to at least 2
+to enable multi-stream replay. Each additional stream needs its own graph pool.
+Try 2 when two clips often arrive in the same encoder call, and 4 for larger
+groups.
+
+`max_clips_per_group` limits how many available short clips the encoder assigns
+before the streams rejoin. It processes smaller groups immediately. Both settings
+are positive integers, and the group limit must be at least the stream count.
+With four streams and eight clips in the same length bucket, a limit of 4
+produces two groups of four. A limit of 8 lets each stream replay two clips
+before the group rejoins. If calls often contain five or more short clips,
+compare limits of 4 and 8 at a fixed four streams. Calls with four or fewer
+short clips execute the same way with either limit.
+
+`max_aux_graph_mel_frames` sets the per-clip limit for parallel replay. Each
+mel frame advances by 10 ms. Supported encoder graph buckets are
+`100`, `200`, `300`, `400`, `500`, `600`, `800`, `1000`, `1200`, `1500`,
+`1800`, `2100`, `2400`, `2700`, or `3000`. The Thinker captures auxiliary graphs
+up to this limit within the checkpoint's Whisper chunk size. Longer clips
+use the existing per-clip encoding path.
+
+Compare `500` (about 5 seconds) and `1000` (about 10 seconds) with the same
+stream count, group limit, and audio workload. Restart the server for each
+setting to capture the new graph sizes. Check encoder group time, end-to-end
+P50/P99, throughput, and the auxiliary graph memory reported at startup.
+Try a larger bucket when encoder calls often contain multiple clips above
+the current limit and the GPU has memory headroom for the extra graphs.
+
 ### Deployment profiles
 
 Select a profile with `--deploy-config`. ASR profiles run only the Thinker for

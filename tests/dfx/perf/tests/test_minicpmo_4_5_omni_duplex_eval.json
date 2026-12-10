@@ -1,7 +1,7 @@
 [
   {
     "test_name": "test_minicpmo_4_5_omni_duplex_eval",
-    "description": "CUDA/NPU nightly full-duplex C8 replay of the 120 Qwen3-aligned PR_correction IDs with the question mix, then VL judging. NPU MiniCPM-o topology is 1 card · 3-stage · stage2: 2 replicas (model only); pytest cards_2 is the VL-7B judge on the second card. Prefix cache stays off on the duplex deploy. The job records the correction success rate without a numeric floor: completed==120, every session judged, and mean_all_success finite in [0, 1]. H100 and A3 mean_duplex_busy_rtf are two-run arithmetic means; B200 and MI325 have no calibrated reference. Runtime label 910 uses the A3 bucket.",
+    "description": "CUDA/NPU nightly starts with a 15-ID C1 performance-only replay sampled at duration quantile midpoints in C8 order, then runs the full-duplex C8 replay of the 120 Qwen3-aligned PR_correction IDs with the question mix, then VL judging. NPU MiniCPM-o topology is 1 card · 3-stage · stage2: 2 replicas (model only); pytest cards_2 is the VL-7B judge on the second card. Prefix cache stays off on the duplex deploy. The job records the correction success rate without a numeric floor: completed==120, every session judged, and mean_all_success finite in [0, 1]. H100 and A3 mean_duplex_busy_rtf are two-run arithmetic means; B200 and MI325 have no calibrated reference. Runtime label 910 uses the A3 bucket.",
     "mark": [
       {
         "hardware_marks": {
@@ -39,13 +39,62 @@
     },
     "benchmark_params": [
       {
+        "name": "c1_perf",
+        "dataset_name": "omni-duplex-eval",
+        "dataset_path": "Hothan/Omni-DuplexEval",
+        "backend": "openai-realtime-duplex",
+        "endpoint": "/v1/realtime",
+        "num_prompts": [
+          15
+        ],
+        "max_concurrency": [
+          1
+        ],
+        "num_warmups": 2,
+        "save_detailed": true,
+        "ready_check_timeout_sec": 0,
+        "disable_shuffle": true,
+        "trust_remote_code": true,
+        "duplex_eval_split": "PR_correction",
+        "duplex_eval_mix": "question",
+        "duplex_eval_evaluate": false,
+        "duplex_eval_ids": [
+          "3",
+          "25",
+          "42",
+          "55",
+          "72",
+          "78",
+          "81",
+          "82",
+          "96",
+          "97",
+          "100",
+          "104",
+          "119",
+          "121",
+          "128"
+        ],
+        "duplex_eval_response_root": "tests/dfx/perf/results/minicpmo-omni-duplex-eval-c1/responses",
+        "percentile-metrics": "ttft,audio_ttfp,audio_rtf,e2el,audio_duration",
+        "metric-percentiles": "50,95",
+        "duplex_metric_aggregation": "response",
+        "required_duplex_metrics": [
+          "duplex_client_rtf",
+          "duplex_client_ttfp_ms",
+          "duplex_client_ttft_ms",
+          "duplex_busy_rtf",
+          "duplex_stall_ratio"
+        ]
+      },
+      {
         "dataset_name": "omni-duplex-eval",
         "dataset_path": "Hothan/Omni-DuplexEval",
         "backend": "openai-realtime-duplex",
         "endpoint": "/v1/realtime",
         "num_prompts": [120],
         "max_concurrency": [8],
-        "num_warmups": 0,
+        "num_warmups": 2,
         "save_detailed": true,
         "ready_check_timeout_sec": 0,
         "disable_shuffle": true,

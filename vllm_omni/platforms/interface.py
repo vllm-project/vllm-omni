@@ -13,6 +13,7 @@ from vllm.forward_context import BatchDescriptor
 from vllm.logger import init_logger
 from vllm.platforms import Platform
 from vllm.platforms.interface import PlatformEnum
+from vllm.utils.torch_utils import is_torch_equal_or_newer
 
 logger = init_logger(__name__)
 
@@ -20,6 +21,14 @@ logger = init_logger(__name__)
 if TYPE_CHECKING:
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
+
+
+def supports_xpu_graph() -> bool:
+    """Whether the installed torch ships ``torch.xpu`` graph capture.
+
+    Local copy of ``vllm.utils.torch_utils.supports_xpu_graph``, removed in vLLM 0.35.
+    """
+    return is_torch_equal_or_newer("2.11.0.dev")
 
 
 class OmniPlatformEnum(Enum):
@@ -62,6 +71,15 @@ class OmniPlatform(Platform):
 
     def is_out_of_tree(self) -> bool:
         return self._omni_enum == OmniPlatformEnum.OOT
+
+    @classmethod
+    def prepare_model_quant_config(cls, quant_config, *, model_config=None):
+        """Adapt the stage quantization configuration before constructing its layers."""
+        return quant_config
+
+    @classmethod
+    def resolve_expert_quant_config(cls, quant_config, prefix: str):
+        return quant_config
 
     @classmethod
     def prepare_stage_engine(cls) -> None:
