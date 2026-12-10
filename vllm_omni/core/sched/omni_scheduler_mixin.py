@@ -535,13 +535,30 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         additional = getattr(self.vllm_config, "additional_config", None)
         return {**(additional if isinstance(additional, dict) else {}), **extra}
 
+    def _auto_generation_batch_ceiling(self, extra: Mapping[str, Any]) -> int:
+        """Cap ``generation_min_batch_size: auto`` when the stage cannot gain past it.
+
+        4 was the historical value: a stage whose per-call cost scales with the
+        batch gains nothing beyond it. Launch-bound stages are the opposite --
+        one HiFT decode call costs about the same at batch 1 and batch 8, so
+        every extra row is nearly free throughput. Such a stage raises the
+        ceiling with ``generation_auto_batch_ceiling`` instead of pinning a
+        fixed target, which would then over-wait when fewer sessions are live.
+        """
+        ceiling = extra.get("generation_auto_batch_ceiling", 4)
+        return max(1, int(ceiling))
+
     def _init_generation_coalescing(self, extra: Mapping[str, Any]) -> None:
         """Initialize shared batch settings from scheduler-resolved config.
 
         Runner, topology and scheduling-policy checks belong to each scheduler.
         """
         target = extra.get("generation_min_batch_size", 1)
-        self._generation_min_batch_size = min(4, self.max_num_running_reqs) if target == "auto" else int(target)
+        self._generation_min_batch_size = (
+            min(self._auto_generation_batch_ceiling(extra), self.max_num_running_reqs)
+            if target == "auto"
+            else int(target)
+        )
         self._generation_max_wait_s = float(extra.get("generation_max_wait_ms", 0)) / 1000
         self._generation_always_wait_target_batch = extra.get("generation_always_wait_target_batch", False)
         self._generation_batch_deadline: float | None = None
