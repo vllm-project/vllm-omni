@@ -590,3 +590,91 @@ def test_removed_workloads_are_not_uploaded(comparison_runner, cases):
         "test_minicpmo_4_5_sglang.json",
     ):
         assert leftover not in pipeline
+
+
+OMNI_FIRST_UPLOAD = {
+    "image-build-sglang-omni",
+    "image-build-sglang-omni-npu",
+    "perf-sglang-npu-minicpm-o-seed-tts",
+    "perf-sglang-npu-minicpm-o-duplex-eval-c1",
+    "perf-sglang-npu-minicpm-o-duplex-eval-c8",
+    "perf-sglang-npu-qwen3-tts-base-c64",
+}
+DIFFUSION_FIRST_UPLOAD = {
+    "image-build-sglang-diffusion",
+    "perf-sglang-qwen-image-21-turbo-t2i",
+    "perf-sglang-qwen-image-21-turbo-edit",
+    "perf-sglang-minimax-h3-image-h100-1",
+    "perf-sglang-minimax-h3-image-h100-4",
+    "perf-sglang-minimax-h3-t2va-h100-4",
+    "image-build-sglang-diffusion-npu",
+    "perf-sglang-npu-minimax-h3-t2va-4",
+}
+
+
+def uploaded_keys(tmp_path: Path) -> set[str]:
+    pipeline = json.loads((tmp_path / "calls.json").read_text())
+    return {step["key"] for step in pipeline["steps"]}
+
+
+def test_comparison_part_omni_uploads_only_sglang_omni_images_and_cases(comparison_runner, tmp_path):
+    result, calls = comparison_runner({"BACKEND_COMPARISON_PART": "omni"})
+    assert result.returncode == 0, result.stderr
+    assert calls == ["buildkite-agent pipeline upload"]
+    assert uploaded_keys(tmp_path) == OMNI_FIRST_UPLOAD
+
+
+def test_comparison_part_diffusion_uploads_only_sglang_diffusion_images_and_cases(comparison_runner, tmp_path):
+    result, calls = comparison_runner({"BACKEND_COMPARISON_PART": "diffusion"})
+    assert result.returncode == 0, result.stderr
+    assert calls == ["buildkite-agent pipeline upload"]
+    assert uploaded_keys(tmp_path) == DIFFUSION_FIRST_UPLOAD
+
+
+def test_unset_comparison_part_still_uploads_both_image_families(comparison_runner, tmp_path):
+    result, calls = comparison_runner({})
+    assert result.returncode == 0, result.stderr
+    assert calls == ["buildkite-agent pipeline upload"]
+    assert uploaded_keys(tmp_path) == OMNI_FIRST_UPLOAD | DIFFUSION_FIRST_UPLOAD
+
+
+def test_invalid_comparison_part_stops_without_uploading(comparison_runner):
+    result, calls = comparison_runner({"BACKEND_COMPARISON_PART": "h100"})
+    assert result.returncode != 0
+    assert calls == []
+    assert "BACKEND_COMPARISON_PART must be omni or diffusion" in result.stderr
+
+
+def test_locked_omni_part_still_uploads_cuda_sglang_omni_jobs(comparison_runner, tmp_path):
+    digest = "sha256:" + "c" * 64
+    environment = {
+        "image_reference": "public.ecr.aws/q9t5s3a7/vllm-ci-test-repo@" + digest,
+        "image_digest": digest,
+        "sglang_omni_revision": "b" * 40,
+        "installed_packages": {"sglang": {"sglang": "0.5.23"}},
+    }
+    result, calls = comparison_runner({"BACKEND_COMPARISON_PART": "omni"}, environment)
+    assert result.returncode == 0, result.stderr
+    assert calls == ["buildkite-agent pipeline upload"]
+    assert uploaded_keys(tmp_path) == {
+        "perf-sglang-qwen3-omni-seed-tts",
+        "perf-sglang-qwen3-tts-base-c64",
+        "perf-sglang-minicpm-o-seed-tts",
+        "perf-sglang-minicpm-o-duplex-eval-c1",
+        "perf-sglang-qwen3-omni-duplex-eval-c1",
+        "perf-sglang-minicpm-o-duplex-eval-c8",
+        "perf-sglang-qwen3-omni-duplex-eval-c8",
+    }
+
+
+def test_locked_diffusion_part_does_not_upload_cuda_sglang_omni_jobs(comparison_runner):
+    digest = "sha256:" + "c" * 64
+    environment = {
+        "image_reference": "public.ecr.aws/q9t5s3a7/vllm-ci-test-repo@" + digest,
+        "image_digest": digest,
+        "sglang_omni_revision": "b" * 40,
+        "installed_packages": {"sglang": {"sglang": "0.5.23"}},
+    }
+    result, calls = comparison_runner({"BACKEND_COMPARISON_PART": "diffusion"}, environment)
+    assert result.returncode != 0
+    assert "BACKEND_COMPARISON_PART=diffusion does not upload CUDA SGLang-Omni jobs" in result.stderr

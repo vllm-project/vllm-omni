@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import os
 import shlex
 import sys
 from pathlib import Path
@@ -41,6 +42,21 @@ WEEKLY_MODEL_KEYS = {
 
 # Variants under validation are reachable only through an explicit CUDA refresh.
 OPT_IN_MODEL_KEYS: dict[str, str] = {}
+
+
+# Scheduled comparison can upload one image family per day.
+# Unset keeps both families. The values name the image, not the platform:
+# omni is SGLang-Omni on H100 and A3; diffusion is SGLang Diffusion on H100 and A3.
+COMPARISON_PARTS = ("omni", "diffusion")
+
+
+def comparison_part() -> str | None:
+    value = os.environ.get("BACKEND_COMPARISON_PART", "")
+    if value == "":
+        return None
+    if value not in COMPARISON_PARTS:
+        raise ValueError("BACKEND_COMPARISON_PART must be omni or diffusion, or unset to run both")
+    return value
 
 
 def _expander():
@@ -223,14 +239,29 @@ def comparison_pipeline(
         ]
         if only_models is not None:
             commands[-1] += " --only-models " + shlex.quote(",".join(only_models))
+        part = comparison_part()
+        if part == "diffusion":
+            if only_models is not None:
+                raise ValueError(
+                    "BACKEND_COMPARISON_PART=diffusion cannot be combined with a CUDA SGLang-Omni model list"
+                )
+            return {
+                "env": rendered.get("env", {}),
+                "steps": [
+                    *weekly_diffusion_steps(rendered),
+                    *weekly_npu_diffusion_steps(rendered),
+                ],
+            }
         image["command"] = "\n".join(commands)
         steps = [image]
         # The schedule sets only BACKEND_COMPARISON_ONLY=1. Refresh still asks
         # for a CUDA model list and stays on the SGLang-Omni image.
         if only_models is None:
-            steps.extend(weekly_diffusion_steps(rendered))
+            if part is None:
+                steps.extend(weekly_diffusion_steps(rendered))
             steps.extend(weekly_npu_steps(rendered))
-            steps.extend(weekly_npu_diffusion_steps(rendered))
+            if part is None:
+                steps.extend(weekly_npu_diffusion_steps(rendered))
         return {"env": rendered.get("env", {}), "steps": steps}
     if environment is not None and not weekly:
         raise ValueError("An environment lock is only supported for weekly jobs")
@@ -238,6 +269,8 @@ def comparison_pipeline(
         raise ValueError(
             "Removed comparison workloads are not issue 192 cases. Select one of: " + ", ".join(sorted(available))
         )
+    if comparison_part() == "diffusion":
+        raise ValueError("BACKEND_COMPARISON_PART=diffusion does not upload CUDA SGLang-Omni jobs")
     selected = WEEKLY_MODEL_KEYS if only_models is None else {name: available[name] for name in only_models}
     jobs = []
     for key in selected.values():

@@ -227,6 +227,18 @@ first upload still builds the CUDA SGLang-Omni comparison image, the SGLang
 diffusion and NPU cases that depend on those images. Those NPU steps are not gated on `BACKEND_COMPARISON_PLATFORM=npu`.
 After the CUDA image lock is recorded, the second upload is only the CUDA
 jobs. A targeted refresh stays on the CUDA image.
+
+`BACKEND_COMPARISON_PART` splits that scheduled upload by image family, so two
+schedules can each run one part. Leave it unset to keep both families.
+
+- `omni`: the CUDA SGLang-Omni image and its later CUDA jobs, plus
+  `image-build-sglang-omni-npu` and the A3 SGLang-Omni cases.
+- `diffusion`: `image-build-sglang-diffusion` and the H100 diffusion cases,
+  plus `image-build-sglang-diffusion-npu` and the A3 MiniMax-H3 T2VA case.
+
+Any other value fails before upload. `diffusion` also rejects a targeted
+refresh, because refresh selects CUDA SGLang-Omni models.
+
 Do not change labels to test the schedule: that would create a separate event.
 
 After the branch contains the reviewed producer changes, create a disabled
