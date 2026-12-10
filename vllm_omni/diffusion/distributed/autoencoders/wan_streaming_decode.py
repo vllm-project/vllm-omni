@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Iterable
 from contextlib import AbstractContextManager, nullcontext
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -13,12 +15,41 @@ import torch
 from vllm_omni.diffusion.distributed.autoencoders.streaming_decode import StreamingDecodeState
 
 
-class WanStreamingDecoder:
-    """Streaming decode over a Wan-family causal autoencoder.
+@dataclass(init=False)
+class WanStreamingDecodeState(StreamingDecodeState):
+    """Wan causal-convolution slots and the mutable per-frame cursor."""
 
-    Wraps any module exposing ``decoder``, ``post_quant_conv`` and the cached
-    causal-convolution counts. It never touches the module's own ``_feat_map``,
-    so a module shared by several sessions stays stateless between calls.
+    feat_map: list[torch.Tensor | str | None]
+    conv_idx: list[int]
+
+    def __init__(
+        self,
+        session_id: str,
+        feat_map: list[torch.Tensor | str | None],
+        conv_idx: list[int] | None = None,
+        frames_decoded: int = 0,
+        chunks_decoded: int = 0,
+    ) -> None:
+        super().__init__(session_id, frames_decoded=frames_decoded, chunks_decoded=chunks_decoded)
+        self.feat_map = feat_map
+        self.conv_idx = [0] if conv_idx is None else conv_idx
+
+    def _cached_tensors(self) -> Iterable[torch.Tensor]:
+        return (entry for entry in self.feat_map if isinstance(entry, torch.Tensor))
+
+    def release(self) -> None:
+        self.feat_map = [None] * len(self.feat_map)
+        self.conv_idx = [0]
+        super().release()
+
+
+class WanStreamingDecoder:
+    """Decode interleaved sessions using caller-owned Wan cache state.
+
+    The adapter drives the configured non-tiled decoder under the VAE's
+    execution context and leaves its module-owned cache untouched. Pipelines
+    select this path after applying their tiling and spatial-sharding policy.
+    ``DistributedAutoencoderKLWan._decode_temporal`` owns the module-cache path.
     """
 
     def __init__(self, vae: Any, *, bytes_per_pixel_fp32: float | None = None) -> None:
@@ -60,10 +91,10 @@ class WanStreamingDecoder:
             raise TypeError("The autoencoder does not expose cached decoder convolution counts.")
         return int(counts["decoder"])
 
-    def new_decode_state(self, session_id: str) -> StreamingDecodeState:
+    def new_decode_state(self, session_id: str) -> WanStreamingDecodeState:
         if not isinstance(session_id, str) or not session_id.strip():
             raise ValueError("session_id must be a non-empty string.")
-        return StreamingDecodeState(session_id=session_id, feat_map=[None] * self.num_causal_convs)
+        return WanStreamingDecodeState(session_id=session_id, feat_map=[None] * self.num_causal_convs)
 
     def decode_chunk(
         self,
@@ -101,6 +132,8 @@ class WanStreamingDecoder:
                 "streaming decode takes one sample per session state; "
                 f"got batch size {latent.shape[0]}. Decode each sample through its own state."
             )
+        if not isinstance(state, WanStreamingDecodeState):
+            raise ValueError("Decoder state does not belong to this decoder: expected a Wan cache.")
         if len(state.feat_map) != self.num_causal_convs:
             raise ValueError(
                 "Decoder state does not belong to this decoder: "

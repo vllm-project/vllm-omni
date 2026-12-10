@@ -51,9 +51,15 @@ def test_legacy_streaming_imports_resolve_to_codec_types():
         StreamingDecodeState,
         SupportsStreamingDecode,
     )
+    from vllm_omni.diffusion.distributed.autoencoders.wan_streaming_decode import WanStreamingDecodeState
     from vllm_omni.experimental.ar_diffusion import streaming_decode as legacy
 
-    assert legacy.StreamingDecodeState is StreamingDecodeState
+    assert legacy.StreamingDecodeState is WanStreamingDecodeState
+    state = legacy.StreamingDecodeState("legacy", [None, "Rep"], [1], 2, 3)
+    assert isinstance(state, StreamingDecodeState)
+    assert state.feat_map == [None, "Rep"] and state.conv_idx == [1]
+    assert state.frames_decoded == 2 and state.chunks_decoded == 3
+    assert state.nbytes() == 0
     assert legacy.SupportsStreamingDecode is SupportsStreamingDecode
     assert legacy.WanStreamingDecoder is WanStreamingDecoder
 

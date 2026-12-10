@@ -4,43 +4,38 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any, Protocol, runtime_checkable
+from typing import Protocol, runtime_checkable
 
 import torch
 
 
 @dataclass
 class StreamingDecodeState:
-    """One session's temporal decoder cache.
+    """Per-session decode progress and cache lifecycle.
 
-    ``feat_map`` holds one entry per causal convolution. Entries are tensors,
-    ``None`` before that convolution has run, or a non-tensor sentinel the
-    decoder uses for its first upsample step, so byte accounting must skip
-    anything that is not a tensor.
-
-    The cache has **no recompute source**: it is the compressed tail of every
-    frame decoded so far and cannot be rebuilt from the prompt or the latents.
-    Releasing it ends the stream; there is no partial eviction.
+    Concrete decoders own the cache layout. Releasing state discards the
+    history needed to continue the stream and resets its progress.
     """
 
     session_id: str
-    feat_map: list[Any]
-    conv_idx: list[int] = field(default_factory=lambda: [0])
-    frames_decoded: int = 0
-    chunks_decoded: int = 0
+    frames_decoded: int = field(default=0, kw_only=True)
+    chunks_decoded: int = field(default=0, kw_only=True)
+
+    def _cached_tensors(self) -> Iterable[torch.Tensor]:
+        return ()
 
     def nbytes(self) -> int:
-        """Resident bytes of the cache, skipping non-tensor entries."""
-        return sum(t.numel() * t.element_size() for t in self.feat_map if torch.is_tensor(t))
+        """Resident bytes of the cache."""
+        return sum(tensor.numel() * tensor.element_size() for tensor in self._cached_tensors())
 
     def nbytes_by_device(self) -> dict[str, int]:
         """Resident bytes grouped by device, for admission accounting."""
         totals: dict[str, int] = {}
-        for tensor in self.feat_map:
-            if torch.is_tensor(tensor):
-                key = str(tensor.device)
-                totals[key] = totals.get(key, 0) + tensor.numel() * tensor.element_size()
+        for tensor in self._cached_tensors():
+            key = str(tensor.device)
+            totals[key] = totals.get(key, 0) + tensor.numel() * tensor.element_size()
         return totals
 
     @property
@@ -49,8 +44,6 @@ class StreamingDecodeState:
 
     def release(self) -> None:
         """Drop the cache and return the session to its pre-stream state."""
-        self.feat_map = [None] * len(self.feat_map)
-        self.conv_idx = [0]
         self.frames_decoded = 0
         self.chunks_decoded = 0
 
@@ -69,14 +62,7 @@ class SupportsStreamingDecode(Protocol):
         """Create empty decoder state for a new session."""
         ...
 
-    def decode_chunk(
-        self,
-        latent: torch.Tensor,
-        state: StreamingDecodeState,
-        *,
-        output_format: str = "video",
-        produce_output: bool = True,
-    ) -> torch.Tensor:
+    def decode_chunk(self, latent: torch.Tensor, state: StreamingDecodeState) -> torch.Tensor:
         """Decode one committed chunk, advancing ``state`` in place."""
         ...
 
