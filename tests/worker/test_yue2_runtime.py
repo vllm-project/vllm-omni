@@ -400,3 +400,32 @@ def test_detach_and_delayed_completion_with_coalesced_tokens(mocker, outcome, pa
     assert not scheduler._held_token_ids and not scheduler.requests
     assert scheduler.get_num_unfinished_requests() == 0
     assert step(payload=payload) == []
+
+
+@pytest.mark.parametrize("negative_first", [False, True])
+def test_cfg_natural_eos_keeps_both_branches_until_handoff(mocker, negative_first):
+    parent = OmniRequest("song", [1], SamplingParams(max_tokens=20, extra_args={"yue2_cfg_scale": 1.5}), None)
+    negative = OmniRequest(
+        "negative",
+        [2],
+        SamplingParams(
+            max_tokens=20,
+            extra_args={"yue2_cfg_parent": "song", "yue2_skip_synthesis": True},
+        ),
+        None,
+    )
+    scheduler = object.__new__(Yue2SchedulerBase)
+    scheduler.requests = {"song": parent, "negative": negative}
+    stop = mocker.patch.object(OmniARScheduler, "_update_request_with_output", return_value=([], True))
+    for request in (parent, negative):
+        request.append_output_token_ids([CODEC_OFFSET])
+    branches = (negative, parent) if negative_first else (parent, negative)
+    for request in branches:
+        assert scheduler._update_request_with_output(request, [MUSIC_END]) == ([], False)
+        assert list(request.output_token_ids) == [CODEC_OFFSET, MUSIC_END]
+
+    stop.assert_not_called()
+    assert parent.yue2_acoustic_phase is AcousticPhase.TAIL_PENDING
+    parent.yue2_acoustic_phase = AcousticPhase.SYNTHESIZING
+    assert scheduler._update_request_with_output(negative, [MUSIC_END]) == ([], True)
+    stop.assert_called_once_with(negative, [MUSIC_END], is_stale=False)

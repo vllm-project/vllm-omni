@@ -79,7 +79,10 @@ class Yue2ModelState(OmniModelState):
             return
         if not next(iter(caches.values())).is_cuda:
             return
-        from vllm.vllm_flash_attn import flash_attn_interface, flash_attn_varlen_func
+        try:
+            from vllm.vllm_flash_attn import flash_attn_interface, flash_attn_varlen_func
+        except ImportError:
+            return
 
         version = 3 if _flash_attention_fn() is not None else 2
         if not flash_attn_interface.is_fa_version_supported(version):

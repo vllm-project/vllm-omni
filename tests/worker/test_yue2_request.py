@@ -94,8 +94,14 @@ def test_bad_song_rejected_before_admission(kwargs):
 
 
 @pytest.mark.parametrize("eos", [True, False])
-def test_abc_tokens_are_hidden_and_budget_rolls_to_semantic(eos):
+@pytest.mark.parametrize("seeded", [True, False])
+def test_abc_tokens_are_hidden_and_budget_rolls_to_semantic(eos, seeded):
+    from vllm_omni.core.sched.seeded_isolation import request_is_seeded
+
     prompt, params = prepare_song(encode, "style", "lyrics", cot="full", max_abc_tokens=2)
+    if seeded:
+        params.seed = 17
+        params.extra_args["omni_user_seed"] = True
     request = Request("song", prompt["prompt_token_ids"], params, None)
     scheduler = object.__new__(Yue2SchedulerBase)
     scheduler.max_model_len = 24576
@@ -121,6 +127,7 @@ def test_abc_tokens_are_hidden_and_budget_rolls_to_semantic(eos):
     assert list(request.output_token_ids) == abc + [ABC_END, MUSIC_START]
     assert request.sampling_params.extra_args["yue2_prefix_ids"] == expected
     assert request.sampling_params.extra_args["yue2_phase"] == "semantic"
+    assert request_is_seeded(request.sampling_params) is seeded
     assert not request.is_finished()
 
 

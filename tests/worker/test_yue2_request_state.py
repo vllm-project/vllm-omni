@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """YuE2's worker-side sampler follows retained engine outputs on recompute."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -239,3 +240,22 @@ def test_adapter_does_not_reserve_hold_tokens(frames: int) -> None:
     request = OpenAICreateSpeechRequest(model="m-a-p/YuE2-3B", input="lyrics", max_new_tokens=frames)
     params = adapter.apply_sampling_overrides([SamplingParams()], request, prompt)[0]
     assert params.max_tokens == frames + 2
+
+
+def test_sampler_copies_each_groups_graph_output_before_replay(model, mocker):
+    constants = replace(model._states["r"].constants, request_id="managed")
+    model._states["managed"] = y._RequestState(
+        "managed", constants, prompt_len=3, prefix_ids=[1, 2, 3], scheduler_managed=True
+    )
+    model._step_rows = [("r", 0, 3), ("managed", 0, 3)]
+    ids = torch.empty(1, dtype=torch.long)
+    draws = iter((y.CODEC_OFFSET + 1, y.CODEC_OFFSET + 2))
+
+    def replay(*args):
+        ids.fill_(next(draws))
+        return ids, torch.zeros(1, dtype=torch.bool)
+
+    model._sampler_graph.return_value = replay
+    output = _sample_with_runner_history(model, torch.zeros((2, y.VOCAB_SIZE)))
+    assert output.sampled_token_ids.tolist() == [[y.CODEC_OFFSET + 1], [y.CODEC_OFFSET + 2]]
+    assert model._states["r"].history == [y.CODEC_OFFSET + 1]

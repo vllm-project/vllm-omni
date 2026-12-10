@@ -96,7 +96,10 @@ class BatchedCachedNAR(CachedNAR):
         self.batch_flash = None
         self.flash_version = 2
         if self.device.type == "cuda" and self.paged_kv is None:
-            from vllm.vllm_flash_attn import flash_attn_interface, flash_attn_varlen_func
+            try:
+                from vllm.vllm_flash_attn import flash_attn_interface, flash_attn_varlen_func
+            except ImportError:
+                return
 
             self.flash_version = 3 if members[0].fa3 is not None else 2
             if flash_attn_interface.is_fa_version_supported(self.flash_version):

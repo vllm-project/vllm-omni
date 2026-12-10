@@ -2566,11 +2566,6 @@ class Yue2Backbone(nn.Module):
         staging = torch.tensor(flat, dtype=torch.long, pin_memory=logits.is_cuda)
         staged = staging.to(logits.device, non_blocking=True)
 
-        # Graphs share a pool and may replay in a different order from capture.
-        # Preserve each group's outputs outside that pool before replaying the
-        # next graph: its intermediates may alias the previous graph's outputs.
-        emitted: list[torch.Tensor] = []
-        drawn_rows: list[int] = []
         for vocab, (
             temperature,
             top_p,
@@ -2642,14 +2637,11 @@ class Yue2Backbone(nn.Module):
                     (state.request_id, state) for _, state in members if not state.constants.skip_synthesis
                 )
             torch._assert_async(~bad.any(), "YuE2 sampling scores are all -inf")
-            emitted.append(ids)
-            drawn_rows += [row for row, _ in members]
-        out = torch.cat(emitted).to(torch.int32)
-        if drawn_rows == list(range(rows)):
-            token_ids[:, 0] = out
-        else:
-            index = torch.cat([staged[plan[3] : plan[3] + len(plan[2])] for plan in plans])
-            token_ids.view(-1).index_copy_(0, index, out)
+            # Graph replay can overwrite ids. Copy each group to its output rows now.
+            if n == rows:
+                token_ids[:, 0].copy_(ids)
+            else:
+                token_ids[:, 0].index_copy_(0, index, ids.to(token_ids.dtype))
 
         return SamplerOutput(sampled_token_ids=token_ids, logprobs_tensors=None)
 

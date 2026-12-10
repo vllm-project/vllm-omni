@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """V2 batch binding and the AR-to-acoustic lifecycle for YuE2."""
 
+import sys
 from dataclasses import replace
 
 import numpy as np
@@ -342,3 +343,22 @@ def test_other_model_states_preserve_deferred_outputs(mocker, state_cls, idle):
     output = mocker.Mock(spec=AsyncModelRunnerOutput)
     assert runner._finalize_runner_output(output, idle=idle) is output
     output.get_output.assert_not_called()
+
+
+def test_paged_handoff_falls_back_when_cuda_flash_attention_is_unavailable(monkeypatch, mocker):
+    monkeypatch.setitem(sys.modules, "vllm.vllm_flash_attn", None)
+    state = object.__new__(Yue2ModelState)
+    state.model = mocker.Mock()
+    song = mocker.Mock(first_chunk_kv=None, finished=False)
+    state.model._states = {"song": song}
+    state.model.acoustic_retired = set()
+    output = mocker.Mock(
+        spec=Yue2SchedulerOutput,
+        acoustic_kv_bindings={"song": ([0], 4, 2)},
+        acoustic_tails={"song": ([1, 2], False)},
+    )
+
+    state.after_execute_model(output, {"layer": mocker.Mock(is_cuda=True)})
+    assert song.first_chunk_kv is None
+    assert state.model.acoustic_retired == {"song"}
+    state.model.submit_acoustic.assert_called_once_with(song, [1, 2], False)

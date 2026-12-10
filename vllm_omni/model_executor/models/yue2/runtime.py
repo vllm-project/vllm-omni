@@ -244,12 +244,25 @@ class Yue2SchedulerBase(OmniARScheduler):
                     # The next forward consumes ABC_END and emits MUSIC_START.
                     request.yue2_abc_bridge = MUSIC_START if hit_end else ABC_END
                     request.yue2_semantic_phase_args = {**semantic_args, "yue2_prefix_ids": prefix}
+                    if "omni_user_seed" in args:
+                        request.yue2_semantic_phase_args["omni_user_seed"] = args["omni_user_seed"]
                     request.max_tokens = len(abc) + 2 + semantic_args["yue2_max_audio_frames"] + 2
                 else:
                     request.yue2_next_prefix = prefix
             # ABC tokens are an internal phase; no client-visible completion.
             return [], False
         if not is_stale and new_token_ids == [MUSIC_END] and args.get("yue2_skip_synthesis", False):
+            if (parent_id := args.get("yue2_cfg_parent")) is not None:
+                parent = self.requests.get(parent_id)
+                if (
+                    parent is not None
+                    and getattr(parent, "yue2_acoustic_phase", None) is not AcousticPhase.SYNTHESIZING
+                ):
+                    # Both branches must consume EOS on the parent's synthesis handoff step.
+                    self._settle_control_output(
+                        request, new_token_ids, append=request.output_token_ids[-1:] != [MUSIC_END]
+                    )
+                    return [], False
             return super()._update_request_with_output(request, new_token_ids, is_stale=is_stale)
         phase = getattr(request, "yue2_acoustic_phase", None)
         if phase in _DETACHED_ACOUSTIC and not is_stale:
