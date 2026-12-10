@@ -41,14 +41,6 @@ stage_config = (
 # Qwen2.5-Omni with TP=3 needs longer init timeout
 test_params = [(model, stage_config, {"stage_init_timeout": 1200, "init_timeout": 1800}) for model in models]
 
-# Buildkite #21838: CUDA (L4) KV-cache shortage tracked in
-# https://github.com/vllm-project/vllm-omni/issues/10981. CUDA-only via skipif
-# so AMD weekly ROCm / XPU variants still run.
-_SKIP_ISSUE_10981 = pytest.mark.skipif(
-    current_omni_platform.is_cuda(),
-    reason="https://github.com/vllm-project/vllm-omni/issues/10981",
-)
-
 
 def get_question(prompt_type="mix"):
     prompts = {
@@ -60,7 +52,6 @@ def get_question(prompt_type="mix"):
 
 @pytest.mark.slow
 @pytest.mark.omni
-@_SKIP_ISSUE_10981
 @hardware_test(res={"cuda": "L4", "rocm": "MI325", "xpu": "B60"}, num_cards={"cuda": 4, "rocm": 2, "xpu": 2})
 @pytest.mark.parametrize("omni_runner", test_params, indirect=True)
 def test_mix_to_audio(omni_runner, offline_client) -> None:
@@ -92,7 +83,6 @@ def test_mix_to_audio(omni_runner, offline_client) -> None:
 
 @pytest.mark.slow
 @pytest.mark.omni
-@_SKIP_ISSUE_10981
 @hardware_test(res={"cuda": "L4", "rocm": "MI325", "xpu": "B60"}, num_cards={"cuda": 4, "rocm": 2, "xpu": 2})
 @pytest.mark.parametrize("omni_runner", test_params, indirect=True)
 def test_text_to_text(omni_runner, offline_client) -> None:
