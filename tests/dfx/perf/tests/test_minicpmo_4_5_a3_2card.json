@@ -62,7 +62,36 @@
           }
         },
         "percentile-metrics": "ttft,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
-        "require_speculative_stage": 0
+        "require_speculative_stage": 0,
+        "baseline": {
+          "A3": {
+            "request_throughput": [
+              2.0708,
+              7.0498,
+              8.9983
+            ],
+            "audio_throughput": [
+              8.5212,
+              29.9789,
+              39.3167
+            ],
+            "mean_e2el_ms": [
+              492.9813,
+              2448.2558,
+              4087.232
+            ],
+            "mean_audio_ttfp_ms": [
+              256.7297,
+              1401.8303,
+              2707.4887
+            ],
+            "mean_audio_rtf": [
+              0.121,
+              0.6001,
+              0.9755
+            ]
+          }
+        }
       },
       {
         "dataset_name": "seed-tts",

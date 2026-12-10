@@ -2867,3 +2867,44 @@ def test_grouped_reference_setup_preserves_order_and_ownership(capacity):
     before = result[2].flow_cache["estimator_att_cache"].clone()
     result[0].flow_cache["estimator_att_cache"].fill_(123)
     torch.testing.assert_close(result[2].flow_cache["estimator_att_cache"], before, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA prompt history")
+def test_active_prompt_setup_expires_with_the_last_request_prefix():
+    import gc
+    import weakref
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import PromptBackedAttCache
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2WavState
+
+    adapter = BatchedToken2Wav(_FakeToken2Wav(), setup_cache_size=1)
+    prompt = torch.ones(1, 1, 1, 1, 1, 4, 1, device="cuda")
+    base = BatchedToken2WavState({"estimator_att_cache": prompt}, {})
+    key = (("voice-a", "/a.wav"), 0)
+    adapter._remember_setup(key, base, prompt.device)
+    history = PromptBackedAttCache.prepend(prompt, prompt[..., :1, :])
+    request = BatchedToken2WavState({"estimator_att_cache": history}, {}, base.origin_for_history(history))
+    other = BatchedToken2WavState({"estimator_att_cache": prompt.clone()}, {})
+    adapter._remember_setup((("voice-b", "/b.wav"), 0), other, prompt.device)
+    assert len(adapter._setup_cache) == 1 and key not in adapter._setup_cache
+    assert adapter._ready_setup(key) is base
+    assert request.origin_for_history(history) is base
+    assert request.origin_for_history(other.flow_cache["estimator_att_cache"]) is None
+    assert adapter._ready_setup((key[0], 16)) is None
+    held = weakref.ref(base)
+    del base, request
+    gc.collect()
+    assert held() is None and adapter._ready_setup(key) is None
+    assert len(adapter._setup_cache) == 1
+
+
+@pytest.mark.parametrize("lengths", [(5, 5, 5), (5, 2, 4)])
+def test_pad_hidden_rows_preserves_request_order_and_owns_output(lengths):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import _pad_hidden_rows
+
+    rows = [torch.full((1, length, 8), float(index + 1)) for index, length in enumerate(lengths)]
+    out = _pad_hidden_rows(rows, list(lengths))
+    expected = torch.nn.utils.rnn.pad_sequence([row[0] for row in rows], batch_first=True)
+    for row in rows:
+        row.zero_()
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
