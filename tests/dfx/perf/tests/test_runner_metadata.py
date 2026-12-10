@@ -2504,6 +2504,31 @@ def test_response_performance_requires_measurements_not_accuracy(dataset_name):
         assert_result(result, params, 16)
 
 
+@pytest.mark.parametrize(
+    ("factor", "error"),
+    [
+        (None, "Missing real_time_factor"),
+        ({"count": 0, "p90": None}, "not comparable"),
+        ({"count": 1, "p90": None}, "invalid real_time_factor.p90"),
+        ({"count": 1, "p90": float("nan")}, "invalid real_time_factor.p90"),
+        ({"count": 1, "p90": -0.1}, "invalid real_time_factor.p90"),
+    ],
+)
+def test_required_real_time_factor_rejects_unmeasured_results(factor, error):
+    from tests.dfx.perf.scripts.run_benchmark import assert_result
+
+    result = _response_performance_result("omni-duplex-eval")
+    if factor is not None:
+        result["real_time_factor"] = factor
+    params = {
+        "dataset_name": "omni-duplex-eval",
+        "duplex_performance_only": True,
+        "required_duplex_metrics": ["real_time_factor"],
+    }
+    with pytest.raises(AssertionError, match=error):
+        assert_result(result, params, 16)
+
+
 def _qwen3_joint_result(dataset):
     from pathlib import Path
 
@@ -2513,6 +2538,9 @@ def _qwen3_joint_result(dataset):
     result = _response_performance_result(params["dataset_name"])
     result["completed"] = count
     for metric in params.get("required_duplex_metrics", []):
+        if metric == "real_time_factor":
+            result[metric] = {"count": count, "p90": 0.1}
+            continue
         result[f"num_{metric}_samples"] = count
         for stat in ("mean", "median", "p99"):
             result[f"{stat}_{metric}"] = 0.1

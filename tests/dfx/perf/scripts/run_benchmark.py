@@ -898,6 +898,16 @@ def assert_result(
 
     assert_duplex_artifact_publication(result, params, num_prompt)
     for metric in params.get("required_duplex_metrics", []):
+        if metric == "real_time_factor":
+            factor = result.get(metric)
+            assert isinstance(factor, dict), "Missing real_time_factor in benchmark result"
+            count = factor.get("count")
+            assert isinstance(count, int) and not isinstance(count, bool) and count > 0, (
+                "real_time_factor is not comparable: no measured replies with at least two PCM packets"
+            )
+            p90 = factor.get("p90")
+            assert _is_finite_number(p90) and p90 >= 0, "Missing or invalid real_time_factor.p90"
+            continue
         count = result.get(f"num_{metric}_samples")
         assert isinstance(count, int) and not isinstance(count, bool) and count > 0, f"No measured {metric} samples"
         for stat in ("mean", "median", "p99"):

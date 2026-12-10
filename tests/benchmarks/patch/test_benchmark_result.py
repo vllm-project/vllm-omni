@@ -326,6 +326,8 @@ def test_benchmark_result_reports_client_audio_icl(monkeypatch, selected):
 
 
 def test_benchmark_result_flattens_duplex_per_response_latency(monkeypatch):
+    from tests.dfx.perf.scripts.run_benchmark import assert_result
+
     request_metrics = [
         {
             "response_id": "r1",
@@ -334,6 +336,7 @@ def test_benchmark_result_flattens_duplex_per_response_latency(monkeypatch):
             "client_ttft_ms": 300.0,
             "client_ttfp_ms": 500.0,
             "client_rtf": 0.5,
+            "real_time_factor": 0.0,
             "busy_rtf": 0.2,
             "stall_ratio": 0.1,
         },
@@ -344,6 +347,7 @@ def test_benchmark_result_flattens_duplex_per_response_latency(monkeypatch):
             "client_ttft_ms": 320.0,
             "client_ttfp_ms": 700.0,
             "client_rtf": 0.7,
+            "real_time_factor": None,
             "busy_rtf": 0.4,
             "stall_ratio": 0.3,
         },
@@ -393,6 +397,8 @@ def test_benchmark_result_flattens_duplex_per_response_latency(monkeypatch):
     saved_result = json.loads(json.dumps(result, allow_nan=False))
     assert saved_result["max_output_tokens_per_s"] is None
     assert saved_result["request_audio_metrics"] == [None]
+    assert saved_result["real_time_factor"] == {"count": 1, "p50": 0.0, "p90": 0.0, "p99": 0.0, "max": 0.0}
+    assert_result(saved_result, {"required_duplex_metrics": ["real_time_factor"]}, 1)
     assert saved_result["num_duplex_client_ttfp_ms_samples"] == 2
     assert saved_result["mean_duplex_client_ttfp_ms"] == pytest.approx(600.0)
     assert saved_result["num_duplex_client_rtf_samples"] == 2

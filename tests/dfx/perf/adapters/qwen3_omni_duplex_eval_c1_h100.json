@@ -49,9 +49,11 @@
   "benchmark_overrides": {
     "required_duplex_metrics": {
       "expected": [
+        "real_time_factor",
         "duplex_busy_rtf"
       ],
       "value": [
+        "real_time_factor",
         "duplex_client_rtf",
         "duplex_client_ttfp_ms",
         "duplex_client_ttft_ms"

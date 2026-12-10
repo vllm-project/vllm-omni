@@ -92,7 +92,8 @@ four recent frames per VAD utterance. For Qwen, compare `real_time_factor.p90` a
 with at least two PCM packets contributes one value: the time from receiving
 its first packet to receiving its last, divided by the audio duration before
 the last packet. The per-response JSON includes both packet times relative to
-replay start and the PCM duration used. This measures delivery once speech has
+replay start and the PCM duration used. The GPU comparison requires at least
+one measured reply and a finite, nonnegative P90. This measures delivery once speech has
 started. Client TTFT/TTFP also depend on when each server emits `response.created`.
 
 For native MiniCPM, SGLang measures how often a model unit finishes late. The

@@ -241,6 +241,7 @@ def test_h100_adapter_keeps_cuda_mark(name):
             [16],
         )
         assert params["required_duplex_metrics"] == [
+            "real_time_factor",
             "duplex_client_rtf",
             "duplex_client_ttfp_ms",
             "duplex_client_ttft_ms",
