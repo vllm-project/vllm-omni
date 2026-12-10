@@ -452,10 +452,27 @@ async def _duplex_thinker_cache_stats(runtime) -> dict[str, float]:
     return stats
 
 
+async def _next_thinker_cache_stats(runtime, previous_queries: float) -> dict[str, float]:
+    deadline = asyncio.get_running_loop().time() + 5
+    while True:
+        stats = await _duplex_thinker_cache_stats(runtime)
+        if stats["queries"] > previous_queries:
+            return stats
+        if asyncio.get_running_loop().time() >= deadline:
+            pytest.fail(f"Thinker cache queries did not advance beyond {previous_queries}: {stats}")
+        await asyncio.sleep(0.1)
+
+
 async def _run_duplex_history(
-    runtime, log_path: Path, *, direct_append: bool = False, full_history: bool = False, explicit_cap: bool = False
+    runtime,
+    log_path: Path,
+    *,
+    direct_append: bool = False,
+    full_history: bool = False,
+    explicit_cap: bool = False,
+    check_cache_reuse: bool = False,
 ) -> list[dict[str, float]]:
-    cache_stats = [await _duplex_thinker_cache_stats(runtime)]
+    cache_stats = [await _duplex_thinker_cache_stats(runtime)] if check_cache_reuse else []
     async with _duplex_recorded_session(runtime, log_path, instructions=_DUPLEX_SHORT_INSTRUCTIONS, vad=False) as (
         ws,
         events,
@@ -467,7 +484,8 @@ async def _run_duplex_history(
         successful_turns = _DUPLEX_AUDIO_HISTORY_LIMIT if explicit_cap else 6
         for turn in range(successful_turns):
             cursor = len(events)
-            await _duplex_send_pcm(ws, pcm, trailing_silence=False)
+            pace_input = turn < 2 and (check_cache_reuse or direct_append)
+            await _duplex_send_pcm(ws, pcm, paced=pace_input, trailing_silence=False)
             await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
             await ws.send(json.dumps({"type": "response.create"}))
             await _duplex_receive_until(
@@ -523,7 +541,8 @@ async def _run_duplex_history(
             assert ack["item_id"] == f"item_{response_id}"
             assert ack["committed_ms"] == ack["playback"]["sent_ms"] == played_ms
             assert ack["history_committed"] is True
-            cache_stats.append(await _duplex_thinker_cache_stats(runtime))
+            if check_cache_reuse and turn < 2:
+                cache_stats.append(await _next_thinker_cache_stats(runtime, cache_stats[-1]["queries"]))
         if explicit_cap:
             rejected_id, retry_id = await _reject_fifth_audio_and_retry(ws, events, pcm)
             response_ids.append(retry_id)
@@ -916,7 +935,7 @@ class TestQwen3OmniDuplexPlayback:
     def test_mixed_image_audio_history_pruning(self, qwen_duplex_server, tmp_path: Path):
         # A history view forces full snapshots while retaining the recent
         # policy's four audio turns. APC stays enabled for the reuse check.
-        stats = asyncio.run(_run_duplex_history(qwen_duplex_server, tmp_path / "events.json"))
+        stats = asyncio.run(_run_duplex_history(qwen_duplex_server, tmp_path / "events.json", check_cache_reuse=True))
         # Six turns preserve multimodal history, then prune its oldest turn.
         # The helper checks audio, transcript and the exact submitted history;
         # require substantial reuse of turn one's prompt on turn two, rather
