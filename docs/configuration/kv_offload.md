@@ -134,7 +134,7 @@ request lifecycle and two-level cooperation.
 
 The original adapter integration used vLLM `0.33.0` at source revision
 `4ba787ec9959e566d3b587a796dff07673324da5` and Mooncake `0.3.12.post1`.
-This source checkout requires vLLM `0.34.0`; use the matching runtime from the
+This source checkout requires vLLM `0.35.0`; use the matching runtime from the
 [installation guide](../getting_started/installation/README.md). Revalidate the
 metadata and worker lookup integration when upgrading vLLM. CPU regression tests
 and native host-memory Store tests do not validate GPU transfers or the complete
@@ -290,7 +290,7 @@ and chunked-prefill cases, corrupted/missing objects, failure recovery, and
 request cleanup. Confirm the restored row positions and resulting Talker inputs
 as well as text/audio output; matching text alone cannot validate HS restoration.
 
-The vLLM `0.34.0` scheduler passes a request list to the save hook. The CPU
+The vLLM `0.35.0` scheduler passes a request list to the save hook. The CPU
 regression below exercises the real `build_connector_meta()` entry point with
 both a local hit and an external hit. It checks that only the newly computed
 complete blocks are scheduled for saving, including a case with no new block:
@@ -354,4 +354,4 @@ deployment overrides, and actual test results together. After changing the
 native scheduler or worker integration, rerun the native and full-pipeline
 checks on that runtime. Earlier vLLM `0.33.0` results remain evidence for that
 environment; the CPU save-hook regression alone does not establish GPU
-correctness or performance on vLLM `0.34.0`.
+correctness or performance on vLLM `0.35.0`.
