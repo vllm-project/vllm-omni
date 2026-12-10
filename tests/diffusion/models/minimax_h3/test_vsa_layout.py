@@ -584,7 +584,13 @@ def test_omni_sm120_missing_flashinfer_has_actionable_error(monkeypatch):
 
 
 @pytest.mark.parametrize("size, rate", [(64, 0.8), (128, 0.9)])
-def test_ascend_vsa_routes_checkpoint_geometry(monkeypatch, size, rate):
+@pytest.mark.parametrize("precision, backend", [(None, None), ("bf16", "cann"), ("fp16", "eagle")])
+def test_ascend_vsa_routes_checkpoint_geometry(monkeypatch, size, rate, precision, backend):
+    for name, option in (("FASTH3_ASCEND_PRECISION", precision), ("FASTH3_ASCEND_BSA_BACKEND", backend)):
+        if option is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, option)
     monkeypatch.setenv("FASTH3_ASCEND_EXPERIMENT", "vsa")
     module = types.ModuleType("mindiesd")
     calls = {}
@@ -603,6 +609,8 @@ def test_ascend_vsa_routes_checkpoint_geometry(monkeypatch, size, rate):
         vsa_h3_ref_policy="p2_multi_region" if size == 128 else None,
     )
     assert _h3_impl().forward_npu(x, x, x, metadata) is x
+    assert calls["precision"] == (precision or "mix")
+    assert calls["bsa_backend"] == (backend or "cann")
     assert calls["tile_shape"] == (4, 4, size // 16)
     assert calls["sparsity"] == rate
     torch.testing.assert_close(calls["gate_compress"], x)

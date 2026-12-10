@@ -207,6 +207,8 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
                 video_regions=regions,
                 tile_shape=(4, 4, 4) if block_size == 64 else (4, 4, 8),
                 mode="vsa" if provider == "vsa09" else provider,
+                precision=os.environ.get("FASTH3_ASCEND_PRECISION", "mix"),
+                bsa_backend=os.environ.get("FASTH3_ASCEND_BSA_BACKEND", "cann"),
                 scale=self.softmax_scale,
                 sparsity=0.9 if provider == "vsa09" and sparsity is None else sparsity,
                 reference_keep_rate=attn_metadata.extra.get("vsa_h3_ref_keep_rate"),
