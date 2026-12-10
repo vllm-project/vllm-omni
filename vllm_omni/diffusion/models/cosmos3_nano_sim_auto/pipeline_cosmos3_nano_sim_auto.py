@@ -22,8 +22,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Any, ClassVar
 
@@ -475,14 +477,50 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
         num_frames: int,
     ) -> torch.Tensor:
         """Encode one media field of every camera independently: ``[1, C, V*T_lat, h, w]``."""
-        latents = []
+        values = []
         for view in views:
             value = self._view_value(view, field)
             if value is None:
                 raise ValueError(f"Camera {view['camera_key']!r} is missing {field} input.")
+            values.append(value)
+
+        dtype = self.dtype
+
+        def prepare_pixels(value: Any) -> torch.Tensor:
             frames = media_to_uint8_cthw(value, height=height, width=width, max_frames=num_frames)
             frames = _pad_multiview_view_video(frames, num_frames=num_frames, height=height, width=width)
-            latents.append(self._encode_video_tensor(uint8_cthw_to_normalized_5d(frames, dtype=self.dtype)))
+            return uint8_cthw_to_normalized_5d(frames, dtype=dtype)
+
+        device = torch.device(self.device)
+        if (
+            device.type == "cuda"
+            and len(values) > 1
+            and all(not isinstance(value, torch.Tensor) or value.device.type == "cpu" for value in values)
+        ):
+            # Match multiview VAE preparation: FFmpeg must avoid preexec_fn
+            # when video paths are decoded from a background thread.
+            os.environ.setdefault("IMAGEIO_FFMPEG_NO_PREVENT_SIGINT", "1")
+
+            @torch.inference_mode()
+            def prepare_pinned_pixels(value: Any) -> torch.Tensor:
+                pixels = prepare_pixels(value)
+                with torch.accelerator.device_index(device.index):
+                    return pixels.pin_memory()
+
+            # Keep one camera ahead and enqueue VAE work in order on the
+            # caller's stream. The pinned input enables nonblocking H2D.
+            latents = []
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="sim_auto_pixels") as pool:
+                remaining = iter(values)
+                pending = pool.submit(prepare_pinned_pixels, next(remaining))
+                for value in remaining:
+                    pixels = pending.result()
+                    pending = pool.submit(prepare_pinned_pixels, value)
+                    latents.append(self._encode_video_tensor(pixels))
+                latents.append(self._encode_video_tensor(pending.result()))
+        else:
+            latents = [self._encode_video_tensor(prepare_pixels(value)) for value in values]
+
         lengths = {int(latent.shape[2]) for latent in latents}
         if len(lengths) != 1:
             raise ValueError(f"Per-camera VAE encodes have unequal latent lengths: {lengths}.")
