@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+from multiprocessing import Pipe
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_instance import (
+    _connector,
+    _consume,
+    _ProducerRuntime,
+    _publish,
+    _receive,
+    _send,
+)
+
+pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
+
+
+def test_ec_round_trip_preserves_frame_and_request_boundaries(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "vllm.platforms.current_platform", SimpleNamespace(device_type="cpu", is_cuda_alike=lambda: False)
+    )
+    producer = _connector(str(tmp_path), "ec_producer")
+    consumer = _connector(str(tmp_path), "ec_consumer")
+    audio = torch.arange(24, dtype=torch.bfloat16).view(3, 8)
+    video = torch.ones(64, 8, dtype=torch.bfloat16)
+    output = ([video, video + 1], [None, audio, audio[:0]])
+    descriptor = _publish(producer, output)
+    assert producer.has_cache_item(descriptor[0])
+    reader, writer = Pipe(duplex=False)
+    with reader, writer:
+        _send(writer, descriptor)
+        frames, requests = _consume(consumer, tmp_path, _receive(reader))
+    assert len(frames) == 2 and len(requests) == 3 and requests[0] is None
+    for expected, actual in zip([*output[0], *output[1][1:]], [*frames, *requests[1:]], strict=True):
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_encoder_tracks_streaming_history_per_session():
+    encoder = object.__new__(_ProducerRuntime)
+    encoder.sessions = {}
+
+    def encode(requests):
+        for request in requests:
+            history = request.state.audio_past_key_values or []
+            request.state.audio_past_key_values = [*history, request.batch_feature["tag"]]
+        return [r.state.audio_past_key_values for r in requests]
+
+    encoder._stage_audio_embeddings_batch = encode
+    assert encoder.dispatch("audio", [("a", 0, {"tag": 1}), ("b", 0, {"tag": 2})]) == [[1], [2]]
+    assert encoder.dispatch("audio", [("b", 1, {"tag": 3}), ("a", 1, {"tag": 4})]) == [[2, 3], [1, 4]]
+    assert encoder.dispatch("audio", [("a", 0, {"tag": 5})]) == [[5]]
+    with pytest.raises(KeyError):
+        encoder.dispatch("audio", [("unknown", 1, {"tag": 6})])

@@ -1,0 +1,9 @@
+base_config: minicpmo_4_5.yaml
+platforms:
+  cuda:
+    stages:
+      - stage_id: 0
+        hf_overrides_defaults:
+          vision_cuda_graph: true
+          duplex_overlap_encoders: true
+          duplex_encoder_instance: true
