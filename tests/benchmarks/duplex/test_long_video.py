@@ -382,8 +382,9 @@ def test_request_timeout_marks_failure_and_joins_cleanup(tmp_path, monkeypatch):
     assert cleaned == [True]
 
 
-@pytest.mark.parametrize("stats_reply", ["missing", "error", "disconnect", "ok", "deadline", "cancel"])
-def test_completed_answer_survives_session_stats_failure(tmp_path, monkeypatch, stats_reply):
+def _long_video_session(
+    tmp_path, monkeypatch, *, stats_reply="ok", close_ack=True, final_close=None, step_timeout_s=1, total_timeout_s=5
+):
     from functools import partialmethod
     from types import SimpleNamespace
 
@@ -399,10 +400,12 @@ def test_completed_answer_survives_session_stats_failure(tmp_path, monkeypatch, 
     monkeypatch.setattr(
         DuplexClient,
         "get_session_stats",
-        partialmethod(DuplexClient.get_session_stats, timeout_s=2 if stats_reply in {"deadline", "cancel"} else 0.05),
+        partialmethod(DuplexClient.get_session_stats, timeout_s=0.05 if stats_reply == "missing" else 2),
     )
     commands = []
-    sample = LongVideoSampleRequest(prompt="", prompt_len=0, expected_output_len=0, case=case, output_dir=tmp_path)
+    sample = LongVideoSampleRequest(
+        prompt="", prompt_len=0, expected_output_len=0, case=case, output_dir=tmp_path, timeout_s=step_timeout_s
+    )
 
     async def exercise():
         stats_requested = asyncio.Event()
@@ -420,7 +423,7 @@ def test_completed_answer_survives_session_stats_failure(tmp_path, monkeypatch, 
                                     "id": "stats-test",
                                     "capabilities": {
                                         "optional_input_modalities": ["video", "text"],
-                                        "supports_session_stats": True,
+                                        "supports_session_stats": stats_reply != "disabled",
                                     },
                                 },
                             }
@@ -428,12 +431,19 @@ def test_completed_answer_survives_session_stats_failure(tmp_path, monkeypatch, 
                     )
                 elif event["type"] == "input_audio_buffer.commit":
                     rid = f"response-{len(commands)}"
-                    for reply in [
-                        {"type": "response.created", "response": {"id": rid}},
-                        {"type": "response.output_text.delta", "response_id": rid, "delta": "C"},
-                        {"type": "response.done", "response": {"id": rid, "status": "completed"}},
-                    ]:
-                        await socket.send(json.dumps(reply))
+                    final = "conversation.item.create" in commands
+                    await socket.send(json.dumps({"type": "response.created", "response": {"id": rid}}))
+                    await socket.send(
+                        json.dumps({"type": "response.output_text.delta", "response_id": rid, "delta": "C"})
+                    )
+                    if final and final_close == "before_done":
+                        await socket.send(json.dumps({"type": "session.closed"}))
+                        continue
+                    await socket.send(
+                        json.dumps({"type": "response.done", "response": {"id": rid, "status": "completed"}})
+                    )
+                    if final and final_close == "after_done":
+                        await socket.send(json.dumps({"type": "session.closed"}))
                 elif event["type"] == "session.stats.get":
                     stats_requested.set()
                     if stats_reply == "error":
@@ -441,8 +451,7 @@ def test_completed_answer_survives_session_stats_failure(tmp_path, monkeypatch, 
                             json.dumps(
                                 {
                                     "type": "error",
-                                    "related_event_id": event["event_id"],
-                                    "error": {"message": "stats unavailable"},
+                                    "error": {"event_id": event["event_id"], "message": "stats unavailable"},
                                 }
                             )
                         )
@@ -458,7 +467,7 @@ def test_completed_answer_survives_session_stats_failure(tmp_path, monkeypatch, 
                                 }
                             )
                         )
-                elif event["type"] == "session.close":
+                elif event["type"] == "session.close" and close_ack:
                     await socket.send(json.dumps({"type": "session.closed"}))
 
         async with websockets.serve(handler, "127.0.0.1", 0) as server:
@@ -476,7 +485,7 @@ def test_completed_answer_survives_session_stats_failure(tmp_path, monkeypatch, 
                     MixRequestFuncOutput(),
                     headers={},
                     pbar=None,
-                    total_timeout_s=0.5 if stats_reply == "deadline" else 5,
+                    total_timeout_s=total_timeout_s,
                 )
             )
             if stats_reply == "cancel":
@@ -484,6 +493,14 @@ def test_completed_answer_survives_session_stats_failure(tmp_path, monkeypatch, 
                 task.cancel()
             return await task
 
+    return exercise, sample, commands
+
+
+@pytest.mark.parametrize("stats_reply", ["missing", "error", "disconnect", "ok", "deadline", "cancel"])
+def test_completed_answer_survives_session_stats_failure(tmp_path, monkeypatch, stats_reply):
+    exercise, sample, commands = _long_video_session(
+        tmp_path, monkeypatch, stats_reply=stats_reply, total_timeout_s=0.5 if stats_reply == "deadline" else 5
+    )
     if stats_reply == "cancel":
         with pytest.raises(asyncio.CancelledError):
             asyncio.run(exercise())
@@ -503,7 +520,55 @@ def test_completed_answer_survives_session_stats_failure(tmp_path, monkeypatch, 
     assert report["completed"] == report["valid_answers"] == report["correct"] == 1
     saved = json.loads((tmp_path / "ovo-bench/0000-37/result.json").read_text())
     assert saved.get("session_stats_error") == result.get("session_stats_error")
+    assert bool(saved.get("post_answer_timeout")) == (stats_reply == "deadline")
     assert (tmp_path / "ovo-bench/0000-37/.done").is_file()
+
+
+@pytest.mark.parametrize("final_close, correct", [("before_done", 0), ("after_done", 1)])
+def test_score_when_final_response_and_close_arrive_together(tmp_path, monkeypatch, final_close, correct):
+    exercise, sample, _ = _long_video_session(tmp_path, monkeypatch, final_close=final_close)
+    output = asyncio.run(exercise())
+    assert output.success == bool(correct)
+    assert output.generated_text == ("C" if correct else "")
+    assert finalize_long_video([sample], [output])["correct"] == correct
+
+
+@pytest.mark.parametrize("method", ["append_audio", "commit", "send"])
+def test_step_timeout_includes_websocket_sends(tmp_path, monkeypatch, method):
+    from vllm_omni.clients.duplex import DuplexClient
+
+    send = getattr(DuplexClient, method)
+
+    async def delay(self, *args, **kwargs):
+        if method != "send" or args[0]["type"] == "conversation.item.create":
+            await asyncio.sleep(0.15)
+        return await send(self, *args, **kwargs)
+
+    monkeypatch.setattr(DuplexClient, method, delay)
+    exercise, _, commands = _long_video_session(tmp_path, monkeypatch, step_timeout_s=0.05)
+    output = asyncio.run(exercise())
+    assert output.timed_out and not output.success
+    assert commands.count("input_audio_buffer.commit") == (1 if method == "send" else 0)
+    assert "session.close" in commands
+
+
+@pytest.mark.parametrize("stats_reply", ["ok", "disabled", "error"])
+def test_close_timeout_preserves_answer_and_stats_outcome(tmp_path, monkeypatch, stats_reply):
+    exercise, sample, commands = _long_video_session(
+        tmp_path, monkeypatch, stats_reply=stats_reply, close_ack=False, total_timeout_s=0.5
+    )
+    output = asyncio.run(exercise())
+    assert output.success and not output.timed_out
+    assert finalize_long_video([sample], [output])["correct"] == 1
+    saved = json.loads((tmp_path / "ovo-bench/0000-37/result.json").read_text())
+    assert 0 <= saved["query_ttft_ms"] <= saved["query_completion_ms"]
+    assert commands[-1] == "session.close"
+    assert ("session.stats.get" in commands) == (stats_reply != "disabled")
+    assert saved["post_answer_timeout"]
+    if stats_reply == "error":
+        assert "stats unavailable" in saved["session_stats_error"]
+    else:
+        assert "session_stats_error" not in saved
 
 
 @pytest.mark.parametrize("dataset", ["ovo-bench", "videomme-streaming"])

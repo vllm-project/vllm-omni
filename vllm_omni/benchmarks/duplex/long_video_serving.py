@@ -101,7 +101,7 @@ async def request_long_video(request, output, *, headers, pbar, total_timeout_s:
         )
     except TimeoutError:
         if result:
-            result["session_stats_error"] = "TimeoutError: request deadline expired while collecting session stats"
+            result["post_answer_timeout"] = True
         else:
             output.timed_out = True
             output.error = traceback.format_exc()

@@ -1120,9 +1120,11 @@ soundtrack; compare scores only under matching conditions.
 The saved benchmark JSON includes `long_video_qa`, shared duplex metrics and
 per-question results, including `input_frame_timestamps_s` for the selected frames.
 Optional session statistics are collected after the final answer completes.
-If statistics collection fails or reaches the request deadline, the completed
-answer and its client-measured timings are retained, with the failure recorded
-in `session_stats_error`. Unavailable server metrics remain unmeasured.
+If the whole-request deadline expires after the final answer, the result retains
+the answer and its client timings and records `post_answer_timeout: true`.
+The optional `session_stats_error` field records failures or interruptions during
+statistics collection. A timeout while closing the session preserves any statistics
+already collected.
 Shared server timing fields remain unmeasured when the
 server supplies no timing snapshots for text-only observations.
 The standard serve-bench TTFT statistics aggregate each session's mean of
@@ -1134,7 +1136,8 @@ distributions for final-question latency; their per-question values are
 question is submitted; session elapsed time includes real-time playback.
 `pacing_max_lag_s` reports accumulated observation delay.
 `--omni-request-timeout-s` bounds the entire replay, including preparation;
-`--long-video-timeout-s` bounds each observation and question. Audio RTF is
+`--long-video-timeout-s` covers frame encoding, WebSocket sends and the wait for
+`response.done` within each observation or question. Audio RTF is
 unmeasured in this text-output protocol. Answers must contain one option
 letter; failed requests and invalid answers count as wrong.
 

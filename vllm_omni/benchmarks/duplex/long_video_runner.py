@@ -94,8 +94,6 @@ async def replay_video(
     if extra_body.get("auto_response", False) is not False:
         raise ValueError("Visual-session QA requires explicit commits: auto_response must be false")
     collector = EventCollector()
-    condition = asyncio.Condition()
-    completed: list[str] = []
     config = SessionConfig(
         modalities=("text",),
         auto_response=False,
@@ -113,22 +111,25 @@ async def replay_video(
             raise ValueError("Visual-session QA requires a session accepting video without mandatory audio")
         client.attach_event_collector(collector)
 
+        # Each explicit commit has one response, and steps run serially.
+        response_done: asyncio.Future[str] | None = None
+
         async def consume() -> None:
             async for event in client.events():
-                async with condition:
-                    collector.add(event)
-                    if event.type == "response.done" and event.response_id:
-                        if cast(dict[str, Any], event.raw["response"])["status"] != "completed":
-                            raise RuntimeError(f"Observation failed: {event.raw}")
-                        completed.append(event.response_id)
-                    if event.type == "error":
-                        raise RuntimeError(str(event.raw))
-                    condition.notify_all()
+                collector.add(event)
+                if event.type == "response.done" and event.response_id:
+                    if cast(dict[str, Any], event.raw["response"])["status"] != "completed":
+                        raise RuntimeError(f"Observation failed: {event.raw}")
+                    if response_done is not None and not response_done.done():
+                        response_done.set_result(event.response_id)
+                if event.type == "error":
+                    raise RuntimeError(str(event.raw))
 
         reader = asyncio.create_task(consume())
 
         async def step(frame: Path, query: str | None = None) -> str:
-            count = len(completed)
+            nonlocal response_done
+            response_done = asyncio.get_running_loop().create_future()
             encoded = await asyncio.to_thread(lambda: base64.b64encode(frame.read_bytes()).decode("ascii"))
             if query is not None:
                 await client.send(
@@ -143,23 +144,12 @@ async def replay_video(
                 )
             await client.append_audio(b"", video_frames=[encoded])
             await client.commit(create_response=True)
-
-            async def wait_done() -> None:
-                async with condition:
-                    await condition.wait_for(lambda: len(completed) > count)
-
-            waiter = asyncio.create_task(wait_done())
-            try:
-                done, _ = await asyncio.wait({reader, waiter}, timeout=timeout_s, return_when=asyncio.FIRST_COMPLETED)
-                if reader in done:
-                    reader.result()
-                    raise RuntimeError("Session reader ended before response.done")
-                if waiter not in done:
-                    raise TimeoutError("Observation did not reach response.done")
-                return completed[-1]
-            finally:
-                waiter.cancel()
-                await asyncio.gather(waiter, return_exceptions=True)
+            await asyncio.wait((reader, response_done), return_when=asyncio.FIRST_COMPLETED)
+            # A final response and a session close can arrive in the same read.
+            if response_done.done():
+                return response_done.result()
+            reader.result()
+            raise RuntimeError("Session reader ended before response.done")
 
         started = time.monotonic()
         lags: list[float] = []
@@ -168,10 +158,10 @@ async def replay_video(
                 target = started + timestamp
                 await asyncio.sleep(max(0, target - time.monotonic()))
                 lags.append(max(0, time.monotonic() - target))
-                await step(frame)
+                await asyncio.wait_for(step(frame), timeout=timeout_s)
             await asyncio.sleep(max(0, started + prepared.duration_s - time.monotonic()))
             question_sent = time.monotonic()
-            response_id = await step(prepared.frames[-1], case.prompt)
+            response_id = await asyncio.wait_for(step(prepared.frames[-1], case.prompt), timeout=timeout_s)
             question_done = time.monotonic()
             first_text = next(
                 (
@@ -219,6 +209,9 @@ async def replay_video(
                         session_id=client.session_id,
                         session_stats=stats,
                     )
+                except asyncio.CancelledError:
+                    result["session_stats_error"] = "Session statistics collection was interrupted"
+                    raise
                 except Exception as exc:
                     result["session_stats_error"] = f"{type(exc).__name__}: {str(exc) or 'session.stats.get failed'}"
                 else:
