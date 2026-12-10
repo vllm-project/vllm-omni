@@ -53,6 +53,7 @@ class FullDuplexBenchSampleRequest(SampleRequest):
     mix: str = MIX_QUESTION
     turn_detection: str = TURN_DETECTION_NONE
     instructions: str | None = DEFAULT_INSTRUCTIONS
+    save_conversation_audio: bool = False
 
 
 def _runner_sample(source: FullDuplexBenchSample, audio: FullDuplexBenchInput) -> DuplexSample:
@@ -112,6 +113,7 @@ def get_full_duplex_bench_samples(args: argparse.Namespace) -> list[SampleReques
                     response_root=root,
                     ref_audio=reference,
                     turn_detection=args.fdb_turn_detection,
+                    save_conversation_audio=getattr(args, "fdb_save_conversation_audio", False),
                     instructions=(
                         DEFAULT_INSTRUCTIONS if args.fdb_instructions is None else args.fdb_instructions or None
                     ),

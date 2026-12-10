@@ -268,6 +268,11 @@ def add_full_duplex_bench_cli_args(parser: argparse.ArgumentParser) -> None:
         "--fdb-instructions",
         help="Session system prompt. Defaults to the native-duplex prompt; pass '' to use the server default.",
     )
+    group.add_argument(
+        "--fdb-save-conversation-audio",
+        action="store_true",
+        help="Save aligned user, assistant, and stereo conversation WAVs for Full-Duplex-Bench.",
+    )
 
 
 def add_duplex_cli_args(parser: argparse.ArgumentParser) -> None:

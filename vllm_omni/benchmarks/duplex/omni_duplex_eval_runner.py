@@ -53,6 +53,7 @@ from vllm_omni.experimental.fullduplex.client import (
 if TYPE_CHECKING:
     from vllm_omni.clients.duplex import EventCollector
 
+from .conversation_audio import ConversationAudio
 from .omni_duplex_eval_clock import extract_timed_chunks, extract_timed_sentences, has_response_chunks
 from .omni_duplex_eval_media import (
     iter_av_units,
@@ -139,6 +140,7 @@ class GenerateSampleResult:
     audio_pcm: bytes = field(default=b"", repr=False)
     audio_sample_rate: int = 24_000
     error: str = ""
+    conversation_audio: ConversationAudio | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -255,6 +257,8 @@ def write_sample_result(result: GenerateSampleResult) -> None:
     # A result directory can be reused by the standalone generator. Do not
     # leave an older audio artifact beside a newly published LISTEN result.
     _write_result_audio(result, output.with_suffix(".wav"))
+    if result.conversation_audio is not None:
+        result.conversation_audio.write(output)
     # Publish the judge-visible JSON last. A failed write cannot leave a partial
     # response that the evaluator would mistake for a complete sample.
     meta_path.write_text(json.dumps(result.metadata, indent=2), encoding="utf-8")
@@ -985,6 +989,7 @@ async def generate_sample(
     unit_ms: int = 1000,
     prepared: PreparedSample | None = None,
     defer_artifacts: bool = False,
+    save_conversation_audio: bool = False,
     additional_headers: dict[str, str] | None = None,
     extra_body: dict[str, object] | None = None,
     instructions: str | None = DEFAULT_INSTRUCTIONS,
@@ -1006,6 +1011,8 @@ async def generate_sample(
     """
     if pace not in {"realtime", "as-fast-as-possible"}:
         raise ValueError("pace must be realtime or as-fast-as-possible")
+    if save_conversation_audio and pace != "realtime":
+        raise ValueError("conversation audio requires real-time input replay")
     if turn_detection not in TURN_DETECTION_MODES:
         raise ValueError(f"turn_detection must be one of {TURN_DETECTION_MODES}")
     if mix not in MIX_MODES:
@@ -1217,6 +1224,24 @@ async def generate_sample(
     meta["unfinished_response_ids"] = sorted(set(client.events.response_ids) - finished)
     meta["response_terminals"] = response_terminals
     output_audio_pcm = client.events.audio_bytes()
+    conversation_audio = None
+    if save_conversation_audio and stream_start is not None and not errors:
+        conversation_audio = ConversationAudio(
+            user_pcm=prepared.pcm,
+            user_sample_rate=PCM16_SAMPLE_RATE,
+            output_sample_rate=client.events.output_sample_rate_hz,
+            packets=tuple(
+                (received_at - stream_start, event)
+                for event, received_at in zip(events, client.events.event_received_at_s, strict=True)
+                if received_at >= stream_start
+                and event.get("type") in {"response.output_audio.delta", "response.audio.delta"}
+            ),
+        )
+        meta["conversation_playback"] = {
+            "origin": "input_replay_start",
+            "policy": "immediate_start_fifo",
+            "channels": ["user", "assistant"],
+        }
     result = GenerateSampleResult(
         output=output,
         request_metrics=[_with_sample_identity(metric, sample) for metric in bundle.request_metrics],
@@ -1230,6 +1255,7 @@ async def generate_sample(
         audio_pcm=output_audio_pcm,
         audio_sample_rate=client.events.output_sample_rate_hz,
         error="; ".join(errors),
+        conversation_audio=conversation_audio,
     )
     if not defer_artifacts:
         write_sample_result(result)

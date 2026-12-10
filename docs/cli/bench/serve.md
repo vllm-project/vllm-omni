@@ -466,6 +466,15 @@ per-response RTF use the backend-provided response metrics when present;
 separately named `duplex_client_*` and `duplex_stream_*` fields retain
 client-observed timing.
 
+Pass `--fdb-save-conversation-audio` to also save three synchronized PCM16 WAVs
+for each successful session. The `.user.wav` track starts at input replay time,
+and the `.assistant.wav` track queues PCM using client receive timestamps.
+The `.conversation.wav` file places the user on the left and the assistant on
+the right. The headless replay starts the assistant at its first audio packet
+and preserves underrun gaps and overlapping speech. It plays received audio
+in order without device buffering or cancellation-driven queue truncation.
+Rendering takes place after the benchmark timing window.
+
 For a controlled MiniCPM-o comparison, pass one shared sampling object to both
 backends:
 

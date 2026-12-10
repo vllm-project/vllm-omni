@@ -199,7 +199,7 @@ def test_prepared_audio_has_no_video_frames(tmp_path: Path):
 @pytest.mark.asyncio
 async def test_native_replay_maps_metrics_and_publishes_artifacts(tmp_path: Path, monkeypatch):
     _v15_sample(tmp_path / "dataset", "talking_to_other", "1")
-    args = _args(tmp_path, "--fdb-subsets", "talking_to_other")
+    args = _args(tmp_path, "--fdb-subsets", "talking_to_other", "--fdb-save-conversation-audio")
     preprocess_serve_args(args)
     sample = patch.get_samples(args, None)[0]
     request = RequestFuncInput(
@@ -229,6 +229,7 @@ async def test_native_replay_maps_metrics_and_publishes_artifacts(tmp_path: Path
 
     async def generate_sample(dataset_sample, **kwargs):
         assert kwargs["prepared"].frames == ()
+        assert kwargs["save_conversation_audio"] is True
         return runner.GenerateSampleResult(
             output=sample.response_root / dataset_sample.split / f"{dataset_sample.id}.json",
             request_metrics=[

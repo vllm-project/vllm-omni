@@ -3259,6 +3259,9 @@ async def _async_request_duplex_eval(
                         mix=sample.mix,
                         prepared=prepared,
                         defer_artifacts=True,
+                        save_conversation_audio=(
+                            isinstance(sample, FullDuplexBenchSampleRequest) and sample.save_conversation_audio
+                        ),
                         turn_detection=sample.turn_detection,
                         instructions=sample.instructions,
                         additional_headers=headers or None,
