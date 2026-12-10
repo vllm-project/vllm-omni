@@ -534,6 +534,42 @@ def test_preprocess_model_reuses_encoder_buffer_only_when_declared(
     assert (encoder_runner is not None and state._static_inputs_embeds is encoder_runner.inputs_embeds) is reuses
 
 
+def test_glm_tts_stage0_reuses_encoder_embeds(monkeypatch):
+    from vllm_omni.model_executor.models.glm_tts.glm_tts import GLMTTSForConditionalGeneration
+
+    def default_init(self, vllm_config, model, encoder_cache, device):
+        self.vllm_config = vllm_config
+        self.model_config = vllm_config.model_config
+        self.scheduler_config = vllm_config.scheduler_config
+        self.model = model
+        self.device = device
+        self.max_num_reqs = 2
+        self.max_num_tokens = 8
+        self.dtype = torch.float32
+        self.supports_mm_inputs = encoder_cache is not None
+        if self.supports_mm_inputs:
+            self.encoder_runner = SimpleNamespace(inputs_embeds=torch.zeros(8, 4))
+
+    class Backbone(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = torch.nn.Embedding(16, 4)
+
+    model = object.__new__(GLMTTSForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    model.model_stage = "glm_tts"
+    model.model = Backbone()
+    model.has_preprocess = True
+
+    assert GLMTTSForConditionalGeneration.preprocess_keeps_mm_inputs is True
+    monkeypatch.setattr(DefaultModelState, "__init__", default_init)
+    config = SimpleNamespace(model_config=SimpleNamespace(), scheduler_config=SimpleNamespace(max_num_seqs=2))
+    state = OmniModelState(config, model, object(), torch.device("cpu"))
+
+    assert state.preprocess_keeps_mm_inputs is True
+    assert state._static_inputs_embeds is state.encoder_runner.inputs_embeds
+
+
 def test_preprocess_on_encoder_embeddings_keeps_media_rows():
     """With native multimodal inputs kept, the encoder buffer already holds this step's rows."""
     state = _make_state(has_preprocess=True)
