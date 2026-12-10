@@ -157,6 +157,7 @@ def test_wav2vec_remote_layout_falls_back_in_order(monkeypatch):
             {
                 "pretrained_model_name_or_path": "org/model",
                 "subfolder": "pretrained/w2v-bert-2.0",
+                "use_kernels": False,
             },
         ),
     ]

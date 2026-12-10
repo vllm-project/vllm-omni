@@ -293,7 +293,7 @@ class T5GemmaConditioner(Conditioner):
                 config = AutoConfig.from_pretrained(load_from, **hf_kwargs)
                 config.is_encoder_decoder = False
                 model = (
-                    T5GemmaEncoderModel.from_pretrained(load_from, config=config, **hf_kwargs)
+                    T5GemmaEncoderModel.from_pretrained(load_from, config=config, use_kernels=False, **hf_kwargs)
                     .train(enable_grad)
                     .requires_grad_(enable_grad)
                 )

@@ -249,6 +249,7 @@ class Magi2Qwen35TextEncoder(nn.Module):
             model_path,
             torch_dtype=dtype,
             local_files_only=local_files_only,
+            use_kernels=False,
         )
         self.text_model.eval().requires_grad_(False)
 

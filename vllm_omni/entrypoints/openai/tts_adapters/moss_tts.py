@@ -422,6 +422,7 @@ class _MossTTSAdapterBase(ARTTSAdapter):
             codec = AutoModel.from_pretrained(
                 codec_path,
                 trust_remote_code=True,
+                use_kernels=False,
             )
             # This process only encodes references; Stage 1 decodes audio.
             codec.decoder = None

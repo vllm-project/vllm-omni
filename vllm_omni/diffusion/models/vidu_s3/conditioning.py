@@ -488,7 +488,7 @@ class Wav2Vec2Encoder(torch.nn.Module):
         self.device = resolve_gpu_device(device)
         self.dtype = DTYPES[dtype.lower()] if isinstance(dtype, str) else dtype
         self.feature_extractor = Wav2Vec2FeatureExtractor.from_pretrained(path)
-        self.model = Wav2Vec2Model.from_pretrained(path, torch_dtype=self.dtype)
+        self.model = Wav2Vec2Model.from_pretrained(path, torch_dtype=self.dtype, use_kernels=False)
         self.model.to(self.device).eval().requires_grad_(False)
 
     @torch.inference_mode()
