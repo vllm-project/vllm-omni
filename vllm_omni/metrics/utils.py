@@ -219,7 +219,8 @@ def extract_diffusion_vae_decode_ms(output: Any) -> float | None:
     # on a module named "vae" or ending in "_vae": the default "vae.decode",
     # MammothModa2 "gen_vae.decode" and MiniMax-H3 "video_vae.decode_latent".
     return sum_diffusion_stage_durations_ms(
-        output, (".vae.decode", "_vae.decode", ".vae.decode_latent", "_vae.decode_latent")
+        output,
+        (".vae.decode", "_vae.decode", ".vae.decode_latent", "_vae.decode_latent", "_vae_decode_to_mp4"),
     )
 
 

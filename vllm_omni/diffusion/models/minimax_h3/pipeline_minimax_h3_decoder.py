@@ -64,11 +64,17 @@ class MiniMaxH3DecoderPipeline(
     _dit_modules: ClassVar[list[str]] = []
     _encoder_modules: ClassVar[list[str]] = []
     _vae_modules: ClassVar[list[str]] = ["video_vae", "audio_vae"]
-    _PROFILER_TARGETS: ClassVar[list[str]] = ["decode", "video_vae.decode_latent", "audio_vae.decode_latent"]
+    _PROFILER_TARGETS: ClassVar[list[str]] = [
+        "decode",
+        "video_vae.decode_latent",
+        "_video_vae_decode_to_mp4",
+        "audio_vae.decode_latent",
+    ]
 
     # Reuse decoding behavior to preserve regular and chunked MP4 output contracts.
     decode = MiniMaxH3Pipeline.decode
     decode_to_mp4 = MiniMaxH3Pipeline.decode_to_mp4
+    _video_vae_decode_to_mp4 = MiniMaxH3Pipeline._video_vae_decode_to_mp4
     _component_on_device = MiniMaxH3Pipeline._component_on_device
     _uses_manual_component_offload = MiniMaxH3Pipeline._uses_manual_component_offload
     _offload_model_cpu_stage_output = MiniMaxH3Pipeline._offload_model_cpu_stage_output

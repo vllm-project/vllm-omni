@@ -93,6 +93,35 @@ def test_streaming_decode_stages_only_decoder(monkeypatch, fail_decode):
     assert ("offload", "encoder") not in events
 
 
+def test_streaming_decode_profiles_the_video_vae_decode(monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_decoder import MiniMaxH3DecoderPipeline
+
+    events = []
+    pipeline, vae, Session = _stub_pipeline(monkeypatch, events)
+
+    def decode(video_vae, latent, **kwargs):
+        assert video_vae is vae
+        events.append(("decoded", "chunks"))
+        return [b"mp4"]
+
+    monkeypatch.setattr("vllm_omni.diffusion.utils.chunked_video.ChunkedVideoMP4Session", Session)
+    monkeypatch.setattr("vllm_omni.diffusion.utils.chunked_video.decode_to_mp4", decode)
+    monkeypatch.setattr("vllm_omni.diffusion.profiler.diffusion_pipeline_profiler._sync_if_useful", lambda: None)
+    pipeline.setup_diffusion_pipeline_profiler(
+        profiler_targets=["_video_vae_decode_to_mp4", "video_vae.decode_latent", "audio_vae.decode_latent"],
+        enable_diffusion_pipeline_profiler=True,
+    )
+
+    assert pipeline.decode_to_mp4(torch.zeros(1), torch.zeros(1), height=2, width=2) == b"mp4"
+    assert ("decoded", "chunks") in events
+    durations = pipeline.stage_durations
+    assert "MiniMaxH3Pipeline._video_vae_decode_to_mp4" in durations
+    assert "MiniMaxH3Pipeline.audio_vae.decode_latent" in durations
+    assert "MiniMaxH3Pipeline.video_vae.decode_latent" not in durations
+    assert "_video_vae_decode_to_mp4" in MiniMaxH3DecoderPipeline._PROFILER_TARGETS
+    assert MiniMaxH3DecoderPipeline._video_vae_decode_to_mp4 is MiniMaxH3Pipeline._video_vae_decode_to_mp4
+
+
 @pytest.mark.parametrize("fail_decode", [False, True])
 def test_streaming_decode_releases_stage_cache_after_the_chunks(monkeypatch, fail_decode):
     events = []

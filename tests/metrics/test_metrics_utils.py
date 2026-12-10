@@ -194,6 +194,14 @@ def test_count_tokens_from_outputs() -> None:
             },
             1750.0,
         ),
+        (
+            {
+                "MiniMaxH3Pipeline._video_vae_decode_to_mp4": 4.5,
+                "MiniMaxH3Pipeline.audio_vae.decode_latent": 0.5,
+                "MiniMaxH3Pipeline.diffuse": 250.0,
+            },
+            5000.0,
+        ),
     ],
 )
 def test_extract_vae_decode_ms_matches_vae_decode_targets(durations: dict[str, float], expected_ms: float) -> None:

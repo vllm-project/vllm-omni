@@ -91,6 +91,7 @@ def test_h3_full_pipeline_profiler_includes_local_encoding():
         "diffuse",
         "decode",
         "video_vae.decode_latent",
+        "_video_vae_decode_to_mp4",
         "audio_vae.decode_latent",
         "prepare_encode",
         "denoise_step",

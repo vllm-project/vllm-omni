@@ -854,6 +854,7 @@ class MiniMaxH3Pipeline(
         "diffuse",
         "decode",
         "video_vae.decode_latent",
+        "_video_vae_decode_to_mp4",
         "audio_vae.decode_latent",
         "prepare_encode",
         "denoise_step",
@@ -1268,7 +1269,8 @@ class MiniMaxH3Pipeline(
             self._PROFILER_TARGETS = [
                 name
                 for name in self._PROFILER_TARGETS
-                if name not in {"decode", "video_vae.decode_latent", "audio_vae.decode_latent"}
+                if name
+                not in {"decode", "video_vae.decode_latent", "_video_vae_decode_to_mp4", "audio_vae.decode_latent"}
             ]
         self._offload_plan = replace(
             self._offload_plan,
@@ -3010,9 +3012,6 @@ class MiniMaxH3Pipeline(
         from vllm_omni.diffusion.utils.chunked_video import (
             ChunkedVideoMP4Session,
         )
-        from vllm_omni.diffusion.utils.chunked_video import (
-            decode_to_mp4 as decode_chunks_to_mp4,
-        )
 
         session = None
         decode_failed = False
@@ -3056,15 +3055,7 @@ class MiniMaxH3Pipeline(
                 if start_error is not None:
                     raise start_error
 
-            with self._component_on_device(self.video_vae.decoder_component):
-                with current_omni_platform.create_autocast_context(
-                    device_type=self.device.type,
-                    dtype=self.video_vae.decode_dtype,
-                    enabled=True,
-                ):
-                    videos = decode_chunks_to_mp4(
-                        self.video_vae, video_latent, session=session, frame_counts=frame_counts
-                    )
+            videos = self._video_vae_decode_to_mp4(video_latent, session=session, frame_counts=frame_counts)
         except BaseException:
             decode_failed = True
             if session is not None:
@@ -3083,6 +3074,25 @@ class MiniMaxH3Pipeline(
         if len(videos) != 1:
             raise ValueError("MiniMax H3 chunked MP4 encoding currently expects one output per decoder")
         return videos[0]
+
+    def _video_vae_decode_to_mp4(
+        self,
+        video_latent: torch.Tensor,
+        *,
+        session: Any,
+        frame_counts: list[int] | None,
+    ) -> list[bytes]:
+        from vllm_omni.diffusion.utils.chunked_video import (
+            decode_to_mp4 as decode_chunks_to_mp4,
+        )
+
+        with self._component_on_device(self.video_vae.decoder_component):
+            with current_omni_platform.create_autocast_context(
+                device_type=self.device.type,
+                dtype=self.video_vae.decode_dtype,
+                enabled=True,
+            ):
+                return decode_chunks_to_mp4(self.video_vae, video_latent, session=session, frame_counts=frame_counts)
 
     def _release_stage_cache(self) -> None:
         """Return idle allocator pages to the device at stage boundaries.
