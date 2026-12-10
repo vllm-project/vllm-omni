@@ -115,7 +115,9 @@ def _normalize_stage_engine_fields(stage: StageDeployConfig) -> None:
                 )
 
 
-def pipeline_cfg_resolver(config_type: type[PretrainedConfig]):
+def pipeline_cfg_resolver(
+    config_type: type[PretrainedConfig] | tuple[type[PretrainedConfig], ...],
+):
     """Wraps a resolver such that we return None if a hf_config of the wrong type is provided."""
 
     def resolver_builder(func):
@@ -650,7 +652,8 @@ class StageDeployConfig:
     # Parallelism, scheduler, and memory-capacity controls.
     tensor_parallel_size: int | None = None
     enable_expert_parallel: bool | None = None
-    gpu_memory_utilization: float | None = None
+    # A deploy mapping selects a platform default before engine args are built.
+    gpu_memory_utilization: float | dict[str, float] | None = None
     max_num_seqs: int | None = None
     max_num_batched_tokens: int | None = None
     max_model_len: int | None = None
@@ -789,7 +792,24 @@ class StageDeployConfig:
     engine_extras: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        _validate_gpu_memory_utilization_mapping(self.gpu_memory_utilization, stage_id=self.stage_id)
         _normalize_stage_engine_fields(self)
+
+
+def _validate_gpu_memory_utilization_mapping(utilization: Any, *, stage_id: int) -> None:
+    """Validate all platform budgets before selecting one."""
+    if not isinstance(utilization, dict):
+        return
+    field_name = f"stage {stage_id}: gpu_memory_utilization"
+    if not utilization:
+        raise ValueError(f"{field_name} mapping must not be empty")
+    for platform, budget in utilization.items():
+        if not isinstance(platform, str) or not platform.strip() or platform != platform.strip():
+            raise ValueError(
+                f"{field_name} mapping keys must be non-empty strings without surrounding whitespace, got {platform!r}"
+            )
+        if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not 0 < budget <= 1:
+            raise ValueError(f"{field_name}[{platform!r}] must be a number in (0, 1], got {budget!r}")
 
 
 @dataclass(frozen=True)
@@ -1179,6 +1199,43 @@ def _get_recursively_merged_dict(original: dict, update: dict) -> dict:
     return merged
 
 
+_LEGACY_REPLICA_ROUTE_KEY = "minicpmo_vocoder_replica_route"
+_REPLICA_ROUTE_KEY = "replica_routing_policy"
+
+
+def _normalize_replica_route_aliases(settings: dict | None) -> dict | None:
+    """Fold the legacy vocoder route key into its canonical spelling.
+
+    Each layer is normalized on its own, *before* any merge, so a child
+    ``minicpmo_vocoder_replica_route: null`` still clears an inherited
+    ``adaptive_secondary`` instead of hiding behind the other key. Within one
+    layer a populated canonical value wins; an absent or null canonical value
+    defers to the legacy key, matching StagePool's raw lookup order.
+    """
+    if not isinstance(settings, dict) or _LEGACY_REPLICA_ROUTE_KEY not in settings:
+        return settings
+    normalized = dict(settings)
+    legacy = normalized.pop(_LEGACY_REPLICA_ROUTE_KEY)
+    if normalized.get(_REPLICA_ROUTE_KEY) is None:
+        normalized[_REPLICA_ROUTE_KEY] = legacy
+    return normalized
+
+
+def _normalize_stage_route_aliases(stage: dict) -> dict:
+    """Normalize both spellings of a stage's additional_config in place-copy."""
+    stage = dict(stage)
+    if "additional_config" in stage:
+        stage["additional_config"] = _normalize_replica_route_aliases(stage["additional_config"])
+    for key in ("engine_extras", "engine_args"):
+        nested = stage.get(key)
+        if isinstance(nested, dict) and "additional_config" in nested:
+            stage[key] = {
+                **nested,
+                "additional_config": _normalize_replica_route_aliases(nested["additional_config"]),
+            }
+    return stage
+
+
 def _merge_stage_lists(
     base_stages: list[dict[str, Any]] | None,
     overlay_stages: list[dict[str, Any]] | None,
@@ -1186,8 +1243,9 @@ def _merge_stage_lists(
     merge_stage: Callable[[dict, dict], dict] = _deep_merge_stage,
 ) -> list[dict[str, Any]]:
     """Merge two ``stages:`` lists by ``stage_id`` (overlay wins per field)."""
-    by_id: dict[int, dict[str, Any]] = {s["stage_id"]: s for s in (base_stages or [])}
+    by_id: dict[int, dict[str, Any]] = {s["stage_id"]: _normalize_stage_route_aliases(s) for s in (base_stages or [])}
     for overlay_stage in overlay_stages or []:
+        overlay_stage = _normalize_stage_route_aliases(overlay_stage)
         sid = overlay_stage["stage_id"]
         if sid in by_id:
             by_id[sid] = merge_stage(by_id[sid], overlay_stage)
@@ -1374,6 +1432,8 @@ def get_unsupported_mrv2_sampling_params(
 
 def _overlay_platform_settings(inherited: dict | None, explicit: dict | None) -> dict | None:
     """A populated scheduler map overrides individual settings. An empty map clears them."""
+    inherited = _normalize_replica_route_aliases(inherited)
+    explicit = _normalize_replica_route_aliases(explicit)
     if isinstance(inherited, dict) and explicit:
         return _get_recursively_merged_dict(inherited, explicit)
     return explicit
@@ -1448,6 +1508,7 @@ def _apply_platform_overrides(
         if base is None:
             continue
         po = _extract_platform_overrides(ps)
+        _validate_gpu_memory_utilization_mapping(po.overrides.get("gpu_memory_utilization"), stage_id=base.stage_id)
         resolved_defaults = _resolve_platform_engine_defaults(base.engine_extras, po.overrides)
         if po.devices is not None:
             base.devices = po.devices
@@ -1485,6 +1546,12 @@ def _apply_platform_overrides(
         # Platform overlays run after construction and can reintroduce nested
         # backend extras. Reapply normalization and first-class precedence.
         _normalize_stage_engine_fields(base)
+
+    # Resolve per-platform memory defaults after explicit platform overrides.
+    for stage in deploy.stages:
+        utilization = stage.gpu_memory_utilization
+        if isinstance(utilization, dict):
+            stage.gpu_memory_utilization = utilization.get(platform or "default", utilization.get("default"))
 
     return deploy
 

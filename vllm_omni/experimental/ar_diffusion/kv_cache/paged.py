@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Generic paging mechanics + chunk-window eviction spec for the AR-Diffusion engine.
 
 Engine-generic, model-agnostic primitives — the layer a second model (e.g. the
@@ -9,7 +10,7 @@ Cosmos port) reuses unchanged. Three concerns live here:
   (pos % block_size)``.
 * **Pool I/O** — allocate per-layer FlashAttention-compatible paged K/V pools
   plus flat compatibility views for direct slot writes.
-* **Chunk-window eviction** — a ``SlidingWindowSpec`` subclass whose unit is a
+* **Chunk-window eviction** — a sliding-window ``AttentionSpec`` whose unit is a
   *chunk* (``sliding_window = window_chunks * chunk_size``) plus a manager that
   evicts at chunk boundaries. Memory policy / refcounting / ``null_block``
   replacement stay in vLLM's ``BlockPool``; only the token-skip math is here.
@@ -23,8 +24,7 @@ from dataclasses import dataclass
 
 import torch
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
-from vllm.v1.kv_cache_interface import SlidingWindowSpec
-from vllm.v1.kv_cache_spec_registry import register_kv_cache_spec
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 # ── Slot mapping ────────────────────────────────────────────────────────────
 
@@ -213,9 +213,19 @@ def visible_window_blocks(*, chunk_size: int, block_size: int, sink_tokens: int,
 class ChunkWindowManager(SlidingWindowManager):
     """``SlidingWindowManager`` that evicts at chunk boundaries.
 
-    ``self.sliding_window`` is set by the base ``__init__``; the chunk fields are
-    read from ``self.kv_cache_spec`` (a :class:`ChunkWindowSpec`).
+    The window size (``self.sliding_window``) and the chunk geometry both come
+    from the selected cache spec, ``self.kv_cache_spec`` (a
+    :class:`ChunkWindowSpec`).
     """
+
+    def __init__(self, kv_cache_group, **kwargs) -> None:
+        # The chunk-window policy is uniform per group, so any layer spec
+        # carries the chunk geometry this subclass reads.
+        super().__init__(kv_cache_group, **kwargs)
+        self.kv_cache_spec = next(iter(kv_cache_group.kv_cache_specs.values()))
+        # The chunk-window policy's window size, in tokens, taken from the
+        # selected cache spec alongside the chunk geometry.
+        self.sliding_window: int = self.kv_cache_spec.sliding_window
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         spec = self.kv_cache_spec
@@ -296,14 +306,11 @@ class ChunkWindowManager(SlidingWindowManager):
         )
 
 
-# Register so KVCacheManager resolves ChunkWindowSpec to ChunkWindowManager.
-# Dispatch walks the spec's MRO, so without explicit registration the subclass
-# would silently fall back to the parent SlidingWindowManager (override ignored).
-# uniform_type_base_spec=None => its own KV cache group.
-@register_kv_cache_spec(manager_class=ChunkWindowManager, uniform_type_base_spec=None)
 @dataclass(frozen=True, kw_only=True)
-class ChunkWindowSpec(SlidingWindowSpec):
-    # sliding_window (inherited) MUST equal window_chunks * chunk_size.
+class ChunkWindowSpec(AttentionSpec):
+    # Allocated by ``ChunkWindowManager.layer_config(spec, sliding_window=...)``.
+    # sliding_window MUST equal window_chunks * chunk_size.
+    sliding_window: int
     chunk_size: int
     window_chunks: int
     sink_chunks: int = 0

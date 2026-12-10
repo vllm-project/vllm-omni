@@ -483,6 +483,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         session.drop_stale_output = True
         session.num_stale_output_tokens = int(getattr(session, "num_in_flight_tokens", 0) or 0)
         session.num_output_placeholders = 0
+        session.num_output_placeholder_steps = 0
         session.spec_token_ids = []
 
     def _finish_streaming_session_update(self, session: Request, update: StreamingUpdate) -> None:
@@ -505,7 +506,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         if session in self.kv_holding_waiting:
             self.kv_holding_waiting.remove_requests((session,))
             self._enqueue_waiting_request(session)
-        if self.log_stats:
+        if self.collect_stats:
             session.record_event(EngineCoreEventType.QUEUED)
 
     def _replace_streaming_session(self, session: Request, update: StreamingUpdate) -> None:
@@ -668,6 +669,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             request.num_stale_output_tokens = int(getattr(request, "num_in_flight_tokens", 0) or 0)
             request.drop_stale_output = True
             request.num_output_placeholders = 0
+            request.num_output_placeholder_steps = 0
             request.spec_token_ids = []
             self._release_replaced_streaming_prompt_cache(request)
             watermark = getattr(adapter, "requests_num_chunks_sent", None)

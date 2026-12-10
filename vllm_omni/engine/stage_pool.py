@@ -273,6 +273,7 @@ class StagePool:
         }
     )
     _DIT_LOAD_PUSH_TIMEOUT_S: float = 0.5
+    _MAX_REFERENCE_HASH_BYTES: int = 2 * 1024 * 1024
 
     def __init__(
         self,
@@ -1139,6 +1140,14 @@ class StagePool:
             }.values()
         )
 
+    def _reference_digest(self, ref: torch.Tensor) -> bytes | None:
+        """Return the placement digest for *ref*, or None when it is too large."""
+        if ref.device.type != "cpu":
+            return None
+        if ref.numel() * ref.element_size() > self._MAX_REFERENCE_HASH_BYTES:
+            return None
+        return hashlib.blake2b(ref.detach().contiguous().view(torch.uint8).numpy(), digest_size=16).digest()
+
     def select_reference_replica(self, request_id: str, ref: torch.Tensor) -> int | None:
         """Prefer the last worker for this reference when its queue is comparable."""
         if self.is_distributed:
@@ -1149,10 +1158,10 @@ class StagePool:
         if len(live) < 2:
             return None
         # This digest only guides placement. The worker validates its own cache key.
-        key = hashlib.blake2b(ref.detach().contiguous().view(torch.uint8).numpy(), digest_size=16).digest()
+        key = self._reference_digest(ref)
         load = self._replica_load()
         minimum = min(load[r] for r in live)
-        previous = self._reference_replicas.pop(key, None)
+        previous = self._reference_replicas.pop(key, None) if key is not None else None
         # Serial requests can repeat one reference and leave other workers'
         # encoder graphs cold. Give each idle worker one initial request.
         unused = [r for r in live if r not in self._used_reference_replicas] if not any(load[r] for r in live) else []
@@ -1163,9 +1172,10 @@ class StagePool:
             chosen = next((r for r in candidates if r >= self._next_reference_replica), candidates[0])
             self._next_reference_replica = chosen + 1
         self._used_reference_replicas.add(chosen)
-        self._reference_replicas[key] = chosen
-        if len(self._reference_replicas) > 64:
-            self._reference_replicas.popitem(last=False)
+        if key is not None:
+            self._reference_replicas[key] = chosen
+            if len(self._reference_replicas) > 64:
+                self._reference_replicas.popitem(last=False)
         return chosen
 
     def _prefer_secondary_code2wav(self) -> bool:

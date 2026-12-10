@@ -483,3 +483,48 @@ def test_explicit_duplex_flag_cannot_enable_single_stage_preparation(monkeypatch
     worker_config = engine_args["additional_config"]
     assert worker_config[COLOCATED_NPU_DUPLEX_KEY] is True
     assert not has_colocated_npu_duplex_placement(worker_config)
+
+
+def test_two_card_npu_child_legacy_route_null_clears_inherited_policy(tmp_path, monkeypatch):
+    """A child YAML that nulls the legacy route key must disable the parent policy."""
+    child = tmp_path / "child_legacy_route_null.yaml"
+    child.write_text(
+        yaml.safe_dump(
+            {
+                "base_config": str(get_deploy_config_path("minicpmo_4_5_2device.yaml")),
+                "platforms": {
+                    "npu": {
+                        "stages": [
+                            {
+                                "stage_id": 2,
+                                "engine_extras": {"additional_config": {"minicpmo_vocoder_replica_route": None}},
+                            }
+                        ]
+                    }
+                },
+            }
+        )
+    )
+
+    config, stages = _resolve_stages(monkeypatch, "npu", str(child))
+    assert config.session_mode == "duplex"
+    options = stages[2].yaml_engine_args["additional_config"]
+    assert "minicpmo_vocoder_replica_route" not in options
+    assert options["replica_routing_policy"] is None
+
+
+@pytest.mark.parametrize("container", ["engine_extras", "engine_args"])
+def test_two_card_child_legacy_route_null_clears_npu_platform_default(tmp_path, container):
+    parent = tmp_path / "parent.yaml"
+    parent.write_text(
+        f'stages:\n  - stage_id: 2\n    devices: "0,1"\nplatforms:\n  npu:\n    stages:\n      - stage_id: 2\n        {container}:\n          additional_config:\n            replica_routing_policy: adaptive_secondary\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "child.yaml").write_text(
+        f"base_config: parent.yaml\nplatforms:\n  npu:\n    stages:\n      - stage_id: 2\n        {container}:\n          additional_config:\n            minicpmo_vocoder_replica_route: null\n",
+        encoding="utf-8",
+    )
+    vocoder = _apply_platform_overrides(load_deploy_config(tmp_path / "child.yaml"), platform="npu").stages[0]
+    options = vocoder.engine_extras["additional_config"]
+    assert "minicpmo_vocoder_replica_route" not in options
+    assert options["replica_routing_policy"] is None

@@ -77,6 +77,23 @@ def test_vocoder_route_legacy_fallback_and_explicit_override(mocker, policy):
     assert not StagePool(1, [_Replica(), _Replica()], stage_vllm_config=config).route_by_reference
 
 
+def test_child_legacy_route_null_disables_inherited_adaptive_secondary(mocker):
+    """The legacy spelling is normalized per YAML layer, before any merge."""
+    from vllm_omni.config.stage_config import _overlay_platform_settings
+
+    parent = {"minicpmo_vocoder_replica_route": "adaptive_secondary", "generation_max_wait_ms": 8}
+    resolved = _overlay_platform_settings(parent, {"minicpmo_vocoder_replica_route": None})
+    assert resolved == {"generation_max_wait_ms": 8, "replica_routing_policy": None}
+    assert _overlay_platform_settings(
+        None, {"minicpmo_vocoder_replica_route": "adaptive_secondary", "replica_routing_policy": "reference"}
+    ) == {"replica_routing_policy": "reference"}
+
+    config = mocker.Mock(model_config=mocker.Mock(async_chunk=True), additional_config=resolved)
+    pool = StagePool(2, [_Replica(), _Replica()], stage_vllm_config=config)
+    assert not pool._route_code2wav_by_load
+    assert not pool.route_by_reference
+
+
 def test_talker_even_split_preserves_request_affinity(mocker):
     pool = StagePool(
         1,
@@ -512,6 +529,25 @@ def test_reference_route_respects_load_and_explicit_placement(mocker):
     assert pool.select_reference_replica("spill", ref) == 1
     assert pool.select_reference_replica("reserved", ref) is None
     assert pool.select_reference_replica("first", ref) is None
+
+
+def test_oversized_reference_skips_the_digest_and_falls_back_to_load(mocker):
+    """A large prewarm waveform is never copied or hashed on the event loop."""
+    pool = _pool(mocker)
+    pool.bind_requested_replica("busy", 0)
+    oversized = torch.empty(pool._MAX_REFERENCE_HASH_BYTES // 4 + 1, dtype=torch.float32)
+
+    def _fail(*args, **kwargs):
+        raise AssertionError("hashlib must not hash an over-limit reference")
+
+    digest = mocker.patch("vllm_omni.engine.stage_pool.hashlib.blake2b", side_effect=_fail)
+    assert pool.select_reference_replica("large", oversized) == 1
+    digest.assert_not_called()
+    mocker.stop(digest)
+    assert pool._reference_replicas == {}
+
+    assert pool.select_reference_replica("small", torch.zeros(4)) is not None
+    assert len(pool._reference_replicas) == 1
 
 
 def test_serial_repeated_reference_visits_idle_workers_then_reuses_last(mocker):

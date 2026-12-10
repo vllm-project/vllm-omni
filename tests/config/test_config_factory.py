@@ -15,12 +15,13 @@ from unittest.mock import patch
 import pytest
 from transformers import PretrainedConfig, Qwen3OmniMoeConfig
 
-from tests.helpers.stage_config import get_deploy_config_path, get_deploy_config_stage
+from tests.helpers.stage_config import get_deploy_config_path, get_deploy_config_stage, modify_stage_config
 from vllm_omni.config import config_factory as config_factory_module
 from vllm_omni.config.config_factory import StageConfigFactory, _materialize_object_storage_configs
 from vllm_omni.config.endpoint_policy import EndpointRestriction, OmniServingCapability
 from vllm_omni.config.omni_config import VllmOmniConfig
 from vllm_omni.config.pipeline_registry import OMNI_PIPELINES, register_pipeline, resolve_pipeline_config
+from vllm_omni.config.resolver import resolve_omni_config
 from vllm_omni.config.stage_config import (
     _DEPLOY_DIR,
     DeployConfig,
@@ -41,7 +42,7 @@ from vllm_omni.config.stage_config import (
 )
 from vllm_omni.diffusion.data import DiffusionParallelConfig
 from vllm_omni.engine.arg_utils import SHARED_FIELDS, OmniEngineArgs, internal_blacklist_keys
-from vllm_omni.entrypoints.utils import filter_dataclass_kwargs
+from vllm_omni.entrypoints.utils import filter_dataclass_kwargs, parse_stage_overrides
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -1799,6 +1800,7 @@ class TestDeployConfigLoading:
         assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [64, 64, 64]
         assert stages[2].yaml_runtime["devices"] == devices
         assert stages[0].yaml_engine_args["enable_prefix_caching"] is (mode == "turn")
+        assert stages[0].yaml_engine_args["renderer_num_workers"] == 1
         assert stages[0].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == (
             15 if mode == "turn" else 7
         )
@@ -1883,6 +1885,48 @@ stages:
         connector = deploy.connectors["connector_of_shared_memory"]
         assert "async_chunk_batch_min_size" not in connector["extra"]
         assert "async_chunk_batch_max_wait_ms" not in connector["extra"]
+
+    @pytest.mark.parametrize(
+        ("mapping", "error"),
+        [
+            pytest.param("{}", "mapping must not be empty", id="empty-map"),
+            pytest.param('{"": 0.7}', "keys must be non-empty strings", id="empty-key"),
+            pytest.param('{"   ": 0.7}', "keys must be non-empty strings", id="whitespace-key"),
+            pytest.param('{" cuda ": 0.7}', "keys must be non-empty strings", id="padded-key"),
+            pytest.param("{9: 0.7}", "keys must be non-empty strings", id="non-string-key"),
+            pytest.param("{default: 0.7, cuda: null}", "cuda", id="null"),
+            pytest.param("{default: 0.7, cuda: {budget: 0.8}}", "cuda", id="nested-map"),
+            pytest.param("{default: 0.7, cuda: true}", "cuda", id="boolean"),
+            pytest.param('{default: 0.7, cuda: "0.8"}', "cuda", id="string"),
+            pytest.param("{default: 0.7, cuda: 0}", "cuda", id="zero"),
+            pytest.param("{default: 0.7, cuda: -0.1}", "cuda", id="negative"),
+            pytest.param("{default: 0.7, cuda: 1.1}", "cuda", id="above-one"),
+            pytest.param("{default: 0.7, cuda: .nan}", "cuda", id="nan"),
+            pytest.param("{default: null, cuda: 0.7}", "default", id="invalid-fallback"),
+        ],
+    )
+    def test_rejects_invalid_gpu_memory_utilization_mapping(self, tmp_path, mapping, error):
+        path = tmp_path / "deploy.yaml"
+        path.write_text(f"stages:\n  - stage_id: 0\n    gpu_memory_utilization: {mapping}\n")
+
+        with pytest.raises(ValueError, match=rf"stage 0: gpu_memory_utilization.*{error}"):
+            load_deploy_config(path)
+
+    def test_rejects_invalid_budget_mapping_in_platform_override(self, tmp_path):
+        path = tmp_path / "deploy.yaml"
+        path.write_text(
+            "stages:\n"
+            "  - stage_id: 0\n"
+            "    gpu_memory_utilization: 1\n"
+            "platforms:\n"
+            "  cuda:\n"
+            "    stages:\n"
+            "      - stage_id: 0\n"
+            "        gpu_memory_utilization: {default: 0.7, cuda: null}\n"
+        )
+
+        with pytest.raises(ValueError, match=r"stage 0: gpu_memory_utilization.*cuda"):
+            _apply_platform_overrides(load_deploy_config(path), platform="cuda")
 
     @pytest.mark.parametrize(
         "filename,session_mode",
@@ -3331,7 +3375,7 @@ class TestBaseConfigInheritance:
         assert "load_format" not in deploy.stages[0].engine_extras
         assert deploy.stages[0].max_num_seqs == 5
         # Inherited from base
-        assert deploy.stages[0].gpu_memory_utilization == 0.9
+        assert deploy.stages[0].gpu_memory_utilization == {"default": 0.9, "cuda": 0.92}
         assert deploy.connectors is not None
         assert "connector_of_shared_memory" in deploy.connectors
         # CI overlay explicitly sets async_chunk: False (see
@@ -3375,7 +3419,7 @@ class TestBaseConfigInheritance:
 
         deploy = load_deploy_config(overlay)
         assert len(deploy.stages) == 3
-        assert deploy.stages[0].gpu_memory_utilization == 0.9
+        assert deploy.stages[0].gpu_memory_utilization == {"default": 0.9, "cuda": 0.92}
 
     def test_single_field_overlay(self, tmp_path):
         """An overlay overriding one stage field merges with the base."""
@@ -3389,11 +3433,46 @@ class TestBaseConfigInheritance:
         deploy = load_deploy_config(overlay)
         assert deploy.stages[2].max_num_batched_tokens == 1000000
         # Rest inherited
-        assert deploy.stages[0].gpu_memory_utilization == 0.9
+        assert deploy.stages[0].gpu_memory_utilization == {"default": 0.9, "cuda": 0.92}
+
+    @pytest.mark.parametrize("platform", ["cuda", "rocm", "xpu", "musa", "npu"])
+    def test_qwen3_omni_thinker_budget_respects_overlays(self, tmp_path, platform):
+        base = get_deploy_config_path("qwen3_omni_moe.yaml")
+        overlay = tmp_path / "overlay.yaml"
+        overlay.write_text(f"base_config: {base}\nstages:\n  - stage_id: 0\n    gpu_memory_utilization: 0.7\n")
+        modified = modify_stage_config(base, updates={"stages": {0: {"gpu_memory_utilization": 0.8}}})
+
+        for path, expected in ((overlay, 0.7), (modified, 0.8)):
+            deploy = _apply_platform_overrides(load_deploy_config(path), platform=platform)
+            assert deploy.stages[0].gpu_memory_utilization == (0.6 if platform == "npu" else expected)
+            assert deploy.stages[0].engine_extras["enable_prefix_caching"] is (platform == "cuda")
 
 
 class TestPlatformOverrides:
     """Test platform-specific deploy config overrides."""
+
+    @pytest.mark.parametrize(
+        ("profile", "platform", "expected"),
+        [
+            ("qwen3_omni_moe.yaml", "cuda", 0.92),
+            ("qwen3_omni_moe.yaml", "rocm", 0.9),
+            ("qwen3_omni_moe.yaml", "xpu", 0.9),
+            ("qwen3_omni_moe.yaml", "musa", 0.9),
+            ("qwen3_omni_moe.yaml", "npu", 0.6),
+            ("qwen3_omni_duplex.yaml", "cuda", 0.92),
+            ("qwen3_omni_moe_h200.yaml", "cuda", 0.6),
+            ("ci/qwen3_omni_moe_multi_replicas_4gpu.yaml", "cuda", 0.86),
+            ("ci/qwen3_omni_moe_multi_replicas_4gpu.yaml", "rocm", 0.86),
+        ],
+    )
+    def test_qwen3_omni_thinker_memory_budgets(self, profile, platform, expected):
+        deploy = _apply_platform_overrides(load_deploy_config(get_deploy_config_path(profile)), platform=platform)
+        assert deploy.stages[0].gpu_memory_utilization == expected
+        if platform == "cuda":
+            assert deploy.stages[0].max_num_batched_tokens == 32768
+        if profile == "qwen3_omni_moe_h200.yaml":
+            assert [stage.devices for stage in deploy.stages] == ["0", "0", "0"]
+            assert [stage.gpu_memory_utilization for stage in deploy.stages[1:]] == [0.22, 0.1]
 
     def test_qwen3_omni_musa_clears_parent_quantization_for_audio_stages(self):
         pipeline = resolve_pipeline_config(
@@ -4010,15 +4089,14 @@ class TestPlatformOverrides:
         assert deploy.stages[0].devices == "0,1,2,3"
         assert deploy.stages[0].engine_extras.get("max_cudagraph_capture_size") == 0
 
-    def test_unknown_platform_noop(self):
+    def test_unknown_platform_uses_thinker_memory_default(self):
         deploy_path = Path(get_deploy_config_path("qwen3_omni_moe.yaml"))
         if not deploy_path.exists():
             pytest.skip("Deploy config not found")
 
         deploy = load_deploy_config(deploy_path)
-        original_mem = deploy.stages[0].gpu_memory_utilization
         deploy = _apply_platform_overrides(deploy, platform="unknown_hw")
-        assert deploy.stages[0].gpu_memory_utilization == original_mem
+        assert deploy.stages[0].gpu_memory_utilization == 0.9
 
     def test_platforms_deep_merge_inheritance(self, tmp_path):
         """Overlay's platforms: block layers onto base's, per-stage."""
@@ -4055,23 +4133,26 @@ class TestPlatformOverrides:
 class TestCLIOverrideFlow:
     """Test --stage-overrides JSON merge into StageConfig."""
 
-    def test_stage_overrides_merge(self):
-        deploy_path = Path(get_deploy_config_path("qwen3_omni_moe.yaml"))
-        if not deploy_path.exists():
-            pytest.skip("Deploy config not found")
+    def test_stage_overrides_merge(self, monkeypatch):
+        from vllm_omni import platforms
 
-        deploy = load_deploy_config(deploy_path)
+        monkeypatch.setattr(platforms.current_omni_platform, "device_name", "cuda")
         pipeline = resolve_pipeline_config(
             "qwen3_omni_moe",
             Q3_OMNI_ALL_STAGES_HF_CONFIG,
         )
         assert isinstance(pipeline, PipelineConfig)
-        stages = merge_pipeline_deploy(pipeline, deploy)
-
-        # Simulate --stage-overrides '{"0": {"gpu_memory_utilization": 0.5}}'
-        overrides = {"stage_0_gpu_memory_utilization": 0.5}
-        stages[0].runtime_overrides = StageConfigFactory._merge_cli_overrides(stages[0], overrides)
-        assert stages[0].runtime_overrides["gpu_memory_utilization"] == 0.5
+        monkeypatch.setattr(StageConfigFactory, "get_pipeline_config", lambda **kwargs: pipeline)
+        resolved = resolve_omni_config(
+            "Qwen/Qwen3-Omni-30B-A3B-Instruct",
+            trust_remote_code=False,
+            deploy_config_path=get_deploy_config_path("qwen3_omni_moe.yaml"),
+            cli_overrides={},
+            stage_overrides=parse_stage_overrides('{"0": {"gpu_memory_utilization": 0.5}}'),
+            strategy_config_path=None,
+        )
+        assert resolved.stage_by_id(0).cache_config.gpu_memory_utilization == 0.5
+        assert resolved.stage_by_id(1).cache_config.gpu_memory_utilization == 0.6
 
     def test_global_override_applies_to_all(self):
         deploy_path = Path(get_deploy_config_path("qwen3_omni_moe.yaml"))

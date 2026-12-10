@@ -66,7 +66,7 @@ def test_cuda_turn_inherits_mrv2_talker_kstep(monkeypatch):
     assert stages[0].yaml_engine_args["enable_prefix_caching"] is True
     assert stages[0].yaml_engine_args["speculative_config"] == {
         "method": "ngram",
-        "num_speculative_tokens": 7,
+        "num_speculative_tokens": 15,
         "prompt_lookup_min": 1,
         "prompt_lookup_max": 4,
     }
