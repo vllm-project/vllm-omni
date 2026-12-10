@@ -199,6 +199,22 @@ default with either TP or EP. Vidu keeps its top-k scores and non-gated
 GELU. If the required Ascend routing APIs are missing, Vidu logs a warning
 and uses native MoE. W4A8 experts keep the native path.
 
+To quantize the BF16 backbone at load time, add this block to the Vidu
+stage in a copy of the Mini or Pro deployment YAML:
+
+```yaml
+engine_extras:
+  diffusion_quantization_config:
+    transformer:
+      method: mxfp8
+```
+
+This selects `<variant>/backbone/bf16/` for both Avatar and Editing.
+`mxfp8` quantizes the attention and dense MLP projections and the Pro
+routed experts. The refiner uses its configured checkpoint precision
+(INT8 by default). For offline inference, pass
+`quantization_config={"transformer": {"method": "mxfp8"}}` to `Omni`.
+
 For Avatar Mini, start the service from the repository root:
 
 ```bash

@@ -11,6 +11,7 @@ from typing import NamedTuple
 import torch
 import torch.distributed as dist
 from torch import Tensor, nn
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.cuda_graph import GraphedForward
@@ -83,6 +84,7 @@ class ViduS3DenseBackbone(nn.Module):
         device: str | int | torch.device | None = None,
         dtype: str | torch.dtype = "bf16",
         gemm_backend: str | None = None,
+        quant_config: QuantizationConfig | None = None,
         task: str = "avatar",
         timesteps: Sequence[float] | None = None,
         sink_frame_num: int | None = None,
@@ -207,6 +209,10 @@ class ViduS3DenseBackbone(nn.Module):
                 f"vidu_blocks.{index}.{name}" for index in range(depth) for name in audio_parameters
             )
         load_weights(self, self.path, unused_checkpoint_keys=unused_checkpoint_keys)
+        if quant_config is not None:
+            from .online_quantization import quantize_backbone
+
+            quantize_backbone(self.vidu_blocks, quant_config, self.device, gemm_backend)
         precompute_device = self.device if ascend_fast_mode(self.device) else torch.device("cpu")
         if precompute_device.type == "npu":
             move_adaln_to_device(self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer))

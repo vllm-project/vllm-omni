@@ -279,6 +279,30 @@ class W4A8Linear(nn.Module):
         return out if self.bias is None else out + self.bias
 
 
+class GroupedBF16Linear(nn.Module):
+    """Released expert matrices are stored as [expert, input, output] on each TP rank."""
+
+    def __init__(self, experts: int, in_features: int, out_features: int):
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(experts, in_features, out_features, dtype=torch.bfloat16))
+
+    def forward(self, x: Tensor, routing: ExpertRouting, *, gather: bool = False) -> Tensor:
+        if gather:
+            x = x.index_select(0, routing.token_indices.long())
+        if not x.shape[0]:
+            return x.new_empty((0, self.weight.shape[-1]))
+        if x.device.type == "npu":
+            from vllm_omni.platforms.npu.models.vidu_s3 import grouped_bf16_linear
+
+            return grouped_bf16_linear(x, self.weight, routing.row_offsets)
+        offsets = routing.row_offsets.tolist()
+        output = x.new_empty((x.shape[0], self.weight.shape[-1]))
+        for expert, (start, end) in enumerate(zip(offsets, offsets[1:])):
+            if start < end:
+                output[start:end] = x[start:end] @ self.weight[expert]
+        return output
+
+
 class GroupedW4A8Linear(nn.Module):
     """Complete expert matrices with a leading expert axis in the final state dict."""
 

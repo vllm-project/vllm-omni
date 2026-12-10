@@ -96,6 +96,7 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSe
 from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.quantization import resolve_component_quant_config
 
 from .conditioning import (
     DacAudioVAE,
@@ -290,9 +291,25 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             raise ValueError("text_encoder_device requires tensor_parallel_size=1 and text_encoder_tp_size=1")
         self.pro_ulysses = variant_str.endswith("-pro") and parallel.ulysses_degree > 1
         self.moe_parallel_mode = cfg.get("moe_parallel_mode", "tp")
-        default_encoder_device = "cpu" if self.pro_ulysses and not self.text_encoder_sharded else get_local_device()
+        self.device = get_local_device()
+        default_encoder_device = "cpu" if self.pro_ulysses and not self.text_encoder_sharded else self.device
         self.text_encoder_device = torch.device(cfg.get("text_encoder_device") or default_encoder_device)
         self.revision = od_config.revision
+        self.backbone_quant_config = resolve_component_quant_config(od_config.quantization_config, "transformer")
+        backbone_precision = cfg.get("backbone_precision")
+        if self.backbone_quant_config is not None:
+            from vllm_omni.platforms.npu import is_a5
+            from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
+
+            if not is_a5(self.device):
+                raise ValueError("Vidu S3 online quantization requires an Ascend A5 device")
+            if not isinstance(self.backbone_quant_config, DiffusionMXFP8Config) or (
+                self.backbone_quant_config.is_checkpoint_mxfp8_serialized
+            ):
+                raise ValueError("Vidu S3 transformer expects online MXFP8 from BF16 backbone weights")
+            if backbone_precision not in (None, "bf16"):
+                raise ValueError("Vidu S3 online quantization requires backbone_precision='bf16'")
+            backbone_precision = "bf16"
         self.model_root = resolve_model_root(str(od_config.model), self.revision, variant_str)
 
         # Cheap metadata read (no tensor load) so task/variant are available
@@ -300,7 +317,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.checkpoint = ViduS3Checkpoint.from_snapshot(
             self.model_root,
             variant_str,
-            backbone_precision=cfg.get("backbone_precision"),
+            backbone_precision=backbone_precision,
             refiner_precision=cfg.get("refiner_precision", "int8"),
             validate=False,
         )
@@ -308,7 +325,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.variant = self.checkpoint.variant  # "pro" | "mini"
         validate_parallelism(od_config, self.variant)
 
-        self.device = get_local_device()
         attn_cfg = od_config.diffusion_attention_config
         if (
             (self.device.type == "npu" or current_omni_platform.is_npu())
@@ -522,6 +538,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             with set_current_diffusion_config(self.od_config):
                 return ViduS3MoEBackbone(
                     path=self.checkpoint.backbone,
+                    quant_config=self.backbone_quant_config,
                     device=self.device,
                     task=self.task,
                     tp_group=group,
@@ -537,6 +554,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         with set_current_diffusion_config(self.od_config):
             backbone = ViduS3DenseBackbone(
                 path=self.checkpoint.backbone,
+                quant_config=self.backbone_quant_config,
                 gemm_backend=self.checkpoint.backbone_precision,
                 device=self.device,
                 task=self.task,
