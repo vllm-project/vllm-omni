@@ -19,7 +19,7 @@ def _ack(call_id="call-1", output="20"):
 def _answer(response_id="answer", *, status="completed", text="Your random number is twenty."):
     return [
         {"type": "response.output_audio_transcript.delta", "response_id": response_id, "delta": text},
-        {"type": "response.output_audio.delta", "response_id": response_id, "delta": "AAA="},
+        {"type": "response.output_audio.delta", "response_id": response_id, "delta": "ABAAEA=="},
         {"type": "response.done", "response": {"id": response_id, "status": status}},
     ]
 
@@ -61,3 +61,12 @@ def test_audio_text_and_completion_must_belong_to_one_response():
     assert _check([_ack(), text, dict(audio, delta=""), done]) is None
     assert _check([_ack(), *_answer(text="I can generate a random number.")]) is None
     assert _check([_ack(), *_answer(text="For a random number like twenty, wear a light jacket.")]) is None
+
+
+def test_silent_tool_answer_cannot_borrow_speech_from_other_responses_or_before_acceptance():
+    text, audio, done = _answer()
+    silent = dict(audio, delta="AAA=")
+    assert _check([_ack(), text, silent, done]) is None
+    assert _check([audio, _ack(), text, silent, done]) is None
+    assert _check([_ack(), *_answer("other", text="Hi."), text, silent, done]) is None
+    assert _check([_ack(), text, silent, done, audio]) is None

@@ -41,6 +41,7 @@ class NativeToolInput:
         self.deadline = 0.0
         self.idle_units = 0
         self.tool_units = 0
+        self.injection_units_at_input = 0
         self.previous_mode = "input"
         self.last_input_at = 0.0
         self.failed = False
@@ -87,6 +88,9 @@ class NativeToolInput:
         self.wake_pending = False
         self.deadline = 0.0
         self.idle_units = self.tool_units = 0
+        self.injection_units_at_input = self.runner.plugin.native_tool_input_injection_units(
+            self.runner.session.runtime_config
+        )
         self.failed = False
         self.previous_mode = "input"
         if self.timer is not None:
@@ -138,12 +142,19 @@ class NativeToolInput:
         if self.failed or self.inflight or time.monotonic() < self.deadline:
             return
         pending = any(
-            (call := runner.tool_calls.record(origin.call_id)) is not None and call.is_pending
+            (call := runner.tool_calls.record(origin.call_id)) is not None
+            and (
+                call.is_pending
+                or (call.reason is not None and origin.call_id not in runner._applied_tool_call_settlements)
+            )
             for origin in runner.tool_calls.origins()
         )
         mode = runner.plugin.native_tool_input_mode(
             session.active_request_id, session.runtime_config, pending_calls=pending
         )
+        injection_units = runner.plugin.native_tool_input_injection_units(session.runtime_config)
+        if mode == "input":
+            self.injection_units_at_input = injection_units
         if mode != self.previous_mode:
             logger.info(
                 "Duplex session %s: native tool input %s -> %s; queued_commands=%d pending_input_bytes=%d",
@@ -153,7 +164,7 @@ class NativeToolInput:
                 len(self.commands),
                 session.pending_input_bytes,
             )
-            if mode == "call":
+            if mode in {"call", "reply"}:
                 self.tool_units = 0
             self.previous_mode = mode
         # Freeze the native timeline at EOTC, like the reference's two-phase
@@ -183,7 +194,11 @@ class NativeToolInput:
             if mode in {"call", "reply"}:
                 # A malformed call or a model that never finishes its reply
                 # must not hold admitted input indefinitely while decoding.
-                if self.tool_units >= 512:
+                # Forced result tokens consume frames too. Reserve their exact
+                # accepted count separately from the generated reply allowance;
+                # retiring a worker-owned batch must not remove this credit.
+                injection_budget = max(0, injection_units - self.injection_units_at_input) if mode == "reply" else 0
+                if self.tool_units >= 512 + injection_budget:
                     runner._emit_error(
                         "tool_reply_stalled", "The native tool reply did not finish within its frame budget"
                     )
