@@ -467,6 +467,7 @@ def _assert_chat_accuracy(result: Mapping[str, object], params: Mapping[str, obj
         max_mean_wer=float(max_wer) if _is_finite_number(max_wer) else None,
         min_mean_sim=float(min_sim) if _is_finite_number(min_sim) else None,
         min_mean_utmos=float(min_utmos) if _is_finite_number(min_utmos) else None,
+        require_sim_coverage=params.get("require_seed_tts_sim_coverage") is True,
     )
     assert not errs, "; ".join(errs)
 
@@ -1378,6 +1379,7 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
         _MIN_SEED_TTS_MEAN_SIM,
         _MIN_SEED_TTS_MEAN_UTMOS,
         "require_speculative_stage",
+        "require_seed_tts_sim_coverage",
         "name",
         "enable_negative_prompt",
         "random_request_config",

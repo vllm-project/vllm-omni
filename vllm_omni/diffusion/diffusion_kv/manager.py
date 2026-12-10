@@ -85,7 +85,7 @@ class DiffusionKVCacheManager:
             self.native_manager.kv_cache_config.kv_cache_groups,
             strict=True,
         ):
-            block_size = int(cache_group.kv_cache_spec.block_size)
+            block_size = int(cache_group.block_size)
             if cached_prefix_len % block_size:
                 raise RuntimeError(
                     "Diffusion prefix hit is not aligned to a native cache group: "
