@@ -9,6 +9,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm_omni.diffusion.distributed.autoencoders.streaming_decode import (
+    StreamingDecodeState,
+    SupportsStreamingDecode,
+)
+from vllm_omni.diffusion.distributed.autoencoders.wan_streaming_decode import (
+    WanStreamingDecoder,
+    WanStreamingDecodeState,
+)
 from vllm_omni.diffusion.models.abot_world.abot_world_transformer import (
     ABotSimpleAdapter,
     ABotWorldCausalTransformer3DModel,
@@ -20,13 +28,12 @@ from vllm_omni.diffusion.models.abot_world.pipeline_abot_world import (
     _ABotRequestInputs,
     _wan_decode_cache_bytes,
 )
-from vllm_omni.diffusion.models.abot_world.taew2_2 import TAEW2Decoder
+from vllm_omni.diffusion.models.abot_world.taew2_2 import TAEW2Decoder, TAEW2DecodeState
 from vllm_omni.diffusion.models.interface import SupportsInteractionApply
 from vllm_omni.diffusion.offloader import sequential_backend
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.diffusion.worker.utils import StepRequestState
-from vllm_omni.experimental.ar_diffusion.streaming_decode import StreamingDecodeState, WanStreamingDecoder
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
@@ -108,7 +115,7 @@ def test_realtime_vae_decode_keeps_state_across_chunks() -> None:
         dtype = torch.float32
 
         def new_decode_state(self, session_id):
-            return StreamingDecodeState(session_id, [])
+            return StreamingDecodeState(session_id)
 
         def decode_chunk(self, latents, state):
             history = state.frames_decoded
@@ -180,6 +187,7 @@ def test_stepwise_camera_script_has_one_three_frame_action_block_per_chunk() -> 
 def test_streaming_decode_matches_whole_clip_and_isolates_sessions(backend, monkeypatch) -> None:
     from diffusers.models.autoencoders.autoencoder_kl_wan import WanCausalConv3d, WanDecoder3d
 
+    decoder: SupportsStreamingDecode
     if backend == "wan":
         module = WanDecoder3d(
             dim=4,
@@ -207,8 +215,19 @@ def test_streaming_decode_matches_whole_clip_and_isolates_sessions(backend, monk
 
     latent = torch.randn(1, 48, 6, 2, 2, generator=torch.Generator().manual_seed(42))
     a, b = decoder.new_decode_state("a"), decoder.new_decode_state("b")
+    assert isinstance(decoder, SupportsStreamingDecode)
+    foreign: StreamingDecodeState
+    if backend == "wan":
+        assert isinstance(a, WanStreamingDecodeState)
+        foreign = TAEW2DecodeState("foreign", memory=[None] * len(a.feat_map))
+    else:
+        assert isinstance(a, TAEW2DecodeState)
+        foreign = WanStreamingDecodeState("foreign", feat_map=[None] * len(a.memory))
+    with pytest.raises(ValueError, match="decoder state|Decoder state"):
+        decoder.decode_chunk(latent=latent[:, :, :3], state=foreign)
+    assert not foreign.started
     with torch.inference_mode():
-        first = decoder.decode_chunk(latent[:, :, :3], a)
+        first = decoder.decode_chunk(latent=latent[:, :, :3], state=a)
         other = decoder.decode_chunk(-latent[:, :, :3], b)
         second = decoder.decode_chunk(latent[:, :, 3:], a)
         whole_state = decoder.new_decode_state("whole")
@@ -218,10 +237,9 @@ def test_streaming_decode_matches_whole_clip_and_isolates_sessions(backend, monk
     assert torch.equal(torch.cat([first, second], dim=2), whole)
     assert 0 < a.nbytes() <= budget
     assert a.nbytes() == b.nbytes() == whole_state.nbytes()
-    assert all(
-        x.data_ptr() != y.data_ptr()
-        for x, y in zip(a.feat_map, b.feat_map)
-        if torch.is_tensor(x) and torch.is_tensor(y)
+    assert a.nbytes_by_device() == {"cpu": a.nbytes()}
+    assert {tensor.data_ptr() for tensor in a._cached_tensors()}.isdisjoint(
+        tensor.data_ptr() for tensor in b._cached_tensors()
     )
     decoder.release(a)
     assert a.nbytes() == 0 and not a.started
@@ -229,11 +247,11 @@ def test_streaming_decode_matches_whole_clip_and_isolates_sessions(backend, monk
 
 
 def test_decode_failure_releases_partial_session_cache() -> None:
-    state = StreamingDecodeState("failed", [torch.ones(2)], frames_decoded=3)
+    state = TAEW2DecodeState("failed", memory=[torch.ones(2)], frames_decoded=3)
 
     class Decoder:
         def decode_chunk(self, latent, cache):
-            cache.feat_map[0] = torch.ones(4)
+            cache.memory[0] = torch.ones(4)
             raise RuntimeError("decode failed")
 
     pipeline = SimpleNamespace(
@@ -247,8 +265,8 @@ def test_decode_failure_releases_partial_session_cache() -> None:
 
 
 def test_session_close_releases_decode_state_without_touching_other_session() -> None:
-    a = StreamingDecodeState("a", [torch.ones(2)], frames_decoded=3)
-    b = StreamingDecodeState("b", [torch.ones(2)], frames_decoded=3)
+    a = TAEW2DecodeState("a", memory=[torch.ones(2)], frames_decoded=3)
+    b = TAEW2DecodeState("b", memory=[torch.ones(2)], frames_decoded=3)
     pipeline = SimpleNamespace(_streaming_decode_states={"a": a, "b": b})
     ABotWorldCausalPipeline.close_ar_diffusion_session(pipeline, "a")
     ABotWorldCausalPipeline.close_ar_diffusion_session(pipeline, "a")

@@ -520,6 +520,10 @@ steps:
         grade: NonBlocking
         timeout_in_minutes: 180
         source_file_dependencies: [omni_qwen3_omni_perf, ci_rocm]
+        retry:
+          automatic:
+            - exit_status: 42
+              limit: 2
         env:
           VLLM_CI_PREWARM_HF_MODELS: "Qwen/Qwen3-Omni-30B-A3B-Instruct"
           MIOPEN_FIND_MODE: "FAST"
@@ -1670,6 +1674,10 @@ steps:
         grade: NonBlocking
         timeout_in_minutes: 180
         source_file_dependencies: [tts_qwen3_tts_perf, rocm_tts_perf_runner]
+        retry: &tts_perf_retry
+          automatic:
+            - exit_status: 42
+              limit: 2
         env:
           # Use cached/immediate solvers instead of searching during decoding.
           MIOPEN_FIND_MODE: "FAST"
@@ -1695,6 +1703,7 @@ steps:
         grade: NonBlocking
         timeout_in_minutes: 180
         source_file_dependencies: [tts_qwen3_tts_perf, rocm_tts_perf_runner]
+        retry: *tts_perf_retry
         env:
           # Use cached/immediate solvers instead of searching during decoding.
           MIOPEN_FIND_MODE: "FAST"
