@@ -558,6 +558,49 @@ def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
     pipeline.run(build_payload(batch, "editing", probe=pipeline.probe_source, digest=digest), _Group(0, {}))
     assert len(encoded["source"]) == 1 and len(encoded["reference"]) == 1
 
+    probes = []
+    probe = pipeline_vidu_s3.probe_editing_source
+
+    def counted_probe(*args):
+        probes.append(args)
+        return probe(*args)
+
+    monkeypatch.setattr(pipeline_vidu_s3, "probe_editing_source", counted_probe)
+    build_payload(batch, "editing", probe=pipeline.probe_source, digest=digest)
+    assert probes == []
+
+
+def test_a_repeated_avatar_request_encodes_its_prompt_portrait_and_soundtrack_once(tmp_path, monkeypatch):
+    pipeline = ViduS3Pipeline(od_config=_config_for(tmp_path, "avatar-mini"))
+    pipeline.device = torch.device("cpu")
+    encoded = {"text": 0, "audio": 0, "portrait": 0}
+
+    def count(kind: str, result):
+        def encode(*args, **kwargs):
+            encoded[kind] += 1
+            return result
+
+        return encode
+
+    monkeypatch.setattr(pipeline_vidu_s3, "encode_portrait", count("portrait", (None, None)))
+    monkeypatch.setattr(pipeline_vidu_s3, "encode_prompts", count("text", (None, None)))
+    monkeypatch.setattr(pipeline_vidu_s3, "build_avatar_audio", count("audio", torch.zeros(1, 128, 25)))
+    monkeypatch.setattr(pipeline, "load_vae", lambda: None)
+    monkeypatch.setattr(pipeline, "load_backbone", lambda: None)
+    monkeypatch.setattr(pipeline, "run_backbone", lambda **kwargs: [])
+    monkeypatch.setattr(pipeline, "refine_to_mp4", lambda **kwargs: b"mp4")
+
+    speech = tmp_path / "speech.wav"
+    with wave.open(str(speech), "wb") as file:
+        file.setnchannels(1)
+        file.setsampwidth(2)
+        file.setframerate(48_000)
+        file.writeframes(bytes(2 * 72_000))
+    batch = _batch(tmp_path, task="avatar", extra_overrides={"audio_path": str(speech)})
+    for _ in range(2):
+        pipeline.run(build_payload(batch, "avatar", digest=pipeline_vidu_s3.file_digest), _Group(0, {}))
+    assert encoded == {"text": 1, "audio": 1, "portrait": 1}
+
 
 @dataclass(frozen=True)
 class _DeviceDouble:
