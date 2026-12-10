@@ -94,6 +94,10 @@ stages:
     # The NPU block below overrides this with measured single-card budgets.
     gpu_memory_utilization: 0.55
     enforce_eager: false
+    hf_overrides:
+      # Stage 0: decode camera JPEG frames straight to an RGB buffer. The loader
+      # keeps the lazy PIL path for any frame that is not a plain baseline JPEG.
+      duplex_vision_direct_jpeg: true
     # Duplex keeps prefix caching disabled for its mutable KV window.
     enable_prefix_caching: false
     tensor_parallel_size: 1

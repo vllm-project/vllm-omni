@@ -350,6 +350,13 @@ class MiniCPMO45Stage0DuplexRuntime:
         self._vision_cpu_workers = None
         self._vision_prefetch_workers = 0
         self._bf16_vision_processor = None
+        # ``duplex_vision_direct_jpeg``: decode camera JPEG frames straight to an
+        # RGB buffer instead of going through a lazy PIL open plus convert. Off
+        # by default; the loader falls back per payload whenever a frame is not
+        # a plain baseline JPEG.
+        self._direct_jpeg_frames = (
+            getattr(getattr(stage_model, "config", None), "duplex_vision_direct_jpeg", False) is True
+        )
         if colocated_npu_duplex:
             from .vision_bf16 import BF16VisionFrameProcessor
 
@@ -1959,6 +1966,51 @@ class MiniCPMO45Stage0DuplexRuntime:
             decoded.append(image.convert("RGB"))
         return decoded
 
+    @staticmethod
+    def _decode_video_frames_payload_direct(payload: dict[str, object]) -> list[Image.Image] | None:
+        """Decode base64 JPEG frames straight to an RGB buffer, bypassing PIL's lazy path.
+
+        Camera frames arrive as one JPEG per base64 string, and the loader only
+        needs an RGB array. ``Image.open`` keeps the decoder lazy and then
+        ``convert("RGB")`` allocates a second buffer, so each frame pays two
+        copies plus a mode negotiation. Reading through ``draft("RGB")`` lets the
+        JPEG decoder emit RGB at decode time instead. Anything that is not a
+        plain JPEG base line (PNG, grayscale, CMYK, EXIF rotation) returns
+        ``None`` so the caller keeps the existing path unchanged.
+        """
+        frames = payload.get("video_frames")
+        if not isinstance(frames, list) or not frames:
+            return []
+        from io import BytesIO
+
+        from PIL import Image
+
+        decoded: list[Image.Image] = []
+        for frame_b64 in frames:
+            if not isinstance(frame_b64, str) or not frame_b64:
+                continue
+            try:
+                raw = base64.b64decode(frame_b64, validate=True)
+                if not raw.startswith(b"\xff\xd8"):
+                    return None
+                image = Image.open(BytesIO(raw))
+                if image.format != "JPEG" or image.mode not in {"RGB", "L"}:
+                    return None
+                if getattr(image, "getexif", None) is not None:
+                    orientation = image.getexif().get(0x0112)
+                    if orientation not in (None, 1):
+                        return None
+                image.draft("RGB", image.size)
+                if image.mode == "L":
+                    image = image.convert("RGB")
+                elif image.mode != "RGB":
+                    return None
+                image.load()
+            except Exception:  # noqa: BLE001 - caller falls back to the PIL path
+                return None
+            decoded.append(image)
+        return decoded
+
     def _vision_embedding_placeholder_token_id(self) -> int:
         unk_token_id = getattr(self.tokenizer, "unk_token_id", None)
         if isinstance(unk_token_id, int) and unk_token_id >= 0:
@@ -2094,6 +2146,15 @@ class MiniCPMO45Stage0DuplexRuntime:
                 return None
         return out
 
+    def _decode_video_frames(self, payload: dict[str, object]) -> list[Any]:
+        """Decode frames, preferring the direct JPEG RGB path when it applies."""
+        frames = payload.get("video_frames")
+        if isinstance(frames, list) and frames and self._direct_jpeg_frames:
+            direct = self._decode_video_frames_payload_direct(payload)
+            if direct is not None:
+                return direct
+        return self._decode_video_frames_payload(payload)
+
     def frame_kwargs(self, duplex: dict[str, Any], payload: dict[str, object]) -> dict[str, Any]:
         """Use device or host work already prepared for this append before decoding inline."""
         encoded = self.take_prefetched_vision(duplex)
@@ -2106,7 +2167,7 @@ class MiniCPMO45Stage0DuplexRuntime:
                 processed = ready.result()
                 if processed is not None:
                     return {"prepared_frames": processed}
-        return {"video_frames": self._decode_video_frames_payload(payload)}
+        return {"video_frames": self._decode_video_frames(payload)}
 
     @staticmethod
     def _vision_prefetch_key(duplex: dict[str, Any]) -> tuple[str, int | None, int] | None:
