@@ -654,20 +654,17 @@ vllm-omni serve /models/10eros-max/10Eros_Max_h3_TURBO-hybrid_beta5.safetensors 
   store the AdaLN projections in FP16). INT8 and W4A8 single files are
   rejected at load time. The exact AdaLN sidecar cache (below) is disabled for
   single files; the runtime AdaLN cache still applies.
-- Validated profiles on NVIDIA L40S 46 GB: TP2 + distributed layerwise offload
-  (the command above),
-  and one GPU with `--num-gpus 1 --enforce-eager --diffusion-offload-config
-  '{"mode":"layer","components":["dit","text_encoder"]}'` (about 13 GiB peak
-  HBM for T2VA and FL2VA at 640×352). File-backed DiT offload is rejected at startup for single
-  files.
+- Validated on NVIDIA L40S 46 GB with TP2 + distributed layerwise offload (the
+  command above) and with one GPU using `--num-gpus 1 --enforce-eager
+  --diffusion-offload-config '{"mode":"layer","components":["dit","text_encoder"]}'`.
+  File-backed DiT offload is rejected at startup for single files.
 
 In the [disaggregated deployments](MiniMax-H3-Disaggregated.md), the DiT
 stage loads the file and the encoder and VAE-decode stages load the shared
-components from `base_model` / `base_revision`. These deployments are blocked
-for official and single-file checkpoints alike until
-[#11618](https://github.com/vllm-project/vllm-omni/pull/11618) lands: the
-first stage-0 to stage-1 shared-memory transfer is refused before the
-diffusion stage registers its receiver.
+components from `base_model` / `base_revision`. These deployments currently
+fail at the first stage-0 to stage-1 shared-memory transfer, for official and
+single-file checkpoints alike; see
+[#11618](https://github.com/vllm-project/vllm-omni/pull/11618).
 
 ## AMD ROCm (gfx942 / gfx950)
 

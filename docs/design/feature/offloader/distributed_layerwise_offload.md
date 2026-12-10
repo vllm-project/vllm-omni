@@ -104,8 +104,7 @@ accepted only when preflight proves all of the following:
 - every required DiT parameter and persistent buffer has exactly one source;
 - runtime names, checkpoint keys, and shapes match, and dtypes match unless a
   loader-owned adapter transform converts the checkpoint dtype to the runtime
-  dtype (for example, BF16 or FP16 to the FP32 AdaLN parameters of MiniMax-H3
-  single files);
+  dtype;
 - the runtime topology is TP1 without HSDP or online quantization;
 - the model does not require a load-time weight transformation (for example,
   fused LoRA adapters such as VDN-H3); and
@@ -150,8 +149,7 @@ Packing preserves each parameter and buffer's physical layout, including
 strides. Loader-provided transforms may change strides but must preserve shape.
 A transform that changes dtype is applied when the plan is realized, so that
 tensor is a materialized host copy rather than an mmap view and costs host
-memory for its full size (for a MiniMax-H3 single file, the FP32 targets are
-mainly the rank-8 AdaLN tensors, about 0.17 GB); transforms that keep the dtype stay deferred to
+memory for its full size; transforms that keep the dtype stay deferred to
 bounded staging. Invalid transforms raise before the source weights are
 released.
 
