@@ -187,6 +187,9 @@ def _pad_tail_hook(
     return (torch.where(inside, hs, tail), *inputs[1:])
 
 
+_SUPPORTED_MIMI_PAD_MODES = ("constant", "replicate")
+
+
 @contextlib.contextmanager
 def exact_length_mimi(mimi_encoder: nn.Module, clip_samples: torch.Tensor) -> Iterator[None]:
     """Mask padded tails past ``clip_samples`` before every strided causal ``MimiConv1d``."""
@@ -200,6 +203,11 @@ def exact_length_mimi(mimi_encoder: nn.Module, clip_samples: torch.Tensor) -> It
                 continue
             if not getattr(mod, "causal", False):
                 raise ValueError("exact_length_mimi requires all MimiConv1d layers to be causal")
+            pad_mode = getattr(mod, "pad_mode", "constant")
+            if pad_mode not in _SUPPORTED_MIMI_PAD_MODES:
+                raise ValueError(
+                    f"exact_length_mimi only supports pad_mode in {_SUPPORTED_MIMI_PAD_MODES}, got {pad_mode!r}"
+                )
             if int(mod.conv.stride[0]) > 1:
                 handles.append(
                     mod.register_forward_pre_hook(functools.partial(_pad_tail_hook, clip_samples, samples_per_step))

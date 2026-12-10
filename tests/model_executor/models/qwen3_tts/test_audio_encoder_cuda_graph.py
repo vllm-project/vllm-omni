@@ -59,7 +59,11 @@ class _TinyECAPAConfig:
     enc_se_channels: int = 8
 
 
-def _make_tiny_mimi_encoder(*, use_causal_conv: bool = True) -> tuple[Qwen3TTSTokenizerV2Encoder, int]:
+def _make_tiny_mimi_encoder(
+    *,
+    use_causal_conv: bool = True,
+    pad_mode: str = "constant",
+) -> tuple[Qwen3TTSTokenizerV2Encoder, int]:
     config = MimiConfig(
         hidden_size=16,
         num_filters=4,
@@ -77,6 +81,7 @@ def _make_tiny_mimi_encoder(*, use_causal_conv: bool = True) -> tuple[Qwen3TTSTo
         upsample_groups=1,
         use_streaming=False,
         use_causal_conv=use_causal_conv,
+        pad_mode=pad_mode,
     )
     encoder = Qwen3TTSTokenizerV2Encoder(config).eval()
     hop = 4 * 2  # upsampling_ratios [2, 2] * downsample stride 2
@@ -163,10 +168,11 @@ def test_encode_ecapa_bucketed_matches_eager_ecapa(clip_samples: int):
 
 @pytest.mark.cpu
 @pytest.mark.usefixtures("single_threaded_cpu")
+@pytest.mark.parametrize("pad_mode", ["constant", "replicate"])
 @torch.inference_mode()
-def test_exact_length_mimi_matches_unpadded_encode():
+def test_exact_length_mimi_matches_unpadded_encode(pad_mode: str):
     torch.manual_seed(7)
-    encoder, hop = _make_tiny_mimi_encoder(use_causal_conv=True)
+    encoder, hop = _make_tiny_mimi_encoder(use_causal_conv=True, pad_mode=pad_mode)
     clip_samples = 5 * hop + 3
     bucket_samples = 16 * hop
     wav = torch.randn(1, 1, clip_samples)
@@ -189,6 +195,14 @@ def test_exact_length_mimi_matches_unpadded_encode():
 def test_exact_length_mimi_rejects_non_causal_conv():
     encoder, _hop = _make_tiny_mimi_encoder(use_causal_conv=False)
     with pytest.raises(ValueError, match="causal"), exact_length_mimi(encoder, torch.tensor(16, dtype=torch.long)):
+        pass
+
+
+@pytest.mark.cpu
+@pytest.mark.usefixtures("single_threaded_cpu")
+def test_exact_length_mimi_rejects_unsupported_pad_mode():
+    encoder, _hop = _make_tiny_mimi_encoder(use_causal_conv=True, pad_mode="reflect")
+    with pytest.raises(ValueError, match="pad_mode"), exact_length_mimi(encoder, torch.tensor(16, dtype=torch.long)):
         pass
 
 
