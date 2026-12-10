@@ -29,9 +29,13 @@ class _FakeDecoder(nn.Module, EagleModelMixin):
         super().__init__()
         self.layers = nn.ModuleList([nn.Identity() for _ in range(num_layers)])
         self.aux_hidden_state_layers: tuple[int, ...] = ()
+        self._forward_output = None
 
     def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         self.aux_hidden_state_layers = tuple(layers)
+
+    def forward(self, *args, **kwargs):
+        return self._forward_output
 
 
 class _FakeLanguageModel(nn.Module):
@@ -93,6 +97,35 @@ def test_set_aux_hidden_state_layers_arms_thinker_and_rejects_other_stages() -> 
         assert other.mrv2_forward_returns_tensor is (non_thinker == "talker")
         with pytest.raises(NotImplementedError, match="thinker"):
             other.set_aux_hidden_state_layers((2, 14, 25))
+
+
+def test_standalone_thinker_arms_aux_hidden_states_and_mrv2_contract() -> None:
+    from vllm_omni.worker_v2.omni_model_runner import _needs_capture_tensor_unwrap
+
+    thinker = object.__new__(Qwen2_5OmniThinkerForConditionalGeneration)
+    nn.Module.__init__(thinker)
+    thinker.language_model = _FakeLanguageModel()
+    thinker._returns_aux_hidden_states = False
+
+    assert thinker.mrv2_forward_returns_tensor is True
+    assert thinker.mrv2_forward_returns_native_aux is False
+    assert _needs_capture_tensor_unwrap(thinker) is False
+
+    thinker.set_aux_hidden_state_layers((2, 14, 25))
+    assert thinker.language_model.model.aux_hidden_state_layers == (2, 14, 25)
+    assert thinker.mrv2_forward_returns_tensor is False
+    assert thinker.mrv2_forward_returns_native_aux is True
+    assert _needs_capture_tensor_unwrap(thinker) is False
+
+    hidden = torch.randn(3, 8)
+    aux = [torch.randn(3, 8) for _ in range(3)]
+    thinker.language_model.model._forward_output = (hidden, aux)
+    out_hidden, out_aux = thinker.forward(
+        input_ids=torch.tensor([1, 2, 3]),
+        positions=torch.arange(3),
+    )
+    torch.testing.assert_close(out_hidden, hidden)
+    assert out_aux is aux
 
 
 def test_thinker_forward_preserves_aux_hidden_states_when_armed() -> None:
