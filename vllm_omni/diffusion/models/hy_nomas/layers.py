@@ -41,9 +41,13 @@ class TimestepEmbedder(nn.Module):
     def __init__(self, hidden, **kwargs):
         super().__init__()
         self.mlp = nn.Sequential(nn.Linear(256, hidden, **kwargs), nn.SiLU(), nn.Linear(hidden, hidden, **kwargs))
+        self._freqs: dict[torch.device, torch.Tensor] = {}
 
     def forward(self, t):
-        freqs = torch.exp(-math.log(10000) * torch.arange(128, dtype=torch.float32, device=t.device) / 128)
+        freqs = self._freqs.get(t.device)
+        if freqs is None:
+            freqs = torch.exp(-math.log(10000) * torch.arange(128, dtype=torch.float32, device="cpu") / 128)
+            freqs = self._freqs.setdefault(t.device, freqs.to(t.device))
         angles = t.flatten()[:, None].float() * freqs[None]
         values = torch.cat((torch.cos(angles), torch.sin(angles)), dim=-1).view(*t.shape, 256)
         return self.mlp(values.to(self.mlp[0].weight.dtype))
