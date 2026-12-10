@@ -427,6 +427,12 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             {row.request_id: row.session_id for row in rows if row.session_id is not None}
         )
         self._minicpmo45_duplex_row_payloads = {row.row_idx: row.payload for row in rows if row.payload is not None}
+        helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
+        helper_sessions = getattr(helper, "sessions", None) if helper is not None else None
+        for row in rows:
+            state = helper_sessions.get(row.session_id) if isinstance(helper_sessions, dict) else None
+            if state is not None:
+                state.keep_listen_this_step = self._keeps_listen_this_step(state, row.payload)
         self._minicpmo45_duplex_row_max_tokens = {
             row.row_idx: row.max_tokens for row in rows if row.max_tokens is not None
         }
@@ -451,8 +457,6 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         if not isinstance(force_listen_segments, set):
             force_listen_segments = set()
             self._minicpmo45_force_listen_applied_segments = force_listen_segments
-        helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
-        helper_sessions = getattr(helper, "sessions", None) if helper is not None else None
         for row in rows:
             row_idx = row.row_idx
             if row_idx < 0 or row_idx >= logits.shape[0]:
@@ -2147,11 +2151,13 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         state = self._minicpmo45_duplex_state_for_row(row_idx)
         payload = self._minicpmo45_duplex_payload_for_row(row_idx)
         force_listen = isinstance(payload, dict) and payload.get("force_listen") is True
+        keep_listen = self._keeps_speech_listen(state, payload)
         if (
             sampled == listen_id
             and 0 <= tts_bos_id
             and state is not None
             and not force_listen
+            and not keep_listen
             and not getattr(state, "explicit_response_awaiting_content", False)
             and (
                 (
@@ -2169,6 +2175,25 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         ):
             return int(tts_bos_id)
         return int(sampled)
+
+    @staticmethod
+    def _keeps_speech_listen(state: Any, payload: dict[str, Any] | None) -> bool:
+        """An opted-in session keeps a sampled listen when its unit carries the user's speech."""
+        return (
+            getattr(state, "keep_listen_on_speech", False)
+            and isinstance(payload, dict)
+            and payload.get("is_speech") is True
+        )
+
+    @classmethod
+    def _keeps_listen_this_step(cls, state: Any, payload: dict[str, Any] | None) -> bool:
+        """A listen this step returns is a kept speech yield: open turn, opted in, user speech, nothing forced."""
+        return (
+            not getattr(state, "current_turn_ended", True)
+            and cls._keeps_speech_listen(state, payload)
+            and isinstance(payload, dict)
+            and payload.get("force_listen") is not True
+        )
 
     def _record_minicpmo45_duplex_generation_token(self, row_idx: int, sampled: int) -> None:
         """Track tokens returned by the model-policy decoder.
