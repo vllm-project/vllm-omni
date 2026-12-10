@@ -46,6 +46,8 @@ def _make_scheduler(*, chunk_transfer_adapter=None) -> OmniARScheduler:
     sched.finished_req_ids_dict = None
     sched._should_transfer_kv_for_request = lambda req_id: False
     sched._free_blocks = MagicMock()
+    # Scheduler.__init__ starts this empty; a connector-delayed free adds to it.
+    sched._kv_transfer_req_ids = set()
     sched._free_input_coordinator_request = MagicMock()
     sched.chunk_transfer_adapter = chunk_transfer_adapter
     return sched

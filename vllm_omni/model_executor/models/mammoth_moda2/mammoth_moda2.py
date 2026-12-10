@@ -29,7 +29,6 @@ from vllm.model_executor.model_loader.weight_utils import (
     maybe_remap_kv_scale_name,
 )
 from vllm.model_executor.models.interfaces import SupportsMultiModal, SupportsPP
-from vllm.model_executor.models.qwen2 import Qwen2DecoderLayer, Qwen2MLP
 from vllm.model_executor.models.qwen2_5_vl import (
     Qwen2_5_VLDummyInputsBuilder,
     Qwen2_5_VLForConditionalGeneration,
@@ -37,7 +36,7 @@ from vllm.model_executor.models.qwen2_5_vl import (
     Qwen2_5_VLProcessingInfo,
 )
 from vllm.model_executor.models.qwen2_vl import Qwen2VLMultiModalDataParser
-from vllm.model_executor.models.qwen3 import Qwen3DecoderLayer, Qwen3MLP
+from vllm.model_executor.models.qwen3 import Qwen3DecoderLayer, Qwen3MLP, use_qwen2_attention
 from vllm.model_executor.models.qwen3_vl import (
     Qwen3VLDummyInputsBuilder,
     Qwen3VLForConditionalGeneration,
@@ -58,7 +57,6 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.config import (
     patch_rope_parameters,
-    set_default_rope_theta,
 )
 
 from vllm_omni.model_executor.models.mammoth_moda2.moe_cudagraph import (
@@ -384,35 +382,30 @@ class MammothModa2ARMultiModalProcessor(Qwen2_5_VLMultiModalProcessor):
     """Reuse Qwen2.5-VL's multi-modal processing,"""
 
 
-class Mammoth2DecoderLayer(Qwen2DecoderLayer):
+class Mammoth3DecoderLayer(Qwen3DecoderLayer):
+    """Qwen3 decoder layer with MammothModa2's generation MLP expert."""
+
     def __init__(
         self,
-        config: Qwen2Config,
+        config,
         layer_idx: int,
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
-        # Must patch rope parameters on config BEFORE calling super().__init__,
-        # because Qwen2DecoderLayer.__init__ creates Qwen2Attention using the
-        # config's rope settings.  Patching afterwards would leave the attention
-        # module initialised with wrong parameters, causing shape mismatches in
-        # rotary_embedding at runtime.
-        patch_rope_parameters(config)
-        set_default_rope_theta(config, default_theta=1000000)
         super().__init__(config, cache_config, quant_config, prefix)
-
         self.moe_enable = moe_enable(config.moe_type, "ffn", layer_idx)
-        if self.moe_enable:
-            self.gen_mlp = Qwen2MLP(
+        self.gen_mlp = (
+            Qwen3MLP(
                 hidden_size=self.hidden_size,
                 intermediate_size=config.intermediate_size,
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 prefix=f"{prefix}.gen_mlp",
             )
-        else:
-            self.gen_mlp = None
+            if self.moe_enable
+            else None
+        )
 
     def forward(
         self,
@@ -421,21 +414,36 @@ class Mammoth2DecoderLayer(Qwen2DecoderLayer):
         residual: torch.Tensor | None,
         gen_token_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Self Attention
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
-        hidden_states = self.self_attn(
-            positions=positions,
-            hidden_states=hidden_states,
-        )
-
-        # Fully Connected
+        hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
-        hidden_states = moe_forward(hidden_states, self.mlp, self.gen_mlp, gen_token_mask)
+        hidden_states = moe_forward(
+            hidden_states,
+            self.mlp,
+            self.gen_mlp,
+            gen_token_mask if self.moe_enable else None,
+        )
         return hidden_states, residual
+
+
+class Mammoth2DecoderLayer(Mammoth3DecoderLayer):
+    """Qwen2 attention on the Qwen3 layer; the config must be patched before the attention is built."""
+
+    def __init__(
+        self,
+        config: Qwen2Config,
+        layer_idx: int,
+        cache_config: CacheConfig | None = None,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
+    ) -> None:
+        patch_rope_parameters(config)
+        use_qwen2_attention(config)
+        super().__init__(config, layer_idx, cache_config, quant_config, prefix)
 
 
 class MammothModa2Qwen2ForCausalLM(nn.Module, SupportsPP):
@@ -744,54 +752,6 @@ class MammothModa2Qwen2ForCausalLM(nn.Module, SupportsPP):
             loaded_params.add(name)
 
         return loaded_params
-
-
-class Mammoth3DecoderLayer(Qwen3DecoderLayer):
-    """Qwen3 decoder layer with MammothModa2's generation MLP expert."""
-
-    def __init__(
-        self,
-        config,
-        layer_idx: int,
-        cache_config: CacheConfig | None = None,
-        quant_config: QuantizationConfig | None = None,
-        prefix: str = "",
-    ) -> None:
-        super().__init__(config, cache_config, quant_config, prefix)
-        self.moe_enable = moe_enable(config.moe_type, "ffn", layer_idx)
-        self.gen_mlp = (
-            Qwen3MLP(
-                hidden_size=self.hidden_size,
-                intermediate_size=config.intermediate_size,
-                hidden_act=config.hidden_act,
-                quant_config=quant_config,
-                prefix=f"{prefix}.gen_mlp",
-            )
-            if self.moe_enable
-            else None
-        )
-
-    def forward(
-        self,
-        positions: torch.Tensor,
-        hidden_states: torch.Tensor,
-        residual: torch.Tensor | None,
-        gen_token_mask: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        if residual is None:
-            residual = hidden_states
-            hidden_states = self.input_layernorm(hidden_states)
-        else:
-            hidden_states, residual = self.input_layernorm(hidden_states, residual)
-        hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
-        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
-        hidden_states = moe_forward(
-            hidden_states,
-            self.mlp,
-            self.gen_mlp,
-            gen_token_mask if self.moe_enable else None,
-        )
-        return hidden_states, residual
 
 
 class MammothModa2Qwen3ForCausalLM(MammothModa2Qwen2ForCausalLM):
