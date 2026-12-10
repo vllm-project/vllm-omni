@@ -640,17 +640,14 @@ def test_relative_rope_prefills_one_frame_then_whole_blocks(num_frames: int, ok:
 
 
 @pytest.mark.parametrize("num_frames", [None, OmniDiffusionSamplingParams().num_frames])
-@pytest.mark.parametrize(("relative", "expected"), [(False, 9), (True, 13)])
-def test_default_frame_count_is_one_block(num_frames: int | None, relative: bool, expected: int) -> None:
-    assert _parse(_parsing_pipeline(relative=relative), num_frames=num_frames, refs=None).num_frames == expected
-
-
-@pytest.mark.parametrize(("relative", "expected"), [(False, (512, 832)), (True, (704, 1280))])
-def test_default_geometry_follows_the_checkpoint(relative: bool, expected: tuple[int, int]) -> None:
-    batch = _request_batch(num_frames=None, refs=None, size=(None, None))
+@pytest.mark.parametrize(("relative", "expected"), [(False, (9, 512, 832)), (True, (13, 704, 1280))])
+def test_default_frame_count_and_geometry_follow_the_checkpoint(
+    num_frames: int | None, relative: bool, expected: tuple[int, int, int]
+) -> None:
+    batch = _request_batch(num_frames=num_frames, refs=None, size=(None, None))
     parsed = _parsing_pipeline(relative=relative)._parse_request(batch)
 
-    assert (parsed.height, parsed.width) == expected
+    assert (parsed.num_frames, parsed.height, parsed.width) == expected
 
 
 @pytest.mark.parametrize(("relative", "num_frames"), [(False, 21), (True, 25)])
@@ -710,7 +707,10 @@ def test_offline_frame_cap_applies_only_to_pixel_decode(relative: bool) -> None:
         _parse(pipeline, num_frames=num_frames, refs=None)
 
 
-def test_unfilled_reference_slots_are_zero_and_masked() -> None:
+@pytest.mark.parametrize(
+    ("filled", "mask"), [((1, 1), [1.0, 1.0, 0.0, 0.0, 0.0]), ((0, 1, 0, 1), [0.0, 1.0, 0.0, 1.0, 0.0])]
+)
+def test_reference_slots_are_positional_and_unfilled_ones_are_zero_and_masked(filled, mask) -> None:
     pipeline = _bare_pipeline(
         transformer=SimpleNamespace(config=SimpleNamespace(in_channels=4)),
         vae_scale_factor_spatial=16,
@@ -718,25 +718,11 @@ def test_unfilled_reference_slots_are_zero_and_masked() -> None:
     )
     pipeline._encode_first_frame = lambda image, height, width, dtype: torch.ones(1, 4, 1, 32, 32, dtype=dtype)
 
-    encoded = pipeline._encode_references((torch.zeros(3, 8, 8), torch.zeros(3, 8, 8)), torch.float32)
+    encoded = pipeline._encode_references(tuple(torch.zeros(3, 8, 8) if f else None for f in filled), torch.float32)
 
-    assert encoded["ref_mask"].tolist() == [[1.0, 1.0, 0.0, 0.0, 0.0]]
+    assert encoded["ref_mask"].tolist() == [mask]
     assert encoded["ref_latents"].shape[:3] == (1, 5, 4)
-    assert encoded["ref_latents"][:, 2:].abs().sum() == 0
-
-
-def test_reference_slots_are_positional_so_a_hole_stays_empty() -> None:
-    pipeline = _bare_pipeline(
-        transformer=SimpleNamespace(config=SimpleNamespace(in_channels=4)),
-        vae_scale_factor_spatial=16,
-        device=torch.device("cpu"),
-    )
-    pipeline._encode_first_frame = lambda image, height, width, dtype: torch.ones(1, 4, 1, 32, 32, dtype=dtype)
-
-    encoded = pipeline._encode_references((None, torch.zeros(3, 8, 8), None, torch.zeros(3, 8, 8)), torch.float32)
-
-    assert encoded["ref_mask"].tolist() == [[0.0, 1.0, 0.0, 1.0, 0.0]]
-    assert encoded["ref_latents"][:, 0].abs().sum() == 0
+    assert encoded["ref_latents"][:, [m == 0.0 for m in mask]].abs().sum() == 0
 
 
 def test_pre_process_keeps_a_none_placeholder_in_its_slot() -> None:
