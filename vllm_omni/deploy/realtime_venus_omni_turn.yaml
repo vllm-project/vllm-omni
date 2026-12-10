@@ -8,9 +8,15 @@ platforms:
       connector_of_shared_memory:
         extra:
           token2wav_runtime_prompt_cache_size: 4
+          micro_batch_size: 4
     stages:
       - stage_id: 0
         max_num_seqs: 16
+        speculative_config:
+          method: ngram
+          num_speculative_tokens: 7
+          prompt_lookup_min: 1
+          prompt_lookup_max: 4
       - stage_id: 1
         max_num_seqs: 16
         additional_config: {}
