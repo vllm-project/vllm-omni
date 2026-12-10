@@ -294,12 +294,8 @@ On Ascend A5 (`Ascend950*`), MiniMax H3 can override transformer weights with Mo
 
 ```python
 omni = Omni(
-    model="/path/to/original/FL2VA",
-    trust_remote_code=True,
-    quantization_config=None,
-    additional_config={
-        "offline_quantization": {"components": {"transformer": "/path/to/mx/transformer"}, "execution_mode": "native_mx"},
-    },
+    model="/path/to/original/FL2VA", trust_remote_code=True, quantization_config=None,
+    additional_config={"offline_quantization": {"components": {"transformer": "/path/to/mx/transformer"}, "execution_mode": "native_mx"}},
 )
 ```
 
@@ -307,4 +303,4 @@ omni = Omni(
 - Per-layer precision follows `quant_model_description.json`; fused QKV projections must share one scheme in `native_mx`. Identical `*.safetensors.index.json` aliases coexist; conflicting maps fail.
 - Dual-scale FP4 reconstructs with both scales (omitted `weight_dual_scale` warns and falls back to single-scale; `W4A4_MXFP4_DUALSCALE` is covered by unit tests while A5 E2E runs validate mixed `W4A4_MXFP4` + `W8A8_MXFP8` deliveries), stages in BF16, and encodes once into MX groups of 32.
 - Requires a standalone H3 partition without HSDP, HWR, file-backed offload, ControlNet, LoRA/fused adapters, or combined FL2VA/Ref2VA.
-- Manual A5 test: `pytest -s -v tests/platforms/npu/quant/test_h3_native_mx.py -m 'advanced_model and npu and A5' --run-level advanced_model`.
+- Manual A5 test: `pytest -s -v tests/platforms/npu/quant/test_h3_native_mx.py -m 'advanced_model and npu and A5' --run-level advanced_model`. Ascend A5 evidence is validated on `quay.io/ascend/vllm-omni:v0.35.0rc1-a5` (vLLM `0.35.0`, `torch_npu 2.13.0.post1`) and `quay.io/ascend/vllm-omni:v0.34.0-a5` (vLLM `0.34.0`, `torch_npu 2.10.0.post7`).

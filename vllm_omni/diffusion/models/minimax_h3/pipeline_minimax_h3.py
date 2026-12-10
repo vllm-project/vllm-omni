@@ -1333,7 +1333,7 @@ class MiniMaxH3Pipeline(
             if (
                 getattr(od_config, "lora_path", None)
                 or getattr(od_config, "enable_lora", False)
-                or getattr(od_config, "lora_application", "runtime") == "merged"
+                or getattr(od_config, "lora_application", "runtime") in ("merged", "startup-merge")
             ):
                 raise ValueError("offline H3 component overrides do not support LoRA or fused adapters")
             if getattr(od_config, "host_weight_runtime_mode", "disabled") != "disabled":

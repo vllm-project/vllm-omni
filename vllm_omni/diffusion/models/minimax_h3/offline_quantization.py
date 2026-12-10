@@ -143,22 +143,30 @@ class OfflineComponentCheckpoint:
             if scheme == "FLOAT":
                 continue
             module, _, kind = name.rpartition(".")
-            if kind in {"weight_scale", "weight_dual_scale"} or (kind == "bias" and spec.dtype in _FLOAT_DTYPES):
+            if kind in {"weight_scale", "weight_dual_scale"}:
+                weight_name = name[: -len(kind)] + "weight"
+                if weight_name not in self.tensors or self.description.get(weight_name) != scheme:
+                    raise ValueError(f"{name}: {scheme} scale requires matching {weight_name}")
+                continue
+            if kind == "bias" and spec.dtype in _FLOAT_DTYPES:
                 continue
             expected_dtype = "F8_E4M3" if scheme == MX8_SCHEME else "U8"
             if kind != "weight" or spec.dtype != expected_dtype or len(spec.shape) != 2:
                 raise ValueError(f"{name}: {scheme} requires {expected_dtype} matrix, got {spec}")
             n, packed_k = spec.shape
             groups = (packed_k * (2 if scheme in MX4_SCHEMES else 1) + 31) // 32
-            scale = self.tensors.get(module + ".weight_scale")
-            if scale is None or scale.dtype != "U8" or scale.shape != (n, groups):
+            prefix = name.removesuffix("weight")
+            sk, dk = prefix + "weight_scale", prefix + "weight_dual_scale"
+            scale = self.tensors.get(sk)
+            if scale is None or scale.dtype != "U8" or scale.shape != (n, groups) or self.description.get(sk) != scheme:
                 raise ValueError(f"{name}: missing or invalid weight_scale")
-            dual_name = module + ".weight_dual_scale"
-            if scheme == MX4_DUAL_SCHEME and dual_name not in self.tensors:
-                if dual_name in self.description:
+            if scheme == MX4_DUAL_SCHEME and dk not in self.tensors:
+                if dk in self.description:
                     raise ValueError(f"{name}: missing declared weight_dual_scale")
                 self.single_scale_mx4 = True
-            elif dual_name in self.tensors and (scheme != MX4_DUAL_SCHEME or self.tensors[dual_name].dtype != "F32"):
+            elif dk in self.tensors and (
+                scheme != MX4_DUAL_SCHEME or self.tensors[dk].dtype != "F32" or self.description.get(dk) != scheme
+            ):
                 raise ValueError(f"{name}: invalid or disallowed weight_dual_scale")
             schemes.add(scheme)
         if not schemes:
@@ -208,9 +216,6 @@ def resolve_offline_components(config: Mapping[str, object] | None) -> dict[str,
     mode = config.get("execution_mode", "native_auto")
     if mode not in {"native_auto", "dequantize", "native_mx"}:
         raise ValueError("offline execution_mode must be native_auto, native_mx, or dequantize")
-    if mode != "dequantize":
-        require_native_mx_device()
-        mode = "native_mx"
     if "path" in config and "components" in config:
         raise ValueError("specify offline path or components, not both")
     paths = {"transformer": config["path"]} if "path" in config else config.get("components")
@@ -220,4 +225,7 @@ def resolve_offline_components(config: Mapping[str, object] | None) -> dict[str,
         raise ValueError(f"unsupported offline components: {sorted(unknown_components)}")
     if not all(isinstance(p, (str, Path)) and str(p).strip() for p in paths.values()):
         raise ValueError("offline component paths must be non-empty")
+    if mode != "dequantize":
+        require_native_mx_device()
+        mode = "native_mx"
     return {k: OfflineComponentCheckpoint(p, str(mode)) for k, p in paths.items() if isinstance(p, (str, Path))}
