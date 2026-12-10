@@ -397,19 +397,33 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
         return str(hf_folder), hf_weights_files, use_safetensors
 
+    @staticmethod
+    def _notify_weight_source_resolved(
+        model: nn.Module | None,
+        prefix: str,
+        weights_dir: str,
+        weight_files: Sequence[str] | None,
+    ) -> None:
+        if model is None:
+            return
+        callback = getattr(model, "on_weight_source_resolved", None)
+        if callable(callback):
+            callback(prefix, weights_dir, tuple(weight_files) if weight_files is not None else None)
+
     def _get_weights_iterator(
         self,
         source: "ComponentSource",
         model: nn.Module | None = None,
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
-        _, hf_weights_files, use_safetensors = self._prepare_weights(
+        hf_folder, hf_weights_files, use_safetensors = self._prepare_weights(
             source.model_or_path,
             source.subfolder,
             source.revision,
             source.fall_back_to_pt,
             source.allow_patterns_overrides,
         )
+        self._notify_weight_source_resolved(model, source.prefix, hf_folder, hf_weights_files)
         use_multithread = (
             use_safetensors
             and source.weight_name_patterns is None
@@ -955,6 +969,19 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                         host_weight_plan.backing_kind,
                         sorted(host_weight_plan.planned_source_prefixes) or "legacy DiT sources",
                     )
+                    for prefix in sorted(host_weight_plan.planned_source_prefixes):
+                        planned_files: set[str] = set()
+                        for name, binding in host_weight_plan.bindings.items():
+                            if not name.startswith(prefix):
+                                continue
+                            if hasattr(binding, "file_path"):
+                                planned_files.add(binding.file_path)
+                            elif hasattr(binding, "file_paths"):
+                                planned_files.update(binding.file_paths)
+                        if planned_files:
+                            self._notify_weight_source_resolved(
+                                model, prefix, str(Path(sorted(planned_files)[0]).parent), None
+                            )
                     ordinary_sources = tuple(
                         source
                         for source in weight_sources
