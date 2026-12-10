@@ -24,21 +24,18 @@ def test_delivery_bits_and_fused_mapping_are_preserved(monkeypatch):
         monkeypatch.setattr(f"{mod}.get_tensor_model_parallel_rank", lambda: 0)
         monkeypatch.setattr(f"{mod}.get_tensor_model_parallel_world_size", lambda: 1)
     desc = {f"transformer_blocks.2.attn.to_{r}.weight": "W4A4_MXFP4_DUALSCALE" for r in "qkv"}
-    desc.update({"transformer_blocks.2.ff.net.2.weight": "W8A8_MXFP8", "proj_in.weight": "FLOAT"})
+    desc |= {"transformer_blocks.2.ff.net.2.weight": "W8A8_MXFP8", "proj_in.weight": "FLOAT"}
     cfg = native_mx.H3NativeMXConfig.from_checkpoint(_cp(desc))
     assert cfg.targets == {"blocks.2.attn.qkv_proj": 4, "blocks.2.mlp.fc2": 8}
     for prefix, bits in (("blocks.2.attn.qkv_proj", 4), ("transformer.blocks.2.mlp.fc2", 8)):
         layer = ReplicatedLinear(64, 32, quant_config=cfg, prefix=prefix)
         assert isinstance(layer.quant_method, native_mx.NativeMXLinearMethod) and layer.quant_method.bits == bits
-    assert isinstance(
-        ReplicatedLinear(64, 32, quant_config=cfg, prefix="video_patch_proj").quant_method, UnquantizedLinearMethod
-    )
-    mixed = {
-        "transformer_blocks.2.attn.to_q.weight": "W4A4_MXFP4_DUALSCALE",
-        "transformer_blocks.2.attn.to_k.weight": "W8A8_MXFP8",
-    }
+    assert isinstance(ReplicatedLinear(64, 32, quant_config=cfg, prefix="v").quant_method, UnquantizedLinearMethod)
+    p = "transformer_blocks.2.attn.to_"
     with pytest.raises(ValueError, match="must share one delivery scheme"):
-        native_mx.H3NativeMXConfig.from_checkpoint(_cp(mixed))
+        native_mx.H3NativeMXConfig.from_checkpoint(
+            _cp({f"{p}q.weight": "W4A4_MXFP4_DUALSCALE", f"{p}k.weight": "W8A8_MXFP8"})
+        )
 
 
 @pytest.mark.parametrize("bits", [4, 8])
@@ -49,7 +46,12 @@ def test_lazy_loading_registers_runtime_scale_after_complete_weight(monkeypatch,
     monkeypatch.setattr("vllm_omni.diffusion.distributed.utils.get_local_device", lambda: torch.device("cpu"))
     calls = []
     q_ret = (torch.zeros(8, 32 if bits == 4 else 64, dtype=torch.uint8), torch.ones(8, 1, 2, dtype=torch.uint8))
-    monkeypatch.setattr(native_mx, "quantize_mx_weight", lambda w, b, d: calls.append((w.clone(), b, d)) or q_ret)
+
+    def fake_quant(w, b, d):
+        calls.append((w.clone(), b, d))
+        return q_ret
+
+    monkeypatch.setattr(native_mx, "quantize_mx_weight", fake_quant)
     method, layer = native_mx.NativeMXLinearMethod(bits), nn.Module()
     method.create_weights(layer, 24, [8], 24, 8, torch.bfloat16, weight_loader=lambda p, w: p.copy_(w))
     assert layer.weight.device.type == "meta"
@@ -74,10 +76,9 @@ def test_native_kernel_guards_and_target_validation(monkeypatch):
         native_mx.native_mx_linear(torch.ones(2, 64), w, s, 8, None)
 
     assert torch.float32 in native_mx.H3NativeMXConfig({}).get_supported_act_dtypes()
-    model = nn.Module()
+    model, cfg = nn.Module(), native_mx.H3NativeMXConfig({"a": 4, "b": 8})
     model.a, model.b, model.c = nn.Module(), nn.Module(), nn.Module()
     model.a.quant_method, model.b.quant_method = native_mx.NativeMXLinearMethod(4), native_mx.NativeMXLinearMethod(8)
-    cfg = native_mx.H3NativeMXConfig({"a": 4, "b": 8})
     cfg.validate_model_targets(model)
     with pytest.raises(ValueError, match=r"'a': \(8, 4\)"):
         native_mx.H3NativeMXConfig({"a": 8, "b": 8}).validate_model_targets(model)

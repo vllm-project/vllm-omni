@@ -1529,8 +1529,10 @@ class MiniMaxH3DiTModel(nn.Module):
         for name, param in params.items():
             if ".attn.sla_module." in name and name not in loaded and getattr(param, "is_checkpoint_optional", False):
                 nn.init.zeros_(param)
-        if strict_offline and (missing := params.keys() - loaded):
-            raise ValueError(f"offline H3 checkpoint is incomplete: {sorted(missing)[:8]}")
+        if strict_offline:
+            required = {name for name, param in params.items() if not getattr(param, "is_checkpoint_optional", False)}
+            if missing := required - loaded:
+                raise ValueError(f"offline H3 checkpoint is incomplete: {sorted(missing)[:8]}")
         return loaded
 
     @staticmethod
