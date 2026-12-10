@@ -73,6 +73,7 @@ def test_camera_encode_prefetches_in_order(monkeypatch) -> None:
     host = _PipelineHost(
         device=torch.device("cuda:0"),
         dtype=torch.bfloat16,
+        _camera_vae_group=None,
         _encode_video_tensor=encode,
         _view_value=pipeline.Cosmos3NanoSimAutoPipeline._view_value,
     )
@@ -490,8 +491,9 @@ def test_latents_are_opt_in_and_reach_offline_output(monkeypatch, joint: bool) -
         rgb_target_latents=rgb,
         lidar_target_latents=lidar,
     )
-    host = SimpleNamespace(
+    host = _PipelineHost(
         manifest=SimpleNamespace(frames_per_chunk=3, checkpoint_id="test"),
+        _camera_vae_group=None,
         _decode_latents=lambda value: torch.zeros(1, 3, value.shape[2], 2, 2),
     )
     # Generic multiview processing returns video/LiDAR only; the Sim-Auto wrapper retains latents.
@@ -511,8 +513,8 @@ def test_latents_are_opt_in_and_reach_offline_output(monkeypatch, joint: bool) -
     process = pipeline.get_cosmos3_nano_sim_auto_post_process_func(None)
 
     def format_rollout(return_latents: bool):
-        payload, metadata = pipeline.Cosmos3NanoSimAutoPipeline._build_payload(
-            host, state, {} if joint else None, [], "480", "16,9", return_latents=return_latents
+        payload, metadata = host._build_payload(
+            state, {} if joint else None, "480", "16,9", return_latents=return_latents
         )
         output = DiffusionOutput(output={"payload": payload, "metadata": metadata})
         processed = process(output.output)
