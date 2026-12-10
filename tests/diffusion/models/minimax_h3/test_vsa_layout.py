@@ -614,3 +614,18 @@ def test_ascend_vsa_routes_checkpoint_geometry(monkeypatch, size, rate, precisio
     assert calls["tile_shape"] == (4, 4, size // 16)
     assert calls["sparsity"] == rate
     torch.testing.assert_close(calls["gate_compress"], x)
+    monkeypatch.setenv("FASTH3_ASCEND_EXPERIMENT", "vsa09")
+    _h3_impl().forward_npu(x, x, x, metadata)
+    assert calls["sparsity"] == 0.9
+
+
+def test_ascend_token_refiner_uses_sdpa_without_video_layout(monkeypatch):
+    monkeypatch.setenv("FASTH3_ASCEND_EXPERIMENT", "vsa")
+    impl = _h3_impl()
+    x = torch.ones(1, 7, 2, 8, dtype=torch.bfloat16)
+    metadata = AttentionMetadata(extra={"vsa_h3_tile_size": 64})
+    monkeypatch.setattr(impl.sdpa_fallback, "forward_npu", lambda q, k, v, meta: q)
+    assert impl.forward_npu(x, x, x, metadata) is x
+    metadata.extra["vsa_h3_sparsity"] = 0.8
+    with pytest.raises(ValueError, match="complete packed video layout"):
+        impl.forward_npu(x, x, x, metadata)

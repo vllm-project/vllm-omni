@@ -210,7 +210,7 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
                 precision=os.environ.get("FASTH3_ASCEND_PRECISION", "mix"),
                 bsa_backend=os.environ.get("FASTH3_ASCEND_BSA_BACKEND", "cann"),
                 scale=self.softmax_scale,
-                sparsity=0.9 if provider == "vsa09" and sparsity is None else sparsity,
+                sparsity=0.9 if provider == "vsa09" else sparsity,
                 reference_keep_rate=attn_metadata.extra.get("vsa_h3_ref_keep_rate"),
                 gate_compress=gate,
             )
@@ -362,6 +362,12 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
     ) -> torch.Tensor:
         mode = os.environ.get("FASTH3_ASCEND_EXPERIMENT")
         if not mode or attn_metadata is None or attn_metadata.extra.get("vsa_h3_tile_size") not in (64, 128):
+            return super().forward_npu(query, key, value, attn_metadata)
+        if (
+            attn_metadata.extra.get("vsa_h3_tile_size") == 64
+            and attn_metadata.extra.get("vsa_h3_sparsity") is None
+            and _get_gate_compress(attn_metadata) is None
+        ):
             return super().forward_npu(query, key, value, attn_metadata)
         if mode not in ("vsa", "vsa09", "bsa08", "bsa09", "dense"):
             raise ValueError(f"Unknown FastH3 Ascend mode: {mode}")
