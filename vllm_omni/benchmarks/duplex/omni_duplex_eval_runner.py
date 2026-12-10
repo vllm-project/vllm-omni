@@ -1231,7 +1231,7 @@ async def generate_sample(
             user_sample_rate=PCM16_SAMPLE_RATE,
             output_sample_rate=client.events.output_sample_rate_hz,
             packets=tuple(
-                (received_at - stream_start, event)
+                (received_at - stream_start, _event_response_id(event), event)
                 for event, received_at in zip(events, client.events.event_received_at_s, strict=True)
                 if received_at >= stream_start
                 and event.get("type") in {"response.output_audio.delta", "response.audio.delta"}
@@ -1241,6 +1241,7 @@ async def generate_sample(
             "origin": "input_replay_start",
             "policy": "immediate_start_fifo",
             "channels": ["user", "assistant"],
+            "timeline": f"{output.stem}.timeline.json",
         }
     result = GenerateSampleResult(
         output=output,

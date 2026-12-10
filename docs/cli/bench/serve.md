@@ -475,6 +475,16 @@ and preserves underrun gaps and overlapping speech. It plays received audio
 in order without device buffering or cancellation-driven queue truncation.
 Rendering takes place after the benchmark timing window.
 
+The accompanying `.timeline.json` lists decoded audio chunks in receive order.
+Each row records the response ID, zero-based chunk index within that response,
+client arrival time in seconds from input replay start, and the original PCM
+sample rate and frame count. The half-open range
+`[playback_start_frame, playback_end_frame)` refers to the rendered assistant
+WAV at the timeline's `sample_rate_hz`. Read this range to extract the chunk
+without any surrounding underrun silence, then use `arrival_s` to feed it to
+another playback policy. The user track starts at zero and `user_frames` ends
+where the input ends, before any padding added to match the assistant track.
+
 For a controlled MiniCPM-o comparison, pass one shared sampling object to both
 backends:
 

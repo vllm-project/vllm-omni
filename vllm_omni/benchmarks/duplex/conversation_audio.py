@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import wave
 from dataclasses import dataclass
 from math import gcd
@@ -29,17 +30,19 @@ class ConversationAudio:
     user_pcm: bytes
     user_sample_rate: int
     output_sample_rate: int
-    packets: tuple[tuple[float, dict[str, object]], ...]
+    packets: tuple[tuple[float, str | None, dict[str, object]], ...]
 
     def write(self, output: Path) -> None:
-        """Save matched-length mono stems and a stereo WAV on the input clock."""
+        """Save the WAVs and their packet timeline on the input clock."""
         target_rate = self.output_sample_rate
         source_user = np.frombuffer(self.user_pcm, dtype="<i2")
         user_frames = round(len(source_user) * target_rate / self.user_sample_rate)
         user = _resample_pcm16(source_user, self.user_sample_rate, target_rate)[:user_frames]
         end_s = 0.0
         placed = []
-        for arrival_s, event in self.packets:
+        chunks = []
+        response_chunk_counts: dict[str, int] = {}
+        for arrival_s, response_id, event in self.packets:
             delta = event.get("delta") or event.get("audio")
             if not isinstance(delta, str) or not delta:
                 continue
@@ -57,10 +60,24 @@ class ConversationAudio:
             end_s = start_s + len(samples) / rate
             start = round(start_s * target_rate)
             end = round(end_s * target_rate)
-            if end == start:
-                continue
-            samples = _resample_pcm16(samples, rate, target_rate)
-            placed.append((start, samples[: end - start]))
+            source_frames = len(samples)
+            rendered = _resample_pcm16(samples, rate, target_rate)[: end - start]
+            placed.append((start, rendered))
+            chunk_index = None
+            if response_id is not None:
+                chunk_index = response_chunk_counts.get(response_id, 0)
+                response_chunk_counts[response_id] = chunk_index + 1
+            chunks.append(
+                {
+                    "response_id": response_id,
+                    "chunk_index": chunk_index,
+                    "arrival_s": arrival_s,
+                    "source_sample_rate_hz": rate,
+                    "source_frames": source_frames,
+                    "playback_start_frame": start,
+                    "playback_end_frame": start + len(rendered),
+                }
+            )
 
         frames = max(len(user), round(end_s * target_rate))
         stereo = np.zeros((frames, 2), dtype="<i2")
@@ -84,3 +101,27 @@ class ConversationAudio:
                 temporary.replace(path)
             finally:
                 temporary.unlink(missing_ok=True)
+
+        timeline = output.with_name(f"{output.stem}.timeline.json")
+        temporary = timeline.with_suffix(".json.part")
+        try:
+            temporary.write_text(
+                json.dumps(
+                    {
+                        "time_origin": "input_replay_start",
+                        "playback_policy": "immediate_start_fifo",
+                        "sample_rate_hz": target_rate,
+                        "user_wav": f"{output.stem}.user.wav",
+                        "user_frames": len(user),
+                        "assistant_wav": f"{output.stem}.assistant.wav",
+                        "conversation_wav": f"{output.stem}.conversation.wav",
+                        "chunks": chunks,
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            temporary.replace(timeline)
+        finally:
+            temporary.unlink(missing_ok=True)
