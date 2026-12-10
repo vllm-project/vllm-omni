@@ -14,14 +14,18 @@
   }
 
   profiles['aura-ptt'] = (config = {}) => {
-    const vad = config.turnMode === 'vad';
+    const semantic = config.turnMode === 'semantic_vad';
+    const vad = config.turnMode === 'vad' || semantic;
     const hint = 'Check the AURA duplex serve (run_duplex_smoke_serve.sh) and --ws-backend port.';
     const vadHint = hint + ' --vad needs duplex_session.server_vad_model_path (Silero ONNX) on the backend.';
+    const semanticHint = hint + ' --semantic-vad needs duplex_session.semantic_vad_model_path (Smart Turn ONNX) on the backend.';
     return {
     title: 'AURA Realtime',
-    eyebrow: vad ? 'Server VAD duplex' : 'Push-to-talk duplex',
-    policy: vad ? 'Speak and pause • server commits' : 'Hold to talk • release to commit',
-    description: vad
+    eyebrow: semantic ? 'Semantic VAD duplex' : vad ? 'Server VAD duplex' : 'Push-to-talk duplex',
+    policy: semantic ? 'Speak and pause • semantic commit' : vad ? 'Speak and pause • server commits' : 'Hold to talk • release to commit',
+    description: semantic
+      ? 'Pause to send your turn; speak again to interrupt. Complete turns wait about 1.2 s before the semantic check; incomplete turns may wait up to 4 s. Between utterances the camera still submits, so the model can speak first (same vision-follow as PTT, video-only so it does not fight VAD). Requires Silero and the pre-downloaded Smart Turn artifact.'
+      : vad
       ? 'Speak, then pause about 500 ms to send. Keep talking to interrupt the reply. Between utterances the camera still submits, so the model can speak first (same vision-follow as PTT, video-only so it does not fight Silero). Requires Silero server VAD on the backend.'
       : 'Hold to talk, release to send. Camera stays on whether you speak or not. Holding the button stops local playback.',
     waiting: vad ? 'Waiting for you' : 'Ready',
@@ -98,14 +102,21 @@
         session.audio = {
           input: {
             format: { type: 'audio/pcm', rate: 16000 },
-            turn_detection: {
-              type: 'server_vad',
-              threshold: 0.5,
-              prefix_padding_ms: 300,
-              silence_duration_ms: 500,
-              create_response: true,
-              interrupt_response: true,
-            },
+            turn_detection: semantic
+              ? {
+                  type: 'semantic_vad',
+                  eagerness: 'auto',
+                  create_response: true,
+                  interrupt_response: true,
+                }
+              : {
+                  type: 'server_vad',
+                  threshold: 0.5,
+                  prefix_padding_ms: 300,
+                  silence_duration_ms: 500,
+                  create_response: true,
+                  interrupt_response: true,
+                },
           },
         };
         session.overlap_policy = 'barge_in_on_speech';
@@ -201,10 +212,16 @@
       const action = profiles.event(event);
       if (action.kind === 'error' && action.code === 'server_vad_initialization_failed') {
         action.message = 'Server VAD could not load Silero. Set duplex_session.server_vad_model_path and restart vllm serve.';
+      } else if (action.kind === 'error' && action.code === 'semantic_vad_unavailable') {
+        return {
+          ...action,
+          fatal: true,
+          message: 'Semantic VAD could not load Smart Turn. Set duplex_session.semantic_vad_model_path and restart vllm serve; or restart this UI with --vad for Silero-only turns. ' + action.message,
+        };
       }
       return action;
     },
-    connectionHint: vad ? vadHint : hint,
+    connectionHint: semantic ? semanticHint : vad ? vadHint : hint,
   };
   };
 })(globalThis);

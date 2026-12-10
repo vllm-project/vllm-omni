@@ -89,8 +89,9 @@ Control is **push-to-talk** by default on the shared shell from
 `aura-ptt` (hold = `is_speech=true` PCM + sticky frames; release = `commit`;
 silent+frames for vision-follow). Add `--vad` to stream PCM continuously and
 let Silero `server_vad` commit after ~500 ms of silence (camera should stay
-on so sticky frames travel with each chunk; vision-follow is off in this
-mode). The backend needs `duplex_session.server_vad_model_path`. Thin wrapper:
+on so sticky frames travel with each chunk). `--semantic-vad` uses the same
+mic path with Smart Turn (`eagerness: auto`); the backend needs
+`duplex_session.semantic_vad_model_path`. Thin wrapper:
 
 ```bash
 python -m examples.online_serving.aura_omni.realtime_web \
@@ -100,6 +101,11 @@ python -m examples.online_serving.aura_omni.realtime_web \
 ```bash
 python -m examples.online_serving.aura_omni.realtime_web \
     --ws-backend ws://127.0.0.1:8099 --model aurateam/AURA --vad --port 7862
+```
+
+```bash
+python -m examples.online_serving.aura_omni.realtime_web \
+    --ws-backend ws://127.0.0.1:8099 --model aurateam/AURA --semantic-vad --port 7862
 ```
 
 For AURA_v2, point `--ws-backend` at the v2 server and pass
