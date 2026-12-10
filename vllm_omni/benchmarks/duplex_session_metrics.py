@@ -249,7 +249,7 @@ def _client_response_latencies(
     return round(max(0.0, first_text_at_s - created_at_s) * 1000.0, 3)
 
 
-def _reply_audio_metrics(collector: EventCollector, *, stream_start: float) -> dict[str, dict[str, float]]:
+def _reply_audio_metrics(collector: EventCollector, *, stream_start: float) -> dict[str, dict[str, float | None]]:
     """Collect the two client receive times and the PCM between those packet boundaries."""
     chunks: dict[str, list[tuple[float, float]]] = {}
     for event, arrived in zip(collector.events, collector.event_received_at_s, strict=True):
@@ -259,19 +259,23 @@ def _reply_audio_metrics(collector: EventCollector, *, stream_start: float) -> d
         if isinstance(duration, float) and (response_id := collector.response_id(event)):
             chunks.setdefault(response_id, []).append((arrived, duration))
 
-    metrics = {}
-    for response_id, packets in chunks.items():
+    metrics: dict[str, dict[str, float | None]] = {}
+    for response_id in collector.response_ids:
+        packets = chunks.get(response_id, [])
+        metrics[response_id] = {"audio_packet_count": len(packets), "real_time_factor": None}
         if len(packets) < 2:
             continue
         first, last = packets[0][0], packets[-1][0]
         # The last packet has only just arrived; its own playback is outside this interval.
         streamed_s = sum(duration for _, duration in packets[:-1])
-        metrics[response_id] = {
-            "first_audio_from_stream_start_s": first - stream_start,
-            "last_audio_from_stream_start_s": last - stream_start,
-            "audio_before_last_packet_s": streamed_s,
-            "real_time_factor": (last - first) / streamed_s,
-        }
+        metrics[response_id].update(
+            {
+                "first_audio_from_stream_start_s": first - stream_start,
+                "last_audio_from_stream_start_s": last - stream_start,
+                "audio_before_last_packet_s": streamed_s,
+                "real_time_factor": (last - first) / streamed_s,
+            }
+        )
     return metrics
 
 
@@ -282,6 +286,7 @@ def collect_duplex_session_metrics(
     session_id: str | None,
     session_stats: Mapping[str, object] | None = None,
     measure_real_time_factor: bool = False,
+    real_time_factor_success: bool = True,
 ) -> DuplexSessionMetricBundle:
     """Build per-response and session/stream metrics for one duplex session.
 
@@ -312,7 +317,7 @@ def collect_duplex_session_metrics(
             "request_index": request_index,
             "response_id": response_id,
         }
-        if measure_real_time_factor:
+        if measure_real_time_factor and real_time_factor_success:
             metric.update(reply_audio.get(response_id, {"real_time_factor": None}))
         if timing.get("output_modality") == "text":
             # Classify the turn even when it ended before any text arrived.
@@ -357,6 +362,24 @@ def collect_duplex_session_metrics(
         request_metrics,
         session_id=session_id,
     )
+    if measure_real_time_factor:
+        statuses = {
+            collector.response_id(event): event.get("response", {}).get("status", "completed")
+            for event in collector.events
+            if event.get("type") == "response.done" and isinstance(event.get("response"), dict)
+        }
+        counts = [int(row["audio_packet_count"] or 0) for row in reply_audio.values()]
+        session_metrics["real_time_factor_coverage"] = {
+            "sessions_attempted": 1,
+            "sessions_successful": int(real_time_factor_success),
+            "replies": len(counts),
+            "zero_pcm": counts.count(0),
+            "one_packet": counts.count(1),
+            "measured": sum(count >= 2 for count in counts) if real_time_factor_success else 0,
+            "excluded_failed_session": sum(count >= 2 for count in counts) if not real_time_factor_success else 0,
+            "interrupted": sum(statuses.get(rid) == "cancelled" for rid in reply_audio),
+            "unfinished": sum(rid not in statuses for rid in reply_audio),
+        }
     from vllm_omni.clients.duplex import distribution_summary
 
     for field in ("client_ttft_ms", "client_ttfp_ms"):
@@ -443,12 +466,24 @@ def print_duplex_response_latency_metrics(metrics: Mapping[str, object]) -> None
     print("=" * 50)
 
 
+def real_time_factor_coverage(session_metrics: Sequence[Mapping[str, object]]) -> dict[str, object]:
+    """Keep reply coverage alongside the pooled percentile, including failed sessions."""
+    counts: dict[str, int] = {}
+    for session in session_metrics:
+        coverage = session.get("real_time_factor_coverage")
+        if isinstance(coverage, dict):
+            for key, value in coverage.items():
+                counts[key] = counts.get(key, 0) + value
+    return {"real_time_factor_coverage": counts} if counts else {}
+
+
 def duplex_stream_metrics(session_metrics: Sequence[Mapping[str, object]]) -> dict[str, object]:
     """Summarize finite, non-negative per-session ``stream_*`` values."""
     from vllm_omni.benchmarks.duplex.native_units import aggregate_unit_metrics
     from vllm_omni.clients.duplex import distribution_summary
 
     result: dict[str, object] = aggregate_unit_metrics(session_metrics)
+    result.update(real_time_factor_coverage(session_metrics))
     for session_key, result_key, digits in (
         ("stream_ttft_ms", "duplex_stream_ttft_ms", 3),
         ("stream_ttfp_ms", "duplex_stream_ttfp_ms", 3),

@@ -351,6 +351,7 @@
         "save_detailed": true,
         "duplex_eval_mix": "question",
         "required_duplex_metrics": [
+          "real_time_factor",
           "duplex_busy_rtf"
         ]
       },

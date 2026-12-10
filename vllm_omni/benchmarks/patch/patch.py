@@ -4541,10 +4541,15 @@ async def benchmark(
     if duplex_session_metrics:
         result["duplex_session_metrics"] = duplex_session_metrics
         from vllm_omni.benchmarks.duplex.native_units import aggregate_unit_metrics
+        from vllm_omni.benchmarks.duplex_session_metrics import real_time_factor_coverage
         from vllm_omni.clients.duplex import distribution_summary
 
         native_metrics = aggregate_unit_metrics(duplex_session_metrics)
         result.update(native_metrics)
+        result.update(real_time_factor_coverage(duplex_session_metrics))
+        if coverage := result.get("real_time_factor_coverage"):
+            coverage["sessions_attempted"] = len(outputs)
+            coverage["sessions_successful"] = sum(output.success for output in outputs)
         if native_metrics and native_metrics["unit_lag_s"]["p90"] is not None:
             print(f"unit_lag_s.p90: {native_metrics['unit_lag_s']['p90']:.4f}")
             print(f"unit_miss_rate: {native_metrics['unit_miss_rate']:.4f}")

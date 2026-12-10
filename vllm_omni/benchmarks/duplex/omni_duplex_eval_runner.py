@@ -1109,7 +1109,8 @@ async def generate_sample(
         stream_start=stream_start if stream_start is not None else 0.0,
         session_id=sample.id,
         session_stats=session_stats,
-        measure_real_time_factor=server_turns and response_done and not errors,
+        measure_real_time_factor=server_turns,
+        real_time_factor_success=response_done and not errors,
     )
     session_metrics = _with_sample_identity(bundle.session_metrics, sample)
     if session_client is not None and session_client.native_unit_samples:

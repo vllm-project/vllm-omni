@@ -1,0 +1,94 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+config_cls: Qwen3OmniSessionPipelineConfig
+model_path: Qwen/Qwen3-Omni-30B-A3B-Instruct
+max_sessions: 4
+stages:
+  image_encoder:
+    gpu: 0
+    gpu_memory_fraction: 0.02
+  audio_encoder:
+    gpu: 2
+    gpu_memory_fraction: 0.02
+  thinker:
+    gpu:
+    - 0
+    - 1
+    gpu_memory_fraction: 0.6
+    engine:
+      attention_backend: ascend
+      sampling_backend: pytorch
+      disable_cuda_graph: true
+      disable_radix_cache: true
+      chunked_prefill_size: 8192
+      max_total_tokens: 65536
+      max_running_requests: 8
+    tp_size: 2
+  talker_ar:
+    gpu: 2
+    gpu_memory_fraction: 0.6
+    engine:
+      attention_backend: ascend
+      sampling_backend: pytorch
+      disable_cuda_graph: true
+      max_total_tokens: 65536
+      max_running_requests: 8
+  code2wav:
+    gpu: 2
+    gpu_memory_fraction: 0.3
+session_nodes:
+  vad:
+    stages:
+    - vad
+    inputs:
+    - input:pcm16
+    - input:session
+  qwen_omni:
+    stages:
+    - preprocessing
+    - image_encoder
+    - audio_encoder
+    - thinker
+    - talker_ar
+    - code2wav
+    inputs:
+    - dialog:qwen.unit
+    - kind: control
+      source: input
+      event: configure
+    - kind: control
+      source: dialog
+      event: configure
+    - kind: control
+      source: dialog
+      event: interrupt
+      preempt: true
+    - kind: control
+      source: dialog
+      event: qwen.truncate
+  dialog:
+    stages:
+    - dialog
+    inputs:
+    - input:pcm16
+    - input:session
+    - input:image_frame
+    - vad:session
+    - kind: control
+      source: input
+      event: interrupt
+      preempt: true
+    - source: qwen_omni:session
+      feedback: true
+      overflow: drop_oldest
+session_publish:
+  vad:
+  - session
+  dialog:
+  - session
+  qwen_omni:
+  - pcm_f32le
+  - session
+  - text_delta
+max_output_lead_ms: 1000000
+max_utterance_frames: 8

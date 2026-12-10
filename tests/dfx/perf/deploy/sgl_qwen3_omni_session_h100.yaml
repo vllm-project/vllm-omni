@@ -24,6 +24,8 @@
 config_cls: Qwen3OmniSessionPipelineConfig
 model_path: Qwen/Qwen3-Omni-30B-A3B-Instruct
 max_sessions: 4
+max_output_lead_ms: 1000000
+max_utterance_frames: 8
 
 stages:
   image_encoder:

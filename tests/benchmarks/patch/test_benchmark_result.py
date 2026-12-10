@@ -145,6 +145,93 @@ def test_last_audio_survives_benchmark_export(monkeypatch, tmp_path, backend, in
     assert cell["little_residual"] == pytest.approx(0)
 
 
+def test_qwen_rtf_coverage_survives_benchmark_export(monkeypatch):
+    from vllm_omni.benchmarks.duplex_session_metrics import collect_duplex_session_metrics
+    from vllm_omni.clients.duplex import EventCollector
+
+    async def request_func(request_func_input, **kwargs):
+        scenario = request_func_input.prompt
+        collector = EventCollector()
+        collector.add({"type": "response.created", "response": {"id": scenario}}, received_at_s=10.0)
+        packets = 0 if scenario == "silent" else 1 if scenario == "single" else 2
+        for i in range(packets):
+            collector.add(
+                {
+                    "type": "response.output_audio.delta",
+                    "response_id": scenario,
+                    "delta": base64.b64encode(bytes(24_000)).decode(),
+                    "_client_pcm_duration_s": 0.5,
+                },
+                received_at_s=11.0 + i * 0.25,
+            )
+        if scenario != "failed":
+            collector.add(
+                {"type": "response.done", "response": {"id": scenario, "status": "completed"}},
+                received_at_s=12.0,
+            )
+        bundle = collect_duplex_session_metrics(
+            collector,
+            stream_start=10.0,
+            session_id=scenario,
+            measure_real_time_factor=True,
+            real_time_factor_success=scenario != "failed",
+        )
+        return patch.MixRequestFuncOutput(
+            success=scenario != "failed",
+            error="disconnected" if scenario == "failed" else "",
+            latency=2.0,
+            audio_duration=packets * 0.5,
+            duplex_request_metrics=bundle.request_metrics,
+            duplex_session_metrics=bundle.session_metrics,
+        )
+
+    monkeypatch.setitem(patch.ASYNC_REQUEST_FUNCS, "test-qwen-rtf", request_func)
+    result = asyncio.run(
+        patch.benchmark(
+            task_type=TaskType.GENERATION,
+            endpoint_type="test-qwen-rtf",
+            api_url="http://unused/v1/realtime",
+            base_url="http://unused",
+            model_id="test-model",
+            model_name="test-model",
+            tokenizer=None,
+            input_requests=[
+                SampleRequest(prompt=p, prompt_len=1, expected_output_len=1)
+                for p in ("normal", "single", "silent", "failed")
+            ],
+            logprobs=None,
+            request_rate=float("inf"),
+            burstiness=1.0,
+            disable_tqdm=True,
+            num_warmups=0,
+            profile=False,
+            selected_percentile_metrics=["e2el"],
+            selected_percentiles=[50.0],
+            ignore_eos=False,
+            goodput_config_dict={},
+            max_concurrency=1,
+            lora_modules=None,
+            extra_headers=None,
+            extra_body=None,
+            ready_check_timeout_sec=0,
+        )
+    )
+    saved = json.loads(json.dumps(result, allow_nan=False))
+    assert saved["completed"] == 3
+    assert saved["real_time_factor"] == {"count": 1, "p50": 0.5, "p90": 0.5, "p99": 0.5, "max": 0.5}
+    assert saved["real_time_factor_coverage"] == {
+        "sessions_attempted": 4,
+        "sessions_successful": 3,
+        "replies": 4,
+        "zero_pcm": 1,
+        "one_packet": 1,
+        "measured": 1,
+        "excluded_failed_session": 1,
+        "interrupted": 0,
+        "unfinished": 1,
+    }
+
+
 def test_benchmark_end_time_precedes_postprocessing(monkeypatch):
     measured_end = dt.datetime(2026, 11, 12, 12, 0, 10)
 

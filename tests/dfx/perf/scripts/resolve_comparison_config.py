@@ -135,16 +135,20 @@ def _qwen_speech_projection(
     if actual != expected:
         raise ValueError(f"Source deployment changed; review the adapter: {actual}")
     target_stages = target["stages"]
-    if layout == "h100-session":
+    if layout in {"h100-session", "npu-a3-session"}:
         if (
             target.get("config_cls") != "Qwen3OmniSessionPipelineConfig"
             or target.get("max_sessions") != 4
-            or [target_stages[name].get("gpu") for name in ("thinker", "talker_ar", "code2wav")] != [0, 1, 1]
+            or target.get("max_utterance_frames") != 8
+            or target.get("max_output_lead_ms") != 1000000
             or "input:image_frame" not in target["session_nodes"]["dialog"]["inputs"]
         ):
             raise ValueError("Qwen audiovisual Session deployment changed")
-        return _talker_sampling(stages)
-    if target.get("config_cls") != "Qwen3OmniSpeechPipelineConfig":
+        if layout == "h100-session":
+            if [target_stages[name].get("gpu") for name in ("thinker", "talker_ar", "code2wav")] != [0, 1, 1]:
+                raise ValueError("Qwen audiovisual Session placement changed")
+            return _talker_sampling(stages)
+    elif target.get("config_cls") != "Qwen3OmniSpeechPipelineConfig":
         raise ValueError("SGLang pipeline class changed; review the adapter")
     if layout == "h100-replica2":
         if target.get("processes") != {"code2wav": {"num_replicas": 2, "replica_devices": [1, 1]}}:
@@ -163,7 +167,7 @@ def _qwen_speech_projection(
             if target_stages[name].get("engine", {}).get("attention_backend") != "ascend":
                 raise ValueError("NPU Qwen attention backend changed; review the adapter")
         placement = [0, 1, 1]
-    elif layout == "npu-a3-main":
+    elif layout in {"npu-a3-main", "npu-a3-session"}:
         # main platforms.npu: Thinker TP2 on 0,1 and one Talker plus one Code2Wav on 2.
         if "processes" in target:
             raise ValueError("A3 Qwen placement changed; review the adapter")
@@ -191,6 +195,8 @@ def _qwen_speech_projection(
         raise ValueError(f"Unsupported Qwen target layout {layout}")
     if [target_stages[name].get("gpu") for name in ("thinker", "talker_ar", "code2wav")] != placement:
         raise ValueError("SGLang stage placement changed; review the adapter")
+    if layout == "npu-a3-session":
+        return _talker_sampling(stages)
     if any(
         target_stages[name].get("engine", {}).get("disable_radix_cache") is not True
         for name in ("thinker", "talker_ar")
@@ -552,7 +558,7 @@ def _speech_projection(source: dict, spec: dict, target: dict, root: Path) -> tu
         raise ValueError("Unsupported source server fields; review the adapter")
     if profile in {"qwen3-omni-duplex-h100", "qwen3-omni-duplex-npu"}:
         chain, evidence = _deploy_chain(deploy_path, root)
-        layout = "npu-a3-main" if profile == "qwen3-omni-duplex-npu" else "h100-session"
+        layout = "npu-a3-session" if profile == "qwen3-omni-duplex-npu" else "h100-session"
         return _qwen_duplex_projection(source, chain, target, spec["expected"], layout=layout), evidence
     deploy_chain, evidence = _deploy_chain(deploy_path, root)
     deploy = deploy_chain[0]

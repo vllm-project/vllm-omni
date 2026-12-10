@@ -4,7 +4,11 @@
     "test_name": "test_qwen3_omni_duplex_omni_duplex_eval_npu",
     "benchmark_name": "c1_response_stats",
     "model": "Qwen/Qwen3-Omni-30B-A3B-Instruct",
-    "hardware": {"platform": "npu", "resource": "A3", "num_cards": 4},
+    "hardware": {
+      "platform": "npu",
+      "resource": "A3",
+      "num_cards": 4
+    },
     "backend": "openai-realtime-duplex",
     "endpoint": "/v1/realtime"
   },
@@ -12,7 +16,7 @@
   "server_type": "sglang-omni",
   "server_params": {
     "serve_args": {
-      "config": "tests/dfx/perf/deploy/sgl_qwen3_omni_seed_tts_npu.yaml",
+      "config": "tests/dfx/perf/deploy/sgl_qwen3_omni_session_npu.yaml",
       "enable-realtime": true
     },
     "env": {
@@ -40,27 +44,68 @@
       "speech": {
         "model_runner": "v2",
         "async_chunk": true,
-        "stage_devices": ["0", "1", "1"],
-        "stage_replicas": [1, 1, 1],
-        "stage_tp": [1, 1, 1],
-        "prefix_cache": [true, false, false],
-        "codec_windows": [4, 25, 25]
+        "stage_devices": [
+          "0",
+          "1",
+          "1"
+        ],
+        "stage_replicas": [
+          1,
+          1,
+          1
+        ],
+        "stage_tp": [
+          1,
+          1,
+          1
+        ],
+        "prefix_cache": [
+          true,
+          false,
+          false
+        ],
+        "codec_windows": [
+          4,
+          25,
+          25
+        ]
       }
     }
   },
   "result_metadata": {
     "benchmark_suite": "qwen3-omni-duplex-eval",
-    "configuration": "sglang-npu-a3-main-realtime-c1",
+    "configuration": "sglang-npu-a3-session-c1",
     "comparison_status": "candidate",
     "comparison_gaps": [
-      "Issue 192 NPU row: duplexEval, chunk + prefix, concurrency 1, busy RTF. This job selects only c1_response_stats (16 prompts). The C8 / 120-prompt point is not a job.",
-      "pytest num_cards 4 includes the Qwen2.5-7B judge on device 3. sgl_qwen3_omni_seed_tts_npu.yaml places Thinker TP2 on devices 0,1 and Talker plus Code2Wav on device 2.",
-      "The source deploy is qwen3_omni_duplex_mrv2.yaml. --enable-realtime mounts /v1/realtime. This job does not combine --variant session with that config.",
-      "The SGLang YAML disables Thinker radix cache. The vLLM case sets Thinker prefix caching on, including platforms.npu.stages.0.",
-      "The codec parent adds codec_chunk_ramp starting at 1 frame. The reused SGLang YAML keeps the 4/25/25 codec windows."
+      "Issue 192 NPU C1 comparison: 16 fixed Omni-DuplexEval questions, real_time_factor.p90 and measured-reply coverage. The vLLM C1 Busy RTF remains a server-specific diagnostic; C8 keeps its existing checks.",
+      "Thinker TP2 uses devices 0,1; Talker and Code2Wav share device 2. The fourth device is reserved for the judge.",
+      "Session VAD uses threshold 0.5, 300 ms prefix and 500 ms trailing silence. Each utterance retains at most eight recent frames. Transport acceptance is distinct from model conditioning.",
+      "Output lead budget is 1000 seconds, above benchmark reply lengths, to keep playback pacing out of the measured RTF. Inspect reply coverage and durations with the result.",
+      "AR pools reserve at most 65536 tokens each for the 32768-token context. NPU graph execution is disabled. Thinker radix caching is off; the vLLM source enables prefix caching and uses a codec chunk ramp."
     ],
     "inference_devices": 3,
     "thinker_prefix_caching": false,
     "stage2_replicas": 1
+  },
+  "benchmark_overrides": {
+    "required_duplex_metrics": {
+      "expected": [
+        "real_time_factor",
+        "duplex_busy_rtf"
+      ],
+      "value": [
+        "real_time_factor",
+        "duplex_client_rtf",
+        "duplex_client_ttfp_ms",
+        "duplex_client_ttft_ms"
+      ],
+      "reason": "The Session API exposes client timing but does not publish the stage spans used for busy RTF and stall ratio."
+    }
+  },
+  "benchmark_additions": {
+    "duplex_eval_protocol": {
+      "value": "sglang-session",
+      "reason": "Deliver timestamped video and audio to the Session pipeline and wait for input drain."
+    }
   }
 }
