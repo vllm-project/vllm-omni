@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from itertools import pairwise
 from typing import Any
 
 # Wire-payload schema version of the model -> engine capture hop.
@@ -64,13 +65,17 @@ class DuplexActionStream:
 
 @dataclass(frozen=True, slots=True)
 class DuplexAction:
-    """One action token with its pre-truncation joint log-probability and kind."""
+    """One action token with its pre-truncation joint log-probability, kind and own provenance.
+
+    ``model`` is the action's own entry of ``DuplexActionRecordSet.model_actions``, empty without one.
+    """
 
     token_id: int
     logprob: float | None
     action_kind: str
     reason: str | None = None
     stream: str = ""
+    model: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,7 +112,9 @@ class DuplexActionRecordSet:
     Status is final once sealed: ``completed``, or ``truncated_close`` /
     ``truncated_interruption`` / ``truncated_cancel`` on an early end.
     ``response_id`` is ``None`` for a listening scope (units sampled while no
-    engine response exists — still policy, never dropped).
+    engine response exists — still policy, never dropped). ``model`` is the
+    scope's merged extension; ``model_actions`` holds one namespaced mapping per
+    action, never merged across the scope.
     """
 
     session_id: str
@@ -132,6 +139,7 @@ class DuplexActionRecordSet:
     sampling_params: tuple[Mapping[str, Any], ...] = ()
     # Per-unit model-sampled terminator tokens: ``{token_id, kind, reason?}``.
     terminators: tuple[tuple[Mapping[str, Any], ...], ...] = ()
+    model_actions: tuple[tuple[Mapping[str, Any], ...], ...] = ()
     # Response-level columns.
     effective_seed: int | None = None
     streams: tuple[DuplexActionStream, ...] = ()
@@ -149,6 +157,7 @@ class DuplexActionRecordSet:
         """Derive the per-unit records view."""
         for unit_index in range(self.num_units()):
             start, end = self.unit_offsets[unit_index], self.unit_offsets[unit_index + 1]
+            unit_models = self.model_actions[unit_index] if unit_index < len(self.model_actions) else ()
             actions = tuple(
                 DuplexAction(
                     token_id=self.token_ids[offset],
@@ -156,6 +165,7 @@ class DuplexActionRecordSet:
                     action_kind=self.action_kinds[offset],
                     reason=self.reason_codes[offset] or None,
                     stream=self.stream_names[offset],
+                    model=unit_models[offset - start] if offset - start < len(unit_models) else {},
                 )
                 for offset in range(start, end)
             )
@@ -200,6 +210,7 @@ class DuplexActionRecordSet:
             "emission_ns": list(self.emission_ns),
             "sampling_params": [dict(params) for params in self.sampling_params],
             "terminators": [list(unit) for unit in self.terminators],
+            "model_actions": [[dict(entry) for entry in unit] for unit in self.model_actions],
             "effective_seed": self.effective_seed,
             "streams": [
                 {"name": stream.name, "stage": stream.stage, "modality": stream.modality} for stream in self.streams
@@ -213,6 +224,21 @@ class DuplexActionRecordSet:
             DuplexActionStream(name=str(stream["name"]), stage=int(stream["stage"]), modality=str(stream["modality"]))
             for stream in payload.get("streams") or ()
         )
+        unit_offsets = tuple(int(value) for value in payload.get("unit_offsets") or (0,))
+        action_counts = [end - start for start, end in pairwise(unit_offsets)]
+        model_actions = payload.get("model_actions")
+        if model_actions is None or model_actions == []:
+            model_actions = [[None] * count for count in action_counts]
+        else:
+            if not isinstance(model_actions, list) or not all(isinstance(unit, list) for unit in model_actions):
+                raise ActionPayloadError("action capture record column 'model_actions' must be a list of lists")
+            if [len(unit) for unit in model_actions] != action_counts:
+                raise ActionPayloadError(
+                    f"action capture record column 'model_actions' has {[len(unit) for unit in model_actions]} entries "
+                    f"per unit, not one per action {action_counts}"
+                )
+            if any(entry is not None and not isinstance(entry, Mapping) for unit in model_actions for entry in unit):
+                raise ActionPayloadError("action capture record column 'model_actions' entries must be objects or null")
         return cls(
             session_id=str(payload["session_id"]),
             response_id=payload.get("response_id"),
@@ -225,7 +251,7 @@ class DuplexActionRecordSet:
             action_kinds=tuple(str(value) for value in payload.get("action_kinds") or ()),
             reason_codes=tuple(str(value) for value in payload.get("reason_codes") or ()),
             stream_names=tuple(str(value) for value in payload.get("stream_names") or ()),
-            unit_offsets=tuple(int(value) for value in payload.get("unit_offsets") or (0,)),
+            unit_offsets=unit_offsets,
             stage_ids=tuple(int(value) for value in payload.get("stage_ids") or ()),
             input_modalities=tuple(str(value) for value in payload.get("input_modalities") or ()),
             input_origins=tuple(str(value) for value in payload.get("input_origins") or ()),
@@ -238,6 +264,9 @@ class DuplexActionRecordSet:
             ),
             terminators=tuple(
                 tuple(term for term in unit if isinstance(term, Mapping)) for unit in payload.get("terminators") or ()
+            ),
+            model_actions=tuple(
+                tuple({} if entry is None else dict(entry) for entry in unit) for unit in model_actions
             ),
             effective_seed=payload.get("effective_seed"),
             streams=streams,
@@ -268,6 +297,7 @@ _UNIT_PAYLOAD_KEYS = frozenset(
         "response_index",
         "streams",
         "model",
+        "model_actions",
     }
 )
 
@@ -290,6 +320,7 @@ def build_unit_payload(
     effective_seed: int | None = None,
     response_index: int | None = None,
     model: Mapping[str, Any] | None = None,
+    model_actions: Sequence[Mapping[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Assemble one unit's capture payload (producer side).
 
@@ -312,8 +343,16 @@ def build_unit_payload(
         streams: Named token sequences over the flat arrays.
         terminators: Model-sampled terminator tokens with their kinds.
         sampling_params: Effective per-unit sampling parameters.
-        effective_seed: The derived per-response seed, when set.
-        model: Namespaced engine-opaque extension.
+        effective_seed: The derived per-scope seed, when set.
+        response_index: The scope index the unit was drawn under: a response's
+            bind count (positive) or a listening scope's ``-(serial + 1)``
+            (negative). The ledger joins a unit still in flight when its scope
+            seals back into that sealed scope by it.
+        model: Namespaced engine-opaque extension of the scope; the ledger merges
+            it across the scope's steps.
+        model_actions: Per-action namespaced provenance, parallel to ``token_ids``
+            (``None`` for an action without any); omitted from the payload when
+            ``None``. Kept per action, never merged across the scope.
 
     Returns:
         The wire-ready payload mapping.
@@ -329,6 +368,8 @@ def build_unit_payload(
         )
     if stream_names is not None and len(stream_names) != count:
         raise ActionPayloadError(f"stream_names length {len(stream_names)} != {count} tokens")
+    if model_actions is not None and len(model_actions) != count:
+        raise ActionPayloadError(f"model_actions length {len(model_actions)} != {count} tokens")
     payload = {
         "schema_version": ACTION_CAPTURE_WIRE_VERSION,
         "session_id": str(session_id),
@@ -361,6 +402,8 @@ def build_unit_payload(
     }
     if response_index is not None:
         payload["response_index"] = int(response_index)
+    if model_actions is not None:
+        payload["model_actions"] = [None if entry is None else dict(entry) for entry in model_actions]
     return payload
 
 
@@ -391,7 +434,10 @@ def decode_unit_payload(data: bytes | Mapping[str, Any]) -> dict[str, Any]:
             action kinds, a sampled action without a finite logprob, a reemit
             action with one, or any element of the wrong type. ``streams`` and
             ``terminators`` must be lists when present; the producer always
-            emits both, empty when there is nothing to carry.
+            emits both, empty when there is nothing to carry. ``model_actions``
+            is optional: a list parallel to ``token_ids`` whose entries are
+            objects or ``None``. ``effective_seed`` and ``response_index`` are
+            integers or null.
     """
     try:
         payload = json.loads(data) if isinstance(data, (bytes, bytearray)) else dict(data)
@@ -455,6 +501,12 @@ def decode_unit_payload(data: bytes | Mapping[str, Any]) -> dict[str, Any]:
             raise ActionPayloadError(f"action capture column {name!r} length mismatch")
         if any(not isinstance(value, str) for value in column):
             raise ActionPayloadError(f"action capture column {name!r} entries must be strings")
+    model_actions = payload.get("model_actions")
+    if model_actions is not None:
+        if not isinstance(model_actions, list) or len(model_actions) != len(token_ids):
+            raise ActionPayloadError("action capture column 'model_actions' length mismatch")
+        if any(entry is not None and not isinstance(entry, dict) for entry in model_actions):
+            raise ActionPayloadError("action capture column 'model_actions' entries must be objects or null")
     streams = payload.get("streams")
     if not isinstance(streams, list):
         raise ActionPayloadError("action capture 'streams' must be a list")

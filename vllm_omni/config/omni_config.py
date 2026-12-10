@@ -219,6 +219,7 @@ class _ModelEngineOverrides(TypedDict, total=False):
     hf_overrides: Any
     limit_mm_per_prompt: dict[str, Any]
     interleave_mm_strings: bool
+    renderer_num_workers: int
     media_io_kwargs: dict[str, Any]
     final_output: bool
     active_stream_window: int
@@ -322,6 +323,7 @@ class _ParallelConfigEngineOverrides(TypedDict, total=False):
     mask_sp_padding: bool
     hsdp_shard_size: int
     hsdp_replicate_size: int
+    hsdp_shard_layers: int
     enable_expert_parallel: bool
 
 
@@ -663,8 +665,10 @@ class OmniStageModelConfig(_TrackExplicitConfigFields):
     limit_mm_per_prompt: dict[str, Any] | None = None
     # MiniCPM interleaved AV packing and media decode knobs (Daily-Omni).
     interleave_mm_strings: bool | None = None
+    renderer_num_workers: int | None = None
     media_io_kwargs: dict[str, Any] | None = None
     final_output: bool = False
+    has_downstream_stages: bool = True
     supports_running_prefix_cache_reset: bool = True
     supports_pending_generation: bool = False
     recompute_preemption: Literal["allow", "fail"] = "allow"
@@ -927,6 +931,7 @@ class OmniStageDiffusionParallelConfig(OmniStageParallelConfig):
     mask_sp_padding: bool = False
     hsdp_shard_size: int = -1
     hsdp_replicate_size: int = Field(default=1, ge=1)
+    hsdp_shard_layers: int = Field(default=-1, ge=-1)
 
     def __post_init__(self) -> None:
         self.data_parallel_index = self.data_parallel_rank
@@ -948,6 +953,13 @@ class OmniStageDiffusionParallelConfig(OmniStageParallelConfig):
                 "vae_parallel_mode must be one of {'tile', 'batch', 'spatial_shard_height', 'spatial_shard_width'}, "
                 f"but got {self.vae_parallel_mode!r}."
             )
+        if self.hsdp_shard_layers == 0 or self.hsdp_shard_layers < -1:
+            raise ValueError(
+                "hsdp_shard_layers must be -1 (shard every block) or a positive layer count, "
+                f"got {self.hsdp_shard_layers}"
+            )
+        if self.hsdp_shard_layers > 0 and not self.use_hsdp:
+            raise ValueError("hsdp_shard_layers requires use_hsdp")
         world_size_dp_factor = 1 if self.use_hsdp and self.hsdp_data_parallel else self.data_parallel_size
         other_parallel_world_size = (
             self.pipeline_parallel_size
@@ -1066,6 +1078,7 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     cache_config: Any = field(default_factory=dict)
     video_output_transport: object = field(default_factory=dict)
     enable_cache_dit_summary: bool = False
+    enable_execution_summary: bool = False
     diffusion_kv_mode: DiffusionKVCacheMode = DiffusionKVCacheMode.DENSE_LEGACY
     enable_prefix_caching: bool = False
     diffusion_kv_max_rows_per_request: int | None = Field(default=None, ge=1, strict=True)
@@ -1666,6 +1679,7 @@ _DIFFUSION_STAGE_METADATA_FIELDS = frozenset(
         "async_chunk",
         "custom_process_next_stage_input_func",
         "engine_output_type",
+        "has_downstream_stages",
         "has_sampling_extra_args",
         "hf_config_name",
         "model_arch",
@@ -1686,6 +1700,7 @@ _DIFFUSION_ENGINE_ADAPTER_METADATA_FIELDS = frozenset(
         # diffusion config; accepting them here does not widen raw ingress.
         *_STAGE_RUNNER_FIELDS,
         "duplex_max_sessions",
+        "has_downstream_stages",
         "has_sampling_extra_args",
         "inline_diffusion",
         "requires_full_payload_input",
@@ -2384,6 +2399,7 @@ def _build_model_config(
     if "active_stream_window" not in kwargs:
         kwargs["active_stream_window"] = _copy_value(deploy.active_stream_window)
     kwargs["final_output"] = topology.final_output
+    kwargs["has_downstream_stages"] = any(topology.stage_id in other.input_sources for other in pipeline.stages)
     kwargs["supports_pending_generation"] = topology.supports_pending_generation
     if not topology.supports_running_prefix_cache_reset:
         kwargs["supports_running_prefix_cache_reset"] = False

@@ -1,17 +1,52 @@
 # Qwen3-Omni streaming performance
 
-Existing deployments that select the bundled `qwen3_omni_moe.yaml` get new
-codec settings on upgrade without changing their launch command. The chunk
-sizes now ramp through `[1, 2, 4, 8, 16, 25]`, starting with one frame
-instead of four. Eligible CUDA Talkers can deliver that first frame directly.
-The default also enables
-length-grouped codec graph buckets and CUDA fused Snake blocks. The Thinker
-prefix cache stays on for CUDA, as before; the Talker and Code2Wav keep prefix
-caching disabled. The duplex and H200 profiles inherit the codec settings
-directly from the default but keep the Thinker prefix cache off; a separate
-codec overlay is no longer needed.
-The ramp takes precedence over the four-frame initial chunk setting, which
-remains the fallback when `codec_chunk_ramp: null` is configured.
+## Default CUDA turn serving
+
+`vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni` selects
+`qwen3_omni_moe.yaml`. On CUDA, the Thinker runs on GPU 0 with 16-token KV
+blocks for shared prompts. The Talker and Code2Wav share GPU 1 through MPS.
+The Talker caches static text projections and fuses seeded residual-codebook
+draws. Audio starts with four codec frames and continues in 25-frame chunks.
+The default Thinker retains its 0.90 GPU memory utilization target. Earlier throughput comparisons used 0.78.
+
+Code2Wav retains transformer and convolution history in 32 request-owned slots.
+A request that misses slot admission uses the windowed decoder throughout
+its stream. A sequence gap also switches the request to that decoder, which
+reconstructs history from the transmitted left-context frames. Deployments
+that enable `codec_chunk_ramp` use the windowed decoder from the first chunk.
+Eager and synchronous deployments also bypass the stateful decoder. A recoverable
+CUDA graph capture failure uses windowed decoding, with eager execution if the
+windowed graphs could not be captured.
+The projection cache accepts only explicitly tagged static text embeddings and is disabled
+for LoRA, resumable requests and Thinkers configured for weight transfer. The retained projection storage is capped at
+300 MiB per Talker worker by default. Set
+`talker_text_projection_cache_max_mib` in the connector's `extra` to set a
+different budget. A miss beyond the budget projects the embedding directly.
+The key includes a digest of the CPU embedding that the Thinker sends. A
+stage-local Thinker reload or a different replica can therefore reuse a
+projection only for matching input values. Reloading or resetting Talker weights clears its entries. Reloading Code2Wav weights releases
+the windowed and incremental graphs and clears slot history before rebuilding
+the Snake activation buffers.
+
+The fused RNG kernel preserves native FP32 Philox values and generator offsets
+for independent seeded rows with vocabulary 2048, including reordered requests
+and graph padding. When fusion is enabled on CUDA, the Talker warms the kernel
+at startup using one row and a private generator. Unsupported layouts and shared
+or unseeded generators use the native draws. Changes to ATen’s uniform draw mapping require checking the
+CUDA value and generator-state parity again.
+
+One English SeedTTS C64 run per setting on the same two L20X GPUs at
+`3502835e5f` isolated `code_predictor_fused_seeded_uniforms`. With fusion
+enabled, mean Talker step time fell from 33.44 to 24.52 ms and throughput rose
+from 34.34 to 43.95 requests/s. Mean client text TTFT rose from 75.18 to
+108.87 ms. Each setting completed 1,088 requests after 64 warmups.
+[Timings and paired outputs](https://github.com/psv666/vllm-omni/tree/975637d165354859ca69ba8b1396eb17430ff04a/review-3502835/seedtts)
+
+## Ramped streaming profiles
+
+The H200, duplex and non-CUDA deployments use the codec chunk ramp
+`[1, 2, 4, 8, 16, 25]`. Eligible CUDA Talkers can deliver the first frame
+directly. H200 and duplex keep the Thinker prefix cache off.
 
 This model adaptation builds on #8184's existing stage runtime and output
 contracts. It adds Talker CPU metadata parsing, sampled-token embedding
@@ -63,12 +98,61 @@ Graph memory estimation and warmup both cap the Talker's first-frame graph
 batch sizes at its scheduler's `max_num_seqs`.
 The extensible KV cache measures available memory with the serving graphs resident.
 Other deployments retain the regular Code2Wav path.
-Set `talker_first_audio: false` in connector extra, or
-`VLLM_OMNI_TALKER_FIRST_AUDIO=0` in the server environment, to disable
-first-frame delivery. To restore the previous codec defaults, also set
-`codec_chunk_ramp: null`, `codec_graph_batch_sizes: []` and
-`codec_fused_snake: false` in connector extra. Thinker prefix caching is set
-separately on stage 0; it does not control Talker first-frame eligibility.
+
+### Override or roll back the default CUDA codec settings
+
+To keep the four-frame first packet and 25-frame continuations but use the
+windowed decoder for every request, set `codec_state_slots: 0` under
+`platforms.cuda.connectors.connector_of_shared_memory.extra`.
+
+To restore the upstream ramp and direct first-frame delivery on eligible CUDA
+Talkers, place this overlay alongside `qwen3_omni_moe.yaml` or set
+`base_config` to its absolute path. The CUDA connector settings take
+precedence over the top-level connector settings. The optional 16 MiB budget
+below overrides the Talker's 300 MiB default independently of the codec.
+
+```yaml
+base_config: qwen3_omni_moe.yaml
+connectors:
+  connector_of_shared_memory:
+    extra:
+      talker_text_projection_cache_max_mib: 16
+platforms:
+  cuda:
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          codec_state_slots: 0
+          codec_chunk_ramp: [1, 2, 4, 8, 16, 25]
+          talker_first_audio: true
+```
+
+For a two-step ramp, use `codec_chunk_ramp: [1, 25]` at the same CUDA path.
+Set `talker_first_audio: false` there, or set
+`VLLM_OMNI_TALKER_FIRST_AUDIO=0` in the server environment, to send the first
+frame through Code2Wav. To also disable grouped window graphs or fused
+Snake kernels, set `codec_graph_batch_sizes: []` or set both
+`codec_time_major_conv: false` and `codec_fused_snake: false`, respectively, in
+the same connector settings. The Thinker prefix cache is configured on stage 0.
+
+`codec_time_major_conv` (requires `codec_fused_snake`, CUDA with Triton only;
+enabled by default on CUDA in `qwen3_omni_moe.yaml` and inherited by
+`qwen3_omni_moe_h200.yaml`, off in `qwen3_omni_duplex.yaml`)
+runs Code2Wav's upsample and decoder convolutions through Qwen3-TTS's
+time-major conv stack (`tokenizer_12hz/time_major_stack.py`): one tensor-core
+GEMM per convolution on `[batch, time, channels]` activations. Off CUDA or
+without Triton it falls back automatically to the reference decoder. Decoding
+semantics are unchanged; the stack applies Code2Wav's two-sided transposed-conv
+trim, and arithmetic is not bitwise-equivalent to the NCT path. It keeps
+GEMM-layout weight copies outside `state_dict()` (~108 MiB in BF16, ~216 MiB
+in FP32; doubled when `talker_first_audio` is enabled). The copies survive
+`release_cudagraph()` and are dropped and rebuilt on weight reload. Like the
+other codec
+kernel options, the Talker's first-frame decoder must use the same setting as
+Code2Wav, so set it in the shared connector extra. Streaming requests admitted
+to a `codec_state_slots` slot are decoded by the stateful `CodecStream` and do
+not use the stack; non-streaming decodes, windowed fallback rows and the
+first-frame decoder do.
 
 ## Measured effect of the codec defaults
 

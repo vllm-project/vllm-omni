@@ -168,6 +168,7 @@ def test_side_stream_matches_serial_decode_with_slot_reuse(graphs):
         assert graph._capture_stream_owner.cuda_stream not in pooled
     state = object.__new__(Ming3ModelState)
     state._step_vae = side
+    state.decode_limit = torch.zeros(4, dtype=torch.long, device="cuda")
     state._vae_positions = torch.zeros(4, dtype=torch.long, device="cuda")
     state._sample_rate = torch.tensor(1600, dtype=torch.int32)
     state._audio_chunks = {}
@@ -245,6 +246,7 @@ def test_side_stream_exception_restores_caller_stream(monkeypatch):
 
     state = object.__new__(Ming3ModelState)
     state._step_vae = StepVAEDecoder(_vae(packed=True).cuda().bfloat16().decoder, max_slots=1)
+    state.decode_limit = torch.zeros(1, dtype=torch.long, device="cuda")
     batch = _batch([0], computed=[0], scheduled=[1], prompt_len=[1], seq_lens=[1])
     main = torch.cuda.current_stream()
 

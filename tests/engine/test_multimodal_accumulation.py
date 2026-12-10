@@ -107,6 +107,7 @@ def test_replace_nemotron_snapshot_keys_detects_nested_meta_marker():
         "finished",
         "duplex_audio_cache_epoch",
         "duplex_audio_chunk_seq",
+        "duplex_speech_yield",
         "speech_flush",
         "text_without_audio",
         "streaming_condition_seq",

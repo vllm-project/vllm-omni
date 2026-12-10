@@ -456,11 +456,13 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "QwenImage21Pipeline": _not_capable("pending supports_weight_reload validation and SupportsMergedLoRA migration"),
     # Remaining registered diffusion pipelines (explicitly tracked)
     "ABotWorldCausalPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
+    "Alpamayo2EdgePipeline": _not_capable("action-expert Euler pipeline; no merged-LoRA contract"),
     "Alpamayo2SuperPipeline": _not_capable("action-expert Euler pipeline; no merged-LoRA contract"),
     "AnimaPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "AuKPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "CausVidWanPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "Cosmos3MultiviewPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
+    "Cosmos3NanoSimAutoPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "Cosmos3NanoSimBimanualPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "Cosmos3OmniDiffusersPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "Cosmos3OmniPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
@@ -485,6 +487,9 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "InternVLAA1Pipeline": _not_capable("VLA action pipeline; no merged-LoRA contract"),
     "Kandinsky6TI2VAPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "Krea2Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
+    "KyutaiAuraPipeline": _not_capable(
+        "speech-driven causal avatar pipeline using plain torch.nn.Linear projections; no merged-LoRA contract"
+    ),
     "LTX2DistilledOneStagePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "LTX2DistilledPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "LTX2DistilledTwoStagePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
@@ -530,6 +535,9 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "StableAudioPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "StableDiffusionXLPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "VideoDepthAnythingPipeline": _not_capable("depth estimator pipeline; no merged-LoRA contract"),
+    "ViduS3Pipeline": _not_capable(
+        "pre-quantized INT8/W4A8 checkpoints on native Triton GEMM kernels; LoRA is rejected at construction"
+    ),
     "WanDMDPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "WanI2VDMD2Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "WanImageToVideoPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
@@ -567,6 +575,7 @@ AR_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "Qwen2_5OmniToken2WavDiTModel": _not_capable(_NON_LLM_STAGE),
     "Qwen2_5OmniToken2WavModel": _not_capable(_NON_LLM_STAGE),
     # Remaining registered omni AR stage models
+    "Alpamayo2EdgePolicy": _not_capable(_PENDING_AR_MAPPING),
     "Alpamayo2SuperPolicy": _not_capable(_PENDING_AR_MAPPING),
     "AuKForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "AudexCode2Wav": _not_capable(_NON_LLM_STAGE),
