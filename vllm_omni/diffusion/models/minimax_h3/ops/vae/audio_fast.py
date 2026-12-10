@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Fused Triton activations, weight-norm folding, and CUDAGraph decode for MiniMax-H3 Audio VAE.
+"""Fused Triton activations and weight-norm folding for MiniMax-H3 Audio VAE.
 
 MiniMax-H3's BigVGAN audio decoder runs 127 ``Activation1d(SnakeBeta)`` modules
 per decode, each issuing replicate padding, depthwise ``conv_transpose1d``,
@@ -16,7 +16,6 @@ from the eager modules:
 - Replaces matching ``ratio=2, kernel_size=12`` ``Activation1d(SnakeBeta)``
   layers with two Triton kernels: fused polyphase upsample + ``SnakeBeta`` and
   fused replicate-pad + low-pass downsample.
-- Replays per-shape CUDA graphs when the audio VAE stays resident on CUDA.
 """
 
 from __future__ import annotations
@@ -24,7 +23,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import MethodType
-from typing import Any, NamedTuple
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -41,19 +40,6 @@ from .dispatch import _supports_cuda_capability
 logger = init_logger(__name__)
 
 AUDIO_VAE_FAST_OPS_CONFIG = "minimax_h3_audio_vae_fast_ops"
-AUDIO_VAE_CUDAGRAPH_CONFIG = "minimax_h3_audio_vae_cudagraph"
-AUDIO_VAE_CUDAGRAPH_MAX_SHAPES_CONFIG = "minimax_h3_audio_vae_cudagraph_max_shapes"
-_MAX_CUDAGRAPH_SHAPES = 8
-_MIN_REPLAYS_PER_CAPTURE = 64
-_FINGERPRINT_TENSORS = 64
-
-
-class AudioVAEFastOptions(NamedTuple):
-    """Resolved fast-path switches for one audio decoder instance."""
-
-    enable_fast_ops: bool
-    enable_cudagraph: bool
-    max_cudagraph_shapes: int
 
 
 def _parse_bool_option(additional_config: dict[str, Any] | None, key: str) -> bool:
@@ -63,36 +49,24 @@ def _parse_bool_option(additional_config: dict[str, Any] | None, key: str) -> bo
     return bool(value)
 
 
-def _parse_max_shapes(additional_config: dict[str, Any] | None) -> int:
-    key = AUDIO_VAE_CUDAGRAPH_MAX_SHAPES_CONFIG
-    value = (additional_config or {}).get(key, _MAX_CUDAGRAPH_SHAPES)
-    if type(value) is not int or value < 1:
-        raise ValueError(f"MiniMax H3 additional_config.{key} must be a positive integer")
-    return value
-
-
 def resolve_audio_vae_fast_options(
     device: torch.device,
     *,
     additional_config: dict[str, Any] | None = None,
-) -> AudioVAEFastOptions:
-    """Return the resolved fast-path switches for the audio decoder.
+) -> bool:
+    """Return whether the fused fast path is enabled for the audio decoder.
 
-    Both flags are opt-in: they default to ``False`` so existing decodes keep
+    The switch is opt-in: it defaults to ``False`` so existing decodes keep
     their eager path until real-model GPU parity is proven for a deployment.
     A device without an operator set resolves to the reference path without
-    reading the options.
+    reading the option.
     """
     if resolve_audio_vae_operators(device) is None:
-        return AudioVAEFastOptions(False, False, _MAX_CUDAGRAPH_SHAPES)
+        return False
     if additional_config is None:
         config = get_current_diffusion_config_or_none()
         additional_config = config.additional_config if config is not None else None
-    return AudioVAEFastOptions(
-        _parse_bool_option(additional_config, AUDIO_VAE_FAST_OPS_CONFIG),
-        _parse_bool_option(additional_config, AUDIO_VAE_CUDAGRAPH_CONFIG),
-        _parse_max_shapes(additional_config),
-    )
+    return _parse_bool_option(additional_config, AUDIO_VAE_FAST_OPS_CONFIG)
 
 
 if HAS_TRITON:
@@ -390,167 +364,9 @@ def install_audio_vae_fast_ops(root: nn.Module, *, device: torch.device) -> tupl
     return wn_folded, act_patched
 
 
-@dataclass
-class _AudioVAEGraph:
-    graph: Any
-    static_z: torch.Tensor
-    static_y: torch.Tensor
-    sentinels: tuple[tuple[nn.Module, str], ...]
-    fingerprint: tuple[tuple[int, torch.device], ...] | None
-
-
-def _storage_sentinels(module: nn.Module, limit: int = _FINGERPRINT_TENSORS) -> tuple[tuple[nn.Module, str], ...]:
-    owners: list[tuple[nn.Module, str]] = []
-    for owner in module.modules():
-        owners.extend((owner, name) for name, _ in owner.named_parameters(recurse=False))
-        owners.extend((owner, name) for name, _ in owner.named_buffers(recurse=False))
-    return tuple(owners[:: max(1, len(owners) // limit)])
-
-
-def _storage_fingerprint(sentinels: tuple[tuple[nn.Module, str], ...]) -> tuple[tuple[int, torch.device], ...] | None:
-    fingerprint = []
-    for owner, name in sentinels:
-        tensor = getattr(owner, name, None)
-        if tensor is None:
-            return None
-        fingerprint.append((tensor.data_ptr(), tensor.device))
-    return tuple(fingerprint)
-
-
-class AudioVAECUDAGraphRunner:
-    """Per-shape CUDA graph cache for MiniMax-H3 audio decoding.
-
-    A graph reads the decoder's weights at the storage addresses they had when
-    it was captured, so the cache samples those addresses and drops a graph as
-    soon as they change. A topology that moves the weights between decodes can
-    never replay a graph; the runner then stops capturing and says so instead
-    of paying a capture per decode. Capturing stops the same way when a full
-    cache has not served ``_MIN_REPLAYS_PER_CAPTURE`` replays per captured
-    graph, and graphs of one generation share a single memory pool.
-    """
-
-    def __init__(self, module: nn.Module, *, max_shapes: int = _MAX_CUDAGRAPH_SHAPES) -> None:
-        self._module = module
-        self._max_shapes = max(1, int(max_shapes))
-        self._graphs: dict[
-            tuple[tuple[int, ...], torch.dtype, torch.device],
-            _AudioVAEGraph,
-        ] = {}
-        self._pool: Any | None = None
-        self._disabled = False
-        self._invalidated = False
-        self._captures = 0
-        self._replays = 0
-        self._failed: set[tuple[tuple[int, ...], torch.dtype, torch.device]] = set()
-
-    @property
-    def cached_shapes(self) -> int:
-        return len(self._graphs)
-
-    @property
-    def disabled(self) -> bool:
-        return self._disabled
-
-    def clear(self) -> None:
-        if self._graphs:
-            self._invalidated = True
-        self._drop_generation()
-
-    def _drop_generation(self) -> None:
-        self._graphs.clear()
-        self._pool = None
-
-    def _stop_capturing(self, reason: str) -> None:
-        self._disabled = True
-        logger.warning("MiniMax-H3 audio VAE CUDA graphs: %s; no further graph is captured", reason)
-
-    def run(
-        self,
-        latent: torch.Tensor,
-        eager_fn: Callable[[torch.Tensor], torch.Tensor],
-    ) -> torch.Tensor:
-        if (
-            not latent.is_cuda
-            or torch.version.hip is not None
-            or torch.compiler.is_compiling()
-            or torch.cuda.is_current_stream_capturing()
-        ):
-            return eager_fn(latent)
-
-        key = (tuple(latent.shape), latent.dtype, latent.device)
-        entry = self._graphs.get(key)
-        if entry is not None:
-            if entry.fingerprint is not None and entry.fingerprint == _storage_fingerprint(entry.sentinels):
-                entry.static_z.copy_(latent)
-                entry.graph.replay()
-                self._replays += 1
-                return entry.static_y.clone()
-            self.clear()
-
-        if self._disabled or key in self._failed:
-            return eager_fn(latent)
-        if self._invalidated and self._captures:
-            self._stop_capturing("the decoder weights moved between decodes, so no captured graph survives")
-            return eager_fn(latent)
-        if len(self._graphs) >= self._max_shapes:
-            if self._replays < _MIN_REPLAYS_PER_CAPTURE * self._captures:
-                self._stop_capturing(
-                    f"the cache is full at {len(self._graphs)} shapes after {self._replays} replays "
-                    f"for {self._captures} captures"
-                )
-                return eager_fn(latent)
-            logger.info("MiniMax-H3 audio VAE CUDA graph cache full; retiring %d graphs", len(self._graphs))
-            self._drop_generation()
-
-        try:
-            with torch.inference_mode(False):
-                static_z = torch.empty(latent.shape, device=latent.device, dtype=latent.dtype)
-            static_z.copy_(latent)
-            capture_stream = torch.cuda.Stream(device=latent.device)
-            capture_stream.wait_stream(torch.cuda.current_stream(latent.device))
-            with torch.cuda.stream(capture_stream):
-                for _ in range(2):
-                    eager_fn(static_z)
-            torch.cuda.current_stream(latent.device).wait_stream(capture_stream)
-            torch.accelerator.synchronize(latent.device)
-            if self._pool is None:
-                self._pool = torch.cuda.graph_pool_handle()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=self._pool, stream=capture_stream, capture_error_mode="thread_local"):
-                static_y = eager_fn(static_z)
-            torch.accelerator.synchronize(latent.device)
-            sentinels = _storage_sentinels(self._module)
-        except Exception:
-            self._failed.add(key)
-            self._drop_generation()
-            logger.warning(
-                "MiniMax-H3 audio VAE CUDA graph capture failed for %s; decoding eagerly",
-                key,
-                exc_info=True,
-            )
-            return eager_fn(latent)
-
-        self._graphs[key] = _AudioVAEGraph(
-            graph=graph,
-            static_z=static_z,
-            static_y=static_y,
-            sentinels=sentinels,
-            fingerprint=_storage_fingerprint(sentinels),
-        )
-        self._captures += 1
-        self._invalidated = False
-        static_z.copy_(latent)
-        graph.replay()
-        return static_y.clone()
-
-
 __all__ = [
-    "AUDIO_VAE_CUDAGRAPH_CONFIG",
-    "AUDIO_VAE_CUDAGRAPH_MAX_SHAPES_CONFIG",
     "AUDIO_VAE_FAST_OPS_CONFIG",
     "AUDIO_VAE_OPERATOR_TABLE",
-    "AudioVAECUDAGraphRunner",
-    "AudioVAEFastOptions",
     "AudioVAEOperatorSet",
     "install_audio_vae_fast_ops",
     "resolve_audio_vae_fast_options",

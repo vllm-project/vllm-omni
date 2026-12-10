@@ -10,15 +10,10 @@ from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
 from vllm_omni.diffusion.models.minimax_h3.ops.vae import audio_fast, dispatch
 from vllm_omni.diffusion.models.minimax_h3.ops.vae.audio_fast import (
-    AUDIO_VAE_CUDAGRAPH_CONFIG,
-    AUDIO_VAE_CUDAGRAPH_MAX_SHAPES_CONFIG,
     AUDIO_VAE_FAST_OPS_CONFIG,
-    AudioVAECUDAGraphRunner,
     _extract_lowpass_downsample,
     _extract_polyphase_upsample,
     _extract_snake_beta,
-    _storage_fingerprint,
-    _storage_sentinels,
     install_audio_vae_fast_ops,
     resolve_audio_vae_fast_options,
 )
@@ -292,44 +287,25 @@ def test_resolve_audio_vae_fast_options_validation_and_gating(monkeypatch):
     monkeypatch.setattr(audio_fast, "_supports_cuda_capability", _sm90_only)
     cuda = torch.device("cuda:0")
 
-    assert resolve_audio_vae_fast_options(torch.device("cpu"), additional_config={}) == (False, False, 8)
-    assert resolve_audio_vae_fast_options(cuda, additional_config={}) == (False, False, 8)
-    assert resolve_audio_vae_fast_options(
-        cuda,
-        additional_config={AUDIO_VAE_FAST_OPS_CONFIG: True, AUDIO_VAE_CUDAGRAPH_CONFIG: True},
-    ) == (True, True, 8)
-    assert resolve_audio_vae_fast_options(
-        cuda,
-        additional_config={AUDIO_VAE_FAST_OPS_CONFIG: False, AUDIO_VAE_CUDAGRAPH_CONFIG: True},
-    ) == (False, True, 8)
-    assert resolve_audio_vae_fast_options(
-        cuda,
-        additional_config={
-            AUDIO_VAE_FAST_OPS_CONFIG: 1,
-            AUDIO_VAE_CUDAGRAPH_CONFIG: 0,
-            AUDIO_VAE_CUDAGRAPH_MAX_SHAPES_CONFIG: 2,
-        },
-    ) == (True, False, 2)
+    assert resolve_audio_vae_fast_options(torch.device("cpu"), additional_config={}) is False
+    assert resolve_audio_vae_fast_options(cuda, additional_config={}) is False
+    assert resolve_audio_vae_fast_options(cuda, additional_config={AUDIO_VAE_FAST_OPS_CONFIG: True}) is True
+    assert resolve_audio_vae_fast_options(cuda, additional_config={AUDIO_VAE_FAST_OPS_CONFIG: False}) is False
+    assert resolve_audio_vae_fast_options(cuda, additional_config={AUDIO_VAE_FAST_OPS_CONFIG: 1}) is True
+    assert resolve_audio_vae_fast_options(cuda, additional_config={AUDIO_VAE_FAST_OPS_CONFIG: 0}) is False
 
     with pytest.raises(ValueError, match=AUDIO_VAE_FAST_OPS_CONFIG):
         resolve_audio_vae_fast_options(cuda, additional_config={AUDIO_VAE_FAST_OPS_CONFIG: "yes"})
-    with pytest.raises(ValueError, match=AUDIO_VAE_CUDAGRAPH_CONFIG):
-        resolve_audio_vae_fast_options(cuda, additional_config={AUDIO_VAE_CUDAGRAPH_CONFIG: 2})
-    with pytest.raises(ValueError, match=AUDIO_VAE_CUDAGRAPH_MAX_SHAPES_CONFIG):
-        resolve_audio_vae_fast_options(cuda, additional_config={AUDIO_VAE_CUDAGRAPH_MAX_SHAPES_CONFIG: 0})
 
 
 def test_resolve_audio_vae_fast_options_ignores_invalid_values_on_unsupported_devices():
-    options = resolve_audio_vae_fast_options(
-        torch.device("cpu"),
-        additional_config={
-            AUDIO_VAE_FAST_OPS_CONFIG: "yes",
-            AUDIO_VAE_CUDAGRAPH_CONFIG: 2,
-            AUDIO_VAE_CUDAGRAPH_MAX_SHAPES_CONFIG: 0,
-        },
+    assert (
+        resolve_audio_vae_fast_options(
+            torch.device("cpu"),
+            additional_config={AUDIO_VAE_FAST_OPS_CONFIG: "yes"},
+        )
+        is False
     )
-
-    assert options == (False, False, 8)
 
 
 def test_audio_vae_installs_fast_ops_before_the_stager_snapshot(monkeypatch):
@@ -365,47 +341,17 @@ def test_audio_vae_installs_fast_ops_before_the_stager_snapshot(monkeypatch):
     assert hasattr(remote.model.act, "_omni_w_even")
 
 
-def test_storage_fingerprint_tracks_weight_moves():
-    module = nn.Sequential(nn.Conv1d(4, 4, 3), nn.Conv1d(4, 4, 3))
-    module[0].register_buffer("filter", torch.ones(12), persistent=False)
-    sentinels = _storage_sentinels(module)
-    fingerprint = _storage_fingerprint(sentinels)
-    assert fingerprint is not None
-    assert _storage_fingerprint(sentinels) == fingerprint
-    assert len(_storage_sentinels(module, limit=2)) < len(sentinels)
-
-    for tensor in (*module.parameters(), *module.buffers()):
-        tensor.data = tensor.data.clone()
-    assert _storage_fingerprint(sentinels) != fingerprint
-
-    module.to(torch.float64)
-    assert _storage_fingerprint(sentinels) != fingerprint
-
-
-def test_cudagraph_runner_runs_eager_on_cpu_and_clears_on_offload():
-    runner = AudioVAECUDAGraphRunner(nn.Linear(1, 1), max_shapes=2)
-    calls = 0
-
-    def _eager(z: torch.Tensor) -> torch.Tensor:
-        nonlocal calls
-        calls += 1
-        return z + 1.0
-
-    out = runner.run(torch.zeros(1, 2, 4), _eager)
-    assert calls == 1
-    assert runner.cached_shapes == 0
-    torch.testing.assert_close(out, torch.ones(1, 2, 4))
-
-    runner._graphs[((1, 2, 4), torch.float32, torch.device("cpu"))] = None
+def test_offload_to_cpu_clears_the_latent_stats_cache():
     vae = MiniMaxH3AudioVAE.__new__(MiniMaxH3AudioVAE)
     nn.Module.__init__(vae)
     vae._stager = None
-    vae._cudagraph_runner = runner
     vae.remote = nn.Linear(1, 1)
-    vae._stats_cache = {}
+    vae._stats_cache = {(torch.device("cpu"), torch.float32): (torch.zeros(1, 1, 1), torch.ones(1, 1, 1))}
     vae._omni_component_cache = type("_Cache", (), {"release_if_needed": lambda self: None})()
+
     vae.offload_to_cpu()
-    assert runner.cached_shapes == 0
+
+    assert vae._stats_cache == {}
 
 
 class _EchoingDecoder:
@@ -422,7 +368,7 @@ def test_resolve_audio_vae_fast_options_reads_the_ambient_diffusion_config(monke
     device = torch.device("cpu")
 
     assert get_current_diffusion_config_or_none() is None
-    assert resolve_audio_vae_fast_options(device) == (False, False, 8)
+    assert resolve_audio_vae_fast_options(device) is False
 
     with set_current_diffusion_config(OmniDiffusionConfig(additional_config={AUDIO_VAE_FAST_OPS_CONFIG: "yes"})):
         with pytest.raises(ValueError, match=AUDIO_VAE_FAST_OPS_CONFIG):
@@ -435,12 +381,12 @@ def test_resolve_audio_vae_fast_options_closes_the_gate_without_triton_or_on_roc
 
     monkeypatch.setattr(dispatch, "HAS_TRITON", False)
     with set_current_diffusion_config(config):
-        assert resolve_audio_vae_fast_options(device) == (False, False, 8)
+        assert resolve_audio_vae_fast_options(device) is False
 
     monkeypatch.setattr(dispatch, "HAS_TRITON", True)
     monkeypatch.setattr(torch.version, "hip", "6.2.0")
     with set_current_diffusion_config(config):
-        assert resolve_audio_vae_fast_options(device) == (False, False, 8)
+        assert resolve_audio_vae_fast_options(device) is False
 
 
 def test_decode_latent_denormalizes_with_the_cached_latent_stats():

@@ -1454,26 +1454,18 @@ class MiniMaxH3AudioVAE(nn.Module):
         initial_device = load_device or device
         self.remote.eval().to(device=initial_device, dtype=torch.float32)
         self.model = self.remote.model
-        self._cudagraph_runner: Any | None = None
         if not self.encode_only:
             from .ops.vae.audio_fast import (
-                AudioVAECUDAGraphRunner,
                 install_audio_vae_fast_ops,
                 resolve_audio_vae_fast_options,
             )
 
-            options = resolve_audio_vae_fast_options(device, additional_config=additional_config)
-            if options.enable_fast_ops:
+            if resolve_audio_vae_fast_options(device, additional_config=additional_config):
                 folded, patched = install_audio_vae_fast_ops(self.remote, device=device)
                 logger.info(
                     "MiniMax-H3 audio VAE fast ops installed: weight_norms_folded=%d activations_patched=%d",
                     folded,
                     patched,
-                )
-            if options.enable_cudagraph and initial_device.type == "cuda":
-                self._cudagraph_runner = AudioVAECUDAGraphRunner(
-                    self.remote,
-                    max_shapes=options.max_cudagraph_shapes,
                 )
         self._stager = None
         if initial_device.type == "cpu" and device.type not in ("cpu", "meta"):
@@ -1497,9 +1489,6 @@ class MiniMaxH3AudioVAE(nn.Module):
             self._stager.set_cache_retention(cache)
 
     def offload_to_cpu(self) -> None:
-        runner = getattr(self, "_cudagraph_runner", None)
-        if runner is not None:
-            runner.clear()
         stats_cache = getattr(self, "_stats_cache", None)
         if stats_cache is not None:
             stats_cache.clear()
@@ -1592,18 +1581,11 @@ class MiniMaxH3AudioVAE(nn.Module):
         if getattr(self, "encode_only", False):
             raise RuntimeError("MiniMax H3 encode-only audio VAE cannot decode latents")
         mean, std = self._latent_stats(latent.device, latent.dtype)
-
-        def _decode_eager(z_in: torch.Tensor) -> torch.Tensor:
-            with torch.jit.optimized_execution(False):
-                waveform = self.remote.decode(z_in * std + mean)
-            if waveform.ndim != 3 or waveform.shape[1] != 1:
-                raise ValueError(f"unexpected decoded audio shape {tuple(waveform.shape)}")
-            return waveform.permute(1, 0, 2).contiguous().float()
-
-        runner = getattr(self, "_cudagraph_runner", None)
-        if runner is not None:
-            return runner.run(latent, _decode_eager)
-        return _decode_eager(latent)
+        with torch.jit.optimized_execution(False):
+            waveform = self.remote.decode(latent * std + mean)
+        if waveform.ndim != 3 or waveform.shape[1] != 1:
+            raise ValueError(f"unexpected decoded audio shape {tuple(waveform.shape)}")
+        return waveform.permute(1, 0, 2).contiguous().float()
 
 
 __all__ = ["MiniMaxH3AudioVAE", "MiniMaxH3VideoVAE"]
