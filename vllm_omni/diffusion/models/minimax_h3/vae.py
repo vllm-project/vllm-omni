@@ -1461,6 +1461,20 @@ class MiniMaxH3AudioVAE(nn.Module):
             )
         self.model = self.remote.model
         self.sample_rate = int(self.config_dict["sample_rate"])
+        self._stats_cache: dict[tuple[torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._cudagraph_runner: Any | None = None
+        if not self.encode_only and device.type == "cuda":
+            from .ops.vae.audio_fast import (
+                AudioVAECUDAGraphRunner,
+                install_audio_vae_fast_ops,
+                resolve_audio_vae_fast_options,
+            )
+
+            enable_fast, enable_cg = resolve_audio_vae_fast_options(device)
+            if enable_fast:
+                install_audio_vae_fast_ops(self.remote)
+            if enable_cg and initial_device.type == "cuda":
+                self._cudagraph_runner = AudioVAECUDAGraphRunner()
 
     def load_to_device(self) -> None:
         if self._stager is not None:
@@ -1474,6 +1488,9 @@ class MiniMaxH3AudioVAE(nn.Module):
             self._stager.set_cache_retention(cache)
 
     def offload_to_cpu(self) -> None:
+        runner = getattr(self, "_cudagraph_runner", None)
+        if runner is not None:
+            runner.clear()
         if self._stager is not None:
             self._stager.offload()
         else:
@@ -1535,28 +1552,48 @@ class MiniMaxH3AudioVAE(nn.Module):
         rows = ((latent - mean) / std).reshape(-1, channels)
         return rows.float(), int(latent.shape[1])
 
+    def _latent_stats(self, device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        cache = getattr(self, "_stats_cache", None)
+        if cache is None:
+            cache = {}
+            self._stats_cache = cache
+        key = (device, dtype)
+        pair = cache.get(key)
+        if pair is None:
+            channels = int(self.config_dict["latent_channels"])
+            mean = torch.tensor(
+                self.config_dict["latents_mean"],
+                device=device,
+                dtype=dtype,
+            ).view(1, channels, 1)
+            std = torch.tensor(
+                self.config_dict["latents_std"],
+                device=device,
+                dtype=dtype,
+            ).view(1, channels, 1)
+            pair = (mean, std)
+            cache[key] = pair
+        return pair
+
     @torch.inference_mode()
     def decode_latent(self, latent: torch.Tensor) -> torch.Tensor:
         if getattr(self, "encode_only", False):
             raise RuntimeError("MiniMax H3 encode-only audio VAE cannot decode latents")
-        channels = int(self.config_dict["latent_channels"])
-        mean = torch.tensor(
-            self.config_dict["latents_mean"],
-            device=latent.device,
-            dtype=latent.dtype,
-        ).view(1, channels, 1)
-        std = torch.tensor(
-            self.config_dict["latents_std"],
-            device=latent.device,
-            dtype=latent.dtype,
-        ).view(1, channels, 1)
-        # The remote decoder's TorchScript activations round differently on
-        # their first (unfused) call; keep every request on the same path.
-        with torch.jit.optimized_execution(False):
-            waveform = self.remote.decode(latent * std + mean)
-        if waveform.ndim != 3 or waveform.shape[1] != 1:
-            raise ValueError(f"unexpected decoded audio shape {tuple(waveform.shape)}")
-        return waveform.permute(1, 0, 2).contiguous().float()
+        mean, std = self._latent_stats(latent.device, latent.dtype)
+
+        def _decode_eager(z_in: torch.Tensor) -> torch.Tensor:
+            # The remote decoder's TorchScript activations round differently on
+            # their first (unfused) call; keep every request on the same path.
+            with torch.jit.optimized_execution(False):
+                waveform = self.remote.decode(z_in * std + mean)
+            if waveform.ndim != 3 or waveform.shape[1] != 1:
+                raise ValueError(f"unexpected decoded audio shape {tuple(waveform.shape)}")
+            return waveform.permute(1, 0, 2).contiguous().float()
+
+        runner = getattr(self, "_cudagraph_runner", None)
+        if runner is not None:
+            return runner.run(latent, _decode_eager)
+        return _decode_eager(latent)
 
 
 __all__ = ["MiniMaxH3AudioVAE", "MiniMaxH3VideoVAE"]
