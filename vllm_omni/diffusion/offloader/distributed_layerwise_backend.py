@@ -1870,6 +1870,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             raise ValueError("A distributed layerwise hook group requires at least two blocks")
 
         group, group_size, group_rank = self._component_transport(component)
+        rank_local_mmap = self._using_rank_local_mmap and use_dit_mmap
         hooks: list[DistributedLayerwiseOffloadHook] = []
         self._all_hook_groups.append(hooks)
         self._blocks.append(block_list)
@@ -1907,7 +1908,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                     self.comm_stream,
                     self.config.pin_cpu_memory,
                     shared_buffers=[None, None],
-                    rank_local_mmap=self._using_rank_local_mmap if use_dit_mmap else False,
+                    rank_local_mmap=rank_local_mmap,
                     tensor_transforms=self._mmap_transforms_by_tensor_id,
                     fused_sources=self._mmap_fused_by_tensor_id if use_dit_mmap else None,
                     materialization_probe_tensor=probes[id(block)],
@@ -1917,11 +1918,11 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             )
             if done % progress_stride and done != len(block_list):
                 continue
-            copied_bytes = sum(
-                tensor.numel() * tensor.element_size() for hook in hooks for tensor in hook.cpu_shards.values()
-            )
             elapsed = time.monotonic() - started
-            if copied_bytes:
+            if not rank_local_mmap:
+                copied_bytes = sum(
+                    tensor.numel() * tensor.element_size() for hook in hooks for tensor in hook.cpu_shards.values()
+                )
                 logger.info(
                     "DLO ring setup progress: component=%s rank=%d blocks=%d/%d copied=%.3fMiB "
                     "elapsed=%.2fs rank_local=%.3fMiB/s",
@@ -2239,10 +2240,10 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 "Applying distributed layer-wise offloading on %s",
                 [component.path for component in resolved.dits],
             )
-            logger.info("DLO setup phase start: installing DiT streaming hooks")
+            logger.info("DLO setup phase start: configuring DiT block placement")
 
         # Apply hooks for each DiT module
-        hooks_started = time.monotonic()
+        dit_started = time.monotonic()
         resident_eligibility: set[bool] = set()
         for component, stack in iter_streamable_dits(resolved, self.device):
             streaming = list(stack.streaming)
@@ -2265,8 +2266,8 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             self._install_hook_group(streaming, DIT_COMPONENT, use_dit_mmap=self._component_mmap_eligible(component))
         if selected_dits:
             logger.info(
-                "DLO setup phase done: DiT streaming hooks installed in %.1fs",
-                time.monotonic() - hooks_started,
+                "DLO setup phase done: DiT block placement configured in %.1fs",
+                time.monotonic() - dit_started,
             )
         if self._resident_blocks:
             if len(resident_eligibility) > 1:
