@@ -16,6 +16,7 @@ from vllm_omni.config.pipeline_registry import OMNI_PIPELINES, resolve_pipeline_
 from vllm_omni.config.stage_config import StageExecutionType
 from vllm_omni.diffusion import output_formatter
 from vllm_omni.diffusion.data import DiffusionOutput
+from vllm_omni.diffusion.models.bagel.bagel_transformer import NaiveCache
 from vllm_omni.diffusion.models.bagel.pipeline_bagel import BagelPipeline
 from vllm_omni.diffusion.models.sensenova_vision import single_stage as snv_single_stage
 from vllm_omni.diffusion.models.sensenova_vision.pipeline_sensenova_vision import (
@@ -53,24 +54,57 @@ def _contexts() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], tuple[i
     return context, dict(context), dict(context), (16, 16)
 
 
-def test_single_stage_context_clone_isolates_branch_owned_state() -> None:
-    class FakeCache:
-        def __init__(self, layers: list[int]) -> None:
-            self.layers = layers
-
-        def copy(self) -> FakeCache:
-            return FakeCache(list(self.layers))
-
-    context: dict[str, Any] = {"kv_lens": [8], "ropes": [12], "past_key_values": FakeCache([1])}
+@pytest.mark.parametrize("seq_len", [0, 8])
+@pytest.mark.parametrize("with_lengths", [False, True])
+def test_single_stage_context_clone_isolates_branch_owned_state(seq_len: int, with_lengths: bool) -> None:
+    cache = NaiveCache(2)
+    if seq_len:
+        for layer in range(cache.num_layers):
+            cache.key_cache[layer] = torch.zeros(seq_len, 1, 2)
+            cache.value_cache[layer] = torch.ones(seq_len, 1, 2)
+    cache.key_values_lens = [seq_len] if with_lengths else None
+    context: snv_single_stage.SingleStageGenerationContext = {
+        "kv_lens": [seq_len],
+        "ropes": [12],
+        "past_key_values": cache,
+    }
     clone = snv_single_stage._clone_single_stage_context(context)
+    sibling = snv_single_stage._clone_single_stage_context(context)
+    cloned_cache = clone["past_key_values"]
+
+    assert isinstance(cloned_cache, NaiveCache)
+    assert cloned_cache is not cache
+    assert cloned_cache is not sibling["past_key_values"]
+    assert cloned_cache.num_layers == cache.num_layers
+    assert cloned_cache.seq_lens == seq_len
+    assert cloned_cache.key_cache is not cache.key_cache
+    assert cloned_cache.value_cache is not cache.value_cache
+    assert cloned_cache.key_values_lens == cache.key_values_lens
+    if with_lengths:
+        assert cloned_cache.key_values_lens is not None
+        assert cloned_cache.key_values_lens is not cache.key_values_lens
+        cloned_cache.key_values_lens.append(4)
+        assert cache.key_values_lens == [seq_len]
+        assert sibling["past_key_values"].key_values_lens == [seq_len]
+    for layer in range(cache.num_layers):
+        # Existing tensors are shared; updates replace entries, not tensor data.
+        assert cloned_cache.key_cache[layer] is cache.key_cache[layer]
+        assert cloned_cache.value_cache[layer] is cache.value_cache[layer]
+        cloned_cache.key_cache[layer] = torch.zeros(seq_len + 1, 1, 2)
+        cloned_cache.value_cache[layer] = torch.ones(seq_len + 1, 1, 2)
+        assert cloned_cache.key_cache[layer] is not cache.key_cache[layer]
+        assert cloned_cache.value_cache[layer] is not cache.value_cache[layer]
+        assert sibling["past_key_values"].key_cache[layer] is cache.key_cache[layer]
+        assert sibling["past_key_values"].value_cache[layer] is cache.value_cache[layer]
+
     clone["kv_lens"].append(4)
     clone["ropes"][0] = 99
-    clone["past_key_values"].layers.append(2)
-
-    assert context["kv_lens"] == [8]
+    assert context["kv_lens"] == [seq_len]
     assert context["ropes"] == [12]
-    assert clone["past_key_values"] is not context["past_key_values"]
-    assert context["past_key_values"].layers == [1]
+    assert sibling["kv_lens"] == [seq_len]
+    assert sibling["ropes"] == [12]
+    assert cache.seq_lens == seq_len
+    assert cloned_cache.seq_lens == seq_len + 1
 
 
 def test_single_stage_img2text_decodes_from_sensenova_local_context(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -132,18 +166,8 @@ def test_single_stage_caption_generate_decodes_before_injected_kv_denoising(
     assert sampling.extra_args["text_output"] == "interleaved caption"
 
 
-def test_single_stage_prefill_normalizes_transport_markers_and_uses_vit_only_for_understanding(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_single_stage_prefill_normalizes_transport_markers_and_uses_vit_only_for_understanding() -> None:
     """Understanding converts the two-stage prompt into upstream raw terms."""
-
-    class FakeCache:
-        def __init__(self, _layers: int) -> None:
-            self.seq_lens = [0]
-
-        def copy(self) -> FakeCache:
-            return FakeCache(0)
-
     calls: dict[str, Any] = {"vae": 0, "vit": 0, "texts": []}
     pipeline = _pipeline()
     pipeline.tokenizer = SimpleNamespace()
@@ -170,8 +194,6 @@ def test_single_stage_prefill_normalizes_transport_markers_and_uses_vit_only_for
     )
     pipeline._resize_context_image = lambda image, **kwargs: image
     pipeline._context_vit_transform = lambda image, **kwargs: torch.zeros(3, 14, 14)
-    monkeypatch.setattr(snv_single_stage, "NaiveCache", FakeCache)
-
     prompt = "<|im_start|>user\n<|image_pad|>\nfind birds<|im_end|>\n<|im_start|>assistant\n"
     pipeline._prepare_single_stage_contexts(
         {"prompt": prompt, "multi_modal_data": {"image": Image.new("RGB", (16, 16))}},

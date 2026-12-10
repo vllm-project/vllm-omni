@@ -27,10 +27,17 @@ class SingleStageGenerationContext(TypedDict):
 
 def _clone_single_stage_context(context: SingleStageGenerationContext) -> SingleStageGenerationContext:
     """Clone branch-owned containers without copying immutable cached KV tensors."""
+    cache = context["past_key_values"]
+    cloned_cache = NaiveCache(cache.num_layers)
+    # BAGEL appends KV by replacing dictionary entries with concatenated tensors.
+    # Isolate those containers while sharing the existing prefix tensor storage.
+    cloned_cache.key_cache = cache.key_cache.copy()
+    cloned_cache.value_cache = cache.value_cache.copy()
+    cloned_cache.key_values_lens = list(cache.key_values_lens) if cache.key_values_lens is not None else None
     return {
         "kv_lens": list(context["kv_lens"]),
         "ropes": list(context["ropes"]),
-        "past_key_values": context["past_key_values"].copy(),
+        "past_key_values": cloned_cache,
     }
 
 
