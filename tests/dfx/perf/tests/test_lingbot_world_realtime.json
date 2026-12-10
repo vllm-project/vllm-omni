@@ -175,8 +175,18 @@
     "server_params": {
       "model": "robbyant/lingbot-world-v2-14b-causal-fast-diffusers",
       "serve_args": {
-        "deploy-config": "benchmarks/lingbot_world/configs/usp4_compiled.yaml",
+        "deploy-config": "vllm_omni/deploy/lingbot_world_v2_stepwise.yaml",
         "revision": "59cccf49f2d2dd27418ae7a04b82b10868d455c2"
+      },
+      "stage_overrides": {
+        "0": {
+          "devices": "0,1,2,3",
+          "enforce_eager": false,
+          "parallel_config": {
+            "sequence_parallel_size": 4,
+            "ulysses_degree": 4
+          }
+        }
       }
     },
     "benchmark_params": [
@@ -205,7 +215,7 @@
         "metadata": [
           "recipe=boardwalk42_832x480_chunks40",
           "model_revision=59cccf49f2d2dd27418ae7a04b82b10868d455c2",
-          "deploy_config=benchmarks/lingbot_world/configs/usp4_compiled.yaml",
+          "deploy_config=vllm_omni/deploy/lingbot_world_v2_stepwise.yaml",
           "workload_image=https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/2560px-Gfp-wisconsin-madison-the-nature-boardwalk.jpg",
           "workload_seed=42",
           "workload_geometry=832x480",
@@ -254,10 +264,26 @@
     "server_params": {
       "model": "robbyant/lingbot-world-v2-14b-causal-fast-diffusers",
       "serve_args": {
-        "deploy-config": "benchmarks/lingbot_world/configs/npu_usp8_resident.yaml",
+        "deploy-config": "vllm_omni/deploy/lingbot_world_v2_stepwise.yaml",
         "revision": "59cccf49f2d2dd27418ae7a04b82b10868d455c2",
         "stage-init-timeout": 1200,
         "init-timeout": 1800
+      },
+      "stage_overrides": {
+        "0": {
+          "devices": "0,1,2,3,4,5,6,7",
+          "enable_multithread_weight_load": false,
+          "parallel_config": {
+            "sequence_parallel_size": 8,
+            "ulysses_degree": 8
+          },
+          "model_config": {
+            "ar_diffusion_kv_config": {
+              "gpu_memory_fraction": 0.1,
+              "warmup_cudagraph": false
+            }
+          }
+        }
       }
     },
     "benchmark_params": [
@@ -286,7 +312,7 @@
         "metadata": [
           "recipe=boardwalk42_832x480_chunks40",
           "model_revision=59cccf49f2d2dd27418ae7a04b82b10868d455c2",
-          "deploy_config=benchmarks/lingbot_world/configs/npu_usp8_resident.yaml",
+          "deploy_config=vllm_omni/deploy/lingbot_world_v2_stepwise.yaml",
           "workload_image=https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/2560px-Gfp-wisconsin-madison-the-nature-boardwalk.jpg",
           "workload_seed=42",
           "workload_geometry=832x480",

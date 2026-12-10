@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -2209,11 +2210,13 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
         return _realtime_video_perf_record()
 
     monkeypatch.setattr(runner, "run_benchmark", benchmark)
+    stepwise = "vllm_omni/deploy/lingbot_world_v2_stepwise.yaml"
     expected = [
         ("cuda", "H100", 2, "tests/e2e/accuracy/lingbot_world/configs/usp2_compiled.yaml", 2),
         ("npu", "A2", 4, "tests/e2e/accuracy/lingbot_world/configs/npu_usp4_offload.yaml", 4),
-        ("cuda", "H100", 4, "benchmarks/lingbot_world/configs/usp4_compiled.yaml", 4),
-        ("npu", "A2", 8, "benchmarks/lingbot_world/configs/npu_usp8_resident.yaml", 8),
+        # The larger topologies are the stepwise deploy plus per-case stage_overrides.
+        ("cuda", "H100", 4, stepwise, 4),
+        ("npu", "A2", 8, stepwise, 8),
     ]
     for config, (platform, resource, cards, deploy, usp) in zip(configs, expected, strict=True):
         assert config["mark"][0]["hardware_marks"] == {"res": {platform: resource}, "num_cards": cards}
@@ -2229,12 +2232,15 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
             {"test_name": config["test_name"], "params": params},
             pytestconfig=pytestconfig,
         )
+        overrides = config["server_params"].get("stage_overrides")
+        assert (overrides is not None) == (deploy == stepwise)
         assert calls[-1]["record_fields"] == {
             "dataset_name": "test_lingbot_world_realtime.json",
             "physical_model_cards": cards,
             "platform": platform,
             "num_inference_steps": 4,
             "deploy_config": deploy,
+            **({"stage_overrides": overrides} if overrides else {}),
             "stage_count": 1,
             "dtype": "bfloat16",
             "tensor_parallel_size": 1,
@@ -2245,6 +2251,102 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
             "lingbot_vae_spatial_sharding": True,
         }
     assert len(calls) == 4  # One candidate recipe per topology, with no reference loop.
+
+
+@pytest.mark.parametrize(
+    ("test_name", "eager", "multithread_load", "kv_fraction", "kv_warmup_cudagraph"),
+    [
+        ("test_lingbot_world_realtime_cuda_usp4", False, True, 0.6, True),
+        ("test_lingbot_world_realtime_npu_a2_usp8", True, False, 0.1, False),
+    ],
+)
+def test_lingbot_override_cases_launch_the_recorded_topology(
+    test_name, eager, multithread_load, kv_fraction, kv_warmup_cudagraph
+):
+    """The server-side resolver and the result record agree on the base + stage_overrides topology."""
+    from pathlib import Path
+
+    from tests.dfx.conftest import build_result_record_fields, load_benchmark_configs
+    from vllm_omni.config.resolver import resolve_omni_config
+    from vllm_omni.entrypoints.utils import parse_stage_overrides
+
+    case = next(
+        row
+        for row in load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json")))
+        if row["test_name"] == test_name
+    )
+    server_params = case["server_params"]
+    resolution = resolve_omni_config(
+        server_params["model"],
+        trust_remote_code=None,
+        deploy_config_path=str(Path(__file__).resolve().parents[4] / server_params["serve_args"]["deploy-config"]),
+        cli_overrides={},
+        # The perf runner passes the same JSON through --stage-overrides.
+        stage_overrides=parse_stage_overrides(json.dumps(server_params["stage_overrides"])),
+        strategy_config_path=None,
+    )
+    (stage,) = resolution.stage_configs
+    record = build_result_record_fields(case, case["benchmark_params"][0])
+    cards = record["physical_model_cards"]
+    assert stage.runtime_config.devices == ",".join(map(str, range(cards)))
+    parallel = stage.parallel_config
+    assert parallel.sequence_parallel_size == parallel.ulysses_degree == record["usp"] == cards
+    assert (parallel.tensor_parallel_size, parallel.ring_degree) == (1, 1)
+    assert (record["tensor_parallel_size"], record["ring_degree"]) == (1, 1)
+    assert stage.model_config.enforce_eager is eager
+    assert stage.model_config.enable_multithread_weight_load is multithread_load
+    model_config = stage.diffusion_config.model_config
+    assert model_config["lingbot_vae_spatial_sharding"] is record["lingbot_vae_spatial_sharding"] is True
+    assert (model_config["ar_diffusion_height"], model_config["ar_diffusion_width"]) == (480, 832)
+    assert model_config["ar_diffusion_kv_config"]["gpu_memory_fraction"] == kv_fraction
+    assert model_config["ar_diffusion_kv_config"]["warmup_cudagraph"] is kv_warmup_cudagraph
+
+
+def test_result_record_applies_stage_overrides_to_the_base_topology(tmp_path):
+    from tests.dfx.conftest import build_result_record_fields
+
+    deploy = tmp_path / "deploy.yaml"
+    deploy.write_text(
+        "dtype: bfloat16\n"
+        "stages:\n"
+        "  - stage_id: 0\n"
+        "    devices: '0'\n"
+        "    default_sampling_params: {num_inference_steps: 4}\n"
+        "    model_config: {flag: true, nested: {keep: 1, change: 2}}\n",
+        encoding="utf-8",
+    )
+    overrides = {
+        "0": {
+            "devices": "0,1,2,3",
+            "parallel_config": {"sequence_parallel_size": 4, "ulysses_degree": 4},
+            "model_config": {"flag": False, "nested": {"change": 3}},
+        }
+    }
+    case: dict[str, Any] = {
+        "mark": [{"hardware_marks": {"res": {"cuda": "H100"}, "num_cards": 4}}],
+        "server_params": {"serve_args": {"deploy-config": str(deploy)}, "stage_overrides": overrides},
+    }
+    fields = build_result_record_fields(case, {"result_record": {"model_config_fields": {"flag": True, "nested": {}}}})
+    assert fields == {
+        "physical_model_cards": 4,
+        "platform": "cuda",
+        "deploy_config": str(deploy),
+        "stage_overrides": overrides,
+        "stage_count": 1,
+        "dtype": "bfloat16",
+        "tensor_parallel_size": 1,
+        "sequence_parallel_size": 4,
+        "ulysses_degree": 4,
+        "ring_degree": 1,
+        "usp": 4,
+        "num_inference_steps": 4,
+        # Nested mappings merge like --stage-overrides; scalars replace.
+        "flag": False,
+        "nested": {"keep": 1, "change": 3},
+    }
+    case["server_params"]["stage_overrides"] = {"1": {"devices": "1"}}
+    with pytest.raises(ValueError, match="unknown stage"):
+        build_result_record_fields(case, {"result_record": {}})
 
 
 def test_lingbot_new_topology_cases_gate_on_their_hardware_baseline(monkeypatch):

@@ -370,16 +370,56 @@ and hardware, not as a guarantee for later revisions.
 | `test_lingbot_world_realtime_cuda_usp4` (4x H100) | `vllm-omni` 21993 | 2339 ms | 0.838 | 776 ms | 33.3 s |
 | `test_lingbot_world_realtime_npu_a2_usp8` (8x Ascend 910B3) | `vllm-omni-npu-ci` 13872 | 4646 ms | 1.855 | 1754 ms | 73.7 s |
 
-| Case | Hardware | Deploy config | Key settings |
-| --- | --- | --- | --- |
-| `test_lingbot_world_realtime_cuda_usp4` | 4x H100 | `benchmarks/lingbot_world/configs/usp4_compiled.yaml` | Ulysses SP=4, TP=1, compiled (`enforce_eager: false`), `lingbot_vae_spatial_sharding: true`, BF16, resident weights |
-| `test_lingbot_world_realtime_npu_a2_usp8` | 8x Ascend 910B (A2) | `benchmarks/lingbot_world/configs/npu_usp8_resident.yaml` | Ulysses SP=8, TP=1, eager (no inductor on NPU), `lingbot_vae_spatial_sharding: true`, BF16, resident weights |
+Both cases start from the stepwise deploy
+`vllm_omni/deploy/lingbot_world_v2_stepwise.yaml` and set their topology with
+the case's `server_params.stage_overrides`, which the perf runner passes to the
+server as `--stage-overrides`:
 
-Both use the default checkpoint revision without quantization and the existing
-workload: 832x480, concurrency 1, three prompts of 40 measured chunks after an
-8-chunk session warmup, seed 42. `vae_patch_parallel_size` is not set because
-the pipeline rejects values above 1. If the resident 8x910B deployment runs out
-of memory, the config header documents the text-encoder offload fallback.
+| Case | Hardware | Stage overrides on the stepwise deploy | Resulting settings |
+| --- | --- | --- | --- |
+| `test_lingbot_world_realtime_cuda_usp4` | 4x H100 | `devices: "0,1,2,3"`, `enforce_eager: false`, `parallel_config: {sequence_parallel_size: 4, ulysses_degree: 4}` | Ulysses SP=4, TP=1, compiled, `lingbot_vae_spatial_sharding: true`, KV `gpu_memory_fraction: 0.6`, BF16, resident weights |
+| `test_lingbot_world_realtime_npu_a2_usp8` | 8x Ascend 910B (A2) | `devices: "0,...,7"`, `enable_multithread_weight_load: false`, `parallel_config: {sequence_parallel_size: 8, ulysses_degree: 8}`, `model_config.ar_diffusion_kv_config: {gpu_memory_fraction: 0.1, warmup_cudagraph: false}` | Ulysses SP=8, TP=1, eager, `lingbot_vae_spatial_sharding: true`, BF16, resident weights |
+
+`devices` is the rank-to-card map inside the reserved set, so it stays
+`0,...,N-1` whichever physical cards are visible. The LingBot pipeline requires
+pure Ulysses parallelism (`sequence_parallel_size == ulysses_degree`, ring 1),
+and `vae_patch_parallel_size` is not set because the pipeline rejects values
+above 1; the VAE decode is sharded across the SP ranks instead. Both use the
+default checkpoint revision without quantization and the existing workload:
+832x480, concurrency 1, three prompts of 40 measured chunks after an 8-chunk
+session warmup, seed 42.
+
+On 4x H100, `enforce_eager: false` selects the compiled block runner (regional
+`torch.compile` with CUDA graph step marking), so the first session pays the
+compile and capture cost; the case's separate warmup session absorbs it.
+
+The 8x910B overrides differ from the CUDA case for these reasons:
+
+- The stepwise deploy already runs eager (`enforce_eager: true`), which the NPU
+  needs: the NPU platform has no torch-inductor support.
+- `enable_multithread_weight_load: false` makes each rank read one safetensors
+  shard at a time from the shared checkpoint filesystem instead of eight ranks
+  each loading eight whole shards concurrently.
+- The KV pool uses the same per-rank sizing as the 4-card A2 config
+  (`gpu_memory_fraction: 0.1`, no CUDA graph warmup): the KV manager raises the
+  budget to admit one session and leaves headroom for activations.
+- All weights stay resident (no `diffusion_offload_config`). Weights are still
+  replicated per rank; SP-8 halves each rank's activation and KV share compared
+  with the 4-card config. If the resident deployment runs out of memory on the
+  ~61 GiB A2 runner, release the text encoder before denoising, as the 4-card
+  config does, by adding this to the stage-0 overrides:
+  `"diffusion_offload_config": {"mode": "module", "components": ["text_encoder"], "pin_memory": false}`.
+- The experimental NPU options `lingbot_npu_pixel_output_mode` and
+  `lingbot_npu_leased_post_attention` keep their pipeline defaults.
+
+To serve a topology outside the perf runner, pass the same overrides, for
+example for 8x910B:
+
+```bash
+vllm serve robbyant/lingbot-world-v2-14b-causal-fast-diffusers --omni \
+  --deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise.yaml --port 8000 \
+  --stage-overrides '{"0": {"devices": "0,1,2,3,4,5,6,7", "enable_multithread_weight_load": false, "parallel_config": {"sequence_parallel_size": 8, "ulysses_degree": 8}, "model_config": {"ar_diffusion_kv_config": {"gpu_memory_fraction": 0.1, "warmup_cudagraph": false}}}}'
+```
 
 Run a case on a host with the matching cards:
 
@@ -393,7 +433,9 @@ pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline \
 Each result record reports `dataset_name: test_lingbot_world_realtime.json`
 (the benchmark backend stays `realtime-video`, kept as `dataset_backend`) with
 the card count, platform, parallel sizes, dtype, step count, and VAE sharding
-flag as typed fields.
+flag as typed fields. These fields describe the launched topology: the record
+applies the case's `stage_overrides` to the deploy file before reading them,
+and stores the overrides next to `deploy_config`.
 
 ## Current limitations
 

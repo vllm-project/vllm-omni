@@ -987,6 +987,34 @@ def _positive_int(value: Any, name: str) -> int:
     return value
 
 
+def _deep_merge_override(base: Any, override: Any) -> Any:
+    """Overlay ``override`` on ``base`` the way ``--stage-overrides`` does: mappings merge, anything else replaces."""
+    if not isinstance(base, Mapping) or not isinstance(override, Mapping):
+        return override
+    merged = dict(base)
+    for key, value in override.items():
+        merged[key] = _deep_merge_override(base.get(key), value)
+    return merged
+
+
+def _apply_record_stage_overrides(stages: list[Mapping[str, Any]], stage_overrides: Any) -> list[Mapping[str, Any]]:
+    """Return the deploy stages with ``server_params.stage_overrides`` applied, as the server sees them."""
+    if not stage_overrides:
+        return stages
+    if not isinstance(stage_overrides, Mapping):
+        raise ValueError("server_params.stage_overrides must be an object")
+    by_id = {str(stage.get("stage_id", index)): index for index, stage in enumerate(stages)}
+    effective = list(stages)
+    for stage_id, overrides in stage_overrides.items():
+        key = str(stage_id).lstrip("0") or "0"
+        if key not in by_id:
+            raise ValueError(f"server_params.stage_overrides targets unknown stage {stage_id!r}")
+        if not isinstance(overrides, Mapping):
+            raise ValueError(f"server_params.stage_overrides[{stage_id!r}] must be an object")
+        effective[by_id[key]] = _deep_merge_override(effective[by_id[key]], overrides)
+    return effective
+
+
 def build_result_record_fields(case_config: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
     """Typed record fields requested by a benchmark's optional ``result_record`` object.
 
@@ -1002,6 +1030,9 @@ def build_result_record_fields(case_config: Mapping[str, Any], params: Mapping[s
       ``dtype`` and, for a single-stage deployment, ``tensor_parallel_size``,
       ``sequence_parallel_size`` (also as ``usp``), ``ulysses_degree``, ``ring_degree`` and,
       when the stage sets it, ``default_sampling_params.num_inference_steps``.
+      ``server_params.stage_overrides`` is applied to the YAML stages first, so these
+      fields describe the launched topology rather than the base file; the overrides
+      themselves are recorded as ``stage_overrides``.
     * ``result_record.model_config_fields`` maps stage ``model_config`` keys to the
       pipeline default used when the YAML omits the key; the effective value is recorded.
     """
@@ -1027,7 +1058,9 @@ def build_result_record_fields(case_config: Mapping[str, Any], params: Mapping[s
             if isinstance(res, Mapping) and len(res) == 1:
                 fields["platform"] = str(next(iter(res)))
 
-    serve_args = (case_config.get("server_params") or {}).get("serve_args") or {}
+    server_params = case_config.get("server_params") or {}
+    stage_overrides = server_params.get("stage_overrides")
+    serve_args = server_params.get("serve_args") or {}
     deploy_path = (
         serve_args.get("deploy-config", serve_args.get("deploy_config")) if isinstance(serve_args, dict) else None
     )
@@ -1049,7 +1082,10 @@ def build_result_record_fields(case_config: Mapping[str, Any], params: Mapping[s
     stages = deploy.get("stages")
     if not isinstance(stages, list) or not stages or not all(isinstance(stage, Mapping) for stage in stages):
         raise ValueError(f"deploy config {deploy_path} must define a non-empty stages list")
+    stages = _apply_record_stage_overrides(stages, stage_overrides)
     fields["deploy_config"] = str(deploy_path)
+    if stage_overrides:
+        fields["stage_overrides"] = stage_overrides
     fields["stage_count"] = len(stages)
     dtypes = {stage.get("dtype", deploy.get("dtype")) for stage in stages}
     fields["dtype"] = dtypes.pop() if len(dtypes) == 1 else None
