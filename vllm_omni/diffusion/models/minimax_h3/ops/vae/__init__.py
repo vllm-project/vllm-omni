@@ -18,8 +18,8 @@ from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
 from vllm_omni.diffusion.layers.activation import SiluAndMul
 from vllm_omni.platforms.npu import is_a5
 
-from .dispatch import resolve_h3_vae_operators
-from .qk_norm_rope import try_rms_norm_npu, try_rotary_npu
+from .dispatch import QKNormRopeOp, resolve_h3_vae_operators
+from .qk_norm_rope import try_prepare_eagle_qkv, try_rms_norm_npu, try_rotary_npu
 
 logger = init_logger(__name__)
 
@@ -62,6 +62,14 @@ def _optimized_feed_forward(self: nn.Module, hidden_states: torch.Tensor) -> tor
     return self.w2(hidden_states)
 
 
+def _prepare_cuda_qkv(
+    op: QKNormRopeOp, qkv: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor], eps: float
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    q, k, v = qkv.chunk(3, dim=-1)
+    normalized = op(q, k, rotary, eps)
+    return (*normalized, v) if normalized is not None else None
+
+
 def _optimized_attention(
     self: nn.Module,
     hidden_states: torch.Tensor,
@@ -69,30 +77,37 @@ def _optimized_attention(
     pack_info: dict[str, Any] | None = None,
 ) -> torch.Tensor:
     pack_info = {} if pack_info is None else pack_info
-    if torch.compiler.is_compiling() or self.spatial_parallel or rotary_pos_emb is None:
-        return type(self).forward(self, hidden_states, rotary_pos_emb, pack_info)
+    if self.training or torch.is_grad_enabled() or torch.compiler.is_compiling() or rotary_pos_emb is None:
+        return self._omni_attention_fallback(hidden_states, rotary_pos_emb, pack_info)
 
-    batch_size, sequence, _ = hidden_states.shape
-    qkv = self.to_qkv(hidden_states).view(
-        batch_size,
-        sequence,
-        -1,
-        3 * self.dim_head,
-    )
-    query, key, value = qkv.chunk(3, dim=-1)
-    optimized_qk = self._omni_qk_norm_rope(
-        query,
-        key,
-        rotary_pos_emb,
-        float(self.norm_q.eps),
-    )
-    if optimized_qk is None:
-        return type(self).forward(self, hidden_states, rotary_pos_emb, pack_info)
+    batch, seq, _ = hidden_states.shape
+    qkv = self.to_qkv(hidden_states).reshape(batch, seq, -1, 3 * self.dim_head)
+    prepared = self._omni_prepare_qkv(qkv, rotary_pos_emb)
+    if prepared is None:
+        native = self._omni_attention_fallback.__func__.__globals__
+        norm_input, rotary = native["_vit_norm_input"], native["apply_rotary_pos_emb"]
+        q, k, v = qkv.chunk(3, dim=-1)
+        q = self.norm_q(norm_input(self.norm_q, q)).to(q.dtype)
+        k = self.norm_k(norm_input(self.norm_k, k)).to(k.dtype)
+        q, k = rotary(q, rotary_pos_emb), rotary(k, rotary_pos_emb)
+    else:
+        q, k, v = prepared
+    attended = self.perform_attention(q, k, v, pack_info)
+    return self.to_out(attended.reshape(batch, seq, -1))
 
-    query, key = optimized_qk
-    hidden_states = self.perform_attention(query, key, value, pack_info)
-    hidden_states = hidden_states.reshape(batch_size, sequence, -1)
-    return self.to_out(hidden_states)
+
+def _install_attention(attn: nn.Module, prepare_qkv: Callable) -> None:
+    namespace = attn.forward.__func__.__globals__
+    if getattr(attn, "spatial_parallel", True) or not callable(namespace.get("apply_rotary_pos_emb")):
+        return
+    default_eps = torch.finfo(torch.float32).eps
+    q_eps = default_eps if attn.norm_q.eps is None else attn.norm_q.eps
+    k_eps = default_eps if attn.norm_k.eps is None else attn.norm_k.eps
+    if q_eps != k_eps:
+        return
+    attn._omni_attention_fallback = attn.forward
+    attn._omni_prepare_qkv = partial(prepare_qkv, eps=q_eps)
+    attn.forward = MethodType(_optimized_attention, attn)
 
 
 def _optimized_transformer_block(
@@ -151,7 +166,6 @@ def _decoder_block_linears(decoder: nn.Module) -> tuple[nn.Linear, ...] | None:
             or not isinstance(getattr(attention, "norm_k", None), nn.RMSNorm)
             or attention.norm_q.weight is not None
             or attention.norm_k.weight is not None
-            or attention.norm_q.eps != attention.norm_k.eps
             or not _uses_fp32_attention_norm(attention)
             or not isinstance(getattr(block, "norm1", None), nn.RMSNorm)
             or not isinstance(getattr(block, "norm2", None), nn.RMSNorm)
@@ -222,8 +236,7 @@ def install_h3_vae_optimizations(
     for block in decoder.transformer_blocks:
         block.ff._omni_silu_and_mul = SiluAndMul()
         block.ff.forward = MethodType(_optimized_feed_forward, block.ff)
-        block.attn._omni_qk_norm_rope = operators.qk_norm_rope
-        block.attn.forward = MethodType(_optimized_attention, block.attn)
+        _install_attention(block.attn, partial(_prepare_cuda_qkv, operators.qk_norm_rope))
         block._omni_scaled_residual = operators.scaled_residual
         block.forward = MethodType(_optimized_transformer_block, block)
 
@@ -246,6 +259,26 @@ def _npu_rotary(
     return native(x, rotary) if result is None else result
 
 
+def _supports_eagle_attention(attn: nn.Module) -> bool:
+    heads = getattr(attn, "heads", None)
+    return (
+        getattr(attn, "dim_head", None) == 64
+        and isinstance(heads, int)
+        and 1 <= heads <= 128
+        and getattr(getattr(attn, "to_qkv", None), "out_features", None) == 3 * heads * 64
+        and callable(getattr(attn, "perform_attention", None))
+        and callable(getattr(attn, "to_out", None))
+        and all(
+            isinstance(norm, nn.RMSNorm)
+            and norm.normalized_shape == (64,)
+            and norm.weight is None
+            and getattr(norm.forward, "__func__", None) is _npu_rms_norm
+            for norm in (getattr(attn, "norm_q", None), getattr(attn, "norm_k", None))
+        )
+        and _uses_fp32_attention_norm(attn)
+    )
+
+
 def _npu_swiglu_forward(self: nn.Module, x: torch.Tensor) -> torch.Tensor:
     return self.w2(self._omni_silu_and_mul(self.w1(x)))
 
@@ -265,6 +298,13 @@ def _install_npu_operators(decoder: nn.Module) -> bool:
     # Honor the checkpoint's RoPE compile flag with its boolean syntax.
     rope_compile = os.environ.get("MINIMAX_H3_VAE_DECODER_VIT_ROPE_TORCH_COMPILE", "0").strip().lower()
     use_fused_rope = rope_compile not in ("1", "true", "yes", "on")
+    try:
+        from mindiesd.fused_ops import eagle_split_norm_rope_concat
+    except ImportError:
+        prepare_qkv = None
+    else:
+        prepare_qkv = partial(try_prepare_eagle_qkv, eagle_split_norm_rope_concat)
+
     rotary_forwards: dict[FunctionType, FunctionType] = {}
     for block in blocks:
         attn = getattr(block, "attn", None)
@@ -310,6 +350,8 @@ def _install_npu_operators(decoder: nn.Module) -> bool:
                     rotary_forwards[forward] = patched
             if forward in rotary_forwards:
                 attn.forward = MethodType(rotary_forwards[forward], attn)
+                if prepare_qkv is not None and _supports_eagle_attention(attn):
+                    _install_attention(attn, prepare_qkv)
 
         ff = getattr(block, "ff", None)
         w1 = getattr(ff, "w1", None)
