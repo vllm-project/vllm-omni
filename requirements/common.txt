@@ -20,7 +20,7 @@ diffusers==0.42.1
 # FA3 builds on torch 2.13 / cu130; keep in sync with transformers above.
 kernels>=0.16.1,<0.20
 safetensors>=0.8.0
-accelerate>=1.13.0
+accelerate>=1.13.0,<2
 soundfile>=0.12.1
 # Breeze reference conditioning must use the released codec's soxr resampling.
 soxr>=0.5.0.post1
