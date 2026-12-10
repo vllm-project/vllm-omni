@@ -219,6 +219,7 @@ class _ModelEngineOverrides(TypedDict, total=False):
     hf_overrides: Any
     limit_mm_per_prompt: dict[str, Any]
     interleave_mm_strings: bool
+    renderer_num_workers: int
     media_io_kwargs: dict[str, Any]
     final_output: bool
     active_stream_window: int
@@ -664,6 +665,7 @@ class OmniStageModelConfig(_TrackExplicitConfigFields):
     limit_mm_per_prompt: dict[str, Any] | None = None
     # MiniCPM interleaved AV packing and media decode knobs (Daily-Omni).
     interleave_mm_strings: bool | None = None
+    renderer_num_workers: int | None = None
     media_io_kwargs: dict[str, Any] | None = None
     final_output: bool = False
     supports_running_prefix_cache_reset: bool = True

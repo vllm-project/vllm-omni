@@ -756,7 +756,22 @@ def extract_stage_metadata_from_omni_stage_config(
         )
     else:
         sampling_params_cls = SamplingParams if stage_type == "llm" else OmniDiffusionSamplingParams
-        sampling_params = sampling_params_cls(**(stage_config.model_config.default_sampling_params or {}))
+        default_params = stage_config.model_config.default_sampling_params or {}
+        # Pipeline stop spans are trusted server config and wide by design; raise
+        # upstream's request cap (VLLM_MAX_STOP_TOKEN_IDS) to fit the deploy defaults.
+        required_stop_ids = len(default_params.get("stop_token_ids") or [])
+        try:
+            stop_ids_cap = int(os.environ.get("VLLM_MAX_STOP_TOKEN_IDS", "128"))
+        except ValueError:
+            stop_ids_cap = 128
+        if required_stop_ids > stop_ids_cap:
+            os.environ["VLLM_MAX_STOP_TOKEN_IDS"] = str(required_stop_ids)
+            logger.debug(
+                "Auto-set VLLM_MAX_STOP_TOKEN_IDS=%d for stage %s (pipeline stop ids).",
+                required_stop_ids,
+                stage_config.stage_id,
+            )
+        sampling_params = sampling_params_cls(**default_params)
     custom_process_input_func = _resolve_omni_metadata_hook(stage_config.custom_process_input_func)
 
     if stage_type == "diffusion":
