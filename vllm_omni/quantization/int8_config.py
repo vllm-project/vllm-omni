@@ -18,6 +18,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     init_int8_linear_kernel,
 )
+from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import (
     LinearBase,
     LinearMethodBase,
@@ -174,10 +175,13 @@ class DiffusionInt8Config(QuantizationConfig):
         is_checkpoint_int8_serialized: bool = False,
         activation_scheme: str = "dynamic",
         ignored_layers: list[str] | None = None,
+        *,
+        quantize_experts: bool = False,
     ) -> None:
         super().__init__()
 
         self.is_checkpoint_int8_serialized = is_checkpoint_int8_serialized
+        self.quantize_experts = quantize_experts
 
         if activation_scheme not in ACTIVATION_SCHEMES:
             raise ValueError(f"Unsupported activation scheme {activation_scheme}")
@@ -233,7 +237,7 @@ class DiffusionInt8Config(QuantizationConfig):
             ):
                 return UnquantizedLinearMethod()
             if not self.is_checkpoint_int8_serialized:
-                if current_omni_platform.is_cuda():
+                if current_omni_platform.is_cuda() or current_omni_platform.is_rocm():
                     online_method = Int8OnlineLinearMethod(self)
                 elif current_omni_platform.is_npu():
                     online_method = NPUInt8OnlineLinearMethod(self)
@@ -241,13 +245,22 @@ class DiffusionInt8Config(QuantizationConfig):
                     raise NotImplementedError("The current platform is not supported int8 online quant.")
                 return online_method
             else:
-                if current_omni_platform.is_cuda():
+                if current_omni_platform.is_cuda() or current_omni_platform.is_rocm():
                     offline_method = Int8LinearMethod(self)
                 elif current_omni_platform.is_npu():
                     offline_method = NPUInt8LinearMethod(self)
                 else:
                     raise NotImplementedError("The current platform is not supported int8 offline quant.")
                 return offline_method
+        if (
+            self.quantize_experts
+            and isinstance(layer, RoutedExperts)
+            and current_omni_platform.is_npu()
+            and not self.is_checkpoint_int8_serialized
+        ):
+            from vllm_omni.platforms.npu.layers.moe.online_moe import AscendOnlineMoEMethod
+
+            return AscendOnlineMoEMethod("int8", layer.moe_config)
         return None
 
 
@@ -490,7 +503,9 @@ class Int8LinearMethod(BaseInt8LinearMethod):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return self.int8_linear.apply_weights(layer, x, bias)
+        # ROCm INT8 kernels accept matrices; diffusion also passes batched states.
+        output = self.int8_linear.apply_weights(layer, x.reshape(-1, x.shape[-1]).contiguous(), bias)
+        return output.reshape(*x.shape[:-1], output.shape[-1])
 
 
 class NPUInt8LinearMethod(BaseInt8LinearMethod):
@@ -513,6 +528,7 @@ class NPUInt8LinearMethod(BaseInt8LinearMethod):
     def process_weights_after_loading(self, layer: Module) -> None:
         layer.weight.data = layer.weight.data.t().contiguous()
         layer.weight_scale.data = layer.weight_scale.data.squeeze()
+        layer.register_buffer("weight_scale_fp32", layer.weight_scale.data.float(), persistent=False)
 
     def apply(
         self,
@@ -610,6 +626,7 @@ class NPUInt8OnlineLinearMethod(LazyWeightMixin, NPUInt8LinearMethod):
         # Update layer with new values.
         replace_parameter(layer, "weight", qweight)
         replace_parameter(layer, "weight_scale", weight_scale)
+        layer.register_buffer("weight_scale_fp32", weight_scale.float(), persistent=False)
 
         # Prevent duplicate processing (e.g., during weight reload)
         layer._already_called_process_weights_after_loading = True

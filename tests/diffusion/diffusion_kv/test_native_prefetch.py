@@ -7,11 +7,11 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-import vllm.v1.core.single_type_kv_cache_manager as native_kv_managers
 from vllm.config import KVTransferConfig
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec, KVCacheTensor
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheTensor
 from vllm.v1.outputs import KVConnectorOutput
 
+from tests.helpers.kv_groups import full_attention_group
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.diffusion_kv.kv_connector import KVReceiveProgress, native_prefetch_enabled
@@ -163,6 +163,9 @@ def test_executor_submits_prefetch_after_current_rank_barrier():
 
 def _config():
     return SimpleNamespace(
+        stage_role=None,
+        model_stage=None,
+        omni_kv_config={},
         kv_transfer_config=KVTransferConfig(
             kv_connector="MooncakeConnector",
             kv_role="kv_consumer",
@@ -172,6 +175,7 @@ def _config():
         diffusion_kv_mode=DiffusionKVCacheMode.PAGED_SCHEDULER,
         max_num_seqs=1,
         model_class_name="TestDiffusionPipeline",
+        diffusion_attention_schedule=None,
     )
 
 
@@ -236,8 +240,7 @@ def _scheduler(monkeypatch, num_blocks=24):
     monkeypatch.setattr(
         "vllm_omni.diffusion.diffusion_kv.kv_connector.create_scheduler_kv_connector", lambda *args: connector
     )
-    native_kv_managers.register_all_kvcache_specs(None)
-    spec = FullAttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.bfloat16)
+    spec = AttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.bfloat16)
     config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[
@@ -248,7 +251,7 @@ def _scheduler(monkeypatch, num_blocks=24):
                 block_stride=spec.page_size_bytes,
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer0"], kv_cache_spec=spec)],
+        kv_cache_groups=[full_attention_group(["layer0"], spec)],
     )
     scheduler = RequestScheduler()
     scheduler.initialize(
@@ -314,6 +317,32 @@ def test_scheduler_prefetches_one_waiting_request_and_reuses_allocation(monkeypa
     assert connector.commits.count("B/0") == connector.commits.count("B/1") == 1
 
 
+def test_scheduler_reports_in_flight_receives_for_native_pre_forward(monkeypatch):
+    scheduler, _ = _scheduler(monkeypatch)
+    for rid in ("A", "B"):
+        scheduler.add_request(_request(rid))
+    # A is required and B is prefetched in the same cycle: both are in flight.
+    assert scheduler.schedule().has_pending_kv_transfers
+    scheduler.update_kv_connector_output(_completed("A/0", "A/1", "B/0"))
+    # One CFG row of B is still outstanding on some rank.
+    assert scheduler.native_kv_poll_output().has_pending_kv_transfers
+    scheduler.update_kv_connector_output(_completed("B/1"))
+    assert scheduler.native_kv_poll_output() is None
+    scheduler.finish_requests("A", DiffusionRequestStatus.FINISHED_COMPLETED)
+    output = scheduler.schedule()
+    assert output.scheduled_request_ids == ["B"]
+    assert output.kv_connector_metadata is not None
+    assert not output.has_pending_kv_transfers
+
+
+def test_scheduler_without_connector_never_reports_pending_transfers():
+    scheduler = RequestScheduler()
+    output = scheduler.schedule()
+    assert output.kv_connector_metadata is None
+    assert not output.has_pending_kv_transfers
+    assert not _output().has_pending_kv_transfers
+
+
 def test_prefetch_capacity_failure_rolls_back_all_cfg_rows(monkeypatch):
     # One sentinel + A's four pages + only one of B's two CFG rows.
     scheduler, connector = _scheduler(monkeypatch, num_blocks=7)
@@ -336,6 +365,8 @@ def test_abort_drains_b_before_releasing_pages(monkeypatch):
     assert "B" in scheduler._kv_draining_requests
     assert scheduler._diffusion_kv_manager.has_request("B")
     engine = object.__new__(DiffusionEngine)
+    engine._request_chunk_states = {}
+    engine._streaming_playback = None
     engine.scheduler = scheduler
     engine._remove_diffusion_kv_requests = Mock()
     engine.abort_queue = SimpleNamespace(empty=lambda: True)
@@ -430,6 +461,8 @@ def test_abort_timeout_keeps_target_pages(monkeypatch):
         scheduler.add_request(_request(rid))
     scheduler.schedule()
     engine = object.__new__(DiffusionEngine)
+    engine._request_chunk_states = {}
+    engine._streaming_playback = None
     engine.scheduler = scheduler
     engine.executor = SimpleNamespace(prepare_kv_for_forward=Mock(side_effect=TimeoutError("receive")))
     engine._fail_engine = Mock()
@@ -565,3 +598,77 @@ def test_real_active_connector_starts_required_load_before_polling(prefetch, mon
     assert result.finished_sending == set()
     connector.get_transfer_results.assert_called_once_with(set())
     connector.start_load_kv.assert_called_once_with(context)
+
+
+def test_polling_active_connector_held_completions_are_drained(monkeypatch):
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
+    from vllm.v1.worker.gpu import kv_connector as native_kv_connector
+
+    from vllm_omni.diffusion.diffusion_kv.kv_connector import wait_for_kv_load
+
+    connector = Mock(spec=KVConnectorBase_V1)
+    connector.supports_transfer_polling = True
+    connector.get_block_ids_with_load_errors.return_value = set()
+    connector.build_connector_worker_meta.return_value = None
+    connector.get_kv_connector_stats.return_value = None
+    connector.get_kv_connector_kv_cache_events.return_value = None
+    monkeypatch.setattr(native_kv_connector, "get_kv_transfer_group", lambda: connector)
+    monkeypatch.setattr(native_kv_connector, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(native_kv_connector, "get_forward_context", lambda: object())
+    vllm_config = SimpleNamespace(
+        kv_transfer_config=None,
+        model_config=None,
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+    )
+    active = native_kv_connector.ActiveKVConnector(vllm_config, {})
+    assert active._polls
+
+    # Results in arrival order; the taker may add polls of its own, so any
+    # extra call simply finds nothing.
+    arrivals: list[dict[str, set[str]]] = []
+
+    def transfer_results(_):
+        event = arrivals.pop(0) if arrivals else {}
+        return SimpleNamespace(
+            finished_sending=event.get("sent", set()),
+            finished_recving=event.get("received", set()),
+            failed_recving=event.get("failed", set()),
+        )
+
+    connector.get_transfer_results.side_effect = transfer_results
+
+    # post_forward alone holds the completion back: this is the rc0 drift.
+    arrivals.append({"received": {"held"}})
+    active.pre_forward(_output(metadata=object()))
+    assert not active.post_forward(set()).finished_recving
+    assert active._held_results
+
+    progress = KVReceiveProgress()
+    arrivals.extend([{}, {"received": {"A0"}}])
+    result = progress.prepare(active, _output(submit=["A0"], required=["A0"], metadata=object()), 5)
+    assert result.finished_recving == {"A0"}
+    assert not active._held_results
+
+    # A failed receive is reported as finished too, but must not be credited.
+    arrivals.append({"received": {"B0"}, "failed": {"B0"}})
+    with pytest.raises(RuntimeError, match="failed to receive.*B0"):
+        progress.prepare(active, _output(submit=["B0"], required=["B0"], metadata=object()), 5)
+    assert "B0" not in progress.received
+    assert not active._held_results
+
+    # The non-prefetch caller drains the same held results.
+    connector.get_finished.return_value = (set(), {"C0"})
+    arrivals.append({"sent": {"S0"}})
+    output = _output(submit=["C0"], metadata=object())
+    output.kv_required_request_ids = None
+    result = wait_for_kv_load(active, output, 5)
+    assert result.finished_recving == {"C0"}
+    assert result.finished_sending == {"S0"}
+    assert not active._held_results
+
+    connector.get_finished.return_value = (set(), {"D0"})
+    arrivals.append({"failed": {"D0"}})
+    output = _output(submit=["D0"], metadata=object())
+    output.kv_required_request_ids = None
+    with pytest.raises(RuntimeError, match="failed to receive.*D0"):
+        wait_for_kv_load(active, output, 5)

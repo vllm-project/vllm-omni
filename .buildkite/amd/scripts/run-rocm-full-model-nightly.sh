@@ -9,9 +9,22 @@ test_target=${1:?test file required}
 expected_tests=${2:?expected test count required}
 model_kind=${3:?omni, tts or diffusion required}
 artifact_name=${4:?artifact directory name required}
+shift 4
+test_targets=("$test_target" "$@")
+level_marker=${ROCM_E2E_LEVEL_MARKER:-full_model}
+run_level=${ROCM_E2E_RUN_LEVEL:-full_model}
+test_timeout_minutes=${ROCM_E2E_TIMEOUT_MINUTES:-105}
 [[ "$expected_tests" =~ ^[1-9][0-9]*$ ]]
 [[ "$model_kind" == omni || "$model_kind" == tts || "$model_kind" == diffusion ]]
 [[ "$artifact_name" =~ ^[a-z0-9-]+$ ]]
+[[ "$level_marker" == full_model || "$level_marker" == advanced_model || "$level_marker" == slow || "$level_marker" == all ]]
+[[ "$run_level" == core_model || "$run_level" == advanced_model || "$run_level" == full_model ]]
+[[ "$test_timeout_minutes" =~ ^[1-9][0-9]*$ ]]
+if [[ "$level_marker" == all ]]; then
+    marker_expression="$model_kind and rocm and MI325 and cards_1 and not nvidia_only"
+else
+    marker_expression="$level_marker and $model_kind and rocm and MI325 and cards_1 and not nvidia_only"
+fi
 artifact_dir="${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/${artifact_name}"
 mkdir -p "$artifact_dir"
 
@@ -29,17 +42,12 @@ check_cleanup() {
         ps -eo pid=,ppid=,lstart=,stat=,comm=,args= > "$artifact_dir/processes-after.txt"
         cleanup_status=$?
         if ((cleanup_status == 0)); then
-            awk '
-                NR == FNR {
-                    if ($9 != "ps") baseline[$1 "|" $3 "|" $4 "|" $5 "|" $6 "|" $7] = 1
-                    next
-                }
-                $9 != "ps" && !(($1 "|" $3 "|" $4 "|" $5 "|" $6 "|" $7) in baseline) {
-                    print; leaked = 1
-                }
-                END { print "leaked_processes=" (leaked ? 1 : 0); exit leaked }
-            ' "$artifact_dir/processes-before.txt" "$artifact_dir/processes-after.txt" \
-                > "$artifact_dir/process-cleanup.txt"
+            {
+                python3 .buildkite/amd/scripts/check_process_cleanup.py snapshot \
+                    > "$artifact_dir/process-identities-after.json" &&
+                python3 .buildkite/amd/scripts/check_process_cleanup.py check \
+                    "$artifact_dir/process-identities-before.json" "$artifact_dir/process-identities-after.json"
+            } > "$artifact_dir/process-cleanup.txt" 2>&1
             cleanup_status=$?
             cat "$artifact_dir/process-cleanup.txt"
         fi
@@ -57,7 +65,8 @@ trap check_cleanup EXIT
     if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         printf 'checkout_head=%s\n' "$(git rev-parse HEAD)"
     fi
-    echo "target=$test_target expected_tests=$expected_tests run_level=full_model"
+    printf 'target=%s\n' "${test_targets[@]}"
+    echo "expected_tests=$expected_tests marker=$level_marker run_level=$run_level timeout=${test_timeout_minutes}m"
     rocminfo
     python3 - <<'PY'
 import torch
@@ -69,19 +78,20 @@ PY
 } > "$artifact_dir/runtime-inventory.txt" 2>&1
 python3 -m pip freeze > "$artifact_dir/dependencies.txt"
 ps -eo pid=,ppid=,lstart=,stat=,comm=,args= > "$artifact_dir/processes-before.txt"
+python3 .buildkite/amd/scripts/check_process_cleanup.py snapshot > "$artifact_dir/process-identities-before.json"
 baseline_ready=1
 
 pytest_args=(
-    "$test_target"
-    -m "full_model and $model_kind and rocm and MI325 and cards_1 and not nvidia_only"
-    --run-level full_model --shard-id 0 --num-shards 1
+    "${test_targets[@]}"
+    -m "$marker_expression"
+    --run-level "$run_level" --shard-id 0 --num-shards 1
 )
 timeout --signal=TERM --kill-after=1m 10m \
     bash .buildkite/amd/scripts/assert-pytest-collection.sh "$expected_tests" "${pytest_args[@]}" \
     2>&1 | tee "$artifact_dir/collection.txt"
 
 set +e
-timeout --signal=TERM --kill-after=2m 105m \
+timeout --signal=TERM --kill-after=2m "${test_timeout_minutes}m" \
     pytest -s -v -ra "${pytest_args[@]}" --durations=0 --junitxml="$artifact_dir/pytest.xml" \
     2>&1 | tee "$artifact_dir/pytest.log"
 pipeline_status=("${PIPESTATUS[@]}")

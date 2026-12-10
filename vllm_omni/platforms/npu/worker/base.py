@@ -23,11 +23,7 @@ class OmniNPUWorkerBase(NPUWorker):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
-        # Ascend inherits vLLM's global runner default (V2 in vLLM 0.32),
-        # while Omni resolves the runner independently for each deploy stage.
-        # Keep runner construction and inherited worker lifecycle methods on
-        # the same stage-selected path, including mixed V2 AR / V1 DAC deploys.
-        self.use_v2_model_runner = bool(getattr(self.vllm_config.model_config, "use_v2_model_runner", False))
+        self.use_v2_model_runner = True
 
         # Replace vllm-ascend's profiler with OmniProfiler
         profiler_config = self.vllm_config.profiler_config
@@ -54,11 +50,10 @@ class OmniNPUWorkerBase(NPUWorker):
     def _capture_auxiliary_graphs(self) -> None:
         """Let opt-in models warm valid inputs before the worker becomes ready.
 
-        Mirrors ``OmniGPUWorkerBase._capture_auxiliary_graphs``: the CUDA base
-        has called this from ``compile_or_warm_up_model`` for a while, the NPU
-        base did not, so a model that relies on the hook (e.g. capturing its
-        audio graphs at startup rather than on the first request) silently
-        skipped it on Ascend.
+        Mirrors ``OmniGPUWorkerBase._capture_auxiliary_graphs``, which the CUDA
+        base calls at the end of vLLM's warmup. Without this call, a model that
+        captures its audio graphs at startup would defer them to the first
+        request on Ascend.
         """
         capture = getattr(self.model_runner.model, "capture_auxiliary_graphs", None)
         if callable(capture):

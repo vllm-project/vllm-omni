@@ -23,6 +23,7 @@ For the internal selector, registry, and platform contract, see
 | Use block-sparse video attention on Ascend NPU | [RainFusion](attention_backends/rainfusion.md) |
 | Use FastVideo VSA with FastWan2.2-TI2V-5B or FastH3 MiniMax-H3 on CUDA | [FastVideo VSA](attention_backends/fastvideo_vsa.md) |
 | Run VDN-H3 (Video DeltaNet MiniMax-H3) hybrid-attention checkpoints on CUDA | [VDN-H3 Hybrid Attention](attention_backends/vdnh3_attn.md) |
+| Switch attention at fixed denoising steps or noise levels | [Attention Schedules](attention_backends/schedules.md) |
 
 ## Backend options
 
@@ -108,7 +109,9 @@ config = OmniDiffusionConfig(
 Backend-specific typed blocks are documented with their consumers:
 
 - `quant`: [FlashInfer](attention_backends/dense_backends.md#flashinfer-quantized-attention)
-  and [TRTLLM SAGE](attention_backends/trtllm.md#sage-quantization).
+  and [TRTLLM SAGE](attention_backends/trtllm.md#sage-quantization), plus
+  [MindIE-SD execution options](../quantization/quantized_kvcache.md#mindie-sd-quantization-options)
+  for `FLASH_ATTN` on Ascend.
 - `skip_softmax`: [TRTLLM Skip-Softmax](attention_backends/trtllm.md#skip-softmax).
 - `sparge`: [SPARGE Attention](attention_backends/sparge.md#configuration).
 - `block_sparse`: [RainFusion](attention_backends/rainfusion.md#configuration).
@@ -193,6 +196,8 @@ vllm-omni serve <model> --diffusion-kv-cache-dtype fp8
   `quant_attention`, which performs the vendor-side quantization and attention.
 - `diffusion_kv_cache_skip_steps` / `diffusion_kv_cache_skip_layers` exempt
   individual denoise steps or transformer blocks (format: `"0-9,20,25-30"`).
+  Qwen-Image-2.1 on Ascend requires an explicit step-0 exclusion for its
+  structural prefill; see the [Qwen-Image-2.1 configuration](../quantization/quantized_kvcache.md#qwen-image-21-on-ascend).
 
 Backend support for `fp8`:
 
@@ -217,9 +222,12 @@ FP8 attention can therefore be slower than BF16, especially for short
 sequences. This option does not promise lower peak memory use or faster
 end-to-end generation.
 
-An explicit `diffusion_attention_config.*.quant` spec conflicts with the knob
-and is rejected at config load; drop one of them. A pure
-`flashinfer_backend` variant pin without dtypes is allowed to compose.
+An explicit `diffusion_attention_config.*.quant` spec that sets `dtype_qk`,
+`dtype_vo`, or `precision` conflicts with the knob and is rejected at config
+load; drop one of the precision selections. `FLASH_ATTN` can select its
+precision through `quant.precision` without the global knob. A
+`flashinfer_backend` variant pin or MindIE-SD execution options without a
+precision selection can be combined with the knob.
 
 ## Compatibility anchors
 
