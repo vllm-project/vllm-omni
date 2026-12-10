@@ -1928,21 +1928,22 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 continue
             elapsed = time.monotonic() - started
             if not rank_local_mmap:
-                copied_bytes = sum(
+                packed_buffer_bytes = sum(
                     tensor.numel() * tensor.element_size() for hook in hooks for tensor in hook.cpu_shards.values()
                 )
+                packed_buffer_mib = packed_buffer_bytes / (1 << 20)
                 logger.info(
                     "DLO ring setup progress: component=%s global_rank=%d transport_rank=%d/%d "
-                    "blocks=%d/%d copied=%.3fMiB elapsed=%.2fs rank_local=%.3fMiB/s",
+                    "blocks=%d/%d packed_buffer_mib=%.3f elapsed=%.2fs packed_buffer_mib_per_s=%.3f",
                     component,
                     global_rank,
                     group_rank,
                     group_size,
                     done,
                     len(block_list),
-                    copied_bytes / (1 << 20),
+                    packed_buffer_mib,
                     elapsed,
-                    copied_bytes / (1 << 20) / elapsed if elapsed > 0 else 0.0,
+                    packed_buffer_mib / elapsed if elapsed > 0 else 0.0,
                 )
             else:
                 logger.info(
