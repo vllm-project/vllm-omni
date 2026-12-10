@@ -1466,12 +1466,13 @@ class StreamingAttCache:
 def _materialize_att_rows(rows: list, *, keep_streaming: bool = False) -> list[torch.Tensor]:
     """Materialize the lazily-owned cache rows of a batch into plain tensors.
 
-    ``SegmentedAttCache`` is expanded for callers that index a row directly.
-    The replay path never uses this helper for it: there the segmented row must
-    stay live so the next chunk can extend its part list.
+    ``keep_streaming`` leaves ``StreamingAttCache`` rows live so the graph path
+    can update the ring in place. The replay path uses
+    :func:`_materialize_replay_rows` instead, which also keeps
+    ``SegmentedAttCache`` live.
     """
     types: tuple[type, ...] = (
-        (ResidentAttCache,)
+        (ResidentAttCache, SegmentedAttCache)
         if keep_streaming
         else (ResidentAttCache, SegmentedAttCache, StreamingAttCache, PromptBackedAttCache)
     )
