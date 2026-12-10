@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,10 +53,17 @@ def _scheduled_vsa_specs(od_config: OmniDiffusionConfig) -> list[tuple[str, Atte
 
 def _resolve_vsa_provider(spec: AttentionSpec, dtype: torch.dtype, tile_size: int) -> None:
     """Resolve the sparse provider and precision ``spec`` runs with on this worker's device and tile."""
+    device = get_local_device()
+    if device.type == "npu" and os.environ.get("FASTH3_ASCEND_EXPERIMENT") and tile_size in (64, 128):
+        from mindiesd import vsa_attention
+
+        if not callable(vsa_attention):
+            raise ImportError("FastH3 Ascend requires MindIE SD vsa_attention")
+        return
     provider = resolve_block_sparse_provider(
         spec.fastvideo_vsa_provider,
         spec.fastvideo_vsa_precision,
-        get_local_device(),
+        device,
         dtype,
         128,
         block_size=tile_size,
@@ -71,9 +79,6 @@ def check_base_vsa_provider(spec: AttentionSpec | None, *, name: str, tile_size:
 
     H3 skips warm-up, so a provider the device can't run would otherwise fail the first request.
     """
-    import os
-    if os.environ.get("FASTH3_ASCEND_EXPERIMENT") and tile_size == 128:
-        return
     if spec is None or str(spec.backend).upper() != "FASTVIDEO_VSA":
         return
     try:

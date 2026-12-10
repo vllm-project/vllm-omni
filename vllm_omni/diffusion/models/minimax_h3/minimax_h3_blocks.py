@@ -447,9 +447,8 @@ class MiniMaxH3Attention(nn.Module):
         }
         if gate_compress is not None:
             extra["gate_compress"] = gate_compress.unsqueeze(0)
-        if (gate_compress is not None or (
-            os.environ.get("FASTH3_ASCEND_EXPERIMENT") and self.vsa_tile_size == 128
-        )) and video_layout is not None and video_layout.video_spans:
+        ascend_vsa = os.environ.get("FASTH3_ASCEND_EXPERIMENT") and self.vsa_tile_size in (64, 128)
+        if (gate_compress is not None or ascend_vsa) and video_layout is not None and video_layout.video_spans:
             extra["vsa_h3_prefix_segments"] = vsa_prefix_segments
         if reference_isolation is not None and reference_isolation.reference_rows:
             extra[REFERENCE_ISOLATION] = (reference_isolation, reference_kv_compact)
