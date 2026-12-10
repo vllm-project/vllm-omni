@@ -77,8 +77,14 @@ def _deploy(path: Path, *, mooncake: dict | None) -> Path:
     # The residual-codebook predictor samples unless told otherwise; greedy
     # codes make the audio comparison independent of sampler state.
     talker = {"stage_id": 1, "subtalker_sampling_params": {"do_sample": False}}
-    # An absolute base keeps the production YAML's relative inheritance.
-    config = {"base_config": get_deploy_config_path("qwen3_omni_duplex.yaml"), "stages": [thinker, talker]}
+    # An absolute base keeps the production YAML's relative inheritance. Its
+    # CUDA section clears the Thinker block size, and platform values outrank
+    # generic stage values, so the expected restore counts pin it there too.
+    config = {
+        "base_config": get_deploy_config_path("qwen3_omni_duplex.yaml"),
+        "stages": [thinker, talker],
+        "platforms": {"cuda": {"stages": [{"stage_id": 0, "block_size": BLOCK_SIZE}]}},
+    }
     path.write_text(yaml.safe_dump(config))
     return path
 
