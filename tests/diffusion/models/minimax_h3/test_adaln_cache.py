@@ -259,11 +259,15 @@ def image_dlo_adaln_config(offload_model_config, monkeypatch):
 
 
 @pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("tp_size", [1, 2])
 def test_image_dlo_cpu_adaln_requires_explicit_opt_in(
     image_dlo_adaln_config,
     explicit,
+    tp_size,
+    monkeypatch,
 ):
     config = image_dlo_adaln_config
+    monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: tp_size)
     config.cache_config = {"minimax_h3_adaln_offload": True} if explicit else {}
     with torch.device("meta"):
         model = h3.MiniMaxH3DiTModel(config)
@@ -276,7 +280,7 @@ def test_image_dlo_cpu_adaln_requires_explicit_opt_in(
         assert all(p.device.type == "cpu" for p in parameters)
 
 
-@pytest.mark.parametrize("setting", ["hwr", "cache_disabled", "video", "tp1", "npu"])
+@pytest.mark.parametrize("setting", ["hwr", "cache_disabled", "video", "tp4", "npu"])
 def test_image_dlo_cpu_adaln_rejects_unqualified_compositions(
     image_dlo_adaln_config,
     monkeypatch,
@@ -293,9 +297,127 @@ def test_image_dlo_cpu_adaln_rejects_unqualified_compositions(
         monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: False)
         monkeypatch.setattr(h3.current_omni_platform, "is_npu", lambda: True)
     else:
-        monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
+        monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 4)
     with pytest.raises(ValueError):
         h3.MiniMaxH3DiTModel(config)
+
+
+def test_image_adaln_prefill_stages_only_missing_projections_once(mocker):
+    class Linear(torch.nn.Linear):
+        def forward(self, x):
+            return super().forward(x), None
+
+    cache = MiniMaxH3RuntimeAdalnCache(max_bytes=4 * 144 * torch.bfloat16.itemsize, offload_weights=True)
+    arch = h3.MiniMaxH3DiTArchConfig(hidden_size=8, time_embed_dim=4)
+    mocker.patch.object(blocks, "ColumnParallelLinear", return_value=Linear(4, 144, dtype=torch.bfloat16))
+    projection = h3.MiniMaxH3AdalnProj(
+        arch, 144, None, expand_ratio=6, modality_num=3, prefix="blocks.0.adaln_proj", adaln_cache=cache
+    )
+    weight = projection.linear.weight.data
+
+    def load():
+        projection.linear.weight.data = weight.clone()
+
+    def offload():
+        projection.linear.weight.data = weight
+
+    stager = mocker.Mock()
+    stager.load.side_effect = load
+    stager.offload.side_effect = offload
+    projection._weight_stager = stager
+    mocker.patch.object(projection, "_prepare_weight_stager")
+    calls = mocker.spy(projection.linear, "forward")
+    embeddings = (torch.arange(4.0).reshape(1, 4), torch.arange(8.0).reshape(2, 4))
+    inputs = {tensor_digest(embedding): embedding for embedding in embeddings}
+
+    with torch.no_grad():
+        expected = [projection.linear(torch.nn.functional.silu(x).to(torch.bfloat16))[0] for x in embeddings]
+        calls.reset_mock()
+        projection.prefill_projections(inputs)
+        stager.load.assert_called_once()
+        stager.offload.assert_called_once()
+        assert [tuple(call.args[0].shape) for call in calls.call_args_list] == [(1, 4), (2, 4)]
+        assert projection.linear.weight.data_ptr() == weight.data_ptr()
+
+        for embedding, result in zip(embeddings, expected, strict=True):
+            cache.prepare(embedding)
+            assert torch.equal(projection._project(embedding), result)
+        projection.prefill_projections(inputs)
+        stager.load.assert_called_once()
+        assert calls.call_count == 2
+
+        new_embedding = embeddings[0] + 1
+        oversized = embeddings[1] + 1
+        projection.prefill_projections(
+            inputs | {tensor_digest(oversized): oversized, tensor_digest(new_embedding): new_embedding}
+        )
+        assert stager.load.call_count == stager.offload.call_count == 2
+        assert calls.call_count == 3
+        assert torch.equal(calls.call_args.args[0], torch.nn.functional.silu(new_embedding).to(torch.bfloat16))
+
+        projection.prefill_projections({tensor_digest(oversized): oversized})
+        assert stager.load.call_count == stager.offload.call_count == 2
+        assert calls.call_count == 3
+
+        projection.linear.weight.add_(1)
+        projection.prefill_projections(inputs | {tensor_digest(new_embedding): new_embedding})
+        assert stager.load.call_count == stager.offload.call_count == 3
+        assert calls.call_count == 6
+        assert cache._bytes == cache.max_bytes
+
+
+@torch.no_grad()
+def test_image_adaln_reuses_prepared_embeddings_and_exact_digests(mocker):
+    model = h3.MiniMaxH3DiTModel.__new__(h3.MiniMaxH3DiTModel)
+    torch.nn.Module.__init__(model)
+    model.adaln_cache = MiniMaxH3RuntimeAdalnCache()
+    model.time_embedder = torch.nn.Identity()
+    model.blocks = torch.nn.ModuleList()
+    projection = mocker.Mock()
+    model.final_layer = SimpleNamespace(adaln_proj=projection)
+    model.eval()
+
+    short = torch.arange(4.0).reshape(1, 4)
+    long = torch.arange(8.0).reshape(2, 4)
+    embeddings = (short, long, short)
+    steps = model.prefill_adaln_projections(embeddings)
+    expected = [tensor_digest(embedding) for embedding in embeddings]
+    assert [step.digest for step in steps] == expected
+    assert all(step.embedding is embedding for step, embedding in zip(steps, embeddings, strict=True))
+    projection.prefill_projections.assert_called_once_with({expected[0]: short, expected[1]: long})
+
+    rehash = mocker.patch("vllm_omni.diffusion.cache.exact_projection_cache.tensor_digest")
+    for step in steps:
+        model.adaln_cache.prepare(step.embedding, digest=step.digest)
+        assert model.adaln_cache._key == step.digest
+        assert model.adaln_cache._input() is step.embedding
+    rehash.assert_not_called()
+
+    handle = model.time_embedder.register_forward_pre_hook(lambda *_: None)
+    try:
+        assert model.prefill_adaln_projections(embeddings) == ()
+    finally:
+        handle.remove()
+
+
+@pytest.mark.parametrize(("tp_size", "compiling"), [(1, True), (2, False)], ids=["compiling", "tp2"])
+def test_image_adaln_prefill_skips_unsupported_execution(mocker, tp_size, compiling):
+    mocker.patch("vllm.distributed.get_tensor_model_parallel_world_size", return_value=tp_size)
+    mocker.patch("torch.compiler.is_compiling", return_value=compiling)
+    cache = MiniMaxH3RuntimeAdalnCache()
+    linear = torch.nn.Linear(4, 8, dtype=torch.bfloat16)
+    embedding = torch.zeros(1, 4)
+    compute = mocker.Mock()
+
+    with torch.no_grad():
+        cache.prefill_projection(
+            "test.linear",
+            linear,
+            {tensor_digest(embedding): embedding},
+            compute,
+            output_bytes_per_row=8 * torch.bfloat16.itemsize,
+        )
+    compute.assert_not_called()
 
 
 def test_compiled_h3_projection_keeps_cache_and_tensor_graphs(monkeypatch, mocker):

@@ -1,11 +1,8 @@
 # Fish Audio Drama 3
 
-> **Unavailable with vLLM 0.34 / V2-only execution.** The DAC stage requires the retired Model Runner V1.
-> The commands, configurations, and measurements below are historical reference,
-> not installation or serving instructions for this version. Configuration loading
-> rejects the V1 profile; changing its runner flag does not add V2 support.
->
-> Historical online serving for TTS
+> **Serving status on vLLM 0.34.** The default `fish_omni.yaml` resolves both the AR
+> and DAC stages to Model Runner V2. End-to-end speech generation with this profile
+> has not been validated. The commands and measurements below describe earlier releases.
 
 ## Summary
 
