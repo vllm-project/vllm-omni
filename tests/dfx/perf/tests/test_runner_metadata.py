@@ -2683,11 +2683,11 @@ def test_offline_model_resolution_uses_the_pinned_revision(monkeypatch, extra):
     assert calls == [("org/model", {"revision": "a" * 40 if extra else None, "local_files_only": True})]
 
 
-def test_minicpmo_cuda_nightly_seed_tts_shares_async_service():
-    import yaml
-
+@pytest.mark.parametrize("mode", ["duplex", "turn"])
+def test_minicpmo_cuda_nightly_seed_tts_shares_async_service(mode):
     from tests.dfx.conftest import create_paired_omni_benchmark_pytest_params
     from tests.dfx.perf.scripts.run_benchmark import DEPLOY_CONFIGS_DIR, _cli_flag_value
+    from vllm_omni.config.stage_config import resolve_deploy_yaml
 
     configs = json.loads((Path(__file__).parent / "test_minicpmo_4_5.json").read_text())
     cuda_seed_tts = {
@@ -2696,19 +2696,10 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_service():
         if "cuda" in case["mark"][0]["hardware_marks"]["res"]
         and any(params["dataset_name"] == "seed-tts" for params in case["benchmark_params"])
     }
-    assert set(cuda_seed_tts) == {"test_minicpmo_4_5_default", "test_minicpmo_4_5_cuda_async_seed_tts"}
-    default = cuda_seed_tts["test_minicpmo_4_5_default"]
-    default_server = default["server_params"]
-    assert default_server["extra_cli_args"][1] == "vllm_omni/deploy/minicpmo_4_5.yaml"
-    assert "--no-async-chunk" in default_server["extra_cli_args"]
-    assert default_server["update"]["async_chunk"] is False
-    assert default_server["update"]["duplex_session.max_sessions"] == 64
-    (default_c64,) = default["benchmark_params"]
-    assert (default_c64["max_concurrency"], default_c64["num_prompts"]) == ([64], [1088])
-    assert default_c64["seed_tts_wer_eval"] is True
-    assert default_c64["baseline"]["H100"]
+    cases = {"duplex": "test_minicpmo_4_5_cuda_async_seed_tts", "turn": "test_minicpmo_4_5_cuda_turn_seed_tts"}
+    assert set(cuda_seed_tts) == set(cases.values())
 
-    config = cuda_seed_tts["test_minicpmo_4_5_cuda_async_seed_tts"]
+    config = cuda_seed_tts[cases[mode]]
     c1, mid, c64 = config["benchmark_params"]
     assert (c1["max_concurrency"], c1["num_prompts"], c1["num_warmups"]) == ([1], [32], 4)
     assert (c64["max_concurrency"], c64["num_prompts"], c64["num_warmups"]) == ([64], [1088], 0)
@@ -2726,14 +2717,16 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_service():
     assert "--no-async-chunk" not in cli_args
     deploy_path = _cli_flag_value(cli_args, "--deploy-config")
     assert deploy_path is not None
-    deploy = yaml.safe_load(Path(deploy_path).read_text(encoding="utf-8"))
-    assert deploy["session_mode"] == "duplex"
-    assert deploy["duplex_session"]["max_sessions"] == 64
+    deploy = resolve_deploy_yaml(deploy_path)
+    assert deploy["session_mode"] == mode
+    if mode == "duplex":
+        assert deploy["duplex_session"]["max_sessions"] == 64
     assert deploy["async_chunk"] is True
     cuda_stages = {stage["stage_id"]: stage for stage in deploy["platforms"]["cuda"]["stages"]}
-    assert cuda_stages[0]["enable_prefix_caching"] is False
+    assert cuda_stages[0]["enable_prefix_caching"] is (mode == "turn")
     assert cuda_stages[0]["kernel_config"] == {}
-    assert cuda_stages[0]["compilation_config"] == {"cudagraph_mode": "FULL"}
+    if mode == "duplex":
+        assert cuda_stages[0]["compilation_config"] == {"cudagraph_mode": "FULL"}
     assert cuda_stages[0]["speculative_config"]["method"] == "ngram"
     assert cuda_stages[0]["speculative_config"]["num_speculative_tokens"] == 7
     assert cuda_stages[1]["speculative_config"]["num_speculative_tokens"] == 15
@@ -2758,9 +2751,7 @@ def test_minicpmo_cuda_nightly_daily_omni_keeps_async_prefix():
 def test_minicpmo_npu_nightly_seed_tts_matrix():
     configs = json.loads((Path(__file__).parent / "test_minicpmo_4_5.json").read_text())
     by_name = {config["test_name"]: config for config in configs}
-    default = by_name["test_minicpmo_4_5_npu_default"]
     prefix = by_name["test_minicpmo_4_5_npu_async_prefix"]
-    default_params = default["benchmark_params"][0]
     prefix_by_name = {item["name"]: item for item in prefix["benchmark_params"]}
     npu_stage2 = {
         "platforms.npu.stages.2.num_replicas": 2,
@@ -2768,23 +2759,9 @@ def test_minicpmo_npu_nightly_seed_tts_matrix():
         "platforms.npu.stages.2.gpu_memory_utilization": 0.11,
     }
     topology_1card = "1 card · 3-stage · stage2: 2 replicas"
-    assert default["description"].startswith(topology_1card)
     assert prefix["description"].startswith(topology_1card)
     assert "test_minicpmo_4_5_npu_nightly_async_prefix_c32" not in by_name
     assert "test_minicpmo_4_5_npu_nightly_async_prefix_c64" not in by_name
-    assert default["mark"][0]["hardware_marks"] == {"res": {"npu": "A3"}, "num_cards": 2}
-    assert default["server_params"]["update"]["async_chunk"] is False
-    assert "--no-async-chunk" in default["server_params"]["extra_cli_args"]
-    assert default["server_params"]["update"]["duplex_session.max_sessions"] == 16
-    assert default["server_params"]["update"]["platforms.npu.stages.2.num_replicas"] == 2
-    assert {key: default["server_params"]["update"][key] for key in npu_stage2} == npu_stage2
-    assert default_params["name"] == "default-seed-tts-c16"
-    assert default_params["max_concurrency"] == [16]
-    assert default_params["num_prompts"] == [1088]
-    assert default_params["seed_tts_wer_eval"] is True
-    assert default_params["max_seed_tts_mean_wer"] == 0.05
-    assert default_params["min_seed_tts_mean_sim"] == 0.80
-    assert "tpot" in default_params["percentile-metrics"]
     assert prefix["server_params"]["extra_cli_args"][1] == "vllm_omni/deploy/minicpmo_4_5_turn.yaml"
     assert prefix["server_params"]["update"]["stages"]["0"]["enable_prefix_caching"] is True
     assert prefix["server_params"]["update"]["platforms.npu.stages.0.enable_prefix_caching"] is True
@@ -2866,6 +2843,39 @@ def test_chat_accuracy_gates_daily_omni_and_seed_tts():
         },
         1,
     )
+
+
+@pytest.mark.parametrize(
+    "mean, scored, failed, content_scored, error",
+    [
+        (None, 0, 2, 3, "seed_tts_sim_mean"),
+        (float("nan"), 2, 0, 3, "seed_tts_sim_mean"),
+        (0.1, 1, 0, 3, "coverage is incomplete"),
+        (0.1, 1, 0, 2, "did not reach scoring"),
+        (0.1, 2, 0, 3, None),
+    ],
+)
+def test_a3_c64_seed_tts_sim_coverage_without_floor(mean, scored, failed, content_scored, error):
+    from tests.dfx.perf.scripts.run_benchmark import _assert_chat_accuracy
+
+    config = json.loads(Path(__file__).with_name("test_minicpmo_4_5_a3_2card.json").read_text())
+    params = next(p for p in config[0]["benchmark_params"] if p["max_concurrency"] == [64])
+    assert "min_seed_tts_mean_sim" not in params
+    result = {
+        "completed": 3,
+        "seed_tts_session_count": 3,
+        "seed_tts_turn_count": 3,
+        "seed_tts_content_evaluated": content_scored,
+        "seed_tts_sim_skipped_no_ref": 1,
+        "seed_tts_sim_evaluated": scored,
+        "seed_tts_sim_failed": failed,
+        "seed_tts_sim_mean": mean,
+    }
+    if error:
+        with pytest.raises(AssertionError, match=error):
+            _assert_chat_accuracy(result, params)
+    else:
+        _assert_chat_accuracy(result, params)
 
 
 def test_tpot_in_percentile_metrics_requires_samples():

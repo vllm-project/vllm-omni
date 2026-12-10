@@ -82,6 +82,8 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 | [`FunAudioLLM/CosyVoice3-Ascend950PR.md`](./FunAudioLLM/CosyVoice3-Ascend950PR.md) | Online zero-shot voice cloning with WAV and streaming PCM | 1x Ascend 950PR |
 | [`fishaudio/Fish-Speech-S2-Pro.md`](./fishaudio/Fish-Speech-S2-Pro.md) | Online serving for TTS | 1x A800 80GB |
 | [`Helios/Helios.md`](./Helios/Helios.md) | Text-to-video, image-to-video, and video-to-video generation | 1x NVIDIA H20 |
+| [`GensPI/Vidu-S3-Ascend.md`](./GensPI/Vidu-S3-Ascend.md) | Offline Avatar and Editing, Mini INT8 and Pro W4A8 | 4x Ascend 910B4 32 GiB (Mini Ulysses, Pro TP4) |
+| [`GensPI/Vidu-S3-H200.md`](./GensPI/Vidu-S3-H200.md) | Realtime WebSocket streaming for Avatar Mini and Editing Mini | 1x NVIDIA H200 |
 | [`GensPI/Vidu-S3-RTX-5090.md`](./GensPI/Vidu-S3-RTX-5090.md) | Offline Avatar (audio-driven talking head) and Editing (reference-guided video editing), Mini INT8 and Pro W4A8 | 1x RTX 5090 32GB (Mini) / 2x or 4x RTX 5090 (Mini CP, Pro TP4) |
 | [`Gradium/Phonon-31M-EN-RTX3090.md`](./Gradium/Phonon-31M-EN-RTX3090.md) | English default-voice streaming TTS, B=1, TP=1 | 1x RTX 3090 24GB |
 | [`HiDream-ai/HiDream-O1-Image.md`](./HiDream-ai/HiDream-O1-Image.md) | Text-to-image with shared offline example | 1x or 2x H100 80GB |
@@ -119,6 +121,8 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 | [`m-a-p/SheetSage2-H200.md`](./m-a-p/SheetSage2-H200.md) | Official audio-to-score preprocessing and YuE2 request export | 1x H200 141GB |
 | [`m-a-p/YuE2-3B.md`](./m-a-p/YuE2-3B.md) | Offline and online text-to-music with optional ABC score | 1x RTX 4090 24GB |
 | [`MammothModa2/MammothModa2.md`](./MammothModa2/MammothModa2.md) | Preview and Dev text-to-image (AR → DiT); Dev text/image understanding | Preview: 1x L40S 48GB / 1x ≥40GB GPU; Dev: 1x NVIDIA GPU with sufficient cache headroom |
+| [`MammothModa2/MammothModa2-NPU.md`](./MammothModa2/MammothModa2-NPU.md) | Preview offline text-to-image (AR to DiT), 1024x1024 smoke test | 1x Ascend 910B3 64GB |
+| [`NVIDIA/Alpamayo2-Edge-H100.md`](./NVIDIA/Alpamayo2-Edge-H100.md) | Ego trajectory prediction with chain-of-thought reasoning and a navigation instruction | 1x NVIDIA H100 NVL 94GB |
 | [`NVIDIA/Alpamayo2-Super-H200.md`](./NVIDIA/Alpamayo2-Super-H200.md) | Ego trajectory prediction with chain-of-thought reasoning | 1x NVIDIA H200 NVL 141GB |
 | [`NVIDIA/SANA-Video-2B.md`](./NVIDIA/SANA-Video-2B.md) | Native and Diffusers-adapter 480p/720p T2V+I2V | 1x RTX 5090 32GB |
 | [`meituan-longcat/LongCat-Video-Avatar-1.5.md`](./meituan-longcat/LongCat-Video-Avatar-1.5.md) | Audio-driven avatar video generation (AT2V / AI2V, single- and multi-speaker, AVC continuation) | 1x H100 80GB |
@@ -130,6 +134,7 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 | [`Robbyant/LingBot-World-2.0.md`](./Robbyant/LingBot-World-2.0.md) | Offline and experimental realtime interactive world generation | 1x H200/B200 or 2x B200 for TP=2 |
 | [`TaoLiveAIGC/TaoMate-H3.md`](./TaoLiveAIGC/TaoMate-H3.md) | Realtime streaming presenter: MiniMax-H3 + TaoMate LoRA on the AR-Diffusion runtime | 2x H200-class FP8 (USP2) or 4x BF16 (USP4) |
 | [`cosmos3/Cosmos3-Nano.md`](./cosmos3/Cosmos3-Nano.md) | Text-to-image, text-to-video, image-to-video, video-to-video generation, text to video with sound, action policy | 1x H200 141GB / B300 |
+| [`cosmos3/Cosmos3-Nano-Sim-Auto.md`](./cosmos3/Cosmos3-Nano-Sim-Auto.md) | Causal rolling multiview RGB WSM transfer and joint RGB + LiDAR rollouts | 4x GB200 (TP4 or Ulysses 4), reference parity pending |
 | [`cosmos3/Cosmos3-Edge.md`](./cosmos3/Cosmos3-Edge.md) | T2I / T2V / I2V + action (Physical-AI) generation on the Nemotron-based Edge transformer | 1x GPU (~8 GiB) |
 | [`cosmos3/Cosmos3-Super.md`](./cosmos3/Cosmos3-Super.md) | 64B T2I / T2V / I2V / V2V generation (+ optional audio) / Action policy | 8x H200/H100/A100 / 2x H200 / B300 |
 | [`cosmos3/Cosmos3-Nano-Transfer-Auto-GB200.md`](./cosmos3/Cosmos3-Nano-Transfer-Auto-GB200.md) | Up-to-11-camera AV video generation (T2V / I2V / WSM transfer / view completion), optional joint numeric LiDAR | 1x / 2x (CFG) GB200 186GB, strict Ulysses CP; TP/HSDP configuration-only |

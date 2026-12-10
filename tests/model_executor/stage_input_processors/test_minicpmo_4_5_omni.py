@@ -79,6 +79,20 @@ def test_plain_chat_handoff_owns_talker_prompt_contract() -> None:
     assert info["meta"]["next_stage_prompt_len"] == 4
 
 
+def test_plain_chat_handoff_uses_full_text_and_latent_after_streaming() -> None:
+    latent = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    source = _output(prompt_ids=[101, 102], output_ids=[12], latent=latent)
+    source.outputs[0].text = " world"
+    source.outputs[0].cumulative_text = "hello world"
+    source.outputs[0].cumulative_token_ids = [11, 12]
+
+    info = llm2tts([source], prompt=[{}])[0]["model_intermediate_buffer"]
+
+    assert info["llm_output_text"] == ["hello world"]
+    assert info["ids"]["tts"] == [11, 12]
+    assert torch.equal(torch.as_tensor(unpack_handoff_tensor(info["hidden_states"]["tts"])), latent[2:4])
+
+
 def _ledger_output(prompt_ids, output_ids, forwarded):
     """Thinker output whose latent rows follow ``forwarded``: (token, position) per row."""
     latent = torch.stack([torch.full((4,), float(position * 100 + token)) for token, position in forwarded])

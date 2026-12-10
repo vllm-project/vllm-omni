@@ -206,8 +206,12 @@ def prepare(runner, talker, model_inputs, input_batch, width):
     if width != 16 or input_batch.has_prefill or not 2 <= rows <= 16:
         return None
     extra = getattr(runner.vllm_config, "additional_config", None)
-    # Each enabled near-full batch needs a separate capture with its own projection geometry.
-    near_full_enabled = isinstance(extra, dict) and extra.get("minicpmo_talker_compact_near_full") is True
+    # The split Talker profile captures these extra batch sizes for Turn traffic.
+    near_full_enabled = (
+        runner.model_config.session_mode == "turn"
+        and isinstance(extra, dict)
+        and extra.get("minicpmo_talker_replica_route") == "half"
+    )
     if 8 < rows < 16 and not (near_full_enabled and rows in (13, 14)):
         return None
     if model_inputs.get("intermediate_tensors") is not None:

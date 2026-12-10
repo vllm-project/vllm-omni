@@ -11,9 +11,11 @@ from typing import NamedTuple
 import torch
 import torch.distributed as dist
 from torch import Tensor, nn
-from torch.nn import functional as F
+
+from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
 
 from .kernels.rope import RotaryPhases, apply_rotary, temporal_rotary, video_rotary
+from .kv_history import BODY_AUDIO, BODY_FRAMES, CACHE_FRAME_LIMITS, HEAD_AUDIO, ViduS3PagedHistory
 from .layers import (
     AdaLN,
     CaptionEmbedding,
@@ -22,10 +24,13 @@ from .layers import (
     RMSNorm,
     TimestepEmbedding,
     ViduS3BackboneBlock,
+    move_adaln_to_device,
+    vidu_attention,
 )
 from .utils import (
     ViduS3AvatarBackboneRequest,
     ViduS3EditingBackboneRequest,
+    ascend_fast_mode,
     gather_sequence,
     heads_to_sequence,
     resolve_gpu_device,
@@ -34,8 +39,6 @@ from .utils import (
     split_sequence,
 )
 from .weights import load_weights, resolve_checkpoint
-
-HEAD_AUDIO, BODY_AUDIO, BODY_FRAMES = 8, 25, 3
 
 
 class ViduS3DenseBackbone(nn.Module):
@@ -81,8 +84,9 @@ class ViduS3DenseBackbone(nn.Module):
             or not all(s < t for s, t in zip(self.timesteps, self.timesteps[1:]))
         ):
             raise ValueError("Euler timesteps must strictly increase from 0 to 1")
-        sink_frame_num = (4 if avatar else 1) if sink_frame_num is None else sink_frame_num
-        kv_cache_max_frames = (19 if avatar else 7) if kv_cache_max_frames is None else kv_cache_max_frames
+        default_sink, default_limit = CACHE_FRAME_LIMITS[task]
+        sink_frame_num = default_sink if sink_frame_num is None else sink_frame_num
+        kv_cache_max_frames = default_limit if kv_cache_max_frames is None else kv_cache_max_frames
         chunk_frames = BODY_FRAMES if avatar else 1
         if (
             not 1 <= sink_frame_num < kv_cache_max_frames
@@ -175,27 +179,39 @@ class ViduS3DenseBackbone(nn.Module):
                 f"vidu_blocks.{index}.{name}" for index in range(depth) for name in audio_parameters
             )
         load_weights(self, self.path, unused_checkpoint_keys=unused_checkpoint_keys)
+        precompute_device = self.device if ascend_fast_mode(self.device) else torch.device("cpu")
+        if precompute_device.type == "npu":
+            move_adaln_to_device(self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer))
         with torch.no_grad(), torch.autocast("cpu", enabled=False):
             embeddings = tuple(
-                self.timestep_embed(torch.tensor([time], dtype=self.dtype, device="cpu")) for time in self.timesteps
+                self.timestep_embed(torch.tensor([time], dtype=self.dtype, device=precompute_device))
+                for time in self.timesteps
             )
             for block in self.vidu_blocks:
                 block.precompute_adaln(embeddings)
             self.final_layer.precompute_adaln(embeddings)
         self.timestep_embed = None
-        # load_weights() assigns CPU tensors; AdaLN precompute runs on CPU on
-        # purpose, then the finished module moves to its device as a whole.
-        self.to(self.device).eval().requires_grad_(False)
+        self.to(self.device, non_blocking=precompute_device.type == "npu").eval().requires_grad_(False)
         self.reset()
 
     @torch.inference_mode()
-    def infer(self, request: ViduS3AvatarBackboneRequest | ViduS3EditingBackboneRequest) -> Tensor:
+    def infer(
+        self,
+        request: ViduS3AvatarBackboneRequest | ViduS3EditingBackboneRequest,
+        *,
+        ar_kv: ARDiffusionSegmentedKVState | None = None,
+    ) -> Tensor:
         with torch.autocast(self.device.type, enabled=False):
-            return self._infer_impl(request)
+            return self._infer_impl(request, ar_kv=ar_kv)
 
-    def _infer_impl(self, request: ViduS3AvatarBackboneRequest | ViduS3EditingBackboneRequest) -> Tensor:
+    def _infer_impl(
+        self,
+        request: ViduS3AvatarBackboneRequest | ViduS3EditingBackboneRequest,
+        *,
+        ar_kv: ARDiffusionSegmentedKVState | None,
+    ) -> Tensor:
         if self.task == "editing":
-            return self.infer_editing(request)
+            return self.infer_editing(request, ar_kv=ar_kv)
         prefill = request.mode == "prefill"
         channels = self.patch_embed[0].in_features
         head_dim = self.patch_embed[0].out_features // self.num_heads
@@ -230,6 +246,13 @@ class ViduS3DenseBackbone(nn.Module):
         )
 
         height, width = grid
+        paged = None
+        if ar_kv is not None:
+            paged = ViduS3PagedHistory(ar_kv, frames * height * width, len(dac))
+            cache = tuple(
+                ChunkKV([KV(k, v) for k, v, _, _ in layers], [KV(ak, av) for _, _, ak, av in layers])
+                for layers in zip(*paged.layers, strict=True)
+            )
         history_frames = sum(len(part.video[0].key) for part in cache) // (height * width)
         history_audio = sum(len(part.audio[0].key) for part in cache)
         history_rope = video_rotary([(history_frames, height, width)], 0, head_dim, self.device, mode="exp2")
@@ -309,10 +332,18 @@ class ViduS3DenseBackbone(nn.Module):
             if in_sink:
                 _, new_video = self(video, 0, conditions, cache, video_rope, history_rope, write=True)
 
-        cache = (*cache, ChunkKV(new_video, new_audio))
-        if len(cache) > self.sink_chunks + self.window_chunks:
-            cache = cache[: self.sink_chunks] + cache[-self.window_chunks :]
-        self.cache, self.chunk_index = cache, chunk + 1
+        if paged is None:
+            cache = (*cache, ChunkKV(new_video, new_audio))
+            if len(cache) > self.sink_chunks + self.window_chunks:
+                cache = cache[: self.sink_chunks] + cache[-self.window_chunks :]
+            self.cache = cache
+        else:
+            paged.append(
+                ((*video_kv, *audio_kv) for video_kv, audio_kv in zip(new_video, new_audio, strict=True)),
+                sink_chunks=self.sink_chunks,
+                window_chunks=self.window_chunks,
+            )
+        self.chunk_index = chunk + 1
         self.grid, self.prompt, self.generator = grid, caption, generator
         video = gather_sequence(
             video,
@@ -322,7 +353,9 @@ class ViduS3DenseBackbone(nn.Module):
         video = video.reshape(frames, height, width, channels).permute(3, 0, 1, 2).unsqueeze(0).contiguous()
         return video
 
-    def infer_editing(self, request: ViduS3EditingBackboneRequest) -> Tensor:
+    def infer_editing(
+        self, request: ViduS3EditingBackboneRequest, *, ar_kv: ARDiffusionSegmentedKVState | None = None
+    ) -> Tensor:
         prefill = request.mode == "prefill"
         chunk = 0 if prefill else self.chunk_index
         if not prefill and self.generator is None:
@@ -388,6 +421,10 @@ class ViduS3DenseBackbone(nn.Module):
             generator = self.generator.clone_state()
 
         cache = self.editing_cache
+        paged = None
+        if ar_kv is not None:
+            paged = ViduS3PagedHistory(ar_kv, height * width)
+            cache = tuple([KV(*kv) for kv in layers] for layers in zip(*paged.layers, strict=True))
         sink_count = min(self.sink_chunks, len(cache))
         source_segment = temporal_rotary(1, 1, head_dim, self.device, mode="pow", dtype=self.dtype)
         pos = EditingPositions(
@@ -410,10 +447,14 @@ class ViduS3DenseBackbone(nn.Module):
             dtype=torch.float32,
         ).to(self.device)
         video, current = self.editing_denoise(video, source, pos, cache, cache_sink=chunk < self.sink_chunks)
-        cache = (*cache, current)
-        if len(cache) > self.sink_chunks + self.window_chunks:
-            cache = cache[: self.sink_chunks] + cache[-self.window_chunks :]
-        self.editing_cache, self.chunk_index = cache, chunk + 1
+        if paged is None:
+            cache = (*cache, current)
+            if len(cache) > self.sink_chunks + self.window_chunks:
+                cache = cache[: self.sink_chunks] + cache[-self.window_chunks :]
+            self.editing_cache = cache
+        else:
+            paged.append(current, sink_chunks=self.sink_chunks, window_chunks=self.window_chunks)
+        self.chunk_index = chunk + 1
         self.grid, self.generator = grid, generator
         return video.T.reshape(1, channels, 1, height, width).contiguous()
 
@@ -624,7 +665,7 @@ class DenseAttention(nn.Module):
         ``[batch, heads, tokens, head_dim]``, so the two middle axes are
         swapped here and swapped back on the result.
         """
-        out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
+        out = vidu_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
         return out.transpose(1, 2)
 
     def prepare_conditions(
