@@ -32,6 +32,37 @@ stage_config = _CI_DEPLOY
 # Qwen2.5-Omni with TP=3 needs longer init timeout
 test_params = [(model, stage_config, {"stage_init_timeout": 1200, "init_timeout": 1800}) for model in models]
 
+# Buildkite #21838: the CUDA (L4, cards_4) variants of the tests below failed
+# with the KV-cache shortage tracked in
+# https://github.com/vllm-project/vllm-omni/issues/10981. The ROCm and XPU
+# platform variants are collected as separate nodes and are left running.
+_SKIP_ISSUE_10981 = pytest.mark.skip(
+    reason="https://github.com/vllm-project/vllm-omni/issues/10981",
+)
+
+
+def _skip_hardware_platform_variant(platform: str, skip_mark: pytest.MarkDecorator):
+    """Decorator: attach ``skip_mark`` to one platform variant created by ``@hardware_test``.
+
+    With mixed per-platform ``num_cards``, ``@hardware_test`` parametrizes the
+    ``_normalized_hardware_marks`` fixture with one ``pytest.param`` per
+    platform (``id=<platform>``). Adding the skip mark to that param skips only
+    that platform's collected node, and it is evaluated before fixture setup.
+    Place this decorator above ``@hardware_test``.
+    """
+
+    def decorator(func):
+        for mark in getattr(func, "pytestmark", []):
+            if mark.name == "parametrize" and mark.args and mark.args[0] == "_normalized_hardware_marks":
+                params = mark.args[1]
+                for index, param in enumerate(params):
+                    if getattr(param, "id", None) == platform:
+                        params[index] = param._replace(marks=(*param.marks, skip_mark.mark))
+                        return func
+        raise RuntimeError(f"{func.__name__} has no @hardware_test platform variant {platform!r}")
+
+    return decorator
+
 
 def get_question(prompt_type="mix"):
     prompts = {
@@ -43,6 +74,7 @@ def get_question(prompt_type="mix"):
 
 @pytest.mark.slow
 @pytest.mark.omni
+@_skip_hardware_platform_variant("cuda", _SKIP_ISSUE_10981)
 @hardware_test(res={"cuda": "L4", "rocm": "MI325", "xpu": "B60"}, num_cards={"cuda": 4, "rocm": 2, "xpu": 2})
 @pytest.mark.parametrize("omni_runner", test_params, indirect=True)
 def test_mix_to_audio(omni_runner, offline_client) -> None:
@@ -74,6 +106,7 @@ def test_mix_to_audio(omni_runner, offline_client) -> None:
 
 @pytest.mark.slow
 @pytest.mark.omni
+@_skip_hardware_platform_variant("cuda", _SKIP_ISSUE_10981)
 @hardware_test(res={"cuda": "L4", "rocm": "MI325", "xpu": "B60"}, num_cards={"cuda": 4, "rocm": 2, "xpu": 2})
 @pytest.mark.parametrize("omni_runner", test_params, indirect=True)
 def test_text_to_text(omni_runner, offline_client) -> None:
