@@ -218,9 +218,11 @@ def extract_diffusion_vae_decode_ms(output: Any) -> float | None:
     # Profiler keys are "<Class>.<target path>". Count decode and decode_latent
     # on a module named "vae" or ending in "_vae": the default "vae.decode",
     # MammothModa2 "gen_vae.decode" and MiniMax-H3 "video_vae.decode_latent".
+    # MiniMax-H3's chunked MP4 path records "video_vae.decode_chunks", the
+    # decode-only part of its "_decode_video_to_mp4" span (MP4 writer excluded).
     return sum_diffusion_stage_durations_ms(
         output,
-        (".vae.decode", "_vae.decode", ".vae.decode_latent", "_vae.decode_latent", "_vae_decode_to_mp4"),
+        (".vae.decode", "_vae.decode", ".vae.decode_latent", "_vae.decode_latent", "_vae.decode_chunks"),
     )
 
 

@@ -9,6 +9,7 @@ import hashlib
 import json
 import math
 import os
+import time
 import weakref
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -76,6 +77,7 @@ from vllm_omni.diffusion.offloader.config import (
 from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import (
     DiffusionPipelineProfilerMixin,
+    _sync_if_useful,
 )
 from vllm_omni.diffusion.sampler import SamplingState, resolve_sampler_name, sampler_object
 from vllm_omni.diffusion.sched.sigma_schedule import DMD2SigmaSchedule
@@ -797,6 +799,37 @@ def _broadcast_tensor(
     return output
 
 
+class _TimedMP4Session:
+    """Profiler-only proxy that times the MP4 writer side of a chunked decode.
+
+    ``push`` and ``finish`` synchronize the device first, so decode kernels
+    still in flight are charged to the VAE rather than to the writer, and again
+    after, so the writer's own device work stays on its side.
+    """
+
+    def __init__(self, session: Any) -> None:
+        self._session = session
+        self.seconds = 0.0
+
+    def _timed(self, method: Any, *args: Any) -> Any:
+        _sync_if_useful()
+        start = time.perf_counter()
+        try:
+            return method(*args)
+        finally:
+            _sync_if_useful()
+            self.seconds += time.perf_counter() - start
+
+    def push(self, chunk: torch.Tensor) -> None:
+        self._timed(self._session.push, chunk)
+
+    def finish(self) -> list[bytes]:
+        return self._timed(self._session.finish)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._session, name)
+
+
 class _SingleRankEncoderGroup:
     """Lightweight encoder group for ``text_encoder_tp_size == 1``.
 
@@ -854,7 +887,7 @@ class MiniMaxH3Pipeline(
         "diffuse",
         "decode",
         "video_vae.decode_latent",
-        "_video_vae_decode_to_mp4",
+        "_decode_video_to_mp4",
         "audio_vae.decode_latent",
         "prepare_encode",
         "denoise_step",
@@ -1269,8 +1302,7 @@ class MiniMaxH3Pipeline(
             self._PROFILER_TARGETS = [
                 name
                 for name in self._PROFILER_TARGETS
-                if name
-                not in {"decode", "video_vae.decode_latent", "_video_vae_decode_to_mp4", "audio_vae.decode_latent"}
+                if name not in {"decode", "video_vae.decode_latent", "_decode_video_to_mp4", "audio_vae.decode_latent"}
             ]
         self._offload_plan = replace(
             self._offload_plan,
@@ -3055,7 +3087,7 @@ class MiniMaxH3Pipeline(
                 if start_error is not None:
                     raise start_error
 
-            videos = self._video_vae_decode_to_mp4(video_latent, session=session, frame_counts=frame_counts)
+            videos = self._decode_video_to_mp4(video_latent, session=session, frame_counts=frame_counts)
         except BaseException:
             decode_failed = True
             if session is not None:
@@ -3075,24 +3107,54 @@ class MiniMaxH3Pipeline(
             raise ValueError("MiniMax H3 chunked MP4 encoding currently expects one output per decoder")
         return videos[0]
 
-    def _video_vae_decode_to_mp4(
+    def _decode_video_to_mp4(
         self,
         video_latent: torch.Tensor,
         *,
         session: Any,
         frame_counts: list[int] | None,
     ) -> list[bytes]:
+        """Decode the video latent chunk by chunk into ``session``.
+
+        The profiler times this whole span, which also covers the MP4 writer
+        (quantize, host copy, encoder backpressure and the ``finish`` tail).
+        With the profiler on, the session is also timed on its own, and the
+        remainder is recorded as ``video_vae.decode_chunks``: the VAE-only time
+        that ``vae_decode_s`` counts.
+        """
         from vllm_omni.diffusion.utils.chunked_video import (
             decode_to_mp4 as decode_chunks_to_mp4,
         )
 
+        timed = _TimedMP4Session(session) if getattr(self, "enable_diffusion_pipeline_profiler", False) else None
+        if timed is not None:
+            _sync_if_useful()
+            start = time.perf_counter()
         with self._component_on_device(self.video_vae.decoder_component):
             with current_omni_platform.create_autocast_context(
                 device_type=self.device.type,
                 dtype=self.video_vae.decode_dtype,
                 enabled=True,
             ):
-                return decode_chunks_to_mp4(self.video_vae, video_latent, session=session, frame_counts=frame_counts)
+                videos = decode_chunks_to_mp4(
+                    self.video_vae,
+                    video_latent,
+                    session=session if timed is None else timed,
+                    frame_counts=frame_counts,
+                )
+        if timed is not None:
+            _sync_if_useful()
+            decode_s = max(time.perf_counter() - start - timed.seconds, 0.0)
+            metric_name = f"{type(self).__name__}.video_vae.decode_chunks"
+            logger.info(
+                "[DiffusionPipelineProfiler] %s took %.6fs (MP4 writer %.6fs excluded)",
+                metric_name,
+                decode_s,
+                timed.seconds,
+            )
+            with self._profiler_lock:
+                self._stage_durations[metric_name] = self._stage_durations.get(metric_name, 0.0) + decode_s
+        return videos
 
     def _release_stage_cache(self) -> None:
         """Return idle allocator pages to the device at stage boundaries.
