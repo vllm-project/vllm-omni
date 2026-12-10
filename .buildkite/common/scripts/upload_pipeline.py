@@ -1054,11 +1054,18 @@ def _render_comment_pipeline(selector: str, bootstrap_path: Path) -> str:
     return _render_comment_job(selector, bootstrap_path)
 
 
-def _render_comment_tier(tier: str, bootstrap_path: Path) -> str:
-    """Upload every PR-eligible job in a tier plus the CI image builds it needs."""
-    platform = _get_bootstrap_platform(bootstrap_path)
-    path = _comment_test_yaml(bootstrap_path, platform, tier)
-    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+def _select_comment_tier_entries(
+    doc: dict[str, Any],
+    *,
+    platform: str,
+    tier: str,
+) -> list[dict[str, Any]]:
+    """Keep the tier entries a PR with that tier label would run.
+
+    The tier's own PR-label ``if`` is removed so the comment can stand in for
+    that label. Scheduled-only entries stay excluded. Nested gates, such as an
+    extra ``npu-test`` label, are left in place.
+    """
     group_dependency = _comment_group_dependency(platform, tier)
     selected_entries: list[dict[str, Any]] = []
     for entry in doc["steps"]:
@@ -1068,40 +1075,102 @@ def _render_comment_tier(tier: str, bootstrap_path: Path) -> str:
             if not _comment_entry_runs_for_pr_label(entry, tier):
                 continue
             group = copy.deepcopy(entry)
-            # Comment builds intentionally skip the PR-label gate for this tier.
             group.pop("if", None)
-            if platform == "cuda":
-                group["depends_on"] = "image-build"
             selected_entries.append(group)
             continue
         if platform != "cuda" or not _comment_entry_runs_for_pr_label(entry, tier):
             continue
         step = copy.deepcopy(entry)
         step.pop("if", None)
-        step["depends_on"] = "image-build"
         selected_entries.append(step)
+    return selected_entries
 
+
+def _comment_tier_for_test_yaml(path: Path) -> str | None:
+    name = path.name
+    if name.startswith("test-npu-") and name.endswith(".yml"):
+        tier = name[len("test-npu-") : -len(".yml")]
+    elif name.startswith("test-") and name.endswith(".yml"):
+        tier = name[len("test-") : -len(".yml")]
+    else:
+        return None
+    if tier in {"ready", "merge", "nightly", "weekly"}:
+        return tier
+    return None
+
+
+def _render_comment_tier_tests(
+    tier: str,
+    path: Path,
+    *,
+    force_all: bool = False,
+    e2e_only: bool = False,
+) -> str:
+    """Render a tier YAML for a whole-tier comment, keeping changed-file filtering."""
+    platform = _get_bootstrap_platform(path)
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    selected_entries = _select_comment_tier_entries(doc, platform=platform, tier=tier)
     if not selected_entries:
         raise ValueError(f"no {platform.upper()} PR steps found for tier {tier!r}")
-
-    selected = _render_test_pipeline({**doc, "steps": selected_entries}, None, pipeline_path=path)
-    if not selected["steps"]:
-        raise ValueError(f"tier {tier!r} is unavailable with the configured CUDA hardware selector")
-
-    if platform == "cuda":
-        needed = {"image-build"}
-    else:
-        needed = _comment_collect_image_keys(selected["steps"])
-        if not needed:
-            raise ValueError(f"could not identify CI image builds for {platform.upper()} tier {tier!r}")
-
-    bootstrap = yaml.safe_load(_load_bootstrap_steps(bootstrap_path))
-    image_steps = [step for step in bootstrap["steps"] if isinstance(step, dict) and step.get("key") in needed]
-    missing = needed - {step["key"] for step in image_steps}
-    if missing:
-        raise ValueError(f"missing CI image builds for tier {tier!r}: {sorted(missing)}")
-    selected["steps"] = image_steps + selected["steps"]
+    ctx = resolve_ci_context_from_git()
+    changed_files = _changed_files_for_source_filter(ctx, force_all=force_all, e2e_only=e2e_only)
+    selected = _render_test_pipeline(
+        {**doc, "steps": selected_entries},
+        changed_files,
+        pipeline_path=path,
+        e2e_only=e2e_only,
+    )
     return yaml.safe_dump(selected, sort_keys=False, width=4096)
+
+
+def _comment_needed_image_keys(platform: str, tier: str, bootstrap_path: Path) -> set[str]:
+    if platform == "cuda":
+        return {"image-build"}
+    path = _comment_test_yaml(bootstrap_path, platform, tier)
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    selected_entries = _select_comment_tier_entries(doc, platform=platform, tier=tier)
+    needed = _comment_collect_image_keys(selected_entries)
+    if not needed:
+        raise ValueError(f"could not identify CI image builds for {platform.upper()} tier {tier!r}")
+    return needed
+
+
+def _render_comment_tier(tier: str, bootstrap_path: Path) -> str:
+    """Upload the bootstrap image builds and the tier's Upload Pipeline step.
+
+    The Upload Pipeline step then uploads the tier YAML through the normal
+    changed-file filter. Docs-only and other bootstrap ``if`` gates that do
+    not have a PR-label escape hatch are kept. When the injected ``if`` still
+    has that label escape hatch, it is removed so the comment can select the
+    tier without the PR label.
+    """
+    platform = _get_bootstrap_platform(bootstrap_path)
+    ctx = resolve_ci_context_from_git()
+    rendered = _render_bootstrap_pipeline(
+        _load_bootstrap_steps(bootstrap_path),
+        decision=ctx.decision,
+        path=bootstrap_path,
+    )
+    doc = yaml.safe_load(rendered)
+    upload_key = f"upload-{tier}-pipeline"
+    needed_images = _comment_needed_image_keys(platform, tier, bootstrap_path)
+    upload_present = any(
+        isinstance(step, dict) and step.get("key") == upload_key for step in doc.get("steps") or []
+    )
+    kept: list[Any] = []
+    for step in doc.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        key = step.get("key")
+        if key == upload_key or (upload_present and key in needed_images):
+            kept.append(step)
+    if not ctx.decision.skip_all:
+        for step in kept:
+            # The comment stands in for the tier label. Docs-only skip_all
+            # already removed that escape hatch, so leave those ``if`` gates.
+            step.pop("if", None)
+    doc["steps"] = kept
+    return yaml.safe_dump(doc, sort_keys=False, width=4096)
 
 
 def _render_comment_job(selector: str, bootstrap_path: Path) -> str:
@@ -1215,16 +1284,34 @@ def main() -> int:
         _log(f"missing pipeline file: {path}")
         return 1
 
-    if (
-        os.environ.get("BUILDKITE_GITHUB_EVENT") == "issue_comment"
-        and path.resolve().parent in (ROOT / ".buildkite/cuda", ROOT / ".buildkite/npu")
-        and path.name == BOOTSTRAP_STEPS_FILENAME
-    ):
+    comment_event = os.environ.get("BUILDKITE_GITHUB_EVENT") == "issue_comment"
+    platform_dir = path.resolve().parent in (ROOT / ".buildkite/cuda", ROOT / ".buildkite/npu")
+    if comment_event and platform_dir and path.name == BOOTSTRAP_STEPS_FILENAME:
         try:
             rendered = _render_comment_pipeline(_comment_job_selector(_get_bootstrap_platform(path)), path)
         except (ValueError, KeyError, subprocess.CalledProcessError) as exc:
             _log(str(exc))
             return 1
+    elif comment_event and platform_dir and (tier := _comment_tier_for_test_yaml(path)) is not None:
+        try:
+            selector = _comment_job_selector(_get_bootstrap_platform(path))
+        except (ValueError, KeyError, subprocess.CalledProcessError) as exc:
+            _log(str(exc))
+            return 1
+        selected_tier = _COMMENT_TIER_ALIASES.get(selector)
+        if selected_tier == tier:
+            try:
+                rendered = _render_comment_tier_tests(
+                    tier,
+                    path,
+                    force_all=args.all,
+                    e2e_only=args.e2e,
+                )
+            except (ValueError, KeyError) as exc:
+                _log(str(exc))
+                return 1
+        else:
+            rendered = _render_pipeline(path, force_all=args.all, e2e_only=args.e2e)
     else:
         rendered = _render_pipeline(path, force_all=args.all, e2e_only=args.e2e)
     if args.upload:

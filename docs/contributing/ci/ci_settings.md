@@ -7,15 +7,22 @@ For CI levels (L1–L5) and triggers, see [Test System Overview](./test_system_o
 ## Run CUDA or NPU CI from a PR comment
 
 In the PR conversation, a commenter trusted by Buildkite can post one command
-on one line. Matching is case-sensitive. The uploader skips the PR-label and
-changed-file filters for these builds. Both pipelines continue to handle their
-regular label and schedule triggers. Retry/rebuild of an earlier Buildkite
-build is not supported from comments.
+on one line. Matching is case-sensitive. The comment selects the tier or job
+without requiring the matching PR label. A whole-tier comment build still
+applies the same changed-file filter as a PR-label upload of that tier. A
+single-job comment still skips that changed-file filter, because the comment
+names that one job. Both pipelines continue to handle their regular label and
+schedule triggers. Retry/rebuild of an earlier Buildkite build is not
+supported from comments.
 
 ### Whole tier
 
-Post the platform command plus a tier name to upload every job that tier would
-run on a PR with that label, including the required CI image builds:
+Post the platform command plus a tier name. The comment build uploads the
+same bootstrap steps as that tier's label build: the required CI image builds
+and the tier's `Upload … Pipeline` step. That upload step then uploads the
+tier YAML and applies the same changed-file filter as a PR-label upload.
+Bootstrap conditions that have no PR-label escape hatch, such as a docs-only
+skip, stay in place. The comment only stands in for the tier label.
 
 | Comment | Uploads |
 | --- | --- |
