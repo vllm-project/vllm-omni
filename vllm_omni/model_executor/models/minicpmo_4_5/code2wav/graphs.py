@@ -187,16 +187,6 @@ class HiFTGraphWrapper:
         parameter = next(token2wav.hift.parameters())
         self.device = parameter.device
         self.dtype = parameter.dtype
-        self._single_pool = None
-        self._single_stream = None
-        if (
-            self.device.type == "cuda"
-            and torch.version.hip is None
-            and 1 in capture_batch_sizes
-            and max(capture_batch_sizes) > 1
-        ):
-            self._single_pool = torch.cuda.graph_pool_handle()
-            self._single_stream = torch.cuda.Stream(device=self.device)
         enable_parallel = getattr(token2wav.hift, "enable_parallel_cuda_resblocks", None)
         if self.device.type == "cuda" and torch.version.hip is None and callable(enable_parallel):
             enable_parallel(self.device)
@@ -261,26 +251,6 @@ class HiFTGraphWrapper:
         return list(dict.fromkeys(s for s in shapes if s[0] > 0 and s not in self._legit_shapes))
 
     def capture(self):
-        if self._single_pool is None:
-            return self._capture_all()
-        try:
-            return self._capture_all()
-        except torch.OutOfMemoryError:
-            logger.info("Retrying HiFT capture with one shared workspace")
-        self._single_stream = self._single_pool = None
-        for mapping in (
-            self.graph,
-            self.static_speech_inputs,
-            self.static_cache_source_inputs,
-            self.static_magnitude_outputs,
-            self.static_phase_outputs,
-            self.static_cache_source_outputs,
-        ):
-            mapping.clear()
-        torch.accelerator.empty_cache()
-        return self._capture_all()
-
-    def _capture_all(self):
         for batch_size in self.capture_batch_sizes:
             for mel_frames, source_cache_len in zip(
                 self.capture_bucket_size,
@@ -332,15 +302,10 @@ class HiFTGraphWrapper:
             del warmup_outputs
 
             graph = _new_graph(self.device)
-            pool = (
-                self._single_pool
-                if batch_size == 1 and self._single_pool is not None
-                else current_platform.get_global_graph_pool()
-            )
             with (
                 torch.no_grad(),
                 _graph_execution_context(self.device),
-                _graph_api(self.device).graph(graph, pool=pool),
+                _graph_api(self.device).graph(graph, pool=current_platform.get_global_graph_pool()),
             ):
                 static_magnitude_output, static_phase_output, static_cache_source_output = self.graph_fn(
                     static_mel,
@@ -433,25 +398,6 @@ class HiFTGraphWrapper:
             frames for frames, cache_len in self._legit_shapes if cache_len == cache_source_len and frames >= num_frames
         ]
         return min(candidates) if candidates else None
-
-    def singleton_replay_stream(self, groups):
-        """Permit parallel HiFT only when every group will use a ready, disjoint graph pool."""
-        if getattr(self, "_single_stream", None) is None or torch.cuda.is_current_stream_capturing():
-            return None
-        sizes = {len(rows) for rows in groups.values()}
-        if 1 not in sizes or len(sizes) == 1:
-            return None
-        for (length, _, mel, source, _), rows in groups.items():
-            batch, width, cached = len(rows), length + mel[-1], source[-1]
-            key = (batch, width, cached)
-            if key in self._exact_keys and key in self.graph:
-                continue
-            if (width, cached) not in self._legit_shapes:
-                width = self._width_pad_target(width, cached)
-            bucket = min((b for b in self.capture_batch_sizes if b >= batch), default=None)
-            if (bucket, width, cached) not in self.graph:
-                return None
-        return self._single_stream
 
     def _replay_frames(self, speech_feat, cache_source, num_frames, cache_source_len, batch_size, census_width=None):
         # ``num_frames`` is the width the replay runs at (already padded on the

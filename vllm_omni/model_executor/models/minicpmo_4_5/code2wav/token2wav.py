@@ -924,35 +924,9 @@ class BatchedToken2Wav(nn.Module):
             self._cpu_prefetch_submitted_logged = True
         return True
 
-    def _abandon_cpu_prompt_future(self, key: tuple[str, str]) -> None:
-        """Drop a redundant CPU prefetch future while preserving eviction's reader wait."""
-        pending = getattr(self, "_cpu_prompt_futures", {}).pop(key, None)
-        if pending is None or pending.cancel() or pending.done():
-            return
-        abandoned = getattr(self, "_abandoned_cpu_prompt_futures", None)
-        if abandoned is None:
-            abandoned = self._abandoned_cpu_prompt_futures = {}
-        abandoned[key] = pending
-        pending.add_done_callback(lambda fut, k=key: abandoned.pop(k, None) if abandoned.get(k) is fut else None)
-
-    def _load_peer_reference(self, key):
-        peers = getattr(self, "_peer_features", None)
-        if peers is None:
-            return None
-        values = peers.read(key[0], self.speech_window.device)
-        if values is None:
-            return None
-        self._abandon_cpu_prompt_future(key)
-        features = PromptFeatures(key, *values)
-        self._prompt_features[key] = features
-        return features
-
     def _store_reference(self, key: tuple[str, str], speech_tokens, speaker_embedding, mels) -> PromptFeatures:
         feature = PromptFeatures(key, speech_tokens, speaker_embedding, mels)
         self._prompt_features[key] = feature
-        peers = getattr(self, "_peer_features", None)
-        if peers is not None:
-            peers.publish(key[0], (speech_tokens, speaker_embedding, mels))
         return feature
 
     def _store_batched_references(self, keys, codes, embeddings, prompts, up_rate: int) -> None:
@@ -962,7 +936,7 @@ class BatchedToken2Wav(nn.Module):
 
     def prepare_prompt(self, prompt_cache_id: str, prompt_wav: str) -> PromptFeatures:
         cache_key = (prompt_cache_id, prompt_wav)
-        cached = self._prompt_features.get(cache_key) or self._load_peer_reference(cache_key)
+        cached = self._prompt_features.get(cache_key)
         if cached is None:
             # The generation runner may wrap model.forward in bf16 autocast,
             # and vLLM constructs the model under a bf16 default dtype, while
@@ -1009,11 +983,7 @@ class BatchedToken2Wav(nn.Module):
 
         from .reference_audio_graph import SpeakerCudaGraph
 
-        missing = [
-            key
-            for key in dict.fromkeys(keys)
-            if key not in self._prompt_features and self._load_peer_reference(key) is None
-        ]
+        missing = [key for key in dict.fromkeys(keys) if key not in self._prompt_features]
         if not missing or maximum < 2 or self.speech_window.device.type != "cuda":
             return
         core = self._token2wav._core
@@ -1063,10 +1033,7 @@ class BatchedToken2Wav(nn.Module):
             torch.set_default_dtype(previous_dtype)
 
     def close(self) -> None:
-        """Release background reference-feature workers and peer exchange resources."""
-        peers = getattr(self, "_peer_features", None)
-        if peers is not None:
-            peers.close()
+        """Release background reference-feature workers."""
         for attr in ("_reference_frontend_workers", "_cpu_prompt_pool"):
             pool = getattr(self, attr, None)
             if pool is not None:
@@ -1076,17 +1043,13 @@ class BatchedToken2Wav(nn.Module):
     def evict_prompt(self, prompt_cache_id: str, prompt_wav: str) -> None:
         """Release all cached artifacts associated with one prompt."""
         prompt_key = (prompt_cache_id, prompt_wav)
-        peers = getattr(self, "_peer_features", None)
-        if peers is not None:
-            peers.evict(prompt_cache_id)
-        for futures_attr in ("_cpu_prompt_futures", "_abandoned_cpu_prompt_futures"):
-            pending = getattr(self, futures_attr, {}).pop(prompt_key, None)
-            if pending is not None and not pending.cancel():
-                # The caller may unlink the WAV immediately after eviction.
-                try:
-                    pending.result()
-                except Exception:
-                    logger.debug("Abandoned reference extraction failed", exc_info=True)
+        pending = getattr(self, "_cpu_prompt_futures", {}).pop(prompt_key, None)
+        if pending is not None and not pending.cancel():
+            # The caller may unlink the WAV immediately after eviction.
+            try:
+                pending.result()
+            except Exception:
+                logger.debug("Abandoned reference extraction failed", exc_info=True)
         self._prompt_features.pop(prompt_key, None)
         for cache in (getattr(self, "_active_setups", {}), self._setup_cache, self._setup_host_cache):
             for setup_key in tuple(cache):
@@ -3144,8 +3107,7 @@ class BatchedToken2Wav(nn.Module):
             )
             vocoder_groups.setdefault(key, []).append(row)
 
-        def vocode_group(shape, rows):
-            hidden_length, last_chunk, *_ = shape
+        for (hidden_length, last_chunk, *_), rows in vocoder_groups.items():
             group_states = [states[row] for row in rows]
             old_mel = self._hift_cache_batch(group_states, "mel")
             old_source = self._hift_cache_batch(group_states, "source")
@@ -3211,28 +3173,5 @@ class BatchedToken2Wav(nn.Module):
                         for name, value in next_hift.items()
                     },
                 )
-
-        wrapper = getattr(self, "hift_graph_wrapper", None)
-        side = wrapper.singleton_replay_stream(vocoder_groups) if isinstance(wrapper, HiFTGraphWrapper) else None
-        if side is None:
-            for shape, rows in vocoder_groups.items():
-                vocode_group(shape, rows)
-        else:
-            main = torch.cuda.current_stream(chunk_mel.device)
-            side.wait_stream(main)
-            try:
-                for shape, rows in vocoder_groups.items():
-                    if len(rows) > 1:
-                        vocode_group(shape, rows)
-                        continue
-                    with torch.cuda.stream(side):
-                        vocode_group(shape, rows)
-                        row = rows[0]
-                        audios[row].record_stream(main)
-                        if next_states[row] is not states[row]:
-                            for value in next_states[row].hift_cache.values():
-                                value.record_stream(main)
-            finally:
-                main.wait_stream(side)
 
         return self._require_complete_ragged_outputs(audios, next_states)

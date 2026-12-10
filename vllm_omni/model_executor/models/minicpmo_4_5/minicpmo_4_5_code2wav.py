@@ -2066,18 +2066,6 @@ class MiniCPMO45Code2Wav(nn.Module):
             cfm_float16=read_bool_flag(extra, "cfm_float16", False),
             watchdog=self._watchdog,
         )
-        if (
-            current_omni_platform.is_cuda()
-            and getattr(getattr(token2wav, "_core", None), "_s3_cuda_graph", None) is not None
-        ):
-            from .code2wav.peer_features import PeerFeatures
-            from .code2wav.reference_audio_graph import SpeakerCudaGraph
-
-            if isinstance(token2wav._core._spk_model, SpeakerCudaGraph):
-                profile = (self._model_revision, self._tf32_mode, self._ref_max_seconds, token2wav.float16)
-                self.backend._peer_features = PeerFeatures.for_engine(
-                    self.model_path, profile, self._runtime_prompt_cache_size
-                )
         wrapper = self.backend._whole_euler_graph_wrapper
         inactive_reason = self._npu_cross_reference_inactive_reason()
         if wrapper is not None:
