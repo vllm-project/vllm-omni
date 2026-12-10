@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -10,6 +11,9 @@ from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
 from vllm_omni.config.stage_config import resolve_deploy_yaml
 from vllm_omni.model_executor.models.lfm3_audio.model import _TIED_DEPTH_HEAD, Lfm3AudioForConditionalGeneration
+from vllm_omni.model_executor.models.lfm3_audio.processing import Lfm3AudioProcessingInfo
+from vllm_omni.model_executor.models.lfm3_omni import processing
+from vllm_omni.model_executor.models.lfm3_omni.processing import Lfm3OmniProcessingInfo
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -104,3 +108,29 @@ def test_checkpoint_config_wins_over_the_vllm_one(tmp_path, model_type, architec
         f'    model_type = "{model_type}"\n'
     )
     assert type(get_config(str(tmp_path), trust_remote_code=True)).__name__ == "CheckpointConfig"
+
+
+@pytest.mark.parametrize(
+    ("info_cls", "module", "name"),
+    [
+        (Lfm3OmniProcessingInfo, "processing_lfm3_omni", "Lfm3OmniProcessor"),
+        (Lfm3AudioProcessingInfo, "processing_lfm3_audio", "Lfm3AudioProcessor"),
+    ],
+)
+def test_processor_comes_from_the_checkpoint(monkeypatch, info_cls, module, name):
+    # vLLM registers its own class under the checkpoint's processor name and
+    # picks it whenever the caller names no class.
+    checkpoint_cls = type(name, (), {})
+    loaded = []
+
+    def reference_module(model_config, *reference):
+        loaded.append(reference)
+        return SimpleNamespace(**{name: checkpoint_cls})
+
+    monkeypatch.setattr(processing, "reference_module", reference_module)
+    info = info_cls.__new__(info_cls)
+    info.ctx = SimpleNamespace(model_config=None, get_hf_processor=lambda typ, **kwargs: (typ, kwargs))
+
+    assert info.get_hf_processor(num_frames=4) == (checkpoint_cls, {"num_frames": 4})
+    assert info.get_hf_processor() == (checkpoint_cls, {})
+    assert loaded == [(module, name)]
