@@ -10,6 +10,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 import torch.nn as nn
+from vllm.utils.mem_utils import GiB_bytes
 
 import vllm_omni.diffusion.diffusion_engine as diffusion_engine_module
 import vllm_omni.diffusion.torch_tweak as torch_tweak_module
@@ -20,6 +21,8 @@ from vllm_omni.diffusion.forward_context import get_forward_context
 from vllm_omni.diffusion.request import DUMMY_DIFFUSION_REQUEST_ID
 from vllm_omni.diffusion.torch_tweak import TorchTweakModules, TorchTweakSettings, tune_with_torch_tweak
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
+
+CPU = torch.device("cpu")
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -43,6 +46,7 @@ class _FakeTunedModule:
     def __init__(self, pending_shapes: int = 0, error: Exception | None = None) -> None:
         self.pending_shapes = pending_shapes
         self.untuned_depth = 0
+        self.resets = 0
         self._error = error
 
     def tune_pending(self, max_shapes: int) -> int:
@@ -52,6 +56,10 @@ class _FakeTunedModule:
         self.pending_shapes -= 1
         return 1
 
+    def reset(self) -> None:
+        self.resets += 1
+        self.pending_shapes = 0
+
     @contextmanager
     def untuned(self):
         self.untuned_depth += 1
@@ -59,6 +67,18 @@ class _FakeTunedModule:
             yield
         finally:
             self.untuned_depth -= 1
+
+
+@pytest.fixture(autouse=True)
+def free_memory(monkeypatch) -> list[int]:
+    """The free device memory in bytes that each later read returns, the last value repeating."""
+    readings = [64 * GiB_bytes]
+    platform = torch_tweak_module.current_omni_platform
+    monkeypatch.setattr(platform, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        platform, "get_free_memory", lambda device=None: readings.pop(0) if len(readings) > 1 else readings[0]
+    )
+    return readings
 
 
 @pytest.fixture
@@ -117,7 +137,7 @@ def test_attention_schedule_is_rejected(on_xpu):
     od_config.diffusion_attention_schedule = object()
 
     with pytest.raises(ValueError, match="diffusion_attention_schedule"):
-        tune_with_torch_tweak(_Pipeline(), od_config, torch.device("cpu"))
+        tune_with_torch_tweak(_Pipeline(), od_config, CPU)
 
 
 @pytest.mark.parametrize(
@@ -156,6 +176,8 @@ def test_conflicting_stage_features_are_rejected(on_xpu, od_config_kwargs, messa
         ({"modules": [1]}, "modules"),
         ({"modules": "transformer"}, "modules"),
         ({"modules": []}, "modules"),
+        ({"min_free_memory_gib": -1}, "min_free_memory_gib"),
+        ({"min_free_memory_gib": 4, "tune_on_call": True}, "min_free_memory_gib"),
     ],
 )
 def test_invalid_settings_are_rejected(torch_tweak, message):
@@ -271,7 +293,7 @@ def test_torch_tweak_keeps_mixfusion_requests_dense():
     from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 
     worker = object.__new__(DiffusionWorker)
-    worker.model_runner = _runner(TorchTweakModules({}))
+    worker.model_runner = _runner(TorchTweakModules({}, CPU))
     worker.model_runner.pipeline = _Pipeline()
 
     [capability] = worker.get_mixfusion_capabilities()
@@ -285,7 +307,7 @@ def test_pipeline_without_declared_modules_needs_the_modules_setting(on_xpu, eag
     pipeline._torch_tweak_modules = ()
 
     with pytest.raises(ValueError, match="declares no Torch Tweak modules"):
-        tune_with_torch_tweak(pipeline, _config(), torch.device("cpu"))
+        tune_with_torch_tweak(pipeline, _config(), CPU)
 
 
 def test_tuned_forward_keeps_the_signature(on_xpu, eager_torch_tweak):
@@ -311,7 +333,7 @@ def test_tuned_forward_keeps_the_module_hooks(on_xpu, eager_torch_tweak):
 
 def test_tune_one_tunes_the_first_module_with_a_waiting_shape():
     unet, vae = _FakeTunedModule(pending_shapes=1), _FakeTunedModule(pending_shapes=1)
-    tuned = TorchTweakModules({"unet": unet, "vae.decode": vae})
+    tuned = TorchTweakModules({"unet": unet, "vae.decode": vae}, CPU)
 
     assert tuned.tune_one() == 1
     assert (unet.pending_shapes, vae.pending_shapes) == (0, 1)
@@ -320,12 +342,41 @@ def test_tune_one_tunes_the_first_module_with_a_waiting_shape():
 
 def test_a_module_whose_tuning_fails_is_stopped():
     broken, vae = _FakeTunedModule(pending_shapes=1, error=RuntimeError("boom")), _FakeTunedModule(pending_shapes=1)
-    tuned = TorchTweakModules({"unet": broken, "vae.decode": vae})
+    tuned = TorchTweakModules({"unet": broken, "vae.decode": vae}, CPU)
 
     assert tuned.tune_one() == 1
     assert tuned.tune_one() == 0
     assert vae.pending_shapes == 0
     assert (broken.untuned_depth, vae.untuned_depth) == (1, 0)
+
+
+def test_tuning_stops_below_the_free_memory_floor(free_memory):
+    unet = _FakeTunedModule(pending_shapes=2)
+    tuned = TorchTweakModules({"unet": unet}, CPU, min_free_bytes=4 * GiB_bytes)
+    free_memory[:] = [3 * GiB_bytes]
+
+    assert tuned.tune_one() == 0
+    assert unet.pending_shapes == 2
+    assert unet.untuned_depth == 1
+
+
+def test_a_tune_that_leaves_too_little_memory_resets_the_module(free_memory):
+    unet, vae = _FakeTunedModule(pending_shapes=2), _FakeTunedModule(pending_shapes=1)
+    tuned = TorchTweakModules({"unet": unet, "vae.decode": vae}, CPU, min_free_bytes=4 * GiB_bytes)
+    free_memory[:] = [10 * GiB_bytes, 3 * GiB_bytes, 10 * GiB_bytes]
+
+    assert tuned.tune_one() == 1
+    assert unet.resets == 1
+    assert tuned.tune_one() == 0
+    assert vae.pending_shapes == 0
+
+
+def test_the_free_memory_floor_reaches_the_modules(on_xpu, monkeypatch):
+    tt = pytest.importorskip("torch_tweak.torch")
+    monkeypatch.setattr(tt, "OnlineTunedModule", lambda module, name, **kwargs: _FakeTunedModule(pending_shapes=1))
+    tuned = _tune(_Pipeline(), min_free_memory_gib=100)
+
+    assert tuned.tune_one() == 0
 
 
 def _runner(torch_tweak: TorchTweakModules | None) -> DiffusionModelRunner:
@@ -346,7 +397,7 @@ def _runner(torch_tweak: TorchTweakModules | None) -> DiffusionModelRunner:
 )
 def test_warmup_requests_run_untuned(request_ids, untuned):
     module = _FakeTunedModule()
-    runner = _runner(TorchTweakModules({"transformer": module}))
+    runner = _runner(TorchTweakModules({"transformer": module}, CPU))
 
     with runner._untuned_for_warmup(request_ids):
         assert module.untuned_depth == int(untuned)
@@ -360,7 +411,7 @@ def test_runner_tunes_inside_a_forward_context():
             seen.append(get_forward_context().omni_diffusion_config)
             return super().tune_pending(max_shapes)
 
-    runner = _runner(TorchTweakModules({"transformer": _Module(pending_shapes=1)}))
+    runner = _runner(TorchTweakModules({"transformer": _Module(pending_shapes=1)}, CPU))
 
     assert runner.tune_torch_tweak() == 0
     assert seen == [runner.od_config]

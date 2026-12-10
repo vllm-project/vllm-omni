@@ -15,6 +15,8 @@ Startup warm-up and memory profiling requests never tune their shapes.
 It defaults to the modules in the pipeline's ``_torch_tweak_modules``.
 ``max_active_shapes``, ``max_active_weight_copies``, and ``max_pending_shapes`` pass to every
 tuned module and default to the Torch Tweak defaults.
+Each idle tune logs the free device memory before and after it. With ``min_free_memory_gib`` set,
+tuning stops until restart once less memory is free, and a module whose tune leaves less is reset to eager.
 The selections are shared through ``TORCH_TWEAK_CACHE_DIR``, so a restarted server restores them.
 """
 
@@ -29,6 +31,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn as nn
 from vllm.logger import init_logger
+from vllm.utils.mem_utils import GiB_bytes, format_gib
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
@@ -53,6 +56,7 @@ class TorchTweakSettings:
     max_active_shapes: int | None = None
     max_active_weight_copies: int | None = None
     max_pending_shapes: int | None = None
+    min_free_memory_gib: float | None = None
 
     @classmethod
     def from_config(cls, od_config: OmniDiffusionConfig) -> "TorchTweakSettings | None":
@@ -78,10 +82,14 @@ class TorchTweakSettings:
             raise ValueError(f"Torch Tweak modules must be a list of names, got {self.modules}")
         if not isinstance(self.tune_on_call, bool):
             raise ValueError(f"Torch Tweak tune_on_call must be a bool, got {self.tune_on_call!r}")
-        if isinstance(self.idle_seconds, bool) or not (
-            isinstance(self.idle_seconds, int | float) and math.isfinite(self.idle_seconds) and self.idle_seconds > 0
-        ):
+        if not _is_positive_number(self.idle_seconds):
             raise ValueError(f"Torch Tweak idle_seconds must be a positive number, got {self.idle_seconds!r}")
+        if self.min_free_memory_gib is not None and not _is_positive_number(self.min_free_memory_gib):
+            raise ValueError(
+                f"Torch Tweak min_free_memory_gib must be a positive number, got {self.min_free_memory_gib!r}"
+            )
+        if self.min_free_memory_gib is not None and self.tune_on_call:
+            raise ValueError("Torch Tweak checks min_free_memory_gib only when it tunes idle, not with tune_on_call")
         for name in _MODULE_LIMITS:
             value = getattr(self, name)
             if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
@@ -91,6 +99,10 @@ class TorchTweakSettings:
     def idle_tuning_seconds(self) -> float | None:
         """Seconds without work before the engine tunes a waiting shape, or None when calls tune."""
         return None if self.tune_on_call else self.idle_seconds
+
+
+def _is_positive_number(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int | float) and math.isfinite(value) and value > 0
 
 
 class _Method(nn.Module):
@@ -108,8 +120,15 @@ class _Method(nn.Module):
 class TorchTweakModules:
     """The tuned methods of one pipeline, by target name in `modules` order."""
 
-    def __init__(self, modules: "dict[str, OnlineTunedModule]") -> None:
+    def __init__(
+        self,
+        modules: "dict[str, OnlineTunedModule]",
+        device: torch.device,
+        min_free_bytes: int | None = None,
+    ) -> None:
         self._modules = modules
+        self._device = device
+        self._min_free_bytes = min_free_bytes
         self._stopped: set[str] = set()
         self._stopped_scopes = ExitStack()
 
@@ -131,6 +150,16 @@ class TorchTweakModules:
         for name, module in self._modules.items():
             if name in self._stopped or not module.pending_shapes:
                 continue
+            free_before = self._free_bytes()
+            if self._below_floor(free_before):
+                logger.warning(
+                    "Torch Tweak stops tuning until restart: %s GiB free is below min_free_memory_gib. "
+                    "Lower max_active_shapes or max_active_weight_copies to leave more.",
+                    format_gib(free_before),
+                )
+                for stopped in self._modules:
+                    self._stop(stopped)
+                break
             start = time.monotonic()
             try:
                 module.tune_pending(max_shapes=1)
@@ -141,13 +170,24 @@ class TorchTweakModules:
                     exc_info=True,
                 )
                 self._stop(name)
-            else:
-                logger.info(
-                    "Torch Tweak tuned a shape of %s in %.1f s. %d shapes wait.",
+                break
+            free_after = self._free_bytes()
+            logger.info(
+                "Torch Tweak tuned a shape of %s in %.1f s. %d shapes wait. Free memory %s GiB before, %s GiB after.",
+                name,
+                time.monotonic() - start,
+                module.pending_shapes,
+                format_gib(free_before),
+                format_gib(free_after),
+            )
+            if self._below_floor(free_after):
+                logger.warning(
+                    "Torch Tweak resets %s to eager: %s GiB free is below min_free_memory_gib.",
                     name,
-                    time.monotonic() - start,
-                    module.pending_shapes,
+                    format_gib(free_after),
                 )
+                module.reset()
+                self._stop(name)
             break
         return self.pending_shapes
 
@@ -155,6 +195,13 @@ class TorchTweakModules:
         if name not in self._stopped:
             self._stopped.add(name)
             self._stopped_scopes.enter_context(self._modules[name].untuned())
+
+    def _free_bytes(self) -> int:
+        current_omni_platform.empty_cache()
+        return current_omni_platform.get_free_memory(self._device)
+
+    def _below_floor(self, free_bytes: int) -> bool:
+        return self._min_free_bytes is not None and free_bytes < self._min_free_bytes
 
 
 def tune_with_torch_tweak(
@@ -211,7 +258,8 @@ def tune_with_torch_tweak(
         "on the first call with each shape" if settings.tune_on_call else "when the engine is idle",
         limits or "at their defaults",
     )
-    return TorchTweakModules(tuned)
+    min_free_bytes = None if settings.min_free_memory_gib is None else int(settings.min_free_memory_gib * GiB_bytes)
+    return TorchTweakModules(tuned, device, min_free_bytes)
 
 
 def _resolve_method(pipeline: nn.Module, target: str) -> tuple[nn.Module, str] | None:
