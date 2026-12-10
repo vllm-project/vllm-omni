@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -62,6 +63,75 @@ def dockerfile_text() -> str:
     return DOCKERFILE.read_text()
 
 
+DOCKERFILE_INSTRUCTIONS = {
+    "FROM",
+    "RUN",
+    "CMD",
+    "LABEL",
+    "MAINTAINER",
+    "EXPOSE",
+    "ENV",
+    "ADD",
+    "COPY",
+    "ENTRYPOINT",
+    "VOLUME",
+    "USER",
+    "WORKDIR",
+    "ARG",
+    "ONBUILD",
+    "STOPSIGNAL",
+    "HEALTHCHECK",
+    "SHELL",
+}
+_HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+
+
+def dockerfile_instruction_tokens(text: str) -> list[tuple[int, str]]:
+    """Return (line number, instruction) for each Dockerfile instruction.
+
+    A heredoc body is not an instruction. Lines after the heredoc terminator
+    start a new instruction, so a shell ``&&`` left there is reported.
+    """
+    lines = text.splitlines()
+    i = 0
+    found: list[tuple[int, str]] = []
+    while i < len(lines):
+        raw = lines[i]
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        start = i + 1
+        logical = raw
+        while (
+            logical.rstrip().endswith("\\")
+            and not _HEREDOC.search(logical)
+            and i + 1 < len(lines)
+        ):
+            i += 1
+            logical += "\n" + lines[i]
+        token = stripped.split()[0]
+        for match in _HEREDOC.finditer(logical):
+            delim = match.group(2)
+            i += 1
+            while i < len(lines) and lines[i] != delim and lines[i].strip() != delim:
+                i += 1
+        found.append((start, token))
+        i += 1
+    return found
+
+
+def reject_unknown_dockerfile_instructions(text: str) -> None:
+    unknown = [
+        (line, token)
+        for line, token in dockerfile_instruction_tokens(text)
+        if token.upper() not in DOCKERFILE_INSTRUCTIONS
+    ]
+    if unknown:
+        detail = ", ".join(f"line {line}: {token}" for line, token in unknown)
+        raise ValueError(f"SGLang Diffusion NPU Dockerfile has unknown instruction: {detail}")
+
+
 def validate_dockerfile(text: str) -> str:
     """Return the Docker Hub lock. The BuildKit pull uses the NJU mirror of it."""
     pin = ""
@@ -95,6 +165,7 @@ def validate_dockerfile(text: str) -> str:
     present = [item for item in forbidden if item in text]
     if present or "910" in text:
         raise ValueError("SGLang Diffusion NPU Dockerfile pulls the wrong base or installs sglang-omni")
+    reject_unknown_dockerfile_instructions(text)
     return pin
 
 

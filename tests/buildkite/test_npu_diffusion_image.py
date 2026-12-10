@@ -59,6 +59,16 @@ def test_dockerfile_locks_official_a3_and_checks_diffusion(builder):
     broken = text.replace("import sglang.multimodal_gen", "import sglang.srt")
     with pytest.raises(ValueError, match="missing"):
         builder.validate_dockerfile(broken)
+    # BuildKit ends the RUN at the heredoc terminator. A following shell "&&"
+    # is then parsed as a new instruction.
+    after_heredoc = text.replace(
+        "PY\nRUN python3 -m pip install --no-deps",
+        "PY\n    && python3 -m pip install --no-deps",
+        1,
+    )
+    assert after_heredoc != text
+    with pytest.raises(ValueError, match="unknown instruction"):
+        builder.validate_dockerfile(after_heredoc)
 
 
 def test_build_pulls_the_nju_mirror_and_skips_sglang_omni(builder, tmp_path, monkeypatch):
