@@ -482,16 +482,14 @@ class Ming3ModelState(OmniModelState, MambaHybridModelState):
             failed_out = failed if whole else failed_out.index_copy(0, group_rows, failed)
             live = active & finite
             maximum = self.max_steps.index_select(0, slots)
-            halt = (
-                (count >= maximum)
-                | ((count >= self.min_steps.index_select(0, slots)) & (stop_probs > self._threshold))
-                | ~finite
-            )
+            natural_stop = (count >= self.min_steps.index_select(0, slots)) & (stop_probs > self._threshold)
+            limit_stop = (count >= maximum) & ~natural_stop
+            halt = limit_stop | natural_stop | ~finite
             if self._step_vae is not None:
                 self.decode_limit.index_copy_(
                     0,
                     slots,
-                    torch.where(live & (count >= maximum), maximum, self.decode_limit.index_select(0, slots)),
+                    torch.where(live & limit_stop, maximum, self.decode_limit.index_select(0, slots)),
                 )
                 # Halting rows continue for their flush step and stop there.
                 drain = self.draining.index_select(0, slots)

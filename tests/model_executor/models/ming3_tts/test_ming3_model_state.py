@@ -234,8 +234,8 @@ def test_single_stage_rows_drain_one_step_before_stopping():
 
 
 @pytest.mark.parametrize("maximum", [250, 800])
-@pytest.mark.parametrize("limited", [False, True])
-def test_final_audio_distinguishes_stop_head_from_decode_limit(maximum, limited):
+@pytest.mark.parametrize("limited,stop_offset", [(False, -1), (False, 0), (True, 0)])
+def test_final_audio_distinguishes_stop_head_from_decode_limit(maximum, limited, stop_offset):
     from vllm_omni.model_executor.models.ming3_tts.constants import KEY_DECODE_LIMIT_REACHED
 
     state = _state(1, {1.0: 0.1 if limited else 0.9}, max_steps=maximum)
@@ -245,7 +245,7 @@ def test_final_audio_distinguishes_stop_head_from_decode_limit(maximum, limited)
     state._samples_per_latent = 8
     state._vae_positions = torch.zeros(1, dtype=torch.long)
     state._sample_rate = torch.tensor(44100)
-    final_latent = maximum if limited else maximum - 1
+    final_latent = maximum + stop_offset
     for step in (final_latent, final_latent + 1):
         batch = _batch([0], computed=[step + 8], scheduled=[1], prompt_len=[10], seq_lens=[step + 9])
         tokens, _ = _run(state, batch, _hidden([1.0]), [10])
@@ -255,6 +255,7 @@ def test_final_audio_distinguishes_stop_head_from_decode_limit(maximum, limited)
         if step == final_latent:
             assert tokens.tolist() == [CONTINUE]
             assert KEY_DECODE_LIMIT_REACHED not in output
+            state.llm.stop_probs[1.0] = 0.9 if limited else 0.1
         else:
             assert tokens.tolist() == [STOP]
             assert output[KEY_DECODE_LIMIT_REACHED].item() == (maximum if limited else 0)
