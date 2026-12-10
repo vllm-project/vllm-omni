@@ -214,7 +214,7 @@
         "seed_tts_wer_eval": false,
         "baseline": {
           "H100": {
-            "mean_audio_ttfp_ms": 81.860249,
+            "mean_audio_ttfp_ms": 78.0408,
             "mean_audio_rtf": 0.104124
           }
         }
@@ -282,7 +282,7 @@
         "seed_tts_wer_eval": false,
         "baseline": {
           "H100": {
-            "mean_audio_ttfp_ms": 239.428389,
+            "mean_audio_ttfp_ms": 231.0731,
             "mean_audio_rtf": 0.253342
           }
         }
@@ -350,7 +350,7 @@
         "seed_tts_wer_eval": false,
         "baseline": {
           "H100": {
-            "mean_audio_ttfp_ms": 387.581494,
+            "mean_audio_ttfp_ms": 373.6178,
             "mean_audio_rtf": 0.386904
           }
         }
@@ -421,8 +421,8 @@
         "seed_tts_wer_eval": true,
         "baseline": {
           "H100": {
-            "mean_audio_ttfp_ms": 920.078796,
-            "mean_audio_rtf": 0.716174
+            "mean_audio_ttfp_ms": 678.0137,
+            "mean_audio_rtf": 0.7113
           }
         }
       }
