@@ -34,8 +34,8 @@ also provided.
 Seed-TTS optimization settings are included in the default
 [`minicpmo_4_5.yaml`](../../vllm_omni/deploy/minicpmo_4_5.yaml)
 deployment. It places all three stages and two Code2Wav replicas
-on logical GPU 0, enables grouped reference setup and Flow FP16, and disables
-Thinker prefix caching for ngram speculation. Measurements used private CUDA
+on logical GPU 0, enables grouped reference setup and Flow FP16, and keeps
+Thinker prefix caching disabled in Duplex mode. Measurements used private CUDA
 MPS and one large-memory L20X; performance on other GPU models requires validation.
 The CUDA profile also drops unused upstream CFM attention buffers before
 placing Code2Wav on the device; its batched backend owns the active caches.
@@ -148,7 +148,7 @@ dependencies and set the evaluation devices to match your GPU visibility.
     - Default single-GPU compatibility layout (auto-loaded):
     [`vllm_omni/deploy/minicpmo_4_5.yaml`](../../vllm_omni/deploy/minicpmo_4_5.yaml)
     - Recommended 2-GPU continuous-batching layout:
-    [`vllm_omni/deploy/minicpmo_4_5_2gpu.yaml`](../../vllm_omni/deploy/minicpmo_4_5_2gpu.yaml),
+    [`vllm_omni/deploy/minicpmo_4_5_2device.yaml`](../../vllm_omni/deploy/minicpmo_4_5_2device.yaml),
     - 3-GPU layout:
     [`vllm_omni/deploy/minicpmo_4_5_3gpu.yaml`](../../vllm_omni/deploy/minicpmo_4_5_3gpu.yaml)
     - 8x RTX 4090 layout:
@@ -189,18 +189,17 @@ The default CUDA deployment runs all three stages on Model Runner V2. The
 Talker uses FlashAttention and decodes up to sixteen codec frames per K-step.
 `minicpmo_4_5_turn.yaml` inherits these settings for ordinary HTTP serving.
 
-CUDA turn serving inherits Thinker ngram speculation and disabled prefix
-caching, and passes the completed Thinker payload to the Talker. The Talker
+CUDA Turn enables Thinker Ngram and native KV prefix caching. It passes the
+completed Thinker payload to the Talker. The Talker
 streams codec chunks to Code2Wav. Model Runner V2 is the only supported runner
 with vLLM 0.34.
 
-Stage-0 speculative decoding (including n-gram) cannot be combined with the
-stage-output prefix cache. Existing CUDA turn overlays that enable speculation
-must also set stage 0 `enable_prefix_caching: false` under `platforms.cuda`;
-otherwise initialization raises an error asking to disable prefix caching.
-Setting it only at stage level does not override an explicit platform entry.
+With speculation enabled, the Thinker reuses only native KV blocks. Removing
+stage-0 speculation also enables caching of Thinker outputs when prefix caching
+is on. To disable both caches, set stage 0 `enable_prefix_caching: false` under
+`platforms.cuda`.
 
-The output cache also needs host RAM: its persistent CPU mirror has the same
+The stage-output cache also needs host RAM: its persistent CPU mirror has the same
 number of blocks as the Thinker KV pool, with no independent block limit.
 It stores hidden states, `latent`, token ids and positions. Temporary GPU rows
 awaiting a host copy use a 512 MiB flush threshold, not a hard allocation cap.
@@ -213,9 +212,16 @@ before enabling large Thinker KV pools or increasing concurrency.
 MiniCPM-o 4.5 now requires the three-stage topology: the Talker owns
 request-local codec generation and Code2Wav owns waveform state and
 reference-voice prompt features. `minicpmo_4_5.yaml` remains the stable
-single-GPU entry point; `minicpmo_4_5_2gpu.yaml` is the recommended
+single-GPU entry point; `minicpmo_4_5_2device.yaml` is the recommended
 two-GPU profile. The removed fused two-stage implementation is not retained as
 a fallback because it would duplicate state machines and correctness paths.
+
+Update launch scripts that used the former `2gpu` filename to the `2device`
+path above. For streaming text and audio requests on CUDA and Ascend, Turn
+returns Thinker text deltas while preserving the full Talker input. Client
+TTFT measures the first text delta in Turn and the completed Thinker text in
+Duplex. Compare TTFT within the same mode and use audio TTFP for the first
+audio packet.
 
 ### Graph execution
 
@@ -292,7 +298,7 @@ The deploy config is auto-loaded by the model registry — no
 For the recommended two-GPU layout, add:
 
 ```bash
---deploy-config vllm_omni/deploy/minicpmo_4_5_2gpu.yaml
+--deploy-config vllm_omni/deploy/minicpmo_4_5_2device.yaml
 ```
 
 #### Performance comparison

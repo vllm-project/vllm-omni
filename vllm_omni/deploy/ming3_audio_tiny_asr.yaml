@@ -29,8 +29,6 @@ stages:
     async_scheduling: true
     enable_prefix_caching: true
     enable_chunked_prefill: true
-    engine_extras:
-      mamba_cache_mode: align
     additional_config:
       ming3_audio_encoder_graph:
         num_streams: 4

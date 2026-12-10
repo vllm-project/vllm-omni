@@ -7,6 +7,7 @@
 # https://github.com/feifeibear/long-context-attention/blob/main/yunchang/attention/layer.py
 
 
+import dataclasses
 import functools
 import itertools
 import json
@@ -23,7 +24,8 @@ from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.torch_utils import direct_register_custom_op
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheSpec
+from vllm.v1.kv_cache_interface import AttentionSpec as NativeAttentionSpec
+from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionBackend,
@@ -74,7 +76,7 @@ from vllm_omni.diffusion.mixfusion.packed_attention import (
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
-    from vllm_omni.diffusion.data import AttentionScheduleConfig, AttentionSpec, OmniDiffusionConfig
+    from vllm_omni.diffusion.data import AttentionScheduleConfig, OmniDiffusionConfig
 
 logger = init_logger(__name__)
 
@@ -420,6 +422,20 @@ def _try_extract_layer_index(prefix: str) -> int | None:
         return None
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class DiffusionFullAttentionSpec(NativeAttentionSpec):
+    """Full-attention geometry for an opted-in diffusion layer.
+
+    Upstream removed ``FullAttentionSpec`` when the allocation policy moved
+    out of ``KVCacheSpec`` (upstream #61452, pin eff4de9be3). The diffusion
+    paged-attention adapter still keys per-layer causality off
+    ``non_causal`` (``paged_attention_adapter`` reads it via getattr), so the
+    flag lives on this omni-local extension of the plain attention spec.
+    """
+
+    non_causal: bool = False
+
+
 @dataclass(frozen=True)
 class ScheduleCandidate:
     """A pre-constructed per-profile attention candidate.
@@ -464,6 +480,7 @@ class Attention(nn.Module):
 
     _scheduler_paged_kv = False
     _has_custom_attention = False
+    _has_spec_quantization = False
     # Whether this layer saw a schedule at construction. Attention can be built with no current
     # diffusion config, and such a layer legitimately prepares no candidates, so startup
     # validation must not report it as a missing profile.
@@ -911,7 +928,7 @@ class Attention(nn.Module):
         # carried per layer.
         with set_current_vllm_config(vllm_config):
             assert_backend_layout_supported(vllm_config, self.attn_backend)
-        return FullAttentionSpec(
+        return DiffusionFullAttentionSpec(
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_size,
@@ -938,13 +955,15 @@ class Attention(nn.Module):
         if config is None or self._has_custom_attention:
             return
         assert self.attn_backend is not None
-        dtype = getattr(config, "diffusion_kv_cache_dtype", None)
-        if dtype == "auto":
-            dtype = None
+        global_dtype = getattr(config, "diffusion_kv_cache_dtype", None)
+        if global_dtype == "auto":
+            global_dtype = None
+        spec_precision = self._spec_quant_precision(self.attn_spec)
+        dtype = spec_precision or global_dtype
         parallel_config = getattr(config, "parallel_config", None)
         ring_degree = getattr(parallel_config, "ring_degree", 1)
         if dtype and dtype != "float":
-            if ring_degree > 1:
+            if ring_degree > 1 and not self._explicit_cross_contract and not self.skip_sequence_parallel:
                 raise ValueError(
                     "KV quantization is not compatible with ring attention "
                     "(ring_degree > 1). Ring kernels do not propagate quantization descale "
@@ -955,13 +974,28 @@ class Attention(nn.Module):
                 raise ValueError(
                     f"Attention backend {self.attn_backend.get_name()} does not support "
                     f"kv_cache_dtype={dtype!r} on {platform_key}. Select a compatible "
-                    "backend or set diffusion_kv_cache_dtype='auto'."
+                    "backend or disable attention quantization."
                 )
-        self._kv_cache_dtype = dtype
+        self._kv_cache_dtype = global_dtype
         self._kv_cache_skip_steps = getattr(config, "diffusion_kv_cache_skip_step_indices", None)
         self._kv_cache_skip_layers = getattr(config, "diffusion_kv_cache_skip_layer_indices", None)
         if self._kv_cache_skip_layers and self.layer_idx is None and not self._disable_kv_quant:
             raise ValueError("Attention quantization skip_layers requires a parseable transformer block index.")
+        self._has_spec_quantization = spec_precision is not None or any(
+            self._spec_quant_precision(candidate.spec) is not None for candidate in self._schedule_candidates.values()
+        )
+        if self._scheduler_paged_kv and self.paged_kv_cache_role is not None and self._has_spec_quantization:
+            raise ValueError(
+                "quant.precision is not supported on Scheduler-managed paged KV layers: "
+                "forward_paged does not apply the attention quantization policy. "
+                "Remove quant.precision from this layer's attention spec and schedule profiles, "
+                "or use diffusion_kv_mode='dense_legacy'."
+            )
+
+    @staticmethod
+    def _spec_quant_precision(spec: "AttentionSpec | BlockSparseAttentionSpec | None") -> str | None:
+        """Read only the spec's explicit precision, independent of the global policy."""
+        return spec.quant.precision if isinstance(spec, AttentionSpec) and spec.quant is not None else None
 
     def _should_apply_kv_cache_quant(self) -> bool:
         if self.attention_execution.strategy_enabled:
@@ -986,6 +1020,8 @@ class Attention(nn.Module):
         so capability checks can gate on the same policy.
         """
         dtype = getattr(self, "_kv_cache_dtype", None)
+        if self._has_spec_quantization:
+            dtype = self._spec_quant_precision(self.effective_attention()[2]) or dtype
         if dtype in (None, "float", "auto"):
             return None
         if getattr(self, "_disable_kv_quant", False) or not self._should_apply_kv_cache_quant():
@@ -2079,6 +2115,7 @@ def validate_attention_schedule_candidates(model: nn.Module, od_config: "OmniDif
       forward runs the native implementation bound to the baseline, so a candidate must support
       paged KV and match the baseline backend, explicit selection and backend kwargs;
     * KV-cache quantization: ``_init_kv_cache_quantization`` probes the baseline impl only;
+      candidates must support their resolved precision, and explicit ``quant.precision`` cannot use ring;
     * SP auto-pad: the pad-time mask probe checks only the baseline, so when the model masks SP
       padding (``mask_sp_padding``), a self-attention layer in a component that plans auto_pad
       needs mask-capable candidates;
@@ -2098,12 +2135,9 @@ def validate_attention_schedule_candidates(model: nn.Module, od_config: "OmniDif
         return 0
 
     profiles = tuple(sorted(schedule.profiles))
-    kv_dtype = od_config.diffusion_kv_cache_dtype
-    if kv_dtype in ("auto", "float"):
-        # The baseline guard treats both as "no quantization" (see _init_kv_cache_quantization,
-        # which probes only `if dtype and dtype != "float"`). Probing them here would reject a
-        # configuration that loads fine without a schedule.
-        kv_dtype = None
+    global_kv_dtype = od_config.diffusion_kv_cache_dtype
+    if global_kv_dtype in ("auto", "float"):
+        global_kv_dtype = None
     platform_key = current_omni_platform.device_name
     sp_size = od_config.parallel_config.sequence_parallel_size
     # mask_sp_padding turns on the SP padding mask in Wan2.2 T2V, I2V and VACE; without it, padded tokens are unmasked.
@@ -2136,6 +2170,8 @@ def validate_attention_schedule_candidates(model: nn.Module, od_config: "OmniDif
         for name in profiles:
             record = module._schedule_candidates[name]
             backend_name = record.backend_cls.get_name()
+            spec_precision = module._spec_quant_precision(record.spec)
+            kv_dtype = spec_precision or global_kv_dtype
             matches_baseline = (
                 _attention_identity(record.backend_cls, record.backend_explicit, record.spec) == baseline_identity
             )
@@ -2159,6 +2195,12 @@ def validate_attention_schedule_candidates(model: nn.Module, od_config: "OmniDif
             # Layers that can run ring: use_ring at construction (never explicit cross-attention), minus
             # layers that skip sequence parallelism, which always run local attention.
             if ring_degree > 1 and not module._explicit_cross_contract and not module.skip_sequence_parallel:
+                if spec_precision is not None:
+                    raise ValueError(
+                        f"attention schedule profile {name!r} requests kv_cache_dtype={kv_dtype!r}, "
+                        "but KV quantization is not compatible with ring attention (ring_degree > 1). "
+                        "Ring kernels do not propagate quantization descale factors. Use Ulysses SP instead."
+                    )
                 # The ring path bypasses the backend, so a candidate carrying skip_softmax
                 # would be silently ignored (_run_ring_attention only reads the baseline impl). The
                 # ring runner was constructed once from the baseline backend preference and explicit
@@ -2190,8 +2232,7 @@ def validate_attention_schedule_candidates(model: nn.Module, od_config: "OmniDif
                 raise ValueError(
                     f"attention schedule profile {name!r} selects backend {backend_name} which does "
                     f"not support kv_cache_dtype={kv_dtype!r} on {platform_key} (layer {layer_name!r}). "
-                    f"Select a compatible backend for that profile or set "
-                    f"diffusion_kv_cache_dtype='auto'."
+                    "Select a compatible backend for that profile or disable attention quantization."
                 )
             if requires_mask and not record.backend_cls.supports_attention_mask(record.spec):
                 raise ValueError(

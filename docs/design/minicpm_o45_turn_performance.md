@@ -3,8 +3,9 @@
 The default `minicpmo_4_5.yaml` uses the native runner for all three stages.
 CUDA selects FlashAttention for the Talker. All
 three duplex stages keep `async_chunk: true`. CUDA turn serving sends the
-completed Thinker payload to the Talker. Turn profiles inherit Thinker ngram
-speculation and disabled prefix caching. XPU and MUSA remain unqualified. The Thinker can restore cached outputs when an
+completed Thinker payload to the Talker. The CUDA Turn profile enables
+Thinker Ngram and native KV prefix caching. XPU and MUSA remain unqualified.
+The Thinker can restore cached outputs when an
 overlay disables speculation and enables caching. MRv2 restores `latent`,
 `latent_input_ids` and `latent_positions` together. Duplex profiles keep
 caching disabled for their mutable KV window.
@@ -197,7 +198,7 @@ To disable Thinker Ngram, set `speculative_config: null` for stage 0 under
 `platforms.npu.stages` in a deploy overlay. Use `async_scheduling: true` there
 to restore asynchronous scheduling for ordinary decoding.
 
-The Ascend `minicpmo_4_5_2gpu.yaml` profile puts Thinker on the second
+The Ascend `minicpmo_4_5_2device.yaml` profile puts Thinker on the second
 visible NPU and one replica of Talker and Code2Wav on each NPU. It inherits
 the common stage settings from `minicpmo_4_5.yaml`. The
 [Ascend deployment recipe](gh-file:recipes/OpenBMB/MiniCPM-o-4_5-Ascend.md)
@@ -363,7 +364,7 @@ in the current output, never on `turn_end` alone.
 
 ### Duplex allocation bounds and attention visibility
 
-The duplex KV spec derives from `SlidingWindowSpec` to bound admission,
+The duplex KV group uses a sliding-window manager config to bound admission,
 while its manager owns eviction, sink retention and position reanchoring.
 The attention kernel must see the manager's complete dense block table,
 including when the client selects windowing `off`.
@@ -376,7 +377,7 @@ the following decode at 8,200 replaced the first five 16-token blocks with
 zero. This discarded live instructions/context and caused later scene loss.
 V1 did not apply this worker-side mask.
 
-`MiniCPMO45DuplexWindowSpec.num_retained_tokens` returns zero, MRv2's sentinel
+`MiniCPMO45DuplexWindowManager.sliding_window_reach` returns zero, MRv2's sentinel
 for disabling this mask. Admission sizing remains unchanged; only the duplex
 manager may remove history. Ordinary sliding-window specs retain their mask.
 The CUDA block-table regression covers both cache groups past the bound and
