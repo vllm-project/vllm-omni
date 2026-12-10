@@ -44,7 +44,7 @@ matching development runtime.
 
 This checkout targets vLLM v0.35.0 at commit
 `4cc0dd4cb95e7cbe783e2532778520cfda95b914`; it does not import on vLLM 0.34.0.
-Start from a Python 3.12 environment (vLLM-Omni requires Python <3.14) that
+Start from a Python 3.12 environment that
 has the vLLM 0.34.0 XPU runtime installed as described above. That runtime
 ships the same Torch 2.15.0+xpu and Triton 3.9.0+xpu that vLLM 0.35.0
 requires.
@@ -88,8 +88,8 @@ DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile.xpu -t vllm-omni-xpu --shm-s
 The Dockerfile targets vLLM v0.35.0 at commit
 `4cc0dd4cb95e7cbe783e2532778520cfda95b914`, the same release the CUDA and ROCm
 builds use. The published `vllm/vllm-openai-xpu:v0.35.0` image ships
-Python 3.14, which vLLM-Omni does not support yet, so the
-build starts from the published `vllm/vllm-openai-xpu:v0.34.0` image
+Python 3.14, while Omni's Docker image pins still validate on Python 3.12, so
+the build starts from the published `vllm/vllm-openai-xpu:v0.34.0` image
 (`VLLM_BASE_TAG`) for the XPU runtime and installs the official
 `vllm==0.35.0+xpu` wheel from
 `https://wheels.vllm.ai/4cc0dd4cb95e7cbe783e2532778520cfda95b914/xpu` together
