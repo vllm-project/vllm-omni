@@ -73,9 +73,12 @@ def _quantize_int8(values: Tensor, scales: Tensor) -> Tensor:
 def _a5_groupwise_int8(
     quantized: Tensor, activation_scale: Tensor, weight: Tensor, weight_scale: Tensor, result: Tensor
 ) -> None:
+    m, n = result.shape
+    if m == 0 or n == 0:
+        return
+
     import torch_npu
 
-    m, n = result.shape
     groups = weight.shape[1]
     unit_scale = torch.ones(n, dtype=torch.float32, device=quantized.device)
     # Bound INT32 partials to 512 MiB (or a single large projection) and
