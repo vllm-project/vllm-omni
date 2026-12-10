@@ -128,8 +128,13 @@ class Audio8TTSHybridSlowARForConditionalGeneration(nn.Module, HasInnerState, Is
         self.lm_head_multiplier = float(getattr(text_config, "lm_head_multiplier", 1.0))
 
         self.have_multimodal_outputs = True
-        self.has_preprocess = True
-        self.has_postprocess = True
+        # TODO(#6495): the preprocess/postprocess hooks ship with the runtime
+        # wiring PR. The runner routes every request through a hook whenever its
+        # flag is armed (``omni_model_state.py`` calls ``model.postprocess`` /
+        # ``model.preprocess``), so arming them here would turn the scaffold's
+        # guided NotImplementedError into a bare AttributeError on first run.
+        self.has_preprocess = False
+        self.has_postprocess = False
         self.mtp_hidden_size = int(text_config.hidden_size)
         self.talker_mtp_output_key = ("codes", "audio")
         self.gpu_resident_buffer_keys: set[tuple[str, str]] = {("hidden_states", "last")}

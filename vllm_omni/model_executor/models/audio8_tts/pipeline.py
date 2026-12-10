@@ -102,6 +102,15 @@ def resolve_audio8_pipeline(config: Audio8TTSConfig) -> PipelineConfig:
     contract ``test_all_resolvers_reject_bad_types`` enforces for every
     registered resolver.
     """
-    if getattr(config, "slow_backbone", None) == "falcon_h1":
+    slow_backbone = getattr(config, "slow_backbone", None)
+    if slow_backbone not in (None, "falcon_h1"):
+        # ``Audio8TTSConfig`` already rejects this; repeating it here keeps a
+        # hand-built/mutated config from silently tail-routing to the dense
+        # topology, whose only symptom would be a weight-load error.
+        raise ValueError(
+            f"Audio8TTSConfig: unsupported slow_backbone={slow_backbone!r}; "
+            "expected None (dense Qwen2 slow AR) or 'falcon_h1' (hybrid Mamba2)."
+        )
+    if slow_backbone == "falcon_h1":
         return AUDIO8_TTS_HYBRID_PIPELINE
     return AUDIO8_TTS_PIPELINE

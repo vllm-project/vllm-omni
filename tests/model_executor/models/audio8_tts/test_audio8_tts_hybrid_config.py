@@ -112,6 +112,9 @@ def test_0p1b_selects_hybrid_slow_ar_config():
         ("mamba_chunk_size", 128),
         ("mamba_expand", 2),
         ("mamba_n_groups", 1),
+        # The arktts ``attention_qkv_bias`` is the FalconH1 ``attention_bias``;
+        # the 0.1b declares both as False and the hybrid config must see it.
+        ("attention_bias", False),
         ("semantic_begin_id", 65537),
         ("semantic_end_id", 69632),
         ("eos_token_id", 228),
@@ -139,6 +142,138 @@ def test_0p1b_rope_theta_uses_new_style_parameters():
 
     assert text_config.rope_parameters["rope_theta"] == pytest.approx(1e11)
     assert text_config.rope_parameters["rope_type"] == "default"
+
+
+def _vllm_config_stub(hf_config, *, tp_world_size: int = 1, num_speculative_tokens: int = 0):
+    """Just enough of ``VllmConfig`` for the mamba shape hook."""
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=hf_config),
+        parallel_config=SimpleNamespace(tensor_parallel_size=tp_world_size),
+        num_speculative_tokens=num_speculative_tokens,
+    )
+
+
+def test_hybrid_forwards_the_attention_bias_flag():
+    """``attention_qkv_bias`` must reach FalconH1's ``attention_bias``.
+
+    Both are named parameters of the outer config, so a passthrough over
+    ``**kwargs`` can never see them -- the flag has to be mapped explicitly or a
+    hybrid checkpoint that enables the bias silently builds bias-free attention.
+    """
+    cfg = Audio8TTSConfig(**{**CONFIG_0P1B, "attention_qkv_bias": True, "attention_bias": True})
+    assert cfg.get_text_config().attention_bias is True
+
+
+def test_hybrid_rejects_disagreeing_attention_bias_spellings():
+    with pytest.raises(ValueError, match="spellings of one flag"):
+        Audio8TTSConfig(**{**CONFIG_0P1B, "attention_qkv_bias": True, "attention_bias": False})
+
+
+def test_hybrid_rejects_qk_norm():
+    """FalconH1 attention has no q/k norm, so the flag cannot be dropped."""
+    with pytest.raises(ValueError, match="no q/k norm"):
+        Audio8TTSConfig(**{**CONFIG_0P1B, "attention_qk_norm": True})
+
+
+def test_unknown_slow_backbone_is_rejected():
+    """A typo must not silently select the dense Qwen2 topology."""
+    with pytest.raises(ValueError, match="unsupported slow_backbone"):
+        Audio8TTSConfig(**{**CONFIG_0P1B, "slow_backbone": "falcon_H1"})
+
+
+def test_nested_only_hybrid_is_rejected_instead_of_using_0_6b_defaults():
+    """transformers 4.x materializes ``sub_configs`` before ``__init__`` runs.
+
+    A checkpoint that ships only a nested ``text_config`` then arrives as a dense
+    instance with no flat geometry, and rebuilding from the flat fields would
+    silently use the 0.6b defaults (dim=896) -- refuse instead.
+    """
+    nested = Audio8TTSSlowARConfig(hidden_size=512, num_hidden_layers=24)
+    with pytest.raises(ValueError, match="flat geometry"):
+        Audio8TTSConfig(slow_backbone="falcon_h1", text_config=nested)
+
+
+def test_nested_hybrid_dict_builds_the_hybrid_class():
+    """A nested dict in FalconH1 names is used as-is, not replaced by defaults."""
+    cfg = Audio8TTSConfig(
+        slow_backbone="falcon_h1",
+        text_config={
+            "hidden_size": 512,
+            "num_hidden_layers": 24,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "intermediate_size": 768,
+            "mamba_d_ssm": 768,
+            "mamba_n_heads": 24,
+            "mamba_d_state": 64,
+        },
+    )
+    text_config = cfg.get_text_config()
+    assert isinstance(text_config, Audio8TTSHybridSlowARConfig)
+    assert text_config.hidden_size == 512
+
+
+def test_unknown_slow_backbone_is_rejected_by_the_resolver():
+    cfg = Audio8TTSConfig(**CONFIG_0P6B_BACKBONE_FIELDS)
+    cfg.slow_backbone = "falcon_H1"  # a hand-built/mutated config
+    from vllm_omni.model_executor.models.audio8_tts.pipeline import resolve_audio8_pipeline
+
+    with pytest.raises(ValueError, match="unsupported slow_backbone"):
+        resolve_audio8_pipeline(cfg)
+
+
+def test_mamba_state_shapes_match_the_calculator():
+    """Pin the copied body against the calculator it delegates the math to."""
+    from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
+
+    from vllm_omni.model_executor.models.audio8_tts.audio8_tts_hybrid_slow_ar import (
+        Audio8TTSHybridSlowARForConditionalGeneration,
+    )
+
+    cfg = Audio8TTSConfig(**CONFIG_0P1B)
+    text_config = cfg.get_text_config()
+    expected = MambaStateShapeCalculator.mamba2_state_shape(
+        intermediate_size=768,
+        tp_world_size=1,
+        n_groups=1,
+        num_heads=24,
+        head_dim=text_config.mamba_d_head,
+        state_size=64,
+        conv_kernel=4,
+        num_spec=0,
+    )
+
+    shape_from_config = Audio8TTSHybridSlowARForConditionalGeneration.get_mamba_state_shape_from_config
+    assert shape_from_config(_vllm_config_stub(cfg)) == expected
+
+
+def test_mamba_state_shapes_use_the_expand_fallback():
+    """``mamba_d_ssm=None`` must size the cache from ``mamba_expand * hidden``."""
+    from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
+
+    from vllm_omni.model_executor.models.audio8_tts.audio8_tts_hybrid_slow_ar import (
+        Audio8TTSHybridSlowARForConditionalGeneration,
+    )
+
+    cfg = Audio8TTSConfig(**{**CONFIG_0P1B, "mamba_d_ssm": None, "mamba_n_heads": 16})
+    text_config = cfg.get_text_config()
+    assert text_config.mamba_d_ssm is None
+    expected = MambaStateShapeCalculator.mamba2_state_shape(
+        intermediate_size=2 * 512,  # mamba_expand * hidden_size
+        tp_world_size=1,
+        n_groups=1,
+        num_heads=16,
+        head_dim=text_config.mamba_d_head,
+        state_size=64,
+        conv_kernel=4,
+        num_spec=0,
+    )
+
+    shape_from_config = Audio8TTSHybridSlowARForConditionalGeneration.get_mamba_state_shape_from_config
+    assert shape_from_config(_vllm_config_stub(cfg)) == expected
 
 
 def test_0p1b_fast_ar_config_is_config_driven():
@@ -206,11 +341,9 @@ class TestAudio8PipelineResolver:
             "mamba_n_heads",
             "mamba_d_state",
             "mamba_d_conv",
+            "attention_bias",
             "semantic_begin_id",
             "semantic_end_id",
         ):
             assert getattr(after, field) == getattr(before, field), field
         assert restored.fast_ar_config.vocab_size == original.fast_ar_config.vocab_size
-
-        assert restored.slow_backbone == "falcon_h1"
-        assert isinstance(restored.get_text_config(), Audio8TTSHybridSlowARConfig)

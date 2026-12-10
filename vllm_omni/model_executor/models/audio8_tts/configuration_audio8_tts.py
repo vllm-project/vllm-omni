@@ -19,14 +19,16 @@ from transformers import FalconH1Config, PretrainedConfig
 #: Flat ``arktts`` fields forwarded verbatim into ``FalconH1Config`` when the
 #: checkpoint declares ``slow_backbone == "falcon_h1"``. The names are already
 #: shared between the two configs (verified against the 0.1b ``config.json``).
+#: The attention-bias flags are deliberately absent: ``attention_qkv_bias`` and
+#: ``attention_qk_norm`` are ``Audio8TTSConfig`` parameters (so they never reach
+#: ``**kwargs``), and ``attention_bias`` is FalconH1's spelling of the same bit
+#: as ``attention_qkv_bias`` -- all three are reconciled explicitly in
+#: ``Audio8TTSConfig.__init__`` instead of passing through here.
 _HYBRID_PASSTHROUGH_FIELDS = (
-    "attention_bias",
     "attention_dropout",
     "attention_in_multiplier",
     "attention_o_bias",
     "attention_out_multiplier",
-    "attention_qk_norm",
-    "attention_qkv_bias",
     "bos_token_id",
     "expansion_factor",
     "initializer_range",
@@ -213,8 +215,6 @@ class Audio8TTSFastARConfig(PretrainedConfig):
         self.rope_theta = float(rope_base)
         self.num_codebooks = int(num_codebooks)
 
-        # ``to_dict()`` serializes ``vocab_size``, so a round-tripped sub-config
-        # would otherwise pass it twice.
         # ``to_dict()`` serializes ``vocab_size``; it is the fallback for a config
         # that does not carry ``codebook_size``. An explicitly passed value wins,
         # and a disagreement is an error rather than a silent override.
@@ -260,7 +260,10 @@ class Audio8TTSConfig(PretrainedConfig):
         max_seq_len: int = 2048,
         rope_base: float = 1_000_000.0,
         norm_eps: float = 1e-6,
-        attention_qkv_bias: bool = True,
+        # ``None`` means the checkpoint did not declare the flag: the dense path
+        # keeps its historical True (Qwen2Attention carries a qkv bias), while the
+        # hybrid path falls back to FalconH1's ``attention_bias`` spelling.
+        attention_qkv_bias: bool | None = None,
         attention_qk_norm: bool = False,
         tie_word_embeddings: bool = True,
         codebook_size: int = ARKTTS_SEMANTIC_CODEBOOK_SIZE,
@@ -290,25 +293,76 @@ class Audio8TTSConfig(PretrainedConfig):
         pad_token_id: int = 151643,
         **kwargs: Any,
     ) -> None:
+        if slow_backbone not in (None, "falcon_h1"):
+            # A typo'd discriminator must not fall back to the dense Qwen2 path:
+            # the first symptom would be a weight-load error that never mentions
+            # ``slow_backbone`` (the hybrid wrapper's own guard is unreachable).
+            raise ValueError(
+                f"Audio8TTSConfig: unsupported slow_backbone={slow_backbone!r}; "
+                "expected None (dense Qwen2 slow AR) or 'falcon_h1' (hybrid Mamba2)."
+            )
+        hybrid = slow_backbone == "falcon_h1"
+
+        # ``attention_qkv_bias`` (arktts) and ``attention_bias`` (FalconH1) are one
+        # flag under two names -- the 0.1b config declares both. Reconcile on the
+        # hybrid path only: the dense path has always forwarded its own flag and
+        # never reads ``attention_bias``. FalconH1 has no q/k norm, so a hybrid
+        # checkpoint asking for one cannot be represented.
+        declared_attention_bias = kwargs.get("attention_bias")
+        if hybrid:
+            if attention_qkv_bias is None:
+                attention_bias = True if declared_attention_bias is None else bool(declared_attention_bias)
+            elif declared_attention_bias is None or bool(declared_attention_bias) == bool(attention_qkv_bias):
+                attention_bias = bool(attention_qkv_bias)
+            else:
+                raise ValueError(
+                    f"Audio8TTSConfig: attention_bias={declared_attention_bias!r} and "
+                    f"attention_qkv_bias={attention_qkv_bias!r} disagree; they are the FalconH1 "
+                    "and arktts spellings of one flag -- fix the config."
+                )
+            if attention_qk_norm:
+                raise ValueError(
+                    "Audio8TTSConfig: slow_backbone='falcon_h1' uses FalconH1 attention, which "
+                    "has no q/k norm, so attention_qk_norm=True cannot be represented. Fix the "
+                    "config rather than dropping the flag."
+                )
+        else:
+            attention_bias = None
+            if attention_qkv_bias is None:
+                attention_qkv_bias = True
+
         if isinstance(text_config, dict):
             # ``sub_configs`` routes a serialized ``text_config`` back to the dense
             # class, so pick by ``slow_backbone`` instead: a round-tripped 0.1b
             # config must not come back on the dense class.
-            text_cls = Audio8TTSHybridSlowARConfig if slow_backbone == "falcon_h1" else Audio8TTSSlowARConfig
+            text_cls = Audio8TTSHybridSlowARConfig if hybrid else Audio8TTSSlowARConfig
             text_config = text_cls(**text_config)
-        if slow_backbone == "falcon_h1" and not isinstance(text_config, Audio8TTSHybridSlowARConfig):
-            # A nested dict was already materialized as the dense class by
-            # ``sub_configs``; rebuild from the flat fields below instead.
+        if hybrid and not isinstance(text_config, Audio8TTSHybridSlowARConfig):
+            # Two distinct arrivals: (a) ``from_dict()`` materializes ``sub_configs``
+            # entries *before* calling us, so a serialized checkpoint lands here as
+            # a dense instance built from the nested dict; (b) no text_config at
+            # all. Both are rebuilt from the flat fields below, so refuse the nested
+            # case whose geometry disagrees with those flat fields -- otherwise the
+            # rebuild silently uses the 0.6b defaults (dim=896).
+            nested_hidden = None if text_config is None else getattr(text_config, "hidden_size", None)
+            nested_layers = None if text_config is None else getattr(text_config, "num_hidden_layers", None)
+            if (nested_hidden is not None and int(nested_hidden) != int(dim)) or (
+                nested_layers is not None and int(nested_layers) != int(n_layer)
+            ):
+                raise ValueError(
+                    "Audio8TTSConfig: slow_backbone='falcon_h1' with a nested text_config "
+                    f"(hidden_size={nested_hidden}, num_hidden_layers={nested_layers}) that "
+                    f"disagrees with the flat geometry (dim={dim}, n_layer={n_layer}). A "
+                    "nested-only hybrid checkpoint must also declare its flat fields, or the "
+                    "rebuild would use the 0.6b defaults."
+                )
             text_config = None
         if isinstance(fast_ar_config, dict):
             fast_ar_config = Audio8TTSFastARConfig(**fast_ar_config)
 
         # The 0.1b checkpoint is flat with ``slow_backbone = "falcon_h1"``: build
-        # the hybrid Slow AR config from the same flat fields. NOTE: the
-        # ``sub_configs`` mapping above still points ``text_config`` at the dense
-        # class, so a checkpoint that ships a *nested* text_config dict would
-        # land in the dense class -- the 0.1b does not.
-        if text_config is None and slow_backbone == "falcon_h1":
+        # the hybrid Slow AR config from the same flat fields.
+        if text_config is None and hybrid:
             text_config = Audio8TTSHybridSlowARConfig(
                 vocab_size=vocab_size,
                 hidden_size=dim,
@@ -321,6 +375,7 @@ class Audio8TTSConfig(PretrainedConfig):
                 rms_norm_eps=norm_eps,
                 rope_theta=rope_base,
                 hidden_act="silu",
+                attention_bias=attention_bias,
                 codebook_size=codebook_size,
                 num_codebooks=num_codebooks,
                 semantic_begin_id=semantic_begin_id,
@@ -379,6 +434,11 @@ class Audio8TTSConfig(PretrainedConfig):
         self.max_seq_len = int(max_seq_len)
         self.rope_base = float(rope_base)
         self.norm_eps = float(norm_eps)
+        # Stored so ``to_dict()`` keeps them: both are ``__init__`` parameters, and
+        # without an attribute the round-trip would silently fall back to the
+        # defaults (``attention_qkv_bias`` would come back True on a 0.1b config).
+        self.attention_qkv_bias = bool(attention_bias if hybrid else attention_qkv_bias)
+        self.attention_qk_norm = bool(attention_qk_norm)
         self.slow_backbone = str(slow_backbone) if slow_backbone is not None else None
         self.codebook_size = int(codebook_size)
         self.num_codebooks = int(num_codebooks)
