@@ -98,7 +98,8 @@ def test_stage_cli_fixture_leaves_deploy_config_to_server(tmp_path: Path, monkey
     monkeypatch.setattr(runtime, "OmniServerStageCli", fake_stage_cli)
     monkeypatch.setattr(runtime, "_whisper_device_free_around", nullcontext)
     monkeypatch.setattr(
-        "tests.helpers.stage_config.stage_config_path_for_run_level",
+        runtime,
+        "stage_config_path_for_run_level",
         lambda config_path, _run_level: config_path,
     )
     request = SimpleNamespace(
