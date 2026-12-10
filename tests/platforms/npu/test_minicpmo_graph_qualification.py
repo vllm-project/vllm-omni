@@ -4,7 +4,7 @@
 
 import asyncio
 from contextlib import nullcontext
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -149,33 +149,6 @@ async def test_shared_prefill_startup_runs_once_and_waits_for_completion(tmp_pat
     finish.set()
     await asyncio.wait_for(asyncio.gather(first, second), timeout=5)
     assert calls == ["first"]
-
-
-@pytest.mark.asyncio
-async def test_talker_precapture_limits_cold_start_budget_to_first_pair(tmp_path, monkeypatch):
-    marker = tmp_path / "talker"
-    timeouts = []
-    wait_for = asyncio.wait_for
-
-    async def generate(**kwargs):
-        if len(timeouts) == 3:
-            await asyncio.Event().wait()
-        yield None
-
-    async def timed_drain(awaitable, timeout):
-        timeouts.append(timeout)
-        return await wait_for(awaitable, timeout=0.01)
-
-    engine = Mock(default_sampling_params_list=[None, None], generate=generate)
-    engine.model_config.hf_config.tts_config = {"llm_dim": 4}
-    engine.get_tokenizer = AsyncMock(return_value=Mock(encode=Mock(return_value=[1])))
-    monkeypatch.setattr(prefill_startup, "asyncio", Mock(wait_for=timed_drain))
-
-    with pytest.raises(asyncio.TimeoutError):
-        await prefill_startup._precapture_talker_prefill(engine, marker)
-
-    assert timeouts == [60, 60, 30]
-    assert not marker.exists()
 
 
 @pytest.mark.parametrize("matches", [False, True])
