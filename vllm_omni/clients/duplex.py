@@ -44,7 +44,7 @@ from bisect import bisect_left, bisect_right, insort
 from collections.abc import AsyncIterator, Awaitable, Callable, Container, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -1546,6 +1546,7 @@ class ClientAppendStamp(TypedDict):
 
     sent_at_s: float
     event_id: str
+    pcm_samples: NotRequired[int]
 
 
 _CLIENT_APPEND_TTFP_ORIGIN = (
@@ -1632,11 +1633,17 @@ class EventCollector:
             self._response_created_at_s[response_id] = received_at
         if stored_event.get("type") in _AUDIO_DELTA_TYPES:
             chunk = wrapped.audio
-            if chunk and response_id:
-                self.response_audio.setdefault(response_id, []).append(chunk)
             sample_rate_hz = wrapped.sample_rate_hz
             if sample_rate_hz:
                 self.output_sample_rate_hz = sample_rate_hz
+            if chunk and response_id:
+                self.response_audio.setdefault(response_id, []).append(chunk)
+            # Use the decoded PCM and its rate at receipt, including silent samples.
+            stored_event["_client_pcm_duration_s"] = (
+                len(chunk) / (PCM16_BYTES_PER_SAMPLE * self.output_sample_rate_hz)
+                if chunk and len(chunk) % PCM16_BYTES_PER_SAMPLE == 0
+                else None
+            )
 
     def count(self, event_type: str) -> int:
         return sum(event.get("type") == event_type for event in self.events)

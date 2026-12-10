@@ -75,3 +75,6 @@ RUN printf '%s\n' 'numpy>=2' 'scipy>=1.18' > /tmp/comparison-npu-floor.txt \
     && "${VLLM_OMNI_VENV}/bin/vllm" bench serve --omni --help \
     && rm -f /tmp/comparison-npu-floor.txt /tmp/vllm-0.34.0+cpu-cp38-abi3-linux_aarch64.whl
 ENV PATH="${VLLM_OMNI_VENV}/bin:${PATH}"
+
+RUN python -m pip install "datasets==3.3.0" \
+    && python -c "import av; from datasets import load_dataset"

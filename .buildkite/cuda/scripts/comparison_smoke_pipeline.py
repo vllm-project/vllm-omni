@@ -156,7 +156,8 @@ def weekly_npu_steps(rendered: dict) -> list[dict]:
     image.pop("if", None)
     cases = []
     for step in rendered["steps"]:
-        if not _depends_on_npu_image(step):
+        # Validate the native MiniCPM Session through /ci-npu before scheduling it weekly.
+        if not _depends_on_npu_image(step) or step["key"] == "perf-sglang-npu-minicpm-o-duplex-eval-c1":
             continue
         job = copy.deepcopy(step)
         job.pop("if", None)

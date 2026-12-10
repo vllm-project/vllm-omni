@@ -64,6 +64,7 @@ class OmniDuplexEvalSampleRequest(SampleRequest):
     ref_audio: PreparedReferenceAudio | None = field(default=None, repr=False)
     fps: float = 1.0
     mix: str = MIX_QUESTION
+    protocol: str = "vllm-omni"
     turn_detection: str = TURN_DETECTION_NONE
     instructions: str | None = DEFAULT_INSTRUCTIONS
     evaluation: DuplexEvalEvaluation | None = field(default=None, repr=False)
@@ -127,6 +128,7 @@ def get_duplex_eval_samples(args: argparse.Namespace) -> list[SampleRequest]:
                 ref_audio=reference,
                 fps=args.duplex_eval_fps,
                 mix=args.duplex_eval_mix,
+                protocol=getattr(args, "duplex_eval_protocol", "vllm-omni"),
                 turn_detection=args.duplex_eval_turn_detection,
                 instructions=(
                     DEFAULT_INSTRUCTIONS

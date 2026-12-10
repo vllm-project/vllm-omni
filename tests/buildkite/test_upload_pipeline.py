@@ -121,6 +121,12 @@ def _render(changed_files: list[str]) -> str:
         ),
         (
             NPU_BOOTSTRAP_STEPS,
+            "/ci-npu perf-sglang-npu-minicpm-o-duplex-eval-c1",
+            "perf-sglang-npu-minicpm-o-duplex-eval-c1",
+            "image-build-sglang-omni-npu",
+        ),
+        (
+            NPU_BOOTSTRAP_STEPS,
             "/ci-npu perf-sglang-npu-minicpm-o-seed-tts",
             "perf-sglang-npu-minicpm-o-seed-tts",
             "image-build-sglang-omni-npu",
@@ -420,6 +426,10 @@ def test_npu_comparison_cases_ride_sglang_omni_yaml() -> None:
     assert image["commands"][-1] == "bash .buildkite/npu/scripts/build-comparison-image.sh --image-only"
     assert "nvidia.com/gpu" not in str(image["plugins"])
     expected = {
+        "perf-sglang-npu-minicpm-o-duplex-eval-c1": (
+            "tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_npu.json",
+            "a3_npu_2",
+        ),
         "perf-sglang-npu-minicpm-o-seed-tts": ("tests/dfx/perf/adapters/minicpmo_seed_tts_npu.json", "a3_npu_2"),
         "perf-sglang-npu-qwen3-tts-base-c64": ("tests/dfx/perf/adapters/qwen3_tts_base_npu_c64.json", "a3_npu_2"),
     }

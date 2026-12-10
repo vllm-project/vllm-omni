@@ -572,13 +572,10 @@ class DuplexModelPlugin(ABC):
     supports_input_clock: bool = False
     #: Input modalities an input-clocked session of this model accepts, or
     #: ``None`` for the model's usual ones. A model whose committed turn can
-    #: split into several Stage-0 submissions for some modality (vision units
-    #: it replays separately, ``PcmAppendBuffer.prepare_commit_prefix``) is
-    #: not accounted for by the clock when that commit is deferred behind a
-    #: response, so it names the other modalities here: the session is created
-    #: without the rest (``apply_input_clock_capabilities``) and an append
-    #: carrying one of them is refused (``invalid_input_modality``) and
-    #: acknowledged as rejected.
+    #: split into independent Stage-0 submissions must restrict those paths:
+    #: either exclude the modality here or admit only joint audio/video
+    #: appends whose frames belong to an accounted audio unit. Unsupported
+    #: appends are refused and acknowledged as rejected.
     input_clock_input_modalities: frozenset[str] | None = None
     plugin_id: str = ""
     private_runtime_config_keys: frozenset[str] = frozenset()

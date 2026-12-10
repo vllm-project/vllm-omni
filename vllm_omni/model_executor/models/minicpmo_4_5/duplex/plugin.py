@@ -729,12 +729,10 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
     private_runtime_config_keys = PRIVATE_RUNTIME_CONFIG_KEYS
     #: Input-clocked sessions: a unit is one 1 s chunk Stage 0 decides;
     #: ``unit_output_complete`` below finds where Code2Wav's audio for a
-    #: speaking unit ends. Audio only: a committed turn with video frames is
-    #: split into separate VISION units (``prepare_commit_prefix``), which
-    #: the clock does not account for when the commit is deferred behind a
-    #: response.
+    #: speaking unit ends. Video frames may accompany audio in the same unit;
+    #: independent VISION units are refused by the input-clock append path.
     supports_input_clock = True
-    input_clock_input_modalities = frozenset({"audio"})
+    input_clock_input_modalities = frozenset({"audio", "video"})
     silence_continuation_samples = 16000
 
     def interruption_payload(self) -> dict[str, object] | None:

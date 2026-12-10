@@ -612,6 +612,8 @@ async def test_generate_preserves_av_inputs(tmp_path, monkeypatch, turn_detectio
                 for response in [
                     *([] if server_turns else [{"type": "input_audio_buffer.committed"}]),
                     {"type": "response.created", "response": {"id": "r1"}},
+                    {"type": "response.output_audio.delta", "response_id": "r1", "delta": "AAA="},
+                    {"type": "response.output_audio.delta", "response_id": "r1", "delta": "AAA="},
                     {"type": "response.done", "response": {"id": "r1"}},
                 ]:
                     await socket.send(json.dumps(response))
@@ -684,6 +686,7 @@ async def test_generate_preserves_av_inputs(tmp_path, monkeypatch, turn_detectio
     )
     assert any(event["type"] == "input_audio_buffer.commit" for event in received) is not server_turns
     assert not result.error and result.metadata["response_done"]
+    assert ("real_time_factor" in result.request_metrics[0]) is server_turns
     assert prepared.pcm == pcm  # Readiness, warmups and measurements reuse this object.
 
 
@@ -1654,3 +1657,117 @@ def test_session_metrics_copy_raw_stage_maps(monkeypatch):
     retained["0"]["num_tokens_out"] = 99
     retained["1"] = {"stage_gen_time_ms": 5.0}
     assert snapshots == {"0": {"num_tokens_out": 7, "stage_gen_time_ms": 10.0}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("acknowledge_image", "consumed_ms"), [(True, 20), (False, 20), (True, 10)])
+async def test_sglang_session_requires_all_frames_and_input_drain(acknowledge_image, consumed_ms):
+    import websockets
+
+    from vllm_omni.benchmarks.duplex.sglang_session import SGLangEvalClient
+
+    received = []
+
+    async def handler(ws):
+        await ws.send(json.dumps({"type": "session.created", "session": {"sglang": {"granted": None}}}))
+        async for message in ws:
+            event = json.loads(message)
+            received.append(event)
+            kind = event["type"]
+            if kind == "session.update":
+                assert event["session"]["output_modalities"] == ["audio"]
+                assert event["session"]["sglang"]["sampling"]["force_listen_count"] == 0
+                grant = {
+                    "native_full_duplex": False,
+                    "input_modalities": ["image", "audio"],
+                    "output_modalities": ["audio"],
+                    "input_audio_format": {"type": "audio/pcm", "rate": 16000},
+                    "output_audio_format": {"type": "audio/pcm", "rate": 24000},
+                }
+                reply = {"type": "session.updated", "session": {"sglang": {"granted": grant}}}
+            elif kind == "sglang.input_image.append" and acknowledge_image:
+                reply = {"type": "sglang.input_image.accepted"}
+            elif kind == "sglang.input_audio.end":
+                await ws.send(json.dumps({"type": "response.created", "response": {"id": "r1"}}))
+                await ws.send(
+                    json.dumps({"type": "response.output_audio.delta", "response_id": "r1", "delta": "AAAAAA=="})
+                )
+                reply = {
+                    "type": "sglang.input_audio.drained",
+                    "accepted_end_ms": 20,
+                    "consumed_ms": consumed_ms,
+                    "discarded_ms": 0,
+                }
+            elif kind == "session.close":
+                reply = {"type": "session.closed"}
+            else:
+                continue
+            await ws.send(json.dumps({**reply, "client_event_id": event["event_id"]}))
+
+    async with websockets.serve(handler, "127.0.0.1", 0) as server:
+        url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1/realtime"
+        async with SGLangEvalClient(url, frame_times=[5], additional_headers=None) as client:
+            await client.configure(
+                "model", instructions=None, ref_audio=None, turn_detection=None, extra_body={"force_listen_count": 0}
+            )
+            await client.stream_av_units([(bytes(320), b"frame"), (bytes(320), None)], realtime=False)
+            if acknowledge_image and consumed_ms == 20:
+                await client.finish_input(timeout_s=1)
+                assert client.delivery == {"accepted_frames": 1, "input_drained_ms": 20}
+            else:
+                with pytest.raises(ValueError, match="complete audiovisual clip"):
+                    await client.finish_input(timeout_s=1)
+            await client.acknowledge_playback()
+            await client.close_session(timeout_s=1)
+
+    assert [e["type"] for e in received] == [
+        "session.update",
+        "sglang.input_image.append",
+        "input_audio_buffer.append",
+        "input_audio_buffer.append",
+        "sglang.input_audio.end",
+        "session.close",
+    ]
+    assert [e["sglang"] for e in received[1:4]] == [
+        {"t_ms": 5},
+        {"seq": 0, "t_start_ms": 0},
+        {"seq": 1, "t_start_ms": 10},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_sglang_native_reply_finishes_before_input_ends():
+    from vllm_omni.benchmarks.duplex.sglang_session import SGLangEvalClient
+
+    client = SGLangEvalClient("ws://localhost", additional_headers=None, frame_times=[])
+    client.native_unit_samples = 320
+    client.samples_sent = 480  # The clip stops halfway through unit_1.
+    events = client.events.events
+    events.append({"type": "response.created", "response": {"id": "r"}})
+    sent = []
+
+    async def send(event):
+        if event["type"] == "input_audio_buffer.append":
+            samples = len(base64.b64decode(event["audio"])) // 2
+            sent.append(samples)
+            client.samples_sent += samples
+            index = client.samples_sent // 320 - 1
+            if index == 3:
+                events.append({"type": "response.done", "response": {"id": "r"}})
+            events.append({"type": "sglang.unit.done", "unit_id": f"unit_{index}"})
+        else:
+            assert events[-2]["type"] == "response.done"
+            events.append(
+                {
+                    "type": "sglang.input_audio.drained",
+                    "client_event_id": event["event_id"],
+                    "accepted_end_ms": 80,
+                    "consumed_ms": 80,
+                    "discarded_ms": 0,
+                }
+            )
+
+    client.send = send
+    await client.finish_input(timeout_s=1)
+    assert sent == [160, 320, 320]
+    assert client.delivery == {"accepted_frames": 0, "input_drained_ms": 80, "drain_padding_ms": 50}

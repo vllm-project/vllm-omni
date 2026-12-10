@@ -898,6 +898,39 @@ def assert_result(
 
     assert_duplex_artifact_publication(result, params, num_prompt)
     for metric in params.get("required_duplex_metrics", []):
+        if metric == "unit_lag_s":
+            retries = result.get("omni_duplex_eval", {}).get("duplex_retry_count")
+            assert type(retries) is int and retries == 0, (
+                "Native unit comparison requires zero retries; recovered attempts omit failed units"
+            )
+            lag = result.get(metric)
+            assert isinstance(lag, dict), "Missing unit_lag_s in benchmark result"
+            count = lag.get("count")
+            expected = result.get("units_expected")
+            missed = result.get("units_missed")
+            assert isinstance(count, int) and not isinstance(count, bool) and count > 0, "No native unit receipts"
+            assert isinstance(expected, int) and not isinstance(expected, bool) and expected >= count, (
+                "Invalid unit coverage"
+            )
+            assert result.get("units_completed") == count, "Inconsistent native unit count"
+            assert (
+                isinstance(missed, int) and not isinstance(missed, bool) and expected - count <= missed <= expected
+            ), "Invalid missed unit count"
+            assert _is_finite_number(lag.get("p90")) and lag["p90"] >= 0, "Invalid unit_lag_s.p90"
+            assert _is_finite_number(result.get("unit_miss_rate")) and math.isclose(
+                result["unit_miss_rate"], missed / expected
+            ), "Invalid unit_miss_rate"
+            continue
+        if metric == "real_time_factor":
+            factor = result.get(metric)
+            assert isinstance(factor, dict), "Missing real_time_factor in benchmark result"
+            count = factor.get("count")
+            assert isinstance(count, int) and not isinstance(count, bool) and count > 0, (
+                "real_time_factor is not comparable: no measured replies with at least two PCM packets"
+            )
+            p90 = factor.get("p90")
+            assert _is_finite_number(p90) and p90 >= 0, "Missing or invalid real_time_factor.p90"
+            continue
         count = result.get(f"num_{metric}_samples")
         assert isinstance(count, int) and not isinstance(count, bool) and count > 0, f"No measured {metric} samples"
         for stat in ("mean", "median", "p99"):

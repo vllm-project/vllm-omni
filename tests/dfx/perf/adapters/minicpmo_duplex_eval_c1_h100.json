@@ -12,7 +12,7 @@
   "server_type": "sglang-omni",
   "server_params": {
     "serve_args": {
-      "config": "tests/dfx/perf/deploy/sgl_minicpmo_seed_tts_h100.yaml",
+      "config": "tests/dfx/perf/deploy/sgl_minicpmo_session_h100.yaml",
       "enable-realtime": true
     },
     "env": {
@@ -22,7 +22,7 @@
   },
   "source_deploy": {
     "file": "vllm_omni/deploy/minicpmo_4_5.yaml",
-    "profile": "minicpm-o-direct",
+    "profile": "minicpm-o-direct-session",
     "expected": {
       "update": {
         "duplex_session.max_sessions": 8,
@@ -33,17 +33,42 @@
       }
     }
   },
+  "benchmark_overrides": {
+    "required_duplex_metrics": {
+      "expected": [
+        "unit_lag_s",
+        "duplex_client_ttfp_ms",
+        "duplex_client_ttft_ms",
+        "duplex_busy_rtf",
+        "duplex_stall_ratio"
+      ],
+      "value": [
+        "unit_lag_s",
+        "duplex_client_ttfp_ms",
+        "duplex_client_ttft_ms"
+      ],
+      "reason": "Compare native unit completion lag on both backends. Busy RTF remains a vLLM-only diagnostic."
+    },
+    "extra_body": {
+      "expected": {"clock": "input"},
+      "value": {"force_listen_count": 0},
+      "reason": "Match the vLLM client policy permitting replies from the first unit."
+    }
+  },
+  "benchmark_additions": {
+    "duplex_eval_protocol": {
+      "value": "sglang-session",
+      "reason": "Deliver timestamped video and audio to the Session pipeline and wait for input drain."
+    }
+  },
   "result_metadata": {
     "benchmark_suite": "minicpmo-omni-duplex-eval",
-    "configuration": "sglang-h100-one-gpu-code2wav-replica2-c1",
+    "configuration": "sglang-h100-session-c1",
     "comparison_status": "candidate",
     "comparison_gaps": [
-      "Issue 192 H100 row: one GPU, three stages, stage 2 has two replicas, chunk, concurrency 1, busy RTF. This job selects only c1_perf (15 prompts). The C8 / 120-prompt point is not a job.",
-      "pytest num_cards 2 is the VL-7B judge on the second card, not a second model GPU.",
-      "The source deploy is minicpmo_4_5.yaml. SGLang --variant session cannot be combined with this --config, so the speech layout stays and --enable-realtime mounts /v1/realtime. Without that flag the WebSocket handshake is HTTP 403.",
-      "Thinker speculation is the cookbook DSpark draft. Talker has no draft pin. Thinker radix stays enabled while the vLLM deploy keeps prefix caching off. This job stays unscheduled because SGLang-Omni does not implement playback.ack."
+      "Compare unit_lag_s and unit_miss_rate using client send and full-pipeline completion receipts. Busy RTF needs additional server spans.",
+      "The native Session uses one inference GPU with force_listen_count=0 on both backends. Each backend retains its own decoding defaults. The inherited two-card mark includes the judge allocation. The source uses two Code2Wav replicas and ngram speculation on stages 0 and 1."
     ],
-    "inference_devices": 1,
-    "stage2_replicas": 2
+    "inference_devices": 1
   }
 }

@@ -79,8 +79,9 @@
         "percentile-metrics": "ttft,audio_ttfp,audio_rtf,e2el,audio_duration",
         "metric-percentiles": "50,95",
         "duplex_metric_aggregation": "response",
+        "extra_body": {"clock": "input"},
         "required_duplex_metrics": [
-          "duplex_client_rtf",
+          "unit_lag_s",
           "duplex_client_ttfp_ms",
           "duplex_client_ttft_ms",
           "duplex_busy_rtf",

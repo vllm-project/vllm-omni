@@ -12,7 +12,7 @@
   "server_type": "sglang-omni",
   "server_params": {
     "serve_args": {
-      "config": "tests/dfx/perf/deploy/sgl_qwen3_omni.yaml",
+      "config": "tests/dfx/perf/deploy/sgl_qwen3_omni_session_h100.yaml",
       "enable-realtime": true
     },
     "env": {
@@ -46,19 +46,37 @@
       }
     }
   },
+  "benchmark_overrides": {
+    "required_duplex_metrics": {
+      "expected": [
+        "real_time_factor",
+        "duplex_busy_rtf"
+      ],
+      "value": [
+        "real_time_factor",
+        "duplex_client_rtf",
+        "duplex_client_ttfp_ms",
+        "duplex_client_ttft_ms"
+      ],
+      "reason": "The Session API exposes client timing but does not publish the stage spans used for busy RTF and stall ratio."
+    }
+  },
+  "benchmark_additions": {
+    "duplex_eval_protocol": {
+      "value": "sglang-session",
+      "reason": "Deliver timestamped video and audio to the Session pipeline and wait for input drain."
+    }
+  },
   "result_metadata": {
     "benchmark_suite": "qwen3-omni-duplex-eval",
-    "configuration": "sglang-h100-one-replica-realtime-c1",
+    "configuration": "sglang-h100-session-c1",
     "comparison_status": "candidate",
     "comparison_gaps": [
-      "Issue 192 H100 row: 3 stages, stage 0 on one card and stages 1 and 2 on one card, duplexEval, chunk + prefix, concurrency 1, busy RTF. This job selects only c1_response_stats (16 prompts). The C8 / 120-prompt point is not a job.",
-      "pytest num_cards 3 is the Qwen2.5-7B judge on device 2. sgl_qwen3_omni.yaml places Thinker and Code2Wav on GPU 0 and Talker on GPU 1.",
-      "The source deploy is qwen3_omni_duplex_mrv2.yaml. --enable-realtime mounts /v1/realtime. This job does not combine --variant session with that config.",
-      "The SGLang YAML disables Thinker radix cache. The vLLM case update turns Thinker prefix caching on.",
-      "The codec parent adds codec_chunk_ramp starting at 1 frame. The reused SGLang YAML uses the official Code2Wav window 0/10/25, Code2Wav memory fraction 0.02, and the official Talker coalesce window 0/10/10."
+      "This adapter selects c1_response_stats (16 prompts). Compare Qwen real_time_factor.p90 across backends using the shared PCM arrival measurements. The SGLang Session API does not publish the stage spans used for busy RTF.",
+      "Thinker uses GPU 0, Talker and Code2Wav use GPU 1; the inherited three-card mark reserves GPU 2 for the judge. The Session config admits 4 sessions versus 8 in the source. Both run C1 here.",
+      "The SGLang Session selects up to eight frames from the current utterance; the vLLM client keeps the latest eight session image items. These temporal windows can differ. Frame receipts count transport acceptance, not model conditioning. The 1000-second output lead budget exceeds benchmark reply lengths and avoids playback pacing in the RTF.",
+      "The source enables Thinker prefix caching and uses 4/25/25 codec windows with a ramp. The SGLang Session profile uses its codec coalescing defaults."
     ],
-    "inference_devices": 2,
-    "thinker_prefix_caching": false,
-    "stage2_replicas": 1
+    "inference_devices": 2
   }
 }

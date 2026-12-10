@@ -3,8 +3,15 @@
 
 from __future__ import annotations
 
-import pytest
+import base64
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import pytest
+from websockets.exceptions import ConnectionClosedOK
+
+from vllm_omni.benchmarks.duplex.sglang_session import SGLangEvalClient
 from vllm_omni.benchmarks.duplex_session_metrics import (
     apply_session_stats_to_request_metrics,
     build_duplex_metrics_report,
@@ -14,6 +21,7 @@ from vllm_omni.benchmarks.duplex_session_metrics import (
     session_stats_turn_metrics,
     union_ns,
 )
+from vllm_omni.clients import realtime
 from vllm_omni.clients.duplex import EventCollector
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.benchmark]
@@ -53,6 +61,62 @@ def _turn(collector: EventCollector, response_id: str, created_at_s: float, *, t
         received_at_s=created_at_s + audio_s,
     )
     collector.add({"type": "response.done", "response": {"id": response_id}}, received_at_s=created_at_s + 1.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["vllm-omni", "sglang-session"])
+async def test_real_time_factor_uses_received_pcm_and_pools_responses(protocol, monkeypatch, capsys):
+    if protocol == "sglang-session":
+        client = SGLangEvalClient("ws://localhost", additional_headers=None, frame_times=[])
+    else:
+        client = realtime.RealtimeDuplexClient("ws://localhost")
+    collector = client.events
+    collector.output_sample_rate_hz = 16_000
+    frames = []
+    times = []
+    for rid in ("a", "b", "single"):
+        frames.append(json.dumps({"type": "response.created", "response": {"id": rid}}))
+        times.append(10.0)
+
+    def packet(rid, at, samples):
+        data = base64.b64encode(bytes(2 * samples)).decode()
+        frames.append(json.dumps({"type": "response.output_audio.delta", "response_id": rid, "delta": data}))
+        times.append(at)
+
+    packet("a", 11.0, 8000)
+    packet("b", 11.0, 4000)
+    packet("single", 11.1, 4000)
+    packet("a", 11.125, 0)
+    packet("b", 11.25, 8000)
+    packet("a", 11.25, 8000)
+    packet("a", 11.5, 160)
+    client._ws = SimpleNamespace(recv=AsyncMock(side_effect=[*frames, ConnectionClosedOK(None, None)]))
+    monkeypatch.setattr(realtime, "time", SimpleNamespace(monotonic=iter(times).__next__))
+    await client._read_events()
+
+    def rows(enabled):
+        return collect_duplex_session_metrics(
+            collector, stream_start=10.0, session_id="s", measure_real_time_factor=enabled
+        ).request_metrics
+
+    a, b, single = rows(True)
+    assert (a["first_audio_from_stream_start_s"], a["last_audio_from_stream_start_s"]) == (1, 1.5)
+    assert a["audio_before_last_packet_s"] == 1
+    assert a["real_time_factor"] == 0.5
+    assert b["real_time_factor"] == 1
+    assert single["real_time_factor"] is None
+    stats = duplex_response_latency_metrics([a, b, single])
+    assert stats["real_time_factor"] == pytest.approx({"count": 2, "p50": 0.75, "p90": 0.95, "p99": 0.995, "max": 1})
+    assert duplex_response_latency_metrics([single])["real_time_factor"] == {
+        "count": 0,
+        "p50": None,
+        "p90": None,
+        "p99": None,
+        "max": None,
+    }
+    print_duplex_response_latency_metrics(stats)
+    assert "real_time_factor.p90: 0.9500 (2 replies)" in capsys.readouterr().out
+    assert "real_time_factor" not in duplex_response_latency_metrics(rows(False))
 
 
 def test_client_latency_includes_what_the_server_ttft_leaves_out():

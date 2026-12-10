@@ -134,12 +134,13 @@ class RealtimeDuplexClient:
         try:
             while True:
                 raw = await self._ws.recv()
+                received_at_s = time.monotonic()
                 if not isinstance(raw, str):
                     continue
                 event = json.loads(raw)
                 if isinstance(event, dict):
                     event.setdefault("_media_clock_ms", self._media_clock_ms)
-                    self.events.add(event)
+                    self.events.add(event, received_at_s=received_at_s)
         except ConnectionClosed:
             return
 
@@ -191,10 +192,13 @@ class RealtimeDuplexClient:
         if event.get("type") != "input_audio_buffer.append":
             return
         event_id = event.get("event_id")
+        audio = event.get("audio", "")
+        pcm_bytes = len(audio) // 4 * 3 - (len(audio) - len(audio.rstrip("="))) if isinstance(audio, str) else 0
         self.events.note_client_append(
             {
                 "sent_at_s": time.monotonic(),
                 "event_id": event_id if isinstance(event_id, str) else "",
+                "pcm_samples": pcm_bytes // PCM16_BYTES_PER_SAMPLE,
             }
         )
 

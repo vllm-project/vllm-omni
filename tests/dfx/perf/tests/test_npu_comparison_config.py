@@ -72,16 +72,15 @@ def test_adapter_keeps_source_workload(name):
             [1],
             [15],
         )
-        assert "duplex_busy_rtf" in params["required_duplex_metrics"]
+        assert params["duplex_eval_protocol"] == "sglang-session"
+        assert params["required_duplex_metrics"] == ["unit_lag_s", "duplex_client_ttfp_ms", "duplex_client_ttft_ms"]
+        assert params["extra_body"] == {"force_listen_count": 0}
+        assert params["duplex_eval_evaluate"] is False
         assert mark["num_cards"] == 2
-        deploy = yaml.safe_load(
-            (resolver.ROOT / "tests/dfx/perf/deploy/sgl_minicpmo_duplex_eval_npu_c1.yaml").read_text(encoding="utf-8")
-        )
-        assert deploy["processes"]["code2wav"] == {"num_replicas": 2, "replica_devices": [0, 0]}
-        assert [deploy["stages"][stage]["gpu"] for stage in ("thinker", "talker", "code2wav")] == [0, 0, 0]
-        assert deploy["stages"]["code2wav"]["process"] == "code2wav"
+        deploy = yaml.safe_load((resolver.ROOT / case["server_params"]["serve_args"]["config"]).read_text())
+        assert deploy["config_cls"] == "MiniCPMODuplexPipelineConfig"
+        assert deploy["speech"]["enable_chunk_cuda_graph"] is False
         assert params["result_metadata"]["inference_devices"] == 1
-        assert params["result_metadata"]["stage2_replicas"] == 2
     elif name == "qwen3-omni":
         assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == ("seed-tts", [64], [1088])
         assert params["omni_isolate_prefix_cache"] is False
@@ -110,11 +109,17 @@ def test_adapter_keeps_source_workload(name):
             [1],
             [16],
         )
-        assert "duplex_busy_rtf" in params["required_duplex_metrics"]
+        assert params["required_duplex_metrics"] == [
+            "real_time_factor",
+            "duplex_client_rtf",
+            "duplex_client_ttfp_ms",
+            "duplex_client_ttft_ms",
+        ]
+        assert params["duplex_eval_protocol"] == "sglang-session"
         assert "duplex_eval_evaluate" not in params
         assert mark["num_cards"] == 4
         assert case["server_params"]["serve_args"]["enable-realtime"] is True
-        assert case["server_params"]["serve_args"]["config"].endswith("sgl_qwen3_omni_seed_tts_npu.yaml")
+        assert case["server_params"]["serve_args"]["config"].endswith("sgl_qwen3_omni_session_npu.yaml")
         assert params["result_metadata"]["inference_devices"] == 3
     elif name == "qwen3-tts":
         assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == ("seed-tts", [64], [128])
@@ -234,14 +239,20 @@ def test_h100_adapter_keeps_cuda_mark(name):
             [1],
             [16],
         )
-        assert "duplex_busy_rtf" in params["required_duplex_metrics"]
+        assert params["required_duplex_metrics"] == [
+            "real_time_factor",
+            "duplex_client_rtf",
+            "duplex_client_ttfp_ms",
+            "duplex_client_ttft_ms",
+        ]
+        assert params["duplex_eval_protocol"] == "sglang-session"
         assert mark["num_cards"] == 3
         assert case["server_params"]["serve_args"]["enable-realtime"] is True
-        assert case["server_params"]["serve_args"]["config"].endswith("sgl_qwen3_omni.yaml")
+        assert case["server_params"]["serve_args"]["config"].endswith("sgl_qwen3_omni_session_h100.yaml")
         deploy = yaml.safe_load(
-            (resolver.ROOT / "tests/dfx/perf/deploy/sgl_qwen3_omni.yaml").read_text(encoding="utf-8")
+            (resolver.ROOT / "tests/dfx/perf/deploy/sgl_qwen3_omni_session_h100.yaml").read_text(encoding="utf-8")
         )
-        assert [deploy["stages"][stage]["gpu"] for stage in ("thinker", "talker_ar", "code2wav")] == [0, 1, 0]
+        assert [deploy["stages"][stage]["gpu"] for stage in ("thinker", "talker_ar", "code2wav")] == [0, 1, 1]
         assert "processes" not in deploy
     elif name == "qwen3-tts":
         assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == ("seed-tts", [64], [128])
@@ -261,10 +272,36 @@ def test_h100_adapter_keeps_cuda_mark(name):
         assert mark["num_cards"] == 4
 
 
+@pytest.mark.parametrize("platform", ["h100", "npu"])
+def test_qwen_paired_c1_uses_session_rtf_without_changing_c8(platform):
+    adapter_path = Path(f"tests/dfx/perf/adapters/qwen3_omni_duplex_eval_c1_{platform}.json")
+    adapter = json.loads((resolver.ROOT / adapter_path).read_text())
+    sources = json.loads((resolver.ROOT / adapter["source"]["file"]).read_text())
+    source = next(case for case in sources if case["test_name"] == adapter["source"]["test_name"])
+    cases = {case["name"]: case for case in source["benchmark_params"]}
+    assert "real_time_factor" in cases["c1_response_stats"]["required_duplex_metrics"]
+    assert "real_time_factor" not in cases["c8_accuracy_response_stats"]["required_duplex_metrics"]
+    case = resolve(adapter_path)
+    assert case["benchmark_params"][0]["max_concurrency"] == [1]
+    config = yaml.safe_load((resolver.ROOT / case["server_params"]["serve_args"]["config"]).read_text())
+    assert config["config_cls"] == "Qwen3OmniSessionPipelineConfig"
+    assert config["max_utterance_frames"] == 8
+    assert config["max_output_lead_ms"] == 1000000
+    if platform == "npu":
+        assert config["stages"]["thinker"]["gpu"] == [0, 1]
+        assert config["stages"]["talker_ar"]["gpu"] == config["stages"]["code2wav"]["gpu"] == 2
+
+
 def test_duplex_realtime_flag_is_bare():
     from tests.dfx.perf.scripts.sglang_omni_server import _serve_args
 
     case = resolve(Path("tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_h100.json"))
+    assert case["benchmark_params"][0]["required_duplex_metrics"] == [
+        "unit_lag_s",
+        "duplex_client_ttfp_ms",
+        "duplex_client_ttft_ms",
+    ]
+    assert case["benchmark_params"][0]["duplex_eval_protocol"] == "sglang-session"
     rendered = _serve_args(case["server_params"]["serve_args"])
     assert case["server_params"]["serve_args"]["enable-realtime"] is True
     assert "--enable-realtime" in rendered
