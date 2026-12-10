@@ -12,6 +12,7 @@ import pytest
 
 from vllm_omni.model_executor.models.voxcpm2.voxcpm2_talker import (
     _max_audio_patches_for,
+    _max_audio_patches_for_target,
     _patch_cap_enabled_from_env,
 )
 
@@ -56,3 +57,27 @@ def test_bound_grows_with_text_length_and_stays_under_max_decode_steps():
         bound = _max_audio_patches_for(text_tokens, True)
         assert bound == text_tokens * 6 + 10
         assert 0 < bound < 2000  # _max_decode_steps default
+
+
+def test_bound_uses_the_full_target_count_when_the_span_is_split():
+    """Chunked prefill: the bound comes from the FULL target count.
+
+    The same 7-token target split across two prefill chunks must produce
+    the same bound as an unsplit render (7*6+10 = 52), not the first
+    chunk's span (2*6+10 = 22) — a span-derived bound would truncate
+    legitimate audio by default.
+    """
+    full_target_count = 7
+    first_chunk_span = 2
+    assert _max_audio_patches_for_target(full_target_count, True) == 52
+    # The helper takes the full count, not the span:
+    assert _max_audio_patches_for_target(first_chunk_span, True) == 22
+
+
+def test_bound_is_unset_when_the_full_count_is_unavailable():
+    """Without text_token_ids the first-chunk span may undercount the
+    target (chunked prefill), so the cap stays unset rather than
+    truncating legitimate audio by default."""
+    assert _max_audio_patches_for_target(None, True) == 0
+    assert _max_audio_patches_for_target(None, False) == 0
+    assert _max_audio_patches_for_target(0, True) == 0

@@ -479,6 +479,18 @@ def _max_audio_patches_for(text_tokens: int, cap_enabled: bool) -> int:
     return text_tokens * 6 + 10 if (text_tokens and cap_enabled) else 0
 
 
+def _max_audio_patches_for_target(target_token_count: int | None, cap_enabled: bool) -> int:
+    """Cap bound from the FULL target token count.
+
+    ``None`` means the full count is unavailable (chunked prefill without
+    ``text_token_ids``: the first-chunk span undercounts the target) and
+    yields 0 — a partial first-chunk span must not become the bound, or
+    legitimate audio would be truncated by default."""
+    if not target_token_count:
+        return 0
+    return _max_audio_patches_for(target_token_count, cap_enabled)
+
+
 @dataclasses.dataclass
 class _RequestState:
     request_id: str
@@ -2412,6 +2424,11 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
                 if state.decode_step_count >= self._max_decode_steps:
                     state.is_stopping = True
                 elif state.max_audio_patches and state.decode_step_count >= state.max_audio_patches:
+                    logger.warning(
+                        "BADCASE_LENGTH_CAP for %s (%d patches >= text_len*6+10), forcing stop",
+                        state.request_id,
+                        state.decode_step_count,
+                    )
                     state.is_stopping = True
 
         self._perf.start("unified.copy_inputs")
@@ -4350,11 +4367,16 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
                 state.precomputed_is_stopping = None
                 self._discard_pending_stop_mask(state)
                 state.last_audio_patch_gpu = None
-                # Upstream VoxCPM2 retry_badcase clamps max_len at
-                # text_len*6+10 patches; the streaming integration does not
-                # inherit it, so the cap here stops a melodized/humming
-                # render at the same bound (VLLM_OMNI_SPEECH_PATCH_CAP).
-                state.max_audio_patches = _max_audio_patches_for(len(token_ids), _patch_cap_enabled_from_env())
+                # The cap needs the FULL target token count: text_token_ids
+                # carries it even when the target is split across prefill
+                # chunks, while the current input_ids span does not — falling
+                # back to the span would undercount the bound and truncate
+                # legitimate audio on a chunked prefill. Unset the cap when
+                # the full count is unavailable.
+                full_target_count = len(token_ids) if real is not None and real[0] else None
+                state.max_audio_patches = _max_audio_patches_for_target(
+                    full_target_count, _patch_cap_enabled_from_env()
+                )
                 # SamplingParams.seed reaches vLLM's own sampler but never the
                 # CFM noise draws below, so a seeded request threads its seed
                 # into a dedicated generator here (same pattern as gepard).
