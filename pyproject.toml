@@ -11,7 +11,7 @@ name = "vllm-omni"
 dynamic = ["version", "dependencies"]
 description = "A framework for efficient model inference with omni-modality models"
 readme = "README.md"
-requires-python = ">=3.11,<3.14"
+requires-python = ">=3.11,<3.15"
 license = "Apache-2.0"
 authors = [
     {name = "vLLM-Omni Team"}
@@ -24,6 +24,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
@@ -50,6 +51,7 @@ watermarking = [
 ]
 
 dev = [
+    "silero-vad==6.2.3",
     "opentelemetry-sdk==1.45.2",
     "opentelemetry-instrumentation-fastapi>=0.49b0",
     "pytest==9.1.0",
@@ -68,7 +70,7 @@ dev = [
     "psutil==6.1.0",
     "soundfile==0.12.1",
     "imageio[ffmpeg]==2.37.0",
-    "opencv-python==5.0.0.93",
+    "opencv-python-headless==5.0.0.93",
     # 0.3.12 includes acknowledged TCP writes (Mooncake #2850): completion
     # must mean the receive buffer is ready before zero-copy consumers read it.
     "mooncake-transfer-engine-cuda13==0.3.14",
@@ -100,7 +102,7 @@ dev = [
 
 demo = [
     "gradio>=6.7.0",
-    "opencv-python>=4.12.0.88",  # cli/stream_client frame reading
+    "opencv-python-headless>=4.12.0.88",  # cli/stream_client frame reading
     "requests==2.34.2",  # cli/stream_client HTTP
     "cn2an>=0.5.22",  # Chinese number normalization for TTS (e.g. "1次" -> "一次")
 ]
@@ -149,7 +151,7 @@ quack = [
 # Optional Blackwell-native FlashAttention-4 backend. Keep this opt-in because
 # the CuTe/CUTLASS dependency is CUDA 13 and Blackwell specific.
 fa4 = [
-    "flash-attn-4[cu13]==4.0.0b18",
+    "flash-attn-4[cu13]==4.0.0b33",
 ]
 
 # FastVideo VSA kernels for the supported Linux/Python 3.12 wheel environment.
@@ -217,6 +219,7 @@ include = ["vllm_omni*"]
     "model_executor/models/step_audio2/assets/*.wav",
     "transformers_utils/chat_templates/*.jinja",
 ]
+"vllm_omni.diffusion.models.sam3d_body.sam_licensed" = ["LICENSE", "NOTICE"]
 "vllm_omni.model_executor.models.kimi_audio" = ["NOTICE"]
 "vllm_omni.model_executor.models.ming_flash_omni" = ["data/*.json", "LICENSE.Ming", "NOTICE"]
 
@@ -272,7 +275,7 @@ ignore = [
 # legacy typing, whitespace, unused-import shims) is exempted. TID251 and the
 # F-correctness rules still apply.
 "vllm_omni/model_executor/models/nemotron_voicechat/nemo_vendored/**" = ["E501", "E721", "E741", "F401", "F841", "I001", "N803", "N814", "UP006", "UP007", "UP008", "UP011", "UP032", "UP035", "W291", "W293"]
-"vllm_omni/experimental/fullduplex/joyvl/decision/prompts.py" = ["E501"]  # System/summarizer prompts are long prose lines
+"vllm_omni/model_executor/models/joyai_vl_interaction/duplex/prompts.py" = ["E501"]  # System/summarizer prompts are long prose lines
 # Kandinsky 6 keeps native/BigVGAN names (T/H/W, `l`) and NVIDIA vocoder
 # docstring length so the port stays diffable against the source modules.
 "vllm_omni/diffusion/models/kandinsky6/kandinsky6_transformer.py" = ["N803", "E741"]

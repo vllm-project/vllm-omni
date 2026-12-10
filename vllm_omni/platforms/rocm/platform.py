@@ -114,14 +114,15 @@ class RocmOmniPlatform(OmniPlatform, RocmPlatform):
             Fully qualified class path of the selected backend.
         """
         from vllm._aiter_ops import is_aiter_found_and_supported
+        from vllm.platforms.rocm import on_gfx1250
 
         # Check if aiter is available for Flash Attention support
-        # aiter currently only is supported on gfx942 and gfx950
+        # aiter currently only is supported on gfx942, gfx950 and gfx1250
         # https://github.com/vllm-project/vllm/blob/main/vllm/_aiter_ops.py
         compute_capability = torch.cuda.get_device_capability()
         major, minor = compute_capability
         capability = major * 10 + minor
-        aiter_supported = is_aiter_found_and_supported() and 90 < capability < 100
+        aiter_supported = is_aiter_found_and_supported() and (90 < capability < 100 or on_gfx1250())
 
         if selected_backend is not None:
             backend_upper = selected_backend.upper()
@@ -137,7 +138,7 @@ class RocmOmniPlatform(OmniPlatform, RocmPlatform):
             if backend_upper == "FLASH_ATTN" and not aiter_supported:
                 logger.warning(
                     "Flash Attention requires `aiter` library which is only supported "
-                    "on gfx942 and gfx950. Falling back to TORCH_SDPA backend."
+                    "on gfx942, gfx950 and gfx1250. Falling back to TORCH_SDPA backend."
                 )
                 logger.debug("Defaulting to diffusion attention backend SDPA")
                 return DiffusionAttentionBackendEnum.TORCH_SDPA.get_path()
@@ -254,6 +255,21 @@ class RocmOmniPlatform(OmniPlatform, RocmPlatform):
         else:
             rms_norm = default
 
+        # Ported from upstream #58838 ([vLLM IR][RoPE] CUDA + ROCm/AITER): the
+        # aiter prepend must stay nested inside the `uses_rope_kernel()` gate.
+        from vllm._aiter_ops import rocm_aiter_ops
+
+        rotary_embedding_query_only = default
+        rotary_embedding = default
+        if cc.uses_rope_kernel():
+            rotary_embedding_query_only = [
+                "vllm_c",
+                *(p for p in default if p != "vllm_c"),
+            ]
+            rotary_embedding = rotary_embedding_query_only
+            if rocm_aiter_ops.is_triton_rotary_embed_enabled():
+                rotary_embedding = ["aiter", *rotary_embedding]
+
         # Mirrors upstream RocmPlatform defaults: `gelu_and_mul_sparse` has no
         # ROCm-specific provider, so it must not fall back to `default` (which
         # contains `vllm_c`) via IrOpPriorityConfig.with_default.
@@ -262,4 +278,6 @@ class RocmOmniPlatform(OmniPlatform, RocmPlatform):
             rms_norm=rms_norm,
             fused_add_rms_norm=rms_norm,
             gelu_and_mul_sparse=["native"],
+            rotary_embedding=rotary_embedding,
+            rotary_embedding_query_only=rotary_embedding_query_only,
         )

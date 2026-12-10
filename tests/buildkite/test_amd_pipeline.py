@@ -10,6 +10,7 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from copy import deepcopy
+from dataclasses import dataclass
 from functools import cache
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -28,7 +29,7 @@ AMD_WEEKLY_PIPELINE = Path(".buildkite/amd/test-amd-weekly.yml")
 AMD_READY_PIPELINE = Path(".buildkite/amd/test-amd-ready.yml")
 AMD_BOOTSTRAP = Path(".buildkite/amd/scripts/bootstrap-amd-omni.sh")
 AMD_COLLECTION_GUARD = Path(".buildkite/amd/scripts/assert-pytest-collection.sh")
-R2_01_EXPECTED_COUNT = 1460
+R2_01_EXPECTED_COUNT = 1488
 AMD_SOURCE_DEPENDENCIES = Path(".buildkite/common/ci_source_file_dependencies.yml")
 AMD_SUITE_COMBINER = Path(__file__).resolve().parents[2] / ".buildkite/amd/scripts/combine_test_suites.py"
 AMD_RUNNER = Path(".buildkite/amd/scripts/run-amd-test.sh")
@@ -74,9 +75,13 @@ NIGHTLY_CROSS_PIPELINE_PARITY_OWNER_LABELS = (
     "Qwen-Image Diffusers Accuracy",
 )
 NIGHTLY_BLOCKING_COLLECTIVE_JOBS = (
-    ("Diffusion Exchange, Ring and CFG Parity · 2 GPUs", "mi300_2"),
-    ("Diffusion Exchange and Ring Parity · 4 GPUs", "mi300_4"),
-    ("Diffusion CFG Parity · 3 Ranks on 4 GPUs", "mi300_4"),
+    ("Diffusion Exchange, Ring and CFG Parity · 2 GPUs", "mi300_2", "diffusion_collective_parity"),
+    ("Diffusion Exchange and Ring Parity · 4 GPUs", "mi300_4", "diffusion_collective_parity"),
+    (
+        "Diffusion CFG and Pipeline Parallel Parity · 3 Ranks on 4 GPUs",
+        "mi300_4",
+        ["diffusion_collective_parity", "diffusion_pipeline_parallel_parity"],
+    ),
 )
 NIGHTLY_BLOCKING_FULL_MODEL_LABELS = (
     "Qwen3-TTS Base Full-Model Expansion",
@@ -231,8 +236,8 @@ def test_cross_pipeline_parity_nightly_owner_is_blocking(label: str) -> None:
     assert "retry" not in step
 
 
-@pytest.mark.parametrize(("label", "agent_pool"), NIGHTLY_BLOCKING_COLLECTIVE_JOBS)
-def test_nightly_collective_owner_is_blocking(label: str, agent_pool: str) -> None:
+@pytest.mark.parametrize(("label", "agent_pool", "dependencies"), NIGHTLY_BLOCKING_COLLECTIVE_JOBS)
+def test_nightly_collective_owner_is_blocking(label: str, agent_pool: str, dependencies: str | list[str]) -> None:
     pipeline = yaml.safe_load(AMD_NIGHTLY_PIPELINE.read_text(encoding="utf-8"))
     matches = [step for step in _walk_steps(pipeline["steps"]) if step.get("label") == label]
 
@@ -243,7 +248,7 @@ def test_nightly_collective_owner_is_blocking(label: str, agent_pool: str) -> No
     assert step["mirror_hardwares"] == ["amdproduction"]
     assert step["grade"] == "Blocking"
     assert step["timeout_in_minutes"] == 60
-    assert step["source_file_dependencies"] == "diffusion_collective_parity"
+    assert step["source_file_dependencies"] == dependencies
     assert "retry" not in step
 
 
@@ -853,7 +858,7 @@ _ROCM_MIGRATED_AMD_GPU_JOBS = (
         "Diffusion · Model Test",
         AMD_READY_PIPELINE,
         "Blocking",
-        121,
+        126,
         "core_model and rocm and MI325 and not nvidia_only and not "
         "(cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)",
     ),
@@ -869,7 +874,7 @@ _ROCM_MIGRATED_AMD_GPU_JOBS = (
         "ROCm · Entrypoints GPU Coverage (R2-02)",
         AMD_READY_PIPELINE,
         "Blocking",
-        3,
+        4,
         "core_model and rocm and MI325 and not nvidia_only and not "
         "(cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)",
     ),
@@ -959,6 +964,50 @@ def test_migrated_amd_gpu_jobs_select_exact_rocm_collections() -> None:
             assert '$${BUILDKITE_PARALLEL_JOB:-0}" == "0"' in collect_commands[0]
 
 
+def test_diffusion_model_ready_excludes_platform_only_collection() -> None:
+    step = _find_step("Diffusion · Model Test", AMD_READY_PIPELINE)
+    platform_only_paths = (
+        "tests/diffusion/models/magi2/test_npu_attention.py",
+        "tests/diffusion/models/magi2/test_npu_layers.py",
+        "tests/diffusion/models/magi2/test_npu_moe.py",
+    )
+    model_commands = [
+        command
+        for command in step["commands"]
+        if "tests/diffusion/models/" in command and "core_model and rocm and MI325" in command
+    ]
+    assert len(model_commands) == 2
+    for command in model_commands:
+        for path in platform_only_paths:
+            assert f"--ignore={path}" in command
+
+    source = Path("tests/diffusion/models/sensenova_u1/test_sensenova_u1_paged_decode.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    flash_attention_tests = (
+        "test_paged_attention_matches_sdpa_over_the_same_buffer",
+        "test_a_captured_graph_follows_a_later_length",
+        "test_a_captured_graph_writes_each_step_to_its_own_slot",
+        "test_a_whole_decode_loop_matches_the_unpaged_path",
+    )
+    for name in flash_attention_tests:
+        decorators = functions[name].decorator_list
+        assert "pytest.mark.nvidia_only" in {ast.unparse(decorator) for decorator in decorators}
+        hardware_mark = next(
+            decorator
+            for decorator in decorators
+            if isinstance(decorator, ast.Call)
+            and isinstance(decorator.func, ast.Name)
+            and decorator.func.id == "hardware_test"
+        )
+        resources = next(keyword.value for keyword in hardware_mark.keywords if keyword.arg == "res")
+        assert isinstance(resources, ast.Dict)
+        resource_keys = [key for key in resources.keys if key is not None]
+        assert len(resource_keys) == len(resources.keys)
+        assert [ast.literal_eval(key) for key in resource_keys] == ["cuda"]
+        assert [ast.literal_eval(value) for value in resources.values] == ["L4"]
+
+
 def test_amd_collection_guard_rejects_empty_and_changed_collections() -> None:
     guard = AMD_COLLECTION_GUARD.read_text(encoding="utf-8")
     assert "set -euo pipefail" in guard
@@ -968,11 +1017,11 @@ def test_amd_collection_guard_rejects_empty_and_changed_collections() -> None:
 
 
 _R2_02_LABEL = "ROCm · Entrypoints GPU Coverage (R2-02)"
-_R2_02_JUNIT_MESSAGE = "Expected exactly 3 executed entrypoint GPU tests"
+_R2_02_JUNIT_MESSAGE = "Expected exactly 4 executed entrypoint GPU tests"
 
 
 def test_r2_02_entrypoint_execution_guard_is_blocking() -> None:
-    """The blocking job requires three executed tests and clean teardown."""
+    """The blocking job requires four executed tests and clean teardown."""
     step = _find_step(_R2_02_LABEL, AMD_READY_PIPELINE)
     commands = step["commands"]
     joined = "\n".join(commands)
@@ -981,56 +1030,21 @@ def test_r2_02_entrypoint_execution_guard_is_blocking() -> None:
     assert step["agent_pool"] == "mi300_1"
     assert step["timeout_in_minutes"] == 30
     assert step["artifact_paths"] == ["artifacts/rocm-r2-02/**/*"]
-    assert "assert-pytest-collection.sh 3" in joined
+    assert "assert-pytest-collection.sh 4" in joined
     assert _R2_02_JUNIT_MESSAGE in joined
     assert "PIPESTATUS[0]" in joined
     assert '(exit "$$status")' in joined
-    assert "leaked_processes_detected=1" in joined
+    assert "check_process_cleanup.py check" in joined
     assert "set -o pipefail" in joined
     pytest_index = next(i for i, command in enumerate(commands) if _R2_02_JUNIT_MESSAGE in command)
-    cleanup_index = next(i for i, command in enumerate(commands) if "leaked_processes_detected=1" in command)
+    cleanup_index = next(i for i, command in enumerate(commands) if "check_process_cleanup.py check" in command)
     assert pytest_index < cleanup_index
 
 
 @pytest.mark.parametrize(
-    ("pytest_status", "tests", "skipped", "timeout_status", "expected_status"),
-    [
-        (0, 3, 0, None, 0),
-        (0, 3, 1, None, 5),
-        (0, 0, 0, None, 5),
-        (1, 3, 0, None, 1),
-        (0, 3, 0, 124, 124),
-    ],
-    ids=("pass", "skipped", "zero-tests", "pytest-failure", "timeout"),
-)
-def test_r2_02_entrypoint_junit_guard_before_exit(
-    tmp_path: Path,
-    pytest_status: int,
-    tests: int,
-    skipped: int,
-    timeout_status: int | None,
-    expected_status: int,
-) -> None:
-    _assert_nightly_junit_guard(
-        tmp_path,
-        pipeline_path=AMD_READY_PIPELINE,
-        step_label=_R2_02_LABEL,
-        command_fragment="pytest -s -v -ra",
-        expected_message=_R2_02_JUNIT_MESSAGE,
-        artifact_env="R2_02_ARTIFACT_DIR",
-        job_id_prefix="r2-02-guard",
-        pytest_status=pytest_status,
-        tests=tests,
-        skipped=skipped,
-        timeout_status=timeout_status,
-        expected_status=expected_status,
-    )
-
-
-@pytest.mark.parametrize(
     ("second_ps", "expected_status"),
-    [("same", 0), ("leak", 1), ("ps", 0)],
-    ids=("clean", "leaked-process", "ignored-ps"),
+    [("same", 0), ("leak", 1), ("ps", 0), ("clock-shift", 0)],
+    ids=("clean", "leaked-process", "ignored-ps", "wall-clock-correction"),
 )
 def test_r2_02_entrypoint_cleanup_failure_propagates(
     tmp_path: Path,
@@ -1039,13 +1053,17 @@ def test_r2_02_entrypoint_cleanup_failure_propagates(
 ) -> None:
     step = _find_step(_R2_02_LABEL, AMD_READY_PIPELINE)
     before = next(command for command in step["commands"] if "processes-before.txt" in command)
-    cleanup = next(command for command in step["commands"] if "leaked_processes_detected=1" in command)
+    cleanup = next(command for command in step["commands"] if "check_process_cleanup.py check" in command)
     commands = "\n".join((before, cleanup)).replace("$$", "$")
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     artifact_dir = tmp_path / "artifacts"
     artifact_dir.mkdir()
     count_file = tmp_path / "ps-count"
+    proc = tmp_path / "proc/10"
+    proc.mkdir(parents=True)
+    proc.joinpath("stat").write_text("10 (python) S 1 " + "0 " * 17 + "1000", encoding="utf-8")
+    leak_stat = "99 (leaked) S 1 " + "0 " * 17 + "2000"
 
     def write_executable(name: str, body: str) -> None:
         path = fake_bin / name
@@ -1056,17 +1074,22 @@ def test_r2_02_entrypoint_cleanup_failure_propagates(
     write_executable("sleep", "exit 0\n")
     write_executable(
         "python3",
-        'if [[ "${1:-}" == "-" ]]; then cat >/dev/null; exit 0; fi\nexit 0\n',
+        'if [[ "${1:-}" == "-" ]]; then cat >/dev/null; exit 0; fi\n'
+        'if [[ "${1:-}" == *check_process_cleanup.py && "${2:-}" == snapshot ]]; then\n'
+        '  exec "$REAL_PYTHON" "$@" --proc-root "$PROC_ROOT"; fi\n'
+        'exec "$REAL_PYTHON" "$@"\n',
     )
     write_executable(
         "ps",
         "n=0\n"
         'if [[ -f "$PS_COUNT_FILE" ]]; then n=$(cat "$PS_COUNT_FILE"); fi\n'
         'printf "%s\\n" "$((n + 1))" > "$PS_COUNT_FILE"\n'
-        'printf "%s\\n" "10 1 Mon Nov 2 00:00:00 2026 S python"\n'
+        'start="10:00:00"; if [[ "$n" != 0 && "$PS_SECOND" == clock-shift ]]; then start="09:59:59"; fi\n'
+        'printf "%s\\n" "10 1 Mon Nov 2 $start 2026 S python"\n'
         'if [[ "$n" == "0" ]]; then exit 0; fi\n'
         'case "$PS_SECOND" in\n'
-        '  leak) printf "%s\\n" "99 1 Mon Nov 2 00:00:01 2026 S leaked" ;;\n'
+        '  leak) mkdir -p "$PROC_ROOT/99"\n'
+        f'    printf "%s\\n" "{leak_stat}" > "$PROC_ROOT/99/stat" ;;\n'
         '  ps) printf "%s\\n" "99 1 Mon Nov 2 00:00:01 2026 S ps" ;;\n'
         "esac\n"
         "exit 0\n",
@@ -1081,6 +1104,8 @@ def test_r2_02_entrypoint_cleanup_failure_propagates(
             "HF_HOME": str(tmp_path / "hf"),
             "R2_02_ARTIFACT_DIR": str(artifact_dir),
             "PS_COUNT_FILE": str(count_file),
+            "PROC_ROOT": str(tmp_path / "proc"),
+            "REAL_PYTHON": sys.executable,
             "PS_SECOND": second_ps,
             "TEST_COMMANDS": commands,
         }
@@ -1160,47 +1185,6 @@ def test_longcat_image_edit_tiny_diffusion_has_cold_start_headroom() -> None:
     longcat_edit_settings = settings_source.split('"LongCatImageEditPipeline":', 1)[1].split('"FluxPipeline":', 1)[0]
 
     assert "offline_init_timeout_s=900" in longcat_edit_settings
-
-
-def test_flux2_klein_weekly_pixel_contract_uses_native_image_diff() -> None:
-    source = Path("tests/e2e/offline_inference/test_flux2_klein.py").read_text(encoding="utf-8")
-
-    assert "ImageChops.difference(first, second).getbbox(alpha_only=False)" in source
-    assert "if current_omni_platform.is_rocm():" in source
-    assert "assert _image_difference_bbox(images1[0], images2[0]) is None" in source
-    assert "list(images1[0].getdata())" not in source
-    assert "zip(images1[0].getdata(), images2[0].getdata())" not in source
-
-
-def test_flux2_dev_weekly_online_has_cold_start_headroom() -> None:
-    path = Path("tests/e2e/online_serving/test_flux_2_dev_expansion.py")
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    timeout_assignment = next(
-        statement
-        for statement in tree.body
-        if isinstance(statement, ast.Assign)
-        and any(
-            isinstance(target, ast.Name) and target.id == "FLUX_2_DEV_INIT_TIMEOUT_S" for target in statement.targets
-        )
-    )
-    assert isinstance(timeout_assignment.value, ast.Constant)
-    assert timeout_assignment.value.value == 1800
-
-    cases = next(
-        statement
-        for statement in tree.body
-        if isinstance(statement, ast.FunctionDef) and statement.name == "_get_flux_2_dev_feature_cases"
-    )
-    server_params = [
-        node
-        for node in ast.walk(cases)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "OmniServerParams"
-    ]
-    assert len(server_params) == 6
-    for params in server_params:
-        timeout = next(keyword.value for keyword in params.keywords if keyword.arg == "init_timeout")
-        assert isinstance(timeout, ast.Name)
-        assert timeout.id == "FLUX_2_DEV_INIT_TIMEOUT_S"
 
 
 def test_wan_sdpa_alignment_cpu_case_stays_shared_and_cuda_kernel_stays_nvidia() -> None:
@@ -1534,10 +1518,11 @@ def test_cosyvoice_full_default_backend_suite_runs_nightly() -> None:
 
 
 @pytest.mark.parametrize(
-    ("label", "argv"),
+    ("label", "expected_grade", "argv"),
     [
         (
             "Omni Full-Model Additions · 1-GPU",
+            "Blocking",
             [
                 "tests/e2e/offline_inference/test_qwen3_omni_colocate_async.py",
                 "13",
@@ -1549,6 +1534,7 @@ def test_cosyvoice_full_default_backend_suite_runs_nightly() -> None:
         ),
         (
             "TTS Full-Model Additions · 1-GPU",
+            "Blocking",
             [
                 "tests/e2e/offline_inference/test_yue2.py",
                 "13",
@@ -1560,11 +1546,11 @@ def test_cosyvoice_full_default_backend_suite_runs_nightly() -> None:
         ),
     ],
 )
-def test_cuda_function_gap_nightly_jobs_are_nonblocking_burn_in(label: str, argv: list[str]) -> None:
+def test_cuda_function_gap_nightly_jobs(label: str, expected_grade: str, argv: list[str]) -> None:
     step = _find_step(label, AMD_NIGHTLY_PIPELINE)
 
     assert step["agent_pool"] == "mi300_1"
-    assert step["grade"] == "NonBlocking"
+    assert step["grade"] == expected_grade
     assert step["timeout_in_minutes"] == 150
     assert step["env"]["ROCM_E2E_TIMEOUT_MINUTES"] == "135"
     assert step["retry"] == {"automatic": [{"exit_status": 134, "limit": 1}]}
@@ -1601,8 +1587,11 @@ def test_diffusion_quantization_nightly_jobs_mirror_cuda_scopes(label: str, expe
     command = "\n".join(commands)
 
     assert step["agent_pool"] == "mi300_1"
-    assert step["grade"] == "NonBlocking"
-    assert step["source_file_dependencies"] == ["diffusion_quantization", "rocm_diffusion_nightly_runner"]
+    expected_grade = "Blocking" if label == "Diffusion · Quantization · 1-GPU" else "NonBlocking"
+    assert step["grade"] == expected_grade
+    # test_hf_offline_check.py owns the offline opt-in and its dependency key.
+    deps = [d for d in step["source_file_dependencies"] if d != "rocm_hf_offline"]
+    assert deps == ["diffusion_quantization", "rocm_diffusion_nightly_runner"]
     assert f"run-rocm-diffusion-nightly.sh {expected}" in " ".join(command.split())
     assert command.count(_QUANTIZATION_MARKER) == 1
     # The GGUF plugin replaces DiffusersPipelineLoader.load_weights; keep it
@@ -1641,7 +1630,7 @@ def test_distributed_ready_jobs_mirror_cuda_scopes(label: str, pool: str, expect
     command = " ".join("\n".join(step["commands"]).split())
 
     assert step["agent_pool"] == pool
-    assert step["grade"] == "NonBlocking"
+    assert step["grade"] == "Blocking"
     assert step["env"]["ROCM_DIFFUSION_RUN_LEVEL"] == "core_model"
     assert f"run-rocm-diffusion-nightly.sh {expected} tests/distributed/omni_connectors/ {marker}" in command
     # Only the single-process Mooncake connector tests need the TCP path.
@@ -1704,22 +1693,29 @@ def test_diffusion_perf_nightly_jobs_mirror_cuda_perf(
     ) in command
 
 
-def test_chatterbox_perf_nightly_job_collects_until_mi300_baselines() -> None:
-    step = _find_step("Chatterbox TTS Perf", AMD_NIGHTLY_PIPELINE)
-    command = " ".join("\n".join(step["commands"]).split())
+def test_lingbot_video_perf_job_is_removed() -> None:
+    label = "Diffusion X2V · Perf · LingBot-Video Dense · 1-GPU"
+    for pipeline_path in (AMD_NIGHTLY_PIPELINE, AMD_WEEKLY_PIPELINE, AMD_READY_PIPELINE, AMD_MERGE_PIPELINE):
+        assert label not in pipeline_path.read_text(encoding="utf-8")
+    assert not Path("tests/dfx/perf/tests/test_lingbot_video_vllm_omni.json").exists()
 
-    assert step["agent_pool"] == "mi300_1"
-    assert step["grade"] == "NonBlocking"
-    assert "--baseline collect" in command
-    # One result per concurrency point: 1 + 3 + 1 (stress) + 1 + 3 for the graph variants.
-    for model, count in (
-        ("test_chatterbox_turbo_graph", 9),
-        ("test_chatterbox_turbo_eager", 1),
-        ("test_chatterbox_original_graph", 9),
-        ("test_chatterbox_original_eager", 1),
-    ):
-        assert f"--expect-results {model} {count}" in command
-    assert command.count("test_chatterbox_") - command.count("--expect-results test_chatterbox_") == 12
+
+def test_voxtral_and_chatterbox_perf_jobs_are_removed() -> None:
+    removed_labels = ("Voxtral TTS C1 Latency", "Voxtral TTS Perf", "Chatterbox TTS Perf")
+    removed_cases = (
+        "test_voxtral_tts",
+        "test_chatterbox_turbo_graph",
+        "test_chatterbox_turbo_eager",
+        "test_chatterbox_original_graph",
+        "test_chatterbox_original_eager",
+    )
+    for pipeline_path in (AMD_NIGHTLY_PIPELINE, AMD_WEEKLY_PIPELINE, AMD_READY_PIPELINE, AMD_MERGE_PIPELINE):
+        text = pipeline_path.read_text(encoding="utf-8")
+        for label in removed_labels:
+            assert label not in text
+    cases = {case["test_name"] for case in json.loads(Path("tests/dfx/perf/tests/test_tts.json").read_text())}
+    assert cases.isdisjoint(removed_cases)
+    assert {"test_qwen3_tts_base", "test_qwen3_tts_customvoice", "test_qwen3_tts_voicedesign"} <= cases
 
 
 def test_wan22_autoround_nightly_job_mirrors_cuda_function_test() -> None:
@@ -1741,10 +1737,12 @@ def test_qwen3_omni_realtime_merge_job_mirrors_cuda_h100_entrypoints() -> None:
     marker = "-m 'advanced_model and omni and rocm and MI325 and cards_2 and not nvidia_only'"
 
     assert step["agent_pool"] == "mi300_2"
-    assert step["grade"] == "NonBlocking"
+    assert step["grade"] == "Blocking"
     assert step["source_file_dependencies"] == "omni_qwen3_omni_duplex_playback_function"
-    assert "assert-pytest-collection.sh 29" in commands
-    assert "if tests != 29 or skipped != 0" in commands
+    expected_cases = 31
+    assert f"assert-pytest-collection.sh {expected_cases} " in commands
+    assert f"if tests != {expected_cases} or skipped != 0" in commands
+    assert f"Expected exactly {expected_cases} executed Qwen3-Omni" in commands
     assert commands.count(marker) == 2
     for path in (
         "tests/entrypoints/openai_api/test_qwen3_omni_duplex_playback.py",
@@ -2350,116 +2348,6 @@ def test_weekly_omni_e2e_is_full_weight_and_weekly_only() -> None:
             assert label not in text
 
 
-def test_ming_weekly_uses_rocm_stage_init_allowance() -> None:
-    path = Path("tests/e2e/offline_inference/test_ming_flash_omni_expansion.py")
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    assignments: dict[str, ast.AST] = {}
-    for statement in tree.body:
-        if not isinstance(statement, ast.Assign):
-            continue
-        for target in statement.targets:
-            if isinstance(target, ast.Name):
-                assignments[target.id] = statement.value
-
-    timeout = assignments["MING_FLASH_OMNI_ROCM_STAGE_INIT_TIMEOUT_S"]
-    assert isinstance(timeout, ast.Constant)
-    assert ast.literal_eval(timeout) == 1800
-
-    rocm_kwargs = assignments["_ROCM_STAGE_INIT_KWARGS"]
-    assert isinstance(rocm_kwargs, ast.IfExp)
-    assert ast.unparse(rocm_kwargs.test) == "current_omni_platform.is_rocm()"
-    assert isinstance(rocm_kwargs.body, ast.Dict)
-    assert len(rocm_kwargs.body.keys) == 1
-    timeout_key = rocm_kwargs.body.keys[0]
-    assert isinstance(timeout_key, ast.Constant)
-    assert timeout_key.value == "stage_init_timeout"
-    assert len(rocm_kwargs.body.values) == 1
-    timeout_ref = rocm_kwargs.body.values[0]
-    assert isinstance(timeout_ref, ast.Name)
-    assert timeout_ref.id == "MING_FLASH_OMNI_ROCM_STAGE_INIT_TIMEOUT_S"
-    assert isinstance(rocm_kwargs.orelse, ast.Dict)
-    assert not rocm_kwargs.orelse.keys
-
-    for params_name in ("test_params_thinker", "test_params"):
-        params = assignments[params_name]
-        assert isinstance(params, ast.ListComp)
-        assert isinstance(params.elt, ast.Tuple)
-        assert len(params.elt.elts) == 3
-        kwargs_ref = params.elt.elts[2]
-        assert isinstance(kwargs_ref, ast.Name)
-        assert kwargs_ref.id == "_ROCM_STAGE_INIT_KWARGS"
-
-
-@pytest.mark.parametrize(
-    ("pytest_status", "tests", "skipped", "timeout_status", "expected_status"),
-    [
-        (0, 7, 0, None, 0),
-        (0, 7, 1, None, 5),
-        (0, 0, 0, None, 5),
-        (1, 7, 0, None, 1),
-        (0, 7, 0, 124, 124),
-    ],
-    ids=("pass", "skipped", "zero-tests", "pytest-failure", "timeout"),
-)
-def test_qwen25_omni_weekly_executes_junit_guard_before_exit(
-    tmp_path: Path,
-    pytest_status: int,
-    tests: int,
-    skipped: int,
-    timeout_status: int | None,
-    expected_status: int,
-) -> None:
-    _assert_nightly_junit_guard(
-        tmp_path,
-        pipeline_path=AMD_WEEKLY_PIPELINE,
-        step_label="Qwen2.5-Omni expansion · 2-GPU",
-        command_fragment="pytest -s -v -ra",
-        expected_message="Expected exactly seven executed Qwen2.5-Omni weekly tests",
-        artifact_env="ROCM_QWEN25_WEEKLY_ARTIFACT_DIR",
-        job_id_prefix="qwen25-omni-weekly-guard",
-        pytest_status=pytest_status,
-        tests=tests,
-        skipped=skipped,
-        timeout_status=timeout_status,
-        expected_status=expected_status,
-    )
-
-
-@pytest.mark.parametrize(
-    ("pytest_status", "tests", "skipped", "timeout_status", "expected_status"),
-    [
-        (0, 2, 0, None, 0),
-        (0, 2, 1, None, 5),
-        (0, 0, 0, None, 5),
-        (1, 2, 0, None, 1),
-        (0, 2, 0, 124, 124),
-    ],
-    ids=("pass", "skipped", "zero-tests", "pytest-failure", "timeout"),
-)
-def test_covo_audio_weekly_executes_junit_guard_before_exit(
-    tmp_path: Path,
-    pytest_status: int,
-    tests: int,
-    skipped: int,
-    timeout_status: int | None,
-    expected_status: int,
-) -> None:
-    _assert_nightly_junit_guard(
-        tmp_path,
-        pipeline_path=AMD_WEEKLY_PIPELINE,
-        step_label="Covo-Audio · 1-GPU",
-        command_fragment="pytest -s -v -ra",
-        expected_message="Expected exactly two executed Covo-Audio tests",
-        artifact_env="ROCM_COVO_WEEKLY_ARTIFACT_DIR",
-        job_id_prefix="covo-audio-weekly-guard",
-        pytest_status=pytest_status,
-        tests=tests,
-        skipped=skipped,
-        timeout_status=timeout_status,
-        expected_status=expected_status,
-    )
-
-
 _BAGEL_ONLINE_WEEKLY_JOBS = (
     (
         "Bagel online · 1-GPU",
@@ -2668,41 +2556,6 @@ def test_bagel_weekly_covers_shared_offline_rocm_nodes() -> None:
 
     for pipeline_path in (AMD_READY_PIPELINE, AMD_MERGE_PIPELINE, AMD_NIGHTLY_PIPELINE):
         assert "Bagel offline shared · 1-GPU" not in pipeline_path.read_text(encoding="utf-8")
-
-
-@pytest.mark.parametrize(
-    ("pytest_status", "tests", "skipped", "timeout_status", "expected_status"),
-    [
-        (0, 3, 0, None, 0),
-        (0, 3, 1, None, 5),
-        (0, 0, 0, None, 5),
-        (1, 3, 0, None, 1),
-        (0, 3, 0, 124, 124),
-    ],
-    ids=("pass", "skipped", "zero-tests", "pytest-failure", "timeout"),
-)
-def test_bagel_offline_weekly_executes_junit_guard_before_exit(
-    tmp_path: Path,
-    pytest_status: int,
-    tests: int,
-    skipped: int,
-    timeout_status: int | None,
-    expected_status: int,
-) -> None:
-    _assert_nightly_junit_guard(
-        tmp_path,
-        pipeline_path=AMD_WEEKLY_PIPELINE,
-        step_label="Bagel offline shared · 1-GPU",
-        command_fragment='pytest -s -v -ra "$${nodes[@]}"',
-        expected_message="Expected exactly three executed shared offline Bagel tests",
-        artifact_env="ROCM_BAGEL_OFFLINE_WEEKLY_ARTIFACT_DIR",
-        job_id_prefix="bagel-offline-weekly-guard",
-        pytest_status=pytest_status,
-        tests=tests,
-        skipped=skipped,
-        timeout_status=timeout_status,
-        expected_status=expected_status,
-    )
 
 
 _QWEN_IMAGE_EDIT_ONLINE_1GPU_NODES = (
@@ -3145,7 +2998,9 @@ def test_longcat_boogu_flux_krea2_weekly_jobs_are_exact_blocking_rocm_owners() -
         assert step["mirror_hardwares"] == ["amdproduction"]
         assert step["timeout_in_minutes"] == 300
         assert step["source_file_dependencies"] == [dependency_key, runner_dependency]
-        assert step["env"] == {
+        # test_prewarm_hf_weights.py owns the weight prewarm list.
+        env = {k: v for k, v in step["env"].items() if k != "VLLM_CI_PREWARM_HF_MODELS"}
+        assert env == {
             "VLLM_ROCM_USE_AITER": "0",
             "DIFFUSION_ATTENTION_BACKEND": "TORCH_SDPA",
         }
@@ -4127,41 +3982,6 @@ def test_moss_tts_weekly_selects_three_marked_nodes() -> None:
         assert "Moss TTS expansion · 1-GPU" not in pipeline_text
 
 
-@pytest.mark.parametrize(
-    ("pytest_status", "tests", "skipped", "timeout_status", "expected_status"),
-    [
-        (0, 3, 0, None, 0),
-        (0, 3, 1, None, 5),
-        (0, 0, 0, None, 5),
-        (1, 3, 0, None, 1),
-        (0, 3, 0, 124, 124),
-    ],
-    ids=("pass", "skipped", "zero-tests", "pytest-failure", "timeout"),
-)
-def test_moss_tts_weekly_executes_junit_guard_before_exit(
-    tmp_path: Path,
-    pytest_status: int,
-    tests: int,
-    skipped: int,
-    timeout_status: int | None,
-    expected_status: int,
-) -> None:
-    _assert_nightly_junit_guard(
-        tmp_path,
-        pipeline_path=AMD_WEEKLY_PIPELINE,
-        step_label="Moss TTS expansion · 1-GPU",
-        command_fragment="pytest -s -v -ra",
-        expected_message="Expected exactly three executed Moss TTS weekly tests",
-        artifact_env="ROCM_MOSS_WEEKLY_ARTIFACT_DIR",
-        job_id_prefix="moss-tts-weekly-guard",
-        pytest_status=pytest_status,
-        tests=tests,
-        skipped=skipped,
-        timeout_status=timeout_status,
-        expected_status=expected_status,
-    )
-
-
 def test_weekly_tts_jobs_match_cuda_files_on_rocm() -> None:
     def flatten_paths(items: list) -> set[str]:
         paths: set[str] = set()
@@ -4198,9 +4018,7 @@ def test_weekly_tts_jobs_match_cuda_files_on_rocm() -> None:
             "count": 9,
             "artifact_name": "rocm-voxcpm2-tts-weekly",
             "dependency": "tts_voxcpm2_weekly",
-            "env": {
-                "VLLM_OMNI_CI_MODEL_RUNNER": "v2",
-            },
+            "env": {},
             "files": (
                 "tests/e2e/offline_inference/test_voxcpm2_tts.py",
                 "tests/e2e/online_serving/test_voxcpm2_tts.py",
@@ -4214,9 +4032,7 @@ def test_weekly_tts_jobs_match_cuda_files_on_rocm() -> None:
             "count": 10,
             "artifact_name": "rocm-voxtral-tts-weekly",
             "dependency": "tts_voxtral_weekly",
-            "env": {
-                "VLLM_OMNI_CI_MODEL_RUNNER": "v2",
-            },
+            "env": {},
             "files": (
                 "tests/e2e/offline_inference/test_voxtral_tts_expansion.py",
                 "tests/e2e/online_serving/test_voxtral_tts_expansion.py",
@@ -4259,7 +4075,7 @@ def test_weekly_tts_jobs_match_cuda_files_on_rocm() -> None:
         "Higgs Audio V3 · 1-GPU": {
             "timeout": 240,
             "test_timeout": 210,
-            "count": 13,
+            "count": 15,
             "artifact_name": "rocm-higgs-audio-v3-weekly",
             "dependency": "tts_higgs_audio_v3_weekly",
             "files": ("tests/e2e/online_serving/test_higgs_audio_v3.py",),
@@ -4435,8 +4251,7 @@ def test_weekly_tts_jobs_match_cuda_files_on_rocm() -> None:
         assert "vllm_omni/metrics/utils.py" in dependency_paths
         assert "vllm_omni/outputs/" in dependency_paths
         if dependency == "tts_breeze_tts2_weekly":
-            # This focused ROCm key excludes CUDA-specific MRv2 dependency paths.
-            assert not any(path.startswith("vllm_omni/worker_v2/") for path in dependency_paths)
+            assert "vllm_omni/worker_v2/" in dependency_paths
 
         for pipeline_path in (AMD_READY_PIPELINE, AMD_MERGE_PIPELINE, AMD_NIGHTLY_PIPELINE):
             assert label not in pipeline_path.read_text(encoding="utf-8")
@@ -4458,7 +4273,7 @@ def test_weekly_tts_jobs_match_cuda_files_on_rocm() -> None:
         "tests/e2e/online_serving/test_moss_tts_nano_expansion.py": 5,
         "tests/e2e/offline_inference/test_higgs_audio_v2_expansion.py": 3,
         "tests/e2e/online_serving/test_higgs_audio_v2_expansion.py": 6,
-        "tests/e2e/online_serving/test_higgs_audio_v3.py": 13,
+        "tests/e2e/online_serving/test_higgs_audio_v3.py": 15,
         "tests/e2e/offline_inference/test_omnivoice_expansion.py": 2,
         "tests/e2e/online_serving/test_omnivoice_expansion.py": 18,
         "tests/e2e/online_serving/test_omnivoice_parity.py": 2,
@@ -4600,40 +4415,6 @@ def test_stable_audio_layerwise_offload_is_one_blocking_nightly_job() -> None:
     for pipeline_path in (AMD_READY_PIPELINE, AMD_WEEKLY_PIPELINE):
         text = pipeline_path.read_text(encoding="utf-8")
         assert 'label: "Stable Audio Layerwise Offload"' not in text
-
-
-@pytest.mark.parametrize(
-    ("pytest_status", "tests", "skipped", "timeout_status", "expected_status"),
-    [
-        (0, 1, 0, None, 0),
-        (0, 1, 1, None, 5),
-        (0, 0, 0, None, 5),
-        (1, 1, 0, None, 1),
-        (0, 1, 0, 124, 124),
-    ],
-    ids=("pass", "skipped", "zero-tests", "pytest-failure", "timeout"),
-)
-def test_stable_audio_layerwise_offload_executes_junit_guard_before_exit(
-    tmp_path: Path,
-    pytest_status: int,
-    tests: int,
-    skipped: int,
-    timeout_status: int | None,
-    expected_status: int,
-) -> None:
-    _assert_nightly_junit_guard(
-        tmp_path,
-        step_label="Stable Audio Layerwise Offload",
-        command_fragment="pytest -s -v -ra",
-        expected_message=("Expected exactly one executed Stable Audio layerwise-offload test"),
-        artifact_env="LAYERWISE_OFFLOAD_ARTIFACT_DIR",
-        job_id_prefix="layerwise-offload-guard",
-        pytest_status=pytest_status,
-        tests=tests,
-        skipped=skipped,
-        timeout_status=timeout_status,
-        expected_status=expected_status,
-    )
 
 
 def test_amd_runner_preserves_piped_failures_and_empty_collection() -> None:
@@ -4838,107 +4619,11 @@ def test_minimax_h3_accuracy_jobs_are_blocking() -> None:
         assert "MiniMax-H3 I2VA Ref2VA Accuracy" not in text
 
 
-def test_voxtral_tts_nightly_splits_c1_latency_from_throughput_and_stress() -> None:
-    latency = _find_step("Voxtral TTS C1 Latency", AMD_NIGHTLY_PIPELINE)
-    remaining = _find_step("Voxtral TTS Perf", AMD_NIGHTLY_PIPELINE)
-    assert latency["grade"] == "Blocking"
-    assert remaining["grade"] == "NonBlocking"
-    expected_nodes = (
-        ("test_voxtral_tts-default_voice_latency_seed-tts-text",),
-        (
-            "test_voxtral_tts-default_voice_throughput_seed-tts-text",
-            "test_voxtral_tts-default_voice_stress_seed-tts-text",
-        ),
-    )
-    expected_results = (
-        {
-            "test_voxtral_tts": "1",
-        },
-        {
-            "test_voxtral_tts": "2",
-        },
-    )
-    expected_env = (
-        {"VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1"},
-        {"MIOPEN_FIND_MODE": "FAST", "VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1"},
-    )
-    for step, cases, results, env, kind in zip(
-        (latency, remaining), expected_nodes, expected_results, expected_env, ("latency", "perf"), strict=True
-    ):
-        artifact = f"rocm-voxtral-tts-{kind}"
-        assert step["agent_pool"] == "mi300_1"
-        assert step["depends_on"] == "amd-build"
-        assert step["mirror_hardwares"] == ["amdproduction"]
-        assert step["timeout_in_minutes"] == 180
-        assert step["source_file_dependencies"] == ["tts_voxtral_tts_perf", "rocm_tts_perf_runner"]
-        assert step["env"] == env
-        assert step["artifact_paths"] == [f"artifacts/{artifact}/**/*"]
-        (command,) = step["commands"]
-        args = split(command)
-        assert args[:6] == [
-            "python3",
-            ".buildkite/amd/scripts/run_rocm_tts_perf.py",
-            "--gpus",
-            "1",
-            "--artifact-name",
-            artifact,
-        ]
-        index = args.index("--cases")
-        assert args[6:index] == [
-            token for model, count in results.items() for token in ("--expect-results", model, count)
-        ]
-        assert tuple(args[index + 1 :]) == cases
-    config = json.loads(Path("tests/dfx/perf/tests/test_tts.json").read_text(encoding="utf-8"))
-    voxtral = next(case for case in config if case["test_name"] == "test_voxtral_tts")
-    res = voxtral["mark"][0]["hardware_marks"]["res"]
-    assert res["rocm"] == "MI325"
-    assert res["cuda"] == ["H100", "B200"]
-    assert voxtral["mark"][0]["hardware_marks"]["num_cards"] == 1
-    phases = {phase["eval_phase"]: phase for phase in voxtral["benchmark_params"]}
-    assert set(phases) == {"latency", "throughput", "stress"}
-    assert "ready_check_timeout_sec" not in phases["latency"]
-    assert phases["throughput"]["ready_check_timeout_sec"] == 600
-    assert phases["stress"]["ready_check_timeout_sec"] == 600
-    for case in config:
-        for phase in case["benchmark_params"]:
-            baseline = phase.get("baseline")
-            if isinstance(baseline, dict):
-                assert "MI325" not in baseline
-    dependencies = yaml.safe_load(
-        Path(".buildkite/common/ci_source_file_dependencies.yml").read_text(encoding="utf-8")
-    )["source_file_dependencies"]["tts_voxtral_tts_perf"]
-    assert "tests/dfx/perf/scripts/run_benchmark.py" in dependencies
-    assert "tests/dfx/perf/tests/test_tts.json" in dependencies
-    assert "vllm_omni/deploy/voxtral_tts.yaml" in dependencies
-    assert "vllm_omni/entrypoints/openai/serving_speech.py" in dependencies
-    assert "vllm_omni/entrypoints/openai/tts_adapters/" in dependencies
-    assert "vllm_omni/model_executor/models/voxtral_tts/" in dependencies
-    assert "vllm_omni/model_executor/stage_input_processors/voxtral_tts.py" in dependencies
-    assert "vllm_omni/transformers_utils/configs/voxtral_tts.py" in dependencies
-    assert "vllm_omni/transformers_utils/parsers/voxtral_tts.py" in dependencies
-    assert "vllm_omni/engine/stage_runtime.py" in dependencies
-    assert "vllm_omni/distributed/omni_connectors/" in dependencies
-    latency_models = {case.split("-", 1)[0] for case in expected_nodes[0]}
-    latencies = [
-        phase
-        for case in config
-        if case["test_name"] in latency_models
-        for phase in case["benchmark_params"]
-        if phase["eval_phase"] == "latency"
-    ]
-    assert len(latencies) == len(expected_nodes[0])
-    for phase in latencies:
-        assert phase["max_concurrency"] == [1]
-        assert phase["baseline"]["MI300"]
-    for pipeline_path in (AMD_READY_PIPELINE, AMD_MERGE_PIPELINE):
-        text = pipeline_path.read_text(encoding="utf-8")
-        assert "Voxtral TTS Perf" not in text
-        assert "Voxtral TTS C1 Latency" not in text
-
-
 def test_qwen3_tts_nightly_splits_c1_latency_from_throughput_and_stress() -> None:
     latency = _find_step("Qwen3-TTS C1 Latency Qualification", AMD_NIGHTLY_PIPELINE)
     remaining = _find_step("Qwen3-TTS Perf", AMD_NIGHTLY_PIPELINE)
+    for step in (latency, remaining):
+        assert step["retry"]["automatic"] == [{"exit_status": 42, "limit": 2}]
     assert latency["grade"] == "NonBlocking"
     assert remaining["grade"] == "NonBlocking"
     expected_nodes = (
@@ -5061,7 +4746,8 @@ def test_minicpmo_accuracy_nightly_jobs_block_on_one_gpu() -> None:
             assert 'rm -f "$${ACC_BENCH_RESULT_DIR:?}"/result_acc_*_daily_omni_*.json' in commands
         else:
             runner_command = commands.split("; then", 1)[0].removeprefix("if ")
-            assert step["env"] == {
+            # test_prewarm_hf_weights.py owns the weight prewarm list.
+            assert {k: v for k, v in step["env"].items() if k != "VLLM_CI_PREWARM_HF_MODELS"} == {
                 "ROCM_E2E_TIMEOUT_MINUTES": "165",
                 "SEED_TTS_WER_EVAL": "1",
                 "SEED_TTS_SIM_EVAL": "1",
@@ -5083,24 +4769,63 @@ def test_minicpmo_accuracy_nightly_jobs_block_on_one_gpu() -> None:
             assert label not in pipeline_path.read_text(encoding="utf-8")
 
 
+def test_minicpmo_daily_omni_uses_deterministic_half_sample() -> None:
+    path = Path("tests/e2e/accuracy/minicpmo_4_5/test_minicpmo_4_5.py")
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    assignments = {
+        target.id: statement.value
+        for statement in tree.body
+        if isinstance(statement, ast.Assign)
+        for target in statement.targets
+        if isinstance(target, ast.Name)
+    }
+    num_prompts = ast.literal_eval(assignments["_DAILY_OMNI_NUM_PROMPTS"])
+    accuracy_floor = ast.literal_eval(assignments["_MIN_DAILY_OMNI_ACCURACY"])
+    assert num_prompts == 599
+    assert accuracy_floor == 0.75
+    assert 455 / num_prompts >= accuracy_floor
+    assert 450 / num_prompts >= accuracy_floor
+    assert 449 / num_prompts < accuracy_floor
+
+    test_function = next(
+        statement
+        for statement in tree.body
+        if isinstance(statement, ast.FunctionDef) and statement.name == "test_minicpmo_4_5_daily_omni_accuracy_bench"
+    )
+    build_call = next(
+        node
+        for node in ast.walk(test_function)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "build_acc_benchmark_cli_argv"
+    )
+    num_prompts = next(keyword.value for keyword in build_call.keywords if keyword.arg == "num_prompts")
+    assert isinstance(num_prompts, ast.Name)
+    assert num_prompts.id == "_DAILY_OMNI_NUM_PROMPTS"
+    assert any(
+        isinstance(node, ast.Constant) and node.value == "--daily-omni-save-eval-items"
+        for node in ast.walk(test_function)
+    )
+
+
 @pytest.mark.parametrize(
     ("overrides", "should_pass"),
     [
         ({}, True),
         (None, False),
-        ({"daily_omni_evaluated_ok": 1196}, False),
+        ({"daily_omni_evaluated_ok": 598}, False),
         ({"daily_omni_no_gold": 1}, False),
         ({"daily_omni_request_failed": 1}, False),
     ],
-    ids=["complete", "skipped", "partial", "missing-gold", "failed-request"],
+    ids=["half-sample", "skipped", "partial", "missing-gold", "failed-request"],
 )
-def test_minicpmo_daily_omni_requires_complete_dataset(
+def test_minicpmo_daily_omni_requires_half_dataset(
     tmp_path: Path, overrides: dict[str, int] | None, should_pass: bool
 ) -> None:
     step = _find_step("MiniCPM-o 4.5 Daily-Omni Accuracy", AMD_NIGHTLY_PIPELINE)
     check = step["commands"][-1].split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
     if overrides is not None:
-        metrics = {"daily_omni_evaluated_ok": 1197, "daily_omni_no_gold": 0, "daily_omni_request_failed": 0}
+        metrics = {"daily_omni_evaluated_ok": 599, "daily_omni_no_gold": 0, "daily_omni_request_failed": 0}
         metrics.update(overrides)
         (tmp_path / "result_acc_MiniCPM-o-4_5_daily_omni_test.json").write_text(json.dumps(metrics), encoding="utf-8")
     result = subprocess.run([sys.executable, "-c", check, str(tmp_path)], capture_output=True, text=True)
@@ -5168,6 +4893,7 @@ def test_omni_duplex_eval_is_one_blocking_nightly_completion_job() -> None:
     assert step["env"]["BENCHMARK_DIR"] == f"{root}/benchmark-results"
     assert step["env"]["ACC_BENCH_RESULT_DIR"] == f"{root}/accuracy"
     assert "test_minicpmo_4_5_omni_duplex_eval.json" in commands
+    assert '-k "not c1_perf"' in commands
     for pipeline_path in (AMD_READY_PIPELINE, AMD_MERGE_PIPELINE):
         text = pipeline_path.read_text(encoding="utf-8")
         assert "MiniCPM-o Omni-DuplexEval CI Guard" not in text
@@ -5282,8 +5008,39 @@ def test_promoted_nightly_accuracy_doc_execution_guard(
     )
 
 
+@pytest.mark.parametrize(
+    "label,gpus,nodes",
+    [
+        (
+            "HunyuanVideo-1.5 T2V Default and CacheDiT Layerwise Offload",
+            1,
+            [
+                "test_hunyuan_video_15_t2v_default[default]",
+                "test_hunyuan_video_15_t2v_features[single_card_cachedit_layerwise]",
+            ],
+        ),
+        (
+            "HunyuanVideo-1.5 T2V CacheDiT TP2 VAE2",
+            2,
+            ["test_hunyuan_video_15_t2v_features[parallel_cachedit_tp2_vae2]"],
+        ),
+    ],
+)
+def test_hunyuanvideo15_nightly_feature_allocation(label: str, gpus: int, nodes: list[str]) -> None:
+    step = _find_step(label, AMD_NIGHTLY_PIPELINE)
+    assert step["grade"] == "Blocking"
+    assert step["agent_pool"] == f"mi300_{gpus}"
+    (command,) = step["commands"]
+    program, runner, cards, count, timeout, artifact, *args = split(command)
+    assert (program, runner) == ("bash", ".buildkite/amd/scripts/run-rocm-diffusion-nightly.sh")
+    assert (cards, count) == (str(gpus), str(len(nodes)))
+    assert int(timeout.removesuffix("m")) < step["timeout_in_minutes"]
+    assert step["artifact_paths"] == [f"artifacts/{artifact}/**/*"]
+    assert args[:-2] == [f"tests/e2e/online_serving/test_hunyuan_video_15_expansion.py::{node}" for node in nodes]
+    assert args[-2:] == ["-m", f"slow and diffusion and rocm and MI325 and cards_{gpus}"]
+
+
 _NIGHTLY_SMOKES_PROMOTIONS = (
-    ("HunyuanVideo-1.5 Default T2V Smoke", 1, "HunyuanVideo-1.5 T2V smoke", "UNUSED_ARTIFACT_DIR", "pytest -s -v"),
     ("LingBot-Video Dense CFG-off Smoke", 1, "LingBot CFG-off smoke", "UNUSED_ARTIFACT_DIR", "pytest -s -v"),
     (
         "Qwen-Image Official-Weight Smoke",
@@ -5304,7 +5061,6 @@ def test_nightly_smokes_promotion_execution_guard(
     tmp_path: Path, label: str, count: int, name: str, artifact_env: str, command_fragment: str, scenario: str
 ) -> None:
     assert _find_step(label, AMD_NIGHTLY_PIPELINE)["grade"] == "Blocking"
-    # LingBot and HunyuanVideo have a step timeout, not an inner timeout command.
     pytest_status = 1 if scenario == "pytest-failure" else 124 if scenario == "timeout" else 0
     timeout_status = 124 if scenario == "timeout" else None
     tests = 0 if scenario == "zero-tests" else count + int(scenario == "wrong-count")
@@ -5485,46 +5241,12 @@ def test_qwen3_tts_perf_executes_evidence_guards_before_exit(
     assert result.returncode == expected_status
 
 
-@pytest.mark.parametrize(
-    ("pytest_status", "tests", "skipped", "timeout_status", "expected_status"),
-    [
-        (0, 1, 0, None, 0),
-        (0, 1, 1, None, 5),
-        (0, 0, 0, None, 5),
-        (1, 1, 0, None, 1),
-        (0, 1, 0, 124, 124),
-    ],
-    ids=("pass", "skipped", "zero-tests", "pytest-failure", "timeout"),
-)
-def test_qwen_image_backend_similarity_executes_junit_guard_before_exit(
-    tmp_path: Path,
-    pytest_status: int,
-    tests: int,
-    skipped: int,
-    timeout_status: int | None,
-    expected_status: int,
-) -> None:
-    _assert_nightly_junit_guard(
-        tmp_path,
-        step_label="Qwen-Image Diffusers Backend Similarity",
-        command_fragment="pytest -s -v -ra",
-        expected_message="Expected exactly one executed Qwen-Image backend similarity test",
-        artifact_env="ROCM_QWEN_IMAGE_BACKEND_ARTIFACT_DIR",
-        job_id_prefix="qwen-image-guard",
-        pytest_status=pytest_status,
-        tests=tests,
-        skipped=skipped,
-        timeout_status=timeout_status,
-        expected_status=expected_status,
-    )
-
-
 _LINGBOT_EXPANSION_NIGHTLY_JOBS = (
     (
         "LingBot-Video Dense Batch CFG",
         1,
         "rocm-lingbot-dense-batch-cfg",
-        ("tests/e2e/online_serving/test_lingbot_video_expansion.py::test_batch_cfg_extra_params",),
+        ("tests/e2e/online_serving/test_lingbot_video.py::test_batch_cfg_extra_params",),
     ),
     (
         "LingBot-Video MoE Image and Video Modes",
@@ -5573,7 +5295,7 @@ def test_lingbot_expansion_has_separate_blocking_nightly_jobs(
         artifact_slug,
         *nodes,
         "-m",
-        "full_model and diffusion and rocm and MI325 and cards_1",
+        "slow and diffusion and rocm and MI325 and cards_1",
     ]
 
     for pipeline_path in (AMD_READY_PIPELINE, AMD_MERGE_PIPELINE):
@@ -5660,40 +5382,6 @@ def test_minicpmo_duplex_function_is_one_blocking_nightly_job() -> None:
         assert "MiniCPM-o 4.5 Duplex Function" not in text
 
 
-@pytest.mark.parametrize(
-    ("pytest_status", "tests", "skipped", "timeout_status", "expected_status"),
-    [
-        (0, 6, 0, None, 0),
-        (0, 6, 1, None, 5),
-        (0, 0, 0, None, 5),
-        (1, 6, 0, None, 1),
-        (0, 6, 0, 124, 124),
-    ],
-    ids=("pass", "skipped", "zero-tests", "pytest-failure", "timeout"),
-)
-def test_minicpmo_duplex_executes_junit_guard_before_exit(
-    tmp_path: Path,
-    pytest_status: int,
-    tests: int,
-    skipped: int,
-    timeout_status: int | None,
-    expected_status: int,
-) -> None:
-    _assert_nightly_junit_guard(
-        tmp_path,
-        step_label="MiniCPM-o 4.5 Duplex Function",
-        command_fragment='pytest -s -v "$${nodes[@]}"',
-        expected_message="Expected exactly six executed MiniCPM-o duplex tests",
-        artifact_env="ROCM_MINICPMO_DUPLEX_ARTIFACT_DIR",
-        job_id_prefix="minicpmo-duplex-guard",
-        pytest_status=pytest_status,
-        tests=tests,
-        skipped=skipped,
-        timeout_status=timeout_status,
-        expected_status=expected_status,
-    )
-
-
 def test_qwen_image_expansion_has_separate_blocking_card_jobs() -> None:
     one = _find_step("Qwen-Image Expansion 1 GPU", AMD_NIGHTLY_PIPELINE)
     two = _find_step("Qwen-Image Expansion 2 GPU", AMD_NIGHTLY_PIPELINE)
@@ -5755,77 +5443,6 @@ def test_qwen_image_expansion_has_separate_blocking_card_jobs() -> None:
         assert "Qwen-Image Expansion 2 GPU" not in text
 
 
-@pytest.mark.parametrize(
-    (
-        "step_label",
-        "expected_tests",
-        "expected_message",
-        "artifact_env",
-        "job_id_prefix",
-    ),
-    [
-        (
-            "Qwen-Image Expansion 1 GPU",
-            4,
-            "Expected exactly four executed Qwen-Image expansion 1-GPU tests",
-            "ROCM_QWEN_IMAGE_EXPANSION_1GPU_ARTIFACT_DIR",
-            "qwen-image-expansion-1gpu-guard",
-        ),
-        (
-            "Qwen-Image Expansion 2 GPU",
-            5,
-            "Expected exactly five executed Qwen-Image expansion 2-GPU tests",
-            "ROCM_QWEN_IMAGE_EXPANSION_2GPU_ARTIFACT_DIR",
-            "qwen-image-expansion-2gpu-guard",
-        ),
-    ],
-    ids=("1gpu", "2gpu"),
-)
-@pytest.mark.parametrize(
-    (
-        "pytest_status",
-        "tests_override",
-        "skipped",
-        "timeout_status",
-        "expected_status",
-    ),
-    [
-        (0, None, 0, None, 0),
-        (0, None, 1, None, 5),
-        (0, 0, 0, None, 5),
-        (1, None, 0, None, 1),
-        (0, None, 0, 124, 124),
-    ],
-    ids=("pass", "skipped", "zero-tests", "pytest-failure", "timeout"),
-)
-def test_qwen_image_expansion_executes_junit_guard_before_exit(
-    tmp_path: Path,
-    step_label: str,
-    expected_tests: int,
-    expected_message: str,
-    artifact_env: str,
-    job_id_prefix: str,
-    pytest_status: int,
-    tests_override: int | None,
-    skipped: int,
-    timeout_status: int | None,
-    expected_status: int,
-) -> None:
-    _assert_nightly_junit_guard(
-        tmp_path,
-        step_label=step_label,
-        command_fragment='pytest -s -v "$${nodes[@]}"',
-        expected_message=expected_message,
-        artifact_env=artifact_env,
-        job_id_prefix=job_id_prefix,
-        pytest_status=pytest_status,
-        tests=expected_tests if tests_override is None else tests_override,
-        skipped=skipped,
-        timeout_status=timeout_status,
-        expected_status=expected_status,
-    )
-
-
 _QWEN25_OMNI_MERGE_NODES = (
     "tests/e2e/online_serving/test_qwen2_5_omni_expansion.py::test_mix_to_text_audio_001[omni_server0]",
     "tests/e2e/online_serving/test_qwen2_5_omni_expansion.py::test_audio_in_video_boundaries[False-omni_server0]",
@@ -5866,41 +5483,6 @@ def test_qwen25_omni_merge_selects_eight_marked_nodes() -> None:
         1
     ]
     assert '@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=2)' in text_test_marks
-
-
-@pytest.mark.parametrize(
-    ("pytest_status", "tests", "skipped", "timeout_status", "expected_status"),
-    [
-        (0, 8, 0, None, 0),
-        (0, 8, 1, None, 5),
-        (0, 0, 0, None, 5),
-        (1, 8, 0, None, 1),
-        (0, 8, 0, 124, 124),
-    ],
-    ids=("pass", "skipped", "zero-tests", "pytest-failure", "timeout"),
-)
-def test_qwen25_omni_merge_executes_junit_guard_before_exit(
-    tmp_path: Path,
-    pytest_status: int,
-    tests: int,
-    skipped: int,
-    timeout_status: int | None,
-    expected_status: int,
-) -> None:
-    _assert_nightly_junit_guard(
-        tmp_path,
-        pipeline_path=AMD_MERGE_PIPELINE,
-        step_label="Omni Model Test Qwen2-5-Omni",
-        command_fragment="pytest -s -v -ra",
-        expected_message="Expected exactly eight executed Qwen2.5-Omni MERGE tests",
-        artifact_env="ROCM_QWEN25_OMNI_MERGE_ARTIFACT_DIR",
-        job_id_prefix="qwen25-omni-merge-guard",
-        pytest_status=pytest_status,
-        tests=tests,
-        skipped=skipped,
-        timeout_status=timeout_status,
-        expected_status=expected_status,
-    )
 
 
 def test_wan22_function_has_separate_blocking_card_jobs() -> None:
@@ -5976,73 +5558,6 @@ def test_wan22_function_has_separate_blocking_card_jobs() -> None:
         assert "Wan2.2 Function 2 GPU" not in text
 
 
-@pytest.mark.parametrize(
-    (
-        "step_label",
-        "expected_tests",
-        "expected_message",
-        "job_id_prefix",
-    ),
-    [
-        (
-            "Wan2.2 Function 1 GPU",
-            6,
-            "Expected exactly six executed Wan2.2 function 1-GPU tests",
-            "wan22-function-1gpu-guard",
-        ),
-        (
-            "Wan2.2 Function 2 GPU",
-            15,
-            "Expected exactly fifteen executed Wan2.2 function 2-GPU tests",
-            "wan22-function-2gpu-guard",
-        ),
-    ],
-    ids=("1gpu", "2gpu"),
-)
-@pytest.mark.parametrize(
-    (
-        "pytest_status",
-        "tests_override",
-        "skipped",
-        "timeout_status",
-        "expected_status",
-    ),
-    [
-        (0, None, 0, None, 0),
-        (0, None, 1, None, 5),
-        (0, 0, 0, None, 5),
-        (1, None, 0, None, 1),
-        (0, None, 0, 124, 124),
-    ],
-    ids=("pass", "skipped", "zero-tests", "pytest-failure", "timeout"),
-)
-def test_wan22_function_executes_junit_guard_before_exit(
-    tmp_path: Path,
-    step_label: str,
-    expected_tests: int,
-    expected_message: str,
-    job_id_prefix: str,
-    pytest_status: int,
-    tests_override: int | None,
-    skipped: int,
-    timeout_status: int | None,
-    expected_status: int,
-) -> None:
-    _assert_nightly_junit_guard(
-        tmp_path,
-        step_label=step_label,
-        command_fragment='pytest -s -v "$${nodes[@]}"',
-        expected_message=expected_message,
-        artifact_env="ROCM_WAN22_FN_ARTIFACT_DIR",
-        job_id_prefix=job_id_prefix,
-        pytest_status=pytest_status,
-        tests=expected_tests if tests_override is None else tests_override,
-        skipped=skipped,
-        timeout_status=timeout_status,
-        expected_status=expected_status,
-    )
-
-
 def test_qwen3_omni_shm_leak_is_a_separate_blocking_merge_job() -> None:
     blocking_step = _find_step("Omni Model Test Qwen3-Omni", AMD_MERGE_PIPELINE)
     shm_path = "tests/e2e/online_serving/test_qwen3_omni_shm_leak.py"
@@ -6071,41 +5586,6 @@ def test_qwen3_omni_shm_leak_is_a_separate_blocking_merge_job() -> None:
     assert "pytest.log" in commands
     assert "pytest-summary.txt" in commands
     assert "Expected exactly one executed Qwen3-Omni SHM leak test" in commands
-
-
-@pytest.mark.parametrize(
-    ("pytest_status", "tests", "skipped", "timeout_status", "expected_status"),
-    [
-        (0, 1, 0, None, 0),
-        (0, 1, 1, None, 5),
-        (0, 0, 0, None, 5),
-        (1, 1, 0, None, 1),
-        (0, 1, 0, 124, 124),
-    ],
-    ids=("pass", "skipped", "zero-tests", "pytest-failure", "timeout"),
-)
-def test_qwen3_omni_shm_leak_executes_junit_guard_before_exit(
-    tmp_path: Path,
-    pytest_status: int,
-    tests: int,
-    skipped: int,
-    timeout_status: int | None,
-    expected_status: int,
-) -> None:
-    _assert_nightly_junit_guard(
-        tmp_path,
-        pipeline_path=AMD_MERGE_PIPELINE,
-        step_label="Qwen3-Omni SHM Leak Test",
-        command_fragment="pytest -s -v -ra",
-        expected_message="Expected exactly one executed Qwen3-Omni SHM leak test",
-        artifact_env="ROCM_QWEN3_OMNI_SHM_ARTIFACT_DIR",
-        job_id_prefix="qwen3-omni-shm-guard",
-        pytest_status=pytest_status,
-        tests=tests,
-        skipped=skipped,
-        timeout_status=timeout_status,
-        expected_status=expected_status,
-    )
 
 
 _QWEN3_OMNI_READY_NODES = (
@@ -6146,41 +5626,6 @@ def test_qwen3_omni_ready_selects_eight_core_model_nodes() -> None:
     for node in _QWEN3_OMNI_READY_NODES:
         assert node in command
     assert command.count("tests/e2e/online_serving/test_qwen3_omni.py::") == len(_QWEN3_OMNI_READY_NODES)
-
-
-@pytest.mark.parametrize(
-    ("pytest_status", "tests", "skipped", "timeout_status", "expected_status"),
-    [
-        (0, 8, 0, None, 0),
-        (0, 8, 1, None, 5),
-        (0, 0, 0, None, 5),
-        (1, 8, 0, None, 1),
-        (0, 8, 0, 124, 124),
-    ],
-    ids=("pass", "skipped", "zero-tests", "pytest-failure", "timeout"),
-)
-def test_qwen3_omni_ready_executes_junit_guard_before_exit(
-    tmp_path: Path,
-    pytest_status: int,
-    tests: int,
-    skipped: int,
-    timeout_status: int | None,
-    expected_status: int,
-) -> None:
-    _assert_nightly_junit_guard(
-        tmp_path,
-        pipeline_path=AMD_READY_PIPELINE,
-        step_label="Omni Model Test Qwen3-Omni",
-        command_fragment="pytest -s -v -ra",
-        expected_message="Expected exactly 8 executed Qwen3-Omni READY tests",
-        artifact_env="ROCM_QWEN3_OMNI_READY_ARTIFACT_DIR",
-        job_id_prefix="qwen3-omni-ready-guard",
-        pytest_status=pytest_status,
-        tests=tests,
-        skipped=skipped,
-        timeout_status=timeout_status,
-        expected_status=expected_status,
-    )
 
 
 def test_entrypoints_full_nightly_splits_qwen_and_bagel_without_skips() -> None:
@@ -6280,60 +5725,6 @@ def test_qwen_duplex_rocm_mark_covers_the_whole_playback_class() -> None:
     assert '@hardware_test(res={"rocm": "MI325"}, num_cards=2)' not in source
 
 
-def test_bagel_rocm_nightly_allows_cold_aiter_startup() -> None:
-    source = Path("tests/entrypoints/test_omni_sleep_mode.py").read_text(encoding="utf-8")
-    fixture = source.split("async def bagel_diffusion_engine", maxsplit=1)[1].split(
-        "@pytest.mark.full_model", maxsplit=1
-    )[0]
-    assert "init_timeout=1200" in fixture
-
-
-@pytest.mark.parametrize(
-    ("pytest_status", "tests", "skipped", "timeout_status", "expected_status"),
-    [
-        (0, None, 0, None, 0),
-        (0, None, 1, None, 5),
-        (0, 0, 0, None, 5),
-        (1, None, 0, None, 1),
-        (0, None, 0, 124, 124),
-    ],
-    ids=("pass", "skipped", "zero-tests", "pytest-failure", "timeout"),
-)
-@pytest.mark.parametrize(
-    ("step_label", "_node", "expected_tests", "_dependency_key", "_artifacts", "artifact_env", "expected_message"),
-    ENTRYPOINTS_FULL_NIGHTLY_JOBS,
-    ids=("qwen3-omni-duplex", "bagel-sleep"),
-)
-def test_entrypoints_full_nightly_executes_junit_guard_before_exit(
-    tmp_path: Path,
-    step_label: str,
-    _node: str,
-    expected_tests: int,
-    _dependency_key: str,
-    _artifacts: str,
-    artifact_env: str,
-    expected_message: str,
-    pytest_status: int,
-    tests: int | None,
-    skipped: int,
-    timeout_status: int | None,
-    expected_status: int,
-) -> None:
-    _assert_nightly_junit_guard(
-        tmp_path,
-        step_label=step_label,
-        command_fragment="pytest -s -v -ra",
-        expected_message=expected_message,
-        artifact_env=artifact_env,
-        job_id_prefix=step_label.lower().replace(" ", "-"),
-        pytest_status=pytest_status,
-        tests=expected_tests if tests is None else tests,
-        skipped=skipped,
-        timeout_status=timeout_status,
-        expected_status=expected_status,
-    )
-
-
 _MINICPMO_READY_MARKER = "core_model and omni and rocm and MI325 and cards_1"
 _MINICPMO_READY_JOBS = (
     (
@@ -6391,7 +5782,7 @@ def test_minicpmo_ready_jobs_select_marked_core_model_nodes() -> None:
         run_level = "advanced_model" if label == "ROCm · MiniCPM-o 4.5 Duplex Coverage" else "core_model"
         assert f"--run-level {run_level}" in command
         assert command.count("--shard-id=0 --num-shards=1") == 2
-        assert "test_minicpmo_4_5_duplex_mrv2.py" not in command
+        assert "test_minicpmo_4_5_duplex_concurrency.py" not in command
         assert "test_minicpmo_4_5_ready.json" not in command
         assert "test_minicpmo_4_5_duplex_expansion.py" not in command
         assert junit_message in command
@@ -6457,7 +5848,7 @@ def test_minicpmo_merge_jobs_repeat_the_ready_nodes() -> None:
         assert "--run-level advanced_model" in command
         assert "--run-level core_model" not in command
         assert _MINICPMO_READY_MARKER not in command
-        assert "test_minicpmo_4_5_duplex_mrv2.py" not in command
+        assert "test_minicpmo_4_5_duplex_concurrency.py" not in command
         assert "--junitxml=" in command
         for node in nodes:
             assert command.count(node) == 2
@@ -6470,7 +5861,7 @@ def test_minicpmo_merge_jobs_repeat_the_ready_nodes() -> None:
     assert _MINICPMO_READY_MARKER in command
     assert "--run-level core_model" in command
     assert "advanced_model" not in command
-    assert "test_minicpmo_4_5_duplex_mrv2.py" not in command
+    assert "test_minicpmo_4_5_duplex_concurrency.py" not in command
     for node in nodes:
         assert command.count(node) == 2
 
@@ -6500,86 +5891,6 @@ def test_minicpmo_ready_core_model_cases_declare_mi325() -> None:
         for function_name in functions:
             head, _, _ = source.partition(function_name)
             assert '"rocm": "MI325"' in head[-300:]
-
-
-@pytest.mark.parametrize(
-    (
-        "step_label",
-        "expected_tests",
-        "expected_message",
-        "artifact_env",
-        "job_id_prefix",
-    ),
-    [
-        (
-            "ROCm · MiniCPM-o 4.5 Offline Coverage",
-            2,
-            "Expected exactly two executed MiniCPM-o offline tests",
-            "ROCM_MINICPMO_OFFLINE_ARTIFACT_DIR",
-            "minicpmo-ready-offline-guard",
-        ),
-        (
-            "ROCm · MiniCPM-o 4.5 Online Coverage",
-            3,
-            "Expected exactly three executed MiniCPM-o online tests",
-            "ROCM_MINICPMO_ONLINE_ARTIFACT_DIR",
-            "minicpmo-ready-online-guard",
-        ),
-        (
-            "ROCm · MiniCPM-o 4.5 Duplex Coverage",
-            2,
-            "Expected exactly two executed MiniCPM-o duplex tests",
-            "ROCM_MINICPMO_DUPLEX_ARTIFACT_DIR",
-            "minicpmo-ready-duplex-guard",
-        ),
-    ],
-    ids=("offline", "online", "duplex"),
-)
-@pytest.mark.parametrize(
-    (
-        "pytest_status",
-        "tests_override",
-        "skipped",
-        "timeout_status",
-        "expected_status",
-    ),
-    [
-        (0, None, 0, None, 0),
-        (0, None, 1, None, 5),
-        (0, 0, 0, None, 5),
-        (1, None, 0, None, 1),
-        (0, None, 0, 124, 124),
-    ],
-    ids=("pass", "skipped", "zero-tests", "pytest-failure", "timeout"),
-)
-def test_minicpmo_ready_executes_junit_guard_before_exit(
-    tmp_path: Path,
-    step_label: str,
-    expected_tests: int,
-    expected_message: str,
-    artifact_env: str,
-    job_id_prefix: str,
-    pytest_status: int,
-    tests_override: int | None,
-    skipped: int,
-    timeout_status: int | None,
-    expected_status: int,
-) -> None:
-    """MiniCPM READY jobs fail closed on the JUnit count before the step exits."""
-    _assert_nightly_junit_guard(
-        tmp_path,
-        pipeline_path=AMD_READY_PIPELINE,
-        step_label=step_label,
-        command_fragment='pytest -s -v "$${nodes[@]}"',
-        expected_message=expected_message,
-        artifact_env=artifact_env,
-        job_id_prefix=job_id_prefix,
-        pytest_status=pytest_status,
-        tests=expected_tests if tests_override is None else tests_override,
-        skipped=skipped,
-        timeout_status=timeout_status,
-        expected_status=expected_status,
-    )
 
 
 _WAN22_READY_MARKER = "core_model and diffusion and rocm and MI325 and cards_1"
@@ -6717,42 +6028,6 @@ def test_customvoice_merge_restores_async_chunk_to_the_blocking_shard() -> None:
     assert "pytest.skip" not in function
     assert 'run_level in {"advanced_model", "full_model"}' in speech
     assert "_assert_transcript_matches" in speech
-
-
-@pytest.mark.parametrize(
-    ("pytest_status", "tests", "skipped", "timeout_status", "expected_status"),
-    [
-        (0, 1, 0, None, 0),
-        (0, 1, 1, None, 5),
-        (0, 0, 0, None, 5),
-        (1, 1, 0, None, 1),
-        (0, 1, 0, 124, 124),
-    ],
-    ids=("pass", "skipped", "zero-tests", "pytest-failure", "timeout"),
-)
-def test_customvoice_merge_executes_junit_guard_before_exit(
-    tmp_path: Path,
-    pytest_status: int,
-    tests: int,
-    skipped: int,
-    timeout_status: int | None,
-    expected_status: int,
-) -> None:
-    _assert_nightly_junit_guard(
-        tmp_path,
-        pipeline_path=AMD_MERGE_PIPELINE,
-        step_label=_CUSTOMVOICE_MERGE_LABEL,
-        command_fragment='pytest -s -v -ra "$$TEST"',
-        expected_message="Expected exactly one executed Qwen3-TTS CustomVoice MERGE test",
-        artifact_env="ROCM_QWEN3_TTS_CUSTOMVOICE_MERGE_ARTIFACT_DIR",
-        job_id_prefix="customvoice-merge-guard",
-        pytest_status=pytest_status,
-        tests=tests,
-        skipped=skipped,
-        timeout_status=timeout_status,
-        expected_status=expected_status,
-        extra_env={"BUILDKITE_PARALLEL_JOB": "3"},
-    )
 
 
 _WORKER_ONE_CARD_MARKER = "core_model and rocm and MI325 and cards_1"
@@ -7353,42 +6628,6 @@ def test_verl_generate_ready_renders_blocking() -> None:
     assert rendered["env"]["VLLM_ROCM_USE_AITER"] == "0"
 
 
-@pytest.mark.parametrize(
-    ("pytest_status", "tests", "skipped", "timeout_status", "expected_status"),
-    [
-        (0, 1, 0, None, 0),
-        (0, 1, 1, None, 5),
-        (0, 0, 0, None, 5),
-        (1, 1, 0, None, 1),
-        (0, 1, 0, 124, 124),
-    ],
-    ids=("pass", "skipped", "zero-tests", "pytest-failure", "timeout"),
-)
-def test_verl_generate_ready_executes_junit_guard_before_exit(
-    tmp_path: Path,
-    pytest_status: int,
-    tests: int,
-    skipped: int,
-    timeout_status: int | None,
-    expected_status: int,
-) -> None:
-    """VeRL READY fails closed unless test_generate executed and was not skipped."""
-    _assert_nightly_junit_guard(
-        tmp_path,
-        pipeline_path=AMD_READY_PIPELINE,
-        step_label="ROCm · VeRL-Omni Generate GPU Test",
-        command_fragment="pytest -s -v tests/e2e/features/rlhf_test/test_verl_omni_e2e.py",
-        expected_message=_VERL_GENERATE_JUNIT_MESSAGE,
-        artifact_env="ROCM_VERL_GENERATE_ARTIFACT_DIR",
-        job_id_prefix="verl-generate-ready-guard",
-        pytest_status=pytest_status,
-        tests=tests,
-        skipped=skipped,
-        timeout_status=timeout_status,
-        expected_status=expected_status,
-    )
-
-
 def test_distributed_buffer_ready_pins_two_gpu_smokes() -> None:
     """READY fail-closes on the two device-buffer round trips.
 
@@ -7442,42 +6681,6 @@ def test_distributed_buffer_ready_renders_blocking() -> None:
     assert rendered["env"]["VLLM_ROCM_USE_AITER"] == "0"
 
 
-@pytest.mark.parametrize(
-    ("pytest_status", "tests", "skipped", "timeout_status", "expected_status"),
-    [
-        (0, 2, 0, None, 0),
-        (0, 2, 1, None, 5),
-        (0, 0, 0, None, 5),
-        (1, 2, 0, None, 1),
-        (0, 2, 0, 124, 124),
-    ],
-    ids=("pass", "skipped", "zero-tests", "pytest-failure", "timeout"),
-)
-def test_distributed_buffer_ready_executes_junit_guard_before_exit(
-    tmp_path: Path,
-    pytest_status: int,
-    tests: int,
-    skipped: int,
-    timeout_status: int | None,
-    expected_status: int,
-) -> None:
-    """The buffer smoke fails closed unless both GPU cases executed."""
-    _assert_nightly_junit_guard(
-        tmp_path,
-        pipeline_path=AMD_READY_PIPELINE,
-        step_label=_DISTRIBUTED_BUFFER_READY_LABEL,
-        command_fragment='pytest -s -v "$${nodes[@]}"',
-        expected_message=_DISTRIBUTED_BUFFER_JUNIT_MESSAGE,
-        artifact_env="ROCM_DISTRIBUTED_BUFFER_ARTIFACT_DIR",
-        job_id_prefix="distributed-buffer-ready-guard",
-        pytest_status=pytest_status,
-        tests=tests,
-        skipped=skipped,
-        timeout_status=timeout_status,
-        expected_status=expected_status,
-    )
-
-
 def test_device_reduction_ready_renders_blocking() -> None:
     """The device-reduction job renders as a hard failure on amd_mi300_1."""
     label = "ROCm · Diffusion Device-Reduction GPU Test"
@@ -7519,103 +6722,6 @@ def test_worker_ready_jobs_render_blocking(label: str, expected_message: str) ->
     assert rendered["env"]["VLLM_ROCM_USE_AITER"] == "0"
 
 
-@pytest.mark.parametrize(
-    ("pytest_status", "tests", "skipped", "timeout_status", "expected_status"),
-    [
-        (0, 17, 0, None, 0),
-        (0, 17, 1, None, 5),
-        (0, 0, 0, None, 5),
-        (1, 17, 0, None, 1),
-        (0, 17, 0, 124, 124),
-    ],
-    ids=("pass", "skipped", "zero-tests", "pytest-failure", "timeout"),
-)
-def test_device_reduction_ready_executes_junit_guard_before_exit(
-    tmp_path: Path,
-    pytest_status: int,
-    tests: int,
-    skipped: int,
-    timeout_status: int | None,
-    expected_status: int,
-) -> None:
-    """Device-reduction READY fails closed unless all 17 GPU nodes executed."""
-    _assert_nightly_junit_guard(
-        tmp_path,
-        pipeline_path=AMD_READY_PIPELINE,
-        step_label="ROCm · Diffusion Device-Reduction GPU Test",
-        command_fragment="pytest -s -v",
-        expected_message=_DEVICE_REDUCTION_JUNIT_MESSAGE,
-        artifact_env="ROCM_DEVICE_REDUCTION_ARTIFACT_DIR",
-        job_id_prefix="device-reduction-ready-guard",
-        pytest_status=pytest_status,
-        tests=tests,
-        skipped=skipped,
-        timeout_status=timeout_status,
-        expected_status=expected_status,
-    )
-
-
-@pytest.mark.parametrize(
-    ("label", "expected_tests", "expected_message", "artifact_env", "job_id_prefix"),
-    [
-        (
-            "ROCm · One-Card Worker GPU Test",
-            11,
-            "Expected exactly 11 executed one-card worker GPU tests",
-            "WORKER_READY_ARTIFACT_DIR",
-            "worker-ready-guard",
-        ),
-        (
-            "ROCm · One-Card Worker Copy Test",
-            6,
-            "Expected exactly 6 executed one-card worker copy tests",
-            "WORKER_COPY_ARTIFACT_DIR",
-            "worker-copy-ready-guard",
-        ),
-    ],
-    ids=("worker", "copy"),
-)
-@pytest.mark.parametrize(
-    ("pytest_status", "tests_override", "skipped", "timeout_status", "expected_status"),
-    [
-        (0, None, 0, None, 0),
-        (0, None, 1, None, 5),
-        (0, 0, 0, None, 5),
-        (1, None, 0, None, 1),
-        (0, None, 0, 124, 124),
-    ],
-    ids=("pass", "skipped", "zero-tests", "pytest-failure", "timeout"),
-)
-def test_worker_ready_executes_junit_guard_before_exit(
-    tmp_path: Path,
-    label: str,
-    expected_tests: int,
-    expected_message: str,
-    artifact_env: str,
-    job_id_prefix: str,
-    pytest_status: int,
-    tests_override: int | None,
-    skipped: int,
-    timeout_status: int | None,
-    expected_status: int,
-) -> None:
-    """Worker READY jobs fail closed unless every pinned node executed."""
-    _assert_nightly_junit_guard(
-        tmp_path,
-        pipeline_path=AMD_READY_PIPELINE,
-        step_label=label,
-        command_fragment="pytest -s -v",
-        expected_message=expected_message,
-        artifact_env=artifact_env,
-        job_id_prefix=job_id_prefix,
-        pytest_status=pytest_status,
-        tests=expected_tests if tests_override is None else tests_override,
-        skipped=skipped,
-        timeout_status=timeout_status,
-        expected_status=expected_status,
-    )
-
-
 def test_minicpmo_ready_grades_render_blocking() -> None:
     """The three MiniCPM READY grades are Blocking and the JUnit guards remain."""
     for label, _timeout, _command_timeout, _artifact, _nodes, junit_message in _MINICPMO_READY_JOBS:
@@ -7645,3 +6751,270 @@ def test_weekly_final_diffusion_parity_qualifiers_are_blocking() -> None:
     assert len(promoted_labels) == 13
     assert {step["label"] for step in steps if step["label"] in promoted_labels} == promoted_labels
     assert all(step["grade"] == "Blocking" for step in steps)
+
+
+@dataclass(frozen=True)
+class _JunitGuardJob:
+    expected_tests: int
+    step_label: str
+    expected_message: str
+    artifact_env: str
+    job_id_prefix: str
+    pipeline_path: Path = AMD_NIGHTLY_PIPELINE
+    command_fragment: str = "pytest -s -v -ra"
+    extra_env: dict[str, str] | None = None
+
+
+# Keep each job and each exit condition as an independent pytest item.
+@pytest.mark.parametrize(
+    "job",
+    [
+        _JunitGuardJob(
+            expected_tests=4,
+            step_label=_R2_02_LABEL,
+            expected_message=_R2_02_JUNIT_MESSAGE,
+            artifact_env="R2_02_ARTIFACT_DIR",
+            job_id_prefix="r2-02-guard",
+            pipeline_path=AMD_READY_PIPELINE,
+        ),
+        _JunitGuardJob(
+            expected_tests=7,
+            step_label="Qwen2.5-Omni expansion · 2-GPU",
+            expected_message="Expected exactly seven executed Qwen2.5-Omni weekly tests",
+            artifact_env="ROCM_QWEN25_WEEKLY_ARTIFACT_DIR",
+            job_id_prefix="qwen25-omni-weekly-guard",
+            pipeline_path=AMD_WEEKLY_PIPELINE,
+        ),
+        _JunitGuardJob(
+            expected_tests=2,
+            step_label="Covo-Audio · 1-GPU",
+            expected_message="Expected exactly two executed Covo-Audio tests",
+            artifact_env="ROCM_COVO_WEEKLY_ARTIFACT_DIR",
+            job_id_prefix="covo-audio-weekly-guard",
+            pipeline_path=AMD_WEEKLY_PIPELINE,
+        ),
+        _JunitGuardJob(
+            expected_tests=3,
+            step_label="Bagel offline shared · 1-GPU",
+            expected_message="Expected exactly three executed shared offline Bagel tests",
+            artifact_env="ROCM_BAGEL_OFFLINE_WEEKLY_ARTIFACT_DIR",
+            job_id_prefix="bagel-offline-weekly-guard",
+            pipeline_path=AMD_WEEKLY_PIPELINE,
+            command_fragment='pytest -s -v -ra "$${nodes[@]}"',
+        ),
+        _JunitGuardJob(
+            expected_tests=3,
+            step_label="Moss TTS expansion · 1-GPU",
+            expected_message="Expected exactly three executed Moss TTS weekly tests",
+            artifact_env="ROCM_MOSS_WEEKLY_ARTIFACT_DIR",
+            job_id_prefix="moss-tts-weekly-guard",
+            pipeline_path=AMD_WEEKLY_PIPELINE,
+        ),
+        _JunitGuardJob(
+            expected_tests=1,
+            step_label="Stable Audio Layerwise Offload",
+            expected_message="Expected exactly one executed Stable Audio layerwise-offload test",
+            artifact_env="LAYERWISE_OFFLOAD_ARTIFACT_DIR",
+            job_id_prefix="layerwise-offload-guard",
+        ),
+        _JunitGuardJob(
+            expected_tests=1,
+            step_label="Qwen-Image Diffusers Backend Similarity",
+            expected_message="Expected exactly one executed Qwen-Image backend similarity test",
+            artifact_env="ROCM_QWEN_IMAGE_BACKEND_ARTIFACT_DIR",
+            job_id_prefix="qwen-image-guard",
+        ),
+        _JunitGuardJob(
+            expected_tests=6,
+            step_label="MiniCPM-o 4.5 Duplex Function",
+            expected_message="Expected exactly six executed MiniCPM-o duplex tests",
+            artifact_env="ROCM_MINICPMO_DUPLEX_ARTIFACT_DIR",
+            job_id_prefix="minicpmo-duplex-guard",
+            command_fragment='pytest -s -v "$${nodes[@]}"',
+        ),
+        _JunitGuardJob(
+            expected_tests=4,
+            step_label="Qwen-Image Expansion 1 GPU",
+            expected_message="Expected exactly four executed Qwen-Image expansion 1-GPU tests",
+            artifact_env="ROCM_QWEN_IMAGE_EXPANSION_1GPU_ARTIFACT_DIR",
+            job_id_prefix="qwen-image-expansion-1gpu-guard",
+            command_fragment='pytest -s -v "$${nodes[@]}"',
+        ),
+        _JunitGuardJob(
+            expected_tests=5,
+            step_label="Qwen-Image Expansion 2 GPU",
+            expected_message="Expected exactly five executed Qwen-Image expansion 2-GPU tests",
+            artifact_env="ROCM_QWEN_IMAGE_EXPANSION_2GPU_ARTIFACT_DIR",
+            job_id_prefix="qwen-image-expansion-2gpu-guard",
+            command_fragment='pytest -s -v "$${nodes[@]}"',
+        ),
+        _JunitGuardJob(
+            expected_tests=8,
+            step_label="Omni Model Test Qwen2-5-Omni",
+            expected_message="Expected exactly eight executed Qwen2.5-Omni MERGE tests",
+            artifact_env="ROCM_QWEN25_OMNI_MERGE_ARTIFACT_DIR",
+            job_id_prefix="qwen25-omni-merge-guard",
+            pipeline_path=AMD_MERGE_PIPELINE,
+        ),
+        _JunitGuardJob(
+            expected_tests=6,
+            step_label="Wan2.2 Function 1 GPU",
+            expected_message="Expected exactly six executed Wan2.2 function 1-GPU tests",
+            artifact_env="ROCM_WAN22_FN_ARTIFACT_DIR",
+            job_id_prefix="wan22-function-1gpu-guard",
+            command_fragment='pytest -s -v "$${nodes[@]}"',
+        ),
+        _JunitGuardJob(
+            expected_tests=15,
+            step_label="Wan2.2 Function 2 GPU",
+            expected_message="Expected exactly fifteen executed Wan2.2 function 2-GPU tests",
+            artifact_env="ROCM_WAN22_FN_ARTIFACT_DIR",
+            job_id_prefix="wan22-function-2gpu-guard",
+            command_fragment='pytest -s -v "$${nodes[@]}"',
+        ),
+        _JunitGuardJob(
+            expected_tests=1,
+            step_label="Qwen3-Omni SHM Leak Test",
+            expected_message="Expected exactly one executed Qwen3-Omni SHM leak test",
+            artifact_env="ROCM_QWEN3_OMNI_SHM_ARTIFACT_DIR",
+            job_id_prefix="qwen3-omni-shm-guard",
+            pipeline_path=AMD_MERGE_PIPELINE,
+        ),
+        _JunitGuardJob(
+            expected_tests=8,
+            step_label="Omni Model Test Qwen3-Omni",
+            expected_message="Expected exactly 8 executed Qwen3-Omni READY tests",
+            artifact_env="ROCM_QWEN3_OMNI_READY_ARTIFACT_DIR",
+            job_id_prefix="qwen3-omni-ready-guard",
+            pipeline_path=AMD_READY_PIPELINE,
+        ),
+        *[
+            _JunitGuardJob(
+                step_label=step_label,
+                expected_tests=expected_tests,
+                expected_message=expected_message,
+                artifact_env=artifact_env,
+                job_id_prefix=step_label.lower().replace(" ", "-"),
+            )
+            for step_label, _node, expected_tests, _dependency_key, _artifacts, artifact_env, expected_message in ENTRYPOINTS_FULL_NIGHTLY_JOBS
+        ],
+        _JunitGuardJob(
+            expected_tests=2,
+            step_label="ROCm · MiniCPM-o 4.5 Offline Coverage",
+            expected_message="Expected exactly two executed MiniCPM-o offline tests",
+            artifact_env="ROCM_MINICPMO_OFFLINE_ARTIFACT_DIR",
+            job_id_prefix="minicpmo-ready-offline-guard",
+            pipeline_path=AMD_READY_PIPELINE,
+            command_fragment='pytest -s -v "$${nodes[@]}"',
+        ),
+        _JunitGuardJob(
+            expected_tests=3,
+            step_label="ROCm · MiniCPM-o 4.5 Online Coverage",
+            expected_message="Expected exactly three executed MiniCPM-o online tests",
+            artifact_env="ROCM_MINICPMO_ONLINE_ARTIFACT_DIR",
+            job_id_prefix="minicpmo-ready-online-guard",
+            pipeline_path=AMD_READY_PIPELINE,
+            command_fragment='pytest -s -v "$${nodes[@]}"',
+        ),
+        _JunitGuardJob(
+            expected_tests=2,
+            step_label="ROCm · MiniCPM-o 4.5 Duplex Coverage",
+            expected_message="Expected exactly two executed MiniCPM-o duplex tests",
+            artifact_env="ROCM_MINICPMO_DUPLEX_ARTIFACT_DIR",
+            job_id_prefix="minicpmo-ready-duplex-guard",
+            pipeline_path=AMD_READY_PIPELINE,
+            command_fragment='pytest -s -v "$${nodes[@]}"',
+        ),
+        _JunitGuardJob(
+            expected_tests=1,
+            step_label=_CUSTOMVOICE_MERGE_LABEL,
+            expected_message="Expected exactly one executed Qwen3-TTS CustomVoice MERGE test",
+            artifact_env="ROCM_QWEN3_TTS_CUSTOMVOICE_MERGE_ARTIFACT_DIR",
+            job_id_prefix="customvoice-merge-guard",
+            pipeline_path=AMD_MERGE_PIPELINE,
+            command_fragment='pytest -s -v -ra "$$TEST"',
+            extra_env={"BUILDKITE_PARALLEL_JOB": "3"},
+        ),
+        _JunitGuardJob(
+            expected_tests=1,
+            step_label="ROCm · VeRL-Omni Generate GPU Test",
+            expected_message=_VERL_GENERATE_JUNIT_MESSAGE,
+            artifact_env="ROCM_VERL_GENERATE_ARTIFACT_DIR",
+            job_id_prefix="verl-generate-ready-guard",
+            pipeline_path=AMD_READY_PIPELINE,
+            command_fragment="pytest -s -v tests/e2e/features/rlhf_test/test_verl_omni_e2e.py",
+        ),
+        _JunitGuardJob(
+            expected_tests=2,
+            step_label=_DISTRIBUTED_BUFFER_READY_LABEL,
+            expected_message=_DISTRIBUTED_BUFFER_JUNIT_MESSAGE,
+            artifact_env="ROCM_DISTRIBUTED_BUFFER_ARTIFACT_DIR",
+            job_id_prefix="distributed-buffer-ready-guard",
+            pipeline_path=AMD_READY_PIPELINE,
+            command_fragment='pytest -s -v "$${nodes[@]}"',
+        ),
+        _JunitGuardJob(
+            expected_tests=17,
+            step_label="ROCm · Diffusion Device-Reduction GPU Test",
+            expected_message=_DEVICE_REDUCTION_JUNIT_MESSAGE,
+            artifact_env="ROCM_DEVICE_REDUCTION_ARTIFACT_DIR",
+            job_id_prefix="device-reduction-ready-guard",
+            pipeline_path=AMD_READY_PIPELINE,
+            command_fragment="pytest -s -v",
+        ),
+        _JunitGuardJob(
+            expected_tests=11,
+            step_label="ROCm · One-Card Worker GPU Test",
+            expected_message="Expected exactly 11 executed one-card worker GPU tests",
+            artifact_env="WORKER_READY_ARTIFACT_DIR",
+            job_id_prefix="worker-ready-guard",
+            pipeline_path=AMD_READY_PIPELINE,
+            command_fragment="pytest -s -v",
+        ),
+        _JunitGuardJob(
+            expected_tests=6,
+            step_label="ROCm · One-Card Worker Copy Test",
+            expected_message="Expected exactly 6 executed one-card worker copy tests",
+            artifact_env="WORKER_COPY_ARTIFACT_DIR",
+            job_id_prefix="worker-copy-ready-guard",
+            pipeline_path=AMD_READY_PIPELINE,
+            command_fragment="pytest -s -v",
+        ),
+    ],
+    ids=lambda job: job.job_id_prefix,
+)
+@pytest.mark.parametrize(
+    ("pytest_status", "tests_override", "skipped", "timeout_status", "expected_status"),
+    [
+        (0, None, 0, None, 0),
+        (0, None, 1, None, 5),
+        (0, 0, 0, None, 5),
+        (1, None, 0, None, 1),
+        (0, None, 0, 124, 124),
+    ],
+    ids=("pass", "skipped", "zero-tests", "pytest-failure", "timeout"),
+)
+def test_pipeline_executes_junit_guard_before_exit(
+    tmp_path: Path,
+    job: _JunitGuardJob,
+    pytest_status: int,
+    tests_override: int | None,
+    skipped: int,
+    timeout_status: int | None,
+    expected_status: int,
+) -> None:
+    _assert_nightly_junit_guard(
+        tmp_path,
+        pipeline_path=job.pipeline_path,
+        step_label=job.step_label,
+        command_fragment=job.command_fragment,
+        expected_message=job.expected_message,
+        artifact_env=job.artifact_env,
+        job_id_prefix=job.job_id_prefix,
+        pytest_status=pytest_status,
+        tests=job.expected_tests if tests_override is None else tests_override,
+        skipped=skipped,
+        timeout_status=timeout_status,
+        expected_status=expected_status,
+        extra_env=job.extra_env,
+    )

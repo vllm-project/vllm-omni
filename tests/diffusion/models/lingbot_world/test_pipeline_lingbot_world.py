@@ -22,7 +22,11 @@ import vllm_omni.diffusion.models.lingbot_world.pipeline as lingbot_pipeline
 from tests.diffusion.models.wan2_2.conftest import noop_progress_bar
 from vllm_omni.diffusion.attention.conditioning import ConditioningKVScope, TensorConditioningKVStorage
 from vllm_omni.diffusion.interaction.modality_handlers.camera import CameraSession
-from vllm_omni.diffusion.models.interface import SupportsStepExecution, supports_step_execution
+from vllm_omni.diffusion.models.interface import (
+    SupportsStepExecution,
+    supports_chunk_step_grouping,
+    supports_step_execution,
+)
 from vllm_omni.diffusion.models.lingbot_world.actions import (
     integrate_lingbot_camera_actions,
 )
@@ -32,7 +36,6 @@ from vllm_omni.diffusion.models.lingbot_world.camera import (
 )
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.utils import StepRequestState
-from vllm_omni.experimental.ar_diffusion.capability import supports_chunk_step_grouping
 from vllm_omni.experimental.ar_diffusion.tick_protocol import (
     ARDiffusionControlInput,
     ARDiffusionTickRequest,
