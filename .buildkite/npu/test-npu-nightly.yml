@@ -63,8 +63,10 @@ steps:
           SEED_TTS_EVAL_DEVICE: "npu:3"
         artifact_paths:
           - tests/dfx/perf/results/result_test_qwen3_omni_datasets_npu_async_prefix_*.json
+          - tests/e2e/accuracy/seed_tts/results/*.json
         commands:
           - export BENCHMARK_DIR=tests/dfx/perf/results
+          - export ACC_BENCH_RESULT_DIR=tests/e2e/accuracy/seed_tts/results
           - >-
             pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline
             --test-config-file tests/dfx/perf/tests/test_qwen3_omni_non_full_duplex.json

@@ -115,9 +115,12 @@ steps:
         timeout_in_minutes: 120
         artifact_paths:
           - tests/dfx/perf/results/*.json
+          - tests/e2e/accuracy/daily_omni/results/*.json
+          - tests/e2e/accuracy/seed_tts/results/*.json
         commands:
           - export BENCHMARK_DIR=tests/dfx/perf/results
           - export SEED_TTS_EVAL_DEVICE=cuda:1
+          - export ACC_BENCH_RESULT_DIR=tests/e2e/accuracy/daily_omni/results
           - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_qwen3_omni_non_full_duplex.json -k "cuda_async_daily or cuda_async_seed" -m "full_model and cuda and H100 and B200 and cards_2" --run-level full_model
 
       - label: ":full_moon: Omni · Qwen3-Omni · Duplex OmniInteract Accuracy and Perf Test"

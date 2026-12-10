@@ -65,6 +65,24 @@ def test_non_duplex_dataset_matrix(platform):
         assert p["num_prompts"] == [count]
 
 
+def test_accuracy_cases_set_suite_acc_bench_result_dir():
+    configs = json.loads((ROOT / "tests/dfx/perf/tests/test_qwen3_omni_non_full_duplex.json").read_text())
+    acc_dirs = {
+        (config["test_name"], params["name"]): params.get("benchmark_env", {}).get("ACC_BENCH_RESULT_DIR")
+        for config in configs
+        for params in config["benchmark_params"]
+    }
+    assert acc_dirs[("test_qwen3_omni_datasets_cuda_async_daily", "async-prefix-daily-omni-c8")] == (
+        "tests/e2e/accuracy/daily_omni/results"
+    )
+    assert acc_dirs[("test_qwen3_omni_datasets_cuda_async_seed", "async-prefix-seed-tts-c64")] == (
+        "tests/e2e/accuracy/seed_tts/results"
+    )
+    assert acc_dirs[("test_qwen3_omni_datasets_npu_async_prefix", "async-prefix-seed-tts-c32")] == (
+        "tests/e2e/accuracy/seed_tts/results"
+    )
+
+
 def test_dataset_server_groups_do_not_share_a_failed_media_engine():
     configs = json.loads((ROOT / "tests/dfx/perf/tests/test_qwen3_omni_non_full_duplex.json").read_text())
     assert len({cfg["test_name"] for cfg in configs}) == len(configs)
@@ -132,6 +150,9 @@ def test_cuda_pipeline_uses_json_runner_and_function_regression():
         assert 0 < step["timeout_in_minutes"] <= 120
         commands = "\n".join(step["commands"])
         assert "run_benchmark.py" in commands and "test_qwen3_omni_non_full_duplex.json" in commands
+        assert "ACC_BENCH_RESULT_DIR=tests/e2e/accuracy/daily_omni/results" in commands
+        assert "tests/e2e/accuracy/daily_omni/results/*.json" in step["artifact_paths"]
+        assert "tests/e2e/accuracy/seed_tts/results/*.json" in step["artifact_paths"]
     expansion = (ROOT / "tests/e2e/online_serving/test_qwen3_omni_expansion.py").read_text(encoding="utf-8")
     assert "def test_qwen3_omni_seed_tts_reads_questions_verbatim" in expansion
 
@@ -255,8 +276,13 @@ def test_a3_nightly_runs_qwen3_accuracy_and_perf_jobs():
     assert args[args.index("-k") + 1] == "test_qwen3_omni_datasets_npu_async_prefix"
     assert args[args.index("--test-config-file") + 1] == "tests/dfx/perf/tests/test_qwen3_omni_non_full_duplex.json"
     assert seed_tts["artifact_paths"] == [
-        "tests/dfx/perf/results/result_test_qwen3_omni_datasets_npu_async_prefix_*.json"
+        "tests/dfx/perf/results/result_test_qwen3_omni_datasets_npu_async_prefix_*.json",
+        "tests/e2e/accuracy/seed_tts/results/*.json",
     ]
+    assert any(
+        command == "export ACC_BENCH_RESULT_DIR=tests/e2e/accuracy/seed_tts/results"
+        for command in seed_tts["commands"]
+    )
 
 
 def test_duplex_eval_runs_fixed_c1_subset_before_c8_on_both_platforms():
