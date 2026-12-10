@@ -296,6 +296,62 @@ def test_vae_tiles_reassemble_identity():
     torch.testing.assert_close(image_vae._assemble_tiles(rows, y_ov, x_ov), x, rtol=1e-6, atol=0)
 
 
+def _reference_loop_assemble_tiles(
+    rows: list[list[torch.Tensor]],
+    y_overlap: list[int],
+    x_overlap: list[int],
+    *,
+    use_blended_left_neighbor: bool = False,
+) -> torch.Tensor:
+    ny, nx = len(rows), len(rows[0])
+    last_row, last_col = ny - 1, nx - 1
+    height = sum(row[0].shape[-2] - (y_overlap[i] if i < last_row else 0) for i, row in enumerate(rows))
+    width = sum(tile.shape[-1] - (x_overlap[j] if j < last_col else 0) for j, tile in enumerate(rows[0]))
+    output = rows[0][0].new_empty((*rows[0][0].shape[:-2], height, width))
+    y_offset = 0
+    for i, row in enumerate(rows):
+        row_height = row[0].shape[-2] - (y_overlap[i] if i < last_row else 0)
+        x_offset = 0
+        vert_blended: list[torch.Tensor] = []
+        for j, tile in enumerate(row):
+            if i > 0:
+                tile = image_vae._blend(rows[i - 1][j], tile, y_overlap[i - 1], dim=-2)
+            vert_blended.append(tile)
+            if j > 0:
+                left = vert_blended[j - 1] if use_blended_left_neighbor else row[j - 1]
+                tile = image_vae._blend(left, tile, x_overlap[j - 1], dim=-1)
+            if i < last_row:
+                tile = tile[..., : -y_overlap[i], :]
+            if j < last_col:
+                tile = tile[..., :, : -x_overlap[j]]
+            output[..., y_offset : y_offset + tile.shape[-2], x_offset : x_offset + tile.shape[-1]].copy_(tile)
+            x_offset += tile.shape[-1]
+        y_offset += row_height
+    return output
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    ("tile_shape", "y_ov", "x_ov"),
+    [
+        ((1, 3, 24, 32), [6, 10], [4, 12, 8]),
+        ((1, 3, 32, 24), [16], [8, 12]),
+    ],
+)
+def test_vae_tiles_vectorized_assembly_matches_loop_reference(dtype, tile_shape, y_ov, x_ov):
+    gen = torch.Generator().manual_seed(17)
+    ny, nx = len(y_ov) + 1, len(x_ov) + 1
+    rows = [[torch.randn(tile_shape, generator=gen, dtype=dtype) for _ in range(nx)] for _ in range(ny)]
+
+    actual = image_vae._assemble_tiles(rows, y_ov, x_ov)
+    expected = _reference_loop_assemble_tiles(rows, y_ov, x_ov)
+    assert torch.equal(actual, expected)
+
+    # Confirm the independent tiles actually exercise unblended-neighbor corner semantics.
+    blended_neighbor = _reference_loop_assemble_tiles(rows, y_ov, x_ov, use_blended_left_neighbor=True)
+    assert not torch.equal(actual, blended_neighbor)
+
+
 def _tiny_vae_config() -> dict:
     return {
         "_class_name": "MiniMaxH3ImageVAE",
@@ -626,3 +682,153 @@ def test_request_reference_limit_and_order(count):
         assert [image.getpixel((0, 0))[0] for image in parsed["references"]] == list(range(count))
         assert parsed["steps"] == 6
         assert parsed["canvas"] == (2048, 2048)
+
+
+def test_editing_refined_text_reuse_at_request_boundary(monkeypatch):
+    import contextlib
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_transformer as h3
+    from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+
+    class _LinearStub(torch.nn.Module):
+        def __init__(self, out_dim: int):
+            super().__init__()
+            self.out_dim = out_dim
+
+        def forward(self, x):
+            y = x[..., : self.out_dim].to(torch.bfloat16)
+            if y.shape[-1] < self.out_dim:
+                y = torch.nn.functional.pad(y, (0, self.out_dim - y.shape[-1]))
+            return y, None
+
+    class _CountingRefiner(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def forward(self, x, **kwargs):
+            self.calls += 1
+            return x + x.mean(dim=0, keepdim=True) + x.square() / 64
+
+    class _MiniTransformer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embedder = object.__new__(h3.MiniMaxH3DiTModel)
+            torch.nn.Module.__init__(self.embedder)
+            self.embedder.hidden_size = 4
+            self.embedder.video_patch_proj = _LinearStub(4)
+            self.embedder.audio_patch_proj = None
+            self.embedder.condition_proj = _LinearStub(4)
+            self.embedder.token_refiner = _CountingRefiner()
+            self.embedder.time_embedder = torch.nn.Identity()
+            self.seen_refined_text: list[Any] = []
+
+        def forward(self, *, pdd_step, refined_text=None, adaln_step=None, **kwargs):
+            self.seen_refined_text.append(refined_text)
+            img_pos = kwargs["img_pos_info"]["position_ids"]
+            audio_pos = kwargs["audio_pos_info"]["position_ids"]
+            text_pos = kwargs["text_pos_info"]["position_ids"]
+            refiner_packed = kwargs["refiner_packed_seq_params"]
+            seq_len = kwargs["x"].shape[1]
+            embeddings, _ = self.embedder._embed(
+                x=kwargs["x"],
+                audio_x=kwargs["audio_x"],
+                text_embeddings_selected=kwargs["prompt_embeds"],
+                unique_timesteps=kwargs["unique_timesteps"],
+                img_pos=img_pos,
+                audio_pos=audio_pos,
+                text_pos=text_pos,
+                refiner_cu_seqlens=refiner_packed["cu_seqlens_q"],
+                refiner_max_seqlen=refiner_packed["max_seqlen_q"],
+                seq_len=seq_len,
+                device=kwargs["x"].device,
+                local_span=(0, seq_len),
+                refined_text=refined_text,
+            )
+            text_summary = embeddings.index_select(0, text_pos).float().mean(dim=0, keepdim=True)
+            img_embed = embeddings.index_select(0, img_pos).float()
+            row_signal = (img_embed + text_summary + 0.1 * (pdd_step + 1)).mean(dim=-1, keepdim=True)
+            velocity = row_signal.expand(img_pos.numel(), h3i._LATENT_CHANNELS * 4).to(torch.bfloat16)
+            return velocity, None
+
+    pipe = h3i.MiniMaxH3ImagePipeline.__new__(h3i.MiniMaxH3ImagePipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.transformer = _MiniTransformer()
+    pipe.num_steps = 3
+    pipe.pdd_sigmas = (1.0, 0.7, 0.3, 0.0)
+    pipe.supported_tasks = {"t2i", "edit"}
+    pipe.min_generation_area = 32 * 32
+    pipe.device = torch.device("cpu")
+    pipe.od_config = OmniDiffusionConfig()
+    pipe._prefill_adaln = False
+    pipe._online_adaln = False
+    pipe._reuse_refined_text = False
+    pipe._resident_dit_layers_on_device = contextlib.nullcontext
+    pipe._encode_references = lambda refs, grids, gen: [
+        torch.full((h * w // 4, h3i._LATENT_CHANNELS * 4), 0.25, dtype=torch.float32) for h, w in grids
+    ]
+
+    def _encode_text(prompt, references):
+        base = float(len(prompt)) * 0.25
+        hidden = torch.arange(16, dtype=torch.bfloat16).reshape(4, 4) * 0.05 + base
+        return hidden, torch.ones(4, dtype=torch.long)
+
+    pipe._encode_text = _encode_text
+    pipe.eval()
+
+    ref_img = Image.new("RGB", (64, 64), (10, 20, 30))
+
+    def _make_edit_req(prompt: str, req_id: str) -> DiffusionRequestBatch:
+        return DiffusionRequestBatch(
+            requests=[
+                OmniDiffusionRequest(
+                    prompt={"prompt": prompt, "multi_modal_data": {"image": [ref_img]}},
+                    sampling_params=OmniDiffusionSamplingParams(
+                        width=64,
+                        height=64,
+                        num_inference_steps=3,
+                        seed=42,
+                        generator_device="cpu",
+                        output_type="latent",
+                    ),
+                    request_id=req_id,
+                )
+            ]
+        )
+
+    def _run(req: DiffusionRequestBatch, *, reuse: bool):
+        pipe._reuse_refined_text = reuse
+        pipe.transformer.embedder.token_refiner.calls = 0
+        pipe.transformer.seen_refined_text.clear()
+        out = pipe.forward(req)
+        return out.output, pipe.transformer.embedder.token_refiner.calls, list(pipe.transformer.seen_refined_text)
+
+    monkeypatch.setattr(h3i, "is_forward_context_available", lambda: False)
+    req1 = _make_edit_req("turn the bike red", "edit-1")
+    out_off, calls_off, slots_off = _run(req1, reuse=False)
+    out_on, calls_on, slots_on = _run(req1, reuse=True)
+    assert calls_off == 3 and all(slot is None for slot in slots_off)
+    assert calls_on == 1 and slots_on[0] is not None and all(slot is slots_on[0] for slot in slots_on)
+    assert torch.equal(out_on, out_off)
+
+    # Either attention schedule disables reuse so token_refiner runs on every step.
+    monkeypatch.setattr(h3i, "is_forward_context_available", lambda: True)
+    for ctx in (
+        SimpleNamespace(attention_schedule={0: "sparse"}, attention_sigma_schedule=None),
+        SimpleNamespace(attention_schedule=None, attention_sigma_schedule=[(0.5, "sparse")]),
+    ):
+        monkeypatch.setattr(h3i, "get_forward_context", lambda ctx=ctx: ctx)
+        out_sched, calls_sched, slots_sched = _run(req1, reuse=True)
+        assert calls_sched == 3 and all(slot is None for slot in slots_sched)
+        assert torch.equal(out_sched, out_off)
+
+    # A second editing request allocates a fresh cache and never reuses request 1's refined text.
+    monkeypatch.setattr(h3i, "is_forward_context_available", lambda: False)
+    req2 = _make_edit_req("make the sky green at night", "edit-2")
+    out2_off, calls2_off, _ = _run(req2, reuse=False)
+    out2_on, calls2_on, slots2_on = _run(req2, reuse=True)
+    assert calls2_off == 3 and calls2_on == 1
+    assert slots2_on[0] is not None and slots2_on[0] is not slots_on[0]
+    assert torch.equal(out2_on, out2_off)
+    assert not torch.equal(out2_on, out_on)

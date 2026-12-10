@@ -263,9 +263,13 @@ def test_hwr_warm_hit_initializes_pdd_heads_without_ordinary_sources(tmp_path, m
             self.transformer = SimpleNamespace(
                 arch=arch, adaln_cache=cache, final_layer=final_layer, post_load_weights=lambda: None
             )
+            self.post_load_calls = 0
 
         on_weight_source_resolved = MiniMaxH3ImagePipeline.on_weight_source_resolved
-        post_load_weights = MiniMaxH3ImagePipeline.post_load_weights
+
+        def post_load_weights(self):
+            self.post_load_calls += 1
+            MiniMaxH3ImagePipeline.post_load_weights(self)
 
         def load_weights(self, *_a, **_kw):
             pytest.fail("Rank 1 has no ordinary sources on HWR warm hit")
@@ -306,6 +310,7 @@ def test_hwr_warm_hit_initializes_pdd_heads_without_ordinary_sources(tmp_path, m
     monkeypatch.setattr(loader, "_attach_offload_startup_state", lambda _m: None)
 
     loader.load_model("cpu")
+    assert stub.post_load_calls == 1
     assert set(cache._online_tensor_files.values()) == {str(shard)}
     assert final_layer.fused_pdd_heads is not None
 
@@ -319,3 +324,48 @@ def test_hwr_warm_hit_initializes_pdd_heads_without_ordinary_sources(tmp_path, m
         pdd_step=1,
     )
     assert video.shape == (4, 16)
+
+
+def test_ordinary_load_finalizes_post_load_weights_once(monkeypatch):
+    import vllm_omni.diffusion.model_loader.diffusers_loader as dl_mod
+    from vllm_omni.diffusion.offloader.base import OffloadConfig, OffloadStrategy
+
+    class _OrdinaryPipeline(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weights_sources = ()
+            self.vae = torch.nn.Module()
+            self.post_load_calls = 0
+
+        def post_load_weights(self):
+            self.post_load_calls += 1
+
+        load_weights = MiniMaxH3ImagePipeline.load_weights
+
+    stub = _OrdinaryPipeline()
+    loader = object.__new__(DiffusersPipelineLoader)
+    loader.load_config = SimpleNamespace(use_tqdm_on_load=False, safetensors_load_strategy="lazy")
+    loader.od_config = SimpleNamespace(model="MiniMaxAI/MiniMax-H3-Image", dtype=torch.bfloat16)
+    loader.parallel_config = SimpleNamespace(
+        tensor_parallel_size=1, use_hsdp=False, data_parallel_size=1, sequence_parallel_size=1
+    )
+    loader.quant_config = None
+    loader._force_canonical_load = True
+
+    monkeypatch.setattr(dl_mod, "resolve_offload", lambda _cfg: OffloadConfig(OffloadStrategy.NONE))
+    monkeypatch.setattr(
+        dl_mod.ModuleDiscovery,
+        "discover",
+        staticmethod(lambda _m: SimpleNamespace(dit_names=(), dits=(), encoder_names=(), encoders=())),
+    )
+    monkeypatch.setattr(loader, "_init_from_load_format", lambda *_a, **_kw: stub)
+    monkeypatch.setattr(loader, "load_weights", lambda model, **_kw: model.load_weights(()))
+    monkeypatch.setattr(loader, "_maybe_fuse_distilled_lora", lambda _m: None)
+    monkeypatch.setattr(loader, "_process_weights_after_loading", lambda *_a: None)
+    monkeypatch.setattr(loader, "_apply_skip_softmax_calibration", lambda _m: None)
+    monkeypatch.setattr(loader, "_validate_attention_schedule_candidates", lambda _m: None)
+    monkeypatch.setattr(loader, "_log_w4a8_fallback_load_summaries", lambda _m: None)
+    monkeypatch.setattr(loader, "_attach_offload_startup_state", lambda _m: None)
+
+    loader.load_model("cpu")
+    assert stub.post_load_calls == 1

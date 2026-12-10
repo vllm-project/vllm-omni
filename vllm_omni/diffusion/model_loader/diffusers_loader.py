@@ -807,6 +807,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 shared_group, custom_pipeline_name, target_device, weight_sharing_backend
             )
 
+        skipped_pipeline_load = False
         with set_default_torch_dtype(self.od_config.dtype):
             if self.parallel_config.use_hsdp:
                 model = self._load_model_with_hsdp(
@@ -986,6 +987,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                             sources=ordinary_sources,
                             planned_weights=host_weight_plan.bindings,
                         )
+                    else:
+                        skipped_pipeline_load = True
                 else:
                     if dit_distributed_offload and plan_result is not None:
                         logger.info(
@@ -1021,9 +1024,10 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 logger.info("Quantization complete, offloaded model back to CPU")
 
         try:
-            post_load = getattr(model, "post_load_weights", None)
-            if callable(post_load):
-                post_load()
+            if skipped_pipeline_load:
+                post_load = getattr(model, "post_load_weights", None)
+                if callable(post_load):
+                    post_load()
             self._apply_skip_softmax_calibration(model)
             model = model.eval()
             if self._hwr_state is not None:
