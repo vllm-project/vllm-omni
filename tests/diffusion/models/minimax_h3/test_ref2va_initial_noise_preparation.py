@@ -4,6 +4,7 @@
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+from typing import Any
 
 import pytest
 import torch
@@ -193,3 +194,50 @@ def test_encoder_failure_cancels_pending_noise_and_joins_worker(pipeline, monkey
     finally:
         release.set()
         shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.parametrize("task", ["t2va", "fl2va"])
+def test_t2va_and_fl2va_precompute_initial_noise_in_background(pipeline, monkeypatch, task):
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as module
+
+    recorded: list[dict[str, Any]] = []
+    direct_initial_noise = pipeline._initial_noise
+
+    def recording_initial_noise(**kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        recorded.append(kwargs)
+        return direct_initial_noise(**kwargs)
+
+    pipeline._fasth3 = None
+    pipeline.supported_tasks = ("t2va", "fl2va", "ref2va")
+    pipeline.od_config = OmniDiffusionConfig()
+    monkeypatch.setattr(pipeline, "_initial_noise", recording_initial_noise)
+    monkeypatch.setattr(
+        pipeline,
+        "encode_prompt",
+        lambda prepared: (torch.zeros(2, 5120, dtype=torch.bfloat16), torch.ones(2, dtype=torch.long)),
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "_encode_local_media",
+        lambda media: module.MiniMaxH3EncoderMediaConditioning(
+            task=task, height=64, width=64, num_frames=105, latent_t=33, audio_t=176
+        ),
+    )
+    sampling = OmniDiffusionSamplingParams(
+        height=64,
+        width=64,
+        seed=42,
+        extra_args={"task": task, "duration": 4.4, "aspect_ratio": "1:1"},
+    )
+    prompt: dict[str, Any] = {"prompt": "hello"}
+    if task == "fl2va":
+        prompt["multi_modal_data"] = {"image": Image.new("RGB", (256, 256))}
+    context: dict[str, Any] = {}
+    pipeline._prepare_local_conditioning(prompt, sampling, request_context=context)
+
+    assert len(recorded) == 1
+    assert "precomputed_initial_noise" in context
+    assert "precomputed_visual_condition_noise" not in context
+    expected = direct_initial_noise(**recorded[0])
+    for actual_tensor, expected_tensor in zip(context["precomputed_initial_noise"], expected, strict=True):
+        assert torch.equal(actual_tensor.view(torch.int32), expected_tensor.view(torch.int32))

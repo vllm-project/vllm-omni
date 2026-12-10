@@ -206,3 +206,48 @@ def test_session_rejects_a_non_positive_batch():
 def test_session_rejects_an_invalid_pending_byte_budget(value):
     with pytest.raises(ValueError, match="max_pending_bytes"):
         ChunkedVideoMP4Session(value_range=(0.0, 1.0), fps=24, max_pending_bytes=value)
+
+
+def test_pinned_chunk_ring_reset_clears_idle_state_and_rejects_busy_ring():
+    from vllm_omni.diffusion.utils.chunked_video import PinnedChunkRing
+
+    ring = PinnedChunkRing(depth=2, device=torch.device("cpu"))
+    lease = ring.transfer(torch.zeros((1, 2, 4, 4, 3), dtype=torch.uint8), readers=1)
+    assert ring.reset() is False
+    lease.wait()
+    lease.release()
+    ring.abort(RuntimeError("boom"))
+    assert ring.reset() is True
+    assert ring.stats.transfers == 0
+    assert ring.pending_bytes == 0
+    assert ring.slots_in_use == 0
+    next_lease = ring.transfer(torch.zeros((1, 2, 4, 4, 3), dtype=torch.uint8), readers=1)
+    next_lease.wait()
+    next_lease.release()
+    assert ring.stats.transfers == 1
+
+
+def test_session_returns_pooled_ring_and_preserves_transfer_stats(monkeypatch):
+    from vllm_omni.diffusion.utils import chunked_video as module
+
+    pool: dict[tuple[str, int, int, int | None], list] = {}
+    monkeypatch.setattr(module, "_RING_POOL", pool)
+
+    key = ("fake_accel", 0, 2, 1024)
+    ring = module.PinnedChunkRing(depth=2, device=torch.device("cpu"), max_pending_bytes=1024)
+    lease = ring.transfer(torch.zeros((1, 2, 4, 4, 3), dtype=torch.uint8), readers=1)
+    lease.wait()
+    lease.release()
+
+    session = ChunkedVideoMP4Session(value_range=(0.0, 1.0), fps=24, transfer_slots=2, max_pending_bytes=1024)
+    session._ring = ring
+    session._ring_pool_key = key
+    session._ring_resolved = True
+    session._return_ring_to_pool()
+
+    assert pool[key] == [ring]
+    assert session.ring is None
+    stats = session.transfer_stats()
+    assert stats is not None
+    assert stats.transfers == 1
+    assert ring.stats.transfers == 0

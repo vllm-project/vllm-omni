@@ -48,6 +48,9 @@ _DEFAULT_MAX_PENDING_BYTES = 256 * 1024**2
 
 _COPY_STREAMS: dict[tuple[str, int], torch.Stream] = {}
 _COPY_STREAM_LOCK = threading.Lock()
+_RING_POOL_MAX_PER_KEY = 4
+_RING_POOL: dict[tuple[str, int, int, int | None], list[PinnedChunkRing]] = {}
+_RING_POOL_LOCK = threading.Lock()
 
 
 def _copy_stream(device: torch.device) -> torch.Stream:
@@ -280,6 +283,15 @@ class PinnedChunkRing:
             raise
         return ChunkLease(ring=self, slot=slot, view=host.numpy(), source=frames, landed=landed, readers=readers)
 
+    def reset(self) -> bool:
+        """Reset an idle ring for reuse across requests. Returns False if still busy."""
+        with self._lock:
+            if self._pending_bytes != 0 or len(self._free) != self.depth:
+                return False
+            self._failure = None
+            self.stats = ChunkTransferStats()
+            return True
+
     def abort(self, error: BaseException | None = None) -> None:
         """Fail every present and future wait for a slot."""
         with self._slot_freed:
@@ -393,6 +405,8 @@ class ChunkedVideoMP4Session:
         self._pending: list[torch.Tensor] = []
         self._pending_frames = 0
         self._ring: PinnedChunkRing | None = None
+        self._ring_pool_key: tuple[str, int, int, int | None] | None = None
+        self._last_transfer_stats: ChunkTransferStats | None = None
         self._ring_resolved = False
         self._inflight: deque[ChunkLease] = deque()
 
@@ -439,12 +453,28 @@ class ChunkedVideoMP4Session:
         if self._pending_frames >= self._batch_frames:
             self._flush()
 
+    def _return_ring_to_pool(self) -> None:
+        ring = self._ring
+        key = self._ring_pool_key
+        if ring is None or key is None:
+            return
+        self._last_transfer_stats = ring.stats
+        self._ring = None
+        self._ring_pool_key = None
+        if ring.reset():
+            with _RING_POOL_LOCK:
+                bucket = _RING_POOL.setdefault(key, [])
+                if len(bucket) < _RING_POOL_MAX_PER_KEY:
+                    bucket.append(ring)
+
     def finish(self) -> list[bytes]:
         """Flush what is pending and return one MP4 per batch entry."""
         self._flush()
         while self._inflight:
             self._feed_lease(self._inflight.popleft())
-        return [encoder.finish() for encoder in self._encoders]
+        videos = [encoder.finish() for encoder in self._encoders]
+        self._return_ring_to_pool()
+        return videos
 
     def abort(self) -> None:
         if self._ring is not None:
@@ -453,10 +483,13 @@ class ChunkedVideoMP4Session:
             self._inflight.popleft().discard()
         for encoder in self._encoders:
             encoder.abort()
+        self._return_ring_to_pool()
 
     def transfer_stats(self) -> ChunkTransferStats | None:
         """Per-request transfer accounting, or ``None`` if no ring was used."""
-        return None if self._ring is None else self._ring.stats
+        if self._ring is not None:
+            return self._ring.stats
+        return self._last_transfer_stats
 
     @property
     def frame_counts(self) -> list[int]:
@@ -516,12 +549,26 @@ class ChunkedVideoMP4Session:
         self._ring_resolved = True
         if self._transfer_slots <= 0:
             return None
+        pool_key: tuple[str, int, int, int | None] | None = (
+            (device.type, device.index or 0, self._transfer_slots, self._max_pending_bytes)
+            if device.type != "cpu"
+            else None
+        )
+        if pool_key is not None:
+            with _RING_POOL_LOCK:
+                bucket = _RING_POOL.get(pool_key)
+                if bucket:
+                    self._ring = bucket.pop()
+                    self._ring_pool_key = pool_key
+                    return self._ring
         try:
             self._ring = PinnedChunkRing(
                 depth=self._transfer_slots,
                 device=device,
                 max_pending_bytes=self._max_pending_bytes,
             )
+            if pool_key is not None:
+                self._ring_pool_key = pool_key
         except Exception:
             logger.warning(
                 "Pinned chunk transfers unavailable on %s; falling back to blocking copies",
