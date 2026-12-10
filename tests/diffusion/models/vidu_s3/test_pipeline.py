@@ -1305,3 +1305,289 @@ def test_cuda_graph_clone_preserves_namedtuple_and_accepts_callable():
 
     graphed = GraphedForward(lambda *, x: x + 1, device=torch.device("cpu"))
     assert graphed.enabled is False
+
+
+def test_avatar_attention_replicated_audio_and_static_kv_match_dynamic(tmp_path, monkeypatch):
+    from vllm.platforms.interface import DeviceCapability
+
+    from vllm_omni.diffusion.attention.selector import _cached_get_backend_cls
+    from vllm_omni.diffusion.config import set_current_diffusion_config
+    from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec
+    from vllm_omni.diffusion.models.vidu_s3.dense_backbone import KV, DenseAttention
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases
+    from vllm_omni.platforms import current_omni_platform
+
+    def _cpu_apply_rotary(x, phases, *, add_bias=None, out=None, output_dtype=None, **_kwargs):
+        res = x.to(output_dtype or x.dtype)
+        if add_bias is not None:
+            res = res + add_bias.to(res.dtype)
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
+
+    monkeypatch.setenv("DIFFUSION_ATTENTION_BACKEND", "TORCH_SDPA")
+    monkeypatch.setattr(
+        type(current_omni_platform),
+        "get_device_capability",
+        classmethod(lambda cls, device_id=0: DeviceCapability(major=9, minor=0)),
+    )
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.vidu_s3.dense_backbone.apply_rotary",
+        _cpu_apply_rotary,
+    )
+    _cached_get_backend_cls.cache_clear()
+    od_config = OmniDiffusionConfig(
+        model=str(tmp_path),
+        diffusion_attention_config=AttentionConfig(default=AttentionSpec(backend="TORCH_SDPA")),
+    )
+    try:
+        with set_current_diffusion_config(od_config):
+            attn = DenseAttention(
+                64,
+                4,
+                avatar=True,
+                last=False,
+                quantized=False,
+                dtype=torch.bfloat16,
+                reference_embeddings=4,
+            )
+    finally:
+        _cached_get_backend_cls.cache_clear()
+
+    gen = torch.Generator().manual_seed(11)
+    caption = torch.randn((5, 64), generator=gen, dtype=torch.bfloat16)
+    audio = torch.randn((6, 64), generator=gen, dtype=torch.bfloat16)
+    video = torch.randn((8, 64), generator=gen, dtype=torch.bfloat16)
+    hist_kv = [
+        KV(
+            torch.randn((4, 4, 16), generator=gen, dtype=torch.bfloat16),
+            torch.randn((4, 4, 16), generator=gen, dtype=torch.bfloat16),
+        )
+    ]
+    audio_rope = RotaryPhases(torch.ones(6, 2), torch.zeros(6, 2), (4,))
+    video_rope = RotaryPhases(torch.ones(8, 8), torch.zeros(8, 8), (4, 6, 6))
+    hist_rope = RotaryPhases(torch.ones(4, 8), torch.zeros(4, 8), (4, 6, 6))
+
+    _, ref_a, _, cond, _ = attn.prepare_conditions(caption, audio, None, [], audio_rope, None, None, None, (5,))
+    dyn_out, dyn_kv = attn(video, cond, hist_kv, video_rope, hist_rope)
+
+    total = 4 + 8 + 6 + 5
+    key_buf = torch.empty((total, 4, 16), dtype=torch.bfloat16)
+    val_buf = torch.empty((total, 4, 16), dtype=torch.bfloat16)
+    prepared = attn.prepare_static_kv_from_raw(cond, hist_kv, hist_rope, 8, buffers=(key_buf, val_buf))
+    static_out, static_kv = attn(video, None, None, video_rope, None, prepared_kv=prepared, write=True)
+    static_out_nowrite, none_kv = attn(video, None, None, video_rope, None, prepared_kv=prepared, write=False)
+
+    assert torch.allclose(static_out, dyn_out, atol=1e-2, rtol=1e-2)
+    assert torch.allclose(static_out_nowrite, dyn_out, atol=1e-2, rtol=1e-2)
+    assert static_kv is not None and none_kv is None
+    assert torch.equal(static_kv.key, dyn_kv.key)
+    assert torch.equal(static_kv.value, dyn_kv.value)
+    assert ref_a.shape == audio.shape
+
+    audio_cond_out, ak, av, _ = attn.prepare_audio_conditions(
+        audio,
+        cond.caption.key,
+        cond.caption.value,
+        torch.empty((0, 4, 16), dtype=torch.bfloat16),
+        torch.empty((0, 4, 16), dtype=torch.bfloat16),
+        audio_rope,
+        audio_rope,
+    )
+    assert torch.allclose(audio_cond_out, ref_a, atol=1e-2, rtol=1e-2)
+    assert torch.equal(ak, cond.audio.key)
+    assert torch.equal(av, cond.audio.value)
+
+    monkeypatch.setattr("torch.distributed.get_world_size", lambda g: 4)
+    short_audio = torch.randn((2, 64), generator=gen, dtype=torch.bfloat16)
+    short_audio_rope = RotaryPhases(torch.ones(2, 2), torch.zeros(2, 2), (4,))
+    gathered_calls: list[torch.Size] = []
+
+    def _fake_gather(tensor, group):
+        gathered_calls.append(tensor.shape)
+        return tensor.repeat(1, 4, 1)
+
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.vidu_s3.dense_backbone.gather_heads",
+        _fake_gather,
+    )
+    attn.cp_group = "fake_cp4"
+    attn.local_heads = 1
+    attn.head_start = 0
+    _, short_out, _, short_cond, _ = attn.prepare_conditions(
+        None,
+        short_audio,
+        None,
+        [],
+        short_audio_rope,
+        None,
+        None,
+        None,
+        (5,),
+        caption_kv=KV(cond.caption.key[:, :1], cond.caption.value[:, :1]),
+    )
+    assert gathered_calls == [(2, 1, 16)]
+    assert short_out.shape == short_audio.shape
+    assert short_cond.audio.key.shape == (2, 1, 16)
+
+
+def test_avatar_cuda_graph_pipeline_flags(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.vidu_s3 import dense_backbone
+
+    root = _make_model_index(tmp_path, variants=("avatar-mini", "editing-mini"))
+    with pytest.raises(ValueError, match="avatar_cuda_graph"):
+        ViduS3Pipeline(
+            od_config=OmniDiffusionConfig(
+                model=str(root),
+                model_class_name="ViduS3Pipeline",
+                task_type="avatar",
+                dtype=torch.bfloat16,
+                enforce_eager=True,
+                parallel_config=DiffusionParallelConfig(tensor_parallel_size=1),
+                model_config={"model_variant": "avatar-mini", "avatar_cuda_graph": "yes"},
+            )
+        )
+
+    with pytest.raises(ValueError, match="avatar-mini"):
+        ViduS3Pipeline(
+            od_config=OmniDiffusionConfig(
+                model=str(root),
+                model_class_name="ViduS3Pipeline",
+                task_type="editing",
+                dtype=torch.bfloat16,
+                enforce_eager=True,
+                parallel_config=DiffusionParallelConfig(tensor_parallel_size=1),
+                model_config={"model_variant": "editing-mini", "avatar_cuda_graph": True},
+            )
+        )
+
+    with pytest.raises(ValueError, match="cpu_offload"):
+        ViduS3Pipeline(
+            od_config=OmniDiffusionConfig(
+                model=str(root),
+                model_class_name="ViduS3Pipeline",
+                task_type="avatar",
+                dtype=torch.bfloat16,
+                enforce_eager=True,
+                parallel_config=DiffusionParallelConfig(tensor_parallel_size=1),
+                model_config={
+                    "model_variant": "avatar-mini",
+                    "stage_residency": "cpu_offload",
+                    "avatar_cuda_graph": True,
+                },
+            )
+        )
+
+    pipe = ViduS3Pipeline(
+        od_config=OmniDiffusionConfig(
+            model=str(root),
+            model_class_name="ViduS3Pipeline",
+            task_type="avatar",
+            dtype=torch.bfloat16,
+            enforce_eager=True,
+            parallel_config=DiffusionParallelConfig(tensor_parallel_size=1),
+            model_config={
+                "model_variant": "avatar-mini",
+                "stage_residency": "resident",
+                "avatar_cuda_graph": True,
+            },
+        )
+    )
+    events: list[str] = []
+
+    class _FakeBackbone:
+        def __init__(self, **_kwargs):
+            events.append("init")
+
+        def enable_avatar_graph(self):
+            events.append("avatar_graph")
+
+    fake_group = SimpleNamespace(world_size=1, device_group=None)
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3.get_sp_group",
+        lambda: fake_group,
+    )
+    monkeypatch.setattr(dense_backbone, "ViduS3DenseBackbone", _FakeBackbone)
+    pipe.load_backbone()
+    assert events == ["init", "avatar_graph"]
+
+    auto_pipe = ViduS3Pipeline(
+        od_config=OmniDiffusionConfig(
+            model=str(root),
+            model_class_name="ViduS3Pipeline",
+            task_type="avatar",
+            dtype=torch.bfloat16,
+            enforce_eager=True,
+            step_execution=True,
+            streaming_output=True,
+            engine_backend=pipeline_vidu_s3.AR_ENGINE,
+            parallel_config=DiffusionParallelConfig(tensor_parallel_size=1),
+            model_config={
+                "model_variant": "avatar-mini",
+                "stage_residency": "auto",
+                "avatar_cuda_graph": True,
+            },
+        )
+    )
+    monkeypatch.setattr(auto_pipe, "ensure_loaded", lambda: None)
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3.current_omni_platform.get_device_memory",
+        lambda device: (0, 32 * 1024**3),
+    )
+    loaded_any = []
+    monkeypatch.setattr(auto_pipe, "load_vae", lambda: loaded_any.append("vae"))
+    with pytest.raises(ValueError, match="cpu_offload"):
+        auto_pipe.load_weights([])
+    assert loaded_any == []
+
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3.resolve_checkpoint",
+        lambda path, sub: (
+            {"num_attention_heads": 24, "hidden_size": 3072, "num_layers": 30, "caption_length": 256},
+            path,
+        ),
+    )
+    pipe_off = ViduS3Pipeline(
+        od_config=OmniDiffusionConfig(
+            model=str(root),
+            model_class_name="ViduS3Pipeline",
+            task_type="avatar",
+            dtype=torch.bfloat16,
+            enforce_eager=True,
+            parallel_config=DiffusionParallelConfig(tensor_parallel_size=1),
+            model_config={"model_variant": "avatar-mini", "avatar_cuda_graph": False},
+        )
+    )
+    spec_off = pipe_off.ar_diffusion_kv_cache_spec()
+    spec_on = pipe.ar_diffusion_kv_cache_spec()
+    assert spec_on.model_owned_state_bytes_per_session > spec_off.model_owned_state_bytes_per_session
+    delta = spec_on.model_owned_state_bytes_per_session - spec_off.model_owned_state_bytes_per_session
+    assert delta > pipeline_vidu_s3.AVATAR_GRAPH_POOL_BYTES
+
+    sizes = {"backbone": 5, "refiner": 7}
+    res_root = tmp_path / "res_check"
+    res_root.mkdir()
+    for name, size in sizes.items():
+        (res_root / name).mkdir()
+        (res_root / name / "model.safetensors").write_bytes(bytes(size))
+        (res_root / name / "export_manifest.json").write_text('{"shards": ["model.safetensors"]}')
+    (res_root / "vae.pth").write_bytes(bytes(3))
+    checkpoint = SimpleNamespace(backbone=res_root / "backbone", refiner=res_root / "refiner")
+    monkeypatch.setattr(pipeline_vidu_s3, "RESIDENT_WORKING_BYTES", 10)
+    monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", SimpleNamespace(get_free_memory=lambda device: 30))
+    assert (
+        pipeline_vidu_s3.models_fit_resident(
+            checkpoint, SimpleNamespace(type="cuda"), res_root / "vae.pth", extra_working_bytes=6
+        )
+        is False
+    )
+    monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", SimpleNamespace(get_free_memory=lambda device: 31))
+    assert (
+        pipeline_vidu_s3.models_fit_resident(
+            checkpoint, SimpleNamespace(type="cuda"), res_root / "vae.pth", extra_working_bytes=6
+        )
+        is True
+    )
