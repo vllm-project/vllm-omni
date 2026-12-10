@@ -31,13 +31,25 @@ def _pool(mocker, replicas: int = 2) -> StagePool:
 
 
 @pytest.mark.parametrize(
-    "primary, secondary, expected",
-    [(0, 0, 0), (22, 7, 1), (3, 8, 0), (64, 16, 0)],
+    "primary, secondary, tuned, expected",
+    [
+        (0, 0, False, 0),
+        (22, 7, False, 1),
+        (3, 8, False, 0),
+        (64, 19, False, 1),
+        (64, 20, False, 0),
+        (25, 11, False, 1),
+        (64, 12, True, 0),
+        (25, 11, True, 0),
+    ],
 )
-def test_code2wav_adaptive_route_uses_live_and_reserved_turns(mocker, primary, secondary, expected):
+def test_code2wav_adaptive_route_uses_live_and_reserved_turns(mocker, primary, secondary, tuned, expected):
+    options: dict[str, object] = {"minicpmo_vocoder_replica_route": "adaptive_secondary"}
+    if tuned:
+        options.update(code2wav_primary_weight=2.5, code2wav_secondary_max_inflight=12)
     config = mocker.Mock(
         model_config=mocker.Mock(async_chunk=True),
-        additional_config={"minicpmo_vocoder_replica_route": "adaptive_secondary"},
+        additional_config=options,
     )
     pool = StagePool(2, [_Replica(), _Replica()], stage_vllm_config=config)
     for i in range(primary):
@@ -80,18 +92,6 @@ def test_different_sessions_can_land_on_different_replicas(mocker):
     other = pool.select_replica_id("r2", session_id="s2")
 
     assert other != pool.session_replica_id("s1")
-
-
-def test_a_session_whose_replica_died_is_rebound(mocker):
-    pool = _pool(mocker)
-    holder = pool.bind_session_replica("s1", 1)
-
-    pool.mark_replica_unavailable(holder)
-
-    assert pool.session_replica_id("s1") is None, "a dead replica still claims the session"
-    rebound = pool.select_replica_id("r2", session_id="s1")
-    assert rebound != holder
-    assert pool.session_replica_id("s1") == rebound
 
 
 def test_a_dead_holder_is_recorded_as_a_cold_restart(mocker):

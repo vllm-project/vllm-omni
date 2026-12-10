@@ -144,12 +144,17 @@ replaced before any chunk used it is reported in `coalesced_event_ids`.
 `acvlab/ABot-World-0-5-5B-Iris` runs on the same pipeline. Its `config.json`
 sets `use_relative_rope`, which switches on relative RoPE, up to five
 512 px reference-image slots, and Iris's prompt layout: a 384-token global
-prompt row plus a 128-token local row. Iris is validated on AMD MI300X only.
+prompt row plus a 128-token local row. Iris is validated on AMD MI300X and
+MI325X with the SDPA attention backend: vLLM 0.34.0
+(`vllm/vllm-openai-rocm:v0.34.0-rocm100`), and the stepwise WebSocket path
+again on vLLM 0.35.0.
 
-Iris uses 704x1280 (880 tokens per latent frame). It commits the source frame
-first, so every chunk adds 12 frames and a rollout has `1 + 12k` frames (13 for
-one chunk, 421 for 35). Offline requests pass `reference_images` (up to five
-images) in `multi_modal_data`; empty slots are masked.
+Iris uses 704x1280 (880 tokens per latent frame), the default when a request
+omits `height` and `width`. It commits the source frame first, so every chunk
+adds 12 frames and a rollout has `1 + 12k` frames (13 for one chunk, 421 for
+35). Offline requests pass `reference_images` in `multi_modal_data` as a list of
+up to five views in the order head, front, left, right, back; `None` leaves a
+view empty, and empty views are masked.
 
 ```bash
 vllm serve /path/to/ABot-World-0-5-5B-Iris \
@@ -158,7 +163,8 @@ vllm serve /path/to/ABot-World-0-5-5B-Iris \
   --port 8000
 ```
 
-`session.start` takes `width: 1280`, `height: 704` and `num_frames: 12k + 1`.
+`session.start` takes `width: 1280`, `height: 704` and `num_frames: 12k + 1`
+(13 when omitted, offline as well).
 `image_reference` carries the first frame only, so reference slots stay empty
 over WebSocket. Camera keys work as above.
 
@@ -365,10 +371,14 @@ by the existing Buildkite `tests/diffusion -m 'core_model and cpu'` sweep.
 - Stepwise mode emits multiple blocks from one request, and `max_num_seqs`
   must be one.
 - SP/USP, pipeline/CFG parallelism, HSDP, VAE parallelism, quantization, Cache-DiT, and TeaCache are not supported.
-- No AMD GPU, Ascend NPU, or Intel GPU support is claimed.
+- `ABot-World-0-5B-LF` claims no AMD GPU support; `ABot-World-0-5-5B-Iris` is
+  validated on AMD MI300X and MI325X only, offline and over WebSocket. No
+  Ascend NPU or Intel GPU support is claimed.
 - DiT, clean-context KV commit, and VAE decode are serial; no asynchronous
   decode speedup is claimed.
-- Reference images (5-view surround) are not yet integrated.
+- Reference images (5-view surround) apply to `ABot-World-0-5-5B-Iris` through
+  offline `multi_modal_data.reference_images` only; the WebSocket entry point
+  and `ABot-World-0-5B-LF` take none.
 
 ## References
 

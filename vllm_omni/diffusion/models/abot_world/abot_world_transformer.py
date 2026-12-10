@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from types import SimpleNamespace
 from typing import Any, Self, cast
@@ -45,10 +45,11 @@ def _sinusoidal_embedding(dim: int, timestep: torch.Tensor) -> torch.Tensor:
     if dim % 2:
         raise ValueError(f"freq_dim must be even, got {dim}.")
     half_dim = dim // 2
-    timestep = timestep.to(torch.float64)
+    compute_dtype = torch.float32 if timestep.device.type == "npu" else torch.float64
+    timestep = timestep.to(compute_dtype)
     frequencies = torch.pow(
         10000,
-        -torch.arange(half_dim, device=timestep.device, dtype=torch.float64) / half_dim,
+        -torch.arange(half_dim, device=timestep.device, dtype=compute_dtype) / half_dim,
     )
     phase = torch.outer(timestep, frequencies)
     return torch.cat((phase.cos(), phase.sin()), dim=1)
@@ -66,10 +67,6 @@ def _rope_axis(max_seq_len: int, dim: int) -> tuple[torch.Tensor, torch.Tensor]:
     )
     phase = torch.outer(torch.arange(max_seq_len, dtype=torch.float64), frequencies)
     return phase.cos().float(), phase.sin().float()
-
-
-# local_attn_size is 21 frames, so the largest window-local temporal id is 20.
-_RELATIVE_MAX_FRAME_ID = 20
 
 
 def _projection_prefix(prefix: str, name: str) -> str:
@@ -150,9 +147,17 @@ class ABotRelativeRope:
     query_ref_tokens: int
     frame_tokens: int
     video_rope: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
+    max_frame_id: int
     ref_rope: tuple[torch.Tensor, torch.Tensor] | None = None
-    # Pool slots of the visible paged window; every layer shares one block table, so they are computed once a call.
     window_slots: torch.Tensor | None = None
+    _window_tables: dict[int, tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
+
+    def window_rope(self, frames: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        """Cos/sin of a ``frames``-frame window, built once per forward call and shared by every layer."""
+        if frames not in self._window_tables:
+            frame_ids = torch.arange(frames, device=device).clamp(max=self.max_frame_id)
+            self._window_tables[frames] = self.video_rope(frame_ids)
+        return self._window_tables[frames]
 
 
 def allocate_abot_cache(
@@ -359,18 +364,16 @@ class ABotCausalSelfAttention(nn.Module):
     ) -> torch.Tensor:
         ref = relative.ref_tokens
 
-        # fp32 cos/sin tables: the official path rotates at full precision and rounds to bf16 once.
-        # The CUDA rotary kernel requires one dtype for the input and the tables, so rotate in fp32 everywhere.
         def rotate(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
             return self.rotary_embedding(x.float(), cos, sin).to(x.dtype)
 
         frames = (visible_key.shape[1] - ref) // relative.frame_tokens
-        frame_ids = torch.arange(frames, device=query.device).clamp(max=_RELATIVE_MAX_FRAME_ID)
-        video_cos, video_sin = relative.video_rope(frame_ids)
+        video_cos, video_sin = relative.window_rope(frames, query.device)
         key_parts = [rotate(visible_key[:, ref:], video_cos, video_sin)]
-        query_frames = (query.shape[1] - relative.query_ref_tokens) // relative.frame_tokens
-        query_cos, query_sin = relative.video_rope(frame_ids[-query_frames:])
-        query_parts = [rotate(query[:, relative.query_ref_tokens :], query_cos, query_sin)]
+        query_tokens = query.shape[1] - relative.query_ref_tokens
+        query_parts = [
+            rotate(query[:, relative.query_ref_tokens :], video_cos[-query_tokens:], video_sin[-query_tokens:])
+        ]
         if ref:
             ref_cos, ref_sin = cast(tuple[torch.Tensor, torch.Tensor], relative.ref_rope)
             key_parts.insert(0, rotate(visible_key[:, :ref], ref_cos, ref_sin))
@@ -723,7 +726,6 @@ class ABotCausalAttentionBlock(nn.Module):
         )
         hidden_states = hidden_states + attn_output * gate_msa
 
-        # Cross-attention; reference tokens carried by this call do not attend to the text.
         text_start = relative.query_ref_tokens if relative is not None else 0
         norm_hidden = self.norm3(hidden_states[:, text_start:])
         attn_output, cross_cache = self.cross_attn(
@@ -1173,7 +1175,6 @@ class ABotWorldCausalTransformer3DModel(nn.Module):
                 ref_tokens = slots * tokens_per_slot
                 ref_rope = self._ref_rope(ref_latents, dtype=torch.float32, device=hidden_states.device)
                 if current_start == 0:
-                    # Reference tokens enter the stream once, at time 0, and stay in the cache as its sink.
                     query_ref_tokens = ref_tokens
                     ref_temb = self.time_embedding(
                         _sinusoidal_embedding(
@@ -1195,10 +1196,10 @@ class ABotWorldCausalTransformer3DModel(nn.Module):
                     dtype=torch.float32,
                     device=hidden_states.device,
                 ),
+                max_frame_id=self.config.local_attn_size - 1,
                 ref_rope=ref_rope,
             )
             sink_tokens = ref_tokens
-            # Cache positions count the reference prefix; the call that carries it writes from position 0.
             current_start = 0 if query_ref_tokens else current_start + ref_tokens
 
         # Text embedding (cached across layers after first block)
@@ -1224,7 +1225,7 @@ class ABotWorldCausalTransformer3DModel(nn.Module):
             cache.self_attention = [layer_context.to_layer_inputs() for layer_context in cache.self_attention]
             if relative is not None:
                 layer = cache.self_attention[0]
-                positions = torch.arange(int(layer.seq_lens[0]), device=hidden_states.device)
+                positions = torch.arange(forward_context.kv_len, device=hidden_states.device)
                 relative.window_slots = (
                     layer.block_table[0, positions // layer.block_size].long() * layer.block_size
                     + positions % layer.block_size

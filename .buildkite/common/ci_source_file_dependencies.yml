@@ -68,6 +68,7 @@ x-qwen3-tts: &qwen3_tts
   - vllm_omni/entrypoints/omni_base.py
   - vllm_omni/model_executor/models/qwen3_tts/
   - vllm_omni/model_executor/models/common/qwen3_code_predictor.py
+  - vllm_omni/model_executor/models/common/qwen3_config.py
   - vllm_omni/model_executor/models/common/fused_sampling.py
   - vllm_omni/model_executor/models/common/short_kv_attention.py
   - vllm_omni/model_executor/models/common/talker_first_audio.py
@@ -75,7 +76,7 @@ x-qwen3-tts: &qwen3_tts
   - vllm_omni/model_executor/models/common/alias_free_activation.py
   - vllm_omni/model_executor/stage_input_processors/qwen3_tts.py
   - vllm_omni/deploy/qwen3_tts.yaml
-  - vllm_omni/deploy/qwen3_tts_high_concurrency_mrv2_single_gpu.yaml
+  - vllm_omni/deploy/qwen3_tts_high_concurrency_single_gpu.yaml
   - vllm_omni/entrypoints/openai/serving_speech.py
   - vllm_omni/entrypoints/openai/tts_adapters/
   - vllm_omni/engine/stage_pool.py
@@ -89,8 +90,8 @@ x-qwen3-tts: &qwen3_tts
   - vllm_omni/engine/cuda_mps.py
   - vllm_omni/engine/stage_runtime.py
   - vllm_omni/engine/stage_init_utils.py
-  - vllm_omni/deploy/qwen3_tts_high_concurrency_mrv2.yaml
-  - vllm_omni/deploy/qwen3_tts_high_concurrency_mrv2_b4.yaml
+  - vllm_omni/deploy/qwen3_tts_high_concurrency_b2.yaml
+  - vllm_omni/deploy/qwen3_tts_high_concurrency_b4.yaml
 
 x-omnivoice: &omnivoice
   - .buildkite/amd/scripts/run-rocm-full-model-nightly.sh
@@ -168,13 +169,11 @@ x-duplex: &duplex
   - vllm_omni/entrypoints/duplex_omni.py
   - vllm_omni/protocol/
   - vllm_omni/clients/
-  - vllm_omni/experimental/fullduplex/
   - vllm_omni/entrypoints/openai/api_server.py
   - vllm_omni/entrypoints/openai/duplex_capability.py
 
 x-minicpmo-4-5-duplex: &minicpmo_4_5_duplex
   - *duplex
-  - vllm_omni/deploy/minicpmo_4_5_duplex.yaml
   - vllm_omni/engine/omni_engine_base.py
   - vllm_omni/entrypoints/async_omni_base.py
   - vllm_omni/outputs/duplex.py
@@ -199,6 +198,7 @@ x-qwen3-omni: &qwen3_omni
   - vllm_omni/entrypoints/openai/serving_chat.py
   - vllm_omni/model_executor/models/qwen3_omni/
   - vllm_omni/model_executor/models/common/qwen3_code_predictor.py
+  - vllm_omni/model_executor/models/common/qwen3_config.py
   - vllm_omni/model_executor/models/common/fused_sampling.py
   - vllm_omni/model_executor/models/common/short_kv_attention.py
   - vllm_omni/model_executor/models/common/talker_first_audio.py
@@ -207,8 +207,7 @@ x-qwen3-omni: &qwen3_omni
   - vllm_omni/model_executor/models/qwen3_tts/cuda_graph_decoder_wrapper.py
   - vllm_omni/model_executor/stage_input_processors/qwen3_omni.py
   - vllm_omni/deploy/qwen3_omni_moe.yaml
-  - vllm_omni/deploy/qwen3_omni_moe_mrv2.yaml
-  - vllm_omni/deploy/qwen3_omni_moe_mrv2_h200.yaml
+  - vllm_omni/deploy/qwen3_omni_moe_h200.yaml
   - vllm_omni/deploy/qwen3_omni_moe_thinking.yaml
 
 # Accuracy/performance share these execution and measurement dependencies.
@@ -349,16 +348,16 @@ x-qwen3-omni-evaluation: &qwen3_omni_evaluation
   - requirements/common.txt
   - .buildkite/common/ci_mirror_hardwares.yml
 
-# GPU V1 workers are shared by CUDA/ROCm; NPU has its own workers/runners.
-x-gpu-v1-workers: &gpu_v1_workers
+# Shared CUDA and ROCm workers.
+x-gpu-workers: &gpu_workers
   - vllm_omni/worker/base.py
-  - vllm_omni/worker/encoder_cudagraph.py
   - vllm_omni/worker/gpu_ar_worker.py
   - vllm_omni/worker/gpu_generation_worker.py
   - vllm_omni/worker/gpu_memory_utils.py
   - vllm_omni/worker/memory_utils.py
   - vllm_omni/worker/moe_prefill_warmup.py
   - vllm_omni/worker/sampler_warmup.py
+  - vllm_omni/worker/triton_attention_warmup.py
   - tools/build_gradio_pillow13.py
 
 x-cosyvoice3: &cosyvoice3
@@ -476,6 +475,18 @@ x-lingbot-video: &lingbot_video
 x-lingbot-world: &lingbot_world
   - vllm_omni/diffusion/models/lingbot_world/
 
+# Sparse FA4 Ready jobs. pyproject.toml stays here because the fa4 extra
+# pins flash-attn-4[cu13]; docker/Dockerfile.ci stays here because vLLM/cuDNN
+# pin bumps must re-qualify Hopper sparse kernels.
+x-sparse-fa4: &sparse_fa4
+  - tests/conftest.py
+  - tests/helpers/
+  - tests/diffusion/attention/
+  - vllm_omni/diffusion/
+  - vllm_omni/platforms/
+  - pyproject.toml
+  - docker/Dockerfile.ci
+
 
 source_file_dependencies:
   lingbot_world_perf:
@@ -578,6 +589,15 @@ source_file_dependencies:
     - vllm_omni/diffusion/hooks/sequence_parallel.py
     - vllm_omni/diffusion/models/
 
+  diffusion_ring_ce:
+    - tests/diffusion/attention/test_ring_ce_transport.py
+    - tests/helpers/mark.py
+    - tests/conftest.py
+    - vllm_omni/diffusion/attention/backends/ring/
+    - vllm_omni/diffusion/attention/backends/ring_flash_attn.py
+    - vllm_omni/diffusion/distributed/a2a_permute.py
+    - vllm_omni/diffusion/executor/multiproc_executor.py
+
   diffusion_flux_mossimage_parallel:
     - tests/diffusion/distributed/test_merged_row_parallel_tp2.py
     - tests/diffusion/distributed/test_mossimage_sp.py
@@ -608,17 +628,25 @@ source_file_dependencies:
 
   rlhf_verl_omni:
     - tests/e2e/features/rlhf_test/test_verl_omni_e2e.py
+    - tests/e2e/features/rlhf_test/test_verl_omni_ar_e2e.py
     - tests/e2e/features/helpers/verl_omni_server.py
+    - tests/e2e/features/helpers/verl_omni_ar_server.py
+    - tests/e2e/features/helpers/verl_omni_ar_worker.py
     - tests/e2e/features/helpers/custom_pipeline.py
     - vllm_omni/diffusion/
     - vllm_omni/engine/
     - vllm_omni/entrypoints/
     - vllm_omni/inputs/
     - vllm_omni/outputs/
+    - vllm_omni/model_executor/models/qwen3_omni/
+    - vllm_omni/worker_v2/
 
   rocm_diffusion_nightly_runner:
     - .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
     - .buildkite/amd/scripts/assert-pytest-collection.sh
+
+  rocm_hf_offline:
+    - .buildkite/amd/scripts/hf_offline_check.py
 
   rocm_tts_perf_runner:
     - .buildkite/amd/scripts/run_rocm_tts_perf.py
@@ -638,6 +666,17 @@ source_file_dependencies:
   diffusion_quantization:
     - tests/diffusion/quantization/
     - vllm_omni/diffusion/quantization/
+
+  diffusion_sparse_fa4:
+    - *sparse_fa4
+
+  diffusion_attention_recipes:
+    - recipes/attention/
+
+  diffusion_sparse_models:
+    - *sparse_fa4
+    - tests/diffusion/models/cosmos3/
+    - tests/diffusion/models/minimax_h3/
 
   # --- models ---
   # --- omni / tts jobs ---
@@ -795,7 +834,6 @@ source_file_dependencies:
     - vllm_omni/model_executor/duplex_sampling.py
     - vllm_omni/outputs/duplex.py
     - vllm_omni/deploy/qwen3_omni_duplex.yaml
-    - vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml
     - vllm_omni/entrypoints/cli/benchmark/
     - vllm_omni/benchmarks/
     - tests/dfx/conftest.py
@@ -804,7 +842,7 @@ source_file_dependencies:
     - tests/dfx/perf/tests/test_qwen3_omni_duplex_omni_duplex_eval.json
 
   # Shared by Qwen CUDA nightly jobs and the A3 DuplexEval job.
-  omni_v2_runtime:
+  omni_worker_runtime:
     - vllm_omni/core/prefix_cache/
     - vllm_omni/worker_v2/__init__.py
     - vllm_omni/worker_v2/delivery.py
@@ -828,7 +866,7 @@ source_file_dependencies:
 
   # Reusable platform dependencies, composed explicitly by each model job.
   ci_cuda:
-    - *gpu_v1_workers
+    - *gpu_workers
     - vllm_omni/platforms/cuda/platform.py
     - docker/Dockerfile.ci
     - docker/Dockerfile.ci.dockerignore
@@ -838,7 +876,6 @@ source_file_dependencies:
     - requirements/cudnn-runtime.txt
     - tools/prepare_ci_telemetry.py
     - .buildkite/cuda/scripts/build-ci-image.sh
-    - .buildkite/cuda/test-nightly.yml
 
   ci_npu:
     - vllm_omni/platforms/npu/__init__.py
@@ -853,11 +890,11 @@ source_file_dependencies:
     - vllm_omni/worker/talker_multiframe.py
     - docker/Dockerfile.npu.ci
     - requirements/npu.txt
+    - requirements/npu-test.txt
     - .buildkite/npu/scripts/build-npu-image.sh
-    - .buildkite/npu/test-npu-nightly.yml
 
   ci_rocm:
-    - *gpu_v1_workers
+    - *gpu_workers
     - vllm_omni/platforms/rocm/platform.py
     - vllm_omni/platforms/rocm/patch/
     - docker/Dockerfile.rocm
@@ -865,7 +902,6 @@ source_file_dependencies:
     - requirements/rocm.txt
     - tools/install_torchcodec_rocm.sh
     - .buildkite/amd/scripts/build-ci-image.sh
-    - .buildkite/amd/test-amd-nightly.yml
     - .buildkite/amd/test-template-amd-omni.j2
 
   omni_qwen3_omni_reliability:
@@ -958,7 +994,7 @@ source_file_dependencies:
     - *personaplex
     - tests/model_executor/models/personaplex/test_temporal_streaming_hoist.py
 
-  omni_minicpmo_4_5_function:
+  omni_minicpmo_4_5_function: &omni_minicpmo_4_5_function
     - .buildkite/amd/scripts/run-rocm-full-model-nightly.sh
     - .buildkite/amd/scripts/assert-pytest-collection.sh
     - *minicpmo_4_5
@@ -966,6 +1002,11 @@ source_file_dependencies:
     - tests/e2e/offline_inference/test_minicpmo_4_5.py
     - tests/e2e/online_serving/test_minicpmo_4_5.py
     - tests/e2e/online_serving/test_minicpmo_4_5_expansion.py
+
+  # Alias the shared list. A bare key name here would be a path prefix.
+  omni_minicpmo_4_5_npu_function:
+    - *omni_minicpmo_4_5_function
+    - vllm_omni/platforms/npu/models/minicpmo_4_5_code2wav.py
 
   omni_minicpmo_4_5_reliability:
     - *minicpmo_4_5
@@ -1008,7 +1049,7 @@ source_file_dependencies:
     - vllm_omni/benchmarks/patch/**
     - vllm_omni/entrypoints/cli/benchmark/**
 
-  omni_minicpmo_4_5_perf:
+  omni_minicpmo_4_5_perf: &omni_minicpmo_4_5_perf
     - *minicpmo_4_5
     - tests/dfx/perf/scripts/run_benchmark.py
     - tests/dfx/conftest.py
@@ -1021,15 +1062,23 @@ source_file_dependencies:
     - vllm_omni/benchmarks/data_modules/seed_tts_eval.py
     - vllm_omni/deploy/minicpmo_4_5_turn.yaml
 
+  omni_minicpmo_4_5_npu_perf:
+    - *omni_minicpmo_4_5_perf
+    - vllm_omni/platforms/npu/models/minicpmo_4_5_code2wav.py
+
   omni_minicpmo_4_5_a3_2card_perf:
     - *minicpmo_4_5
     - tests/dfx/conftest.py
     - tests/dfx/perf/scripts/run_benchmark.py
     - tests/dfx/perf/tests/test_minicpmo_4_5_a3_2card.json
     - vllm_omni/core/sched/omni_ar_scheduler.py
-    - vllm_omni/deploy/minicpmo_4_5_2gpu.yaml
+    - vllm_omni/deploy/minicpmo_4_5_2device.yaml
+    - vllm_omni/deploy/minicpmo_4_5_2device_turn.yaml
+    - vllm_omni/engine/stage_pool.py
+    - vllm_omni/entrypoints/openai/serving_chat.py
     - vllm_omni/patch.py
-    - vllm_omni/platforms/npu/worker/npu_omni_v2_model_runner.py
+    - vllm_omni/platforms/npu/worker/npu_omni_model_runner.py
+    - vllm_omni/platforms/npu/worker/talker_batched_decode.py
     - vllm_omni/worker_v2/ngram_adapter.py
 
   omni_minicpmo_4_5_doc:
@@ -1040,7 +1089,7 @@ source_file_dependencies:
     - tests/examples/test_minicpmo_realtime_web_static.py
     - tests/examples/test_minicpmo_realtime_duplex_simple_demo.py
 
-  omni_minicpmo_4_5_duplex_function:
+  omni_minicpmo_4_5_duplex_function: &omni_minicpmo_4_5_duplex_function
     - *minicpmo_4_5
     - *minicpmo_4_5_duplex
     - tests/e2e/online_serving/test_minicpmo_4_5_duplex.py
@@ -1069,12 +1118,14 @@ source_file_dependencies:
     - tests/model_executor/models/minicpmo_4_5/duplex/
     - tests/protocol/
 
-  # Runner-specific paths supplement the shared duplex dependencies in CUDA
-  # ready without widening the V1 jobs that consume the shared key.
-  omni_minicpmo_4_5_duplex_mrv2_function:
+  omni_minicpmo_4_5_duplex_npu_function:
+    - *omni_minicpmo_4_5_duplex_function
+    - vllm_omni/platforms/npu/models/minicpmo_4_5_code2wav.py
+
+  omni_minicpmo_4_5_duplex_concurrency:
     - vllm_omni/worker_v2/
     - vllm_omni/outputs/
-    - tests/e2e/online_serving/test_minicpmo_4_5_duplex_mrv2.py
+    - tests/e2e/online_serving/test_minicpmo_4_5_duplex_concurrency.py
     - tests/worker_v2/
 
   tts_kimi_audio_function:
@@ -1089,7 +1140,7 @@ source_file_dependencies:
     - tests/e2e/online_serving/test_chatterbox_expansion.py
     - tests/model_executor/models/chatterbox/test_chatterbox_gpu.py
 
-  tts_qwen3_tts_function:
+  tts_qwen3_tts_function: &tts_qwen3_tts_function
     - tests/helpers/assertions.py
     - .buildkite/amd/scripts/run-rocm-full-model-nightly.sh
     - .buildkite/amd/scripts/assert-pytest-collection.sh
@@ -1106,6 +1157,12 @@ source_file_dependencies:
     - vllm_omni/model_executor/stage_input_processors/forced_aligner.py
     - vllm_omni/outputs/
     - vllm_omni/utils/forced_aligner.py
+
+  # Alias the shared list. A bare key name here would be a path prefix.
+  tts_qwen3_tts_npu_function:
+    - *tts_qwen3_tts_function
+    - vllm_omni/platforms/npu/models/qwen3_tts.py
+    - vllm_omni/platforms/npu/models/qwen3_tts_tokenizer_v2.py
 
   tts_audex_weekly:
     - .buildkite/amd/scripts/run-rocm-full-model-nightly.sh
@@ -1144,7 +1201,6 @@ source_file_dependencies:
     - tests/helpers/stage_config.py
     - vllm_omni/config/
     - vllm_omni/deploy/voxcpm2.yaml
-    - vllm_omni/deploy/voxcpm2_mrv2.yaml
     - vllm_omni/engine/
     - vllm_omni/entrypoints/omni_base.py
     - vllm_omni/entrypoints/openai/tts_adapters/voxcpm2.py
@@ -1369,10 +1425,6 @@ source_file_dependencies:
     - vllm_omni/model_executor/models/breeze_tts_2/
     - vllm_omni/model_executor/stage_input_processors/breeze_tts_2.py
     - vllm_omni/outputs/
-
-  # MRv2 paths for the CUDA Breeze weekly step only. The ROCm step shares
-  # tts_breeze_tts2_weekly but still runs on V1.
-  tts_breeze_tts2_mrv2_weekly:
     - vllm_omni/worker_v2/
 
   tts_gepard_weekly:
@@ -1470,10 +1522,9 @@ source_file_dependencies:
   tts_drama_3_function:
     - *fish_omni
     - tests/e2e/online_serving/test_drama_3.py
-    # Stage 0 stays on Model Runner V2. A change there, or in the NPU runner
-    # that builds Ascend attention metadata, must run the Drama 3 jobs.
+    # Stage 0 uses the shared worker and the NPU runner builds its Ascend attention metadata.
     - vllm_omni/worker_v2/
-    - vllm_omni/platforms/npu/worker/npu_omni_v2_model_runner.py
+    - vllm_omni/platforms/npu/worker/npu_omni_model_runner.py
 
   # CosyVoice3 cross-request voice isolation (nightly TTS L4 step, listed next to
   # tts_qwen3_tts_function). Covers the model, its stage processor, the deploy
@@ -1501,20 +1552,19 @@ source_file_dependencies:
     - tests/assets/semantic_vad/complete.wav
     - tests/helpers/assertions.py
 
-  tts_moss_tts_local_npu_mrv2_function:
-    - tests/e2e/online_serving/test_moss_tts_local_npu_mrv2.py
+  tts_moss_tts_local_npu_function:
+    - tests/e2e/online_serving/test_moss_tts_local_npu.py
     - tests/platforms/npu/test_moss_tts_local_model_state.py
     - tests/helpers/client.py
     - tests/helpers/assertions.py
     - tests/helpers/stage_config.py
     - vllm_omni/deploy/moss_tts_local.yaml
-    - vllm_omni/deploy/moss_tts_local_npu_mrv2.yaml
     - vllm_omni/model_executor/models/moss_tts/
     - vllm_omni/model_executor/stage_input_processors/moss_tts.py
     - vllm_omni/platforms/npu/models/moss_tts_local_model_state.py
-    - vllm_omni/platforms/npu/worker/npu_omni_v2_model_runner.py
+    - vllm_omni/platforms/npu/worker/npu_omni_model_runner.py
     - vllm_omni/platforms/npu/worker/npu_generation_worker.py
-    - vllm_omni/platforms/npu/worker/npu_generation_model_runner_v2.py
+    - vllm_omni/platforms/npu/worker/npu_generation_model_runner.py
     - vllm_omni/platforms/npu/models/moss_tts_streaming_decode_wrapper.py
     - vllm_omni/platforms/npu/graph_tools.py
     - vllm_omni/worker_v2/
@@ -1621,6 +1671,7 @@ source_file_dependencies:
     - tests/e2e/accuracy/conftest.py
     - *wan22
     - tests/e2e/accuracy/wan22_i2v/
+    - tests/assets/wan22_i2v/
     - tests/e2e/accuracy/test_diffusers_backend_similarity.py
 
   diffusion_wan22_perf:
@@ -1766,6 +1817,17 @@ source_file_dependencies:
     - tests/diffusion/models/ltx2/
     - tests/helpers/
     - tests/conftest.py
+
+  diffusion_sana_video_sp_numeric:
+    - *sana_video
+    - tests/diffusion/distributed/test_sana_video_sp_numeric.py
+    - tests/helpers/mark.py
+    - tests/conftest.py
+    - vllm_omni/diffusion/config.py
+    - vllm_omni/diffusion/data.py
+    - vllm_omni/diffusion/distributed/
+    - vllm_omni/diffusion/attention/
+    - vllm_omni/platforms/
 
   diffusion_sana_video_weekly:
     - *sana_video
@@ -1937,6 +1999,7 @@ source_file_dependencies:
     - vllm_omni/platforms/
     - vllm_omni/config/
     - tests/diffusion/distributed/test_comm.py
+    - tests/diffusion/distributed/test_fused_qkv_pack.py
     - tests/diffusion/distributed/test_cfg_parallel.py
     - tests/helpers/distributed.py
     - tests/helpers/mark.py
@@ -1952,6 +2015,12 @@ source_file_dependencies:
     - tests/dfx/conftest.py
     - tests/dfx/perf/tests/test_qwen_image_21_vllm_omni.json
 
+  diffusion_qwen_image_21_turbo_perf:
+    - *qwen_image_21
+    - tests/dfx/perf/scripts/run_benchmark.py
+    - tests/dfx/conftest.py
+    - tests/dfx/perf/tests/test_qwen_image_21_turbo_vllm_omni.json
+
   diffusion_text_to_image_doc:
     - *qwen_image_21
     - examples/offline_inference/text_to_image/
@@ -1965,6 +2034,10 @@ source_file_dependencies:
     - *hunyuan_image3
     - tests/e2e/offline_inference/test_hunyuanimage3_i2t_expansion.py
 
+  diffusion_hunyuan_image3_online_function:
+    - *hunyuan_image3
+    - tests/e2e/online_serving/test_hunyuan_image.py
+
   diffusion_hunyuan_image3_accuracy:
     - *hunyuan_image3
     - tests/e2e/accuracy/test_hunyuan_image3.py
@@ -1972,20 +2045,24 @@ source_file_dependencies:
     - tests/e2e/accuracy/test_hunyuan_image3_lora.py
     - vllm_omni/diffusion/lora/
 
-  diffusion_hunyuan_image3_perf:
+  diffusion_hunyuan_image3_perf_cuda: &hunyuan_image3_perf
     - *hunyuan_image3
+    - vllm_omni/benchmarks/patch/patch.py
+    - vllm_omni/worker_v2/omni_ar_model_runner.py
+    - vllm_omni/quantization/
     - tests/dfx/perf/scripts/run_benchmark.py
     - tests/dfx/conftest.py
     - tests/assets/hunyuan_image3/
-    - tests/dfx/perf/tests/test_hunyuan_image3_it2i.json
     - tests/dfx/perf/tests/test_hunyuan_image3_ar_tp2_dit_sp2.json
     - tests/dfx/perf/tests/test_hunyuan_image3_dit_sp4.json
-    - tests/dfx/perf/tests/test_hunyuan_image_tp2_cfgp2.json
-    - tests/dfx/perf/tests/test_hunyuan_image_tp2_sp2.json
-    - tests/dfx/perf/tests/test_hunyuan_image_tp4.json
-    - tests/dfx/perf/scripts/run_diffusion_benchmark.py
     - vllm_omni/deploy/hunyuan_image_3_moe.yaml
     - vllm_omni/deploy/hunyuan_image3_dit.yaml
+
+  diffusion_hunyuan_image3_perf_npu:
+    - *hunyuan_image3_perf
+    - vllm_omni/platforms/npu/worker/npu_omni_model_runner.py
+    - vllm_omni/platforms/npu/layers/moe/
+    - vllm_omni/platforms/npu/platform.py
 
   diffusion_hunyuan_image3_reliability:
     - *hunyuan_image3
@@ -2083,6 +2160,19 @@ source_file_dependencies:
     - *hunyuan_video
     - tests/e2e/online_serving/test_hunyuan_video_15_expansion.py
 
+  diffusion_hunyuan_video_cachedit:
+    - *hunyuan_video
+    - tests/e2e/online_serving/test_hunyuan_video_15_expansion.py
+    - tests/helpers/client.py
+    - tests/helpers/fixtures/runtime.py
+    - tests/helpers/mark.py
+    - tests/helpers/runtime.py
+    - tests/helpers/stage_config.py
+    - vllm_omni/deploy/hunyuan_video_15.yaml
+    - vllm_omni/diffusion/cache/
+    - vllm_omni/diffusion/distributed/
+    - vllm_omni/distributed/
+
   diffusion_hunyuan_video_accuracy:
     - *hunyuan_video
     - tests/e2e/accuracy/hunyuanvideo15_t2v/
@@ -2092,8 +2182,6 @@ source_file_dependencies:
     - *hunyuan_video
     - tests/dfx/perf/scripts/run_benchmark.py
     - tests/dfx/conftest.py
-    - tests/dfx/perf/tests/test_hunyuanvideo15_t2v_vllm_omni.json
-    - tests/dfx/perf/tests/test_hunyuanvideo15_i2v_vllm_omni.json
 
   diffusion_z_image_function:
     - *z_image
@@ -2117,7 +2205,6 @@ source_file_dependencies:
     - vllm_omni/diffusion/model_metadata.py
     - vllm_omni/diffusion/offloader/
     - tests/e2e/online_serving/test_lingbot_video.py
-    - tests/e2e/online_serving/test_lingbot_video_expansion.py
     - tests/e2e/online_serving/test_lingbot_video_moe.py
     - tests/e2e/online_serving/test_lingbot_video_offload.py
     - tests/e2e/offline_inference/test_lingbot_world_v2.py
@@ -2126,7 +2213,6 @@ source_file_dependencies:
     - *lingbot_video
     - tests/dfx/perf/scripts/run_benchmark.py
     - tests/dfx/conftest.py
-    - tests/dfx/perf/tests/test_lingbot_video_vllm_omni.json
 
   # Invalid-param jobs: model business code only, plus the reliability scripts.
   reliability_invalid_param_h100:

@@ -23,6 +23,7 @@ from vllm_omni.diffusion.models.hy_nomas.interaction import (
     HyNomasCameraInteractionHandler,
     HyNomasPromptInteractionHandler,
 )
+from vllm_omni.diffusion.models.vidu_s3.interaction import ViduS3PromptInteractionHandler
 
 STRUCTURED_HANDLER_REGISTRY: dict[str, dict[str, type[InteractionHandler]]] = {
     "HyNomasPipeline": {
@@ -55,5 +56,8 @@ STRUCTURED_HANDLER_REGISTRY: dict[str, dict[str, type[InteractionHandler]]] = {
     # handler switches embeddings immediately (no cross-length interpolation).
     "TaoMateH3Pipeline": {
         "prompt": TaoMateH3PromptInteractionHandler,
+    },
+    "ViduS3Pipeline": {
+        "prompt": ViduS3PromptInteractionHandler,
     },
 }

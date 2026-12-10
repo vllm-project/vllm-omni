@@ -13,7 +13,7 @@ import os
 import struct
 import wave
 from collections import OrderedDict
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import FrozenInstanceError, replace
 from http import HTTPStatus
 from inspect import Signature, signature
@@ -75,6 +75,7 @@ from vllm_omni.entrypoints.openai.tts_adapters.base import (
     PreparedRequest,
     SpeechServingContext,
     TTSGenerationError,
+    TTSModelAdapter,
 )
 from vllm_omni.entrypoints.openai.tts_adapters.capabilities import load_supported_speakers
 from vllm_omni.entrypoints.openai.tts_adapters.ming_tts import MingTTSAdapter
@@ -162,6 +163,21 @@ async def test_moss_empty_stream_is_an_error(sse, payload):
         else:
             with pytest.raises(TTSGenerationError, match="no audio"):
                 await anext(chunks)
+
+
+@contextmanager
+def _capture_speech_e2e_log(caplog):
+    """Attach caplog to the speech module logger at DEBUG — the vllm logger
+    chain sets propagate=False, so caplog needs the direct handler."""
+    logger = logging.getLogger("vllm_omni.entrypoints.openai.serving_speech")
+    logger.addHandler(caplog.handler)
+    prev = logger.level
+    logger.setLevel(logging.DEBUG)
+    try:
+        yield
+    finally:
+        logger.removeHandler(caplog.handler)
+        logger.setLevel(prev)
 
 
 def _burst_serving():
@@ -347,6 +363,36 @@ async def test_initial_burst_continuity_timeline_follows_delivery(monkeypatch, m
         f"the pass-through chunk 4 must be delivered later than the release, got {arrivals}"
     )
     assert all(size == 640 for size in sizes)
+
+
+@pytest.mark.asyncio
+async def test_speech_e2e_log_reports_real_stream_flag(caplog):
+    """[SpeechE2E] must log the caller's own stream flag. With
+    stream=false + stream_format=audio the raw-audio branch still serves
+    the request; a hardcoded stream=true hides non-streaming traffic from
+    delivery-site triage. Capture mechanics: _log_request logs at DEBUG
+    unless request_logger is set, and vLLM sets propagate=False on the
+    `vllm` logger parent chain — so caplog.handler must be attached to the
+    module logger at DEBUG level (same pattern as the missing-file test)."""
+    serving = _burst_serving()
+    serving.request_logger = None
+
+    async def results():
+        for _ in range(2):
+            yield SimpleNamespace(multimodal_output={"model_outputs": torch.zeros(320), "sr": 24000})
+
+    with _capture_speech_e2e_log(caplog):
+
+        def e2e_lines():
+            return [r.getMessage() for r in caplog.records if "[SpeechE2E]" in r.getMessage()]
+
+        chunks = serving._generate_audio_chunks(results(), "flag-false", response_format="pcm", stream_flag="false")
+        _ = [c async for c in chunks]
+        assert any("stream=false" in m for m in e2e_lines()), e2e_lines()
+
+        chunks = serving._generate_audio_chunks(results(), "flag-true", response_format="pcm", stream_flag="true")
+        _ = [c async for c in chunks]
+        assert any("stream=true" in m for m in e2e_lines()), e2e_lines()
 
 
 class TestAudioMixin:
@@ -920,41 +966,22 @@ class TestSpeechAPI:
         assert response.headers["content-type"] == "audio/wav"
         assert len(response.content) > 0
 
+        assert response.headers["x-vllm-omni-input-tokens"] == "2"
+        assert response.headers["x-vllm-omni-output-tokens"] == "5"
+        assert response.headers["x-vllm-omni-total-tokens"] == "7"
+        assert response.headers["x-vllm-omni-input-text-tokens"] == "2"
+        assert response.headers["x-vllm-omni-input-audio-tokens"] == "0"
+        # create_mock_audio_output_for_test emits 24000 samples at 24 kHz.
+        assert response.headers["x-audio-duration-seconds"] == "1.000"
+        exposed = {h.strip().lower() for h in response.headers["access-control-expose-headers"].split(",")}
+        assert "x-audio-duration-seconds" in exposed
+
     def test_create_speech_forwards_watermarking_opt_out(self, client):
         payload = {"input": "Hello world", "model": "tts-model", "voice": "alloy", "watermarking": False}
         response = client.post("/v1/audio/speech", json=payload)
         assert response.status_code == 200
         generate = client.app.state.openai_serving_speech.engine_client.generate
         assert generate.call_args.kwargs["watermarking"] is False
-
-    def test_create_speech_includes_token_usage_and_detail_headers(self, client):
-        payload = {
-            "input": "Hello world",
-            "model": "tts-model",
-            "voice": "alloy",
-            "response_format": "wav",
-        }
-        response = client.post("/v1/audio/speech", json=payload)
-        assert response.status_code == 200
-        assert response.headers["x-vllm-omni-input-tokens"] == "2"
-        assert response.headers["x-vllm-omni-output-tokens"] == "5"
-        assert response.headers["x-vllm-omni-total-tokens"] == "7"
-        assert response.headers["x-vllm-omni-input-text-tokens"] == "2"
-        assert response.headers["x-vllm-omni-input-audio-tokens"] == "0"
-
-    def test_create_speech_includes_audio_duration_header(self, client):
-        payload = {
-            "input": "Hello world",
-            "model": "tts-model",
-            "voice": "alloy",
-            "response_format": "wav",
-        }
-        response = client.post("/v1/audio/speech", json=payload)
-        assert response.status_code == 200
-        # create_mock_audio_output_for_test emits 24000 samples at 24 kHz.
-        assert response.headers["x-audio-duration-seconds"] == "1.000"
-        exposed = {h.strip().lower() for h in response.headers["access-control-expose-headers"].split(",")}
-        assert "x-audio-duration-seconds" in exposed
 
     def test_audio_format_headers_expose_duration_alongside_format(self):
         headers = _audio_format_headers({"sample_rate": 24000, "channels": 1}, 1.5)
@@ -1602,6 +1629,23 @@ class TestSpeechAPI:
             generation.assert_awaited_once()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("word_timestamps", [False, True])
+    async def test_diffusion_speech_does_not_silently_drop_word_timestamps(
+        self, mocker, monkeypatch, tmp_path, word_timestamps
+    ):
+        monkeypatch.setenv("SPEAKER_SAMPLES_DIR", str(tmp_path))
+        server = OmniOpenAIServingSpeech.for_diffusion(diffusion_engine=mocker.MagicMock(), model_name="test-model")
+        generation = mocker.patch.object(server, "_create_diffusion_speech", new_callable=mocker.AsyncMock)
+        response = await server.create_speech(OpenAICreateSpeechRequest(input="Hello", word_timestamps=word_timestamps))
+        if word_timestamps:
+            assert response.status_code == 400
+            assert b"word_timestamps" in response.body
+            generation.assert_not_awaited()
+        else:
+            assert response is generation.return_value
+            generation.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_diffusion_speech_reports_audio_format_and_duration_na(self, mocker: MockerFixture):
         """Diffusion servers report the same audio headers as the AR path."""
         mock_engine = mocker.MagicMock()
@@ -2093,6 +2137,47 @@ class TestTTSMethods:
         assert isinstance(response, ErrorResponse)
         assert response.error.code == HTTPStatus.INTERNAL_SERVER_ERROR
         assert response.error.type == "InternalServerError"
+
+    @pytest.mark.asyncio
+    async def test_create_speech_passes_real_stream_flag_to_chunks(self, speech_server, mocker, caplog):
+        """The raw-audio branch must forward the caller's own stream flag:
+        stream=false + stream_format=audio routes here, and the [SpeechE2E]
+        line must say stream=false (not the hardcoded true). Driven through
+        create_speech so the call-site wiring is covered, not just formatting."""
+
+        mocker.patch.object(speech_server, "_check_model", new=mocker.AsyncMock(return_value=None))
+
+        async def fake_gen():
+            for _ in range(2):
+                yield SimpleNamespace(multimodal_output={"model_outputs": torch.zeros(320), "sr": 24000})
+
+        mocker.patch.object(
+            speech_server,
+            "_prepare_speech_generation",
+            new=mocker.AsyncMock(return_value=(None, fake_gen(), {})),
+        )
+
+        recorded = {}
+        real_chunks = speech_server._generate_audio_chunks
+
+        def recording_chunks(generator, request_id, response_format="pcm", **kwargs):
+            recorded["stream_flag"] = kwargs.get("stream_flag")
+            return real_chunks(generator, request_id, response_format, **kwargs)
+
+        mocker.patch.object(speech_server, "_generate_audio_chunks", side_effect=recording_chunks)
+
+        with _capture_speech_e2e_log(caplog):
+            response = await speech_server.create_speech(
+                OpenAICreateSpeechRequest(input="Hello", stream=False, stream_format="audio", response_format="wav")
+            )
+            assert recorded["stream_flag"] == "false", recorded
+            body = b""
+            async for chunk in response.body_iterator:
+                body += chunk
+            assert body.startswith(b"RIFF")
+
+        e2e = [r.getMessage() for r in caplog.records if "[SpeechE2E]" in r.getMessage()]
+        assert any("stream=false" in m for m in e2e), e2e
 
     def test_is_tts_detection_no_stage(self, speech_server):
         """Test TTS model detection when no TTS stage exists."""
@@ -2931,18 +3016,11 @@ class TestTTSMethods:
         """A missing file falls back to the URI-string hash and emits a log
         so the stale-cache risk is visible."""
         file_uri = "file:///path/to/nonexistent/file.wav"
-        target_logger = logging.getLogger("vllm_omni.entrypoints.openai.serving_speech")
-        target_logger.addHandler(caplog.handler)
-        prev_level = target_logger.level
-        target_logger.setLevel(logging.DEBUG)
-        try:
+        with _capture_speech_e2e_log(caplog):
             key = OmniOpenAIServingSpeech._get_ref_audio_cache_key(
                 file_uri,
                 allowed_local_media_path="/path/to/nonexistent",
             )
-        finally:
-            target_logger.removeHandler(caplog.handler)
-            target_logger.setLevel(prev_level)
         expected_key = hashlib.sha1(file_uri.encode("utf-8")).hexdigest()
         assert key == expected_key, "Missing files should fallback to the string hash."
         assert any("stale cache" in r.getMessage() for r in caplog.records), (
@@ -4763,9 +4841,11 @@ class TestStreamingResponse:
             collect=None,
             target_sample_rate=None,
             audio_format=None,
+            stream_flag=None,
         ):
             captured["tts_params"] = tts_params
             captured["target_sample_rate"] = target_sample_rate
+            captured["stream_flag"] = stream_flag
             yield b"\x00\x00"
 
         monkeypatch.setattr(speech_server, "_prepare_speech_generation", prepare)
@@ -4779,6 +4859,42 @@ class TestStreamingResponse:
         assert response.status_code == 200
         assert captured["tts_params"] is finalized_tts_params
         assert captured["target_sample_rate"] is None
+        assert captured["stream_flag"] == "false"
+
+    def test_sse_route_reports_real_stream_flag_in_e2e_log(self, streaming_app, mocker, caplog):
+        """The SSE route forwards the request's own flag into the E2E log.
+
+        stream=false with stream_format=sse routes here as SSE delivery; the
+        emitted [SpeechE2E] line must carry stream=false status=ok, and the
+        body must contain the audio delta and done events — an SSE failure
+        would also answer 200 while logging status=error.
+        """
+
+        speech_server = streaming_app.state.speech_server
+        speech_server.request_logger = None
+
+        async def fake_generate():
+            yield SimpleNamespace(multimodal_output={"model_outputs": torch.zeros(320), "sr": 24000})
+
+        mocker.patch.object(
+            speech_server,
+            "_prepare_speech_generation",
+            new=mocker.AsyncMock(return_value=("sse-flag", fake_generate(), {})),
+        )
+
+        with _capture_speech_e2e_log(caplog):
+            response = TestClient(streaming_app).post(
+                "/v1/audio/speech",
+                json={"input": "Hello", "stream_format": "sse", "stream": False, "response_format": "pcm"},
+            )
+
+        assert response.status_code == 200
+        assert "text/event-stream" in response.headers["content-type"]
+        body = response.text
+        assert "event: speech.audio.delta" in body, "the SSE body must carry audio deltas"
+        assert "event: speech.audio.done" in body, "the SSE body must carry the done event"
+        e2e = [r.getMessage() for r in caplog.records if "[SpeechE2E]" in r.getMessage()]
+        assert any("stream=false status=ok" in m for m in e2e), e2e
 
     def test_sse_streaming(self, streaming_app):
         """stream_format=sse without stream=True returns audio deltas as SSE."""
@@ -6644,6 +6760,271 @@ class TestMingFlashOmniTTSServing:
 class TestTTSAsyncOffloading:
     """Tests for event-loop-safe offloading of blocking TTS operations."""
 
+    @pytest.mark.parametrize("temperature", [None, 0.0, 0.2, 1.0, 2.0])
+    def test_speech_temperature_protocol(self, temperature):
+        request = OpenAICreateSpeechRequest(input="hello", temperature=temperature)
+        assert request.temperature == temperature
+        assert request.model_dump()["temperature"] == temperature
+
+    @pytest.mark.parametrize("temperature", [-0.1, float("nan"), float("inf"), -float("inf")])
+    def test_speech_temperature_rejects_invalid_values(self, temperature):
+        with pytest.raises(ValidationError, match="temperature"):
+            OpenAICreateSpeechRequest(input="hello", temperature=temperature)
+
+    @pytest.mark.parametrize(
+        "temperature,extra_params,expected",
+        [
+            (0.2, None, 0.2),
+            (0.0, None, 0.0),
+            (1e-6, None, 0.01),
+            (None, {"temperature": 1e-6}, 0.01),
+            (0.2, {"temperature": 3.0}, 0.2),
+            (0.2, {"temperature": 0.8, "top_p": 0.95}, 0.2),
+            (0.0, {"temperature": 0.8}, 0.0),
+            (None, {"temperature": 0.8}, 0.8),
+            (None, {"top_p": 0.95}, 0.9),
+            (None, None, 0.9),
+        ],
+    )
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_prepare_speech_generation_temperature(
+        self, qwen3_tts_server, mocker: MockerFixture, temperature, extra_params, expected, stream
+    ):
+        from vllm.sampling_params import SamplingType
+
+        defaults = [SamplingParams(temperature=0.9), SamplingParams(temperature=0.7)]
+        qwen3_tts_server.engine_client.default_sampling_params_list = defaults
+        qwen3_tts_server._adapter.validate = mocker.MagicMock(return_value=None)
+        qwen3_tts_server._adapter._build_tts_params = mocker.MagicMock(
+            return_value={"text": ["hello"], "task_type": ["CustomVoice"], "speaker": ["Vivian"]}
+        )
+        qwen3_tts_server._adapter._estimate_prompt_len_async = mocker.AsyncMock(return_value=512)
+        request = OpenAICreateSpeechRequest(
+            input="hello", temperature=temperature, extra_params=extra_params, stream=stream, response_format="pcm"
+        )
+        original_request = request.model_dump()
+
+        asyncio.run(qwen3_tts_server._prepare_speech_generation(request))
+
+        params = qwen3_tts_server.engine_client.generate.call_args.kwargs["sampling_params_list"]
+        assert params[0].temperature == expected
+        assert params[0].sampling_type == (SamplingType.GREEDY if expected == 0 else SamplingType.RANDOM)
+        assert params[1].temperature == 0.7
+        if temperature is not None or (extra_params is not None and "temperature" in extra_params):
+            assert params[0].extra_args["temperature"] == expected
+        if extra_params is not None and "top_p" in extra_params:
+            assert params[0].top_p == extra_params["top_p"]
+        assert defaults[0].temperature == 0.9
+        assert defaults[0].extra_args is None
+        assert defaults[1].temperature == 0.7
+        assert request.model_dump() == original_request
+
+        # An override must not leak into a subsequent request on this server.
+        asyncio.run(qwen3_tts_server._prepare_speech_generation(OpenAICreateSpeechRequest(input="hello")))
+        next_params = qwen3_tts_server.engine_client.generate.call_args.kwargs["sampling_params_list"]
+        assert next_params[0].temperature == 0.9
+
+    @pytest.mark.parametrize("overrides", [{"temperature": 3.0}, {"extra_params": {"temperature": 3.0}}])
+    def test_temperature_limit_checked_before_adapter_build(self, qwen3_tts_server, mocker: MockerFixture, overrides):
+        qwen3_tts_server.engine_client.default_sampling_params_list = [SamplingParams()]
+        adapter = qwen3_tts_server._get_tts_adapter()
+        adapter.build = mocker.AsyncMock()
+        request = OpenAICreateSpeechRequest(input="hello", **overrides)
+        with pytest.raises(ValueError, match="temperature"):
+            asyncio.run(qwen3_tts_server._prepare_speech_generation(request))
+        adapter.build.assert_not_awaited()
+        qwen3_tts_server.engine_client.generate.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "temperature,extra_params,expected",
+        [
+            (0.2, None, 0.2),
+            (0.0, None, 0.0),
+            (1e-6, None, 0.01),
+            (None, {"temperature": 1e-6}, 0.01),
+            (0.2, {"temperature": 0.8, "top_p": 0.95}, 0.2),
+            (0.0, {"temperature": 0.8}, 0.0),
+            (None, {"temperature": 0.8}, 0.8),
+            (None, None, 0.9),
+        ],
+    )
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_breeze_temperature_reaches_model_metadata(
+        self, qwen3_tts_server, mocker: MockerFixture, temperature, extra_params, expected, stream
+    ):
+        from vllm_omni.entrypoints.openai.tts_adapters.breeze_tts_2 import BreezeTTS2Adapter
+
+        server = qwen3_tts_server
+        defaults = [SamplingParams(temperature=0.9, top_k=50), SamplingParams(temperature=0.7)]
+        server.engine_client.default_sampling_params_list = defaults
+        server.engine_client.model_config.max_model_len = 4096
+        adapter = BreezeTTS2Adapter(SpeechServingContext(server=server, engine_client=server.engine_client))
+        adapter.tokenizer = mocker.Mock()
+        adapter.tokenizer.encode.return_value = [1, 2, 3]
+        adapter._build_async = mocker.AsyncMock(side_effect=adapter._build_prompt)
+        server._tts_model_type = adapter.name
+        server._adapter = adapter
+        request = OpenAICreateSpeechRequest(
+            input="hello", temperature=temperature, extra_params=extra_params, stream=stream, response_format="pcm"
+        )
+        original_request = request.model_dump()
+
+        asyncio.run(server._prepare_speech_generation(request))
+
+        generated = server.engine_client.generate.call_args.kwargs
+        metadata = generated["prompt"]["additional_information"]["breeze_sampling"]
+        assert metadata["temperature"] == expected
+        assert metadata["top_p"] == (extra_params or {}).get("top_p", 1.0)
+        assert generated["sampling_params_list"][0].temperature == expected
+        assert generated["sampling_params_list"][1].temperature == 0.7
+        assert request.model_dump() == original_request
+        assert defaults[0].temperature == 0.9
+        assert defaults[0].extra_args is None
+
+        asyncio.run(server._prepare_speech_generation(OpenAICreateSpeechRequest(input="hello")))
+        subsequent = server.engine_client.generate.call_args.kwargs
+        assert subsequent["prompt"]["additional_information"]["breeze_sampling"]["temperature"] == 0.9
+
+    @pytest.mark.parametrize(
+        "temperature,extra_params,expected",
+        [
+            (0.2, None, 0.2),
+            (0.0, None, 0.0),
+            (1e-6, None, 0.01),
+            (None, {"temperature": 1e-6}, 0.01),
+            (0.2, {"temperature": 0.8}, 0.2),
+            (0.0, {"temperature": 0.8}, 0.0),
+            (None, {"temperature": 0.8}, 0.8),
+            (None, None, None),
+        ],
+    )
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_ming3_temperature_reaches_model_metadata(
+        self, qwen3_tts_server, mocker: MockerFixture, temperature, extra_params, expected, stream
+    ):
+        from vllm_omni.entrypoints.openai.tts_adapters.ming3_tts import Ming3TTSAdapter
+        from vllm_omni.model_executor.models.ming3_tts.constants import KEY_TEMPERATURE
+
+        server = qwen3_tts_server
+        defaults = [SamplingParams(temperature=0.9), SamplingParams(temperature=0.7)]
+        server.engine_client.default_sampling_params_list = defaults
+        server.engine_client.model_config.hf_config.tts_config = {}
+        adapter = Ming3TTSAdapter(SpeechServingContext(server=server, engine_client=server.engine_client))
+        adapter.validate = mocker.Mock(return_value=None)
+        # Isolate text/audio conditioning while exercising the real metadata overrides.
+        adapter.build = mocker.AsyncMock(
+            side_effect=lambda *args: PreparedRequest(prompt={"additional_information": {}}, model_type=adapter.name)
+        )
+        server._tts_model_type = adapter.name
+        server._adapter = adapter
+        request = OpenAICreateSpeechRequest(
+            input="hello", temperature=temperature, extra_params=extra_params, stream=stream, response_format="pcm"
+        )
+        original_request = request.model_dump()
+
+        asyncio.run(server._prepare_speech_generation(request))
+
+        generated = server.engine_client.generate.call_args.kwargs
+        info = generated["prompt"]["additional_information"]
+        assert info.get(KEY_TEMPERATURE) == expected
+        assert generated["sampling_params_list"][0].temperature == (0.9 if expected is None else expected)
+        assert generated["sampling_params_list"][1].temperature == 0.7
+        assert request.model_dump() == original_request
+        assert defaults[0].temperature == 0.9
+        assert defaults[0].extra_args is None
+
+        asyncio.run(server._prepare_speech_generation(OpenAICreateSpeechRequest(input="hello")))
+        subsequent = server.engine_client.generate.call_args.kwargs
+        assert KEY_TEMPERATURE not in subsequent["prompt"]["additional_information"]
+
+    def test_prepare_speech_generation_rejects_temperature_when_adapter_unsupported(
+        self, qwen3_tts_server, mocker: MockerFixture
+    ):
+        """An adapter with fixed sampling rejects the top-level field before building."""
+        qwen3_tts_server.engine_client.default_sampling_params_list = [SamplingParams(temperature=0.9)]
+        adapter = qwen3_tts_server._get_tts_adapter()
+        mocker.patch.object(type(adapter), "supports_temperature", False)
+        adapter.validate = mocker.MagicMock(return_value=None)
+        adapter.build = mocker.AsyncMock()
+
+        request = OpenAICreateSpeechRequest(input="hello", temperature=0.2)
+        with pytest.raises(ValueError, match="does not support 'temperature'"):
+            asyncio.run(qwen3_tts_server._prepare_speech_generation(request))
+
+        adapter.build.assert_not_called()
+        qwen3_tts_server.engine_client.generate.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "minimax_music3",
+            "omnivoice",
+            "voxcpm2",
+            "voxtral_tts",
+            "ming_tts",
+            "ming_flash_omni_tts",
+            "moss_tts",
+            "moss_tts_nano",
+            "higgs_audio_v2",
+            "gepard",
+            "yue2",
+            "ming3_audio_tts",
+        ],
+    )
+    def test_adapters_without_stage0_temperature_declare_unsupported(self, name):
+        """Adapters whose generation ignores stage SamplingParams.temperature must reject it."""
+        from vllm_omni.entrypoints.openai.tts_adapters import resolve_adapter
+
+        assert TTSModelAdapter.supports_temperature is True
+        adapter_cls = resolve_adapter(name)
+        assert adapter_cls is not None and adapter_cls.supports_temperature is False
+
+    @pytest.mark.parametrize("name", ["gepard", "yue2", "ming3_audio_tts"])
+    @pytest.mark.parametrize("temperature", [0.0, 0.2])
+    def test_fixed_sampling_adapters_reject_temperature_before_build(
+        self, qwen3_tts_server, mocker: MockerFixture, name, temperature
+    ):
+        from vllm_omni.entrypoints.openai.tts_adapters import resolve_adapter
+
+        adapter_cls = resolve_adapter(name)
+        assert adapter_cls is not None
+        adapter = adapter_cls(SpeechServingContext(server=qwen3_tts_server))
+        adapter.validate = mocker.Mock()
+        adapter.build = mocker.AsyncMock()
+        qwen3_tts_server._tts_model_type = name
+        qwen3_tts_server._adapter = adapter
+        request = OpenAICreateSpeechRequest(input="hello", temperature=temperature)
+
+        with pytest.raises(ValueError, match=f"Model '{name}' does not support 'temperature'"):
+            asyncio.run(qwen3_tts_server._prepare_speech_generation(request))
+
+        adapter.validate.assert_not_called()
+        adapter.build.assert_not_called()
+        qwen3_tts_server.engine_client.generate.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("temperature", [0.0, 0.2])
+    async def test_create_diffusion_speech_rejects_temperature(self, mocker: MockerFixture, temperature):
+        mock_engine = mocker.MagicMock()
+        server = OmniOpenAIServingSpeech.for_diffusion(
+            diffusion_engine=mock_engine,
+            model_name="test-model",
+            stage_configs=omnivoice_diffusion_stage_configs(),
+        )
+        adapter = server._get_tts_adapter()
+        normalize = mocker.patch.object(adapter, "normalize")
+        validate = mocker.patch.object(adapter, "validate")
+        build = mocker.patch.object(adapter, "build", new_callable=mocker.AsyncMock)
+
+        response = await server.create_speech(OpenAICreateSpeechRequest(input="Hello", temperature=temperature))
+
+        assert response.status_code == 400
+        assert b"temperature" in response.body
+        normalize.assert_not_called()
+        validate.assert_not_called()
+        build.assert_not_awaited()
+        mock_engine.generate.assert_not_called()
+
     @pytest.fixture
     def voxtral_server(self, mocker: MockerFixture):
         mocker.patch(
@@ -6796,7 +7177,7 @@ class TestTTSAsyncOffloading:
                 "additional_information": {"voice": ["test"]},
             }
         )
-        request = OpenAICreateSpeechRequest(input="hello", voice="test", seed=42)
+        request = OpenAICreateSpeechRequest(input="hello", voice="test", seed=42, seeded_isolation=True)
 
         asyncio.run(voxtral_server._prepare_speech_generation(request))
 
@@ -6804,6 +7185,39 @@ class TestTTSAsyncOffloading:
         assert stage0_params.seed == 42
         assert stage0_params.extra_args["tts_local_seed"] == 42
         assert stage0_params.extra_args["omni_user_seed"] is True
+        assert voxtral_server.engine_client.default_sampling_params_list[0].extra_args is None
+
+    def test_seeded_isolation_without_seed_is_rejected(self):
+        """The isolation flag without a seed is a 400, not a silent no-op (#11246)."""
+        from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
+
+        with pytest.raises(ValueError, match="seeded_isolation requires a seed"):
+            OpenAICreateSpeechRequest(input="hello", voice="test", seeded_isolation=True)
+        # The valid combinations still construct.
+        OpenAICreateSpeechRequest(input="hello", voice="test", seed=42, seeded_isolation=True)
+        OpenAICreateSpeechRequest(input="hello", voice="test", seed=42)
+        OpenAICreateSpeechRequest(input="hello", voice="test")
+
+    def test_prepare_speech_generation_seed_alone_keeps_normal_batching(self, voxtral_server, mocker: MockerFixture):
+        """#11226: a client seed controls randomness only - no isolation marker."""
+        default_params = voxtral_server.engine_client.default_sampling_params_list[0]
+        default_params.seed = None
+        default_params.extra_args = None
+        voxtral_server.engine_client.collective_rpc = mocker.AsyncMock(return_value=[False])
+        voxtral_server._adapter._build_prompt_async = mocker.AsyncMock(
+            return_value={
+                "prompt_token_ids": [1, 2, 3],
+                "additional_information": {"voice": ["test"]},
+            }
+        )
+        request = OpenAICreateSpeechRequest(input="hello", voice="test", seed=42)
+
+        asyncio.run(voxtral_server._prepare_speech_generation(request))
+
+        stage0_params = voxtral_server.engine_client.generate.call_args.kwargs["sampling_params_list"][0]
+        assert stage0_params.seed == 42
+        assert stage0_params.extra_args["tts_local_seed"] == 42
+        assert "omni_user_seed" not in stage0_params.extra_args
         assert voxtral_server.engine_client.default_sampling_params_list[0].extra_args is None
 
     def test_prepare_speech_generation_awaits_qwen3_tts_async(self, qwen3_tts_server, mocker: MockerFixture):

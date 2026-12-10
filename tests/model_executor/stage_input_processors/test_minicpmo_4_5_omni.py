@@ -79,6 +79,20 @@ def test_plain_chat_handoff_owns_talker_prompt_contract() -> None:
     assert info["meta"]["next_stage_prompt_len"] == 4
 
 
+def test_plain_chat_handoff_uses_full_text_and_latent_after_streaming() -> None:
+    latent = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    source = _output(prompt_ids=[101, 102], output_ids=[12], latent=latent)
+    source.outputs[0].text = " world"
+    source.outputs[0].cumulative_text = "hello world"
+    source.outputs[0].cumulative_token_ids = [11, 12]
+
+    info = llm2tts([source], prompt=[{}])[0]["model_intermediate_buffer"]
+
+    assert info["llm_output_text"] == ["hello world"]
+    assert info["ids"]["tts"] == [11, 12]
+    assert torch.equal(torch.as_tensor(unpack_handoff_tensor(info["hidden_states"]["tts"])), latent[2:4])
+
+
 def _ledger_output(prompt_ids, output_ids, forwarded):
     """Thinker output whose latent rows follow ``forwarded``: (token, position) per row."""
     latent = torch.stack([torch.full((4,), float(position * 100 + token)) for token, position in forwarded])
@@ -407,6 +421,24 @@ def _native_source(prompt_ids, output_ids, row_ids, positions=None):
 def _native_handoff(source):
     context = SimpleNamespace(bridge_states={"duplex": {"epoch": 3, "model_turn_id": 7}})
     return llm2tts([source], prompt=[{}], _streaming_context=context)[0]["model_intermediate_buffer"]
+
+
+def test_native_duplex_packs_condition_rows_and_voice_reference() -> None:
+    source, latent = _native_source(
+        prompt_ids=[101, 102],
+        output_ids=[9304, 21, 9310, 77, 9308],
+        row_ids=[101, 102, 9304, 21, 9310, 77],
+    )
+    waveform = torch.tensor([0.25, -0.5, 0.75])
+    context = SimpleNamespace(bridge_states={"duplex": {"epoch": 3, "model_turn_id": 7}})
+    prompt = {"multi_modal_data": {"audio": (waveform, 16000)}}
+    info = llm2tts([source], prompt=[prompt], _streaming_context=context)[0]["model_intermediate_buffer"]
+
+    assert isinstance(info["hidden_states"]["tts"], bytes)
+    assert isinstance(info["codes"]["ref"], bytes)
+    assert torch.equal(unpack_handoff_tensor(info["hidden_states"]["tts"]), latent[3:6])
+    assert torch.equal(unpack_handoff_tensor(info["codes"]["ref"]), waveform)
+    assert info["meta"]["ref_audio_sr"] == 16000
 
 
 def test_native_duplex_ledger_tolerates_async_lookahead_row_after_terminator() -> None:
@@ -1050,7 +1082,7 @@ def test_venus_mixed_delegate_zero_frames_reaches_tool_parser(split_delegate, tu
     from vllm.sampling_params import SamplingParams
 
     from tests.model_executor.models.minicpmo_4_5.test_code2wav_batching import _forward, _model
-    from tests.model_executor.models.minicpmo_4_5.test_talker_mrv2 import _EOS, _batch, _req_states, _talker
+    from tests.model_executor.models.minicpmo_4_5.test_minicpmo_talker_output import _EOS, _batch, _req_states, _talker
     from tests.model_executor.stage_input_processors.test_minicpmo_4_5_async_chunk import (
         _duplex_delta,
         _manager,

@@ -14,6 +14,7 @@ from vllm_omni.diffusion.models.abot_world import iris_text
 from vllm_omni.diffusion.models.abot_world.interaction import (
     ABotCameraInteractionHandler,
     ABotPromptInteractionHandler,
+    ABotPromptSession,
     ABotSkillInteractionHandler,
 )
 from vllm_omni.diffusion.models.abot_world.iris_text import IRIS_ACTION_CAPTIONS, IrisActionCaptions, IrisText
@@ -130,15 +131,19 @@ class _IrisPipeline(ABotWorldCausalPipeline):
         self.transformer.config = type("Config", (), {"out_channels": 4, "use_relative_rope": True})()
         self.encoded: list[tuple[str, int]] = []
         self.cache_calls: list[bool] = []
+        self.prefills: list[tuple[int, str]] = []
 
     def _encode_text(self, prompt: str, *, max_sequence_length: int, dtype: torch.dtype) -> torch.Tensor:
         self.encoded.append((prompt, max_sequence_length))
         return torch.full((1, max_sequence_length, _D), float(len(self.encoded)), dtype=dtype)
 
-    def _ar_text_caches(self, prompt_embeds: torch.Tensor, *, invalidate: bool) -> list:
+    def _ar_text_caches(self, prompt_embeds: torch.Tensor, *, invalidate: bool = False) -> list:
         assert prompt_embeds.shape == (1, 512, _D)
         self.cache_calls.append(invalidate)
         return []
+
+    def _prefill_source_frame(self, state: StepRequestState, text_caches: list, actions) -> None:
+        self.prefills.append((len(self.cache_calls), state.extra["iris_text"].global_prompt))
 
     def _ar_reference_caches(self) -> list:
         return []
@@ -242,6 +247,20 @@ def test_local_text_matches_the_upstream_web_worker(name: str) -> None:
     local_encodes = [prompt for prompt, length in rollout.pipeline.encoded if length == 128]
     assert len(local_encodes) == 1 + changes
     assert rollout.pipeline.cache_calls.count(True) == changes
+
+
+def test_source_frame_is_prefilled_under_the_first_chunks_text() -> None:
+    pipeline = _IrisPipeline()
+    state = _iris_request(pipeline)
+    state.interaction_sessions["prompt"] = ABotPromptSession(prompt="A frozen canyon.")
+
+    pipeline.prepare_next_chunk(state)
+    state.chunk_index = 1
+    pipeline.prepare_next_chunk(state)
+
+    # The text cache is rebuilt for the new prompt first; later chunks do not prefill again.
+    assert pipeline.cache_calls == [True, False]
+    assert pipeline.prefills == [(1, "A frozen canyon.")]
 
 
 def test_request_prompt_fills_the_global_row_and_an_empty_local_row() -> None:
