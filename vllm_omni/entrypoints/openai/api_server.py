@@ -163,6 +163,8 @@ from vllm_omni.entrypoints.openai.protocol.audio import (
 )
 from vllm_omni.entrypoints.openai.protocol.chat_completion import OmniChatCompletionRequest
 from vllm_omni.entrypoints.openai.protocol.images import (
+    _INT64_MAX,
+    _INT64_MIN,
     ImageData,
     ImageGenerationRequest,
     ImageGenerationResponse,
@@ -2716,7 +2718,7 @@ async def edit_images(
     url_array: list[str] | None = Form(None, alias="url[]"),
     prompt: str = Form(...),
     model: str | None = Form(None),
-    n: int | None = Form(None),
+    n: int | None = Form(None, ge=1, le=10),
     size: str = Form("auto"),
     response_format: str = Form("b64_json"),
     output_format: str | None = Form("png"),
@@ -2729,12 +2731,12 @@ async def edit_images(
     reference_image: str | UploadFile | None = None,
     # vllm-omni extensions for diffusion control
     negative_prompt: str | None = Form(None),
-    num_inference_steps: int | None = Form(None),
-    guidance_scale: float | None = Form(None),
-    guidance_scale_2: float | None = Form(None),
+    num_inference_steps: int | None = Form(None, ge=1, le=200),
+    guidance_scale: float | None = Form(None, ge=0.0, le=20.0),
+    guidance_scale_2: float | None = Form(None, ge=0.0, le=20.0),
     strength: float | None = Form(None),
-    true_cfg_scale: float | None = Form(None),
-    seed: int | None = Form(None),
+    true_cfg_scale: float | None = Form(None, ge=0.0, le=20.0),
+    seed: int | None = Form(None, ge=_INT64_MIN, le=_INT64_MAX),
     generator_device: str | None = Form(None),
     # vllm-omni extension for per-request LoRA.
     lora: str | None = Form(None),  # Json string
