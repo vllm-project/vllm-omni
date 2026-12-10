@@ -87,11 +87,10 @@ same YAML; they are not qualified here.
 ## Software environment
 
 - OS: Linux
-- Python: 3.12 (3.11–3.13 supported by this checkout)
-- Driver / runtime: CUDA matching the vLLM 0.34.0 wheel (PyTorch 2.14 / CUDA
-  13.0 for the published CUDA image)
-- vLLM version: 0.34.0
-- vLLM-Omni version or commit: this source checkout (`main`)
+- Python: 3.12
+- Runtime: follow the
+  [installation guide](../../docs/getting_started/installation/README.md)
+  for the vLLM, PyTorch, and CUDA versions that match this source checkout.
 
 ## Command
 
