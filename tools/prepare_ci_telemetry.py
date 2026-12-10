@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+"""Validate the native target's CUDA dependency and telemetry exceptions."""
+
+import csv
+import hashlib
+import importlib.metadata as metadata
+import platform
+import subprocess
+import sys
+from binascii import b2a_base64
+from pathlib import Path
+
+import regex as re
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
+
+
+def repair_cusparselt_wheel() -> None:
+    if platform.system() != "Linux" or platform.machine() != "aarch64":
+        return
+
+    dist = metadata.distribution("nvidia-cusparselt-cu13")
+    if dist.version != "0.8.1":
+        return
+
+    wheel_entry = next(entry for entry in dist.files or () if entry.name == "WHEEL")
+    wheel_path = dist.locate_file(wheel_entry)
+    wheel = wheel_path.read_bytes()
+    old_tag = b"Tag: py3-none-manylinux2014_sbsa"
+    if [line for line in wheel.splitlines() if line.startswith(b"Tag:")] != [old_tag]:
+        return
+
+    library = dist.locate_file("nvidia/cusparselt/lib/libcusparseLt.so.0")
+    with library.open("rb") as stream:
+        header = stream.read(20)
+    if not header.startswith(b"\x7fELF\x02\x01") or int.from_bytes(header[18:20], "little") != 183:
+        raise RuntimeError("Expected an AArch64 cuSPARSELt shared library")
+
+    repaired = wheel.replace(old_tag, b"Tag: py3-none-manylinux2014_aarch64", 1)
+    digest = b2a_base64(hashlib.sha256(repaired).digest(), newline=False).decode()
+    digest = digest.rstrip("=").replace("+", "-").replace("/", "_")
+    record = wheel_path.with_name("RECORD")
+    with record.open(newline="", encoding="utf-8") as stream:
+        rows = list(csv.reader(stream))
+    [wheel_row] = [row for row in rows if row[0] == wheel_entry.as_posix()]
+    wheel_row[1:] = [f"sha256={digest}", str(len(repaired))]
+    wheel_path.write_bytes(repaired)
+    with record.open("w", newline="", encoding="utf-8") as stream:
+        csv.writer(stream).writerows(rows)
+    print("Corrected cuSPARSELt 0.8.1 wheel metadata for AArch64")
+
+
+def check_runtime() -> None:
+    """Keep pip check strict except for native v0.34.0's two LMCache bounds."""
+    pins = Path(__file__).resolve().parents[1] / "requirements/cuda-runtime.txt"
+    expected = dict(line.split("==") for line in pins.read_text().splitlines() if line and not line.startswith("#"))
+    if {name: metadata.version(name) for name in expected} != expected:
+        raise RuntimeError("Telemetry runtime versions differ from the native target lock")
+    result = subprocess.run(["uv", "pip", "check", "--python", sys.executable], capture_output=True, text=True)
+    print(result.stdout, end="")
+    print(result.stderr, end="", file=sys.stderr)
+    if result.returncode == 0:
+        return
+    limits = {
+        "opentelemetry-api": Requirement("opentelemetry-api>=1.20.0,<=1.40.0"),
+        "opentelemetry-exporter-prometheus": Requirement("opentelemetry-exporter-prometheus>=0.50b0,<=0.61b0"),
+    }
+    actual_requires = [Requirement(raw) for raw in metadata.requires("lmcache") or ()]
+    if result.returncode != 1 or metadata.version("lmcache") != "0.5.6":
+        raise RuntimeError("pip check failed outside the pinned LMCache exceptions")
+    if any(sum(str(req) == str(limit) for req in actual_requires) != 1 for limit in limits.values()):
+        raise RuntimeError("LMCache telemetry metadata differs from the native target exceptions")
+    waived = []
+    for line in (result.stdout + result.stderr).splitlines():
+        match = re.fullmatch(r"The package `lmcache` requires `([^`]+)`, but `([^`]+)` is installed", line)
+        if match:
+            req = Requirement(match[1])
+            name = canonicalize_name(req.name)
+            if name in limits and str(req) == str(limits[name]) and match[2] == expected[name]:
+                waived.append(name)
+                continue
+        if re.fullmatch(
+            r"Using Python \S+ environment at: .+|Checked \d+ packages? in \S+|Found 2 incompatibilities", line
+        ):
+            continue
+        raise RuntimeError(f"Unexpected pip check output: {line}")
+    if len(waived) != 2 or set(waived) != set(limits):
+        raise RuntimeError("pip check did not report exactly the two native LMCache exceptions")
+    print("WAIVED: LMCache 0.5.6 telemetry upper bounds from native v0.34.0; all other pip checks remain strict")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--check-runtime", "--repair-cusparselt"]:
+        repair_cusparselt_wheel()
+    elif sys.argv[1:] != ["--check-runtime"]:
+        raise RuntimeError("Expected --check-runtime [--repair-cusparselt]")
+    check_runtime()
