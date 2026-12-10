@@ -51,6 +51,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import ClassVar
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
@@ -62,7 +63,7 @@ from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.parallel_state import get_sp_group, get_world_group
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.models.interface import SupportAudioInput, SupportAudioOutput, SupportImageInput
-from vllm_omni.diffusion.utils.media_utils import ChunkedMP4Encoder
+from vllm_omni.diffusion.utils.media_utils import ChunkedMP4Encoder, mux_video_audio_bytes
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
@@ -636,22 +637,26 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
     ) -> bytes | None:
         """Refine every backbone window and return the output rank's MP4, ``None`` elsewhere.
 
-        The output rank encodes each window while later ones are refined. An
-        encoder that fails to start is raised only after the last window, like a
-        failure while encoding, so the output rank stays in every collective.
+        The output rank encodes each window while later ones are refined. Ascend
+        keeps muxing once after the last window, except on the accelerated Avatar
+        path, until the streaming encoder is validated there. An encoder that
+        fails to start is raised only after the last window, like a failure
+        while encoding, so the output rank stays in every collective.
         """
-        encoder: ChunkedMP4Encoder | None = None
+        encoder: ChunkedMP4Encoder | BufferedMP4Encoder | None = None
         setup_error: Exception | None = None
         if output_rank:
+            settings = {
+                "fps": 24,
+                "crf": "18",
+                "audio_waveform": None if soundtrack is None else soundtrack.cpu().float().numpy(),
+                "audio_sample_rate": None if soundtrack is None else 48_000,
+            }
             try:
-                encoder = ChunkedMP4Encoder(
-                    width=size[0],
-                    height=size[1],
-                    fps=24,
-                    crf="18",
-                    audio_waveform=None if soundtrack is None else soundtrack.cpu().float().numpy(),
-                    audio_sample_rate=None if soundtrack is None else 48_000,
-                )
+                if self.device.type != "npu" or self.ascend_avatar_fast:
+                    encoder = ChunkedMP4Encoder(width=size[0], height=size[1], **settings)
+                else:
+                    encoder = BufferedMP4Encoder(**settings)
             except Exception as error:
                 setup_error = error
         try:
@@ -680,7 +685,7 @@ class ViduS3Pipeline(nn.Module, SupportImageInput, SupportAudioInput, SupportAud
         audio_ref: torch.Tensor | None,
         seed: int,
         num_frames: int,
-        encoder: ChunkedMP4Encoder | None,
+        encoder: ChunkedMP4Encoder | BufferedMP4Encoder | None,
     ) -> None:
         """Refine and causally decode every backbone window.
 
@@ -1146,6 +1151,29 @@ class ConditioningCache:
         while len(entries) > self.capacity:
             entries.popitem(last=False)
         return value
+
+
+class BufferedMP4Encoder:
+    """Collect the refined windows and mux them into one MP4 after the last.
+
+    The interface of ``ChunkedMP4Encoder``, with the output of muxing all frames
+    at once through ``mux_video_audio_bytes``.
+    """
+
+    def __init__(self, *, fps: int, crf: str, audio_waveform: np.ndarray | None, audio_sample_rate: int | None) -> None:
+        self.settings = {"fps": fps, "crf": crf, "audio_sample_rate": audio_sample_rate or 48_000}
+        self.audio_waveform = audio_waveform
+        self.frames: list[np.ndarray] = []
+
+    def push(self, frames: np.ndarray) -> None:
+        """Keep ``[F, H, W, 3]`` uint8 frames."""
+        self.frames.append(frames)
+
+    def finish(self) -> bytes:
+        return mux_video_audio_bytes(np.concatenate(self.frames), self.audio_waveform, **self.settings)
+
+    def abort(self) -> None:
+        self.frames.clear()
 
 
 def rgb24_frames(video: torch.Tensor) -> torch.Tensor:
