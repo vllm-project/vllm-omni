@@ -337,6 +337,20 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             raise ValueError("model_config.refiner_cuda_graph must be a boolean")
         if self.refiner_cuda_graph and self.stage_residency == "cpu_offload":
             raise ValueError("model_config.refiner_cuda_graph cannot be combined with stage_residency='cpu_offload'")
+        self.fp8_linear = str(cfg.get("fp8_linear", "off"))
+        if self.fp8_linear not in ("off", "refiner", "all"):
+            raise ValueError(f"Vidu S3 fp8_linear must be 'off', 'refiner' or 'all', got {self.fp8_linear!r}")
+        if self.fp8_linear != "off":
+            from .kernels.int8_sm90 import fp8_linear_supported
+
+            if not fp8_linear_supported(self.device):
+                raise ValueError("Vidu S3 fp8_linear requires an NVIDIA SM89+ CUDA GPU")
+            if self.variant == "pro" and self.fp8_linear == "all":
+                raise ValueError("Vidu S3 Pro MoE backbone uses W4A8; use fp8_linear='refiner' instead of 'all'")
+        sm90_int8_kernel = cfg.get("sm90_int8_kernel", False)
+        if not isinstance(sm90_int8_kernel, bool):
+            raise ValueError("sm90_int8_kernel must be a boolean")
+        self.sm90_int8_kernel = sm90_int8_kernel
         self._offloaded_stage_bytes = 0
         self._active_session: str | None = None
         self._bound_ar_kv: ARDiffusionSegmentedKVState | None = None
@@ -514,6 +528,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 task=self.task,
                 cp_group=cp_group,
             )
+        fp8_linear = getattr(self, "fp8_linear", "off")
+        if fp8_linear == "all":
+            backbone.enable_fp8_linear()
+            current_omni_platform.empty_cache()
+        elif getattr(self, "sm90_int8_kernel", False):
+            backbone.enable_sm90_int8()
         if getattr(self, "avatar_cuda_graph", False):
             backbone.enable_avatar_graph()
         return backbone
@@ -531,6 +551,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 task=self.task,
                 cp_group=get_world_group().device_group,
             )
+        fp8_linear = getattr(self, "fp8_linear", "off")
+        if fp8_linear in ("refiner", "all"):
+            refiner.enable_fp8_linear()
+            current_omni_platform.empty_cache()
+        elif getattr(self, "sm90_int8_kernel", False):
+            refiner.enable_sm90_int8()
         if getattr(self, "refiner_cuda_graph", False):
             if getattr(self, "stage_residency", "auto") == "cpu_offload":
                 raise ValueError(

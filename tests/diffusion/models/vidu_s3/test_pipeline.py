@@ -1961,3 +1961,144 @@ def test_refiner_graph_pipeline_flags_and_residency(tmp_path, monkeypatch):
         )
         is True
     )
+
+
+def test_int8_linear_enable_fp8_linear_and_validation():
+    from vllm_omni.diffusion.models.vidu_s3.layers import Int8Linear
+
+    layer = Int8Linear(256, 64, group_size=64)
+    gen = torch.Generator().manual_seed(0)
+    layer.weight.copy_(torch.randint(-127, 128, layer.weight.shape, generator=gen, dtype=torch.int8))
+    layer.weight_scale.copy_(torch.rand(layer.weight_scale.shape, generator=gen, dtype=torch.float32) * 0.02 + 1e-4)
+    expected = (layer.weight.float().view(64, 4, 64) * layer.weight_scale.unsqueeze(-1)).view(64, 256)
+
+    with pytest.raises(ValueError, match="enable_fp8_linear"):
+        layer(torch.zeros(2, 512, dtype=torch.bfloat16), swiglu=True)
+
+    layer.enable_fp8_linear()
+    assert layer.weight is None
+    assert layer.weight_scale is None
+    assert layer._fp8_weight_t is not None
+    assert layer._fp8_weight_t.shape == (256, 64)
+    assert layer._fp8_weight_t.dtype == torch.float8_e4m3fn
+    assert layer._fp8_weight_scale_t is not None
+    assert layer._fp8_weight_scale_t.shape == (1, 64)
+
+    reconstructed = layer._fp8_weight_t.float().t() * layer._fp8_weight_scale_t.t()
+    rel_err = (reconstructed - expected).norm() / expected.norm()
+    assert rel_err < 0.05
+
+    weight_ptr = layer._fp8_weight_t.data_ptr()
+    layer.enable_fp8_linear()
+    assert layer._fp8_weight_t.data_ptr() == weight_ptr
+
+
+def test_sm90_int8_dispatch_guards_and_scale_cache(tmp_path, monkeypatch):
+    import os
+
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm, int8_sm90
+
+    monkeypatch.setattr(int8_sm90, "_find_cutlass_include", lambda: (None, "none"))
+    monkeypatch.setattr(int8_sm90, "_SM90_MODULE", None)
+    assert int8_sm90._load_sm90_module() is None
+    assert int8_sm90.get_sm90_module(torch.device("cpu")) is None
+    assert int8_sm90.prepare_sm90_module(torch.device("cpu")) is None
+    assert int8_sm90.fp8_linear_supported(torch.device("cpu")) is False
+
+    w = torch.zeros(16, 128, dtype=torch.int8)
+    s = torch.ones(16, 2, dtype=torch.float32)
+    out = torch.empty(4, 16, dtype=torch.float32)
+    assert gemm._int8_linear_sm90(torch.zeros(4, 128), w, s, out) is False
+
+    cached1 = int8_sm90.transposed_weight_scale(s)
+    cached2 = int8_sm90.transposed_weight_scale(s)
+    assert cached1.shape == (2, 16)
+    assert cached1.is_contiguous()
+    assert cached1.data_ptr() == cached2.data_ptr()
+
+    s.fill_(2.0)
+    cached3 = int8_sm90.transposed_weight_scale(s)
+    assert torch.all(cached3 == 2.0)
+
+    src = tmp_path / "int8_sm90.cu"
+    src.write_text("// stub\n")
+    tag_a = int8_sm90._cache_tag(src, "/opt/cutlass_a/include", "flashinfer-0.2.0")
+    tag_b = int8_sm90._cache_tag(src, "/opt/cutlass_a/include", "flashinfer-0.3.0")
+    tag_c = int8_sm90._cache_tag(src, "/opt/cutlass_b/include", "flashinfer-0.2.0")
+    assert len({tag_a, tag_b, tag_c}) == 3
+
+    monkeypatch.setattr(int8_sm90, "_find_cutlass_include", lambda: ("/fake/cutlass", "flashinfer-0.2"))
+    monkeypatch.setattr(int8_sm90, "_ensure_cuda_home", lambda: True)
+
+    writable_cache = tmp_path / "world_writable"
+    writable_cache.mkdir()
+    os.chmod(writable_cache, 0o777)
+    monkeypatch.setattr(int8_sm90, "_default_cache_root", lambda: writable_cache)
+    monkeypatch.setattr(int8_sm90, "_SM90_MODULE", None)
+    assert int8_sm90._load_sm90_module() is None
+
+    trusted_cache = tmp_path / "trusted_cache"
+    trusted_cache.mkdir(mode=0o700)
+    os.chmod(trusted_cache, 0o700)
+    real_src = Path(int8_sm90.__file__).resolve().parent / "int8_sm90.cu"
+    build_dir = trusted_cache / int8_sm90._cache_tag(real_src, "/fake/cutlass", "flashinfer-0.2")
+    build_dir.mkdir(mode=0o700)
+    os.chmod(build_dir, 0o700)
+    so_path = build_dir / "vidu_s3_int8_sm90_ext.so"
+    so_path.write_bytes(b"not-a-real-so")
+    os.chmod(so_path, 0o666)
+    imported = []
+    monkeypatch.setattr(int8_sm90, "_import_so", lambda path: imported.append(path))
+    monkeypatch.setattr(int8_sm90, "_default_cache_root", lambda: trusted_cache)
+    monkeypatch.setattr(int8_sm90, "_SM90_MODULE", None)
+    assert int8_sm90._load_sm90_module() is None
+    assert imported == []
+
+
+def test_vidu_s3_fp8_linear_and_sm90_int8_config_validation(tmp_path, monkeypatch):
+    from vllm_omni.diffusion.models.vidu_s3.weights import ViduS3Checkpoint
+
+    (tmp_path / "model_index.json").write_text('{"_class_name": "ViduS3Pipeline"}')
+    monkeypatch.setattr(
+        ViduS3Checkpoint,
+        "from_snapshot",
+        classmethod(lambda cls, root, variant, validate=False: cls("avatar", "mini", root, root)),
+    )
+    monkeypatch.setattr(pipeline_vidu_s3, "get_local_device", lambda: torch.device("cpu"))
+
+    od_config = OmniDiffusionConfig(
+        model=str(tmp_path),
+        dtype=torch.bfloat16,
+        enforce_eager=True,
+        model_config={"model_variant": "avatar-mini", "fp8_linear": "invalid"},
+    )
+    with pytest.raises(ValueError, match="fp8_linear"):
+        ViduS3Pipeline(od_config=od_config)
+
+    unsupported_config = OmniDiffusionConfig(
+        model=str(tmp_path),
+        dtype=torch.bfloat16,
+        enforce_eager=True,
+        model_config={"model_variant": "avatar-mini", "fp8_linear": "refiner"},
+    )
+    with pytest.raises(ValueError, match="SM89"):
+        ViduS3Pipeline(od_config=unsupported_config)
+
+    bad_sm90_config = OmniDiffusionConfig(
+        model=str(tmp_path),
+        dtype=torch.bfloat16,
+        enforce_eager=True,
+        model_config={"model_variant": "avatar-mini", "sm90_int8_kernel": "yes"},
+    )
+    with pytest.raises(ValueError, match="sm90_int8_kernel must be a boolean"):
+        ViduS3Pipeline(od_config=bad_sm90_config)
+
+    default_pipe = ViduS3Pipeline(
+        od_config=OmniDiffusionConfig(
+            model=str(tmp_path),
+            dtype=torch.bfloat16,
+            enforce_eager=True,
+            model_config={"model_variant": "avatar-mini"},
+        )
+    )
+    assert default_pipe.sm90_int8_kernel is False

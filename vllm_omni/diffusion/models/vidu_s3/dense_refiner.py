@@ -60,6 +60,23 @@ class ViduS3DenseRefiner(nn.Module):
             name="vidu-s3-refiner",
         )
 
+    def enable_fp8_linear(self) -> None:
+        """Convert every quantized ``Int8Linear`` layer in the refiner to per-channel W8A8 FP8."""
+        for module in self.modules():
+            if isinstance(module, Int8Linear):
+                module.enable_fp8_linear()
+
+    def enable_sm90_int8(self) -> bool:
+        """Prepare the SM90 TMA+WGMMA INT8 extension and enable it on refiner ``Int8Linear`` layers."""
+        from .kernels.int8_sm90 import prepare_sm90_module
+
+        if prepare_sm90_module(self.device) is None:
+            return False
+        for module in self.modules():
+            if isinstance(module, Int8Linear):
+                module.enable_sm90_int8()
+        return True
+
     def __init__(
         self,
         *,
