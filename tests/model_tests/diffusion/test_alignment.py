@@ -44,6 +44,10 @@ EXCLUDED_MODELS = [
     "SeedVR2Pipeline",
     "WanDMDPipeline",
     "WanVACEPipeline",
+    # Requires driving-video + reference-image inputs; covered by
+    # tests/diffusion/models/wan2_2/test_pipeline_wan2_2_animate.py and
+    # test_wan2_2_animate_transformer.py.
+    "WanAnimate2Pipeline",
     "LTX2TwoStagePipeline",
     "LTX2DistilledOneStagePipeline",
     "LTX2DistilledTwoStagePipeline",
