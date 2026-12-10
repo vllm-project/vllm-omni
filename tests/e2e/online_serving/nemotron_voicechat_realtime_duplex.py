@@ -121,6 +121,7 @@ def _completed_tool_followup(
     call_id: str,
     output: str,
     expected_text: str | None,
+    minimum_audio_rms: float = 1e-4,
 ) -> str | None:
     """Require acceptance, text, audio and successful completion for one response."""
     later = collector.events[after_event:]
@@ -138,16 +139,19 @@ def _completed_tool_followup(
     else:
         return None
     transcripts: dict[str, str] = {}
-    audio_responses: set[str] = set()
+    audio_by_response: dict[str, bytearray] = {}
     completed_responses: list[str] = []
     for event in later:
         response_id = collector.response_id(event)
         if response_id is None:
             continue
+        if response_id in completed_responses:
+            continue
         if event.get("type") == "response.output_audio_transcript.delta":
             transcripts[response_id] = transcripts.get(response_id, "") + str(event.get("delta", ""))
         elif event.get("type") == "response.output_audio.delta" and event.get("delta"):
-            audio_responses.add(response_id)
+            pcm = base64.b64decode(str(event["delta"]), validate=True)
+            audio_by_response.setdefault(response_id, bytearray()).extend(pcm)
         elif event.get("type") == "response.done":
             response = event.get("response")
             if isinstance(response, dict) and response.get("status") == "completed":
@@ -155,7 +159,11 @@ def _completed_tool_followup(
     # Later answers may repeat a tool value (e.g. clothing advice repeats the
     # weather). Preserve completion order when identifying the tool follow-up.
     for response_id in completed_responses:
-        if response_id not in audio_responses:
+        audio = audio_by_response.get(response_id)
+        if not audio or len(audio) % 2:
+            continue
+        pcm = np.frombuffer(audio, dtype="<i2").astype(np.float32) / 32768.0
+        if float(np.sqrt(np.mean(np.square(pcm)))) < minimum_audio_rms:
             continue
         transcript = transcripts.get(response_id, "").lower()
         if expected_text is None or expected_text.lower() in transcript:
@@ -307,6 +315,7 @@ async def run(args: argparse.Namespace) -> dict[str, object]:
                             call_id=call_id,
                             output=args.function_output,
                             expected_text=args.expected_post_tool_text,
+                            minimum_audio_rms=args.minimum_audio_rms,
                         )
                         is not None
                     )

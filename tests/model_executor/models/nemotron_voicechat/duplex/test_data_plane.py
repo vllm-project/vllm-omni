@@ -328,3 +328,12 @@ def test_parallel_results_drain_without_releasing_input_before_all_calls_settle(
         list(plane.project_output(_stage0_output(text_token=token)))
     list(plane.project_output(_audio_output([0.2] * 6)))
     assert plane.tool_input_mode("req-0", runtime, pending_calls=False) == "input"
+
+
+def test_refused_or_abandoned_call_without_replacement_result_releases_input():
+    plane = _projector(lambda *_: "audio")
+    plane._decode = lambda ids: '[{"name":"lookup","arguments":{}}]'
+    for token in (20, 99, 21):
+        list(plane.project_output(_stage0_output(function_token=token)))
+    assert plane.tool_input_mode("req-0", {}, pending_calls=True) == "wait"
+    assert plane.tool_input_mode("req-0", {}, pending_calls=False) == "input"

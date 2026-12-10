@@ -243,8 +243,14 @@ class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
         if not state.tool_pending:
             return "input"
         generation = int(runtime_config.get("nvc_function_response_generation", 0))
-        if generation <= state.tool_drained_generation and (pending_calls or state.tool_response_frame is None):
-            return "wait"
+        if generation <= state.tool_drained_generation:
+            if pending_calls:
+                return "wait"
+            if state.tool_response_frame is None:
+                # Registration can refuse a projected call, or abandonment
+                # can settle without injecting a replacement result.
+                state.tool_pending = False
+                return "input"
         return "reply"
 
     @staticmethod
