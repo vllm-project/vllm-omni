@@ -37,7 +37,7 @@ component: without a local copy the pipeline resolves it from
 
 | Category | Specification |
 | --- | --- |
-| Container | H.264 MP4 at 24 fps with the required `AI-generated` watermark |
+| Container | H.264 MP4 at 24 fps with the required `AI-generated` watermark. The MP4 is written while later windows are refined, with the AAC packets before the H.264 packets, so its bytes differ from a file muxed after the last window; the decoded frames and audio do not |
 | Duration | Avatar `num_frames = 1 + 12*N`, 25..1441 (1–60 s); Editing follows the source |
 | Geometry | `backbone_resolution` sets the backbone area, `512` (the default) is 512² pixels, at the source or portrait aspect ratio, rounded to 16; the refiner doubles both axes. Editing references and the source are resized bilinearly to that area |
 | Audio | Avatar muxes the driving audio as a 48 kHz AAC track; Editing exports video only |

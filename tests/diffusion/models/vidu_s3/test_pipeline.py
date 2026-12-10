@@ -946,21 +946,25 @@ class _CollectiveVAE:
 
 
 class _EncoderDouble:
+    """Records the calls the pipeline makes; the real encoder's abort after finish is a no-op."""
+
     def __init__(self, fail_on: int | None = None, **settings) -> None:
         self.fail_on = fail_on
         self.pushed = 0
-        self.aborted = False
+        self.calls: list[str] = []
 
     def push(self, frames) -> None:
+        self.calls.append("push")
         self.pushed += 1
         if self.pushed - 1 == self.fail_on:
             raise RuntimeError("encoder worker failed")
 
     def finish(self) -> bytes:
+        self.calls.append("finish")
         return b"mp4"
 
     def abort(self) -> None:
-        self.aborted = True
+        self.calls.append("abort")
 
 
 def _two_ranks(tmp_path, monkeypatch, barrier):
@@ -1053,6 +1057,50 @@ def test_an_encoder_that_fails_to_start_waits_for_the_last_collective(tmp_path, 
     assert errors[1] is None and results[1] is None
     if starts:
         assert results[0] == b"mp4" and errors[0] is None
-        assert encoders[0].pushed == 3 and encoders[0].aborted
+        assert encoders[0].calls == ["push", "push", "push", "finish", "abort"]
     else:
         assert str(errors[0]) == "can't start new thread"
+
+
+@pytest.mark.parametrize(
+    ("device", "ascend_avatar_fast", "streams"),
+    [("cuda", False, True), ("npu", False, False), ("npu", True, True)],
+)
+def test_ascend_streams_the_mp4_only_on_the_accelerated_avatar_path(
+    tmp_path, monkeypatch, device, ascend_avatar_fast, streams
+):
+    pipeline = ViduS3Pipeline(od_config=_config_for(tmp_path, "editing-mini"))
+    pipeline.device = SimpleNamespace(type=device)
+    pipeline.ascend_avatar_fast = ascend_avatar_fast
+    built: list[str] = []
+
+    def encoder(kind: str):
+        def build(**settings):
+            built.append(kind)
+            return _EncoderDouble()
+
+        return build
+
+    monkeypatch.setattr(pipeline_vidu_s3, "ChunkedMP4Encoder", encoder("chunked"))
+    monkeypatch.setattr(pipeline_vidu_s3, "BufferedMP4Encoder", encoder("buffered"))
+    monkeypatch.setattr(pipeline, "refine_and_decode", lambda **kwargs: None)
+    mp4 = pipeline.refine_to_mp4(windows=[], output_rank=True, size=(32, 32), soundtrack=None, **_WINDOWS)
+    assert mp4 == b"mp4"
+    assert built == ["chunked" if streams else "buffered"]
+
+
+@pytest.mark.parametrize("with_audio", [False, True])
+def test_the_buffered_mp4_is_the_single_mux_of_every_window(with_audio):
+    pytest.importorskip("av")
+    from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
+
+    generator = torch.Generator().manual_seed(0)
+    video = torch.rand((1, 3, 13, 32, 48), generator=generator) * 2.4 - 1.2
+    audio = (torch.rand((2, 26_000), generator=generator) - 0.5).numpy() if with_audio else None
+    encoder = pipeline_vidu_s3.BufferedMP4Encoder(
+        fps=24, crf="18", audio_waveform=audio, audio_sample_rate=48_000 if with_audio else None
+    )
+    for start, end in ((0, 1), (1, 7), (7, 13)):
+        encoder.push(pipeline_vidu_s3.rgb24_frames(video[:, :, start:end]).numpy())
+    frames = video[0].permute(1, 2, 3, 0).clamp(-1.0, 1.0).mul(127.5).add(127.5).byte().numpy()
+    assert encoder.finish() == mux_video_audio_bytes(frames, audio, fps=24, audio_sample_rate=48_000, crf="18")
