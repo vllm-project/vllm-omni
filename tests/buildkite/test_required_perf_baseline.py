@@ -6,6 +6,10 @@
 import ast
 import logging
 import math
+import os
+import subprocess
+import sys
+import textwrap
 import typing
 from collections.abc import Mapping
 from pathlib import Path
@@ -29,11 +33,7 @@ def _definition_nodes(path: Path, names: set[str]) -> list[ast.stmt]:
 
 @pytest.fixture
 def baseline_functions():
-    # PerformanceBaselineRegressionError moved to baseline_retry.py; conftest only re-exports it.
-    sources = (
-        Path("tests/dfx/baseline_retry.py"),
-        Path("tests/dfx/conftest.py"),
-    )
+    path = Path("tests/dfx/conftest.py")
     names = {
         "BASELINE_REGRESSION_TOLERANCE",
         "PerformanceBaselineRegressionError",
@@ -59,9 +59,8 @@ def baseline_functions():
         "pytest": pytest,
         "get_hardware_mark_list": get_hardware_mark_list,
     }
-    for path in sources:
-        nodes = _definition_nodes(path, names)
-        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
+    nodes = _definition_nodes(path, names)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
     missing = sorted(name for name in names if name not in namespace)
     assert not missing, f"baseline definitions not found: {missing}"
     return namespace
@@ -134,3 +133,104 @@ def test_require_baseline_option_is_opt_in(baseline_functions):
     options = parser.parse(["--require-baseline"])
     assert options.require_baseline is True
     assert options.assert_baseline is False
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DFX_CONFTEST = REPO_ROOT / "tests" / "dfx" / "conftest.py"
+_RETRY_HOOK_NAMES = {
+    "BUILDKITE_BASELINE_FAILURE_EXIT_STATUS",
+    "_BASELINE_FAILURE_COUNT",
+    "_PLUGIN_NAME",
+    "_THRESHOLD_REGRESSION_PROPERTY",
+    "PerformanceBaselineRegressionError",
+    "_is_threshold_regression_report",
+    "_BaselineFailureCounter",
+    "pytest_configure",
+    "pytest_runtest_makereport",
+    "pytest_sessionfinish",
+}
+
+
+def _retry_hook_source() -> str:
+    nodes = _definition_nodes(DFX_CONFTEST, _RETRY_HOOK_NAMES)
+    found: set[str] = set()
+    for node in nodes:
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            found.add(node.name)
+        elif isinstance(node, ast.Assign):
+            found.update(target.id for target in node.targets if isinstance(target, ast.Name))
+    missing = sorted(_RETRY_HOOK_NAMES - found)
+    assert not missing, f"baseline retry definitions not found: {missing}"
+    module = ast.Module(body=nodes, type_ignores=[])
+    return "import os\n\nimport pytest\n\n" + ast.unparse(module) + "\n"
+
+
+@pytest.mark.parametrize("workers", [None, "1"])
+@pytest.mark.parametrize(
+    ("mode", "branch", "expected"),
+    [
+        ("threshold", True, 42),
+        ("threshold", False, 1),
+        ("ordinary", True, 1),
+        ("mixed", True, 1),
+        ("pass", True, 0),
+        ("pass", False, 0),
+    ],
+)
+def test_baseline_retry_exit_status(
+    tmp_path: Path, mode: str, branch: bool, workers: str | None, expected: int
+) -> None:
+    (tmp_path / "conftest.py").write_text(_retry_hook_source(), encoding="utf-8")
+    (tmp_path / "test_probe.py").write_text(
+        textwrap.dedent(
+            """
+            import os
+
+            from conftest import PerformanceBaselineRegressionError
+
+            def _threshold():
+                raise PerformanceBaselineRegressionError(
+                    "performance baseline regression",
+                    failed_metrics={"request_throughput"},
+                    threshold_metrics={"request_throughput"},
+                )
+
+            def test_primary():
+                mode = os.environ["BASELINE_EXIT_MODE"]
+                if mode == "threshold":
+                    _threshold()
+                elif mode == "ordinary":
+                    raise AssertionError("ordinary")
+                elif mode == "mixed":
+                    _threshold()
+
+            def test_secondary():
+                if os.environ["BASELINE_EXIT_MODE"] == "mixed":
+                    raise AssertionError("ordinary")
+            """
+        ),
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    env["BASELINE_EXIT_MODE"] = mode
+    if branch:
+        env["BUILDKITE_BRANCH"] = "baseline-retry-test"
+    else:
+        env.pop("BUILDKITE_BRANCH", None)
+    command = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "test_probe.py",
+        "-q",
+        "--tb=line",
+        "-p",
+        "no:cacheprovider",
+        "-o",
+        "addopts=",
+    ]
+    if workers is not None:
+        command.extend(["-n", workers])
+    completed = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True, check=False)
+    assert completed.returncode == expected, completed.stdout + completed.stderr
