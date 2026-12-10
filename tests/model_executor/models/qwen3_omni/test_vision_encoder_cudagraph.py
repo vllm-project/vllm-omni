@@ -340,7 +340,6 @@ def test_thinker_rejects_missing_dflash_layers_before_loading(monkeypatch, dflas
     cfg = _config()
     cfg.speculative_config = SimpleNamespace(
         method="dflash",
-        use_dflash=lambda: True,
         draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(dflash_config=dflash_config)),
     )
     monkeypatch.setattr(outer_module, "init_vllm_registered_model", lambda **kwargs: pytest.fail("loaded model"))
@@ -353,7 +352,6 @@ def test_thinker_rejects_dflash_pipeline_parallel_before_loading(monkeypatch):
     cfg.parallel_config.pipeline_parallel_size = 2
     cfg.speculative_config = SimpleNamespace(
         method="dflash",
-        use_dflash=lambda: True,
         draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(dflash_config={"target_layer_ids": [3, 31]})),
     )
     monkeypatch.setattr(outer_module, "init_vllm_registered_model", lambda **kwargs: pytest.fail("loaded model"))
@@ -368,7 +366,6 @@ def test_thinker_supported_speculation_reaches_model_loading(monkeypatch, method
     cfg.parallel_config.pipeline_parallel_size = pp
     cfg.speculative_config = SimpleNamespace(
         method=method,
-        use_dflash=lambda: method == "dflash",
         draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(dflash_config={"target_layer_ids": [1, 3]})),
     )
 
@@ -389,7 +386,6 @@ def test_thinker_rejects_duplex_dflash_before_loading(monkeypatch, use_v2, async
     cfg.model_config.async_chunk = async_chunk
     cfg.speculative_config = SimpleNamespace(
         method="dflash",
-        use_dflash=lambda: True,
         draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(dflash_config={"target_layer_ids": [1, 3]})),
     )
     monkeypatch.setattr(outer_module, "init_vllm_registered_model", lambda **kwargs: pytest.fail("loaded model"))
@@ -413,7 +409,6 @@ def test_thinker_duplex_without_dflash_reaches_model_loading(monkeypatch):
 def _spec(method):
     return SimpleNamespace(
         method=method,
-        use_dflash=lambda: method == "dflash",
         draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(dflash_config={"target_layer_ids": [1, 3]})),
     )
 

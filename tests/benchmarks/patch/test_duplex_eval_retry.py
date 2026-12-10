@@ -45,8 +45,8 @@ def _sample_request() -> OmniDuplexEvalSampleRequest:
     )
 
 
-def _request() -> RequestFuncInput:
-    request = RequestFuncInput(
+def _request() -> patch.MixRequestFuncInput:
+    request = patch.MixRequestFuncInput(
         model="test-model",
         model_name="test-model",
         prompt="",

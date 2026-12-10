@@ -94,11 +94,14 @@ stages:
     # The NPU block below overrides this with measured single-card budgets.
     gpu_memory_utilization: 0.55
     enforce_eager: false
-    # Duplex and ngram speculation require prefix caching to stay disabled.
+    # Duplex keeps prefix caching disabled for its mutable KV window.
     enable_prefix_caching: false
     tensor_parallel_size: 1
     max_num_batched_tokens: 16384
     devices: "0"
+    # vLLM 0.35 defaults to 4 renderer workers, so the pooled tokenizer holds 5
+    # copies and every HF processor build (warmup, first request) deep-copies them.
+    renderer_num_workers: 1
     # Required for MiniCPM interleaved image/audio Daily-Omni packs (~78% recipe).
     # Keep these in YAML so they are applied through --deploy-config.
     interleave_mm_strings: true

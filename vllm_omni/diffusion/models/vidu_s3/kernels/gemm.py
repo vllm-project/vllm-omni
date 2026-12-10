@@ -167,8 +167,12 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output):
 
 def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
     """Apply [N,K] INT8 weights with FP32 [N,K/G] scales; keep x's dtype and leading shape."""
-    if not is_gpu_tensor(x) or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        raise ValueError("INT8 linear requires GPU FP16, BF16 or FP32 activations")
+    if (x.device.type != "npu" and not is_gpu_tensor(x)) or x.dtype not in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+    ):
+        raise ValueError("INT8 linear requires accelerator FP16, BF16 or FP32 activations")
     k = x.shape[-1]
     if weight.ndim != 2 or weight_scale.ndim != 2:
         raise ValueError("INT8 weights and scales must be two-dimensional")
@@ -187,6 +191,12 @@ def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
         raise ValueError("INT8 weight/scale shapes, dtypes and contiguity must match the input")
     flat = x.reshape(-1, k).contiguous()
     m = flat.shape[0]
+    if x.device.type == "npu" and m:
+        from vllm_omni.platforms.npu.models import vidu_s3
+
+        grouped_weights = weight.view(n, groups, k // groups)
+        output = vidu_s3.groupwise_int8_linear(flat, grouped_weights, weight_scale, min_amax=1.0e-6)
+        return output.reshape(*x.shape[:-1], n)
     output = torch.empty((m, n), device=x.device, dtype=x.dtype)
     if m:
         with current_omni_platform.device(x.device):
@@ -334,8 +344,12 @@ def w4a8_linear(
     inv_smooth: Tensor,
 ) -> Tensor:
     """Apply the inverse-smoothed W4A8 projection with rowwise A8 quantization."""
-    if not is_gpu_tensor(x) or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        raise ValueError("W4A8 requires GPU FP16, BF16 or FP32 activations")
+    if (x.device.type != "npu" and not is_gpu_tensor(x)) or x.dtype not in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+    ):
+        raise ValueError("W4A8 requires accelerator FP16, BF16 or FP32 activations")
     if x.ndim < 1 or x.shape[-1] < 1 or weight.ndim != 2 or weight.shape[0] < 1:
         raise ValueError("W4A8 requires a nonempty input dimension and a two-dimensional weight")
     k, n = x.shape[-1], weight.shape[0]
@@ -359,6 +373,10 @@ def w4a8_linear(
             )
     flat = x.reshape(-1, k).contiguous()
     m = flat.shape[0]
+    if x.device.type == "npu" and m:
+        from vllm_omni.platforms.npu.models.vidu_s3 import w4a8_linear as npu_w4a8_linear
+
+        return npu_w4a8_linear(flat, weight, group_scale, channel_scale, inv_smooth).reshape(*x.shape[:-1], n)
     output = torch.empty((m, n), device=x.device, dtype=x.dtype)
     if m:
         with current_omni_platform.device(x.device):

@@ -119,3 +119,12 @@ The text encoder uses the Transformers Qwen3.5 implementation with vLLM
 linear layers. Installing `flash-linear-attention` and `causal-conv1d` speeds up
 its gated delta-rule layers; without them Transformers falls back to PyTorch
 kernels. Prompt embeddings are cached per task string.
+
+### Variable action horizon
+
+The deployments advertise `max_action_horizon: 24` and
+`default_action_horizon: 24`, with `first_action_horizon: 21`. The first
+chunk has 21 actions and subsequent full chunks have 24. OpenPI clients
+should consume the returned array length rather than assume a fixed horizon.
+Custom deployments should replace `action_horizon: 24` with the maximum and
+default fields; `action_horizon` declares an exact length in the shared validator.
