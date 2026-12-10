@@ -230,7 +230,12 @@ class MindIESDFusedMoE(nn.Module):
         self.renormalize = renormalize
         self.route = custom_routing_function
         self.routed_scaling_factor = routed_scaling_factor
-        method = quant_config.get_quant_method(self, prefix) if quant_config is not None else None
+        from vllm_omni.platforms.npu.platform import get_modelslim_layer_quant_type
+
+        if get_modelslim_layer_quant_type(quant_config, prefix) == "W8A8_MXFP8":
+            method = self.create_expert_quant_method("mxfp8", prefix, offline=True)
+        else:
+            method = quant_config.get_quant_method(self, prefix) if quant_config is not None else None
         if method is None:
             method = MindIESDExpertMethod(None, prefix)
         elif not isinstance(method, MindIESDExpertMethod):
