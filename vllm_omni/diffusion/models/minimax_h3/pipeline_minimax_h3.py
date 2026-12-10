@@ -230,6 +230,7 @@ from .vae import (
     MiniMaxH3VideoVAE,
     _load_component_config,
     _VideoVAEPartProxy,
+    resolve_audio_vae_optimized_decode,
     vae_compile_allowed,
 )
 from .vae_mxfp8 import supports_h3_vae_mxfp8_cpu_load
@@ -1213,6 +1214,7 @@ class MiniMaxH3Pipeline(
         if not isinstance(file_backed, bool):
             raise ValueError("minimax_h3_file_backed_offload must be a boolean")
         self._file_backed_offload = file_backed
+        optimize_audio_decode = resolve_audio_vae_optimized_decode(additional_config)
         if (
             service_schedule is not None
             and service_schedule.default
@@ -1639,6 +1641,7 @@ class MiniMaxH3Pipeline(
                 load_device=component_load_device,
                 decode_only=not self.load_vae_encoder,
                 trust_remote_code=od_config.trust_remote_code,
+                optimize_decode=optimize_audio_decode,
             )
             if file_backed:
                 self._file_backed_vae_factories = (video_vae_factory, audio_vae_factory)
