@@ -251,6 +251,12 @@ platforms:
           ar_prefill_admission_min_batch: 4
           ar_prefill_admission_max_wait_ms: 100
       - stage_id: 2
+        # Replica count is a deployment choice, not a model default: this file
+        # keeps two colocated replicas on one device. Measured on one L20X at
+        # duplex C8, four replicas over two cards gave RTF 0.544 against 0.619
+        # here and 0.571 at six (5 runs each), so a host with two free cards
+        # should set `num_replicas: 4` / `devices: "<a>,<a>,<b>,<b>"` in an
+        # overlay. C1 is unaffected (0.251 either way).
         num_replicas: 2
         devices: "0,0"
         gpu_memory_utilization: 0.15
