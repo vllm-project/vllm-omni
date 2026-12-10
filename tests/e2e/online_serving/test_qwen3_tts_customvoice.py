@@ -289,6 +289,7 @@ def test_tts_audio_watermarking(
             "voice": "vivian",
             "stream": stream,
             "watermarking": watermarking,
+            "transcript_escalation_model": "large-v3",
         }
     )
     if stream:
