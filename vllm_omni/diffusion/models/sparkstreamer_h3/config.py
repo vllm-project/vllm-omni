@@ -367,19 +367,19 @@ class SparkStreamerConfig:
             "sparkstreamer_offload_mode": self.offload_mode,
             "sparkstreamer_offload_profile": self.offload_profile,
             "sparkstreamer_offload_min_free": self.offload_min_free,
-            "sparkstreamer_rola_enabled": self.rola_enabled,
-            "sparkstreamer_rola_force_current_block": self.rola_force_current_block,
-            "sparkstreamer_rola_dense_chunks": self.rola_dense_chunks,
             "sparkstreamer_vae_layerwise": self.vae_layerwise,
         }
         if self.rola_enabled:
             overrides.update(
                 {
+                    "sparkstreamer_rola_enabled": True,
                     "sparkstreamer_rola_rank": self.rola_rank,
                     "sparkstreamer_rola_topk_ratio": self.rola_topk_ratio,
                     "sparkstreamer_rola_block_size": self.rola_block_size,
                     "sparkstreamer_rola_provider": self.rola_provider,
                     "sparkstreamer_rola_fallback": self.rola_fallback,
+                    "sparkstreamer_rola_force_current_block": self.rola_force_current_block,
+                    "sparkstreamer_rola_dense_chunks": self.rola_dense_chunks,
                 }
             )
         return overrides

@@ -728,11 +728,12 @@ class _StaticLoRASidecar(nn.Module):
         if reduce_partial and self.count != 1:
             raise ValueError("a row-parallel LoRA sidecar has exactly one factor pair")
         for index, (A, B) in enumerate(factors):
-            self.register_buffer(f"A{index}", A.detach().to(device=device, dtype=torch.bfloat16).contiguous())
-            self.register_buffer(f"B{index}", B.detach().to(device=device, dtype=torch.bfloat16).contiguous())
+            for key, value in ((f"A{index}", A), (f"B{index}", B)):
+                tensor = value.detach().to(device=device, dtype=torch.bfloat16).contiguous()
+                self.register_parameter(key, nn.Parameter(tensor, requires_grad=False))
 
     def forward(self, value: torch.Tensor) -> torch.Tensor:
-        buffers = self._buffers
+        buffers = self._parameters
         value = value.to(buffers["A0"].dtype)
         if self.reduce_partial:
             from vllm.distributed import tensor_model_parallel_all_reduce

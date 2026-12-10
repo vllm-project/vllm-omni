@@ -213,3 +213,26 @@ def test_capture_with_resident_blocks_skips_graph_when_vae_layerwise_hooks_insta
         vae=SimpleNamespace(model=SimpleNamespace(decoder=SimpleNamespace(_sparkar_layerwise_hooks=[object()]))),
     )
     assert vae_mod.capture_with_resident_blocks(decoder, 48, 84) is None
+
+
+def test_to_model_config_overrides_does_not_clobber_trained_rola_contract():
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.sparkstreamer_h3.checkpoint import trained_rola_model_config
+
+    raw = {"sparkstreamer_rola_provider": "triton"}
+    cfg = SparkStreamerConfig.from_model_config(raw)
+    merged = {**raw, **cfg.to_model_config_overrides()}
+    assert "sparkstreamer_rola_enabled" not in merged
+    assert "sparkstreamer_rola_dense_chunks" not in merged
+
+    adapter = SimpleNamespace(
+        rola_contract={
+            "version": "h3-rola.v2",
+            "config": {"topk_ratio": 0.1, "rank": 128, "block_size": 64, "dense_chunks": 2},
+        }
+    )
+    resolved = trained_rola_model_config(merged, adapter)
+    assert resolved["sparkstreamer_rola_enabled"] is True
+    assert resolved["sparkstreamer_rola_dense_chunks"] == 2
+    assert resolved["sparkstreamer_rola_provider"] == "triton"
