@@ -55,6 +55,23 @@ def test_vidu_int8_group_scales(device: torch.device, rows: int, groups: int, gr
     torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.008)
 
 
+@pytest.mark.cpu
+@pytest.mark.parametrize(("rows", "columns"), [(0, 128), (3, 0)])
+def test_vidu_a5_groupwise_int8_empty_output(rows: int, columns: int) -> None:
+    from vllm_omni.platforms.npu.models.vidu_s3 import _a5_groupwise_int8
+
+    groups, group_size = 3, 64
+    quantized = torch.empty((rows, groups, group_size), dtype=torch.int8)
+    activation_scale = torch.empty((rows, groups), dtype=torch.float32)
+    weight = torch.empty((columns, groups, group_size), dtype=torch.int8)
+    weight_scale = torch.empty((columns, groups), dtype=torch.float32)
+    result = torch.empty((rows, columns), dtype=torch.float32)
+
+    _a5_groupwise_int8(quantized, activation_scale, weight, weight_scale, result)
+
+    assert result.shape == (rows, columns)
+
+
 @_shared_devices
 def test_vidu_attention_noncausal(device: torch.device) -> None:
     from vllm_omni.diffusion.models.vidu_s3.layers import vidu_attention
