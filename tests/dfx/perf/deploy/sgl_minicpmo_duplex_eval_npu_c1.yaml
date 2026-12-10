@@ -1,52 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-# Issue 192 NPU duplexEval C1. One inference device: Thinker, Talker, and two
-# Code2Wav replicas all on device 0. pytest num_cards 2 is the VL-7B judge on
-# the second card, not a second model device. This is not the Seed-TTS
-# placement, which puts one Code2Wav on device 1.
-# Physical 910C memory and graph capture for two replicas on one device
-# still have to be confirmed on the host.
-config_cls: MiniCPMOSpeechPipelineConfig
+config_cls: MiniCPMODuplexPipelineConfig
 model_path: openbmb/MiniCPM-o-4_5
-processes:
-  code2wav:
-    num_replicas: 2
-    replica_devices: [0, 0]
+# The native sliding window requires an NHD KV cache. Ascend uses NPUMHATokenToKVPool.
+window:
+  sliding_window_mode: "off"
+speech:
+  enable_chunk_cuda_graph: false
 stages:
-  preprocessing:
-    gpu_memory_fraction: 0.01
-  image_encoder:
-    gpu_memory_fraction: 0.02
-  audio_encoder:
-    gpu_memory_fraction: 0.02
   thinker:
-    gpu: 0
-    gpu_memory_fraction: 0.50
     engine:
       attention_backend: ascend
-      disable_cuda_graph: false
-      enable_torch_compile: false
-      chunked_prefill_size: 8192
-      max_running_requests: 64
-      mem_fraction_static: 0.50
       sampling_backend: pytorch
-      disable_speculative_decoding: true
-      disable_radix_cache: false
+      disable_cuda_graph: true
   talker:
-    gpu: 0
-    gpu_memory_fraction: 0.16
     engine:
       attention_backend: ascend
-      disable_cuda_graph: false
-      enable_torch_compile: false
-      max_running_requests: 64
-      mem_fraction_static: 0.16
       sampling_backend: pytorch
-      disable_speculative_decoding: true
-  code2wav:
-    process: code2wav
-    gpu: 0
-    # Per-replica budget. Device capacity and graph capture require validation.
-    gpu_memory_fraction: 0.12
-    factory:
-      enable_dit_torch_compile: false
-      enable_hift_torch_compile: false
+      disable_cuda_graph: true

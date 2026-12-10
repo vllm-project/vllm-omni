@@ -148,8 +148,7 @@ steps:
       - export BENCHMARK_DIR=tests/dfx/perf/results
       - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minimax-h3-t2va-h100-4/resolved.json --run-level full_model
 
-  # DuplexEval C1 stays unscheduled. The CUDA adapters can be run manually
-  # with an audiovisual Session image; NPU keeps the existing speech adapters.
+  # DuplexEval stays off the weekly schedule. The A3 MiniCPM case is selectable via /ci-npu.
 
   # A3 comparison image. The builder is comparison_image.py; its recipe stays
   # the digest-pinned lmsysorg/sglang:v0.5.23-cann9.1.0-a3 base. --image-only
@@ -220,6 +219,20 @@ steps:
         python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/minicpmo_seed_tts_npu.json --output-dir tests/dfx/perf/results/generated/minicpm-o-seed-tts-c64
         export BENCHMARK_DIR=tests/dfx/perf/results
         python3 -m pytest -o addopts= -s -v --confcutdir=tests/dfx -p tests.helpers.fixtures.pytest_run_args tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minicpm-o-seed-tts-c64/resolved.json --run-level full_model
+        BACKEND_NPU
+
+  - <<: *npu_case
+    label: ":speaker: SGLang-Omni · MiniCPM-o audiovisual DuplexEval · 2 A3 · C1"
+    key: perf-sglang-npu-minicpm-o-duplex-eval-c1
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - |
+        bash -e <<'BACKEND_NPU'
+        source /usr/local/Ascend/ascend-toolkit/set_env.sh
+        set -euo pipefail
+        python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_npu.json --output-dir tests/dfx/perf/results/generated/minicpm-o-duplex-eval-c1
+        export BENCHMARK_DIR=tests/dfx/perf/results
+        python3 -m pytest -o addopts= -s -v --confcutdir=tests/dfx -p tests.helpers.fixtures.pytest_run_args tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minicpm-o-duplex-eval-c1/resolved.json --run-level full_model
         BACKEND_NPU
 
   # NPU Qwen3-Omni Seed-TTS stays unscheduled until sglang-omni / torch_npu can

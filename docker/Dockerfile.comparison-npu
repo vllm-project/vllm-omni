@@ -59,6 +59,7 @@ RUN printf '%s\n' 'numpy>=2' 'scipy>=1.18' > /tmp/comparison-npu-floor.txt \
         "torch==2.14.0+cpu" \
         /tmp/vllm-0.34.0+cpu-cp38-abi3-linux_aarch64.whl \
         -e /opt/vllm-omni \
+        "datasets==3.3.0" \
         "pytest==9.1.0" \
         watchfiles \
         "pydantic-settings==2.14.2" \
@@ -72,6 +73,7 @@ RUN printf '%s\n' 'numpy>=2' 'scipy>=1.18' > /tmp/comparison-npu-floor.txt \
         --index-url https://download.pytorch.org/whl/cpu \
         "torchvision==0.29.0+cpu" \
         "torchaudio==2.11.0+cpu" \
+    && "${VLLM_OMNI_VENV}/bin/python" -c "import av; from datasets import load_dataset" \
     && "${VLLM_OMNI_VENV}/bin/vllm" bench serve --omni --help \
     && rm -f /tmp/comparison-npu-floor.txt /tmp/vllm-0.34.0+cpu-cp38-abi3-linux_aarch64.whl
 ENV PATH="${VLLM_OMNI_VENV}/bin:${PATH}"

@@ -72,16 +72,18 @@ def test_adapter_keeps_source_workload(name):
             [1],
             [15],
         )
-        assert "duplex_busy_rtf" in params["required_duplex_metrics"]
+        assert params["duplex_eval_protocol"] == "sglang-session"
+        assert params["required_duplex_metrics"] == [
+            "duplex_client_rtf",
+            "duplex_client_ttfp_ms",
+            "duplex_client_ttft_ms",
+        ]
+        assert params["duplex_eval_evaluate"] is False
         assert mark["num_cards"] == 2
-        deploy = yaml.safe_load(
-            (resolver.ROOT / "tests/dfx/perf/deploy/sgl_minicpmo_duplex_eval_npu_c1.yaml").read_text(encoding="utf-8")
-        )
-        assert deploy["processes"]["code2wav"] == {"num_replicas": 2, "replica_devices": [0, 0]}
-        assert [deploy["stages"][stage]["gpu"] for stage in ("thinker", "talker", "code2wav")] == [0, 0, 0]
-        assert deploy["stages"]["code2wav"]["process"] == "code2wav"
+        deploy = yaml.safe_load((resolver.ROOT / case["server_params"]["serve_args"]["config"]).read_text())
+        assert deploy["config_cls"] == "MiniCPMODuplexPipelineConfig"
+        assert deploy["speech"]["enable_chunk_cuda_graph"] is False
         assert params["result_metadata"]["inference_devices"] == 1
-        assert params["result_metadata"]["stage2_replicas"] == 2
     elif name == "qwen3-omni":
         assert (params["dataset_name"], params["max_concurrency"], params["num_prompts"]) == ("seed-tts", [64], [1088])
         assert params["omni_isolate_prefix_cache"] is False

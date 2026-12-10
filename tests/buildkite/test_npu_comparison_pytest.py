@@ -18,6 +18,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 ROOT = Path(__file__).resolve().parents[2]
 PIPELINE = ROOT / ".buildkite/cuda/test-sglang-omni.yml"
 NPU_CASE_KEYS = (
+    "perf-sglang-npu-minicpm-o-duplex-eval-c1",
     "perf-sglang-npu-minicpm-o-seed-tts",
     "perf-sglang-npu-qwen3-tts-base-c64",
 )
@@ -28,7 +29,6 @@ CUDA_CASE_KEYS = (
 )
 DROPPED_DUPLEX_KEYS = (
     "perf-sglang-minicpm-o-duplex-eval-c1",
-    "perf-sglang-npu-minicpm-o-duplex-eval-c1",
     "perf-sglang-qwen3-omni-duplex-eval-c1",
     "perf-sglang-npu-qwen3-omni-duplex-eval-c1",
     "perf-sglang-npu-qwen3-omni-seed-tts-c64",

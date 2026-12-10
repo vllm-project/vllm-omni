@@ -104,7 +104,10 @@ stage spans, which SGLang does not expose.
 
 These adapters are manual candidates. The transport was exercised with weekly
 SGLang revision `de9722c40626` on H800. The historical manual image pin
-`137eaa97` still needs a run. CUDA and NPU DuplexEval jobs remain unscheduled.
+`137eaa97` still needs a run. DuplexEval remains outside the weekly schedule.
+For MiniCPM on Ascend A3, select `/ci-npu perf-sglang-npu-minicpm-o-duplex-eval-c1`.
+It replays the same 15 audiovisual samples at C1 using the native Session on
+one inference device. The source reserves two devices and disables judging for C1.
 
 The NPU Qwen3-Omni Seed-TTS adapter stays in the tree, but
 `perf-sglang-npu-qwen3-omni-seed-tts-c64` is not scheduled. talker decode

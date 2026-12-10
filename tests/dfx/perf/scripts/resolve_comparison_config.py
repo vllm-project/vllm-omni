@@ -369,24 +369,15 @@ def _minicpm_direct_projection(source: dict, deploy: dict, target: dict, expecte
             or any("async_chunk" in stages_t[name] or "async_chunk" in engines[name] for name in engines)
         ):
             raise ValueError("NPU MiniCPM placement or engine policy changed; review the adapter")
-    elif layout == "npu-replica2":
+    elif layout == "npu-session":
         if (
-            target.get("config_cls") != "MiniCPMOSpeechPipelineConfig"
-            or target.get("processes") != {"code2wav": {"num_replicas": 2, "replica_devices": [0, 0]}}
-            or target["stages"]["code2wav"].get("process") != "code2wav"
+            target.get("config_cls") != "MiniCPMODuplexPipelineConfig"
+            or target.get("model_path") != server["model"]
             or any(
-                stage.get("gpu", 0) != 0 or (name != "code2wav" and "process" in stage)
-                for name, stage in target["stages"].items()
-            )
-            or target["stages"]["thinker"]["engine"].get("disable_radix_cache") is not False
-            or any(
-                target["stages"][name]["engine"].get("attention_backend") != "ascend"
-                or target["stages"][name]["engine"].get("disable_speculative_decoding") is not True
-                or target["stages"][name]["engine"].get("max_running_requests") != 64
-                for name in ("thinker", "talker")
+                target["stages"][name]["engine"].get("attention_backend") != "ascend" for name in ("thinker", "talker")
             )
         ):
-            raise ValueError("NPU MiniCPM one-card replica placement or engine policy changed")
+            raise ValueError("NPU MiniCPM native Session deployment changed")
     else:
         raise ValueError(f"Unsupported MiniCPM target layout {layout}")
     sampling = stages[1]["default_sampling_params"]
@@ -580,15 +571,15 @@ def _speech_projection(source: dict, spec: dict, target: dict, root: Path) -> tu
     elif profile in {
         "minicpm-o-direct",
         "minicpm-o-direct-npu",
-        "minicpm-o-direct-npu-replica2",
+        "minicpm-o-direct-session-npu",
         "minicpm-o-direct-session",
     }:
         if len(deploy_chain) != 1:
             raise ValueError("MiniCPM direct deploy inheritance needs adapter review")
         if profile == "minicpm-o-direct-session":
             direct_layout = "h100-session"
-        elif profile == "minicpm-o-direct-npu-replica2":
-            direct_layout = "npu-replica2"
+        elif profile == "minicpm-o-direct-session-npu":
+            direct_layout = "npu-session"
         elif profile.endswith("-npu"):
             direct_layout = "npu-one-card"
         else:
@@ -766,7 +757,7 @@ def resolve_comparison_config(adapter_path: str | Path, *, repo_root: Path = ROO
         "minicpm-o-speech-npu",
         "minicpm-o-direct",
         "minicpm-o-direct-npu",
-        "minicpm-o-direct-npu-replica2",
+        "minicpm-o-direct-session-npu",
         "minicpm-o-direct-session",
     }:
         sampling, deploy_evidence = _speech_projection(source, deploy_spec, target, root)

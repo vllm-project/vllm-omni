@@ -51,7 +51,7 @@ def test_minicpm_seed_tts_process_placement(platform, code2wav_devices):
         assert all(config.stage_named(name).engine.attention_backend == "ascend" for name in ("thinker", "talker"))
 
 
-def test_minicpm_duplex_npu_keeps_two_replicas_on_one_device():
+def test_minicpm_duplex_npu_runs_native_session_on_one_device():
     from sglang_omni.config import build_process_topology_plan, build_stage_placement_plan, compile_logical_processes
     from sglang_omni.config.resolver import ConfigResolver
     from sglang_omni.config.sources import sources_from_config_file
@@ -64,8 +64,10 @@ def test_minicpm_duplex_npu_keeps_two_replicas_on_one_device():
     stages, replicas = expand_replica_stages(stages, logical)
     placement = build_stage_placement_plan(config, stages_cfg=stages, replica_instances=replicas.replicas)
     build_process_topology_plan(config, placement, stages_cfg=stages)
-    vocoders = replicas.instances("code2wav")
-    assert [placement.stages[name].gpu_ids for name in vocoders] == [(0,), (0,)]
-    for name in ("thinker", "talker"):
+    assert config.window.sliding_window_mode == "off"
+    assert config.is_realtime_only
+    assert config.realtime_deployment_factory
+    for name in ("perception", "thinker", "talker", "speech"):
         assert placement.stages[name].gpu_ids == (0,)
-    assert all(config.stage_named(name).engine.attention_backend == "ascend" for name in ("thinker", "talker"))
+    for name in ("thinker", "talker"):
+        assert config.stage_named(name).engine.attention_backend == "ascend"
