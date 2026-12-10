@@ -63,6 +63,8 @@ async def test_input_clock_drain_sends_exact_samples(monkeypatch):
 
     monkeypatch.setattr("vllm_omni.benchmarks.duplex.native_units.asyncio.sleep", AsyncMock())
     client = InputClockEvalClient("ws://unused")
+    client.events.add({"type": "input_audio_buffer.speech_started"})
+    client.events.add({"type": "response.created", "response": {"id": "r1"}})
     client.events.note_client_append({"pcm_samples": 16001, "sent_at_s": 1.0, "event_id": "a"})
     samples = 16001
     sent = []
@@ -72,6 +74,8 @@ async def test_input_clock_drain_sends_exact_samples(monkeypatch):
         count = len(base64.b64decode(event["audio"])) // 2
         sent.append(count)
         samples += count
+        if len(sent) == 3:
+            client.events.add({"type": "response.done", "response_id": "r1"})
         client.events.add(
             {"type": "input_audio_buffer.processed", "units": [{"end_ms": samples / 16, "decision": "listen"}]}
         )
@@ -79,5 +83,24 @@ async def test_input_clock_drain_sends_exact_samples(monkeypatch):
     monkeypatch.setattr(client, "send", send)
     monkeypatch.setattr(client, "raise_if_reader_stopped", lambda: None)
     await client.finish_input(timeout_s=2)
-    assert sent == [15999, 16000]
-    assert client.delivery["drain_padding_ms"] == pytest.approx(1999.9375)
+    assert sent == [15999, 16000, 16000]
+    assert client.delivery["drain_padding_ms"] == pytest.approx(2999.9375)
+
+
+@pytest.mark.asyncio
+async def test_native_unit_settle_does_not_wait_for_vad_speech_stop(monkeypatch):
+    from vllm_omni.benchmarks.duplex import omni_duplex_eval_runner as runner
+    from vllm_omni.benchmarks.duplex.native_units import InputClockEvalClient
+    from vllm_omni.benchmarks.duplex_session_inputs import server_turns_pending
+
+    client = InputClockEvalClient("ws://unused")
+    client.events.add({"type": "input_audio_buffer.speech_started"})
+    client.events.add({"type": "response.created", "response": {"id": "r1"}})
+    assert server_turns_pending(client.events.events, include_speech=False)
+    client.events.add({"type": "response.done", "response_id": "r1"})
+    assert server_turns_pending(client.events.events)
+    monkeypatch.setattr(client, "raise_if_reader_stopped", lambda: None)
+    monkeypatch.setattr(runner, "_SERVER_TURN_SETTLE_S", 0)
+    await runner._wait_for_server_turns(client, timeout_s=0.1, include_speech=False)
+    with pytest.raises(TimeoutError):
+        await runner._wait_for_server_turns(client, timeout_s=0.01)

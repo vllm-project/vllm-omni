@@ -567,7 +567,9 @@ def _residual_unit_decided(
     )
 
 
-async def _wait_for_server_turns(client: RealtimeDuplexClient, *, timeout_s: float) -> None:
+async def _wait_for_server_turns(
+    client: RealtimeDuplexClient, *, timeout_s: float, include_speech: bool = True
+) -> None:
     """Wait until no server-detected speech or response is open and turns are quiet."""
     deadline = time.monotonic() + timeout_s
     activity = turn_activity_count(client.events.events)
@@ -577,7 +579,10 @@ async def _wait_for_server_turns(client: RealtimeDuplexClient, *, timeout_s: flo
         current = turn_activity_count(client.events.events)
         if current != activity:
             activity, stable_since = current, time.monotonic()
-        if not server_turns_pending(client.events.events) and time.monotonic() - stable_since >= _SERVER_TURN_SETTLE_S:
+        if (
+            not server_turns_pending(client.events.events, include_speech=include_speech)
+            and time.monotonic() - stable_since >= _SERVER_TURN_SETTLE_S
+        ):
             return
         await asyncio.sleep(0.05)
     raise TimeoutError("Timed out waiting for server-detected turns to finish")
@@ -931,7 +936,11 @@ async def generate_sample(
             try:
                 if session_client is not None:
                     await session_client.finish_input(timeout_s=_drain_timeout_s(prepared.duration))
-                    await _wait_for_server_turns(client, timeout_s=_drain_timeout_s(prepared.duration))
+                    await _wait_for_server_turns(
+                        client,
+                        timeout_s=_drain_timeout_s(prepared.duration),
+                        include_speech=not session_client.native_unit_samples,
+                    )
                     response_done = bool(session_client.native_unit_samples) or client.events.count("response.done") > 0
                 elif server_turns:
                     await _wait_for_server_turns(client, timeout_s=_drain_timeout_s(prepared.duration))

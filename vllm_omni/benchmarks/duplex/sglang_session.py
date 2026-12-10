@@ -132,7 +132,9 @@ class SGLangEvalClient(RealtimeDuplexClient):
                     await self._wait(
                         "sglang.unit.done", unit_id=f"unit_{self.samples_sent // unit - 1}", timeout_s=timeout_s
                     )
-                    if self.samples_sent - clip_samples >= unit and not server_turns_pending(self.events.events):
+                    if self.samples_sent - clip_samples >= unit and not server_turns_pending(
+                        self.events.events, include_speech=False
+                    ):
                         break
                     await asyncio.sleep(
                         max(0, started_at + count / PCM16_SAMPLE_RATE - asyncio.get_running_loop().time())

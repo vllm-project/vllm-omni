@@ -60,7 +60,9 @@ class InputClockEvalClient(RealtimeDuplexClient):
                     return False
 
                 await wait_for_condition(completed, timeout_s=timeout_s, label="input_audio_buffer.processed")
-                if samples - clip_samples >= self.native_unit_samples and not server_turns_pending(self.events.events):
+                if samples - clip_samples >= self.native_unit_samples and not server_turns_pending(
+                    self.events.events, include_speech=False
+                ):
                     break
                 await asyncio.sleep(max(0, started + count / PCM16_SAMPLE_RATE - time.monotonic()))
         self.delivery["drain_padding_ms"] = (samples - clip_samples) * 1000 / PCM16_SAMPLE_RATE
