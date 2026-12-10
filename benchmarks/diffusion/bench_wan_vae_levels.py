@@ -7,7 +7,8 @@ call per level, rotating which level goes first, with L2 flushed before every ca
 every level alike. A call's time is its GPU span: first kernel start to last kernel end, over the device events
 ``torch.profiler`` records for that call. Each level's call is captured as a CUDA graph and the timed calls replay it:
 the call without the host work of launching its kernels one by one. A level whose call does not capture reports it
-and runs eagerly; ``--no-cuda-graph`` times eager calls for every level.
+and runs eagerly; ``--no-cuda-graph`` times eager calls for every level. An eager call's span includes the host work
+per kernel launch, the profiler's own too, which shows where the launching thread is the bottleneck.
 
 A level's peak memory is the most a single call of it allocates above what was allocated before the call: its
 activations and per-call workspaces. Allocated before the call, so not counted: the weights and what the level keeps

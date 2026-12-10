@@ -155,36 +155,36 @@ Requirements and behavior:
   1 min cold for a 720p encode on B200). cuDNN plan choices are saved under
   `$VLLM_CACHE_ROOT/vllm_omni/` (or `~/.cache/vllm_omni/`).
 
-Measured on one B200, Cosmos3-Nano VAE, bf16, with
-`benchmarks/diffusion/bench_wan_vae_levels.py` and `bench_wan_vae_sharded.py`,
-from a working tree based on revision c198445e4 that carried the filter-transform
-and batch-gather changes later committed as 2ae3a3987 (the filter transforms run
-once, at first use; a timed sharded call enters the batch gather but returns at
-its batch-one branch), on the Cosmos3-Nano VAE with checkpoint fingerprint
-1d46cf29b9c7. The models are freed before the fp32 reference loads, outside the
-timed calls. Each level is installed on
-its own copy of the loaded VAE, and the sharded script stops unless the `wino`
-call went through the sharded WinoVae. Software: torch 2.14.0+cu130, diffusers
+Measured on one B200 (host: two Intel Xeon Platinum 8570), Cosmos3-Nano VAE,
+bf16, with `benchmarks/diffusion/bench_wan_vae_levels.py` and
+`bench_wan_vae_sharded.py` at revision 9be1f0c23, on the Cosmos3-Nano VAE with
+checkpoint fingerprint 1d46cf29b9c7. The models are freed before the fp32
+reference loads, outside the timed calls. Each level is installed on its own
+copy of the loaded VAE, and the sharded script stops unless the `wino` call
+went through the sharded WinoVae. Software: torch 2.14.0+cu130, diffusers
 0.42.0, vllm 0.34.0, nvidia-cutlass-dsl 4.8.0, nvidia-cudnn-frontend 1.33.0,
 cuDNN 9.24. Each time is the median of 5 calls (range in parentheses), measured
 as the GPU kernel span, with L2 flushed before each call and the levels
-interleaved in one process. Peak is the most one warmed call allocates above
-what was allocated before it: the resident weights and what the level keeps
-between calls (WinoVae's transformed filters, cuDNN workspaces) are not
-counted. Decode inputs are random latents at the checkpoint's latent
-statistics; encode inputs are random pixels. Encode runs the default 12 frames
-per pass.
+interleaved in one process. Each call is captured as a CUDA graph and the
+timed calls replay it, which is the benchmarks' default. The "`wino`, eager"
+column is the same call made eagerly (`--no-cuda-graph`), the way the server
+calls the VAE. Peak is the most one warmed call allocates above what was
+allocated before it (for a replayed call, what its capture allocated): the
+resident weights and what the level keeps between calls (WinoVae's transformed
+filters, cuDNN workspaces) are not counted. Decode inputs are random latents at
+the checkpoint's latent statistics; encode inputs are random pixels. Encode
+runs the default 12 frames per pass.
 
-| Workload | `channels_last` | `wino` | Speedup | Peak GiB, `channels_last` / `wino` | Rel. L2 vs fp32, `channels_last` / `wino` |
-| --- | --- | --- | --- | --- | --- |
-| Decode 1280x720, 189 frames | 2803 ms (2796-2807) | 1304 ms (1299-1304) | 2.15x | 8.0 / 11.4 | 4.64e-3 / 4.39e-3 |
-| Decode 832x480, 121 frames | 781 ms (779-782) | 369 ms (364-372) | 2.12x | 3.3 / 4.8 | 4.71e-3 / 4.45e-3 |
-| Encode 1280x720, 121 frames | 714 ms (711-718) | 286 ms (281-287) | 2.50x | 3.2 / 10.9 | 6.49e-3 / 4.58e-3 |
+| Workload | `channels_last` | `wino` | Speedup | `wino`, eager | Peak GiB, `channels_last` / `wino` | Rel. L2 vs fp32, `channels_last` / `wino` |
+| --- | --- | --- | --- | --- | --- | --- |
+| Decode 1280x720, 189 frames | 2770 ms (2762-2785) | 1286 ms (1284-1294) | 2.15x | 1294 ms (1289-1297) | 8.0 / 11.5 | 4.64e-3 / 4.39e-3 |
+| Decode 832x480, 121 frames | 774 ms (769-776) | 359 ms (358-364) | 2.15x | 368 ms (364-368) | 3.3 / 4.8 | 4.71e-3 / 4.45e-3 |
+| Encode 1280x720, 121 frames | 704 ms (701-712) | 284 ms (282-290) | 2.48x | 285 ms (284-287) | 3.2 / 10.9 | 6.49e-3 / 4.58e-3 |
 
 `--wino-encode-chunk-frames N` (a multiple of 4; `wino_encode_chunk_frames` in
 a stage config) trades peak memory for speed. This table is from an earlier run
-at revision 6635a3c1d, before the benchmark corrections above; its 12-frame row
-agrees with the rerun (287 vs 286 ms, 10.9 GiB both):
+at revision 6635a3c1d, with eager calls; its 12-frame row agrees with the eager
+column above (287 vs 285 ms, 10.9 GiB both):
 
 | `--wino-encode-chunk-frames`, encode 1280x720, 121 frames | Time | Peak GiB |
 | --- | --- | --- |
@@ -199,14 +199,14 @@ install there). The reference path does not shard encode, so each rank encodes
 the whole video. Peak is rank 0's PyTorch allocations; the symmetric-memory
 halo buffers are allocated outside PyTorch's allocator and are not included.
 
-| Workload | Reference | `wino` sharded | Speedup | Peak GiB, reference / `wino` |
-| --- | --- | --- | --- | --- |
-| Decode 1280x720, 189 frames, `spatial_shard_height` | 3446 ms (3440-3450) | 786 ms (785-791) | 4.38x | 6.2 / 3.9 |
-| Decode 1280x720, 189 frames, `spatial_shard_width` | 3358 ms (3357-3368) | 786 ms (781-788) | 4.27x | 6.1 / 3.9 |
-| Encode 1280x720, 121 frames, `spatial_shard_height` | 712 ms (709-713) | 170 ms (167-178) | 4.20x | 2.6 / 4.0 |
+| Workload | Reference | `wino` sharded | Speedup | `wino` sharded, eager | Peak GiB, reference / `wino` |
+| --- | --- | --- | --- | --- | --- |
+| Decode 1280x720, 189 frames, `spatial_shard_height` | 3434 ms (3433-3439) | 761 ms (753-765) | 4.51x | 785 ms (782-793) | 6.2 / 3.9 |
+| Decode 1280x720, 189 frames, `spatial_shard_width` | 3341 ms (3331-3345) | 762 ms (757-766) | 4.38x | 786 ms (782-790) | 6.1 / 3.9 |
+| Encode 1280x720, 121 frames, `spatial_shard_height` | 703 ms (702-707) | 160 ms (160-162) | 4.38x | 168 ms (168-173) | 2.6 / 4.1 |
 
-Compare the two-GPU `wino` decode (786 ms) with the one-GPU `channels_last`
-decode (2803 ms) for the gain over the fastest configuration without `wino`.
+Compare the two-GPU `wino` decode (761 ms) with the one-GPU `channels_last`
+decode (2770 ms) for the gain over the fastest configuration without `wino`.
 
 ```bash
 # One GPU: the levels side by side
@@ -221,8 +221,27 @@ torchrun --nproc-per-node 2 -m benchmarks.diffusion.bench_wan_vae_sharded \
 Both benchmarks time each call by its GPU span as `torch.profiler` records it.
 By default they capture each call as a CUDA graph (one graph per rank when
 sharded) and time replays of it: the call without the host work of launching
-its kernels one by one. `--no-cuda-graph` times eager calls instead. The tables
-above were measured with eager calls.
+its kernels one by one. `--no-cuda-graph` times eager calls instead.
+
+An eager call depends on how fast the host launches kernels: a sharded decode
+launches about 11,000 per rank. The `wino` decode of 1280x720, 189 frames on
+three hosts, at the same revision and with the same software:
+
+| Host | 1 GPU, CUDA graph | 1 GPU, eager | 2 GPUs, CUDA graph | 2 GPUs, eager | 2 GPUs, eager, no profiler |
+| --- | --- | --- | --- | --- | --- |
+| Two Xeon Platinum 8570, B200 | 1286 ms | 1294 ms | 761 ms | 785 ms | 785 ms |
+| GB200 (two 72-core Grace CPUs), bare metal | 1308 ms | 1338 ms | 854 ms | 1069 ms | 892 ms |
+| GB200, cloud VM | 1157 ms | 1179 ms | 727 ms | 1799 ms | 878 ms |
+
+On the Grace hosts the thread that launches the kernels holds back the eager
+two-GPU decode: by about 4% on bare metal and 21% in the cloud VM (last column
+against the CUDA graph column). The profiler's own work per launch adds to the
+span the benchmark reports there. The last column is the same eager call timed
+by wall clock with no profiler attached (median of 20). Compare columns within a row,
+not rows: the boards differ in power limit and clock. During the one-GPU
+decode the B200 draws about 980 W of its 1000 W limit at an SM clock of about
+1450 MHz, the bare-metal GB200 about 1090 W of 1200 W at a fixed 1200 MHz, and
+the GB200 in the cloud VM about 1150 W of 1200 W at about 1520 MHz.
 
 ## Cosmos3 encoder
 

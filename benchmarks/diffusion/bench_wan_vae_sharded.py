@@ -11,7 +11,8 @@ peak memory is the most one call allocates on rank 0 above what was allocated be
 Each level's call is captured as a CUDA graph on every rank and the timed calls replay it: the call without the
 host work of launching its kernels one by one. A level whose call does not capture on every rank reports it and runs
 eagerly on all of them; ``--no-cuda-graph`` times eager calls for every level. A captured level's peak is its
-capture's, the allocations every replay reuses, and its output is a replay's.
+capture's, the allocations every replay reuses, and its output is a replay's. An eager call's span includes the host
+work per kernel launch, the profiler's own too, which shows where the launching thread is the bottleneck.
 
     torchrun --nproc-per-node 2 -m benchmarks.diffusion.bench_wan_vae_sharded --model /path/to/Cosmos3-Nano \\
         --split height --op decode --size 1280x720 --frames 189
