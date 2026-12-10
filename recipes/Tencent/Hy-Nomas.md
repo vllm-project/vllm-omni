@@ -296,7 +296,7 @@ disconnect releases the session and discards the withheld tail.
 Use the experimental `vllm.video.timeline.v1` WebSocket subprotocol to
 generate one segment at a time and undo the most recently committed segment.
 The session uses BF16 with `recent` history and the bounded CPU archive.
-Use the AR engine and a single diffusion stage replica. In a copy of
+Use the AR diffusion runner and a single diffusion stage replica. In a copy of
 `vllm_omni/deploy/hy_nomas_ar_recent.yaml`, set both
 `step_execution: false` and `streaming_output: false`. Set
 `ar_enable_undo: true` in `custom_pipeline_args`, and set positive
