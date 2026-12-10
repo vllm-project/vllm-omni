@@ -547,12 +547,16 @@ def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
         task="editing",
         extra_overrides={"reference_image_paths": [str(portrait)], "backbone_resolution": "384"},
     )
-    pipeline.run(build_payload(batch, "editing"), _Group(0, {}))
+    digest = pipeline_vidu_s3.file_digest
+    pipeline.run(build_payload(batch, "editing", digest=digest), _Group(0, {}))
 
     # Preset 384 at the 640x360 source is 512x288 for the eight frames plus the
     # VAE grid padding frame; the 3:4 reference is one 336x448 image.
     assert encoded["source"] == [(1, 3, 9, 288, 512)]
     assert encoded["reference"] == [(1, 3, 1, 448, 336)]
+
+    pipeline.run(build_payload(batch, "editing", probe=pipeline.probe_source, digest=digest), _Group(0, {}))
+    assert len(encoded["source"]) == 1 and len(encoded["reference"]) == 1
 
 
 @dataclass(frozen=True)
@@ -1044,3 +1048,86 @@ def test_an_encoder_that_fails_to_start_waits_for_the_last_collective(tmp_path, 
         assert encoders[0].pushed == 3 and encoders[0].aborted
     else:
         assert str(errors[0]) == "can't start new thread"
+
+
+def test_conditioning_cache_keeps_recent_results_per_kind():
+    cache = pipeline_vidu_s3.ConditioningCache(capacity=2)
+    calls: list[tuple] = []
+
+    def build(key):
+        calls.append(key)
+        return "/".join(key)
+
+    def get(*key):
+        return cache.get(key[0], lambda: key[1:], lambda: build(key))
+
+    assert get("text", "a") == "text/a"
+    assert get("text", "b") == "text/b"
+    assert get("audio", "a") == "audio/a"
+    assert get("audio", "b") == "audio/b"
+    assert get("text", "a") == "text/a"
+    assert get("text", "c") == "text/c"
+    assert get("text", "b") == "text/b"
+    assert calls == [("text", "a"), ("text", "b"), ("audio", "a"), ("audio", "b"), ("text", "c"), ("text", "b")]
+
+
+def test_conditioning_cache_of_size_zero_keeps_nothing():
+    cache = pipeline_vidu_s3.ConditioningCache(capacity=0)
+    calls: list[str] = []
+
+    def key():
+        calls.append("key")
+        return ("a",)
+
+    def build():
+        calls.append("build")
+        return "a"
+
+    assert cache.get("text", key, build) == "a"
+    assert cache.get("text", key, build) == "a"
+    assert calls == ["build", "build"]
+    assert cache.entries == {}
+
+
+@pytest.mark.parametrize(
+    ("variant", "parallel", "capacity"),
+    [
+        ("avatar-mini", None, 4),
+        ("avatar-pro", DiffusionParallelConfig(tensor_parallel_size=4), 0),
+    ],
+)
+def test_conditioning_cache_size_default_follows_the_variant(tmp_path, variant, parallel, capacity):
+    pipeline = ViduS3Pipeline(od_config=_config_for(tmp_path, variant, parallel))
+    assert pipeline.conditioning.capacity == capacity
+
+
+@pytest.mark.parametrize("value", [-1, True, "4"])
+def test_pipeline_rejects_an_invalid_conditioning_cache_size(od_config, value):
+    od_config.model_config["conditioning_cache_size"] = value
+    with pytest.raises(ValueError, match="conditioning_cache_size must be a non-negative integer"):
+        ViduS3Pipeline(od_config=od_config)
+
+
+def test_payload_carries_one_digest_per_media_file(tmp_path):
+    digests: list[Path] = []
+    probed: list[str | None] = []
+
+    def digest(path: Path) -> str:
+        digests.append(path)
+        return f"sha-{path.name}"
+
+    def probe(path, frame_limit, source_digest):
+        probed.append(source_digest)
+        return 640, 360, 8
+
+    avatar = build_payload(_batch(tmp_path, task="avatar"), "avatar", digest=digest)
+    assert avatar["digests"] == {avatar["image_path"]: f"sha-{Path(avatar['image_path']).name}"}
+
+    digests.clear()
+    editing = build_payload(_batch(tmp_path, task="editing"), "editing", probe=probe, digest=digest)
+    media = [editing["video_path"], *editing["reference_image_paths"]]
+    assert list(editing["digests"]) == media
+    assert [str(path) for path in digests] == media
+    assert probed == [editing["digests"][editing["video_path"]]]
+
+    assert build_payload(_batch(tmp_path, task="editing"), "editing")["digests"] == {}
