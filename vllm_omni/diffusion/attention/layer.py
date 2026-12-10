@@ -457,10 +457,29 @@ def _is_nvidia_cuda() -> bool:
     return current_omni_platform.is_cuda() and torch.version.hip is None
 
 
+def _strict_ulysses_overlap(layer, strategy, query, use_paged_attention, *, allow_npu=False):
+    if strategy.name != "ulysses" or use_paged_attention or layer.use_ring or layer._has_custom_attention:
+        return False
+    if getattr(layer, "_explicit_cross_contract", False):
+        return False
+    if getattr(strategy, "_scatter_idx", None) != 2 or getattr(strategy, "_gather_idx", None) != 1:
+        return False
+    sp_group = getattr(strategy, "_sp_group", None)
+    if sp_group is None or sp_group.ring_world_size != 1 or sp_group.ulysses_world_size <= 1:
+        return False
+    if get_ulysses_mode(default="strict") != "strict":
+        return False
+    if allow_npu and query.device.type == "npu":
+        return True
+    return getattr(strategy, "_ulysses_a2a_permute", False) and query.is_cuda and _is_nvidia_cuda()
+
+
 # Smallest per-peer slice (bytes) worth cutting out of one head chunk on NPU. Splitting the exchange
 # multiplies the collective count, and HCCL charges a fixed ~0.2 ms per collective on the measured
 # HCCS domain, so below this crossover the added fixed cost exceeds what the overlap can hide.
 _NPU_OVERLAP_MIN_CHUNK_BYTES = 3 << 20
+
+_NPU_OVERLAP_AUTO_CHUNKS = 2
 
 
 def _stream_capture_active(device_type: str) -> bool:
@@ -1095,6 +1114,7 @@ class Attention(nn.Module):
             return self._forward_schedule_compile_boundary(query, key, value, attn_metadata)
         if torch.compiler.is_compiling() and (
             self._uses_hsdp_compile_boundary()
+            or getattr(getattr(self, "parallel_strategy", None), "head_policy", None) is not None
             or getattr(getattr(self, "parallel_strategy", None), "_ulysses_a2a_permute", False)
         ):
             return self._forward_parallel_compile_boundary(query, key, value, attn_metadata)
@@ -1354,22 +1374,11 @@ class Attention(nn.Module):
     def _ulysses_ce_overlap_chunks(self, strategy, query, key, value, attn_metadata, use_paged_attention) -> int:
         """Chunk count for the overlapped strict-Ulysses path (copy engine on CUDA, chunked HCCL on NPU),
         or 0 when it does not apply."""
-        chunks = int(getattr(strategy, "ce_overlap_chunks", 0))
-        if chunks <= 0 or strategy.name != "ulysses" or use_paged_attention or self.use_ring:
+        auto = bool(getattr(strategy, "auto_head_overlap", False)) and query.device.type == "npu"
+        chunks = _NPU_OVERLAP_AUTO_CHUNKS if auto else int(getattr(strategy, "ce_overlap_chunks", 0))
+        if chunks <= 0 or not _strict_ulysses_overlap(self, strategy, query, use_paged_attention, allow_npu=True):
             return 0
-        if getattr(self, "_explicit_cross_contract", False):
-            return 0
-        if not getattr(strategy, "_ulysses_a2a_permute", False) and query.device.type != "npu":
-            # On CUDA the gate is the copy-engine exchange; the NPU runner does its own permute and
-            # only needs plain HCCL.
-            return 0
-        if getattr(strategy, "_scatter_idx", None) != 2 or getattr(strategy, "_gather_idx", None) != 1:
-            return 0
-        sp_group = getattr(strategy, "_sp_group", None)
-        if sp_group is None or sp_group.ring_world_size != 1 or sp_group.ulysses_world_size <= 1:
-            return 0
-        if get_ulysses_mode(default="strict") != "strict":
-            return 0
+        sp_group = strategy._sp_group
         if query.dim() != 4 or query.shape[0] != 1 or key.shape != query.shape or value.shape != query.shape:
             return 0
         if query.shape[2] % (sp_group.ulysses_world_size * chunks):
@@ -1381,29 +1390,50 @@ class Attention(nn.Module):
             per_peer = query.shape[1] * (query.shape[2] // (sp_group.ulysses_world_size * chunks)) * query.shape[3]
             if per_peer * query.element_size() < _NPU_OVERLAP_MIN_CHUNK_BYTES:
                 return 0
-        elif query.is_cuda and _is_nvidia_cuda():
-            pass
-        else:
-            return 0
         if _stream_capture_active(query.device.type):
             # Both runners keep host-side state that a replayed graph would not advance.
             return 0
-        if self._has_custom_attention:
-            return 0
         if any(x.dtype != query.dtype or x.stride(-1) != 1 or x.stride(-2) != x.shape[-1] for x in (query, key, value)):
             return 0
-        if attn_metadata is not None and (
-            attn_metadata.attn_mask is not None
-            or attn_metadata.joint_query is not None
-            or attn_metadata.joint_key is not None
-            or attn_metadata.joint_attn_mask is not None
-            or attn_metadata.cross_query_mask is not None
-            or attn_metadata.full_attn_spans is not None
-            or "gate_compress" in attn_metadata.extra
-            or "minimax_h3_reference_kv_post_parallel" in attn_metadata.extra
-            or REFERENCE_ISOLATION in attn_metadata.extra
-        ):
-            return 0
+        if attn_metadata is not None:
+            joint_q = attn_metadata.joint_query
+            joint_k = attn_metadata.joint_key
+            joint_v = attn_metadata.joint_value
+            joint_supplied = joint_q is not None or joint_k is not None or joint_v is not None
+            if (
+                attn_metadata.attn_mask is not None
+                or attn_metadata.joint_attn_mask is not None
+                or attn_metadata.cross_query_mask is not None
+                or "gate_compress" in attn_metadata.extra
+                or "minimax_h3_reference_kv_post_parallel" in attn_metadata.extra
+                or REFERENCE_ISOLATION in attn_metadata.extra
+            ):
+                return 0
+            if joint_supplied:
+                if query.device.type != "npu":
+                    return 0
+                if joint_q is None or joint_k is None or joint_v is None:
+                    return 0
+                if attn_metadata.joint_strategy != "front" or attn_metadata.full_attn_spans is None:
+                    return 0
+                prefix_rows = joint_q.shape[1]
+                world = sp_group.ulysses_world_size
+                if prefix_rows <= 0 or joint_q.shape[0] != 1:
+                    return 0
+                if (
+                    joint_q.shape[2] != query.shape[2]
+                    or joint_k.shape[2] != query.shape[2]
+                    or joint_v.shape[2] != query.shape[2]
+                ):
+                    return 0
+                spans = attn_metadata.full_attn_spans
+                if len(spans) != 1 or len(spans[0]) != 1:
+                    return 0
+                start, end = spans[0][0]
+                if start != prefix_rows or end != prefix_rows + query.shape[1] * world:
+                    return 0
+            elif attn_metadata.full_attn_spans is not None:
+                return 0
         return chunks
 
     @torch.compiler.disable
@@ -1428,6 +1458,7 @@ class Attention(nn.Module):
             tuple(query.shape),
             query.dtype,
             chunks,
+            0 if attn_metadata is None or attn_metadata.joint_query is None else attn_metadata.joint_query.shape[1],
         )
         exact = VERDICTS.get(verdict_key)
         if exact is not None:
@@ -1466,7 +1497,12 @@ class Attention(nn.Module):
     def _forward_ulysses_ce_overlap(self, strategy, query, key, value, attn_metadata, chunks: int) -> torch.Tensor:
         from vllm_omni.diffusion.attention.parallel.ulysses_ce_overlap import run_ulysses_ce_overlap
 
+        auto = bool(getattr(strategy, "auto_head_overlap", False)) and query.device.type == "npu"
         attn_metadata = self._with_kv_cache_dtype(attn_metadata)
+        joint_q = attn_metadata.joint_query if attn_metadata is not None else None
+        joint_k = attn_metadata.joint_key if attn_metadata is not None else None
+        joint_v = attn_metadata.joint_value if attn_metadata is not None else None
+        joint_kv = (joint_k, joint_v) if joint_q is not None and joint_k is not None and joint_v is not None else None
         output = run_ulysses_ce_overlap(
             strategy._ulysses_pg,
             query,
@@ -1474,7 +1510,15 @@ class Attention(nn.Module):
             value,
             lambda q, k, v: self._run_local_attention(q, k, v, attn_metadata),
             chunks=chunks,
+            auto=auto,
+            joint_kv=joint_kv,
         )
+        if joint_q is not None and joint_k is not None and joint_v is not None:
+            prefix_rows = joint_q.shape[1]
+            causal = torch.ones(prefix_rows, prefix_rows, dtype=torch.bool, device=joint_q.device).tril()
+            prefix_meta = AttentionMetadata(attn_mask=causal.view(1, 1, prefix_rows, prefix_rows))
+            prefix_out = self._run_local_attention(joint_q, joint_k, joint_v, prefix_meta)
+            return torch.cat([prefix_out, output], dim=1)
         # The runner reuses its output buffer on the next call, so model code gets its own copy.
         return output.clone()
 
@@ -1568,6 +1612,19 @@ class Attention(nn.Module):
             output = try_distributed_sparse_attention(self, query, key, value, attn_metadata)
             if output is not None:
                 return output
+
+        policy = getattr(strategy, "head_policy", None)
+        if (
+            policy is not None
+            and not torch.compiler.is_compiling()
+            and isolation is None
+            and not strategy._use_sync
+            and _strict_ulysses_overlap(self, strategy, query, use_paged_attention)
+        ):
+            result = policy.try_run(strategy, self, query, key, value, attn_metadata)
+            if result is not None:
+                return result
+
         chunks = self._ulysses_ce_overlap_chunks(strategy, query, key, value, attn_metadata, use_paged_attention)
         if chunks:
             output = self._ulysses_ce_overlap_or_none(strategy, query, key, value, attn_metadata, chunks)

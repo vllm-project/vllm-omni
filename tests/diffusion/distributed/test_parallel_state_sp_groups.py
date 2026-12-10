@@ -300,14 +300,33 @@ def test_tensor_dict_broadcast_preserves_subgroup_source(rank, monkeypatch):
     assert torch.equal(result["payload"], torch.full((2,), 7.0))
 
 
-@pytest.mark.parametrize("mode,chunks,a5", [(None, 7, True), (2, 7, True), (3, 0, True), (3, 7, True), (3, 7, False)])
-def test_a5_aiv_native_overlap_is_rejected_before_group_creation(monkeypatch, mode, chunks, a5):
+@pytest.mark.parametrize(
+    "mode,chunks,a5,rejected",
+    [
+        (None, 7, True, False),
+        (2, 7, True, False),
+        (3, 0, True, False),
+        (3, 7, True, True),
+        (3, 7, False, False),
+        (None, "auto", True, False),
+        (2, "auto", True, False),
+        (3, "auto", True, True),
+        (3, "auto", False, False),
+    ],
+)
+def test_a5_aiv_native_overlap_is_rejected_before_group_creation(monkeypatch, mode, chunks, a5, rejected):
     from vllm_omni.platforms import npu
 
     monkeypatch.setattr(omni_parallel_state.current_omni_platform, "is_npu", lambda: True)
     monkeypatch.setattr(npu, "is_a5", lambda _device: a5)
-    if mode == 3 and chunks > 0 and a5:
+    if rejected:
         with pytest.raises(ValueError, match="not performance-qualified"):
             omni_parallel_state.validate_hccl_overlap_config(mode, chunks, torch.device("cpu"))
     else:
         omni_parallel_state.validate_hccl_overlap_config(mode, chunks, torch.device("cpu"))
+
+
+@pytest.mark.parametrize("chunks", [0, 7, "auto"])
+def test_hccl_overlap_admission_keeps_non_npu_platforms(monkeypatch, chunks):
+    monkeypatch.setattr(omni_parallel_state.current_omni_platform, "is_npu", lambda: False)
+    omni_parallel_state.validate_hccl_overlap_config(3, chunks, torch.device("cpu"))

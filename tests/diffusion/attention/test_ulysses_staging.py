@@ -14,7 +14,7 @@ from vllm_omni.platforms import current_omni_platform
 pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "H100"}, num_cards=1)]
 
 
-@pytest.mark.parametrize("widths", [(16,), (8, 8), (4, 4, 4, 4)])
+@pytest.mark.parametrize("widths", [(1, 15), (5, 11), (8, 8)])
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("query_prefix", [False, True])
 def test_prompt_lengths_reuse_staging_kernel(monkeypatch, widths, rank, query_prefix):

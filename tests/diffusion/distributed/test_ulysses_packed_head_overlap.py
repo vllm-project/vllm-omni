@@ -34,7 +34,8 @@ def _worker(rank, init_method, world):
         native = UlyssesParallelAttention(group, 2, 1, False, ulysses_a2a_permute=True)
         heads, dim = 56, 128
         local_heads = heads // world
-        widths = tuple(chunks for chunks in (1, 2, 4) if local_heads % chunks == 0)
+        widths: tuple[tuple[int, ...], ...] = tuple((h, local_heads - h) for h in range(1, local_heads // 2 + 1))
+        widths += ((1, local_heads - 2, 1), (4, local_heads - 8, 4))
         impl = FlashAttentionImpl(num_heads=local_heads, head_size=dim, softmax_scale=dim**-0.5, causal=False)
         checks, exact, exact_unsplit = 0, 0, 0
         with torch.inference_mode():
@@ -121,7 +122,7 @@ def _check_full_size_reduction(group, device, rank, world):
     heads, dim = 56, 128
     local_heads = heads // world
     impl = FlashAttentionImpl(num_heads=local_heads, head_size=dim, softmax_scale=dim**-0.5, causal=False)
-    widths = 2
+    widths = (2, local_heads - 4, 2)
     for rows, padding in ((2064, 19), (3096, 28)):
         total, valid = rows * world, rows * world - padding
         cu = torch.tensor([0, valid, total], dtype=torch.int32, device=device)

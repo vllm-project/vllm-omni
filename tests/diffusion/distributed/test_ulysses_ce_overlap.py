@@ -33,7 +33,7 @@ def _attention(q, k, v):
     return torch.cat(heads, dim=2)
 
 
-def _check_uniform_prefix(group, device, rank):
+def _check_uneven(group, device, rank):
     from vllm_omni.diffusion.attention.parallel.ulysses_ce_overlap import CEOverlapUlysses
 
     plan = CEOverlapUlysses(group.ulysses_group, device=device)
@@ -50,7 +50,7 @@ def _check_uniform_prefix(group, device, rank):
         kv = [torch.cat((p, x) if front else (x, p), dim=1) for p, x in zip(prefix, (k, v))]
         expected = _attention(q, *kv)[:, rank * s : (rank + 1) * s]
         prepared = []
-        for widths in (1, 2, 4):
+        for widths in ((1, 7), (1, 6, 1), (2, 6), (2, 4, 2), (3, 5), (4, 4)):
             p = CEOverlapUlysses(group.ulysses_group, device=device)
             p._configure(s, h, d, widths, packed.dtype, prefix=prefix[0].shape[1], front=front)
             prepared.append(p)
@@ -121,7 +121,7 @@ def _worker(rank, init_method, world_size=2):
                         actual, expected, rtol=0, atol=0, msg=lambda m: f"{seq=} {heads=} {chunks=}: {m}"
                     )
                     checks += 1
-            _check_uniform_prefix(group, device, rank)
+            _check_uneven(group, device, rank)
             _check_local_failure_keeps_existing_plan(group, device, rank)
             _check_joint_query(group, device, rank)
             _check_prepared_prefix(group, device, rank)
@@ -177,7 +177,7 @@ def _check_joint_query(group, device, rank):
             expected = strategy.post_attention(kernel(q, k, v), ctx).clone()
             from vllm_omni.diffusion.attention.parallel.ulysses_ce_overlap import CEOverlapUlysses
 
-            for widths in (1, 2, 4):
+            for widths in ((1, 7), (3, 5), (4, 4)):
                 plan = CEOverlapUlysses(group.ulysses_group, device=device)
                 plan._configure(s, h, d, widths, packed.dtype, prefix=krows, query_prefix=qrows, front=front)
                 for scale in (1.0, 0.5, -1.0):
@@ -228,7 +228,7 @@ def _check_prepared_prefix(group, device, rank):
         True,
         ("piecewise", tuple(tuple(tuple(span) for span in row) for row in spans)),
     )
-    choices = (1, 2, 4)
+    choices = ((1, 7), (3, 5), (4, 4), (2, 4, 2))
     plans = [hp.prepare_plan(signature, widths, device, group.ulysses_group, group.cpu_group) for widths in choices]
     function = partial(FlashAttentionImpl._flash_varlen_wrapper, attn_func=flash_attn_varlen_func)
 
@@ -256,7 +256,7 @@ def _check_local_failure_keeps_existing_plan(group, device, rank):
 
     inputs = tuple(torch.randn(1, 128, 16, 128, device=device, dtype=torch.bfloat16) for _ in range(3))
     key = (2, tuple(map(hp.tensor_spec, inputs)), (), None, None, 128**-0.5, False, None)
-    plan = hp.prepare_plan(key, 1, device, group.ulysses_group, group.cpu_group)
+    plan = hp.prepare_plan(key, (8,), device, group.ulysses_group, group.cpu_group)
     expected = plan.run(*inputs, None).clone()
     configure = CEOverlapUlysses._configure
 
@@ -269,7 +269,7 @@ def _check_local_failure_keeps_existing_plan(group, device, rank):
 
     with patch.object(CEOverlapUlysses, "_configure", fail_one):
         with pytest.raises(PreparationError, match="injected local plan allocation failure"):
-            hp.prepare_plan(key, 2, device, group.ulysses_group, group.cpu_group)
+            hp.prepare_plan(key, (4, 4), device, group.ulysses_group, group.cpu_group)
     torch.testing.assert_close(plan.run(*inputs, None), expected, rtol=0, atol=0)
-    replacement = hp.prepare_plan(key, 2, device, group.ulysses_group, group.cpu_group)
+    replacement = hp.prepare_plan(key, (4, 4), device, group.ulysses_group, group.cpu_group)
     torch.testing.assert_close(replacement.run(*inputs, None), expected, rtol=1e-2, atol=5e-3)

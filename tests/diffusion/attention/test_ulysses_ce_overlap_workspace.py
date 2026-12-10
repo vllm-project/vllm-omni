@@ -114,6 +114,21 @@ def test_a2a_permute_teardown_releases_the_runners(fake_runtime, monkeypatch):
     assert events == ["sync"]
 
 
+def test_partition_views_share_allocation_without_connect_or_sync(fake_runtime):
+    allocations, events = fake_runtime
+    runner = _configure((384, 32, 2))
+    before = list(events)
+    views = [runner.partition_view((h, 16 - h)) for h in range(1, 9)]
+    assert len(allocations) == 1 and events == before
+    for plan in views:
+        assert plan.alloc is runner.alloc and plan.handle is runner.handle
+        assert plan.epoch is runner.epoch
+        assert plan.t_in is runner.t_in and plan.ev_attn is runner.ev_attn
+        assert plan.output.data_ptr() == runner.output.data_ptr()
+        assert plan.out_off == runner.out_off
+    assert runner.widths == (8, 8)
+
+
 def test_graph_flags_batch_all_peers_and_keep_eager_epochs_separate(fake_runtime, monkeypatch):
     submissions = []
 
@@ -162,9 +177,8 @@ def test_graph_input_dependencies_share_workspace_lifetime(fake_runtime, monkeyp
     runner = _configure((128, 32, 4))
     events = tuple(runner.ev_input_ready)
     assert len(events) == 3
-    for chunks in (2, 4, 1):
-        runner._configure(128, 32, 128, chunks, torch.bfloat16)
-        view = runner
+    for widths in ((1, 7), (3, 5), (1, 6, 1), (8,)):
+        view = runner.partition_view(widths)
         assert view.ev_input_ready is runner.ev_input_ready
         assert tuple(view.ev_input_ready) == events
 
@@ -172,11 +186,11 @@ def test_graph_input_dependencies_share_workspace_lifetime(fake_runtime, monkeyp
 def test_nearby_prefix_lengths_do_not_reallocate_or_synchronize(fake_runtime):
     allocations, events = fake_runtime
     runner = _configure((128, 16, 2))
-    runner._configure(128, 16, 128, 2, torch.bfloat16, prefix=1024, query_prefix=1024)
+    runner._configure(128, 16, 128, (1, 7), torch.bfloat16, prefix=1024, query_prefix=1024)
     allocation, count = runner.alloc, len(allocations)
     events.clear()
     for length in range(1025, 1041):
-        runner._configure(128, 16, 128, 2, torch.bfloat16, prefix=length, query_prefix=length)
+        runner._configure(128, 16, 128, (1, 7), torch.bfloat16, prefix=length, query_prefix=length)
         assert runner.alloc is allocation
     assert len(allocations) == count and not events
     payload = runner.out_off + runner.output_table.numel() * runner.output_table.element_size()
@@ -211,7 +225,7 @@ def test_packed_preparation_reuses_output_but_keeps_document_lengths(fake_runtim
     assert first.output.data_ptr() == second.output.data_ptr()
     assert first.cu.tolist() == [0, 239, 256]
     assert second.cu.tolist() == [0, 237, 256]
-    groups = first.outputs((7, 7, 7, 7))
+    groups = first.outputs((4, 20, 4))
     assert all(group.is_contiguous() for group in groups)
     assert sum(group.numel() for group in groups) == first.output.numel()
     assert groups[1].data_ptr() == groups[0].data_ptr() + groups[0].numel() * groups[0].element_size()
@@ -227,7 +241,7 @@ def test_packed_preparation_reuses_output_but_keeps_document_lengths(fake_runtim
     assert runner.packed_output is allocation
 
 
-@pytest.mark.parametrize("widths, expected_splits", [((8,), 0), ((4, 4), 1), ((2, 2, 2, 2), 1)])
+@pytest.mark.parametrize("widths, expected_splits", [((8,), 0), ((4, 4), 1), ((1, 6, 1), 1)])
 def test_prefix_single_group_preserves_native_split_k(widths, expected_splits):
     from vllm_omni.diffusion.attention.parallel.head_overlap.piecewise import PrefixAttention
 
@@ -261,7 +275,7 @@ def test_packed_direct_output_owns_disjoint_rows_and_columns(fake_runtime, monke
     previous_bytes = runner.out_off + runner.output_table.numel() * runner.output_table.element_size()
     previous_bytes += runner.packed_output.numel() * runner.packed_output.element_size()
     runner.packed_output = None
-    runner._configure(128, 56, 128, 4, torch.bfloat16, direct_output=True)
+    runner._configure(128, 56, 128, (4, 20, 4), torch.bfloat16, direct_output=True)
     prepared = packed.prepare_packed_attention(key, runner)
     payload = runner.out_off + runner.output_table.numel() * runner.output_table.element_size()
     assert payload == previous_bytes
@@ -272,10 +286,8 @@ def test_packed_direct_output_owns_disjoint_rows_and_columns(fake_runtime, monke
     assert runner.output.is_contiguous()
     assert runner.peer_output_rows == (0, 128)
     runner.output_table.fill_(-1)
-    for chunks in (4, 2):
-        runner._configure(128, 56, 128, chunks, torch.bfloat16, direct_output=True)
-        view = runner
-        widths = runner.widths
+    for widths in ((4, 20, 4), (3, 25)):
+        view = runner.partition_view(widths)
         assert view.direct_output and view.output.data_ptr() == runner.output.data_ptr()
         outputs = prepared.outputs(widths)
         for index, output in enumerate(outputs):
@@ -299,7 +311,7 @@ def test_direct_output_rejects_replicated_and_permuted_layouts(fake_runtime, kwa
 @pytest.mark.parametrize("front", [False, True])
 def test_joint_query_views_cover_prefix_and_target_without_copy_out(fake_runtime, front):
     runner = _configure((127, 32, 2))
-    runner._configure(127, 32, 128, 2, torch.bfloat16, prefix=19, query_prefix=11, front=front)
+    runner._configure(127, 32, 128, (1, 15), torch.bfloat16, prefix=19, query_prefix=11, front=front)
     assert runner.output.shape == (1, 138, 32, 128)
     assert runner.output_image.shape == (1, 127, 32, 128)
     assert runner.output_joint.shape == (1, 11, 32, 128)
@@ -309,6 +321,5 @@ def test_joint_query_views_cover_prefix_and_target_without_copy_out(fake_runtime
         assert [x.shape[1] for x in qkv] == [265, 273, 273]
         assert [x.shape[1] for x in local] == [127, 127, 127]
         assert [x.shape[1] for x in replicated] == [11, 19, 19]
-    runner._configure(127, 32, 128, 4, torch.bfloat16, prefix=19, query_prefix=11, front=front)
-    view = runner
+    view = runner.partition_view((3, 13))
     assert view.query_prefix == 11 and view.output.data_ptr() == runner.output.data_ptr()

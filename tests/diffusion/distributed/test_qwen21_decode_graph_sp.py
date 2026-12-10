@@ -4,18 +4,22 @@
 
 import gc
 from contextlib import ExitStack
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
+import torch.distributed as dist
 
 from tests.helpers.mark import hardware_marks
+from vllm_omni.diffusion.attention.parallel.head_overlap import head_policy
 from vllm_omni.diffusion.compile import regionally_compile
 from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec, DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed import a2a_permute
 from vllm_omni.diffusion.distributed.parallel_state import (
     destroy_distributed_env,
+    get_sp_group,
     init_distributed_environment,
     initialize_model_parallel,
 )
@@ -30,6 +34,19 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res
 
 
 def _worker(rank, init_method, mode):
+    frozen = isinstance(mode, str) and mode.startswith("frozen")
+    adaptive = mode == "auto" or frozen
+    if frozen:
+        chunks = int(mode.removeprefix("frozen"))
+
+        class FixedPolicy(head_policy.HeadPolicy):
+            def choose(self, facts):
+                from vllm_omni.diffusion.attention.parallel.head_overlap.head_select import HeadPlan
+
+                widths = None if facts.query_prefix_rows else (facts.heads // facts.n // chunks,) * chunks
+                return HeadPlan(widths, "fixed test control")
+
+        setattr(head_policy, "HeadPolicy", FixedPolicy)
     device = torch.device("cuda", rank)
     current_omni_platform.set_device(device)
     torch.set_num_threads(1)
@@ -40,7 +57,9 @@ def _worker(rank, init_method, mode):
             enforce_eager=False,
             cuda_graph_persistent_decode=True,
             parallel_config=DiffusionParallelConfig(
-                ulysses_degree=2, ulysses_a2a_backend="copy_engine", ulysses_overlap_chunks=mode
+                ulysses_degree=2,
+                ulysses_a2a_backend="copy_engine",
+                ulysses_overlap_chunks="auto" if adaptive else mode,
             ),
             diffusion_attention_config=AttentionConfig(default=AttentionSpec(backend="FLASH_ATTN")),
         )
@@ -67,6 +86,10 @@ def _worker(rank, init_method, mode):
                 else:
                     parameter.normal_(std=0.02)
         apply_sequence_parallel(model, SequenceParallelConfig(ulysses_degree=2), model._sp_plan)
+        pipeline = SimpleNamespace(transformer=model, _dit_modules=("transformer",))
+        if adaptive:
+            head_policy.configure_head_overlap(pipeline)
+            assert pipeline._head_overlap_policies
         regionally_compile(model, backend="eager")
         manager = model._decode_graph_manager
         assert manager is not None and manager.eligible() and manager.sequence_parallel
@@ -106,17 +129,36 @@ def _worker(rank, init_method, mode):
                         inputs["timestep"].mul_(0.9)
                         actual = run(inputs, cache).clone()
                     layout = tuple(inputs["img_shapes"][0])
-                    entry = next((e for key, e in manager.entries.items() if key[3] == layout and e is not None))
+                    entry = next(e for key, e in manager.entries.items() if key[3] == layout and e is not None)
                     assert entry.graph is not None and entry.replays > 1
-                    assert entry.captures == 1 and entry.keep_alive
-                    before = (len(python_blocks), entry.captures, entry.replays)
+                    if not adaptive:
+                        assert entry.captures == 1 and entry.keep_alive
+                    before = len(python_blocks), entry.captures, entry.replays
+                    policy = next(iter(getattr(pipeline, "_head_overlap_policies", ())), None)
+                    if policy is not None:
+                        plans = dict(policy.layouts)
                     actual = run(inputs, cache).clone()
-                    assert (len(python_blocks), entry.captures, entry.replays) == (before[0], before[1], before[2] + 1)
+                    assert (len(python_blocks), entry.captures, entry.replays) == (
+                        before[0],
+                        before[1],
+                        before[2] + 1,
+                    )
+                    if policy is not None:
+                        assert plans == policy.layouts
                 expected = run(inputs, cache, use_graph=False)
-                torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.005)
+                torch.testing.assert_close(actual, expected, rtol=1e-2, atol=5e-3)
                 assert torch.isfinite(actual).all()
+                if adaptive:
+                    policy = pipeline._head_overlap_policies[0]
+                    choices = [(key, plan.widths if plan is not None else None) for key, plan in policy.layouts.items()]
+                    peers = [None, None]
+                    dist.all_gather_object(peers, choices, group=get_sp_group().cpu_group)
+                    assert peers[0] == peers[1]
+                    if frozen:
+                        assert any(widths is not None and len(widths) == chunks for _, widths in choices)
                 print(
-                    f"Qwen SP2 graph mode={mode} rank={rank} request={request}: captures={entry.captures} replays={entry.replays}",
+                    f"Qwen SP2 graph mode={mode} rank={rank} request={request}: "
+                    f"captures={entry.captures} replays={entry.replays}",
                     flush=True,
                 )
                 model._request_geometry_owner = None
@@ -124,6 +166,7 @@ def _worker(rank, init_method, mode):
                 del cache
                 gc.collect()
                 manager.release_idle_entries()
+
             manager.clear()
             constructor = decode_graph.QwenImage21DecodeGraphEntry
 
@@ -142,11 +185,12 @@ def _worker(rank, init_method, mode):
             assert torch.isfinite(output).all()
         hook.remove()
     finally:
+        head_policy.clear()
         a2a_permute.clear_a2a_permute_workspaces()
         destroy_distributed_env()
 
 
-@pytest.mark.parametrize("mode", [0, 2, 4])
+@pytest.mark.parametrize("mode", [0, 2, 4, "auto", "frozen1", "frozen2", "frozen4"])
 def test_sp_decode_graph_replay(tmp_path, monkeypatch, mode):
     if torch.accelerator.device_count() < 2:
         pytest.skip("Requires two scheduler-allocated GPUs")

@@ -84,6 +84,40 @@ LoRA generation changes invalidate those graphs. Request-owned text-mask
 validation reuses only the same tensor identity and mutation version, using a
 weak reference and the existing immutable inference-prefix contract.
 
+### Kernel-aware head partition selection
+
+The strict Ulysses `auto` setting shares one static policy across a DiT component.
+At model load, synthetic FA3, transfer and local-copy measurements fit a cost
+model for the current GPU, Ulysses world size, dtype and head dimension. The
+installed persistent kernel supplies tile geometry. Held-out whole-plan
+measurements validate native and predicted split plans; excessive residuals or
+reversed gains keep that model untrusted. All ranks receive one finalized
+profile. Initial CUDA support is homogeneous SM90, BF16, d=128 and pure Ulysses
+on two or four ranks. Unsupported profiles retain a single head group.
+
+Selection uses actual logical Q/KV lengths, physical rows and head geometry.
+Kernel and transport costs are evaluated once per legal width, then a pipeline
+makespan model ranks ordered pairs and triples, including asymmetric triples.
+The bounded set retains uniform two/four-way controls and at most eight splits.
+A split must beat the same executor's one-group reference by the configured
+minimum predicted gain (default 5%). Validation residual determines trust; it
+is not a confidence interval on the latency difference.
+
+There are no CUDA online attention trials or per-request partition negotiations.
+Eager warmup prepares the selected plan before capture. The bounded sixteen-layout
+resource cache includes actual lengths, strides, metadata and softmax scale.
+Capacity eviction retires graphs before releasing their buffers. A cache miss
+does not prevent metadata selection. Unsupported replicated query-prefix and
+piecewise schedules retain one image-head group; KV-only prefixes are modeled
+with their actual lengths. Different lengths prepare distinct layouts and
+cannot replay one captured graph. Generic denoise graph support remains unchanged.
+
+Calibration creates an explicit capture stream after each callback's resources
+are prepared, avoiding aliases from recycling the default capture stream.
+The NPU HCCL adapter retains its separate first-layout online selection; it does
+not use the CUDA startup cost model. Uneven widths preserve each rank's original
+head assignment and sum to the global head count divided by Ulysses world size.
+
 ## Safe-change guide
 
 Test topology validation, single-rank execution, affected parallel modes,
