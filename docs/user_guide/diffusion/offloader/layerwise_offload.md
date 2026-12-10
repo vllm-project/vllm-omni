@@ -42,32 +42,6 @@ vllm serve Wan-AI/Wan2.2-T2V-A14B-Diffusers \
   --diffusion-offload-config '{"mode":"layer","components":["dit"]}'
 ```
 
-## Optional AdaLN cache
-
-Ordinary DiT layerwise offload supports `--enable-adaln-cache` (default off),
-`--adaln-cache-max-gib` (25 GiB per device) and `--adaln-cache-reserve-gib`
-(8 GiB free after allocation). Python/stage fields use the corresponding
-underscore names. Model offload, distributed LO and encoder-only selections
-reject the cache option. A5 rejects cache admission before allocation.
-
-```bash
-vllm serve /path/to/model --omni --enable-layerwise-offload \
-  --enable-adaln-cache --adaln-cache-max-gib 25 --adaln-cache-reserve-gib 8
-```
-
-When the Ascend worker supports CPU binding, an enabled AdaLN cache with
-MindIE-SD CP2×U8 selects NUMA-local binding by default. An explicit
-`additional_config.enable_cpu_binding` setting takes precedence. Automatic
-binding preserves incoming affinity if topology or binding is unavailable.
-
-
-Cached AdaLN weights and scales retain their loaded dtype/stride. Budget,
-telemetry or copy failures leave ordinary LO available. The reserve is a
-startup check; it does not bound future activation/VAE memory. MiniMax-H3's
-non-block final projection weight and scale retain their existing residency.
-Selection, rollback and hook exclusion are specified in the
-[layerwise offload design](../../../design/feature/offloader/layerwise_offload.md).
-
 ## Component selection
 
 Add `dit`, `text_encoder`, or both to the `components` list. Omitting
@@ -135,31 +109,3 @@ offload consume the same `OffloadPlan` metadata.
 - Setup consolidates and pins block parameters, increasing cold-start time.
 - Performance depends on block compute time and host-to-device bandwidth;
   lightweight blocks may not hide transfers.
-
-## NPU CPU binding
-
-Set `additional_config={"enable_cpu_binding": true}` to bind each NPU worker
-and its existing threads to permitted CPUs on its device's PCIe NUMA node.
-`false` preserves incoming affinity; explicit `true` reports binding failure.
-The DCMI adapter supports both legacy and Ascend 950 APIs and reordered device
-visibility. Binding is independent of sparse precision and does not enable LO.
-
-```bash
-vllm serve /path/to/model --omni \
-  --additional-config '{"enable_cpu_binding":true}'
-```
-
-Local spawned workers inherit locality before Torch imports; the launching
-thread restores its affinity after startup, including failed starts. Worker
-initialization and loading bind existing thread pools within their individual
-CPU limits. IRQ affinity and process-wide page migration are unchanged.
-Omit `enable_cpu_binding` to preserve the default placement. Consider enabling
-it when host work and NPU transfers are running on different NUMA nodes. At
-startup with `VLLM_LOGGING_LEVEL=DEBUG`, check the worker affinity messages for
-the physical device, NUMA node, and the actual allowed CPUs. A5 uses explicit
-binding with layerwise offload and AdaLN residency disabled.
-
-`additional_config.hccl_expansion_mode` optionally selects the engine for
-Ulysses and AllGather-KV groups: `2` for AICPU or `3` for AIV. Omit it to keep
-the runtime's HCCL default. Use the same configuration on all ranks and check
-the group creation debug logs for the effective override.

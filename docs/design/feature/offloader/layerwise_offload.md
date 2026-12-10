@@ -45,43 +45,8 @@ Non-block state of a selected DiT or text encoder remains device resident.
 Unselected components, VAEs, and declared resident modules are not streamed by
 this backend.
 
-## Optional static AdaLN residency
-
-`enable_adaln_cache` is a default-off option for ordinary DiT layerwise offload.
-Configuration, stage transport and CLI preserve the requested cache limit
-and free-memory reserve. The backend selects materialized parameters and
-buffers within AdaLN-named DiT modules after loading/quantization; selection
-does not depend on attention precision or a device generation.
-
-Cache preparation copies every selected tensor with its recorded dtype and
-stride before rebinding any model storage. Budget, memory-query, or copy
-failure rolls back cache-owned state and leaves ordinary LO available.
-MiniMax-H3's non-block final AdaLN projection weight and scale are excluded
-from the cache; the current checkpoint retains the original 101-tensor scope.
-Selected tensors are excluded from both sides of the hook ring and from
-materialization probes, so a cached tensor cannot hide missing streamed
-weights. Other block weights continue to use the original hook protocol.
-
-On disable, streamed weights return to their recorded original devices and
-cache-owned tensors return to their original storage. Shutdown also restores
-cache-owned storage without materializing all streamed blocks. A startup free-memory
-reserve cannot guarantee that arbitrary future requests or VAE execution
-will fit; this policy does not provide an automatic generation retry.
-
 ## Invariants and limitations
 
-- Before loading NPU weights for cached MindIE-SD U8 x CP2 execution on 16
-  devices, the diffusion loader selects allowed CPUs from the device's actual
-  PCIe NUMA topology. Native Omni and SD8 do not trigger this automatic policy.
-  `additional_config.enable_cpu_binding` overrides the automatic
-  policy. An explicit false preserves incoming affinity; explicit true
-  requires successful binding. The local multiprocessing executor narrows its
-  launching thread while starting each worker, so the fresh interpreter inherits
-  local CPUs before importing Torch. The parent thread is restored after every
-  start, including failed starts. Binding also runs before device initialization and
-  again before loading, covering existing worker thread pools without
-  widening their individual CPU limits. This changes worker CPU placement only;
-  cache ownership, tensor layout, restoration and the hook ring are unchanged.
 - Each offloaded tensor has one pinned host backing store.
 - Parameter identity is preserved when storage is rebound.
 - Blocks with heterogeneous shapes and dtypes use their recorded metadata;
