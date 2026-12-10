@@ -210,7 +210,7 @@ def _extract_polyphase_upsample(up: nn.Module) -> tuple[torch.Tensor, torch.Tens
     pad_right = getattr(up, "pad_right", None)
     if not all(isinstance(v, int) for v in (pad, pad_left, pad_right)):
         return None
-    if pad < 0 or pad_left < 11 or pad_right < 1:
+    if pad < 0 or pad_left < 11 or pad_right < 1 or pad_left != pad_right:
         return None
     if pad_left + pad_right != 4 * pad + 10:
         return None
