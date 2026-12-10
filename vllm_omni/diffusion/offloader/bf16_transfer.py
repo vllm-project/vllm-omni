@@ -33,6 +33,15 @@ def _exponents(words: np.ndarray):
     return exp, base, mask
 
 
+def _header(backing: torch.Tensor, block_count: int):
+    data = backing.numpy()
+    return (
+        data[: 4 * block_count].view(np.int32),
+        data[4 * block_count : 5 * block_count],
+        data[5 * block_count :],
+    )
+
+
 def pack_bf16(weights: torch.Tensor, *, pin_memory: bool = True) -> torch.Tensor | None:
     if sys.byteorder != "little" or weights.dtype != torch.bfloat16 or weights.device.type != "cpu":
         return None
@@ -48,11 +57,9 @@ def pack_bf16(weights: torch.Tensor, *, pin_memory: bool = True) -> torch.Tensor
     if byte_count >= weights.numel() * 2:
         return None
     backing = torch.empty(byte_count, dtype=torch.uint8, device="cpu", pin_memory=pin_memory)
-    data = backing.numpy()
-    offsets = data[: 4 * block_count].view(np.int32)
-    bases = data[4 * block_count : 5 * block_count]
-    compact = data[5 * block_count : 5 * block_count + compressed_size].reshape(compressed, BLOCK * 3 // 2)
-    raw = data[5 * block_count + compressed_size :].reshape(raw_count, BLOCK * 2)
+    offsets, bases, payload_buf = _header(backing, block_count)
+    compact = payload_buf[:compressed_size].reshape(compressed, BLOCK * 3 // 2)
+    raw = payload_buf[compressed_size:].reshape(raw_count, BLOCK * 2)
 
     block_begin = compact_begin = raw_begin = 0
     for chunk in _blocks(words):
@@ -82,10 +89,7 @@ def pack_bf16(weights: torch.Tensor, *, pin_memory: bool = True) -> torch.Tensor
 def restore_bf16(packed: torch.Tensor, count: int) -> torch.Tensor:
     """Rebuild the exact host master when the offload hook is removed."""
     block_count = (count + BLOCK - 1) // BLOCK
-    data = packed.numpy()
-    offsets = data[: 4 * block_count].view(np.int32)
-    bases = data[4 * block_count : 5 * block_count]
-    payload = data[5 * block_count :]
+    offsets, bases, payload = _header(packed, block_count)
     output = torch.empty(block_count * BLOCK, dtype=torch.bfloat16, device="cpu")
     words = output.view(torch.uint16).numpy().reshape(block_count, BLOCK)
     column = np.arange(BLOCK, dtype=np.int32)

@@ -6,8 +6,7 @@ import pytest
 import torch
 
 from tests.helpers.mark import hardware_marks
-from vllm_omni.diffusion.models.minimax_h3.image_vae import MiniMaxH3ImageVAE, _assemble_tiles
-from vllm_omni.platforms import current_omni_platform
+from vllm_omni.diffusion.models.minimax_h3.image_vae import MiniMaxH3ImageVAE
 
 pytestmark = [
     pytest.mark.core_model,
@@ -86,20 +85,3 @@ def test_concurrent_graph_replicas_match_eager_at_release_width():
     assert len(next(iter(vae._decode_graphs.entries.values()))) > 1
     for replay in replays:
         assert torch.equal(replay, eager)
-
-
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_fused_image_vae_tile_blending_matches_eager(dtype):
-    if not current_omni_platform.is_cuda():
-        pytest.skip("The fused tile blender requires NVIDIA CUDA")
-
-    from vllm_omni.diffusion.models.minimax_h3.image_vae_cuda_assembly import assemble_image_vae_tiles
-
-    torch.manual_seed(18)
-    device = current_omni_platform.get_torch_device()
-    tiles = [[torch.randn(2, 3, 1, 48, 64, device=device, dtype=dtype) for _ in range(3)] for _ in range(3)]
-    y_overlap = [16, 24]
-    x_overlap = [20, 32]
-    expected = _assemble_tiles(tiles, y_overlap, x_overlap)
-    actual = assemble_image_vae_tiles(tiles, y_overlap, x_overlap)
-    assert torch.equal(actual, expected)

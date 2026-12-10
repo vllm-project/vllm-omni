@@ -28,7 +28,6 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from safetensors.torch import load_file
 from torch import nn
-from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_omni.diffusion.distributed.utils import sync_stage_errors
@@ -347,12 +346,37 @@ def _blend(a: torch.Tensor, b: torch.Tensor, extent: int, dim: int) -> torch.Ten
 
 
 def _assemble_tiles(rows: list[list[torch.Tensor]], y_overlap: Sequence[int], x_overlap: Sequence[int]) -> torch.Tensor:
-    last_row, last_col = len(rows) - 1, len(rows[0]) - 1
+    ny, nx = len(rows), len(rows[0])
+    first = rows[0][0]
+    if ny * nx == 1:
+        return first
+    if all(tile.shape == first.shape for row in rows for tile in row):
+        th, tw = first.shape[-2:]
+        orig = torch.stack([tile for row in rows for tile in row]).view(ny, nx, *first.shape)
+        grid = orig.clone()
+        # The release blends vertically before horizontally, each against the unblended neighbor.
+        for i, raw_oy in enumerate(y_overlap, start=1):
+            oy = min(th, raw_oy)
+            if oy > 0:
+                pos = torch.arange(oy, device=first.device, dtype=first.dtype).view(-1, 1)
+                grid[i, :, ..., :oy, :] = orig[i - 1, :, ..., th - oy :, :] * (1 - pos / oy) + orig[
+                    i, :, ..., :oy, :
+                ] * (pos / oy)
+        for j, raw_ox in enumerate(x_overlap, start=1):
+            ox = min(tw, raw_ox)
+            if ox > 0:
+                pos = torch.arange(ox, device=first.device, dtype=first.dtype)
+                grid[:, j, ..., :, :ox] = orig[:, j - 1, ..., :, tw - ox :] * (1 - pos / ox) + grid[
+                    :, j, ..., :, :ox
+                ] * (pos / ox)
+        cols = torch.cat([grid[i, :, ..., : th - (y_overlap[i] if i < ny - 1 else 0), :] for i in range(ny)], dim=-2)
+        return torch.cat([cols[j, ..., :, : tw - (x_overlap[j] if j < nx - 1 else 0)] for j in range(nx)], dim=-1)
+
+    last_row, last_col = ny - 1, nx - 1
     height = sum(row[0].shape[-2] - (y_overlap[i] if i < last_row else 0) for i, row in enumerate(rows))
     width = sum(tile.shape[-1] - (x_overlap[j] if j < last_col else 0) for j, tile in enumerate(rows[0]))
-    output = rows[0][0].new_empty((*rows[0][0].shape[:-2], height, width))
+    output = first.new_empty((*first.shape[:-2], height, width))
     y_offset = 0
-    # The release blends vertically before horizontally.
     for i, row in enumerate(rows):
         row_height = row[0].shape[-2] - (y_overlap[i] if i < last_row else 0)
         x_offset = 0
@@ -454,17 +478,6 @@ class MiniMaxH3ImageVAE(nn.Module):
         columns = len(x_idx)
         rows = [outputs[row * columns : (row + 1) * columns] for row in range(len(y_idx))]
         if latent_in:
-            if (
-                tile_batch_size > 1
-                and HAS_TRITON
-                and current_omni_platform.is_cuda()
-                and rows[0][0].is_cuda
-                and rows[0][0].dtype in (torch.bfloat16, torch.float32)
-                and len(outputs) > 1
-            ):
-                from .image_vae_cuda_assembly import assemble_image_vae_tiles
-
-                return assemble_image_vae_tiles(rows, y_overlap, x_overlap)
             return _assemble_tiles(rows, y_overlap, x_overlap)
         return _assemble_tiles(rows, [o // ratio for o in y_overlap], [o // ratio for o in x_overlap])
 

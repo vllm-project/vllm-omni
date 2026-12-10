@@ -1128,12 +1128,7 @@ class MiniMaxH3DiTModel(nn.Module):
                     parameter.missing_param_init = "error"
         self.vsa_gates_enabled = True
 
-    def prefill_adaln_projections(
-        self,
-        timestep_groups: Iterable[torch.Tensor],
-        *,
-        extra_timestep_groups: Iterable[torch.Tensor] = (),
-    ) -> tuple[MiniMaxH3AdalnStep, ...]:
+    def prefill_adaln_projections(self, timestep_groups: Iterable[torch.Tensor]) -> tuple[MiniMaxH3AdalnStep, ...]:
         """Fill missing projections and prepare exact cache inputs for an image request."""
         if (
             self.training
@@ -1155,18 +1150,7 @@ class MiniMaxH3DiTModel(nn.Module):
         )
         embeddings = {step.digest: step.embedding for step in steps}
         if self.adaln_cache.online_checkpoint:
-            device_type = steps[0].embedding.device.type
-            if any(not self.adaln_cache.has_online_plan(step.digest, device_type) for step in steps):
-                extra_list = [self.time_embedder(timesteps) for timesteps in extra_timestep_groups]
-                if extra_list:
-                    extra_host = torch.cat([embedding.flatten() for embedding in extra_list]).cpu()
-                    for embedding, host in zip(
-                        extra_list,
-                        extra_host.split([embedding.numel() for embedding in extra_list]),
-                        strict=True,
-                    ):
-                        embeddings.setdefault(tensor_digest(host.reshape(embedding.shape)), embedding)
-                self.adaln_cache.prefill_online_plans(embeddings)
+            self.adaln_cache.prefill_online_plans(embeddings)
             return steps
         for layer in (*self.blocks, self.final_layer):
             check_request_cancellation()
@@ -1293,6 +1277,7 @@ class MiniMaxH3DiTModel(nn.Module):
         diffusers_weights = getattr(self, "_diffusers_weights", False)
         qkv_parts: dict[str, set[str]] = {}
         source_names: set[str] = set()
+        skipped_adaln = projection_names(self.arch.num_layers) if self.adaln_cache.online_checkpoint else frozenset()
         for name, loaded_weight in weights:
             layout = "plain"
             if diffusers_weights:
@@ -1318,7 +1303,7 @@ class MiniMaxH3DiTModel(nn.Module):
             if param is None:
                 if diffusers_weights:
                     raise ValueError(f"Diffusers H3 weight has no model parameter: {name}")
-                if self.adaln_cache.online_checkpoint and name in projection_names(self.arch.num_layers):
+                if name in skipped_adaln:
                     continue
                 logger.warning("Skipping MiniMax H3 weight not present in model: %s", name)
                 continue

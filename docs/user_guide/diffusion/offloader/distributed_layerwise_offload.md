@@ -201,10 +201,9 @@ requires eval and no-grad mode.
 
 For the CUDA image VAE, set `minimax_h3_vae_decode_tile_batch_size` in
 `--additional-config` to batch decoder tiles per rank. The default is 1.
-Larger batches use eager decode and fuse the overlap blend for supported tile
-grids. Larger batches can increase peak activation memory. Reference image
-encoding keeps a batch size of 1 to preserve the reference latent. The
-single-GPU 2048×2048 profile on L20X uses these options together:
+Larger batches use eager decode and can increase peak activation memory.
+Reference image encoding keeps a batch size of 1 to preserve the reference
+latent. The single-GPU 2048×2048 profile on L20X uses these options together:
 
 ```bash
 --additional-config '{"minimax_h3_vae_decode_tile_batch_size":128,"minimax_h3_reuse_refined_text":true}'

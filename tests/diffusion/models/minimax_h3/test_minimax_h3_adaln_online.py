@@ -70,12 +70,7 @@ def test_online_checkpoint_adaln_matches_dense_and_drops_weights(tmp_path):
     save_file(weights, str(tmp_path / "model.safetensors"))
 
     cache = MiniMaxH3RuntimeAdalnCache(online_checkpoint=True)
-    cache.bind_online_checkpoint(
-        tmp_path,
-        num_layers=arch.num_layers,
-        block_out_features=block_out,
-        final_out_features=final_out,
-    )
+    cache.bind_online_checkpoint(tmp_path, num_layers=arch.num_layers)
 
     online_projs = {
         f"blocks.{layer}.adaln_proj": MiniMaxH3AdalnProj(
@@ -120,7 +115,7 @@ def test_online_checkpoint_adaln_matches_dense_and_drops_weights(tmp_path):
 
     # clear() drops cached plan tensors but retains checkpoint binding for lazy rebuild.
     cache.clear()
-    assert not cache.has_online_plan("t2i", "cpu")
+    assert not cache._online_plans
     cache.prepare(t_t2i, digest="t2i")
     for name, (w, b, mod, exp) in refs.items():
         expected = _dense_ref(t_t2i, w, b, mod, exp, arch.hidden_size)

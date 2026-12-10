@@ -65,8 +65,6 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
         self._sidecar_plan: int | None = None
         self._online_weight_files: tuple[str, ...] = ()
         self._online_num_layers: int = 0
-        self._online_block_width: int = 0
-        self._online_final_width: int = 0
         self._online_plans: dict[tuple[str, Any], dict[str, torch.Tensor]] = {}
 
     def clear(self) -> None:
@@ -76,14 +74,7 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
         self._sidecar_plan = None
         self._online_plans.clear()
 
-    def bind_online_checkpoint(
-        self,
-        weights_dir: str | Path,
-        *,
-        num_layers: int,
-        block_out_features: int,
-        final_out_features: int,
-    ) -> None:
+    def bind_online_checkpoint(self, weights_dir: str | Path, *, num_layers: int) -> None:
         """Bind native safetensors files used to stream AdaLN projections on demand."""
         root = Path(weights_dir)
         files = sorted(str(p) for p in root.glob("*.safetensors"))
@@ -100,11 +91,6 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
             )
         self._online_weight_files = tuple(files)
         self._online_num_layers = num_layers
-        self._online_block_width = block_out_features
-        self._online_final_width = final_out_features
-
-    def has_online_plan(self, digest: str, device_type: str) -> bool:
-        return (digest, self._numerical_settings(device_type)) in self._online_plans
 
     def prefill_online_plans(self, embeddings: Mapping[str, torch.Tensor]) -> None:
         """Stream AdaLN weights one layer at a time from safetensors to build missing GPU plans."""
@@ -113,8 +99,7 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
         if not self._online_weight_files:
             raise RuntimeError("MiniMax H3 online AdaLN checkpoint files were not bound before forward")
 
-        first = next(iter(embeddings.values()))
-        device = first.device
+        device = next(iter(embeddings.values())).device
         num_key = self._numerical_settings(device.type)
         missing = [
             (digest, embedding)
@@ -142,6 +127,10 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
             (digest, torch.nn.functional.silu(embedding).to(dtype=torch.bfloat16)) for digest, embedding in missing
         ]
         built: dict[str, dict[str, torch.Tensor]] = {digest: {} for digest, _ in silu_inputs}
+        prefixes = [
+            *(f"blocks.{layer}.adaln_proj.linear" for layer in range(self._online_num_layers)),
+            "final_layer.adaln_proj.linear",
+        ]
 
         with ExitStack() as stack:
             handles = [
@@ -150,34 +139,24 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
             ]
             index = {key: handle for handle in handles for key in handle.keys()}
 
-            def read_shard(tensor_name: str, out_features: int) -> torch.Tensor:
+            def read_shard(tensor_name: str) -> torch.Tensor:
                 handle = index[tensor_name]
                 if tp_size == 1:
                     tensor = handle.get_tensor(tensor_name)
                 else:
-                    shard = out_features // tp_size
+                    tensor_slice = handle.get_slice(tensor_name)
+                    shard = tensor_slice.get_shape()[0] // tp_size
                     start = tp_rank * shard
-                    tensor = handle.get_slice(tensor_name)[start : start + shard]
+                    tensor = tensor_slice[start : start + shard]
                 return tensor.to(device=device, dtype=torch.bfloat16)
 
-            def project(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
-                out = torch.nn.functional.linear(x, weight, bias)
-                return tensor_model_parallel_all_gather(out) if tp_size > 1 else out
-
-            for layer in range(self._online_num_layers):
-                prefix = f"blocks.{layer}.adaln_proj.linear"
-                weight = read_shard(f"{prefix}.weight", self._online_block_width)
-                bias = read_shard(f"{prefix}.bias", self._online_block_width)
+            for prefix in prefixes:
+                weight = read_shard(f"{prefix}.weight")
+                bias = read_shard(f"{prefix}.bias")
                 for digest, x in silu_inputs:
-                    built[digest][prefix] = project(x, weight, bias)
+                    out = torch.nn.functional.linear(x, weight, bias)
+                    built[digest][prefix] = tensor_model_parallel_all_gather(out) if tp_size > 1 else out
                 del weight, bias
-
-            prefix = "final_layer.adaln_proj.linear"
-            weight = read_shard(f"{prefix}.weight", self._online_final_width)
-            bias = read_shard(f"{prefix}.bias", self._online_final_width)
-            for digest, x in silu_inputs:
-                built[digest][prefix] = project(x, weight, bias)
-            del weight, bias
 
         for digest, plan_tensors in built.items():
             self._online_plans[(digest, num_key)] = plan_tensors
