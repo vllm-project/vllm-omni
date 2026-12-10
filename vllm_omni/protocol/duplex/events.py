@@ -413,6 +413,22 @@ class DuplexRawEvent(RealtimeEvent):
         return {"type": self.type, "event_id": self.event_id, "event": wire_value(self.details)}
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class VideoDelta(ResponseScopedEvent):
+    """Tier 3: Streaming video chunk metadata (and optional base64 payload when not on binary lane)."""
+
+    wire_type = "response.output_video.delta"
+    optional_wire_fields = frozenset({"delta", "applied_event_ids", "metadata"})
+    format: str = "m4s"
+    fps: float = 24.0
+    frame_start: int = 0
+    num_frames: int = 0
+    chunk_index: int = 0
+    delta: str | None = None
+    applied_event_ids: tuple[str, ...] | None = None
+    metadata: Mapping[str, object] | None = None
+
+
 def error_event(
     code: str,
     message: str,
@@ -483,6 +499,7 @@ __all__ = [
     "SessionStats",
     "Speak",
     "TurnEvent",
+    "VideoDelta",
     # Bases and helpers shared with the Tier 1 surface.
     "DuplexEvent",
     "REALTIME_ERROR_TYPES_BY_CODE",

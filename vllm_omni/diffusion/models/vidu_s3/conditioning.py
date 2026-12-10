@@ -24,6 +24,7 @@ import math
 import shutil
 import subprocess
 from collections.abc import Sequence
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -128,15 +129,17 @@ def _iter_pyav_24fps_frames(path: Path, frame_limit: int | None):
         raise OSError(f"Could not decode Editing source video {resolved}: {exc}") from exc
 
 
-def probe_editing_source(path: Path, frame_limit: int | None) -> tuple[int, int, int]:
+def probe_editing_source(path: Path, frame_limit: int | None, *, max_frames: int | None = None) -> tuple[int, int, int]:
     """Probe an Editing source at 24 fps: ``(width, height, frames)``.
 
-    Counts at most ``frame_limit`` frames, or the whole source when it is ``None``.
+    Counts at most ``frame_limit`` frames, or the whole source when it is ``None``
+    (stopping after ``max_frames + 1`` frames when ``max_frames`` is set).
     """
+    read_limit = frame_limit if frame_limit is not None else (max_frames + 1 if max_frames is not None else None)
     if shutil.which("ffmpeg") is None:
         frames = 0
         dims: tuple[int, int] | None = None
-        for frame in _iter_pyav_24fps_frames(path, frame_limit):
+        for frame in _iter_pyav_24fps_frames(path, read_limit):
             if dims is None:
                 dims = (int(frame.width), int(frame.height))
             frames += 1
@@ -146,7 +149,7 @@ def probe_editing_source(path: Path, frame_limit: int | None) -> tuple[int, int,
         return dims[0], dims[1], frames
 
     records = (
-        read_video(path, EDITING_FPS, frame_limit, ["-c:v", "wrapped_avframe", "-f", "framecrc"])
+        read_video(path, EDITING_FPS, read_limit, ["-c:v", "wrapped_avframe", "-f", "framecrc"])
         .decode("ascii")
         .splitlines()
     )
@@ -184,6 +187,12 @@ def canvas_size(side: float, aspect: float) -> tuple[int, int]:
     return max(16, round(height * aspect / 16) * 16), max(16, round(height / 16) * 16)
 
 
+def editing_canvas_size(side: float, width: int, height: int) -> tuple[int, int]:
+    """Fit the native Editing canvas by rounding each scaled axis down."""
+    scale = math.sqrt(side * side / (width * height))
+    return max(1, int(width * scale / 16)) * 16, max(1, int(height * scale / 16)) * 16
+
+
 def load_image(
     path: str | Path,
     size: tuple[int, int] | None = None,
@@ -196,12 +205,24 @@ def load_image(
     dimensions; callers that need the model canvas pass it explicitly.
     """
     with Image.open(path) as source:
-        image = ImageOps.exif_transpose(source)
-        rgb = np.asarray(
-            image.convert("RGB").resize(size or image.size, resample),
-            dtype=np.float32,
-        )
+        return pil_to_tensor(ImageOps.exif_transpose(source), size, resample=resample)
+
+
+def pil_to_tensor(image: Image.Image, size: tuple[int, int] | None, *, resample: Image.Resampling) -> torch.Tensor:
+    rgb = np.asarray(image.convert("RGB").resize(size or image.size, resample), dtype=np.float32)
     return torch.from_numpy(rgb / 127.5 - 1).permute(2, 0, 1)[None, :, None]
+
+
+def load_editing_reference(image: str | Image.Image, size: tuple[int, int]) -> torch.Tensor:
+    image_context = nullcontext(image) if isinstance(image, Image.Image) else Image.open(image)
+    with image_context as source:
+        reference = ImageOps.exif_transpose(source)
+        if "A" in reference.getbands() or "transparency" in reference.info:
+            reference = reference.convert("RGBA")
+            background = Image.new("RGB", reference.size, "white")
+            background.paste(reference, mask=reference.getchannel("A"))
+            reference = background
+        return pil_to_tensor(reference, size, resample=Image.Resampling.BILINEAR)
 
 
 def load_video(
@@ -371,6 +392,101 @@ def build_avatar_audio(
     if latents.shape[-1] != speech.shape[-1]:
         raise ValueError(f"audio condition length mismatch: latents={latents.shape[-1]} speech={speech.shape[-1]}")
     return torch.cat([latents.to(device), speech.to(device)], dim=1)
+
+
+class StreamingAvatarAudioEncoder:
+    """Incremental 0.5 s audio condition encoder for unbounded Avatar streaming.
+
+    Maintains a left overlap buffer of ``overlap_tokens`` DAC frames (5 * 960 =
+    4,800 samples at 48 kHz) and a rolling Wav2Vec2 context tail so each 0.5 s
+    chunk produces ``[1, 832, 25]`` aligned audio conditioning without holding
+    the entire session's waveform in memory.
+    """
+
+    def __init__(
+        self,
+        audio_vae: DacAudioVAE,
+        wav2vec: Wav2Vec2Encoder,
+        *,
+        overlap_tokens: int = 5,
+        wav2vec_context_chunks: int = 2,
+    ) -> None:
+        if getattr(audio_vae, "downsampling_ratio", None) != 960:
+            raise ValueError("StreamingAvatarAudioEncoder requires the 48 kHz / 960 DAC grid")
+        self.audio_vae = audio_vae
+        self.wav2vec = wav2vec
+        self.overlap_tokens = overlap_tokens
+        self.overlap_samples = overlap_tokens * audio_vae.downsampling_ratio
+        self.wav2vec_context_samples = max(1, wav2vec_context_chunks) * CHUNK_SAMPLES
+        self._dac_tail: torch.Tensor | None = None
+        self._w2v_tail: torch.Tensor | None = None
+        self._head_emitted = False
+
+    def reset(self) -> None:
+        self._dac_tail = None
+        self._w2v_tail = None
+        self._head_emitted = False
+
+    def _normalize_stereo(self, audio: torch.Tensor) -> torch.Tensor:
+        if audio.ndim == 1:
+            audio = audio.unsqueeze(0).unsqueeze(0)
+        elif audio.ndim == 2:
+            audio = audio.unsqueeze(0)
+        if audio.ndim != 3 or audio.shape[0] != 1:
+            raise ValueError(f"audio chunk must be [1, C, T], got {tuple(audio.shape)}")
+        if audio.shape[1] == 1:
+            audio = audio.expand(-1, 2, -1)
+        elif audio.shape[1] > 2:
+            audio = audio[:, :2]
+        return audio.float().clamp(-1.0, 1.0)
+
+    def encode_head(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        """Emit the silent head window ``(audio_ref[1,64,8], speech_cond[1,768,8])``."""
+        head = torch.zeros(1, 2, round(AUDIO_SAMPLE_RATE * HEAD_SECONDS), dtype=torch.float32)
+        latents = self.audio_vae.encode(head)
+        speech = self.wav2vec(head).transpose(1, 2)
+        if latents.shape[-1] != HEAD_TOKENS or speech.shape[-1] != HEAD_TOKENS:
+            raise ValueError(f"head audio condition mismatch: latents={latents.shape[-1]} speech={speech.shape[-1]}")
+        self._w2v_tail = head
+        self._head_emitted = True
+        return latents.to(device), speech.to(device)
+
+    def encode_chunk(
+        self,
+        audio_chunk_48k: torch.Tensor,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Encode one 0.5 s (24,000-sample) 48 kHz chunk.
+
+        Returns ``(audio_ref[1,64,25], speech_cond[1,768,25], stereo_wave[2,24000])``.
+        """
+        chunk = self._normalize_stereo(audio_chunk_48k)
+        if chunk.shape[-1] < CHUNK_SAMPLES:
+            chunk = F.pad(chunk, (0, CHUNK_SAMPLES - chunk.shape[-1]))
+        elif chunk.shape[-1] > CHUNK_SAMPLES:
+            chunk = chunk[..., :CHUNK_SAMPLES]
+
+        if self._dac_tail is not None:
+            dac_in = torch.cat([self._dac_tail, chunk], dim=-1)
+            drop_tokens = self._dac_tail.shape[-1] // self.audio_vae.downsampling_ratio
+        else:
+            dac_in = chunk
+            drop_tokens = 0
+        dac_full = self.audio_vae.encode(dac_in)
+        latents = dac_full[..., drop_tokens : drop_tokens + CHUNK_TOKENS]
+        self._dac_tail = chunk[..., -self.overlap_samples :].clone()
+
+        if self._w2v_tail is not None:
+            w2v_in = torch.cat([self._w2v_tail, chunk], dim=-1)
+        else:
+            w2v_in = chunk
+        speech_full = self.wav2vec(w2v_in).transpose(1, 2)
+        speech = speech_full[..., -CHUNK_TOKENS:]
+        self._w2v_tail = w2v_in[..., -self.wav2vec_context_samples :].clone()
+
+        if latents.shape[-1] != CHUNK_TOKENS or speech.shape[-1] != CHUNK_TOKENS:
+            raise ValueError(f"chunk audio condition mismatch: latents={latents.shape[-1]} speech={speech.shape[-1]}")
+        return latents.to(device), speech.to(device), chunk[0].cpu()
 
 
 # ===========================================================================

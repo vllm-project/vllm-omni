@@ -214,6 +214,11 @@ class AppendText(DuplexCommand, _duplex_wire.AppendText):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class UpdateReferenceImage(DuplexCommand, _duplex_wire.UpdateReferenceImage):
+    type: ClassVar[str] = "input.reference_image.update"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class CancelInput(DuplexCommand, _duplex_wire.CancelInput):
     type: ClassVar[str] = "input.cancel"
 
@@ -327,6 +332,7 @@ __all__ = [
     "RealtimeCommand",
     "SignalTurn",
     "TruncateItem",
+    "UpdateReferenceImage",
     "UpdateSession",
     "command_from_realtime",
 ]
