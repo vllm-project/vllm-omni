@@ -202,11 +202,10 @@ ASCEND_RT_VISIBLE_DEVICES=0 vllm serve /path/to/Vidu-S3 --omni \
   --allowed-local-media-path /media
 ```
 
-For Avatar Pro, use the four-device deploy config and the HCCL AllGather
-mesh algorithm:
+For Avatar Pro, use the four-device deploy config:
 
 ```bash
-ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 HCCL_ALGO=allgather:mesh \
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 \
   vllm serve /path/to/Vidu-S3 --omni \
   --deploy-config vllm_omni/deploy/vidu_s3_pro_realtime.yaml \
   --allowed-local-media-path /media
