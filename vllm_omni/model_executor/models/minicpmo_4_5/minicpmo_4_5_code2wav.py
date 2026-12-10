@@ -505,6 +505,12 @@ class MiniCPMO45Code2Wav(nn.Module):
             "precapture_tails": read_bool_flag(extra, "code2wav_encoder_tail_precapture", False),
             "rows": [row for row in encoder_rows if not max_num_seqs or row <= int(max_num_seqs)],
         }
+        max_companions_raw = extra.get("cfm_max_companions")
+        if max_companions_raw is None:
+            max_companions_raw = extra.get("max_companions")
+        max_companions = 3 if max_companions_raw is None else int(max_companions_raw)
+        if max_companions < 0:
+            raise ValueError("MiniCPM-o cfm_max_companions must be >= 0")
         self._cfm_graph_config = {
             "enabled": read_bool_flag(extra, "enable_cfm_graph", False),
             "max_graphs": int(extra.get("cfm_max_graphs", 32)),
@@ -515,6 +521,7 @@ class MiniCPMO45Code2Wav(nn.Module):
             "max_serial_batch": max_serial_batch,
             "max_graph_batch": max_graph_batch,
             "micro_batch_size": micro_batch_size,
+            "max_companions": max_companions,
             "pad_max_rows": extra.get("whole_euler_pad_max_rows"),
             # CUDA FP32 fusion respects the TF32 opt-out. CUDA/ROCm FP16 CFM
             # and NPU fusion do not depend on TF32. An explicit

@@ -288,7 +288,7 @@ def test_peer_features_blocked_publish_gc_teardown_cleans_active_link(tmp_path, 
         peer = pf_mod.PeerFeatures(tmp_path, 0, 2)
         peer_dir = peer.directory
         writer = peer.writer
-        active_link = tmp_path / "active-0"
+        active_link = peer.active_link
         assert active_link.is_symlink()
 
         key = "runtime-ref-" + "b" * 24 + "-24000"
@@ -321,7 +321,7 @@ def test_peer_features_explicit_close_via_code2wav(tmp_path):
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import MiniCPMO45Code2Wav
 
     peer = PeerFeatures(tmp_path, 0, 2)
-    active_link = tmp_path / "active-0"
+    active_link = peer.active_link
     peer_dir = peer.directory
     assert active_link.is_symlink()
 
@@ -432,6 +432,124 @@ def test_peer_features_four_replica_reuse_and_eviction(tmp_path, monkeypatch):
     finally:
         for peer in replicas:
             peer.close()
+
+
+def test_peer_features_overlapping_replica_replacement_keeps_new_link(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import peer_features as pf_mod
+    from vllm_omni.model_executor.models.step_audio2 import step_audio2_token2wav as step_mod
+
+    monkeypatch.setattr(
+        pf_mod.torch, "empty", lambda shape, dtype=None, pin_memory=False: torch.zeros(shape, dtype=dtype)
+    )
+    monkeypatch.setattr(
+        pf_mod.torch.cuda,
+        "current_stream",
+        lambda _device: SimpleNamespace(record_event=lambda: SimpleNamespace(synchronize=lambda: None)),
+    )
+    monkeypatch.setattr(step_mod, "_h2d_async", lambda tensor, _device: tensor.clone())
+
+    old_replica = pf_mod.PeerFeatures(tmp_path, 2, 2)
+    new_replica = pf_mod.PeerFeatures(tmp_path, 2, 2)
+    reader = pf_mod.PeerFeatures(tmp_path, 0, 2)
+    try:
+        assert old_replica.active_link != new_replica.active_link
+        # Old worker cleans up after the replacement has already registered.
+        old_replica.close()
+        assert not old_replica.active_link.exists()
+        assert new_replica.active_link.is_symlink()
+
+        key = "runtime-ref-" + "e" * 24 + "-24000"
+        source = (torch.ones(1, 3, dtype=torch.long), torch.randn(1, 4), torch.randn(1, 2, 4))
+        new_replica.publish(key, source)
+        new_replica.writer.submit(lambda: None).result(timeout=5.0)
+
+        restored = reader.read(key, torch.device("cpu"))
+        assert restored is not None
+        for actual, expected in zip(restored, source, strict=True):
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    finally:
+        old_replica.close()
+        new_replica.close()
+        reader.close()
+
+
+@pytest.mark.cpu
+def test_peer_hit_releases_cpu_prefetch_slot_and_eviction_waits_for_active_reader():
+    import threading
+    from concurrent.futures import Future
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav
+
+    backend = object.__new__(BatchedToken2Wav)
+    backend.speech_window = SimpleNamespace(device=torch.device("cpu"))
+    backend._prompt_features = {}
+    backend._setup_cache = {}
+    backend._setup_host_cache = {}
+    backend._active_setups = {}
+    backend._token2wav = SimpleNamespace(_prepare_prompt_cpu=lambda _wav: None)
+
+    peer_values = (torch.ones(1, 2, dtype=torch.long), torch.zeros(1, 4), torch.zeros(1, 2, 4))
+    backend._peer_features = SimpleNamespace(read=lambda _key, _device: peer_values, evict=lambda _key: None)
+
+    # 1. 32 distinct peer hits without eviction must clear _cpu_prompt_futures so the 33rd prefetch succeeds.
+    for index in range(32):
+        key = (f"ref-{index}", f"/tmp/ref-{index}.wav")
+        fut = Future()
+        fut.set_result(("cpu",))
+        backend._cpu_prompt_futures = getattr(backend, "_cpu_prompt_futures", {})
+        backend._cpu_prompt_futures[key] = fut
+        assert backend._load_peer_reference(key) is not None
+    assert not backend._cpu_prompt_futures
+    assert backend.prefetch_prompt_cpu("ref-32", "/tmp/ref-32.wav", workers=1) is True
+    backend.close()
+
+    # 2. A running extraction hit via peer cache is dropped from _cpu_prompt_futures,
+    #    yet evict_prompt still waits for the active WAV reader to finish.
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def slow_read(_wav):
+        started.set()
+        assert release.wait(timeout=5.0)
+        finished.set()
+        return ("cpu",)
+
+    backend2 = object.__new__(BatchedToken2Wav)
+    backend2.speech_window = SimpleNamespace(device=torch.device("cpu"))
+    backend2._prompt_features = {}
+    backend2._setup_cache = {}
+    backend2._setup_host_cache = {}
+    backend2._active_setups = {}
+    backend2._token2wav = SimpleNamespace(_prepare_prompt_cpu=slow_read)
+    backend2._peer_features = SimpleNamespace(read=lambda _key, _device: peer_values, evict=lambda _key: None)
+    try:
+        key = ("active-ref", "/tmp/active-ref.wav")
+        assert backend2.prefetch_prompt_cpu(*key, workers=1) is True
+        assert started.wait(timeout=5.0)
+        assert backend2._load_peer_reference(key) is not None
+        assert key not in backend2._cpu_prompt_futures
+        assert key in backend2._abandoned_cpu_prompt_futures
+
+        evicted = threading.Event()
+
+        def run_evict():
+            backend2.evict_prompt(*key)
+            evicted.set()
+
+        evict_thread = threading.Thread(target=run_evict)
+        evict_thread.start()
+        assert not evicted.wait(timeout=0.05)
+        release.set()
+        evict_thread.join(timeout=5.0)
+        assert finished.is_set()
+        assert evicted.is_set()
+        assert not backend2._abandoned_cpu_prompt_futures
+    finally:
+        release.set()
+        backend2.close()
 
 
 @pytest.mark.cpu

@@ -646,6 +646,9 @@ Each secondary CFM workspace owns one captured shape, its CUDA stream and its
 graph memory pool. The primary workspace processes other shapes. Concurrent
 micro-batches use the original request order when copying their mel and
 successor caches. The total graph count includes the secondary workspaces.
+Override `cfm_max_companions` in connector `extra` (default 3; `0` disables
+secondary workspaces for serial replay) to cap secondary CFM workspaces per
+replica.
 Only the immutable prompt prefix can be shared: a continuation that outlives
 a replay must own its generated frames. HiFT follows the same lifetime rule
 for its waveform and source tails.

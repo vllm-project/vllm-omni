@@ -43,7 +43,9 @@ class PeerFeatures:
         self.root = root
         self.local = tempfile.TemporaryDirectory(prefix=f"worker-{replica}-", dir=root)
         self.directory = Path(self.local.name)
-        self.active_link = root / f"active-{replica}"
+        # Instance-specific discovery link so a retiring worker cannot unlink a
+        # replacement worker's link if their lifetimes overlap for the same replica ID.
+        self.active_link = root / f"active-{self.directory.name}"
         link = self.directory / "new-link"
         link.symlink_to(self.directory)
         link.replace(self.active_link)

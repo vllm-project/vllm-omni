@@ -763,7 +763,9 @@ class BatchedToken2Wav(nn.Module):
                         )
                         else None,
                         row_offsets=self._row_offset_merge,
-                        max_companions=int(cfm_graph_cfg.get("max_companions", 3)),
+                        max_companions=3
+                        if cfm_graph_cfg.get("max_companions") is None
+                        else int(cfm_graph_cfg["max_companions"]),
                     )
                     logger.info(
                         "Whole-Euler CFM device graph enabled "
@@ -922,6 +924,17 @@ class BatchedToken2Wav(nn.Module):
             self._cpu_prefetch_submitted_logged = True
         return True
 
+    def _abandon_cpu_prompt_future(self, key: tuple[str, str]) -> None:
+        """Drop a redundant CPU prefetch future while preserving eviction's reader wait."""
+        pending = getattr(self, "_cpu_prompt_futures", {}).pop(key, None)
+        if pending is None or pending.cancel() or pending.done():
+            return
+        abandoned = getattr(self, "_abandoned_cpu_prompt_futures", None)
+        if abandoned is None:
+            abandoned = self._abandoned_cpu_prompt_futures = {}
+        abandoned[key] = pending
+        pending.add_done_callback(lambda fut, k=key: abandoned.pop(k, None) if abandoned.get(k) is fut else None)
+
     def _load_peer_reference(self, key):
         peers = getattr(self, "_peer_features", None)
         if peers is None:
@@ -929,6 +942,7 @@ class BatchedToken2Wav(nn.Module):
         values = peers.read(key[0], self.speech_window.device)
         if values is None:
             return None
+        self._abandon_cpu_prompt_future(key)
         features = PromptFeatures(key, *values)
         self._prompt_features[key] = features
         return features
@@ -1076,13 +1090,14 @@ class BatchedToken2Wav(nn.Module):
         peers = getattr(self, "_peer_features", None)
         if peers is not None:
             peers.evict(prompt_cache_id)
-        pending = getattr(self, "_cpu_prompt_futures", {}).pop(prompt_key, None)
-        if pending is not None and not pending.cancel():
-            # The caller may unlink the WAV immediately after eviction.
-            try:
-                pending.result()
-            except Exception:
-                logger.debug("Abandoned reference extraction failed", exc_info=True)
+        for futures_attr in ("_cpu_prompt_futures", "_abandoned_cpu_prompt_futures"):
+            pending = getattr(self, futures_attr, {}).pop(prompt_key, None)
+            if pending is not None and not pending.cancel():
+                # The caller may unlink the WAV immediately after eviction.
+                try:
+                    pending.result()
+                except Exception:
+                    logger.debug("Abandoned reference extraction failed", exc_info=True)
         self._prompt_features.pop(prompt_key, None)
         active_setups = getattr(self, "_active_setups", {})
         for key in tuple(active_setups):
