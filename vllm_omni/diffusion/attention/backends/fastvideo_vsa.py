@@ -120,8 +120,6 @@ class FastVideoVSABackend(AttentionBackend):
         # FastVideo accepts variable-sized edge blocks. This lets packed
         # [real, pad] inputs run on their valid prefix without materializing an
         # attention mask; the implementation restores the ignored pad rows.
-        # CUDA FastVideo, XPU ARK, and the NPU/XPU SDPA fallbacks honour
-        # packed_padding. MUSA still relies on an explicit mask.
         if current_omni_platform.is_npu() and os.environ.get("FASTH3_ASCEND_EXPERIMENT"):
             return True
         if current_omni_platform.is_xpu():
