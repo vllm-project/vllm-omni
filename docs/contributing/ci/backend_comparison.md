@@ -83,24 +83,32 @@ draft, and async_chunk unset. CI still uses `a3_npu_2`; the recipe does not
 use the second card. The earlier two-card replica layout is not supported,
 because that speech process group cannot span GPUs.
 
-The H100 MiniCPM and Qwen3-Omni DuplexEval C1 adapters use
+The H100 and A3 MiniCPM and Qwen3-Omni DuplexEval C1 adapters use
 `--duplex-eval-protocol sglang-session` with an audiovisual Session server.
 The Session accepts separate timestamped video frames and PCM and confirms input
 drain. Frame receipts measure transport delivery. The Qwen Session retains up to
-four recent frames per VAD utterance. For Qwen, compare `real_time_factor.p90` and
+eight recent frames per VAD utterance. Its output lead budget is 1000 seconds,
+above these benchmark replies, so playback pacing does not cap the delivery rate.
+For Qwen, compare `real_time_factor.p90` and
 `real_time_factor.count` on the same clips and concurrency. Each reply
 with at least two PCM packets contributes one value: the time from receiving
 its first packet to receiving its last, divided by the audio duration before
 the last packet. The per-response JSON includes both packet times relative to
-replay start and the PCM duration used. Both Qwen GPU C1 jobs require at least one
+replay start and the PCM duration used. Both Qwen GPU and NPU C1 jobs require at least one
 measured reply and a finite, nonnegative P90. The vLLM-Omni C8 job reports the
 metric when available and keeps its existing busy RTF check. This measures
 delivery once speech has started. Client TTFT/TTFP also depend on when each server emits `response.created`.
+`real_time_factor_coverage` records attempted/successful sessions and reply counts:
+zero PCM, one packet, measured, and multi-packet replies excluded because their
+session failed. Interrupted and unfinished counts overlap these packet categories.
 
-For native MiniCPM, SGLang measures how often a model unit finishes late. The
-vLLM-Omni audiovisual path lacks a matched completion receipt for each input
-unit, so a cross-backend unit miss rate is unavailable. Busy RTF uses server
-stage spans, which SGLang does not expose.
+For native MiniCPM, compare `unit_lag_s.p90` and `unit_miss_rate`. Both clients
+measure from sending a complete one-second input unit to receiving its completion.
+The vLLM-Omni C1 case enables input-clock receipts; SPEAK completion includes
+downstream audio, while LISTEN completes without audio. The client pads a final
+partial unit and includes missing completions as deadline misses. Report
+expected/completed units and require zero retries for the paired measurement.
+Busy RTF remains a vLLM-Omni diagnostic based on server stage spans.
 
 These adapters are manual candidates. The transport was exercised with weekly
 SGLang revision `de9722c40626` on H800. The historical manual image pin
