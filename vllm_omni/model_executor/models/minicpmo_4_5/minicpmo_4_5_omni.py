@@ -948,7 +948,12 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
 
         model_path = getattr(getattr(self.vllm_config, "model_config", None), "model", None)
         device = str(self._module_device(self.thinker if self.thinker is not None else self))
-        helper = MiniCPMO45Stage0DuplexRuntime(
+        runtime = MiniCPMO45Stage0DuplexRuntime
+        if getattr(self.thinker, "uses_encoder_worker", False) is True:
+            from .duplex.encoder_instance import EncoderConsumerRuntime
+
+            runtime = EncoderConsumerRuntime
+        helper = runtime(
             self,
             model_path=model_path,
             device=device,
@@ -990,6 +995,8 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         self._num_aux_hidden_states = len(stored)
 
     def get_multimodal_embeddings(self, **kwargs):
+        if self.thinker is not None and getattr(self.thinker, "uses_encoder_worker", False) is True:
+            return self._duplex_data_plane_helper().multimodal_embeddings(kwargs)
         # Delegate to the active stage submodule when it implements MM encoding.
         mm_fn = getattr(self.model, "get_multimodal_embeddings", None)
         if mm_fn is not None:
@@ -1332,6 +1339,9 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                     finished_sessions.add(session_key)
                     if isinstance(sessions, dict):
                         sessions.pop(session_key, None)
+                    release_encoder = getattr(helper, "release_encoder_state", None)
+                    if release_encoder is not None:
+                        release_encoder(session_key)
                 if forget_handed is not None and (stage0_session := duplex_stage0_session_id(request_id)) is not None:
                     forget_handed(stage0_session, request_id)
         producer = getattr(self, "_action_capture_producer", None)

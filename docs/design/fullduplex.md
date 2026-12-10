@@ -45,6 +45,17 @@ the model plugins.
 The optional process runtime isolates the orchestrator from the frontend GIL
 and serves sessions only. See [process runtime usage, ownership, and limits](../serving/full_duplex_api.md#run-the-duplex-runtime-in-a-separate-process).
 
+### MiniCPM-o encoder placement
+
+The single-GPU CUDA profile can place MiniCPM-o's vision and audio towers in a
+child process of the Thinker. The child owns the streaming audio encoder cache
+for each session. The Thinker owns the language KV cache for both prefill and
+decode. It sends processed inputs over a private socket and consumes each
+batch of embeddings once through vLLM's `ECExampleConnector` on tmpfs. Each
+call has its own cache key because identical inputs can follow different audio
+histories. The Talker and Code2Wav follow the standard duplex deployment.
+See the [MiniCPM-o quick start](../serving/full_duplex_api.md#minicpm-o-quick-start).
+
 ## Incremental text input
 
 `AppendText` is admitted only when the model advertises `text` as an input

@@ -52,6 +52,15 @@ def _resolve_stages(monkeypatch, platform: str, deploy_name: str = _DEPLOY):
     return config, merge_pipeline_deploy(MINICPMO_4_5_PIPELINE, config)
 
 
+def test_colocated_encoder_profile_changes_only_encoder_placement():
+    def stages(name):
+        return _apply_platform_overrides(load_deploy_config(get_deploy_config_path(name)), platform="cuda").stages
+
+    colocated = stages("minicpmo_4_5_duplex_1e1pd.yaml")
+    assert colocated[0].engine_extras["hf_overrides"].pop("duplex_encoder_instance") is True
+    assert colocated == stages(_DEPLOY)
+
+
 @pytest.mark.parametrize("deploy_name", [_DEPLOY, "minicpmo_4_5_duplex_h200.yaml"])
 def test_duplex_cuda_profile(monkeypatch, deploy_name) -> None:
     config, stages = _resolve_stages(monkeypatch, "cuda", deploy_name)
