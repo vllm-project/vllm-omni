@@ -138,7 +138,12 @@ class StreamingAudioOutput:
         copy_tensor: Callable[[torch.Tensor], torch.Tensor],
     ) -> StreamingAudioOutput:
         if self.event is not None:
-            copy_stream.wait_event(self.event)
+            if isinstance(self.event, torch.cuda.Event):
+                # torch.Stream.wait_event(torch.cuda.Event) is a no-op in PyTorch 2.14+
+                # when vLLM 0.35 supplies a generic torch.Stream as output_copy_stream.
+                self.event.wait(copy_stream)
+            else:
+                copy_stream.wait_event(self.event)
         return StreamingAudioOutput(
             copy_tensor(self.wav),
             copy_tensor(self.valid),

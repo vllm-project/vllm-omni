@@ -1519,6 +1519,51 @@ def test_stream_audio_chunk_ramp_and_compact_row_indices() -> None:
     torch.testing.assert_close(payloads[1]["model_outputs"], torch.arange(spf, 2 * spf, dtype=torch.float32))
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_stream_audio_to_cpu_waits_for_cuda_event_on_generic_torch_stream() -> None:
+    """Regression: torch.Stream.wait_event(torch.cuda.Event) is a no-op in PyTorch 2.14+."""
+    from vllm_omni.worker_v2.omni_ar_model_runner import _async_copy_tensor
+    from vllm_omni.worker_v2.streaming_audio import StreamingAudioBuffer, StreamingAudioOutput
+
+    buf = StreamingAudioBuffer(samples_per_frame=1920, chunk_frames=1)
+    req = buf.add("r0")
+    side = torch.cuda.Stream()
+    copy_stream = torch.Stream("cuda")
+    scratch = torch.zeros((2048, 2048), device="cuda")
+    wav = torch.zeros((1, 1920), device="cuda", dtype=torch.float32)
+    valid = torch.tensor([1], device="cuda", dtype=torch.int8)
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        for _ in range(15):
+            scratch = scratch @ scratch
+        wav.fill_(0.5)
+        done = torch.cuda.Event()
+        done.record(side)
+
+    out = StreamingAudioOutput(
+        wav=wav,
+        valid=valid,
+        sample_rate=torch.tensor(24000, dtype=torch.int32),
+        event=done,
+        query_start_loc=np.array([0, 1], dtype=np.int32),
+        requests=[req],
+        length_end=np.array([False]),
+        row_indices=[0],
+    )
+    prev = torch.cuda.current_stream()
+    try:
+        torch.cuda.set_stream(copy_stream)
+        cpu_out = out.to_cpu(copy_stream, lambda t: _async_copy_tensor(t, copy_stream=copy_stream, pin_memory=True))
+        copy_done = torch.cuda.Event(blocking=True)
+        copy_done.record(copy_stream)
+    finally:
+        torch.cuda.set_stream(prev)
+    copy_done.synchronize()
+    payloads = cpu_out.get_output()
+    assert payloads[0] is not None
+    torch.testing.assert_close(payloads[0]["model_outputs"], torch.full((1920,), 0.5))
+
+
 @pytest.mark.cpu
 def test_stream_audio_prefill_length_end_reaches_output(mocker) -> None:
     from vllm.v1.worker.gpu.input_batch import InputBatch
