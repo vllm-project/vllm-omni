@@ -49,10 +49,28 @@ def _key_fingerprint(state_key: Any) -> str:
 
 _SEQ_BOUND_CEIL = 4096
 
+# Largest row bucket the narrow-step graph rounds up to. Above this the padded
+# batch costs more than the capture it saves, so exact widths are kept.
+_NARROW_ROW_BUCKET_CEIL = 16
+
 
 def _graph_seq_bound(value: int) -> int:
     """Reuse the full Talker context bound instead of capturing per token."""
     return max(1 << max(0, int(value) - 1).bit_length(), _SEQ_BOUND_CEIL)
+
+
+def _graph_row_bound(rows: int) -> int:
+    """Round a batch width up to a capture bucket, as ``_graph_seq_bound`` does for tokens.
+
+    Live request counts move by one as sessions join and leave. Keying the
+    narrow-step cache on the exact row count re-captures the whole Talker graph
+    for every width that appears: a C8 duplex run logged a capture each for
+    rows 9 through 16, at 27-191 ms per graph. Rounding to a bucket makes those
+    widths share one capture. The graph itself still runs ``rows`` real rows;
+    the bucket only decides which capture is reused.
+    """
+    rows = max(1, int(rows))
+    return min(1 << (rows - 1).bit_length(), _NARROW_ROW_BUCKET_CEIL)
 
 
 def _decline(reason: str) -> None:
@@ -653,7 +671,7 @@ def begin_cuda_narrow_step(
     groups: dict[int, int] = {}
     aliases = {name: groups.setdefault(id(m), len(groups)) for name, m in metadata.items()}
     key = (
-        rows,
+        _graph_row_bound(rows),
         frames,
         inputs_embeds.device,
         inputs_embeds.dtype,
