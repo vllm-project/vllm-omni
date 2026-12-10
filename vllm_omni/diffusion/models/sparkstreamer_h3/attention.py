@@ -33,7 +33,7 @@ logger = init_logger(__name__)
 
 
 def is_writing() -> bool:
-    from .pipeline import is_writing as _is_writing
+    from .checkpoint import is_writing as _is_writing
 
     return _is_writing()
 
@@ -1178,7 +1178,7 @@ def apply_runtime_config(cfg: SparkStreamerConfig) -> None:
 
 
 def writing(*args, **kwargs):
-    from .pipeline import writing as _writing
+    from .checkpoint import writing as _writing
 
     return _writing(*args, **kwargs)
 

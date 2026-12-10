@@ -743,7 +743,7 @@ def report_adaln_precompute(transformer: nn.Module) -> str:
 
 
 def is_writing() -> bool:
-    from .pipeline import is_writing as _is_writing
+    from .checkpoint import is_writing as _is_writing
 
     return _is_writing()
 

@@ -303,3 +303,26 @@ def test_writer_hook_respects_writing_contextvar():
     with writing(True):
         assert torch.equal(_writer_hook(mod, (x,), base), base + 3.0)
     assert torch.equal(_writer_hook(mod, (x,), base), base)
+
+
+def test_writing_context_propagates_to_attention_and_transformer():
+    from vllm_omni.diffusion.models.sparkstreamer_h3.checkpoint import writing
+
+    fast = SimpleNamespace(sgf_plus=True)
+    assert attention.is_writing() is False
+    assert av.is_writing() is False
+    assert attention.role(fast) is False
+
+    with writing(True):
+        assert attention.is_writing() is True
+        assert av.is_writing() is True
+        assert attention.role(fast) is True
+
+    assert attention.is_writing() is False
+    assert av.is_writing() is False
+    assert attention.role(fast) is False
+
+    with attention.writing(True):
+        assert attention.is_writing() is True
+        assert av.is_writing() is True
+    assert attention.is_writing() is False
