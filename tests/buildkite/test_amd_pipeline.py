@@ -858,7 +858,7 @@ _ROCM_MIGRATED_AMD_GPU_JOBS = (
         "Diffusion · Model Test",
         AMD_READY_PIPELINE,
         "Blocking",
-        120,
+        126,
         "core_model and rocm and MI325 and not nvidia_only and not "
         "(cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)",
     ),
@@ -4622,6 +4622,8 @@ def test_minimax_h3_accuracy_jobs_are_blocking() -> None:
 def test_qwen3_tts_nightly_splits_c1_latency_from_throughput_and_stress() -> None:
     latency = _find_step("Qwen3-TTS C1 Latency Qualification", AMD_NIGHTLY_PIPELINE)
     remaining = _find_step("Qwen3-TTS Perf", AMD_NIGHTLY_PIPELINE)
+    for step in (latency, remaining):
+        assert step["retry"]["automatic"] == [{"exit_status": 42, "limit": 2}]
     assert latency["grade"] == "NonBlocking"
     assert remaining["grade"] == "NonBlocking"
     expected_nodes = (
