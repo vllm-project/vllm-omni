@@ -360,7 +360,11 @@ def _undecorate_dynamo(module: nn.Module, method: str) -> None:
 
 
 def _cfm_matmul_tf32(fn):
-    """Run the flow CFM (and capture its graphs) with ordinary TF32 GEMMs when ``cfm_tf32``; HiFT stays fp32."""
+    """Run the flow CFM (and capture its graphs) with ordinary TF32 GEMMs when ``cfm_tf32``.
+
+    This switch covers the CFM DiT only; HiFT keeps its own opt-in
+    (``hift_upsample_tf32``) for the upsampling transposed convolutions.
+    """
 
     @functools.wraps(fn)
     def wrapper(self, *args, **kwargs):

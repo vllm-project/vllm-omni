@@ -61,7 +61,7 @@ ordinary TF32 for CFM DiT GEMMs within Code2Wav forward/capture only
 (`torch.backends.cuda.matmul.allow_tf32` on dense QKV/MLP, Triton
 `input_precision="tf32"` on tiled attention). This is not compensated TF32x3.
 The previous process matmul policy is restored afterwards. cuDNN's TF32 policy
-is independent. HiFT stays IEEE FP32. TF32 changes rounding.
+is independent. That switch leaves HiFT in IEEE FP32. TF32 changes rounding.
 
 HiFT has its own narrower opt-in: `hift_upsample_tf32` enables TF32 for the
 upsampling transposed convolutions (`self.ups[i]`) only, inside the CUDA
@@ -70,6 +70,7 @@ keep FP32 rounding, so the change is scoped to the kernels measured to stay
 inside the FP16 mel bound. A CUDA graph replay keeps whatever policy its
 capture pinned, so enabling it changes capture-time numerics, not replay-time
 dispatch. It is on in the CUDA duplex profile and off everywhere else.
+Without it HiFT runs entirely in FP32, which is what every other profile gets.
 The CUDA duplex profile uses MRv2 on all three stages.
 The H200 profile inherits matching FP16 Flow and attention caches. Forcing
 BF16 storage caches disables fused CFM and its dependent slot pool.
