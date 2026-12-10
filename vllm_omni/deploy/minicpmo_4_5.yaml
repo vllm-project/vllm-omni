@@ -257,12 +257,13 @@ platforms:
         max_num_seqs: 64
         additional_config:
           generation_min_batch_size: auto
-          # HiFT decode is launch-bound, not compute-bound: on L20X one call
-          # costs 7.69 ms at batch 1 and 7.14 ms at batch 8, so per-stream cost
-          # falls 7.69 -> 0.89 ms (8.6x) as the batch grows. The default `auto`
-          # ceiling of 4 leaves that on the table at C8, so raise it to the
-          # concurrency this stage is admitted at.
-          generation_auto_batch_ceiling: 8
+          # HiFT decode is launch-bound: on L20X one call costs 7.69 ms at batch
+          # 1 and 7.14 ms at batch 8, so per-stream cost falls 8.6x as the batch
+          # grows. Raising the `auto` ceiling looked like free throughput, but a
+          # served A/B at C8 measured no gain (RTF 0.1550 with the default 4 vs
+          # 0.1630 at 8) because the batch already fills on its own; waiting for
+          # a bigger one only adds queue time. The knob exists for stages that
+          # cannot fill their batch; this profile stays on the default.
           generation_max_wait_ms: 25
 
   npu:
