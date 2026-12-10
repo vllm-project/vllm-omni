@@ -227,27 +227,163 @@ def test_pinned_chunk_ring_reset_clears_idle_state_and_rejects_busy_ring():
     assert ring.stats.transfers == 1
 
 
-def test_session_returns_pooled_ring_and_preserves_transfer_stats(monkeypatch):
+class _HoldingEncoder:
+    def __init__(self, **kwargs):
+        self.held: list[object] = []
+
+    def push(self, frames, *, on_consumed=None):
+        if on_consumed is not None:
+            self.held.append(on_consumed)
+
+    def finish(self) -> bytes:
+        return b"mp4"
+
+    def abort(self) -> None:
+        return None
+
+
+@pytest.fixture
+def ring_pool(monkeypatch):
     from vllm_omni.diffusion.utils import chunked_video as module
 
     pool: dict[tuple[str, int, int, int | None], list] = {}
     monkeypatch.setattr(module, "_RING_POOL", pool)
+    monkeypatch.setattr(module, "_ring_pool_enabled", lambda device: True)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    return pool
 
-    key = ("fake_accel", 0, 2, 1024)
-    ring = module.PinnedChunkRing(depth=2, device=torch.device("cpu"), max_pending_bytes=1024)
-    lease = ring.transfer(torch.zeros((1, 2, 4, 4, 3), dtype=torch.uint8), readers=1)
-    lease.wait()
-    lease.release()
 
-    session = ChunkedVideoMP4Session(value_range=(0.0, 1.0), fps=24, transfer_slots=2, max_pending_bytes=1024)
-    session._ring = ring
-    session._ring_pool_key = key
-    session._ring_resolved = True
-    session._return_ring_to_pool()
+def test_finished_session_pools_its_ring_for_the_next_session(ring_pool):
+    chunk = torch.full((1, 3, 1, 16, 16), 0.25)
+    options = {"threads": "1", "mbtree": "0"}
+    first = ChunkedVideoMP4Session(
+        value_range=(0.0, 1.0),
+        fps=24,
+        transfer_slots=2,
+        max_pending_bytes=4096,
+        video_codec_options=options,
+    )
+    first.push(chunk)
+    first_video = first.finish()[0]
 
-    assert pool[key] == [ring]
-    assert session.ring is None
+    ring = first.ring
+    assert ring is not None
+    assert ring_pool == {("cpu", 0, 2, 4096): [ring]}
+
+    second = ChunkedVideoMP4Session(
+        value_range=(0.0, 1.0),
+        fps=24,
+        transfer_slots=2,
+        max_pending_bytes=4096,
+        video_codec_options=options,
+    )
+    second.push(chunk)
+    assert second.ring is ring
+    second_video = second.finish()[0]
+
+    assert ring_pool == {("cpu", 0, 2, 4096): [ring]}
+    assert np.array_equal(_decoded(second_video), _decoded(first_video))
+
+
+def test_pool_keeps_at_most_its_per_key_cap(ring_pool):
+    from vllm_omni.diffusion.utils import chunked_video as module
+
+    chunk = torch.zeros(1, 3, 1, 16, 16)
+    sessions = [
+        ChunkedVideoMP4Session(value_range=(0.0, 1.0), fps=24, transfer_slots=1, max_pending_bytes=4096)
+        for _ in range(module._RING_POOL_MAX_PER_KEY + 1)
+    ]
+    for session in sessions:
+        session.push(chunk)
+    for session in sessions:
+        session.finish()
+
+    bucket = ring_pool[("cpu", 0, 1, 4096)]
+    assert len(bucket) == module._RING_POOL_MAX_PER_KEY
+    assert len({id(ring) for ring in bucket}) == module._RING_POOL_MAX_PER_KEY
+    assert sessions[-1].ring not in bucket
+
+
+def test_pool_keeps_at_most_its_total_cap(ring_pool):
+    from vllm_omni.diffusion.utils import chunked_video as module
+
+    chunk = torch.zeros(1, 3, 1, 16, 16)
+    sessions = [
+        ChunkedVideoMP4Session(value_range=(0.0, 1.0), fps=24, transfer_slots=1, max_pending_bytes=4096 * (index + 1))
+        for index in range(module._RING_POOL_MAX_TOTAL + 1)
+    ]
+    for session in sessions:
+        session.push(chunk)
+    for session in sessions:
+        session.finish()
+
+    pooled = [ring for bucket in ring_pool.values() for ring in bucket]
+    assert len(ring_pool) == module._RING_POOL_MAX_TOTAL
+    assert len(pooled) == module._RING_POOL_MAX_TOTAL
+    assert sessions[-1].ring not in pooled
+
+
+def test_pool_keys_separate_different_byte_budgets(ring_pool):
+    chunk = torch.zeros(1, 3, 1, 16, 16)
+    first = ChunkedVideoMP4Session(value_range=(0.0, 1.0), fps=24, transfer_slots=1, max_pending_bytes=4096)
+    second = ChunkedVideoMP4Session(value_range=(0.0, 1.0), fps=24, transfer_slots=1, max_pending_bytes=8192)
+    first.push(chunk)
+    second.push(chunk)
+    first.finish()
+    second.finish()
+
+    assert set(ring_pool) == {("cpu", 0, 1, 4096), ("cpu", 0, 1, 8192)}
+    assert first.ring is not second.ring
+
+
+def test_busy_ring_is_dropped_instead_of_pooled(monkeypatch, ring_pool):
+    from vllm_omni.diffusion.utils import chunked_video as module
+
+    monkeypatch.setattr(module, "ChunkedMP4Encoder", _HoldingEncoder)
+    session = ChunkedVideoMP4Session(value_range=(0.0, 1.0), fps=24, transfer_slots=1, max_pending_bytes=4096)
+    session.push(torch.zeros(1, 3, 1, 16, 16))
+
+    assert session.ring is not None
+    assert session.ring.reset() is False
+    assert session.finish() == [b"mp4"]
+    assert ring_pool == {}
+    assert session.ring.slots_in_use == 1
+
+
+def test_pooled_ring_stats_do_not_alias_the_session_snapshot(ring_pool):
+    session = ChunkedVideoMP4Session(value_range=(0.0, 1.0), fps=24, transfer_slots=2, max_pending_bytes=4096)
+    session.push(torch.zeros(1, 3, 1, 16, 16))
+    session.finish()
+
     stats = session.transfer_stats()
     assert stats is not None
     assert stats.transfers == 1
-    assert ring.stats.transfers == 0
+    assert session.ring is not None
+    assert session.ring.stats is not stats
+    assert session.ring.stats.transfers == 0
+
+
+def test_aborted_session_does_not_pool_its_ring(monkeypatch, ring_pool):
+    from vllm_omni.diffusion.utils.chunked_video import ChunkLease
+
+    monkeypatch.setattr(ChunkLease, "ready", lambda self: False)
+    session = ChunkedVideoMP4Session(value_range=(0.0, 1.0), fps=24, transfer_slots=1, max_pending_bytes=4096)
+    session.push(torch.zeros(1, 3, 1, 16, 16))
+    session.abort()
+
+    assert ring_pool == {}
+    assert session.ring is not None
+    assert session.ring.slots_in_use == 0
+    assert session.transfer_stats() is not None
+
+
+def test_clear_ring_pool_drops_pooled_rings(ring_pool):
+    from vllm_omni.diffusion.utils.chunked_video import clear_ring_pool
+
+    session = ChunkedVideoMP4Session(value_range=(0.0, 1.0), fps=24, transfer_slots=1, max_pending_bytes=4096)
+    session.push(torch.zeros(1, 3, 1, 16, 16))
+    session.finish()
+
+    assert len(ring_pool) == 1
+    clear_ring_pool()
+    assert ring_pool == {}

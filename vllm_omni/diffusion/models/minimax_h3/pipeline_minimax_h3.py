@@ -2645,7 +2645,7 @@ class MiniMaxH3Pipeline(
                 dtype=torch.float32,
                 device=initial_video.device,
             )
-            full_video[branch.update_mask.to(device=initial_video.device)] = initial_video
+            full_video[branch.update_mask_dev] = initial_video
             initial_video = full_video
 
         base_branch = None
@@ -2755,9 +2755,7 @@ class MiniMaxH3Pipeline(
             and video_edit_mask_rows is not None
             and video_edit_restore_mask_rows is not None
         ):
-            target_noise = initial_video[branch.update_mask.to(device=initial_video.device)].to(
-                device=self.device, dtype=torch.float32
-            )
+            target_noise = initial_video[branch.update_mask_dev].to(device=self.device, dtype=torch.float32)
             clean = video_edit_clean_rows.to(device=self.device, dtype=torch.float32)
             video_edit = MiniMaxH3LatentEdit.from_rows(
                 clean,
@@ -2788,7 +2786,7 @@ class MiniMaxH3Pipeline(
 
             video_sigmas, audio_sigmas = pdd_sigmas(video_shift), pdd_sigmas(audio_shift)
             # Only target rows are sampled from sigma_0 * N(0, I).
-            initial_video[branch.update_mask.to(device=initial_video.device)] *= video_sigmas[0]
+            initial_video[branch.update_mask_dev] *= video_sigmas[0]
             initial_audio[branch.audio_update_mask] *= audio_sigmas[0]
         return {
             "branch": branch,
@@ -3947,6 +3945,19 @@ class MiniMaxH3Pipeline(
                 media = self._encode_local_media(media_input)
             if initial_noise is not None:
                 assert request_context is not None
+                assert initial_noise_params is not None
+                predicted_noise_shapes = (
+                    initial_noise_params["latent_t"],
+                    initial_noise_params["latent_h"],
+                    initial_noise_params["latent_w"],
+                    initial_noise_params["audio_t"],
+                )
+                encoded_noise_shapes = (media.latent_t, media.height // 16, media.width // 16, media.audio_t)
+                if predicted_noise_shapes != encoded_noise_shapes:
+                    raise RuntimeError(
+                        "MiniMax H3 predicted initial noise shapes do not match encoded shapes: "
+                        f"predicted {predicted_noise_shapes}, encoded {encoded_noise_shapes}"
+                    )
                 request_context["precomputed_initial_noise"] = initial_noise.result()
             if visual_noise is not None:
                 assert request_context is not None
