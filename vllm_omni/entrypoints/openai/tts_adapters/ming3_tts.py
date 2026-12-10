@@ -109,14 +109,15 @@ class Ming3TTSAdapter(ARTTSAdapter):
         if limit is None or limit <= 0:
             return
         action = (
+            "Podcast's text-derived limit cannot be increased; split the input. "
             f"For single-speaker requests, increase max_new_tokens (up to {MAX_DECODE_STEPS}), "
-            "or split the input into shorter requests. "
-            "Podcast's text-derived limit cannot be increased; split the input."
+            "or split the input into shorter requests."
             if limit < MAX_DECODE_STEPS
             else f"Split the input into shorter requests; max_new_tokens cannot exceed {MAX_DECODE_STEPS}."
         )
         raise TTSGenerationError(
-            f"Ming3 speech generation reached its decode limit of {limit} steps; audio may be incomplete. {action}"
+            f"Ming3 speech generation reached its decode limit of {limit} steps; audio may be incomplete. {action}",
+            suppress_client_retry=True,
         )
 
     @property

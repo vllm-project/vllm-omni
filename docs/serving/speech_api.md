@@ -293,7 +293,8 @@ flag; use a non-streaming request or the SSE stream to detect truncation.
 Ming3's default single-stage pipeline reports reaching its model decode limit
 through the existing error response instead of returning the partial audio as a
 successful synthesis. A non-streaming request returns HTTP 500 with a JSON
-`error.message` naming the effective limit. An SSE stream ends with
+`error.message` naming the effective limit and `x-should-retry: false` to prevent
+OpenAI SDK clients from automatically retrying the same request. An SSE stream ends with
 `speech.audio.error`; if audio has already been sent, its error includes
 `partial_audio: true` and `action: "discard"`. Increase `max_new_tokens` up to
 800 for single-speaker requests, or split the input into shorter requests.

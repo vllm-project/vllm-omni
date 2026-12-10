@@ -7591,6 +7591,7 @@ class TestTTSAsyncOffloading:
         response = await qwen3_tts_server.create_speech(OpenAICreateSpeechRequest(input="Hello", task_type="Base"))
 
         assert response.status_code == 500
+        assert "x-should-retry" not in response.headers
         qwen3_tts_server._generate_audio_bytes.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -7993,7 +7994,7 @@ class TestLengthTruncationSignal:
         "qwen3_tts",
     ]
 
-    @pytest.mark.parametrize("limit", [None, 0, 250, 800])
+    @pytest.mark.parametrize("limit", [None, 0, 250, 600, 800])
     @pytest.mark.parametrize("finish_reason", ["stop", "length"])
     @pytest.mark.parametrize("stream", [False, True])
     async def test_ming3_decode_limit_uses_existing_error_response(
@@ -8021,6 +8022,7 @@ class TestLengthTruncationSignal:
             )
         )
         if stream:
+            assert "x-should-retry" not in response.headers
             events = [json.loads(event.split("data: ", 1)[1]) async for event in response.body_iterator]
             if not limit:
                 assert events[-1]["type"] == "speech.audio.done"
@@ -8032,8 +8034,10 @@ class TestLengthTruncationSignal:
         else:
             if not limit:
                 assert response.status_code == 200
+                assert "x-should-retry" not in response.headers
                 return
             assert response.status_code == 500
+            assert response.headers["x-should-retry"] == "false"
             message = json.loads(response.body)["error"]["message"]
         assert f"decode limit of {limit} steps" in message
         assert "max_new_tokens" in message and "800" in message
