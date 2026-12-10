@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +16,8 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
+from tests.helpers.stage_config import get_deploy_config_path
+from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
 from vllm_omni.data_entry_keys import OmniPayload, to_dict
 from vllm_omni.model_executor.models.qwen3_omni import qwen3_omni as model_module
 from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
@@ -53,6 +56,175 @@ def _talker(*, async_chunk: bool = True) -> Qwen3OmniMoeForConditionalGeneration
     model.tts_pad_embed = torch.full((_H,), -2.0)
     model._codec_codebook_size = 2048
     return model
+
+
+@pytest.mark.parametrize("capacity", [1, 2])
+def test_projection_cache_follows_merged_rows_across_requests(capacity):
+    model = _talker()
+    model._projected_text = {}
+    model._text_cache_bytes = 0
+    model._text_cache_max_bytes = capacity * _H * torch.float32.itemsize
+    model._text_cache_hits = model._text_cache_misses = 0
+    model.talker.text_projection = nn.Linear(_H, _H)
+    device = torch.device("cpu")
+    rows = torch.arange(3 * _H, dtype=torch.float32).view(3, _H)
+    for _ in range(2):
+        embed = {"decode": rows[:2], "decode_projection_keys": ["a", "b"]}
+        for i in range(3):
+            if i == 1:
+                # An untagged capture arrives behind an already queued row.
+                embed.update(decode=rows[2:])
+            update: OmniPayload = {}
+            actual = model._thinker_decode_to_talker_decode({"embed": embed}, device, update)
+            torch.testing.assert_close(actual, model.talker.text_projection(rows[i : i + 1]), rtol=0, atol=0)
+            embed.update(update["embed"])
+    assert (model._text_cache_hits, model._text_cache_misses) == (capacity, 4 - capacity)
+    assert set(model._projected_text) == set(["a", "b"][:capacity])
+    assert model._text_cache_bytes == model._text_cache_max_bytes
+    assert model._queued_projection_keys({"decode": rows, "decode_projection_keys": ["b"]}) == [None] * 3
+
+
+def _code2wav_with_connector(monkeypatch, connector, *, async_chunk=True, enforce_eager=False):
+    monkeypatch.setattr(model_module, "init_vllm_registered_model", lambda **_: nn.Identity())
+    monkeypatch.setattr(model_module.current_omni_platform, "is_cuda", lambda: True)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            model_stage="code2wav",
+            hf_config=Qwen3OmniMoeConfig(),
+            multimodal_config=SimpleNamespace(),
+            async_chunk=async_chunk,
+            enforce_eager=enforce_eager,
+            stage_connector_config=connector,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=64),
+        with_hf_config=lambda *args, **kwargs: None,
+    )
+
+    return Qwen3OmniMoeForConditionalGeneration(vllm_config=config)
+
+
+@pytest.mark.parametrize("ramp", [None, [4, 6, 10]], ids=["fixed", "ramp"])
+def test_code2wav_state_slots_require_fixed_chunk_sizes(monkeypatch, ramp):
+    extra = {
+        "codec_state_slots": 1,
+        "initial_codec_chunk_frames": 4,
+        "codec_chunk_frames": 10,
+        "codec_chunk_ramp": ramp,
+    }
+    model = _code2wav_with_connector(monkeypatch, {"extra": extra})
+
+    assert hasattr(model, "codec_stream") is (ramp is None)
+    assert model._get_codec_ramp_windows() == ([4, 10, 20] if ramp else [])
+
+
+@pytest.mark.parametrize(
+    ("async_chunk", "enforce_eager"), [(True, False), (True, True), (False, False)], ids=["stream", "eager", "sync"]
+)
+def test_default_cuda_code2wav_selects_supported_decoder(monkeypatch, async_chunk, enforce_eager):
+    deploy = _apply_platform_overrides(load_deploy_config(get_deploy_config_path("qwen3_omni_moe.yaml")), "cuda")
+    connector = deploy.connectors["connector_of_shared_memory"]
+    model = _code2wav_with_connector(monkeypatch, connector, async_chunk=async_chunk, enforce_eager=enforce_eager)
+
+    assert connector["extra"]["talker_first_audio"] is False
+    assert model._get_codec_ramp_windows() == []
+    if async_chunk and not enforce_eager:
+        stream = model.codec_stream
+        assert (stream.first, stream.steady, stream.capacity) == (4, 25, 32)
+    else:
+        assert not hasattr(model, "codec_stream")
+
+
+@pytest.mark.parametrize("phase", ["window", "incremental"])
+@pytest.mark.parametrize("recoverable", [True, False])
+def test_default_cuda_capture_fallback(monkeypatch, mocker, phase, recoverable):
+    deploy = _apply_platform_overrides(load_deploy_config(get_deploy_config_path("qwen3_omni_moe.yaml")), "cuda")
+    model = _code2wav_with_connector(monkeypatch, deploy.connectors["connector_of_shared_memory"])
+    monkeypatch.setattr(model_module.current_omni_platform, "is_npu", lambda: False)
+    capture = mocker.Mock()
+    model.code2wav.enable_cudagraph = capture
+    stream = model.codec_stream
+    warmup = mocker.patch.object(stream, "warmup")
+    graph = object()
+    model.code2wav._cudagraph_wrapper = graph
+    model.code2wav._cudagraph_enabled = True
+    stream.graphs[True, 1] = object()
+    failure = torch.OutOfMemoryError("capture OOM") if recoverable else RuntimeError("CUDA error: illegal address")
+    (capture if phase == "window" else warmup).side_effect = failure
+    model._code2wav_capture_pending = True
+    if not recoverable:
+        with pytest.raises(RuntimeError, match="illegal address"):
+            model.capture_auxiliary_graphs()
+        return
+    model.capture_auxiliary_graphs()
+    assert model.code2wav._cudagraph_enabled is (phase == "incremental")
+    assert model.code2wav._cudagraph_wrapper is (graph if phase == "incremental" else None)
+    capture.assert_called_once()
+    assert warmup.call_count == (phase == "incremental")
+    assert model.codec_stream is None
+    assert model.on_requests_finished is None
+
+
+def test_null_first_chunk_uses_steady_width(monkeypatch):
+    extra = {"initial_codec_chunk_frames": None, "codec_chunk_frames": 25, "codec_state_slots": 32}
+    model = _code2wav_with_connector(monkeypatch, {"extra": extra})
+    assert (model.codec_stream.first, model.codec_stream.steady) == (25, 25)
+
+
+def test_one_row_scheduler_only_captures_replayable_codec_graphs(monkeypatch, mocker):
+    deploy = _apply_platform_overrides(load_deploy_config(get_deploy_config_path("qwen3_omni_moe.yaml")), "cuda")
+    model = _code2wav_with_connector(monkeypatch, deploy.connectors["connector_of_shared_memory"])
+    model.vllm_config.scheduler_config.max_num_seqs = 1
+    monkeypatch.setattr(model_module.current_omni_platform, "is_npu", lambda: False)
+    model.code2wav.code_offset = torch.tensor(0)
+    model.code2wav.config = SimpleNamespace(num_quantizers=2)
+    model.code2wav._cudnn_benchmark = False
+    model.code2wav.enable_cudagraph = mocker.Mock()
+    mocker.patch.object(model.codec_stream, "decode", return_value=torch.zeros(1))
+    mocker.patch.object(torch.cuda, "graph_pool_handle")
+    mocker.patch.object(torch.cuda, "CUDAGraph")
+    mocker.patch.object(torch.cuda, "graph", return_value=nullcontext())
+
+    model._maybe_enable_code2wav_cudagraph()
+    assert {key: tuple(replay.codes.shape) for key, replay in model.codec_stream.graphs.items()} == {
+        (True, 1): (1, 2, 4),
+        (False, 1): (1, 2, 25),
+    }
+    assert model.code2wav.enable_cudagraph.call_args.kwargs["streaming_batch_sizes"] == [1]
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("operation", ["reload", "reset"])
+def test_stage_local_weight_change_invalidates_talker_projection(operation):
+    from vllm.model_executor.model_loader.reload.inplace import reload_weights
+
+    model = _talker()
+    model.talker.text_projection = nn.Linear(_H, _H, bias=False)
+    model.talker.text_projection.weight.fill_(1)
+    model._projected_text = {}
+    model._text_cache_hits = model._text_cache_misses = model._text_cache_bytes = 0
+    model._text_cache_max_bytes = 1024
+    row = torch.ones(1, _H)
+
+    def project():
+        return model._thinker_decode_to_talker_decode(
+            {"embed": {"decode": row, "decode_projection_keys": ["a"]}}, row.device, {}
+        )
+
+    before = project()
+    config = SimpleNamespace(model_config=SimpleNamespace(quantization=None), load_config=None, lora_config=None)
+    if operation == "reload":
+        weights = [("talker.text_projection.weight", torch.full((_H, _H), 2.0))]
+        reload_weights(config, model, iter(weights), None, is_checkpoint_format=False)
+    else:
+        from vllm_omni.worker.gpu_ar_worker import GPUARWorker
+
+        worker = object.__new__(GPUARWorker)
+        worker.model_runner = SimpleNamespace(get_model=lambda: model)
+        worker.reset_weights()
+        assert torch.count_nonzero(model.talker.text_projection.weight) == 0
+    after = project()
+    assert not torch.equal(before, after)
+    torch.testing.assert_close(after, model.talker.text_projection(row))
 
 
 def _mtp_state() -> MTPState:

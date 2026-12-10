@@ -64,7 +64,7 @@ class Audio8TTSSlowARConfig(PretrainedConfig):
         self.max_position_embeddings = int(max_seq_len)
         self.rms_norm_eps = float(norm_eps)
         self.hidden_act = "silu"
-        # Qwen2Attention hardcodes qkv bias=True / o_proj bias=False, which is
+        # The backbone is built with qkv bias=True / o_proj bias=False, which is
         # what Audio8 TTS ships. Keep the flags so a future checkpoint that
         # flips them fails loudly in the model rather than loading silently.
         self.attention_qkv_bias = bool(attention_qkv_bias)

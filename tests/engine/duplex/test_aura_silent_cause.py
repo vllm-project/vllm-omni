@@ -269,9 +269,10 @@ async def test_tool_call_after_speech_uses_the_open_response() -> None:
     channel._ctx.plugin.function_call_releases_turn = lambda model_result: False
     captured: dict[str, object] = {}
 
-    async def _expose(function_call, response_id=None):
+    async def _expose(function_call, *, response_id=None, model_turn_id=None):
         captured["response_id"] = response_id
         captured["call_id"] = function_call["call_id"]
+        captured["model_turn_id"] = model_turn_id
 
     channel._expose_function_call = _expose
     await channel._send_one_model_output_event(
@@ -283,6 +284,7 @@ async def test_tool_call_after_speech_uses_the_open_response() -> None:
     )
     assert captured["response_id"] == response_id
     assert captured["call_id"] == "call_spoken"
+    assert captured["model_turn_id"] is None
 
 
 @pytest.mark.asyncio

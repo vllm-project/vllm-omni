@@ -13,7 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -68,18 +68,64 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
         self._sidecar_signatures = signatures
 
     @torch.compiler.disable
-    def prepare(self, embedding: torch.Tensor) -> None:
+    def prepare(self, embedding: torch.Tensor, *, digest: str | None = None) -> None:
         # Hashing and cache bookkeeping stay outside compiled tensor compute.
         # Regional compilation already calls this from the model's outer loop;
         # this boundary also preserves reuse under full-model compilation.
         self._sidecar_plan = None
-        super().prepare(embedding)
+        super().prepare(embedding, digest=digest)
         if self._key is None or self.sidecar is None:
             return
         if math_identity(embedding.device) != self.sidecar.manifest["math"]:
             self.sidecar = None
             return
         self._sidecar_plan = self.sidecar._embedding_plans.get(self._key)
+
+    def prefill_projection(
+        self,
+        name: str,
+        module: nn.Module,
+        embeddings: Mapping[str, torch.Tensor],
+        compute: Callable[[Sequence[torch.Tensor]], Sequence[torch.Tensor]],
+        *,
+        output_bytes_per_row: int,
+    ) -> None:
+        """Fill the exact TP1 cache while the projection is materialized once."""
+        from vllm.distributed import get_tensor_model_parallel_world_size
+
+        if (
+            not self.max_bytes
+            or torch.is_grad_enabled()
+            or torch.compiler.is_compiling()
+            or get_tensor_model_parallel_world_size() != 1
+            or self._has_forward_hooks(module)
+        ):
+            return
+        try:
+            signature = self._signature(module)
+        except RuntimeError:
+            return
+
+        remaining_bytes = self.max_bytes - self._bytes
+        missing = {}
+        for digest, embedding in embeddings.items():
+            key = digest, name, self._numerical_settings(embedding.device.type)
+            entry = self._entries.get(key)
+            if entry is not None and entry[0] == signature:
+                continue
+            required_bytes = embedding.shape[0] * output_bytes_per_row
+            if entry is not None:
+                required_bytes -= entry[2]
+            if required_bytes <= remaining_bytes:
+                missing[key] = embedding
+                remaining_bytes -= required_bytes
+        if not missing:
+            return
+
+        values = compute(tuple(missing.values()))
+        if self._signature(module) == signature:
+            for key, value in zip(missing, values, strict=True):
+                self._store(key, signature, value)
 
     def _lookup_precomputed(self, name: str, embedding: torch.Tensor, signature: Any) -> torch.Tensor | None:
         if (

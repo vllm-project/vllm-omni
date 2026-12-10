@@ -119,6 +119,7 @@ def test_runner_dispatch_advances_once_and_decodes(monkeypatch, sampler_owned):
         ),
         vllm_config=None,
         state_cache={s.request_id: s for s in states},
+        _execution_summary_enabled=lambda: False,
         _update_states=lambda _: (states, []),
         _prepare_batch_inputs=lambda *_: (states, SimpleNamespace(states=states), []),
         _prepare_output_for_transport=lambda output, _: output,

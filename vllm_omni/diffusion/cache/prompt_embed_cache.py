@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """
 Prompt-embedding cache for diffusion pipelines.
 
@@ -24,6 +24,8 @@ Design points:
       scalars / nested lists/tuples/dicts of those) participate in the key.
       If any argument is a tensor, PIL image, or other non-trivial object, we
       bypass the cache for that call to guarantee correctness.
+    * A pipeline that owns the key or coordinates collective encoding can
+      opt into using the same cache directly.
     * If a caller passes precomputed ``*_embeds`` into ``encode_prompt`` the
       wrapper also bypasses the cache because the call is already short-circuit.
     * Cache values are detached tensors. Downstream pipeline code typically
@@ -38,12 +40,40 @@ import inspect
 import os
 import threading
 from collections import OrderedDict
-from typing import Any
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, TypedDict
 
 import torch
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+
+class PromptEmbedCacheStats(TypedDict):
+    hits: int
+    misses: int
+    bypassed: int
+
+
+def new_prompt_embed_cache_stats() -> PromptEmbedCacheStats:
+    return {"hits": 0, "misses": 0, "bypassed": 0}
+
+
+_execution_stats: ContextVar[PromptEmbedCacheStats | None] = ContextVar(
+    "prompt_embed_cache_execution_stats", default=None
+)
+
+
+@contextmanager
+def track_prompt_embed_cache_stats(stats: PromptEmbedCacheStats | None) -> Iterator[None]:
+    token = _execution_stats.set(stats)
+    try:
+        yield
+    finally:
+        _execution_stats.reset(token)
+
 
 # Sentinel returned by :func:`_hashable` when an input cannot be hashed
 # safely (e.g. tensor / PIL image / custom object). Any such input disables
@@ -145,23 +175,36 @@ class PromptEmbedCache:
         self.misses = 0
         self.bypassed = 0
 
-    def get(self, key: Any) -> Any:
-        """Return the cached value or ``_CACHE_MISS`` if absent.
+    def get(self, key: Any, default: Any = _CACHE_MISS) -> Any:
+        """Return the cached value or the default if absent.
 
         Returning a sentinel (rather than ``None``) lets callers cache
         legitimate ``None`` results from the wrapped function.
         """
+        stats = _execution_stats.get()
         with self._lock:
             if key not in self._store:
                 self.misses += 1
-                return _CACHE_MISS
+                if stats is not None:
+                    stats["misses"] += 1
+                return default
             self._store.move_to_end(key)
             self.hits += 1
+            if stats is not None:
+                stats["hits"] += 1
             return self._store[key]
 
-    def put(self, key: Any, value: Any) -> None:
+    def record_bypass(self) -> None:
         with self._lock:
-            self._store[key] = value
+            self.bypassed += 1
+        stats = _execution_stats.get()
+        if stats is not None:
+            stats["bypassed"] += 1
+
+    def put(self, key: Any, value: Any) -> None:
+        detached = _detach_output(value)
+        with self._lock:
+            self._store[key] = detached
             self._store.move_to_end(key)
             while len(self._store) > self.max_size:
                 self._store.popitem(last=False)
@@ -220,16 +263,37 @@ def install_prompt_embed_cache(
     enabled: bool = True,
     model_tag: str | None = None,
 ) -> PromptEmbedCache | None:
-    """Wrap ``pipeline.encode_prompt`` so results are cached by argument identity.
+    """Install an encoding cache on the pipeline.
 
-    Idempotent: calling twice on the same pipeline is a no-op and returns the
-    existing cache. Returns ``None`` if the pipeline has no ``encode_prompt``
-    method.
+    By default this wraps ``encode_prompt`` and keys by argument identity.
+    Pipelines with ``manages_prompt_embed_cache`` use ``_prompt_embed_cache``
+    directly. Returns the existing cache if already installed, or ``None``
+    if the pipeline has no supported encoding entry point.
     """
     existing = getattr(pipeline, "_prompt_embed_cache", None)
     if existing is not None:
         return existing
 
+    tag = model_tag or type(pipeline).__name__
+    cache: PromptEmbedCache | None
+    if getattr(pipeline, "manages_prompt_embed_cache", False) is True:
+        cache = PromptEmbedCache(max_size=max_size, enabled=enabled)
+    else:
+        cache = _wrap_encode_prompt(pipeline, max_size=max_size, enabled=enabled, tag=tag)
+        if cache is None:
+            return None
+
+    object.__setattr__(pipeline, "_prompt_embed_cache", cache)
+    logger.info(
+        "Prompt-embed cache installed on %s (max_size=%d, enabled=%s).",
+        tag,
+        max_size,
+        enabled,
+    )
+    return cache
+
+
+def _wrap_encode_prompt(pipeline: Any, *, max_size: int, enabled: bool, tag: str) -> PromptEmbedCache | None:
     encode_fn = getattr(pipeline, "encode_prompt", None)
     if encode_fn is None or not callable(encode_fn):
         logger.debug(
@@ -249,7 +313,6 @@ def install_prompt_embed_cache(
         return None
 
     cache = PromptEmbedCache(max_size=max_size, enabled=enabled)
-    tag = model_tag or type(pipeline).__name__
 
     @functools.wraps(encode_fn)
     def cached_encode_prompt(*args: Any, **kwargs: Any) -> Any:
@@ -257,45 +320,34 @@ def install_prompt_embed_cache(
             return encode_fn(*args, **kwargs)
         key = _build_key(signature, tag, args, kwargs)
         if key is None:
-            with cache._lock:
-                cache.bypassed += 1
+            cache.record_bypass()
             return encode_fn(*args, **kwargs)
         hit = cache.get(key)
         if hit is not _CACHE_MISS:
             return hit
         out = encode_fn(*args, **kwargs)
-        cache.put(key, _detach_output(out))
+        cache.put(key, out)
         return out
 
-    cached_encode_prompt.__wrapped__ = encode_fn  # type: ignore[attr-defined]
     # Use object.__setattr__ to bypass diffusers ModelMixin attribute checks.
     try:
         pipeline.encode_prompt = cached_encode_prompt  # type: ignore[assignment]
     except Exception:
         object.__setattr__(pipeline, "encode_prompt", cached_encode_prompt)
-    object.__setattr__(pipeline, "_prompt_embed_cache", cache)
     object.__setattr__(pipeline, "_prompt_embed_cache_original_fn", encode_fn)
-
-    logger.info(
-        "Prompt-embed cache installed on %s (max_size=%d, enabled=%s).",
-        tag,
-        max_size,
-        enabled,
-    )
     return cache
 
 
 def uninstall_prompt_embed_cache(pipeline: Any) -> None:
-    """Restore the original ``encode_prompt`` on *pipeline* if wrapped."""
+    """Remove the cache and restore ``encode_prompt`` if it was wrapped."""
     original = getattr(pipeline, "_prompt_embed_cache_original_fn", None)
-    if original is None:
-        return
-    try:
-        pipeline.encode_prompt = original  # type: ignore[assignment]
-    except Exception:
-        object.__setattr__(pipeline, "encode_prompt", original)
+    if original is not None:
+        try:
+            pipeline.encode_prompt = original  # type: ignore[assignment]
+        except Exception:
+            object.__setattr__(pipeline, "encode_prompt", original)
     for attr in ("_prompt_embed_cache", "_prompt_embed_cache_original_fn"):
-        if hasattr(pipeline, attr):
+        if getattr(pipeline, attr, None) is not None:
             try:
                 delattr(pipeline, attr)
             except Exception:

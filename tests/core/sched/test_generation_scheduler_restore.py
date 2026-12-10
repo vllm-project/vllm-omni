@@ -82,7 +82,7 @@ def _make_generation_scheduler(waiting_request):
     scheduler.chunk_transfer_adapter.requests_with_ready_chunks.add(waiting_request.request_id)
     scheduler._native_data_plane = False
     scheduler.input_coordinator = None
-    scheduler.log_stats = False
+    scheduler.collect_stats = False
     scheduler.scheduler_config = SimpleNamespace(enable_chunked_prefill=True)
     scheduler.num_lookahead_tokens = 0
     scheduler.num_spec_tokens = 0
@@ -127,7 +127,12 @@ def test_generation_scheduler_preserves_auxiliary_output_metadata() -> None:
     # does not cover the default 16-token block, so count a full block computed.
     request.num_computed_tokens = 16
     scheduler = _make_generation_scheduler(request)
-    scheduler.aux_output_connector = AuxOutputSchedulerConnector(make_kv_cache_manager(block_size=16))
+    manager = make_kv_cache_manager(block_size=16)
+    # The pin sized the routed-experts row cache from one source
+    # (upstream ec8b71e4a2): retained_objects() without an aux max_bytes is
+    # num_blocks * (block_size // hash_block_size); this pool is 8 blocks of
+    # 16 tokens with 16-token hash blocks.
+    scheduler.aux_output_connector = AuxOutputSchedulerConnector(manager, 8 * (16 // 16))
 
     output = scheduler._build_generation_scheduler_output(
         new_reqs_data=[],

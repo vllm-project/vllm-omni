@@ -151,9 +151,9 @@ def test_encode_prompt_preserves_backend_hidden_lifetime(mocker, pipeline, devic
     pipeline._distribute_encode_inputs = mocker.Mock(return_value=torch.tensor([1, 2, 3]))
     pipeline._encode_text_hidden = mocker.Mock(side_effect=encode)
     prepared = mocker.Mock(images=[], qwen_videos=[], prompt="test", condition_labels=[], video_timestamps=[])
-    mocker.patch.object(pipeline_minimax_h3, "_broadcast_rank0_exception")
+    mocker.patch.object(pipeline_minimax_h3, "_broadcast_rank0_result", return_value=False)
     mocker.patch.object(pipeline_minimax_h3, "_publish_any_rank_exception")
-    mocker.patch.object(pipeline_minimax_h3, "_dit_rank_world", return_value=(None, rank, max(rank + 1, tp_size)))
+    mocker.patch.object(pipeline_minimax_h3, "_dit_cpu_rank_world", return_value=(None, rank, max(rank + 1, tp_size)))
     mocker.patch.object(pipeline_minimax_h3, "_broadcast_tensor", side_effect=broadcast)
     mocker.patch.object(
         pipeline_minimax_h3, "build_minimax_h3_presentation", return_value=(torch.tensor([1, 2, 3]), expected_tags)
