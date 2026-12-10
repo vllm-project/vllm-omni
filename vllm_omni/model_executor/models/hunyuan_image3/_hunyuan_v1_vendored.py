@@ -433,6 +433,7 @@ class HunYuanDecoderLayer(nn.Module):
         prefix: str = "",
         layer_id: int = -1,
         enable_eplb: bool = False,
+        moe_block_cls: type[HunYuanSparseMoeBlock] = HunYuanSparseMoeBlock,
     ) -> None:
         super().__init__()
         assert layer_id >= 0
@@ -479,7 +480,7 @@ class HunYuanDecoderLayer(nn.Module):
             raise RuntimeError(f"Unsupported attention type: {attention_type}")
 
         if _is_moe(config):
-            self.mlp = HunYuanSparseMoeBlock(
+            self.mlp = moe_block_cls(
                 config=config,
                 quant_config=quant_config,
                 layer_id=layer_id,
@@ -535,12 +536,20 @@ class HunYuanDecoderLayer(nn.Module):
     }
 )
 class HunYuanModel(nn.Module, EagleModelMixin):
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+    def __init__(
+        self,
+        *,
+        vllm_config: VllmConfig,
+        prefix: str = "",
+        moe_block_cls: type[HunYuanSparseMoeBlock] = HunYuanSparseMoeBlock,
+        quant_config: QuantizationConfig | None = None,
+    ):
         super().__init__()
 
         config = vllm_config.model_config.hf_config
         cache_config = vllm_config.cache_config
-        quant_config = vllm_config.quant_config
+        if quant_config is None:
+            quant_config = vllm_config.quant_config
 
         eplb_config = vllm_config.parallel_config.eplb_config
         enable_eplb = vllm_config.parallel_config.enable_eplb
@@ -562,6 +571,7 @@ class HunYuanModel(nn.Module, EagleModelMixin):
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
             lambda prefix: HunYuanDecoderLayer(
+                moe_block_cls=moe_block_cls,
                 config=config,
                 layer_id=int(prefix.split(".")[-1]),
                 cache_config=cache_config,

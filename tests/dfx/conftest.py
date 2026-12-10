@@ -24,12 +24,11 @@ from tests.helpers.runtime import OmniServerParams
 from tests.helpers.stage_config import modify_stage_config
 
 BASELINE_REGRESSION_TOLERANCE = 0.10
-BENCHMARK_RESULT_PATH_KEY = "_vllm_omni_benchmark_result_path"
 
-# Substrings, not a closed metric list. ``throughput_qps`` matches the higher
-# group only; ``mean_audio_rtf`` and ``peak_memory_mb_mean`` match the lower group.
-_LOWER_IS_BETTER_TOKENS = ("latency", "ttft", "tpot", "itl", "e2el", "ttfp", "ttfc", "interval", "rtf", "memory")
-_HIGHER_IS_BETTER_TOKENS = ("throughput", "qps", "fps")
+BUILDKITE_BASELINE_FAILURE_EXIT_STATUS = 42
+_BASELINE_FAILURE_COUNT = pytest.StashKey[int]()
+_PLUGIN_NAME = "vllm-omni-baseline-retry"
+_THRESHOLD_REGRESSION_PROPERTY = "performance_baseline_threshold_regression"
 
 
 class PerformanceBaselineRegressionError(AssertionError):
@@ -46,13 +45,60 @@ class PerformanceBaselineRegressionError(AssertionError):
         self.failed_metrics = frozenset(failed_metrics)
         self.threshold_metrics = frozenset(threshold_metrics)
 
+    @property
+    def is_threshold_regression(self) -> bool:
+        return bool(self.failed_metrics) and self.failed_metrics == self.threshold_metrics
 
-class BenchmarkResult(dict[str, Any]):
-    """Benchmark metrics with an out-of-band path to their persisted JSON."""
 
-    def __init__(self, metrics: Mapping[str, Any], *, result_path: Path) -> None:
-        super().__init__(metrics)
-        self.result_path = result_path
+def _is_threshold_regression_report(report: pytest.TestReport) -> bool:
+    return any(name == _THRESHOLD_REGRESSION_PROPERTY and value is True for name, value in report.user_properties)
+
+
+class _BaselineFailureCounter:
+    """Count threshold regressions on the process that owns the exit status."""
+
+    def __init__(self, config: pytest.Config) -> None:
+        self.config = config
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        if report.when != "call" or not _is_threshold_regression_report(report):
+            return
+        stash = self.config.stash
+        stash[_BASELINE_FAILURE_COUNT] = stash.get(_BASELINE_FAILURE_COUNT, 0) + 1
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    if config.pluginmanager.has_plugin(_PLUGIN_NAME):
+        return
+    config.pluginmanager.register(_BaselineFailureCounter(config), _PLUGIN_NAME)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[None]):
+    report = yield
+    error = call.excinfo.value if call.excinfo is not None else None
+    if (
+        report.failed
+        and report.when == "call"
+        and isinstance(error, PerformanceBaselineRegressionError)
+        and error.is_threshold_regression
+    ):
+        report.user_properties.append((_THRESHOLD_REGRESSION_PROPERTY, True))
+    return report
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    if exitstatus != pytest.ExitCode.TESTS_FAILED or not os.environ.get("BUILDKITE_BRANCH"):
+        return
+    baseline_failures = session.config.stash.get(_BASELINE_FAILURE_COUNT, 0)
+    if baseline_failures and baseline_failures == session.testsfailed:
+        session.exitstatus = BUILDKITE_BASELINE_FAILURE_EXIT_STATUS
+
+
+# Substrings, not a closed metric list. ``throughput_qps`` matches the higher
+# group only; ``mean_audio_rtf`` and ``peak_memory_mb_mean`` match the lower group.
+_LOWER_IS_BETTER_TOKENS = ("latency", "ttft", "tpot", "itl", "e2el", "ttfp", "ttfc", "interval", "rtf", "memory")
+_HIGHER_IS_BETTER_TOKENS = ("throughput", "qps", "fps")
 
 
 def metric_lower_is_better(name: str) -> bool:
@@ -273,22 +319,6 @@ def resolve_pytest_marks(mark_field: Any) -> list[pytest.MarkDecorator]:
     raise ValueError(f"mark must be a list; got {type(mark_field).__name__}")
 
 
-def is_diffusion_perf_config(cfg: dict[str, Any]) -> bool:
-    """True for perf JSON cases intended for ``run_diffusion_benchmark.py``.
-
-    Schema split (not marks / endpoints):
-
-    - ``benchmark_params[].dataset`` → diffusion client (``run_diffusion_benchmark.py``)
-    - ``benchmark_params[].dataset_name`` → ``vllm bench serve --omni`` (``run_benchmark.py``)
-    """
-    for params in cfg.get("benchmark_params") or []:
-        if not isinstance(params, dict):
-            continue
-        if "dataset" in params and "dataset_name" not in params:
-            return True
-    return False
-
-
 def _marks_by_test_name(configs: list[dict[str, Any]]) -> dict[str, list[pytest.MarkDecorator]]:
     return {str(cfg["test_name"]): resolve_pytest_marks(cfg.get("mark")) for cfg in configs}
 
@@ -365,6 +395,33 @@ def load_configs(config_path: str) -> list[dict[str, Any]]:
         raise RuntimeError(f"Failed to load configuration file: {str(e)}")
 
 
+def _reject_retired_perf_schema(configs: list[Any], source: str) -> None:
+    """Fail before parametrization when a case still uses the retired perf schema.
+
+    ``benchmark_params[].dataset`` without ``dataset_name`` was the diffusion-client
+    shape previously routed to ``run_diffusion_benchmark.py``. That runner is gone.
+    Do not skip the case: an explicit file or a leftover JSON in a directory merge
+    must not reach ``run_benchmark.py``.
+    """
+    if not isinstance(configs, list):
+        return
+    for config in configs:
+        if not isinstance(config, dict):
+            continue
+        params_list = config.get("benchmark_params") or []
+        if not isinstance(params_list, list):
+            continue
+        for params in params_list:
+            if isinstance(params, dict) and "dataset" in params and "dataset_name" not in params:
+                test_name = config.get("test_name", "<unnamed>")
+                raise ValueError(
+                    f"{source}: case {test_name!r} uses the retired diffusion-client schema "
+                    "(benchmark_params has 'dataset' without 'dataset_name'). "
+                    "Migrate to the standard dataset_name schema used by run_benchmark.py; "
+                    "run_diffusion_benchmark.py is retired."
+                )
+
+
 def load_benchmark_configs(
     config_path: str | None = None,
     *,
@@ -375,14 +432,22 @@ def load_benchmark_configs(
     When *config_path* is omitted, every ``*.json`` in *config_dir* is loaded and
     concatenated. Pytest ``-m`` expressions then select cases via each entry's
     ``mark`` field (e.g. ``-m tts`` after bulk load).
+
+    Both the explicit file and the directory merge reject the retired perf schema
+    (``dataset`` without ``dataset_name``) before the caller parametrizes cases.
+    ``load_configs`` stays a raw JSON parse for callers that still use that shape.
     """
     if config_path is not None:
-        return load_configs(config_path)
+        configs = load_configs(config_path)
+        _reject_retired_perf_schema(configs, str(Path(config_path).resolve()))
+        return configs
     if config_dir is None:
         raise ValueError("load_benchmark_configs requires config_path or config_dir")
     configs: list[dict[str, Any]] = []
     for path in sorted(config_dir.glob("*.json")):
-        configs.extend(load_configs(str(path)))
+        loaded = load_configs(str(path))
+        _reject_retired_perf_schema(loaded, str(path.resolve()))
+        configs.extend(loaded)
     if not configs:
         raise ValueError(f"No benchmark JSON files found under {config_dir}")
     return configs
@@ -972,7 +1037,6 @@ def run_benchmark(
     resource_label: str | None = None,
     num_warmups: int = 2,
     benchmark_params_name: str | None = None,
-    result_filename_suffix: str | None = None,
     accuracy_baseline: dict[str, Any] | None = None,
     check_duplex_eval_exit_code: bool = True,
     result_transform: Callable[[dict[str, Any], int], dict[str, Any]] | None = None,
@@ -988,8 +1052,7 @@ def run_benchmark(
     ``benchmark_params_name`` (the ``name`` field from ``benchmark_params``) is
     persisted in the result JSON and filename so multiple generation configs
     under one ``test_name`` stay distinguishable (e.g. Wan USP2 832x480 vs
-    1280x720). ``result_filename_suffix`` distinguishes internal repeated runs,
-    such as baseline-confirmation attempts, until the caller consolidates them.
+    1280x720).
     """
     started_at = datetime.now()
     current_dt = started_at.strftime("%Y%m%d-%H%M%S")
@@ -999,16 +1062,11 @@ def run_benchmark(
     name_token = _safe_filename_token(benchmark_params_name) if benchmark_params_name else ""
     if name_token == "na":
         name_token = ""
-    suffix_token = _safe_filename_token(result_filename_suffix) if result_filename_suffix else ""
-    if suffix_token == "na":
-        suffix_token = ""
     name_parts = [f"result_{test_name}"]
     if hw:
         name_parts.append(hw)
     if name_token:
         name_parts.append(name_token)
-    if suffix_token:
-        name_parts.append(suffix_token)
     name_parts.extend(
         [
             str(dataset_name),
@@ -1171,7 +1229,7 @@ def run_benchmark(
             benchmark_params_name=benchmark_params_name,
             accuracy_baseline=accuracy_baseline,
         )
-    return BenchmarkResult(result, result_path=Path(result_path).resolve())
+    return result
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:

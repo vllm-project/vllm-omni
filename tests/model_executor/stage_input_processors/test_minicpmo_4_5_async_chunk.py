@@ -855,7 +855,7 @@ def test_mrv2_async_lookahead_cannot_reopen_a_completed_condition(lookahead):
 
 
 @pytest.mark.parametrize("request_terminal", [False, True])
-def test_mrv2_duplex_turn_end_keeps_live_code2wav_stream_open(request_terminal: bool) -> None:
+def test_duplex_turn_end_keeps_live_code2wav_stream_open(request_terminal: bool) -> None:
     # A turn end must not close the Code2Wav stream of a live resumable request,
     # or the next turn's chunks are never received.
     from vllm_omni.distributed.omni_connectors.model_runner.omni_connector_payload_transport import (

@@ -57,6 +57,7 @@ from vllm_omni.diffusion.offloader.config import TEXT_ENCODER_COMPONENT, offload
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.model_executor.models.minimax_h3.preprocessing import (
     IMAGE_PAD,
@@ -69,6 +70,7 @@ from .denoise_loop import (
     MINIMAX_H3_AUDIO_ROW_WIDTH,
     MINIMAX_H3_IMGVID_COND_TIMESTEP,
     MiniMaxH3DenoiseBranch,
+    minimax_h3_publish_denoise_progress,
 )
 from .encoder import MiniMaxH3Qwen3VLEncoder
 from .image_resize import resize_lanczos_uint8
@@ -77,6 +79,7 @@ from .minimax_h3_transformer import MiniMaxH3DiTModel, MiniMaxH3RefinedText
 from .packed_sequence import minimax_h3_packed_sequence_ref2va_blocks
 from .packed_tokens import minimax_h3_patchify_video_latent, minimax_h3_unpatchify_video_tokens
 from .pipeline_minimax_h3 import MiniMaxH3Pipeline, _broadcast_tensor, _dit_rank_world
+from .reference_isolation import reference_isolation_enabled
 
 logger = init_logger(__name__)
 
@@ -295,7 +298,14 @@ def _load_reference(value: Any) -> Image.Image:
 def get_minimax_h3_image_post_process_func(od_config: OmniDiffusionConfig):
     del od_config
 
-    def post_process_func(images: torch.Tensor, output_type: str = "pil"):
+    def post_process_func(
+        images: torch.Tensor,
+        output_type: str = "pil",
+        *,
+        sampling_params: OmniDiffusionSamplingParams | None = None,
+    ):
+        if sampling_params is not None:
+            output_type = sampling_params.output_type or output_type
         if output_type == "latent":
             return images
         if images.dtype == torch.uint8 and images.ndim == 4 and images.shape[-1] == 3:
@@ -472,6 +482,7 @@ class MiniMaxH3ImagePipeline(
                     "Text reuse requires native unquantized CUDA Flash TP2/USP1/DP1",
                 )
         independent = self.transformer.independently_managed_offload_paths()
+        self._prefill_adaln = bool(independent) and get_tensor_model_parallel_world_size() == 1
         if retain:
             from vllm_omni.diffusion.offloader.config import resolve_offload
 
@@ -821,6 +832,17 @@ class MiniMaxH3ImagePipeline(
         sigmas = minimax_h3_image_run_sigmas(self.pdd_sigmas)
         sigma_values = torch.tensor(sigmas, dtype=torch.float32, device=self.device)
         deltas = sigma_values[:-1] - sigma_values[1:]
+        adaln_steps = ()
+        if self._prefill_adaln and not reference_isolation_enabled(self.od_config):
+            adaln_steps = self.transformer.prefill_adaln_projections(
+                branch.unique_step_timesteps(
+                    t_video=1.0 - sigma,
+                    t_audio=1.0 - sigma,
+                    imgvid_cond_timestep=MINIMAX_H3_IMGVID_COND_TIMESTEP,
+                    audio_ref_cond_timestep=1.0,
+                )[0]
+                for sigma in sigmas[:num_steps]
+            )
         refined_text = None
         reuse_refined_text = self._reuse_refined_text and not grids
         if self._reuse_refined_text and self._use_ascend_image_fast_paths:
@@ -830,29 +852,34 @@ class MiniMaxH3ImagePipeline(
             if self.training or torch.is_grad_enabled():
                 raise ValueError("Refined text reuse requires eval and no_grad")
             refined_text = MiniMaxH3RefinedText()
-        with self.progress_bar(total=num_steps) as progress_bar:
-            for step in range(num_steps):
-                check_request_cancellation()
-                t = 1.0 - sigmas[step]
-                kwargs = branch.forward_kwargs(
-                    video_rows=video_rows,
-                    audio_rows=audio_rows,
-                    t_video=t,
-                    t_audio=t,
-                    imgvid_cond_timestep=MINIMAX_H3_IMGVID_COND_TIMESTEP,
-                    audio_ref_cond_timestep=1.0,
-                )
-                # Only the target rows are read back below, and the update
-                # writes only them, so the anchor rows need neither re-copying
-                # nor a zeroed velocity.
-                kwargs["skip_mask_out_condition"] = True
-                velocity, _ = self.transformer(
-                    pdd_step=step,
-                    refined_text=refined_text,
-                    **kwargs,
-                )
-                _euler_target_step(video_rows, velocity, n_cond, deltas[step])
-                progress_bar.update()
+        try:
+            with self.progress_bar(total=num_steps) as progress_bar:
+                for step in range(num_steps):
+                    check_request_cancellation()
+                    minimax_h3_publish_denoise_progress(step, float(sigmas[step]), num_steps)
+                    t = 1.0 - sigmas[step]
+                    kwargs = branch.forward_kwargs(
+                        video_rows=video_rows,
+                        audio_rows=audio_rows,
+                        t_video=t,
+                        t_audio=t,
+                        imgvid_cond_timestep=MINIMAX_H3_IMGVID_COND_TIMESTEP,
+                        audio_ref_cond_timestep=1.0,
+                    )
+                    # Only the target rows are read back below, and the update
+                    # writes only them, so the anchor rows need neither re-copying
+                    # nor a zeroed velocity.
+                    kwargs["skip_mask_out_condition"] = True
+                    velocity, _ = self.transformer(
+                        pdd_step=step,
+                        refined_text=refined_text,
+                        adaln_step=adaln_steps[step] if adaln_steps else None,
+                        **kwargs,
+                    )
+                    _euler_target_step(video_rows, velocity, n_cond, deltas[step])
+                    progress_bar.update()
+        finally:
+            minimax_h3_publish_denoise_progress(None, None, None)
         return video_rows[n_cond:]
 
     # no_grad, not inference_mode: the runner selects no_grad for layerwise

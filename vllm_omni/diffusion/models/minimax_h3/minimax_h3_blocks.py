@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -33,7 +33,7 @@ from vllm_omni.diffusion.attention.layer import Attention, ScheduleCandidate
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION
 from vllm_omni.diffusion.layers.activation import SiluAndMul
-from vllm_omni.diffusion.layers.fused_qk_norm_rope import fused_qk_norm_rope
+from vllm_omni.diffusion.layers.fused_qk_norm_rope import fused_qkv_split_norm_rope
 from vllm_omni.diffusion.layers.indexed_modulation import (
     indexed_gate,
     indexed_gate_rms_norm_scale_shift,
@@ -436,6 +436,8 @@ class MiniMaxH3Attention(nn.Module):
             "max_seqlen_q": max_seqlen,
             "max_seqlen_k": kv_max_seqlen,
             "valid_kv_length": used_kv,
+            # Conditioning remains eligible for pruning in the sparse experiment.
+            "protected_kv_prefix": 0,
             "npu_attn_varlen": not use_ring,
             "laser_input_scale": MINIMAX_H3_LASER_INPUT_SCALE,
             **({"vsa_h3_sparsity": self.vsa_sparsity} if self.vsa_sparsity is not None else {}),
@@ -488,32 +490,32 @@ class MiniMaxH3Attention(nn.Module):
 
     def _project_qkv(
         self, x: torch.Tensor, rope_table: torch.Tensor | None, vdn_window: VDNLayout | None = None
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Project/normalize/rotate QKV, retaining raw Q/K for the VDN branch."""
-        total = x.shape[0]
         qkv, _ = self.qkv_proj(x)
-        q_size = self.num_heads * self.head_dim
-        kv_size = self.num_kv_heads * self.head_dim
-        q, k, v = qkv.split([q_size, kv_size, kv_size], dim=-1)
-        q = q.view(total, self.num_heads, self.head_dim)
-        k = k.view(total, self.num_kv_heads, self.head_dim)
-        v = v.view(total, self.num_kv_heads, self.head_dim)
         if self.vdn is not None and vdn_window is None:
             raise ValueError(f"{self._prefix} is VDN-H3 hybrid attention but received no VDN window")
-        # The VDN linear branch reads the raw projections; norm/RoPE are out of place.
-        q_raw, k_raw = q, k
+        head_counts = [self.num_heads, self.num_kv_heads, self.num_kv_heads]
         if rope_table is None:
-            q = self.q_norm(q)
-            k = self.k_norm(k)
-        else:
-            q, k = fused_qk_norm_rope(
-                q,
-                k,
-                self.q_norm.weight,
-                self.k_norm.weight,
-                rope_table,
-                self.q_norm.variance_epsilon,
-            )
+            packed = qkv.unflatten(-1, (-1, self.head_dim))
+            q_raw, k_raw, v = packed.split(head_counts, dim=1)
+            q = self.q_norm(q_raw)
+            k = self.k_norm(k_raw)
+            return q, k, v, q_raw, k_raw
+
+        q, k, v, q_raw, k_raw = fused_qkv_split_norm_rope(
+            qkv,
+            self.q_norm.weight,
+            self.k_norm.weight,
+            rope_table,
+            self.q_norm.variance_epsilon,
+            num_heads=self.num_heads,
+            num_kv_heads=self.num_kv_heads,
+            head_dim=self.head_dim,
+        )
+        if self.vdn is not None and q_raw is None:
+            packed = qkv.unflatten(-1, (-1, self.head_dim))
+            q_raw, k_raw, _ = packed.split(head_counts, dim=1)
         return q, k, v, q_raw, k_raw
 
     def forward(
@@ -739,18 +741,30 @@ class MiniMaxH3AdalnProj(nn.Module):
             self._weight_stager = PinnedModuleStager(self.linear, device, cache_retention=BoundedAllocatorCache(device))
             self._host_signature = self._offload_signature()
 
+    def _project_many(self, embeddings: Sequence[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        stager = self._weight_stager
+        if stager is not None:
+            stager.load()
+        try:
+            return tuple(self.linear(nn.functional.silu(embedding).to(_BF16_DTYPE))[0] for embedding in embeddings)
+        finally:
+            if stager is not None:
+                stager.offload()
+
+    def prefill_projections(self, embeddings: Mapping[str, torch.Tensor]) -> None:
+        if not embeddings or self._adaln_cache is None or not self._offload_weights:
+            return
+        self._prepare_weight_stager(next(iter(embeddings.values())).device)
+        output_bytes_per_row = self.modality_num * self.expand_ratio * self.hidden_size * _BF16_DTYPE.itemsize
+        self._adaln_cache.prefill_projection(
+            self._cache_name, self.linear, embeddings, self._project_many, output_bytes_per_row=output_bytes_per_row
+        )
+
     def _project(self, t_emb: torch.Tensor) -> torch.Tensor:
         self._prepare_weight_stager(t_emb.device)
 
         def project() -> torch.Tensor:
-            x = nn.functional.silu(t_emb)
-            if self._weight_stager is None:
-                return self.linear(x.to(_BF16_DTYPE))[0]
-            self._weight_stager.load()
-            try:
-                return self.linear(x.to(_BF16_DTYPE))[0]
-            finally:
-                self._weight_stager.offload()
+            return self._project_many((t_emb,))[0]
 
         return (
             project()
@@ -800,6 +814,8 @@ class MiniMaxH3DiTBlock(nn.Module):
             arch,
             quant_config,
             prefix=f"{prefix}.attn",
+            role="minimax_h3.dit",
+            role_category="self",
         )
         # Startup checks for attention schedule candidates. Only DiT blocks see
         # padded packed documents and can carry a VSA gate. The token refiner's
@@ -891,7 +907,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             video_layout=video_layout,
             vsa_prefix_segments=vsa_prefix_segments,
             reference_kv_state=reference_kv_state,
-            reference_kv_layer_index=self.layer_index,
+            reference_kv_layer_index=self.layer_index if reference_kv_state is not None else None,
             reference_kv_compact=reference_kv_compact,
             reference_isolation=reference_isolation,
             vdn_window=vdn_window,
