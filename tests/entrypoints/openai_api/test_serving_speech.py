@@ -423,33 +423,37 @@ class TestAudioMixin:
 
         assert adjusted_audio.shape == (12000,)
 
-    def test_unsupported_format_fallback(self, audio_mixin, caplog, mocker: MockerFixture):
-        mock_write = mocker.patch("soundfile.write")
+    def test_unsupported_format_fallback(self, audio_mixin, caplog):
         audio_tensor = np.random.rand(24000).astype(np.float32)
         # Use a format that is not in the list of supported formats
         audio_obj = CreateAudio(audio_tensor=audio_tensor, response_format="vorbis")
 
-        audio_mixin.create_audio(audio_obj)
+        response = audio_mixin.create_audio(audio_obj)
 
         # Should fall back to 'wav'
-        mock_write.assert_called_once()
-        write_kwargs = mock_write.call_args.kwargs
-        assert write_kwargs["format"] == "WAV"
+        assert response.media_type == "audio/wav"
+        assert response.audio_metadata.format == "wav"
+        assert isinstance(response.audio_data, bytes)
+        assert response.audio_data[:4] == b"RIFF"
+        assert response.audio_data[8:12] == b"WAVE"
+        assert "Unsupported response format 'vorbis', defaulting to 'wav'." in caplog.text
 
-    def test_mono_audio_preservation(self, audio_mixin, mocker: MockerFixture):
-        """Test that mono (1D) audio tensors are processed correctly and passed to writer."""
+    def test_mono_audio_preservation(self, audio_mixin):
+        """Test that mono (1D) audio tensors are processed correctly and encoded as mono WAV."""
         mono_tensor = np.random.rand(24000).astype(np.float32)
         audio_obj = CreateAudio(audio_tensor=mono_tensor)
 
-        mock_write = mocker.patch("soundfile.write")
-        audio_mixin.create_audio(audio_obj)
+        response = audio_mixin.create_audio(audio_obj)
 
-        mock_write.assert_called_once()
-        # Verify the tensor passed to soundfile.write is the exact 1D tensor
-        output_tensor = mock_write.call_args[0][1]
-        assert output_tensor.ndim == 1
-        assert output_tensor.shape == (24000,)
-        assert np.array_equal(output_tensor, mono_tensor)
+        assert response.media_type == "audio/wav"
+        assert response.audio_metadata.format == "wav"
+        assert response.audio_metadata.channels == 1
+        assert response.audio_metadata.frame_count == 24000
+        assert isinstance(response.audio_data, bytes)
+        assert response.audio_data[:4] == b"RIFF"
+        assert response.audio_data[8:12] == b"WAVE"
+        assert int.from_bytes(response.audio_data[22:24], "little") == 1
+        assert len(response.audio_data) == 44 + 24000 * 2
 
     def test_stereo_audio_preservation(self, audio_mixin, mocker: MockerFixture):
         """Test that stereo (2D) audio tensors are processed correctly and preserved."""

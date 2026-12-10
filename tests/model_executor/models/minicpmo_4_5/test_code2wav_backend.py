@@ -855,13 +855,18 @@ def test_cfm_max_companions_forwarded_through_wrapper_construction(tmp_path, mon
     monkeypatch.setattr(token2wav_module, "WholeEulerCFMGraphWrapper", _RecordingWrapper)
 
     cuda_param = SimpleNamespace(device=SimpleNamespace(type="cuda"), dtype=torch.float32)
+
+    class _FakeEstimator:
+        def parameters(self):
+            return iter([cuda_param])
+
+        def blocks_forward_chunk(self, *_a, **_k):
+            return None
+
     fake_t2w = SimpleNamespace(
         flow=SimpleNamespace(
             decoder=SimpleNamespace(
-                estimator=SimpleNamespace(
-                    parameters=lambda: iter([cuda_param]),
-                    blocks_forward_chunk=lambda *_a, **_k: None,
-                ),
+                estimator=_FakeEstimator(),
                 inference_cfg_rate=0.7,
             ),
             token_mel_ratio=2,
