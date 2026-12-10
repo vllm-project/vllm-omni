@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 import torch
 import transformers.configuration_utils
-from transformers import Qwen3OmniMoeConfig
+from transformers import PretrainedConfig, Qwen3OmniMoeConfig
 from vllm import SamplingParams
 from vllm.config import CacheConfig, DeviceConfig, KVEventsConfig, KVTransferConfig, SchedulerConfig, VllmConfig
 from vllm.config.multimodal import MultiModalConfig
@@ -180,19 +180,22 @@ class PlatformSeam:
 
 @dataclass
 class HFConfigSeam:
-    model_type: str = "qwen3_omni_moe"
+    # vLLM 0.35 serves a Qwen3-Omni checkpoint with only its Thinker config.
+    model_type: str = "qwen3_omni_moe_thinker"
 
 
 @dataclass
 class ModelConfigSeam:
     model_stage: str = "thinker"
-    hf_config: HFConfigSeam | Qwen3OmniMoeConfig = field(default_factory=HFConfigSeam)
+    hf_config: HFConfigSeam | PretrainedConfig = field(default_factory=HFConfigSeam)
     session_mode: str = "turn"
     engine_output_type: str = "latent"
     hf_text_config: object | None = None
     dtype: torch.dtype = torch.bfloat16
     quantization: str | None = None
     multimodal_config: MultiModalConfig = field(default_factory=MultiModalConfig)
+    # OmniModelConfig keeps the full checkpoint config for the Talker handoff.
+    _qwen3_omni_handoff_config: Qwen3OmniMoeConfig | None = None
 
 
 @dataclass
@@ -1132,6 +1135,7 @@ def test_duplex_sessions_pass_startup_guard(supported_config):
         ("parallel_config", "decode_context_parallel_size", 2, "single TP=1"),
         ("parallel_config", "prefill_context_parallel_size", 2, "single TP=1"),
         ("model_config", "model_stage", "talker", "Thinker only"),
+        ("model_config", "hf_config", HFConfigSeam(model_type="qwen2_5_omni_thinker"), "Thinker only"),
         ("model_config", "multimodal_config", MultiModalConfig(mm_processor_cache_gb=0), "content-hashed"),
         ("model_config", "engine_output_type", "text", "capture outputs"),
         (None, "speculative_config", object(), "speculation"),
@@ -1371,7 +1375,8 @@ def lookup_scheduler(vllm_config, kv_cache_config):
 
 
 def scheduler_role_config():
-    hf_config = Qwen3OmniMoeConfig()
+    checkpoint = Qwen3OmniMoeConfig()
+    thinker = checkpoint.thinker_config
     settings = {"config_file": "unused.json", "namespace": "qwen-test", "model_revision": "pinned-model-revision"}
     return ServingConfigSeam(
         kv_transfer_config=KVTransferConfig(
@@ -1380,7 +1385,10 @@ def scheduler_role_config():
             kv_role="kv_both",
             kv_connector_extra_config={"omni_mooncake": settings},
         ),
-        model_config=ModelConfigSeam(hf_config=hf_config, hf_text_config=hf_config.thinker_config.text_config),
+        # As vLLM 0.35 serves it: the Thinker config, with the checkpoint config kept for the handoff.
+        model_config=ModelConfigSeam(
+            hf_config=thinker, hf_text_config=thinker.text_config, _qwen3_omni_handoff_config=checkpoint
+        ),
     )
 
 
@@ -1435,6 +1443,28 @@ def test_namespace_isolates_resolved_physical_kv_layouts(scheduler_role):
     assert namespaces[0] != namespaces[2]
     block_hash = b"same-prompt-block"
     assert hs_key(namespaces[0], block_hash) != hs_key(namespaces[2], block_hash)
+
+
+def test_hs_layer_comes_from_the_full_checkpoint_config(scheduler_role):
+    # The served Thinker config does not name the Talker's input layer.
+    scheduler_role.setattr(connector_module, "JointStoreScheduler", lookup_scheduler)
+    checkpoint = Qwen3OmniMoeConfig()
+    checkpoint.talker_config.accept_hidden_layer = 7
+    loads = []
+    scheduler_role.setattr(connector_module, "load_outer_hf_config", lambda model: loads.append(model) or checkpoint)
+    namespaces = []
+    # Without the handoff config, the connector loads the checkpoint config as the model does.
+    for handoff in (checkpoint, None):
+        config = scheduler_role_config()
+        config.model_config._qwen3_omni_handoff_config = handoff
+        connector = OmniMooncakeStoreConnector(config, KVConnectorRole.SCHEDULER, BLOCK16_KV_CONFIG)
+        try:
+            assert connector.hidden_layer == 7
+            namespaces.append(connector.namespace)
+        finally:
+            connector.connector_scheduler.client.close()
+    assert loads == [config.model_config]
+    assert namespaces[0] == namespaces[1]
 
 
 def test_unresolved_kv_layout_is_rejected_before_namespace_creation(scheduler_role):

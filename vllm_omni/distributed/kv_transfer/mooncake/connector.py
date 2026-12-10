@@ -72,6 +72,8 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 
+from vllm_omni.config.model import load_outer_hf_config
+
 from .config import MooncakeConfig
 from .thinker_captures import CaptureTensors, HSBlockSpec, RequestHS, decode_hs, encode_hs, hs_key, prefix_digest
 
@@ -92,6 +94,8 @@ _KV_POLL_SECONDS = 0.005
 # The load path and library version do not change cached values;
 # model_revision identifies the weights.
 _UNSTABLE_CONFIG_KEYS = frozenset({"_name_or_path", "transformers_version"})
+# vLLM 0.35 serves a Qwen3-Omni checkpoint with only its Thinker config.
+_QWEN3_OMNI_THINKER_TYPES = frozenset({"qwen3_omni_moe", "qwen3_omni_moe_thinker"})
 
 
 def _stable_config(value: Any) -> Any:
@@ -123,6 +127,19 @@ def cache_namespace(
         "kv_cache_layout": kv_cache_layout,
     }
     return hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _checkpoint_config(model: OmniModelConfig) -> PretrainedConfig:
+    """Return the full Qwen3-Omni config, which names the Talker's input layer.
+
+    The served config can hold only the Thinker; this follows the model's lookup.
+    """
+    config = getattr(model, "_qwen3_omni_handoff_config", None)
+    if config is None:
+        config = model.hf_config
+        if not hasattr(config, "thinker_config"):
+            config = load_outer_hf_config(model)
+    return config
 
 
 def _lookup_queue_drained() -> None:
@@ -359,7 +376,7 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
         assert kv_cache_config.kv_cache_layout is not None
         assert vllm_config.kv_transfer_config is not None
         model = vllm_config.model_config
-        self.hidden_layer = model.hf_config.talker_config.accept_hidden_layer
+        self.hidden_layer = _checkpoint_config(model).talker_config.accept_hidden_layer
         self.hidden_size = model.hf_text_config.hidden_size
         self.hs_dtype = model.dtype
         spec = next(iter(kv_cache_config.kv_cache_groups[0].kv_cache_specs.values()))
@@ -443,7 +460,10 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
             )
         ):
             raise ValueError("Mooncake KV/HS requires a single TP=1 serving replica")
-        if getattr(model, "model_stage", None) != "thinker" or model.hf_config.model_type != "qwen3_omni_moe":
+        if (
+            getattr(model, "model_stage", None) != "thinker"
+            or model.hf_config.model_type not in _QWEN3_OMNI_THINKER_TYPES
+        ):
             raise ValueError("Mooncake KV/HS supports the Qwen3-Omni Thinker only")
         if model.quantization is not None or config.quant_config is not None:
             raise ValueError("Mooncake KV/HS does not yet support a quantized Thinker")
