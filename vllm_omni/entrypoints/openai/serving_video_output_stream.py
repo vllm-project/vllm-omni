@@ -185,16 +185,18 @@ class OmniStreamingVideoOutputHandler:
         transport = WebSocketTransport(websocket)
         if "vllm.video.timeline.v1" in getattr(websocket, "scope", {}).get("subprotocols", ()):
             await websocket.accept(subprotocol="vllm.video.timeline.v1")
+            resources = VideoRequestResources()
             try:
                 start = await self._receive_start(transport)
                 if start is not None:
-                    await self._handle_timeline(websocket, start[0])
+                    await self._handle_timeline(websocket, start[0], resources)
             except WebSocketDisconnect:
                 logger.debug("Timeline video client disconnected")
             except Exception as exc:
                 logger.warning("Timeline video session ended: %s", exc)
                 await self._send_error(transport, str(exc))
             finally:
+                resources.cleanup()
                 if websocket.client_state == websocket.application_state == WebSocketState.CONNECTED:
                     with suppress(asyncio.TimeoutError, WebSocketDisconnect):
                         await asyncio.wait_for(websocket.close(), timeout=self._stall_timeout)
@@ -441,7 +443,9 @@ class OmniStreamingVideoOutputHandler:
                 finally:
                     resources.cleanup()
 
-    async def _handle_timeline(self, websocket: WebSocket, request: VideoGenerationRequest) -> None:
+    async def _handle_timeline(
+        self, websocket: WebSocket, request: VideoGenerationRequest, resources: VideoRequestResources
+    ) -> None:
         from vllm_omni.diffusion.models.hy_nomas.processing_hy_nomas import normalize_request
         from vllm_omni.entrypoints.openai.video.generation.timeline import (
             TimelineSession,
@@ -456,7 +460,7 @@ class OmniStreamingVideoOutputHandler:
         stage_id, ar = timeline_stage(stages)
         if "|||" in request.prompt:
             raise ValueError("Each timeline segment accepts one Hy-Nomas prompt.")
-        prompt, params, vp = await self._build_prompt_and_sampling_params(request)
+        prompt, params, vp = await self._build_prompt_and_sampling_params(request, resources)
         if params.extra_args.keys() & {"session_id", "reset", "close_session", "ar_diffusion_tick"}:
             raise ValueError("Timeline lifecycle fields are owned by the WebSocket session.")
         if "video_codec_options" in params.extra_args:

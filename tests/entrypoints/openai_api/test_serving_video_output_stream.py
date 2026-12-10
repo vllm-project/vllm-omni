@@ -1892,7 +1892,7 @@ class TestStreamingVideoOutputExtraParams:
     async def test_clients_cannot_name_the_latent_cache_key(self):
         request = VideoGenerationRequest(prompt="p", extra_params={"latent_cache_key": "video_gen_victim"})
 
-        _, gen_params, _ = await self._handler()._build_prompt_and_sampling_params(request)
+        _, gen_params, _ = await self._handler()._build_prompt_and_sampling_params(request, VideoRequestResources())
 
         assert "latent_cache_key" not in gen_params.extra_args
 
@@ -2272,7 +2272,7 @@ class TestStreamingOrderedImageReferences:
         request = VideoGenerationRequest(
             prompt="p", image_reference={"image_url": _image_url(4, 4, (0, 0, 0))}, **overrides
         )
-        prompt, params, _ = await handler._build_prompt_and_sampling_params(request)
+        prompt, params, _ = await handler._build_prompt_and_sampling_params(request, VideoRequestResources())
         sampling = OmniDiffusionRequest(prompt=prompt, sampling_params=params, request_id="r1").sampling_params
         assert (sampling.num_frames, sampling.seed) == (frames, seed)
 
@@ -2296,7 +2296,9 @@ class TestStreamingOrderedImageReferences:
                 {"image_url": _image_url(4, 6, (0, 0, 255))},
             ],
         )
-        prompt, _, _ = await self._handler("TaoMateR1Pipeline")._build_prompt_and_sampling_params(request)
+        prompt, _, _ = await self._handler("TaoMateR1Pipeline")._build_prompt_and_sampling_params(
+            request, VideoRequestResources()
+        )
         images = prompt["multi_modal_data"]["image"]
         assert [image.size for image in images] == [(6, 4), (4, 6)]
         assert images[0].getpixel((0, 0))[:3] == (255, 0, 0)
@@ -2310,21 +2312,21 @@ class TestStreamingOrderedImageReferences:
             **{f"{modality}_reference": {f"{modality}_url": "https://example.com/media"}},
         )
         with pytest.raises(HTTPException) as excinfo:
-            await self._handler("TaoMateR1Pipeline")._build_prompt_and_sampling_params(request)
+            await self._handler("TaoMateR1Pipeline")._build_prompt_and_sampling_params(request, VideoRequestResources())
         assert excinfo.value.status_code == HTTPStatus.BAD_REQUEST.value
         assert "only image references" in excinfo.value.detail
 
     async def test_single_image_model_rejects_a_list(self):
         request = VideoGenerationRequest(prompt="p", image_reference=[{"image_url": _image_url(4, 4, (0, 0, 0))}] * 2)
         with pytest.raises(HTTPException) as excinfo:
-            await self._handler("TaoMateH3Pipeline")._build_prompt_and_sampling_params(request)
+            await self._handler("TaoMateH3Pipeline")._build_prompt_and_sampling_params(request, VideoRequestResources())
         assert excinfo.value.status_code == HTTPStatus.BAD_REQUEST.value
         assert "single image reference" in str(excinfo.value.detail)
 
     async def test_list_longer_than_the_model_limit_is_rejected(self):
         request = VideoGenerationRequest(prompt="p", image_reference=[{"image_url": _image_url(4, 4, (0, 0, 0))}] * 10)
         with pytest.raises(HTTPException) as excinfo:
-            await self._handler("TaoMateR1Pipeline")._build_prompt_and_sampling_params(request)
+            await self._handler("TaoMateR1Pipeline")._build_prompt_and_sampling_params(request, VideoRequestResources())
         assert "between 1 and 9" in str(excinfo.value.detail)
 
 
