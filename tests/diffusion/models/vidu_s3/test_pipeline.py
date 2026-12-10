@@ -203,7 +203,7 @@ def test_editing_payload_valid(tmp_path):
     assert len(payload["reference_image_paths"]) == 2
     # The pipeline sizes each reference canvas from these, so they must survive
     # the payload as the reference images' own aspect ratios.
-    assert payload["reference_aspects"] == [16 / 9, 16 / 9]
+    assert payload["reference_sizes"] == [(640, 360), (640, 360)]
 
 
 def test_editing_default_frames_cover_the_whole_source(tmp_path):
@@ -527,6 +527,8 @@ def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
     class _VAE:
         def encode(self, pixels, image=False):
             encoded["reference" if image else "source"].append(tuple(pixels.shape))
+            if image:
+                assert pixels.eq(1).all()
             return torch.zeros(1, 4, 1, 2, 2)
 
     monkeypatch.setattr(pipeline, "load_vae", _VAE)
@@ -536,7 +538,7 @@ def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline_vidu_s3, "encode_mp4", lambda *args, **kwargs: b"")
 
     portrait = tmp_path / "portrait.png"
-    Image.new("RGB", (480, 640)).save(portrait)
+    Image.new("RGBA", (480, 640), (0, 0, 0, 0)).save(portrait)
     batch = _batch(
         tmp_path,
         task="editing",
@@ -544,10 +546,8 @@ def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
     )
     pipeline.run(build_payload(batch, "editing"), _Group(0, {}))
 
-    # Preset 384 at the 640x360 source is 512x288 for the eight frames plus the
-    # VAE grid padding frame; the 3:4 reference is one 336x448 image.
     assert encoded["source"] == [(1, 3, 9, 288, 512)]
-    assert encoded["reference"] == [(1, 3, 1, 448, 336)]
+    assert encoded["reference"] == [(1, 3, 1, 432, 320)]
 
 
 @dataclass(frozen=True)
