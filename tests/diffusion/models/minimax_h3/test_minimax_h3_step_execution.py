@@ -23,6 +23,7 @@ from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNAttentionBacken
 from vllm_omni.diffusion.attention.parallel.base import NoParallelAttention
 from vllm_omni.diffusion.attention.schedule import (
     AttentionScheduleRange,
+    AttentionScheduleTrace,
     parse_attention_sigma_schedule,
     resolve_request_attention_schedule,
 )
@@ -165,6 +166,8 @@ def _step_pipeline(model, *, packed_batch_supported: bool = True):
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
+
+    torch.nn.Module.__init__(pipeline)
     pipeline.load_text_encoder = False
     pipeline.load_vae_encoder = False
     pipeline.transformer = model
@@ -667,6 +670,29 @@ def test_mixed_step_batch_leaves_gated_attention_dense():
 
     assert recorder.denoise_step_idx is None
     assert recorder.denoise_timestep is None
+
+
+def test_request_denoise_windows_keep_each_scheduled_range():
+    from vllm_omni.diffusion.models.minimax_h3.denoise_loop import minimax_h3_denoise_loop
+
+    model = _SegmentMeanModel()
+    branch, video_rows, audio_rows = _make_branch(text_len=9, latent_t=2, latent_h=4, latent_w=6, audio_t=3, seed=14)
+    schedule = (AttentionScheduleRange(0, 1, "sparse"),)
+    trace = AttentionScheduleTrace()
+    with set_forward_context(), bind_attention_schedule(schedule, trace=trace):
+        for _ in range(2):
+            minimax_h3_denoise_loop(
+                model=model,
+                positive=branch,
+                initial_video_rows=video_rows,
+                initial_audio_rows=audio_rows,
+                keyframe_cond_rows=None,
+                sigmas_video=_sigmas(4, 12.0),
+                sigmas_audio=_sigmas(4, 3.0),
+                device=torch.device("cpu"),
+            )
+
+    assert trace.ranges == list(schedule) * 2
 
 
 class _ProgressRecordingModel(_SegmentMeanModel):
@@ -1188,8 +1214,10 @@ def test_sigma_scheduled_step_batch_packs_only_at_one_step_and_sigma(case):
 
     model = _SigmaModel()
     states = _same_progress_states(model, [(), ()])
-    for state in states:
+    traces = [AttentionScheduleTrace() for _ in states]
+    for state, trace in zip(states, traces, strict=True):
         state.attention_sigma_schedule = windows
+        state.attention_schedule_trace = trace
     if case == "mixed-progress":
         _set_step_index(states[1], 2)
     if case == "different-windows":
@@ -1197,6 +1225,9 @@ def test_sigma_scheduled_step_batch_packs_only_at_one_step_and_sigma(case):
     with set_forward_context(), bind_attention_schedule(None, windows):
         result = _step_pipeline(model).denoise_step(InputBatch.make_batch(states), states=states)
     assert result == {state.request_id: None for state in states}
+    assert traces[0].ranges == [AttentionScheduleRange(1, 2, "sparse")]
+    second_step = 2 if case == "mixed-progress" else 1
+    assert traces[1].ranges == [AttentionScheduleRange(second_step, second_step + 1, "sparse")]
 
     sigmas = states[0].extra[pipeline_minimax_h3._STEP_SAMPLING_STATE].sigmas[0]
     if case == "one-progress":

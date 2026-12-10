@@ -14,9 +14,9 @@ import torch
 from vllm.config import CacheConfig, SchedulerConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.sampling_params import SamplingParams
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.engine import FinishReason
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
@@ -50,16 +50,20 @@ def _scheduler(mode="fail", requires_kv_delivery=False, auxiliary=False, block_s
     config.cache_config = CacheConfig(block_size=block_size, enable_prefix_caching=False)
     # By default: one null block and one usable block, enough only for prefill.
     config.cache_config.num_gpu_blocks = num_blocks
-    # Match EngineCore initialization before constructing the scheduler. Custom
-    # specs registered during test collection can suppress lazy built-in registration.
-    register_all_kvcache_specs(config)
+    # Upstream #61452 retired spec-registry manager selection: the group now
+    # carries its manager via FullAttentionManager.layer_config, so nothing
+    # needs to be pre-registered before constructing the scheduler.
+    spec = AttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.float16)
+    layer = FullAttentionManager.layer_config(spec)
     kv_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                ["layer"],
-                FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.float16),
+            KVCacheGroup(
+                dict.fromkeys(["layer"], layer.spec),
+                layer.manager_config,
+                layer.spec.block_size,
+                layer.spec.dcp_sharded,
             )
         ],
     )

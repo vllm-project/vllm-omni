@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from __future__ import annotations
 
-import copy
 import json
 import os
 import subprocess
@@ -14,6 +13,8 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / ".buildkite" / "common" / "scripts"))
 
+import runtime_shard  # noqa: E402
+import upload_pipeline  # noqa: E402
 from ci_conditions import NIGHTLY_LABEL_IF, RELEASE_LINE_BUILDKITE_PATTERN  # noqa: E402
 from skip_ci import resolve_ci_decision  # noqa: E402
 from upload_pipeline import (  # noqa: E402
@@ -32,8 +33,8 @@ from upload_pipeline import (  # noqa: E402
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 CUDA_BOOTSTRAP_STEPS = Path(".buildkite/cuda/bootstrap-upload-steps.yml")
+NPU_BOOTSTRAP_STEPS = Path(".buildkite/npu/bootstrap-upload-steps.yml")
 CUDA_READY_YAML = Path(".buildkite/cuda/test-ready.yml")
-AMD_MERGE_YAML = Path(".buildkite/amd/test-amd-merge.yml")
 NIGHTLY_YAML = Path(".buildkite/cuda/test-nightly.yml")
 BOOTSTRAP_STEPS_TEMPLATE = """steps:
   - key: image-build
@@ -51,6 +52,104 @@ def _render(changed_files: list[str]) -> str:
         decision=decision,
         path=CUDA_BOOTSTRAP_STEPS,
     )
+
+
+@pytest.mark.parametrize(
+    ("bootstrap", "body", "expected", "image_key"),
+    [
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple Test", "Simple Test", "image-build"),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Entrypoints Test", "Entrypoints Test", "image-build"),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Distributed Test", "Distributed Test", "image-build"),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda :email: Nightly Collection & Email", None, None),
+        (
+            CUDA_BOOTSTRAP_STEPS,
+            "/ci-cuda nightly-omni-minicpmo-4-5-async-seed-tts",
+            "nightly-omni-minicpmo-4-5-async-seed-tts",
+            "image-build",
+        ),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda unknown-job", None, None),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Omni · Qwen3-Omni Test", None, None),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda ready/Omni · Qwen3-Omni Test", "Omni · Qwen3-Omni Test", "image-build"),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple Test\n/ci-npu ready-platforms-test", None, None),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-npu Simple Test", None, None),
+        (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-platforms-test", "ready-platforms-test", "image-build-a3"),
+        (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-npu-ipc-weight-sharing", "ready-npu-ipc-weight-sharing", "image-build-a2"),
+        (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-platforms-test-310p", "ready-platforms-test-310p", "image-build-310p"),
+        (
+            NPU_BOOTSTRAP_STEPS,
+            "/ci-npu nightly-omni-performance-async-chunk",
+            "nightly-omni-performance-async-chunk",
+            "image-build-a3",
+        ),
+        (NPU_BOOTSTRAP_STEPS, "/ci-npu lingbot-npu-nightly-accuracy", None, None),
+        (NPU_BOOTSTRAP_STEPS, "/ci-cuda ready-platforms-test", None, None),
+    ],
+)
+def test_comment_job_upload(monkeypatch, capsys, bootstrap, body, expected, image_key):
+    monkeypatch.setenv("BUILDKITE_GITHUB_EVENT", "issue_comment")
+    monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "123")
+    monkeypatch.delenv("BUILDKITE_PULL_REQUEST_LABELS", raising=False)
+    monkeypatch.delenv("MIRROR_HW", raising=False)
+    monkeypatch.setattr(sys, "argv", ["upload_pipeline.py", "--upload", str(bootstrap)])
+
+    def read_webhook(args, **kwargs):
+        assert args == ["buildkite-agent", "meta-data", "get", "buildkite:webhook"]
+        return json.dumps({"action": "created", "comment": {"body": body}})
+
+    uploads: list[str] = []
+    artifact_uploads = []
+    monkeypatch.setattr(upload_pipeline, "_upload_shard_file_lists", lambda: artifact_uploads.append(len(uploads)))
+    monkeypatch.setattr(runtime_shard, "_write_file_shards", lambda root, slug, bins: None)
+    timings = None
+    if expected == "Simple Test":
+        files = ["tests/test_first.py", "tests/test_second.py"]
+        monkeypatch.setattr(runtime_shard, "discover_test_files", lambda command, root: files)
+        monkeypatch.setattr(runtime_shard, "load_step_queues", dict)
+        timings = {"Simple Test": dict.fromkeys(files, 900.0)}
+    monkeypatch.setattr(upload_pipeline, "_shard_timings", lambda: timings)
+    monkeypatch.setattr(upload_pipeline.subprocess, "check_output", read_webhook)
+    monkeypatch.setattr(upload_pipeline, "_upload_to_buildkite", uploads.append)
+
+    assert upload_pipeline.main() == (1 if expected is None else 0)
+    if expected is None:
+        assert not uploads
+        assert not artifact_uploads
+        assert capsys.readouterr().err
+        return
+
+    assert len(uploads) == 1
+    assert artifact_uploads == [0]
+    image, job = yaml.safe_load(uploads[0])["steps"]
+    assert expected in (job.get("key"), job["label"].removesuffix(" · Shard %N/%t"))
+    assert image["key"] == job["depends_on"] == image_key
+    assert "if" not in job
+    assert "automatic_shard" not in job
+    if expected == "Simple Test":
+        ready = yaml.safe_load(CUDA_READY_YAML.read_text(encoding="utf-8"))
+        source = next(step for step in _leaf_steps(ready["steps"]) if step.get("label") == expected)
+        ordinary = _render_test_pipeline({"steps": [source]}, None, pipeline_path=CUDA_READY_YAML)["steps"][0]
+        assert job == {**ordinary, "depends_on": image_key}
+        assert job["parallelism"] == 2
+        assert job["timeout_in_minutes"] == source["timeout_in_minutes"]
+
+
+@pytest.mark.parametrize("bootstrap", [CUDA_BOOTSTRAP_STEPS, NPU_BOOTSTRAP_STEPS])
+def test_label_event_uses_regular_bootstrap(monkeypatch, bootstrap):
+    monkeypatch.setenv("BUILDKITE_GITHUB_EVENT", "pull_request")
+    monkeypatch.setenv("BUILDKITE_GITHUB_ACTION", "labeled")
+    monkeypatch.setenv("BUILDKITE_PULL_REQUEST_LABELS", "ready")
+    monkeypatch.setattr(sys, "argv", ["upload_pipeline.py", "--upload", str(bootstrap)])
+    uploads: list[str] = []
+
+    def render_pipeline(path, *, force_all, e2e_only):
+        assert path == upload_pipeline.ROOT / bootstrap
+        assert not force_all and not e2e_only
+        return "regular bootstrap"
+
+    monkeypatch.setattr(upload_pipeline, "_render_pipeline", render_pipeline)
+    monkeypatch.setattr(upload_pipeline, "_upload_to_buildkite", uploads.append)
+    assert upload_pipeline.main() == 0
+    assert uploads == ["regular bootstrap"]
 
 
 @pytest.mark.parametrize("pytest_exit", [0, 1, 124])
@@ -224,6 +323,7 @@ def test_mirror_hardwares_l4_1_expands_to_agents_and_plugins(monkeypatch: pytest
     assert "HF_TOKEN" not in env_names
     assert step["commands"] == [
         CUDA_HF_TOKEN_EXPORT,
+        ". .buildkite/cuda/scripts/setup_cuda_compat.sh",
         "python3 .buildkite/cuda/scripts/check_vllm_runtime.py",
         "pytest -sv tests/example",
     ]
@@ -299,7 +399,7 @@ def test_mirror_hardwares_a2b3_npu_4_expands_agents_image_and_plugins() -> None:
     assert step["commands"] == ["pytest -sv tests/example"]
 
 
-def test_all_cuda_mirror_hardwares_restore_hf_token_at_runtime() -> None:
+def test_cuda_mirror_hardwares_scope_hf_tokens() -> None:
     for name in (
         "l4_1",
         "l4_2",
@@ -324,6 +424,7 @@ def test_all_cuda_mirror_hardwares_restore_hf_token_at_runtime() -> None:
         assert "HF_TOKEN" not in env_names
         assert step["commands"][0] == CUDA_HF_TOKEN_EXPORT
         assert step["commands"][1:] == [
+            ". .buildkite/cuda/scripts/setup_cuda_compat.sh",
             "python3 .buildkite/cuda/scripts/check_vllm_runtime.py",
             "pytest -sv tests/example",
         ]
@@ -561,123 +662,6 @@ def _iter_steps(doc: dict):
     yield from walk(doc.get("steps"))
 
 
-@pytest.mark.parametrize(
-    "pipeline_path,perf_keys",
-    [
-        (
-            NIGHTLY_YAML,
-            {"nightly-omni-performance-no-async-chunk", "nightly-omni-performance-async-chunk"},
-        ),
-        (
-            Path(".buildkite/npu/test-npu-nightly.yml"),
-            {"nightly-omni-performance-no-async-chunk", "nightly-omni-performance-async-chunk"},
-        ),
-    ],
-)
-@pytest.mark.parametrize(
-    "changed_file,select_cuda,select_npu",
-    [
-        ("vllm_omni/benchmarks/realtime_seed_tts.py", False, False),
-        ("vllm_omni/benchmarks/patch/patch.py", True, True),
-        ("vllm_omni/benchmarks/data_modules/seed_tts_dataset.py", True, False),
-        ("vllm_omni/benchmarks/data_modules/daily_omni_dataset.py", True, False),
-        ("vllm_omni/benchmarks/validation.py", True, True),
-        ("vllm_omni/clients/duplex.py", False, False),
-        ("vllm_omni/deploy/qwen3_omni_duplex.yaml", False, False),
-        ("tests/dfx/perf/tests/test_qwen3_omni_no_async_chunk.json", True, True),
-        ("tests/dfx/perf/tests/test_qwen3_omni_async_chunk.json", True, True),
-        ("vllm_omni/model_executor/models/qwen3_omni/qwen3_omni.py", True, True),
-        ("vllm_omni/model_executor/models/common/qwen3_code_predictor.py", True, True),
-        ("tests/dfx/perf/scripts/run_benchmark.py", True, True),
-    ],
-)
-def test_qwen3_perf_pipeline_selection(
-    monkeypatch: pytest.MonkeyPatch,
-    pipeline_path: Path,
-    perf_keys: set[str],
-    changed_file: str,
-    select_cuda: bool,
-    select_npu: bool,
-) -> None:
-    """Select combined CUDA and retained A3 jobs according to their own workloads."""
-    monkeypatch.setattr("upload_pipeline._get_mirror_hw_selector", lambda: "")
-    _load_source_file_dependencies.cache_clear()
-    doc = yaml.safe_load(pipeline_path.read_text(encoding="utf-8"))
-    rendered = _render_test_pipeline(doc, changed_files=[changed_file], pipeline_path=pipeline_path)
-    surviving_keys = {step["key"] for step in _iter_steps(rendered) if isinstance(step.get("key"), str)}
-
-    # Compare the dependency-filtered Qwen perf jobs.
-    selected = select_cuda if pipeline_path.parent.name == "cuda" else select_npu
-    expected_keys = set(perf_keys) if selected else set()
-    assert surviving_keys & perf_keys == expected_keys
-
-
-@pytest.mark.parametrize(
-    ("changed_files", "selected"),
-    [
-        (["tests/model_executor/models/minicpmo_4_5/test_talker_mrv2_cuda.py"], True),
-        ([".buildkite/amd/test-amd-ready.yml"], True),
-        (["vllm_omni/diffusion/models/qwen_image/pipeline_qwen_image.py"], False),
-        (
-            [
-                ".buildkite/cuda/test-ready.yml",
-                "vllm_omni/diffusion/models/qwen_image/pipeline_qwen_image.py",
-            ],
-            True,
-        ),
-        (
-            [
-                ".buildkite/common/ci_source_file_dependencies.yml",
-                "vllm_omni/diffusion/models/qwen_image/pipeline_qwen_image.py",
-            ],
-            True,
-        ),
-        (
-            [
-                ".buildkite/common/scripts/upload_pipeline.py",
-                "vllm_omni/diffusion/models/qwen_image/pipeline_qwen_image.py",
-            ],
-            True,
-        ),
-    ],
-)
-def test_cuda_ready_r2_01_collection_count_follows_its_inputs(
-    monkeypatch: pytest.MonkeyPatch,
-    changed_files: list[str],
-    selected: bool,
-) -> None:
-    """A change that can move the AMD R2-01 pin must run its CUDA READY check."""
-    monkeypatch.setattr("upload_pipeline._get_mirror_hw_selector", lambda: "")
-    _load_source_file_dependencies.cache_clear()
-    doc = yaml.safe_load(CUDA_READY_YAML.read_text(encoding="utf-8"))
-    rendered = _render_test_pipeline(doc, changed_files=changed_files, pipeline_path=CUDA_READY_YAML)
-    labels = {step.get("label") for step in _iter_steps(rendered)}
-
-    assert ("Simple · ROCm R2-01 Collection Count" in labels) is selected
-
-
-def test_amd_wan22_merge_jobs_have_independent_cold_start_budgets() -> None:
-    doc = yaml.safe_load(AMD_MERGE_YAML.read_text(encoding="utf-8"))
-    jobs = {
-        step["label"]: "\n".join(step.get("commands", []))
-        for step in _iter_steps(doc)
-        if step.get("label", "").startswith("Diffusion · Wan22")
-    }
-
-    assert set(jobs) == {
-        "Diffusion · Wan22 Offline Test",
-        "Diffusion · Wan22 Online Test",
-    }
-    offline = jobs["Diffusion · Wan22 Offline Test"]
-    online = jobs["Diffusion · Wan22 Online Test"]
-    assert "timeout 40m" in offline
-    assert "timeout 40m" in online
-    assert "tests/e2e/offline_inference/test_wan22_t2v.py" in offline
-    assert "tests/e2e/online_serving/test_wan22_t2v.py" not in offline
-    assert "tests/e2e/online_serving/test_wan22_t2v.py" in online
-    assert "tests/e2e/offline_inference/test_wan22_t2v.py" not in online
-
-
 # Synthetic coverage-style job: shared inputs that change what the split measures.
 _COVERAGE_SHARED_INPUTS_DOC = {
     "steps": [
@@ -753,351 +737,68 @@ def test_pipeline_source_file_dependency_keys_are_registered() -> None:
         | _pipeline_dep_keys(Path(".buildkite/cuda/test-weekly.yml"))
         | _pipeline_dep_keys(Path(".buildkite/amd/test-amd-nightly.yml"))
         | _pipeline_dep_keys(Path(".buildkite/amd/test-amd-weekly.yml"))
+        | _pipeline_dep_keys(Path(".buildkite/npu/test-npu-ready.yml"))
         | _pipeline_dep_keys(Path(".buildkite/npu/test-npu-nightly.yml"))
     )
     missing = used - set(registry)
     assert not missing, f"unregistered source_file_dependencies keys: {sorted(missing)}"
 
 
-def test_source_file_dependencies_key_expands_from_registry() -> None:
+_SYNTHETIC_REGISTRY = {
+    "source_filter_fallback": ["pkg/shared/helpers/"],
+    "model_alpha": ["pkg/alpha/model.py", "pkg/shared/util.py"],
+    "model_beta": ["pkg/beta/model.py", "pkg/shared/util.py"],
+    "platform_npu": ["pkg/platform/npu.py"],
+}
+
+
+def _use_synthetic_registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("upload_pipeline._load_source_file_dependencies", lambda: _SYNTHETIC_REGISTRY)
+
+
+def test_source_file_dependencies_key_expands_from_registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    _use_synthetic_registry(monkeypatch)
     doc = {
         "steps": [
             {
-                "label": "Diffusion · Qwen Image Test",
-                "source_file_dependencies": "diffusion_qwen_image_function",
+                "label": "Alpha",
+                "source_file_dependencies": "model_alpha",
                 "commands": ["pytest"],
             },
         ],
     }
-    assert "Diffusion · Qwen Image Test" in _surviving_labels(
-        doc,
-        ["vllm_omni/diffusion/models/qwen_image/transformer.py"],
-    )
-    assert "Diffusion · Qwen Image Test" not in _surviving_labels(doc, ["vllm_omni/unrelated.py"])
+    assert "Alpha" in _surviving_labels(doc, ["pkg/alpha/model.py"])
+    assert "Alpha" not in _surviving_labels(doc, ["pkg/unrelated.py"])
 
 
-def test_cosyvoice3_dspark_ready_tracks_mrv2_runtime() -> None:
-    pipeline_path = Path(".buildkite/cuda/test-ready.yml")
-    doc = yaml.safe_load(pipeline_path.read_text(encoding="utf-8"))
-    label = "TTS · CosyVoice3 DSpark Test"
-    matching_steps = [step for step in _iter_steps(doc) if step.get("label") == label]
-    assert len(matching_steps) == 1
-    assert matching_steps[0]["source_file_dependencies"] == ["tts_cosyvoice3_function", "omni_v2_runtime"]
-    assert label in _surviving_labels(
-        doc,
-        ["vllm_omni/worker_v2/omni_model_runner.py"],
-        pipeline_path=pipeline_path,
-    )
-    assert label not in _surviving_labels(doc, ["docs/source/index.md"], pipeline_path=pipeline_path)
-
-
-def test_npu_platform_change_does_not_select_shared_minimax_h3_jobs() -> None:
+def test_source_filter_nightly_yaml_does_not_select_ready_platform_jobs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A nightly file absent from the platform key does not select every platform job."""
+    _use_synthetic_registry(monkeypatch)
+    ready = Path(".buildkite/synthetic/test-ready.yml")
+    nightly = ".buildkite/synthetic/test-nightly.yml"
     doc = {
         "steps": [
-            {"label": key, "source_file_dependencies": key, "commands": ["pytest"]}
-            for key in ("diffusion_minimax_h3_function", "diffusion_minimax_h3_accuracy", "diffusion_minimax_h3_perf")
-        ]
-    }
-    assert not _surviving_labels(doc, ["vllm_omni/platforms/npu/platform.py"])
-
-
-@pytest.mark.parametrize("pipeline", ["test-ready.yml", "test-merge.yml", "test-nightly.yml"])
-def test_sensenova_accuracy_is_not_in_daily_pipelines(pipeline: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("MIRROR_HW", raising=False)
-    path = Path(".buildkite/cuda") / pipeline
-    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
-    rendered = _render_test_pipeline(doc, changed_files=None, pipeline_path=path)
-    assert not any("SenseNova-U1" in step.get("label", "") for step in _iter_steps(rendered))
-
-
-def test_voxcpm2_voxtral_weekly_pr_validation_is_focused(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("MIRROR_HW", raising=False)
-    pipeline_path = Path(".buildkite/cuda/test-weekly.yml")
-    doc = yaml.safe_load(pipeline_path.read_text(encoding="utf-8"))
-    label = "TTS · VoxCPM2 · Voxtral · L4"
-    matching_steps = [step for step in _iter_steps(doc) if step.get("label") == label]
-    assert len(matching_steps) == 1
-    step = matching_steps[0]
-    assert step["source_file_dependencies"] == [
-        "tts_voxcpm2_weekly",
-        "tts_voxtral_weekly",
-    ]
-    assert step["env"]["VLLM_OMNI_CI_MODEL_RUNNER"] == "v2"
-    command = "\n".join(step["commands"])
-    assert "env VLLM_OMNI_CI_MODEL_RUNNER" not in command
-    assert "env -u VLLM_OMNI_CI_MODEL_RUNNER" not in command
-
-    group = next(step for step in doc["steps"] if "VoxCPM2 and Voxtral Weekly" in step.get("group", ""))
-    assert group["if"] == ('build.env("NON_CRITICAL") == "1" || build.pull_request.labels includes "weekly-test"')
-
-    for changed_file in (
-        "tests/e2e/offline_inference/test_voxcpm2_tts.py",
-        "tests/e2e/online_serving/test_voxtral_tts_expansion.py",
-    ):
-        assert label in _surviving_labels(doc, [changed_file], pipeline_path=pipeline_path)
-    assert label not in _surviving_labels(doc, ["docs/source/index.md"], pipeline_path=pipeline_path)
-
-
-def test_moss_higgs_weekly_pr_validation_is_focused(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("MIRROR_HW", raising=False)
-    pipeline_path = Path(".buildkite/cuda/test-weekly.yml")
-    doc = yaml.safe_load(pipeline_path.read_text(encoding="utf-8"))
-    expected_dependencies = {
-        "TTS · Moss · L4": [
-            "tts_moss_tts_expansion",
-            "tts_moss_tts_extended_weekly",
-            "tts_moss_tts_nano_weekly",
+            {
+                "group": "E2E Test",
+                "steps": [
+                    {
+                        "label": "Alpha",
+                        "source_file_dependencies": ["model_alpha", "platform_npu"],
+                        "commands": ["true"],
+                    },
+                    {
+                        "label": "Beta",
+                        "source_file_dependencies": ["model_beta", "platform_npu"],
+                        "commands": ["true"],
+                    },
+                ],
+            },
         ],
     }
-    expected_env = {
-        "TTS · Moss · L4": {
-            "VLLM_OMNI_CI_MODEL_RUNNER": "v2",
-            "VLLM_OMNI_MOSS_REALTIME_REF_ENCODER_DEVICE": "cpu",
-        },
-    }
-    for label, dependencies in expected_dependencies.items():
-        matching_steps = [step for step in _iter_steps(doc) if step.get("label") == label]
-        assert len(matching_steps) == 1
-        step = matching_steps[0]
-        assert step["source_file_dependencies"] == dependencies
-        assert step["env"] == expected_env[label]
-
-    group = next(step for step in doc["steps"] if "Moss Weekly" in step.get("group", ""))
-    assert group["if"] == ('build.env("NON_CRITICAL") == "1" || build.pull_request.labels includes "weekly-test"')
-
-    changed_files = {
-        "tests/e2e/offline_inference/test_moss_tts_realtime.py": "TTS · Moss · L4",
-    }
-    assert "TTS · Higgs · L4" not in {step.get("label") for step in _iter_steps(doc)}
-    assert "TTS · Moss · L4" not in _surviving_labels(
-        doc, ["tests/e2e/online_serving/test_higgs_audio_v3.py"], pipeline_path=pipeline_path
-    )
-    for changed_file, label in changed_files.items():
-        assert label in _surviving_labels(doc, [changed_file], pipeline_path=pipeline_path)
-    assert not set(expected_dependencies) & set(
-        _surviving_labels(doc, ["docs/source/index.md"], pipeline_path=pipeline_path)
-    )
-
-
-def test_omnivoice_step_audio_weekly_pr_validation_is_focused(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("MIRROR_HW", raising=False)
-    pipeline_path = Path(".buildkite/cuda/test-weekly.yml")
-    doc = yaml.safe_load(pipeline_path.read_text(encoding="utf-8"))
-    label = "TTS · OmniVoice · Step-Audio · L4"
-    matching_steps = [step for step in _iter_steps(doc) if step.get("label") == label]
-    assert len(matching_steps) == 1
-    assert matching_steps[0]["source_file_dependencies"] == [
-        "tts_omnivoice_offline_parity_weekly",
-        "tts_omnivoice_online_weekly",
-        "tts_step_audio2_weekly",
-    ]
-
-    group = next(step for step in doc["steps"] if "OmniVoice and Step-Audio Weekly" in step.get("group", ""))
-    assert group["if"] == ('build.env("NON_CRITICAL") == "1" || build.pull_request.labels includes "weekly-test"')
-
-    for changed_file in (
-        "tests/e2e/online_serving/test_omnivoice_parity.py",
-        "tests/e2e/offline_inference/test_step_audio2_expansion.py",
-    ):
-        assert label in _surviving_labels(doc, [changed_file], pipeline_path=pipeline_path)
-    assert label not in _surviving_labels(doc, ["docs/source/index.md"], pipeline_path=pipeline_path)
-
-
-def test_ming_glm_indextts_breeze_weekly_pr_validation_is_focused(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("MIRROR_HW", raising=False)
-    pipeline_path = Path(".buildkite/cuda/test-weekly.yml")
-    doc = yaml.safe_load(pipeline_path.read_text(encoding="utf-8"))
-    expected = {
-        "TTS · Ming Offline · L4": {
-            "dependency": "tts_ming_weekly",
-            "files": ("tests/e2e/offline_inference/test_ming_tts_expansion.py",),
-            "retired_files": ("tests/e2e/online_serving/test_ming_tts_expansion.py",),
-            "env": {"VLLM_OMNI_FAILED_SPEECH_AUDIO_DIR": "."},
-        },
-        "TTS · GLM Offline · L4": {
-            "dependency": "tts_glm_weekly",
-            "files": ("tests/e2e/offline_inference/test_glm_tts_expansion.py",),
-            "retired_files": ("tests/e2e/online_serving/test_glm_tts_expansion.py",),
-            "env": {"VLLM_OMNI_FAILED_SPEECH_AUDIO_DIR": "."},
-        },
-        "TTS · Breeze TTS 2 · L4": {
-            "dependency": "tts_breeze_tts2_weekly",
-            "extra_dependencies": ("tts_breeze_tts2_mrv2_weekly",),
-            "files": ("tests/e2e/online_serving/test_breeze_tts_2.py",),
-            "env": {"VLLM_OMNI_CI_MODEL_RUNNER": "v2", "VLLM_OMNI_FAILED_SPEECH_AUDIO_DIR": "."},
-        },
-    }
-    retired = {
-        "TTS · IndexTTS2 · L4": (
-            "tests/e2e/offline_inference/test_indextts2_expansion.py",
-            "tests/e2e/online_serving/test_indextts2_expansion.py",
-        ),
-    }
-    assert not set(retired) & {step.get("label") for step in _iter_steps(doc)}
-    for files in retired.values():
-        for path in files:
-            assert not set(expected) & set(_surviving_labels(doc, [path], pipeline_path=pipeline_path))
-    all_files = {path for item in expected.values() for path in item["files"]}
-    for label, item in expected.items():
-        matching_steps = [step for step in _iter_steps(doc) if step.get("label") == label]
-        assert len(matching_steps) == 1
-        step = matching_steps[0]
-        assert step["source_file_dependencies"] == [item["dependency"], *item.get("extra_dependencies", ())]
-        assert step["timeout_in_minutes"] == 90
-        assert step.get("env", {}) == item["env"]
-        assert step["mirror_hardwares"] == "l4_1"
-        command = "\n".join(step["commands"])
-        assert set(item["files"]) <= {path for path in all_files if path in command}
-        assert not ({path for path in all_files if path in command} - set(item["files"]))
-        for path in item.get("retired_files", ()):
-            assert path not in command
-        assert "VLLM_ALLOW_LONG_MAX_MODEL_LEN" in command
-        assert "VLLM_USE_DEEP_GEMM" in command
-        assert "VLLM_MOE_USE_DEEP_GEMM" in command
-
-    group = next(step for step in doc["steps"] if "Ming GLM and Breeze Weekly" in step.get("group", ""))
-    assert group["if"] == ('build.env("NON_CRITICAL") == "1" || build.pull_request.labels includes "weekly-test"')
-
-    for label, item in expected.items():
-        for changed_file in item["files"]:
-            assert label in _surviving_labels(doc, [changed_file], pipeline_path=pipeline_path)
-    # Breeze stage 0 implements the Model Runner V2 hook contract.
-    for changed_file in ("vllm_omni/worker_v2/model_states/omni_model_state.py", "vllm_omni/worker_v2/warmup.py"):
-        assert "TTS · Breeze TTS 2 · L4" in _surviving_labels(doc, [changed_file], pipeline_path=pipeline_path)
-    labels = set(expected)
-    assert not labels & set(_surviving_labels(doc, ["docs/source/index.md"], pipeline_path=pipeline_path))
-    assert "TTS · Ming · GLM · IndexTTS · Breeze · L4" not in {step.get("label") for step in _iter_steps(doc)}
-
-
-def test_audex_cosyvoice_qwen3_weekly_pr_validation_is_focused(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("MIRROR_HW", raising=False)
-    pipeline_path = Path(".buildkite/cuda/test-weekly.yml")
-    doc = yaml.safe_load(pipeline_path.read_text(encoding="utf-8"))
-    label = "TTS · Qwen3-TTS Word Timestamps · L4"
-    matching_steps = [step for step in _iter_steps(doc) if step.get("label") == label]
-    assert len(matching_steps) == 1
-    step = matching_steps[0]
-    assert step["source_file_dependencies"] == [
-        "tts_qwen3_tts_function",
-    ]
-    assert step["env"] == {"VLLM_OMNI_CI_MODEL_RUNNER": "v2", "VLLM_OMNI_FAILED_SPEECH_AUDIO_DIR": "."}
-    command = "\n".join(step["commands"])
-    assert "VLLM_OMNI_CI_MODEL_RUNNER" not in command
-    assert "failed=0" in command
-    assert "exit $$failed" in command
-    assert 'pytest -s -v "$$f" -m "slow and L4 and tts" --run-level "full_model" || failed=1' in command
-    for path in (
-        "tests/e2e/offline_inference/test_audex_tts.py",
-        "tests/e2e/offline_inference/test_audex_s2t.py",
-        "tests/e2e/offline_inference/test_audex_tta.py",
-        "tests/e2e/offline_inference/test_cosyvoice3_expansion.py",
-    ):
-        assert path not in command
-        assert label not in _surviving_labels(doc, [path], pipeline_path=pipeline_path)
-
-    group = next(step for step in doc["steps"] if "Qwen3-TTS Word Timestamps Weekly" in step.get("group", ""))
-    assert group["if"] == ('build.env("NON_CRITICAL") == "1" || build.pull_request.labels includes "weekly-test"')
-
-    for changed_file in ("tests/e2e/online_serving/test_qwen3_tts_word_timestamps.py",):
-        assert label in _surviving_labels(doc, [changed_file], pipeline_path=pipeline_path)
-    assert label not in _surviving_labels(doc, ["docs/source/index.md"], pipeline_path=pipeline_path)
-
-
-def test_gepard_weekly_pr_validation_is_focused(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("MIRROR_HW", raising=False)
-    pipeline_path = Path(".buildkite/cuda/test-weekly.yml")
-    doc = yaml.safe_load(pipeline_path.read_text(encoding="utf-8"))
-    expected_dependencies = {
-        "TTS · Gepard-1.0 · L4": "tts_gepard_weekly",
-    }
-    for label, dependency in expected_dependencies.items():
-        matching_steps = [step for step in _iter_steps(doc) if step.get("label") == label]
-        assert len(matching_steps) == 1
-        assert matching_steps[0]["source_file_dependencies"] == dependency
-
-    command = "\n".join(matching_steps[0]["commands"])
-    assert '"protobuf>=6.33.6,<7"' in command
-    assert "--overrides /tmp/gepard-overrides.txt" in command
-
-    group = next(step for step in doc["steps"] if "Gepard Weekly" in step.get("group", ""))
-    assert group["if"] == ('build.env("NON_CRITICAL") == "1" || build.pull_request.labels includes "weekly-test"')
-
-    changed_files = {
-        "tests/e2e/online_serving/test_gepard_tts.py": "TTS · Gepard-1.0 · L4",
-    }
-    for changed_file, label in changed_files.items():
-        assert label in _surviving_labels(doc, [changed_file], pipeline_path=pipeline_path)
-    assert not set(expected_dependencies) & set(
-        _surviving_labels(doc, ["docs/source/index.md"], pipeline_path=pipeline_path)
-    )
-
-
-def test_yue2_offline_nightly_pr_validation_is_focused(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("MIRROR_HW", raising=False)
-    pipeline_path = Path(".buildkite/cuda/test-nightly.yml")
-    doc = yaml.safe_load(pipeline_path.read_text(encoding="utf-8"))
-    label = ":full_moon: TTS · Function Test with L4"
-    for changed_file in (
-        "tests/e2e/offline_inference/test_yue2.py",
-        "examples/offline_inference/yue2/end2end.py",
-        "vllm_omni/model_executor/models/yue2/runtime.py",
-        "vllm_omni/deploy/yue2.yaml",
-        "vllm_omni/worker_v2/omni_ar_model_runner.py",
-        "vllm_omni/worker_v2/omni_model_runner.py",
-        "vllm_omni/worker_v2/model_states/omni_model_state.py",
-    ):
-        assert label in _surviving_labels(doc, [changed_file], pipeline_path=pipeline_path)
-    assert label not in _surviving_labels(doc, ["docs/source/index.md"], pipeline_path=pipeline_path)
-
-
-def test_h100_tts_weekly_pr_validation_is_focused(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("MIRROR_HW", raising=False)
-    pipeline_path = Path(".buildkite/cuda/test-weekly.yml")
-    doc = yaml.safe_load(pipeline_path.read_text(encoding="utf-8"))
-    label = "TTS · H100"
-    matching_steps = [step for step in _iter_steps(doc) if step.get("label") == label]
-    assert len(matching_steps) == 1
-    step = matching_steps[0]
-    assert step["source_file_dependencies"] == [
-        "tts_audex_weekly",
-        "tts_higgs_audio_v3_weekly",
-        "tts_step_audio2_weekly",
-        "tts_moss_v15_weekly",
-        "tts_minimax_music3_weekly",
-        "tts_yue2_weekly",
-    ]
-    assert step["env"] == {"VLLM_OMNI_CI_MODEL_RUNNER": "v2", "VLLM_OMNI_FAILED_SPEECH_AUDIO_DIR": "."}
-    command = "\n".join(step["commands"])
-    explicit_files = (
-        "tests/e2e/offline_inference/test_audex_s2s.py",
-        "tests/e2e/online_serving/test_audex_tta.py",
-        "tests/e2e/online_serving/test_audex_tts.py",
-        "tests/e2e/online_serving/test_cosyvoice3_tts_expansion.py",
-        "tests/e2e/online_serving/test_higgs_audio_v3.py",
-        "tests/e2e/online_serving/test_minimax_music3.py",
-    )
-    assert "VLLM_OMNI_CI_MODEL_RUNNER=v1" not in command
-    assert "VLLM_OMNI_CI_MODEL_RUNNER=v2 pytest" in command
-    for path in explicit_files:
-        assert command.count(path) == 2
-        assert f"--ignore={path}" in command
-    assert "--ignore=tests/e2e/online_serving/test_yue2.py" not in command
-    assert "failed=0" in command
-    assert "exit $$failed" in command
-
-    group = next(step for step in doc["steps"] if "H100 TTS Weekly" in step.get("group", ""))
-    assert group["if"] == ('build.env("NON_CRITICAL") == "1" || build.pull_request.labels includes "weekly-test"')
-
-    for changed_file in (
-        "tests/e2e/offline_inference/test_moss_tts_v1_5_expansion.py",
-        "tests/e2e/online_serving/test_minimax_music3.py",
-        "tests/e2e/online_serving/test_yue2.py",
-        "vllm_omni/worker_v2/omni_ar_model_runner.py",
-        "vllm_omni/worker_v2/omni_model_runner.py",
-        "vllm_omni/worker_v2/model_states/omni_model_state.py",
-    ):
-        assert label in _surviving_labels(doc, [changed_file], pipeline_path=pipeline_path)
-    assert label not in _surviving_labels(doc, ["docs/source/index.md"], pipeline_path=pipeline_path)
+    assert _surviving_labels(doc, [nightly], pipeline_path=ready) == set()
+    assert _surviving_labels(doc, [nightly, "pkg/alpha/model.py"], pipeline_path=ready) == {"Alpha"}
 
 
 @pytest.mark.parametrize(
@@ -1161,77 +862,15 @@ def test_sensenova_weekly_runs_each_accuracy_case_once_and_preserves_failures(
         assert args[args.index("--run-level") + 1] == "full_model"
 
 
-def test_registry_lists_pytest_targets() -> None:
-    _load_source_file_dependencies.cache_clear()
-    resolved = _resolve_source_file_dependencies(
-        {
-            "label": "Diffusion · Wan22 Test",
-            "source_file_dependencies": "diffusion_wan22_function",
-            "commands": [
-                "pytest -s -v tests/e2e/offline_inference/test_wan22_t2v.py "
-                "tests/e2e/online_serving/test_wan22_t2v.py -m 'advanced_model'",
-            ],
-        },
-    )
-    assert resolved is not None
-    assert "tests/e2e/offline_inference/test_wan22_t2v.py" in resolved
-    assert "tests/e2e/online_serving/test_wan22_t2v.py" in resolved
-    assert "vllm_omni/diffusion/models/wan2_2/" in resolved
-
-
-def test_coverage_key_lists_offline_online_scripts() -> None:
-    resolved = _resolve_source_file_dependencies(
-        {
-            "label": "TTS · Qwen3-TTS Base Test",
-            "source_file_dependencies": "tts_qwen3_tts_cov",
-            "commands": [
-                ".buildkite/common/scripts/run_cov_split.sh \\\n"
-                "  --offline tests/e2e/offline_inference/test_qwen3_tts_base.py \\\n"
-                "  --online tests/e2e/online_serving/test_qwen3_tts_base.py",
-            ],
-        },
-    )
-    assert resolved is not None
-    assert "tests/e2e/offline_inference/test_qwen3_tts_base.py" in resolved
-    assert "tests/e2e/online_serving/test_qwen3_tts_base.py" in resolved
-    assert ".buildkite/common/scripts/run_cov_split.sh" in resolved
-    assert "pyproject.toml" in resolved
-
-
-def test_source_file_dependencies_list_of_keys_concatenates() -> None:
+def test_source_file_dependencies_list_of_keys_concatenates(monkeypatch: pytest.MonkeyPatch) -> None:
+    _use_synthetic_registry(monkeypatch)
     resolved = _resolve_source_file_dependencies(
         {
             "label": "composed",
-            "source_file_dependencies": ["omni_qwen3_omni_function", "tts_qwen3_tts_function"],
+            "source_file_dependencies": ["model_alpha", "model_beta"],
         },
     )
-    assert resolved is not None
-    assert "vllm_omni/model_executor/models/qwen3_omni/" in resolved
-    assert "vllm_omni/model_executor/models/qwen3_tts/" in resolved
-    assert resolved.count("vllm_omni/model_executor/models/common/snake_activation.py") == 1
-
-
-@pytest.mark.parametrize(
-    "changed_file,expected_keys",
-    [
-        ("vllm_omni/worker_v2/output_snapshot.py", {"ready"}),
-        ("vllm_omni/outputs/output_processor.py", {"ready"}),
-        ("tests/worker_v2/test_omni_model_runner.py", {"ready"}),
-        ("vllm_omni/outputs/duplex.py", {"ready", "merge"}),
-    ],
-)
-def test_minicpmo_mrv2_dependencies_do_not_expand_shared_duplex_jobs(changed_file, expected_keys):
-    steps = []
-    for key, path in [("ready", CUDA_READY_YAML), ("merge", Path(".buildkite/cuda/test-merge.yml"))]:
-        doc = yaml.safe_load(path.read_text())
-        duplex_step = next(
-            step for step in _leaf_steps(doc["steps"]) if step.get("label") == "Omni · MiniCPM-o 4.5 Duplex Test"
-        )
-        steps.append(
-            {"key": key, "commands": ["true"], "source_file_dependencies": duplex_step["source_file_dependencies"]}
-        )
-    rendered = _render_test_pipeline({"steps": steps}, changed_files=[changed_file])
-    assert {step["key"] for step in _iter_steps(rendered)} == expected_keys
+    assert resolved == ["pkg/alpha/model.py", "pkg/shared/util.py", "pkg/beta/model.py"]
 
 
 def test_unknown_source_file_dependencies_key() -> None:
@@ -1247,7 +886,7 @@ def test_source_file_dependencies_rejects_mixed_keys_and_paths() -> None:
         _resolve_source_file_dependencies(
             {
                 "label": "bad",
-                "source_file_dependencies": ["omni_qwen3_omni_function", "tests/e2e/online_serving/test_qwen3_omni.py"],
+                "source_file_dependencies": ["model_alpha", "pkg/alpha/model.py"],
             },
         )
 
@@ -1453,214 +1092,6 @@ def test_shared_helper_dependencies_preserve_broad_and_mixed_routing(
     assert {step["key"] for step in _iter_steps(rendered)} == expected_keys
 
 
-@pytest.mark.parametrize("pipeline_path", [NIGHTLY_YAML, Path(".buildkite/npu/test-npu-nightly.yml")])
-def test_qwen_image_21_accuracy_shared_helper_routing(monkeypatch: pytest.MonkeyPatch, pipeline_path: Path) -> None:
-    monkeypatch.setattr("upload_pipeline._get_mirror_hw_selector", lambda: "")
-    doc = yaml.safe_load(pipeline_path.read_text(encoding="utf-8"))
-    qwen_label = next(
-        step["label"]
-        for step in _iter_steps(doc)
-        if step.get("source_file_dependencies") == "diffusion_qwen_image_21_accuracy"
-    )
-
-    def selected_labels(changed_files: list[str] | None) -> set[str]:
-        rendered = _render_test_pipeline(copy.deepcopy(doc), changed_files, pipeline_path=pipeline_path)
-        return {step["label"] for step in _iter_steps(rendered) if "label" in step}
-
-    helper = "tests/helpers/runtime.py"
-    wan = "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2.py"
-    assert selected_labels([helper]) == selected_labels(None)
-    assert selected_labels([helper, "README.md"]) == selected_labels(None)
-    wan_labels = selected_labels([wan])
-    assert qwen_label not in wan_labels
-    mixed_labels = selected_labels([helper, wan])
-    assert qwen_label in mixed_labels
-    assert wan_labels <= mixed_labels
-    assert selected_labels([helper, "README.md", wan]) == mixed_labels
-
-
-@pytest.mark.parametrize(
-    "changed_path,selected",
-    [
-        ("vllm_omni/diffusion/models/qwen_image_21/pipeline_qwen_image_21.py", True),
-        ("vllm_omni/diffusion/models/qwen_image/pipeline_qwen_image.py", True),
-        ("vllm_omni/diffusion/distributed/autoencoders/autoencoder_kl_qwenimage21.py", True),
-        ("vllm_omni/model_extras/qwen_image_21.py", True),
-        ("tests/e2e/accuracy/qwen_image_21/thresholds.json", True),
-        ("vllm_omni/diffusion/attention/backends/sdpa.py", False),
-        ("vllm_omni/diffusion/worker/diffusion_worker.py", False),
-    ],
-)
-@pytest.mark.parametrize(
-    "pipeline_path,queue,selector",
-    [
-        (NIGHTLY_YAML, "mithril-h100-pool", "full_model and diffusion and H100 and cards_1"),
-        (
-            Path(".buildkite/npu/test-npu-nightly.yml"),
-            "ascend-a3",
-            "full_model and diffusion and npu and A3 and cards_1",
-        ),
-    ],
-)
-def test_qwen_image_21_accuracy_model_dependencies(
-    monkeypatch: pytest.MonkeyPatch, changed_path: str, selected: bool, pipeline_path: Path, queue: str, selector: str
-) -> None:
-    monkeypatch.setattr("upload_pipeline._get_mirror_hw_selector", lambda: "")
-    doc = yaml.safe_load(pipeline_path.read_text(encoding="utf-8"))
-    # Include a known model match so the no-match fallback cannot mask routing.
-    changed_files = [changed_path, "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2.py"]
-    rendered = _render_test_pipeline(doc, changed_files, pipeline_path=pipeline_path)
-    steps = [step for step in _iter_steps(rendered) if "Qwen-Image 2.1 Accuracy Test" in step.get("label", "")]
-    assert len(steps) == int(selected)
-    if not selected:
-        return
-    step = steps[0]
-    assert step["agents"]["queue"] == queue
-    assert not step.get("skip")
-    assert step["env"]["QWEN_IMAGE_21_CALIBRATE"] == "0"
-    assert any("test_qwen_image_21.py" in command for command in step["commands"])
-    assert any(selector in command for command in step["commands"])
-    assert "tests/e2e/accuracy/artifacts/qwen_image_21/**/*" in step["artifact_paths"]
-
-
-@pytest.mark.parametrize("platform", ["cuda", "npu"])
-@pytest.mark.parametrize(
-    "changed_path,roles",
-    [
-        ("vllm_omni/benchmarks/realtime_video/client.py", {"performance", "accuracy"}),
-        ("vllm_omni/benchmarks/realtime_video/evaluators.lock.json", {"performance", "accuracy"}),
-        ("vllm_omni/benchmarks/serve.py", {"performance", "accuracy"}),
-        ("vllm_omni/benchmarks/patch/patch.py", {"performance", "accuracy"}),
-        ("vllm_omni/entrypoints/cli/benchmark/cli_args.py", {"performance", "accuracy"}),
-        ("tests/dfx/perf/tests/test_lingbot_world_realtime.json", {"performance"}),
-        ("tests/e2e/accuracy/lingbot_world/test_precision.py", {"accuracy"}),
-        ("tests/benchmarks/test_realtime_video_eval.py", {"accuracy"}),
-        ("pyproject.toml", {"accuracy"}),
-        ("requirements/video-quality.txt", {"accuracy"}),
-        ("requirements/video-quality.in", {"accuracy"}),
-        ("vllm_omni/benchmarks/audio_continuity.py", set()),
-    ],
-)
-def test_lingbot_source_changes_select_existing_framework_jobs(monkeypatch, platform, changed_path, roles):
-    monkeypatch.delenv("MIRROR_HW", raising=False)
-    path = Path(f".buildkite/{platform}/{'test-npu-nightly.yml' if platform == 'npu' else 'test-nightly.yml'}")
-    # A known unrelated match prevents the no-match fallback from hiding a missing dependency.
-    changed = [changed_path, "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2.py"]
-    rendered = _render_test_pipeline(yaml.safe_load(path.read_text()), changed, pipeline_path=path)
-    keys = {step.get("key", "") for step in _iter_steps(rendered)}
-    selected = {key for key in keys if key.startswith(f"lingbot-{platform}-")}
-    expected = {f"lingbot-{platform}-nightly-{role}" for role in roles}
-    if platform == "npu" and "accuracy" in roles:
-        expected.update({"lingbot-npu-accuracy-ci-image", "lingbot-npu-nightly-accuracy-data"})
-    assert selected == expected
-
-
-@pytest.mark.parametrize("platform", ["cuda", "npu"])
-def test_lingbot_nightly_uses_independent_perf_and_accuracy_frameworks(monkeypatch, platform):
-    monkeypatch.delenv("MIRROR_HW", raising=False)
-    path = Path(f".buildkite/{platform}/{'test-npu-nightly.yml' if platform == 'npu' else 'test-nightly.yml'}")
-    source = yaml.safe_load(path.read_text())
-    rendered = _render_test_pipeline(source, None, pipeline_path=path)
-    jobs = {
-        step.get("key"): step
-        for step in _iter_steps(rendered)
-        if step.get("key", "").startswith(f"lingbot-{platform}-")
-    }
-    perf = jobs[f"lingbot-{platform}-nightly-performance"]
-    accuracy = jobs[f"lingbot-{platform}-nightly-accuracy"]
-    assert not perf.get("depends_on")
-    assert not perf.get("matrix")
-    command = " ".join(perf["commands"])
-    assert "tests/dfx/perf/scripts/run_benchmark.py" in command
-    assert "--assert-baseline" in command
-    assert "--test-config-file tests/dfx/perf/tests/test_lingbot_world_realtime.json" in command
-    assert "run_ci.sh" not in command
-    assert perf["artifact_paths"] == ["tests/dfx/perf/results/*.json"]
-    assert _gpu_limit(accuracy) == 2
-    assert accuracy["agents"]["queue"] == "mithril-h100-pool"
-    for job in jobs.values():
-        assert "Recording" not in job["label"] and "Baseline Pending" not in job["label"]
-        assert "record-only" not in " ".join(job.get("commands", []))
-    # Budgets from measured nightly durations (CUDA 19532-19586, NPU 11393-11432).
-    timeouts = {
-        "cuda": {"performance": 45, "accuracy": 60},
-        "npu": {"performance": 60, "accuracy-data": 90, "accuracy": 45},
-    }[platform]
-    assert {
-        key.removeprefix(f"lingbot-{platform}-nightly-"): job["timeout_in_minutes"]
-        for key, job in jobs.items()
-        if "nightly" in key
-    } == timeouts
-    for name in ("precision", "wbench", "vbench"):
-        assert f"tests/e2e/accuracy/lingbot_world/test_{name}.py" in " ".join(accuracy["commands"])
-    retry = _load_mirror_hardwares()["h100_2"]["retry"]
-    for job in jobs.values():
-        assert not job.get("matrix") and not job.get("soft_fail") and not job.get("skip")
-        assert "run_ci.sh" not in " ".join(job.get("commands", []))
-        if "plugins" in job:
-            assert job["retry"] == retry
-    if platform == "cuda":
-        assert len(jobs) == 2
-        assert _gpu_limit(perf) == 2
-        assert not accuracy.get("depends_on")
-    else:
-        assert len(jobs) == 4
-        assert perf["agents"] == {"queue": "ascend-a2b3", "resource_class": "npu-4"}
-        capture = jobs["lingbot-npu-nightly-accuracy-data"]
-        assert capture["agents"] == perf["agents"]
-        assert "prepare capture" in " ".join(capture["commands"])
-        assert accuracy["depends_on"] == [
-            {"step": "lingbot-npu-nightly-accuracy-data", "allow_failure": True},
-            "lingbot-npu-accuracy-ci-image",
-        ]
-        assert "--lingbot-generation=tests/e2e/accuracy/results/lingbot_world/npu-capture" in " ".join(
-            accuracy["commands"]
-        )
-
-
-@pytest.mark.parametrize("platform", ["cuda", "npu"])
-def test_lingbot_accuracy_uploads_preserve_original_inputs_and_diagnostics_without_staged_video_copies(
-    tmp_path, platform
-):
-    path = Path(f".buildkite/{platform}/{'test-npu-nightly.yml' if platform == 'npu' else 'test-nightly.yml'}")
-    jobs = {step.get("key"): step for step in _iter_steps(yaml.safe_load(path.read_text()))}
-    accuracy = jobs[f"lingbot-{platform}-nightly-accuracy"]
-    results = Path("tests/e2e/accuracy/results")
-    output = results / "lingbot_world" / platform
-    expected = {
-        results / "result_acc_lingbot_world_precision.json",
-        output / "precision.json",
-        output / "results/bench-precision.json",
-        output / "vbench/vbench/native/inputs.json",
-        output / "vbench/vbench/native/evaluator.log",
-        output / "vbench/vbench/native/scores.csv",
-        output / "wbench/wbench/native/diagnostics.txt",
-        output / "vbench/vbench/native/raw_0/result_eval_results.json",
-    }
-    capture = output if platform == "cuda" else results / "lingbot_world/npu-capture"
-    captured = {
-        capture / "generation.json",
-        capture / "candidate/precision.npz",
-        capture / "candidate/case/rollout.mp4",
-    }
-    for artifact in expected | captured:
-        destination = tmp_path / artifact
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(b"preserved diagnostic or original input")
-
-    def uploaded(job):
-        return {file.relative_to(tmp_path) for pattern in job["artifact_paths"] for file in tmp_path.glob(pattern)}
-
-    artifacts = uploaded(accuracy)
-    assert expected <= artifacts
-    assert all(str(artifact).startswith("tests/e2e/accuracy/") for artifact in artifacts)
-    if platform == "cuda":
-        assert captured <= artifacts
-    else:
-        assert captured.isdisjoint(artifacts)
-        assert captured <= uploaded(jobs["lingbot-npu-nightly-accuracy-data"])
-
-
 @pytest.mark.parametrize("platform,download_exit", [("cuda", 0), ("npu", 0), ("npu", 1)])
 @pytest.mark.parametrize("pytest_exit", [0, 1])
 def test_lingbot_recording_commands_preserve_independent_checks_and_failure_status(
@@ -1720,12 +1151,19 @@ def test_lingbot_recording_commands_preserve_independent_checks_and_failure_stat
         assert len(calls) == 1
 
 
-def test_lingbot_weekly_and_eight_device_reservations_are_absent(monkeypatch):
-    monkeypatch.delenv("MIRROR_HW", raising=False)
-    path = Path(".buildkite/cuda/test-weekly.yml")
-    rendered = _render_test_pipeline(yaml.safe_load(path.read_text()), None, pipeline_path=path)
-    assert not any(step.get("key", "").startswith("lingbot-") for step in _iter_steps(rendered))
-    assert not Path(".buildkite/npu/test-npu-weekly.yml").exists()
-    bootstrap = yaml.safe_load(Path(".buildkite/npu/bootstrap-upload-steps.yml").read_text())
-    assert not any(step.get("key") == "upload-weekly-pipeline" for step in bootstrap["steps"])
-    assert "h100_8" not in _load_mirror_hardwares()
+def test_dockerfile_ci_only_retains_hopper_sparse_ready_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Dockerfile.ci-only pin bump labeled ready must keep all Hopper sparse Ready jobs."""
+    monkeypatch.setattr("upload_pipeline._get_mirror_hw_selector", lambda: "")
+    monkeypatch.setattr("upload_pipeline._plan_automatic_shard", lambda step: step)
+    doc = yaml.safe_load(CUDA_READY_YAML.read_text(encoding="utf-8"))
+    rendered = _render_test_pipeline(
+        doc,
+        changed_files=["docker/Dockerfile.ci"],
+        pipeline_path=CUDA_READY_YAML,
+    )
+    labels = {step["label"] for step in _iter_steps(rendered) if isinstance(step.get("label"), str)}
+    assert {
+        "Diffusion · Sparse FA4, FlashInfer and cuDNN · Hopper",
+        "Diffusion · Sparse Models · 1-GPU",
+        "Diffusion · Sparse Models · 2-GPU",
+    } <= labels

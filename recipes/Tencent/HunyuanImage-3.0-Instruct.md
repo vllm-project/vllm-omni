@@ -46,6 +46,33 @@ FP8/NVFP4 configuration:
 
 ## GPU
 
+### CUDA VAE convolution autotuning
+
+HunyuanImage3 defaults to `additional_config.vae_cudnn_benchmark: false` on
+the diffusion stage. This disables timing-based cuDNN algorithm selection in
+the NVIDIA VAE ResnetBlocks to reduce image-edit reference drift across service
+starts. Q/K precision and DiT convolution settings are independent of this option.
+
+For performance-oriented serving, opt in on the diffusion stage of a deploy
+YAML (stage `0` for DiT-only, stage `1` for AR+DiT):
+
+```yaml
+stages:
+  - stage_id: 0
+    additional_config:
+      vae_cudnn_benchmark: true
+```
+
+The value must be a boolean. It only affects NVIDIA CUDA VAE ResnetBlocks;
+both settings retain `deterministic=True` and restore surrounding cuDNN flags.
+Autotuning can improve warmed VAE latency but may select different algorithms
+between fresh services, changing BF16 rounding and reference-image similarity.
+This option does not guarantee full-model pixel reproducibility.
+
+The CUDA performance benchmark configurations explicitly enable this option.
+Accuracy tests use the default `false`. Performance results with autotuning
+enabled describe that opt-in configuration, not the default accuracy policy.
+
 ### Shared T2T/I2T offline example
 
 For text-to-text, the shared x-to-text example automatically selects the

@@ -67,6 +67,7 @@ from vllm_omni.diffusion.distributed.parallel_state import (
     init_distributed_environment,
     initialize_model_parallel,
     model_parallel_is_initialized,
+    validate_hccl_overlap_config,
 )
 from vllm_omni.diffusion.forward_context import set_forward_context
 from vllm_omni.diffusion.ipc import (
@@ -591,6 +592,10 @@ class DiffusionWorker:
         self.device = current_omni_platform.get_torch_device(self.local_rank)
         current_omni_platform.set_device(self.device)
 
+        hccl_mode = (getattr(self.od_config, "additional_config", None) or {}).get("hccl_expansion_mode")
+        if hccl_mode is not None:
+            validate_hccl_overlap_config(hccl_mode, self.od_config.parallel_config.ulysses_overlap_chunks, self.device)
+
         # Create vllm_config for parallel configuration. Pass explicit device_config
         # so DeviceConfig does not rely on current_platform in worker subprocesses.
         vllm_config = create_diffusion_vllm_config(self.device, self.od_config)
@@ -624,6 +629,7 @@ class DiffusionWorker:
                 ulysses_degree=parallel_config.ulysses_degree,
                 ring_degree=parallel_config.ring_degree,
                 allgather_degree=parallel_config.allgather_degree,
+                hccl_expansion_mode=hccl_mode,
                 tensor_parallel_size=parallel_config.tensor_parallel_size,
                 pipeline_parallel_size=parallel_config.pipeline_parallel_size,
                 fully_shard_degree=parallel_config.hsdp_shard_size if parallel_config.use_hsdp else 1,
@@ -1140,6 +1146,15 @@ class DiffusionWorker:
         """Close runner-owned AR state through the collective RPC boundary."""
         return self._run_ar_diffusion_session_lifecycle("close_session", session_id)
 
+    def undo_last_ar_diffusion_segment(self, session_id: str, expected_chunk_index: int) -> dict[str, int | None]:
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise ValueError("session_id must be a non-empty string.")
+        if type(expected_chunk_index) is not int or expected_chunk_index < 0:
+            raise ValueError("expected_chunk_index must be a non-negative integer.")
+        assert self.model_runner is not None, "Model runner not initialized"
+        undo = getattr(self.model_runner, "undo_last_segment", None)
+        return {"frame_start": undo(session_id, expected_chunk_index) if callable(undo) else None}
+
     def _get_weight_transfer_engine(self) -> WeightTransferEngine:
         """Return the initialized weight transfer engine, or raise if unset."""
         if self.weight_transfer_engine is None:
@@ -1265,6 +1280,26 @@ class DiffusionWorker:
                 exc_info=True,
             )
         return True
+
+    def _attention_strategy_runners(self):
+        from vllm_omni.diffusion.attention.strategy import iter_attention_strategy_runners
+
+        assert self.model_runner is not None
+        return (
+            (name, runner)
+            for name, runner in iter_attention_strategy_runners(self.model_runner.pipeline)
+            if runner is not None
+        )
+
+    def attention_strategy_status(self):
+        """Read-only evidence; compiled activation alone is not warmup readiness."""
+        return {name: runner.warmup_status() for name, runner in self._attention_strategy_runners()}
+
+    def attention_strategy_warmup(self, active: bool):
+        """Serialized worker RPC, called before admitting serving requests."""
+        for _, runner in self._attention_strategy_runners():
+            runner.set_warmup(active)
+        return self.attention_strategy_status()
 
     def execute_model(
         self,
@@ -1807,7 +1842,12 @@ class CustomPipelineWorkerExtension:
             raise RuntimeError("Cannot replace the pipeline during an active weight update.")
         # Release the engine's reference to the old pipeline before replacing it.
         if worker.weight_transfer_engine is not None:
+            # Upstream shutdown drops the packed consumer without closing it; release
+            # an in-flight transfer's IPC mapping here because this worker stays alive.
+            packed_consumer = getattr(worker.weight_transfer_engine, "_packed_consumer", None)
             worker.weight_transfer_engine.shutdown()
+            if packed_consumer is not None:
+                packed_consumer.close()
             worker.weight_transfer_engine = None
 
         # Clean up old pipeline
