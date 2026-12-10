@@ -81,6 +81,46 @@ steps:
       - export BENCHMARK_DIR=tests/dfx/perf/results
       - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minicpm-o-seed-tts/resolved.json --run-level full_model
 
+  - <<: *cuda_case
+    label: ":speaker: SGLang-Omni · MiniCPM-o audiovisual DuplexEval · 2 H100 · C1"
+    key: perf-sglang-minicpm-o-duplex-eval-c1
+    mirror_hardwares: h100_2
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_h100.json --output-dir tests/dfx/perf/results/generated/minicpm-o-duplex-eval-c1
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minicpm-o-duplex-eval-c1/resolved.json --run-level full_model
+
+  - <<: *cuda_case
+    label: ":speaker: SGLang-Omni · Qwen3-Omni audiovisual DuplexEval · 3 H100 · C1"
+    key: perf-sglang-qwen3-omni-duplex-eval-c1
+    mirror_hardwares: h100_3
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/qwen3_omni_duplex_eval_c1_h100.json --output-dir tests/dfx/perf/results/generated/qwen3-omni-duplex-eval-c1
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/qwen3-omni-duplex-eval-c1/resolved.json --run-level full_model
+
+  - <<: *cuda_case
+    label: ":speaker: SGLang-Omni · MiniCPM-o audiovisual DuplexEval · 2 H100 · C8"
+    key: perf-sglang-minicpm-o-duplex-eval-c8
+    mirror_hardwares: h100_2
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/minicpmo_duplex_eval_c8_h100.json --output-dir tests/dfx/perf/results/generated/minicpm-o-duplex-eval-c8
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minicpm-o-duplex-eval-c8/resolved.json --run-level full_model
+
+  - <<: *cuda_case
+    label: ":speaker: SGLang-Omni · Qwen3-Omni audiovisual DuplexEval · 3 H100 · C8"
+    key: perf-sglang-qwen3-omni-duplex-eval-c8
+    mirror_hardwares: h100_3
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/qwen3_omni_duplex_eval_c8_h100.json --output-dir tests/dfx/perf/results/generated/qwen3-omni-duplex-eval-c8
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/qwen3-omni-duplex-eval-c8/resolved.json --run-level full_model
+
   # Qwen-Image-2.1-Turbo needs official SGLang Diffusion, not sglang-omni.
   # HunyuanImage AR+DiT and DiT SP4 adapters stay in the tree, but their CUDA
   # jobs are off again: https://github.com/JiusiServe/omni-reviewbot/issues/403
@@ -148,7 +188,7 @@ steps:
       - export BENCHMARK_DIR=tests/dfx/perf/results
       - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minimax-h3-t2va-h100-4/resolved.json --run-level full_model
 
-  # DuplexEval stays off the weekly schedule. The A3 MiniCPM case is selectable via /ci-npu.
+  # Issue 192 DuplexEval: MiniCPM and Qwen3-Omni on H100 at C1 and C8, and MiniCPM on A3 at C1 and C8.
 
   # A3 SGLang-Omni comparison image for MiniCPM Seed-TTS and Qwen3-TTS.
   # comparison_image.py still resolves sglang-omni main and that checkout's
@@ -245,6 +285,20 @@ steps:
         python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_npu.json --output-dir tests/dfx/perf/results/generated/minicpm-o-duplex-eval-c1
         export BENCHMARK_DIR=tests/dfx/perf/results
         python3 -m pytest -o addopts= -s -v --confcutdir=tests/dfx -p tests.helpers.fixtures.pytest_run_args tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minicpm-o-duplex-eval-c1/resolved.json --run-level full_model
+        BACKEND_NPU
+
+  - <<: *npu_case
+    label: ":speaker: SGLang-Omni · MiniCPM-o audiovisual DuplexEval · 2 A3 · C8"
+    key: perf-sglang-npu-minicpm-o-duplex-eval-c8
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - |
+        bash -e <<'BACKEND_NPU'
+        source /usr/local/Ascend/ascend-toolkit/set_env.sh
+        set -euo pipefail
+        python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/minicpmo_duplex_eval_c8_npu.json --output-dir tests/dfx/perf/results/generated/minicpm-o-duplex-eval-c8
+        export BENCHMARK_DIR=tests/dfx/perf/results
+        python3 -m pytest -o addopts= -s -v --confcutdir=tests/dfx -p tests.helpers.fixtures.pytest_run_args tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minicpm-o-duplex-eval-c8/resolved.json --run-level full_model
         BACKEND_NPU
 
   # NPU Qwen3-Omni Seed-TTS stays unscheduled until sglang-omni / torch_npu can

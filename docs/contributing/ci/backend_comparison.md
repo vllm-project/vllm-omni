@@ -66,6 +66,10 @@ rows that already have a matching source JSON. Each job calls
 | Qwen3-Omni Seed-TTS C1/C64 | `perf-sglang-qwen3-omni-seed-tts` | `h100_2` | `tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json` |
 | Qwen3-TTS Base C64 | `perf-sglang-qwen3-tts-base-c64` | `h100_2` | `tests/dfx/perf/adapters/qwen3_tts_base_h100_c64.json` |
 | MiniCPM Seed-TTS C1/C64 | `perf-sglang-minicpm-o-seed-tts` | `h100_1` | `tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json` |
+| MiniCPM duplexEval C1 | `perf-sglang-minicpm-o-duplex-eval-c1` | `h100_2` | `tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_h100.json` |
+| Qwen3-Omni duplexEval C1 | `perf-sglang-qwen3-omni-duplex-eval-c1` | `h100_3` | `tests/dfx/perf/adapters/qwen3_omni_duplex_eval_c1_h100.json` |
+| MiniCPM duplexEval C8 | `perf-sglang-minicpm-o-duplex-eval-c8` | `h100_2` | `tests/dfx/perf/adapters/minicpmo_duplex_eval_c8_h100.json` |
+| Qwen3-Omni duplexEval C8 | `perf-sglang-qwen3-omni-duplex-eval-c8` | `h100_3` | `tests/dfx/perf/adapters/qwen3_omni_duplex_eval_c8_h100.json` |
 | Qwen-Image 2.1 Turbo T2I | `perf-sglang-qwen-image-21-turbo-t2i` | `h100_1` | `tests/dfx/perf/adapters/qwen_image_21_turbo_t2i_h100.json` |
 | Qwen-Image 2.1 Turbo edit | `perf-sglang-qwen-image-21-turbo-edit` | `h100_1` | `tests/dfx/perf/adapters/qwen_image_21_turbo_edit_h100.json` |
 | MiniMax-H3-Image 1 H100 | `perf-sglang-minimax-h3-image-h100-1` | `h100_1` | `tests/dfx/perf/adapters/minimax_h3_image_h100_1.json` |
@@ -115,10 +119,15 @@ Busy RTF remains a vLLM-Omni diagnostic based on server stage spans.
 
 These adapters are manual candidates. The transport was exercised with weekly
 SGLang revision `de9722c40626` on H800. The historical manual image pin
-`137eaa97` still needs a run. DuplexEval remains outside the weekly schedule.
-For MiniCPM on Ascend A3, select `/ci-npu perf-sglang-npu-minicpm-o-duplex-eval-c1`.
-It replays the same 15 audiovisual samples at C1 using the native Session on
-one inference device. The source reserves two devices and disables judging for C1.
+`137eaa97` still needs a run. The issue 192 DuplexEval jobs on the weekly
+SGLang comparison schedule are MiniCPM and Qwen3-Omni on H100 at C1 and C8,
+and MiniCPM on A3 at C1 and C8. Qwen3-Omni on A3 is not a SGLang comparison
+job. The MiniCPM A3 C1 job
+`perf-sglang-npu-minicpm-o-duplex-eval-c1` replays the same 15 audiovisual
+samples at C1 using the native Session on one inference device. The source
+reserves two devices and disables judging for C1. The C8 source benches keep
+judging enabled. The Qwen3-Omni H100 Session config admits 8 sessions, matching
+the C8 client concurrency.
 
 The NPU Qwen3-Omni Seed-TTS adapter stays in the tree, but
 `perf-sglang-npu-qwen3-omni-seed-tts-c64` is not scheduled. talker decode
@@ -137,7 +146,7 @@ Official
 DuplexEval adapter. Session stages have no `compute_fn` for ordinary chat.
 The workloads are the official `async-prefix-seed-tts-c1` (32 prompts,
 concurrency 1) and `async-prefix-seed-tts-c64` (1088 prompts, concurrency 64)
-points. WER and SIM stay off. DuplexEval stays unscheduled.
+points. WER and SIM stay off.
 
 HunyuanImage AR+DiT and DiT SP4 adapters, their shared deploy YAML, and the
 official source JSON stay in the tree. `perf-sglang-hunyuan-image3-ar-dit` and
@@ -468,7 +477,7 @@ from `test_minicpmo_4_5_cuda_async_seed_tts`. C64 is 1088 requests at
 concurrency 64 with zero warmups. The adapter turns C64 WER and SIM off; the
 source C64 workload still has those gates. `SEED_TTS_SIM_EVAL` is not set.
 The duplexEval adapter `adapters/minicpmo_duplex_eval_c1_h100.json` still
-selects `c1_perf`, but that job is not scheduled. The Seed-TTS model topology
+selects `c1_perf`, and `perf-sglang-minicpm-o-duplex-eval-c1` is on the weekly schedule. The Seed-TTS model topology
 is one GPU with two stage-2 replicas. The resolved mark is one H100.
 
 The H100 Seed-TTS deploy keeps inference on GPU 0 with two Code2Wav processes.

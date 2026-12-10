@@ -358,6 +358,22 @@ def test_backend_comparison_pipeline_has_only_required_jobs() -> None:
         "perf-sglang-qwen3-omni-seed-tts": ("tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json", "h100_2"),
         "perf-sglang-qwen3-tts-base-c64": ("tests/dfx/perf/adapters/qwen3_tts_base_h100_c64.json", "h100_2"),
         "perf-sglang-minicpm-o-seed-tts": ("tests/dfx/perf/adapters/minicpmo_seed_tts_h100.json", "h100_1"),
+        "perf-sglang-minicpm-o-duplex-eval-c1": (
+            "tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_h100.json",
+            "h100_2",
+        ),
+        "perf-sglang-qwen3-omni-duplex-eval-c1": (
+            "tests/dfx/perf/adapters/qwen3_omni_duplex_eval_c1_h100.json",
+            "h100_3",
+        ),
+        "perf-sglang-minicpm-o-duplex-eval-c8": (
+            "tests/dfx/perf/adapters/minicpmo_duplex_eval_c8_h100.json",
+            "h100_2",
+        ),
+        "perf-sglang-qwen3-omni-duplex-eval-c8": (
+            "tests/dfx/perf/adapters/qwen3_omni_duplex_eval_c8_h100.json",
+            "h100_3",
+        ),
         "perf-sglang-qwen-image-21-turbo-t2i": (
             "tests/dfx/perf/adapters/qwen_image_21_turbo_t2i_h100.json",
             "h100_1",
@@ -428,6 +444,10 @@ def test_npu_comparison_cases_ride_sglang_omni_yaml() -> None:
     expected = {
         "perf-sglang-npu-minicpm-o-duplex-eval-c1": (
             "tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_npu.json",
+            "a3_npu_2",
+        ),
+        "perf-sglang-npu-minicpm-o-duplex-eval-c8": (
+            "tests/dfx/perf/adapters/minicpmo_duplex_eval_c8_npu.json",
             "a3_npu_2",
         ),
         "perf-sglang-npu-minicpm-o-seed-tts": ("tests/dfx/perf/adapters/minicpmo_seed_tts_npu.json", "a3_npu_2"),

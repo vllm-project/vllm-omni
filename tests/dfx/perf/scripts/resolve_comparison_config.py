@@ -136,9 +136,10 @@ def _qwen_speech_projection(
         raise ValueError(f"Source deployment changed; review the adapter: {actual}")
     target_stages = target["stages"]
     if layout in {"h100-session", "npu-a3-session"}:
+        expected_sessions = 8 if layout == "h100-session" else 4
         if (
             target.get("config_cls") != "Qwen3OmniSessionPipelineConfig"
-            or target.get("max_sessions") != 4
+            or target.get("max_sessions") != expected_sessions
             or target.get("max_utterance_frames") != 8
             or target.get("max_output_lead_ms") != 1000000
             or "input:image_frame" not in target["session_nodes"]["dialog"]["inputs"]

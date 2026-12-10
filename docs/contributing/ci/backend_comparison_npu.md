@@ -85,6 +85,7 @@ setting `BACKEND_COMPARISON_PLATFORM`.
 | --- | --- | --- |
 | MiniCPM Seed-TTS C1/C64 | `tests/dfx/perf/adapters/minicpmo_seed_tts_npu.json` | `npu-2` (official single-card recipe on gpu 0; the second card is allocated and unused) |
 | MiniCPM duplexEval C1 | `tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_npu.json` | `npu-2` (one inference device, two Code2Wav replicas; the second card is the VL-7B judge) |
+| MiniCPM duplexEval C8 | `tests/dfx/perf/adapters/minicpmo_duplex_eval_c8_npu.json` | `npu-2` (same two-card allocation as C1; source C8 judging stays enabled) |
 | Qwen3-Omni Seed-TTS C64 | `tests/dfx/perf/adapters/qwen3_omni_seed_tts_npu.json` | `npu-4` (3 devices: Thinker TP2 on 0,1 and Talker plus Code2Wav on 2, matching main `platforms.npu`; there is no 3-card class) |
 | Qwen3-TTS Base C64 | `tests/dfx/perf/adapters/qwen3_tts_base_npu_c64.json` | `npu-2` |
 | MiniMax-H3 T2VA 50-step | `tests/dfx/perf/adapters/minimax_h3_t2va_npu_4.json` | `npu-4` (`a3_npu_4`, SGLang Diffusion image) |

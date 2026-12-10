@@ -1,0 +1,59 @@
+{
+  "source": {
+    "file": "tests/dfx/perf/tests/test_minicpmo_4_5_omni_duplex_eval.json",
+    "test_name": "test_minicpmo_4_5_omni_duplex_eval",
+    "model": "openbmb/MiniCPM-o-4_5",
+    "hardware": {
+      "resource": "H100",
+      "num_cards": 2
+    },
+    "backend": "openai-realtime-duplex",
+    "endpoint": "/v1/realtime",
+    "benchmark_match": {
+      "max_concurrency": [
+        8
+      ],
+      "dataset_name": "omni-duplex-eval"
+    }
+  },
+  "test_name": "test_sglang_minicpmo_duplex_eval_h100_c8",
+  "server_type": "sglang-omni",
+  "server_params": {
+    "serve_args": {
+      "config": "tests/dfx/perf/deploy/sgl_minicpmo_session_h100.yaml",
+      "enable-realtime": true
+    },
+    "env": {
+      "SGLANG_OMNI_STARTUP_TIMEOUT": "1800",
+      "SGLANG_OMNI_WARMUP_TIMEOUT": "1800"
+    }
+  },
+  "source_deploy": {
+    "file": "vllm_omni/deploy/minicpmo_4_5.yaml",
+    "profile": "minicpm-o-direct-session",
+    "expected": {
+      "update": {
+        "duplex_session.max_sessions": 8,
+        "duplex_session.collect_stats": true,
+        "platforms.npu.stages.2.num_replicas": 2,
+        "platforms.npu.stages.2.devices": "0,0",
+        "platforms.npu.stages.2.gpu_memory_utilization": 0.11
+      }
+    }
+  },
+  "benchmark_additions": {
+    "duplex_eval_protocol": {
+      "value": "sglang-session",
+      "reason": "Deliver timestamped video and audio to the Session pipeline and wait for input drain."
+    }
+  },
+  "result_metadata": {
+    "benchmark_suite": "minicpmo-omni-duplex-eval",
+    "configuration": "sglang-h100-session-c8",
+    "comparison_status": "candidate",
+    "comparison_gaps": [
+      "This adapter selects the unnamed source duplexEval bench at concurrency 8 (120 prompts). Source judging stays enabled. The inherited two-card mark includes the judge allocation."
+    ],
+    "inference_devices": 1
+  }
+}

@@ -32,6 +32,10 @@ WEEKLY_MODEL_KEYS = {
     "qwen3-omni-seed-tts": "perf-sglang-qwen3-omni-seed-tts",
     "qwen3-tts-base-c64": "perf-sglang-qwen3-tts-base-c64",
     "minicpm-o-seed-tts": "perf-sglang-minicpm-o-seed-tts",
+    "minicpm-o-duplex-eval-c1": "perf-sglang-minicpm-o-duplex-eval-c1",
+    "qwen3-omni-duplex-eval-c1": "perf-sglang-qwen3-omni-duplex-eval-c1",
+    "minicpm-o-duplex-eval-c8": "perf-sglang-minicpm-o-duplex-eval-c8",
+    "qwen3-omni-duplex-eval-c8": "perf-sglang-qwen3-omni-duplex-eval-c8",
 }
 
 
@@ -156,8 +160,7 @@ def weekly_npu_steps(rendered: dict) -> list[dict]:
     image.pop("if", None)
     cases = []
     for step in rendered["steps"]:
-        # Validate the native MiniCPM Session through /ci-npu before scheduling it weekly.
-        if not _depends_on_npu_image(step) or step["key"] == "perf-sglang-npu-minicpm-o-duplex-eval-c1":
+        if not _depends_on_npu_image(step):
             continue
         job = copy.deepcopy(step)
         job.pop("if", None)

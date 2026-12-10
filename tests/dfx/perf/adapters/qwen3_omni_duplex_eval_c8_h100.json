@@ -1,0 +1,87 @@
+{
+  "source": {
+    "file": "tests/dfx/perf/tests/test_qwen3_omni_duplex_omni_duplex_eval.json",
+    "test_name": "test_qwen3_omni_duplex_omni_duplex_eval",
+    "benchmark_name": "c8_accuracy_response_stats",
+    "model": "Qwen/Qwen3-Omni-30B-A3B-Instruct",
+    "hardware": {
+      "resource": "H100",
+      "num_cards": 3
+    },
+    "backend": "openai-realtime-duplex",
+    "endpoint": "/v1/realtime"
+  },
+  "test_name": "test_sglang_qwen3_omni_duplex_eval_h100_c8",
+  "server_type": "sglang-omni",
+  "server_params": {
+    "serve_args": {
+      "config": "tests/dfx/perf/deploy/sgl_qwen3_omni_session_h100.yaml",
+      "enable-realtime": true
+    },
+    "env": {
+      "SGLANG_OMNI_STARTUP_TIMEOUT": "1800",
+      "SGLANG_OMNI_WARMUP_TIMEOUT": "1800"
+    }
+  },
+  "source_deploy": {
+    "file": "vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml",
+    "profile": "qwen3-omni-duplex-h100",
+    "expected": {
+      "update": {
+        "model_runner": "v2",
+        "async_chunk": true,
+        "stages": {
+          "0": {
+            "enable_prefix_caching": true
+          }
+        },
+        "duplex_session.max_sessions": 8,
+        "duplex_session.collect_stats": true
+      },
+      "speech": {
+        "model_runner": "v2",
+        "async_chunk": true,
+        "stage_devices": [
+          "0",
+          "1",
+          "1"
+        ],
+        "stage_replicas": [
+          1,
+          1,
+          1
+        ],
+        "stage_tp": [
+          1,
+          1,
+          1
+        ],
+        "prefix_cache": [
+          true,
+          false,
+          false
+        ],
+        "codec_windows": [
+          4,
+          25,
+          25
+        ]
+      }
+    }
+  },
+  "benchmark_additions": {
+    "duplex_eval_protocol": {
+      "value": "sglang-session",
+      "reason": "Deliver timestamped video and audio to the Session pipeline and wait for input drain."
+    }
+  },
+  "result_metadata": {
+    "benchmark_suite": "qwen3-omni-duplex-eval",
+    "configuration": "sglang-h100-session-c8",
+    "comparison_status": "candidate",
+    "comparison_gaps": [
+      "This adapter selects c8_accuracy_response_stats (120 prompts, concurrency 8). Source judging stays enabled. The Session config admits 8 sessions, matching concurrency 8."
+    ],
+    "inference_devices": 2
+  }
+}

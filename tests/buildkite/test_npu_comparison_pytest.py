@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PIPELINE = ROOT / ".buildkite/cuda/test-sglang-omni.yml"
 NPU_CASE_KEYS = (
     "perf-sglang-npu-minicpm-o-duplex-eval-c1",
+    "perf-sglang-npu-minicpm-o-duplex-eval-c8",
     "perf-sglang-npu-minicpm-o-seed-tts",
     "perf-sglang-npu-qwen3-tts-base-c64",
 )
@@ -26,10 +27,12 @@ CUDA_CASE_KEYS = (
     "perf-sglang-qwen3-omni-seed-tts",
     "perf-sglang-qwen3-tts-base-c64",
     "perf-sglang-minicpm-o-seed-tts",
-)
-DROPPED_DUPLEX_KEYS = (
     "perf-sglang-minicpm-o-duplex-eval-c1",
     "perf-sglang-qwen3-omni-duplex-eval-c1",
+    "perf-sglang-minicpm-o-duplex-eval-c8",
+    "perf-sglang-qwen3-omni-duplex-eval-c8",
+)
+DROPPED_DUPLEX_KEYS = (
     "perf-sglang-npu-qwen3-omni-duplex-eval-c1",
     "perf-sglang-npu-qwen3-omni-seed-tts-c64",
 )
