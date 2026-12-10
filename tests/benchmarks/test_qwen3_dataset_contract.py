@@ -280,8 +280,7 @@ def test_a3_nightly_runs_qwen3_accuracy_and_perf_jobs():
         "tests/e2e/accuracy/seed_tts/results/*.json",
     ]
     assert any(
-        command == "export ACC_BENCH_RESULT_DIR=tests/e2e/accuracy/seed_tts/results"
-        for command in seed_tts["commands"]
+        command == "export ACC_BENCH_RESULT_DIR=tests/e2e/accuracy/seed_tts/results" for command in seed_tts["commands"]
     )
 
 
