@@ -460,3 +460,66 @@ def test_avatar_backbone_cuda_graph_rolling_eviction_and_prompt_update():
     assert graphed.avatar_cond_graph.eager_calls == 0
     assert graphed.avatar_graph.replays == 15
     assert graphed.avatar_cond_graph.replays == 4
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("quantized", [False, True])
+@pytest.mark.parametrize("task", ["avatar", "editing"])
+def test_refiner_cuda_graph_matches_eager_on_capture_and_replay(quantized: bool, task: str):
+    from vllm_omni.diffusion.models.vidu_s3.dense_refiner import FinalLayer, RefinerBlock, ViduS3DenseRefiner
+    from vllm_omni.diffusion.models.vidu_s3.layers import RMSNorm
+
+    generator = torch.Generator().manual_seed(3)
+    device, dtype = torch.device("cuda", 0), torch.bfloat16
+    hidden, heads, channels, dac_channels = 256, 4, 16, 32
+    avatar = task == "avatar"
+    refiner = object.__new__(ViduS3DenseRefiner)
+    torch.nn.Module.__init__(refiner)
+    refiner.device = device
+    refiner.dtype = dtype
+    refiner.task = task
+    refiner.num_heads = heads
+    refiner.rope_interpolate_factor = 1.0
+    refiner.cp_group = None
+    refiner.refiner_graph = None
+    refiner.patch_embed = torch.nn.Sequential(
+        torch.nn.Linear(channels, hidden, dtype=dtype), RMSNorm(hidden, dtype=dtype)
+    )
+    refiner.a_embed = (
+        torch.nn.Sequential(torch.nn.Linear(dac_channels, hidden, dtype=dtype), RMSNorm(hidden, dtype=dtype))
+        if avatar
+        else None
+    )
+    block = RefinerBlock(hidden, heads, 512, avatar=avatar, quantized=quantized)
+    block.register_buffer("x_modulation", torch.empty(2, 4, hidden, dtype=torch.float32), persistent=False)
+    if avatar:
+        block.register_buffer("a_modulation", torch.empty(4, hidden, dtype=torch.float32), persistent=False)
+    final_layer = FinalLayer(hidden, channels)
+    final_layer.register_buffer("scale", torch.empty(2, hidden, dtype=torch.float32), persistent=False)
+    refiner.vidu_blocks = torch.nn.ModuleList([block])
+    refiner.final_layer = final_layer
+    _fill(refiner, generator)
+    refiner.to(device).eval()
+
+    state1 = torch.randn((1, channels, 2, 2, 2), generator=generator, dtype=torch.float32).to(device)
+    state2 = torch.randn((1, channels, 2, 2, 2), generator=generator, dtype=torch.float32).to(device)
+    audio1 = torch.randn((1, dac_channels, 8), generator=generator).to(device, dtype) if avatar else None
+    audio2 = torch.randn((1, dac_channels, 8), generator=generator).to(device, dtype) if avatar else None
+
+    pos1 = refiner.prepare_positions(state1, audio1)
+    pos2 = refiner.prepare_positions(state2, audio2)
+    eager1 = refiner.forward_with_positions(state1, audio1, pos1)
+    eager2 = refiner.forward_with_positions(state2, audio2, pos2)
+
+    refiner.enable_refiner_graph()
+    assert refiner.refiner_graph is not None
+    graphed1 = refiner.forward_with_positions(state1, audio1, pos1)
+    graphed2 = refiner.forward_with_positions(state2, audio2, pos2)
+
+    assert refiner.refiner_graph.enabled is True
+    assert refiner.refiner_graph.captures == 1
+    assert refiner.refiner_graph.replays == 2
+    assert refiner.refiner_graph.eager_calls == 0
+    assert torch.allclose(graphed1, eager1, atol=1e-2, rtol=1e-2)
+    assert torch.allclose(graphed2, eager2, atol=1e-2, rtol=1e-2)
+    assert not torch.equal(graphed1, graphed2)

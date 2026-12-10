@@ -243,6 +243,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             hashes no media. Defaults to 4 for Mini and 0 for Pro; realtime
             keeps none. Under tensor parallelism the text encoder runs on every
             rank and is not cached, so on Pro the option covers media only.
+        refiner_cuda_graph (bool):
+            Capture and replay the refiner transformer blocks with
+            GraphedForward; incompatible with stage_residency="cpu_offload"
+            (default: False).
     """
 
     supports_request_batch: ClassVar[bool] = False
@@ -328,6 +332,11 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 raise ValueError("model_config.avatar_cuda_graph is only supported for avatar-mini")
             if self.stage_residency == "cpu_offload":
                 raise ValueError("model_config.avatar_cuda_graph cannot be combined with stage_residency='cpu_offload'")
+        self.refiner_cuda_graph = cfg.get("refiner_cuda_graph", False)
+        if type(self.refiner_cuda_graph) is not bool:
+            raise ValueError("model_config.refiner_cuda_graph must be a boolean")
+        if self.refiner_cuda_graph and self.stage_residency == "cpu_offload":
+            raise ValueError("model_config.refiner_cuda_graph cannot be combined with stage_residency='cpu_offload'")
         self._offloaded_stage_bytes = 0
         self._active_session: str | None = None
         self._bound_ar_kv: ARDiffusionSegmentedKVState | None = None
@@ -452,12 +461,15 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if self.device.type != "cuda":
             return False
         try:
-            if self.avatar_cuda_graph:
+            extra_working_bytes = (AVATAR_GRAPH_POOL_BYTES if self.avatar_cuda_graph else 0) + (
+                REFINER_GRAPH_POOL_BYTES if self.refiner_cuda_graph else 0
+            )
+            if extra_working_bytes:
                 fits = models_fit_resident(
                     self.checkpoint,
                     self.device,
                     self.wan_vae_path(),
-                    extra_working_bytes=AVATAR_GRAPH_POOL_BYTES,
+                    extra_working_bytes=extra_working_bytes,
                 )
             else:
                 fits = models_fit_resident(self.checkpoint, self.device, self.wan_vae_path())
@@ -513,12 +525,19 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         # Pro backbone shard, so the refiner always shards its token sequence
         # over the whole world.
         with set_current_diffusion_config(self.od_config):
-            return ViduS3DenseRefiner(
+            refiner = ViduS3DenseRefiner(
                 path=self.checkpoint.refiner,
                 device=self.device,
                 task=self.task,
                 cp_group=get_world_group().device_group,
             )
+        if getattr(self, "refiner_cuda_graph", False):
+            if getattr(self, "stage_residency", "auto") == "cpu_offload":
+                raise ValueError(
+                    "model_config.refiner_cuda_graph cannot be combined with stage_residency='cpu_offload'"
+                )
+            refiner.enable_refiner_graph()
+        return refiner
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Trigger lazy loading and drain the (empty) weight iterator."""
@@ -531,6 +550,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 self.stage_residency = "resident" if total_bytes >= 64 * 1024**3 else "cpu_offload"
             if self.avatar_cuda_graph and self.stage_residency == "cpu_offload":
                 raise ValueError("model_config.avatar_cuda_graph cannot be combined with stage_residency='cpu_offload'")
+            if self.refiner_cuda_graph and self.stage_residency == "cpu_offload":
+                raise ValueError(
+                    "model_config.refiner_cuda_graph cannot be combined with stage_residency='cpu_offload'"
+                )
             self.vae = self.load_vae()
             self.backbone = self.load_backbone()
             if self.stage_residency == "cpu_offload":
@@ -573,6 +596,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             graph_kv_bytes = (
                 4 * layers * heads * head_size * (static_kv_tokens + cond_kv_tokens) + AVATAR_GRAPH_POOL_BYTES
             )
+        refiner_graph_bytes = REFINER_GRAPH_POOL_BYTES if getattr(self, "refiner_cuda_graph", False) else 0
         return ARDiffusionKVCacheSpec(
             num_layers=layers,
             num_kv_heads=heads,
@@ -584,7 +608,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             kv_branches=(ARDiffusionKVBranchSpec(AR_KV_BRANCH, 0),),
             session_capacity=1,
             model_owned_state_bytes_per_session=(
-                condition_bytes + media_bytes + self._offloaded_stage_bytes + graph_kv_bytes
+                condition_bytes + media_bytes + self._offloaded_stage_bytes + graph_kv_bytes + refiner_graph_bytes
             ),
             segmented=ARDiffusionSegmentedKVSpec(
                 block_size=128,
@@ -1090,6 +1114,7 @@ def validate_configuration(od_config: OmniDiffusionConfig) -> None:
 
 RESIDENT_WORKING_BYTES = 16 << 30
 AVATAR_GRAPH_POOL_BYTES = 12 << 30
+REFINER_GRAPH_POOL_BYTES = 4 << 30
 
 
 def out_of_memory(error: BaseException) -> bool:
