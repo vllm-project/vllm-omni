@@ -32,17 +32,21 @@ the requirements for installing this source checkout:
 
 For this source checkout, follow **Build wheel from source** in the
 [CUDA installation guide](../../docs/getting_started/installation/gpu.md#build-wheel-from-source).
-Use vLLM **0.34.0** with PyTorch **2.14.0** and CUDA **13.0** (`cu130`), then
-install vLLM-Omni from the repository root in the activated environment:
+Use vLLM **0.35.0** with its matching PyTorch dependencies from the CUDA
+**13.2** (`cu132`) indexes, then install vLLM-Omni from the repository root
+in the activated environment:
 
 ```bash
-uv pip install vllm==0.34.0 --torch-backend=cu130
+uv pip install vllm==0.35.0 --index-strategy unsafe-first-match \
+  --extra-index-url https://wheels.vllm.ai/4cc0dd4cb95e7cbe783e2532778520cfda95b914/cu132 \
+  --extra-index-url https://download.pytorch.org/whl/cu132
 uv pip install -e .
 uv pip check
 ```
 
 Use the source-checkout instructions rather than the guide's pre-built Omni
 wheel installation; the editable checkout must match its vLLM dependency.
+Ming3's historical measurements have not been repeated with this runtime.
 
 An editable installation supplies the `vllm.general_plugins` entry point that
 registers Omni models in vLLM worker processes. Setting `PYTHONPATH` alone does
