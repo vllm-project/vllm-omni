@@ -86,19 +86,14 @@ class _FakeMedia:
     def prefix_frame_image_parts(self, clip_paths: Any) -> list[dict[str, Any]]:
         clips = tuple(clip_paths)
         self.requested.append(clips)
-        return [
-            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AA=="}}
-            for _ in clips
-        ]
+        return [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AA=="}} for _ in clips]
 
     def audio_part(self, clip_relpath: str) -> dict[str, Any] | None:
         return None
 
 
 def _text_parts(messages: list[dict[str, Any]]) -> str:
-    return "\n".join(
-        part["text"] for part in messages[1]["content"] if part["type"] == "text"
-    )
+    return "\n".join(part["text"] for part in messages[1]["content"] if part["type"] == "text")
 
 
 def test_parse_session_groups_turns_and_answers(session: Any) -> None:
@@ -187,9 +182,7 @@ def test_future_clips_and_answer_keys_absent_from_model_input(session: Any) -> N
     media = _FakeMedia()
     # Turn 0's prediction is "B" — distinct from every gold answer that must
     # stay out of this turn's prompt (turn 0 gold C, turn 1 gold A).
-    messages = build_sovbench_o_turn_messages(
-        session, 1, ["B"], reference_mode="sample_level_multi_turn", media=media
-    )
+    messages = build_sovbench_o_turn_messages(session, 1, ["B"], reference_mode="sample_level_multi_turn", media=media)
     # Only the clips through turn 1 were touched, as one prefix grid.
     assert media.requested == [tuple(session.turns[1].clip_paths)]
     body = _text_parts(messages)
@@ -208,9 +201,7 @@ def test_future_clips_and_answer_keys_absent_from_model_input(session: Any) -> N
 
 
 def test_history_omits_predictions_that_are_not_yet_available(session: Any) -> None:
-    text = sovbench_o_history_text(
-        session, session.turns[3], ["C", "A"], "sample_level_multi_turn"
-    )
+    text = sovbench_o_history_text(session, session.turns[3], ["C", "A"], "sample_level_multi_turn")
     assert "Turn 1\n" in text and "Turn 2\n" in text
     assert "Turn 4\n" not in text
     # Turn 3 (the last history turn, 1-based) has no prediction yet: its block
@@ -234,9 +225,7 @@ def test_full_session_backfill_through_all_turns(session: Any) -> None:
 
 
 def test_media_none_leaves_text_only_parts(session: Any) -> None:
-    messages = build_sovbench_o_turn_messages(
-        session, 2, ["C", "A"], reference_mode="group_level_multi_turn"
-    )
+    messages = build_sovbench_o_turn_messages(session, 2, ["C", "A"], reference_mode="group_level_multi_turn")
     assert all(part["type"] == "text" for part in messages[1]["content"])
     assert messages[0]["role"] == "system"
 
@@ -277,18 +266,14 @@ def _concurrent_extract_worker(tar_path: str, queue: Any) -> None:
     )
 
     try:
-        root = _extract_sovbench_o_videos_tar(
-            Path(tar_path), "sovbench-o-concurrency-test"
-        )
+        root = _extract_sovbench_o_videos_tar(Path(tar_path), "sovbench-o-concurrency-test")
         files = sorted(str(p.relative_to(root)) for p in root.rglob("*.mp4"))
         queue.put(("ok", str(root), files))
     except Exception as exc:  # noqa: BLE001 - the worker reports its own failure
         queue.put(("err", str(exc), None))
 
 
-def test_concurrent_cold_cache_extraction(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_concurrent_cold_cache_extraction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Two processes racing a cold, shared HF cache both publish and read the same extract."""
     import multiprocessing
 
@@ -298,10 +283,7 @@ def test_concurrent_cold_cache_extraction(
 
     context = multiprocessing.get_context("spawn")
     queue = context.Queue()
-    procs = [
-        context.Process(target=_concurrent_extract_worker, args=(str(tar_path), queue))
-        for _ in range(2)
-    ]
+    procs = [context.Process(target=_concurrent_extract_worker, args=(str(tar_path), queue)) for _ in range(2)]
     for proc in procs:
         proc.start()
     results = [queue.get(timeout=120) for _ in procs]
@@ -393,9 +375,7 @@ def test_reconcile_frame_count_prefers_declared_window_when_metadata_drifts() ->
     assert _reconcile_frame_count(315, 0.0, 5.0) == 315
 
 
-def test_overreported_frame_count_rebuilds_plan_and_persists_real_count(
-    tmp_path, monkeypatch
-):
+def test_overreported_frame_count_rebuilds_plan_and_persists_real_count(tmp_path, monkeypatch):
     """All requested indices out of range: rebuild from the real count, persist, no stand-ins."""
     import json as _json
 
@@ -407,9 +387,7 @@ def test_overreported_frame_count_rebuilds_plan_and_persists_real_count(
 
     def fake_validated(path, wanted):
         if max(wanted) >= 15:
-            raise SOVBenchOFrameCountOverreportedError(
-                f"{path}: up to {max(wanted)}, only 15 decode"
-            )
+            raise SOVBenchOFrameCountOverreportedError(f"{path}: up to {max(wanted)}, only 15 decode")
         return {index: f"img{index}" for index in wanted}
 
     def fake_jpeg(image, quality=85):
@@ -422,9 +400,7 @@ def test_overreported_frame_count_rebuilds_plan_and_persists_real_count(
         staticmethod(fake_validated),
     )
     monkeypatch.setattr(daily + "._pil_to_jpeg_bytes", fake_jpeg)
-    monkeypatch.setattr(
-        SOVBenchOMediaResolver, "_count_real_frames", lambda self, rel: 15
-    )
+    monkeypatch.setattr(SOVBenchOMediaResolver, "_count_real_frames", lambda self, rel: 15)
 
     resolver = SOVBenchOMediaResolver(media_root)
     parts = resolver.prefix_frame_image_parts([clip])
@@ -434,9 +410,7 @@ def test_overreported_frame_count_rebuilds_plan_and_persists_real_count(
     assert len(probe_files) == 1
     assert _json.loads(probe_files[0].read_text(encoding="utf-8"))["num_frames"] == 15
 
-    frame_files = sorted(
-        p.name for p in (media_root / ".sovbench_o_cache" / "frames").rglob("idx-*.jpg")
-    )
+    frame_files = sorted(p.name for p in (media_root / ".sovbench_o_cache" / "frames").rglob("idx-*.jpg"))
     assert frame_files == ["idx-000000.jpg"]
 
     def _no_count(self, rel):
@@ -466,26 +440,20 @@ def test_partially_overreported_frame_count_rebuilds_plan(tmp_path, monkeypatch)
 
     def fake_validated(path, wanted):
         if max(wanted) >= real_frames:
-            raise SOVBenchOFrameCountOverreportedError(
-                f"{path}: up to {max(wanted)}, only {real_frames} decode"
-            )
+            raise SOVBenchOFrameCountOverreportedError(f"{path}: up to {max(wanted)}, only {real_frames} decode")
         return {index: f"img{index}" for index in wanted}
 
     def fake_jpeg(image, quality=85):
         return (f"jpeg:{image}").encode()
 
-    monkeypatch.setattr(
-        daily + "._probe_video_frames_and_fps", lambda path: (110, 10.0)
-    )
+    monkeypatch.setattr(daily + "._probe_video_frames_and_fps", lambda path: (110, 10.0))
     monkeypatch.setattr(
         SOVBenchOMediaResolver,
         "_decode_indices_validated",
         staticmethod(fake_validated),
     )
     monkeypatch.setattr(daily + "._pil_to_jpeg_bytes", fake_jpeg)
-    monkeypatch.setattr(
-        SOVBenchOMediaResolver, "_count_real_frames", lambda self, rel: real_frames
-    )
+    monkeypatch.setattr(SOVBenchOMediaResolver, "_count_real_frames", lambda self, rel: real_frames)
 
     resolver = SOVBenchOMediaResolver(media_root)
     parts = resolver.prefix_frame_image_parts([clip])
@@ -493,14 +461,9 @@ def test_partially_overreported_frame_count_rebuilds_plan(tmp_path, monkeypatch)
 
     probe_files = list((media_root / ".sovbench_o_cache" / "probe").glob("*.json"))
     assert len(probe_files) == 1
-    assert (
-        _json.loads(probe_files[0].read_text(encoding="utf-8"))["num_frames"]
-        == real_frames
-    )
+    assert _json.loads(probe_files[0].read_text(encoding="utf-8"))["num_frames"] == real_frames
 
-    frame_files = sorted(
-        p.name for p in (media_root / ".sovbench_o_cache" / "frames").rglob("idx-*.jpg")
-    )
+    frame_files = sorted(p.name for p in (media_root / ".sovbench_o_cache" / "frames").rglob("idx-*.jpg"))
     assert frame_files == [f"idx-{i:06d}.jpg" for i in range(0, 91, 10)]
     assert "idx-000100.jpg" not in frame_files
 
@@ -536,9 +499,7 @@ def test_session_request_aggregates_per_turn_prompt_len(monkeypatch):
         output.generated_text = "A"
         return output
 
-    monkeypatch.setattr(
-        patch_mod, "async_request_openai_chat_omni_completions", fake_chat_omni
-    )
+    monkeypatch.setattr(patch_mod, "async_request_openai_chat_omni_completions", fake_chat_omni)
 
     # vLLM 0.35's RequestFuncInput is slotted and rejects the sovbench
     # attachment attributes; the live benchmark loop builds MixRequestFuncInput.
@@ -550,15 +511,11 @@ def test_session_request_aggregates_per_turn_prompt_len(monkeypatch):
         model="m",
     )
     patch_mod._attach_sovbench_to_request_func_input(request, rfi)
-    output = asyncio.run(
-        patch_mod.async_request_sovbench_o_completions(rfi, session=None)
-    )
+    output = asyncio.run(patch_mod.async_request_sovbench_o_completions(rfi, session=None))
 
     turns = session.num_turns
     assert output.success is True
-    assert output.prompt_len == turns * (100 + 8), (
-        "per-turn server usage must be summed"
-    )
+    assert output.prompt_len == turns * (100 + 8), "per-turn server usage must be summed"
     assert output.output_tokens == turns * 8
 
 
@@ -622,9 +579,7 @@ def test_length_limited_turn_stays_out_of_replay_history() -> None:
     )
 
     assert extract_sovbench_choice_letter(partial) == ""
-    request = SOVBenchOSampleRequest(
-        prompt="x", prompt_len=0, expected_output_len=8, sovbench_session=session
-    )
+    request = SOVBenchOSampleRequest(prompt="x", prompt_len=0, expected_output_len=8, sovbench_session=session)
     metrics = compute_sovbench_o_accuracy_metrics([request], [type("O", (), {})])
     assert metrics["sovbench_o_by_turn_type"]["Real-time"]["total"] == 2
 
@@ -717,9 +672,7 @@ def test_history_omits_length_limited_question_echo_but_keeps_a_final_letter(
     letter still replays.
     """
     echo = "User question: Which object?\nChoices:\nA. Cup\nB. Bowl"
-    final_letter = (
-        "Let me consider both objects in the scene.\nThe answer is the cup\nA"
-    )
+    final_letter = "Let me consider both objects in the scene.\nThe answer is the cup\nA"
 
     messages = build_sovbench_o_turn_messages(
         session,
