@@ -182,9 +182,9 @@ class ViduS3VideoCodec(nn.Module):
     The encoder weights come from the Wan2.2 checkpoint; the decoder weights
     come from the pruned LightVAE checkpoint (``decoder_base_dim=64``).
 
-    One codec decodes one video: a new codec starts with empty causal state,
-    then ``decode_chunk()`` runs once per refiner window, in order
-    (``encode()`` may run in between). With a ``group`` of more than one
+    A codec decodes one video at a time: a new or ``reset()`` codec starts with
+    empty causal state, then ``decode_chunk()`` runs once per refiner window, in
+    order (``encode()`` may run in between). With a ``group`` of more than one
     rank, encode and decode are split spatially across its ranks; pass
     ``None`` for single-GPU inference.
     """
@@ -213,6 +213,11 @@ class ViduS3VideoCodec(nn.Module):
     @property
     def device(self) -> torch.device:
         return self.mean.device
+
+    def reset(self) -> None:
+        """Drop the causal decode state so the codec can decode another video."""
+        self.vae.clear_cache()
+        self.causal_decode_started = False
 
     def load_vae(self, teacher: Path, student: Path) -> OmniAutoencoderKLWan:
         """Build one ``OmniAutoencoderKLWan`` with Wan2.2 encoder + LightVAE decoder."""
