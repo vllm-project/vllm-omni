@@ -165,7 +165,7 @@ def _make_scheduler(
         get_manager_metadata=lambda: None,
     )
     sched.needs_kv_cache_zeroing = False
-    sched.log_stats = False
+    sched.collect_stats = False
     sched.perf_metrics = None
     sched.num_lookahead_tokens = 0
     # __new__ bypasses the vLLM constructor; this fixture uses no spec decode.

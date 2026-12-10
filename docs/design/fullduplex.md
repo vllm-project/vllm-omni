@@ -1742,12 +1742,32 @@ Opening a forced response permits the model to speak or listen. Its initial
 listen decision is preserved and closes the response without audio; only an
 already-speaking turn uses the normal listen-to-TTS continuation rewrite.
 
+By default an open turn keeps that continuation rewrite. A MiniCPM-o session may
+opt in to model-driven yielding with
+`extra_body={"allow_speech_interruption": true}` (default `false`): a sampled
+`<|listen|>` on a unit that carries the user's speech (`is_speech`) is then kept,
+ends the turn and, in automatic-response sessions, closes the active response
+instead of scheduling another continuation, after any speech the unit still
+carries has drained, whether or not the unit also holds an earlier
+`<|turn_eos|>`; an engine-forced listen never
+does. Silent units, including the engine's silence continuations, keep the
+rewrite. This is the yield path for
+`overlap_policy: "listen_only"` sessions and RL rollouts where user speech streams
+into Stage 0 mid-turn. It is distinct from Sage-Interaction's
+`duplex_allow_speech_interruption`, which keeps the listen unconditionally. The
+opt-in is fixed when the session opens; a `session.update` that changes it is
+rejected with `allow_speech_interruption_update_unsupported`.
+
 `<|turn_eos|>` does not terminate the input unit. The Thinker continues until
 a chunk terminator, and the Talker receives all forwarded tokens and their
 hidden states before that boundary, including any text after an intermediate
 EOS. Such text or a later speak decision reopens the turn. The bridge and
 Talker therefore report `turn_end` only when the final condition token is
-`<|turn_eos|>`, not merely when EOS occurs somewhere in the unit. For example,
+`<|turn_eos|>`, or when the unit ends in a kept `<|listen|>` flagged
+`duplex_speech_yield` by an opted-in session, not merely when EOS occurs
+somewhere in the unit. A yielding unit that still carries speech is always
+handed to the Talker, with or without an earlier `<|turn_eos|>`, and the
+response closes after it drains. For example,
 `<|speak|><|turn_eos|><|speak|>green<|chunk_eos|>` delivers `green` and keeps the
 response open. Async lookahead after the actual chunk terminator is excluded.
 
@@ -1888,19 +1908,25 @@ can expose function tokens. Model-local postprocess feedback alone does not
 expose a client tool call. Forced feedback remains queued until an eligible
 frame's postprocess consumes it once.
 
-Inside a call, Nemotron decodes back to back. The thinker publishes
-`nvc_function_fast_path` on frames decoded while its function head is inside a
-tool call, using the current frame's function decision before MRv2 sampling
-commits the call state. The session's plugin reports `fast_path_active` only
+Inside a call, and while a tool response is injected, Nemotron decodes back to
+back. The thinker publishes `nvc_function_fast_path` on frames decoded while its
+function head is inside a tool call, using the current frame's function decision
+before MRv2 sampling commits the call state (value 1), and on frames that
+inject a forced tool-response token (value 2). The session's plugin reports
+`fast_path_active` only
 for continuation scheduling. When synthetic silence continuation is permitted,
 the session then
 answers each such frame with its own silence unit at once instead of waiting for
 the client's next 80 ms unit. One token per append still holds; only the frame
-that feeds it changes. Client appends that arrive meanwhile are dropped and
-are never buffered, appended or replayed. Disabling
+that feeds it changes. Client appends that arrive meanwhile, including during
+a response injection, are dropped and are never buffered, appended or replayed.
+Disabling
 `silence_continuation`, using the input clock, or failing to schedule the next
 synthetic unit preserves client-paced decoding instead. Session updates invalidate
 queued fast appends, including an off/on update before that append runs.
+The model's acknowledgement of a consumed tool-response batch also replaces
+the runtime config, so it is applied before the frame's fast-path state is
+recorded and does not invalidate the next fast append.
 Stage-2 suppression follows each originating Stage-0 acoustic frame, not the
 current scheduling flag: delayed call audio remains silent after `EOTC`, while
 earlier speech still plays during a call. Suppressed frames still count toward
@@ -1909,6 +1935,10 @@ call's frames. Fast steps do not
 count against the response continuation limit: the plugin caps them
 (`_FAST_PATH_MAX_STEPS`, like NVIDIA's `MAX_TOOL_TOKENS`) and the frame that
 decodes `EOTC` clears the flag, after which client-paced continuation resumes.
+Injection frames do not count toward that cap, since the queued response bounds
+them; the first frame after the response clears their flag. Client audio is
+therefore dropped for the whole injection of a long tool response, bounded by
+the `_MAX_PENDING_FUNCTION_RESPONSE_BATCHES` (8) pending batches.
 A finished or failed call request ends the fast path even when its last frame
 still carried the flag, so the session returns to appending client frames.
 

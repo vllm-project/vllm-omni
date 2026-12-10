@@ -18,6 +18,8 @@ CUDA_RELEASE_DOCKERFILE = REPO_ROOT / "docker/Dockerfile.cuda"
 CUDA_CI_DOCKERFILE = REPO_ROOT / "docker/Dockerfile.ci"
 ROCM_DOCKERFILE = REPO_ROOT / "docker/Dockerfile.rocm"
 ROCM_DOCKERIGNORE = REPO_ROOT / "docker/Dockerfile.rocm.dockerignore"
+XPU_DOCKERFILE = REPO_ROOT / "docker/Dockerfile.xpu"
+INTEL_PIPELINE = REPO_ROOT / ".buildkite/intel/pipeline-intel.yml"
 
 
 def _docker_arg(path: Path, name: str) -> str:
@@ -36,7 +38,7 @@ def _line_index(lines: list[str], prefix: str) -> int:
 
 
 def test_rocm_base_tracks_cuda_release() -> None:
-    # Every platform defaults to the matching published release image.
+    # CUDA and ROCm use matching published bases when an RC image is unavailable.
     assert _docker_arg(CUDA_CI_DOCKERFILE, "VLLM_BASE_IMAGE") == "vllm/vllm-openai"
     assert "@sha256:" in _docker_arg(CUDA_CI_DOCKERFILE, "VLLM_BASE_TAG")
     assert len(_docker_arg(CUDA_CI_DOCKERFILE, "VLLM_PRECOMPILED_WHEEL_COMMIT")) == 40
@@ -68,8 +70,13 @@ def test_rocm_restores_the_rocm_mooncake_build_at_the_dev_pin() -> None:
     assert dockerfile.count("--force-reinstall --no-deps") >= 2
 
 
-def test_rocm_defaults_to_the_published_runtime() -> None:
-    assert _docker_arg(ROCM_DOCKERFILE, "USE_NIGHTLY_BUILD") == "0"
+def test_rocm_rebuilds_the_same_vllm_revision_as_cuda_by_default() -> None:
+    assert _docker_arg(ROCM_DOCKERFILE, "USE_NIGHTLY_BUILD") == "1"
+    assert (
+        _docker_arg(ROCM_DOCKERFILE, "VLLM_VERSION_OR_COMMIT_HASH")
+        == _docker_arg(CUDA_CI_DOCKERFILE, "VLLM_PRECOMPILED_WHEEL_COMMIT")
+        == _docker_arg(CUDA_RELEASE_DOCKERFILE, "VLLM_PRECOMPILED_WHEEL_COMMIT")
+    )
 
 
 def test_amd_build_uses_registry_cache() -> None:
@@ -332,23 +339,33 @@ def test_rocm_source_ref_tracks_cuda_vllm_release() -> None:
     rocm_source_ref = _docker_arg(ROCM_DOCKERFILE, "VLLM_VERSION_OR_COMMIT_HASH")
 
     assert cuda_version == _docker_arg(CUDA_CI_DOCKERFILE, "VLLM_VERSION")
+    assert cuda_version == _docker_arg(ROCM_DOCKERFILE, "VLLM_VERSION")
     assert rocm_source_ref == _docker_arg(CUDA_CI_DOCKERFILE, "VLLM_PRECOMPILED_WHEEL_COMMIT")
     assert _docker_arg(CUDA_RELEASE_DOCKERFILE, "VLLM_PRECOMPILED_WHEEL_COMMIT") == _docker_arg(
         CUDA_CI_DOCKERFILE, "VLLM_PRECOMPILED_WHEEL_COMMIT"
     )
 
 
+def test_xpu_pipeline_and_dockerfile_track_cuda_vllm_release() -> None:
+    intel_env = yaml.safe_load(INTEL_PIPELINE.read_text(encoding="utf-8"))["common_xpu_env"]
+    cuda_version = _docker_arg(CUDA_CI_DOCKERFILE, "VLLM_VERSION")
+    cuda_commit = _docker_arg(CUDA_CI_DOCKERFILE, "VLLM_PRECOMPILED_WHEEL_COMMIT")
+
+    assert intel_env["VLLM_VERSION"] == _docker_arg(XPU_DOCKERFILE, "VLLM_VERSION") == f"v{cuda_version}"
+    assert intel_env["VLLM_COMMIT"] == _docker_arg(XPU_DOCKERFILE, "VLLM_COMMIT") == cuda_commit
+
+
 def test_rocm_dockerfile_contains_vllm_api_canary() -> None:
     dockerfile = ROCM_DOCKERFILE.read_text(encoding="utf-8")
     lines = dockerfile.splitlines()
-    nightly_start = _line_index(lines, 'RUN if [ "${USE_NIGHTLY_BUILD}" = "1" ]; then')
-    canary = (
-        'RUN python3 -c "import vllm; '
-        "from vllm.v1.kv_cache_interface import compute_layout_strides; "
-        "from vllm.v1.kv_cache_layout import KVCacheLayout;"
+    nightly_start = _line_index(lines, '    if [ "$USE_NIGHTLY_BUILD" = "1" ]; then')
+    canary_index = _line_index(lines, "RUN VLLM_EXPECTED_VERSION=")
+    assert any(line.strip().startswith("fi;") for line in lines[nightly_start + 1 : canary_index])
+    assert dockerfile.index("from torchcodec.decoders import VideoDecoder") < dockerfile.index(
+        "RUN VLLM_EXPECTED_VERSION="
     )
-    canary_index = _line_index(lines, canary)
-
-    assert any(line.strip() == "fi" for line in lines[nightly_start + 1 : canary_index]), (
-        "vLLM API canary must follow the optional nightly source reinstall block"
-    )
+    canary = "\n".join(lines[canary_index:]).split("\nPYTHON", 1)[0]
+    assert "from vllm.v1.kv_cache_interface import compute_layout_strides" in canary
+    assert "from vllm.v1.kv_cache_layout import KVCacheLayout" in canary
+    assert "import vllm._rocm_C" in canary
+    assert "expected_commit.startswith(commit)" in canary

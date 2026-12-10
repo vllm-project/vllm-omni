@@ -462,6 +462,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "AuKPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "CausVidWanPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "Cosmos3MultiviewPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
+    "Cosmos3NanoSimAutoPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "Cosmos3NanoSimBimanualPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "Cosmos3OmniDiffusersPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "Cosmos3OmniPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
@@ -486,6 +487,9 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "InternVLAA1Pipeline": _not_capable("VLA action pipeline; no merged-LoRA contract"),
     "Kandinsky6TI2VAPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "Krea2Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
+    "KyutaiAuraPipeline": _not_capable(
+        "speech-driven causal avatar pipeline using plain torch.nn.Linear projections; no merged-LoRA contract"
+    ),
     "LTX2DistilledOneStagePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "LTX2DistilledPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "LTX2DistilledTwoStagePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),

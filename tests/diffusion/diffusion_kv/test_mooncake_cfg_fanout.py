@@ -3,6 +3,7 @@
 """Exercise upstream Mooncake completion accounting without device/network I/O."""
 
 import asyncio
+import queue
 from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -40,8 +41,11 @@ def producer(monkeypatch, mooncake_clock):
     worker._kv_lease_duration = None
     worker._lease_reqs = {}
     worker._last_heartbeat_time = 0.0
-    # vLLM 0.34 fetch_finished_sending_reqs parks expired tickets here.
+    # vLLM 0.35 _expire_sends parks expired tickets here.
     worker._expired_transfer_ids = OrderedDict()
+    # Drained by get_transfer_results alongside finished_sending_reqs.
+    worker.finished_recving_reqs = set()
+    worker._failed_recv_reqs = queue.Queue()
     worker.transfer_topo = SimpleNamespace(
         handshake_target_ranks=lambda size: list(range(size)),
         total_num_kv_heads=1,
@@ -70,7 +74,10 @@ def producer(monkeypatch, mooncake_clock):
     worker._producer_cache_is_replicated = Mock(return_value=False)
     worker._encoder = msgspec.msgpack.Encoder()
     worker._sender_executor = None
-    worker._send_blocks = Mock(return_value=0)
+    # _send_blocks returns "why it failed, or None on success" at this pin
+    # (eff4de9be3); the previous pin returned an int transfer-engine code
+    # that the send path stringified itself.
+    worker._send_blocks = Mock(return_value=None)
     worker.xfer_stats = Mock()
     worker._build_transfer_params = AsyncMock(return_value=([1], [2], [16], [], None))
     # vLLM ce08bb5b34 (#56033) calls _align_transfer_regions with the
@@ -81,6 +88,22 @@ def producer(monkeypatch, mooncake_clock):
     connector = object.__new__(mc.MooncakeConnector)
     connector.connector_worker = worker
     return connector
+
+
+def finished_sending(producer):
+    """Report source completion the way a vLLM 0.35 producer Worker does.
+
+    fetch_finished_sending_reqs is gone: the sender loop's periodic
+    _expire_sends pass times out tickets with no in-flight write, and
+    ActiveKVConnector reads completions through the connector's draining
+    get_transfer_results. Tests run on the sender loop, so one expiry pass
+    here stands in for the periodic task.
+    """
+    producer.connector_worker._expire_sends()
+    results = producer.get_transfer_results(set())
+    assert not results.finished_recving
+    assert not results.failed_recving
+    return results.finished_sending
 
 
 async def register(worker, ticket):
@@ -147,7 +170,7 @@ async def test_source_pages_wait_for_every_rank_and_row(producer, rows, ranks, i
             assert ticket.need_send == ranks * rows
             assert ticket.sent == (rank + 1) * rows
             assert worker.reqs_need_send["request"] is ticket
-            finished = await worker.fetch_finished_sending_reqs()
+            finished = finished_sending(producer)
             scheduler = SimpleNamespace(connector=None, requests={"request": object()}, _free_blocks=Mock())
             Scheduler._update_from_kv_xfer_finished(scheduler, KVConnectorOutput(finished_sending=finished))
             scheduler._free_blocks.assert_not_called()
@@ -158,11 +181,11 @@ async def test_source_pages_wait_for_every_rank_and_row(producer, rows, ranks, i
         assert sum(len(response.ok_reqs or []) for response in responses) == rows
         assert all(not response.err_reqs for response in responses)
         assert "request" not in worker.reqs_need_send
-        finished = await worker.fetch_finished_sending_reqs()
+        finished = finished_sending(producer)
         assert finished == {"request"}
         Scheduler._update_from_kv_xfer_finished(scheduler, KVConnectorOutput(finished_sending=finished))
         scheduler._free_blocks.assert_called_once()
-        assert not await worker.fetch_finished_sending_reqs()
+        assert not finished_sending(producer)
     finally:
         release.set()
         if pending is not None:
@@ -181,7 +204,7 @@ async def test_mixed_tickets_and_empty_block_notifications(producer, empty, rank
     await asyncio.gather(*(send(worker, rank, ranks, {"single": 1, "cfg": 2}, empty) for rank in range(ranks)))
     assert (single.need_send, single.sent) == (ranks, ranks)
     assert (cfg.need_send, cfg.sent) == (2 * ranks, 2 * ranks)
-    assert await worker.fetch_finished_sending_reqs() == {"single", "cfg"}
+    assert finished_sending(producer) == {"single", "cfg"}
     assert not worker.reqs_need_send
 
 
@@ -193,15 +216,15 @@ async def test_failed_rank_does_not_report_source_complete(producer, mooncake_cl
     ticket = await register(worker, "request")
     await send(worker, 0, 2, {"request": 2})
     if failure == "transport":
-        worker._send_blocks.return_value = -1
+        worker._send_blocks.return_value = "Mooncake transfer engine returned -1"
     responses = await send(worker, 1, 2, {"request": 1 if failure == "row_count" else 2})
     assert any(response.err_reqs for response in responses)
     assert ticket.sent == 2 and ticket.need_send == 4 and ticket.sending == 0
     assert worker.reqs_need_send["request"] is ticket
-    assert not await worker.fetch_finished_sending_reqs()
+    assert not finished_sending(producer)
     # Preserve upstream timeout cleanup after all in-flight writes have stopped.
     mooncake_clock.return_value = ticket.expire_time + 1
-    assert await worker.fetch_finished_sending_reqs() == {"request"}
+    assert finished_sending(producer) == {"request"}
     assert not worker.reqs_need_send
 
 
@@ -210,15 +233,15 @@ async def test_expired_ticket_waits_for_in_flight_writes(producer, mooncake_cloc
     worker = producer.connector_worker
     install_mooncake_cfg_fanout(producer)
     ticket = await register(worker, "request")
-    assert not await worker.fetch_finished_sending_reqs()
+    assert not finished_sending(producer)
     ticket.sending = 1
     mooncake_clock.return_value = ticket.expire_time + 1
-    assert not await worker.fetch_finished_sending_reqs()
+    assert not finished_sending(producer)
     assert worker.reqs_need_send["request"] is ticket
     ticket.sending = 0
-    assert await worker.fetch_finished_sending_reqs() == {"request"}
+    assert finished_sending(producer) == {"request"}
     assert not worker.reqs_need_send
-    assert not await worker.fetch_finished_sending_reqs()
+    assert not finished_sending(producer)
 
 
 def test_worker_installs_adapter_after_native_initialization(producer, monkeypatch):
