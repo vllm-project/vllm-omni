@@ -16,12 +16,12 @@ class NPUPerChannelFP8Config(QuantizationConfig):
     def __init__(self, ignore: list[str] | None = None):
         super().__init__()
         if not current_omni_platform.is_npu():
-            raise ValueError("npu_fp8_per_channel requires Ascend NPU")
+            raise ValueError("This per-channel FP8 backend requires Ascend NPU")
         self.ignore = ignore or []
 
     @classmethod
     def get_name(cls):
-        return "npu_fp8_per_channel"
+        return "fp8_per_channel"
 
     @classmethod
     def get_supported_act_dtypes(cls):

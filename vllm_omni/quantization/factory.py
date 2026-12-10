@@ -115,12 +115,6 @@ def _build_fp8(**kw: Any) -> QuantizationConfig:
     return DiffusionFp8Config(**kw)
 
 
-def _build_npu_fp8_per_channel(**kw: Any) -> QuantizationConfig:
-    from .npu_fp8_per_channel import NPUPerChannelFP8Config
-
-    return NPUPerChannelFP8Config(**kw)
-
-
 def _build_int8(**kw: Any) -> QuantizationConfig:
     """Lazy import for Int8 diffusion config (supports CUDA + NPU)."""
     from .int8_config import DiffusionInt8Config
@@ -224,7 +218,6 @@ def _build_torchao_float8_weight_only(**kw: Any) -> QuantizationConfig:
 _OVERRIDES: dict[str, Callable[..., QuantizationConfig]] = {
     "fp8": _build_fp8,
     "int8": _build_int8,
-    "npu_fp8_per_channel": _build_npu_fp8_per_channel,
     "convrot_int8": _build_convrot_int8,
     "convrot_int4": _build_convrot_int4,
     "bitsandbytes": _build_bitsandbytes,
@@ -382,6 +375,14 @@ def _build_single(method: str, **kwargs: Any) -> QuantizationConfig:
 
     if method in _OVERRIDES:
         return _OVERRIDES[method](**kwargs)
+
+    if method == "fp8_per_channel":
+        from vllm_omni.platforms import current_omni_platform
+
+        if current_omni_platform.is_npu():
+            from .npu_fp8_per_channel import NPUPerChannelFP8Config
+
+            return NPUPerChannelFP8Config(**kwargs)
 
     if method not in QUANTIZATION_METHODS:
         raise ValueError(f"Unknown quantization method: {method!r}. Supported: {SUPPORTED_QUANTIZATION_METHODS}")

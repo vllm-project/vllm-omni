@@ -71,12 +71,18 @@ def test_real_npu_streaming_attention_matches_fusion_operator_and_sdpa(monkeypat
 def test_per_channel_linear_matches_dequantized_operands():
     torch_npu = pytest.importorskip("torch_npu")
 
-    from vllm_omni.quantization.npu_fp8_per_channel import NPUPerChannelFP8Linear
+    from vllm_omni.quantization.factory import build_quant_config
+    from vllm_omni.quantization.npu_fp8_per_channel import NPUPerChannelFP8Config, NPUPerChannelFP8Linear
 
     if not torch.npu.is_available():
         pytest.skip("requires an available NPU")
 
     layer = torch.nn.Linear(128, 64, device="npu", dtype=torch.bfloat16)
+    config = build_quant_config("fp8_per_channel", ignore=["*patch_proj*"])
+    assert isinstance(config, NPUPerChannelFP8Config)
+    assert config.get_name() == "fp8_per_channel"
+    assert config.ignore == ["*patch_proj*"]
+
     method = NPUPerChannelFP8Linear()
     method.process_weights_after_loading(layer)
     inputs = torch.randn(2, 8, 128, device="npu", dtype=torch.bfloat16)
