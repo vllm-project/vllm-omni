@@ -154,7 +154,7 @@ def validate_dockerfile(text: str) -> str:
         "torchaudio==2.11.0+cpu",
         "attentions-0.2-cp312-cp312-linux_aarch64.whl",
         "python3 -m pip install --no-deps",
-        'python3 -c "import attentions"',
+        "importlib.metadata.version('attentions')",
         "sgl-kernel-npu-2026.11.0.post8-torch2.10.0-py312-cann9.1.0-a3-aarch64.zip",
         "20232fdd9d9c0a8e5e319096093e14cd543f414b800321beb5a30d202b187e9d",
     )

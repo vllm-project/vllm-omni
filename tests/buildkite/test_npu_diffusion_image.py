@@ -49,7 +49,9 @@ def test_dockerfile_locks_official_a3_and_checks_diffusion(builder):
         "        /tmp/sgl-kernel-npu/attentions-0.2-cp312-cp312-linux_aarch64.whl"
     )
     assert attentions in text
-    assert text.index('python3 -c "import attentions"') < text.index('python -m venv "${VLLM_OMNI_VENV}"')
+    assert "importlib.metadata.version('attentions')" in text
+    assert 'python3 -c "import attentions"' not in text
+    assert text.index("importlib.metadata.version('attentions')") < text.index('python -m venv "${VLLM_OMNI_VENV}"')
     assert "laser_attn" in (ROOT / "tests/dfx/perf/deploy/sgl_minimax_h3_t2va_npu_4.yaml").read_text()
     omni = (ROOT / "docker/Dockerfile.comparison-npu").read_text()
     marker = 'python -m venv "${VLLM_OMNI_VENV}"'

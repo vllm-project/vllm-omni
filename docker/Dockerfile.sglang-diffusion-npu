@@ -72,6 +72,10 @@ COPY --from=vllm-omni . /opt/vllm-omni
 # torch_memory_saver from this zip and leaves attentions unpacked. laser_attn
 # imports attentions when the server process starts. The wheel declares torch
 # and torch_npu; --no-deps keeps the base image's NPU stack.
+# Do not import attentions while building: its package init imports torch_npu,
+# and the build environment cannot open libascend_hal.so. Check the installed
+# distribution metadata instead. The MiniMax-H3 case imports it at runtime,
+# where the NPU driver is mounted.
 RUN python3 /opt/vllm-omni/docker/scripts/resume_download.py \
         --url https://github.com/sgl-project/sgl-kernel-npu/releases/download/2026.11.0.post8/sgl-kernel-npu-2026.11.0.post8-torch2.10.0-py312-cann9.1.0-a3-aarch64.zip \
         --output /tmp/sgl-kernel-npu-a3.zip \
@@ -94,7 +98,7 @@ archive.extract(wheels[0], "/tmp/sgl-kernel-npu")
 PY
 RUN python3 -m pip install --no-deps \
         /tmp/sgl-kernel-npu/attentions-0.2-cp312-cp312-linux_aarch64.whl \
-    && python3 -c "import attentions" \
+    && python3 -c "import importlib.metadata; importlib.metadata.version('attentions')" \
     && rm -rf /tmp/sgl-kernel-npu /tmp/sgl-kernel-npu-a3.zip
 RUN python -m venv "${VLLM_OMNI_VENV}" \
     && python /opt/vllm-omni/docker/scripts/resume_download.py \
