@@ -829,10 +829,10 @@ def test_a_failure_before_any_stage_keeps_resident_models_unless_memory_ran_out(
     assert pipeline.keep_models_resident is kept
 
 
-def _vote(od_config, monkeypatch, world_size, peers_fit, fits):
+def _vote(od_config, monkeypatch, world_size, peers_fit, fits, wan_vae_path=lambda: Path("vae.pth")):
     pipeline = ViduS3Pipeline(od_config=od_config)
     pipeline.device = SimpleNamespace(type="cuda")
-    monkeypatch.setattr(pipeline, "wan_vae_path", lambda: Path("vae.pth"))
+    monkeypatch.setattr(pipeline, "wan_vae_path", wan_vae_path)
     make_tensor = torch.tensor
     monkeypatch.setattr(pipeline_vidu_s3.torch, "tensor", lambda values, device=None: make_tensor(values))
     monkeypatch.setattr(pipeline_vidu_s3, "models_fit_resident", fits)
@@ -853,11 +853,23 @@ def test_residency_default_needs_room_on_every_rank(od_config, monkeypatch, worl
     assert votes == ([] if world_size == 1 else [(1, torch.distributed.ReduceOp.MIN)])
 
 
-def test_a_rank_that_cannot_measure_its_room_still_votes(od_config, monkeypatch):
-    def unreadable(checkpoint, device, vae):
-        raise OSError("export manifest missing")
+def _raise(error: Exception):
+    def fail(*args):
+        raise error
 
-    agreed, votes = _vote(od_config, monkeypatch, 4, 1, unreadable)
+    return fail
+
+
+@pytest.mark.parametrize(
+    ("fits", "wan_vae_path"),
+    [
+        (_raise(OSError("export manifest missing")), lambda: Path("vae.pth")),
+        (lambda checkpoint, device, vae: True, _raise(RuntimeError("Hub download of Wan2.2_VAE.pth failed"))),
+    ],
+    ids=["measurement", "hub-download"],
+)
+def test_a_rank_that_cannot_measure_its_room_still_votes(od_config, monkeypatch, fits, wan_vae_path):
+    agreed, votes = _vote(od_config, monkeypatch, 4, 1, fits, wan_vae_path)
     assert agreed is False
     assert votes == [(0, torch.distributed.ReduceOp.MIN)]
 
