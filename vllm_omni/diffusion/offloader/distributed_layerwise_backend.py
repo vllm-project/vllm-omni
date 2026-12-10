@@ -2269,6 +2269,9 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 "DLO setup phase done: DiT block placement configured in %.1fs",
                 time.monotonic() - dit_started,
             )
+
+        logger.info("DLO setup phase start: finalizing offload resources")
+        finalization_started = time.monotonic()
         if self._resident_blocks:
             if len(resident_eligibility) > 1:
                 # Residents with different host backings cannot share one
@@ -2304,6 +2307,11 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             self.enabled = bool(self._resident_blocks or self._encoder_modules or self._staged_components)
             if self._using_mmap and not self.enabled:
                 self._release_mmap_handles()
+            logger.info(
+                "DLO setup phase done: offload resources finalized in %.1fs (enabled=%s, no streaming groups)",
+                time.monotonic() - finalization_started,
+                self.enabled,
+            )
             return
 
         # Unified allocation: 2 shared output buffers + 2 shared shard buffers
@@ -2361,12 +2369,6 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             f"{component}: {self.config.transfer_for(component).value}"
             for component in sorted(self.config.components or {DIT_COMPONENT})
         )
-        logger.info(
-            f"Distributed layer-wise offloading enabled on {total_blocks} blocks "
-            f"across {len(self._all_hook_groups)} group(s), "
-            f"transfers={{{transfer_summary}}}, "
-            f"unified shared_buffers=2"
-        )
 
         self.enabled = True
 
@@ -2377,6 +2379,14 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             self._release_mmap_handles()
 
         self._cleanup_after_loading()
+        logger.info(
+            "Distributed layer-wise offloading enabled on %d blocks across %d group(s), "
+            "transfers={%s}, unified shared_buffers=2, finalization=%.1fs",
+            total_blocks,
+            len(self._all_hook_groups),
+            transfer_summary,
+            time.monotonic() - finalization_started,
+        )
 
     def _release_mmap_handles(self) -> None:
         """Release source handles and the transport-owned HWR lease."""
