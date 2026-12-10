@@ -229,10 +229,9 @@ def test_indexed_gate_rms_norm_scale_shift_dispatches_eagle(mocker):
         expected_residual.float()
         * torch.rsqrt(expected_residual.float().pow(2).mean(-1, keepdim=True) + eps)
         * weight.cpu().float()
-    ).to(torch.bfloat16)
+    )
     expected_modulated = (
-        normalized.float() * (1.0 + scale.cpu().index_select(0, idx_cpu).float())
-        + shift.cpu().index_select(0, idx_cpu).float()
+        normalized * (1.0 + scale.cpu().index_select(0, idx_cpu).float()) + shift.cpu().index_select(0, idx_cpu).float()
     ).to(torch.bfloat16)
     torch.testing.assert_close(residual_out.cpu(), expected_residual, atol=0, rtol=0)
     torch.testing.assert_close(modulated_out.cpu(), expected_modulated, atol=2e-2, rtol=2e-2)
@@ -278,8 +277,10 @@ def test_fused_modulation_preserves_bf16_residual_boundary() -> None:
     assert torch.equal(modulated_out, expected)
 
 
-@hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
-@pytest.mark.skipif(not NVIDIA_CUDA_OR_XPU, reason="NVIDIA CUDA or XPU required")
+@hardware_test(res={"cuda": "L4", "xpu": "B60", "npu": ["A2", "A5"]}, num_cards=1)
+@pytest.mark.skipif(
+    not (NVIDIA_CUDA_OR_XPU or current_omni_platform.is_npu()), reason="NVIDIA CUDA, XPU or NPU required"
+)
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton required")
 @pytest.mark.parametrize("fused_gate", [False, True])
 def test_fused_modulation_keeps_fp32_affine_intermediates(fused_gate: bool) -> None:
