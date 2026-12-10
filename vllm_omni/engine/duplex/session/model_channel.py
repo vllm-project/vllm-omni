@@ -1065,14 +1065,14 @@ class ModelChannel:
             # Pass-through ASR belongs to the user, not the assistant output
             # projector. Its metrics and transcript still use this mailbox.
             return None
-        fast_path = self._note_fast_path(item)
-        engine_output = self._build_stage_output(item)
         runtime_config = self._ctx.plugin.runtime_config_after_model_output(
             dict(session.runtime_config),
             item.context.segment_output_metadata,
         )
         if runtime_config is not None:
             session.replace_runtime_config(runtime_config)
+        fast_path = self._note_fast_path(item)
+        engine_output = self._build_stage_output(item)
         drain_result = {"data_plane_outputs": [engine_output]}
         close_reason, emitted_response = await self._send_model_output_events(
             drain_result, expected_epoch=expected_epoch, model_turn_id=item.context.model_turn_id
@@ -1356,7 +1356,7 @@ class ModelChannel:
         close_reason: str | None = None
         emitted_response = False
         if self._ctx.run.fast_path_active:
-            # Inside a tool call the fast path owns the next frame: this pad
+            # On the fast path the model owns the next frame: this pad
             # token does not mean the model is listening, and the step is
             # already scheduled by the output handler.
             return close_reason, emitted_response
@@ -2338,7 +2338,7 @@ class ModelChannel:
         return item.context.segment_output_metadata
 
     def _note_fast_path(self, item: StageOutput) -> bool:
-        """Track whether this decoded frame is a back-to-back tool-call step.
+        """Track whether this decoded frame is a back-to-back tool-call or tool-response step.
 
         Only a decoded frame can start or end the fast path; a partial output
         neither carries the model's flag nor advances the plugin's step budget.
@@ -2372,7 +2372,7 @@ class ModelChannel:
             model_state.last_native_submit_monotonic = time.monotonic()
             model_state.silence_deadline_monotonic = None
             logger.debug(
-                "Duplex session %s: tool-call fast path ended, %d client frames dropped",
+                "Duplex session %s: fast path ended, %d client frames dropped",
                 self._ctx.session.session_id,
                 self._ctx.run.fast_path_dropped_frames,
             )
@@ -2389,9 +2389,9 @@ class ModelChannel:
     ) -> None:
         """Submit the next silence frame at once instead of on the 80 ms clock.
 
-        The fast path is the model decoding a tool call: its tokens come back
-        to back, so waiting for a client frame between them only adds a frame
-        period per token. These steps are not counted against the response
+        The fast path is the model decoding a tool call or injecting a tool
+        response: its tokens come back to back, so waiting for a client frame
+        between them only adds a frame period per token. These steps are not counted against the response
         continuation limits; the plugin owns the step budget.
         """
         session = self._ctx.session

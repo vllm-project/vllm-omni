@@ -19,10 +19,9 @@ from vllm.config.speculative import SpeculativeConfig
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.engine import FinishReason
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
@@ -30,6 +29,7 @@ from vllm_omni.core.prefix_cache.adapter import PrefixCacheSchedulerAdapter
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARAsyncScheduler
 from vllm_omni.model_executor.models.minicpmo_4_5 import handoff
 from vllm_omni.model_executor.models.minicpmo_4_5.handoff import caches_turn_outputs, ends_with_own_row
+from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.request import OmniRequest
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -48,6 +48,7 @@ _HASHER = get_request_block_hasher(BLOCK, sha256)
 def _speculative_config():
     spec = SimpleNamespace(
         method="dspark",
+        prefill_context_kv_only=False,
         custom_method=None,
         num_speculative_tokens=NUM_SPEC,
         num_speculative_tokens_per_batch_size=None,
@@ -55,15 +56,17 @@ def _speculative_config():
         parallel_drafting=True,
         draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(sample_from_anchor=True)),
     )
-    for name in (
-        "use_eagle", "needs_eagle_block_drop", "use_eagle_block_drop", "use_dflash", "use_dspark",
-        "uses_draft_model", "uses_dynamic_speculative_decoding", "uses_draft_kv_cache",
-        "uses_extract_hidden_states", "use_multi_module_mtp",
-    ):  # fmt: skip
+    # The release SpeculativeConfig keeps only these method predicates; the
+    # per-method ones (use_eagle, use_dflash, uses_draft_model, ...) moved to
+    # the speculator config its shortcut properties below read.
+    for name in ("use_dspark", "uses_dynamic_speculative_decoding", "num_mtp_modules", "use_multi_module_mtp"):
         setattr(spec, name, types.MethodType(getattr(SpeculativeConfig, name), spec))
     spec.speculator_config = SpeculativeConfig.speculator_config.fget(spec)
-    spec.uses_target_hidden_states = SpeculativeConfig.uses_target_hidden_states.fget(spec)
-    spec.max_num_new_slots_for_drafting = SpeculativeConfig.max_num_new_slots_for_drafting.fget(spec)
+    for name in (
+        "uses_target_hidden_states", "uses_aux_hidden_states", "uses_separate_workspace_lane",
+        "max_num_new_slots_for_drafting",
+    ):  # fmt: skip
+        setattr(spec, name, getattr(SpeculativeConfig, name).fget(spec))
     return spec
 
 
@@ -95,10 +98,22 @@ def _scheduler(prefix_caching, num_spec=NUM_SPEC):
         config.speculative_config = _speculative_config()
     config.cache_config = CacheConfig(block_size=BLOCK, enable_prefix_caching=prefix_caching)
     config.cache_config.num_gpu_blocks = NUM_BLOCKS
-    register_all_kvcache_specs(config)
-    spec = FullAttentionSpec(block_size=BLOCK, num_kv_heads=1, head_size=8, dtype=torch.float16)
+    # The native Scheduler reads the release group shape (manager config,
+    # prefix_replay_tokens), so the group carries its manager explicitly.
+    layer = FullAttentionManager.layer_config(
+        AttentionSpec(block_size=BLOCK, num_kv_heads=1, head_size=8, dtype=torch.float16)
+    )
     kv_config = KVCacheConfig(
-        num_blocks=NUM_BLOCKS, kv_cache_tensors=[], kv_cache_groups=[KVCacheGroupSpec(["layer"], spec)]
+        num_blocks=NUM_BLOCKS,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup(
+                dict.fromkeys(["layer"], layer.spec),
+                layer.manager_config,
+                layer.spec.block_size,
+                layer.spec.dcp_sharded,
+            )
+        ],
     )
     scheduler = OmniARAsyncScheduler(config, kv_config, Mock(spec=StructuredOutputManager), BLOCK)
     assert scheduler._minicpmo45_terminal_rows_enabled() and scheduler.num_spec_tokens == num_spec
@@ -133,7 +148,7 @@ def _deliver(scheduler, scheduler_output, spans, sampled):
                 "latent_positions": torch.arange(start, start + len(ids)).reshape(-1, 1),
             }
         )
-    output = ModelRunnerOutput(
+    output = OmniModelRunnerOutput(
         req_ids=rids,
         sampled_token_ids=[sampled[rid] for rid in rids],
         logprobs=None,
@@ -347,7 +362,7 @@ def _publish(scheduler, scheduler_output, spans, sampled, hidden):
                 "latent_positions": positions.reshape(-1, 1),
             }
         )
-    output = ModelRunnerOutput(
+    output = OmniModelRunnerOutput(
         req_ids=rids,
         sampled_token_ids=[sampled[rid] for rid in rids],
         logprobs=None,

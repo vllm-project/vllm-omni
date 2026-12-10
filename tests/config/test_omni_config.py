@@ -1618,7 +1618,8 @@ def test_qwen3_omni_default_cuda_projects_one_replica_per_stage(monkeypatch):
     assert extra["codec_time_major_conv"] is True
     assert extra["talker_text_projection_cache"] is True
     assert extra["code_predictor_fused_seeded_uniforms"] is True
-    assert thinker_args["gpu_memory_utilization"] == 0.90
+    # dev/vllm-align raises the CUDA Thinker budget to 0.92 (default stays 0.9).
+    assert thinker_args["gpu_memory_utilization"] == 0.92
 
 
 def test_qwen3_omni_cuda_connector_overlay(tmp_path):
@@ -2207,6 +2208,7 @@ def test_sub_config_fields_match_structured_scopes():
         "hf_overrides",
         "limit_mm_per_prompt",
         "interleave_mm_strings",
+        "renderer_num_workers",
         "media_io_kwargs",
         "final_output",
         "supports_running_prefix_cache_reset",
