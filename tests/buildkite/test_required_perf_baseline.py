@@ -17,9 +17,23 @@ from tests.helpers.mark import get_hardware_mark_list
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+def _definition_nodes(path: Path, names: set[str]) -> list[ast.stmt]:
+    nodes: list[ast.stmt] = []
+    for node in ast.parse(path.read_text(encoding="utf-8")).body:
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names:
+            nodes.append(node)
+        elif isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in names for t in node.targets):
+            nodes.append(node)
+    return nodes
+
+
 @pytest.fixture
 def baseline_functions():
-    path = Path("tests/dfx/conftest.py")
+    # PerformanceBaselineRegressionError moved to baseline_retry.py; conftest only re-exports it.
+    sources = (
+        Path("tests/dfx/baseline_retry.py"),
+        Path("tests/dfx/conftest.py"),
+    )
     names = {
         "BASELINE_REGRESSION_TOLERANCE",
         "PerformanceBaselineRegressionError",
@@ -35,14 +49,6 @@ def baseline_functions():
         "resolve_baseline_for_sweep",
         "pytest_addoption",
     }
-    nodes: list[ast.stmt] = []
-    for node in ast.parse(path.read_text(encoding="utf-8")).body:
-        if isinstance(node, ast.FunctionDef) and node.name in names:
-            nodes.append(node)
-        elif isinstance(node, ast.ClassDef) and node.name in names:
-            nodes.append(node)
-        elif isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in names for t in node.targets):
-            nodes.append(node)
     namespace = {
         "__name__": __name__,
         "math": math,
@@ -53,7 +59,11 @@ def baseline_functions():
         "pytest": pytest,
         "get_hardware_mark_list": get_hardware_mark_list,
     }
-    exec(compile(ast.Module(body=[*nodes], type_ignores=[]), str(path), "exec"), namespace)
+    for path in sources:
+        nodes = _definition_nodes(path, names)
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
+    missing = sorted(name for name in names if name not in namespace)
+    assert not missing, f"baseline definitions not found: {missing}"
     return namespace
 
 
