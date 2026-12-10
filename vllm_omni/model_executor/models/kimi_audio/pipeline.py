@@ -4,6 +4,7 @@
 """Kimi-Audio: prepared input -> dual-stream AR -> acoustic decoding."""
 
 from vllm_omni.config.stage_config import PipelineConfig, StageExecutionType, StagePipelineConfig
+from vllm_omni.serving_capabilities import AUDIO_RESPONSE, TEXT_RESPONSE, TEXT_TO_SPEECH, declare_capabilities
 
 _PROC = "vllm_omni.model_executor.stage_input_processors.kimi_audio"
 
@@ -20,6 +21,15 @@ def register_kimi_audio_renderer():
 
 
 KIMI_AUDIO_PIPELINE = PipelineConfig(
+    serving_capabilities=declare_capabilities(
+        TEXT_RESPONSE,
+        AUDIO_RESPONSE,
+        TEXT_TO_SPEECH,
+        sources=(
+            "vllm_omni/model_executor/models/kimi_audio/renderer.py",
+            "vllm_omni/entrypoints/openai/tts_adapters/kimi_audio.py",
+        ),
+    ),
     model_type="kimi_audio",
     model_arch="KimiAudioForConditionalGeneration",
     hf_architectures=("MoonshotKimiaForCausalLM",),

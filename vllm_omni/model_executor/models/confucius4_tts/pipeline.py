@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Confucius4-TTS two-stage, non-streaming pipeline."""
 
+from dataclasses import replace
+
 from vllm_omni.config.stage_config import (
     PipelineConfig,
     StageExecutionType,
@@ -11,6 +13,7 @@ from vllm_omni.outputs.output_modality import (
     TensorAccumulationStrategy,
     register_key_accumulation_strategy,
 )
+from vllm_omni.serving_capabilities import AUDIO_RESPONSE, TEXT_TO_SPEECH, declare_capabilities
 
 from .configuration_confucius4_tts import SEMANTIC_EOS_TOKEN_ID
 
@@ -22,6 +25,12 @@ _PROCESSOR = "vllm_omni.model_executor.stage_input_processors.confucius4_tts"
 register_key_accumulation_strategy("meta.semantic_code_count", TensorAccumulationStrategy.REPLACE)
 
 CONFUCIUS4_TTS_PIPELINE = PipelineConfig(
+    serving_capabilities=declare_capabilities(
+        # The speech adapter validates the required reference audio or uploaded voice.
+        TEXT_TO_SPEECH,
+        replace(AUDIO_RESPONSE, support="unknown", reason_code="chat_prompt_contract_undeclared"),
+        sources=("vllm_omni/entrypoints/openai/tts_adapters/confucius4_tts.py",),
+    ),
     model_type="confucius4_tts",
     default_deploy_config_name="confucius4_tts.yaml",
     model_arch="Confucius4TTSTalkerForConditionalGeneration",
