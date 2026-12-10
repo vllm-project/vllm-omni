@@ -117,7 +117,14 @@ class StreamingSessionController:
         if not pcm16 or len(pcm16) % 2:
             raise ValueError("audio must contain positive whole PCM16 samples")
         self.session.append_samples(len(pcm16) // 2)
-        self._audio.extend(pcm16)
+        try:
+            self._audio.extend(pcm16)
+        except MemoryError:
+            # The session has already counted these samples. Discard the
+            # segment so missing audio can never reach the backend.
+            self.counters.errors += 1
+            self._start_cancel()
+            raise
         if self.session.partial_due:
             return self._enqueue(final=False)
         return None

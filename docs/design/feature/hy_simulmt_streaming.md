@@ -201,9 +201,10 @@ contract and enforce their own engine-abort deadline.
 The memory ceiling is one live PCM buffer plus at most
 `max_pending_requests` immutable snapshots, each no larger than
 `2 * config.reset_samples` bytes. Coalescing releases the old queued snapshot
-before copying its replacement. An allocation failure ends the session,
-starts engine cleanup, and raises to the caller. Each context snapshot has at most 16,384
-characters by default. Stored history plus the current partial share that
+before copying its replacement. If the live buffer cannot grow or a snapshot
+cannot be allocated, the controller ends the session, starts engine cleanup,
+and raises to the caller. Each context snapshot has at most 16,384 characters
+by default. Stored history plus the current partial share that
 budget; partial replacement does not append old hypotheses. Oversized backend
 text is reported as an error rather than retained. Backend and transport
 implementations remain responsible for bounding their own buffers.

@@ -216,6 +216,32 @@ async def test_out_of_order_sessions_and_unique_engine_ids():
     await asyncio.gather(a.controller.close(), b.controller.close())
 
 
+async def test_audio_growth_failure_cancels_session_without_dispatching_final():
+    class FailingAudioBuffer(bytearray):
+        def extend(self, data):
+            raise MemoryError("audio buffer growth failed")
+
+    h = Harness()
+    c = h.controller
+    c._audio = FailingAudioBuffer()
+    try:
+        with pytest.raises(MemoryError, match="audio buffer growth failed"):
+            c.append_pcm(PCM)
+        # On the broken path the counted but missing audio lets a final dispatch.
+        if c.session.phase is SessionPhase.OPEN:
+            assert c.end_input() is Admission.ACCEPTED
+            request = await h.backend.take()
+            pytest.fail(f"final dispatched with {len(request.pcm16)} PCM bytes")
+        assert c.session.phase is SessionPhase.CANCELLED
+        assert c.session.segment_samples == c.session.context_samples == c.audio_bytes == 0
+        assert c.counters.errors == 1
+        with pytest.raises(ValueError):
+            c.end_input()
+    finally:
+        await c.close()
+    assert h.backend.started.empty()
+
+
 async def test_end_input_skips_partial_that_has_not_started():
     h = Harness()
     c = h.controller
