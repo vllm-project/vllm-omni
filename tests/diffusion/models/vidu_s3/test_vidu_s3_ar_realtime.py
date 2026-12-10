@@ -429,3 +429,21 @@ def test_vidu_prompt_interaction_rejects_negative_transition_chunks():
 
     with pytest.raises(ValueError, match="transition_chunks must be >= 0"):
         handler.enqueue(state, event_id="e1", received_at=1.0, payload={"prompt": "wave"}, transition_chunks=-1)
+
+
+def test_vidu_realtime_prepare_encode_error_leaves_active_session_unset(tmp_path, monkeypatch):
+    from vllm_omni.errors import OmniClientError
+
+    monkeypatch.setattr(vidu, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(vidu, "get_world_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0))
+    config = _config_for(tmp_path, "avatar-mini")
+    config.step_execution = True
+    config.streaming_output = True
+    config.engine_backend = vidu.AR_ENGINE
+    pipe = vidu.ViduS3Pipeline(od_config=config)
+    pipe._bound_ar_kv = object()
+
+    bad_state = StepRequestState(request_id="req-bad", prompt="", sampling=OmniDiffusionSamplingParams())
+    with pytest.raises(OmniClientError, match="non-empty text prompt"):
+        pipe.prepare_encode(bad_state)
+    assert pipe._active_session is None

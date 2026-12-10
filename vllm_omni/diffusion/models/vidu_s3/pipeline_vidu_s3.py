@@ -583,6 +583,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 cond_latent = vae.encode(load_request_image(portrait, (w, h)).to(self.device), image=True)
                 reference = vae.encode(load_request_image(portrait, (2 * w, 2 * h)).to(self.device), image=True)
 
+                # Keep driving audio on rank 0 only; other ranks do not emit audio.
                 soundtrack_holder: list[torch.Tensor] = []
 
                 def encode_audio():
@@ -794,7 +795,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
     def prepare_encode(self, state: StepRequestState, **_kwargs) -> StepRequestState:
         if self._bound_ar_kv is None:
             raise RuntimeError("Vidu S3 realtime requires an AR Diffusion session binding")
-        self._active_session = state.request_id
         group = get_world_group()
         batch = DiffusionRequestBatch(
             requests=[OmniDiffusionRequest(state.prompt, state.sampling, request_id=state.request_id)]
@@ -808,6 +808,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             rollout = self._prepare_rollout(payload, group)
         except INPUT_ERRORS as exc:
             raise OmniClientError(str(exc)) from exc
+        self._active_session = state.request_id
         state.extra["vidu_s3"] = rollout
         state.prompt_embeds = rollout.prompt_embeds[0]
         state.prompt_embeds_mask = rollout.prompt_masks[0]
