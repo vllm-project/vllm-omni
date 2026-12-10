@@ -1154,9 +1154,7 @@ def _render_comment_tier(tier: str, bootstrap_path: Path) -> str:
     doc = yaml.safe_load(rendered)
     upload_key = f"upload-{tier}-pipeline"
     needed_images = _comment_needed_image_keys(platform, tier, bootstrap_path)
-    upload_present = any(
-        isinstance(step, dict) and step.get("key") == upload_key for step in doc.get("steps") or []
-    )
+    upload_present = any(isinstance(step, dict) and step.get("key") == upload_key for step in doc.get("steps") or [])
     kept: list[Any] = []
     for step in doc.get("steps") or []:
         if not isinstance(step, dict):
