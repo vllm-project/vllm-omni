@@ -4,13 +4,17 @@
 import pytest
 import torch
 
+from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.models.minimax_h3 import encoder as encoder_module
 from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3
 from vllm_omni.diffusion.models.minimax_h3.encoder import MiniMaxH3Qwen3VLEncoder
-from vllm_omni.diffusion.models.minimax_h3.encoder_config import EncoderWeightTransfer, encoder_weight_transfer
+from vllm_omni.diffusion.models.minimax_h3.encoder_config import encoder_weight_transfer
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
-from vllm_omni.diffusion.offloader.config import OffloadStrategy
 from vllm_omni.diffusion.offloader.module_residency import BoundedAllocatorCache
+from vllm_omni.diffusion.offloader.sequential_backend import (
+    SequentialOffloadHook,
+    sequential_offload_staging_active,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -18,42 +22,61 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 @pytest.mark.parametrize(
     "config,expected",
     [
-        (None, "off"),
-        ({}, "off"),
-        ({"encoder_weight_transfer": "off"}, "off"),
-        ({"encoder_weight_transfer": "packed"}, "packed"),
+        (None, False),
+        ({}, False),
+        ({"encoder_weight_transfer": False}, False),
+        ({"encoder_weight_transfer": True}, True),
     ],
 )
-def test_transfer_modes(config, expected):
-    assert encoder_weight_transfer(config) is EncoderWeightTransfer(expected)
+def test_transfer_boolean(config, expected):
+    assert encoder_weight_transfer(config) is expected
 
 
-@pytest.mark.parametrize(
-    "value,error", [("invalid", ValueError), ("PACKED", ValueError), (None, TypeError), (True, TypeError)]
-)
-def test_invalid_transfer_modes(value, error):
-    with pytest.raises(error, match="encoder_weight_transfer"):
+@pytest.mark.parametrize("value", ["off", "packed", None, 0, 1])
+def test_transfer_rejects_non_boolean(value):
+    with pytest.raises(TypeError, match="encoder_weight_transfer must be a boolean"):
         encoder_weight_transfer({"encoder_weight_transfer": value})
 
 
-@pytest.mark.parametrize("unsupported", ["cpu", "external_encoder", "no_layer_offload", "unselected_encoder"])
-def test_pipeline_rejects_unsupported_transfer_before_loading_weights(mocker, unsupported):
-    mocker.patch.object(
-        pipeline_minimax_h3, "get_local_device", return_value=mocker.Mock(type="cpu" if unsupported == "cpu" else "npu")
-    )
-    mocker.patch.object(pipeline_minimax_h3, "offload_streams_blocks", return_value=unsupported != "no_layer_offload")
-    mocker.patch.object(
-        pipeline_minimax_h3, "should_offload_component", return_value=unsupported != "unselected_encoder"
-    )
-    config = mocker.Mock(
-        parallel_config=mocker.Mock(cfg_parallel_size=1),
+@pytest.mark.parametrize(
+    "mode,components,device,local,enabled,expected",
+    [
+        ("module", ["text_encoder"], "npu", True, True, True),
+        ("module", ["text_encoder"], "npu", True, False, False),
+        (None, [], "npu", True, True, True),
+        ("module", ["dit"], "npu", True, True, False),
+        ("layer", ["text_encoder"], "npu", True, True, False),
+        ("dlo", [], "npu", True, True, False),
+        ("submodule", [], "npu", True, True, False),
+        ("none", [], "npu", True, True, False),
+        ("module", ["text_encoder"], "cuda", True, True, False),
+        ("module", ["text_encoder"], "npu", False, True, False),
+    ],
+)
+def test_pipeline_enables_only_selected_whole_component(mocker, mode, components, device, local, enabled, expected):
+    mocker.patch.object(pipeline_minimax_h3, "get_local_device", return_value=mocker.Mock(type=device))
+    stop = RuntimeError("stop before checkpoint loading")
+    mocker.patch.object(pipeline_minimax_h3, "is_minimax_h3_modular", side_effect=stop)
+    config = OmniDiffusionConfig(
+        parallel_config=DiffusionParallelConfig(),
         diffusion_attention_schedule=None,
-        additional_config={"encoder_weight_transfer": "packed"},
-        model_loaded={"text_encoder": unsupported != "external_encoder"},
-        diffusion_offload_config={"mode": "layer", "components": ["dit"]},
+        additional_config={"encoder_weight_transfer": enabled},
+        model_loaded={"text_encoder": local},
+        diffusion_offload_config={"mode": mode, "components": components} if mode in ("module", "layer") else None,
+        enable_cpu_offload=mode is None,
+        enable_distributed_layerwise_offload=mode == "dlo",
+        enable_submodule_offload=mode == "submodule",
+        model=None,
+        revision=None,
     )
-    with pytest.raises(ValueError, match="local MiniMax-H3 NPU text encoder selected for layer offload"):
-        MiniMaxH3Pipeline(od_config=config)
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    with pytest.raises(RuntimeError) as error:
+        pipeline.__init__(od_config=config)
+    assert error.value is stop
+    assert pipeline._encoder_weight_transfer is expected
+    assert pipeline._offload_plan.encoder_block_attrs == (
+        MiniMaxH3Pipeline._offload_plan.encoder_block_attrs if local else {}
+    )
 
 
 @pytest.fixture
@@ -70,78 +93,69 @@ def encoder(mocker):
     return obj
 
 
-@pytest.mark.parametrize("layerwise,supplied_cache", [(True, False), (False, True)])
-def test_prepare_packed_offload_reuses_cache_and_selects_modules(mocker, encoder, layerwise, supplied_cache):
+def test_prepare_stages_all_weights_without_device_retention(mocker, encoder):
     cache = mocker.Mock(spec=BoundedAllocatorCache)
-    factory = mocker.patch.object(encoder_module, "BoundedAllocatorCache", return_value=cache)
-    stager = mocker.patch.object(encoder_module, "PinnedModuleStager", return_value=mocker.Mock(pack_by_dtype=True))
-    encoder._omni_layerwise_enabled = layerwise
-    encoder._omni_layerwise_hooks = [mocker.Mock(pin_memory=False)] if layerwise else []
-    if supplied_cache:
-        encoder.set_omni_component_cache(cache)
-
-    encoder.prepare_packed_offload()
-    encoder.prepare_packed_offload()
-
-    modules = [encoder.vision.patch_embed, encoder.text_model.embed_tokens]
-    if not layerwise:
-        modules += [*encoder.vision.blocks, *encoder.text_model.layers]
-    stager.assert_called_once_with(
-        modules, encoder.device_target, pin_memory=not layerwise, cache_retention=cache, pack_by_dtype=True
+    mocker.patch.object(encoder_module, "BoundedAllocatorCache", return_value=cache)
+    factory = mocker.patch.object(encoder_module, "PinnedModuleStager")
+    assert encoder.prepare_weight_offload(pin_memory=False) is factory.return_value
+    factory.assert_called_once_with(
+        [
+            encoder.vision.patch_embed,
+            encoder.text_model.embed_tokens,
+            *encoder.vision.blocks,
+            *encoder.text_model.layers,
+        ],
+        encoder.device_target,
+        pin_memory=False,
+        cache_retention=cache,
+        retain_device_storage=False,
+        pack_by_dtype=True,
     )
-    assert factory.call_count == int(not supplied_cache)
-    assert encoder._omni_component_cache is cache
 
 
-def test_prepare_packed_offload_rejects_existing_non_packed_stager(mocker, encoder):
-    encoder._omni_non_block_stager = mocker.Mock(pack_by_dtype=False)
-    with pytest.raises(RuntimeError, match="packed encoder offload must be prepared"):
-        encoder.prepare_packed_offload()
+@pytest.mark.parametrize("block_offload", [False, True])
+def test_prepare_rejects_layer_offload(encoder, block_offload):
+    encoder._omni_layerwise_enabled = not block_offload
+    encoder.text_model.block_offloader = object() if block_offload else None
+    with pytest.raises(RuntimeError, match="requires whole-component offload"):
+        encoder.prepare_weight_offload(pin_memory=False)
 
 
-@pytest.mark.parametrize(
-    "mode,strategy,legacy,selected,expected",
-    [
-        ("packed", OffloadStrategy.LAYER_WISE, True, False, True),
-        ("packed", OffloadStrategy.LAYER_WISE, False, True, True),
-        ("off", OffloadStrategy.LAYER_WISE, False, True, False),
-        ("off", OffloadStrategy.DISTRIBUTED_LAYER_WISE, False, True, True),
-        ("off", OffloadStrategy.SUBMODULE, False, False, False),
-    ],
-)
-def test_component_cache_registration_and_packed_failure_cleanup(
-    mocker, encoder, mode, strategy, legacy, selected, expected
-):
+@pytest.mark.parametrize("fail", [False, True])
+def test_sequential_stager_owns_encoder_load_and_release(mocker, encoder, fail):
     pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
     pipeline.device = encoder.device_target
-    pipeline._encoder_weight_transfer = EncoderWeightTransfer(mode)
     pipeline.text_encoder = encoder
-    pipeline.video_vae, pipeline.audio_vae = mocker.Mock(), mocker.Mock()
-    cache = mocker.Mock(spec=BoundedAllocatorCache)
-    factory = mocker.patch.object(pipeline_minimax_h3, "BoundedAllocatorCache", return_value=cache)
-    mocker.patch.object(pipeline_minimax_h3, "should_offload_component", return_value=selected)
-    mocker.patch.object(pipeline_minimax_h3, "resolve_offload_strategy", return_value=strategy)
-    pipeline._init_component_cache(mocker.Mock(), legacy_manual_components=legacy)
-
-    assert factory.call_count == int(expected)
-    assert pipeline._dlo_component_cache is (cache if expected else None)
-    assert getattr(encoder, "_omni_component_cache", None) is (cache if expected else None)
-    for component in (pipeline.video_vae, pipeline.audio_vae):
-        assert component.set_omni_component_cache.call_args_list == (
-            [mocker.call(cache)] if expected and legacy else []
-        )
-    if mode == "packed":
-        stager = mocker.patch.object(encoder_module, "PinnedModuleStager")
-        encoder.prepare_packed_offload()
-        assert stager.call_args.kwargs["cache_retention"] is cache
-        pipeline._model_cpu_offload_modules = []
-        pipeline._uses_manual_component_offload = mocker.Mock(return_value=True)
-        with pytest.raises(RuntimeError, match="encode failed"):
-            with pipeline._component_on_device(encoder):
-                raise RuntimeError("encode failed")
-        stager.return_value.offload.assert_called_once_with()
-        cache.release_if_needed.assert_called_once_with(force=True)
+    pipeline.transformer = torch.nn.Linear(2, 2)
+    pipeline.video_vae, pipeline.audio_vae = torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)
+    pipeline._encoder_weight_transfer = True
+    stager = mocker.Mock()
+    stager.retain_device_storage = False
+    prepare = mocker.patch.object(encoder, "prepare_weight_offload", return_value=stager)
+    mocker.patch.object(pipeline_minimax_h3.current_omni_platform, "synchronize")
+    mocker.patch.object(pipeline_minimax_h3.current_omni_platform, "get_free_memory", return_value=0)
+    moves = mocker.spy(SequentialOffloadHook, "_move_params")
+    pipeline.enable_omni_model_cpu_offload(device=torch.device("cpu"), pin_memory=False, use_hsdp=False)
+    hook = encoder._hook_registry.get_hook(SequentialOffloadHook._HOOK_NAME)
+    assert hook._stager is stager
+    assert not sequential_offload_staging_active(encoder)
+    prepare.assert_called_once_with(pin_memory=False)
+    hidden = torch.ones(2)
+    encode = mocker.patch.object(
+        encoder, "encode_ids", return_value=hidden, side_effect=RuntimeError("encode failed") if fail else None
+    )
+    for _ in range(2):
+        if fail:
+            with pytest.raises(RuntimeError, match="encode failed"):
+                pipeline._encode_text_hidden(torch.arange(2), {})
+        else:
+            assert pipeline._encode_text_hidden(torch.arange(2), {}) is hidden
+    assert stager.method_calls == [mocker.call.load(), mocker.call.offload()] * 2
+    assert encode.call_args.kwargs["return_on_device"] is True
+    assert all(call.args[0] is not encoder for call in moves.call_args_list)
+    pipeline.disable_omni_model_cpu_offload()
+    assert encoder._hook_registry.get_hook(SequentialOffloadHook._HOOK_NAME) is None
 
 
 def test_default_layerwise_staging_preserves_unpacked_policy(mocker, encoder):

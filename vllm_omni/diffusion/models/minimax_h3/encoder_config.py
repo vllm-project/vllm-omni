@@ -3,22 +3,11 @@
 """Deployment-owned MiniMax-H3 encoder weight-transfer policy."""
 
 from collections.abc import Mapping
-from enum import Enum
 
 
-class EncoderWeightTransfer(str, Enum):
-    """Optimization modes for the manually offloaded NPU encoder."""
-
-    OFF = "off"
-    PACKED = "packed"
-
-
-def encoder_weight_transfer(additional_config: Mapping[str, object] | None) -> EncoderWeightTransfer:
-    """Resolve the deployment mode once; requests do not change weight storage."""
-    value = (additional_config or {}).get("encoder_weight_transfer", EncoderWeightTransfer.OFF)
-    if not isinstance(value, str):
-        raise TypeError("additional_config.encoder_weight_transfer must be a string")
-    try:
-        return EncoderWeightTransfer(value)
-    except ValueError as exc:
-        raise ValueError("additional_config.encoder_weight_transfer must be off or packed") from exc
+def encoder_weight_transfer(additional_config: Mapping[str, object] | None) -> bool:
+    """Enable immutable CPU masters for whole-component NPU encoder offload."""
+    value = (additional_config or {}).get("encoder_weight_transfer", False)
+    if not isinstance(value, bool):
+        raise TypeError("additional_config.encoder_weight_transfer must be a boolean")
+    return value

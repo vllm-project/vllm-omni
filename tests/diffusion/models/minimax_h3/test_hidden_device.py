@@ -8,7 +8,6 @@ import torch
 
 from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3
 from vllm_omni.diffusion.models.minimax_h3.encoder import MiniMaxH3Qwen3VLEncoder
-from vllm_omni.diffusion.models.minimax_h3.encoder_config import EncoderWeightTransfer
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
@@ -29,7 +28,7 @@ def pipeline(mocker, encoder):
     obj.device = mocker.Mock(type="npu")
     obj.text_encoder = encoder
     obj._model_cpu_offload_modules = []
-    obj._encoder_weight_transfer = EncoderWeightTransfer.OFF
+    obj._encoder_weight_transfer = False
     obj._uses_manual_component_offload = mocker.Mock(return_value=True)
     return obj
 
@@ -54,40 +53,28 @@ def test_forward_forwards_opt_in_only(mocker, encoder, device_output):
 
 
 @pytest.mark.parametrize(
-    "device_type,branch,packed",
-    [(device, branch, False) for device in ("npu", "cuda") for branch in ("manual", "sequential", "resident")]
-    + [("npu", "manual", True)],
+    "device_type,branch",
+    [(device, branch) for device in ("npu", "cuda") for branch in ("manual", "sequential", "resident")],
 )
-def test_pipeline_routing_and_input_ownership(mocker, pipeline, encoder, device_type, branch, packed):
-    events = []
+def test_pipeline_routing_and_input_ownership(mocker, pipeline, encoder, device_type, branch):
     hidden = torch.ones(4)
-    load = mocker.patch.object(encoder, "load_to_device", side_effect=lambda: events.append("load"))
-    offload = mocker.patch.object(encoder, "offload_to_cpu", side_effect=lambda: events.append("offload"))
-    prepare = mocker.patch.object(encoder, "prepare_packed_offload", side_effect=lambda: events.append("prepare"))
-
-    def encode_hidden(*args, **kwargs):
-        events.append("encode")
-        return hidden
-
+    load = mocker.patch.object(encoder, "load_to_device")
+    offload = mocker.patch.object(encoder, "offload_to_cpu")
     encode = mocker.patch.object(
         encoder,
         "forward" if branch == "sequential" else "encode_ids",
-        side_effect=encode_hidden,
+        return_value=hidden,
     )
     pipeline.device = mocker.Mock(type=device_type)
     pipeline._model_cpu_offload_modules = [encoder] if branch == "sequential" else []
     pipeline._uses_manual_component_offload.return_value = branch == "manual"
-    pipeline._encoder_weight_transfer = EncoderWeightTransfer.PACKED if packed else EncoderWeightTransfer.OFF
     kwargs = {"pixel_values": torch.zeros(1)}
 
     assert pipeline._encode_text_hidden(torch.arange(4), kwargs) is hidden
     assert set(kwargs) == {"pixel_values"}
     assert encode.call_args.kwargs.get("return_on_device", False) is (device_type == "npu")
-    assert prepare.call_count == int(packed)
     assert load.call_count == int(branch != "sequential")
     assert offload.call_count == int(branch == "manual")
-    if packed:
-        assert events == ["prepare", "load", "encode", "offload"]
 
 
 @pytest.mark.parametrize("branch", ["manual", "sequential"])

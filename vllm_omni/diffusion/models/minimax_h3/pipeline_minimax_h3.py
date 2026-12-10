@@ -74,6 +74,7 @@ from vllm_omni.diffusion.offloader.config import (
     should_offload_component,
 )
 from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery
+from vllm_omni.diffusion.offloader.sequential_backend import set_sequential_offload_stager
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import (
     DiffusionPipelineProfilerMixin,
 )
@@ -155,7 +156,7 @@ from .denoise_loop import (
     minimax_h3_prepare_denoise_rows,
 )
 from .encoder import MiniMaxH3Qwen3VLEncoder
-from .encoder_config import EncoderWeightTransfer, encoder_weight_transfer
+from .encoder_config import encoder_weight_transfer
 from .fasth3 import FastH3WeightFusion, resolve_fasth3_fusion
 from .fasth3_checkpoint import FastH3CheckpointSpec, FastH3OmniCheckpointSpec
 from .latent_cache import (
@@ -831,6 +832,7 @@ class MiniMaxH3Pipeline(
     denoise_step_updates_state: ClassVar[bool] = True
     manages_prompt_embed_cache: ClassVar[bool] = True
     _prompt_embed_cache: PromptEmbedCache | None = None
+    _encoder_weight_transfer: bool = False
     # DiT implementation constructed for the primary ``transformer``.
     # ``None`` means this module's ``MiniMaxH3DiTModel`` (resolved at call time);
     # a derived pipeline may point this at a subclass.
@@ -1245,18 +1247,14 @@ class MiniMaxH3Pipeline(
             ):
                 raise ValueError("MiniMax H3 file-backed offload cannot be combined with other weight management modes")
         self.load_text_encoder = od_config.model_loaded.get("text_encoder", True)
-        if self._encoder_weight_transfer is not EncoderWeightTransfer.OFF and (
-            self.device.type != "npu"
-            or not self.load_text_encoder
-            or not offload_streams_blocks(od_config)
-            or (
-                od_config.diffusion_offload_config is not None
-                and not should_offload_component(od_config, TEXT_ENCODER_COMPONENT)
-            )
-        ):
-            raise ValueError(
-                "encoder_weight_transfer requires a local MiniMax-H3 NPU text encoder selected for layer offload"
-            )
+        offload = resolve_offload(od_config)
+        self._encoder_weight_transfer = (
+            self._encoder_weight_transfer
+            and self.device.type == "npu"
+            and self.load_text_encoder
+            and offload.strategy is OffloadStrategy.MODEL_LEVEL
+            and (offload.public is None or offload.offloads(TEXT_ENCODER_COMPONENT))
+        )
         self.load_vae_encoder = od_config.model_loaded.get("vae_encoder", True)
         self.load_vae_decoder = od_config.model_loaded.get("vae_decoder", True)
         if not self.load_vae_decoder and self.load_vae_encoder:
@@ -2159,16 +2157,14 @@ class MiniMaxH3Pipeline(
         if self.device.type == "npu":
             encode_kwargs["return_on_device"] = True
         if getattr(self, "_model_cpu_offload_modules", None):
+            if self._encoder_weight_transfer:
+                with self._component_on_device(self.text_encoder):
+                    return self.text_encoder.encode_ids(input_ids, **encode_kwargs)
             # Invoke nn.Module.__call__ so the generic model-level offloader
             # swaps the resident DiT and encoder.
             return self.text_encoder(input_ids, **encode_kwargs)
 
         if self._uses_manual_component_offload(self.text_encoder):
-            encoder_weight_transfer = getattr(self, "_encoder_weight_transfer", EncoderWeightTransfer.OFF)
-            if encoder_weight_transfer is not EncoderWeightTransfer.OFF and isinstance(
-                self.text_encoder, MiniMaxH3Qwen3VLEncoder
-            ):
-                self.text_encoder.prepare_packed_offload()
             with self._component_on_device(self.text_encoder):
                 return self.text_encoder.encode_ids(input_ids, **encode_kwargs)
 
@@ -2245,6 +2241,20 @@ class MiniMaxH3Pipeline(
             **selection_options,
         )
 
+        if self._encoder_weight_transfer and (
+            offload_components is None or TEXT_ENCODER_COMPONENT in offload_components
+        ):
+            try:
+                stager = self.text_encoder.prepare_weight_offload(pin_memory=pin_memory)
+                if stager is not None:
+                    set_sequential_offload_stager(self.text_encoder, stager)
+            except BaseException:
+                try:
+                    remove_sequential_offload(modules)
+                except BaseException:
+                    logger.exception("Failed to remove sequential hooks after encoder staging failure")
+                raise
+
         self._model_cpu_offload_modules = modules
         logger.info(
             "MiniMax-H3 model-level CPU offload enabled for selected components: %s",
@@ -2261,9 +2271,8 @@ class MiniMaxH3Pipeline(
     def _init_component_cache(self, od_config: OmniDiffusionConfig, *, legacy_manual_components: bool) -> None:
         offloads_text_encoder = should_offload_component(od_config, TEXT_ENCODER_COMPONENT)
         needs_component_cache = legacy_manual_components or offloads_text_encoder
-        packed_encoder = self._encoder_weight_transfer is EncoderWeightTransfer.PACKED
         self._dlo_component_cache = None
-        if packed_encoder or (
+        if (
             resolve_offload_strategy(od_config) in (OffloadStrategy.DISTRIBUTED_LAYER_WISE, OffloadStrategy.SUBMODULE)
             and needs_component_cache
         ):

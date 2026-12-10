@@ -1291,37 +1291,26 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             raise RuntimeError(f"MiniMax H3 text encoder weights not loaded: {len(missing)} params: {missing}")
         return loaded
 
-    def prepare_packed_offload(self) -> None:
-        """Build reusable host packs for the manually staged NPU encoder.
+    def prepare_weight_offload(self, *, pin_memory: bool) -> PinnedModuleStager | None:
+        """Build CPU masters for the whole-component sequential offload hook.
 
-        Freed allocator blocks stay reusable after the live GPU weights are
-        discarded. Native layerwise deployments have no component cache,
-        unlike DLO, so one is created here; without that retention policy
-        every packed offload empties the cache.
+        Packing reduces H2D transfers; offload discards live device weights
+        without D2H copies. The bounded cache retains reusable allocator
+        blocks, not live device tensors.
         """
         if not self.is_loaded or self.device_target.type != "npu":
-            return
-        stager = getattr(self, "_omni_non_block_stager", None)
-        if stager is not None:
-            if getattr(stager, "pack_by_dtype", False):
-                return
-            raise RuntimeError("MiniMax-H3 packed encoder offload must be prepared before the encoder is loaded")
-
+            return None
+        if getattr(self, "_omni_layerwise_enabled", False) or self.text_model.block_offloader is not None:
+            raise RuntimeError("MiniMax-H3 encoder weight transfer requires whole-component offload")
         modules = self._omni_non_block_modules()
-        hooks = getattr(self, "_omni_layerwise_hooks", ())
-        pin_memory = bool(getattr(hooks[0], "pin_memory", True)) if hooks else True
-        if not getattr(self, "_omni_layerwise_enabled", False):
-            modules.extend(self.vision.blocks)
-            modules.extend(self.text_model.layers)
-        cache_retention = getattr(self, "_omni_component_cache", None)
-        if cache_retention is None:
-            cache_retention = BoundedAllocatorCache(self.device_target)
-            self._omni_component_cache = cache_retention
-        self._omni_non_block_stager = PinnedModuleStager(
+        modules.extend(self.vision.blocks)
+        modules.extend(self.text_model.layers)
+        return PinnedModuleStager(
             modules,
             self.device_target,
             pin_memory=pin_memory,
-            cache_retention=cache_retention,
+            cache_retention=BoundedAllocatorCache(self.device_target),
+            retain_device_storage=False,
             pack_by_dtype=True,
         )
 
