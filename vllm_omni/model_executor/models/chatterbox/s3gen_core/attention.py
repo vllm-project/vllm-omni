@@ -95,9 +95,7 @@ class EspnetRelPositionMultiHeadedAttention(RelPositionMultiHeadedAttention):
             key_cache, value_cache = torch.split(cache, cache.size(-1) // 2, dim=-1)
             k = torch.cat([key_cache, k], dim=2)
             v = torch.cat([value_cache, v], dim=2)
-            new_cache = torch.cat((k, v), dim=-1)
-        else:
-            new_cache = cache
+        new_cache = torch.cat((k, v), dim=-1)
 
         n_batch_pos = pos_emb.size(0)
         p = self.linear_pos(pos_emb).view(n_batch_pos, -1, self.h, self.d_k)

@@ -220,6 +220,29 @@ def test_one_final_row_is_upstreams_flow_inference(decoder: S3GenDecoder, refere
     assert torch.equal(mel, feat[:, :, prompt_frames:])
 
 
+def test_encoder_attention_returns_the_key_value_cache_without_an_input_cache() -> None:
+    """A first chunk with no ``cache`` gets back its keys and values, as an empty cache of the right shape does.
+
+    The encoder discards the returned cache, but an incremental caller passes
+    it to the next chunk.
+    """
+    from vllm_omni.model_executor.models.chatterbox.s3gen_core.attention import EspnetRelPositionMultiHeadedAttention
+
+    torch.manual_seed(3)
+    attention = EspnetRelPositionMultiHeadedAttention(n_head=2, n_feat=8, dropout_rate=0.0).eval()
+    x = torch.randn(1, 3, 8)
+    pos = torch.randn(1, 5, 8)
+
+    with torch.no_grad():
+        out, cache = attention(x, x, x, pos_emb=pos)
+        shaped_out, shaped_cache = attention(x, x, x, pos_emb=pos, cache=torch.zeros(1, 2, 0, 8))
+        _, k, v = attention.forward_qkv(x, x, x)
+
+    assert cache.shape == (1, 2, 3, 8)
+    assert torch.equal(cache, torch.cat((k, v), dim=-1))
+    assert torch.equal(cache, shaped_cache) and torch.equal(out, shaped_out)
+
+
 def test_the_encoder_is_upstreams_when_nothing_is_padded(decoder: S3GenDecoder) -> None:
     """``UpsampleConformerEncoder.forward`` zeroes padding after its input layer; without padding that is a no-op.
 
