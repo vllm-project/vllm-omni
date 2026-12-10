@@ -32,6 +32,8 @@ VIBEVOICE_PIPELINE = PipelineConfig(
             final_output_type="audio",
             owns_tokenizer=True,
             engine_output_type="audio",
+            supports_native_mrv2_data_plane=True,
+            recompute_preemption="fail",
             # Keeps startup encoder profiling for the worst-case reference; the reference stays optional.
             requires_multimodal_data=True,
             prompt_transform_func="vllm_omni.model_executor.models.vibevoice.prompt.check_reference_prompt",
