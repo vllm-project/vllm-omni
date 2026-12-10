@@ -37,9 +37,9 @@ pass `preencode_mp4:false` in `extra_params` for baseline-aligned output checks.
 
 ## Explicit enablement
 
-`serve.sh` exports `WXG_PACKET_HEADS=2`, `WXG_RF_METADATA_CACHE=1`,
+`serve.sh` exports `WXG_RF_METADATA_CACHE=1`,
 `VLLM_OMNI_HEAD_OVERLAP_EXECUTOR=sdk`, and `VLLM_OMNI_H3_REF_LAYOUT_COMPOSE=1`.
-The attention JSON enables `overlap_comm`, `optimize_attention_pipeline` and
+The attention JSON sets `block_sparse.parallel.packet_heads` to 2 and enables `overlap_comm`, `optimize_attention_pipeline` and
 `rainfusion_reorder_hoist`; `quantized_comm` remains false. DiT MXFP8 and FA mix
 quantization are independent of communication precision. Global sparsity0.8
 means nominal20% retention; image_sparsity0.9 means nominal10% Ref-image block
@@ -67,5 +67,6 @@ configuration and must be remeasured before quoting those E2E values for it.
 Profiling has not yet proved a reduction of exposed communication.
 
 To return to original scheme1, stop the service and use its original command
-with `WXG_PACKET_HEADS=1 WXG_RF_METADATA_CACHE=0`. This is not a claim that
+with `packet_heads` set to 1 (or omitted) in the attention JSON and
+`WXG_RF_METADATA_CACHE=0`. This is not a claim that
 scheme1 with all features disabled equals the independent a13644b baseline.

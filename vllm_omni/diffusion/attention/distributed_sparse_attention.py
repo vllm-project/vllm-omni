@@ -81,6 +81,8 @@ class MindIEParallelResource:
             ref_options = {"image_spans": image_spans, "image_sparsity": image_sparsity} if image_spans else {}
             if post_ulysses_attention is not None:
                 ref_options["post_ulysses_attention"] = post_ulysses_attention
+            if self.config.packet_heads != 1:
+                ref_options["packet_heads"] = self.config.packet_heads
             output = distributed_sparse_attention(
                 q,
                 k,

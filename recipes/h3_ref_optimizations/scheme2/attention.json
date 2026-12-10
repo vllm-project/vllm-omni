@@ -13,7 +13,8 @@
         "overlap_comm": true,
         "optimize_attention_pipeline": true,
         "rainfusion_reorder_hoist": true,
-        "quantized_comm": false
+        "quantized_comm": false,
+        "packet_heads": 2
       }
     },
     "rainfusion": {
