@@ -423,6 +423,7 @@ def test_last_pp_rank_orchestration_and_kv_resolver(
         compute_prompt_logits=compute_prompt_logits,
         logitsprocs_need_output_token_ids=needs_history,
         postprocess_requires_multimodal_outputs=requires_multimodal_postprocess,
+        omni_client_multimodal_output_keys=("nvc_function_token",),
     )
     if include_hidden is not None:
         runner.model.omni_pooler_payload_include_hidden = include_hidden
@@ -462,11 +463,128 @@ def test_last_pp_rank_orchestration_and_kv_resolver(
         assert kwargs["text_hidden"] is None
     # The output-only policy must never remove the hidden states used to sample.
     assert runner.sample.call_args.args[0] is text_hidden
+    assert kwargs["client_output_keys"] == ("nvc_function_token",)
+    # Declared client keys reach OmniAsyncOutput from text stages too.
+    assert kwargs["multimodal_outputs"] is multimodal_outputs
+    assert kwargs["input_batch"] is input_batch
     built = kwargs["model_runner_output"]
     assert built.kv_connector_output is connector_output
     torch.testing.assert_close(built.prompt_token_id_logprobs_dict["req"], torch.tensor([[2.0, 1.0], [4.0, 3.0]]))
     assert runner._resolve_global_request_id("req") == "global-req"  # from the intermediate buffer
     assert runner._resolve_global_request_id("unknown") == "unknown"  # fallback to the local id
+
+
+@pytest.mark.parametrize(
+    "sampling_mode", ["grid", "grid_draft", "grid_adaptive_trimmed", "grid_adaptive_redistributed"]
+)
+@pytest.mark.cpu
+def test_last_pp_rank_grid_sampling_metadata(monkeypatch, mocker, sampling_mode) -> None:
+    from vllm.v1.worker.gpu.input_batch import InputBatch
+
+    adaptive = sampling_mode.startswith("grid_adaptive")
+    req_ids = ["req", "image-a", "image-b"] if adaptive else ["req"]
+    prompt_lens = np.array([3, 5, 7] if adaptive else [3])
+    query_start_loc = [0, 3, 7, 9] if adaptive else [0, 3]
+    input_batch = mocker.Mock(
+        spec=InputBatch,
+        req_ids=req_ids,
+        num_reqs=len(req_ids),
+        idx_mapping=torch.arange(len(req_ids)),
+        query_start_loc=torch.tensor(query_start_loc),
+        seq_lens=torch.tensor([3, 9, 12] if adaptive else [3]),
+        num_draft_tokens=0,
+    )
+    expected_lengths = [0]
+    expected_row_counts = None
+    if adaptive:
+        input_batch.num_draft_tokens = 4
+        input_batch.positions = torch.tensor([0, 1, 2, 5, 6, 7, 8, 10, 11])
+        input_batch.logits_indices = torch.arange(2, 9)
+        input_batch.expanded_idx_mapping = torch.tensor([0, 1, 1, 1, 1, 2, 2])
+        input_batch.cu_num_logits = torch.tensor([0, 1, 5, 7])
+        # The CPU estimate can overcount or place the boundary at the wrong row.
+        input_batch.cu_num_logits_np = np.array(
+            [0, 1, 5, 9] if sampling_mode == "grid_adaptive_trimmed" else [0, 1, 4, 7]
+        )
+        input_batch.num_admitted_draft_tokens = None
+        expected_lengths, expected_row_counts = [0, 1, 2, 3, 4, 4, 5], [1, 4, 2]
+    elif sampling_mode == "grid_draft":
+        input_batch.num_draft_tokens = 1
+        input_batch.seq_lens = torch.tensor([7])
+        input_batch.positions = torch.tensor([4, 5, 6])
+        input_batch.logits_indices = torch.tensor([1, 2])
+        input_batch.expanded_idx_mapping = torch.tensor([0, 0])
+        input_batch.cu_num_logits = torch.tensor([0, 2])
+        input_batch.cu_num_logits_np = np.array([0, 2])
+        input_batch.num_admitted_draft_tokens = None
+        expected_lengths, expected_row_counts = [3, 4], [2]
+
+    hidden = torch.zeros(query_start_loc[-1], 2)
+    runtime_infos = [{"req_id": req_id, "omni_task": ["t2i"]} for req_id in req_ids]
+    gather = mocker.Mock(return_value=runtime_infos)
+    calls = []
+
+    @contextmanager
+    def sampling_context(*, req_ids, num_output_tokens, runtime_additional_information, **kwargs):
+        assert req_ids == input_batch.req_ids
+        assert runtime_additional_information is runtime_infos
+        assert num_output_tokens.tolist() == expected_lengths
+        expected_kwargs = {} if expected_row_counts is None else {"num_logits_per_req": expected_row_counts}
+        assert kwargs == expected_kwargs
+        calls.append("enter")
+        yield
+        calls.append("exit")
+
+    def sample(*_):
+        calls.append("sample")
+        tokens = SimpleNamespace(sampled_token_ids=torch.full((len(req_ids), 1), 2))
+        return tokens, torch.ones(len(req_ids), dtype=torch.int32), torch.zeros(len(req_ids), dtype=torch.int32)
+
+    def compute_prompt_logprobs(*_):
+        calls.append("prompt_logprobs")
+        return {}
+
+    runner = OmniARModelRunner.__new__(OmniARModelRunner)
+    runner.execute_model_state = SimpleNamespace(
+        input_batch=input_batch, hidden_states=hidden, finished_req_ids=set(), ec_connector_output=None
+    )
+    runner._kv_extracted_req_ids = runner._last_aux_output = runner._last_multimodal_outputs = None
+    runner.is_last_pp_rank, runner.pp_handler, runner.check_ep_fault = True, None, False
+    runner.aux_output_connector = None
+    runner.model_config = SimpleNamespace(async_chunk=False)
+    runner.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(engine_output_type="latent"), kv_transfer_config=None
+    )
+    runner.model = SimpleNamespace(
+        compute_logits=lambda hidden: hidden,
+        mrv2_sampling_needs_runtime_info=True,
+        mrv2_sampling_context=sampling_context,
+    )
+    runner.model_state = SimpleNamespace(
+        postprocess_model_output=lambda *_: (hidden, {}),
+        intermediate_buffer=SimpleNamespace(gather=gather),
+    )
+    runner.req_states = SimpleNamespace(
+        prompt_len=SimpleNamespace(np=prompt_lens, gpu=torch.from_numpy(prompt_lens)),
+        all_token_ids=SimpleNamespace(gpu=torch.ones(len(req_ids), 1, dtype=torch.long)),
+        num_computed_tokens=SimpleNamespace(gpu=torch.zeros(len(req_ids), dtype=torch.long)),
+    )
+    runner.main_stream = runner.output_copy_stream = mocker.Mock()
+    runner.eplb = runner._finalize_native_data_plane_output = runner._reserve_native_data_plane_outputs = mocker.Mock()
+    runner.sampler = runner.speculator = None
+    runner.num_speculative_steps = 0
+    runner.sample = sample
+    runner.prompt_logprobs_worker = SimpleNamespace(
+        compute_prompt_logprobs=compute_prompt_logprobs, compute_prompt_token_id_logprobs=lambda *_: {}
+    )
+    runner.postprocess_sampled = mocker.Mock()
+    runner.kv_connector = SimpleNamespace(post_forward=mocker.Mock())
+    monkeypatch.setattr(omni_ar_model_runner, "OmniAsyncOutput", lambda **_: SimpleNamespace(copy_event=None))
+
+    runner.sample_tokens(None)
+
+    gather.assert_called_once_with(input_batch)
+    assert calls == ["enter", "sample", "exit", "prompt_logprobs"]
 
 
 @pytest.mark.parametrize("num_spec_tokens", [3, 2])
@@ -781,6 +899,95 @@ def test_guard_graph_replay_for_pooler_copy(need_pooler, async_chunk) -> None:
 
 
 @pytest.mark.cpu
+def test_async_chunk_output_publishes_model_declared_client_keys(monkeypatch) -> None:
+    # Regression for #11146: the MRv2 async-chunk split sent Nemotron
+    # VoiceChat's function-call tokens only to the next stage.
+    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    batch = SimpleNamespace(
+        query_start_loc_np=np.array([0, 2, 3]),
+        num_scheduled_tokens=np.array([2, 1]),
+        num_reqs=2,
+        num_tokens_after_padding=4,
+    )
+    codes = torch.arange(4).reshape(4, 1)
+    mm = {"codes": {"audio": codes}, "nvc_function_token": [torch.tensor([20]), torch.empty(0, dtype=torch.long)]}
+
+    def output(client_output_keys):
+        return _async_output(
+            req_ids=("call", "idle"),
+            sampler_output=SamplerOutput(
+                torch.tensor([[1], [2]]), None, None, torch.tensor([1, 1]), torch.tensor([0, 0])
+            ),
+            input_batch=batch,
+            multimodal_outputs=mm,
+            async_chunk=True,
+            partition_async_payload=True,
+            client_output_keys=client_output_keys,
+        ).get_output()
+
+    assert output(()).multimodal_outputs is None
+    result = output(("nvc_function_token",))
+    assert [payload["nvc_function_token"].tolist() for payload in result.multimodal_outputs] == [[20], []]
+    assert all(set(payload) == {"nvc_function_token"} for payload in result.multimodal_outputs)
+    # The declared key stays on the inter-stage channel beside the codes.
+    assert [payload["nvc_function_token"].tolist() for payload in result.inter_stage_outputs] == [[20], []]
+    assert torch.equal(result.inter_stage_outputs[0]["codes.audio"], codes[0:2])
+    assert torch.equal(result.inter_stage_outputs[1]["codes.audio"], codes[2:3])
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("async_chunk", [False, True])
+def test_text_stage_output_publishes_only_declared_client_keys(monkeypatch, async_chunk) -> None:
+    # V1 let text stages publish declared keys; nothing else may leave a text stage.
+    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    batch = SimpleNamespace(
+        query_start_loc_np=np.array([0, 2, 3]),
+        num_scheduled_tokens=np.array([2, 1]),
+        num_reqs=2,
+        num_tokens_after_padding=3,
+        num_computed_tokens_np=np.array([0, 4]),
+    )
+    mm = {
+        "audio": torch.zeros(3, 2),
+        "codes": {"audio": torch.zeros(3, 1)},
+        "nvc_function_token": [torch.tensor([20]), torch.empty(0, dtype=torch.long)],
+    }
+
+    def output(client_output_keys):
+        return _async_output(
+            req_ids=("call", "idle"),
+            sampler_output=SamplerOutput(
+                torch.tensor([[1], [2]]), None, None, torch.tensor([1, 1]), torch.tensor([0, 0])
+            ),
+            input_batch=batch,
+            multimodal_outputs=mm,
+            async_chunk=async_chunk,
+            engine_output_type="text",
+            client_output_keys=client_output_keys,
+        ).get_output()
+
+    result = output(("nvc_function_token",))
+    assert [payload["nvc_function_token"].tolist() for payload in result.multimodal_outputs] == [[20], []]
+    assert all(set(payload) == {"nvc_function_token"} for payload in result.multimodal_outputs)
+    assert result.pooler_output is None and result.inter_stage_outputs is None
+    assert result.full_payload_token_ranges is None
+    assert output(("absent",)).multimodal_outputs is None
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("keys", "error"),
+    [(["nvc_function_token"], TypeError), (("",), TypeError), ((1,), TypeError), (("a", "a"), ValueError)],
+)
+def test_client_multimodal_output_keys_rejects_malformed_declarations(keys, error) -> None:
+    read_keys = omni_ar_model_runner._client_multimodal_output_keys
+    assert read_keys(object()) == ()
+    assert read_keys(SimpleNamespace(omni_client_multimodal_output_keys=("a", "b"))) == ("a", "b")
+    with pytest.raises(error):
+        read_keys(SimpleNamespace(omni_client_multimodal_output_keys=keys))
+
+
+@pytest.mark.cpu
 def test_build_async_chunk_outputs_slices_padded_axis_and_splits_channels() -> None:
     # Graph-padded batch: padded_total_tokens > total_tokens; slice by the real token axis.
     padded_codes = torch.arange(16, dtype=torch.long).reshape(8, 2)
@@ -800,6 +1007,62 @@ def test_build_async_chunk_outputs_slices_padded_axis_and_splits_channels() -> N
     # Per-request code lists pass through unsliced.
     inter_stage, client = build({"codes": {"audio": req_codes}}, np.array([0, 1, 2]), np.array([1, 1]), 2, 2)
     assert client is None and torch.equal(inter_stage[0]["codes.audio"], req_codes[0])
+
+
+@pytest.mark.cpu
+def test_scheduler_dflash_payload_preserves_prefill_and_committed_decode_rows(monkeypatch):
+    from vllm_omni.model_executor.models.qwen3_omni.speculative_payload import (
+        apply_speculative_payload,
+        finalize_speculative_payload,
+        prepare_speculative_payload,
+    )
+
+    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    rows = torch.arange(5).reshape(5, 1)
+    batch = SimpleNamespace(
+        num_reqs=2,
+        query_start_loc_np=np.array([0, 2, 5]),
+        num_scheduled_tokens=np.array([2, 3]),
+        num_tokens_after_padding=5,
+    )
+    sampled = torch.tensor([[11, -1, -1], [23, 29, -1]])
+    staged = prepare_speculative_payload(
+        multimodal_outputs={"hidden_states": {"layers": {0: rows, 24: rows + 100}}},
+        req_ids=["prefill", "decode"],
+        speculative_request_ids=set(),
+        invalid_req_indices=(),
+        sampled_token_ids=sampled,
+        input_token_ids=torch.tensor([1, 2, 19, 23, 99]),
+        input_positions=torch.tensor([0, 1, 2, 3, 4]),
+        query_start_loc=batch.query_start_loc_np,
+        prompt_lens=[2, 2],
+        vocab_size=100,
+        consumed_input_span=False,
+        embed_input_ids=lambda ids: ids.unsqueeze(1),
+    )
+
+    def finalize(snapshot, _):
+        return finalize_speculative_payload(snapshot)
+
+    output = _async_output(
+        req_ids=("prefill", "decode"),
+        sampler_output=SamplerOutput(sampled, None, None, torch.tensor([1, 2]), torch.tensor([0, 1])),
+        num_sampled_tokens=torch.tensor([1, 2]),
+        num_rejected_tokens=torch.tensor([0, 1]),
+        input_batch=batch,
+        multimodal_outputs=staged,
+        async_chunk=True,
+        finalize_multimodal=finalize,
+        finalize_pooler_payload=apply_speculative_payload,
+    ).get_output()
+    prefill, decode = output.inter_stage_outputs
+    assert prefill["hidden_states.layer_0"].flatten().tolist() == [0, 1]
+    assert prefill["hidden_states.layer_24"].flatten().tolist() == [100, 101]
+    assert decode["hidden_states.layer_0"].flatten().tolist() == [19, 23, 29]
+    assert decode["ids.output"] == [19, 23, 29]
+    assert decode["meta.committed_token_count"] == 3
+    assert "hidden_states.layer_24" not in decode
+    assert "_thinker_speculative_payload" not in prefill and "_thinker_speculative_payload" not in decode
 
 
 @pytest.mark.parametrize("include_hidden", [False, True])
@@ -833,6 +1096,9 @@ def test_async_output_slices_request_payloads_with_graph_padding(
     batch.num_scheduled_tokens = np.array(lengths)
     batch.num_reqs = len(lengths)
     batch.num_tokens_after_padding = padded_total
+    # Real InputBatch field (upstream default: zeros); the async output slices
+    # it into _num_computed_tokens_np on non-async-chunk paths.
+    batch.num_computed_tokens_np = np.zeros(len(lengths), dtype=np.int32)
     output = _async_output(
         req_ids=[f"req-{i}" for i in range(len(lengths))],
         sampler_output=SamplerOutput(
@@ -880,6 +1146,7 @@ def test_gepard_sparse_audio_routes_by_request_id_without_hidden_fallback(monkey
     batch.num_scheduled_tokens = np.array([1, 1])
     batch.num_reqs = 2
     batch.num_tokens_after_padding = 2
+    batch.num_computed_tokens_np = np.zeros(2, dtype=np.int32)
 
     output = _async_output(
         req_ids=["req-a", "req-b"],
@@ -961,6 +1228,7 @@ def test_async_output_drops_rejected_draft_rows(monkeypatch, mocker, async_chunk
     batch.num_scheduled_tokens = np.array([4, 4])
     batch.num_reqs = 2
     batch.num_tokens_after_padding = 8
+    batch.num_computed_tokens_np = np.zeros(2, dtype=np.int32)
     output = _async_output(
         req_ids=["req-0", "req-1"],
         sampler_output=SamplerOutput(
@@ -1001,6 +1269,7 @@ def test_rejected_rows_trim_latent_and_ledger_together_and_spare_prefill(monkeyp
     batch.num_scheduled_tokens = np.array([3, 4])
     batch.num_reqs = 2
     batch.num_tokens_after_padding = 8
+    batch.num_computed_tokens_np = np.zeros(2, dtype=np.int32)
     output = _async_output(
         req_ids=["prefill", "verify"],
         sampler_output=SamplerOutput(
@@ -1027,7 +1296,7 @@ def test_rejected_rows_trim_latent_and_ledger_together_and_spare_prefill(monkeyp
 
 @pytest.mark.cpu
 def test_finalized_full_payload_latent_ledger_is_accumulated_once(monkeypatch):
-    from tests.engine.test_output_processor_mrv2_text import (
+    from tests.engine.test_output_processor_text_and_payload import (
         _Detokenizer,
         _make_processor,
         _rehydrated_output,
@@ -1638,3 +1907,41 @@ def test_stream_history_allocates_only_for_scheduled_requests():
     torch.testing.assert_close(history.embeds[:1], embeds)
     state.finish_audio({"request"})
     assert not state._talker_inputs
+
+
+@pytest.mark.parametrize(
+    "method, aux, async_chunk, payload_model, data_plane, session_mode, expected",
+    [
+        pytest.param("dflash", True, True, True, False, "turn", True, id="dflash"),
+        pytest.param("dflash", False, True, True, False, "turn", False, id="dflash-without-shared-aux"),
+        pytest.param("ngram_gpu", False, True, True, False, "turn", True, id="ngram_gpu"),
+        pytest.param("ngram_gpu", False, True, True, True, "turn", True, id="ngram_gpu-native-turn"),
+        pytest.param("ngram_gpu", False, True, True, True, "duplex", False, id="ngram_gpu-native-duplex"),
+        pytest.param("ngram_gpu", False, False, True, False, "turn", False, id="ngram_gpu-without-async-chunk"),
+        pytest.param("ngram_gpu", False, True, False, False, "turn", False, id="ngram_gpu-other-model"),
+        pytest.param("ngram", False, True, True, False, "turn", False, id="ngram"),
+        pytest.param("draft_model", False, True, True, False, "turn", False, id="draft_model"),
+        pytest.param(None, False, True, True, False, "turn", False, id="no-speculation"),
+        pytest.param(None, True, True, True, False, "turn", False, id="shared-aux-without-speculation"),
+        pytest.param("dspark", True, True, True, False, "turn", False, id="dspark-with-shared-aux"),
+    ],
+)
+@pytest.mark.cpu
+def test_scheduler_speculative_payload_gate(
+    method, aux, async_chunk, payload_model, data_plane, session_mode, expected
+):
+    runner = object.__new__(OmniARModelRunner)
+    runner.speculative_config = None if method is None else SimpleNamespace(method=method)
+    runner.use_aux_hidden_state_outputs = aux
+    runner.model = SimpleNamespace(extract_aux_hidden_states=lambda output: None)
+    if payload_model:
+        runner.model.supports_speculative_payload = True
+    runner.model_config = SimpleNamespace(
+        async_chunk=async_chunk,
+        use_v2_model_runner=True,
+        supports_native_mrv2_data_plane=data_plane,
+        session_mode=session_mode,
+        hf_config=SimpleNamespace(model_type="qwen3_omni_moe"),
+    )
+    runner._omni_data_plane = object() if data_plane else None
+    assert runner._uses_scheduler_speculative_payload() is expected

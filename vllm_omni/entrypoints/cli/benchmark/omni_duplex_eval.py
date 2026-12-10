@@ -13,12 +13,17 @@ import argparse
 import asyncio
 import concurrent.futures
 import json
+import sys
 from pathlib import Path
+
+from vllm.benchmarks.serve import TaskType
 
 from vllm_omni.benchmarks.duplex.omni_duplex_eval_dataset import DEFAULT_DATASET, DuplexSample, load_samples
 from vllm_omni.benchmarks.duplex.omni_duplex_eval_eval import (
     DEFAULT_JUDGE_FRAME_MAX_SIDE,
     evaluate_sample,
+    pr_score_needs_validation,
+    reuse_pr_score_if_inputs_match,
     summarize_scores,
 )
 from vllm_omni.benchmarks.duplex.omni_duplex_eval_judge import DuplexJudge
@@ -35,7 +40,11 @@ from vllm_omni.benchmarks.duplex_session_metrics import (
     merge_duplex_metrics_report,
     read_duplex_metrics_report,
 )
+from vllm_omni.benchmarks.metrics.metrics import build_stage_metrics_from_snapshots, print_stage_metrics
 from vllm_omni.entrypoints.cli.benchmark.base import OmniBenchmarkSubcommandBase
+
+_STAGE_PERCENTILE_METRICS = ["ttft", "tpot", "itl", "audio_ttfp", "audio_duration"]
+_STAGE_PERCENTILES = [99.0]
 
 
 def _common(parser: argparse.ArgumentParser) -> None:
@@ -109,6 +118,14 @@ def add_cli_args(parser: argparse.ArgumentParser) -> None:
     generate.add_argument("--clock", choices=("media",), default="media")
     generate.add_argument("--concurrency", type=int, default=1)
     generate.add_argument("--overwrite", action="store_true")
+    generate.add_argument(
+        "--print-stage",
+        action="store_true",
+        help=(
+            "Print aggregated per-stage metrics from successful samples generated in this run "
+            "(mean, median and P99; fixed metric selection)."
+        ),
+    )
     evaluate = actions.add_parser("evaluate")
     _common(evaluate)
     evaluate.add_argument("--response-root", required=True)
@@ -187,13 +204,47 @@ def run(args: argparse.Namespace) -> int:
                         pace=args.pace,
                         clock=args.clock,
                         overwrite=args.overwrite,
+                        collect_stage_metrics=args.print_stage,
                         instructions=args.instructions or None,
                         turn_detection=args.turn_detection,
                     )
 
             return list(await asyncio.gather(*(generate_one(sample) for sample in samples)))
 
-        _write_duplex_metrics(args.response_root, asyncio.run(generate()))
+        results = asyncio.run(generate())
+        _write_duplex_metrics(args.response_root, results)
+        if args.print_stage:
+            skipped = sum(not result.generated for result in results)
+            if skipped:
+                print(
+                    f"Stage metrics are unavailable for {skipped} skipped sample(s); "
+                    "use --overwrite to regenerate them.",
+                    file=sys.stderr,
+                )
+            successful_results = [
+                result
+                for result in results
+                if result.generated and result.metadata.get("response_done") is True and not result.error
+            ]
+            failed = sum(result.generated for result in results) - len(successful_results)
+            if failed:
+                print(f"Excluded {failed} failed sample(s) from stage metrics.", file=sys.stderr)
+            snapshots = [
+                stage_metrics
+                for result in successful_results
+                for metric in result.request_metrics
+                if isinstance((stage_metrics := metric.get("stage_metrics")), dict)
+            ]
+            stages = build_stage_metrics_from_snapshots(snapshots)
+            if not stages and successful_results:
+                print("No stage metrics were returned for successful samples generated in this run.", file=sys.stderr)
+            for stage in stages:
+                print_stage_metrics(
+                    TaskType.GENERATION,
+                    _STAGE_PERCENTILE_METRICS,
+                    _STAGE_PERCENTILES,
+                    stage,
+                )
         return 0
 
     if args.eval_workers < 1:
@@ -204,11 +255,19 @@ def run(args: argparse.Namespace) -> int:
     response_root = Path(args.response_root)
     score_root = Path(args.score_root)
 
-    def needs_evaluation(sample: DuplexSample, score_path: Path) -> bool:
+    def needs_evaluation(sample: DuplexSample, score_path: Path, *, verify_pr_inputs: bool = False) -> bool:
         if args.overwrite or not score_path.exists():
             return True
+        cached = json.loads(score_path.read_text(encoding="utf-8"))
+        if sample.family == "pr":
+            if not pr_score_needs_validation(cached):
+                return False
+            if not verify_pr_inputs:
+                return True
+            response_path = response_root / sample.split / f"{sample.id}.json"
+            return not reuse_pr_score_if_inputs_match(sample, response_path, score_path, cached, args.window_size)
         if sample.family == "rtd":
-            cached_cap = json.loads(score_path.read_text(encoding="utf-8")).get("judge_frame_max_side")
+            cached_cap = cached.get("judge_frame_max_side")
             if cached_cap != frame_max_side:
                 raise ValueError(
                     f"Cached RTD score {score_path} has judge_frame_max_side={cached_cap!r}, "
@@ -230,7 +289,7 @@ def run(args: argparse.Namespace) -> int:
 
     def evaluate_one(work: tuple[DuplexSample, Path]) -> None:
         sample, score_path = work
-        if not needs_evaluation(sample, score_path):
+        if not needs_evaluation(sample, score_path, verify_pr_inputs=True):
             return
         evaluate_sample(
             sample,

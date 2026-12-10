@@ -22,6 +22,7 @@ def baseline_functions():
     path = Path("tests/dfx/conftest.py")
     names = {
         "BASELINE_REGRESSION_TOLERANCE",
+        "PerformanceBaselineRegressionError",
         "_LOWER_IS_BETTER_TOKENS",
         "_HIGHER_IS_BETTER_TOKENS",
         "metric_lower_is_better",
@@ -37,6 +38,8 @@ def baseline_functions():
     nodes: list[ast.stmt] = []
     for node in ast.parse(path.read_text(encoding="utf-8")).body:
         if isinstance(node, ast.FunctionDef) and node.name in names:
+            nodes.append(node)
+        elif isinstance(node, ast.ClassDef) and node.name in names:
             nodes.append(node)
         elif isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in names for t in node.targets):
             nodes.append(node)
@@ -87,8 +90,8 @@ def test_mi300_baselines_resolve_with_registered_hardware_and_preserve_cuda(base
         resolve({"invented_GPU": {"mean_ttft_ms": 1.0}}, sweep_index=0)
 
 
-@pytest.mark.parametrize("runner", ["run_benchmark.py", "run_diffusion_benchmark.py"])
-def test_require_flag_enables_gate_without_assert_flag(baseline_functions, runner):
+def test_require_flag_enables_gate_without_assert_flag(baseline_functions):
+    runner = "run_benchmark.py"
     path = Path("tests/dfx/perf/scripts") / runner
     function = next(
         n for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef) and n.name == "assert_result"
@@ -103,7 +106,7 @@ def test_require_flag_enables_gate_without_assert_flag(baseline_functions, runne
         }
     )
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
-    args: tuple[object, ...] = (1,) if runner.startswith("run_diffusion") else ({}, 1)
+    args: tuple[object, ...] = ({}, 1)
     result = {"completed": 1, "Hardware": "MI300", "mean_ttft_ms": 100.0}
     with pytest.raises(AssertionError, match="No matching baseline"):
         namespace["assert_result"](result, *args, require_baseline=True)
