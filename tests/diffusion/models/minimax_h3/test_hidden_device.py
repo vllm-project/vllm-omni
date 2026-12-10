@@ -64,10 +64,15 @@ def test_pipeline_routing_and_input_ownership(mocker, pipeline, encoder, device_
     load = mocker.patch.object(encoder, "load_to_device", side_effect=lambda: events.append("load"))
     offload = mocker.patch.object(encoder, "offload_to_cpu", side_effect=lambda: events.append("offload"))
     prepare = mocker.patch.object(encoder, "prepare_packed_offload", side_effect=lambda: events.append("prepare"))
+
+    def encode_hidden(*args, **kwargs):
+        events.append("encode")
+        return hidden
+
     encode = mocker.patch.object(
         encoder,
         "forward" if branch == "sequential" else "encode_ids",
-        side_effect=lambda *args, **kwargs: events.append("encode") or hidden,
+        side_effect=encode_hidden,
     )
     pipeline.device = mocker.Mock(type=device_type)
     pipeline._model_cpu_offload_modules = [encoder] if branch == "sequential" else []
