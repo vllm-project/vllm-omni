@@ -1792,13 +1792,16 @@ class TestDeployConfigLoading:
         )
         extra = deploy.connectors["connector_of_shared_memory"]["extra"]
         assert extra["token2wav_float16"] is True
+        assert extra["micro_batch_size"] == (8 if mode == "turn" else 4)
         assert not extra.get("code2wav_bfloat16_attention_cache", False)
         assert config.stage_by_id(2).runtime_config.num_replicas == replicas
         assert [stage.session_mode for stage in stages] == [mode] * 3
         assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [64, 64, 64]
         assert stages[2].yaml_runtime["devices"] == devices
         assert stages[0].yaml_engine_args["enable_prefix_caching"] is (mode == "turn")
-        assert stages[0].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 7
+        assert stages[0].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == (
+            15 if mode == "turn" else 7
+        )
         assert stages[1].yaml_engine_args["additional_config"] == {
             "ar_prefill_admission_min_batch": 4,
             "ar_prefill_admission_max_wait_ms": 100,
