@@ -140,6 +140,10 @@ class GatedMLP(nn.Module):
             from vllm_omni.platforms.npu.models.vidu_s3 import fused_swiglu
 
             hidden = fused_swiglu(projected).to(x.dtype)
+        elif projected.is_cuda:
+            from .kernels.fused import swiglu
+
+            hidden = swiglu(projected)
         else:
             gate, up = projected.chunk(2, dim=-1)
             hidden = (F.silu(gate.float()) * up.float()).to(x.dtype)

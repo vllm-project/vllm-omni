@@ -68,6 +68,7 @@ from .denoise_loop import (
     MINIMAX_H3_AUDIO_ROW_WIDTH,
     MINIMAX_H3_IMGVID_COND_TIMESTEP,
     MiniMaxH3DenoiseBranch,
+    minimax_h3_publish_denoise_progress,
 )
 from .encoder import MiniMaxH3Qwen3VLEncoder
 from .image_resize import resize_lanczos_uint8
@@ -777,30 +778,34 @@ class MiniMaxH3ImagePipeline(
             if self.training or torch.is_grad_enabled():
                 raise ValueError("Refined text reuse requires eval and no_grad")
             refined_text = MiniMaxH3RefinedText()
-        with self.progress_bar(total=num_steps) as progress_bar:
-            for step in range(num_steps):
-                check_request_cancellation()
-                t = 1.0 - sigmas[step]
-                kwargs = branch.forward_kwargs(
-                    video_rows=video_rows,
-                    audio_rows=audio_rows,
-                    t_video=t,
-                    t_audio=t,
-                    imgvid_cond_timestep=MINIMAX_H3_IMGVID_COND_TIMESTEP,
-                    audio_ref_cond_timestep=1.0,
-                )
-                # Only the target rows are read back below, and the update
-                # writes only them, so the anchor rows need neither re-copying
-                # nor a zeroed velocity.
-                kwargs["skip_mask_out_condition"] = True
-                velocity, _ = self.transformer(
-                    pdd_step=step,
-                    refined_text=refined_text,
-                    adaln_step=adaln_steps[step] if adaln_steps else None,
-                    **kwargs,
-                )
-                _euler_target_step(video_rows, velocity, n_cond, deltas[step])
-                progress_bar.update()
+        try:
+            with self.progress_bar(total=num_steps) as progress_bar:
+                for step in range(num_steps):
+                    check_request_cancellation()
+                    minimax_h3_publish_denoise_progress(step, float(sigmas[step]), num_steps)
+                    t = 1.0 - sigmas[step]
+                    kwargs = branch.forward_kwargs(
+                        video_rows=video_rows,
+                        audio_rows=audio_rows,
+                        t_video=t,
+                        t_audio=t,
+                        imgvid_cond_timestep=MINIMAX_H3_IMGVID_COND_TIMESTEP,
+                        audio_ref_cond_timestep=1.0,
+                    )
+                    # Only the target rows are read back below, and the update
+                    # writes only them, so the anchor rows need neither re-copying
+                    # nor a zeroed velocity.
+                    kwargs["skip_mask_out_condition"] = True
+                    velocity, _ = self.transformer(
+                        pdd_step=step,
+                        refined_text=refined_text,
+                        adaln_step=adaln_steps[step] if adaln_steps else None,
+                        **kwargs,
+                    )
+                    _euler_target_step(video_rows, velocity, n_cond, deltas[step])
+                    progress_bar.update()
+        finally:
+            minimax_h3_publish_denoise_progress(None, None, None)
         return video_rows[n_cond:]
 
     # no_grad, not inference_mode: the runner selects no_grad for layerwise
