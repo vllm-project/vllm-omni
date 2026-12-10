@@ -16,6 +16,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.engine import FinishReason
+from vllm.v1.engine.core import EngineCore
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -331,11 +332,17 @@ def test_split_prefill_decode_runs_decode_until_prefill_can_be_admitted(interval
     scheduler.update_from_output(initial, _output(decoder))
 
     scheduler.add_request(Request("prefill", [4, 5, 6], SamplingParams(max_tokens=8), None))
+    engine = EngineCore.__new__(EngineCore)
+    engine.prefill_schedule_interval = interval
+    engine.num_executed_steps = 1
     for _ in range(3):
-        step = scheduler.schedule(throttle_prefills=throttle)
+        step = scheduler.schedule(throttle_prefills=throttle or engine._should_throttle_prefills())
+        engine.num_executed_steps += 1
         assert step.num_scheduled_tokens == {"decode": 1}
         scheduler.update_from_output(step, _output(decoder))
-    assert scheduler.schedule().num_scheduled_tokens == {"prefill": 3}
+    assert scheduler.schedule(throttle_prefills=engine._should_throttle_prefills()).num_scheduled_tokens == {
+        "prefill": 3
+    }
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])

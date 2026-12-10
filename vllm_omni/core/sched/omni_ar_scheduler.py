@@ -1155,12 +1155,12 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         free_slot = len(self.running) + self.num_waiting_for_streaming_input < self.max_num_active_reqs
         if not prefill and not (free_slot and self._has_ready_waiting_prefill()):
             return [], False
+        # vLLM 0.35 passes local cadence through throttle_prefills. Earlier
+        # schedulers keep the single-rank cadence and its counters locally.
+        local_interval = getattr(self, "local_prefill_interval", 1)
         prefill_throttled = not self.prefill_capacity_bound and (
             throttle_prefills
-            or (
-                self.local_prefill_interval > 1
-                and self.num_executed_steps + 1 - self.last_prefill_step < self.local_prefill_interval
-            )
+            or (local_interval > 1 and self.num_executed_steps + 1 - self.last_prefill_step < local_interval)
         )
         serve_decode = self._decode_next or prefill_throttled
         self._decode_next = not serve_decode
