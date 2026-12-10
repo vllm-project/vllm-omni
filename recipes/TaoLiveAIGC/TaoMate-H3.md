@@ -116,6 +116,17 @@ audio length and the later 198/198/199-latent cycle. Capturing teacher and encod
 for a wide prompt-length range can take several minutes; size the startup timeouts and
 capture range for the deployment.
 
+### Experimental Ascend graph replay and decode overlap
+
+Use the shared USP4 configuration and opt in through stage 0's
+`model_config`. The existing `taomate_h3_teacher_cuda_graph`,
+`taomate_h3_text_encoder_cuda_graph`, and `taomate_h3_vae_cuda_graph` flags
+request ACL graph replay for the corresponding forward on Ascend.
+`taomate_h3_decode_overlap` enables NPU side streams for incremental decode.
+The features default to off on USP4. Enable one at a time when measuring
+capture cost, warm streaming latency, or memory. The FP8 quantization flag
+continues to use `fp8_per_channel` with the same preset.
+
 ## Ordinary full-request inference
 
 Use `taomate_h3_usp4_full_request.yaml` to return a complete video with stereo audio

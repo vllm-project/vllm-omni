@@ -92,3 +92,78 @@ def test_per_channel_linear_matches_dequantized_operands():
     weights = layer.weight.cpu().float() * layer.weight_scale.cpu().reshape(-1, 1)
     expected = (tokens @ weights.T).bfloat16() + layer.bias.cpu()
     torch.testing.assert_close(actual.cpu(), expected.reshape_as(actual), atol=0.02, rtol=0.02)
+
+
+@hardware_test(res={"npu": "A5"}, num_cards=1)
+@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
+@torch.inference_mode()
+def test_graph_replay_updates_inputs_and_preserves_previous_output():
+    from vllm_omni.diffusion.npu_graph import NPUGraphedForward
+
+    graph = NPUGraphedForward(lambda x: x + 2, device=torch.device("npu"))
+    x = torch.ones(8, device="npu")
+    first = graph(x=x)
+    second = graph(x=x * 3)
+    torch.testing.assert_close(first, x + 2)
+    torch.testing.assert_close(second, x + 4)
+    assert graph.captures == 1 and graph.replays == 2
+
+
+@pytest.mark.parametrize("kind", ["causal_gqa", "sdpa", "fused", "shared_tnd"])
+@hardware_test(res={"npu": "A5"}, num_cards=1)
+@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
+@torch.inference_mode()
+def test_attention_graph_replays_new_values(kind):
+    import torch_npu
+
+    from vllm_omni.diffusion.models.taomate_h3.attention import _build_platform_attention, _platform_dense_attention
+    from vllm_omni.diffusion.npu_graph import NPUGraphedForward
+
+    shared = None
+    if kind == "shared_tnd":
+        pytest.importorskip("mindiesd")
+        shared = _build_platform_attention(num_heads=4, head_dim=64, softmax_scale=0.125, prefix="blocks.0.attn.stream")
+        assert shared.attn_backend.get_name() == "FLASH_ATTN"
+
+    def attention(q, k, v):
+        if shared is not None:
+            return _platform_dense_attention(shared, q[0].transpose(0, 1), k[0].transpose(0, 1), v[0].transpose(0, 1))
+        if kind == "fused":
+            return torch_npu.npu_fusion_attention(q, k, v, 4, "BNSD", scale=0.125)[0]
+        return torch.nn.functional.scaled_dot_product_attention(
+            q, k, v, scale=0.125, is_causal=kind == "causal_gqa", enable_gqa=kind == "causal_gqa"
+        )
+
+    graph = NPUGraphedForward(attention, device=torch.device("npu"))
+    for _ in range(2):
+        q = torch.randn(1, 4, 32, 64, device="npu", dtype=torch.bfloat16)
+        k = torch.randn(
+            1,
+            2 if kind == "causal_gqa" else 4,
+            48 if kind == "shared_tnd" else 32,
+            64,
+            device="npu",
+            dtype=torch.bfloat16,
+        )
+        v = torch.randn_like(k)
+        expected = attention(q, k, v)
+        torch.testing.assert_close(graph(q=q, k=k, v=v), expected, rtol=0.02, atol=0.01)
+    assert graph.captures == 1 and graph.replays == 2 and graph.eager_calls == 0
+
+
+@hardware_test(res={"npu": "A5"}, num_cards=1)
+@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
+@torch.inference_mode()
+def test_graph_replay_owns_its_autocast_weights():
+    from vllm_omni.diffusion.npu_graph import NPUGraphedForward
+
+    layer = torch.nn.Linear(64, 64, bias=False, device="npu")
+    x = torch.randn(4, 64, device="npu")
+    graph = NPUGraphedForward(layer, device=torch.device("npu"))
+    with torch.autocast("npu", dtype=torch.float16):
+        expected = layer(x)  # Populate the enclosing scope's weight cache.
+        torch.testing.assert_close(graph(input=x), expected)
+    layer.weight.zero_()
+    with torch.autocast("npu", dtype=torch.float16):
+        torch.testing.assert_close(graph(input=x), torch.zeros_like(expected))
+    assert graph.captures == 1 and graph.replays == 2
