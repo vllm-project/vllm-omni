@@ -18,7 +18,7 @@ from typing import Any, ClassVar
 
 import torch
 from torch import nn
-from transformers import DynamicCache
+from transformers import DynamicCache, PretrainedConfig
 from vllm.transformers_utils.config import get_hf_file_to_dict
 from vllm.utils.torch_utils import set_default_torch_dtype
 
@@ -72,12 +72,13 @@ class Alpamayo2SuperPipeline(nn.Module):
     """
 
     supports_request_batch: ClassVar[bool] = True
+    config_class: ClassVar[type[PretrainedConfig]] = Alpamayo2SuperConfig
 
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = "") -> None:
         super().__init__()
         self.od_config = od_config
         self.device = get_local_device()
-        config = Alpamayo2SuperConfig.from_pretrained(od_config.model, revision=od_config.revision)
+        config = self.config_class.from_pretrained(od_config.model, revision=od_config.revision)
         # The prompt encodes the history as T - 1 steps of 3 coordinates.
         self.history_steps = config.tokens_per_history_traj // 3 + 1
         # Built in the serving dtype (the deploy config's, BF16 for "auto").
@@ -118,7 +119,7 @@ class Alpamayo2SuperPipeline(nn.Module):
                     # Engine warm-up and profiling requests carry no KV prefix.
                     outputs[index] = DiffusionOutput(output={ACTIONS_KEY: torch.zeros(64, 3)})
                 else:
-                    outputs[index] = DiffusionOutput(error="Alpamayo 2 Super expert stage received no KV prefix.")
+                    outputs[index] = DiffusionOutput(error="Alpamayo 2 expert stage received no KV prefix.")
                 continue
             # A request whose reasoning stage sampled n sequences carries one prefix per sample.
             samples = isinstance(params.past_key_values, list)
@@ -252,7 +253,7 @@ class Alpamayo2SuperPipeline(nn.Module):
         """
         observation = (extra_args or {}).get("robot_obs")
         if not isinstance(observation, Mapping):
-            raise ValueError("Alpamayo 2 Super expert stage needs extra_args['robot_obs'].")
+            raise ValueError("Alpamayo 2 expert stage needs extra_args['robot_obs'].")
         histories = []
         for key, shape in (
             ("ego_history_xyz", (self.history_steps, 3)),

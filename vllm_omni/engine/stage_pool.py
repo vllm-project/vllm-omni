@@ -281,8 +281,10 @@ class StagePool:
         stage_vllm_config: Any = None,
         watermarkers: Mapping[str, Watermarker] | None = None,
         strict_watermarking: bool = False,
+        first_frame_codec_stage_id: int | None = None,
     ) -> None:
         self.stage_id = stage_id
+        self.first_frame_codec_stage_id = first_frame_codec_stage_id
         # A slot is empty after a startup failure or dynamic removal. Keep its
         # index reserved so routing and metrics use the original replica IDs.
         # Distributed heads can also start with no slots and add clients later.
@@ -308,15 +310,21 @@ class StagePool:
         self._route_code2wav_by_load = (
             stage_id == 2 and options.get("minicpmo_vocoder_replica_route") == "adaptive_secondary"
         )
-        self._code2wav_primary_weight = 2.5
-        self._code2wav_secondary_limit = 16
+        self._code2wav_primary_weight = 1.8
+        self._code2wav_secondary_limit = 20
         if self._route_code2wav_by_load:
-            weight = options.get("minicpmo_vocoder_primary_weight", self._code2wav_primary_weight)
-            limit = options.get("minicpmo_vocoder_secondary_limit", self._code2wav_secondary_limit)
+            weight = options.get(
+                "code2wav_primary_weight",
+                options.get("minicpmo_vocoder_primary_weight", self._code2wav_primary_weight),
+            )
+            limit = options.get(
+                "code2wav_secondary_max_inflight",
+                options.get("minicpmo_vocoder_secondary_limit", self._code2wav_secondary_limit),
+            )
             if not isinstance(weight, (int, float)) or not math.isfinite(weight) or weight <= 0:
-                raise ValueError("minicpmo_vocoder_primary_weight must be a finite positive number")
+                raise ValueError("code2wav_primary_weight must be a finite positive number")
             if type(limit) is not int or limit <= 0:
-                raise ValueError("minicpmo_vocoder_secondary_limit must be a positive integer")
+                raise ValueError("code2wav_secondary_max_inflight must be a positive integer")
             self._code2wav_primary_weight = weight
             self._code2wav_secondary_limit = limit
         self._talker_route_cursor = 0
@@ -2265,6 +2273,22 @@ class StagePool:
             # between: the next one starts a fresh batch and sender.
             del self._pending_releases[replica_id]
             del self._release_flushers[replica_id]
+
+    async def prepare_first_frame_weight_change(
+        self, targets: set[int], has_active_requests: bool, timeout: float | None
+    ) -> str | None:
+        codec_id = self.first_frame_codec_stage_id
+        if codec_id is None or targets.isdisjoint((self.stage_id, codec_id)):
+            return None
+        for replica_id in self.live_replica_ids():
+            ready = await self.collective_rpc(
+                replica_id, "prepare_first_frame_weight_change", timeout, args=(has_active_requests,)
+            )
+            # Each eligible replica has one worker. A timeout or an unsupported
+            # RPC cannot confirm that new requests will use the downstream codec.
+            if ready != [True]:
+                return f"Stage {self.stage_id} replica {replica_id} could not disable first-frame delivery: {ready}"
+        return None
 
     async def collective_rpc(
         self,
