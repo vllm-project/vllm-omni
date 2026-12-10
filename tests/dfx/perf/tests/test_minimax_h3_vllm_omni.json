@@ -60,9 +60,9 @@
         },
         "baseline": {
           "H100": {
-            "request_throughput": 0.0267,
-            "mean_e2el_ms": 38325.2,
-            "mean_peak_memory_mb": 46034.6667
+            "request_throughput": 0.0312,
+            "mean_e2el_ms": 32200.1865,
+            "mean_peak_memory_mb": 45849.0159
           }
         }
       }
@@ -138,9 +138,9 @@
         },
         "baseline": {
           "H100": {
-            "request_throughput": 0.0248,
-            "mean_e2el_ms": 38138.5,
-            "mean_peak_memory_mb": 46339.3333
+            "request_throughput": 0.0291,
+            "mean_e2el_ms": 34412.9662,
+            "mean_peak_memory_mb": 46151.1111
           }
         }
       }
@@ -216,9 +216,9 @@
         },
         "baseline": {
           "H100": {
-            "request_throughput": 0.0155,
-            "mean_e2el_ms": 76815.3987,
-            "mean_peak_memory_mb": 46830.0
+            "request_throughput": 0.0179,
+            "mean_e2el_ms": 55667.4863,
+            "mean_peak_memory_mb": 46818.8571
           }
         }
       }
@@ -289,8 +289,8 @@
         },
         "baseline": {
           "H100": {
-            "request_throughput": 0.0263,
-            "mean_e2el_ms": 38208.9,
+            "request_throughput": 0.0297,
+            "mean_e2el_ms": 33687.5571,
             "mean_peak_memory_mb": 29538.6667
           }
         }
@@ -354,6 +354,13 @@
           "seed": 42,
           "flow_shift": 12.0,
           "extra_params": "{\"task\":\"t2va\",\"duration\":8.7,\"aspect_ratio\":\"16:9\",\"audio_flow_shift\":3.0}"
+        },
+        "baseline": {
+          "A3": {
+            "request_throughput": 0.0061,
+            "mean_e2el_ms": 166492.47,
+            "mean_peak_memory_mb": 19656.56
+          }
         }
       }
     ]
@@ -491,6 +498,13 @@
           "seed": 42,
           "flow_shift": 12.0,
           "extra_params": "{\"task\":\"ref2va\",\"duration\":5.0,\"aspect_ratio\":\"16:9\",\"audio_flow_shift\":3.0}"
+        },
+        "baseline": {
+          "A3": {
+            "request_throughput": 0.0142,
+            "mean_e2el_ms": 69823.506,
+            "mean_peak_memory_mb": 18996.32
+          }
         }
       }
     ]
