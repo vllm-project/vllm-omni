@@ -37,6 +37,7 @@ from vllm_omni.diffusion.models.helios.helios_transformer import HeliosTransform
 from vllm_omni.diffusion.models.helios.scheduling_helios import HeliosScheduler
 from vllm_omni.diffusion.models.interface import SupportsComponentDiscovery
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
+from vllm_omni.diffusion.models.utils import calculate_shift
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
@@ -53,17 +54,18 @@ DEFAULT_NUM_LATENT_FRAMES_PER_CHUNK = 9
 REQUEST_RESOLUTION_ALIGNMENT = 16
 
 
-def calculate_shift(
-    image_seq_len,
-    base_seq_len: int = 256,
-    max_seq_len: int = 4096,
-    base_shift: float = 0.5,
-    max_shift: float = 1.15,
-):
-    m = (max_shift - base_shift) / (max_seq_len - base_seq_len)
-    b = base_shift - m * base_seq_len
-    mu = image_seq_len * m + b
-    return mu
+def resolve_history_sizes(history_sizes: list[int], keep_first_frame: bool) -> int:
+    """Resolve the history-buffer size, growing the short window when needed.
+
+    With ``keep_first_frame=False`` the short-history window takes one extra
+    frame to replace the dropped prefix frame, so the buffer size must be
+    derived *after* that adjustment. Deriving it beforehand left the buffer
+    one frame short and crashed ``split(history_sizes, dim=2)`` on the first
+    chunk of every ``keep_first_frame=False`` request.
+    """
+    if not keep_first_frame:
+        history_sizes[-1] = history_sizes[-1] + 1
+    return sum(history_sizes)
 
 
 def optimized_scale(positive_flat, negative_flat):
@@ -73,6 +75,112 @@ def optimized_scale(positive_flat, negative_flat):
     squared_norm = torch.sum(negative_flat**2, dim=1, keepdim=True) + 1e-8
     st_star = dot_product / squared_norm
     return st_star
+
+
+def cfg_zero_star_alpha(noise_pred: torch.Tensor, noise_uncond: torch.Tensor) -> torch.Tensor:
+    """Adaptive scale ``alpha`` for CFG-Zero* blending.
+
+    Measures how strongly the conditional prediction aligns with the
+    unconditional one (via :func:`optimized_scale`), then reshapes ``alpha``
+    to broadcast over ``noise_pred`` and casts it back to its dtype. Shared
+    by all four denoise paths (stepwise stage1/stage2, request-mode
+    stage1/stage2).
+    """
+    batch_size = noise_pred.shape[0]
+    positive_flat = noise_pred.view(batch_size, -1)
+    negative_flat = noise_uncond.view(batch_size, -1)
+    alpha_cfg = optimized_scale(positive_flat, negative_flat)
+    alpha_cfg = alpha_cfg.view(batch_size, *([1] * (len(noise_pred.shape) - 1)))
+    return alpha_cfg.to(noise_pred.dtype)
+
+
+def cfg_zero_star_blend(
+    noise_pred: torch.Tensor,
+    noise_uncond: torch.Tensor,
+    alpha_cfg: torch.Tensor,
+    guidance_scale: float,
+) -> torch.Tensor:
+    """CFG-Zero* blend: ``uncond * alpha + scale * (cond - alpha * uncond)``.
+
+    Shared by all four denoise paths; centralising it keeps the adaptive
+    blend formula from drifting between the stepwise and request-mode paths.
+    """
+    return noise_uncond * alpha_cfg + guidance_scale * (noise_pred - noise_uncond * alpha_cfg)
+
+
+def combine_cfg_zero_star(
+    positive_noise_pred: torch.Tensor,
+    negative_noise_pred: torch.Tensor,
+    guidance_scale: float,
+    zero_init: bool,
+) -> torch.Tensor:
+    """CFG-Zero* combination for ``combine_cfg_noise``.
+
+    Runs on every rank after the cfg-parallel branch all-gather (and on the
+    sequential path), so the zero-star math lives in one place instead of
+    being duplicated per denoise loop.
+    """
+    if zero_init:
+        return positive_noise_pred * 0.0
+    alpha_cfg = cfg_zero_star_alpha(positive_noise_pred, negative_noise_pred)
+    return cfg_zero_star_blend(positive_noise_pred, negative_noise_pred, alpha_cfg, guidance_scale)
+
+
+def build_transformer_kwargs(
+    *,
+    latents: torch.Tensor,
+    timestep: torch.Tensor,
+    indices_hidden_states: torch.Tensor,
+    indices_latents_history_short: torch.Tensor,
+    indices_latents_history_mid: torch.Tensor,
+    indices_latents_history_long: torch.Tensor,
+    latents_history_short: torch.Tensor,
+    latents_history_mid: torch.Tensor,
+    latents_history_long: torch.Tensor,
+    attention_kwargs: dict,
+    dtype: torch.dtype,
+) -> dict:
+    """Assemble the kwargs dict forwarded to ``self.transformer(...)``.
+
+    All four denoise paths build this identical dict; centralising it keeps
+    the transformer call signature in sync across the stepwise and
+    request-mode paths. ``latents`` and the history tensors are cast to
+    ``dtype`` here so callers pass raw tensors.
+    """
+    return {
+        "hidden_states": latents.to(dtype),
+        "timestep": timestep,
+        "indices_hidden_states": indices_hidden_states,
+        "indices_latents_history_short": indices_latents_history_short,
+        "indices_latents_history_mid": indices_latents_history_mid,
+        "indices_latents_history_long": indices_latents_history_long,
+        "latents_history_short": latents_history_short.to(dtype),
+        "latents_history_mid": latents_history_mid.to(dtype),
+        "latents_history_long": latents_history_long.to(dtype),
+        "attention_kwargs": attention_kwargs,
+        "return_dict": False,
+    }
+
+
+def stepwise_transformer_kwargs(extra: dict, latents: torch.Tensor, timestep: torch.Tensor) -> dict:
+    """Build transformer kwargs for the stepwise paths from ``state.extra``.
+
+    Thin resolver over :func:`build_transformer_kwargs` so the stepwise
+    stage1/stage2 paths do not repeat the nine ``extra`` key lookups.
+    """
+    return build_transformer_kwargs(
+        latents=latents,
+        timestep=timestep,
+        indices_hidden_states=extra["indices_hidden_states"],
+        indices_latents_history_short=extra["indices_latents_history_short"],
+        indices_latents_history_mid=extra["indices_latents_history_mid"],
+        indices_latents_history_long=extra["indices_latents_history_long"],
+        latents_history_short=extra["latents_history_short"],
+        latents_history_mid=extra["latents_history_mid"],
+        latents_history_long=extra["latents_history_long"],
+        attention_kwargs=extra["attention_kwargs"],
+        dtype=extra["dtype"],
+    )
 
 
 def _block_noise_cholesky_factor(
@@ -488,10 +596,8 @@ class HeliosPipeline(
         num_channels_latents = self.transformer.config.in_channels
         window_num_frames = (num_latent_frames_per_chunk - 1) * self.vae_scale_factor_temporal + 1
         num_latent_chunk = max(1, (num_frames + window_num_frames - 1) // window_num_frames)
-        num_history_latent_frames = sum(history_sizes)
+        num_history_latent_frames = resolve_history_sizes(history_sizes, keep_first_frame)
         total_generated_latent_frames = 0
-        if not keep_first_frame:
-            history_sizes[-1] = history_sizes[-1] + 1
 
         history_latents = torch.zeros(
             batch_size,
@@ -758,37 +864,17 @@ class HeliosPipeline(
         t = timesteps
         self._current_timestep = t
         timestep = t.expand(batch_size)
-        transformer_kwargs = {
-            "hidden_states": latents.to(extra["dtype"]),
-            "timestep": timestep,
-            "indices_hidden_states": extra["indices_hidden_states"],
-            "indices_latents_history_short": extra["indices_latents_history_short"],
-            "indices_latents_history_mid": extra["indices_latents_history_mid"],
-            "indices_latents_history_long": extra["indices_latents_history_long"],
-            "latents_history_short": extra["latents_history_short"].to(extra["dtype"]),
-            "latents_history_mid": extra["latents_history_mid"].to(extra["dtype"]),
-            "latents_history_long": extra["latents_history_long"].to(extra["dtype"]),
-            "attention_kwargs": extra["attention_kwargs"],
-            "return_dict": False,
-        }
+        transformer_kwargs = stepwise_transformer_kwargs(extra, latents, timestep)
+        # Route CFG-Zero* through the shared CFG path so cfg-parallel
+        # deployments keep their per-rank branch split; the zero-star math
+        # runs in combine_cfg_noise() on every rank after the all-gather.
+        zero_star_ctx = None
         if extra["use_cfg_zero_star"] and state.do_true_cfg:
-            noise_pred = self.transformer(
-                encoder_hidden_states=state.prompt_embeds,
-                **transformer_kwargs,
-            )[0]
-            noise_uncond = self.transformer(
-                encoder_hidden_states=state.negative_prompt_embeds,
-                conditioning_branch="negative",
-                **transformer_kwargs,
-            )[0]
-            positive_flat = noise_pred.view(batch_size, -1)
-            negative_flat = noise_uncond.view(batch_size, -1)
-            alpha_cfg = optimized_scale(positive_flat, negative_flat)
-            alpha_cfg = alpha_cfg.view(batch_size, *([1] * (len(noise_pred.shape) - 1))).to(noise_pred.dtype)
-            if (state.step_in_chunk <= extra["zero_steps"]) and extra["use_zero_init"]:
-                return noise_pred * 0.0
-            return noise_uncond * alpha_cfg + extra["guidance_scale"] * (noise_pred - noise_uncond * alpha_cfg)
-
+            zero_star_ctx = {
+                "helios_cfg_zero_star": {
+                    "zero_init": bool(extra["use_zero_init"]) and state.step_in_chunk <= extra["zero_steps"],
+                }
+            }
         positive_kwargs = {
             "encoder_hidden_states": state.prompt_embeds,
             **transformer_kwargs,
@@ -808,6 +894,7 @@ class HeliosPipeline(
             positive_kwargs=positive_kwargs,
             negative_kwargs=negative_kwargs,
             cfg_normalize=False,
+            kwargs=zero_star_ctx,
         )
 
     def _denoise_stage2_step(self, state: StepRequestState) -> torch.Tensor:
@@ -819,42 +906,36 @@ class HeliosPipeline(
         assert t is not None
         self._current_timestep = t
         timestep = t.expand(batch_size).to(torch.int64)
-        transformer_kwargs = {
-            "hidden_states": latents.to(extra["dtype"]),
-            "timestep": timestep,
-            "indices_hidden_states": extra["indices_hidden_states"],
-            "indices_latents_history_short": extra["indices_latents_history_short"],
-            "indices_latents_history_mid": extra["indices_latents_history_mid"],
-            "indices_latents_history_long": extra["indices_latents_history_long"],
-            "latents_history_short": extra["latents_history_short"].to(extra["dtype"]),
-            "latents_history_mid": extra["latents_history_mid"].to(extra["dtype"]),
-            "latents_history_long": extra["latents_history_long"].to(extra["dtype"]),
-            "attention_kwargs": extra["attention_kwargs"],
-            "return_dict": False,
-        }
-        noise_pred = self.transformer(encoder_hidden_states=state.prompt_embeds, **transformer_kwargs)[0]
-        if state.do_true_cfg:
-            noise_uncond = self.transformer(
-                encoder_hidden_states=state.negative_prompt_embeds, conditioning_branch="negative", **transformer_kwargs
-            )[0]
-            if extra["use_cfg_zero_star"]:
-                positive_flat = noise_pred.view(batch_size, -1)
-                negative_flat = noise_uncond.view(batch_size, -1)
-                alpha_cfg = optimized_scale(positive_flat, negative_flat)
-                alpha_cfg = alpha_cfg.view(batch_size, *([1] * (len(noise_pred.shape) - 1))).to(noise_pred.dtype)
-                if (
-                    extra["stage_index"] == 0
-                    and extra["stage_step_index"] <= extra["zero_steps"]
-                    and extra["use_zero_init"]
-                ):
-                    noise_pred = noise_pred * 0.0
-                else:
-                    noise_pred = noise_uncond * alpha_cfg + extra["guidance_scale"] * (
-                        noise_pred - noise_uncond * alpha_cfg
-                    )
-            else:
-                noise_pred = noise_uncond + extra["guidance_scale"] * (noise_pred - noise_uncond)
-        return noise_pred
+        transformer_kwargs = stepwise_transformer_kwargs(extra, latents, timestep)
+        # Same as stage1: keep CFG (including CFG-Zero*) on the shared
+        # cfg-parallel path instead of running both branches on every rank.
+        zero_star_ctx = None
+        if extra["use_cfg_zero_star"] and state.do_true_cfg:
+            zero_star_ctx = {
+                "helios_cfg_zero_star": {
+                    "zero_init": bool(extra["use_zero_init"])
+                    and extra["stage_index"] == 0
+                    and extra["stage_step_index"] <= extra["zero_steps"],
+                }
+            }
+        positive_kwargs = {"encoder_hidden_states": state.prompt_embeds, **transformer_kwargs}
+        negative_kwargs = (
+            {
+                "encoder_hidden_states": state.negative_prompt_embeds,
+                "conditioning_branch": "negative",
+                **transformer_kwargs,
+            }
+            if state.do_true_cfg
+            else None
+        )
+        return self.predict_noise_maybe_with_cfg(
+            do_true_cfg=state.do_true_cfg,
+            true_cfg_scale=extra["guidance_scale"],
+            positive_kwargs=positive_kwargs,
+            negative_kwargs=negative_kwargs,
+            cfg_normalize=False,
+            kwargs=zero_star_ctx,
+        )
 
     def step_scheduler(
         self,
@@ -1207,12 +1288,9 @@ class HeliosPipeline(
         num_channels_latents = self.transformer.config.in_channels
         window_num_frames = (num_latent_frames_per_chunk - 1) * self.vae_scale_factor_temporal + 1
         num_latent_chunk = max(1, (num_frames + window_num_frames - 1) // window_num_frames)
-        num_history_latent_frames = sum(history_sizes)
+        num_history_latent_frames = resolve_history_sizes(history_sizes, keep_first_frame)
         history_video = None
         total_generated_latent_frames = 0
-
-        if not keep_first_frame:
-            history_sizes[-1] = history_sizes[-1] + 1
 
         history_latents = torch.zeros(
             batch_size,
@@ -1433,63 +1511,53 @@ class HeliosPipeline(
                 self._current_timestep = t
                 timestep = t.expand(batch_size)
 
-                transformer_kwargs = {
-                    "hidden_states": latents.to(transformer_dtype),
-                    "timestep": timestep,
-                    "indices_hidden_states": indices_hidden_states,
-                    "indices_latents_history_short": indices_latents_history_short,
-                    "indices_latents_history_mid": indices_latents_history_mid,
-                    "indices_latents_history_long": indices_latents_history_long,
-                    "latents_history_short": latents_history_short.to(transformer_dtype),
-                    "latents_history_mid": latents_history_mid.to(transformer_dtype),
-                    "latents_history_long": latents_history_long.to(transformer_dtype),
-                    "attention_kwargs": attention_kwargs,
-                    "return_dict": False,
-                }
+                transformer_kwargs = build_transformer_kwargs(
+                    latents=latents,
+                    timestep=timestep,
+                    indices_hidden_states=indices_hidden_states,
+                    indices_latents_history_short=indices_latents_history_short,
+                    indices_latents_history_mid=indices_latents_history_mid,
+                    indices_latents_history_long=indices_latents_history_long,
+                    latents_history_short=latents_history_short,
+                    latents_history_mid=latents_history_mid,
+                    latents_history_long=latents_history_long,
+                    attention_kwargs=attention_kwargs,
+                    dtype=transformer_dtype,
+                )
 
+                # Route CFG-Zero* through the shared CFG path (same as the
+                # step-execution stages) so cfg-parallel deployments keep
+                # their per-rank branch split; the zero-star math runs in
+                # combine_cfg_noise() on every rank after the all-gather.
+                zero_star_ctx = None
                 if use_cfg_zero_star and do_true_cfg:
-                    noise_pred = self.transformer(
-                        encoder_hidden_states=prompt_embeds,
-                        **transformer_kwargs,
-                    )[0]
-
-                    noise_uncond = self.transformer(
-                        encoder_hidden_states=negative_prompt_embeds,
-                        conditioning_branch="negative",
-                        **transformer_kwargs,
-                    )[0]
-
-                    positive_flat = noise_pred.view(batch_size, -1)
-                    negative_flat = noise_uncond.view(batch_size, -1)
-                    alpha_cfg = optimized_scale(positive_flat, negative_flat)
-                    alpha_cfg = alpha_cfg.view(batch_size, *([1] * (len(noise_pred.shape) - 1)))
-                    alpha_cfg = alpha_cfg.to(noise_pred.dtype)
-
-                    if (i <= zero_steps) and use_zero_init:
-                        noise_pred = noise_pred * 0.0
-                    else:
-                        noise_pred = noise_uncond * alpha_cfg + guidance_scale * (noise_pred - noise_uncond * alpha_cfg)
-                else:
-                    positive_kwargs = {
-                        "encoder_hidden_states": prompt_embeds,
+                    zero_star_ctx = {
+                        "helios_cfg_zero_star": {
+                            "zero_init": bool(use_zero_init) and i <= zero_steps,
+                        }
+                    }
+                positive_kwargs = {
+                    "encoder_hidden_states": prompt_embeds,
+                    **transformer_kwargs,
+                }
+                negative_kwargs = (
+                    {
+                        "encoder_hidden_states": negative_prompt_embeds,
+                        "conditioning_branch": "negative",
                         **transformer_kwargs,
                     }
-                    if do_true_cfg:
-                        negative_kwargs = {
-                            "encoder_hidden_states": negative_prompt_embeds,
-                            "conditioning_branch": "negative",
-                            **transformer_kwargs,
-                        }
-                    else:
-                        negative_kwargs = None
+                    if do_true_cfg
+                    else None
+                )
 
-                    noise_pred = self.predict_noise_maybe_with_cfg(
-                        do_true_cfg=do_true_cfg,
-                        true_cfg_scale=guidance_scale,
-                        positive_kwargs=positive_kwargs,
-                        negative_kwargs=negative_kwargs,
-                        cfg_normalize=False,
-                    )
+                noise_pred = self.predict_noise_maybe_with_cfg(
+                    do_true_cfg=do_true_cfg,
+                    true_cfg_scale=guidance_scale,
+                    positive_kwargs=positive_kwargs,
+                    negative_kwargs=negative_kwargs,
+                    cfg_normalize=False,
+                    kwargs=zero_star_ctx,
+                )
 
                 if self.is_distilled:
                     latents = self.scheduler.step(
@@ -1599,47 +1667,52 @@ class HeliosPipeline(
                     self._current_timestep = t
                     timestep = t.expand(latents.shape[0]).to(torch.int64)
 
-                    transformer_kwargs = {
-                        "hidden_states": latents.to(transformer_dtype),
-                        "timestep": timestep,
-                        "indices_hidden_states": indices_hidden_states,
-                        "indices_latents_history_short": indices_latents_history_short,
-                        "indices_latents_history_mid": indices_latents_history_mid,
-                        "indices_latents_history_long": indices_latents_history_long,
-                        "latents_history_short": latents_history_short.to(transformer_dtype),
-                        "latents_history_mid": latents_history_mid.to(transformer_dtype),
-                        "latents_history_long": latents_history_long.to(transformer_dtype),
-                        "attention_kwargs": attention_kwargs,
-                        "return_dict": False,
-                    }
+                    transformer_kwargs = build_transformer_kwargs(
+                        latents=latents,
+                        timestep=timestep,
+                        indices_hidden_states=indices_hidden_states,
+                        indices_latents_history_short=indices_latents_history_short,
+                        indices_latents_history_mid=indices_latents_history_mid,
+                        indices_latents_history_long=indices_latents_history_long,
+                        latents_history_short=latents_history_short,
+                        latents_history_mid=latents_history_mid,
+                        latents_history_long=latents_history_long,
+                        attention_kwargs=attention_kwargs,
+                        dtype=transformer_dtype,
+                    )
 
-                    noise_pred = self.transformer(
-                        encoder_hidden_states=prompt_embeds,
+                    # Same routing as _stage1_sample: keep CFG (including
+                    # CFG-Zero*) on the shared cfg-parallel path instead of
+                    # running both branches on every rank.
+                    zero_star_ctx = None
+                    if use_cfg_zero_star and do_true_cfg:
+                        zero_star_ctx = {
+                            "helios_cfg_zero_star": {
+                                "zero_init": bool(use_zero_init) and i_s == 0 and idx <= zero_steps,
+                            }
+                        }
+                    positive_kwargs = {
+                        "encoder_hidden_states": prompt_embeds,
                         **transformer_kwargs,
-                    )[0]
-
-                    if do_true_cfg:
-                        noise_uncond = self.transformer(
-                            encoder_hidden_states=negative_prompt_embeds,
-                            conditioning_branch="negative",
+                    }
+                    negative_kwargs = (
+                        {
+                            "encoder_hidden_states": negative_prompt_embeds,
+                            "conditioning_branch": "negative",
                             **transformer_kwargs,
-                        )[0]
+                        }
+                        if do_true_cfg
+                        else None
+                    )
 
-                        if use_cfg_zero_star:
-                            positive_flat = noise_pred.view(batch_size, -1)
-                            negative_flat = noise_uncond.view(batch_size, -1)
-                            alpha_cfg = optimized_scale(positive_flat, negative_flat)
-                            alpha_cfg = alpha_cfg.view(batch_size, *([1] * (len(noise_pred.shape) - 1)))
-                            alpha_cfg = alpha_cfg.to(noise_pred.dtype)
-
-                            if (i_s == 0 and idx <= zero_steps) and use_zero_init:
-                                noise_pred = noise_pred * 0.0
-                            else:
-                                noise_pred = noise_uncond * alpha_cfg + guidance_scale * (
-                                    noise_pred - noise_uncond * alpha_cfg
-                                )
-                        else:
-                            noise_pred = noise_uncond + guidance_scale * (noise_pred - noise_uncond)
+                    noise_pred = self.predict_noise_maybe_with_cfg(
+                        do_true_cfg=do_true_cfg,
+                        true_cfg_scale=guidance_scale,
+                        positive_kwargs=positive_kwargs,
+                        negative_kwargs=negative_kwargs,
+                        cfg_normalize=False,
+                        kwargs=zero_star_ctx,
+                    )
 
                     latents = self.scheduler.step(
                         noise_pred,
@@ -1676,6 +1749,29 @@ class HeliosPipeline(
 
     def predict_noise(self, **kwargs: Any) -> torch.Tensor:
         return self.transformer(**kwargs)[0]
+
+    def combine_cfg_noise(
+        self,
+        positive_noise_pred: torch.Tensor | tuple[torch.Tensor, ...],
+        negative_noise_pred: torch.Tensor | tuple[torch.Tensor, ...],
+        true_cfg_scale: float,
+        cfg_normalize: bool = False,
+        kwargs: dict | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        helios_ctx = (kwargs or {}).get("helios_cfg_zero_star")
+        if helios_ctx is None:
+            return super().combine_cfg_noise(positive_noise_pred, negative_noise_pred, true_cfg_scale, cfg_normalize)
+        zero_init = bool(helios_ctx.get("zero_init", False))
+        if isinstance(positive_noise_pred, (tuple, list)):
+            # Multi-output form: the dispatcher all-gather reconstructs
+            # per-element tuples even for single-output models, so mirror
+            # the base class container handling (single-element unwraps).
+            combined = type(positive_noise_pred)(
+                combine_cfg_zero_star(p, n, true_cfg_scale, zero_init)
+                for p, n in zip(positive_noise_pred, negative_noise_pred)
+            )
+            return combined[0] if len(combined) == 1 and not isinstance(positive_noise_pred, list) else combined
+        return combine_cfg_zero_star(positive_noise_pred, negative_noise_pred, true_cfg_scale, zero_init)
 
     def encode_prompt(
         self,

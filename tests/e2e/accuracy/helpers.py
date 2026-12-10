@@ -374,12 +374,27 @@ def _validate_seed_tts(
     max_mean_wer: float | None,
     min_mean_sim: float | None,
     min_mean_utmos: float | None,
+    require_sim_coverage: bool = False,
 ) -> list[str]:
     errs: list[str] = []
     setup = result.get("seed_tts_eval_setup_error")
     if setup:
         errs.append(f"Seed-TTS eval setup failed: {setup}")
         return errs
+    # --no-oversample can yield fewer requests than --num-prompts, and each
+    # Realtime request can contain multiple turns. Compare successful requests
+    # with the sampled session count, independently of scorer coverage below.
+    sessions = int(result.get("seed_tts_session_count", 0) or 0)
+    completed = int(result.get("completed", 0) or 0)
+    failed = int(result.get("failed", 0) or 0)
+    failed_turns = int(result.get("seed_tts_request_failed", 0) or 0)
+    if sessions <= 0 or completed != sessions or failed or failed_turns:
+        errs.append(
+            "Seed-TTS request coverage is incomplete: "
+            f"seed_tts_session_count={sessions}, completed={completed}, "
+            f"failed={failed}, seed_tts_request_failed={failed_turns}; "
+            "every sampled request must succeed before accuracy metrics can pass."
+        )
     timed_out = int(result.get("timed_out_requests", 0) or 0)
     cancelled = int(result.get("cancelled_after_timeout_requests", 0) or 0)
     if timed_out or cancelled:
@@ -389,6 +404,8 @@ def _validate_seed_tts(
             "accuracy metrics exclude unsuccessful outputs."
         )
     n = int(result.get("seed_tts_content_evaluated", 0) or 0)
+    if require_sim_coverage and n != result.get("seed_tts_turn_count"):
+        errs.append("SIM coverage is incomplete because some Seed-TTS turns did not reach scoring.")
     if n <= 0:
         errs.append("seed_tts_content_evaluated is 0 (enable --seed-tts-wer-eval and check PCM capture).")
     mean_wer = result.get("seed_tts_content_error_mean")
@@ -407,6 +424,7 @@ def _validate_seed_tts(
             floor=min_mean_sim,
             flag="--min-seed-tts-mean-sim",
             enable_env="SEED_TTS_SIM_EVAL=1",
+            require_coverage=require_sim_coverage,
         )
     )
     errs.extend(
@@ -472,6 +490,7 @@ def validate_seed_tts(
     max_mean_wer: float | None,
     min_mean_sim: float | None,
     min_mean_utmos: float | None,
+    require_sim_coverage: bool = False,
 ) -> list[str]:
     """Public accuracy-gate helper for DFX and other cross-package callers."""
     return _validate_seed_tts(
@@ -479,6 +498,7 @@ def validate_seed_tts(
         max_mean_wer=max_mean_wer,
         min_mean_sim=min_mean_sim,
         min_mean_utmos=min_mean_utmos,
+        require_sim_coverage=require_sim_coverage,
     )
 
 
@@ -491,6 +511,7 @@ def _seed_tts_floor_errors(
     floor: float | None,
     flag: str,
     enable_env: str,
+    require_coverage: bool = False,
 ) -> list[str]:
     """Fail closed when a configured floor has no score or only a partial one.
 
@@ -500,21 +521,22 @@ def _seed_tts_floor_errors(
     survived must not pass either. ``expected`` is the number of rows that
     reached this scorer; rows the evaluator never hands to it do not count.
     """
-    if floor is None:
+    if floor is None and not require_coverage:
         return []
     mean = result.get(mean_key)
     count = int(result.get(count_key, 0) or 0)
     failed_key = count_key.replace("_evaluated", "_failed")
     failed = int(result.get(failed_key, 0) or 0)
-    if mean is None or count <= 0:
-        return [f"{mean_key} is missing (evaluated={count}); set {enable_env} before applying {flag}={floor}"]
+    if mean is None:
+        return [f"{mean_key} is missing (evaluated={count}); check {enable_env} and scorer output"]
+    if not isinstance(mean, (int, float)) or not math.isfinite(mean) or count <= 0:
+        return [f"{mean_key} must be finite (evaluated={count}); check {enable_env} and scorer output"]
     errs: list[str] = []
-    if failed > 0 or (expected is not None and count < expected):
+    incomplete = count != expected if require_coverage else expected is not None and count < expected
+    if failed > 0 or incomplete:
         expected_text = "unknown" if expected is None else str(expected)
-        errs.append(
-            f"{count_key}={count} failed={failed} expected={expected_text}; coverage is incomplete for {flag}={floor}"
-        )
-    if float(mean) + 1e-12 < float(floor):
+        errs.append(f"{count_key}={count} failed={failed} expected={expected_text}; coverage is incomplete")
+    if floor is not None and float(mean) + 1e-12 < float(floor):
         errs.append(f"{mean_key}={float(mean):.6f} < {flag}={floor}")
     return errs
 
@@ -1197,7 +1219,8 @@ def run_acc_benchmark(ns: argparse.Namespace) -> int:
                 print(
                     f"[Seed-TTS] mean_wer={data.get('seed_tts_content_error_mean')} "
                     f"mean_sim={data.get('seed_tts_sim_mean')} mean_utmos={data.get('seed_tts_utmos_mean')} "
-                    f"evaluated={data.get('seed_tts_content_evaluated')}",
+                    f"evaluated={data.get('seed_tts_content_evaluated')} "
+                    f"completed={data.get('completed')}/{data.get('seed_tts_session_count')}",
                     flush=True,
                 )
 

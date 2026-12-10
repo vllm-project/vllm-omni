@@ -2560,19 +2560,22 @@ class MiniCPMO45OmniLLMProcessingInfo(BaseProcessingInfo):
         return self.ctx.get_hf_config()
 
     def get_hf_processor(self, **kwargs: object):
-        # When skip_tokenizer_init=True (e.g. in worker), ctx.tokenizer is None.
-        # HF MiniCPM processor requires a tokenizer; use get_tokenizer() which loads lazily.
-        if self.ctx.tokenizer is None:
-            from vllm.transformers_utils.processor import cached_processor_from_config
+        from vllm_omni.model_executor.models.minicpmo_4_5.processor import legacy_image_processor_registration
 
-            tokenizer = self.get_tokenizer()
-            hf_processor = cached_processor_from_config(
-                self.ctx.model_config,
-                tokenizer=tokenizer,
-                **kwargs,
-            )
-        else:
-            hf_processor = self.ctx.get_hf_processor(**kwargs)
+        with legacy_image_processor_registration():
+            # When skip_tokenizer_init=True (e.g. in worker), ctx.tokenizer is None.
+            # HF MiniCPM processor requires a tokenizer; use get_tokenizer() which loads lazily.
+            if self.ctx.tokenizer is None:
+                from vllm.transformers_utils.processor import cached_processor_from_config
+
+                tokenizer = self.get_tokenizer()
+                hf_processor = cached_processor_from_config(
+                    self.ctx.model_config,
+                    tokenizer=tokenizer,
+                    **kwargs,
+                )
+            else:
+                hf_processor = self.ctx.get_hf_processor(**kwargs)
 
         # NumPy arrays are considered as Iterable but not Sequence in
         # https://github.com/huggingface/transformers/blob/main/src/transformers/image_transforms.py#L428
@@ -3352,8 +3355,6 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         multimodal_config = vllm_config.model_config.multimodal_config
 
         self.config = config
-        # Duplex session cap of this deployment; sizes the audio-encoder graph
-        # grid when ``duplex_audio_encoder_cuda_graph_batch_sizes_from_sessions``.
         self._duplex_max_sessions = int(getattr(vllm_config.model_config, "duplex_max_sessions", 1) or 1)
         self._enforce_eager = bool(vllm_config.model_config.enforce_eager)
         # The packed vision path still needs the CUDA graph opt-out after
@@ -3429,9 +3430,18 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             architectures=[llm_arch],
         )
 
+        extra = vllm_config.additional_config or {}
+        per_request_rope = extra.get("enable_per_request_rope", extra.get("minicpmo_request_rope", False))
+        self.rope_row_offsets: torch.Tensor | None
+        if current_omni_platform.is_npu() and per_request_rope is True:
+            self._init_request_rope(vllm_config)
+        else:
+            self.rope_row_offsets = None
+
         embed_dim = self.llm.config.hidden_size
 
         # Initialize 3D Resampler
+        self.resampler_max_frames = int(extra.get("minicpmo_resampler_max_frames", 0))
         if self.vpm is not None:
             vision_dim = self.vpm.embed_dim
             self.resampler = Resampler(
@@ -3468,6 +3478,40 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         )
         self._audio_encoder_graph = make_encoder_graph(audio_forward, vllm_config)
         self.make_empty_intermediate_tensors = self.llm.make_empty_intermediate_tensors
+
+    def _init_request_rope(self, vllm_config) -> None:
+        from copy import copy
+
+        if self.llm.config.rope_parameters.get("rope_type") != "yarn":
+            raise ValueError("Per-request MiniCPM-o RoPE requires the long-context YaRN configuration")
+        if vllm_config.cache_config.enable_prefix_caching:
+            raise ValueError("Per-request MiniCPM-o RoPE requires prefix caching to be disabled")
+        layers = self.llm.model.layers
+        rotary = layers[0].self_attn.rotary_emb
+        if any(layer.self_attn.rotary_emb is not rotary for layer in layers):
+            raise ValueError("Per-request MiniCPM-o RoPE requires one shared rotary embedding")
+        length = 10240
+        yarn = rotary.cos_sin_cache
+        freq = 1.0 / (
+            rotary.base
+            ** (torch.arange(0, rotary.rotary_dim, 2, dtype=torch.float, device=yarn.device) / rotary.rotary_dim)
+        )
+        phases = torch.einsum("i,j -> ij", torch.arange(length, device=yarn.device, dtype=torch.float), freq)
+        native = torch.cat((phases.cos(), phases.sin()), dim=-1).to(yarn.dtype)
+        rotary = copy(rotary)
+        rotary._buffers = rotary._buffers.copy()
+        # CustomOp dispatch stores a bound method. Rebind it to this model-owned copy.
+        rotary._forward_method = rotary.dispatch_forward(compile_native=False)
+        rotary.cos_sin_cache = torch.cat((native, yarn), dim=0)
+        for layer in layers:
+            layer.self_attn.rotary_emb = rotary
+        self.rope_long_offset = length
+        self.register_buffer(
+            "rope_row_offsets",
+            torch.zeros(vllm_config.scheduler_config.max_num_batched_tokens, device=yarn.device, dtype=torch.int64),
+            persistent=False,
+        )
+        logger.info("MiniCPM-o Thinker request RoPE uses native and YaRN tables")
 
     def get_language_model(self) -> torch.nn.Module:
         return self.llm
@@ -3632,6 +3676,15 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             return vision_embedding
 
         vision_batch_size = max(1, int(self.config.vision_batch_size))
+        if 0 < self.resampler_max_frames < B:
+            chunk_size = min(vision_batch_size, self.resampler_max_frames)
+            outputs = []
+            for start in range(0, B, chunk_size):
+                end = min(start + chunk_size, B)
+                embeddings = encode_vision(start, end)
+                patches = int(num_patches[start:end].max().item())
+                outputs.append(self.resampler(embeddings[:, :patches], tgt_sizes[start:end]))
+            return torch.cat(outputs, dim=0)
         if B <= vision_batch_size:
             return self.resampler(encode_vision(0, B), tgt_sizes)
 
@@ -3904,7 +3957,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             final_audio_embeds.append(target_audio_embeds)
         return final_audio_embeds
 
-    def supports_streaming_audio_batch(self) -> bool:
+    def supports_streaming_audio_batch(self, *, native_cache: bool = False) -> bool:
         """Whether ``get_audio_embedding_streaming_batch`` can serve this encoder."""
         if self.apm is None or self.audio_projection_layer is None or self.audio_avg_pooler is None:
             return False
@@ -3915,6 +3968,13 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         if reason is not None:
             logger.info("MiniCPM-o streaming audio encoder stays per-session: %s", reason)
             return False
+        if native_cache:
+            weight = self.apm.conv1.weight
+            return (
+                weight.device.type == "npu"
+                and weight.dtype == torch.bfloat16
+                and self.apm.config._attn_implementation == "sdpa"
+            )
         return requested is not None or self.apm.conv1.weight.device.type in ("cuda", "cpu")
 
     def build_streaming_audio_graph_encoder(self, *, unit_frames: int) -> bool:
@@ -3928,9 +3988,9 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             logger.info("MiniCPM-o streaming audio encoder CUDA graph needs a CUDA device; staying eager")
             return False
         batch_sizes = getattr(config, "duplex_audio_encoder_cuda_graph_batch_sizes", None)
-        if getattr(config, "duplex_audio_encoder_cuda_graph_batch_sizes_from_sessions", False) is True:
-            # Overrides the explicit list: the grid follows duplex max_sessions.
-            batch_sizes = streaming_audio.batch_sizes_for_sessions(getattr(self, "_duplex_max_sessions", 1))
+        max_sessions = getattr(self, "_duplex_max_sessions", None)
+        if batch_sizes is None and max_sessions is not None:
+            batch_sizes = streaming_audio.batch_sizes_for_sessions(max_sessions)
         allocated = torch.accelerator.memory_allocated(self.apm.conv1.weight.device)
         try:
             wrapper = streaming_audio.StreamingAudioGraphEncoder(
@@ -3943,6 +4003,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
                 cache_buckets=getattr(config, "duplex_audio_encoder_cuda_graph_cache_buckets", None),
                 page_positions=self._duplex_audio_kv_page_positions(),
                 pinned_h2d=getattr(config, "duplex_audio_encoder_pinned_h2d", False) is True,
+                isolated_pool=getattr(config, "duplex_overlap_encoders", False) is True,
             )
             wrapper.capture()
         except Exception:
@@ -3951,11 +4012,12 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         self._duplex_audio_cuda_graph_encoder = wrapper
         logger.info(
             "Captured MiniCPM-o streaming audio encoder CUDA graphs: unit_frames=%d batch_sizes=%s "
-            "cache_buckets=%s pinned_h2d=%s, took %.2f GiB",
+            "cache_buckets=%s pinned_h2d=%s isolated_pool=%s, took %.2f GiB",
             unit_frames,
             wrapper.batch_sizes,
             wrapper.cache_buckets,
             wrapper.pinned_h2d,
+            wrapper.isolated_pool,
             (torch.accelerator.memory_allocated(self.apm.conv1.weight.device) - allocated) / (1 << 30),
         )
         return True
@@ -3963,6 +4025,8 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
     def get_audio_embedding_streaming_batch(
         self,
         chunks: Sequence[Any],
+        *,
+        native_cache: bool = False,
     ) -> tuple[list[torch.Tensor | None], list[Any]]:
         """Batched ``get_audio_embedding_streaming`` (embeddings, updated caches); graphs take steady rows."""
         graph = getattr(self, "_duplex_audio_cuda_graph_encoder", None)
@@ -3975,6 +4039,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             chunks,
             pool_step=int(self.config.audio_pool_step),
             page_positions=self._duplex_audio_kv_page_positions(),
+            native_cache=native_cache,
         )
 
     def _duplex_audio_kv_page_positions(self) -> int:
@@ -4054,6 +4119,8 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             inputs_embeds = self.get_input_embeddings(input_ids, multimodal_embeddings)
             input_ids = None
 
+        if self.rope_row_offsets is not None:
+            positions = positions + self.rope_row_offsets[: positions.shape[0]]
         # Forward through language model
         hidden_states = self.llm.model(input_ids, positions, intermediate_tensors, inputs_embeds=inputs_embeds)
 

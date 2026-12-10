@@ -580,6 +580,7 @@ def _transformers_processor_stub(auto_processor):
 def test_minicpmo_stage0_loads_processor_from_hf_id(monkeypatch):
     import sys
 
+    from vllm_omni.model_executor.models.minicpmo_4_5 import processor as processor_module
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
         MiniCPMO45Stage0DuplexRuntime,
     )
@@ -611,6 +612,9 @@ def test_minicpmo_stage0_loads_processor_from_hf_id(monkeypatch):
         ),
     )
 
+    # Import the owner before stubbing transformers so teardown restores the
+    # real class even when this test is the module's first importer.
+    monkeypatch.setattr(processor_module, "AutoImageProcessor", _AutoImageProcessor)
     loaded = MiniCPMO45Stage0DuplexRuntime._load_processor_from_path(model_id)
 
     assert loaded is processor
@@ -793,8 +797,8 @@ def test_minicpmo_stage0_history_collection_starts_with_session_config(mode):
 @pytest.mark.parametrize("mode", ["basic", "context"])
 @pytest.mark.parametrize("buffered", [False, True])
 def test_minicpmo_stage0_multi_chunk_append_matches_scheduler_window(mode, buffered):
-    from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_plan import prepare_stage0_window
 
     runtime = _stage0_vision_runtime()
     state = _MiniCPMO45Stage0SessionState(session_id="multi-chunk-window", window_enabled=True)
@@ -826,9 +830,7 @@ def test_minicpmo_stage0_multi_chunk_append_matches_scheduler_window(mode, buffe
             }
         }
         update = SimpleNamespace(prompt_token_ids=[3, 2, 1, 11], model_intermediate_buffer=info)
-        planned = OmniARScheduler._prepare_minicpmo45_stage0_window(
-            session, update, segment_output_ids=[44], completed_terminator=3
-        )
+        planned = prepare_stage0_window(session, update, segment_output_ids=[44], completed_terminator=3)
         result = runtime._stage_prefill_embeddings_only(
             state, np.zeros(4, dtype=np.float32), seq=seq, stage0_window=info["duplex"]["stage0_window"]
         )
@@ -1492,7 +1494,8 @@ def test_minicpmo_stage0_feature_extractor_is_isolated_per_session():
     assert processor_a.audio_processor is not processor_b.audio_processor
 
 
-def test_minicpmo_stage0_data_plane_next_append_reinjects_previous_listen():
+@pytest.mark.parametrize("terminator", [pytest.param(3, id="listen"), pytest.param(10, id="turn-eos")])
+def test_minicpmo_stage0_data_plane_next_append_reinjects_previous_terminator(terminator):
     import torch
 
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
@@ -1537,8 +1540,8 @@ def test_minicpmo_stage0_data_plane_next_append_reinjects_previous_listen():
     state = _MiniCPMO45Stage0SessionState(
         session_id="sid-new-speech-prefill",
         audio_chunk_idx=1,
-        pending_terminator_token=3,
-        last_terminator_token=3,
+        pending_terminator_token=terminator,
+        last_terminator_token=terminator,
         current_turn_ended=True,
     )
 
@@ -1549,72 +1552,9 @@ def test_minicpmo_stage0_data_plane_next_append_reinjects_previous_listen():
     )
 
     assert result["success"] is True
-    assert result["input_token_ids"] == [3, 2, 1, 11]
+    assert result["input_token_ids"] == [terminator, 2, 1, 11]
     assert state.pending_terminator_token is None
-    assert state.last_terminator_token == 3
-    assert state.current_turn_ended is True
-
-
-def test_minicpmo_stage0_data_plane_turn_eos_closes_previous_unit():
-    import torch
-
-    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
-        MiniCPMO45Stage0DuplexRuntime,
-        _MiniCPMO45Stage0SessionState,
-    )
-
-    class _StageModel(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.embed = torch.nn.Embedding(256, 2)
-
-        def get_input_embeddings(self):
-            return self.embed
-
-        def get_audio_hidden_states(self, data):
-            return [torch.tensor([[0.5, 0.5]], dtype=torch.float32)]
-
-    runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
-    runtime.stage_model = _StageModel()
-    runtime.thinker = runtime.stage_model
-    runtime.tokenizer = SimpleNamespace(
-        unk_token_id=0,
-        convert_tokens_to_ids=lambda token: {
-            "<unit>": 1,
-            "</unit>": 2,
-            "<|listen|>": 3,
-            "<|speak|>": 4,
-            "<|tts_bos|>": 5,
-            "<|tts_eos|>": 6,
-            "<|tts_pad|>": 7,
-            "<|chunk_eos|>": 8,
-            "<|chunk_tts_eos|>": 9,
-            "<|turn_eos|>": 10,
-            "<|audio|>": 11,
-        }.get(token, 0),
-        encode=lambda text, add_special_tokens=False: [],
-    )
-    runtime.processor = SimpleNamespace(get_streaming_chunk_size=lambda: 4)
-    runtime.device = "cpu"
-    runtime._init_token_ids()
-    state = _MiniCPMO45Stage0SessionState(
-        session_id="sid-new-user-turn-prefill",
-        audio_chunk_idx=1,
-        pending_terminator_token=10,
-        last_terminator_token=10,
-        current_turn_ended=True,
-    )
-
-    result = runtime._stage_prefill_embeddings_only(
-        state,
-        np.zeros(4, dtype=np.float32),
-        seq=2,
-    )
-
-    assert result["success"] is True
-    assert result["input_token_ids"] == [10, 2, 1, 11]
-    assert state.pending_terminator_token is None
-    assert state.last_terminator_token == 10
+    assert state.last_terminator_token == terminator
     assert state.current_turn_ended is True
 
 

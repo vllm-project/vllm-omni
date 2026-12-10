@@ -36,6 +36,12 @@ implementations and their exclusive helpers are removed. Shared utilities under
 `worker/` remain in use by `worker_v2/`. The upstream `vllm.v1` package name
 does not select Model Runner V1.
 
+Cross-stage KV export consumes one bound cache per logical attention layer.
+Ascend MRv2's flat page-copy buffer list contains K and V as separate entries;
+the NPU runner retains the attention bindings for export instead, including
+the logical positions of layers that share KV. Reinitializing KV allocation
+refreshes this view before it is used by the transfer manager.
+
 The experimental Mooncake KV/HS backend uses the existing MRv2 external-load
 state transitions for Qwen3-Omni turn requests and duplex utterances, which
 are also ordinary requests. Its connector must withhold
@@ -60,6 +66,13 @@ FULL captures and their NONE-mode warmup flatten auxiliary tensors into the
 native graph buffers; FULL replay restores the tree before postprocessing.
 Both paths therefore publish the same named hidden-state fields to prefix
 caching and downstream stages.
+
+OmniModelState adds forward metadata only when the model's signature accepts
+it. Real inputs and capture dummy inputs share this contract, resolved before
+capture temporarily wraps the model's forward method. Models accepting
+`**kwargs`, or whose signature cannot be inspected, retain all three metadata
+fields. This does not filter upstream inputs or remove the intermediate buffers
+used by preprocess and postprocess hooks.
 
 Models such as Qwen3-TTS whose `forward()` returns a tensor and whose
 `make_omni_output()` builds the multimodal payload afterward declare
@@ -111,9 +124,13 @@ been masked, their upstream call disables repeated masking and fused sampling.
 Residual codebooks use a second request-owned generator that persists across
 frames and is independent of batch ordering. An explicit `tts_local_seed`
 takes precedence; otherwise the Talker stage seed is domain-separated from
-codebook 0. Seedless requests retain global-RNG sampling. Qwen3-Omni keeps the
-outer MTP uniform buffer disabled, so explicitly seeded rows execute that
-wrapper eagerly while the code predictor's inner device graphs remain usable.
+codebook 0. Seedless requests retain global-RNG sampling. Qwen3-Omni prepares
+the outer MTP graph's uniform input with the eager predictor's exact draw
+shapes: one request-local row at a time for seeded or mixed batches, and one
+contiguous batch tensor per residual step for entirely unseeded batches. Graph
+padding uses a constant and consumes no RNG. This preserves generated values
+and post-draw generator states while keeping the whole-MTP graph available;
+the Qwen3-Omni CUDA and ROCm predictors do not have compensating inner graphs.
 
 Custom samplers register their selected JIT kernels while the runner's startup
 registry is active. The Talker's seeded stream uses native top-k/top-p
