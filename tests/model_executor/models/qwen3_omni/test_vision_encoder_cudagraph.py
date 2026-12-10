@@ -11,7 +11,7 @@ from torch import nn
 from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import Qwen3OmniMoeConfig
 from vllm.model_executor.models.interfaces import supports_encoder_cudagraph
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.worker.encoder_cudagraph import BudgetGraphMetadata
+from vllm.v1.worker.encoder_cudagraph import BudgetGraphMetadata, EncoderCudaGraphManager
 
 import vllm_omni.model_executor.models.qwen3_omni.qwen3_omni as outer_module
 import vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker as thinker_module
@@ -20,7 +20,6 @@ from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker import (
     Qwen3Omni_VisionTransformer,
     Qwen3OmniMoeThinkerForConditionalGeneration,
 )
-from vllm_omni.worker.encoder_cudagraph import SingleReplayEncoderCudaGraphManager
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -86,7 +85,9 @@ def _config(stage="thinker", *, embeds=False):
     )
     hf = Qwen3OmniMoeConfig(tts_bos_token_id=1, tts_eos_token_id=2, tts_pad_token_id=3)
     cfg = SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=hf, multimodal_config=mm, model_stage=stage, max_model_len=32),
+        model_config=SimpleNamespace(
+            hf_config=hf, multimodal_config=mm, model_stage=stage, max_model_len=32, use_v2_model_runner=False
+        ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
         compilation_config=SimpleNamespace(
             cudagraph_mm_encoder=True,
@@ -177,7 +178,7 @@ def _images(grids, offset=0):
 
 
 def _cpu_manager(model):
-    manager = SingleReplayEncoderCudaGraphManager(model.vllm_config, torch.device("cpu"), torch.float32, model)
+    manager = EncoderCudaGraphManager(model.vllm_config, torch.device("cpu"), torch.float32, model)
     # Replace only CUDA launch/capture; keep production packing, selectors,
     # metadata copy, output slicing and ownership behavior.
     for budget in manager.token_budgets:
@@ -219,21 +220,6 @@ def test_manager_preserves_item_order_deepstack_and_previous_outputs():
         torch.testing.assert_close(output, reference)
     for output, reference in zip(outputs, saved):
         torch.testing.assert_close(output, reference)
-
-
-@pytest.mark.parametrize(
-    "grids",
-    [
-        [[1, 2, 10]],  # one image above the largest budget
-        [[1, 2, 4], [1, 2, 6]],  # 2 + 3 tokens exceed the largest budget
-        [[1, 2, 2]] * 3,  # more images than one replay holds
-    ],
-)
-def test_group_that_does_not_fit_one_replay_goes_back_to_the_runner(grids):
-    model = _thinker()
-    manager = _cpu_manager(model)
-    assert manager.execute(_images(grids)) is None
-    assert manager.graph_hits == 0 and manager.graph_misses == len(grids)
 
 
 def test_empty_shard_is_valid():
@@ -354,7 +340,6 @@ def test_thinker_rejects_missing_dflash_layers_before_loading(monkeypatch, dflas
     cfg = _config()
     cfg.speculative_config = SimpleNamespace(
         method="dflash",
-        use_dflash=lambda: True,
         draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(dflash_config=dflash_config)),
     )
     monkeypatch.setattr(outer_module, "init_vllm_registered_model", lambda **kwargs: pytest.fail("loaded model"))
@@ -367,7 +352,6 @@ def test_thinker_rejects_dflash_pipeline_parallel_before_loading(monkeypatch):
     cfg.parallel_config.pipeline_parallel_size = 2
     cfg.speculative_config = SimpleNamespace(
         method="dflash",
-        use_dflash=lambda: True,
         draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(dflash_config={"target_layer_ids": [3, 31]})),
     )
     monkeypatch.setattr(outer_module, "init_vllm_registered_model", lambda **kwargs: pytest.fail("loaded model"))
@@ -382,7 +366,6 @@ def test_thinker_supported_speculation_reaches_model_loading(monkeypatch, method
     cfg.parallel_config.pipeline_parallel_size = pp
     cfg.speculative_config = SimpleNamespace(
         method=method,
-        use_dflash=lambda: method == "dflash",
         draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(dflash_config={"target_layer_ids": [1, 3]})),
     )
 
@@ -403,7 +386,6 @@ def test_thinker_rejects_duplex_dflash_before_loading(monkeypatch, use_v2, async
     cfg.model_config.async_chunk = async_chunk
     cfg.speculative_config = SimpleNamespace(
         method="dflash",
-        use_dflash=lambda: True,
         draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(dflash_config={"target_layer_ids": [1, 3]})),
     )
     monkeypatch.setattr(outer_module, "init_vllm_registered_model", lambda **kwargs: pytest.fail("loaded model"))
@@ -427,7 +409,6 @@ def test_thinker_duplex_without_dflash_reaches_model_loading(monkeypatch):
 def _spec(method):
     return SimpleNamespace(
         method=method,
-        use_dflash=lambda: method == "dflash",
         draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(dflash_config={"target_layer_ids": [1, 3]})),
     )
 

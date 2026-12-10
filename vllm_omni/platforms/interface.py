@@ -13,6 +13,7 @@ from vllm.forward_context import BatchDescriptor
 from vllm.logger import init_logger
 from vllm.platforms import Platform
 from vllm.platforms.interface import PlatformEnum
+from vllm.utils.torch_utils import is_torch_equal_or_newer
 
 logger = init_logger(__name__)
 
@@ -20,6 +21,14 @@ logger = init_logger(__name__)
 if TYPE_CHECKING:
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
+
+
+def supports_xpu_graph() -> bool:
+    """Whether the installed torch ships ``torch.xpu`` graph capture.
+
+    Local copy of ``vllm.utils.torch_utils.supports_xpu_graph``, removed in vLLM 0.35.
+    """
+    return is_torch_equal_or_newer("2.11.0.dev")
 
 
 class OmniPlatformEnum(Enum):
@@ -62,6 +71,15 @@ class OmniPlatform(Platform):
 
     def is_out_of_tree(self) -> bool:
         return self._omni_enum == OmniPlatformEnum.OOT
+
+    @classmethod
+    def prepare_model_quant_config(cls, quant_config, *, model_config=None):
+        """Adapt the stage quantization configuration before constructing its layers."""
+        return quant_config
+
+    @classmethod
+    def resolve_expert_quant_config(cls, quant_config, prefix: str):
+        return quant_config
 
     @classmethod
     def prepare_stage_engine(cls) -> None:
@@ -149,6 +167,47 @@ class OmniPlatform(Platform):
             Fully qualified class path of the selected backend.
         """
         raise NotImplementedError
+
+    @classmethod
+    def resolve_diffusion_attn_backend(
+        cls,
+        selected_backend: str | None,
+        head_size: int,
+        allow_trtllm_default: bool = True,
+        *,
+        method: str = "dense",
+        implementation: str = "auto",
+    ) -> str:
+        """Resolve a provider for the requested execution method.
+
+        Dense requests retain each platform's existing selection policy. Sparse
+        requests use the adapter's selection checks, never dense-kernel support
+        checks. Actual sparse tensor support remains request-preparation work.
+        Platforms may override this entry point for method-specific policy.
+        """
+        if method == "dense":
+            return cls.get_diffusion_attn_backend_cls(
+                selected_backend=selected_backend,
+                head_size=head_size,
+                allow_trtllm_default=allow_trtllm_default,
+            )
+        if method != "block_sparse":
+            raise ValueError(f"Unknown diffusion attention method: {method}")
+        if selected_backend is None:
+            raise ValueError("block_sparse requires an explicit backend")
+        # The current shared selector/orchestration requires CUDA, independently
+        # of which provider executes its selected blocks.
+        if cls._omni_enum != OmniPlatformEnum.CUDA:
+            raise ValueError(f"block_sparse requires CUDA; current platform is {cls._omni_enum.value}")
+
+        from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
+
+        backend = DiffusionAttentionBackendEnum[selected_backend.upper()]
+        adapter_cls = backend.get_class().get_block_sparse_adapter()
+        if adapter_cls is None:
+            raise ValueError(f"{backend.name}: no adapter for the shared block selection")
+        adapter_cls.validate_selection(implementation, head_size)
+        return backend.get_path()
 
     @classmethod
     def validate_diffusion_attn_backend(cls, selected_backend: str) -> None:

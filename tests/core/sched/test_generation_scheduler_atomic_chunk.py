@@ -68,9 +68,6 @@ class FakeKV:
     def allocate_slots(self, request, num_tokens, num_lookahead_tokens=0):
         return None if self.fail_allocation else FakeBlocks()
 
-    def get_num_common_prefix_blocks(self, request_id):
-        return [0]
-
     def take_events(self):
         return []
 
@@ -168,7 +165,7 @@ def _make_scheduler(
         get_manager_metadata=lambda: None,
     )
     sched.needs_kv_cache_zeroing = False
-    sched.log_stats = False
+    sched.collect_stats = False
     sched.perf_metrics = None
     sched.num_lookahead_tokens = 0
     # __new__ bypasses the vLLM constructor; this fixture uses no spec decode.

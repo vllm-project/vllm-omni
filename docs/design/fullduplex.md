@@ -440,7 +440,7 @@ and combines repeated observations across frames into one memory.
 Configure the policy in a deployment overlay:
 
 ```yaml
-base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml
+base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex.yaml
 duplex_session:
   model_custom_options:
     history_policy: incremental
@@ -465,7 +465,7 @@ selection/compression interface. They independently replace message-count
 triggering and batching:
 
 ```yaml
-base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml
+base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex.yaml
 duplex_session:
   model_custom_options:
     history_policy: incremental
@@ -1018,6 +1018,34 @@ for queue updates and the final validity check before delivery.
   resumable responses also defer video-only commits. If response creation is
   disabled on the commit, a later explicit `response.create` must drain the
   held prefixes before submitting the terminal payload.
+- **Input acceptance and consumption are distinct.** A native commit with
+  `processing_required: true` acknowledges queue acceptance. The model carries
+  the committed input item identity through Stage0; after that unit finishes,
+  the session publishes `input.processed` with the same item and epoch and its
+  listen decision. The Thinker-only pipeline classifies the acknowledgement
+  on the session mailbox using the text projector's current token position.
+  Multi-stage routing also bounds each decision to tokens produced since the
+  previous Stage0 segment ended, including length stops. The terminal scheduler
+  output supplies the generation token count before the request is reset.
+  An earlier unit's listen cannot acknowledge the new input. Unattributed errors
+  after commit can settle a failed sample at the full drain deadline.
+  In a mixed prefill/decode batch, each row publishes its input identity only
+  when that row finishes prefill. The orchestrator retains the first nonempty identity through the
+  segment's terminal decode and clears it at the boundary. Intermediate
+  snapshots carry only the identity. For a speaking unit the benchmark waits
+  for the response belonging to its model turn to finish. If that response is
+  already bound when Stage0 acknowledges the input, the acknowledgement carries
+  its stable response ID. A response reserved during a resident interruption
+  acquires its model turn when Stage0 confirms the interruption. A standalone tool
+  call carries the same epoch and model turn ID on its response. Sage classifies
+  a delegate with an empty query as a listen. A turn that ends
+  without output, including at the continuation limit, emits a terminal listen
+  with the same epoch and turn ID. A later padding
+  unit's listen can arrive while that response is still in the Talker.
+  Models opt in through `supports_input_processing_ack`; commits without a
+  distinct submitted item do not advertise the barrier. This includes deferred
+  commits that can still be coalesced behind an active response. Cancellation fences
+  consumption events by epoch like other session outputs.
 - **Coalesced camera commits.** Single-terminal models such as JoyAI combine
   frames from retained camera commits in capture order. The newest commit
   owns the response while earlier committed frames remain available to model
@@ -1471,6 +1499,12 @@ policy that used to be two separately configured objects:
 | engine policy | `configure_sampling_params(runtime_config, defaults)`, `plan_append(...) -> DuplexAppendPlan` (the resumable Stage0 prompt for one unit), `decide_output(...) -> DuplexOutputDecision \| None` (e.g. the listen decision on a finished Stage0 segment) |
 | session policy | `capabilities(max_sessions)`, `validate_client_extra_body`, `prepare_runtime_config(config, model_config)` (server-owned runtime keys, reference audio resolution), `runtime_config_for_update`, `parse_function_call` (recognize one call), `runtime_config_for_function_output` (feed an accepted result back into that model), `note_published_function_call` (plugin stores history length at publish), `has_pending_tool_followup` (plugin still has a tool result to answer), `extra_prompt_config`, `runtime_patch_for_submitted_prompt`, `runtime_config_after_response` (keep or drop a result after the response ends), `runtime_config_after_model_output` (consumption acknowledgement), `create_session_state() -> DuplexModelSessionState`, `data_plane: DuplexDataPlane` (projects raw stage outputs into internal events), `data_plane_context(...)` |
 
+Action capture is the one plugin hook aimed at trainers rather than
+serving: a model that declares `supports_action_capture` also overrides
+`action_capture_stage_ids()` with the stages whose per-step deliveries carry
+capture payloads. The contract, the ledger and the retrieval surface are
+specified in [Duplex Action Capture](feature/duplex_action_capture.md).
+
 A duplex tool call uses one client sequence. The client supplies tools, receives one function call, runs the function, and sends `function_call_output`. The server does not execute the function. Each model plugin implements both hooks. A recognized call is published through `model_channel._expose_function_call`. Before the plugin sees a `function_call_output`, the session copies `name` and `arguments` from the call origin recorded at publish. Conversation history is not admission authority. The client item stays `call_id` and `output`. Qwen3-Omni `parse_function_call` reads a Hermes `<tool_call>` and returns `{call_id, name, arguments}` without retaining them. One Thinker chunk can carry more than one completed call; each is emitted. `note_published_function_call` stores that call's history length in the Qwen runtime. `runtime_config_for_function_output` reads `name` and `arguments` from the preparation item, refuses when either is absent, and appends one `{history_len, messages}` entry there. The stored length wins over the length at result time. Tool pairs stay out of `session.history`. `has_pending_tool_followup` is how the runner learns that a bare `response.create` may open `{"type":"conversation"}`. `plan_append` splices each turn after the history it was accepted against, and `runtime_patch_for_submitted_prompt` holds those turns aside after the append is accepted. The pair stays owned by that response until playback stores its text. The next prompt puts a still-inflight pair back on the waiting list before the usual splice, and the pair keeps that response id so the playback ACK can drop it once the assistant text is stored. A cancel, a playback clear before any audio is committed, or `realtime_response_conversation: none` stores no text and puts the pair back with that response id. A failure before playback can store the answer puts the pair back without the id, so the retry can own it. `tool_choice: none` is rejected. A result whose published anchor has left the prompt window is refused instead of being attached to the latest question. `runtime_config_after_response` is that step. Nemotron VoiceChat `parse_function_call` reads the data-plane function-channel event, and `runtime_config_for_function_output` places the result on a later frame of the request that is still open. The session call book is #8758.
 
 The application-side `DuplexToolRunner` must consume events before generation
@@ -1748,6 +1782,27 @@ vision CUDA graphs and the fused scaled softmax remain enabled in that profile.
 Selecting SDPA explicitly allows fused encoder layers, but can change BF16 vision
 outputs and requires rechecking long-video recognition for the workload.
 
+On Ascend, the default MiniCPM-o 4.5 duplex deployment prepares compatible
+camera frames in an affinity-aware CPU pool when the three native MRv2 stages
+share one 910B1 device and each stage has one replica. The two CPU pools share a
+budget of up to eight workers, bounded by process CPU affinity and the
+visible Linux cgroup CPU quota.
+The MiniCPM-o plugin authorizes the path after checking the resolved placement.
+The Thinker checks the device after receiving that decision. Operators can set
+`_minicpmo_colocated_npu_duplex: false` in the Thinker stage's `additional_config`
+to disable this preparation path. A Thinker-only or headless launch has no
+placement decision for the full local pipeline.
+It matches ready results by session, epoch, append sequence, and frame payload.
+An unfinished prefetch falls back to ordinary frame preparation.
+The frame path qualifies BF16 preprocessing per layout against the checkpoint processor.
+The same deployment encodes compatible, ready audio units in pairs through Whisper SDPA.
+It keeps each session's native KV cache so a unit can go back to the single-session path at any time.
+
+Entirely zero PCM windows use the guarded log-mel shortcut, with
+nonzero windows still processed by the checkpoint. The Thinker can pass prompt
+IDs as a little-endian byte snapshot. The Talker accepts both packed snapshots
+and legacy lists.
+
 MiniCPM-o deployments select `TRITON_ATTN` for CUDA stage 0, including the
 standalone 2-GPU, 3-GPU and 8x4090 layouts and inherited replica and turn-mode
 profiles. Talker and NPU attention settings are unchanged. This aligns the
@@ -1828,19 +1883,25 @@ can expose function tokens. Model-local postprocess feedback alone does not
 expose a client tool call. Forced feedback remains queued until an eligible
 frame's postprocess consumes it once.
 
-Inside a call, Nemotron decodes back to back. The thinker publishes
-`nvc_function_fast_path` on frames decoded while its function head is inside a
-tool call, using the current frame's function decision before MRv2 sampling
-commits the call state. The session's plugin reports `fast_path_active` only
+Inside a call, and while a tool response is injected, Nemotron decodes back to
+back. The thinker publishes `nvc_function_fast_path` on frames decoded while its
+function head is inside a tool call, using the current frame's function decision
+before MRv2 sampling commits the call state (value 1), and on frames that
+inject a forced tool-response token (value 2). The session's plugin reports
+`fast_path_active` only
 for continuation scheduling. When synthetic silence continuation is permitted,
 the session then
 answers each such frame with its own silence unit at once instead of waiting for
 the client's next 80 ms unit. One token per append still holds; only the frame
-that feeds it changes. Client appends that arrive meanwhile are dropped and
-are never buffered, appended or replayed. Disabling
+that feeds it changes. Client appends that arrive meanwhile, including during
+a response injection, are dropped and are never buffered, appended or replayed.
+Disabling
 `silence_continuation`, using the input clock, or failing to schedule the next
 synthetic unit preserves client-paced decoding instead. Session updates invalidate
 queued fast appends, including an off/on update before that append runs.
+The model's acknowledgement of a consumed tool-response batch also replaces
+the runtime config, so it is applied before the frame's fast-path state is
+recorded and does not invalidate the next fast append.
 Stage-2 suppression follows each originating Stage-0 acoustic frame, not the
 current scheduling flag: delayed call audio remains silent after `EOTC`, while
 earlier speech still plays during a call. Suppressed frames still count toward
@@ -1849,6 +1910,10 @@ call's frames. Fast steps do not
 count against the response continuation limit: the plugin caps them
 (`_FAST_PATH_MAX_STEPS`, like NVIDIA's `MAX_TOOL_TOKENS`) and the frame that
 decodes `EOTC` clears the flag, after which client-paced continuation resumes.
+Injection frames do not count toward that cap, since the queued response bounds
+them; the first frame after the response clears their flag. Client audio is
+therefore dropped for the whole injection of a long tool response, bounded by
+the `_MAX_PENDING_FUNCTION_RESPONSE_BATCHES` (8) pending batches.
 A finished or failed call request ends the fast path even when its last frame
 still carried the flag, so the session returns to appending client frames.
 

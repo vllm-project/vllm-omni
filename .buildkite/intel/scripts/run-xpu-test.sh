@@ -8,11 +8,17 @@ set -ex
 omni_source_dir=$(git rev-parse --show-toplevel)
 
 : "${VLLM_VERSION:?VLLM_VERSION must be set}"
+# VLLM_VERSION and VLLM_COMMIT are the vLLM release under test, the same pair
+# the CUDA and ROCm builds target. docker/Dockerfile.xpu installs that wheel
+# from the commit-scoped index and asserts the result. VLLM_BASE_TAG is the
+# published upstream XPU image that supplies the runtime underneath it.
+: "${VLLM_COMMIT:?VLLM_COMMIT must be set to the full commit of VLLM_VERSION}"
+: "${VLLM_BASE_TAG:?VLLM_BASE_TAG must be set}"
 # Official upstream XPU image. It is published from vllm's own
 # docker/Dockerfile.xpu, which is exactly what build_vllm_base() clones and
 # builds below, so pulling it is equivalent to building the fallback base.
-upstream_base_image="vllm/vllm-openai-xpu:${VLLM_VERSION}"
-local_base_image="xpu/vllm-omni-ci-base:${VLLM_VERSION}"
+upstream_base_image="vllm/vllm-openai-xpu:${VLLM_BASE_TAG}"
+local_base_image="xpu/vllm-omni-ci-base:${VLLM_BASE_TAG}"
 # The job id in the tag keeps the 1-card and 2-card jobs of one commit from
 # deleting each other's image when they land on the same host.
 image_name="xpu/vllm-omni-ci:${BUILDKITE_COMMIT:?BUILDKITE_COMMIT must be set}-${BUILDKITE_JOB_ID:-local}"
@@ -48,18 +54,20 @@ build_vllm_base() (
     vllm_source_dir=$(mktemp -d)
     trap 'rm -rf "${vllm_source_dir}"' EXIT
 
-    git clone --depth 1 --branch "${VLLM_VERSION}" \
+    git clone --depth 1 --branch "${VLLM_BASE_TAG}" \
         https://github.com/vllm-project/vllm "${vllm_source_dir}"
 
+    # Python 3.12 is what the published image ships and what Omni supports.
     local out=("${export_args[@]/'{{IMAGE}}'/${base_image_name}}")
     docker build "${out[@]}" \
         --target vllm-openai \
+        --build-arg PYTHON_VERSION=3.12 \
         -f "${vllm_source_dir}/docker/Dockerfile.xpu" \
         "${vllm_source_dir}"
 )
 
 # Resolve the vLLM base image, in priority order:
-#   1. the published upstream image for VLLM_VERSION, pulled fresh (so moving
+#   1. the published upstream image for VLLM_BASE_TAG, pulled fresh (so moving
 #      tags like nightly are refreshed rather than served stale from disk);
 #   2. a local copy of that same image, when the registry is unreachable;
 #   3. VLLM_BASE, if that image is already on disk;
@@ -82,15 +90,19 @@ resolve_vllm_base() {
     echo "WARNING: ${upstream_base_image} unavailable remotely and locally" >&2
     base_image_name="${VLLM_BASE:-${local_base_image}}"
     if [ -z "$(docker images -q "${base_image_name}")" ]; then
-        echo "WARNING: building ${base_image_name} from vLLM ${VLLM_VERSION} source" >&2
+        echo "WARNING: building ${base_image_name} from vLLM ${VLLM_BASE_TAG} source" >&2
         build_vllm_base
     fi
 }
 
 resolve_vllm_base
 
-# Try building the docker image
-docker_build "${image_name}" --build-arg "VLLM_BASE=${base_image_name}" --build-arg "VLLM_VERSION=${VLLM_VERSION}"
+# Try building the docker image. The Dockerfile installs the pinned vLLM XPU
+# wheel over the base and fails the build unless the result is that release.
+docker_build "${image_name}" \
+    --build-arg "VLLM_BASE=${base_image_name}" \
+    --build-arg "VLLM_VERSION=${VLLM_VERSION}" \
+    --build-arg "VLLM_COMMIT=${VLLM_COMMIT}"
 
 # Setup cleanup
 remove_docker_container() {

@@ -9,7 +9,7 @@ import torch
 import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
-from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm_ascend.platform import NPUPlatform
 
 from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
@@ -46,7 +46,7 @@ def _get_strict_ulysses_paged_backend() -> type:
     return AscendStrictUlyssesPagedBackend
 
 
-def _requires_contiguous_kv_cache(layer: nn.Module | None, vllm_config: VllmConfig, spec: FullAttentionSpec) -> bool:
+def _requires_contiguous_kv_cache(layer: nn.Module | None, vllm_config: VllmConfig, spec: AttentionSpec) -> bool:
     # Preserve the unpadded K/V layout used in vLLM-Ascend 0.30.0 and earlier to avoid performance regressions.
     # Keep padded pages on the packed path: V2's separate K/V allocation requires unpadded pages.
     return spec.page_size_bytes == spec.real_page_size_bytes
@@ -67,6 +67,42 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
 
     _omni_enum = OmniPlatformEnum.NPU
     dist_backend: str = "hccl"
+
+    @classmethod
+    def prepare_model_quant_config(cls, quant_config, *, model_config=None):
+        from vllm.config.quantization import QuantizationConfigArgs
+        from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
+
+        args = getattr(model_config, "quantization_config", None)
+        if quant_config is None and isinstance(args, QuantizationConfigArgs):
+            return OnlineQuantizationConfig(args)
+        return quant_config
+
+    @classmethod
+    def resolve_expert_quant_config(cls, quant_config, prefix: str):
+        from vllm.config import get_current_vllm_config
+        from vllm.model_executor.layers.fused_moe import RoutedExperts
+        from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
+        from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8StaticChannelSym, kMxfp8Static
+
+        from vllm_omni.quantization.factory import build_quant_config
+
+        if type(quant_config) is not OnlineQuantizationConfig:
+            return quant_config
+        resolved = quant_config.resolve_quant_method_cls(RoutedExperts, prefix)
+        if resolved is None:
+            return None
+        source, key, pattern, spec, _ = resolved
+        if getattr(get_current_vllm_config().model_config.hf_config, "quantization_config", None):
+            raise ValueError(f"{prefix}: online Ascend MoE requires floating-point checkpoint weights")
+        if spec.weight == kInt8StaticChannelSym:
+            config = build_quant_config("int8", quantize_experts=True)
+        elif spec.weight == kMxfp8Static:
+            config = build_quant_config("mxfp8")
+        else:
+            raise ValueError(f"{prefix}: unsupported Ascend online MoE weight spec {spec.weight}")
+        quant_config.quantized_layers[prefix] = (source.value, key, pattern)
+        return config
 
     @classmethod
     def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads: int | None = None):
@@ -324,13 +360,13 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
         if op_name != "fused_moe":
             return
 
-        from vllm_omni.platforms.npu.layers.fused_moe import prepare_fused_moe_runtime
+        from vllm_omni.platforms.npu.layers.moe.fused_moe import prepare_fused_moe_runtime
 
         prepare_fused_moe_runtime()
 
     @classmethod
     def register_additional_diffusion_fused_moe_hooks(cls, moe_runner: Any) -> None:
-        from vllm_omni.platforms.npu.layers.fused_moe import fused_moe_forward_context_pre_hook
+        from vllm_omni.platforms.npu.layers.moe.fused_moe import fused_moe_forward_context_pre_hook
 
         moe_runner.register_forward_pre_hook(
             fused_moe_forward_context_pre_hook,
@@ -339,7 +375,7 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
 
     @classmethod
     def reset_diffusion_fused_moe_forward_context(cls) -> None:
-        from vllm_omni.platforms.npu.layers.fused_moe import reset_fused_moe_forward_context
+        from vllm_omni.platforms.npu.layers.moe.fused_moe import reset_fused_moe_forward_context
 
         reset_fused_moe_forward_context()
 
@@ -392,8 +428,10 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
             logger.debug("Using diffusion attention backend '%s'", backend_upper)
             return backend.get_path()
 
-        # Try FLASH_ATTN if mindiesd is available, otherwise fall back to SDPA
-        if find_spec("mindiesd"):
+        # Try FLASH_ATTN if mindiesd is available on non-310P NPUs, otherwise
+        # fall back to TORCH_SDPA (310P routes diffusion SDPA through its
+        # _310p attention patch and does not support MindIE-SD kernels).
+        if cls.supports_diffusion_dense_flash_attention():
             # Configure ASCEND_CUSTOM_OPP_PATH for mindiesd custom ops upon import
             import mindiesd  # noqa: F401
 
@@ -406,9 +444,12 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
     @classmethod
     def supports_diffusion_dense_flash_attention(cls) -> bool:
         """Return whether MindIE-SD is installed for dense NPU FlashAttention."""
-
         from importlib.util import find_spec
 
+        from vllm_omni.platforms.npu._310p import is_310p
+
+        if is_310p():
+            return False
         return find_spec("mindiesd") is not None
 
     @classmethod
