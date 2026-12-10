@@ -55,6 +55,7 @@ from vllm_omni.config.stage_config import (
     _apply_diffusion_parallel_runtime_overrides,
     _apply_platform_overrides,
     _get_recursively_merged_dict,
+    _normalize_replica_route_aliases,
     _resolve_scheduler,
     _scheduler_path,
     _select_processor_funcs,
@@ -1904,6 +1905,10 @@ def _stage_engine_values(
             reconcile_diffusion_attention_overrides(engine, stage_cli_overrides)
         for key, value in stage_cli_overrides.items():
             existing = engine.get(key)
+            if key == "additional_config":
+                existing = _normalize_replica_route_aliases(existing)
+                if isinstance(value, Mapping):
+                    value = _normalize_replica_route_aliases(dict(value))
             if key != "omni_kv_config" and isinstance(existing, dict) and isinstance(value, Mapping):
                 engine[key] = _get_recursively_merged_dict(existing, dict(value))
             else:

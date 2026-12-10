@@ -528,3 +528,36 @@ def test_two_card_child_legacy_route_null_clears_npu_platform_default(tmp_path, 
     options = vocoder.engine_extras["additional_config"]
     assert "minicpmo_vocoder_replica_route" not in options
     assert options["replica_routing_policy"] is None
+
+
+def test_child_legacy_route_null_clears_npu_additional_config_defaults(tmp_path):
+    (tmp_path / "parent.yaml").write_text(
+        """stages:
+  - stage_id: 2
+    devices: "0,1"
+platforms:
+  npu:
+    stages:
+      - stage_id: 2
+        additional_config_defaults:
+          minicpmo_vocoder_replica_route: adaptive_secondary
+          generation_max_regular_batch: 16
+""",
+        encoding="utf-8",
+    )
+    child = tmp_path / "child.yaml"
+    child.write_text(
+        """base_config: parent.yaml
+stages:
+  - stage_id: 2
+    additional_config:
+      minicpmo_vocoder_replica_route: null
+""",
+        encoding="utf-8",
+    )
+
+    vocoder = _apply_platform_overrides(load_deploy_config(child), platform="npu").stages[0]
+    assert vocoder.engine_extras["additional_config"] == {
+        "replica_routing_policy": None,
+        "generation_max_regular_batch": 16,
+    }

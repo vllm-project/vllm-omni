@@ -1464,7 +1464,10 @@ def _resolve_platform_engine_defaults(shared: dict, overrides: dict) -> dict:
         or "additional_config" in duplicate_keys
         or any(layer.get("additional_config") == {} for layer in layers)
     ):
-        settings: dict | None = _get_recursively_merged_dict(defaults or {}, shared.get("additional_config") or {})
+        settings: dict | None = _get_recursively_merged_dict(
+            _normalize_replica_route_aliases(defaults) or {},
+            _normalize_replica_route_aliases(shared.get("additional_config")) or {},
+        )
         for layer in layers:
             if "additional_config" in layer:
                 settings = _overlay_platform_settings(settings, layer["additional_config"])

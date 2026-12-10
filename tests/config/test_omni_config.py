@@ -1120,6 +1120,26 @@ def test_minicpmo_two_card_npu_routing_reaches_engine_args(monkeypatch):
     assert engine_args["additional_config"]["replica_routing_policy"] == "adaptive_secondary"
 
 
+def test_minicpmo_two_card_npu_cli_legacy_null_disables_routing(tmp_path, monkeypatch):
+    from vllm_omni.config.resolver import resolve_omni_config
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
+    (tmp_path / "config.json").write_text('{"model_type":"minicpmo_4_5"}', encoding="utf-8")
+    resolution = resolve_omni_config(
+        str(tmp_path),
+        trust_remote_code=False,
+        deploy_config_path=str(_DEPLOY_DIR / "minicpmo_4_5_2device.yaml"),
+        cli_overrides=None,
+        stage_overrides={"2": {"additional_config": {"minicpmo_vocoder_replica_route": None}}},
+        strategy_config_path=None,
+    )
+    options = resolution.stage_by_id(2).runtime_config.additional_config
+    assert options["replica_routing_policy"] is None
+    assert "minicpmo_vocoder_replica_route" not in options
+    assert options["generation_max_regular_batch"] == 16
+
+
 def test_diffusion_additional_config_keeps_diffusion_owner():
     from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config
 
