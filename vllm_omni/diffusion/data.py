@@ -2574,11 +2574,8 @@ class MindIEParallelConfig:
     rainfusion_reorder_hoist: bool = True
     optimize_attention_pipeline: bool = True
     quantized_comm: bool = False
-    packet_heads: int = 1
 
     def __post_init__(self) -> None:
-        if type(self.packet_heads) is not int or self.packet_heads not in (1, 2):
-            raise ValueError("MindIE parallel packet_heads must be 1 or 2 and agree across ranks")
         for name in ("overlap_comm", "rainfusion_reorder_hoist", "optimize_attention_pipeline", "quantized_comm"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"MindIE parallel {name} must be a boolean and agree across ranks")
