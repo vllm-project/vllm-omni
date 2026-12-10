@@ -1283,10 +1283,6 @@ class MiniMaxH3DiTModel(nn.Module):
                 target = _resolve_native_target(module)
                 if target is None or kind not in {"weight", "bias", "weight_scale"}:
                     raise ValueError(f"unsupported Diffusers H3 weight: {name}")
-                if kind == "weight_scale":
-                    # FastVideo stores per-channel scales as [N, 1]; vLLM's
-                    # channel-scale parameter and TP loaders consume [N].
-                    loaded_weight = loaded_weight.squeeze(-1)
                 name, layout = f"{target[0]}.{kind}", target[1]
             param = params.get(name)
             if param is None:
@@ -1294,7 +1290,24 @@ class MiniMaxH3DiTModel(nn.Module):
                     raise ValueError(f"H3 checkpoint weight has no model parameter: {name}")
                 logger.warning("Skipping MiniMax H3 weight not present in model: %s", name)
                 continue
+            if name.endswith(".weight_scale"):
+                if loaded_weight.ndim == 1 and param.ndim == 2 and param.shape[-1] == 1:
+                    loaded_weight = loaded_weight.unsqueeze(-1)
+                elif loaded_weight.ndim == 2 and loaded_weight.shape[-1] == 1 and param.ndim == 1:
+                    loaded_weight = loaded_weight.squeeze(-1)
             if strict_offline:
+                if param.dtype == torch.int8 and loaded_weight.dtype != torch.int8:
+                    raise ValueError(
+                        f"{source_name}: offline integer requires int8 checkpoint weights, got {loaded_weight.dtype}"
+                    )
+                if loaded_weight.dtype == torch.int8 and param.dtype != torch.int8:
+                    raise ValueError(
+                        f"{source_name}: quantized weights target an unquantized layer; check ignored_layers"
+                    )
+                if name.endswith(".weight_scale") and (
+                    not torch.isfinite(loaded_weight).all() or torch.any(loaded_weight <= 0)
+                ):
+                    raise ValueError(f"{source_name}: offline weight scale must be finite and positive")
                 _assert_finite_for_dtype(loaded_weight, param.dtype, source_name)
             weight_loader = getattr(param, "weight_loader", default_weight_loader)
             if layout in {"q", "k", "v"}:

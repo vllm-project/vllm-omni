@@ -1459,17 +1459,22 @@ class MiniMaxH3Pipeline(
             "transformer",
         )
         offline_transformer = self._offline_checkpoints.get("transformer")
-        native_mx_config = None
+        native_config = None
         if self._offline_checkpoints and (modular or ref2va_model_path is not None or control_path):
             raise ValueError("offline component overrides currently require a standalone native H3 partition")
         if offline_transformer is not None:
             if transformer_quant_config is not None:
                 raise ValueError("offline transformer loading requires transformer quantization_config=None")
-            if offline_transformer.execution_mode == "native_mx":
-                from .native_mx import H3NativeMXConfig
+            if offline_transformer.execution_mode in {"native_mx", "native_int"}:
+                if offline_transformer.execution_mode == "native_int":
+                    from .native_int import H3NativeIntConfig
 
-                native_mx_config = H3NativeMXConfig.from_checkpoint(offline_transformer)
-                transformer_quant_config = native_mx_config
+                    native_config = H3NativeIntConfig.from_checkpoint(offline_transformer)
+                else:
+                    from .native_mx import H3NativeMXConfig
+
+                    native_config = H3NativeMXConfig.from_checkpoint(offline_transformer)
+                transformer_quant_config = native_config
             self.weights_sources[0] = DiffusersPipelineLoader.ComponentSource(
                 model_or_path=str(offline_transformer.path),
                 subfolder=None,
@@ -1515,8 +1520,8 @@ class MiniMaxH3Pipeline(
             )
         if offline_transformer is not None:
             self.transformer._strict_offline_loading = True
-            if native_mx_config is not None:
-                native_mx_config.validate_model_targets(self.transformer)
+            if native_config is not None:
+                native_config.validate_model_targets(self.transformer)
         if self._fasth3_checkpoint is not None:
             spec = self._fasth3_checkpoint
             if isinstance(spec, FastH3OmniCheckpointSpec) and self.transformer.arch.pdd_steps != 32:

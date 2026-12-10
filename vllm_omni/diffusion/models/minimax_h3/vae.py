@@ -274,6 +274,17 @@ def _load_audio_vae_encoder(
     return component_cls(model)
 
 
+def _install_offline_native_vae(model: nn.Module, checkpoint: OfflineComponentCheckpoint, device: torch.device) -> None:
+    if checkpoint.execution_mode == "native_int":
+        from .native_int import install_native_int_vae
+
+        install_native_int_vae(model, checkpoint, device)
+    else:
+        from .native_mx import install_native_mx_vae
+
+        install_native_mx_vae(model, checkpoint, device)
+
+
 def _load_offline_audio_vae(
     component_path: str,
     config: dict[str, Any],
@@ -474,10 +485,13 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         # weights may be materialized in FP16 because reference decode casts
         # those same tensors through CUDA autocast on every tile.
         initial_device = load_device or device
-        offline_native_mx = offline_checkpoint is not None and offline_checkpoint.execution_mode == "native_mx"
+        offline_native = offline_checkpoint is not None and offline_checkpoint.execution_mode in {
+            "native_mx",
+            "native_int",
+        }
         weight_device = (
             torch.device("cpu")
-            if decoder_path is not None or decoder_quant is not None or offline_native_mx
+            if decoder_path is not None or decoder_quant is not None or offline_native
             else initial_device
         )
         self.remote.eval().to(device=weight_device, dtype=torch.float32)
@@ -537,10 +551,8 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             logger.info(
                 "[H3_VAE_FP16_WEIGHTS] %d decoder-block linears persisted as fp16 device=%s", len(_linears), device
             )
-        if offline_checkpoint is not None and offline_native_mx:
-            from .native_mx import install_native_mx_vae
-
-            install_native_mx_vae(self.remote.model, offline_checkpoint, device)
+        if offline_checkpoint is not None and offline_native:
+            _install_offline_native_vae(self.remote.model, offline_checkpoint, device)
             if initial_device != weight_device:
                 self.remote.to(device=initial_device)
         self.model = self.remote.model
@@ -1515,13 +1527,14 @@ class MiniMaxH3AudioVAE(nn.Module):
         # The checkpoint's audio VAE contract is FP32 for both reference
         # encoding and waveform decoding.
         initial_device = load_device or device
-        offline_native_mx = offline_checkpoint is not None and offline_checkpoint.execution_mode == "native_mx"
-        weight_device = torch.device("cpu") if offline_native_mx else initial_device
+        offline_native = offline_checkpoint is not None and offline_checkpoint.execution_mode in {
+            "native_mx",
+            "native_int",
+        }
+        weight_device = torch.device("cpu") if offline_native else initial_device
         self.remote.eval().to(device=weight_device, dtype=torch.float32)
-        if offline_checkpoint is not None and offline_native_mx:
-            from .native_mx import install_native_mx_vae
-
-            install_native_mx_vae(self.remote.model, offline_checkpoint, device)
+        if offline_checkpoint is not None and offline_native:
+            _install_offline_native_vae(self.remote.model, offline_checkpoint, device)
             if initial_device != weight_device:
                 self.remote.to(device=initial_device)
         self._stager = None

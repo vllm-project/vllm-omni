@@ -201,6 +201,8 @@ class NativeMXLinearMethod(LazyWeightMixin, LinearMethodBase):
 class H3NativeMXConfig(QuantizationConfig):
     """Delivery-driven model-local MX config; no global quantization override."""
 
+    _method_cls: type[LinearMethodBase] = NativeMXLinearMethod
+
     def __init__(self, targets: dict[str, int]) -> None:
         super().__init__()
         self.targets = targets
@@ -221,23 +223,27 @@ class H3NativeMXConfig(QuantizationConfig):
 
     @classmethod
     def from_config(cls, config: dict) -> H3NativeMXConfig:
-        raise ValueError("H3 native MX is selected through offline_quantization.execution_mode")
+        raise ValueError(f"{cls.__name__} is selected through offline_quantization.execution_mode")
 
     def get_quant_method(self, layer: nn.Module, prefix: str) -> LinearMethodBase | None:
         if not isinstance(layer, LinearBase):
             return None
         bits = self.targets.get(prefix.removeprefix("transformer."))
-        return NativeMXLinearMethod(bits) if bits else UnquantizedLinearMethod()
+        return self._method_cls(bits) if bits else UnquantizedLinearMethod()  # type: ignore[call-arg]
 
     def validate_model_targets(self, model: nn.Module) -> None:
         installed = {
             n: m.quant_method.bits
             for n, m in model.named_modules()
-            if isinstance(getattr(m, "quant_method", None), NativeMXLinearMethod)
+            if isinstance(getattr(m, "quant_method", None), self._method_cls)
         }
         if installed != self.targets:
             diff = {k: p for k in self.targets | installed if (p := (self.targets.get(k), installed.get(k)))[0] != p[1]}
-            raise ValueError(f"native MX target mismatch: {diff}")
+            raise ValueError(f"{self.get_name()} target mismatch: {diff}")
+
+    @classmethod
+    def _scheme_bits(cls, scheme: str) -> int | None:
+        return _target_bits(scheme)
 
     @classmethod
     def from_checkpoint(cls, checkpoint: OfflineComponentCheckpoint) -> H3NativeMXConfig:
@@ -250,17 +256,17 @@ class H3NativeMXConfig(QuantizationConfig):
             module = name.removesuffix(".weight")
             if checkpoint.diffusers_weights:
                 if (target := _resolve_native_target(module)) is None:
-                    raise ValueError(f"unsupported native MX H3 projection: {module}")
+                    raise ValueError(f"unsupported {cls.__name__} H3 projection: {module}")
                 module = target[0]
             scheme = checkpoint.description.get(name, "FLOAT")
-            if scheme != "FLOAT" and _target_bits(scheme) is None:
+            if scheme != "FLOAT" and cls._scheme_bits(scheme) is None:
                 raise ValueError(f"{cls.__name__} incompatible delivery format: {scheme}")
             schemes.setdefault(module, set()).add(scheme)
         targets = {}
         for name, values in schemes.items():
             if len(values) != 1:
-                raise ValueError(f"native MX fused projections must share one delivery scheme: {name}")
-            if (bits := _target_bits(next(iter(values)))) is not None:
+                raise ValueError(f"{cls.__name__} fused projections must share one delivery scheme: {name}")
+            if (bits := cls._scheme_bits(next(iter(values)))) is not None:
                 targets[name] = bits
-        logger.info("H3 native MX mode=%s target_modules=%d", checkpoint.execution_mode, len(targets))
+        logger.info("%s mode=%s target_modules=%d", cls.__name__, checkpoint.execution_mode, len(targets))
         return cls(targets)
