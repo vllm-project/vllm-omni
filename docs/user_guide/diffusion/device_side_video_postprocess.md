@@ -71,6 +71,19 @@ as safety checks or audio/video packaging.
 See [RFC #6541](https://github.com/vllm-project/vllm-omni/issues/6541) for the
 contract, lifecycle, batching rules, and migration plan.
 
+## Cosmos3 multiview
+
+`Cosmos3MultiviewPipeline` does not read `enable_device_postprocess`. It gathers
+its cameras from the ranks that decode them, so each rank converts its camera to
+`uint8` `[1, T, H, W, 3]` frames before the gather. The transfer between devices,
+the device-to-host copy and the worker-to-engine payload carry half the bytes of
+the bfloat16 decode, and the engine returns the frames without a host-side
+conversion.
+
+The pipeline keeps the floating-point path when the requested output type is not
+`np` or when the video guardrail is enabled. LiDAR output stays float32 on both
+paths.
+
 ## Experimental registered-SHM video transport
 
 `video_output_transport.enable_registered_shm` is a separate, default-off option

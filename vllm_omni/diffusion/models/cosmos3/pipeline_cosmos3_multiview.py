@@ -23,6 +23,7 @@ from vllm.logger import init_logger
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_extras.cosmos3 import (
     COSMOS3_MULTIVIEW_FRAME_RATE_FIELDS,
     COSMOS3_MULTIVIEW_UNSUPPORTED_NEGATIVE_FIELDS,
@@ -324,8 +325,23 @@ def get_cosmos3_multiview_pre_process_func(od_config: OmniDiffusionConfig):
     return pre_process_func
 
 
+def _transports_uint8_frames(od_config: OmniDiffusionConfig, sampling_params: OmniDiffusionSamplingParams) -> bool:
+    """Whether decoded cameras leave their device as display-ready uint8 frames.
+
+    Float video is kept for the requests that consume it: a presentation other
+    than NumPy and the video guardrail.
+    """
+    from .guardrails import is_guardrails_enabled
+
+    return (sampling_params.output_type or "np") == "np" and not is_guardrails_enabled(od_config, sampling_params)
+
+
 def get_cosmos3_multiview_post_process_func(od_config: OmniDiffusionConfig):
-    """Process camera-major video one view at a time and preserve numeric LiDAR."""
+    """Process camera-major video one view at a time and preserve numeric LiDAR.
+
+    Float video is [1, 3, V*F, H, W] in [-1, 1]. Uint8 video is display-ready
+    [1, V*F, H, W, 3] and is returned as NumPy frames without conversion.
+    """
     from .guardrails import check_video_safety, is_guardrails_enabled
 
     video_processor = VideoProcessor(vae_scale_factor=16)
@@ -353,14 +369,23 @@ def get_cosmos3_multiview_post_process_func(od_config: OmniDiffusionConfig):
         ):
             raise ValueError("Cosmos3 multiview output requires cameras and a positive integer frames_per_view.")
         video = payload["video"]
-        if video.ndim != 5 or video.shape[:2] != (1, 3) or video.shape[2] != len(cameras) * frames_per_view:
+        uint8_frames = video.dtype == torch.uint8
+        if uint8_frames:
+            if video.ndim != 5 or video.shape[:2] != (1, len(cameras) * frames_per_view) or video.shape[4] != 3:
+                raise ValueError(
+                    "Cosmos3 multiview uint8 output must have shape [1, V*F, H, W, 3] matching its metadata."
+                )
+        elif video.ndim != 5 or video.shape[:2] != (1, 3) or video.shape[2] != len(cameras) * frames_per_view:
             raise ValueError("Cosmos3 multiview output must have shape [1, 3, V*F, H, W] matching its metadata.")
         if output_type not in ("np", "pt", "pil"):
             raise ValueError(f"{output_type} does not exist. Please choose one of ['np', 'pt', 'pil']")
 
         guardrails_enabled = is_guardrails_enabled(od_config, sampling_params)
-        processed_video = None
-        for view_index in range(len(cameras)):
+        if uint8_frames and (output_type != "np" or guardrails_enabled):
+            raise ValueError("Cosmos3 multiview uint8 output supports only NumPy presentation without guardrails.")
+        processed_video = video.detach().cpu().numpy() if uint8_frames else None
+        float_views = 0 if uint8_frames else len(cameras)
+        for view_index in range(float_views):
             frame_start = view_index * frames_per_view
             # Move only this camera to the host, even for an in-process CUDA
             # caller. Guardrail conversions then stay bounded to one CPU clip.
@@ -931,6 +956,7 @@ class Cosmos3MultiviewPipeline(MultiviewVaeMixin, Cosmos3OmniDiffusersPipeline):
             height=height,
             width=width,
             return_lidar=lidar_request is not None and lidar_request.get("return_output", False),
+            uint8_frames=_transports_uint8_frames(self.od_config, sp),
         )
         if decoded is None:
             # Only the output rank holds the decoded request output.
