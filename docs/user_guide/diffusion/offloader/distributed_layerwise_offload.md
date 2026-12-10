@@ -215,9 +215,14 @@ The CUDA Nightly case sets `minimax_h3_adaln_cache` to `false` in
 `--cache-config` for this profile. This runs the resident AdaLN projections
 directly and avoids the TP vote used to check each cache lookup.
 
-On single-GPU CUDA with rank-local DLO and AdaLN CPU staging, set
-`minimax_h3_dlo_pack_bf16` to `true` in the same JSON object to reduce the
-bytes transferred for BF16 DiT blocks. The option defaults to false.
+On single-GPU CUDA with rank-local DLO, you can also set
+`"minimax_h3_adaln_online": true` in `--additional-config` (with
+`"minimax_h3_adaln_cache": true` in `--cache-config`, without
+`minimax_h3_adaln_offload`) to omit the 24.3 GiB AdaLN projection weights from
+resident host memory and compute missing timestep plans directly from the
+native safetensors files on demand. Set `minimax_h3_dlo_pack_bf16` to `true` in
+`--additional-config` (with either AdaLN host staging or online AdaLN) to reduce
+the bytes transferred for BF16 DiT blocks. The option defaults to false.
 DLO packs suitable DiT weights once after model loading. Text and vision
 encoder blocks use their ordinary BF16 transfer path.
 The copy stream restores the original BF16 bits in the existing GPU slot before

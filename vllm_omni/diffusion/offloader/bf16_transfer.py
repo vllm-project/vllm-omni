@@ -26,7 +26,6 @@ def _blocks(words: np.ndarray):
 
 def _exponents(words: np.ndarray):
     exp = (words >> 7).astype(np.uint8)
-    exp &= 255
     high = exp.max(axis=1)
     base = np.where(exp == 0, np.uint8(255), exp).min(axis=1)
     mask = (high == 0) | ((high < 255) & (high.astype(np.int16) - base <= 14))

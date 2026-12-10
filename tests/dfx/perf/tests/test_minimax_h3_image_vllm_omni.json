@@ -21,12 +21,12 @@
         "enable-distributed-layerwise-offload": true,
         "dlo-no-use-allgather": true,
         "cache-config": {
-          "minimax_h3_adaln_cache": true,
-          "minimax_h3_adaln_offload": true
+          "minimax_h3_adaln_cache": true
         },
         "additional-config": {
           "minimax_h3_vae_decode_tile_batch_size": 128,
           "minimax_h3_reuse_refined_text": true,
+          "minimax_h3_adaln_online": true,
           "minimax_h3_dlo_pack_bf16": true
         }
       }

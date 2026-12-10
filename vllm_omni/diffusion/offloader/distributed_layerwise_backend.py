@@ -394,9 +394,10 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                 from .bf16_transfer import pack_bf16
 
                 master = self.cpu_shards[torch.bfloat16]
-                self.packed_bf16 = pack_bf16(master)
+                self.packed_bf16 = pack_bf16(master, pin_memory=self.pin_memory)
                 if self.packed_bf16 is None:
-                    self.cpu_shards[torch.bfloat16] = master.pin_memory()
+                    if self.pin_memory:
+                        self.cpu_shards[torch.bfloat16] = master.pin_memory()
                 else:
                     del self.cpu_shards[torch.bfloat16]
 
@@ -2133,8 +2134,11 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             raise ValueError("Independent CPU roots cannot use loader-owned host plans")
         self._tensor_inventory = resolved.tensor_inventory
         self._pack_rank_local_bf16 = resolved.pack_rank_local_bf16
-        if self._pack_rank_local_bf16 and (not current_omni_platform.is_cuda() or self.host_weight_plan is not None):
-            raise ValueError("Packed BF16 offload requires CUDA and ordinary-loader host weights")
+        if self._pack_rank_local_bf16:
+            from vllm.triton_utils import HAS_TRITON
+
+            if not current_omni_platform.is_cuda() or not HAS_TRITON or self.host_weight_plan is not None:
+                raise ValueError("Packed BF16 offload requires CUDA with Triton and ordinary-loader host weights")
         if not resolved.dits and self.config.offloads(DIT_COMPONENT):
             if self.host_weight_plan is not None:
                 raise RuntimeError(
@@ -2545,6 +2549,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         # disable can rebuild from restored CPU tensors; a poisoned backend is
         # guarded above and must be recreated.
         self.host_weight_plan = None
+        self._pack_rank_local_bf16 = False
         self._using_mmap = False
         self._using_rank_local_mmap = False
         self._using_registered_mmap = False

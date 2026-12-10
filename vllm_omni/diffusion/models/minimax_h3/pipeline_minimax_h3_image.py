@@ -52,7 +52,13 @@ from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineL
 from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComponentDiscovery
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
 from vllm_omni.diffusion.offloader import OffloadPlan
-from vllm_omni.diffusion.offloader.config import TEXT_ENCODER_COMPONENT
+from vllm_omni.diffusion.offloader.config import (
+    DIT_COMPONENT,
+    TEXT_ENCODER_COMPONENT,
+    OffloadStrategy,
+    resolve_offload,
+)
+from vllm_omni.diffusion.offloader.offload_plan import BackingKind
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
@@ -441,28 +447,56 @@ class MiniMaxH3ImagePipeline(
                 raise ValueError(
                     "Text reuse requires native unquantized CUDA Flash TP1, TP2, or TP4 with USP1/DP1",
                 )
+        self._online_adaln = self.transformer.adaln_cache.online_checkpoint
+        online_pinned = False
+        if self._online_adaln:
+            self.transformer.adaln_cache.bind_online_checkpoint(
+                root / "transformer",
+                num_layers=self.transformer.arch.num_layers,
+                block_out_features=self.transformer.arch.adaln_out_features,
+                final_out_features=self.transformer.arch.final_adaln_out_features,
+            )
+            online_pinned = additional.get("minimax_h3_adaln_online_pinned", False)
+            if type(online_pinned) is not bool:
+                raise ValueError("minimax_h3_adaln_online_pinned must be a bool")
         independent = self.transformer.independently_managed_offload_paths()
         self._prefill_adaln = bool(independent) and get_tensor_model_parallel_world_size() == 1
+        offload = resolve_offload(od_config)
         if retain:
-            from vllm_omni.diffusion.offloader.config import resolve_offload
-
-            if not independent or resolve_offload(od_config).resident_layers <= 0:
+            if not independent or offload.resident_layers <= 0:
                 raise ValueError("Retained cores need CPU AdaLN and resident DLO")
         pack_bf16 = additional.get("minimax_h3_dlo_pack_bf16", False)
         if type(pack_bf16) is not bool:
             raise ValueError("minimax_h3_dlo_pack_bf16 must be a bool")
+        dit_rank_local_dlo = (
+            offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+            and offload.offloads(DIT_COMPONENT)
+            and not offload.any_allgather
+        )
+        online_pack_ready = self._online_adaln and get_tensor_model_parallel_world_size() == 1 and dit_rank_local_dlo
         if pack_bf16 and (
-            not self._prefill_adaln or not current_omni_platform.is_cuda() or od_config.enable_sleep_mode
+            not (self._prefill_adaln or online_pack_ready)
+            or not current_omni_platform.is_cuda()
+            or transformer_quant_config is not None
+            or od_config.enable_sleep_mode
         ):
-            raise ValueError("Packed BF16 weights require CUDA TP1 rank-local DLO with AdaLN host staging")
-        if independent:
-            paths = frozenset(f"transformer.{path}" for path in independent)
-            self._offload_plan = replace(
-                self._offload_plan,
-                independently_managed_submodules=paths,
-                retain_resident_storage=retain,
-                pack_rank_local_bf16=pack_bf16,
+            raise ValueError(
+                "Packed BF16 weights require unquantized CUDA TP1 rank-local DLO "
+                "with AdaLN host staging or online AdaLN, and sleep mode disabled"
             )
+        plan_updates: dict[str, Any] = {}
+        if independent:
+            plan_updates["independently_managed_submodules"] = frozenset(f"transformer.{path}" for path in independent)
+            plan_updates["retain_resident_storage"] = retain
+        if self._online_adaln and (online_pinned or pack_bf16):
+            plan_updates["component_backing"] = {
+                **self._offload_plan.component_backing,
+                "transformer": BackingKind.PINNED,
+            }
+        if pack_bf16:
+            plan_updates["pack_rank_local_bf16"] = True
+        if plan_updates:
+            self._offload_plan = replace(self._offload_plan, **plan_updates)
 
         self.tokenizer = Qwen2TokenizerFast.from_pretrained(str(root), subfolder="tokenizer", local_files_only=True)
         self.processor = Qwen3VLProcessor.from_pretrained(str(root), subfolder="processor", local_files_only=True)
@@ -778,15 +812,31 @@ class MiniMaxH3ImagePipeline(
         sigma_values = torch.tensor(sigmas, dtype=torch.float32, device=self.device)
         deltas = sigma_values[:-1] - sigma_values[1:]
         adaln_steps = ()
-        if self._prefill_adaln and not reference_isolation_enabled(self.od_config):
+        if (self._prefill_adaln or self._online_adaln) and not reference_isolation_enabled(self.od_config):
+            extra_groups = ()
+            if self._online_adaln and len(self.supported_tasks) > 1:
+                cond_t = float(MINIMAX_H3_IMGVID_COND_TIMESTEP)
+                extra_groups = tuple(
+                    torch.unique(
+                        torch.tensor(
+                            [1.0 - float(sigma)] if grids else [1.0 - float(sigma), cond_t],
+                            dtype=torch.float32,
+                        ),
+                        sorted=True,
+                    ).to(self.device)
+                    for sigma in sigmas[:num_steps]
+                )
             adaln_steps = self.transformer.prefill_adaln_projections(
-                branch.unique_step_timesteps(
-                    t_video=1.0 - sigma,
-                    t_audio=1.0 - sigma,
-                    imgvid_cond_timestep=MINIMAX_H3_IMGVID_COND_TIMESTEP,
-                    audio_ref_cond_timestep=1.0,
-                )[0]
-                for sigma in sigmas[:num_steps]
+                (
+                    branch.unique_step_timesteps(
+                        t_video=1.0 - sigma,
+                        t_audio=1.0 - sigma,
+                        imgvid_cond_timestep=MINIMAX_H3_IMGVID_COND_TIMESTEP,
+                        audio_ref_cond_timestep=1.0,
+                    )[0]
+                    for sigma in sigmas[:num_steps]
+                ),
+                extra_timestep_groups=extra_groups,
             )
         refined_text = None
         if self._reuse_refined_text:
