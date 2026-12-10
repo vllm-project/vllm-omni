@@ -69,7 +69,13 @@ def _optimized_attention(
     pack_info: dict[str, Any] | None = None,
 ) -> torch.Tensor:
     pack_info = {} if pack_info is None else pack_info
-    if torch.compiler.is_compiling() or self.spatial_parallel or rotary_pos_emb is None:
+    if (
+        torch.compiler.is_compiling()
+        or self.spatial_parallel
+        or rotary_pos_emb is None
+        or getattr(self, "_omni_qkv_norm_rope", None) is not None
+        and (hidden_states.requires_grad or hidden_states.device.type == "npu" and torch.is_grad_enabled())
+    ):
         return type(self).forward(self, hidden_states, rotary_pos_emb, pack_info)
 
     batch_size, sequence, _ = hidden_states.shape
@@ -79,17 +85,33 @@ def _optimized_attention(
         -1,
         3 * self.dim_head,
     )
-    query, key, value = qkv.chunk(3, dim=-1)
-    optimized_qk = self._omni_qk_norm_rope(
-        query,
-        key,
-        rotary_pos_emb,
-        float(self.norm_q.eps),
-    )
-    if optimized_qk is None:
-        return type(self).forward(self, hidden_states, rotary_pos_emb, pack_info)
+    fused_qkv = getattr(self, "_omni_qkv_norm_rope", None)
+    if fused_qkv is not None:
+        optimized_qkv = fused_qkv(qkv, rotary_pos_emb, float(self.norm_q.eps))
+        if optimized_qkv is not None:
+            if len(optimized_qkv) == 3:
+                query, key, value = optimized_qkv
+            else:
+                query, key = optimized_qkv
+                value = qkv[..., 2 * self.dim_head :]
+            hidden_states = self.perform_attention(query, key, value, pack_info)
+            return self.to_out(hidden_states.reshape(batch_size, sequence, -1))
 
-    query, key = optimized_qk
+    query, key, value = qkv.chunk(3, dim=-1)
+    qk_norm_rope = getattr(self, "_omni_qk_norm_rope", None)
+    optimized_qk = None if qk_norm_rope is None else qk_norm_rope(query, key, rotary_pos_emb, float(self.norm_q.eps))
+    if optimized_qk is None:
+        if fused_qkv is None or hidden_states.device.type != "npu":
+            return type(self).forward(self, hidden_states, rotary_pos_emb, pack_info)
+        native = type(self).forward.__globals__
+        norm_input = native["_vit_norm_input"]
+        apply_rotary = native["apply_rotary_pos_emb"]
+        query = self.norm_q(norm_input(self.norm_q, query)).to(query.dtype)
+        key = self.norm_k(norm_input(self.norm_k, key)).to(key.dtype)
+        query = apply_rotary(query, rotary_pos_emb)
+        key = apply_rotary(key, rotary_pos_emb)
+    else:
+        query, key = optimized_qk
     hidden_states = self.perform_attention(query, key, value, pack_info)
     hidden_states = hidden_states.reshape(batch_size, sequence, -1)
     return self.to_out(hidden_states)
