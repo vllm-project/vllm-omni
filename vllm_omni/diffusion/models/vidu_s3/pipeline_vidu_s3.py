@@ -61,6 +61,7 @@ from torch import nn
 from transformers import AutoConfig, AutoTokenizer
 from vllm.logger import init_logger
 
+from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.parallel_state import get_sp_group, get_world_group
 from vllm_omni.diffusion.distributed.utils import get_local_device
@@ -277,6 +278,16 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         validate_parallelism(od_config, self.variant)
 
         self.device = get_local_device()
+        attn_cfg = od_config.diffusion_attention_config
+        if (
+            (self.device.type == "npu" or current_omni_platform.is_npu())
+            and attn_cfg is not None
+            and (attn_cfg.default is not None or attn_cfg.per_role)
+        ):
+            raise ValueError(
+                "ViduS3Pipeline on Ascend NPU uses native Ascend attention and does not support custom "
+                "diffusion_attention_config"
+            )
         self.ascend_avatar_fast = False
         if self.task == "avatar" and self.device.type == "npu" and not od_config.step_execution:
             from vllm_omni.platforms.npu.models.vidu_s3 import supports_avatar_acceleration
@@ -442,22 +453,24 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if self.variant == "pro":
             from .moe_backbone import ViduS3MoEBackbone
 
-            return ViduS3MoEBackbone(
-                path=self.checkpoint.backbone,
-                device=self.device,
-                task=self.task,
-                tp_group=get_world_group().device_group,
-            )
+            with set_current_diffusion_config(self.od_config):
+                return ViduS3MoEBackbone(
+                    path=self.checkpoint.backbone,
+                    device=self.device,
+                    task=self.task,
+                    tp_group=get_world_group().device_group,
+                )
         from .dense_backbone import ViduS3DenseBackbone
 
         sp_group = get_sp_group()
         cp_group = sp_group.device_group if sp_group.world_size > 1 else None
-        return ViduS3DenseBackbone(
-            path=self.checkpoint.backbone,
-            device=self.device,
-            task=self.task,
-            cp_group=cp_group,
-        )
+        with set_current_diffusion_config(self.od_config):
+            return ViduS3DenseBackbone(
+                path=self.checkpoint.backbone,
+                device=self.device,
+                task=self.task,
+                cp_group=cp_group,
+            )
 
     def load_refiner(self) -> nn.Module:
         from .dense_refiner import ViduS3DenseRefiner
@@ -465,12 +478,13 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         # A full Dense INT8 model (6.5-12.9 B) per rank does not fit beside a
         # Pro backbone shard, so the refiner always shards its token sequence
         # over the whole world.
-        return ViduS3DenseRefiner(
-            path=self.checkpoint.refiner,
-            device=self.device,
-            task=self.task,
-            cp_group=get_world_group().device_group,
-        )
+        with set_current_diffusion_config(self.od_config):
+            return ViduS3DenseRefiner(
+                path=self.checkpoint.refiner,
+                device=self.device,
+                task=self.task,
+                cp_group=get_world_group().device_group,
+            )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Trigger lazy loading and drain the (empty) weight iterator."""

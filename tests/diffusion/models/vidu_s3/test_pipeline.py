@@ -1127,3 +1127,181 @@ def test_the_buffered_mp4_is_the_single_mux_of_every_window(with_audio):
         encoder.push(pipeline_vidu_s3.rgb24_frames(video[:, :, start:end]).numpy())
     frames = video[0].permute(1, 2, 3, 0).clamp(-1.0, 1.0).mul(127.5).add(127.5).byte().numpy()
     assert encoder.finish() == mux_video_audio_bytes(frames, audio, fps=24, audio_sample_rate=48_000, crf="18")
+
+
+def test_vidu_s3_default_attention_backend_metadata():
+    from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
+
+    meta = get_diffusion_model_metadata("ViduS3Pipeline")
+    assert meta is not None
+    assert meta.default_attention_backends == ((None, "TORCH_SDPA"),)
+    for major in (None, 8, 9, 10, 11, 12):
+        assert meta.default_attention_backend(major) == "TORCH_SDPA"
+
+
+def test_vidu_s3_attention_layers_use_unified_attention(tmp_path, monkeypatch):
+    from vllm.platforms.interface import DeviceCapability
+
+    from vllm_omni.diffusion.attention.layer import Attention
+    from vllm_omni.diffusion.attention.selector import _cached_get_backend_cls
+    from vllm_omni.diffusion.config import set_current_diffusion_config
+    from vllm_omni.diffusion.models.vidu_s3.dense_backbone import DenseAttention
+    from vllm_omni.diffusion.models.vidu_s3.dense_refiner import RefinerAttention
+    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import MoEAttention
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(
+        type(current_omni_platform),
+        "get_device_capability",
+        classmethod(lambda cls, device_id=0: DeviceCapability(major=9, minor=0)),
+    )
+    _cached_get_backend_cls.cache_clear()
+    od_config = OmniDiffusionConfig(
+        model=str(tmp_path),
+        model_class_name="ViduS3Pipeline",
+    )
+    try:
+        with set_current_diffusion_config(od_config):
+            dense = DenseAttention(64, 4, avatar=True, last=False, quantized=False, dtype=torch.float32)
+            refiner = RefinerAttention(64, 4, avatar=True, quantized=False)
+            moe = MoEAttention(64, 4, reference_embeddings=4, avatar=True, last=False)
+    finally:
+        _cached_get_backend_cls.cache_clear()
+
+    for layer, expected_role in (
+        (dense, "vidu_s3.backbone"),
+        (refiner, "vidu_s3.refiner"),
+        (moe, "vidu_s3.backbone"),
+    ):
+        assert isinstance(layer._attention, Attention)
+        assert layer._attention.skip_sequence_parallel is True
+        assert layer._attention.role == expected_role
+        assert layer._attention.role_category == "self"
+        assert layer._attention.attn_backend.get_name() == "SDPA"
+        layer._attention.parallel_strategy = object()
+        assert layer._attention._get_active_parallel_strategy() is layer._attention._no_parallel_strategy
+
+    q = torch.randn(1, 5, 4, 16)
+    k = torch.randn(1, 7, 4, 16)
+    v = torch.randn(1, 7, 4, 16)
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+    ).transpose(1, 2)
+    assert torch.allclose(dense.attend(q, k, v), expected, atol=1e-5)
+    assert torch.allclose(moe.attend(q, k, v), expected, atol=1e-5)
+
+    q_bhtd = q.transpose(1, 2)
+    k_bhtd = k.transpose(1, 2)
+    v_bhtd = v.transpose(1, 2)
+    expected_refiner = torch.nn.functional.scaled_dot_product_attention(q_bhtd, k_bhtd, v_bhtd).permute(2, 1, 0, 3)
+    refiner_out = refiner.attend(q_bhtd, k_bhtd, v_bhtd)
+    assert refiner_out.shape == expected_refiner.shape
+    assert torch.allclose(refiner_out, expected_refiner, atol=1e-5)
+
+
+def test_vidu_s3_npu_skips_attention_wrapper_and_rejects_custom_attention_config(tmp_path, monkeypatch):
+    from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec
+    from vllm_omni.diffusion.models.vidu_s3.dense_backbone import DenseAttention
+    from vllm_omni.diffusion.models.vidu_s3.dense_refiner import RefinerAttention
+    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import MoEAttention
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
+    dense = DenseAttention(64, 4, avatar=True, last=False, quantized=False, dtype=torch.float32)
+    refiner = RefinerAttention(64, 4, avatar=True, quantized=False)
+    moe = MoEAttention(64, 4, reference_embeddings=4, avatar=True, last=False)
+    assert dense._attention is None
+    assert refiner._attention is None
+    assert moe._attention is None
+
+    root = _make_model_index(tmp_path, variants=("avatar-mini",))
+    with pytest.raises(ValueError, match="Ascend NPU"):
+        ViduS3Pipeline(
+            od_config=OmniDiffusionConfig(
+                model=str(root),
+                model_class_name="ViduS3Pipeline",
+                task_type="avatar",
+                dtype=torch.bfloat16,
+                enforce_eager=True,
+                parallel_config=DiffusionParallelConfig(tensor_parallel_size=1),
+                model_config={"model_variant": "avatar-mini"},
+                diffusion_attention_config=AttentionConfig(default=AttentionSpec(backend="FLASH_ATTN")),
+            )
+        )
+
+
+def test_vidu_s3_lazy_loaders_propagate_diffusion_config(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.config import get_current_diffusion_config
+    from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec
+    from vllm_omni.diffusion.models.vidu_s3 import dense_backbone, dense_refiner, moe_backbone
+    from vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3 import ViduS3Pipeline
+
+    od_config = OmniDiffusionConfig(
+        model=str(tmp_path),
+        diffusion_attention_config=AttentionConfig(default=AttentionSpec(backend="TORCH_SDPA")),
+    )
+    pipe = object.__new__(ViduS3Pipeline)
+    pipe.od_config = od_config
+    pipe.variant = "mini"
+    pipe.task = "avatar"
+    pipe.device = torch.device("cpu")
+    pipe.checkpoint = SimpleNamespace(backbone="bb", refiner="ref")
+
+    seen: list[object] = []
+
+    class _FakeBackbone:
+        def __init__(self, **_kwargs):
+            seen.append(get_current_diffusion_config())
+
+    class _FakeRefiner:
+        def __init__(self, **_kwargs):
+            seen.append(get_current_diffusion_config())
+
+    class _FakeMoEBackbone:
+        def __init__(self, **_kwargs):
+            seen.append(get_current_diffusion_config())
+
+    fake_group = SimpleNamespace(world_size=1, device_group=None)
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3.get_sp_group",
+        lambda: fake_group,
+    )
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3.get_world_group",
+        lambda: fake_group,
+    )
+    monkeypatch.setattr(dense_backbone, "ViduS3DenseBackbone", _FakeBackbone)
+    monkeypatch.setattr(dense_refiner, "ViduS3DenseRefiner", _FakeRefiner)
+    monkeypatch.setattr(moe_backbone, "ViduS3MoEBackbone", _FakeMoEBackbone)
+
+    pipe.load_backbone()
+    pipe.load_refiner()
+    pipe.variant = "pro"
+    pipe.load_backbone()
+    assert seen == [od_config, od_config, od_config]
+
+
+def test_cuda_graph_clone_preserves_namedtuple_and_accepts_callable():
+    from vllm_omni.diffusion.cuda_graph import GraphedForward, _clone_outputs, clone_static, copy_into
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases
+
+    phases = RotaryPhases(torch.ones(4, 8), torch.zeros(4, 8), (16,))
+    static = clone_static({"rope": phases})
+    cloned = _clone_outputs(phases)
+    assert isinstance(static["rope"], RotaryPhases)
+    assert isinstance(cloned, RotaryPhases)
+    assert static["rope"].widths == (16,)
+    assert cloned.widths == (16,)
+    assert static["rope"].cos.data_ptr() != phases.cos.data_ptr()
+    assert cloned.cos.data_ptr() != phases.cos.data_ptr()
+
+    updated = RotaryPhases(torch.full((4, 8), 2.0), torch.full((4, 8), 3.0), (16,))
+    copied = copy_into(static, {"rope": updated})
+    assert copied == 2
+    assert torch.equal(static["rope"].cos, updated.cos)
+    assert torch.equal(static["rope"].sin, updated.sin)
+
+    graphed = GraphedForward(lambda *, x: x + 1, device=torch.device("cpu"))
+    assert graphed.enabled is False
