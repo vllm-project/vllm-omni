@@ -430,12 +430,13 @@ class TestAudioMixin:
 
         response = audio_mixin.create_audio(audio_obj)
 
-        # Should fall back to 'wav'
+        # Should fall back to 'wav' (base64_encode defaults to True on CreateAudio)
         assert response.media_type == "audio/wav"
         assert response.audio_metadata.format == "wav"
-        assert isinstance(response.audio_data, bytes)
-        assert response.audio_data[:4] == b"RIFF"
-        assert response.audio_data[8:12] == b"WAVE"
+        assert isinstance(response.audio_data, str)
+        wav_bytes = base64.b64decode(response.audio_data)
+        assert wav_bytes[:4] == b"RIFF"
+        assert wav_bytes[8:12] == b"WAVE"
         assert "Unsupported response format 'vorbis', defaulting to 'wav'." in caplog.text
 
     def test_mono_audio_preservation(self, audio_mixin):
@@ -449,11 +450,12 @@ class TestAudioMixin:
         assert response.audio_metadata.format == "wav"
         assert response.audio_metadata.channels == 1
         assert response.audio_metadata.frame_count == 24000
-        assert isinstance(response.audio_data, bytes)
-        assert response.audio_data[:4] == b"RIFF"
-        assert response.audio_data[8:12] == b"WAVE"
-        assert int.from_bytes(response.audio_data[22:24], "little") == 1
-        assert len(response.audio_data) == 44 + 24000 * 2
+        assert isinstance(response.audio_data, str)
+        wav_bytes = base64.b64decode(response.audio_data)
+        assert wav_bytes[:4] == b"RIFF"
+        assert wav_bytes[8:12] == b"WAVE"
+        assert int.from_bytes(wav_bytes[22:24], "little") == 1
+        assert len(wav_bytes) == 44 + 24000 * 2
 
     def test_stereo_audio_preservation(self, audio_mixin, mocker: MockerFixture):
         """Test that stereo (2D) audio tensors are processed correctly and preserved."""
