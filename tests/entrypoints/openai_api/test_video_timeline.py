@@ -25,6 +25,7 @@ from vllm_omni.outputs import OmniRequestOutput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 _PROTOCOL = "vllm.video.timeline.v1"
+_AR_ENGINE = "vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine"
 _START = {"type": "session.start", "prompt": "A", "num_frames": 49, "fps": 24}
 
 
@@ -39,7 +40,7 @@ class Engine:
                 final_output_type="video",
                 diffusion_config=SimpleNamespace(
                     model_class_name="HyNomasPipeline",
-                    engine_backend="ar_diffusion",
+                    engine_backend=_AR_ENGINE,
                     step_execution=False,
                     streaming_output=False,
                     custom_pipeline_args={
@@ -191,7 +192,7 @@ async def test_disconnect_aborts_inflight_timeline_tick_before_closing_session()
 @pytest.mark.parametrize("model_class", ["HyNomasPipeline", "HyNomasModularPipeline"])
 @pytest.mark.parametrize(
     ("backend", "runner"),
-    [("ar_diffusion", None), ("default", AR_DIFFUSION_MODEL_RUNNER_CLS)],
+    [(_AR_ENGINE, None), ("default", AR_DIFFUSION_MODEL_RUNNER_CLS)],
     ids=["legacy-backend", "explicit-runner"],
 )
 def test_timeline_client_replaces_received_segment_and_preserves_every_pts(
