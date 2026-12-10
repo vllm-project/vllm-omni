@@ -124,7 +124,9 @@ request for execution.
 
 Failed jobs are terminal too: `GET /v1/videos/{video_id}` returns HTTP 200 with
 `status: failed` and an `error` object. The content route continues to return
-HTTP 422 for failed jobs. Clients migrating from the previous behavior should
+HTTP 422 for failed jobs. The response preserves the stored `error.code` value
+unchanged, whether it is an integer or string.
+Clients migrating from the previous behavior should
 poll the response body's `status` field rather than using the retrieve HTTP
 status as the job failure signal, and read failure details from `error.message`.
 
