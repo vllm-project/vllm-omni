@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-
 """C1/C8 RTF and WER on the ref_audio voice-clone path.
 
 This is the Seed-TTS convention: the reference utterance conditions the voice,
@@ -83,15 +82,32 @@ def synth(ref_text, ref_wav, text):
                         ttfa = time.monotonic() - t0
                     chunks.append(cont)
     gen = time.monotonic() - t0
-    joined = "".join(chunks)
-    raw_b = base64.b64decode(joined + "=" * (-len(joined) % 4)) if joined else b""
+    # Each streamed chunk carries its own WAV header, so measure and merge them
+    # one by one. Concatenating first and opening once would report only the
+    # first chunk's duration (0.84 s of a 2.5 s utterance).
     secs = 0.0
-    try:
-        with wave.open(io.BytesIO(raw_b)) as w:
-            secs = w.getnframes() / float(w.getframerate())
-    except Exception:
-        secs = len(joined) * 3 / 4 / 2 / 24000
-    return {"gen_s": gen, "audio_s": secs, "ttfa_s": ttfa, "wav": raw_b}
+    pcm = bytearray()
+    params = None
+    for chunk in chunks:
+        raw_b = base64.b64decode(chunk + "=" * (-len(chunk) % 4))
+        try:
+            with wave.open(io.BytesIO(raw_b)) as w:
+                if params is None:
+                    params = (w.getnchannels(), w.getsampwidth(), w.getframerate())
+                secs += w.getnframes() / float(w.getframerate())
+                pcm += w.readframes(w.getnframes())
+        except Exception:
+            secs += len(chunk) * 3 / 4 / 2 / 24000
+    merged = b""
+    if params and pcm:
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as out:
+            out.setnchannels(params[0])
+            out.setsampwidth(params[1])
+            out.setframerate(params[2])
+            out.writeframes(bytes(pcm))
+        merged = buf.getvalue()
+    return {"gen_s": gen, "audio_s": secs, "ttfa_s": ttfa, "wav": merged}
 
 
 _WM = None
