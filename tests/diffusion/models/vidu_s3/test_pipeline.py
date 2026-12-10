@@ -11,9 +11,15 @@ indexes, so they need no checkpoint files.
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
+import threading
+import wave
+from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from PIL import Image
@@ -58,22 +64,28 @@ def _batch(tmp_path, *, task, extra_overrides=None, num_frames=None, prompt="A t
         extra = {"image_path": str(image), "audio_path": str(audio)}
     else:
         video = tmp_path / "video.mp4"
-        subprocess.run(
-            [
-                "ffmpeg",
-                "-y",
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                f"color=c=black:s={width}x{height}:r=24:d=1",
-                "-frames:v",
-                "10",
-                str(video),
-            ],
-            check=True,
-        )
+        if shutil.which("ffmpeg") is not None:
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    f"color=c=black:s={width}x{height}:r=24:d=1",
+                    "-frames:v",
+                    "10",
+                    str(video),
+                ],
+                check=True,
+            )
+        else:
+            from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
+
+            frames = np.zeros((10, height, width, 3), dtype=np.uint8)
+            video.write_bytes(mux_video_audio_bytes(frames, None, fps=24.0))
         refs = [tmp_path / "ref1.png", tmp_path / "ref2.png"]
         for r in refs:
             Image.new("RGB", (width, height)).save(r)
@@ -193,7 +205,7 @@ def test_editing_payload_valid(tmp_path):
     assert len(payload["reference_image_paths"]) == 2
     # The pipeline sizes each reference canvas from these, so they must survive
     # the payload as the reference images' own aspect ratios.
-    assert payload["reference_aspects"] == [16 / 9, 16 / 9]
+    assert payload["reference_sizes"] == [(640, 360), (640, 360)]
 
 
 def test_editing_default_frames_cover_the_whole_source(tmp_path):
@@ -517,16 +529,21 @@ def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
     class _VAE:
         def encode(self, pixels, image=False):
             encoded["reference" if image else "source"].append(tuple(pixels.shape))
+            if image:
+                assert pixels.eq(1).all()
             return torch.zeros(1, 4, 1, 2, 2)
 
     monkeypatch.setattr(pipeline, "load_vae", _VAE)
     monkeypatch.setattr(pipeline, "load_backbone", lambda: None)
     monkeypatch.setattr(pipeline, "run_backbone", lambda **kwargs: [])
-    monkeypatch.setattr(pipeline, "refine_and_decode", lambda **kwargs: [torch.zeros(1, 3, 1, 16, 16)])
-    monkeypatch.setattr(pipeline_vidu_s3, "encode_mp4", lambda *args, **kwargs: b"")
+    monkeypatch.setattr(
+        pipeline,
+        "refine_and_decode",
+        lambda **kwargs: kwargs["encoder"].push(np.zeros((1, 64, 64, 3), dtype=np.uint8)),
+    )
 
     portrait = tmp_path / "portrait.png"
-    Image.new("RGB", (480, 640)).save(portrait)
+    Image.new("RGBA", (480, 640), (0, 0, 0, 0)).save(portrait)
     batch = _batch(
         tmp_path,
         task="editing",
@@ -534,7 +551,579 @@ def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
     )
     pipeline.run(build_payload(batch, "editing"), _Group(0, {}))
 
-    # Preset 384 at the 640x360 source is 512x288 for the eight frames plus the
-    # VAE grid padding frame; the 3:4 reference is one 336x448 image.
     assert encoded["source"] == [(1, 3, 9, 288, 512)]
-    assert encoded["reference"] == [(1, 3, 1, 448, 336)]
+    assert encoded["reference"] == [(1, 3, 1, 432, 320)]
+
+
+@dataclass(frozen=True)
+class _DeviceDouble:
+    type: str
+    index: int | None = None
+
+
+@dataclass(frozen=True)
+class _TensorDouble:
+    device: _DeviceDouble
+    is_cuda: bool = False
+
+
+def test_gpu_device_and_collective_helpers_support_cuda_and_musa(monkeypatch):
+    from vllm_omni.diffusion.models.vidu_s3.utils import (
+        is_gpu_collective_backend,
+        is_gpu_device,
+        is_gpu_tensor,
+        resolve_gpu_device,
+    )
+
+    assert is_gpu_device(_DeviceDouble("cuda"))
+    assert is_gpu_device(_DeviceDouble("musa"))
+    assert not is_gpu_device(torch.device("cpu"))
+    assert is_gpu_tensor(_TensorDouble(_DeviceDouble("musa", 0)))
+    assert not is_gpu_tensor(torch.zeros(2, 2, device="cpu"))
+
+    assert is_gpu_collective_backend("nccl")
+    assert is_gpu_collective_backend("mccl")
+    assert not is_gpu_collective_backend("gloo")
+
+    class _FakeMusaPlatform:
+        @staticmethod
+        def get_torch_device(index: int | None = None) -> _DeviceDouble:
+            return _DeviceDouble("musa", index)
+
+    monkeypatch.setattr("vllm_omni.diffusion.models.vidu_s3.utils.current_omni_platform", _FakeMusaPlatform())
+    assert resolve_gpu_device(2) == _DeviceDouble("musa", 2)
+    assert resolve_gpu_device(None) == _DeviceDouble("musa")
+    assert resolve_gpu_device(None, default="cpu") == torch.device("cpu")
+    assert resolve_gpu_device(torch.device("cuda", 1)) == torch.device("cuda", 1)
+
+
+def test_rope_accepts_musa_device_and_rejects_cpu():
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import temporal_rotary, video_rotary
+    from vllm_omni.diffusion.models.vidu_s3.utils import is_gpu_device
+
+    with pytest.raises(ValueError, match="GPU device"):
+        video_rotary([(1, 2, 2)], 0, 64, torch.device("cpu"), mode="exp2")
+    with pytest.raises(ValueError, match="GPU device"):
+        temporal_rotary(0, 4, 16, torch.device("cpu"), mode="exp2")
+    assert is_gpu_device(_DeviceDouble("musa", 0))
+
+
+@pytest.mark.parametrize(
+    ("capability", "m", "n", "expected"),
+    [
+        ((8, 9), 64, 4096, (16, 64, 64, 4, 2)),
+        ((8, 9), 2048, 4096, (64, 128, 64, 4, 2)),
+        ((8, 9), 8192, 4096, (128, 128, 64, 8, 2)),
+        ((9, 0), 64, 4096, (16, 64, 64, 4, 3)),
+        ((9, 0), 8192, 4096, (64, 128, 64, 4, 3)),
+    ],
+)
+def test_int8_tile_follows_the_product_size_and_the_card(monkeypatch, capability, m, n, expected):
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
+    assert gemm._int8_tile(m, n, 64, torch.device("cuda", 0)) == expected
+    assert gemm._int8_tile(m, n, 64, _DeviceDouble("musa", 0)) == (16, 128, 64, 4, 1)
+
+
+def test_editing_probe_and_load_video_fallback_to_pyav_without_ffmpeg(tmp_path, monkeypatch):
+    pytest.importorskip("av")
+    from vllm_omni.diffusion.models.vidu_s3.conditioning import load_video, probe_editing_source
+    from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
+
+    video_path = tmp_path / "synthetic_24fps.mp4"
+    raw_frames = np.zeros((10, 360, 640, 3), dtype=np.uint8)
+    for idx in range(10):
+        raw_frames[idx, :, :, 0] = idx * 20
+        raw_frames[idx, :, :, 1] = 100
+    video_path.write_bytes(mux_video_audio_bytes(raw_frames, None, fps=24.0))
+
+    has_ffmpeg = shutil.which("ffmpeg") is not None
+    if has_ffmpeg:
+        ref_w, ref_h, ref_n = probe_editing_source(video_path, None)
+        ref_tensor = load_video(video_path, (320, 180), ref_n, (ref_w, ref_h))
+
+    real_which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda cmd: None if cmd == "ffmpeg" else real_which(cmd))
+
+    av_w, av_h, av_n = probe_editing_source(video_path, None)
+    av_tensor = load_video(video_path, (320, 180), av_n, (av_w, av_h))
+
+    assert (av_w, av_h, av_n) == (640, 360, 10)
+    assert av_tensor.shape == (1, 3, 10, 180, 320)
+    if has_ffmpeg:
+        assert (ref_w, ref_h, ref_n) == (640, 360, 10)
+        assert torch.allclose(av_tensor, ref_tensor, atol=2e-2)
+
+    corrupt_path = tmp_path / "corrupt.mp4"
+    corrupt_path.write_bytes(b"not-a-valid-mp4")
+    with pytest.raises(OSError, match="Could not open Editing source video"):
+        probe_editing_source(corrupt_path, None)
+
+    audio_only = tmp_path / "audio_only.wav"
+    with wave.open(str(audio_only), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(48_000)
+        wf.writeframes(b"\x00\x00" * 4800)
+    with pytest.raises(OSError, match="no video stream"):
+        probe_editing_source(audio_only, None)
+
+
+def test_t5_gemma_attention_cpu_falls_back_to_forward_native(monkeypatch):
+    from vllm_omni.diffusion.models.t5_encoder import t5_gemma_encoder
+
+    called = {"native": 0, "oot": 0}
+
+    class _FakeRotary(torch.nn.Module):
+        def forward_native(self, positions, q, k):
+            called["native"] += 1
+            return q, k
+
+        def forward(self, positions, q, k):
+            called["oot"] += 1
+            raise NotImplementedError("PrivateUse1 rotary custom op does not accept CPU tensors")
+
+    monkeypatch.setattr(t5_gemma_encoder, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(t5_gemma_encoder, "get_rope", lambda *args, **kwargs: _FakeRotary())
+
+    class _PlainQKV(torch.nn.Module):
+        def __init__(self, hidden_size, head_size, total_num_heads, total_num_kv_heads, bias=False):
+            super().__init__()
+            out = (total_num_heads + 2 * total_num_kv_heads) * head_size
+            self.proj = torch.nn.Linear(hidden_size, out, bias=bias)
+
+        def forward(self, x):
+            return self.proj(x), None
+
+    class _PlainRow(torch.nn.Module):
+        def __init__(self, input_size, output_size, bias=False, input_is_parallel=True):
+            del input_is_parallel
+            super().__init__()
+            self.proj = torch.nn.Linear(input_size, output_size, bias=bias)
+
+        def forward(self, x):
+            return self.proj(x), None
+
+    monkeypatch.setattr(t5_gemma_encoder, "QKVParallelLinear", _PlainQKV)
+    monkeypatch.setattr(t5_gemma_encoder, "RowParallelLinear", _PlainRow)
+
+    attn = t5_gemma_encoder.T5GemmaAttention(
+        hidden_size=32,
+        num_heads=2,
+        num_kv_heads=1,
+        head_dim=16,
+        max_position_embeddings=64,
+        rope_theta=10000.0,
+    )
+    x = torch.randn(1, 5, 32)
+    pos = torch.arange(5).unsqueeze(0)
+    out = attn(pos, x)
+    assert out.shape == (1, 5, 32)
+    assert called == {"native": 1, "oot": 0}
+
+
+def test_validate_export_accepts_gemm_backend_metadata(tmp_path):
+    from vllm_omni.diffusion.models.vidu_s3.weights import validate_export
+
+    directory = tmp_path / "editing-mini" / "backbone" / "quantized"
+    directory.mkdir(parents=True)
+    (directory / "model.safetensors").write_bytes(b"weights")
+    (directory / "config.json").write_text('{"task": "editing", "gemm_backend": "int8"}')
+    (directory / "export_manifest.json").write_text(
+        '{"task": "editing", "kind": "mini", "gemm_backend": "int8", "shards": ["model.safetensors"]}'
+    )
+    validate_export(directory, "editing", "mini")
+
+    (directory / "config.json").write_text('{"task": "editing", "gemm_backend": "w4a8"}')
+    with pytest.raises(ValueError, match="expected editing mini int8 weights"):
+        validate_export(directory, "editing", "mini")
+
+
+@pytest.mark.parametrize(
+    ("variant", "parallel", "resident"),
+    [
+        ("avatar-mini", None, None),
+        ("avatar-pro", DiffusionParallelConfig(tensor_parallel_size=4), False),
+    ],
+)
+def test_residency_default_follows_the_variant(tmp_path, variant, parallel, resident):
+    pipeline = ViduS3Pipeline(od_config=_config_for(tmp_path, variant, parallel))
+    assert pipeline.keep_models_resident is resident
+
+
+def test_pipeline_rejects_a_non_boolean_residency_option(od_config):
+    od_config.model_config["keep_models_resident"] = "yes"
+    with pytest.raises(ValueError, match="keep_models_resident must be a boolean"):
+        ViduS3Pipeline(od_config=od_config)
+
+
+class _Stage:
+    def __init__(self) -> None:
+        self.resets = 0
+
+    def reset(self) -> None:
+        self.resets += 1
+
+    reset_causal_state = reset
+
+
+def _pipeline_with_stage_doubles(od_config, monkeypatch, *, resident: bool, by_default: bool = False):
+    od_config.model_config["keep_models_resident"] = resident
+    pipeline = ViduS3Pipeline(od_config=od_config)
+    pipeline.resident_by_default = by_default
+    built: list[_Stage] = []
+
+    def load() -> _Stage:
+        built.append(_Stage())
+        return built[-1]
+
+    for loader in ("load_vae", "load_backbone", "load_refiner"):
+        monkeypatch.setattr(pipeline, loader, load)
+    return pipeline, built
+
+
+@pytest.mark.parametrize(("name", "other"), [("vae", "backbone"), ("backbone", "refiner"), ("refiner", "vae")])
+def test_a_resident_stage_model_is_built_once_and_reset_for_each_use(od_config, monkeypatch, name, other):
+    pipeline, built = _pipeline_with_stage_doubles(od_config, monkeypatch, resident=True)
+    first = pipeline.stage_model(name)
+    assert pipeline.stage_model(name) is first
+    assert pipeline.stage_model(other) is not first
+    assert len(built) == 2
+    assert first.resets == 1
+
+
+def test_stage_models_are_rebuilt_without_residency(od_config, monkeypatch):
+    pipeline, built = _pipeline_with_stage_doubles(od_config, monkeypatch, resident=False)
+    assert pipeline.stage_model("backbone") is not pipeline.stage_model("backbone")
+    assert len(built) == 2
+    assert pipeline.resident_models == {}
+
+
+@pytest.mark.parametrize(
+    ("error", "by_default", "resident_after"),
+    [
+        (torch.OutOfMemoryError("CUDA out of memory"), True, False),
+        (RuntimeError("cuDNN error: out of memory"), True, False),
+        (torch.OutOfMemoryError("CUDA out of memory"), False, True),
+        (ValueError("bad window"), True, True),
+    ],
+)
+def test_a_failed_request_drops_resident_models_and_out_of_memory_ends_default_residency(
+    od_config, monkeypatch, error, by_default, resident_after
+):
+    pipeline, _ = _pipeline_with_stage_doubles(od_config, monkeypatch, resident=True, by_default=by_default)
+    pipeline.stage_model("backbone")
+
+    def fail(payload, group):
+        pipeline.stage_model("refiner")
+        raise error
+
+    monkeypatch.setattr(pipeline, "ensure_loaded", lambda: None)
+    monkeypatch.setattr(pipeline, "run", fail)
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: None)
+    monkeypatch.setattr(pipeline_vidu_s3, "run_on_rank_zero", lambda group, compute, client_error: {})
+    with pytest.raises(RuntimeError, match="Vidu S3 inference failed"):
+        pipeline.forward(SimpleNamespace(is_dummy_run=lambda: False))
+    assert pipeline.resident_models == {}
+    assert pipeline.keep_models_resident is resident_after
+
+
+@pytest.mark.parametrize(
+    ("error", "kept"),
+    [(ValueError("Editing accepts one static prompt segment"), True), (torch.OutOfMemoryError("out of memory"), False)],
+)
+def test_a_failure_before_any_stage_keeps_resident_models_unless_memory_ran_out(od_config, monkeypatch, error, kept):
+    pipeline, _ = _pipeline_with_stage_doubles(od_config, monkeypatch, resident=True, by_default=True)
+    backbone = pipeline.stage_model("backbone")
+
+    def reject(payload, group):
+        raise error
+
+    monkeypatch.setattr(pipeline, "ensure_loaded", lambda: None)
+    monkeypatch.setattr(pipeline, "run", reject)
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: None)
+    monkeypatch.setattr(pipeline_vidu_s3, "run_on_rank_zero", lambda group, compute, client_error: {})
+    with pytest.raises(RuntimeError, match="Vidu S3 inference failed"):
+        pipeline.forward(SimpleNamespace(is_dummy_run=lambda: False))
+    assert pipeline.resident_models == ({"backbone": backbone} if kept else {})
+    assert pipeline.keep_models_resident is kept
+
+
+def _vote(od_config, monkeypatch, world_size, peers_fit, fits, wan_vae_path=lambda: Path("vae.pth")):
+    pipeline = ViduS3Pipeline(od_config=od_config)
+    pipeline.device = SimpleNamespace(type="cuda")
+    monkeypatch.setattr(pipeline, "wan_vae_path", wan_vae_path)
+    make_tensor = torch.tensor
+    monkeypatch.setattr(pipeline_vidu_s3.torch, "tensor", lambda values, device=None: make_tensor(values))
+    monkeypatch.setattr(pipeline_vidu_s3, "models_fit_resident", fits)
+    votes = []
+
+    def all_reduce(local, op):
+        votes.append((int(local.item()), op))
+        return torch.minimum(local, torch.tensor([peers_fit]))
+
+    group = SimpleNamespace(world_size=world_size, all_reduce=all_reduce)
+    return pipeline.agree_on_residency(group), votes
+
+
+@pytest.mark.parametrize(("world_size", "peers_fit", "resident"), [(1, 0, True), (4, 1, True), (4, 0, False)])
+def test_residency_default_needs_room_on_every_rank(od_config, monkeypatch, world_size, peers_fit, resident):
+    agreed, votes = _vote(od_config, monkeypatch, world_size, peers_fit, lambda checkpoint, device, vae: True)
+    assert agreed is resident
+    assert votes == ([] if world_size == 1 else [(1, torch.distributed.ReduceOp.MIN)])
+
+
+def _raise(error: Exception):
+    def fail(*args):
+        raise error
+
+    return fail
+
+
+@pytest.mark.parametrize(
+    ("fits", "wan_vae_path"),
+    [
+        (_raise(OSError("export manifest missing")), lambda: Path("vae.pth")),
+        (lambda checkpoint, device, vae: True, _raise(RuntimeError("Hub download of Wan2.2_VAE.pth failed"))),
+    ],
+    ids=["measurement", "hub-download"],
+)
+def test_a_rank_that_cannot_measure_its_room_still_votes(od_config, monkeypatch, fits, wan_vae_path):
+    agreed, votes = _vote(od_config, monkeypatch, 4, 1, fits, wan_vae_path)
+    assert agreed is False
+    assert votes == [(0, torch.distributed.ReduceOp.MIN)]
+
+
+def test_residency_default_skips_the_collective_off_cuda(od_config, monkeypatch):
+    pipeline = ViduS3Pipeline(od_config=od_config)
+    pipeline.device = torch.device("cpu")
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("no collective off CUDA")
+
+    monkeypatch.setattr(pipeline_vidu_s3, "models_fit_resident", unexpected)
+    assert pipeline.agree_on_residency(SimpleNamespace(world_size=4, all_reduce=unexpected)) is False
+
+
+def test_default_residency_is_agreed_on_the_first_request(od_config, monkeypatch):
+    pipeline = ViduS3Pipeline(od_config=od_config)
+    agreed = []
+
+    def agree(group) -> bool:
+        agreed.append(group)
+        return True
+
+    monkeypatch.setattr(pipeline, "ensure_loaded", lambda: None)
+    monkeypatch.setattr(pipeline, "agree_on_residency", agree)
+    monkeypatch.setattr(pipeline, "run", lambda payload, group: (b"mp4", None))
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: "world")
+    monkeypatch.setattr(pipeline_vidu_s3, "run_on_rank_zero", lambda group, compute, client_error: {})
+    assert pipeline.keep_models_resident is None
+    for _ in range(2):
+        pipeline.forward(SimpleNamespace(is_dummy_run=lambda: False))
+    assert pipeline.keep_models_resident is True
+    assert agreed == ["world"]
+
+
+@pytest.mark.parametrize(("device", "free", "fits"), [("cuda", 25, True), ("cuda", 24, False), ("cpu", 25, False)])
+def test_models_fit_resident_compares_free_memory_with_the_weights(tmp_path, monkeypatch, device, free, fits):
+    sizes = {"backbone": 5, "refiner": 7}
+    for name, size in sizes.items():
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "model.safetensors").write_bytes(bytes(size))
+        (tmp_path / name / "export_manifest.json").write_text('{"shards": ["model.safetensors"]}')
+    (tmp_path / "vae.pth").write_bytes(bytes(3))
+    checkpoint = SimpleNamespace(backbone=tmp_path / "backbone", refiner=tmp_path / "refiner")
+    monkeypatch.setattr(pipeline_vidu_s3, "RESIDENT_WORKING_BYTES", 10)
+    monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", SimpleNamespace(get_free_memory=lambda device: free))
+    assert pipeline_vidu_s3.models_fit_resident(checkpoint, SimpleNamespace(type=device), tmp_path / "vae.pth") is fits
+
+
+class _RefinerDouble:
+    def reset(self) -> None:
+        pass
+
+    def infer(self, request):
+        return request.video_latent
+
+
+class _CollectiveVAE:
+    """VAE double whose calls are collectives: every rank must make each one."""
+
+    def __init__(self, barrier: threading.Barrier) -> None:
+        self.barrier = barrier
+
+    def reset(self) -> None:
+        pass
+
+    def decode_chunk(self, latent):
+        self.barrier.wait()
+        return torch.zeros(1, 3, 4, 16, 16)
+
+    def encode(self, pixels, image=False):
+        self.barrier.wait()
+        return torch.zeros(1, 4, 1, 2, 2)
+
+
+class _EncoderDouble:
+    """Records the calls the pipeline makes; the real encoder's abort after finish is a no-op."""
+
+    def __init__(self, fail_on: int | None = None, **settings) -> None:
+        self.fail_on = fail_on
+        self.pushed = 0
+        self.calls: list[str] = []
+
+    def push(self, frames) -> None:
+        self.calls.append("push")
+        self.pushed += 1
+        if self.pushed - 1 == self.fail_on:
+            raise RuntimeError("encoder worker failed")
+
+    def finish(self) -> bytes:
+        self.calls.append("finish")
+        return b"mp4"
+
+    def abort(self) -> None:
+        self.calls.append("abort")
+
+
+def _two_ranks(tmp_path, monkeypatch, barrier):
+    pipelines = []
+    for rank in range(2):
+        (tmp_path / str(rank)).mkdir()
+        pipeline = ViduS3Pipeline(od_config=_config_for(tmp_path / str(rank), "editing-mini"))
+        pipeline.device = torch.device("cpu")
+        monkeypatch.setattr(pipeline, "load_refiner", _RefinerDouble)
+        monkeypatch.setattr(pipeline, "load_vae", lambda: _CollectiveVAE(barrier))
+        pipelines.append(pipeline)
+    return pipelines
+
+
+def _on_two_ranks(run):
+    """Run ``run(rank)`` on two threads; return each rank's result and error."""
+    results: list[object] = [None, None]
+    errors: list[BaseException | None] = [None, None]
+
+    def call(rank: int) -> None:
+        try:
+            results[rank] = run(rank)
+        except BaseException as error:
+            errors[rank] = error
+
+    threads = [threading.Thread(target=call, args=(rank,)) for rank in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert not any(thread.is_alive() for thread in threads)
+    return results, errors
+
+
+def _rollout(output_rank: bool):
+    return pipeline_vidu_s3._ViduS3Rollout(
+        seed=0,
+        num_frames=12,
+        duration=0.5,
+        cond=torch.zeros(1, 4, 1, 1, 1),
+        prompt_embeds=[],
+        prompt_masks=[],
+        prompt_starts=[],
+        output_rank=output_rank,
+    )
+
+
+def test_an_encoder_failure_on_the_output_rank_waits_for_the_last_collective(tmp_path, monkeypatch):
+    barrier = threading.Barrier(2, timeout=5)
+    pipelines = _two_ranks(tmp_path, monkeypatch, barrier)
+
+    def refine(encoder):
+        return lambda rank: pipelines[rank].refine_and_decode(
+            windows=[torch.zeros(1, 4, 1, 2, 2) for _ in range(3)],
+            rollout=_rollout(rank == 0),
+            encoder=encoder if rank == 0 else None,
+        )
+
+    failing = _EncoderDouble(fail_on=0)
+    _, errors = _on_two_ranks(refine(failing))
+    assert str(errors[0]) == "encoder worker failed"
+    assert errors[1] is None
+    assert failing.pushed == 1
+    assert not barrier.broken
+
+    working = _EncoderDouble()
+    assert _on_two_ranks(refine(working))[1] == [None, None]
+    assert working.pushed == 3
+
+
+@pytest.mark.parametrize("starts", [True, False])
+def test_an_encoder_that_fails_to_start_waits_for_the_last_collective(tmp_path, monkeypatch, starts):
+    barrier = threading.Barrier(2, timeout=5)
+    pipelines = _two_ranks(tmp_path, monkeypatch, barrier)
+    encoders: list[_EncoderDouble] = []
+
+    def start_encoder(**settings):
+        if not starts:
+            raise RuntimeError("can't start new thread")
+        encoders.append(_EncoderDouble(**settings))
+        return encoders[-1]
+
+    monkeypatch.setattr(pipeline_vidu_s3, "ChunkedMP4Encoder", start_encoder)
+    results, errors = _on_two_ranks(
+        lambda rank: pipelines[rank].refine_to_mp4(
+            windows=[torch.zeros(1, 4, 1, 2, 2) for _ in range(3)],
+            rollout=_rollout(rank == 0),
+        )
+    )
+    assert not barrier.broken
+    assert errors[1] is None and results[1] is None
+    if starts:
+        assert results[0] == b"mp4" and errors[0] is None
+        assert encoders[0].calls == ["push", "push", "push", "finish", "abort"]
+    else:
+        assert str(errors[0]) == "can't start new thread"
+
+
+@pytest.mark.parametrize(
+    ("device", "ascend_avatar_fast", "streams"),
+    [("cuda", False, True), ("npu", False, False), ("npu", True, True)],
+)
+def test_ascend_streams_the_mp4_only_on_the_accelerated_avatar_path(
+    tmp_path, monkeypatch, device, ascend_avatar_fast, streams
+):
+    pipeline = ViduS3Pipeline(od_config=_config_for(tmp_path, "editing-mini"))
+    pipeline.device = SimpleNamespace(type=device)
+    pipeline.ascend_avatar_fast = ascend_avatar_fast
+    built: list[tuple[str, int | None, int | None]] = []
+
+    def encoder(kind: str):
+        def build(**settings):
+            built.append((kind, settings.get("width"), settings.get("height")))
+            return _EncoderDouble()
+
+        return build
+
+    monkeypatch.setattr(pipeline_vidu_s3, "ChunkedMP4Encoder", encoder("chunked"))
+    monkeypatch.setattr(pipeline_vidu_s3, "BufferedMP4Encoder", encoder("buffered"))
+    monkeypatch.setattr(pipeline, "refine_and_decode", lambda **kwargs: None)
+    rollout = _rollout(True)
+    rollout.cond = torch.zeros(1, 4, 1, 2, 3)
+    assert pipeline.refine_to_mp4(windows=[], rollout=rollout) == b"mp4"
+    assert built == [("chunked", 96, 64) if streams else ("buffered", None, None)]
+
+
+@pytest.mark.parametrize("with_audio", [False, True])
+def test_the_buffered_mp4_is_the_single_mux_of_every_window(with_audio):
+    pytest.importorskip("av")
+    from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
+
+    generator = torch.Generator().manual_seed(0)
+    video = torch.rand((1, 3, 13, 32, 48), generator=generator) * 2.4 - 1.2
+    audio = (torch.rand((2, 26_000), generator=generator) - 0.5).numpy() if with_audio else None
+    encoder = pipeline_vidu_s3.BufferedMP4Encoder(
+        fps=24, crf="18", audio_waveform=audio, audio_sample_rate=48_000 if with_audio else None
+    )
+    for start, end in ((0, 1), (1, 7), (7, 13)):
+        encoder.push(pipeline_vidu_s3.rgb24_frames(video[:, :, start:end]).numpy())
+    frames = video[0].permute(1, 2, 3, 0).clamp(-1.0, 1.0).mul(127.5).add(127.5).byte().numpy()
+    assert encoder.finish() == mux_video_audio_bytes(frames, audio, fps=24, audio_sample_rate=48_000, crf="18")

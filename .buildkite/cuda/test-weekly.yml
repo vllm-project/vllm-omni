@@ -335,6 +335,7 @@ steps:
               --ignore=tests/e2e/online_serving/test_cosyvoice3_tts_expansion.py \
               --ignore=tests/e2e/online_serving/test_higgs_audio_v3.py \
               --ignore=tests/e2e/online_serving/test_minimax_music3.py \
+              --ignore=tests/e2e/online_serving/test_kimi_audio.py \
               --run-level "full_model" || failed=1
             exit $$failed
         mirror_hardwares: h100_1
@@ -775,24 +776,100 @@ steps:
           - pytest -s -v tests/e2e/online_serving/test_qwen_image.py -m 'slow and diffusion and cuda' --run-level 'advanced_model'
         mirror_hardwares: h100_1
 
-      # HunyuanVideo-1.5 and LingBot-Video functional cases moved out of CUDA
-      # ready/merge. Each model is one weekly job at --run-level full_model,
-      # which loads real weights (same deploy path as advanced_model: strip
-      # load_format dummy, do not swap in a tiny model). The pytest grade on
-      # these cases stays slow, so the -m filter does not collect nightly
-      # full_model rows. Those rows stay on CUDA, AMD, and NPU nightly.
-      - label: "Diffusion · HunyuanVideo-1.5 Test"
+      # Kimi-Audio and Chatterbox Turbo/Original function cases moved off CUDA
+      # Merge. --run-level full_model loads real weights (same path as the old
+      # advanced_model jobs) and does not select tests. Ready still runs
+      # Chatterbox test_text_to_audio_001 at core_model. CUDA nightly and AMD
+      # nightly keep Chatterbox expansion (full_model). No NPU job selected
+      # these files.
+      #
+      # Timeout: Merge already used real weights. Passed job walls were 5.1 min
+      # for Kimi-Audio (build 21112) and 15.0 / 20.7 min for Chatterbox (builds
+      # 21332 and 21842). Sibling weekly TTS jobs are 90 minutes because they
+      # sweep several models. 40 and 60 minutes keep those real-weight budgets
+      # and drop the tighter inner timeout 30m / 55m caps.
+      - label: "TTS · Kimi-Audio Test"
+        source_file_dependencies: tts_kimi_audio_function
         timeout_in_minutes: 40
         commands:
-          - export VLLM_IMAGE_FETCH_TIMEOUT=60
-          - pytest -s -v tests/e2e/online_serving/test_hunyuan_video_15_expansion.py -m 'slow and cuda and diffusion' --run-level 'full_model'
+          - export VLLM_ALLOW_LONG_MAX_MODEL_LEN="1"
+          - export VLLM_USE_DEEP_GEMM="0"
+          - export VLLM_MOE_USE_DEEP_GEMM="0"
+          - pytest -s -v tests/e2e/online_serving/test_kimi_audio.py -m "slow and cuda and H100 and tts and cards_1" --run-level "full_model"
         mirror_hardwares: h100_1
 
-      - label: "Diffusion · LingBot-Video Test"
+      - label: "TTS · Chatterbox Turbo and Original Test"
+        source_file_dependencies: tts_chatterbox_function
+        timeout_in_minutes: 60
+        commands:
+          - export VLLM_ALLOW_LONG_MAX_MODEL_LEN="1"
+          - export VLLM_USE_DEEP_GEMM="0"
+          - export VLLM_MOE_USE_DEEP_GEMM="0"
+          - pytest -s -v tests/e2e/online_serving/test_chatterbox.py tests/e2e/offline_inference/test_chatterbox.py -m "slow and cuda and L4 and tts and cards_1" --run-level "full_model"
+        mirror_hardwares: l4_1
+
+      # HunyuanVideo-1.5 and LingBot-Video function cases are slow.
+      # --run-level full_model loads real weights (same deploy path as
+      # advanced_model: strip load_format dummy, do not swap in a tiny model)
+      # and does not select tests. cards_1 and cards_2 are separate H100 jobs
+      # so the 2-GPU row is not collected onto a 1-GPU agent. LingBot World
+      # stays full_model on CUDA nightly. NPU nightly still uses -m "npu and A2".
+      # AMD nightly keeps its node-pinned MI325 jobs with the slow grade.
+      #
+      # Timeout: CUDA nightly HunyuanVideo-1.5 Function Test passed in 5:41
+      # pytest / ~6.3 min wall (build 21836) and ~9.0 min wall (build 21782)
+      # for default + CacheDiT layerwise + TP2. CPU offload has no separate
+      # measured wall and previously had a 40-minute budget, so the 1-GPU
+      # job is 60 minutes. The TP2 row alone was one short restart inside
+      # that job, so the 2-GPU job stays at 40 minutes.
+      - label: "Diffusion · HunyuanVideo-1.5 Test"
+        timeout_in_minutes: 60
+        commands:
+          - export VLLM_IMAGE_FETCH_TIMEOUT=60
+          - pytest -s -v tests/e2e/online_serving/test_hunyuan_video_15_expansion.py -m 'slow and cuda and diffusion and cards_1' --run-level 'full_model'
+        mirror_hardwares: h100_1
+
+      - label: "Diffusion · HunyuanVideo-1.5 Test · 2-GPU"
         timeout_in_minutes: 40
         commands:
           - export VLLM_IMAGE_FETCH_TIMEOUT=60
-          - pytest -s -v tests/e2e/online_serving/test_lingbot_video.py -m 'slow and cuda and diffusion' --run-level 'full_model'
+          - pytest -s -v tests/e2e/online_serving/test_hunyuan_video_15_expansion.py -m 'slow and cuda and diffusion and cards_2' --run-level 'full_model'
+        mirror_hardwares: h100_2
+
+      # Dense baseline (T2I, T2V+TI2V) and dense expansion (cfg-off, batch CFG)
+      # share one robbyant/lingbot-video-dense-1.3b cold start: one module and
+      # equal OmniServerParams. cards_1 keeps a future multi-GPU row off this
+      # agent. MoE and offload stay on the job below.
+      #
+      # Timeout: there is no measured wall for this combined job. Nightly
+      # expansion, both cases including that file's cold start, was 2.8 min
+      # (build 21836) and 6.3 min (build 21782). Dense smokes are the short
+      # step-2 cases and were not timed together with expansion. Sibling H100
+      # full_model diffusion jobs budget 60 and 90. 60 minutes covers one
+      # dense cold start plus the four cases; the 90-minute MoE budget was
+      # sized for a 30B cold start.
+      - label: "Diffusion · LingBot-Video Test"
+        timeout_in_minutes: 60
+        commands:
+          - export VLLM_IMAGE_FETCH_TIMEOUT=60
+          - pytest -s -v tests/e2e/online_serving/test_lingbot_video.py -m 'slow and cuda and diffusion and cards_1' --run-level 'full_model'
+        mirror_hardwares: h100_1
+
+      # MoE 30B modes plus layerwise and CPU offload. Do not fold these into
+      # the dense job: nightly MoE cold start was 13.1 min (build 21836) and
+      # 19.7 min (build 21782), and the four MoE cases were about 17 and 24
+      # minutes. The parent LingBot function job, with World skipped, reached
+      # 20:12 and 30:43. Sibling H100 full_model diffusion jobs budget 90.
+      - label: "Diffusion · LingBot-Video MoE Test"
+        timeout_in_minutes: 90
+        commands:
+          - export VLLM_IMAGE_FETCH_TIMEOUT=60
+          - >-
+            pytest -s -v
+            tests/e2e/online_serving/test_lingbot_video_moe.py
+            tests/e2e/online_serving/test_lingbot_video_offload.py
+            -m 'slow and cuda and diffusion and cards_1'
+            --run-level 'full_model'
         mirror_hardwares: h100_1
 
       - label: ":full_moon: Diffusion X2I(&A&T) · Function Test with H100 · Single-GPU"

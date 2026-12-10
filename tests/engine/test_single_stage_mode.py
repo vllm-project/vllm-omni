@@ -1804,6 +1804,9 @@ class TestLaunchOmniCoreEngines:
         assert manager_kwargs["start_index"] == 3
         assert manager_kwargs["local_start_index"] == 0
         assert manager_kwargs["handshake_address"] == "tcp://127.0.0.1:26001"
+        # Upstream CoreEngineProcManager takes collect_stats since vLLM v0.35.
+        assert manager_kwargs["collect_stats"] is False
+        assert "log_stats" not in manager_kwargs
 
     def test_registers_stage_with_coordinator_when_started(self, mocker: MockerFixture):
         parallel_config = mocker.Mock(

@@ -2067,6 +2067,10 @@ class MiniMaxH3Pipeline(
         if text_encoder_tp_size == 1:
             return _SingleRankEncoderGroup(rank=self._dit_rank)
         ranks = list(range(text_encoder_tp_size))
+        if self._dit_rank >= text_encoder_tp_size:
+            torch.distributed.new_group(ranks, backend=current_omni_platform.dist_backend)
+            torch.distributed.new_group(ranks, backend="gloo")
+            return _SingleRankEncoderGroup(rank=self._dit_rank)
         return init_world_group(
             ranks=ranks,
             local_rank=envs.LOCAL_RANK,

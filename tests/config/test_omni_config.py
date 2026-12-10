@@ -1114,7 +1114,7 @@ def test_minicpmo_two_card_npu_routing_reaches_engine_args(monkeypatch):
 
     monkeypatch.setattr(current_omni_platform, "device_name", "npu")
     monkeypatch.setattr(stage_init_utils, "resolve_worker_cls", lambda engine_args: None)
-    stage = _from_pipeline_key("minicpmo_4_5", deploy_config_path="minicpmo_4_5_2gpu").stage_by_id(2)
+    stage = _from_pipeline_key("minicpmo_4_5", deploy_config_path="minicpmo_4_5_2device").stage_by_id(2)
     engine_args = build_engine_args_dict_from_omni_stage_config(stage, model="test-model")
     assert engine_args["additional_config"] == stage.runtime_config.additional_config
     assert engine_args["additional_config"]["minicpmo_vocoder_replica_route"] == "adaptive_secondary"
@@ -1615,9 +1615,11 @@ def test_qwen3_omni_default_cuda_projects_one_replica_per_stage(monkeypatch):
     assert extra["codec_chunk_ramp"] is None
     assert extra["talker_first_audio"] is False
     assert extra["codec_state_slots"] == 32
+    assert extra["codec_time_major_conv"] is True
     assert extra["talker_text_projection_cache"] is True
     assert extra["code_predictor_fused_seeded_uniforms"] is True
-    assert thinker_args["gpu_memory_utilization"] == 0.90
+    # dev/vllm-align raises the CUDA Thinker budget to 0.92 (default stays 0.9).
+    assert thinker_args["gpu_memory_utilization"] == 0.92
 
 
 def test_qwen3_omni_cuda_connector_overlay(tmp_path):
@@ -1649,6 +1651,7 @@ def test_qwen3_omni_default_keeps_throughput_settings_cuda_only(platform):
     assert extra["talker_first_audio"] is True
     assert not deploy.cuda_mps
     assert "codec_state_slots" not in extra
+    assert "codec_time_major_conv" not in extra
     assert "code_predictor_fused_seeded_uniforms" not in extra
     assert "talker_text_projection_cache" not in extra
 
@@ -1663,6 +1666,7 @@ def test_qwen3_omni_derived_cuda_profiles_keep_codec_ramp(profile):
     assert extra["talker_first_audio"] is True
     assert extra["code_predictor_fused_seeded_uniforms"] is False
     assert extra["talker_text_projection_cache"] is False
+    assert extra["codec_time_major_conv"] is (profile == "qwen3_omni_moe_h200.yaml")
 
 
 def test_qwen3_omni_downstream_mrv2_accepts_duplex_sessions():
@@ -2046,6 +2050,7 @@ async def test_first_audio_uses_resolved_worker_checkpoints(
         ({"codec_cudnn_fp32_fallback": False}, False),
         ({"codec_cudnn_benchmark": True}, False),
         ({"codec_fused_snake": False}, False),
+        ({"codec_time_major_conv": True}, False),
         ({"codec_cudnn_fp32_fallback": True, "codec_graph_batch_sizes": [4]}, True),
     ],
 )
@@ -2203,8 +2208,10 @@ def test_sub_config_fields_match_structured_scopes():
         "hf_overrides",
         "limit_mm_per_prompt",
         "interleave_mm_strings",
+        "renderer_num_workers",
         "media_io_kwargs",
         "final_output",
+        "has_downstream_stages",
         "supports_running_prefix_cache_reset",
         "supports_pending_generation",
         "recompute_preemption",

@@ -29,7 +29,7 @@ AMD_WEEKLY_PIPELINE = Path(".buildkite/amd/test-amd-weekly.yml")
 AMD_READY_PIPELINE = Path(".buildkite/amd/test-amd-ready.yml")
 AMD_BOOTSTRAP = Path(".buildkite/amd/scripts/bootstrap-amd-omni.sh")
 AMD_COLLECTION_GUARD = Path(".buildkite/amd/scripts/assert-pytest-collection.sh")
-R2_01_EXPECTED_COUNT = 1471
+R2_01_EXPECTED_COUNT = 1488
 AMD_SOURCE_DEPENDENCIES = Path(".buildkite/common/ci_source_file_dependencies.yml")
 AMD_SUITE_COMBINER = Path(__file__).resolve().parents[2] / ".buildkite/amd/scripts/combine_test_suites.py"
 AMD_RUNNER = Path(".buildkite/amd/scripts/run-amd-test.sh")
@@ -858,7 +858,7 @@ _ROCM_MIGRATED_AMD_GPU_JOBS = (
         "Diffusion · Model Test",
         AMD_READY_PIPELINE,
         "Blocking",
-        120,
+        126,
         "core_model and rocm and MI325 and not nvidia_only and not "
         "(cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)",
     ),
@@ -4622,6 +4622,8 @@ def test_minimax_h3_accuracy_jobs_are_blocking() -> None:
 def test_qwen3_tts_nightly_splits_c1_latency_from_throughput_and_stress() -> None:
     latency = _find_step("Qwen3-TTS C1 Latency Qualification", AMD_NIGHTLY_PIPELINE)
     remaining = _find_step("Qwen3-TTS Perf", AMD_NIGHTLY_PIPELINE)
+    for step in (latency, remaining):
+        assert step["retry"]["automatic"] == [{"exit_status": 42, "limit": 2}]
     assert latency["grade"] == "NonBlocking"
     assert remaining["grade"] == "NonBlocking"
     expected_nodes = (
@@ -5035,7 +5037,7 @@ def test_hunyuanvideo15_nightly_feature_allocation(label: str, gpus: int, nodes:
     assert int(timeout.removesuffix("m")) < step["timeout_in_minutes"]
     assert step["artifact_paths"] == [f"artifacts/{artifact}/**/*"]
     assert args[:-2] == [f"tests/e2e/online_serving/test_hunyuan_video_15_expansion.py::{node}" for node in nodes]
-    assert args[-2:] == ["-m", f"full_model and diffusion and rocm and MI325 and cards_{gpus}"]
+    assert args[-2:] == ["-m", f"slow and diffusion and rocm and MI325 and cards_{gpus}"]
 
 
 _NIGHTLY_SMOKES_PROMOTIONS = (
@@ -5244,7 +5246,7 @@ _LINGBOT_EXPANSION_NIGHTLY_JOBS = (
         "LingBot-Video Dense Batch CFG",
         1,
         "rocm-lingbot-dense-batch-cfg",
-        ("tests/e2e/online_serving/test_lingbot_video_expansion.py::test_batch_cfg_extra_params",),
+        ("tests/e2e/online_serving/test_lingbot_video.py::test_batch_cfg_extra_params",),
     ),
     (
         "LingBot-Video MoE Image and Video Modes",
@@ -5293,7 +5295,7 @@ def test_lingbot_expansion_has_separate_blocking_nightly_jobs(
         artifact_slug,
         *nodes,
         "-m",
-        "full_model and diffusion and rocm and MI325 and cards_1",
+        "slow and diffusion and rocm and MI325 and cards_1",
     ]
 
     for pipeline_path in (AMD_READY_PIPELINE, AMD_MERGE_PIPELINE):

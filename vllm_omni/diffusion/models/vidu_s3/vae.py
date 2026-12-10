@@ -39,6 +39,8 @@ from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import (
     OmniAutoencoderKLWan,
 )
 
+from .utils import resolve_gpu_device
+
 # ---------------------------------------------------------------------------
 # Architecture constants
 # ---------------------------------------------------------------------------
@@ -204,7 +206,7 @@ class ViduS3VideoCodec(nn.Module):
         std = torch.tensor(LATENTS_STD, dtype=torch.bfloat16).view_as(mean)
         self.register_buffer("mean", mean, persistent=False)
         self.register_buffer("inv_std", 1 / std, persistent=False)
-        device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device or "cpu")
+        device = resolve_gpu_device(device, default="cpu")
         self.causal_decode_started = False
         self.to(device).eval().requires_grad_(False)
 
@@ -323,6 +325,11 @@ class ViduS3VideoCodec(nn.Module):
             self.vae._feat_map = saved_feat_map
 
     # ── decode ───────────────────────────────────────────────────────────────
+
+    @torch.inference_mode()
+    def reset_causal_state(self) -> None:
+        self.vae.clear_cache()
+        self.causal_decode_started = False
 
     @torch.inference_mode()
     def decode_chunk(self, z: torch.Tensor) -> torch.Tensor:
