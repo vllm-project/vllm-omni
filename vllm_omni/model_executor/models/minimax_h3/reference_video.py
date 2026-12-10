@@ -62,7 +62,6 @@ def _validate_prepared_reference_videos(artifact_dir: Any, videos: Any) -> None:
 
 
 def serialize_prepared_reference_videos(items: list[dict[str, Any]], artifact_dir: str) -> str:
-    # In-process items may hold extra metadata that is not part of the wire format.
     videos = [{key: value for key, value in item.items() if key in _REFERENCE_FIELDS} for item in items]
     _validate_prepared_reference_videos(artifact_dir, videos)
     return json.dumps({"artifact_dir": artifact_dir, "videos": videos}, separators=(",", ":"))
@@ -548,10 +547,6 @@ def prepare_reference_videos(
             "height": height,
             "start_time_seconds": start,
             "duration_seconds": duration,
-            # Reference video frames and their soundtrack are conditioned
-            # only for the generated temporal extent. Keep the source
-            # segment duration for metadata/validation, and expose the
-            # bounded duration separately for audio extraction.
             "audio_duration_seconds": min(
                 duration,
                 float(target_frame_count) / MINIMAX_H3_FPS if target_frame_count > 0 else duration,
