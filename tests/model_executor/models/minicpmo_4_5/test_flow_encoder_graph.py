@@ -1054,15 +1054,13 @@ def test_prompt_graph_widens_s3_indices_and_orders_multiple_streams():
     assert runner.stats["captures"] == 1
 
 
-@pytest.mark.parametrize("fail_at", ["warmup", "capture"])
-def test_terminal_flow_graph_joins_capture_stream_on_failure(monkeypatch, fail_at):
+def _stub_cuda_capture(monkeypatch):
     import contextlib
     from unittest.mock import Mock
 
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import flow_encoder_graph as feg
 
-    caller = Mock()
-    side = Mock()
+    caller, side = Mock(), Mock()
     monkeypatch.setattr(feg.torch.cuda, "current_stream", lambda _device: caller)
     monkeypatch.setattr(feg, "create_cuda_stream", lambda _device: side)
     monkeypatch.setattr(feg.torch.cuda, "stream", lambda _s: contextlib.nullcontext())
@@ -1071,7 +1069,12 @@ def test_terminal_flow_graph_joins_capture_stream_on_failure(monkeypatch, fail_a
     monkeypatch.setattr(feg.torch, "get_autocast_dtype", lambda *_a: torch.float16)
     monkeypatch.setattr(feg.torch.cuda, "CUDAGraph", Mock)
     monkeypatch.setattr(feg.torch.cuda, "graph", lambda *_a, **_k: contextlib.nullcontext())
+    return feg, caller, side
 
+
+@pytest.mark.parametrize("fail_at", ["warmup", "capture"])
+def test_terminal_flow_graph_joins_capture_stream_on_failure(monkeypatch, fail_at):
+    feg, caller, side = _stub_cuda_capture(monkeypatch)
     calls = 0
 
     def body(*_args, **_kwargs):
@@ -1089,21 +1092,9 @@ def test_terminal_flow_graph_joins_capture_stream_on_failure(monkeypatch, fail_a
 
 
 def test_capture_prompt_does_not_publish_key_when_replay_stream_fails(monkeypatch):
-    import contextlib
     from unittest.mock import Mock
 
-    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import flow_encoder_graph as feg
-
-    caller = Mock()
-    side = Mock()
-    monkeypatch.setattr(feg.torch.cuda, "current_stream", lambda _device: caller)
-    monkeypatch.setattr(feg, "create_cuda_stream", lambda _device: side)
-    monkeypatch.setattr(feg.torch.cuda, "stream", lambda _s: contextlib.nullcontext())
-    monkeypatch.setattr(feg.torch, "autocast", lambda *_a, **_k: contextlib.nullcontext())
-    monkeypatch.setattr(feg.torch, "is_autocast_enabled", lambda *_a: False)
-    monkeypatch.setattr(feg.torch, "get_autocast_dtype", lambda *_a: torch.float16)
-    monkeypatch.setattr(feg.torch.cuda, "CUDAGraph", Mock)
-    monkeypatch.setattr(feg.torch.cuda, "graph", lambda *_a, **_k: contextlib.nullcontext())
+    feg, _, _ = _stub_cuda_capture(monkeypatch)
     monkeypatch.setattr(feg.torch.cuda, "Stream", Mock(side_effect=torch.OutOfMemoryError("stream OOM")))
 
     runner = FlowEncoderGraphs(lambda ids, **_k: (ids.float(), ids.float(), ids.float()), max_graphs=1)

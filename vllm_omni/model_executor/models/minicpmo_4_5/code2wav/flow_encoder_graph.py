@@ -65,6 +65,22 @@ def _precision_state() -> tuple[object, ...]:
     )
 
 
+def _capture_on_side_stream(device: torch.device, amp: tuple[bool, torch.dtype], fn: Callable[[], Any]):
+    caller = torch.cuda.current_stream(device)
+    stream = create_cuda_stream(device)
+    stream.wait_stream(caller)
+    try:
+        with torch.cuda.stream(stream), torch.autocast("cuda", enabled=amp[0], dtype=amp[1], cache_enabled=False):
+            for _ in range(2):
+                fn()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                outputs = fn()
+    finally:
+        caller.wait_stream(stream)
+    return caller, stream, graph, outputs
+
+
 class TerminalFlowGraph:
     """One masked encoder graph for final chunks. Only the valid hidden frames leave the graph."""
 
@@ -73,7 +89,6 @@ class TerminalFlowGraph:
         self.rows, self.width, self.history = rows, width, history
         self.split = split
         self.position_tables = position_tables
-        self.caller = torch.cuda.current_stream(device)
         self.amp = (torch.is_autocast_enabled("cuda"), torch.get_autocast_dtype("cuda"))
         self.precision = _precision_state()
         self.tokens = torch.zeros((rows, width), device=device, dtype=torch.long)
@@ -83,20 +98,9 @@ class TerminalFlowGraph:
         self.lengths = self.tokens.new_full((rows,), width)
         self.offsets = self.tokens.new_zeros(rows)
         args = (self.tokens, self.cnn, self.low, self.high, self.lengths, self.lengths, self.offsets)
-        self.stream = create_cuda_stream(device)
-        self.stream.wait_stream(self.caller)
-        try:
-            with (
-                torch.cuda.stream(self.stream),
-                torch.autocast("cuda", enabled=self.amp[0], dtype=self.amp[1], cache_enabled=False),
-            ):
-                for _ in range(2):
-                    body(*args, terminal_only=True)
-                self.graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(self.graph, stream=self.stream):
-                    self.hidden = body(*args, terminal_only=True)
-        finally:
-            self.caller.wait_stream(self.stream)
+        self.caller, self.stream, self.graph, self.hidden = _capture_on_side_stream(
+            device, self.amp, lambda: body(*args, terminal_only=True)
+        )
         self.held = tuple(position_tables())
 
     def compatible(self):
@@ -718,18 +722,11 @@ class FlowEncoderGraphs:
         amp = torch.is_autocast_enabled("cuda")
         dtype = torch.get_autocast_dtype("cuda")
         key = self._exact_key(inputs, False, amp, dtype, position_tables)
-        main = torch.cuda.current_stream(tokens.device)
-        stream = create_cuda_stream(tokens.device)
-        stream.wait_stream(main)
-        try:
-            with torch.cuda.stream(stream), torch.autocast("cuda", enabled=amp, dtype=dtype, cache_enabled=False):
-                for _ in range(2):
-                    self.forward(tokens, last_chunk=False, cnn_cache=None, att_cache=None)
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, stream=stream):
-                    outputs = self.forward(tokens, last_chunk=False, cnn_cache=None, att_cache=None)
-        finally:
-            main.wait_stream(stream)
+        _, stream, graph, outputs = _capture_on_side_stream(
+            tokens.device,
+            (amp, dtype),
+            lambda: self.forward(tokens, last_chunk=False, cnn_cache=None, att_cache=None),
+        )
         replay_stream = torch.cuda.Stream(device=tokens.device)
         graph._capture_stream_owner = stream
         self._prompt_replay_stream = replay_stream

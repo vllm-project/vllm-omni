@@ -226,7 +226,6 @@ def test_normalized_cuda_reference_frontend_matches_cpu_for_each_utterance(tmp_p
 def test_runtime_pcm_wave_matches_libsndfile_and_cpu_reference(tmp_path):
     from collections import OrderedDict
     from hashlib import sha256
-    from types import SimpleNamespace
     from unittest.mock import Mock
 
     import numpy as np
@@ -259,13 +258,35 @@ def test_runtime_pcm_wave_matches_libsndfile_and_cpu_reference(tmp_path):
     assert read_normalized_references([(entry.cache_id, str(expected))]) is None
 
 
+def _patch_cpu_peer_features(monkeypatch, *, record_event=None, patch_h2d=False):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import peer_features as pf_mod
+
+    event = record_event or (lambda: SimpleNamespace(synchronize=lambda: None))
+    monkeypatch.setattr(
+        pf_mod.torch, "empty", lambda shape, dtype=None, pin_memory=False: torch.zeros(shape, dtype=dtype)
+    )
+    monkeypatch.setattr(pf_mod.torch.cuda, "current_stream", lambda _device: SimpleNamespace(record_event=event))
+    if patch_h2d:
+        from vllm_omni.model_executor.models.step_audio2 import step_audio2_token2wav as step_mod
+
+        monkeypatch.setattr(step_mod, "_h2d_async", lambda tensor, _device: tensor.clone())
+    return pf_mod
+
+
+def _sample_peer_tensors():
+    return (torch.ones(1, 3, dtype=torch.long), torch.randn(1, 4), torch.randn(1, 2, 4))
+
+
+def _assert_tensors_equal(actual, expected):
+    assert actual is not None
+    for left, right in zip(actual, expected, strict=True):
+        torch.testing.assert_close(left, right, atol=0, rtol=0)
+
+
 def test_peer_features_blocked_publish_gc_teardown_cleans_active_link(tmp_path, monkeypatch):
     import gc
     import sys
     import threading
-    from types import SimpleNamespace
-
-    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import peer_features as pf_mod
 
     entered = threading.Event()
     release = threading.Event()
@@ -275,10 +296,7 @@ def test_peer_features_blocked_publish_gc_teardown_cleans_active_link(tmp_path, 
             entered.set()
             assert release.wait(timeout=5.0)
 
-    monkeypatch.setattr(
-        pf_mod.torch, "empty", lambda shape, dtype=None, pin_memory=False: torch.zeros(shape, dtype=dtype)
-    )
-    monkeypatch.setattr(pf_mod.torch.cuda, "current_stream", lambda _device: SimpleNamespace(record_event=StubEvent))
+    pf_mod = _patch_cpu_peer_features(monkeypatch, record_event=StubEvent)
     monkeypatch.setattr(pf_mod, "save_file", lambda _host, path: pf_mod.Path(path).write_bytes(b"ok"))
 
     unraisable = []
@@ -292,8 +310,7 @@ def test_peer_features_blocked_publish_gc_teardown_cleans_active_link(tmp_path, 
         assert active_link.is_symlink()
 
         key = "runtime-ref-" + "b" * 24 + "-24000"
-        source = (torch.ones(1, 3, dtype=torch.long), torch.randn(1, 4), torch.randn(1, 2, 4))
-        peer.publish(key, source)
+        peer.publish(key, _sample_peer_tensors())
         assert entered.wait(timeout=5.0)
 
         # Drop the only external reference while _finish is running on the writer thread.
@@ -314,8 +331,6 @@ def test_peer_features_blocked_publish_gc_teardown_cleans_active_link(tmp_path, 
 
 
 def test_peer_features_explicit_close_via_code2wav(tmp_path):
-    from types import SimpleNamespace
-
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.peer_features import PeerFeatures
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import MiniCPMO45Code2Wav
@@ -335,19 +350,7 @@ def test_peer_features_explicit_close_via_code2wav(tmp_path):
 
 
 def test_peer_features_cleanup_failures_stay_local_and_return_pending_slot(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
-    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import peer_features as pf_mod
-
-    monkeypatch.setattr(
-        pf_mod.torch, "empty", lambda shape, dtype=None, pin_memory=False: torch.zeros(shape, dtype=dtype)
-    )
-    monkeypatch.setattr(
-        pf_mod.torch.cuda,
-        "current_stream",
-        lambda _device: SimpleNamespace(record_event=lambda: SimpleNamespace(synchronize=lambda: None)),
-    )
-
+    pf_mod = _patch_cpu_peer_features(monkeypatch)
     fail_unlink = True
     real_unlink = pf_mod.Path.unlink
 
@@ -359,7 +362,7 @@ def test_peer_features_cleanup_failures_stay_local_and_return_pending_slot(tmp_p
     peer = pf_mod.PeerFeatures(tmp_path, 0, 1)
     try:
         key = "runtime-ref-" + "c" * 24 + "-24000"
-        source = (torch.ones(1, 3, dtype=torch.long), torch.randn(1, 4), torch.randn(1, 2, 4))
+        source = _sample_peer_tensors()
 
         # 1. evict() must swallow unlink PermissionError and still clear owners.
         peer.owners[key] = object()
@@ -387,20 +390,7 @@ def test_peer_features_cleanup_failures_stay_local_and_return_pending_slot(tmp_p
 
 
 def test_peer_features_four_replica_reuse_and_eviction(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
-    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import peer_features as pf_mod
-    from vllm_omni.model_executor.models.step_audio2 import step_audio2_token2wav as step_mod
-
-    monkeypatch.setattr(
-        pf_mod.torch, "empty", lambda shape, dtype=None, pin_memory=False: torch.zeros(shape, dtype=dtype)
-    )
-    monkeypatch.setattr(
-        pf_mod.torch.cuda,
-        "current_stream",
-        lambda _device: SimpleNamespace(record_event=lambda: SimpleNamespace(synchronize=lambda: None)),
-    )
-    monkeypatch.setattr(step_mod, "_h2d_async", lambda tensor, _device: tensor.clone())
+    pf_mod = _patch_cpu_peer_features(monkeypatch, patch_h2d=True)
     monkeypatch.setenv("VLLM_OMNI_PRIVATE_MPS_ROOT", str(tmp_path))
 
     replicas = []
@@ -412,19 +402,12 @@ def test_peer_features_four_replica_reuse_and_eviction(tmp_path, monkeypatch):
             replicas.append(peer)
 
         key = "runtime-ref-" + "d" * 24 + "-24000"
-        source = (
-            torch.ones(1, 3, dtype=torch.long),
-            torch.randn(1, 4),
-            torch.randn(1, 2, 4),
-        )
+        source = _sample_peer_tensors()
         replicas[0].publish(key, source)
         replicas[0].writer.submit(lambda: None).result(timeout=5.0)
 
         for peer in replicas[1:]:
-            restored = peer.read(key, torch.device("cpu"))
-            assert restored is not None
-            for actual, expected in zip(restored, source, strict=True):
-                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+            _assert_tensors_equal(peer.read(key, torch.device("cpu")), source)
 
         replicas[0].evict(key)
         for peer in replicas[1:]:
@@ -435,21 +418,7 @@ def test_peer_features_four_replica_reuse_and_eviction(tmp_path, monkeypatch):
 
 
 def test_peer_features_overlapping_replica_replacement_keeps_new_link(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
-    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import peer_features as pf_mod
-    from vllm_omni.model_executor.models.step_audio2 import step_audio2_token2wav as step_mod
-
-    monkeypatch.setattr(
-        pf_mod.torch, "empty", lambda shape, dtype=None, pin_memory=False: torch.zeros(shape, dtype=dtype)
-    )
-    monkeypatch.setattr(
-        pf_mod.torch.cuda,
-        "current_stream",
-        lambda _device: SimpleNamespace(record_event=lambda: SimpleNamespace(synchronize=lambda: None)),
-    )
-    monkeypatch.setattr(step_mod, "_h2d_async", lambda tensor, _device: tensor.clone())
-
+    pf_mod = _patch_cpu_peer_features(monkeypatch, patch_h2d=True)
     old_replica = pf_mod.PeerFeatures(tmp_path, 2, 2)
     new_replica = pf_mod.PeerFeatures(tmp_path, 2, 2)
     reader = pf_mod.PeerFeatures(tmp_path, 0, 2)
@@ -461,14 +430,10 @@ def test_peer_features_overlapping_replica_replacement_keeps_new_link(tmp_path, 
         assert new_replica.active_link.is_symlink()
 
         key = "runtime-ref-" + "e" * 24 + "-24000"
-        source = (torch.ones(1, 3, dtype=torch.long), torch.randn(1, 4), torch.randn(1, 2, 4))
+        source = _sample_peer_tensors()
         new_replica.publish(key, source)
         new_replica.writer.submit(lambda: None).result(timeout=5.0)
-
-        restored = reader.read(key, torch.device("cpu"))
-        assert restored is not None
-        for actual, expected in zip(restored, source, strict=True):
-            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        _assert_tensors_equal(reader.read(key, torch.device("cpu")), source)
     finally:
         old_replica.close()
         new_replica.close()
@@ -482,18 +447,21 @@ def test_peer_hit_releases_cpu_prefetch_slot_and_eviction_waits_for_active_reade
 
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav
 
-    backend = object.__new__(BatchedToken2Wav)
-    backend.speech_window = SimpleNamespace(device=torch.device("cpu"))
-    backend._prompt_features = {}
-    backend._setup_cache = {}
-    backend._setup_host_cache = {}
-    backend._active_setups = {}
-    backend._token2wav = SimpleNamespace(_prepare_prompt_cpu=lambda _wav: None)
-
     peer_values = (torch.ones(1, 2, dtype=torch.long), torch.zeros(1, 4), torch.zeros(1, 2, 4))
-    backend._peer_features = SimpleNamespace(read=lambda _key, _device: peer_values, evict=lambda _key: None)
+
+    def make_backend(prepare_fn):
+        backend = object.__new__(BatchedToken2Wav)
+        backend.speech_window = SimpleNamespace(device=torch.device("cpu"))
+        backend._prompt_features = {}
+        backend._setup_cache = {}
+        backend._setup_host_cache = {}
+        backend._active_setups = {}
+        backend._token2wav = SimpleNamespace(_prepare_prompt_cpu=prepare_fn)
+        backend._peer_features = SimpleNamespace(read=lambda _key, _device: peer_values, evict=lambda _key: None)
+        return backend
 
     # 1. 32 distinct peer hits without eviction must clear _cpu_prompt_futures so the 33rd prefetch succeeds.
+    backend = make_backend(lambda _wav: None)
     for index in range(32):
         key = (f"ref-{index}", f"/tmp/ref-{index}.wav")
         fut = Future()
@@ -517,14 +485,7 @@ def test_peer_hit_releases_cpu_prefetch_slot_and_eviction_waits_for_active_reade
         finished.set()
         return ("cpu",)
 
-    backend2 = object.__new__(BatchedToken2Wav)
-    backend2.speech_window = SimpleNamespace(device=torch.device("cpu"))
-    backend2._prompt_features = {}
-    backend2._setup_cache = {}
-    backend2._setup_host_cache = {}
-    backend2._active_setups = {}
-    backend2._token2wav = SimpleNamespace(_prepare_prompt_cpu=slow_read)
-    backend2._peer_features = SimpleNamespace(read=lambda _key, _device: peer_values, evict=lambda _key: None)
+    backend2 = make_backend(slow_read)
     try:
         key = ("active-ref", "/tmp/active-ref.wav")
         assert backend2.prefetch_prompt_cpu(*key, workers=1) is True

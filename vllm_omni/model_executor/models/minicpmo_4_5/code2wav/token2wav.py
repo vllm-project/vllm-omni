@@ -947,10 +947,18 @@ class BatchedToken2Wav(nn.Module):
         self._prompt_features[key] = features
         return features
 
-    def _publish_reference(self, key, features):
+    def _store_reference(self, key: tuple[str, str], speech_tokens, speaker_embedding, mels) -> PromptFeatures:
+        feature = PromptFeatures(key, speech_tokens, speaker_embedding, mels)
+        self._prompt_features[key] = feature
         peers = getattr(self, "_peer_features", None)
         if peers is not None:
-            peers.publish(key[0], (features.speech_tokens, features.speaker_embedding, features.mels))
+            peers.publish(key[0], (speech_tokens, speaker_embedding, mels))
+        return feature
+
+    def _store_batched_references(self, keys, codes, embeddings, prompts, up_rate: int) -> None:
+        prompts = F.pad(prompts, (0, 0, 0, codes.shape[1] * up_rate - prompts.shape[1]), mode="replicate")
+        for row, key in enumerate(keys):
+            self._store_reference(key, codes[row : row + 1], embeddings[row : row + 1], prompts[row : row + 1])
 
     def prepare_prompt(self, prompt_cache_id: str, prompt_wav: str) -> PromptFeatures:
         cache_key = (prompt_cache_id, prompt_wav)
@@ -974,14 +982,7 @@ class BatchedToken2Wav(nn.Module):
                             self._cpu_prefetch_consumed_logged = True
             finally:
                 torch.set_default_dtype(previous_dtype)
-            cached = PromptFeatures(
-                cache_key=cache_key,
-                speech_tokens=values[0],
-                speaker_embedding=values[2],
-                mels=values[3],
-            )
-            self._prompt_features[cache_key] = cached
-            self._publish_reference(cache_key, cached)
+            cached = self._store_reference(cache_key, values[0], values[2], values[3])
         return cached
 
     def _prepare_normalized_cuda_references(self, keys):
@@ -999,17 +1000,14 @@ class BatchedToken2Wav(nn.Module):
         embeddings = core._spk_model.encode_batch(speaker)
         if stream is not None:
             torch.cuda.current_stream(device).wait_stream(stream)
-        prompt = F.pad(prompt, (0, 0, 0, codes.shape[1] * core.flow.up_rate - prompt.shape[1]), mode="replicate")
-        for row, key in enumerate(keys):
-            feature = PromptFeatures(key, codes[row : row + 1], embeddings[row : row + 1], prompt[row : row + 1])
-            self._prompt_features[key] = feature
-            self._publish_reference(key, feature)
+        self._store_batched_references(keys, codes, embeddings, prompt, core.flow.up_rate)
         return True
 
     def prepare_prompt_batch(self, keys: list[tuple[str, str]], maximum: int) -> None:
         """Populate the existing prompt cache using equal-shape CUDA reference batches."""
-        from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.reference_audio_graph import SpeakerCudaGraph
         from vllm_omni.model_executor.models.step_audio2.step_audio2_token2wav import _S3_MAX_FRAMES, _h2d_async
+
+        from .reference_audio_graph import SpeakerCudaGraph
 
         missing = [
             key
@@ -1050,9 +1048,7 @@ class BatchedToken2Wav(nn.Module):
                     if len(shapes) != 1 or inputs[0][0].shape[-1] > _S3_MAX_FRAMES:
                         for key, cpu in zip(group, inputs, strict=True):
                             values = core._prepare_prompt(key[1], cpu_features=cpu)
-                            feature = PromptFeatures(key, values[0], values[2], values[3])
-                            self._prompt_features[key] = feature
-                            self._publish_reference(key, feature)
+                            self._store_reference(key, values[0], values[2], values[3])
                         continue
                     mel, length, fbank, prompt = zip(*inputs, strict=True)
                     device = self.speech_window.device
@@ -1060,16 +1056,9 @@ class BatchedToken2Wav(nn.Module):
                         _h2d_async(torch.cat(mel), device), _h2d_async(torch.cat(length), device)
                     )
                     embeddings = core._spk_model.encode_batch(_h2d_async(torch.stack(fbank), device))
-                    prompts = _h2d_async(torch.stack(prompt), device)
-                    prompts = F.pad(
-                        prompts, (0, 0, 0, codes.shape[1] * core.flow.up_rate - prompts.shape[1]), mode="replicate"
+                    self._store_batched_references(
+                        group, codes, embeddings, _h2d_async(torch.stack(prompt), device), core.flow.up_rate
                     )
-                    for row, key in enumerate(group):
-                        feature = PromptFeatures(
-                            key, codes[row : row + 1], embeddings[row : row + 1], prompts[row : row + 1]
-                        )
-                        self._prompt_features[key] = feature
-                        self._publish_reference(key, feature)
         finally:
             torch.set_default_dtype(previous_dtype)
 
@@ -1099,16 +1088,10 @@ class BatchedToken2Wav(nn.Module):
                 except Exception:
                     logger.debug("Abandoned reference extraction failed", exc_info=True)
         self._prompt_features.pop(prompt_key, None)
-        active_setups = getattr(self, "_active_setups", {})
-        for key in tuple(active_setups):
-            if key[0] == prompt_key:
-                active_setups.pop(key, None)
-        for setup_key in list(self._setup_cache):
-            if setup_key[0] == prompt_key:
-                self._setup_cache.pop(setup_key)
-        for setup_key in list(self._setup_host_cache):
-            if setup_key[0] == prompt_key:
-                self._setup_host_cache.pop(setup_key)
+        for cache in (getattr(self, "_active_setups", {}), self._setup_cache, self._setup_host_cache):
+            for setup_key in tuple(cache):
+                if setup_key[0] == prompt_key:
+                    cache.pop(setup_key, None)
 
     @staticmethod
     def _repeat_prompt(features: PromptFeatures, batch_size: int) -> tuple[torch.Tensor, ...]:

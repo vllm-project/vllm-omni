@@ -3096,22 +3096,24 @@ def test_parallel_hift_resblocks_replay_in_original_sum_order():
             torch.testing.assert_close(result, reference(), rtol=0, atol=0)
 
 
+def _fp16_whole_euler_options(monkeypatch, **overrides):
+    pool = torch.cuda.graph_pool_handle()
+    monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: pool)
+    return {
+        "estimator": _tiny_upstream_dit().half(),
+        "n_timesteps": 2,
+        "att_cache_dtype": torch.float16,
+        "ragged_body": BatchedToken2Wav._blocks_forward_chunk_ragged,
+        **overrides,
+    }
+
+
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="NVIDIA CUDA graphs")
 @pytest.mark.parametrize("insufficient_memory", [False, True])
 def test_parallel_cfm_groups_own_graph_buffers_and_keep_order(monkeypatch, insufficient_memory):
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import _materialize_att_rows
 
-    pool = torch.cuda.graph_pool_handle()
-    monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: pool)
-    est = _tiny_upstream_dit().half()
-    options = dict(
-        estimator=est,
-        n_timesteps=2,
-        att_cache_dtype=torch.float16,
-        ragged_body=BatchedToken2Wav._blocks_forward_chunk_ragged,
-        max_graphs=6,
-        micro_batch_size=2,
-    )
+    options = _fp16_whole_euler_options(monkeypatch, max_graphs=6, micro_batch_size=2)
     par = WholeEulerCFMGraphWrapper(**options)
     if insufficient_memory:
         original = par._new_companion
@@ -3153,18 +3155,7 @@ def test_parallel_cfm_groups_own_graph_buffers_and_keep_order(monkeypatch, insuf
 def test_ragged_microbatch_width_preserves_valid_mel_and_successor_state(monkeypatch):
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import _materialize_att_rows
 
-    pool = torch.cuda.graph_pool_handle()
-    monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: pool)
-    est = _tiny_upstream_dit().half()
-    options = dict(
-        estimator=est,
-        n_timesteps=2,
-        att_cache_dtype=torch.float16,
-        ragged_body=BatchedToken2Wav._blocks_forward_chunk_ragged,
-        query_bucket_frames=(4, 8),
-        micro_batch_size=2,
-        max_graphs=24,
-    )
+    options = _fp16_whole_euler_options(monkeypatch, query_bucket_frames=(4, 8), micro_batch_size=2, max_graphs=24)
     wrappers = [WholeEulerCFMGraphWrapper(**options) for _ in range(2)]
     first = {k: v.half() for k, v in _whole_euler_chunk(6, 8).items()}
     states = [wrapper.replay(**first, cnn_cache=None, att_cache=None, prompt_rows=True) for wrapper in wrappers]
@@ -3201,16 +3192,7 @@ def test_ragged_microbatch_width_preserves_valid_mel_and_successor_state(monkeyp
 def test_short_group_overlaps_full_groups_without_reordering(monkeypatch, rows):
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import _materialize_att_rows
 
-    pool = torch.cuda.graph_pool_handle()
-    monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: pool)
-    options = dict(
-        estimator=_tiny_upstream_dit().half(),
-        n_timesteps=2,
-        att_cache_dtype=torch.float16,
-        ragged_body=BatchedToken2Wav._blocks_forward_chunk_ragged,
-        micro_batch_size=4,
-        max_graphs=24,
-    )
+    options = _fp16_whole_euler_options(monkeypatch, micro_batch_size=4, max_graphs=24)
     serial, parallel = (WholeEulerCFMGraphWrapper(**options) for _ in range(2))
     monkeypatch.setattr(serial, "_parallel_entry", lambda *args, **kwargs: [])
     previous = [(None, None), (None, None)]

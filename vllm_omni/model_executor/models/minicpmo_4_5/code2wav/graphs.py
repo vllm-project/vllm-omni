@@ -1441,6 +1441,9 @@ class StreamingAttCache:
     def materialize(self):
         return torch.cat(list(self.spans()), dim=-2)
 
+    def data_ptr(self):
+        return self.storage.data_ptr()
+
     def prepend(self, current: torch.Tensor):
         count = min(int(current.shape[-2]), self.capacity)
         self.head = (self.head - count) % self.capacity
@@ -1452,11 +1455,11 @@ class StreamingAttCache:
         self.recent = min(self.recent + count, self.capacity)
 
 
-def _materialize_att_rows(rows: list) -> list[torch.Tensor]:
-    return [
-        row.materialize() if isinstance(row, (ResidentAttCache, StreamingAttCache, PromptBackedAttCache)) else row
-        for row in rows
-    ]
+def _materialize_att_rows(rows: list, *, keep_streaming: bool = False) -> list[torch.Tensor]:
+    types: tuple[type, ...] = (
+        (ResidentAttCache,) if keep_streaming else (ResidentAttCache, StreamingAttCache, PromptBackedAttCache)
+    )
+    return [row.materialize() if isinstance(row, types) else row for row in rows]
 
 
 def _pack_att_cache(att: object) -> object:
@@ -2100,10 +2103,10 @@ class WholeEulerCFMGraphWrapper:
         self._cache[key] = entry
         return key
 
-    def _release_companions(self, start=0):
-        for peer in self._companions[start:]:
+    def _release_companions(self) -> None:
+        for peer in self._companions:
             peer._flush()
-        del self._companions[start:]
+        self._companions.clear()
 
     def _new_companion(self):
         peer = WholeEulerCFMGraphWrapper(
@@ -2714,10 +2717,7 @@ class WholeEulerCFMGraphWrapper:
             return None
         stream_history = x.is_cuda and not self.att_slots and discard_history is not None and pad_frames == 0
         if att_rows is not None:
-            if stream_history:
-                att_rows = [row.materialize() if isinstance(row, ResidentAttCache) else row for row in att_rows]
-            else:
-                att_rows = _materialize_att_rows(att_rows)
+            att_rows = _materialize_att_rows(att_rows, keep_streaming=stream_history)
         offset_cap = _capture_offset(offset, self.offset_bucket_frames, sum(att_keep) if att_keep is not None else 0)
         mask_cap = _build_capture_mask(
             attn_mask=attn_mask,
@@ -2796,12 +2796,8 @@ class WholeEulerCFMGraphWrapper:
                 lengths=lengths,
             )
 
-        widths = set(group_caps)
-        if len(widths) == 1:
-            fills = fills_for_width(group_caps[0])
-        else:
-            by_width = {width: fills_for_width(width) for width in widths}
-            fills = [by_width[width][i] for i, width in enumerate(group_caps)]
+        by_width = {width: fills_for_width(width) for width in set(group_caps)}
+        fills = by_width[group_caps[0]] if len(by_width) == 1 else [by_width[w][i] for i, w in enumerate(group_caps)]
         entries = self._group_entries(
             self._cache,
             self._ensure_graph,
@@ -2815,9 +2811,7 @@ class WholeEulerCFMGraphWrapper:
         )
         if entries is None:
             return None
-        owners = Counter(
-            row.storage.data_ptr() if isinstance(row, StreamingAttCache) else row.data_ptr() for row in (att_rows or ())
-        )
+        owners = Counter(row.data_ptr() for row in (att_rows or ()))
 
         start = 0
         for (graph_batch, rows), entry in self._run_capture_widths(
@@ -2876,10 +2870,10 @@ class WholeEulerCFMGraphWrapper:
                                 )
                                 continue
                             if isinstance(old, StreamingAttCache):
-                                if (old.capacity, old.suffix) != keep or owners[old.storage.data_ptr()] != 1:
+                                if (old.capacity, old.suffix) != keep or owners[old.data_ptr()] != 1:
                                     old = old.materialize()
                             ring = old if isinstance(old, StreamingAttCache) else StreamingAttCache(old, keep)
-                            ring.prepend(att_src[:, :, :, :, row, :, : row_lengths[start + row], :])
+                            ring.prepend(current)
                             request_att.append(ring)
                             continue
                     if isinstance(old, (StreamingAttCache, PromptBackedAttCache)):

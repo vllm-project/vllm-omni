@@ -55,14 +55,15 @@ class SpeakerCudaGraph:
         self.graph = EncoderCudaGraph(speaker.model.forward, config, max_graphs=max_graphs)
         self._policy: tuple[bool, ...] | None = None
 
-    @torch.inference_mode()
-    def __call__(self, feat: torch.Tensor) -> torch.Tensor:
-        if self.device.type != "cuda" or torch.is_autocast_enabled("cuda"):
-            return self.speaker(feat)
+    def _policy_matches(self) -> bool:
         policy = _precision_policy()
         if self._policy is None:
             self._policy = policy
-        elif policy != self._policy:
+        return policy == self._policy
+
+    @torch.inference_mode()
+    def __call__(self, feat: torch.Tensor) -> torch.Tensor:
+        if self.device.type != "cuda" or torch.is_autocast_enabled("cuda") or not self._policy_matches():
             return self.speaker(feat)
         from vllm_omni.model_executor.models.step_audio2.step_audio2_token2wav import _h2d_async
 
@@ -73,10 +74,7 @@ class SpeakerCudaGraph:
     @torch.inference_mode()
     def encode_batch(self, batch: torch.Tensor) -> torch.Tensor:
         """Encode equally long, device-resident references along the ordinary batch dimension."""
-        policy = _precision_policy()
-        if self._policy is None:
-            self._policy = policy
-        if self._policy != policy:
+        if not self._policy_matches():
             return self.speaker.model(batch)
         return self.graph(batch)
 
