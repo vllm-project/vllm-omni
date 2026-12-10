@@ -7,6 +7,7 @@ import time
 import urllib.request
 
 import pytest
+from prometheus_client.parser import text_string_to_metric_families
 
 from tests.helpers.mark import hardware_test
 from tests.helpers.media import (
@@ -21,6 +22,11 @@ os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 pytestmark = [pytest.mark.advanced_model, pytest.mark.omni, pytest.mark.slow]
 
 _MODEL = "Qwen/Qwen2.5-Omni-7B"
+_SPEC_COUNTER_NAMES = {
+    "drafts": "vllm:spec_decode_num_drafts_total",
+    "draft_tokens": "vllm:spec_decode_num_draft_tokens_total",
+    "accepted_tokens": "vllm:spec_decode_num_accepted_tokens_total",
+}
 
 
 def _system_prompt() -> dict:
@@ -39,18 +45,33 @@ def _system_prompt() -> dict:
     }
 
 
-def _fetch_spec_drafts_total(host: str, port: int, timeout_s: float = 5.0) -> float:
+def _fetch_stage0_spec_counters(host: str, port: int) -> dict[str, float]:
+    with urllib.request.urlopen(f"http://{host}:{port}/metrics", timeout=5) as resp:
+        body = resp.read().decode("utf-8", errors="replace")
+    totals = dict.fromkeys(_SPEC_COUNTER_NAMES, 0.0)
+    by_metric = {metric: key for key, metric in _SPEC_COUNTER_NAMES.items()}
+    for family in text_string_to_metric_families(body):
+        for sample in family.samples:
+            key = by_metric.get(sample.name)
+            if key is not None and sample.labels.get("stage") == "0":
+                totals[key] += float(sample.value)
+    return totals
+
+
+def _wait_for_stage0_spec_counter_deltas(
+    host: str,
+    port: int,
+    before: dict[str, float],
+    timeout_s: float = 5.0,
+) -> dict[str, float]:
     deadline = time.monotonic() + timeout_s
-    total = 0.0
     while True:
-        with urllib.request.urlopen(f"http://{host}:{port}/metrics", timeout=5) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
-        total = 0.0
-        for line in body.splitlines():
-            if line.startswith("vllm:spec_decode_num_drafts_total"):
-                total += float(line.rsplit(" ", 1)[-1])
-        if total > 0.0 or time.monotonic() >= deadline:
-            return total
+        after = _fetch_stage0_spec_counters(host, port)
+        deltas = {key: after[key] - before[key] for key in _SPEC_COUNTER_NAMES}
+        if (deltas["drafts"] > 0.0 and deltas["draft_tokens"] > deltas["accepted_tokens"]) or (
+            time.monotonic() >= deadline
+        ):
+            return deltas
         time.sleep(0.5)
 
 
@@ -68,6 +89,7 @@ _SERVER_PARAMS = [
                             "max_num_seqs": 4,
                             "gpu_memory_utilization": 0.65,
                             "devices": "0",
+                            "default_sampling_params.max_tokens": 128,
                         },
                         1: {
                             "max_model_len": 4096,
@@ -94,7 +116,9 @@ _SERVER_PARAMS = [
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", _SERVER_PARAMS, indirect=True)
 def test_text_and_mix_to_audio_eagle3(omni_server, online_client) -> None:
-    """Verify EAGLE-3 Thinker speculation drafts tokens and serves text + speech end-to-end on MRv2."""
+    """Verify EAGLE-3 Thinker speculation rejects at least one draft token and serves text + speech end-to-end."""
+    before = _fetch_stage0_spec_counters(omni_server.host, omni_server.port)
+
     text_request = {
         "model": omni_server.model,
         "messages": [
@@ -104,7 +128,10 @@ def test_text_and_mix_to_audio_eagle3(omni_server, online_client) -> None:
                 "content": [
                     {
                         "type": "text",
-                        "text": "Explain how speculative decoding speeds up inference in two short sentences.",
+                        "text": (
+                            "Explain how speculative decoding speeds up autoregressive "
+                            "language models in three clear sentences."
+                        ),
                     }
                 ],
             },
@@ -131,5 +158,8 @@ def test_text_and_mix_to_audio_eagle3(omni_server, online_client) -> None:
         }
     )
 
-    drafts_total = _fetch_spec_drafts_total(omni_server.host, omni_server.port)
-    assert drafts_total > 0.0, f"Expected Stage 0 speculative drafts > 0, got {drafts_total}"
+    deltas = _wait_for_stage0_spec_counter_deltas(omni_server.host, omni_server.port, before)
+    assert deltas["drafts"] > 0.0, f"Expected Stage 0 speculative drafts > 0, got {deltas}"
+    assert deltas["draft_tokens"] > deltas["accepted_tokens"], (
+        f"Expected at least one rejected Stage 0 draft token to exercise async row slicing, got {deltas}"
+    )
