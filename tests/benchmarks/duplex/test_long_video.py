@@ -382,6 +382,67 @@ def test_request_timeout_marks_failure_and_joins_cleanup(tmp_path, monkeypatch):
     assert cleaned == [True]
 
 
+@pytest.mark.parametrize("cancel_request", [False, True])
+def test_preparation_cancellation_releases_request_before_decoder_exits(tmp_path, monkeypatch, cancel_request):
+    import threading
+    from types import SimpleNamespace
+
+    from vllm_omni.benchmarks.duplex import long_video_runner
+    from vllm_omni.benchmarks.duplex.long_video_serving import request_long_video
+
+    annotation, _ = _annotation(tmp_path)
+    (case,) = load_video_questions(annotation, tmp_path, dataset="ovo-bench")
+    sample = LongVideoSampleRequest(prompt="", prompt_len=0, expected_output_len=0, case=case)
+    request = SimpleNamespace(
+        long_video_sample=sample, api_url="http://unused", model="test", model_name=None, extra_body={}
+    )
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        started = loop.create_future()
+        release = threading.Event()
+        wrote_frame = threading.Event()
+
+        def blocked_decode(case, directory, **kwargs):
+            loop.call_soon_threadsafe(started.set_result, directory)
+            assert release.wait(5)
+            assert kwargs["stop"].is_set()
+            (directory / "last-frame").touch()
+            wrote_frame.set()
+            raise ValueError("late decoder failure")
+
+        monkeypatch.setattr(long_video_runner, "prepare_video", blocked_decode)
+        task = asyncio.create_task(
+            request_long_video(
+                request, MixRequestFuncOutput(), headers={}, pbar=None, total_timeout_s=5 if cancel_request else 0.25
+            )
+        )
+        try:
+            directory = await asyncio.wait_for(started, 2)
+            if cancel_request:
+                task.cancel()
+            done, _ = await asyncio.wait({task}, timeout=1.5)
+            assert task in done
+            assert directory.is_dir()
+            if cancel_request:
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                result = await task
+                assert result.timed_out and not result.success
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+        for _ in range(200):
+            if not directory.exists():
+                break
+            await asyncio.sleep(0.01)
+        assert not directory.exists()
+        assert wrote_frame.is_set()
+
+    asyncio.run(exercise())
+
+
 def _long_video_session(
     tmp_path, monkeypatch, *, stats_reply="ok", close_ack=True, final_close=None, step_timeout_s=1, total_timeout_s=5
 ):

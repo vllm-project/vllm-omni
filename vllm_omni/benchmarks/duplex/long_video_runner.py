@@ -9,8 +9,11 @@ import asyncio
 import hashlib
 import math
 import tempfile
+import threading
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -29,13 +32,21 @@ class PreparedVideo:
     timestamps_s: tuple[float, ...]
 
 
-def prepare_video(case: VideoQuestion, directory: Path, *, fps: float, max_edge: int) -> PreparedVideo:
+def prepare_video(
+    case: VideoQuestion, directory: Path, *, fps: float, max_edge: int, stop: threading.Event | None = None
+) -> PreparedVideo:
     """Decode chronologically to bounded-size PNG images on disk, never past the query time."""
     import av
 
+    def check_cancelled() -> None:
+        if stop is not None and stop.is_set():
+            raise InterruptedError("Video preparation cancelled")
+
+    check_cancelled()
     digest = hashlib.sha256()
     with case.video.open("rb") as source:
         for block in iter(lambda: source.read(1024 * 1024), b""):
+            check_cancelled()
             digest.update(block)
     paths: list[Path] = []
     timestamps: list[float] = []
@@ -54,6 +65,7 @@ def prepare_video(case: VideoQuestion, directory: Path, *, fps: float, max_edge:
             raise ValueError(f"Video ends at {duration}s before query time {end}s")
         start = float((stream.start_time or 0) * stream.time_base)
         for frame in container.decode(stream):
+            check_cancelled()
             if frame.pts is None:
                 raise ValueError("Video frame has no timestamp")
             timestamp = float(frame.pts * stream.time_base) - start
@@ -246,18 +258,26 @@ async def run_video_question(
     events: list[dict[str, Any]] | None = None,
     completed_result: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    # This temporary directory lives until the session closes, including on
-    # cancellation. Decode/resize and file IO stay off the websocket event loop.
-    with tempfile.TemporaryDirectory(prefix="omni-long-video-") as directory:
-        preparation = asyncio.create_task(
-            asyncio.to_thread(prepare_video, case, Path(directory), fps=fps, max_edge=max_edge)
+    with ExitStack() as files:
+        directory = Path(files.enter_context(tempfile.TemporaryDirectory(prefix="omni-long-video-")))
+        stop = threading.Event()
+        preparation = asyncio.get_running_loop().run_in_executor(
+            None, partial(prepare_video, case, directory, fps=fps, max_edge=max_edge, stop=stop)
         )
         try:
             prepared = await asyncio.shield(preparation)
-        finally:
-            # A thread cannot be cancelled: join it before removing its files.
-            if not preparation.done():
-                await preparation
+        except asyncio.CancelledError:
+            stop.set()
+            # A decoder inside a blocking read still owns its files until it exits.
+            cleanup = files.pop_all()
+
+            def discard(done: asyncio.Future[PreparedVideo]) -> None:
+                if not done.cancelled():
+                    done.exception()
+                cleanup.close()
+
+            preparation.add_done_callback(discard)
+            raise
         return await replay_video(
             case,
             prepared,
