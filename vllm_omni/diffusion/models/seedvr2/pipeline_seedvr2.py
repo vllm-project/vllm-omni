@@ -154,22 +154,28 @@ def _quarter_turns_from_display_matrix(matrix: Sequence[int]) -> int:
 
     The MOV/MP4 display matrix is a 3x3 fixed-point (16.16) transform in
     row-major order. The angle matches FFmpeg's ``av_display_rotation_get``;
-    right-angle rotations are applied through ``np.rot90``. A matrix more than
-    ``_CARDINAL_TOLERANCE_DEGREES`` off a right angle keeps the coded
+    right-angle rotations are applied through ``np.rot90``. A matrix a whole
+    ``_CARDINAL_TOLERANCE_DEGREES`` or more off a right angle keeps the coded
     orientation (with a warning) instead of silently snapping to the nearest
-    quarter turn, and mirrored matrices (negative determinant) keep it too,
-    because a flip cannot be expressed as a rotation.
+    quarter turn, and a mirrored matrix (negative determinant) keeps it too,
+    also with a warning, because a flip cannot be expressed as a rotation.
     """
     if len(matrix) < 9:
         return 0
     a, b = matrix[0] / 65536.0, matrix[1] / 65536.0
     c, d = matrix[3] / 65536.0, matrix[4] / 65536.0
     scale_a, scale_b = math.hypot(a, c), math.hypot(b, d)
-    if scale_a == 0.0 or scale_b == 0.0 or a * d - b * c < 0:
+    if scale_a == 0.0 or scale_b == 0.0:
+        return 0
+    if a * d - b * c < 0:
+        logger.warning(
+            "SeedVR2 input has a mirrored display matrix; frames keep their coded "
+            "orientation because a flip cannot be expressed as a rotation."
+        )
         return 0
     rotation = -math.degrees(math.atan2(b / scale_b, a / scale_a))
     quarter_turns = round(rotation / 90)
-    if abs(rotation - 90 * quarter_turns) > _CARDINAL_TOLERANCE_DEGREES:
+    if abs(rotation - 90 * quarter_turns) >= _CARDINAL_TOLERANCE_DEGREES:
         logger.warning(
             "SeedVR2 input has a non-cardinal display rotation of %.2f degrees; "
             "frames keep their coded orientation because only right-angle rotations are applied.",

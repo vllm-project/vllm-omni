@@ -54,6 +54,7 @@ def _rotated_matrix(rotation: float) -> list[int]:
         # Non-cardinal angles must not snap to the nearest quarter turn.
         (_rotated_matrix(46), 0),
         (_rotated_matrix(-46), 0),
+        (_rotated_matrix(91.0), 0),  # exactly one degree off: FFmpeg's window is strict
         (_rotated_matrix(91.1), 0),  # just outside the one-degree cardinal window
         (_rotated_matrix(90.9), 1),  # inside the window, e.g. fixed-point rounding noise
         (_rotated_matrix(-90.5), 3),
