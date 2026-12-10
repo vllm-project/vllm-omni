@@ -10,11 +10,13 @@ call, so every such request ended in a ``TypeError`` error event (issue #10666).
 
 from __future__ import annotations
 
+from typing import Literal
 from unittest.mock import MagicMock
 
 import pytest
 from vllm.entrypoints.generate.base.protocol import DeltaMessage
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.outputs import CompletionOutput, RequestOutput
 
 from tests.helpers.serving_chat import (
     build_serving_chat,
@@ -22,7 +24,7 @@ from tests.helpers.serving_chat import (
     make_text_omni_output,
     parse_sse_chunks,
 )
-from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+from vllm_omni.outputs import OmniRequestOutput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -37,27 +39,76 @@ def _tool(name: str) -> dict:
     }
 
 
-def _request(n: int = 1) -> ChatCompletionRequest:
+def _request(
+    n: int = 1,
+    *,
+    modalities: list[str] | None = None,
+    tool_choice: Literal["none", "auto", "required"] | None = "required",
+    include_tools: bool = True,
+) -> ChatCompletionRequest:
     request = ChatCompletionRequest(
         model="test-model",
         messages=[{"role": "user", "content": "weather and time in Paris?"}],
-        tools=[_tool("get_weather"), _tool("get_time")],
-        tool_choice="required",
+        tools=[_tool("get_weather"), _tool("get_time")] if include_tools else None,
+        tool_choice=tool_choice,
         stream=True,
         n=n,
     )
-    request.modalities = ["text"]  # type: ignore[attr-defined]
+    request.modalities = modalities if modalities is not None else ["text"]  # type: ignore[attr-defined]
     return request
 
 
-async def _stream(outputs, *, n: int = 1, reasoning_parser=None) -> list[dict]:
+def _kimi_engine_client() -> MagicMock:
+    engine_client = MagicMock()
+    engine_client.errored = False
+    engine_client.model_config.hf_config.model_type = "kimi_k2"
+    return engine_client
+
+
+def _audio_output(index: int = 0) -> OmniRequestOutput:
+    res = RequestOutput(
+        request_id="test-req",
+        prompt="test",
+        prompt_token_ids=[0, 1, 2],
+        prompt_logprobs=None,
+        outputs=[
+            CompletionOutput(
+                index=index,
+                text="",
+                token_ids=[],
+                cumulative_logprob=0.0,
+                logprobs=None,
+                finish_reason="stop",
+                stop_reason=None,
+            )
+        ],
+        finished=True,
+    )
+    return OmniRequestOutput.from_stage_output(
+        res,
+        request_id="test-req",
+        final_output_type="audio",
+        finished=True,
+    )
+
+
+async def _stream(
+    outputs,
+    *,
+    n: int = 1,
+    reasoning_parser=None,
+    modalities: list[str] | None = None,
+    tool_choice: Literal["none", "auto", "required"] | None = "required",
+    include_tools: bool = True,
+    engine_client=None,
+) -> list[dict]:
     async def result_generator():
         for output in outputs:
             yield output
 
     raw_lines = await collect_stream(
-        build_serving_chat().chat_completion_stream_generator(
-            request=_request(n),
+        build_serving_chat(engine_client=engine_client).chat_completion_stream_generator(
+            request=_request(n, modalities=modalities, tool_choice=tool_choice, include_tools=include_tools),
             result_generator=result_generator(),
             request_id="test-req",
             model_name="test-model",
@@ -120,17 +171,18 @@ async def test_required_tool_choice_streams_call_split_across_deltas():
 
 
 @pytest.mark.asyncio
-async def test_required_tool_choice_counts_every_call_started_by_one_delta(monkeypatch):
+async def test_required_tool_choice_counts_every_call_started_by_one_delta():
     # kimi_k2 ids embed the running tool-call count, so they expose whether a
-    # delta that starts two calls advances the count by two.
-    monkeypatch.setattr(OmniOpenAIServingChat, "tool_call_id_type", "kimi_k2")
+    # delta that starts two calls advances the count by two. Exercise the real
+    # tool_call_id_type property via model_config rather than monkeypatching it.
     chunks = await _stream(
         _text_outputs(
             [
                 '[{"name": "get_weather", "parameters": {"city": "Paris"}}, {"name": "get_time", "parameters": {"ci',
                 'ty": "Paris"}}, {"name": "get_weather", "parameters": {"city": "Rome"}}]',
             ]
-        )
+        ),
+        engine_client=_kimi_engine_client(),
     )
 
     calls = _assemble_tool_calls(chunks)
@@ -161,6 +213,20 @@ async def test_required_tool_choice_keeps_scanner_state_per_choice():
     assert _finish_reasons(chunks, index=1) == ["tool_calls"]
 
 
+@pytest.mark.asyncio
+async def test_required_tool_choice_n2_kimi_k2_tracks_ids_per_choice():
+    first = _text_outputs(['[{"name": "get_weather", "parameters": {"city": "Paris"}}]'], index=0)
+    second = _text_outputs(['[{"name": "get_time", "parameters": {"city": "Rome"}}]'], index=1)
+    chunks = await _stream([first[0], second[0]], n=2, engine_client=_kimi_engine_client())
+
+    (weather,) = _assemble_tool_calls(chunks, index=0)
+    (time_,) = _assemble_tool_calls(chunks, index=1)
+    assert weather["ids"] == ["functions.get_weather:0"]
+    assert time_["ids"] == ["functions.get_time:0"]
+    assert _finish_reasons(chunks, index=0) == ["tool_calls"]
+    assert _finish_reasons(chunks, index=1) == ["tool_calls"]
+
+
 class _ThinkReasoningParser:
     """Minimal ``<think>...</think>`` parser; token id 0 closes reasoning."""
 
@@ -179,8 +245,7 @@ class _ThinkReasoningParser:
 @pytest.mark.asyncio
 async def test_required_tool_choice_after_reasoning_keeps_text_from_the_closing_delta():
     # The delta that closes reasoning also carries the start of the tool-call
-    # array. It is not parsed in that step, so the next step must hand the
-    # scanner both the carried-over text and its own delta.
+    # array; it must reach the scanner without being dropped.
     outputs = [
         make_text_omni_output(text="need the weather", token_ids=[7], num_prompt_tokens=0),
         make_text_omni_output(text='</think>[{"name": "get_', token_ids=[0], num_prompt_tokens=0),
@@ -195,3 +260,85 @@ async def test_required_tool_choice_after_reasoning_keeps_text_from_the_closing_
     reasoning = "".join(choice["delta"].get("reasoning") or "" for choice in _choices(chunks))
     assert reasoning == "need the weather"
     assert _finish_reasons(chunks) == ["tool_calls"]
+
+
+@pytest.mark.asyncio
+async def test_required_tool_choice_reasoning_closing_final_chunk_emits_tool_calls():
+    # When reasoning closes and the complete tool-call array arrives on the
+    # final chunk (e.g. RequestOutputKind.FINAL_ONLY or batched deltas), both
+    # the trailing reasoning and the tool call must be emitted before finish.
+    outputs = [
+        make_text_omni_output(
+            text='check weather</think>[{"name": "get_weather", "parameters": {"city": "Paris"}}]',
+            token_ids=[7, 0, 8],
+            finish_reason="stop",
+            num_prompt_tokens=0,
+        ),
+    ]
+    chunks = await _stream(outputs, reasoning_parser=_ThinkReasoningParser())
+
+    (call,) = _assemble_tool_calls(chunks)
+    assert call["names"] == ["get_weather"]
+    assert call["arguments"] == '{"city": "Paris"}'
+    reasoning = "".join(choice["delta"].get("reasoning") or "" for choice in _choices(chunks))
+    assert reasoning == "check weather"
+    assert _finish_reasons(chunks) == ["tool_calls"]
+
+
+@pytest.mark.asyncio
+async def test_required_tool_choice_when_prompt_already_closed_reasoning():
+    # num_prompt_tokens=3 populates prompt_token_ids=[0, 1, 2], so
+    # _ThinkReasoningParser.is_reasoning_end(prompt_token_ids) is True
+    # (modeling enable_thinking=False).
+    outputs = _text_outputs(['[{"name": "get_weather", "parameters": {"city": "Paris"}}]'])
+    chunks = await _stream(outputs, reasoning_parser=_ThinkReasoningParser())
+
+    (call,) = _assemble_tool_calls(chunks)
+    assert call["names"] == ["get_weather"]
+    assert call["arguments"] == '{"city": "Paris"}'
+    assert _finish_reasons(chunks) == ["tool_calls"]
+
+
+@pytest.mark.asyncio
+async def test_required_tool_choice_ignores_trailing_text_after_closed_array():
+    chunks = await _stream(
+        _text_outputs(
+            [
+                '[{"name": "get_weather", "parameters": {"city": "Paris"}}]',
+                ' [{"name": "get_time", "parameters": {"city": "Rome"}}]',
+            ]
+        )
+    )
+
+    (call,) = _assemble_tool_calls(chunks)
+    assert call["names"] == ["get_weather"]
+    assert call["arguments"] == '{"city": "Paris"}'
+    assert _finish_reasons(chunks) == ["tool_calls"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("emit_audio", [True, False])
+async def test_required_tool_choice_preserves_finish_reason_with_audio_modality(emit_audio: bool):
+    outputs = _text_outputs(['[{"name": "get_weather", "parameters": {"city": "Par', 'is"}}]'])
+    if emit_audio:
+        outputs.append(_audio_output(index=0))
+
+    chunks = await _stream(outputs, modalities=["text", "audio"])
+
+    (call,) = _assemble_tool_calls(chunks)
+    assert call["names"] == ["get_weather"]
+    assert call["arguments"] == '{"city": "Paris"}'
+    assert _finish_reasons(chunks) == ["tool_calls"]
+
+
+@pytest.mark.asyncio
+async def test_non_required_stream_unaffected_when_scanners_unallocated():
+    chunks = await _stream(
+        _text_outputs(["hello ", "world"]),
+        tool_choice="none",
+        include_tools=False,
+    )
+
+    content = "".join(choice["delta"].get("content") or "" for choice in _choices(chunks))
+    assert content == "hello world"
+    assert _finish_reasons(chunks) == ["stop"]
