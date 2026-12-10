@@ -75,9 +75,6 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
         self._sidecar_plan = None
         self._online_plans.clear()
 
-    def has_online_checkpoint(self) -> bool:
-        return bool(self._online_tensor_files)
-
     def bind_online_checkpoint(
         self,
         weights_dir: str | Path,
@@ -85,68 +82,44 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
         num_layers: int,
         weight_files: Sequence[str | Path] | None = None,
     ) -> None:
-        """Bind native safetensors shards used to stream AdaLN projections on demand.
-
-        Prefers the checkpoint index ``weight_map`` (matching ``DiffusersPipelineLoader``)
-        so unreferenced or stale shards in the directory cannot override indexed weights.
-        """
+        """Bind native safetensors shards for on-demand AdaLN projection, preferring index weight_map."""
         from vllm_omni.diffusion.model_loader.diffusers_loader import SAFETENSORS_INDEX_FILES
 
         root = Path(weights_dir)
         required = projection_names(num_layers)
         index_paths = [root / name for name in SAFETENSORS_INDEX_FILES if (root / name).is_file()]
         if len(index_paths) > 1:
-            raise ValueError(
-                f"Multiple safetensors index files found under {root}: {[path.name for path in index_paths]}"
-            )
+            raise ValueError(f"Multiple safetensors index files under {root}: {[p.name for p in index_paths]}")
 
         tensor_files: dict[str, str] = {}
         if index_paths:
-            index_path = index_paths[0]
-            index_data = json.loads(index_path.read_text(encoding="utf-8"))
+            index_data = json.loads(index_paths[0].read_text(encoding="utf-8"))
             weight_map = index_data.get("weight_map") if isinstance(index_data, dict) else None
             if not isinstance(weight_map, dict) or not weight_map:
-                raise ValueError(f"Weight index {index_path} must contain a non-empty `weight_map`")
-            allowed_files = {Path(path).resolve() for path in weight_files} if weight_files is not None else None
-            missing_keys = [name for name in sorted(required) if name not in weight_map]
-            if missing_keys:
-                raise ValueError(
-                    f"MiniMax H3 online AdaLN index {index_path} is missing required weights: {missing_keys[:4]}"
-                )
+                raise ValueError(f"Weight index {index_paths[0]} must contain a non-empty `weight_map`")
+            allowed = {Path(p).resolve() for p in weight_files} if weight_files is not None else None
             for name in sorted(required):
-                rel = weight_map[name]
+                rel = weight_map.get(name)
                 if not isinstance(rel, str) or not rel:
-                    raise ValueError(f"Weight index {index_path} contains an invalid shard filename for {name!r}")
-                shard_path = root / rel
-                if not shard_path.is_file():
-                    raise FileNotFoundError(
-                        f"MiniMax H3 online AdaLN shard referenced by index is missing: {shard_path}"
-                    )
-                if allowed_files is not None and shard_path.resolve() not in allowed_files:
-                    raise ValueError(f"MiniMax H3 online AdaLN shard {shard_path} was not prepared by the loader")
-                tensor_files[name] = str(shard_path)
+                    raise ValueError(f"Weight index {index_paths[0]} missing valid shard for {name!r}")
+                shard = root / rel
+                if not shard.is_file():
+                    raise FileNotFoundError(f"Indexed AdaLN shard missing: {shard}")
+                if allowed is not None and shard.resolve() not in allowed:
+                    raise ValueError(f"Indexed AdaLN shard {shard} was not prepared by the loader")
+                tensor_files[name] = str(shard)
         else:
-            files = (
-                sorted(str(p) for p in weight_files)
-                if weight_files is not None
-                else sorted(str(p) for p in root.glob("*.safetensors"))
-            )
+            files = sorted(str(p) for p in (weight_files if weight_files is not None else root.glob("*.safetensors")))
             for file_path in files:
                 with safe_open(file_path, framework="pt", device="cpu") as handle:
-                    for key in handle.keys():
-                        if key in required:
-                            if key in tensor_files:
-                                raise ValueError(
-                                    f"Duplicate MiniMax H3 AdaLN weight {key!r} across "
-                                    f"{tensor_files[key]!r} and {file_path!r}"
-                                )
-                            tensor_files[key] = file_path
-            missing_keys = sorted(required - tensor_files.keys())
-            if missing_keys:
-                raise ValueError(
-                    f"MiniMax H3 online AdaLN requires native checkpoint safetensors under {root}; "
-                    f"missing {missing_keys[:4]}"
-                )
+                    for key in required.intersection(handle.keys()):
+                        if key in tensor_files:
+                            raise ValueError(
+                                f"Duplicate MiniMax H3 AdaLN weight {key!r} across {tensor_files[key]!r}, {file_path!r}"
+                            )
+                        tensor_files[key] = file_path
+            if missing_keys := sorted(required - tensor_files.keys()):
+                raise ValueError(f"MiniMax H3 online AdaLN missing native weights under {root}: {missing_keys[:4]}")
 
         self._online_tensor_files = tensor_files
         self._online_num_layers = num_layers
@@ -160,11 +133,7 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
 
         device = next(iter(embeddings.values())).device
         num_key = self._numerical_settings(device.type)
-        missing = [
-            (digest, embedding)
-            for digest, embedding in embeddings.items()
-            if (digest, num_key) not in self._online_plans
-        ]
+        missing = [(d, e) for d, e in embeddings.items() if (d, num_key) not in self._online_plans]
         if not missing:
             return
 
@@ -179,25 +148,21 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
         tp_rank = get_tensor_model_parallel_rank() if model_parallel_is_initialized() else 0
         tp_cpu_group = get_tp_group().cpu_group if tp_size > 1 else None
         error_status = torch.zeros(1, dtype=torch.int32, device="cpu") if tp_cpu_group is not None else None
-
-        def stage_guard():
-            if tp_cpu_group is not None:
-                assert error_status is not None
-                return sync_stage_errors("MiniMax H3 online AdaLN", tp_cpu_group, error_status)
-            return nullcontext()
-
+        guard = (
+            (lambda: sync_stage_errors("MiniMax H3 online AdaLN", tp_cpu_group, error_status))
+            if tp_cpu_group is not None
+            else nullcontext
+        )
         open_device = (
             f"cuda:{device.index if device.index is not None else torch.accelerator.current_device_index()}"
             if device.type == "cuda"
             else str(device)
         )
-        with stage_guard():
-            silu_inputs = [
-                (digest, torch.nn.functional.silu(embedding).to(dtype=torch.bfloat16)) for digest, embedding in missing
-            ]
-        built: dict[str, dict[str, torch.Tensor]] = {digest: {} for digest, _ in silu_inputs}
+        with guard():
+            silu_inputs = [(d, torch.nn.functional.silu(e).to(dtype=torch.bfloat16)) for d, e in missing]
+        built: dict[str, dict[str, torch.Tensor]] = {d: {} for d, _ in silu_inputs}
         prefixes = [
-            *(f"blocks.{layer}.adaln_proj.linear" for layer in range(self._online_num_layers)),
+            *(f"blocks.{i}.adaln_proj.linear" for i in range(self._online_num_layers)),
             "final_layer.adaln_proj.linear",
         ]
 
@@ -208,28 +173,24 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
                 file_path = self._online_tensor_files[tensor_name]
                 handle = handles.get(file_path)
                 if handle is None:
-                    handle = stack.enter_context(safe_open(file_path, framework="pt", device=open_device))
-                    handles[file_path] = handle
+                    handle = handles[file_path] = stack.enter_context(
+                        safe_open(file_path, framework="pt", device=open_device)
+                    )
                 if tp_size == 1:
                     tensor = handle.get_tensor(tensor_name)
                 else:
                     tensor_slice = handle.get_slice(tensor_name)
                     out_features = tensor_slice.get_shape()[0]
                     if out_features % tp_size != 0:
-                        raise ValueError(
-                            f"MiniMax H3 online AdaLN tensor {tensor_name!r} width {out_features} "
-                            f"is not divisible by tp_size={tp_size}"
-                        )
+                        raise ValueError(f"AdaLN {tensor_name!r} width {out_features} not divisible by tp={tp_size}")
                     shard = out_features // tp_size
-                    start = tp_rank * shard
-                    tensor = tensor_slice[start : start + shard]
+                    tensor = tensor_slice[tp_rank * shard : (tp_rank + 1) * shard]
                 return tensor.to(device=device, dtype=torch.bfloat16)
 
             for prefix in prefixes:
                 local_outputs: list[tuple[str, torch.Tensor]] = []
-                with stage_guard():
-                    weight = read_shard(f"{prefix}.weight")
-                    bias = read_shard(f"{prefix}.bias")
+                with guard():
+                    weight, bias = read_shard(f"{prefix}.weight"), read_shard(f"{prefix}.bias")
                     for digest, x in silu_inputs:
                         local_outputs.append((digest, torch.nn.functional.linear(x, weight, bias)))
                     del weight, bias

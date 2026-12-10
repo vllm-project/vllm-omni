@@ -443,7 +443,6 @@ class MiniMaxH3ImagePipeline(
                     "Text reuse requires native unquantized CUDA Flash TP1, TP2, or TP4 with USP1/DP1",
                 )
         self._online_adaln = self.transformer.adaln_cache.online_checkpoint
-        self._online_transformer_source: tuple[str, tuple[str, ...] | None] | None = None
         independent = self.transformer.independently_managed_offload_paths()
         self._prefill_adaln = bool(independent) and get_tensor_model_parallel_world_size() == 1
         if retain:
@@ -600,18 +599,10 @@ class MiniMaxH3ImagePipeline(
 
     # -- weights --------------------------------------------------------------
 
-    def on_weight_source_resolved(
-        self,
-        prefix: str,
-        weights_dir: str,
-        weight_files: tuple[str, ...] | None,
-    ) -> None:
+    def on_weight_source_resolved(self, prefix: str, weights_dir: str, weight_files: tuple[str, ...] | None) -> None:
         if prefix == "transformer." and self._online_adaln:
-            self._online_transformer_source = (weights_dir, weight_files)
             self.transformer.adaln_cache.bind_online_checkpoint(
-                weights_dir,
-                num_layers=self.transformer.arch.num_layers,
-                weight_files=weight_files,
+                weights_dir, num_layers=self.transformer.arch.num_layers, weight_files=weight_files
             )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -632,15 +623,9 @@ class MiniMaxH3ImagePipeline(
             )
             loaded.update(f"{component}.{name}" for name in names)
         self.transformer.post_load_weights()
-        if self._online_adaln and not self.transformer.adaln_cache.has_online_checkpoint():
-            if self._online_transformer_source is not None:
-                weights_dir, weight_files = self._online_transformer_source
-            else:
-                weights_dir, weight_files = str(self.model_root / "transformer"), None
+        if self._online_adaln and not self.transformer.adaln_cache._online_tensor_files:
             self.transformer.adaln_cache.bind_online_checkpoint(
-                weights_dir,
-                num_layers=self.transformer.arch.num_layers,
-                weight_files=weight_files,
+                self.model_root / "transformer", num_layers=self.transformer.arch.num_layers
             )
         steps = self.transformer.final_layer.load_fused_pdd_heads(str(self.pdd_heads_path))
         if steps != self.num_steps:

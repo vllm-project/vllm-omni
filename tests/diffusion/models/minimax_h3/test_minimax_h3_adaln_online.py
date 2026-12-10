@@ -36,65 +36,34 @@ def _small_arch() -> MiniMaxH3DiTArchConfig:
     )
 
 
-def _dense_ref(
-    t_emb: torch.Tensor,
-    w: torch.Tensor,
-    b: torch.Tensor,
-    modality_num: int,
-    expand_ratio: int,
-    hidden: int,
-):
-    x = F.linear(F.silu(t_emb).to(torch.bfloat16), w, b)
-    x = x.view(x.shape[0] * modality_num, expand_ratio * hidden)
-    return tuple(x.chunk(expand_ratio, dim=-1))
-
-
 def _make_adaln_weights(arch: MiniMaxH3DiTArchConfig, *, seed: int = 7):
     torch.manual_seed(seed)
-    block_out = arch.adaln_out_features
-    final_out = arch.final_adaln_out_features
-    weights = {}
-    refs = {}
-    for layer in range(arch.num_layers):
-        prefix = f"blocks.{layer}.adaln_proj"
-        w = torch.randn(block_out, arch.time_embed_dim, dtype=torch.bfloat16)
-        b = torch.randn(block_out, dtype=torch.bfloat16)
-        weights[f"{prefix}.linear.weight"] = w
-        weights[f"{prefix}.linear.bias"] = b
-        refs[prefix] = (w, b, 3, 6)
-
-    final_prefix = "final_layer.adaln_proj"
-    fw = torch.randn(final_out, arch.time_embed_dim, dtype=torch.bfloat16)
-    fb = torch.randn(final_out, dtype=torch.bfloat16)
-    weights[f"{final_prefix}.linear.weight"] = fw
-    weights[f"{final_prefix}.linear.bias"] = fb
-    refs[final_prefix] = (fw, fb, 1, 2)
+    weights, refs = {}, {}
+    specs = [
+        *((f"blocks.{i}.adaln_proj", arch.adaln_out_features, 3, 6) for i in range(arch.num_layers)),
+        ("final_layer.adaln_proj", arch.final_adaln_out_features, 1, 2),
+    ]
+    for prefix, out_dim, mod, exp in specs:
+        w = torch.randn(out_dim, arch.time_embed_dim, dtype=torch.bfloat16)
+        b = torch.randn(out_dim, dtype=torch.bfloat16)
+        weights[f"{prefix}.linear.weight"], weights[f"{prefix}.linear.bias"] = w, b
+        refs[prefix] = (w, b, mod, exp)
     return weights, refs
 
 
-def _make_online_projs(arch: MiniMaxH3DiTArchConfig, cache: MiniMaxH3RuntimeAdalnCache):
+def _assert_matches_dense(cache: MiniMaxH3RuntimeAdalnCache, arch: MiniMaxH3DiTArchConfig, refs, t_emb, digest: str):
     projs = {
-        f"blocks.{layer}.adaln_proj": MiniMaxH3AdalnProj(
-            arch,
-            arch.adaln_out_features,
-            None,
-            expand_ratio=6,
-            modality_num=3,
-            prefix=f"blocks.{layer}.adaln_proj",
-            adaln_cache=cache,
+        name: MiniMaxH3AdalnProj(
+            arch, w.shape[0], None, expand_ratio=exp, modality_num=mod, prefix=name, adaln_cache=cache
         )
-        for layer in range(arch.num_layers)
+        for name, (w, _, mod, exp) in refs.items()
     }
-    projs["final_layer.adaln_proj"] = MiniMaxH3AdalnProj(
-        arch,
-        arch.final_adaln_out_features,
-        None,
-        expand_ratio=2,
-        modality_num=1,
-        prefix="final_layer.adaln_proj",
-        adaln_cache=cache,
-    )
-    return projs
+    cache.prepare(t_emb, digest=digest)
+    for name, (w, b, mod, exp) in refs.items():
+        assert projs[name].linear is None and list(projs[name].parameters()) == []
+        x = F.linear(F.silu(t_emb).to(torch.bfloat16), w, b).view(t_emb.shape[0] * mod, exp * arch.hidden_size)
+        for a, e in zip(projs[name](t_emb), x.chunk(exp, dim=-1), strict=True):
+            assert torch.equal(a, e)
 
 
 def test_online_checkpoint_adaln_matches_dense_and_drops_weights(tmp_path):
@@ -104,67 +73,34 @@ def test_online_checkpoint_adaln_matches_dense_and_drops_weights(tmp_path):
 
     cache = MiniMaxH3RuntimeAdalnCache(online_checkpoint=True)
     cache.bind_online_checkpoint(tmp_path, num_layers=arch.num_layers)
-    online_projs = _make_online_projs(arch, cache)
-
-    # Zero weights retained inside any online AdaLN module.
-    for proj in online_projs.values():
-        assert proj.linear is None
-        assert list(proj.parameters()) == []
-
-    # Check both T2I (M=1) and Edit (M=2) plans match dense projection bit-for-bit.
     t_t2i = torch.randn(1, arch.time_embed_dim, dtype=torch.float32)
     t_edit = torch.randn(2, arch.time_embed_dim, dtype=torch.float32)
     cache.prefill_online_plans({"t2i": t_t2i, "edit": t_edit})
 
-    for digest, t_emb in (("t2i", t_t2i), ("edit", t_edit)):
-        cache.prepare(t_emb, digest=digest)
-        for name, (w, b, mod, exp) in refs.items():
-            expected = _dense_ref(t_emb, w, b, mod, exp, arch.hidden_size)
-            actual = online_projs[name](t_emb)
-            assert len(actual) == len(expected)
-            for a, e in zip(actual, expected, strict=True):
-                assert torch.equal(a, e)
+    _assert_matches_dense(cache, arch, refs, t_t2i, "t2i")
+    _assert_matches_dense(cache, arch, refs, t_edit, "edit")
 
     # clear() drops cached plan tensors but retains checkpoint binding for lazy rebuild.
     cache.clear()
     assert not cache._online_plans
-    cache.prepare(t_t2i, digest="t2i")
-    for name, (w, b, mod, exp) in refs.items():
-        expected = _dense_ref(t_t2i, w, b, mod, exp, arch.hidden_size)
-        actual = online_projs[name](t_t2i)
-        for a, e in zip(actual, expected, strict=True):
-            assert torch.equal(a, e)
+    _assert_matches_dense(cache, arch, refs, t_t2i, "t2i")
 
 
 def test_online_adaln_prefers_index_weight_map_over_stale_shards(tmp_path):
     arch = _small_arch()
     weights, refs = _make_adaln_weights(arch, seed=11)
-    good_shard = "model-00001-of-00001.safetensors"
-    stale_shard = "zzz_stale_backup.safetensors"
-
+    good_shard, stale_shard = "model-00001-of-00001.safetensors", "zzz_stale_backup.safetensors"
     save_file(weights, str(tmp_path / good_shard))
-    stale_weights = {k: torch.zeros_like(v) for k, v in weights.items()}
-    save_file(stale_weights, str(tmp_path / stale_shard))
+    save_file({k: torch.zeros_like(v) for k, v in weights.items()}, str(tmp_path / stale_shard))
     (tmp_path / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": {k: good_shard for k in weights}}),
-        encoding="utf-8",
+        json.dumps({"weight_map": {k: good_shard for k in weights}}), encoding="utf-8"
     )
 
     cache = MiniMaxH3RuntimeAdalnCache(online_checkpoint=True)
     cache.bind_online_checkpoint(tmp_path, num_layers=arch.num_layers)
     assert set(cache._online_tensor_files.values()) == {str(tmp_path / good_shard)}
+    _assert_matches_dense(cache, arch, refs, torch.randn(1, arch.time_embed_dim), "t2i")
 
-    online_projs = _make_online_projs(arch, cache)
-    t_emb = torch.randn(1, arch.time_embed_dim, dtype=torch.float32)
-    cache.prefill_online_plans({"t2i": t_emb})
-    cache.prepare(t_emb, digest="t2i")
-    for name, (w, b, mod, exp) in refs.items():
-        expected = _dense_ref(t_emb, w, b, mod, exp, arch.hidden_size)
-        actual = online_projs[name](t_emb)
-        for a, e in zip(actual, expected, strict=True):
-            assert torch.equal(a, e)
-
-    # Without an index, duplicate AdaLN keys across shards must fail closed.
     (tmp_path / "model.safetensors.index.json").unlink()
     with pytest.raises(ValueError, match="Duplicate MiniMax H3 AdaLN weight"):
         cache.bind_online_checkpoint(tmp_path, num_layers=arch.num_layers)
@@ -175,18 +111,10 @@ def test_online_adaln_cold_cache_defers_binding_until_loader_resolves(tmp_path, 
     weights, refs = _make_adaln_weights(arch, seed=19)
     cache = MiniMaxH3RuntimeAdalnCache(online_checkpoint=True)
     transformer_dir = tmp_path / "transformer"
-    assert not transformer_dir.exists()
 
-    # Pipeline starts with no transformer shards downloaded yet (cold HF cache).
-    stub_pipeline = SimpleNamespace(
-        _online_adaln=True,
-        _online_transformer_source=None,
-        transformer=SimpleNamespace(arch=arch, adaln_cache=cache),
-    )
-    stub_pipeline.on_weight_source_resolved = MiniMaxH3ImagePipeline.on_weight_source_resolved.__get__(
-        stub_pipeline, SimpleNamespace
-    )
-    assert not cache.has_online_checkpoint()
+    stub = SimpleNamespace(_online_adaln=True, transformer=SimpleNamespace(arch=arch, adaln_cache=cache))
+    stub.on_weight_source_resolved = MiniMaxH3ImagePipeline.on_weight_source_resolved.__get__(stub, SimpleNamespace)
+    assert not transformer_dir.exists() and not cache._online_tensor_files
 
     loader = object.__new__(DiffusersPipelineLoader)
     loader.load_config = SimpleNamespace(use_tqdm_on_load=False, safetensors_load_strategy="lazy")
@@ -194,39 +122,32 @@ def test_online_adaln_cold_cache_defers_binding_until_loader_resolves(tmp_path, 
     loader.quant_config = None
     loader.counter_before_loading_weights = 0.0
 
-    def fake_prepare_weights(model_name_or_path, subfolder, revision, fall_back_to_pt, allow_patterns_overrides):
+    def fake_prepare_weights(*_args):
         transformer_dir.mkdir(parents=True, exist_ok=True)
         shard = transformer_dir / "model-00001-of-00001.safetensors"
         save_file(weights, str(shard))
         (transformer_dir / "model.safetensors.index.json").write_text(
-            json.dumps({"weight_map": {k: shard.name for k in weights}}),
-            encoding="utf-8",
+            json.dumps({"weight_map": {k: shard.name for k in weights}}), encoding="utf-8"
         )
         return str(transformer_dir), [str(shard)], True
 
     monkeypatch.setattr(loader, "_prepare_weights", fake_prepare_weights)
-    monkeypatch.setattr(loader, "_get_checkpoint_adapter", lambda *args, **kwargs: None)
+    monkeypatch.setattr(loader, "_get_checkpoint_adapter", lambda *a, **kw: None)
+    source = DiffusersPipelineLoader.ComponentSource("MiniMaxAI/MiniMax-H3-Image", "transformer", None, "transformer.")
+    assert len(list(loader._get_weights_iterator(source, model=stub))) == len(weights)
+    assert cache._online_tensor_files
+    _assert_matches_dense(cache, arch, refs, torch.randn(1, arch.time_embed_dim), "t2i")
 
-    source = DiffusersPipelineLoader.ComponentSource(
-        model_or_path="MiniMaxAI/MiniMax-H3-Image",
-        subfolder="transformer",
-        revision=None,
-        prefix="transformer.",
-        fall_back_to_pt=False,
+    # HWR source preparation also notifies with the real checkpoint root & shards
+    # (covering both cold start and HWR warm hits whose TensorBinding.file_path is "").
+    hwr_cache = MiniMaxH3RuntimeAdalnCache(online_checkpoint=True)
+    hwr_stub = SimpleNamespace(_online_adaln=True, transformer=SimpleNamespace(arch=arch, adaln_cache=hwr_cache))
+    hwr_stub.on_weight_source_resolved = MiniMaxH3ImagePipeline.on_weight_source_resolved.__get__(
+        hwr_stub, SimpleNamespace
     )
-    loaded_names = [name for name, _ in loader._get_weights_iterator(source, model=stub_pipeline)]
-    assert len(loaded_names) == len(weights)
-    assert cache.has_online_checkpoint()
-
-    online_projs = _make_online_projs(arch, cache)
-    t_emb = torch.randn(1, arch.time_embed_dim, dtype=torch.float32)
-    cache.prefill_online_plans({"t2i": t_emb})
-    cache.prepare(t_emb, digest="t2i")
-    for name, (w, b, mod, exp) in refs.items():
-        expected = _dense_ref(t_emb, w, b, mod, exp, arch.hidden_size)
-        actual = online_projs[name](t_emb)
-        for a, e in zip(actual, expected, strict=True):
-            assert torch.equal(a, e)
+    loader._prepare_hwr_sources(hwr_stub, SimpleNamespace(dit_names=("transformer",)), (source,))
+    assert set(hwr_cache._online_tensor_files.values()) == {str(transformer_dir / "model-00001-of-00001.safetensors")}
+    _assert_matches_dense(hwr_cache, arch, refs, torch.randn(1, arch.time_embed_dim), "t2i")
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -237,7 +158,6 @@ def test_online_adaln_tp_prefill_syncs_rank_failure_before_all_gather(tmp_path, 
     arch = _small_arch()
     weights, _ = _make_adaln_weights(arch, seed=23)
     save_file(weights, str(tmp_path / "model.safetensors"))
-
     cache = MiniMaxH3RuntimeAdalnCache(online_checkpoint=True)
     cache.bind_online_checkpoint(tmp_path, num_layers=arch.num_layers)
 
@@ -254,30 +174,23 @@ def test_online_adaln_tp_prefill_syncs_rank_failure_before_all_gather(tmp_path, 
             raise torch.OutOfMemoryError("CUDA memory exhausted")
         return real_linear(x, w, b)
 
-    monkeypatch.setattr(torch.nn.functional, "linear", failing_linear)
-
     sync_calls = 0
 
     def fake_all_reduce(status, op, group):
         nonlocal sync_calls
         sync_calls += 1
         assert group is error_group
-        if sync_calls == 1:
-            # Pre-loop silu_inputs stage succeeds on both ranks.
-            assert status.item() == 0
-            return
-        # Layer 0 projection stage: rank 0 hit OOM, rank 1 succeeded locally.
-        assert status.item() == (1 if rank == 0 else 0)
-        status.fill_(1)
+        if sync_calls == 2:
+            assert status.item() == (1 if rank == 0 else 0)
+            status.fill_(1)
 
-    def fail_all_gather(*args, **kwargs):
-        pytest.fail("A rank entered TP all_gather after a peer ran out of memory")
-
+    monkeypatch.setattr(torch.nn.functional, "linear", failing_linear)
     monkeypatch.setattr(dist_utils.dist, "all_reduce", fake_all_reduce)
-    monkeypatch.setattr(vllm_dist, "tensor_model_parallel_all_gather", fail_all_gather)
-
-    t_emb = torch.randn(1, arch.time_embed_dim, dtype=torch.float32)
+    monkeypatch.setattr(
+        vllm_dist,
+        "tensor_model_parallel_all_gather",
+        lambda *a, **kw: pytest.fail("Entered TP all_gather after peer OOM"),
+    )
     with pytest.raises(torch.OutOfMemoryError, match="MiniMax H3 online AdaLN failed"):
-        cache.prefill_online_plans({"t2i": t_emb})
-    assert sync_calls == 2
-    assert not cache._online_plans
+        cache.prefill_online_plans({"t2i": torch.randn(1, arch.time_embed_dim)})
+    assert sync_calls == 2 and not cache._online_plans

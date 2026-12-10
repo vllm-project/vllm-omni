@@ -399,14 +399,9 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
     @staticmethod
     def _notify_weight_source_resolved(
-        model: nn.Module | None,
-        prefix: str,
-        weights_dir: str,
-        weight_files: Sequence[str] | None,
+        model: nn.Module | None, prefix: str, weights_dir: str, weight_files: Sequence[str] | None
     ) -> None:
-        if model is None:
-            return
-        callback = getattr(model, "on_weight_source_resolved", None)
+        callback = getattr(model, "on_weight_source_resolved", None) if model is not None else None
         if callable(callback):
             callback(prefix, weights_dir, tuple(weight_files) if weight_files is not None else None)
 
@@ -969,19 +964,13 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                         host_weight_plan.backing_kind,
                         sorted(host_weight_plan.planned_source_prefixes) or "legacy DiT sources",
                     )
-                    for prefix in sorted(host_weight_plan.planned_source_prefixes):
-                        planned_files: set[str] = set()
-                        for name, binding in host_weight_plan.bindings.items():
-                            if not name.startswith(prefix):
-                                continue
-                            if hasattr(binding, "file_path"):
-                                planned_files.add(binding.file_path)
-                            elif hasattr(binding, "file_paths"):
-                                planned_files.update(binding.file_paths)
-                        if planned_files:
-                            self._notify_weight_source_resolved(
-                                model, prefix, str(Path(sorted(planned_files)[0]).parent), None
-                            )
+                    if host_weight_plan.backing_kind != "host_weight_runtime":
+                        for prefix in sorted(host_weight_plan.planned_source_prefixes):
+                            for name, b in host_weight_plan.bindings.items():
+                                path = getattr(b, "file_path", None) or (getattr(b, "file_paths", ()) or (None,))[0]
+                                if name.startswith(prefix) and path:
+                                    self._notify_weight_source_resolved(model, prefix, str(Path(path).parent), None)
+                                    break
                     ordinary_sources = tuple(
                         source
                         for source in weight_sources
