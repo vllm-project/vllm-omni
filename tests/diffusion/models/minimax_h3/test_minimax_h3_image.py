@@ -832,3 +832,95 @@ def test_editing_refined_text_reuse_at_request_boundary(monkeypatch):
     assert slots2_on[0] is not None and slots2_on[0] is not slots_on[0]
     assert torch.equal(out2_on, out2_off)
     assert not torch.equal(out2_on, out_on)
+
+
+def _make_stub_denoise_pipeline(transformer: Any) -> h3i.MiniMaxH3ImagePipeline:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    pipe = h3i.MiniMaxH3ImagePipeline.__new__(h3i.MiniMaxH3ImagePipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.device = torch.device("cpu")
+    pipe.transformer = transformer
+    pipe.pdd_sigmas = h3i.minimax_h3_image_pdd_grid(_RELEASE_PDD)
+    pipe._prefill_adaln = False
+    pipe._online_adaln = False
+    pipe._reuse_refined_text = False
+    pipe.od_config = OmniDiffusionConfig(model="dummy")
+    pipe.progress_bar = lambda total: nullcontext(SimpleNamespace(update=lambda *a, **k: None))
+    return pipe
+
+
+def test_denoise_publishes_and_clears_forward_context_progress():
+    from vllm_omni.diffusion.forward_context import get_forward_context, set_forward_context
+
+    seen: list[tuple[int | None, int | None, float | None, float | None]] = []
+
+    class _RecordingDiT:
+        def prepare_rope_table(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+        def __call__(self, **kwargs: Any) -> tuple[torch.Tensor, None]:
+            ctx = get_forward_context()
+            seen.append((ctx.denoise_step_idx, ctx.total_denoise_steps, ctx.denoise_sigma, ctx.denoise_timestep))
+            return torch.zeros((4, 96)), None
+
+    pipe = _make_stub_denoise_pipeline(_RecordingDiT())
+    expected_sigmas = h3i.minimax_h3_image_run_sigmas(pipe.pdd_sigmas)
+
+    with set_forward_context(vllm_config=None, omni_diffusion_config=pipe.od_config):
+        pipe._denoise(
+            hidden=torch.zeros((2, 5120)),
+            text_tags=torch.zeros((2,), dtype=torch.long),
+            grids=[],
+            anchors=torch.zeros((0, 96)),
+            target_noise=torch.zeros((4, 96)),
+            latent_h=4,
+            latent_w=4,
+            num_steps=6,
+        )
+        ctx = get_forward_context()
+        after = (ctx.denoise_step_idx, ctx.total_denoise_steps, ctx.denoise_sigma, ctx.denoise_timestep)
+
+    assert len(seen) == 6
+    for step, (step_idx, total_steps, sigma, timestep) in enumerate(seen):
+        assert step_idx == step
+        assert total_steps == 6
+        assert sigma is None
+        assert timestep == pytest.approx(expected_sigmas[step])
+    assert after == (None, None, None, None)
+
+
+def test_denoise_clears_forward_context_progress_on_error():
+    from vllm_omni.diffusion.forward_context import get_forward_context, set_forward_context
+
+    class _FailingDiT:
+        def prepare_rope_table(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+        def __call__(self, *, pdd_step: int, **kwargs: Any) -> tuple[torch.Tensor, None]:
+            if pdd_step == 2:
+                raise RuntimeError("boom")
+            return torch.zeros((4, 96)), None
+
+    pipe = _make_stub_denoise_pipeline(_FailingDiT())
+
+    with set_forward_context(vllm_config=None, omni_diffusion_config=pipe.od_config):
+        with pytest.raises(RuntimeError, match="boom"):
+            pipe._denoise(
+                hidden=torch.zeros((2, 5120)),
+                text_tags=torch.zeros((2,), dtype=torch.long),
+                grids=[],
+                anchors=torch.zeros((0, 96)),
+                target_noise=torch.zeros((4, 96)),
+                latent_h=4,
+                latent_w=4,
+                num_steps=6,
+            )
+        ctx = get_forward_context()
+        assert (ctx.denoise_step_idx, ctx.total_denoise_steps, ctx.denoise_sigma, ctx.denoise_timestep) == (
+            None,
+            None,
+            None,
+            None,
+        )
