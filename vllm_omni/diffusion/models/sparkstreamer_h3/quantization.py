@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 import regex as re
@@ -1122,3 +1124,377 @@ def register_sparkstreamer_quantization() -> None:
     register_quantization_override("sparkstreamer_qat", lambda **kw: QATMixedConfig(**kw))
     register_quantization_override("sparkstreamer_qat_noop", lambda **kw: QATNoOpConfig(**kw))
     _QUANTIZATION_REGISTERED = True
+
+
+# ---------------------------------------------------------------------------
+# Fake-quantization helpers (for live adapter QAT simulation and merged packing)
+# ---------------------------------------------------------------------------
+
+_QAT_TRITON_ENABLED: bool = True
+
+
+def set_qat_triton_enabled(enabled: bool) -> None:
+    global _QAT_TRITON_ENABLED
+    _QAT_TRITON_ENABLED = bool(enabled)
+
+
+LORA_SUFFIXES = ("attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0", "ff.net.0.proj", "ff.net.2")
+WEIGHT_FORMATS = ("int8", "fp8_e4m3", "int4", "nvfp4", "mxfp8")
+_INT_QMAX = {"int8": 127, "int4": 7}
+_FP8_E4M3_MAX = 448.0
+_E2M1_MAX = 6.0
+_NVFP4_BLOCK = 16
+_MX_BLOCK = 32
+_MAIN_BLOCKS = 50
+_ACTIVATION_PAIRS = {
+    "int8": (None, "int8"),
+    "fp8_e4m3": (None, "fp8_e4m3"),
+    "int4": (None, "int8", "fp8_e4m3"),
+    "nvfp4": (None, "nvfp4"),
+    "mxfp8": (None, "mxfp8"),
+}
+_FORMAT_KEYS = ("weight_format", "weight_granularity", "weight_group_size", "activation_format")
+_ROW_CHUNK_ELEMENTS = 1 << 24
+
+
+def _default_granularity(weight_format: Any) -> str:
+    return {"nvfp4": "block16", "mxfp8": "block32", "int4": "group"}.get(weight_format, "channel")
+
+
+@dataclass(frozen=True)
+class FakeQuantConfig:
+    weight_format: str
+    weight_granularity: str = "channel"
+    weight_group_size: int = 128
+    activation_format: str | None = None
+    modules: tuple[str, ...] = LORA_SUFFIXES
+    skip_blocks: tuple[int, ...] = ()
+    include_refiner: bool = False
+    overrides: tuple[tuple[str, tuple[tuple[str, Any], ...]], ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.weight_format not in WEIGHT_FORMATS:
+            raise ValueError(f"qat.weight_format must be one of {list(WEIGHT_FORMATS)}")
+        if self.activation_format not in _ACTIVATION_PAIRS[self.weight_format]:
+            raise ValueError(
+                f"qat.activation_format for {self.weight_format} weights must be one of "
+                f"{list(_ACTIVATION_PAIRS[self.weight_format])}"
+            )
+        granularities = {"nvfp4": ("block16",), "mxfp8": ("block32",)}.get(self.weight_format, ("channel", "group"))
+        if self.weight_granularity not in granularities:
+            raise ValueError(f"qat.weight_granularity for {self.weight_format} must be one of {list(granularities)}")
+        size = self.weight_group_size
+        if isinstance(size, bool) or not isinstance(size, int) or size < 16 or size & (size - 1):
+            raise ValueError("qat.weight_group_size must be a power of two >= 16")
+        if (
+            not self.modules
+            or not set(self.modules) <= set(LORA_SUFFIXES)
+            or len(set(self.modules)) != len(self.modules)
+        ):
+            raise ValueError(f"qat.modules must be distinct entries of {list(LORA_SUFFIXES)}")
+        skip = self.skip_blocks
+        if (
+            any(isinstance(index, bool) or not isinstance(index, int) for index in skip)
+            or not set(skip) <= set(range(_MAIN_BLOCKS))
+            or len(set(skip)) != len(skip)
+        ):
+            raise ValueError(f"qat.skip_blocks must be distinct block indices in [0, {_MAIN_BLOCKS})")
+        if not isinstance(self.include_refiner, bool):
+            raise ValueError("qat.include_refiner must be a boolean")
+        for suffix, override in self.overrides:
+            if suffix not in self.modules:
+                raise ValueError(f"qat.overrides.{suffix} names a module outside qat.modules")
+            keys = [key for key, _ in override]
+            if not keys or not set(keys) <= set(_FORMAT_KEYS):
+                raise ValueError(f"qat.overrides.{suffix} may set only {list(_FORMAT_KEYS)}")
+            self.format_for(suffix)
+
+    @classmethod
+    def from_mapping(cls, values: Any) -> FakeQuantConfig:
+        if not isinstance(values, Mapping):
+            raise ValueError("a qat config must be a mapping")
+        values = dict(values)
+        unknown = set(values) - set(cls.__dataclass_fields__)
+        if unknown:
+            raise ValueError(f"unknown qat keys {sorted(unknown)}")
+        if "weight_format" not in values:
+            raise ValueError("qat.weight_format is required")
+        if values.get("weight_format") in ("nvfp4", "mxfp8", "int4"):
+            values.setdefault("weight_granularity", _default_granularity(values["weight_format"]))
+        if "overrides" in values:
+            overrides = values["overrides"]
+            if not isinstance(overrides, Mapping) or not all(isinstance(v, Mapping) for v in overrides.values()):
+                raise ValueError("qat.overrides must map module suffixes to format mappings")
+            values["overrides"] = tuple(
+                (str(suffix), tuple(sorted(dict(override).items()))) for suffix, override in sorted(overrides.items())
+            )
+        for key in ("modules", "skip_blocks"):
+            if key in values:
+                if isinstance(values[key], (str, bytes)) or not hasattr(values[key], "__iter__"):
+                    raise ValueError(f"qat.{key} must be a list")
+                values[key] = tuple(values[key])
+        return cls(**values)
+
+    def as_dict(self) -> dict[str, Any]:
+        values = {name: getattr(self, name) for name in self.__dataclass_fields__}
+        values["modules"] = list(self.modules)
+        values["skip_blocks"] = list(self.skip_blocks)
+        values.pop("overrides")
+        if self.overrides:
+            values["overrides"] = {suffix: dict(override) for suffix, override in self.overrides}
+        return values
+
+    def format_for(self, name: str) -> FakeQuantConfig:
+        match = re.fullmatch(r"(?:.*\.)?(?:transformer_blocks|token_refiner\.refiner_blocks)\.\d+\.(.+)", name)
+        suffix = match.group(1) if match else name
+        override = dict(dict(self.overrides).get(suffix, ()))
+        fields = {key: getattr(self, key) for key in self.__dataclass_fields__ if key != "overrides"}
+        if "weight_format" in override and "weight_granularity" not in override:
+            fields["weight_granularity"] = _default_granularity(override["weight_format"])
+        fields.update(override)
+        return replace(self, overrides=(), **fields)
+
+    def selects(self, name: str) -> bool:
+        match = re.fullmatch(r"(?:.*\.)?(transformer_blocks|token_refiner\.refiner_blocks)\.(\d+)\.(.+)", name)
+        if match is None:
+            raise ValueError(f"not an H3 LoRA target name: {name!r}")
+        stack, index, suffix = match.group(1), int(match.group(2)), match.group(3)
+        if suffix not in self.modules:
+            return False
+        if stack == "transformer_blocks":
+            return index not in self.skip_blocks
+        return self.include_refiner
+
+
+def resolve_quant(choice: Any, trained: Mapping[str, Any] | None) -> FakeQuantConfig | None:
+    if choice is None or choice == "auto":
+        return None if trained is None else FakeQuantConfig.from_mapping(trained)
+    if choice in ("off", False):
+        return None
+    if choice == "on":
+        if trained is None:
+            raise ValueError("sparkstreamer_quant=on needs a QAT-trained checkpoint (contract extras.qat)")
+        return FakeQuantConfig.from_mapping(trained)
+    raise ValueError(f"sparkstreamer_quant must be auto, off or on (as QAT-trained), got {choice!r}")
+
+
+def _absmax(values, dim: int):
+    return values.abs().amax(dim=dim, keepdim=True)
+
+
+def _div(values, divisor: float):
+    return values / torch.full((), divisor, dtype=values.dtype, device=values.device)
+
+
+def _safe_scale(amax, qmax: float):
+    scale = _div(amax, qmax)
+    return torch.where(scale > 0, scale, torch.ones_like(scale))
+
+
+def _quantize_int(values, scale, qmax: int):
+    return torch.clamp(torch.round(values / scale), -qmax, qmax) * scale
+
+
+def _quantize_fp8_e4m3(values, scale):
+    scaled = torch.clamp(values / scale, -_FP8_E4M3_MAX, _FP8_E4M3_MAX)
+    return scaled.to(torch.float8_e4m3fn).to(values.dtype) * scale
+
+
+def round_e2m1(values):
+    magnitude = values.abs().clamp(max=_E2M1_MAX)
+    rounded = torch.where(
+        magnitude < 2.0,
+        torch.round(magnitude * 2.0) / 2.0,
+        torch.where(magnitude < 4.0, torch.round(magnitude), torch.round(magnitude / 2.0) * 2.0),
+    )
+    return torch.copysign(rounded, values)
+
+
+def _quantize_nvfp4_rows(values, row_amax):
+    shape = values.shape
+    if shape[-1] % _NVFP4_BLOCK:
+        raise ValueError(f"NVFP4 needs the last dim to be a multiple of {_NVFP4_BLOCK}, got {shape[-1]}")
+    outer = _safe_scale(row_amax, _FP8_E4M3_MAX * _E2M1_MAX)
+    blocks = values.reshape(*shape[:-1], shape[-1] // _NVFP4_BLOCK, _NVFP4_BLOCK)
+    outer = outer.unsqueeze(-1)
+    block_scale = (_div(_absmax(blocks, -1), _E2M1_MAX) / outer).clamp(max=_FP8_E4M3_MAX)
+    block_scale = block_scale.to(torch.float8_e4m3fn).to(values.dtype) * outer
+    safe = torch.where(block_scale > 0, block_scale, torch.ones_like(block_scale))
+    quantized = torch.where(block_scale > 0, round_e2m1(blocks / safe) * safe, torch.zeros_like(blocks))
+    return quantized.reshape(shape)
+
+
+def _quantize_mxfp8_rows(values):
+    shape = values.shape
+    if shape[-1] % _MX_BLOCK:
+        raise ValueError(f"MXFP8 needs the last dim to be a multiple of {_MX_BLOCK}, got {shape[-1]}")
+    blocks = values.reshape(*shape[:-1], shape[-1] // _MX_BLOCK, _MX_BLOCK)
+    amax = _absmax(blocks, -1)
+    exponent = torch.ceil(torch.log2(_div(torch.where(amax > 0, amax, torch.ones_like(amax)), _FP8_E4M3_MAX)))
+    scale = torch.exp2(exponent.clamp(-127.0, 127.0))
+    scaled = torch.clamp(blocks / scale, -_FP8_E4M3_MAX, _FP8_E4M3_MAX)
+    quantized = scaled.to(torch.float8_e4m3fn).to(values.dtype) * scale
+    return torch.where(amax > 0, quantized, torch.zeros_like(blocks)).reshape(shape)
+
+
+def _quantize_rows(values, fmt: str, row_amax=None):
+    amax = _absmax(values, -1) if row_amax is None else row_amax
+    if fmt == "fp8_e4m3":
+        return _quantize_fp8_e4m3(values, _safe_scale(amax, _FP8_E4M3_MAX))
+    qmax = _INT_QMAX[fmt]
+    return _quantize_int(values, _safe_scale(amax, qmax), qmax)
+
+
+def _by_rows(values, quantize, dtype, row_amax=None):
+    shape = values.shape
+    rows = values.reshape(-1, shape[-1])
+    out = torch.empty(rows.shape, dtype=torch.float32 if dtype is None else dtype, device=values.device)
+    step = max(1, _ROW_CHUNK_ELEMENTS // max(1, shape[-1]))
+    for start in range(0, rows.shape[0], step):
+        piece = None if row_amax is None else row_amax[start : start + step].unsqueeze(-1)
+        out[start : start + step] = quantize(rows[start : start + step].float(), piece)
+    return out.reshape(shape)
+
+
+def _amax(values, dim=None):
+    return torch.linalg.vector_norm(values, float("inf"), dim=dim).float()
+
+
+def _fused(values, fmt: str, amax=None):
+    if (
+        values.dtype != torch.bfloat16
+        or values.device.type != "cuda"
+        or values.shape[-1] % (_MX_BLOCK if fmt == "mxfp8" else _NVFP4_BLOCK)
+        or not _QAT_TRITON_ENABLED
+    ):
+        return None
+    values = values.contiguous()
+    if fmt == "mxfp8":
+        return mxfp8_rows(values)
+    return nvfp4_rows(values, _amax(values, -1) if amax is None else amax)
+
+
+def _tp_max(value: torch.Tensor, tp_size: int) -> torch.Tensor:
+    if tp_size == 1:
+        return value
+    import torch.distributed as dist
+    from vllm.distributed import get_tp_group
+
+    value = value.contiguous()
+    dist.all_reduce(value, op=dist.ReduceOp.MAX, group=get_tp_group().device_group)
+    return value
+
+
+def quantize_weight_shard(weight: torch.Tensor, config: FakeQuantConfig, *, tp_size: int, row_parallel: bool):
+    fmt = config.weight_format
+    if fmt == "nvfp4":
+        amax = _tp_max(_amax(weight), tp_size)
+        fused = _fused(weight, fmt, amax)
+        return (
+            fused
+            if fused is not None
+            else _by_rows(weight, lambda rows, _: _quantize_nvfp4_rows(rows, amax), torch.bfloat16)
+        )
+    if fmt == "mxfp8":
+        fused = _fused(weight, fmt)
+        return (
+            fused if fused is not None else _by_rows(weight, lambda rows, _: _quantize_mxfp8_rows(rows), torch.bfloat16)
+        )
+    if config.weight_granularity == "group":
+        in_features, size = weight.shape[-1], config.weight_group_size
+        if in_features % size:
+            raise ValueError(f"weight shard input dim {in_features} is not a multiple of group size {size}")
+        return _by_rows(
+            weight,
+            lambda rows, _: _quantize_rows(rows.reshape(rows.shape[0], in_features // size, size), fmt).reshape(
+                rows.shape
+            ),
+            torch.bfloat16,
+        )
+    row_amax = _tp_max(_amax(weight, -1), tp_size) if row_parallel and tp_size > 1 else None
+    return _by_rows(weight, lambda rows, amax: _quantize_rows(rows, fmt, amax), torch.bfloat16, row_amax)
+
+
+def quantize_activation_shard(values: torch.Tensor, config: FakeQuantConfig, *, tp_size: int, row_parallel: bool):
+    fmt = config.activation_format
+    dtype = values.dtype
+    if fmt == "mxfp8":
+        fused = _fused(values, fmt) if dtype == torch.bfloat16 else None
+        return fused if fused is not None else _by_rows(values, lambda rows, _: _quantize_mxfp8_rows(rows), dtype)
+    row_amax = None
+    if row_parallel and tp_size > 1:
+        row_amax = _tp_max(_amax(values.reshape(-1, values.shape[-1]), -1), tp_size)
+    if fmt == "nvfp4":
+        fused = _fused(values, fmt, row_amax) if dtype == torch.bfloat16 else None
+        if fused is not None:
+            return fused
+        return _by_rows(
+            values,
+            lambda rows, amax: _quantize_nvfp4_rows(rows, _absmax(rows, -1) if amax is None else amax),
+            dtype,
+            row_amax,
+        )
+    return _by_rows(values, lambda rows, amax: _quantize_rows(rows, fmt, amax), dtype, row_amax)
+
+
+def _activation_hook(config: FakeQuantConfig, tp_size: int, row_parallel: bool):
+    def hook(module: nn.Module, args: tuple) -> tuple:
+        return (quantize_activation_shard(args[0], config, tp_size=tp_size, row_parallel=row_parallel), *args[1:])
+
+    return hook
+
+
+@torch.no_grad()
+def install_merged_fake_quant(
+    module: nn.Module,
+    targets: list[str],
+    factors: list[tuple[torch.Tensor, torch.Tensor]],
+    config: FakeQuantConfig,
+    *,
+    scale: float,
+    row_parallel: bool,
+    pack: bool = False,
+) -> str:
+    weight = module.weight
+    if weight.dtype != torch.bfloat16:
+        raise ValueError("fake quantization merges into BF16 projection weights")
+    formats = [config.format_for(target) for target in targets]
+    if any(fmt != formats[0] for fmt in formats):
+        raise ValueError(f"fused projection targets {targets} need one quantization format")
+    if pack and len(targets) > 1 and formats[0].weight_format == "nvfp4":
+        raise ValueError(
+            f"SPARKSTREAMER_QAT_PACK=kernels cannot pack NVFP4 on the fused projection {targets}: native QAT uses one "
+            "global scale per target; keep attention MXFP8 (the trained preset) or use the fake path"
+        )
+    tp_size = int(getattr(module, "tp_size", 1) or 1)
+    offset = 0
+    merged_any = False
+    for target, (A, B), fmt in zip(targets, factors, formats):
+        rows = B.shape[0]
+        piece = weight.data[offset : offset + rows]
+        if piece.shape[1] != A.shape[1]:
+            raise ValueError(f"{target}: LoRA A has {A.shape[1]} inputs, the shard has {piece.shape[1]}")
+        A = A.to(device=weight.device, dtype=torch.bfloat16)
+        B = B.to(device=weight.device, dtype=torch.bfloat16)
+        merged = torch.addmm(piece, B, A, alpha=scale)
+        piece.copy_(merged if pack else quantize_weight_shard(merged, fmt, tp_size=tp_size, row_parallel=row_parallel))
+        merged_any = True
+        offset += rows
+    if offset != weight.shape[0]:
+        raise ValueError(f"{targets}: LoRA rows cover {offset} of the {weight.shape[0]} projection rows")
+    config = formats[0]
+    if pack:
+        if not merged_any:
+            raise ValueError(f"{targets}: nothing was merged")
+        amax = _tp_max(_amax(weight.data), tp_size) if config.weight_format == "nvfp4" else None
+        quantize_projection(module, config.weight_format, keep_bf16=False, weight_amax=amax)
+    elif config.activation_format is not None:
+        module.register_forward_pre_hook(_activation_hook(config, tp_size, row_parallel))
+    module.sparkar_fake_quant = config
+    module.sparkar_fake_quant_packed = bool(pack)
+    label = (
+        config.weight_format
+        if config.activation_format is None
+        else f"{config.weight_format}/{config.activation_format}"
+    )
+    return label

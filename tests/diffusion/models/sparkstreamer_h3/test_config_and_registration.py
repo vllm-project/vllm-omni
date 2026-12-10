@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -96,6 +98,21 @@ def test_quantization_factory_registers_sparkstreamer_qat_methods():
     assert noop is not None
     assert qat.get_name() == "sparkstreamer_qat"
     assert noop.get_name() == "sparkstreamer_qat_noop"
+
+
+def test_sparkstreamer_qat_resolves_in_fresh_subprocess_without_importing_model():
+    code = (
+        "import sys; "
+        "from vllm_omni.diffusion.data import OmniDiffusionConfig; "
+        "assert 'vllm_omni.diffusion.models.sparkstreamer_h3' not in sys.modules; "
+        "cfg = OmniDiffusionConfig("
+        "model_class_name='SparkStreamerH3Pipeline', "
+        "quantization_config='sparkstreamer_qat'); "
+        "assert cfg.quantization_config is not None; "
+        "assert cfg.quantization_config.get_name() == 'sparkstreamer_qat'"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
 
 
 def test_model_config_defaults_and_single_card_preset_do_not_mutate_environ():

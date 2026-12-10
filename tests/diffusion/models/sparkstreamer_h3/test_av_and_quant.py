@@ -18,7 +18,7 @@ from vllm_omni.diffusion.models.sparkstreamer_h3 import (
     cache as cache_module,
 )
 from vllm_omni.diffusion.models.sparkstreamer_h3 import (
-    pipeline as fake_quant,
+    quantization as fake_quant,
 )
 from vllm_omni.diffusion.models.sparkstreamer_h3 import (
     transformer as av,
@@ -210,3 +210,96 @@ def test_resolve_quant_and_adaln_bf16_routing():
     assert config.quantizes_prefix("transformer_blocks.0.adaln_proj") is False
     assert config.quantizes_prefix("transformer_blocks.0.attn.to_q") is True
     assert config.quantizes_prefix("transformer_blocks.0.ff.net.2") is True
+
+
+def test_async_decode_futures_drained_before_session_close_on_error(monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from vllm_omni.diffusion.models.sparkstreamer_h3 import pipeline as pipeline_mod
+
+    events: list[str] = []
+    decode_started = threading.Event()
+    release_decode = threading.Event()
+
+    pipe = object.__new__(pipeline_mod.SparkStreamerH3Pipeline)
+    pipe._rank = 0
+    pipe._vae_tile_parallel = False
+    pipe._vae_tiles_pipeline = False
+    pipe._decode_async = True
+    pipe._vae_two_phase = False
+    pipe._stage_spec = pipeline_mod.STAGES["5"]
+    pipe._ar_state = None
+    pipe.transformer = SimpleNamespace(blocks=[])
+    pipe.height = 768
+    pipe.width = 1344
+    pipe._av = False
+
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        pipe._decode_pool = lambda: pool
+
+        def _fake_on_decode_stream(fn, *args, **kwargs):
+            return fn(*args, **kwargs)
+
+        def _fake_decode(session, chunk, *, final=False, index=0):
+            decode_started.set()
+            release_decode.wait(timeout=5.0)
+            events.append("decode_finished")
+            return torch.zeros(1)
+
+        pipe._on_decode_stream = _fake_on_decode_stream
+        pipe._decode = _fake_decode
+
+        def _fake_generate(session):
+            if session.next_chunk == 0:
+                return torch.zeros((1, 24, 5, 2, 2))
+            assert decode_started.wait(timeout=5.0)
+            # Release the worker slightly after raising so cleanup must wait for it.
+            threading.Timer(0.05, release_decode.set).start()
+            raise RuntimeError("mid-rollout boom")
+
+        pipe._generate = _fake_generate
+        pipe.close_ar_diffusion_session = lambda sid: events.append(f"session_closed:{sid}")
+
+        fake_inputs = SimpleNamespace(
+            output_type="pt",
+            camera=SimpleNamespace(geometry=SimpleNamespace(rollout_latents=10, decode_latents=10, decoded_frames=10)),
+            fps=24.0,
+            history_mode="self",
+            history=None,
+        )
+        fake_session = SimpleNamespace(next_chunk=0, fast=None, av_plan=None, audio_out=[])
+        pipe._session = lambda sid, inp: fake_session
+        monkeypatch.setattr(pipeline_mod, "parse_request", lambda *a, **kw: fake_inputs)
+        monkeypatch.setattr(pipeline_mod.fastpath, "ENABLED", False)
+
+        fake_req = SimpleNamespace(
+            num_reqs=1,
+            prompts=[{"prompt": "hi"}],
+            sampling_params=SimpleNamespace(extra_args={"sparkstreamer_session_id": "s-err"}),
+            request_id="s-err",
+        )
+        with pytest.raises(RuntimeError, match="mid-rollout boom"):
+            pipe.forward(fake_req)
+    finally:
+        pool.shutdown(wait=True)
+
+    assert events == ["decode_finished", "session_closed:s-err"]
+
+
+def test_writer_hook_respects_writing_contextvar():
+    from vllm_omni.diffusion.models.sparkstreamer_h3.checkpoint import _writer_hook, writing
+
+    class _Dummy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.sparkstreamer_writer = lambda x: torch.ones_like(x) * 3.0
+
+    mod = _Dummy()
+    x = torch.zeros(2, 4)
+    base = torch.ones(2, 4)
+    assert torch.equal(_writer_hook(mod, (x,), base), base)
+    with writing(True):
+        assert torch.equal(_writer_hook(mod, (x,), base), base + 3.0)
+    assert torch.equal(_writer_hook(mod, (x,), base), base)
