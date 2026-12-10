@@ -42,6 +42,15 @@ Opting out omits hidden-state output copies, while logits and sampling continue
 to receive the original hidden states. Models without the flag retain the
 existing hidden-state payload behavior.
 
+When Stage 0 runs speculative decoding (`num_speculative_steps > 0`), the AR
+runner defers `OmniModelState.run_postprocess()` until after rejection sampling
+and supplies `num_rejected` so tail hidden-state caches exclude rejected draft
+rows. For full-payload stages, `OmniAsyncOutput` snapshots pre-step device
+`num_computed_tokens` before `postprocess_sampled()` advances request counters
+so `full_payload_token_ranges` remains exact under `async_scheduling=True`, and
+`_slice_pooler_value()` trims rejected trailing rows from request-scoped
+per-token tensors while preserving request-level `meta` tensors.
+
 A request can also opt into its own last-layer hidden states with
 `SamplingParams.extra_args["return_hidden_states"]`, which the engine-core
 side lifts onto `OmniEngineCoreRequest.return_hidden_states`. RL teacher

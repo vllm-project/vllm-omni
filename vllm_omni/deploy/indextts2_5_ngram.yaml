@@ -1,0 +1,9 @@
+base_config: indextts2_5.yaml
+
+stages:
+  - stage_id: 0
+    speculative_config:
+      method: ngram_gpu
+      num_speculative_tokens: 3
+      prompt_lookup_min: 1
+      prompt_lookup_max: 4

@@ -395,6 +395,12 @@ class OmniARModelRunner(OmniGPUModelRunner):
             )
         sampler_output = sampling_output.sampler_output
         num_sampled, num_rejected = sampling_output.num_sampled, sampling_output.num_rejected
+        if (
+            draft_inputs is not None
+            and isinstance(hidden_states, torch.Tensor)
+            and self._defers_postprocess_to_sample()
+        ):
+            self.model_state.run_postprocess(hidden_states, input_batch, num_rejected=num_rejected)
         if sampling_output.multimodal_outputs is not None:
             multimodal_outputs = sampling_output.multimodal_outputs
         finalize_pooler_payload = None
@@ -545,6 +551,12 @@ class OmniARModelRunner(OmniGPUModelRunner):
             and getattr(self, "_omni_data_plane", None) is not None
             and bool(getattr(self._omni_data_plane, "_can_send", False))
         )
+        num_computed_tokens_gpu = None
+        if draft_inputs is not None and not async_chunk and need_pooler:
+            computed_buf = getattr(self.req_states, "num_computed_tokens", None)
+            computed_gpu = getattr(computed_buf, "gpu", None)
+            if isinstance(computed_gpu, torch.Tensor):
+                num_computed_tokens_gpu = computed_gpu[input_batch.idx_mapping[: input_batch.num_reqs]]
         async_output = OmniAsyncOutput(
             model_runner_output=model_runner_output,
             sampler_output=sampler_output,
@@ -570,6 +582,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
             streaming_audio=streaming_audio,
             request_errors=get_request_errors() if get_request_errors is not None else None,
             num_rejected_tokens=num_rejected if draft_inputs is not None else None,
+            num_computed_tokens_gpu=num_computed_tokens_gpu,
             extra_multimodal_outputs=extra_outputs,
             hidden_state_slices=hidden_state_slices,
         )
@@ -858,6 +871,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
                 pooler.append({})
                 continue
             start = int(query_start_loc_np[i])
+            scheduled_tokens = int(num_scheduled_tokens[i])
             end = start + int(num_output_rows[i])
             payload: dict[str, Any] = {}
             if hidden_cpu is not None:
@@ -871,6 +885,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
                     end=end,
                     total_tokens=total,
                     padded_total_tokens=padded_total_tokens,
+                    scheduled_tokens=scheduled_tokens if k != "meta" and not k.startswith("meta.") else None,
                     owned_snapshot=owned_snapshot,
                 )
             pooler.append(flatten_payload(payload))
@@ -1121,6 +1136,7 @@ def _slice_pooler_value(
     end: int,
     total_tokens: int,
     padded_total_tokens: int | None = None,
+    scheduled_tokens: int | None = None,
     request_scoped: bool = False,
     owned_snapshot: bool = False,
 ) -> Any:
@@ -1130,6 +1146,15 @@ def _slice_pooler_value(
             token_axis_sizes.add(padded_total_tokens)
         if not request_scoped and value.dim() > 0 and value.shape[0] in token_axis_sizes:
             return value[start:end].contiguous()
+        kept_tokens = max(0, end - start)
+        if (
+            request_scoped
+            and scheduled_tokens is not None
+            and kept_tokens < scheduled_tokens
+            and value.dim() > 0
+            and value.shape[0] == scheduled_tokens
+        ):
+            return value[:kept_tokens].contiguous()
         return value if (owned_snapshot and request_scoped) else value.clone()
     if isinstance(value, dict):
         return {
@@ -1140,6 +1165,7 @@ def _slice_pooler_value(
                 end=end,
                 total_tokens=total_tokens,
                 padded_total_tokens=padded_total_tokens,
+                scheduled_tokens=scheduled_tokens,
                 request_scoped=request_scoped,
                 owned_snapshot=owned_snapshot,
             )
@@ -1158,6 +1184,7 @@ def _slice_pooler_value(
                 start=start,
                 end=end,
                 total_tokens=total_tokens,
+                scheduled_tokens=scheduled_tokens,
                 request_scoped=True,
                 owned_snapshot=owned_snapshot,
             )
@@ -1264,6 +1291,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         extra_multimodal_outputs: tuple[dict[str, Any], torch.cuda.Event] | None = None,
         request_errors: tuple[torch.Tensor, str] | None = None,
         num_rejected_tokens: torch.Tensor | None = None,
+        num_computed_tokens_gpu: torch.Tensor | None = None,
         hidden_state_slices: dict[str, torch.Tensor] | None = None,
     ):
         self.model_runner_output = model_runner_output
@@ -1304,7 +1332,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                 self._total_tokens = int(self._num_scheduled_tokens[: self._num_reqs].sum())
             self._padded_total_tokens = int(getattr(input_batch, "num_tokens_after_padding", self._total_tokens))
             computed = getattr(input_batch, "num_computed_tokens_np", None)
-            if computed is not None and not self._async_chunk:
+            if computed is not None and not self._async_chunk and num_computed_tokens_gpu is None:
                 # Captured before postprocess advances the batch, so the range
                 # is the input tokens this step executed.
                 self._num_computed_tokens_np = np.array(computed[: self._num_reqs], dtype=np.int64, copy=True)
@@ -1387,6 +1415,12 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                 if self._need_pooler and num_rejected_tokens is not None
                 else None
             )
+            if self._need_pooler and not self._async_chunk and num_computed_tokens_gpu is not None:
+                self._num_computed_tokens_np = _async_copy_to_np(
+                    num_computed_tokens_gpu,
+                    copy_stream=copy_stream,
+                    pin_memory=pin_memory,
+                )
 
             # Pooler output (hidden + multimodal) — async D2H
             self._hidden_cpu: torch.Tensor | None = None

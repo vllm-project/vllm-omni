@@ -427,11 +427,12 @@ class IndexTTS2TalkerForConditionalGeneration(nn.Module):
         # full-payload accumulator: codes.mel is a 2-D row [1, 1], while
         # hidden_states.latent is the aligned one-row [1, D] slice from
         # meta.latent_acc. No-latent mode only uses meta_list.
+        request_token_spans = kwargs.get("request_token_spans")
         mel_codes_list: list[torch.Tensor] = []
         latent_list: list[torch.Tensor] = []
         meta_list: list[dict[str, Any]] = []
 
-        for info in info_dicts:
+        for req_idx, info in enumerate(info_dicts):
             if not isinstance(info, dict):
                 if self.use_gpt_latent:
                     mel_codes_list.append(_get_zero_codes())
@@ -446,9 +447,11 @@ class IndexTTS2TalkerForConditionalGeneration(nn.Module):
             if self.use_gpt_latent:
                 codes = info.get("codes", {})
                 mc = codes.get("mel")
+                step_tokens = 0
                 if isinstance(mc, torch.Tensor) and mc.numel() > 0 and mel_len > 0:
                     code_seq = mc.reshape(-1)
-                    mel_codes_list.append(code_seq[-1:].reshape(1, 1).contiguous())
+                    step_tokens = int(code_seq.shape[0])
+                    mel_codes_list.append(code_seq.reshape(step_tokens, 1).contiguous())
                 else:
                     mel_codes_list.append(_get_zero_codes())
 
@@ -458,7 +461,17 @@ class IndexTTS2TalkerForConditionalGeneration(nn.Module):
                 if isinstance(lat_acc, torch.Tensor) and lat_acc.numel() > 0 and mel_len > 0:
                     lat_seq = lat_acc.reshape(-1, lat_acc.shape[-1]) if lat_acc.ndim != 2 else lat_acc
                     idx = min(max(mel_len - 1, 0), int(lat_seq.shape[0]) - 1)
-                    latent_list.append(lat_seq[idx : idx + 1].contiguous())
+                    prev_lat = lat_seq[idx : idx + 1]
+                    if step_tokens > 1 and isinstance(request_token_spans, list) and req_idx < len(request_token_spans):
+                        span_start, span_end = request_token_spans[req_idx]
+                        span_hidden = hidden[span_start : min(span_start + step_tokens - 1, span_end)]
+                        step_lat = torch.cat(
+                            [prev_lat.to(device=span_hidden.device, dtype=span_hidden.dtype), span_hidden],
+                            dim=0,
+                        ).contiguous()
+                        latent_list.append(step_lat)
+                    else:
+                        latent_list.append(prev_lat.contiguous())
                 else:
                     hs = info.get("hidden_states", {})
                     lat = hs.get("latent")
@@ -473,7 +486,8 @@ class IndexTTS2TalkerForConditionalGeneration(nn.Module):
             # final payload contract never depends on which decode row carried
             # the one-time conditioning tensors.
             req_meta: dict[str, Any] = {"use_gpt_latent": self.use_gpt_latent}
-            if mel_len == 1:
+            emit_conditioning = bool(info_meta.get("emit_conditioning", mel_len == 1))
+            if emit_conditioning:
                 s_ref = info_meta.get("S_ref")
                 ref_mel = info_meta.get("ref_mel")
                 style = info_meta.get("style")
@@ -526,9 +540,13 @@ class IndexTTS2TalkerForConditionalGeneration(nn.Module):
         """
         span_len = int(input_ids.shape[0])
         meta = info_dict.get("meta", {})
+        is_prefill = info_dict.get("_omni_is_prefill")
 
-        # --- Decode path: span_len==1 and mel_start_offset already set ---
-        if span_len == 1 and isinstance(meta, dict) and meta.get("mel_start_offset") is not None:
+        if (
+            isinstance(meta, dict)
+            and meta.get("mel_start_offset") is not None
+            and (is_prefill is False or (is_prefill is None and span_len == 1))
+        ):
             return self._preprocess_decode(input_ids, info_dict, meta)
 
         # --- Prefill path ---
@@ -543,17 +561,38 @@ class IndexTTS2TalkerForConditionalGeneration(nn.Module):
         """Lightweight decode step: embed token + track code count."""
         # Track code count via int counter instead of accumulating a full tensor
         # (the connector reconstructs the full sequence from per-step deltas).
+        span_len = int(input_ids.shape[0])
         prev_count = meta.get("mel_code_count", 0)
         if not isinstance(prev_count, int):
             prev_count = int(prev_count)
-        decode_step = prev_count + 1
+        decode_step = prev_count + span_len
 
         # Only keep the current token; no O(T) history accumulation.
         new_codes = input_ids.detach()
 
-        mel_pos = input_ids.new_full((1,), decode_step)
+        positions = info_dict.get("_omni_positions")
+        mel_start_offset = int(meta["mel_start_offset"])
+        max_pos = getattr(self.mel_pos_embedding.emb, "num_embeddings", None)
+        if isinstance(positions, torch.Tensor) and positions.shape[0] == span_len:
+            mel_pos = positions.to(device=input_ids.device, dtype=torch.long) - mel_start_offset
+        else:
+            mel_pos = torch.arange(
+                prev_count + 1,
+                prev_count + span_len + 1,
+                device=input_ids.device,
+                dtype=torch.long,
+            )
+        if isinstance(max_pos, int) and max_pos > 0:
+            mel_pos = mel_pos.clamp(min=0, max=max_pos - 1)
+        else:
+            mel_pos = mel_pos.clamp(min=0)
         embeds = self.mel_embedding(input_ids) + self.mel_pos_embedding.emb(mel_pos)
-        meta_update: dict[str, Any] = {"mel_code_count": decode_step}
+        emit_conditioning = not bool(meta.get("conditioning_emitted", False))
+        meta_update: dict[str, Any] = {
+            "mel_code_count": decode_step,
+            "emit_conditioning": emit_conditioning,
+            "conditioning_emitted": True,
+        }
         prev_latent = meta.get("latent_acc")
         if self.use_gpt_latent and isinstance(prev_latent, torch.Tensor):
             meta_update["step_latent"] = prev_latent
@@ -586,6 +625,8 @@ class IndexTTS2TalkerForConditionalGeneration(nn.Module):
             return input_ids, self.mel_embedding.weight.new_empty((0, self.model_dim)), []
 
         decode_steps: list[int] = []
+        mel_start_offsets: list[int] = []
+        position_slices: list[torch.Tensor] = []
         updates_by_req: list[dict[str, Any]] = []
         new_codes = ids_flat.detach()
 
@@ -598,8 +639,17 @@ class IndexTTS2TalkerForConditionalGeneration(nn.Module):
                 prev_count = int(prev_count)
             decode_step = prev_count + 1
             decode_steps.append(decode_step)
+            mel_start_offsets.append(int(meta["mel_start_offset"]))
+            pos = info.get("_omni_positions")
+            if isinstance(pos, torch.Tensor) and pos.shape[0] == 1:
+                position_slices.append(pos)
 
-            meta_update: dict[str, Any] = {"mel_code_count": decode_step}
+            emit_conditioning = not bool(meta.get("conditioning_emitted", False))
+            meta_update: dict[str, Any] = {
+                "mel_code_count": decode_step,
+                "emit_conditioning": emit_conditioning,
+                "conditioning_emitted": True,
+            }
             if self.use_gpt_latent:
                 prev_latent = meta.get("latent_acc")
                 if isinstance(prev_latent, torch.Tensor):
@@ -613,7 +663,17 @@ class IndexTTS2TalkerForConditionalGeneration(nn.Module):
             else:
                 updates_by_req.append({"meta": meta_update})
 
-        step_tensor = index_to_device(decode_steps, ids_flat.device)
+        max_pos = getattr(self.mel_pos_embedding.emb, "num_embeddings", None)
+        if len(position_slices) == batch_size:
+            pos_tensor = torch.cat(position_slices, dim=0).to(device=ids_flat.device, dtype=torch.long)
+            offset_tensor = index_to_device(mel_start_offsets, ids_flat.device)
+            step_tensor = pos_tensor - offset_tensor
+        else:
+            step_tensor = index_to_device(decode_steps, ids_flat.device)
+        if isinstance(max_pos, int) and max_pos > 0:
+            step_tensor = step_tensor.clamp(min=0, max=max_pos - 1)
+        else:
+            step_tensor = step_tensor.clamp(min=0)
         embeds = self.mel_embedding(ids_flat) + self.mel_pos_embedding.emb(step_tensor)
         return input_ids, embeds, updates_by_req
 
@@ -869,6 +929,8 @@ class IndexTTS2TalkerForConditionalGeneration(nn.Module):
             return {}
         if hidden_states.shape[0] != 1:
             meta = kwargs.get("meta", {})
+            if int(meta.get("mel_code_count", 0)) > 0:
+                return {"meta": {"latent_acc": hidden_states[-1:].detach()}}
             prefill_mel_index = int(meta.get("prefill_mel_index", hidden_states.shape[0] - 1))
             prefill_mel_index = min(max(prefill_mel_index, 0), hidden_states.shape[0] - 1)
             return {"meta": {"latent_acc": hidden_states[prefill_mel_index : prefill_mel_index + 1].detach()}}

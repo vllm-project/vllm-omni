@@ -66,6 +66,7 @@ require an explicit compatibility/migration plan.
 | `_omni_prompt_len` | `int` | Length of the current request state's `prompt_token_ids`. This is the stage's prompt length, not the current chunk size or raw text length. |
 | `_omni_num_computed_tokens` | `int` | The row's `input_batch.num_computed_tokens_cpu` value **before** processing the scheduled span. It includes already-computed/cached progress, not just tokens computed in the current call. |
 | `_omni_is_prefill` | `bool` | Exactly `_omni_num_computed_tokens < _omni_prompt_len`. Equality and greater progress mean decode. |
+| `_omni_positions` | `1-D torch.Tensor` (optional) | Per-request slice of the step's 1-D device `positions` tensor (falling back to `input_batch.positions` when `model_inputs["positions"]` is multi-dimensional, such as M-RoPE), allowing multi-token decode hooks to compute exact post-rejection positions without host synchronization. |
 
 The runner refreshes the fields after current request state has been gathered,
 immediately before selecting the per-row hook. Existing values in intermediate
