@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import threading
 import wave
 from dataclasses import dataclass
 from pathlib import Path
@@ -535,8 +536,11 @@ def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, "load_vae", _VAE)
     monkeypatch.setattr(pipeline, "load_backbone", lambda: None)
     monkeypatch.setattr(pipeline, "run_backbone", lambda **kwargs: [])
-    monkeypatch.setattr(pipeline, "refine_and_decode", lambda **kwargs: [torch.zeros(1, 3, 1, 16, 16)])
-    monkeypatch.setattr(pipeline_vidu_s3, "encode_mp4", lambda *args, **kwargs: b"")
+    monkeypatch.setattr(
+        pipeline,
+        "refine_and_decode",
+        lambda **kwargs: kwargs["encoder"].push(np.zeros((1, 64, 64, 3), dtype=np.uint8)),
+    )
 
     portrait = tmp_path / "portrait.png"
     Image.new("RGBA", (480, 640), (0, 0, 0, 0)).save(portrait)
@@ -934,3 +938,192 @@ def test_models_fit_resident_compares_free_memory_with_the_weights(tmp_path, mon
     monkeypatch.setattr(pipeline_vidu_s3, "RESIDENT_WORKING_BYTES", 10)
     monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", SimpleNamespace(get_free_memory=lambda device: free))
     assert pipeline_vidu_s3.models_fit_resident(checkpoint, SimpleNamespace(type=device), tmp_path / "vae.pth") is fits
+
+
+class _RefinerDouble:
+    def reset(self) -> None:
+        pass
+
+    def infer(self, request):
+        return request.video_latent
+
+
+class _CollectiveVAE:
+    """VAE double whose calls are collectives: every rank must make each one."""
+
+    def __init__(self, barrier: threading.Barrier) -> None:
+        self.barrier = barrier
+
+    def reset(self) -> None:
+        pass
+
+    def decode_chunk(self, latent):
+        self.barrier.wait()
+        return torch.zeros(1, 3, 4, 16, 16)
+
+    def encode(self, pixels, image=False):
+        self.barrier.wait()
+        return torch.zeros(1, 4, 1, 2, 2)
+
+
+class _EncoderDouble:
+    """Records the calls the pipeline makes; the real encoder's abort after finish is a no-op."""
+
+    def __init__(self, fail_on: int | None = None, **settings) -> None:
+        self.fail_on = fail_on
+        self.pushed = 0
+        self.calls: list[str] = []
+
+    def push(self, frames) -> None:
+        self.calls.append("push")
+        self.pushed += 1
+        if self.pushed - 1 == self.fail_on:
+            raise RuntimeError("encoder worker failed")
+
+    def finish(self) -> bytes:
+        self.calls.append("finish")
+        return b"mp4"
+
+    def abort(self) -> None:
+        self.calls.append("abort")
+
+
+def _two_ranks(tmp_path, monkeypatch, barrier):
+    pipelines = []
+    for rank in range(2):
+        (tmp_path / str(rank)).mkdir()
+        pipeline = ViduS3Pipeline(od_config=_config_for(tmp_path / str(rank), "editing-mini"))
+        pipeline.device = torch.device("cpu")
+        monkeypatch.setattr(pipeline, "load_refiner", _RefinerDouble)
+        monkeypatch.setattr(pipeline, "load_vae", lambda: _CollectiveVAE(barrier))
+        pipelines.append(pipeline)
+    return pipelines
+
+
+def _on_two_ranks(run):
+    """Run ``run(rank)`` on two threads; return each rank's result and error."""
+    results: list[object] = [None, None]
+    errors: list[BaseException | None] = [None, None]
+
+    def call(rank: int) -> None:
+        try:
+            results[rank] = run(rank)
+        except BaseException as error:
+            errors[rank] = error
+
+    threads = [threading.Thread(target=call, args=(rank,)) for rank in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert not any(thread.is_alive() for thread in threads)
+    return results, errors
+
+
+def _rollout(output_rank: bool):
+    return pipeline_vidu_s3._ViduS3Rollout(
+        seed=0,
+        num_frames=12,
+        duration=0.5,
+        cond=torch.zeros(1, 4, 1, 1, 1),
+        prompt_embeds=[],
+        prompt_masks=[],
+        prompt_starts=[],
+        output_rank=output_rank,
+    )
+
+
+def test_an_encoder_failure_on_the_output_rank_waits_for_the_last_collective(tmp_path, monkeypatch):
+    barrier = threading.Barrier(2, timeout=5)
+    pipelines = _two_ranks(tmp_path, monkeypatch, barrier)
+
+    def refine(encoder):
+        return lambda rank: pipelines[rank].refine_and_decode(
+            windows=[torch.zeros(1, 4, 1, 2, 2) for _ in range(3)],
+            rollout=_rollout(rank == 0),
+            encoder=encoder if rank == 0 else None,
+        )
+
+    failing = _EncoderDouble(fail_on=0)
+    _, errors = _on_two_ranks(refine(failing))
+    assert str(errors[0]) == "encoder worker failed"
+    assert errors[1] is None
+    assert failing.pushed == 1
+    assert not barrier.broken
+
+    working = _EncoderDouble()
+    assert _on_two_ranks(refine(working))[1] == [None, None]
+    assert working.pushed == 3
+
+
+@pytest.mark.parametrize("starts", [True, False])
+def test_an_encoder_that_fails_to_start_waits_for_the_last_collective(tmp_path, monkeypatch, starts):
+    barrier = threading.Barrier(2, timeout=5)
+    pipelines = _two_ranks(tmp_path, monkeypatch, barrier)
+    encoders: list[_EncoderDouble] = []
+
+    def start_encoder(**settings):
+        if not starts:
+            raise RuntimeError("can't start new thread")
+        encoders.append(_EncoderDouble(**settings))
+        return encoders[-1]
+
+    monkeypatch.setattr(pipeline_vidu_s3, "ChunkedMP4Encoder", start_encoder)
+    results, errors = _on_two_ranks(
+        lambda rank: pipelines[rank].refine_to_mp4(
+            windows=[torch.zeros(1, 4, 1, 2, 2) for _ in range(3)],
+            rollout=_rollout(rank == 0),
+        )
+    )
+    assert not barrier.broken
+    assert errors[1] is None and results[1] is None
+    if starts:
+        assert results[0] == b"mp4" and errors[0] is None
+        assert encoders[0].calls == ["push", "push", "push", "finish", "abort"]
+    else:
+        assert str(errors[0]) == "can't start new thread"
+
+
+@pytest.mark.parametrize(
+    ("device", "ascend_avatar_fast", "streams"),
+    [("cuda", False, True), ("npu", False, False), ("npu", True, True)],
+)
+def test_ascend_streams_the_mp4_only_on_the_accelerated_avatar_path(
+    tmp_path, monkeypatch, device, ascend_avatar_fast, streams
+):
+    pipeline = ViduS3Pipeline(od_config=_config_for(tmp_path, "editing-mini"))
+    pipeline.device = SimpleNamespace(type=device)
+    pipeline.ascend_avatar_fast = ascend_avatar_fast
+    built: list[tuple[str, int | None, int | None]] = []
+
+    def encoder(kind: str):
+        def build(**settings):
+            built.append((kind, settings.get("width"), settings.get("height")))
+            return _EncoderDouble()
+
+        return build
+
+    monkeypatch.setattr(pipeline_vidu_s3, "ChunkedMP4Encoder", encoder("chunked"))
+    monkeypatch.setattr(pipeline_vidu_s3, "BufferedMP4Encoder", encoder("buffered"))
+    monkeypatch.setattr(pipeline, "refine_and_decode", lambda **kwargs: None)
+    rollout = _rollout(True)
+    rollout.cond = torch.zeros(1, 4, 1, 2, 3)
+    assert pipeline.refine_to_mp4(windows=[], rollout=rollout) == b"mp4"
+    assert built == [("chunked", 96, 64) if streams else ("buffered", None, None)]
+
+
+@pytest.mark.parametrize("with_audio", [False, True])
+def test_the_buffered_mp4_is_the_single_mux_of_every_window(with_audio):
+    pytest.importorskip("av")
+    from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
+
+    generator = torch.Generator().manual_seed(0)
+    video = torch.rand((1, 3, 13, 32, 48), generator=generator) * 2.4 - 1.2
+    audio = (torch.rand((2, 26_000), generator=generator) - 0.5).numpy() if with_audio else None
+    encoder = pipeline_vidu_s3.BufferedMP4Encoder(
+        fps=24, crf="18", audio_waveform=audio, audio_sample_rate=48_000 if with_audio else None
+    )
+    for start, end in ((0, 1), (1, 7), (7, 13)):
+        encoder.push(pipeline_vidu_s3.rgb24_frames(video[:, :, start:end]).numpy())
+    frames = video[0].permute(1, 2, 3, 0).clamp(-1.0, 1.0).mul(127.5).add(127.5).byte().numpy()
+    assert encoder.finish() == mux_video_audio_bytes(frames, audio, fps=24, audio_sample_rate=48_000, crf="18")
