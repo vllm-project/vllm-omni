@@ -280,6 +280,48 @@ def grouped_bf16_linear(x: Tensor, weight: Tensor, row_offsets: Tensor) -> Tenso
     )[0]
 
 
+class ViduGroupedMXFP8Linear(nn.Module):
+    """MXFP8 grouped projection over Vidu's already-dispatched expert rows."""
+
+    def __init__(self, source: Tensor, device: torch.device):
+        super().__init__()
+        from vllm_omni.platforms.npu.layers.moe.expert_weight_quantization import quantize_expert_weight
+
+        experts, inputs, outputs = source.shape
+        self.register_buffer("weight", torch.empty(source.shape, dtype=torch.float8_e4m3fn, device=device))
+        self.register_buffer(
+            "scale", torch.empty((experts, (inputs + 63) // 64, outputs, 2), dtype=torch.uint8, device=device)
+        )
+        # The released rank shard is [E,K,N]. Quantize a single [N,K] matrix
+        # at a time so the full BF16 expert bank never has to fit on the NPU.
+        for expert, matrix in enumerate(source.unbind()):
+            q, scale = quantize_expert_weight(matrix.T.contiguous().to(device), "mxfp8")
+            self.weight[expert].copy_(q.T)
+            self.scale[expert].copy_(scale.reshape(outputs, -1, 2).transpose(0, 1))
+
+    def forward(self, x: Tensor, routing: ExpertRouting, *, gather: bool = False) -> Tensor:
+        import torch_npu
+
+        if gather:
+            x = x.index_select(0, routing.token_indices.long())
+        if x.shape[0] == 0:
+            return x.new_empty((0, self.weight.shape[-1]))
+        q, per_token = torch_npu.npu_dynamic_mx_quant(x.contiguous(), dst_type=torch.float8_e4m3fn)
+        return torch_npu.npu_grouped_matmul(
+            [q],
+            [self.weight],
+            scale=[self.scale],
+            per_token_scale=[per_token],
+            scale_dtype=torch_npu.float8_e8m0fnu,
+            per_token_scale_dtype=torch_npu.float8_e8m0fnu,
+            group_list=routing.row_offsets[1:].long(),
+            group_list_type=0,
+            group_type=0,
+            split_item=2,
+            output_dtype=x.dtype,
+        )[0]
+
+
 def dispatch_expert_routes(
     indices: Tensor, num_experts: int, block_rows: int
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:

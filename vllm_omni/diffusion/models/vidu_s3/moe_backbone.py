@@ -14,6 +14,7 @@ import torch
 import torch.distributed as dist
 from torch import Tensor, nn
 from torch.nn import functional as F
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
@@ -26,6 +27,7 @@ from .kv_history import BODY_FRAMES, CACHE_FRAME_LIMITS, ViduS3PagedHistory
 from .layers import (
     AdaLN,
     CaptionEmbedding,
+    GroupedBF16Linear,
     GroupedW4A8Linear,
     TimestepEmbedding,
     ViduS3BackboneBlock,
@@ -63,6 +65,7 @@ class ViduS3MoEBackbone(nn.Module):
         subfolder: str | None = None,
         device: str | int | torch.device | None = None,
         dtype: str | torch.dtype = "bf16",
+        quant_config: QuantizationConfig | None = None,
         task: str = "avatar",
         timesteps: Sequence[float] | None = None,
         sink_frame_num: int | None = None,
@@ -168,6 +171,10 @@ class ViduS3MoEBackbone(nn.Module):
             self.final_layer = FinalLayer(hidden, config["video_channels"])
         tp_rank = dist.get_rank(tp_group) if tp_group is not None else 0
         load_weights(self, self.path, tp_rank=tp_rank, tp_size=tp_size)
+        if quant_config is not None:
+            from .online_quantization import quantize_backbone
+
+            quantize_backbone(self.vidu_blocks, quant_config, self.device, backend)
         if ascend_fast_mode(self.device):
             from vllm_omni.platforms.npu.models.vidu_s3 import load_native_w4_cache
 
@@ -844,30 +851,6 @@ class MoE(nn.Module):
             for span, rows in zip(target_slices, partial.split(counts), strict=True):
                 paired[span].copy_(rows)
         return reduce_scatter_sequence(paired, paired_counts, self.tp_group)[:local]
-
-
-class GroupedBF16Linear(nn.Module):
-    """Released expert matrices are stored as [expert, input, output] on each TP rank."""
-
-    def __init__(self, experts: int, in_features: int, out_features: int):
-        super().__init__()
-        self.weight = nn.Parameter(torch.empty(experts, in_features, out_features, dtype=torch.bfloat16))
-
-    def forward(self, x: Tensor, routing: ExpertRouting, *, gather: bool = False) -> Tensor:
-        if gather:
-            x = x.index_select(0, routing.token_indices.long())
-        if not x.shape[0]:
-            return x.new_empty((0, self.weight.shape[-1]))
-        if x.device.type == "npu":
-            from vllm_omni.platforms.npu.models.vidu_s3 import grouped_bf16_linear
-
-            return grouped_bf16_linear(x, self.weight, routing.row_offsets)
-        offsets = routing.row_offsets.tolist()
-        output = x.new_empty((x.shape[0], self.weight.shape[-1]))
-        for expert, (start, end) in enumerate(zip(offsets, offsets[1:])):
-            if start < end:
-                output[start:end] = x[start:end] @ self.weight[expert]
-        return output
 
 
 class GroupedMLP(nn.Module):

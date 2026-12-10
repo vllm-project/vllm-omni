@@ -10,9 +10,10 @@ from tests.helpers.mark import hardware_marks
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
+_A5 = pytest.param("a5", marks=hardware_marks(res={"npu": "A5"}, num_cards=1))
 _ASCEND = [
     pytest.param("a2", marks=hardware_marks(res={"npu": "A2"}, num_cards=1)),
-    pytest.param("a5", marks=hardware_marks(res={"npu": "A5"}, num_cards=1)),
+    _A5,
 ]
 _CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1))
 _shared_devices = pytest.mark.parametrize("device", [*_ASCEND, _CUDA], indirect=True)
@@ -270,7 +271,7 @@ def test_vidu_pro_routed_w4a8(device: torch.device) -> None:
 @pytest.mark.parametrize("device", _ASCEND, indirect=True)
 def test_vidu_bf16_expert_projections(device: torch.device) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import dispatch
-    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import GroupedBF16Linear
+    from vllm_omni.diffusion.models.vidu_s3.layers import GroupedBF16Linear
 
     generator = torch.Generator().manual_seed(17)
     x = torch.randn(4, 128, generator=generator, dtype=torch.bfloat16)
@@ -290,3 +291,66 @@ def test_vidu_bf16_expert_projections(device: torch.device) -> None:
         ]
     )
     torch.testing.assert_close(out.cpu(), expected.bfloat16(), rtol=0.01, atol=0.063)
+
+
+@pytest.mark.parametrize("device", [_A5], indirect=True)
+def test_online_backbone_linear(device, monkeypatch):
+    from types import SimpleNamespace
+
+    import vllm.distributed.parallel_state as parallel_state
+    from vllm.config import VllmConfig, set_current_vllm_config
+
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: SimpleNamespace(rank_in_group=0, world_size=1))
+
+    from vllm_omni.diffusion.models.vidu_s3.online_quantization import quantize_backbone
+    from vllm_omni.quantization import build_quant_config
+
+    block = torch.nn.Module()
+    block.self_attention = torch.nn.Module()
+    block.self_attention.x_qkv = torch.nn.Linear(128, 256, bias=False, dtype=torch.bfloat16)
+    block.x_mlp = torch.nn.Module()
+    block.x_mlp.router = torch.nn.Module()
+    router = block.x_mlp.router.gate = torch.nn.Linear(128, 8, bias=False, dtype=torch.bfloat16)
+    values = torch.randn(2, 7, 128, device=device, dtype=torch.bfloat16)
+    reference = torch.nn.functional.linear(values, block.self_attention.x_qkv.weight.to(device))
+    with set_current_vllm_config(VllmConfig()):
+        quantize_backbone(torch.nn.ModuleList([block]), build_quant_config("mxfp8"), device, "bf16")
+    proj = block.self_attention.x_qkv
+    assert proj.weight.element_size() == 1
+    assert block.x_mlp.router.gate is router
+    assert proj(values[:, :0]).shape == (2, 0, 256)
+    actual = proj(values)
+    assert actual.dtype == reference.dtype
+    assert torch.nn.functional.cosine_similarity(actual.float().flatten(), reference.float().flatten(), dim=0) > 0.995
+
+
+@pytest.mark.parametrize("device", [_A5], indirect=True)
+def test_online_pro_mxfp8_experts(device):
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.vidu_s3.layers import GroupedBF16Linear
+    from vllm_omni.diffusion.models.vidu_s3.online_quantization import quantize_backbone
+    from vllm_omni.quantization import build_quant_config
+
+    block = torch.nn.Module()
+    block.x_mlp = torch.nn.Module()
+    experts = block.x_mlp.experts = torch.nn.Module()
+    source = experts.linear_fc1 = GroupedBF16Linear(3, 480, 128)
+    source.weight.data.normal_(std=0.05)
+    excluded = experts.linear_fc2 = GroupedBF16Linear(3, 128, 480)
+    config = build_quant_config(
+        {"method": "mxfp8", "ignored_layers": ["transformer.vidu_blocks.0.x_mlp.experts.linear_fc2"]}
+    )
+    quantize_backbone(torch.nn.ModuleList([block]), config, device, "bf16")
+    assert experts.linear_fc2 is excluded
+    assert experts.linear_fc1.weight.dtype == torch.float8_e4m3fn
+    x = torch.randn(4, 480, dtype=torch.bfloat16, device=device)
+    routing = SimpleNamespace(
+        token_indices=torch.tensor([3, 1, 0, 1, 2], device=device),
+        row_offsets=torch.tensor([0, 2, 2, 5], device=device),
+    )
+    ordered = x.index_select(0, routing.token_indices)
+    reference = torch.cat((ordered[:2] @ source.weight[0].to(device), ordered[2:] @ source.weight[2].to(device)))
+    actual = experts.linear_fc1(x, routing, gather=True)
+    assert torch.nn.functional.cosine_similarity(actual.float().flatten(), reference.float().flatten(), dim=0) > 0.995
+    assert experts.linear_fc1(x[:0], routing).shape == (0, 128)

@@ -143,6 +143,21 @@ def od_config(tmp_path):
     return _config_for(tmp_path, "avatar-mini")
 
 
+def test_online_backbone_selects_bf16_snapshot(od_config, monkeypatch):
+    from vllm_omni.quantization import build_quant_config
+
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
+    od_config.quantization_config = build_quant_config({"transformer": {"method": "mxfp8"}})
+    pipeline = ViduS3Pipeline(od_config=od_config)
+    assert pipeline.backbone_quant_config.get_name() == "mxfp8"
+    assert pipeline.checkpoint.backbone.parts[-2:] == ("backbone", "bf16")
+    assert pipeline.checkpoint.refiner.name == "quantized"
+
+    od_config.model_config["backbone_precision"] = "int8"
+    with pytest.raises(ValueError, match="backbone_precision"):
+        ViduS3Pipeline(od_config=od_config)
+
+
 class _Group:
     """Two-rank stand-in for a GroupCoordinator, sharing one broadcast slot."""
 
@@ -1412,6 +1427,7 @@ def test_vidu_s3_lazy_loaders_propagate_diffusion_config(tmp_path, monkeypatch):
     pipe.variant = "mini"
     pipe.task = "avatar"
     pipe.device = torch.device("cpu")
+    pipe.backbone_quant_config = None
     pipe.checkpoint = ViduS3Checkpoint.from_snapshot(tmp_path, "avatar-mini", backbone_precision="bf16", validate=False)
 
     seen: list[object] = []
