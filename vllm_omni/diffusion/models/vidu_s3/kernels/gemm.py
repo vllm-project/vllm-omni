@@ -11,6 +11,8 @@ from vllm.triton_utils import tldevice as libdevice
 
 from vllm_omni.platforms import current_omni_platform
 
+from ..utils import is_gpu_tensor
+
 
 @triton.jit
 def _maximum_with_nan(left, right):
@@ -59,28 +61,47 @@ def _grouped_matmul(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    FP16_DOT: tl.constexpr = False,
 ):
     rows = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
     columns = tl.program_id(1).to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
     lanes = tl.arange(0, BLOCK_K)
     accumulator = tl.full((BLOCK_M, BLOCK_N), 0.0, tl.float32)
     for group in range(GROUPS):
-        k = group * GROUP_SIZE + lanes
-        a = tl.load(
-            QUANTIZED + rows[:, None] * K + k[None, :],
-            (rows[:, None] < M) & (lanes[None, :] < GROUP_SIZE),
-            other=0,
-        )
-        b = tl.load(
-            WEIGHT + columns[None, :] * K + k[:, None],
-            (columns[None, :] < N) & (lanes[:, None] < GROUP_SIZE),
-            other=0,
-        )
-        dot = tl.dot(a, b, out_dtype=tl.int32)
         act_scale = tl.load(ACT_SCALES + rows * GROUPS + group, rows < M, other=0)
         weight_scale = tl.load(WEIGHT_SCALES + columns * GROUPS + group, columns < N, other=0)
         scale = act_scale[:, None] * weight_scale[None, :]
-        accumulator = tl.fma(dot.to(tl.float32), scale, accumulator)
+        if FP16_DOT:
+            group_dot = tl.full((BLOCK_M, BLOCK_N), 0.0, tl.float32)
+            for sub in tl.static_range(0, GROUP_SIZE, BLOCK_K):
+                k = group * GROUP_SIZE + sub + lanes
+                in_group = (sub + lanes) < GROUP_SIZE
+                a = tl.load(
+                    QUANTIZED + rows[:, None] * K + k[None, :],
+                    (rows[:, None] < M) & in_group[None, :],
+                    other=0,
+                ).to(tl.float16)
+                b = tl.load(
+                    WEIGHT + columns[None, :] * K + k[:, None],
+                    (columns[None, :] < N) & in_group[:, None],
+                    other=0,
+                ).to(tl.float16)
+                group_dot += tl.dot(a, b)
+            accumulator = tl.fma(group_dot, scale, accumulator)
+        else:
+            k = group * GROUP_SIZE + lanes
+            a = tl.load(
+                QUANTIZED + rows[:, None] * K + k[None, :],
+                (rows[:, None] < M) & (lanes[None, :] < GROUP_SIZE),
+                other=0,
+            )
+            b = tl.load(
+                WEIGHT + columns[None, :] * K + k[:, None],
+                (columns[None, :] < N) & (lanes[:, None] < GROUP_SIZE),
+                other=0,
+            )
+            dot = tl.dot(a, b, out_dtype=tl.int32)
+            accumulator = tl.fma(dot.to(tl.float32), scale, accumulator)
     tl.store(
         OUTPUT + rows[:, None] * N + columns[None, :],
         accumulator,
@@ -115,10 +136,14 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output):
     m, k = quantized.shape
     n, groups = weight_scale.shape
     group_size = k // groups
-    block_k = max(32, triton.next_power_of_2(group_size))
-    block_m, block_n, warps = 16, 64, 4
-    if min(m, n) >= 128 and block_k <= 128:
-        block_m, block_n, warps = (128, 128, 8) if m * n >= (1 << 24) else (64, 128, 4)
+    is_musa = quantized.device.type == "musa"
+    if is_musa:
+        block_m, block_n, block_k, warps, stages = 16, 128 if n >= 128 else 64, 64, 4, 1
+    else:
+        block_k = max(32, triton.next_power_of_2(group_size))
+        block_m, block_n, warps, stages = 16, 64, 4, 2
+        if min(m, n) >= 128 and block_k <= 128:
+            block_m, block_n, warps = (128, 128, 8) if m * n >= (1 << 24) else (64, 128, 4)
     _grouped_matmul[(triton.cdiv(m, block_m), triton.cdiv(n, block_n))](
         quantized,
         scales,
@@ -133,16 +158,21 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output):
         block_m,
         block_n,
         block_k,
+        is_musa,
         num_warps=warps,
-        num_stages=2,
+        num_stages=stages,
         enable_fp_fusion=False,
     )
 
 
 def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
     """Apply [N,K] INT8 weights with FP32 [N,K/G] scales; keep x's dtype and leading shape."""
-    if not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        raise ValueError("INT8 linear requires CUDA FP16, BF16 or FP32 activations")
+    if (x.device.type != "npu" and not is_gpu_tensor(x)) or x.dtype not in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+    ):
+        raise ValueError("INT8 linear requires accelerator FP16, BF16 or FP32 activations")
     k = x.shape[-1]
     if weight.ndim != 2 or weight_scale.ndim != 2:
         raise ValueError("INT8 weights and scales must be two-dimensional")
@@ -161,6 +191,12 @@ def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
         raise ValueError("INT8 weight/scale shapes, dtypes and contiguity must match the input")
     flat = x.reshape(-1, k).contiguous()
     m = flat.shape[0]
+    if x.device.type == "npu" and m:
+        from vllm_omni.platforms.npu.models import vidu_s3
+
+        grouped_weights = weight.view(n, groups, k // groups)
+        output = vidu_s3.groupwise_int8_linear(flat, grouped_weights, weight_scale, min_amax=1.0e-6)
+        return output.reshape(*x.shape[:-1], n)
     output = torch.empty((m, n), device=x.device, dtype=x.dtype)
     if m:
         with current_omni_platform.device(x.device):
@@ -205,11 +241,13 @@ def _packed_matmul(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    FP16_DOT: tl.constexpr = False,
 ):
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     columns = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
     lanes = tl.arange(0, BLOCK_K)
-    accumulator = tl.full((BLOCK_M, BLOCK_N), 0, tl.int32)
+    acc_dtype: tl.constexpr = tl.float32 if FP16_DOT else tl.int32
+    accumulator = tl.full((BLOCK_M, BLOCK_N), 0.0 if FP16_DOT else 0, acc_dtype)
 
     for start in range(0, PADDED_K, BLOCK_K):
         k = start + lanes
@@ -232,7 +270,10 @@ def _packed_matmul(
         ).to(tl.int32)
         magnitude = (nibble & 7) * scale
         b = tl.where((nibble & 8) != 0, -magnitude, magnitude).to(tl.int8)
-        accumulator = tl.dot(a, b, accumulator, out_dtype=tl.int32)
+        if FP16_DOT:
+            accumulator = tl.dot(a.to(tl.float16), b.to(tl.float16), accumulator)
+        else:
+            accumulator = tl.dot(a, b, accumulator, out_dtype=tl.int32)
 
     row_scale = tl.load(ROW_SCALE + rows, rows < M, other=0)
     channel_scale = tl.load(CHANNEL_SCALE + columns, columns < N, other=0)
@@ -274,6 +315,7 @@ def _packed_matmul_into(
     output: Tensor,
 ) -> None:
     m, n = output.shape
+    is_musa = quantized.device.type == "musa"
     _packed_matmul[(triton.cdiv(m, 16), triton.cdiv(n, 64))](
         quantized,
         row_scale,
@@ -286,9 +328,10 @@ def _packed_matmul_into(
         quantized.shape[1],
         16,
         64,
-        128,
+        64 if is_musa else 128,
+        is_musa,
         num_warps=4,
-        num_stages=3,
+        num_stages=1 if is_musa else 3,
         enable_fp_fusion=False,
     )
 
@@ -301,8 +344,12 @@ def w4a8_linear(
     inv_smooth: Tensor,
 ) -> Tensor:
     """Apply the inverse-smoothed W4A8 projection with rowwise A8 quantization."""
-    if not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        raise ValueError("W4A8 requires CUDA FP16, BF16 or FP32 activations")
+    if (x.device.type != "npu" and not is_gpu_tensor(x)) or x.dtype not in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+    ):
+        raise ValueError("W4A8 requires accelerator FP16, BF16 or FP32 activations")
     if x.ndim < 1 or x.shape[-1] < 1 or weight.ndim != 2 or weight.shape[0] < 1:
         raise ValueError("W4A8 requires a nonempty input dimension and a two-dimensional weight")
     k, n = x.shape[-1], weight.shape[0]
@@ -326,6 +373,10 @@ def w4a8_linear(
             )
     flat = x.reshape(-1, k).contiguous()
     m = flat.shape[0]
+    if x.device.type == "npu" and m:
+        from vllm_omni.platforms.npu.models.vidu_s3 import w4a8_linear as npu_w4a8_linear
+
+        return npu_w4a8_linear(flat, weight, group_scale, channel_scale, inv_smooth).reshape(*x.shape[:-1], n)
     output = torch.empty((m, n), device=x.device, dtype=x.dtype)
     if m:
         with current_omni_platform.device(x.device):

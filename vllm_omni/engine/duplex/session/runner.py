@@ -1893,7 +1893,7 @@ class DuplexSessionRunner:
         return True
 
     def _drop_frame_on_fast_path(self) -> bool:
-        """Consume one client append without submitting it while the model decodes a tool call.
+        """Consume one client append without submitting it while the model is on the fast path.
 
         A fast-path append already supplies the model's next 80 ms frame, so a
         real frame would queue a second unit for the same step. It is never

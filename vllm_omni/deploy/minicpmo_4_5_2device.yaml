@@ -41,7 +41,7 @@ platforms:
           encoder_max_npu_graphs: 4
           minicpmo_long_prefill_eager: true
           minicpmo_prefill_precapture: true
-          minicpmo_request_rope: true
+          enable_per_request_rope: true
           minicpmo_resampler_max_frames: 16
         env:
           MINICPMO_NPU_DSPARK_NATIVE_GATHER: "1"

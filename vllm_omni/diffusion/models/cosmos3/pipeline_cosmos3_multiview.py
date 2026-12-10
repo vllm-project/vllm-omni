@@ -367,16 +367,26 @@ def get_cosmos3_multiview_post_process_func(od_config: OmniDiffusionConfig):
             view = video.narrow(2, frame_start, frames_per_view).detach().cpu()
             if guardrails_enabled:
                 view = check_video_safety(view)
+            if output_type == "np":
+                # Denormalize through the processor but skip its float32
+                # intermediate, stack and merge copies: one fused cast+permute
+                # writes [F, C, H, W] straight into the [F, H, W, C] output.
+                view = video_processor.postprocess_video(view, output_type="pt")[0]
+                if processed_video is None:
+                    output_shape = (1, video.shape[2], *view.shape[2:], view.shape[1])
+                    processed_video = np.empty(output_shape, dtype=np.float32)
+                torch.from_numpy(processed_video[0, frame_start : frame_start + frames_per_view]).copy_(
+                    view.permute(0, 2, 3, 1)
+                )
+                del view
+                continue
             processed_view = video_processor.postprocess_video(view, output_type=output_type)
             if processed_video is None:
                 if output_type == "pil":
                     processed_video = [[]]
                 else:
                     output_shape = (1, video.shape[2], *processed_view.shape[2:])
-                    if output_type == "np":
-                        processed_video = np.empty(output_shape, dtype=processed_view.dtype)
-                    else:
-                        processed_video = torch.empty(output_shape, dtype=processed_view.dtype, device="cpu")
+                    processed_video = torch.empty(output_shape, dtype=processed_view.dtype, device="cpu")
             if output_type == "pil":
                 processed_video[0].extend(processed_view[0])
             else:
@@ -393,6 +403,15 @@ def get_cosmos3_multiview_post_process_func(od_config: OmniDiffusionConfig):
         return {"payload": processed_payload, "metadata": public_metadata}
 
     return post_process_func
+
+
+def _validate_multiview_cache_backend(od_config: OmniDiffusionConfig) -> None:
+    """SeaCache is the only cache backend validated with the model-local sparse multiview attention."""
+    if od_config.cache_backend not in (None, "none", "sea_cache"):
+        raise ValueError(
+            f"Cosmos3-Nano-Transfer-Auto does not support cache_backend={od_config.cache_backend!r}. "
+            "Use --cache-backend sea_cache or remove --cache-backend."
+        )
 
 
 class Cosmos3MultiviewPipeline(MultiviewVaeMixin, Cosmos3OmniDiffusersPipeline):
@@ -441,6 +460,7 @@ class Cosmos3MultiviewPipeline(MultiviewVaeMixin, Cosmos3OmniDiffusersPipeline):
         )
         if od_config.enable_session_state_manager:
             raise ValueError("Cosmos3-Nano-Transfer-Auto does not support enable_session_state_manager.")
+        _validate_multiview_cache_backend(od_config)
         super().__init__(od_config=od_config, prefix=prefix)
         if self.device.type != "cuda":
             raise ValueError("Cosmos3-Nano-Transfer-Auto requires CUDA for multiview attention.")
@@ -708,6 +728,9 @@ class Cosmos3MultiviewPipeline(MultiviewVaeMixin, Cosmos3OmniDiffusersPipeline):
         seed = self._resolve_seed(sp, generator)
         if generator is None:
             generator = torch.Generator(device=self.device).manual_seed(seed)
+        # Multiview generates neither sound nor actions: reject noise supplied for them,
+        # as the single-view pipeline does, instead of dropping it.
+        self._check_request_noise(sp, sound_enabled=False, action_enabled=False)
         injected_latents = sp.latents if isinstance(sp.latents, torch.Tensor) else None
         latents, velocity_mask, condition_latents = self._prepare_multiview_latents(
             vision_latents=vision_latents,

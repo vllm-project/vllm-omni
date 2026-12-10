@@ -11,7 +11,6 @@ from typing import NamedTuple
 import torch
 import torch.distributed as dist
 from torch import Tensor, nn
-from torch.nn import functional as F
 
 from .kernels.rope import RotaryPhases, apply_rotary, temporal_rotary, video_rotary
 from .layers import (
@@ -22,12 +21,16 @@ from .layers import (
     RMSNorm,
     TimestepEmbedding,
     ViduS3BackboneBlock,
+    move_adaln_to_device,
+    vidu_attention,
 )
 from .utils import (
     ViduS3AvatarBackboneRequest,
     ViduS3EditingBackboneRequest,
+    ascend_fast_mode,
     gather_sequence,
     heads_to_sequence,
+    resolve_gpu_device,
     sequence_counts,
     sequence_to_heads,
     split_sequence,
@@ -66,7 +69,7 @@ class ViduS3DenseBackbone(nn.Module):
         if gemm_backend not in self.ALLOWED_GEMM_BACKENDS:
             raise ValueError(f"Mini gemm_backend must be 'int8' or 'bf16', got {gemm_backend!r}")
         self.task, self.gemm_backend = task, gemm_backend
-        self.device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device or "cuda")
+        self.device = resolve_gpu_device(device)
         if dtype != torch.bfloat16 and not (isinstance(dtype, str) and dtype.lower() == "bf16"):
             raise ValueError("Mini requires BF16 activations")
         self.dtype = torch.bfloat16
@@ -174,22 +177,27 @@ class ViduS3DenseBackbone(nn.Module):
                 f"vidu_blocks.{index}.{name}" for index in range(depth) for name in audio_parameters
             )
         load_weights(self, self.path, unused_checkpoint_keys=unused_checkpoint_keys)
+        precompute_device = self.device if ascend_fast_mode(self.device) else torch.device("cpu")
+        if precompute_device.type == "npu":
+            move_adaln_to_device(self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer))
         with torch.no_grad(), torch.autocast("cpu", enabled=False):
             embeddings = tuple(
-                self.timestep_embed(torch.tensor([time], dtype=self.dtype, device="cpu")) for time in self.timesteps
+                self.timestep_embed(torch.tensor([time], dtype=self.dtype, device=precompute_device))
+                for time in self.timesteps
             )
             for block in self.vidu_blocks:
                 block.precompute_adaln(embeddings)
             self.final_layer.precompute_adaln(embeddings)
         self.timestep_embed = None
-        # load_weights() assigns CPU tensors; AdaLN precompute runs on CPU on
-        # purpose, then the finished module moves to its device as a whole.
-        self.to(self.device).eval().requires_grad_(False)
+        self.to(self.device, non_blocking=precompute_device.type == "npu").eval().requires_grad_(False)
         self.reset()
 
     @torch.inference_mode()
-    @torch.autocast("cuda", enabled=False)
     def infer(self, request: ViduS3AvatarBackboneRequest | ViduS3EditingBackboneRequest) -> Tensor:
+        with torch.autocast(self.device.type, enabled=False):
+            return self._infer_impl(request)
+
+    def _infer_impl(self, request: ViduS3AvatarBackboneRequest | ViduS3EditingBackboneRequest) -> Tensor:
         if self.task == "editing":
             return self.infer_editing(request)
         prefill = request.mode == "prefill"
@@ -620,7 +628,7 @@ class DenseAttention(nn.Module):
         ``[batch, heads, tokens, head_dim]``, so the two middle axes are
         swapped here and swapped back on the result.
         """
-        out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
+        out = vidu_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
         return out.transpose(1, 2)
 
     def prepare_conditions(

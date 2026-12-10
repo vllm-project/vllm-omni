@@ -245,6 +245,7 @@ The following tables show which models support each feature:
 > Notes:
 > Cosmos3-Nano-Transfer-Auto runs CFGP and strict Ulysses CP on GB200; HSDP and TP are configuration-only;
 > see the [Cosmos3-Nano-Transfer-Auto recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/cosmos3/Cosmos3-Nano-Transfer-Auto-GB200.md).
+> It supports opt-in SeaCache (`--cache-backend sea_cache`); other cache backends are rejected at startup.
 > HSDP and TP are alternative memory modes and cannot be combined.
 >
 > 5\. SANA-WM cannot support sequence parallelism: its bidirectional gated delta

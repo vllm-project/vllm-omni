@@ -374,6 +374,7 @@ def _validate_seed_tts(
     max_mean_wer: float | None,
     min_mean_sim: float | None,
     min_mean_utmos: float | None,
+    require_sim_coverage: bool = False,
 ) -> list[str]:
     errs: list[str] = []
     setup = result.get("seed_tts_eval_setup_error")
@@ -403,6 +404,8 @@ def _validate_seed_tts(
             "accuracy metrics exclude unsuccessful outputs."
         )
     n = int(result.get("seed_tts_content_evaluated", 0) or 0)
+    if require_sim_coverage and n != result.get("seed_tts_turn_count"):
+        errs.append("SIM coverage is incomplete because some Seed-TTS turns did not reach scoring.")
     if n <= 0:
         errs.append("seed_tts_content_evaluated is 0 (enable --seed-tts-wer-eval and check PCM capture).")
     mean_wer = result.get("seed_tts_content_error_mean")
@@ -421,6 +424,7 @@ def _validate_seed_tts(
             floor=min_mean_sim,
             flag="--min-seed-tts-mean-sim",
             enable_env="SEED_TTS_SIM_EVAL=1",
+            require_coverage=require_sim_coverage,
         )
     )
     errs.extend(
@@ -486,6 +490,7 @@ def validate_seed_tts(
     max_mean_wer: float | None,
     min_mean_sim: float | None,
     min_mean_utmos: float | None,
+    require_sim_coverage: bool = False,
 ) -> list[str]:
     """Public accuracy-gate helper for DFX and other cross-package callers."""
     return _validate_seed_tts(
@@ -493,6 +498,7 @@ def validate_seed_tts(
         max_mean_wer=max_mean_wer,
         min_mean_sim=min_mean_sim,
         min_mean_utmos=min_mean_utmos,
+        require_sim_coverage=require_sim_coverage,
     )
 
 
@@ -505,6 +511,7 @@ def _seed_tts_floor_errors(
     floor: float | None,
     flag: str,
     enable_env: str,
+    require_coverage: bool = False,
 ) -> list[str]:
     """Fail closed when a configured floor has no score or only a partial one.
 
@@ -514,21 +521,22 @@ def _seed_tts_floor_errors(
     survived must not pass either. ``expected`` is the number of rows that
     reached this scorer; rows the evaluator never hands to it do not count.
     """
-    if floor is None:
+    if floor is None and not require_coverage:
         return []
     mean = result.get(mean_key)
     count = int(result.get(count_key, 0) or 0)
     failed_key = count_key.replace("_evaluated", "_failed")
     failed = int(result.get(failed_key, 0) or 0)
-    if mean is None or count <= 0:
-        return [f"{mean_key} is missing (evaluated={count}); set {enable_env} before applying {flag}={floor}"]
+    if mean is None:
+        return [f"{mean_key} is missing (evaluated={count}); check {enable_env} and scorer output"]
+    if not isinstance(mean, (int, float)) or not math.isfinite(mean) or count <= 0:
+        return [f"{mean_key} must be finite (evaluated={count}); check {enable_env} and scorer output"]
     errs: list[str] = []
-    if failed > 0 or (expected is not None and count < expected):
+    incomplete = count != expected if require_coverage else expected is not None and count < expected
+    if failed > 0 or incomplete:
         expected_text = "unknown" if expected is None else str(expected)
-        errs.append(
-            f"{count_key}={count} failed={failed} expected={expected_text}; coverage is incomplete for {flag}={floor}"
-        )
-    if float(mean) + 1e-12 < float(floor):
+        errs.append(f"{count_key}={count} failed={failed} expected={expected_text}; coverage is incomplete")
+    if floor is not None and float(mean) + 1e-12 < float(floor):
         errs.append(f"{mean_key}={float(mean):.6f} < {flag}={floor}")
     return errs
 

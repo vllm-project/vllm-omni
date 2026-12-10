@@ -174,7 +174,6 @@ x-duplex: &duplex
 
 x-minicpmo-4-5-duplex: &minicpmo_4_5_duplex
   - *duplex
-  - vllm_omni/deploy/minicpmo_4_5_duplex.yaml
   - vllm_omni/engine/omni_engine_base.py
   - vllm_omni/entrypoints/async_omni_base.py
   - vllm_omni/outputs/duplex.py
@@ -477,7 +476,8 @@ x-lingbot-world: &lingbot_world
   - vllm_omni/diffusion/models/lingbot_world/
 
 # Sparse FA4 Ready jobs. pyproject.toml stays here because the fa4 extra
-# pins flash-attn-4[cu13].
+# pins flash-attn-4[cu13]; docker/Dockerfile.ci stays here because vLLM/cuDNN
+# pin bumps must re-qualify Hopper sparse kernels.
 x-sparse-fa4: &sparse_fa4
   - tests/conftest.py
   - tests/helpers/
@@ -485,6 +485,7 @@ x-sparse-fa4: &sparse_fa4
   - vllm_omni/diffusion/
   - vllm_omni/platforms/
   - pyproject.toml
+  - docker/Dockerfile.ci
 
 
 source_file_dependencies:
@@ -587,6 +588,15 @@ source_file_dependencies:
     - vllm_omni/diffusion/data.py
     - vllm_omni/diffusion/hooks/sequence_parallel.py
     - vllm_omni/diffusion/models/
+
+  diffusion_ring_ce:
+    - tests/diffusion/attention/test_ring_ce_transport.py
+    - tests/helpers/mark.py
+    - tests/conftest.py
+    - vllm_omni/diffusion/attention/backends/ring/
+    - vllm_omni/diffusion/attention/backends/ring_flash_attn.py
+    - vllm_omni/diffusion/distributed/a2a_permute.py
+    - vllm_omni/diffusion/executor/multiproc_executor.py
 
   diffusion_flux_mossimage_parallel:
     - tests/diffusion/distributed/test_merged_row_parallel_tp2.py
@@ -1062,9 +1072,13 @@ source_file_dependencies:
     - tests/dfx/perf/scripts/run_benchmark.py
     - tests/dfx/perf/tests/test_minicpmo_4_5_a3_2card.json
     - vllm_omni/core/sched/omni_ar_scheduler.py
-    - vllm_omni/deploy/minicpmo_4_5_2gpu.yaml
+    - vllm_omni/deploy/minicpmo_4_5_2device.yaml
+    - vllm_omni/deploy/minicpmo_4_5_2device_turn.yaml
+    - vllm_omni/engine/stage_pool.py
+    - vllm_omni/entrypoints/openai/serving_chat.py
     - vllm_omni/patch.py
     - vllm_omni/platforms/npu/worker/npu_omni_model_runner.py
+    - vllm_omni/platforms/npu/worker/talker_batched_decode.py
     - vllm_omni/worker_v2/ngram_adapter.py
 
   omni_minicpmo_4_5_doc:

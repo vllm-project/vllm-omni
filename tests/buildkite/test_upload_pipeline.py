@@ -63,8 +63,8 @@ def _render(changed_files: list[str]) -> str:
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda :email: Nightly Collection & Email", None, None),
         (
             CUDA_BOOTSTRAP_STEPS,
-            "/ci-cuda nightly-omni-minicpmo-4-5-default-seed-tts",
-            "nightly-omni-minicpmo-4-5-default-seed-tts",
+            "/ci-cuda nightly-omni-minicpmo-4-5-async-seed-tts",
+            "nightly-omni-minicpmo-4-5-async-seed-tts",
             "image-build",
         ),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda unknown-job", None, None),
@@ -96,7 +96,7 @@ def test_comment_job_upload(monkeypatch, capsys, bootstrap, body, expected, imag
         assert args == ["buildkite-agent", "meta-data", "get", "buildkite:webhook"]
         return json.dumps({"action": "created", "comment": {"body": body}})
 
-    uploads = []
+    uploads: list[str] = []
     artifact_uploads = []
     monkeypatch.setattr(upload_pipeline, "_upload_shard_file_lists", lambda: artifact_uploads.append(len(uploads)))
     monkeypatch.setattr(runtime_shard, "_write_file_shards", lambda root, slug, bins: None)
@@ -139,7 +139,7 @@ def test_label_event_uses_regular_bootstrap(monkeypatch, bootstrap):
     monkeypatch.setenv("BUILDKITE_GITHUB_ACTION", "labeled")
     monkeypatch.setenv("BUILDKITE_PULL_REQUEST_LABELS", "ready")
     monkeypatch.setattr(sys, "argv", ["upload_pipeline.py", "--upload", str(bootstrap)])
-    uploads = []
+    uploads: list[str] = []
 
     def render_pipeline(path, *, force_all, e2e_only):
         assert path == upload_pipeline.ROOT / bootstrap
@@ -315,6 +315,7 @@ def test_mirror_hardwares_l4_1_expands_to_agents_and_plugins(monkeypatch: pytest
     assert "HF_TOKEN" not in env_names
     assert step["commands"] == [
         CUDA_HF_TOKEN_EXPORT,
+        ". .buildkite/cuda/scripts/setup_cuda_compat.sh",
         "python3 .buildkite/cuda/scripts/check_vllm_runtime.py",
         "pytest -sv tests/example",
     ]
@@ -416,6 +417,7 @@ def test_cuda_mirror_hardwares_scope_hf_tokens() -> None:
         assert "HF_TOKEN" not in env_names
         assert step["commands"][0] == CUDA_HF_TOKEN_EXPORT
         assert step["commands"][1:] == [
+            ". .buildkite/cuda/scripts/setup_cuda_compat.sh",
             "python3 .buildkite/cuda/scripts/check_vllm_runtime.py",
             "pytest -sv tests/example",
         ]
@@ -1140,3 +1142,21 @@ def test_lingbot_recording_commands_preserve_independent_checks_and_failure_stat
             assert "each test will validate its required inputs" in result.stdout
     else:
         assert len(calls) == 1
+
+
+def test_dockerfile_ci_only_retains_hopper_sparse_ready_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Dockerfile.ci-only pin bump labeled ready must keep all Hopper sparse Ready jobs."""
+    monkeypatch.setattr("upload_pipeline._get_mirror_hw_selector", lambda: "")
+    monkeypatch.setattr("upload_pipeline._plan_automatic_shard", lambda step: step)
+    doc = yaml.safe_load(CUDA_READY_YAML.read_text(encoding="utf-8"))
+    rendered = _render_test_pipeline(
+        doc,
+        changed_files=["docker/Dockerfile.ci"],
+        pipeline_path=CUDA_READY_YAML,
+    )
+    labels = {step["label"] for step in _iter_steps(rendered) if isinstance(step.get("label"), str)}
+    assert {
+        "Diffusion · Sparse FA4, FlashInfer and cuDNN · Hopper",
+        "Diffusion · Sparse Models · 1-GPU",
+        "Diffusion · Sparse Models · 2-GPU",
+    } <= labels

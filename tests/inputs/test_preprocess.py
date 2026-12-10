@@ -32,7 +32,7 @@ class _Renderer(BaseRenderer):
         self.tokenizer = None
         self.default_cmpl_tok_params = TokenizeParams(max_total_tokens=128)
         self._tokenize_prompt = lambda prompt, params: {**prompt, "prompt_token_ids": [1, 2, 3]}
-        self._tokenize_prompt_async = AsyncMock(side_effect=self._tokenize_prompt)
+        self._tokenize_text_prompt_async = AsyncMock(side_effect=self._tokenize_text_prompt)
         self._process_multimodal = Mock(return_value=tokens_input([1, 2, 3, 99]))
         self._process_multimodal_async = AsyncMock(side_effect=self._process_multimodal)
 
@@ -66,6 +66,7 @@ def test_process_inputs_routes_no_media_processor_kwargs(renderer, kwargs, token
     processor = object.__new__(InputProcessor)
     processor.renderer = renderer
     processor.model_config = renderer.model_config
+    processor.lora_config = None
     processor.vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(
             data_parallel_size=1,
@@ -381,7 +382,10 @@ def test_build_omni_renderer_resolves_like_upstream(monkeypatch):
     )
     monkeypatch.setattr(preprocess_mod, "tokenizer_args_from_config", lambda mc: ("fake-mode", None))
     load_cls = Mock(return_value=_CtorRenderer)
-    monkeypatch.setattr(preprocess_mod.RENDERER_REGISTRY, "load_renderer_cls", load_cls)
+    # Upstream #67297 made RendererRegistry a slots=True dataclass, so its
+    # instances reject attribute writes; patch the module global the builder
+    # reads instead of the registry instance.
+    monkeypatch.setattr(preprocess_mod, "RENDERER_REGISTRY", Mock(load_renderer_cls=load_cls))
     built = build_omni_renderer(config)
     load_cls.assert_called_once_with("fake-mode")
     assert isinstance(built, OmniRenderer) and isinstance(built, _CtorRenderer)
