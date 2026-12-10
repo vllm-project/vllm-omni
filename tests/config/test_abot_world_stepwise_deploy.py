@@ -3,7 +3,7 @@
 """The ABot stepwise deploy configs must keep serving on the AR-Diffusion path.
 
 `WS /v1/realtime/video` only reaches the stepwise code when the stage selects the
-AR-Diffusion engine and asks for streamed step execution, so those fields are
+AR-Diffusion runner and asks for streamed step execution, so those fields are
 pinned here rather than left to drift.
 """
 
@@ -38,10 +38,10 @@ def test_pipeline_is_registered_without_a_default_deploy_config() -> None:
 
 
 @pytest.mark.parametrize("deploy", _DEPLOYS)
-def test_stage_selects_the_ar_diffusion_engine_and_pipeline(deploy: str) -> None:
+def test_stage_selects_the_ar_diffusion_runner_and_pipeline(deploy: str) -> None:
     stage = _stage(deploy)
     assert stage.model_class_name == "ABotWorldCausalPipeline"
-    assert stage.engine_extras["engine_backend"].endswith("ar_diffusion.engine.ARDiffusionEngine")
+    assert stage.engine_extras["diffusion_model_runner_cls"].endswith("ar_diffusion.runner.ARDiffusionModelRunner")
 
 
 @pytest.mark.parametrize("deploy", _DEPLOYS)
